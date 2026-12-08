@@ -1748,9 +1748,15 @@ mod tests {
 
     /// The second wave's folders as pm-work/tools/gen-wave-plugins.mjs writes them: the folder without its kind prefix (with the prefix when
     /// another folder has the same name), and the keys `<kind>.<folder>.<file>`. The table's folders are `<kind>-<folder>` with their keys
-    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder that the copy has already (lift/plugins
-    /// has 12 of the wave's folders since Issue #1440) is kept as it is: it is the same folder.
+    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder whose DLLs' guest paths are all in the copy
+    /// already (lift/plugins has 12 of the wave's folders since Issue #1440) is not written: it is the same DLLs. The check is by guest path, not by
+    /// folder name, since Patcher's two folders share the name `patcher` in a copy that has them (Issue #1659).
     fn write_wave_folders(table: &str, state: &str) {
+        let copied: BTreeSet<String> = read_rows_from(state)
+            .unwrap()
+            .iter()
+            .map(|d| d.guest.to_lowercase())
+            .collect();
         let folders: Vec<String> = fs::read_dir(table)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1758,15 +1764,39 @@ mod tests {
         let name_of = |folder: &str| folder.split_once('-').unwrap().1.to_string();
         for folder in &folders {
             let kind = folder.split_once('-').unwrap().0;
-            let shared = folders.iter().filter(|f| name_of(f) == name_of(folder)).count() > 1;
-            let dir = if shared { folder.clone() } else { name_of(folder) };
-            if Path::new(&format!("{state}/{dir}")).is_dir() {
+            let text = fs::read_to_string(format!("{table}/{folder}/plugin.tsv")).unwrap();
+            let rows = parse_plugin(folder, &text).unwrap();
+            if rows.iter().all(|d| copied.contains(&d.guest.to_lowercase())) {
                 continue;
             }
-            let text = fs::read_to_string(format!("{table}/{folder}/plugin.tsv")).unwrap();
+            let shared = folders.iter().filter(|f| name_of(f) == name_of(folder)).count() > 1;
+            let dir = if shared { folder.clone() } else { name_of(folder) };
+            assert!(
+                !Path::new(&format!("{state}/{dir}")).exists(),
+                "{state}/{dir}: some of the folder's DLLs are in the copy, but not all"
+            );
             fs::create_dir(format!("{state}/{dir}")).unwrap();
             fs::write(format!("{state}/{dir}/plugin.tsv"), gen_form(kind, &dir, &text)).unwrap();
         }
+    }
+
+    /// Issue #1659: Patcher's Effects and Generators DLLs as the one folder `patcher` (two rows, with the keys `effects.patcher.*` and
+    /// `generators.patcher.*`), from the table's two folders `effects-patcher` and `generators-patcher`. A copy that has the folder already
+    /// (lift/plugins/patcher, once #1659 lands) gets the same rows in its plugin.tsv.
+    fn write_patcher_folder(table: &str, state: &str) {
+        let header = "key\tguest\trole\tsha256\tsize\thook\targs\tomit";
+        let mut lines = vec![header.to_string()];
+        for kind in ["effects", "generators"] {
+            let text = fs::read_to_string(format!("{table}/{kind}-patcher/plugin.tsv")).unwrap();
+            lines.extend(
+                gen_form(kind, "patcher", &text)
+                    .lines()
+                    .filter(|l| *l != header)
+                    .map(String::from),
+            );
+        }
+        fs::create_dir_all(format!("{state}/patcher")).unwrap();
+        fs::write(format!("{state}/patcher/plugin.tsv"), lines.join("\n") + "\n").unwrap();
     }
 
     fn gen_form(kind: &str, dir: &str, text: &str) -> String {
@@ -1800,7 +1830,8 @@ mod tests {
     /// The second wave (Issue #1379, tools/plugin-layout/wave2-plugins.mjs): 159 DLLs of the plan, with the first wave's Balance, Filter and Sytrus (lift/plugins). Their file names are
     /// not unique, and their keys are. With SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) they fit the image area: each base is 64 KiB
     /// aligned, after the one before it by that one's size, from Balance's base (0xC1D0000, after oggio's end 0xC1CF000) to below GLOBAL_BASE.
-    /// The wave's folders may be in lift/plugins already (Issue #1479): the test runs on a copy that has them, and on lift/plugins as it is.
+    /// The wave's folders may be in lift/plugins already (Issue #1479): the test runs on a copy that has them, on a copy that has Patcher's
+    /// folder `patcher` (Issue #1659) instead of the two table folders, and on lift/plugins as it is.
     #[test]
     fn the_second_wave_is_160_dlls_and_fits_the_image_area() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-plugins");
@@ -1831,6 +1862,14 @@ mod tests {
             .any(|d| d.plugin == "ilsvg");
         let want_dlls = 166 + usize::from(has_ilsvg);
         assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, Fruity Delay 3, optional ILSvg) and the wave's 159 rows");
+        let patched = format!("{root}/patched");
+        copy_dir(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
+            Path::new(&patched),
+        );
+        write_patcher_folder(&table, &patched);
+        write_wave_folders(&table, &patched);
+        assert_eq!(read_rows_from(&patched).unwrap().len(), want_dlls, "the same count with Patcher's two DLLs as the folder patcher of the copy (Issue #1659), not as the table's two folders");
         let stale = format!("{root}/stale");
         fs::create_dir_all(format!("{stale}/old")).unwrap();
         fs::write(format!("{stale}/old/plugin.tsv"), format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.old.old_x64.dll\tPlugins\\Fruity\\Effects\\Old\\Old_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))).unwrap();
@@ -1846,7 +1885,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{}: no SizeOfImage row", d.key));
             line.split('\t').nth(2).unwrap().parse().unwrap()
         };
-        for plugins in [state.as_str(), concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")] {
+        for plugins in [
+            state.as_str(),
+            patched.as_str(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins"),
+        ] {
             let dlls = second_wave_dlls(plugins, &wave).unwrap();
             assert_eq!(dlls.len(), want_dlls);
             let sizes: Vec<u64> = dlls.iter().map(image_of).collect();
