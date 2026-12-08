@@ -67,17 +67,33 @@ test('the features of the repository have no duplicate ID (the hand-written and 
   assert.equal(new Set(features.map((f) => f.id)).size, features.length);
 });
 
-test('the Event editor value and close and the plugin picker value are covered by their scenarios (no expectFail mark, no unknown cover)', async () => {
+test('the Event editor value, close and minimize and the plugin picker value are covered by their scenarios (no expectFail mark, no unknown cover)', async () => {
   const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
   const scenarios = [];
-  for (const name of ['event-value', 'event-close', 'plugin-value']) {
+  for (const name of ['event-value', 'event-close', 'event-minimize', 'plugin-value']) {
     const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'windows', `${name}.mjs`);
     const mod = await import(pathToFileURL(file).href);
     scenarios.push({ ...mod.default, ok: true, skipped: false });
   }
   const c = computeCoverage({ features, rows: [{ scenarios }] });
   assert.equal(c.unknownCovers, 0);
-  assert.equal(c.covered, 3);
+  assert.equal(c.covered, 4);
+});
+
+test('the Event editor maximize scenario lists its feature; its known failure (expectFail new) does not cover it, and unmarked it does', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'windows', 'event-maximize.mjs');
+  const sc = (await import(pathToFileURL(file).href)).default;
+  assert.deepEqual(sc.covers, ['windows/op/maximize']);
+  assert.equal(sc.expectFail, 'new');
+  assert.ok(features.some((f) => f.id === 'windows/op/maximize' && f.file === 'windows.tsv'));
+  const row = (expectFail) => [{ scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
+  const marked = computeCoverage({ features, rows: row(sc.expectFail) });
+  assert.equal(marked.unknownCovers, 0);
+  assert.equal(marked.perArea.windows.covered, 0);
+  const unmarked = computeCoverage({ features, rows: row(null) });
+  assert.equal(unmarked.unknownCovers, 0);
+  assert.equal(unmarked.perArea.windows.covered, 1);
 });
 
 test('the riff notes scenario is registered in the regression set and covers windows/piano/riff (no expectFail mark, no unknown cover)', async () => {

@@ -2,7 +2,7 @@
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
 import { absoluteRect, childrenOfClass, subtree } from './dump.mjs';
-import { closeNew, GDPR, newWindows, openLids, openMenu, picture, pixelHashRegion, waitGone, waitTable, windowTable } from './common.mjs';
+import { closeNew, GDPR, MAIN_FORM, newWindows, openLids, openMenu, picture, pixelHashRegion, waitGone, waitTable, windowTable } from './common.mjs';
 import { noThanks, sleep, waitStable, WELCOME } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
 import { changedCount, noteSelectionDiff } from './picture.mjs';
@@ -197,16 +197,17 @@ export async function plusButton(guest) {
 }
 
 /**
- * the DPI scale of the Playlist now (Issue #1507): its caption (a TNewCaption "Playlist ...", 23 guest px high at DPR 1, 46 at DPR 2) over 23. The Playlist's own
- * size is cut by the screen at DPR 2 (2969 x 2078 at DPR 1, 2095 x 1996 at DPR 2), so it is not the scale; its top-left and offsets are.
+ * the height of a TNewCaption (the caption bar) at DPR 1: the Playlist's caption and the Piano roll's caption are both 23 guest px high (measured), 46 at DPR 2.
+ * The DPI scale of the Playlist now (Issue #1507) is its caption's height over this; the Playlist's own size is cut by the screen at DPR 2 (2969 x 2078 at DPR 1,
+ * 2095 x 1996 at DPR 2), so it is not the scale; its top-left and offsets are.
  */
-const PLAYLIST_CAPTION_H1 = 23;
+const CAPTION_H1 = 23;
 export async function playlistScale(guest) {
   const t = await windowTable(guest);
   const cap = childrenOfClass(t, ['TNewCaption']).find((c) => c.vis && c.text.startsWith('Playlist'));
   const r = cap ? absoluteRect(t, cap.lid) : null;
   if (!r) throw new Error('the Playlist caption (TNewCaption "Playlist ...") is not shown in the table');
-  return r.h / PLAYLIST_CAPTION_H1;
+  return r.h / CAPTION_H1;
 }
 
 /** a Playlist cell (track t, bar b): clicked with the default tool; the grid changes */
@@ -730,6 +731,90 @@ export async function eventClose(guest) {
   await guest.click(x, y);
   const gone = await waitChildGone(guest, pr.lid, 10000);
   return done(gone, { lid: pr.lid, point: { x, y }, gone }, [`event editor (Piano roll) closed by its close button at ${Math.round(x)},${Math.round(y)}: ${gone}`]);
+}
+
+/** the Piano roll's lid, its parent's lid, its rectangle and its caption bar's (the visible ones), or null when no Piano roll is shown */
+async function pianoRollPlace(guest) {
+  const t = await windowTable(guest);
+  const pr = childrenOfClass(t, [PLAYLIST]).find((x) => x.vis && /^Piano roll/.test(x.text ?? '')) ?? null;
+  if (!pr) return null;
+  const cap = childrenOfClass(t, ['TNewCaption']).find((x) => x.vis && x.parent === pr.lid && x.w > 10 && x.h > 6) ?? null;
+  return { lid: pr.lid, parent: pr.parent, rect: absoluteRect(t, pr.lid), cap: cap ? absoluteRect(t, cap.lid) : null };
+}
+
+/**
+ * a caption button's place: `dx` px from the caption's right end at DPR 1 (scaled by the caption's height, CAPTION_H1 at DPR 1), on the caption's middle line. The
+ * buttons of the Piano roll are "—" 49 px, "□" 30 px, "×" 11 px from the right end.
+ */
+const captionPoint = (cap, dx) => ({ x: cap.x + cap.w - dx * (cap.h / CAPTION_H1), y: cap.y + cap.h / 2 });
+
+/**
+ * the Piano roll is closed: Escape first; if it stays, its own "×" (the caption's last button) closes it. True when its window is gone from the table's children.
+ */
+async function closePianoRoll(guest) {
+  await guest.focusDesktop();
+  await guest.escape();
+  await sleep(800);
+  const left = await pianoRollPlace(guest);
+  if (!left) return true;
+  if (left.cap) {
+    const x = captionPoint(left.cap, 11);
+    await guest.click(x.x, x.y);
+  }
+  return waitChildGone(guest, left.lid, 10000);
+}
+
+/**
+ * the Piano roll (the Event editor) minimized by the first button from the right of its caption bar, "—" (its hint is "Captionize"): the window rolls up to the
+ * caption bar, so its rectangle shrinks to the bar (392 x 31 guest px at DPR 1; the size it starts at depends on the run). The rolled-up window is closed by closePianoRoll.
+ */
+export async function eventMinimize(guest) {
+  await selectChannel(guest, 0);
+  await ensurePianoRoll(guest);
+  const before = await pianoRollPlace(guest);
+  if (!before?.cap) {
+    if (before) await closePianoRoll(guest);
+    return done(false, { piano: !!before }, [`piano roll minimize: Piano roll ${before ? 'shown, caption bar not found' : 'not shown'}`]);
+  }
+  const p = captionPoint(before.cap, 49);
+  await guest.click(p.x, p.y);
+  await sleep(1200);
+  const after = await pianoRollPlace(guest);
+  const rolled = !!after?.rect && after.rect.h > 0 && after.rect.h < before.rect.h / 4 && after.rect.w < before.rect.w;
+  const closed = await closePianoRoll(guest);
+  const size = (r) => (r ? `${r.w}x${r.h}` : 'gone');
+  return done(rolled && closed, { point: p, before: before.rect, after: after?.rect ?? null, rolled, closed }, [`piano roll minimized by "—" at ${Math.round(p.x)},${Math.round(p.y)}: ${size(before.rect)} to ${size(after?.rect)}, closed ${closed}`]);
+}
+
+/**
+ * the Piano roll (the Event editor) maximized by the "□" button of its caption bar (the second from the right, 30 px from the right end at DPR 1): the window fills the
+ * main form (MAIN_FORM, the desk). The rectangles before and after the click are read from the window table; the Piano roll is closed after the check.
+ */
+export async function eventMaximize(guest) {
+  await selectChannel(guest, 0);
+  await ensurePianoRoll(guest);
+  const before = await pianoRollPlace(guest);
+  if (!before?.cap) {
+    if (before) await closePianoRoll(guest);
+    return done(false, { piano: !!before }, [`piano roll maximize: Piano roll ${before ? 'shown, caption bar not found' : 'not shown'}`]);
+  }
+  const main = (await windowTable(guest)).top.find((w) => w.cls === MAIN_FORM) ?? null;
+  const p = captionPoint(before.cap, 30);
+  // the button's picture: the pointer is rested outside it, then placed on it; a button that takes the pointer draws itself highlighted (its picture changes)
+  const button = { x: p.x - 8, y: before.cap.y, w: 16, h: before.cap.h };
+  await rest(guest, before.rect);
+  const h0 = await hash(guest, button);
+  await guest.move(await guest.pointAt(p.x, p.y));
+  await sleep(600);
+  const hovered = (await hash(guest, button)) !== h0;
+  await guest.click(p.x, p.y);
+  await sleep(1200);
+  const after = await pianoRollPlace(guest);
+  const closed = await closePianoRoll(guest);
+  const desk = main ? { x: main.x, y: main.y, w: main.w, h: main.h } : null;
+  const size = (r) => (r ? `${r.x},${r.y} ${r.w}x${r.h}` : 'gone');
+  const filled = !!after?.rect && !!desk && Math.abs(after.rect.x - desk.x) <= 2 && Math.abs(after.rect.y - desk.y) <= 2 && Math.abs(after.rect.w - desk.w) <= 2 && Math.abs(after.rect.h - desk.h) <= 2;
+  return done(filled && closed, { point: p, hovered, parent: before.parent, before: before.rect, after: after?.rect ?? null, desk, filled, closed }, [`piano roll "□" at ${Math.round(p.x)},${Math.round(p.y)}: highlighted on hover ${hovered}; child of ${before.parent}; ${size(before.rect)} to ${size(after?.rect)}; desk ${size(desk)}; filled ${filled}, closed ${closed}`]);
 }
 
 /**
