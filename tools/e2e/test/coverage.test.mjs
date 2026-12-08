@@ -92,6 +92,18 @@ test('each Welcome feature has an unmarked startup scenario', async () => {
   }
 });
 
+test('Browser strip slots 3, 6 and 7 each have an unmarked scenario', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  for (const slot of [3, 6, 7]) {
+    const { default: scenario } = await import(`../scenarios/windows/browser-tab-${slot}.mjs`);
+    const id = `windows/browser/tab-${slot}`;
+    assert.ok(features.some((feature) => feature.id === id));
+    assert.deepEqual(scenario.covers, [id]);
+    assert.equal(scenario.expectFail, null);
+    assert.equal(scenario.expectStop, null);
+  }
+});
+
 test('the scenario of the window size after a restart lists its feature (a row of settings.tsv); a passing run as a known failure (expectFail new) does not cover it, and unmarked it does', async () => {
   const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
   const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'settings', 'ui-scale-window-size-after-restart.mjs');

@@ -371,6 +371,60 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(frame.style.visibility).toBe('');
     expect(frame.style.pointerEvents).toBe('auto');
   });
+
+  it('keeps the offline page free of CSP-blocked styles in both srcdoc and adopted sheets (Issues #1419 and #1667)', async () => {
+    const html = [
+      '<!DOCTYPE html>',
+      '<html>',
+      '<head>',
+      '    <style type="text/css">',
+      '        @font-face {',
+      "            font-family: 'gilroy';",
+      "            src: url(data:font/truetype;charset=utf-8;base64,AAAA) format('truetype');",
+      '        }',
+      '        body { color: #cdcdcd; }',
+      '    </style>',
+      '</head>',
+      '<body>',
+      '    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" x="0px"',
+      '        y="0px" viewBox="0 0 58.1 43.7" style="enable-background:new 0 0 58.1 43.7;" xml:space="preserve">',
+      '        <g><path d="M0 0"/></g>',
+      '    </svg>',
+      '</body>',
+      '</html>',
+    ].join('\n');
+    const root = new FakeNode('div');
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async (p) =>
+        p === 'resources/System/Internet/error-offline.html' ? new TextEncoder().encode(html) : null,
+      loaded: () => {},
+      posted: () => {},
+      openExternal: () => {},
+      log: () => {},
+    });
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'navigate',
+      uri: 'file:///System/Internet/error-offline.html',
+      resource: 'resources/System/Internet/error-offline.html',
+    });
+    const frame = root.children[0]!.children[0]!;
+    await vi.waitFor(() => expect(frame.srcdoc).toContain('xml:space="preserve">'));
+    expect(frame.srcdoc).not.toMatch(/\sstyle\s*=/i);
+    expect(frame.srcdoc).not.toMatch(/<style/i);
+
+    const replaceSync = vi.fn();
+    Object.assign(frame.contentWindow, {
+      CSSStyleSheet: class {
+        replaceSync = replaceSync;
+      },
+    });
+    Object.assign(frame, { contentDocument: { addEventListener: vi.fn(), documentElement: { style: {} } } });
+    frame.emit('load');
+    expect(replaceSync.mock.calls.map(([css]) => css.trim())).toEqual(['body { color: #cdcdcd; }']);
+  });
 });
 
 describe('the part of the face that the windows over it do not cover (Issue #1376)', () => {
