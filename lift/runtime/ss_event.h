@@ -5,7 +5,7 @@
  * would have to block (the event is not signaled and the time-out is not 0) stops the run through ss_stop (ss_env.h),
  * because there is no other thread that could ever signal it and the virtual clock (ss_sys.h) is not moved by a wait. A
  * case the Microsoft pages leave open, and every case this runtime does not implement, stops the run too.
- * Threads, mutexes, semaphores, timers, named events, WaitForMultipleObjects and the alertable waits are not implemented. */
+ * Threads, mutexes, semaphores, timers, WaitForMultipleObjects and the alertable waits are not implemented. */
 #ifndef SS_EVENT_H
 #define SS_EVENT_H
 
