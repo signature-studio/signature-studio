@@ -3397,3 +3397,349 @@ test('project-bridge Wave 22 normal-operation event-chain fixes: N1-A, N2-A..D, 
     globalThis.fetch = origFetch;
   }
 });
+
+test('project-bridge Wave 23 L-120 Dependabot PR resume in reconcileKillSwitchResume', async () => {
+  const nowMs = Date.parse('2026-12-08T01:00:00Z');
+  const minsAgo = (m) => new Date(nowMs - m * 60 * 1000).toISOString();
+  const R_BOT = 'oc-pm-for-signature-studio';
+  const prSha = (n) => String(n % 10).repeat(40);
+  const mkStateKv = (initial = null) => {
+    const store = new Map();
+    if (initial !== null) store.set(BC.killSwitchResumeStateKey, JSON.stringify(initial));
+    const puts = [];
+    return {
+      puts,
+      kv: {
+        get: async (k) => store.get(k) ?? null,
+        put: async (k, v) => {
+          puts.push({ k, v: JSON.parse(v) });
+          store.set(k, v);
+        },
+      },
+    };
+  };
+  const mkDepPr = ({
+    number,
+    shaVal = prSha(number),
+    isDraft = false,
+    baseRefName = 'main',
+    headRefName = `dependabot/npm_and_yarn/app/pkg-${number}`,
+    headRepo = REPO,
+    autoMergeRequest = null,
+    author = { __typename: 'Bot', login: 'dependabot' },
+    reviews = [],
+    reviewsHasNext = false,
+    checks = [],
+    checksHasNext = false,
+    omitRollup = false,
+  }) => ({
+    number,
+    isDraft,
+    headRefName,
+    headRefOid: shaVal,
+    baseRefName,
+    headRepository: { nameWithOwner: headRepo },
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'BLOCKED',
+    autoMergeRequest,
+    author,
+    reviews: { pageInfo: { hasNextPage: reviewsHasNext, hasPreviousPage: false }, nodes: reviews },
+    commits: {
+      nodes: [
+        {
+          commit: {
+            statusCheckRollup: omitRollup
+              ? null
+              : {
+                  contexts: {
+                    pageInfo: { hasNextPage: checksHasNext },
+                    nodes: checks.map((c) => ({ __typename: 'CheckRun', ...c })),
+                  },
+                },
+          },
+        },
+      ],
+    },
+  });
+  const bridgeRestCmt = (body, createdAt = minsAgo(20)) => ({
+    created_at: createdAt,
+    user: { type: 'Bot', login: BC.botLogin },
+    body,
+  });
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. End-to-end on -> off resume: triggers 0-comment same-repo Dependabot PRs (sorted ascending, Bot login with or without [bot], uppercase SHA normalized, ignores spoofed user run marker), skips all invalid/filtered PRs, and clears resumePending=false with ZERO extra GraphQL queries
+    const prs1 = [
+      mkDepPr({ number: 1715, shaVal: prSha(1715).toUpperCase(), author: { __typename: 'Bot', login: 'dependabot[bot]' } }),
+      mkDepPr({ number: 1713 }),
+      mkDepPr({ number: 1714 }), // has spoofed User run comment -> must still post real bridge run marker
+      // Must be skipped by filter:
+      mkDepPr({ number: 1720, isDraft: true }),
+      mkDepPr({ number: 1721, headRepo: 'attacker/signature-studio' }),
+      mkDepPr({ number: 1722, baseRefName: 'release' }),
+      mkDepPr({ number: 1723, headRefName: 'feature/not-dependabot' }),
+      mkDepPr({ number: 1724, autoMergeRequest: { enabledAt: minsAgo(5) } }),
+      mkDepPr({ number: 1725, author: { __typename: 'User', login: 'dependabot' } }),
+      mkDepPr({ number: 1726, author: { __typename: 'User', login: 'dependabot[bot]' } }),
+      mkDepPr({ number: 1727, author: { login: 'dependabot' } }),
+      mkDepPr({ number: 1728, author: { __typename: 'Bot', login: 'renovate' } }),
+      // Already triggered without APPROVED+green checks -> inspected but no post:
+      mkDepPr({ number: 1729 }),
+      mkDepPr({
+        number: 1730,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(1730) }, submittedAt: minsAgo(10) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      }),
+      mkDepPr({
+        number: 1731,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: 'f'.repeat(40) }, submittedAt: minsAgo(10) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      }),
+      mkDepPr({
+        number: 1732,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1732) }, submittedAt: minsAgo(10) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }],
+      }),
+      mkDepPr({
+        number: 1733,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1733) }, submittedAt: minsAgo(10) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'FAILURE' }],
+      }),
+    ];
+    const comments1 = {
+      1713: [],
+      1714: [{ created_at: minsAgo(10), user: { type: 'User', login: 'attacker' }, body: `${BC.dependabotRunPrefix}${prSha(1714)} -->` }],
+      1715: [],
+      1729: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1729)} -->`)],
+      1730: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1730)} -->`)],
+      1731: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1731)} -->`)],
+      1732: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1732)} -->`)],
+      1733: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1733)} -->`)],
+    };
+    const calls1 = [];
+    const kv1 = mkStateKv({ lastSeen: 'on', resumePending: true, resumeTicks: 0, updatedAt: minsAgo(30) });
+    globalThis.fetch = mkBridgeFetch(calls1, {
+      rest: (u) => {
+        const m = /\/issues\/(\d+)\/comments\?/.exec(u);
+        if (m) return Response.json(comments1[Number(m[1])] ?? []);
+      },
+      graphql: (q) => {
+        if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+        if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage(prs1) } });
+      },
+    });
+    const out1 = await handleScheduled({ cron: '*/2 * * * *' }, { ...mkTestEnv('l120-run', async () => 'off'), BRIDGE_STATE_KV: kv1.kv }, { nowMs });
+    assert.deepEqual(out1.resume.triggered, [1713, 1714, 1715]);
+    assert.deepEqual(out1.resume.actions, [
+      { pr: 1713, sha: prSha(1713), reason: 'dependabot-run' },
+      { pr: 1714, sha: prSha(1714), reason: 'dependabot-run' },
+      { pr: 1715, sha: prSha(1715), reason: 'dependabot-run' },
+    ]);
+    assert.deepEqual([out1.resume.inspected, out1.resume.remainingResumable, out1.resume.completed, out1.resume.resumePending, kv1.puts.at(-1)?.v.resumePending], [8, 0, true, false, false]);
+    for (const num of [1713, 1714, 1715]) {
+      assert.equal(postedCmt(calls1, num)?.body?.body, `${BC.dependabotRunPrefix}${prSha(num)} -->`);
+    }
+    for (const skipped of [1720, 1721, 1722, 1723, 1724, 1725, 1726, 1727, 1728, 1729, 1730, 1731, 1732, 1733]) {
+      assert.equal(postedCmt(calls1, skipped), undefined, `PR #${skipped} must not receive a comment`);
+    }
+    const gqlCalls1 = calls1.filter((c) => c.url.endsWith('/graphql'));
+    assert.equal(gqlCalls1.length, 2, 'must reuse prefetched GraphQL snapshot with zero extra GraphQL calls');
+    assert.ok(gqlCalls1.some((c) => String(c.body?.query ?? '').includes('author { __typename login }')), 'RECONCILE_PRS_QUERY must select author { __typename login }');
+    // Steady-state off tick after resume clears must NOT touch Dependabot PRs (L-115)
+    calls1.length = 0;
+    const steady1 = await handleScheduled({ cron: '*/2 * * * *' }, { ...mkTestEnv('l120-steady', async () => 'off'), BRIDGE_STATE_KV: kv1.kv }, { nowMs: nowMs + 120_000 });
+    assert.equal(steady1.resume, undefined);
+    assert.equal(calls1.some((c) => c.url.includes('/comments')), false);
+
+    // 2. Case 2 (hasRunForHead + oc-pm APPROVED + green checks): posts dependabot:recheck (inline GraphQL & REST fallbacks), enforces 120s cooldown, AND enforces L-110 guard (failed LLM Code Review check must NEVER pass for Dependabot)
+    const prs2 = [
+      // Inline GraphQL APPROVED + green checks -> posts dependabot:recheck
+      mkDepPr({
+        number: 1740,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1740) }, submittedAt: minsAgo(25) }],
+        checks: [
+          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        ],
+      }),
+      // REST fallbacks (reviewsHasNext=true, omitRollup=true) -> posts dependabot:recheck
+      mkDepPr({ number: 1741, reviewsHasNext: true, omitRollup: true }),
+      // Within 120s cooldown -> deferredIssues with reason dependabot-recheck-cooldown, remainingResumable=1
+      mkDepPr({
+        number: 1742,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1742) }, submittedAt: minsAgo(20) }],
+        checks: [
+          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+        ],
+      }),
+      // L-110 guard: oc-pm APPROVED on head, but completed FAILED LLM Code Review (github-actions) -> MUST NOT post dependabot:recheck!
+      mkDepPr({
+        number: 1743,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1743) }, submittedAt: minsAgo(20) }],
+        checks: [
+          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        ],
+      }),
+      // L-110 guard: completed FAILED resolve check (github-actions) despite oc-pm APPROVED -> MUST NOT post dependabot:recheck!
+      mkDepPr({
+        number: 1744,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1744) }, submittedAt: minsAgo(20) }],
+        checks: [
+          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } },
+        ],
+      }),
+    ];
+    const comments2 = {
+      1740: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1740)} -->`), bridgeRestCmt(`${BC.dependabotRecheckPrefix}${prSha(1740)} -->`, minsAgo(5))],
+      1741: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1741)} -->`)],
+      1742: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1742)} -->`), bridgeRestCmt(`${BC.dependabotRecheckPrefix}${prSha(1742)} -->`, minsAgo(1))],
+      1743: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1743)} -->`)],
+      1744: [bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(1744)} -->`)],
+    };
+    const calls2 = [];
+    globalThis.fetch = mkBridgeFetch(calls2, {
+      rest: (u) => {
+        const m = /\/issues\/(\d+)\/comments\?/.exec(u);
+        if (m) return Response.json(comments2[Number(m[1])] ?? []);
+        if (u.includes('/pulls/1741/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: prSha(1741), submitted_at: minsAgo(15) }]);
+        if (u.includes(`/commits/${prSha(1741)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' }, { id: 2, name: 'LLM Code Review', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }] });
+      },
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage(prs2) } })),
+    });
+    const res2 = await reconcileKillSwitchResume('ghs_tok', nowMs);
+    assert.deepEqual(res2.triggered, [1740, 1741]);
+    assert.deepEqual(res2.actions, [
+      { pr: 1740, sha: prSha(1740), reason: 'dependabot-recheck' },
+      { pr: 1741, sha: prSha(1741), reason: 'dependabot-recheck' },
+    ]);
+    assert.deepEqual(
+      [res2.inspected, res2.remainingResumable, res2.completed, res2.deferredIssues, res2.errors],
+      [5, 1, false, [{ issue: 1742, reason: 'dependabot-recheck-cooldown' }], undefined],
+    );
+    assert.equal(postedCmt(calls2, 1740)?.body?.body, `${BC.dependabotRecheckPrefix}${prSha(1740)} -->`);
+    assert.equal(postedCmt(calls2, 1741)?.body?.body, `${BC.dependabotRecheckPrefix}${prSha(1741)} -->`);
+    assert.equal(postedCmt(calls2, 1742), undefined);
+    assert.equal(postedCmt(calls2, 1743), undefined, 'L-110: failed LLM Code Review must never pass for Dependabot');
+    assert.equal(postedCmt(calls2, 1744), undefined, 'L-110: failed resolve check must never pass for Dependabot');
+    // After 120s cooldown elapses, PR #1742 posts dependabot:recheck
+    calls2.length = 0;
+    const res2After = await reconcileKillSwitchResume('ghs_tok', nowMs + 120_000, {
+      prefetchedIssues: { nodes: [], truncated: false },
+      prefetchedPrs: { nodes: [prs2[2]], truncated: false },
+    });
+    assert.deepEqual([res2After.triggered, res2After.completed, res2After.remainingResumable, postedCmt(calls2, 1742)?.body?.body], [[1742], true, 0, `${BC.dependabotRecheckPrefix}${prSha(1742)} -->`]);
+
+    // 3. Subrequest budget enforcement during Dependabot PR comment pagination (shouldStop caps strictly within MAX_SCHEDULED_SUBREQUESTS=40)
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({ created_at: minsAgo(30), user: { type: 'User', login: `u${i}` }, body: 'chatter' }));
+    const budgetPrs = Array.from({ length: 8 }, (_, i) => mkDepPr({ number: 1750 + i }));
+    const budgetCalls = [];
+    const budgetKv = mkStateKv({ lastSeen: 'on', resumePending: true, resumeTicks: 0, updatedAt: minsAgo(10) });
+    globalThis.fetch = mkBridgeFetch(budgetCalls, {
+      rest: (u) => {
+        if (/\/issues\/1750\/comments\?/.test(u)) return Response.json(fullPage); // 100 items per page -> forces multi-page comment pagination
+        if (/\/issues\/175\d\/comments\?/.test(u)) return Response.json(fullPage);
+      },
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage(budgetPrs) } })),
+    });
+    const budgetTick = await handleScheduled({ cron: '*/2 * * * *' }, { ...mkTestEnv('l120-budget', async () => 'off'), BRIDGE_STATE_KV: budgetKv.kv }, { nowMs });
+    assert.ok(budgetCalls.length <= 40, `scheduled tick must stay <=40 subrequests, got ${budgetCalls.length}`);
+    assert.deepEqual([budgetTick.resume.budgetExhausted, budgetTick.resume.remainingResumable > 0, budgetTick.resume.completed, budgetTick.resume.resumePending], [true, true, false, true]);
+
+    // Tight maxSubrequests=7 stops comment pagination cleanly on shouldStop with zero errors
+    const tightCalls = [];
+    globalThis.fetch = mkBridgeFetch(tightCalls, {
+      rest: (u) => (/\/issues\/1750\/comments\?/.test(u) ? Response.json(fullPage) : undefined),
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage([budgetPrs[0]]) } })),
+    });
+    const tightRes = await reconcileKillSwitchResume('ghs_tok', nowMs, { maxSubrequests: 7 });
+    assert.ok(tightCalls.length <= 7, `tight budget must stay <=7 subrequests, got ${tightCalls.length}`);
+    assert.deepEqual([tightRes.budgetExhausted, tightRes.remainingResumable, tightRes.completed, tightRes.errors], [true, 1, false, undefined]);
+
+    // 4. Per-PR postComment & comment-fetch error isolation + non-budget truncated-dependabot-comments isolation + launchLimit cap
+    const errPrs = [mkDepPr({ number: 1760 }), mkDepPr({ number: 1761 }), mkDepPr({ number: 1762 }), mkDepPr({ number: 1763 })];
+    const errCalls = [];
+    globalThis.fetch = mkBridgeFetch(errCalls, {
+      rest: (u) => {
+        if (u.includes('/issues/1760/comments?')) return new Response('fetch boom', { status: 502 });
+        if (u.includes('/issues/1761/comments?')) return Response.json({ notAnArray: true });
+        if (u.includes('/issues/1762/comments?')) return Response.json([]);
+        if (u.endsWith('/issues/1762/comments')) return new Response('post boom', { status: 502 });
+        if (u.includes('/issues/1763/comments?')) return Response.json([]);
+      },
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage(errPrs) } })),
+    });
+    const errRes = await reconcileKillSwitchResume('ghs_tok', nowMs);
+    assert.deepEqual(
+      [errRes.triggered, errRes.errors.map((e) => e.issue), errRes.errors[1].error, errRes.remainingResumable, errRes.completed, postedCmt(errCalls, 1763)?.body?.body],
+      [[1763], [1760, 1761, 1762], 'truncated-dependabot-comments', 3, false, `${BC.dependabotRunPrefix}${prSha(1763)} -->`],
+    );
+
+    const capCalls = [];
+    globalThis.fetch = mkBridgeFetch(capCalls, {
+      rest: (u) => (/\/issues\/176\d\/comments\?/.test(u) ? Response.json([]) : undefined),
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage([errPrs[0], errPrs[1]]) } })),
+    });
+    const capRes = await reconcileKillSwitchResume('ghs_tok', nowMs, { maxLaunches: 1 });
+    assert.deepEqual([capRes.triggered, capRes.remainingResumable, capRes.completed], [[1760], 1, false]);
+
+    // 5. Case 2 fallback error/truncation/budget isolation (reviews, check-runs, and dependabot:recheck postComment 502)
+    const fbPrs = [
+      mkDepPr({ number: 1770, reviewsHasNext: true }), // reviews fetch throws
+      mkDepPr({ number: 1771, reviewsHasNext: true }), // reviews returns non-array (truncated)
+      mkDepPr({ number: 1772, reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1772) }, submittedAt: minsAgo(15) }], omitRollup: true }), // check-runs fetch throws
+      mkDepPr({ number: 1773, reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1773) }, submittedAt: minsAgo(15) }], omitRollup: true }), // check-runs returns non-array (truncated)
+      mkDepPr({
+        number: 1774,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1774) }, submittedAt: minsAgo(15) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      }), // recheck postComment throws 502
+      mkDepPr({
+        number: 1775,
+        reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1775) }, submittedAt: minsAgo(15) }],
+        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      }), // succeeds despite earlier PR errors
+    ];
+    const fbCalls = [];
+    globalThis.fetch = mkBridgeFetch(fbCalls, {
+      rest: (u) => {
+        const m = /\/issues\/(\d+)\/comments\?/.exec(u);
+        if (m) return Response.json([bridgeRestCmt(`${BC.dependabotRunPrefix}${prSha(Number(m[1]))} -->`)]);
+        if (u.includes('/pulls/1770/reviews')) return new Response('reviews boom', { status: 502 });
+        if (u.includes('/pulls/1771/reviews')) return Response.json({ bad: true });
+        if (u.includes(`/commits/${prSha(1772)}/check-runs`)) return new Response('checks boom', { status: 502 });
+        if (u.includes(`/commits/${prSha(1773)}/check-runs`)) return Response.json({ check_runs: 'bad' });
+        if (u.endsWith('/issues/1774/comments')) return new Response('recheck post boom', { status: 502 });
+      },
+      graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage(fbPrs) } })),
+    });
+    const fbRes = await reconcileKillSwitchResume('ghs_tok', nowMs);
+    assert.deepEqual(
+      [
+        fbRes.triggered,
+        fbRes.errors.map((e) => e.issue),
+        fbRes.errors[1].error,
+        fbRes.errors[3].error,
+        fbRes.remainingResumable,
+        fbRes.completed,
+        postedCmt(fbCalls, 1775)?.body?.body,
+      ],
+      [
+        [1775],
+        [1770, 1771, 1772, 1773, 1774],
+        'truncated-dependabot-reviews',
+        'truncated-dependabot-check-runs',
+        5,
+        false,
+        `${BC.dependabotRecheckPrefix}${prSha(1775)} -->`,
+      ],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
