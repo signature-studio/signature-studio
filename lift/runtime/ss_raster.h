@@ -85,6 +85,15 @@ uint64_t ss_r_stretch(const ss_rsurf *d, const ss_rrect *clip, int64_t dx, int64
 uint64_t ss_r_line(const ss_rsurf *d, const ss_rrect *clip, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t pen, uint32_t rop2);   /* start included, end excluded; 0 when longer than SS_R_LINE_MAX */
 #define SS_R_LINE_MAX 1048576
 
+/* Glyphs (#1728, PROVISIONAL; ss_raster.c). An outline is a list of straight edges in 1/256 pixel units, relative to the mask. ss_r_cover writes the coverage of
+ * each mask pixel (0..255) by nonzero winding; it returns 0 when memory is short. ss_r_text_blend mixes the colour fg into the destination inside the clip, with
+ * the coverage of the mask as the weight; a coverage of 255 writes fg as it is. Returns the pixels whose coverage is not 0. */
+typedef struct {
+    int64_t x0, y0, x1, y1;                 /* 1/256 pixel units, relative to the mask */
+} ss_redge;
+int ss_r_cover(const ss_redge *e, uint32_t n, uint32_t bw, uint32_t bh, uint8_t *mask);
+uint64_t ss_r_text_blend(const ss_rsurf *d, const ss_rrect *clip, int64_t dx, int64_t dy, uint32_t bw, uint32_t bh, const uint8_t *mask, uint32_t fg);
+
 /* The drawing surface of a top-level window. ss_raster_window_surface makes it on first use with the given size (a size change keeps the overlapping pixels, the rest is zero); NULL when the size is not
  * acceptable (0, above 16384 in a direction, or 2 GiB or more) or memory is short. ss_raster_wrote(s, r, api): the rectangle r of s (clipped) was written by `api`: the first time a window surface holds a
  * pixel whose three colour bytes are not all 0 (the first non-background pixel), a block is written to stderr (and kept for the stop report): the window table (ss_win_describe, weak) and the summary of the

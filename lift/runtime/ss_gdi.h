@@ -339,7 +339,8 @@ void ss_imp_ShowCursor(void);
  * two memory DCs with DIB sections of the same format (8, 16, 24 or 32 bits), mapping mode MM_TEXT, no clip region (none can be set: the region calls stop by name).
  * The unused byte of a 32-bit pixel is written as 0 by the fills (a CHOICE WITHOUT A SOURCE, decision 0111) and copied by BitBlt. Everything else stops by name. */
 
-/* The 59 gdi32 and 10 user32 calls that need rasterization, glyphs, regions, metafiles or system data, answered by a named stop (ss_stop: "fle: <API>: <why>"). */
+/* The 59 gdi32 and 10 user32 calls that need rasterization, glyphs, regions, metafiles or system data, answered by a named stop (ss_stop: "fle: <API>: <why>").
+ * TextOutW, ExtTextOutW (lpDx NULL) and DrawTextW (one line) draw the glyphs of the substitute font (#1728, ss_gdi.c); the forms outside that stop by name. */
 void ss_imp_LineTo(void);
 void ss_imp_Rectangle(void);
 void ss_imp_RoundRect(void);
