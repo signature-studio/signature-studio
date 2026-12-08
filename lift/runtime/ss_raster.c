@@ -1416,3 +1416,118 @@ uint32_t ss_raster_live_lids(uint32_t *out, uint32_t cap)
         if (ws[i]->live) out[n++] = ws[i]->lid;
     return n;
 }
+
+/* ---- glyph coverage and the blend of a glyph (#1728, PROVISIONAL) ----
+ * The area of a pixel covered by the outline is sampled on SS_R_SUB sub-scanlines per pixel row (each at the centre of its sub-row); on each sub-scanline the spans
+ * inside the outline (nonzero winding, the TrueType rule) are summed per pixel with their exact width. The coverage is the sum over the sub-scanlines, divided by
+ * the full sum and rounded to 0..255. The sub-scanline count is a choice without a source: the horizontal coverage is exact, the vertical one is sampled. */
+#define SS_R_SUB 8
+#define SS_R_FP 256
+
+typedef struct {
+    int64_t x;
+    int dir;
+} ss_rcross;
+
+static int64_t ss_rdiv(int64_t a, int64_t b)
+{
+    if (b < 0) {
+        a = -a;
+        b = -b;
+    }
+    return a >= 0 ? (a + b / 2) / b : -((-a + b / 2) / b);
+}
+
+int ss_r_cover(const ss_redge *e, uint32_t n, uint32_t bw, uint32_t bh, uint8_t *mask)
+{
+    int64_t *acc = calloc((size_t)bw * bh, sizeof *acc), wmax = (int64_t)bw * SS_R_FP;
+    ss_rcross *cr = malloc((n ? n : 1u) * sizeof *cr);
+    int64_t full = (int64_t)SS_R_SUB * SS_R_FP;
+
+    if (!acc || !cr) {
+        free(acc);
+        free(cr);
+        return 0;
+    }
+    for (uint32_t row = 0; row < bh; row++) {
+        for (uint32_t s = 0; s < SS_R_SUB; s++) {
+            int64_t y = (int64_t)row * SS_R_FP + ((int64_t)s * SS_R_FP + SS_R_FP / 2) / SS_R_SUB;
+            uint32_t nc = 0;
+            int w = 0;
+
+            for (uint32_t i = 0; i < n; i++) {
+                const ss_redge *q = &e[i];
+                int64_t lo, hi;
+
+                if (q->y0 == q->y1) continue;
+                lo = q->y0 < q->y1 ? q->y0 : q->y1;
+                hi = q->y0 < q->y1 ? q->y1 : q->y0;
+                if (y < lo || y >= hi) continue;
+                cr[nc].x = q->x0 + ss_rdiv((y - q->y0) * (q->x1 - q->x0), q->y1 - q->y0);
+                cr[nc].dir = q->y1 > q->y0 ? 1 : -1;
+                nc++;
+            }
+            for (uint32_t i = 1; i < nc; i++) {
+                ss_rcross t = cr[i];
+                uint32_t j = i;
+
+                while (j > 0 && cr[j - 1].x > t.x) {
+                    cr[j] = cr[j - 1];
+                    j--;
+                }
+                cr[j] = t;
+            }
+            for (uint32_t k = 0; k + 1 < nc; k++) {
+                int64_t xa, xb;
+
+                w += cr[k].dir;
+                if (w == 0) continue;
+                xa = cr[k].x < 0 ? 0 : cr[k].x;
+                xb = cr[k + 1].x > wmax ? wmax : cr[k + 1].x;
+                if (xb <= xa) continue;
+                for (int64_t px = xa / SS_R_FP; px <= (xb - 1) / SS_R_FP; px++) {
+                    int64_t lo = px * SS_R_FP > xa ? px * SS_R_FP : xa, hi = (px + 1) * SS_R_FP < xb ? (px + 1) * SS_R_FP : xb;
+
+                    acc[(uint64_t)row * bw + (uint64_t)px] += hi - lo;
+                }
+            }
+        }
+    }
+    for (uint64_t i = 0; i < (uint64_t)bw * bh; i++) {
+        int64_t v = (acc[i] * 255 + full / 2) / full;
+
+        mask[i] = (uint8_t)(v > 255 ? 255 : v);
+    }
+    free(acc);
+    free(cr);
+    return 1;
+}
+
+uint64_t ss_r_text_blend(const ss_rsurf *d, const ss_rrect *clip, int64_t dx, int64_t dy, uint32_t bw, uint32_t bh, const uint8_t *mask, uint32_t fg)
+{
+    ss_rrect c = eff_clip(d, clip), r = { dx, dy, dx + (int64_t)bw, dy + (int64_t)bh };
+    uint64_t n = 0;
+
+    ss_r_clip(&r, &c);
+    if (ss_r_empty(&r)) return 0;
+    for (int64_t y = r.y0; y < r.y1; y++) {
+        for (int64_t x = r.x0; x < r.x1; x++) {
+            uint32_t a = mask[(uint64_t)(y - dy) * bw + (uint64_t)(x - dx)], cref = fg;
+
+            if (a == 0) continue;
+            if (a < 255) {
+                uint32_t dst = ss_r_get(d, (uint32_t)x, (uint32_t)y);
+
+                cref = 0;
+                for (unsigned sh = 0; sh < 24; sh += 8) {
+                    uint32_t f = (fg >> sh) & 0xFFu, b = (dst >> sh) & 0xFFu;
+
+                    cref |= ((f * a + b * (255u - a) + 127u) / 255u) << sh;
+                }
+            }
+            ss_r_put(d, (uint32_t)x, (uint32_t)y, cref);
+            n++;
+        }
+    }
+    return n;
+}

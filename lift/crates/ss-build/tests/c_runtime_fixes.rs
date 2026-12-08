@@ -1797,6 +1797,22 @@ static int32_t get_i32(const uint8_t *p)
     return v;
 }
 
+static int64_t parse_units(const char *hex, uint16_t *str, int64_t cap)
+{
+    const char *p;
+    int64_t n = 0;
+
+    for (p = hex; *p; ) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 16);
+
+        if (end == p) break;
+        if (n < cap) str[n++] = (uint16_t)v;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return n;
+}
+
 /* argv: seed directory, face, lfHeight, lfWeight, lfItalic, lfCharSet, the text as hexadecimal UTF-16 units separated by commas. */
 static void run_case(void)
 {
@@ -1859,13 +1875,124 @@ static void run_case(void)
     printf("EXTW cx=%d cy=%d\n", get_i32(sz), get_i32(sz + 4));
 }
 
+static uint64_t g_stk[16];
+
+/* Drawing (argv[8] onwards, #1728): call (text, eto, dt, dtex), x, y (or cchText for dt), the rectangle l,t,r,b or -, the options or the format (hex or
+ * decimal), the bitmap W,H, the background mode, the text colour and the background colour (hex). The bitmap is filled with 0x808080 first; the output is the
+ * pixels of the bitmap, one ROW line per image row (COLORREF 0x00BBGGRR in hex), and the return value of the call. */
+static void run_draw(void)
+{
+    static uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    static uint16_t str[256];
+    static int32_t rc[4];
+    static ss_rsurf view;
+    uint64_t dc, font, bmp, screen;
+    int64_t n;
+    int w = 0, h = 0, cch = 0;
+    uint32_t flags, fg, bk;
+    long x, y;
+    const char *call = g_argv[8];
+
+    seed_dir = g_argv[1];
+    memset(lf, 0, sizeof lf);
+    put_i32(lf, (int32_t)atol(g_argv[3]));
+    put_i32(lf + 16, (int32_t)atol(g_argv[4]));
+    lf[20] = (uint8_t)atoi(g_argv[5]);
+    lf[23] = (uint8_t)atoi(g_argv[6]);
+    for (size_t k = 0; g_argv[2][k] && k < 31; k++) lf[28 + 2 * k] = (uint8_t)g_argv[2][k];
+    n = parse_units(g_argv[7], str, 256);
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    dc = R[0];
+    R[1] = (uint64_t)(uintptr_t)lf;
+    ss_imp_CreateFontIndirectW();
+    font = R[0];
+    R[1] = dc;
+    R[2] = font;
+    ss_imp_SelectObject();
+    sscanf(g_argv[13], "%d,%d", &w, &h);
+    R[1] = 0;
+    ss_imp_GetDC();
+    screen = R[0];
+    R[1] = screen;
+    R[2] = (uint64_t)w;
+    R[8] = (uint64_t)h;
+    ss_imp_CreateCompatibleBitmap();
+    bmp = R[0];
+    R[1] = 0;
+    R[2] = screen;
+    ss_imp_ReleaseDC();
+    R[1] = dc;
+    R[2] = bmp;
+    ss_imp_SelectObject();
+    if (!ss_gdi_memdc_surface(dc, &view)) abort();
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++) ss_r_put(&view, (uint32_t)xx, (uint32_t)yy, 0x808080u);
+    R[1] = dc;
+    R[2] = (uint64_t)atoi(g_argv[14]);
+    ss_imp_SetBkMode();
+    fg = (uint32_t)strtoul(g_argv[15], NULL, 16);
+    R[1] = dc;
+    R[2] = fg;
+    ss_imp_SetTextColor();
+    bk = (uint32_t)strtoul(g_argv[16], NULL, 16);
+    R[1] = dc;
+    R[2] = bk;
+    ss_imp_SetBkColor();
+
+    x = atol(g_argv[9]);
+    y = atol(g_argv[10]);
+    cch = (int)atol(g_argv[9]);
+    flags = (uint32_t)strtoul(g_argv[12], NULL, 0);
+    if (strcmp(g_argv[11], "-") != 0) {
+        sscanf(g_argv[11], "%d,%d,%d,%d", &rc[0], &rc[1], &rc[2], &rc[3]);
+    }
+    g_stk[0] = 0;
+    R[4] = (uint64_t)(uintptr_t)g_stk;
+    if (strcmp(call, "text") == 0) {
+        g_stk[5] = (uint64_t)n;
+        R[1] = dc;
+        R[2] = (uint64_t)(int64_t)x;
+        R[8] = (uint64_t)(int64_t)y;
+        R[9] = (uint64_t)(uintptr_t)str;
+        ss_imp_TextOutW();
+    } else if (strcmp(call, "eto") == 0 || strcmp(call, "etodx") == 0) {
+        g_stk[5] = (uint64_t)(uintptr_t)rc;
+        g_stk[6] = (uint64_t)(uintptr_t)str;
+        g_stk[7] = (uint64_t)n;
+        g_stk[8] = call[3] == 'd' ? (uint64_t)(uintptr_t)str : 0;
+        R[1] = dc;
+        R[2] = (uint64_t)(int64_t)x;
+        R[8] = (uint64_t)(int64_t)y;
+        R[9] = flags;
+        ss_imp_ExtTextOutW();
+    } else if (strcmp(call, "dt") == 0) {
+        g_stk[5] = flags;
+        R[1] = dc;
+        R[2] = (uint64_t)(uintptr_t)str;
+        R[8] = (uint64_t)(uint32_t)(int32_t)cch;
+        R[9] = (uint64_t)(uintptr_t)rc;
+        ss_imp_DrawTextW();
+        printf("RET %llu\n", (unsigned long long)R[0]);
+    } else if (strcmp(call, "dtex") == 0) {
+        ss_imp_DrawTextExW();
+    }
+    if (!ss_gdi_memdc_surface(dc, &view)) abort();
+    for (int yy = 0; yy < h; yy++) {
+        printf("ROW %d", yy);
+        for (int xx = 0; xx < w; xx++) printf(" %06x", (unsigned)ss_r_get(&view, (uint32_t)xx, (uint32_t)yy));
+        printf("\n");
+    }
+    printf("DONE\n");
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
     g_argv = argv;
     g_expect_stop = 1;
     if (setjmp(g_stop_jmp) == 0) {
-        run_case();
+        if (argc > 8) run_draw();
+        else run_case();
     } else {
         printf("STOP api=%s why=%s\n", g_stop_api, g_stop_why);
     }
@@ -1909,6 +2036,18 @@ fn i16_at(d: &[u8], o: usize) -> i64 {
 
 fn u32_at(d: &[u8], o: usize) -> usize {
     u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize
+}
+
+/// The offset of a table of the font (the first face of a collection).
+fn table_offset(d: &[u8], tag: &[u8]) -> usize {
+    let base = if d.starts_with(b"ttcf") { u32_at(d, 12) } else { 0 };
+    let nt = u16_at(d, base + 4) as usize;
+    (0..nt)
+        .find_map(|i| {
+            let r = base + 12 + 16 * i;
+            (&d[r..r + 4] == tag).then(|| u32_at(d, r + 8))
+        })
+        .unwrap_or_else(|| panic!("no {} table", String::from_utf8_lossy(tag)))
 }
 
 /// round(v * ppem / upem), halves away from zero.
@@ -2005,6 +2144,36 @@ impl SeedFont {
         0
     }
 
+    /// The glyf data of glyph g: the offset of its header (and the length of its entry), from the loca table.
+    fn glyph_at(&self, g: u16) -> (usize, usize) {
+        let d = &self.data;
+        let loca = table_offset(d, b"loca");
+        let glyf = table_offset(d, b"glyf");
+        let long = i16_at(d, self.head + 50) != 0;
+        let off = |i: usize| {
+            if long {
+                u32_at(d, loca + 4 * i)
+            } else {
+                2 * (u16_at(d, loca + 2 * i) as usize)
+            }
+        };
+        let g = usize::from(g);
+        (glyf + off(g), off(g + 1) - off(g))
+    }
+
+    fn is_composite(&self, c: u16) -> bool {
+        let (at, len) = self.glyph_at(self.glyph(c));
+        len > 0 && i16_at(&self.data, at) < 0
+    }
+
+    /// The outline box of glyph c at ppem, in pixels from the origin (y up): xMin, yMin, xMax, yMax of the glyf header.
+    fn ink_box(&self, c: u16, ppem: i64) -> (f64, f64, f64, f64) {
+        let (at, len) = self.glyph_at(self.glyph(c));
+        assert!(len > 0, "the glyph has an outline");
+        let f = |o: usize| i16_at(&self.data, at + o) as f64 * ppem as f64 / self.upem() as f64;
+        (f(2), f(4), f(6), f(8))
+    }
+
     fn advance(&self, g: u16) -> i64 {
         let i = usize::from(g).min(self.nhm() - 1);
         u16_at(&self.data, self.hmtx + 4 * i)
@@ -2089,15 +2258,13 @@ fn fields(out: &str, prefix: &str) -> HashMap<String, i64> {
         .collect()
 }
 
-#[test]
-fn gdi_text_metrics_from_font_seed() {
+/// Compiles C_GDI_TEXT_HARNESS with the runtime's GDI, raster and DC sources. The returned guard removes the files.
+fn compile_gdi_text_harness(tag: &str) -> (TempFiles, PathBuf) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/os-fonts");
-    let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_gdi_text_{pid}"));
+    let base = env::temp_dir().join(format!("ss_gdi_text_{}_{tag}", std::process::id()));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    let cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
 
     fs::write(&c_path, C_GDI_TEXT_HARNESS).expect("write C GDI text harness");
     let compile = Command::new("cc")
@@ -2127,6 +2294,13 @@ fn gdi_text_metrics_from_font_seed() {
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr),
     );
+    (cleanup, bin_path)
+}
+
+#[test]
+fn gdi_text_metrics_from_font_seed() {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/os-fonts");
+    let (_cleanup, bin_path) = compile_gdi_text_harness("metrics");
 
     let ascii: Vec<u16> = "Hello, World! 0123".encode_utf16().collect();
     let check = |face: &str, file: &str, height: i64, text: &[u16]| {
@@ -2196,6 +2370,394 @@ fn gdi_text_metrics_from_font_seed() {
             .unwrap_or_else(|| panic!("{face}: no stop:\n{out}"));
         assert!(stop.contains(&format!("api={api} ")), "{face}: {stop}");
         assert!(stop.contains(why), "{face}: {stop}");
+    }
+}
+
+const SENT: [u8; 3] = [0x80, 0x80, 0x80];
+const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
+
+/// A drawing call of C_GDI_TEXT_HARNESS: call, the point x and y (x is cchText for dt), the rectangle or -, the options or the format, the bitmap "W,H", the background mode,
+/// the text colour and the background colour (COLORREF, hex).
+fn draw_args(
+    call: &str,
+    at: (i64, i64),
+    rect: &str,
+    flags: u32,
+    bitmap: (usize, usize),
+    mode: u8,
+    colors: (u32, u32),
+) -> Vec<String> {
+    vec![
+        call.to_string(),
+        at.0.to_string(),
+        at.1.to_string(),
+        rect.to_string(),
+        flags.to_string(),
+        format!("{},{}", bitmap.0, bitmap.1),
+        mode.to_string(),
+        format!("{:x}", colors.0),
+        format!("{:x}", colors.1),
+    ]
+}
+
+fn run_gdi_draw(
+    bin: &Path,
+    seed: &Path,
+    face: &str,
+    height: i64,
+    weight: i64,
+    text: &[u16],
+    draw: &[String],
+) -> String {
+    let units: Vec<String> = text.iter().map(|u| format!("{u:x}")).collect();
+    let mut args = vec![
+        seed.display().to_string(),
+        face.to_string(),
+        height.to_string(),
+        weight.to_string(),
+        "0".to_string(),
+        "0".to_string(),
+        units.join(","),
+    ];
+    args.extend(draw.iter().cloned());
+    let run = Command::new(bin)
+        .args(&args)
+        .output()
+        .expect("run compiled GDI text drawing test");
+    assert!(
+        run.status.success(),
+        "GDI text drawing test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+/// The pixels of the bitmap of a drawing call, as [R, G, B] (the ROW lines hold COLORREF values 0x00BBGGRR).
+struct Bitmap {
+    w: usize,
+    px: Vec<[u8; 3]>,
+}
+
+impl Bitmap {
+    fn parse(out: &str, w: usize, h: usize) -> Bitmap {
+        assert!(out.contains("DONE"), "the drawing call did not finish:\n{out}");
+        let px: Vec<[u8; 3]> = out
+            .lines()
+            .filter(|l| l.starts_with("ROW "))
+            .flat_map(|l| {
+                l.split_whitespace()
+                    .skip(2)
+                    .map(|t| u32::from_str_radix(t, 16).expect("hex pixel"))
+                    .collect::<Vec<u32>>()
+            })
+            .map(|v| [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8])
+            .collect();
+        assert_eq!(px.len(), w * h, "the bitmap rows:\n{out}");
+        Bitmap { w, px }
+    }
+
+    fn at(&self, x: usize, y: usize) -> [u8; 3] {
+        self.px[y * self.w + x]
+    }
+
+    /// The bounds of the pixels that are none of `bgs` (the background colours and the sentinel): left, top, right and bottom (right and bottom exclusive).
+    fn ink(&self, bgs: &[[u8; 3]]) -> Option<(usize, usize, usize, usize)> {
+        let h = self.px.len() / self.w;
+        let hits: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| (0..self.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| !bgs.contains(&self.at(x, y)))
+            .collect();
+        let l = hits.iter().map(|p| p.0).min()?;
+        let r = hits.iter().map(|p| p.0).max()? + 1;
+        let t = hits.iter().map(|p| p.1).min()?;
+        let b = hits.iter().map(|p| p.1).max()? + 1;
+        Some((l, t, r, b))
+    }
+}
+
+/// The ink bounds of the bitmap lie within one pixel of the expected box (the substitute's outline, unhinted; the pixels at the edge are partly covered).
+fn assert_ink_box(bm: &Bitmap, bgs: &[[u8; 3]], expect: (f64, f64, f64, f64), what: &str) {
+    let (l, t, r, b) = bm.ink(bgs).unwrap_or_else(|| panic!("{what}: nothing was drawn"));
+    let got = [l as f64, t as f64, r as f64, b as f64];
+    let want = [expect.0.floor(), expect.1.floor(), expect.2.ceil(), expect.3.ceil()];
+    for k in 0..4 {
+        assert!(
+            (got[k] - want[k]).abs() <= 1.0,
+            "{what}: ink bounds {got:?} against the outline box {expect:?}"
+        );
+    }
+}
+
+/// The harness of one test (its own file names: the tests of this file run in parallel).
+fn compile_and_gdi_text_seed(tag: &str) -> (TempFiles, PathBuf, PathBuf) {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/os-fonts");
+    let (cleanup, bin) = compile_gdi_text_harness(tag);
+    (cleanup, bin, seed)
+}
+
+#[test]
+fn gdi_text_textout_covers_the_glyph_box_in_the_cell() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("textout");
+    let font = SeedFont::load(&seed.join("LiberationSans-Regular.ttf"));
+    let text: Vec<u16> = "I".encode_utf16().collect();
+    let draw = draw_args("text", (10, 5), "-", 0, (60, 30), 2, (0x000000, 0xFFFFFF));
+    let out = run_gdi_draw(&bin, &seed, "Arial", -16, 0, &text, &draw);
+    assert!(!out.contains("STOP "), "TextOutW stopped:\n{out}");
+    let bm = Bitmap::parse(&out, 60, 30);
+    let e = font.expected(-16, &text);
+    let (x0, y0, x1, y1) = font.ink_box(0x49, 16);
+    let base = 5.0 + e.ascent as f64;
+    assert_ink_box(
+        &bm,
+        &[WHITE, SENT],
+        (10.0 + x0, base - y1, 10.0 + x1, base - y0),
+        "I at 16 px",
+    );
+    let partial = bm
+        .px
+        .iter()
+        .filter(|p| p[0] == p[1] && p[1] == p[2] && p[0] > 8 && p[0] < 247 && **p != SENT)
+        .count();
+    assert!(
+        partial > 0,
+        "the edges of the glyph are anti-aliased (partly covered pixels)"
+    );
+    assert_eq!(bm.at(0, 0), SENT, "OPAQUE fills the text cell only");
+    assert_eq!(bm.at(10 + e.cx as usize, 5), SENT, "nothing is drawn right of the cell");
+    assert_eq!(
+        bm.at(10 + e.cx as usize - 1, 5 + e.height as usize - 1),
+        WHITE,
+        "the cell is filled with the background colour"
+    );
+}
+
+#[test]
+fn gdi_text_colour_and_transparent_background() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("colour");
+    let font = SeedFont::load(&seed.join("LiberationSans-Regular.ttf"));
+    let text: Vec<u16> = "I".encode_utf16().collect();
+    let green = 0x00FF00u32;
+    let red = 0x0000FFu32;
+    let draw = draw_args("text", (10, 5), "-", 0, (60, 60), 1, (red, green));
+    let out = run_gdi_draw(&bin, &seed, "Arial", -40, 0, &text, &draw);
+    assert!(!out.contains("STOP "), "TextOutW stopped:\n{out}");
+    let bm = Bitmap::parse(&out, 60, 60);
+    let e = font.expected(-40, &text);
+    let (x0, y0, x1, y1) = font.ink_box(0x49, 40);
+    let base = 5.0 + e.ascent as f64;
+    assert_ink_box(&bm, &[SENT], (10.0 + x0, base - y1, 10.0 + x1, base - y0), "I at 40 px");
+    assert!(
+        !bm.px.contains(&[0, 255, 0]),
+        "TRANSPARENT does not paint the background colour"
+    );
+    assert!(
+        bm.px.contains(&[255, 0, 0]),
+        "a fully covered pixel is the text colour exactly (red)"
+    );
+    for p in bm.px.iter().filter(|p| **p != SENT) {
+        assert!(
+            p[0] >= 128 && p[1] == p[2] && p[1] <= 128,
+            "a partly covered pixel mixes red into the sentinel: {p:?}"
+        );
+    }
+}
+
+#[test]
+fn gdi_text_eto_opaque_fills_the_rectangle_and_eto_clipped_clips() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("eto");
+    let text: Vec<u16> = "II".encode_utf16().collect();
+    let green = 0x00FF00u32;
+    let draw = draw_args("eto", (10, 5), "5,2,12,20", 0x2 | 0x4, (60, 30), 1, (0x000000, green));
+    let out = run_gdi_draw(&bin, &seed, "Arial", -16, 0, &text, &draw);
+    assert!(!out.contains("STOP "), "ExtTextOutW stopped:\n{out}");
+    let bm = Bitmap::parse(&out, 60, 30);
+    for y in 0..30 {
+        for x in 0..60 {
+            let inside = (5..12).contains(&x) && (2..20).contains(&y);
+            if inside {
+                assert_ne!(bm.at(x, y), SENT, "ETO_OPAQUE fills ({x},{y}) inside lprect");
+            } else {
+                assert_eq!(bm.at(x, y), SENT, "ETO_CLIPPED keeps ({x},{y}) outside lprect");
+            }
+        }
+    }
+    assert_eq!(
+        bm.at(5, 2),
+        [0, 255, 0],
+        "the rectangle is the background colour where there is no ink"
+    );
+}
+
+#[test]
+fn gdi_text_drawtext_single_line_alignment() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("dt");
+    let font = SeedFont::load(&seed.join("LiberationSans-Regular.ttf"));
+    let text: Vec<u16> = "I".encode_utf16().collect();
+    let draw = draw_args(
+        "dt",
+        (-1, 0),
+        "0,0,60,30",
+        0x1 | 0x8 | 0x20,
+        (60, 30),
+        2,
+        (0x000000, 0xFFFFFF),
+    );
+    let out = run_gdi_draw(&bin, &seed, "Arial", -16, 0, &text, &draw);
+    assert!(!out.contains("STOP "), "DrawTextW stopped:\n{out}");
+    let e = font.expected(-16, &text);
+    let cy = e.height;
+    let ret = out
+        .lines()
+        .find_map(|l| l.strip_prefix("RET "))
+        .expect("the return value")
+        .parse::<i64>()
+        .unwrap();
+    assert_eq!(ret, cy, "DrawTextW returns the height of the text");
+    let x0 = (60 - e.cx) / 2;
+    let y0 = 30 - cy;
+    let bm = Bitmap::parse(&out, 60, 30);
+    let (fx0, fy0, fx1, fy1) = font.ink_box(0x49, 16);
+    let base = y0 as f64 + e.ascent as f64;
+    assert_ink_box(
+        &bm,
+        &[WHITE, SENT],
+        (x0 as f64 + fx0, base - fy1, x0 as f64 + fx1, base - fy0),
+        "DT_CENTER | DT_BOTTOM",
+    );
+}
+
+#[test]
+fn gdi_text_composite_glyph_and_collection_face() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("composite");
+    let font = SeedFont::load(&seed.join("LiberationSans-Regular.ttf"));
+    assert!(
+        font.is_composite(0xE9),
+        "U+00E9 is a composite glyph in the substitute (the component path is drawn)"
+    );
+    let text: Vec<u16> = "\u{e9}".encode_utf16().collect();
+    let out = run_gdi_draw(
+        &bin,
+        &seed,
+        "Arial",
+        -40,
+        0,
+        &text,
+        &draw_args("text", (10, 5), "-", 0, (60, 60), 2, (0x000000, 0xFFFFFF)),
+    );
+    assert!(!out.contains("STOP "), "composite glyph stopped:\n{out}");
+    assert!(
+        Bitmap::parse(&out, 60, 60).ink(&[WHITE, SENT]).is_some(),
+        "the composite glyph is drawn"
+    );
+    let kana: Vec<u16> = "\u{3042}".encode_utf16().collect();
+    let out = run_gdi_draw(
+        &bin,
+        &seed,
+        "MS Gothic",
+        -18,
+        0,
+        &kana,
+        &draw_args("text", (2, 2), "-", 0, (30, 30), 2, (0x000000, 0xFFFFFF)),
+    );
+    assert!(!out.contains("STOP "), "a glyph of the collection stopped:\n{out}");
+    assert!(
+        Bitmap::parse(&out, 30, 30).ink(&[WHITE, SENT]).is_some(),
+        "the kana glyph of the collection is drawn"
+    );
+}
+
+/// A case that must stop by name: the API the call is, the height and weight of the face, the text, the drawing call's arguments, the API the stop names and the reason.
+type StopCase<'a> = (&'a str, i64, i64, Vec<u16>, Vec<String>, &'a str, &'a str);
+
+#[test]
+fn gdi_text_draw_stops_by_name() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("stops");
+    let ab: Vec<u16> = "AB".encode_utf16().collect();
+    let amp: Vec<u16> = "A&B".encode_utf16().collect();
+    let cjk: Vec<u16> = "\u{4e00}".encode_utf16().collect();
+    let cases: Vec<StopCase> = vec![
+        (
+            "ExtTextOutW",
+            -16,
+            0,
+            ab.clone(),
+            draw_args("etodx", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+            "ExtTextOutW",
+            "lpDx",
+        ),
+        (
+            "ExtTextOutW",
+            -16,
+            0,
+            ab.clone(),
+            draw_args("eto", (2, 2), "0,0,30,30", 0x10, (30, 30), 2, (0, 0xFFFFFF)),
+            "ExtTextOutW",
+            "options",
+        ),
+        (
+            "DrawTextW",
+            -16,
+            0,
+            ab.clone(),
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x0, (30, 30), 2, (0, 0xFFFFFF)),
+            "DrawTextW",
+            "DT_SINGLELINE",
+        ),
+        (
+            "DrawTextW",
+            -16,
+            0,
+            ab.clone(),
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x20 | 0x400, (30, 30), 2, (0, 0xFFFFFF)),
+            "DrawTextW",
+            "format",
+        ),
+        (
+            "DrawTextW",
+            -16,
+            0,
+            amp,
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x20, (30, 30), 2, (0, 0xFFFFFF)),
+            "DrawTextW",
+            "'&'",
+        ),
+        (
+            "TextOutW",
+            -16,
+            0,
+            cjk,
+            draw_args("text", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+            "TextOutW",
+            "U+4E00",
+        ),
+        (
+            "TextOutW",
+            -16,
+            700,
+            ab.clone(),
+            draw_args("text", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+            "TextOutW",
+            "bold",
+        ),
+        (
+            "DrawTextExW",
+            -16,
+            0,
+            ab.clone(),
+            draw_args("dtex", (0, 0), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+            "DrawTextExW",
+            "decision 0111",
+        ),
+    ];
+    for (_, height, weight, text, draw, api, why) in cases {
+        let out = run_gdi_draw(&bin, &seed, "Arial", height, weight, &text, &draw);
+        let stop = out
+            .lines()
+            .find(|l| l.starts_with("STOP "))
+            .unwrap_or_else(|| panic!("{api}: no stop:\n{out}"));
+        assert!(stop.contains(&format!("api={api} ")), "{api}: {stop}");
+        assert!(stop.contains(why), "{api}: {stop}");
     }
 }
 

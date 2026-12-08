@@ -4687,8 +4687,6 @@ uint64_t ss_gdi_dc_font(uint64_t hdc)
     }
 }
 #define GDI_TEXT_STOP(Name, Why) void ss_imp_##Name(void) { if (ss_text_hook) ss_text_hook(#Name, R[1]); ss_stop(#Name, Why " (decision 0111)"); }
-GDI_TEXT_STOP(ExtTextOutW, GDI_WHY_GLYPH)
-GDI_TEXT_STOP(TextOutW, GDI_WHY_GLYPH)
 extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
 
 /* ---- Text metrics and extents from the substitute font (#1711) ----
@@ -4725,6 +4723,8 @@ typedef struct {
     const uint8_t *b;                          /* the file; the volume keeps its bytes until the next write to it */
     uint64_t n;
     uint64_t head, hhea, hmtx, os2, post, cmap4;    /* offsets in b of the tables and of the format-4 cmap subtable */
+    uint64_t glyf, loca;                            /* the outlines (tf_outlines: read only when a glyph is drawn) */
+    int long_loca;
     uint32_t nhm, upem;
     int32_t ppem;
     uint8_t charset;
@@ -4995,6 +4995,535 @@ void ss_imp_GetTextExtentPointW(void)
     ss_gdi_check_thread(api);
     tf_extent(api, R[1], R[2], (int32_t)(uint32_t)R[8], R[9]);
 }
+
+/* ---- Text drawing (#1728): TextOutW, ExtTextOutW (lpDx NULL) and DrawTextW (one line) ----
+ * The glyphs are the TrueType outlines (glyf, simple and composite glyphs; the offsets of a composite, no point matching) of the substitute font of the DC
+ * (text_seed_rows). The choices here are PROVISIONAL, each one where the pages give no rule:
+ *  - the pen starts at the top-left of the text cell (TA_LEFT | TA_TOP, the defaults of a new DC; SetTextAlign is not on the table and stops by name); the
+ *    baseline is tmAscent below the top. The glyphs stand at the sums of the rounded advances of the metrics (#1711): no subpixel positions, no hinting.
+ *  - each curve is flattened into straight edges within 1/16 pixel; ss_r_cover (ss_raster.c) gives the coverage (anti-aliasing: the exact width of the span
+ *    on each of SS_R_SUB sub-scanlines); ss_r_text_blend mixes the text colour with the destination by the coverage.
+ *  - OPAQUE background mode fills the text cell (the advance sum by tmHeight) with the background colour before the glyphs; ETO_OPAQUE fills its lprect.
+ *  - ETO_CLIPPED, and DrawTextW without DT_NOCLIP, clip the glyphs to the rectangle.
+ * Named stops (decision 0111): a character that the font does not map (no advance is made up either), a target that is not a 24- or 32-bit direct surface,
+ * an ETO option other than ETO_OPAQUE and ETO_CLIPPED, a non-NULL lpDx, a DrawTextW without DT_SINGLELINE or with a flag other than DT_LEFT, DT_CENTER,
+ * DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX, a '&' without DT_NOPREFIX (the accelerator is not modelled). */
+#define TF_FP 256                           /* the device units of a glyph edge: 1/256 pixel */
+#define TF_ETO_OPAQUE  0x0002u              /* ExtTextOutW options (wingdi.h; the Learn page gives the names only: UNOFFICIAL numbers) */
+#define TF_ETO_CLIPPED 0x0004u
+
+typedef struct {
+    int64_t a, b, c, d, dx, dy;             /* x' = a x + c y + dx, y' = b x + d y + dy; a..d are F2Dot14 (16384 = 1.0) */
+} tf_mat;
+
+typedef struct {
+    const char *api;
+    const text_font *f;
+    int64_t ox, oy;                         /* the pen of the glyph (1/256 pixel units, device): the origin, the baseline */
+    ss_redge *e;
+    uint32_t n, cap;
+} tf_draw;
+
+static const tf_mat tf_ident = { 16384, 0, 0, 16384, 0, 0 };
+
+static int64_t tf_rdiv(int64_t a, int64_t b)
+{
+    if (b < 0) {
+        a = -a;
+        b = -b;
+    }
+    return a >= 0 ? (a + b / 2) / b : -((-a + b / 2) / b);
+}
+
+static int64_t tf_fdiv(int64_t a, int64_t b)
+{
+    int64_t q = a / b;
+
+    return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+}
+
+static int64_t tf_cdiv(int64_t a, int64_t b) { return -tf_fdiv(-a, b); }
+
+/* The outline tables: read when a glyph is drawn (the metrics need neither). */
+static void tf_outlines(const char *api, text_font *f)
+{
+    f->glyf = tf_table(api, f, "glyf");
+    f->loca = tf_table(api, f, "loca");
+    f->long_loca = (int16_t)tf_u(api, f, f->head + 50, 2) != 0;
+}
+
+static uint64_t tf_loca(const char *api, const text_font *f, uint32_t g)
+{
+    return f->long_loca ? tf_u(api, f, f->loca + 4u * (uint64_t)g, 4) : 2u * tf_u(api, f, f->loca + 2u * (uint64_t)g, 2);
+}
+
+/* The glyph of a UTF-16 unit that the font maps; the unmapped ones stop by name (no advance is made up for them). */
+static uint32_t tf_mapped(const char *api, const text_font *f, uint32_t ch)
+{
+    uint32_t g = tf_glyph(api, f, ch);
+    char why[120];
+
+    if (g == 0) {
+        snprintf(why, sizeof why, "U+%04X is not mapped by the substitute font: no glyph is made up for it", ch);
+        ss_stop(api, why);
+    }
+    return g;
+}
+
+static int64_t tf_adv(const char *api, const text_font *f, uint32_t g)
+{
+    return tf_scale(f, (int64_t)tf_u(api, f, f->hmtx + 4u * (g < f->nhm ? g : f->nhm - 1u), 2));
+}
+
+static int64_t tf_run_width(const char *api, const text_font *f, uint64_t s, int64_t c)
+{
+    int64_t cx = 0;
+
+    for (int64_t i = 0; i < c; i++) cx += tf_adv(api, f, tf_mapped(api, f, (uint32_t)ss_ld(s + 2u * (uint64_t)i, 2)));
+    return cx;
+}
+
+static void td_edge(tf_draw *d, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
+{
+    if (y0 == y1) return;
+    if (d->n == d->cap) {
+        uint32_t nc = d->cap ? 2u * d->cap : 256u;
+        ss_redge *p = realloc(d->e, (size_t)nc * sizeof *p);
+
+        if (!p) ss_stop(d->api, "out of memory for the outline of a glyph");
+        d->e = p;
+        d->cap = nc;
+    }
+    d->e[d->n++] = (ss_redge){ x0, y0, x1, y1 };
+}
+
+/* A quadratic curve, flattened into n straight pieces: the deviation of the control point from the chord is at most 1/16 pixel (n * n * 16 >= the deviation). */
+static void td_quad(tf_draw *d, int64_t x0, int64_t y0, int64_t cx, int64_t cy, int64_t x1, int64_t y1)
+{
+    int64_t dev = (llabs(x0 - 2 * cx + x1) + llabs(y0 - 2 * cy + y1)) / 4, n = 1, px = x0, py = y0;
+
+    while (n < 64 && n * n * 16 < dev) n++;
+    for (int64_t i = 1; i <= n; i++) {
+        int64_t u = n - i, qx = tf_rdiv(u * u * x0 + 2 * u * i * cx + i * i * x1, n * n), qy = tf_rdiv(u * u * y0 + 2 * u * i * cy + i * i * y1, n * n);
+
+        td_edge(d, px, py, qx, qy);
+        px = qx;
+        py = qy;
+    }
+}
+
+/* One contour of k points (device units of 1/256 pixel; fl & 1 = on the curve). The TrueType rule: the contour starts at its first on-curve point, or at the
+ * midpoint of the first and last points when all are off the curve; two off-curve points in a row imply an on-curve midpoint between them. */
+static void td_contour(tf_draw *d, const int64_t *X, const int64_t *Y, const uint8_t *fl, uint32_t k)
+{
+    uint32_t first = k, b = 0;
+    int64_t sx, sy, px, py, cx = 0, cy = 0;
+    int ctrl = 0;
+
+    for (uint32_t j = 0; j < k; j++) {
+        if (fl[j] & 1) {
+            first = j;
+            break;
+        }
+    }
+    if (first < k) {
+        sx = X[first];
+        sy = Y[first];
+        b = first + 1;
+    } else {
+        sx = tf_rdiv(X[0] + X[k - 1], 2);
+        sy = tf_rdiv(Y[0] + Y[k - 1], 2);
+    }
+    px = sx;
+    py = sy;
+    for (uint32_t j = 0; j < k; j++) {
+        uint32_t i = (b + j) % k;
+
+        if (fl[i] & 1) {
+            if (ctrl) td_quad(d, px, py, cx, cy, X[i], Y[i]);
+            else td_edge(d, px, py, X[i], Y[i]);
+            px = X[i];
+            py = Y[i];
+            ctrl = 0;
+        } else {
+            if (ctrl) {
+                int64_t mx = tf_rdiv(cx + X[i], 2), my = tf_rdiv(cy + Y[i], 2);
+
+                td_quad(d, px, py, cx, cy, mx, my);
+                px = mx;
+                py = my;
+            }
+            cx = X[i];
+            cy = Y[i];
+            ctrl = 1;
+        }
+    }
+    if (ctrl) td_quad(d, px, py, cx, cy, sx, sy);
+    else td_edge(d, px, py, sx, sy);
+}
+
+/* A font-unit point, transformed by m, in the device units of the pen (1/256 pixel): the scale is ppem / unitsPerEm, rounded. */
+static void td_map(const tf_draw *d, const tf_mat *m, int64_t x, int64_t y, int64_t *X, int64_t *Y)
+{
+    int64_t u = tf_rdiv(m->a * x + m->c * y, 16384) + m->dx, v = tf_rdiv(m->b * x + m->d * y, 16384) + m->dy;
+
+    *X = d->ox + tf_rdiv(u * d->f->ppem * TF_FP, (int64_t)d->f->upem);
+    *Y = d->oy - tf_rdiv(v * d->f->ppem * TF_FP, (int64_t)d->f->upem);
+}
+
+static void td_simple(tf_draw *d, uint64_t at, uint32_t nc, const tf_mat *m)
+{
+    const char *api = d->api;
+    const text_font *f = d->f;
+    uint64_t p = at + 10;
+    uint32_t np, k = 0;
+    int64_t x = 0, y = 0, *xs, *ys, *X, *Y;
+    uint8_t *fl;
+    void *blk;
+
+    np = (uint32_t)tf_u(api, f, p + 2u * (nc - 1u), 2) + 1u;
+    p += 2u * nc;
+    p += 2u + tf_u(api, f, p, 2);
+    blk = malloc((size_t)np * (4 * sizeof(int64_t) + 1));
+    if (!blk) ss_stop(api, "out of memory for the outline of a glyph");
+    xs = blk;
+    ys = xs + np;
+    X = ys + np;
+    Y = X + np;
+    fl = (uint8_t *)(Y + np);
+    for (uint32_t i = 0; i < np;) {
+        uint8_t v = (uint8_t)tf_u(api, f, p++, 1);
+
+        fl[i++] = v;
+        if (v & 8) {
+            uint8_t r = (uint8_t)tf_u(api, f, p++, 1);
+
+            while (r-- && i < np) fl[i++] = v;
+        }
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        uint8_t v = fl[i];
+
+        if (v & 2) {
+            int64_t dv = (int64_t)tf_u(api, f, p++, 1);
+
+            x += (v & 16) ? dv : -dv;
+        } else if (!(v & 16)) {
+            x += (int16_t)tf_u(api, f, p, 2);
+            p += 2;
+        }
+        xs[i] = x;
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        uint8_t v = fl[i];
+
+        if (v & 4) {
+            int64_t dv = (int64_t)tf_u(api, f, p++, 1);
+
+            y += (v & 32) ? dv : -dv;
+        } else if (!(v & 32)) {
+            y += (int16_t)tf_u(api, f, p, 2);
+            p += 2;
+        }
+        ys[i] = y;
+    }
+    for (uint32_t i = 0; i < np; i++) td_map(d, m, xs[i], ys[i], &X[i], &Y[i]);
+    for (uint32_t c = 0; c < nc; c++) {
+        uint32_t e = (uint32_t)tf_u(api, f, at + 10 + 2u * c, 2);
+
+        if (e < k || e >= np) {
+            free(blk);
+            ss_stop(api, "the endPtsOfContours of a glyph are not increasing (the glyph data is damaged)");
+        }
+        td_contour(d, X + k, Y + k, fl + k, e - k + 1);
+        k = e + 1;
+    }
+    free(blk);
+}
+
+static void td_glyph(tf_draw *d, uint32_t g, const tf_mat *m, int depth);
+
+/* A composite glyph: each component is drawn with its own transform (scale, two-by-two) and offset, composed with the transform of the composite. */
+static void td_composite(tf_draw *d, uint64_t at, const tf_mat *m, int depth)
+{
+    const char *api = d->api;
+    const text_font *f = d->f;
+    uint64_t p = at + 10;
+    uint32_t flags;
+
+    do {
+        uint32_t g;
+        int64_t a1, a2;
+        tf_mat c, r;
+
+        flags = (uint32_t)tf_u(api, f, p, 2);
+        g = (uint32_t)tf_u(api, f, p + 2, 2);
+        p += 4;
+        if (flags & 1) {
+            a1 = (int16_t)tf_u(api, f, p, 2);
+            a2 = (int16_t)tf_u(api, f, p + 2, 2);
+            p += 4;
+        } else {
+            a1 = (int8_t)tf_u(api, f, p, 1);
+            a2 = (int8_t)tf_u(api, f, p + 1, 1);
+            p += 2;
+        }
+        if (!(flags & 2)) ss_stop(api, "a composite glyph is placed by point matching (ARGS_ARE_XY_VALUES clear): not modelled");
+        if (flags & 0x800) ss_stop(api, "a composite glyph scales its component offset (SCALED_COMPONENT_OFFSET): not modelled");
+        c = tf_ident;
+        c.dx = a1;
+        c.dy = a2;
+        if (flags & 8) {
+            c.a = c.d = (int16_t)tf_u(api, f, p, 2);
+            p += 2;
+        } else if (flags & 0x40) {
+            c.a = (int16_t)tf_u(api, f, p, 2);
+            c.d = (int16_t)tf_u(api, f, p + 2, 2);
+            p += 4;
+        } else if (flags & 0x80) {
+            c.a = (int16_t)tf_u(api, f, p, 2);
+            c.b = (int16_t)tf_u(api, f, p + 2, 2);
+            c.c = (int16_t)tf_u(api, f, p + 4, 2);
+            c.d = (int16_t)tf_u(api, f, p + 6, 2);
+            p += 8;
+        }
+        r.a = tf_rdiv(m->a * c.a + m->c * c.b, 16384);
+        r.b = tf_rdiv(m->b * c.a + m->d * c.b, 16384);
+        r.c = tf_rdiv(m->a * c.c + m->c * c.d, 16384);
+        r.d = tf_rdiv(m->b * c.c + m->d * c.d, 16384);
+        r.dx = tf_rdiv(m->a * c.dx + m->c * c.dy, 16384) + m->dx;
+        r.dy = tf_rdiv(m->b * c.dx + m->d * c.dy, 16384) + m->dy;
+        td_glyph(d, g, &r, depth + 1);
+    } while (flags & 0x20);
+}
+
+/* The edges of glyph g (the empty glyph of a space adds none). Depth counts the nesting of composites. */
+static void td_glyph(tf_draw *d, uint32_t g, const tf_mat *m, int depth)
+{
+    const char *api = d->api;
+    const text_font *f = d->f;
+    uint64_t at, end;
+    int64_t nc;
+
+    if (depth > 8) ss_stop(api, "a composite glyph nests more than 8 components deep (not modelled)");
+    at = f->glyf + tf_loca(api, f, g);
+    end = f->glyf + tf_loca(api, f, g + 1);
+    if (end <= at) return;
+    nc = (int16_t)tf_u(api, f, at, 2);
+    if (nc > 0) td_simple(d, at, (uint32_t)nc, m);
+    else if (nc < 0) td_composite(d, at, m, depth);
+}
+
+static ss_rrect rect_union(ss_rrect a, ss_rrect b)
+{
+    if (a.x1 <= a.x0 || a.y1 <= a.y0) return b;
+    if (b.x1 <= b.x0 || b.y1 <= b.y0) return a;
+    return (ss_rrect){ a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0, a.x1 > b.x1 ? a.x1 : b.x1, a.y1 > b.y1 ? a.y1 : b.y1 };
+}
+
+/* The coverage of the edges of d (the glyph's pen is d->ox, d->oy) blended into the target with the text colour fg. The mask is the pixel box of the
+ * edges; wr grows by the box and n by the pixels written. */
+static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64_t *n, ss_rrect *wr)
+{
+    int64_t mnx = INT64_MAX, mny = INT64_MAX, mxx = INT64_MIN, mxy = INT64_MIN, bx0, by0, bw, bh;
+    uint8_t *mask;
+
+    if (d->n == 0) return;
+    for (uint32_t i = 0; i < d->n; i++) {
+        const ss_redge *q = &d->e[i];
+
+        if (q->x0 < mnx) mnx = q->x0;
+        if (q->x1 < mnx) mnx = q->x1;
+        if (q->x0 > mxx) mxx = q->x0;
+        if (q->x1 > mxx) mxx = q->x1;
+        if (q->y0 < mny) mny = q->y0;
+        if (q->y1 < mny) mny = q->y1;
+        if (q->y0 > mxy) mxy = q->y0;
+        if (q->y1 > mxy) mxy = q->y1;
+    }
+    bx0 = tf_fdiv(mnx, TF_FP);
+    by0 = tf_fdiv(mny, TF_FP);
+    bw = tf_cdiv(mxx, TF_FP) - bx0;
+    bh = tf_cdiv(mxy, TF_FP) - by0;
+    if (bw <= 0 || bh <= 0) return;
+    for (uint32_t i = 0; i < d->n; i++) {
+        d->e[i].x0 -= bx0 * TF_FP;
+        d->e[i].x1 -= bx0 * TF_FP;
+        d->e[i].y0 -= by0 * TF_FP;
+        d->e[i].y1 -= by0 * TF_FP;
+    }
+    mask = calloc((size_t)bw * (size_t)bh, 1);
+    if (!mask) ss_stop(api, "out of memory for the coverage of a glyph");
+    if (!ss_r_cover(d->e, d->n, (uint32_t)bw, (uint32_t)bh, mask)) {
+        free(mask);
+        ss_stop(api, "out of memory for the coverage of a glyph");
+    }
+    EACH_CLIP(*t, *n += ss_r_text_blend(&t->s, CL_, bx0, by0, (uint32_t)bw, (uint32_t)bh, mask, fg));
+    *wr = rect_union(*wr, (ss_rrect){ bx0, by0, bx0 + bw, by0 + bh });
+    free(mask);
+}
+
+static void clip_target(target *t, ss_rrect r)
+{
+    ss_r_clip(&t->clip, &r);
+    for (uint32_t k = 0; k < t->npieces; k++) ss_r_clip(&t->pieces[k], &r);
+}
+
+static ss_rrect lrect_dev(const gdi_dc *dc, const target *t, const ss_rrect *lr)
+{
+    return dev_rect(dc, t, lr->x0, lr->y0, lr->x1 - lr->x0, lr->y1 - lr->y0);
+}
+
+static void text_stop(const char *api, uint64_t hdc, const char *why)
+{
+    if (ss_text_hook) ss_text_hook(api, hdc);
+    ss_stop(api, why);
+}
+
+/* The text of one call (the pen at the logical point (x, y), the string s of c UTF-16 units): fill, when not NULL, is the ETO_OPAQUE rectangle, clip, when not NULL,
+ * the ETO_CLIPPED rectangle (both logical). */
+static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip)
+{
+    static const char pre[] = "drawing the text";
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+    tf_draw d;
+    target t;
+    gdi_dc *dc;
+    ss_rrect cell, wr;
+    int64_t asc, pen;
+    uint64_t n = 0;
+
+    tf_for_dc(api, hdc, lf, &f);
+    tf_outlines(api, &f);
+    get_target(api, pre, hdc, "hdc", &t);
+    dc = target_attrs(hdc);
+    mode_check(api, pre, dc, "hdc");
+    if (!target_live(api, &t)) return;
+    if (!ss_r_direct(&t.s)) pixel_stop(api, pre, "the target is not a 24- or 32-bit RGB surface: the glyphs are mixed into its pixels, and the other forms have no page for the mixing (decision 0126)");
+    asc = tf_scale(&f, (int64_t)tf_u(api, &f, f.os2 + 74, 2));
+    cell = dev_rect(dc, &t, x, y, tf_run_width(api, &f, s, c), tf_height(api, &f));
+    wr = cell;
+    if (fill) {
+        ss_rrect fr = lrect_dev(dc, &t, fill);
+
+        EACH_CLIP(t, n += ss_r_rop_rect(&t.s, CL_, fr, SS_R_PATCOPY_IDX, dc->bk));
+        wr = rect_union(wr, fr);
+    }
+    if (clip) clip_target(&t, lrect_dev(dc, &t, clip));
+    if (dc->bk_mode == SS_GDI_OPAQUE) EACH_CLIP(t, n += ss_r_rop_rect(&t.s, CL_, cell, SS_R_PATCOPY_IDX, dc->bk));
+    memset(&d, 0, sizeof d);
+    d.api = api;
+    d.f = &f;
+    pen = cell.x0;
+    for (int64_t k = 0; k < c; k++) {
+        uint32_t g = tf_mapped(api, &f, (uint32_t)ss_ld(s + 2u * (uint64_t)k, 2));
+        tf_mat id = tf_ident;
+
+        d.ox = pen * TF_FP;
+        d.oy = (cell.y0 + asc) * TF_FP;
+        d.n = 0;
+        td_glyph(&d, g, &id, 0);
+        td_paint(api, &d, &t, dc->text, &n, &wr);
+        pen += tf_adv(api, &f, g);
+    }
+    free(d.e);
+    target_wrote(api, &t, wr, n);
+}
+
+void ss_imp_TextOutW(void)
+{
+    static const char api[] = "TextOutW";
+    int64_t x = (int32_t)(uint32_t)R[2], y = (int32_t)(uint32_t)R[8], c = (int32_t)(uint32_t)ss_arg(5);
+    uint64_t hdc = R[1], s = R[9];
+
+    ss_gdi_check_thread(api);
+    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    text_run(api, hdc, x, y, s, c, NULL, NULL);
+    R[0] = 1;
+}
+
+/* gdi32!ExtTextOutW: BOOL f(HDC hdc rcx, int x edx, int y r8d, UINT options r9d, const RECT *lprect [5], LPCWSTR lpString [6], UINT c [7], const INT *lpDx [8]). */
+void ss_imp_ExtTextOutW(void)
+{
+    static const char api[] = "ExtTextOutW";
+    uint64_t hdc = R[1], lprect = ss_arg(5), s = ss_arg(6), lpdx = ss_arg(8);
+    uint32_t opts = (uint32_t)R[9];
+    int64_t x = (int32_t)(uint32_t)R[2], y = (int32_t)(uint32_t)R[8], c = (int32_t)(uint32_t)ss_arg(7);
+    ss_rrect r = { 0, 0, 0, 0 };
+    char why[160];
+
+    ss_gdi_check_thread(api);
+    if (opts & ~(uint32_t)(TF_ETO_OPAQUE | TF_ETO_CLIPPED)) {
+        snprintf(why, sizeof why, "options %#x: only ETO_OPAQUE (2) and ETO_CLIPPED (4) are answered (the page's other flags are not modelled)", (unsigned)opts);
+        text_stop(api, hdc, why);
+    }
+    if (lpdx != 0) text_stop(api, hdc, "lpDx is not NULL: the positions of the characters are not modelled (only the advances of the font)");
+    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    if (opts & (TF_ETO_OPAQUE | TF_ETO_CLIPPED)) {
+        if (lprect == 0) ss_stop(api, "lprect is NULL with ETO_OPAQUE or ETO_CLIPPED: the page does not define it");
+        r.x0 = (int32_t)(uint32_t)ss_ld(lprect, 4);
+        r.y0 = (int32_t)(uint32_t)ss_ld(lprect + 4u, 4);
+        r.x1 = (int32_t)(uint32_t)ss_ld(lprect + 8u, 4);
+        r.y1 = (int32_t)(uint32_t)ss_ld(lprect + 12u, 4);
+    }
+    text_run(api, hdc, x, y, s, c, (opts & TF_ETO_OPAQUE) ? &r : NULL, (opts & TF_ETO_CLIPPED) ? &r : NULL);
+    R[0] = 1;
+}
+
+/* gdi32!DrawTextW: int f(HDC hdc rcx, LPCWSTR lpchText rdx, int cchText r8d, LPRECT lprc r9, UINT format [5]). Answered: one line (DT_SINGLELINE). The text
+ * is placed by DT_LEFT / DT_CENTER / DT_RIGHT and DT_TOP / DT_VCENTER / DT_BOTTOM in the rectangle (the cell is tmHeight high); the return value is the
+ * height of the text (tmHeight). cchText -1 is a NUL-terminated string (read up to 4096 units). */
+void ss_imp_DrawTextW(void)
+{
+    static const char api[] = "DrawTextW";
+    uint64_t hdc = R[1], s = R[2], prc = R[9];
+    uint32_t fmt = (uint32_t)ss_arg(5);
+    int64_t cch = (int32_t)(uint32_t)R[8], n = 0, cx, cy, l, tp, rt, b, x, y;
+    ss_rrect rc;
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+    char why[160];
+
+    ss_gdi_check_thread(api);
+    if (!(fmt & 0x20)) text_stop(api, hdc, "DT_SINGLELINE is not set: only one line is answered (the word breaks and the line breaks are not modelled)");
+    if ((fmt & 3) == 3 || (fmt & 0x0C) == 0x0C || (fmt & ~(uint32_t)(0x03 | 0x0C | 0x20 | 0x100 | 0x800)) != 0) {
+        snprintf(why, sizeof why, "format %#x: only DT_LEFT, DT_CENTER, DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX are answered", (unsigned)fmt);
+        text_stop(api, hdc, why);
+    }
+    if (prc == 0) ss_stop(api, "lprc is NULL: the page does not define it");
+    if (cch == -1) {
+        while (s != 0 && n < 4096 && ss_ld(s + 2u * (uint64_t)n, 2) != 0) n++;
+        if (n == 4096) ss_stop(api, "the string of cchText -1 has no NUL within 4096 units (not modelled)");
+    } else if (cch < 0) {
+        ss_stop(api, "cchText is negative (other than -1): the page does not define it");
+    } else {
+        n = cch;
+    }
+    if (n > 0 && s == 0) ss_stop(api, "lpchText is NULL: the page does not define it");
+    if (!(fmt & 0x800)) {
+        for (int64_t i = 0; i < n; i++) {
+            if (ss_ld(s + 2u * (uint64_t)i, 2) == '&') text_stop(api, hdc, "the text has '&' and DT_NOPREFIX is not set: the accelerator prefix is not modelled");
+        }
+    }
+    l = (int32_t)(uint32_t)ss_ld(prc, 4);
+    tp = (int32_t)(uint32_t)ss_ld(prc + 4u, 4);
+    rt = (int32_t)(uint32_t)ss_ld(prc + 8u, 4);
+    b = (int32_t)(uint32_t)ss_ld(prc + 12u, 4);
+    rc = (ss_rrect){ l, tp, rt, b };
+    tf_for_dc(api, hdc, lf, &f);
+    cx = tf_run_width(api, &f, s, n);
+    cy = tf_height(api, &f);
+    x = l;
+    if (fmt & 1) x = l + (rt - l - cx) / 2;
+    else if (fmt & 2) x = rt - cx;
+    y = tp;
+    if (fmt & 4) y = tp + (b - tp - cy) / 2;
+    else if (fmt & 8) y = b - cy;
+    text_run(api, hdc, x, y, s, n, NULL, (fmt & 0x100) ? NULL : &rc);
+    R[0] = (uint64_t)cy;
+}
+
 /* gdi32!RectVisible: BOOL f(HDC hdc rcx, const RECT *lprect rdx). Decision 0191 (PROVISIONAL; decision 0284: no longer opt-in -- until then only a build with the layer-4 marker row of harness/seeds/ia2-imports.txt, else the stop of decision 0111;
  * wall ia2-W27: Options > Manage accounts). Learn (wingdi.h, "RectVisible function"): "determines whether any part of the specified rectangle lies within the clipping region of a device context"; the rectangle is in
  * logical coordinates; the return value is nonzero when "some portion of the rectangle lies within the clipping region", zero otherwise. The clipping region of a DC here is what BitBlt and FillRect use: the visible
@@ -5044,7 +5573,6 @@ GDI_STOP(SetWinMetaFileBits, GDI_WHY_META)
 GDI_STOP(DrawEdge, GDI_WHY_DRAW)
 GDI_STOP(DrawFocusRect, GDI_WHY_DRAW)
 GDI_STOP(DrawFrameControl, GDI_WHY_DRAW)
-GDI_TEXT_STOP(DrawTextW, GDI_WHY_GLYPH)
 GDI_TEXT_STOP(DrawTextExW, GDI_WHY_GLYPH)
 GDI_STOP(DrawIcon, GDI_WHY_DRAW)
 GDI_STOP(DrawIconEx, GDI_WHY_DRAW)
