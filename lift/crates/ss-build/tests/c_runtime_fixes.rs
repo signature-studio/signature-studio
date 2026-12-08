@@ -1738,19 +1738,21 @@ static const char *seed_dir;
 
 static const struct { const char *guest; const char *host; } seed_files[] = {
     { "arial.ttf", "LiberationSans-Regular.ttf" },
+    { "arialbd.ttf", "LiberationSans-Bold.ttf" },
     { "tahoma.ttf", "DejaVuSans.ttf" },
+    { "tahomabd.ttf", "DejaVuSans-Bold.ttf" },
     { "lucon.ttf", "DejaVuSansMono.ttf" },
     { "msgothic.ttc", "NotoSansCJKjp-subset-msgothic.ttc" },
     { "malgun.ttf", "NotoSansCJKkr-subset-malgun.ttf" },
     { "msyh.ttc", "NotoSansCJKsc-subset-msyh.ttc" },
 };
 
-/* The volume of this harness: the six substitute files of the seed, by their guest names (ss_vfs.h, ss_vfs_peek_file). */
+/* The volume of this harness: the eight substitute files of the seed, by their guest names (ss_vfs.h, ss_vfs_peek_file). */
 int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
 {
     static const char dir[] = "C:\\Windows\\Fonts\\";
-    static uint8_t *cache[6];
-    static uint64_t cache_size[6];
+    static uint8_t *cache[8];
+    static uint64_t cache_size[8];
     char name[64], path[1024];
     size_t n = strlen(dir), k, i;
 
@@ -2303,41 +2305,57 @@ fn gdi_text_metrics_from_font_seed() {
     let (_cleanup, bin_path) = compile_gdi_text_harness("metrics");
 
     let ascii: Vec<u16> = "Hello, World! 0123".encode_utf16().collect();
-    let check = |face: &str, file: &str, height: i64, text: &[u16]| {
+    let check = |face: &str, file: &str, height: i64, weight: i64, text: &[u16]| {
         let font = SeedFont::load(&seed.join(file));
-        let out = run_gdi_text(&bin_path, &seed, face, height, 0, 0, text);
-        assert!(!out.contains("STOP "), "{face} {height}: the call stopped:\n{out}");
+        let out = run_gdi_text(&bin_path, &seed, face, height, weight, 0, text);
+        assert!(
+            !out.contains("STOP "),
+            "{face} {height} {weight}: the call stopped:\n{out}"
+        );
         let e = font.expected(height, text);
         let tm = fields(&out, "TM ");
-        assert_eq!(tm["height"], e.height, "{face} {height}: tmHeight");
-        assert_eq!(tm["ascent"], e.ascent, "{face} {height}: tmAscent");
-        assert_eq!(tm["descent"], e.descent, "{face} {height}: tmDescent");
-        assert_eq!(tm["internal"], e.internal, "{face} {height}: tmInternalLeading");
-        assert_eq!(tm["external"], e.external, "{face} {height}: tmExternalLeading");
-        assert_eq!(tm["ave"], e.ave, "{face} {height}: tmAveCharWidth");
-        assert_eq!(tm["max"], e.max, "{face} {height}: tmMaxCharWidth");
-        assert_eq!(tm["weight"], e.weight, "{face} {height}: tmWeight");
-        assert_eq!(tm["pitch"], e.pitch, "{face} {height}: tmPitchAndFamily");
-        assert_eq!(tm["italic"], 0, "{face} {height}: tmItalic");
+        assert_eq!(tm["height"], e.height, "{face} {height} {weight}: tmHeight");
+        assert_eq!(tm["ascent"], e.ascent, "{face} {height} {weight}: tmAscent");
+        assert_eq!(tm["descent"], e.descent, "{face} {height} {weight}: tmDescent");
+        assert_eq!(
+            tm["internal"], e.internal,
+            "{face} {height} {weight}: tmInternalLeading"
+        );
+        assert_eq!(
+            tm["external"], e.external,
+            "{face} {height} {weight}: tmExternalLeading"
+        );
+        assert_eq!(tm["ave"], e.ave, "{face} {height} {weight}: tmAveCharWidth");
+        assert_eq!(tm["max"], e.max, "{face} {height} {weight}: tmMaxCharWidth");
+        assert_eq!(tm["weight"], e.weight, "{face} {height} {weight}: tmWeight");
+        assert_eq!(tm["pitch"], e.pitch, "{face} {height} {weight}: tmPitchAndFamily");
+        assert_eq!(tm["italic"], 0, "{face} {height} {weight}: tmItalic");
         let ext = fields(&out, "EXT ");
-        assert_eq!(ext["cx"], e.cx, "{face} {height}: GetTextExtentPoint32W cx");
-        assert_eq!(ext["cy"], e.height, "{face} {height}: GetTextExtentPoint32W cy");
+        assert_eq!(ext["cx"], e.cx, "{face} {height} {weight}: GetTextExtentPoint32W cx");
+        assert_eq!(
+            ext["cy"], e.height,
+            "{face} {height} {weight}: GetTextExtentPoint32W cy"
+        );
         assert_eq!(
             fields(&out, "EXTW "),
             ext,
-            "{face} {height}: GetTextExtentPointW answers as GetTextExtentPoint32W"
+            "{face} {height} {weight}: GetTextExtentPointW answers as GetTextExtentPoint32W"
         );
         e.fixed
     };
 
     for height in [-16, -27, 20] {
-        check("Arial", "LiberationSans-Regular.ttf", height, &ascii);
+        check("Arial", "LiberationSans-Regular.ttf", height, 0, &ascii);
+    }
+    for height in [-16, -27, 20] {
+        check("Arial", "LiberationSans-Bold.ttf", height, 700, &ascii);
     }
     assert!(
         check(
             "Lucida Console",
             "DejaVuSansMono.ttf",
             -20,
+            0,
             &"Monospace iIlL".encode_utf16().collect::<Vec<u16>>()
         ),
         "DejaVu Sans Mono has equal advances"
@@ -2346,18 +2364,27 @@ fn gdi_text_metrics_from_font_seed() {
         "Tahoma",
         "DejaVuSans.ttf",
         -13,
+        0,
+        &"Tahoma 0123".encode_utf16().collect::<Vec<u16>>(),
+    );
+    check(
+        "Tahoma",
+        "DejaVuSans-Bold.ttf",
+        -13,
+        700,
         &"Tahoma 0123".encode_utf16().collect::<Vec<u16>>(),
     );
     check(
         "MS Gothic",
         "NotoSansCJKjp-subset-msgothic.ttc",
         -18,
+        0,
         &"Aあ日".encode_utf16().collect::<Vec<u16>>(),
     );
 
     let stops = [
         ("Segoe UI", 0, 0, "Hi", "GetTextMetricsW", "not on the table"),
-        ("Arial", 700, 0, "Hi", "GetTextMetricsW", "bold"),
+        ("Lucida Console", 700, 0, "Hi", "GetTextMetricsW", "bold"),
         ("Arial", 0, 1, "Hi", "GetTextMetricsW", "lfItalic"),
         ("Arial", 0, 0, "\u{4e00}", "GetTextExtentPoint32W", "U+4E00"),
     ];
@@ -2529,6 +2556,27 @@ fn gdi_text_textout_covers_the_glyph_box_in_the_cell() {
         bm.at(10 + e.cx as usize - 1, 5 + e.height as usize - 1),
         WHITE,
         "the cell is filled with the background colour"
+    );
+}
+
+#[test]
+fn gdi_text_textout_bold_draws_the_bold_face() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("bold");
+    let font = SeedFont::load(&seed.join("LiberationSans-Bold.ttf"));
+    let text: Vec<u16> = "I".encode_utf16().collect();
+    let draw = draw_args("text", (10, 5), "-", 0, (90, 90), 2, (0x000000, 0xFFFFFF));
+    let out = run_gdi_draw(&bin, &seed, "Arial", -64, 700, &text, &draw);
+    assert!(!out.contains("STOP "), "TextOutW of bold Arial stopped:\n{out}");
+    let bm = Bitmap::parse(&out, 90, 90);
+    let e = font.expected(-64, &text);
+    assert_eq!(e.weight, 700, "the bold face has usWeightClass 700");
+    let (x0, y0, x1, y1) = font.ink_box(0x49, 64);
+    let base = 5.0 + e.ascent as f64;
+    assert_ink_box(
+        &bm,
+        &[WHITE, SENT],
+        (10.0 + x0, base - y1, 10.0 + x1, base - y0),
+        "I in bold at 64 px",
     );
 }
 
@@ -2732,15 +2780,6 @@ fn gdi_text_draw_stops_by_name() {
             "U+4E00",
         ),
         (
-            "TextOutW",
-            -16,
-            700,
-            ab.clone(),
-            draw_args("text", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
-            "TextOutW",
-            "bold",
-        ),
-        (
             "DrawTextExW",
             -16,
             0,
@@ -2759,6 +2798,21 @@ fn gdi_text_draw_stops_by_name() {
         assert!(stop.contains(&format!("api={api} ")), "{api}: {stop}");
         assert!(stop.contains(why), "{api}: {stop}");
     }
+    let out = run_gdi_draw(
+        &bin,
+        &seed,
+        "Lucida Console",
+        -16,
+        700,
+        &ab,
+        &draw_args("text", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+    );
+    let stop = out
+        .lines()
+        .find(|l| l.starts_with("STOP "))
+        .unwrap_or_else(|| panic!("TextOutW bold: no stop:\n{out}"));
+    assert!(stop.contains("api=TextOutW "), "{stop}");
+    assert!(stop.contains("bold"), "{stop}");
 }
 
 #[test]
