@@ -2,7 +2,15 @@
 // (the Worker). The Worker reads the ring at every idle of the engine: while it is idle it waits on `head` (Atomics.waitAsync, no message), and the page's write of a record is one Atomics.notify on `head`
 // (no message either, so a record costs the page no postMessage and the Worker no message task). The wait compares `head` with the value it read when it found the ring empty, so a record written in between is
 // never missed (waitAsync returns at once when the value differs), and the producer's store of `head` comes before its notify (Atomics are sequentially consistent).
-import { IN, type DisplayRaw, type KeyRaw, type MouseRaw, type RawInput, type SyscmdRaw } from './events.ts';
+import {
+  IN,
+  type DetachedRaw,
+  type DisplayRaw,
+  type KeyRaw,
+  type MouseRaw,
+  type RawInput,
+  type SyscmdRaw,
+} from './events.ts';
 
 export const RING_CAPACITY = 1024;
 const HEAD = 0,
@@ -15,7 +23,8 @@ export const RING_BYTES = (HEADER_WORDS + RING_CAPACITY * REC_WORDS) * 4;
 const T_MOUSE = 1,
   T_KEY = 2,
   T_DISPLAY = 3,
-  T_SYSCMD = 4;
+  T_SYSCMD = 4,
+  T_DETACHED = 5;
 
 export const newRingBuffer = (): SharedArrayBuffer => new SharedArrayBuffer(RING_BYTES);
 
@@ -69,11 +78,11 @@ export class RingWriter {
       this.i32[r + 4] = ev.cmd;
       this.i32[r + 5] = 0;
     } else {
-      this.i32[r + 1] = T_KEY;
-      this.i32[r + 2] = ev.kind;
-      this.i32[r + 3] = ev.vk;
-      this.i32[r + 4] = ev.scan;
-      this.i32[r + 5] = ev.ext;
+      this.i32[r + 1] = ev.k === 'detached' ? T_DETACHED | (ev.kind << 8) : T_KEY;
+      this.i32[r + 2] = ev.k === 'detached' ? ev.hwnd : ev.kind;
+      this.i32[r + 3] = ev.k === 'detached' ? ev.a : ev.vk;
+      this.i32[r + 4] = ev.k === 'detached' ? ev.b : ev.scan;
+      this.i32[r + 5] = ev.k === 'detached' ? ev.c : ev.ext;
     }
     this.f64[(r + 6) >> 1] = tPage;
     Atomics.store(this.i32, HEAD, head + 1);
@@ -147,13 +156,22 @@ export class RingReader {
                   lid: this.i32[r + 3] as number,
                   cmd: this.i32[r + 4] as number,
                 }
-              : {
-                  k: 'key',
-                  kind: this.i32[r + 2] as KeyRaw['kind'],
-                  vk: this.i32[r + 3] as number,
-                  scan: this.i32[r + 4] as number,
-                  ext: this.i32[r + 5] as number,
-                };
+              : (t! & 255) === T_DETACHED
+                ? {
+                    k: 'detached',
+                    kind: t! >>> 8,
+                    hwnd: this.i32[r + 2]! >>> 0,
+                    a: this.i32[r + 3]!,
+                    b: this.i32[r + 4]!,
+                    c: this.i32[r + 5]!,
+                  }
+                : {
+                    k: 'key',
+                    kind: this.i32[r + 2] as KeyRaw['kind'],
+                    vk: this.i32[r + 3] as number,
+                    scan: this.i32[r + 4] as number,
+                    ext: this.i32[r + 5] as number,
+                  };
       const rec: RingRecord = { seq: this.i32[r] as number, tPage: this.f64[(r + 6) >> 1] as number, ev };
       if (fn(rec) === false) return n;
       Atomics.store(this.i32, TAIL, tail + 1);
@@ -163,7 +181,7 @@ export class RingReader {
 }
 
 /** decision 0280: the kinds of input that the runtime queues at a scheduler point, with the same functions the exports use (ss_g3_mouse / ss_g3_key / ss_g3_display). Any other kind (the task bar's syscmd, decision 0272, or a later one) is not taken there: it stays in the ring, with the records behind it, for the IdleDriver at the engine's next idle. */
-export const takenAtSchedulerPoint = (ev: RawInput): ev is MouseRaw | KeyRaw | DisplayRaw =>
-  ev.k === 'mouse' || ev.k === 'key' || ev.k === 'display';
+export const takenAtSchedulerPoint = (ev: RawInput): ev is MouseRaw | KeyRaw | DisplayRaw | DetachedRaw =>
+  ev.k !== 'syscmd';
 
 export { IN };

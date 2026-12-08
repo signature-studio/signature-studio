@@ -11,6 +11,7 @@ import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-
 import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
 import { TaskbarReport } from './taskbar-report.ts';
+import { DetachedReport } from './detached-report.ts';
 import type {
   EngineToRender,
   FromWorker,
@@ -28,7 +29,7 @@ import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts'
 import { sceneGen } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
-import { IN, SC } from '../input/events.ts';
+import { IN, SC, isPointerMove, sameMoveTarget, type DetachedRaw, type MouseRaw } from '../input/events.ts';
 import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
 import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
@@ -423,8 +424,9 @@ type StagedSeq = { seq: number; tPage: number };
 type SchedulableInput =
   | import('../input/events.ts').MouseRaw
   | import('../input/events.ts').KeyRaw
-  | import('../input/events.ts').DisplayRaw;
-let pendingMove: { ev: import('../input/events.ts').MouseRaw; seqs: StagedSeq[] } | null = null;
+  | import('../input/events.ts').DisplayRaw
+  | import('../input/events.ts').DetachedRaw;
+let pendingMove: { ev: MouseRaw | DetachedRaw; seqs: StagedSeq[] } | null = null;
 let lastMoveInjectAt = 0;
 let moveFlushTimer: DeadlineWait | null = null;
 const mergedMoveSeqs = new Map<number, StagedSeq[]>();
@@ -507,7 +509,15 @@ function inputPoll(ptr: number, max: number): number {
   inlineStaged.length = 0;
   const stage = (ev: SchedulableInput, seqs: StagedSeq[]): void => {
     const o = base + inlineStaged.length * RING_REC;
-    if (ev.k === 'mouse') {
+    i32[o + 6] = 0;
+    if (ev.k === 'detached') {
+      i32[o] = 4;
+      i32[o + 1] = ev.kind;
+      i32[o + 2] = ev.hwnd;
+      i32[o + 3] = ev.a;
+      i32[o + 4] = ev.b;
+      i32[o + 6] = ev.c;
+    } else if (ev.k === 'mouse') {
       i32[o] = 1;
       i32[o + 1] = ev.kind;
       i32[o + 2] = ev.x;
@@ -527,7 +537,6 @@ function inputPoll(ptr: number, max: number): number {
       i32[o + 4] = 0;
     }
     i32[o + 5] = seqs[seqs.length - 1]!.seq;
-    i32[o + 6] = 0;
     i32[o + 7] = 0;
     inlineStaged.push({ ev, seqs });
   };
@@ -536,7 +545,14 @@ function inputPoll(ptr: number, max: number): number {
     const e = r.ev;
     if (!takenAtSchedulerPoint(e)) return false; // syscmd and any later kind stay in the ring (with what follows them) for the IdleDriver at the next idle
     drained = true;
-    if (e.k === 'mouse' && e.kind === IN.MOVE) {
+    if (isPointerMove(e)) {
+      if (pendingMove !== null && !sameMoveTarget(pendingMove.ev, e)) {
+        if (inlineStaged.length + 1 > max) return false;
+        clearMoveTimer();
+        stage(pendingMove.ev, pendingMove.seqs);
+        pendingMove = null;
+        lastMoveInjectAt = performance.now();
+      }
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
       else {
         pendingMove.ev = e;
@@ -868,7 +884,8 @@ function drainRing(): void {
   if (!driver) return;
   const n = ring.drain((r) => {
     const e = r.ev;
-    if (e.k === 'mouse' && e.kind === IN.MOVE) {
+    if (isPointerMove(e)) {
+      if (pendingMove !== null && !sameMoveTarget(pendingMove.ev, e)) flushPendingMoveToDriver();
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
       else {
         pendingMove.ev = e;
@@ -902,6 +919,7 @@ function drainRing(): void {
 let lastOs = '';
 let lastTitle = '';
 const taskbarReport = new TaskbarReport();
+const detachedReport = new DetachedReport();
 
 function renderPost(m: EngineToRender, transfer: Transferable[] = []): void {
   port?.postMessage(m, transfer);
@@ -1068,6 +1086,9 @@ function syncAppView(): void {
   // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
   const tb = taskbarReport.next(fruity.taskbarIconic());
   if (tb !== null) post({ t: 'taskbar', lid: tb });
+  // Issue #1597: the guest windows taken off their parent, as the engine says them (posted when the list changed)
+  const det = detachedReport.next(fruity.detachedWindows());
+  if (det !== null) post({ t: 'detached', windows: det });
 }
 
 const sentSharedCursors = new Set<number>();

@@ -41,6 +41,24 @@ describe('the input ring', () => {
     r.drain((x) => got.push(x));
     expect(got).toEqual([{ seq: 7, tPage: 12.5, ev }]);
   });
+  it('carries detached lifecycle and hardware input in order, with HWND and signed wheel delta intact', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const evs: RawInput[] = [
+      { k: 'detached', kind: IN.DETACHED_HOST, hwnd: 0x7f990104, a: 1, b: 0, c: 0 },
+      { k: 'detached', kind: IN.DETACHED_SIZE, hwnd: 0x7f990104, a: 960, b: 880, c: 0 },
+      { k: 'detached', kind: IN.WHEEL, hwnd: 0x7f990104, a: 330, b: 450, c: -240 },
+      { k: 'detached', kind: IN.DETACHED_CLOSE, hwnd: 0x7f990104, a: 0, b: 0, c: 0 },
+    ];
+    evs.forEach((ev, i) => expect(w.push(i, i + 0.25, ev)).toBe(true));
+    const got: RawInput[] = [];
+    r.drain((rec) => {
+      expect(takenAtSchedulerPoint(rec.ev)).toBe(true);
+      got.push(rec.ev);
+    });
+    expect(got).toEqual(evs);
+  });
   it('carries a system command for a window (decision 0272) like the other events', () => {
     const sab = newRingBuffer(),
       w = new RingWriter(sab),

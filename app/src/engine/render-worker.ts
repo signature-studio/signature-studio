@@ -5,7 +5,15 @@
 // the loop sleeps and asks once every DESK_WAKE_MS; the first change that the engine reports wakes the loop.
 import { sha256Hex } from '../bundle/sha256.ts';
 import type { DeskApi } from './desk.ts';
-import { GL_MIN_TEXTURE_SIZE, GlDeskPresenter, webgl2Probe, type GlSurface, type SceneApi } from './desk-gl.ts';
+import {
+  GL_MIN_TEXTURE_SIZE,
+  GlDeskPresenter,
+  projectScene,
+  readScene,
+  webgl2Probe,
+  type GlSurface,
+  type SceneApi,
+} from './desk-gl.ts';
 import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
 import { watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
@@ -31,6 +39,9 @@ let canvas: OffscreenCanvas | null = null;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
 let presenter: GlDeskPresenter | null = null;
+const detached = new Map<number, { id: number; gl: GlDeskPresenter; ready: boolean; cleanup(): void }>();
+let openerHidden = false;
+let detachedPoll: ReturnType<typeof setInterval> | null = null;
 let softwareRender = false;
 let lastSwWantAt = -Infinity;
 let memory: ArrayBufferLike | null = null;
@@ -132,12 +143,26 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
         if (f.answers) pendingAnswers.push(...f.answers);
         if (quiet.changed(performance.now()) || !loopOn) startLoop();
       }
+      // Read the same frozen scene before acknowledging the gate. Commit only uses GPU textures.
+      if (detached.size) {
+        const raw = readScene(memory, ptr);
+        if (raw)
+          for (const [lid, view] of detached) {
+            try {
+              const scene = projectScene(raw, lid);
+              if (scene && view.gl.upload(scene) > 0) wakeDesk();
+            } catch (e) {
+              failDetached(lid, view.id, e);
+            }
+          }
+      }
     }
   } catch (e) {
     log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
   } finally {
     if (f.changed) gate?.ack(f.gen);
   }
+  if (openerHidden && detached.size) commitDetached();
   if (deferredCommit) {
     if (!pendingCommit) flushDesk(false);
     return;
@@ -146,9 +171,23 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
   else flushDesk(false);
 }
 
+function commitDetached(): void {
+  for (const [lid, view] of detached) {
+    try {
+      if (view.gl.commit() > 0 && !view.ready) {
+        view.ready = true;
+        post({ t: 'detached-canvas', lid, id: view.id, ready: true });
+      }
+    } catch (e) {
+      failDetached(lid, view.id, e);
+    }
+  }
+}
+
 function frame(): void {
   if (!loopOn) return;
   commitPending();
+  if (detached.size) commitDetached();
   if (softwareRender) {
     const now = performance.now();
     if (!waiting && now - lastSwWantAt >= SW_WANT_MS) {
@@ -214,8 +253,81 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
     case 'desk-gl-read':
       deskGlRead();
       break;
+    case 'detached-add':
+      addDetached(m.lid, m.id, m.canvas);
+      break;
+    case 'detached-remove':
+      removeDetached(m.lid, m.id);
+      break;
+    case 'opener-visibility':
+      openerHidden = m.hidden;
+      syncDetachedPoll();
+      break;
   }
 };
+
+function syncDetachedPoll(): void {
+  // Worker rAF follows the opener, not a visible PiP or popup. Only poll while that opener is hidden.
+  if (openerHidden && detached.size) {
+    detachedPoll ??= setInterval(() => {
+      if (ask()) counters.idleTicks++;
+    }, DESK_WAKE_MS);
+  } else if (detachedPoll !== null) {
+    clearInterval(detachedPoll);
+    detachedPoll = null;
+  }
+}
+
+function removeDetached(lid: number, id: number): void {
+  const view = detached.get(lid);
+  if (view?.id !== id) return;
+  detached.delete(lid);
+  syncDetachedPoll();
+  view.cleanup();
+  view.gl.dispose();
+}
+
+function failDetached(lid: number, id: number, e: unknown): void {
+  log('warn', `detached canvas ${lid}: ${String(e)}`);
+  removeDetached(lid, id);
+  post({ t: 'detached-canvas', lid, id, ready: false });
+}
+
+function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
+  const old = detached.get(lid);
+  if (old) removeDetached(lid, old.id);
+  try {
+    const gl = new GlDeskPresenter(surface as unknown as GlSurface, engineApi, () => memory);
+    const lost = (e: Event): void => {
+      e.preventDefault();
+      gl.setLost(true);
+    };
+    const restored = (): void => {
+      try {
+        gl.setLost(false);
+        wakeDesk();
+      } catch (e) {
+        failDetached(lid, id, e);
+      }
+    };
+    surface.addEventListener('webglcontextlost', lost);
+    surface.addEventListener('webglcontextrestored', restored);
+    detached.set(lid, {
+      id,
+      gl,
+      ready: false,
+      cleanup() {
+        surface.removeEventListener('webglcontextlost', lost);
+        surface.removeEventListener('webglcontextrestored', restored);
+      },
+    });
+    syncDetachedPoll();
+    toEngine({ cmd: 'resync' });
+    wakeDesk();
+  } catch (e) {
+    failDetached(lid, id, e);
+  }
+}
 
 function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   canvas = desk.canvas;

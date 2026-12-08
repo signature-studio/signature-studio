@@ -172,6 +172,28 @@ describe("IdleDriver: the engine's idle in wall-clock mode", () => {
     expect(r.d.stats.merged).toBe(0);
   });
 
+  it('detached window moves merge per window (S-move-merge): a move of another window or of the desktop is not merged into them', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    const detachedMove = (hwnd: number, x: number, y: number): RawInput => ({
+      k: 'detached',
+      hwnd,
+      kind: IN.MOVE,
+      a: x,
+      b: y,
+      c: 0,
+    });
+    expect(r.d.submit(detachedMove(7, 1, 1), 2, 0)).toBe('queued');
+    expect(r.d.submit(detachedMove(7, 2, 2), 3, 0)).toBe('queued'); // merged: replaces seq 2
+    expect(r.d.submit(detachedMove(8, 3, 3), 4, 0)).toBe('queued'); // another window
+    expect(r.d.submit(move(4, 4), 5, 0)).toBe('queued'); // the desktop
+    expect(r.d.submit(detachedMove(8, 5, 5), 6, 0)).toBe('queued'); // not merged into the desktop's move
+    expect(r.d.queued).toBe(4);
+    expect(r.d.stats.merged).toBe(1);
+    expect(r.dropped).toEqual([[2, 'merged into a later move']]);
+  });
+
   it('the queue is bounded: an event beyond it is dropped and counted', () => {
     const r = rig({ maxQueue: 2 });
     r.idle(1, 0, 0);

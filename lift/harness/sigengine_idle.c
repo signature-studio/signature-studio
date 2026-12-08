@@ -69,6 +69,7 @@ void ss_input_ring_poll(void) {
         if (r[0] == 1u) res = ss_input_host_mouse((int)r[1], (int32_t)r[2], (int32_t)r[3], (int32_t)r[4]);
         else if (r[0] == 2u) res = ss_input_host_key((int)r[1], r[2], r[3], (int)r[4]);
         else if (r[0] == 3u) res = ss_input_host_display(r[2], r[3]);
+        else if (r[0] == 4u) res = ss_input_host_detached(r[2], (int)r[1], (int32_t)r[3], (int32_t)r[4], (int32_t)r[6]);
         r[6] = (uint32_t)res;
     }
     if (n > 0) ss_js_input_done(buf, n);
@@ -123,6 +124,17 @@ EMSCRIPTEN_KEEPALIVE unsigned ss_g3_taskbar_iconic(void) {
     return 0;
 }
 EMSCRIPTEN_KEEPALIVE int ss_g3_taskbar_syscommand(unsigned lid, unsigned cmd) { return ss_input_host_syscommand(SS_WIN_HANDLE_BASE + 4u * (uint64_t)lid, cmd); }
+/* Issue #1597: the snapshot of detached roots, read by sig-engine.ts. */
+static ss_detached_window g3_detached[SS_DESK_MAX_WINDOWS];
+EMSCRIPTEN_KEEPALIVE unsigned ss_g3_detached_scan(void) {
+    return ss_win_detached_windows(g3_detached, SS_DESK_MAX_WINDOWS);
+}
+EMSCRIPTEN_KEEPALIVE const ss_detached_window *ss_g3_detached_table(void) {
+    return g3_detached;
+}
+EMSCRIPTEN_KEEPALIVE int ss_g3_detached_input(unsigned hwnd, int kind, int a, int b, int c) {
+    return ss_input_host_detached(hwnd, kind, a, b, c);
+}
 /* Issue #1385: the logical window id of the FL Studio main window: the first task bar button, in creation order, whose text names FL Studio (0: none). The page asks the engine to close it when the page is
  * left (pagehide), on the road of ss_g3_taskbar_syscommand (SC_CLOSE): FL closes its files then, and the files it keeps open are recorded (the page's journal). */
 EMSCRIPTEN_KEEPALIVE unsigned ss_g3_main_window(void) {

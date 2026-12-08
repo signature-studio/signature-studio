@@ -1,6 +1,8 @@
 // Page entry: loads the bundle (/assets/manifest.json), shows the start-up stages, progress and errors, starts the engine Worker and shows the engine's desktop on its one canvas. The page has no URL parameters (decision 0243).
 import './style.css';
 import { attachDesktopInput } from './input/pointer.ts';
+import { DetachedDesktop } from './engine/detached-window.ts';
+import type { DetachedWindowInfo } from './engine/detached-report.ts';
 import { suppressContextMenu } from './input/context-menu.ts';
 import { describeRaw, IN, type RawInput } from './input/events.ts';
 import { createLazyTaskbarButton, TaskbarRestore } from './ui/taskbar.ts';
@@ -205,6 +207,8 @@ interface AppApi {
   deskDumpBase64(peek?: boolean): Promise<{ windows: string; width: number; height: number; base64: string }>;
   /** Issue #1376 (a test aid): the windows painted over the WebView2 face, l, t, r, b each, in the guest's pixels on the guest's screen (the face's bounds' space); [] when none */
   webview2Front(): number[];
+  /** Issue #1597 (a test aid): the guest windows taken off their parent, as the engine last reported them (guest pixels; a detached window is not in the desktop's window table) */
+  detachedWindows(): DetachedWindowInfo[];
   /** ss-interp fallback telemetry snapshot from the engine worker */
   interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place */
@@ -335,6 +339,7 @@ const app: AppApi = {
   engineLog: () => engineLogLines,
   pageLog: () => pageLogLines,
   webview2Front: () => face.frontRects(),
+  detachedWindows: () => detachedDesktop.windows(),
   interpStats: () => client.interpStats(),
   engineStatus: () => engineState(clock, performance.timeOrigin + performance.now()),
   audio,
@@ -388,7 +393,10 @@ const app: AppApi = {
 window.__app = app;
 // Issue #1385: a page that is left (a reload, a close) asks FL to close, so that the files FL keeps open (a saved project) are closed and kept. pagehide only: visibilitychange also fires when the
 // person switches to another tab, and FL must not close then.
-window.addEventListener('pagehide', () => client.exitRequest());
+window.addEventListener('pagehide', () => {
+  detachedDesktop.close();
+  client.exitRequest();
+});
 
 // decision 0223: the title of the foreground window as the Worker reported it (the page knows no window); the page's own title until there is one
 let osTitle = '';
@@ -1049,6 +1057,7 @@ function applyGuestCursor(): CursorChoice {
   );
   app.cursor = { ...c, css: c.css.includes('data:') ? `a picture (${c.css.length} characters of CSS)` : c.css };
   view.setCursor(c.css);
+  detachedDesktop.updateCursor();
   return c;
 }
 
@@ -1198,7 +1207,10 @@ const client = new EngineClient({
   },
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),
+  detached: (m) => detachedDesktop.report(m.windows),
+  detachedCanvas: (m) => detachedDesktop.canvasStatus(m.lid, m.id, m.ready),
   exit(info) {
+    detachedDesktop.close();
     if (info.restart) {
       window.location.reload();
       return;
@@ -1242,8 +1254,23 @@ const client = new EngineClient({
       );
     beacons.end('exit');
   },
-  error: (phase, message) => showError(message, `engine worker, ${phase}`, 'end', 'engine-error'),
+  error: (phase, message) => {
+    detachedDesktop.close();
+    showError(message, `engine worker, ${phase}`, 'end', 'engine-error');
+  },
 });
+
+const detachedDesktop = new DetachedDesktop(window, {
+  enabled: inputEnabled,
+  attach: (lid, id, canvas) => client.attachDetached(lid, id, canvas),
+  remove: (lid, id) => client.removeDetached(lid, id),
+  send: sendRaw,
+  cursor: (dpr) => cursorCss(guestCursor, dpr, guestCursor ? cursorPictures.get(guestCursor.cursor) : undefined).css,
+  warn: (e) => addLog('warn', `detached browser window: ${String(e)}`),
+});
+for (const type of ['pointerdown', 'pointerup', 'keydown'])
+  $('desktop').addEventListener(type, (e) => detachedDesktop.gesture(e), { capture: true });
+document.addEventListener('visibilitychange', () => client.openerVisibility(document.hidden));
 
 // decision 0182: the refresh rate goes into the engine's environment before the Worker is given the manifest. The page measures its frame rate from the start of boot() (the manifest fetch and the downloads
 // wait for the network meanwhile) and applies the result after the downloads: the measurement does not delay the start (decision 0243).
