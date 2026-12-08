@@ -202,7 +202,7 @@ void ss_imp_GetClassInfoW(void)
     if (!c) {
         if (find(name, nlen, hinst, 1)) ss_stop(api, "a class whose name differs only in case is registered: the pages do not say if names are case-sensitive, not answered");
         if (!is_own_static_name(name, nlen)) {
-            char nm[300], why[420];
+            char nm[300], why[512];
 
             name_for_message(name, nlen, nm, sizeof nm);
             snprintf(why, sizeof why, "the name \"%s\" is a system class (Button, Edit ...): the system registered it and gives its data; not modelled, not answered", nm);
@@ -264,16 +264,51 @@ void ss_class_set_hicon(const char *api, uint16_t atom, uint64_t value, uint64_t
     ss_stop(api, "the class of the window is not in the class table");
 }
 
-/* Issue #1538: the read side of ss_class_set_hicon (GetClassLongPtrW, GCLP_HICON): *out = the hIcon the class `atom` has now. */
-void ss_class_get_hicon(const char *api, uint16_t atom, uint64_t *out)
+/* Issue #1791: the members that GetClassLongPtrW reads from the WNDCLASSW kept by RegisterClassW (Learn GetClassLongPtr: the nIndex values;
+ * the offsets are the layout of ss_class.h). cbClsExtra and cbWndExtra are int (Learn WNDCLASSW); the style is a UINT. */
+static const struct { int32_t index; uint32_t off; uint32_t size; int is_int; } getlong_member[] = {
+    { SS_GCLP_MENUNAME, 56, 8, 0 },
+    { SS_GCLP_HBRBACKGROUND, 48, 8, 0 },
+    { SS_GCLP_HCURSOR, 40, 8, 0 },
+    { SS_GCLP_HICON, 32, 8, 0 },
+    { SS_GCLP_HMODULE, 24, 8, 0 },
+    { SS_GCL_CBWNDEXTRA, 20, 4, 1 },
+    { SS_GCL_CBCLSEXTRA, 16, 4, 1 },
+    { SS_GCLP_WNDPROC, 8, 8, 0 },
+    { SS_GCL_STYLE, 0, 4, 0 },
+};
+
+/* 1 and *out when nIndex is one of the nine and the class `atom` is in the table; 0 when nIndex is not one of them (nothing is read). */
+int ss_class_getlong_of(const char *api, uint16_t atom, int32_t index, uint64_t *out)
 {
+    size_t k, n = sizeof getlong_member / sizeof getlong_member[0];
     uint64_t i;
 
     ss_class_check_thread(api);
+    for (k = 0; k < n; k++)
+        if (getlong_member[k].index == index) break;
+    if (k == n) return 0;
     for (i = 0; i < tab_n; i++) {
+        const uint8_t *p = tab[i].wc + getlong_member[k].off;
+
         if (tab[i].atom != atom) continue;
-        memcpy(out, tab[i].wc + SS_CLASS_WC_OFF_HICON, 8);
-        return;
+        if (getlong_member[k].size == 8) {
+            uint64_t v;
+
+            memcpy(&v, p, 8);
+            *out = v;
+        } else if (getlong_member[k].is_int) {
+            int32_t v;
+
+            memcpy(&v, p, 4);
+            *out = (uint64_t)(int64_t)v;
+        } else {
+            uint32_t v;
+
+            memcpy(&v, p, 4);
+            *out = v;
+        }
+        return 1;
     }
     ss_stop(api, "the class of the window is not in the class table");
 }

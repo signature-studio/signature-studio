@@ -31,6 +31,9 @@ const C_TEST_HARNESS: &str = r#"
 #include "ss_vfs.h"
 #include "ss_wic.h"
 #include "ss_webview2.h"
+#include "ss_modules.h"
+#include "ss_win.h"
+#include "ss_class.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -106,6 +109,29 @@ int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t
     (void)can_read;
     (void)can_write;
     return 0;
+}
+
+/* ss_class.c (the class table, in the suite "class") needs the ASCII case folding of ss_env.c and the last error of ss_imports.c. */
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
 }
 
 void ss_imp_CoTaskMemAlloc(void)
@@ -1009,6 +1035,74 @@ static void test_webview2_host_object(void)
     CHECK(ss_oleaut_bstr_live() == 0u);
 }
 
+/* ---- GetClassLongPtrW reads the WNDCLASSW that RegisterClassW kept (Issue #1791) ---- */
+static uint16_t class_name_a[] = { 'S', 'S', 'A', 0 };
+static uint16_t class_name_b[] = { 'S', 'S', 'B', 0 };
+
+static uint16_t register_class(const uint16_t *name, uint32_t style, uint64_t proc, int32_t cb_cls, int32_t cb_wnd,
+                               uint64_t hicon, uint64_t hcursor, uint64_t hbr, uint64_t menu)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint64_t hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 16, &cb_cls, 4);
+    memcpy(wc + 20, &cb_wnd, 4);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 32, &hicon, 8);
+    memcpy(wc + 40, &hcursor, 8);
+    memcpy(wc + 48, &hbr, 8);
+    memcpy(wc + 56, &menu, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+    return (uint16_t)R[0];
+}
+
+static void check_getlong(uint16_t atom, int32_t index, uint64_t want)
+{
+    uint64_t v = 0;
+
+    CHECK(ss_class_getlong_of("GetClassLongPtrW", atom, index, &v) == 1);
+    CHECK(v == want);
+}
+
+static void test_getclasslongptrw(void)
+{
+    uint16_t a = register_class(class_name_a, 0x0003u, 0x401000u, 8, 12, 0x7FDA0010u, 0x7FCA0020u, 0x6u, 0x402000u);
+    uint16_t b = register_class(class_name_b, 0x0008u, 0x403000u, 0, 40, 0x7FDA0099u, 0x7FCA0098u, 0x5u, 0x404000u);
+    uint64_t v = 0;
+
+    CHECK(a != b);
+    check_getlong(a, SS_GCL_STYLE, 0x0003u);
+    check_getlong(a, SS_GCLP_WNDPROC, 0x401000u);
+    check_getlong(a, SS_GCL_CBCLSEXTRA, 8u);
+    check_getlong(a, SS_GCL_CBWNDEXTRA, 12u);
+    check_getlong(a, SS_GCLP_HMODULE, SS_EXE_HANDLE);
+    check_getlong(a, SS_GCLP_HICON, 0x7FDA0010u);
+    check_getlong(a, SS_GCLP_HCURSOR, 0x7FCA0020u);
+    check_getlong(a, SS_GCLP_HBRBACKGROUND, 0x6u);
+    check_getlong(a, SS_GCLP_MENUNAME, 0x402000u);
+
+    check_getlong(b, SS_GCL_STYLE, 0x0008u);
+    check_getlong(b, SS_GCLP_WNDPROC, 0x403000u);
+    check_getlong(b, SS_GCL_CBCLSEXTRA, 0u);
+    check_getlong(b, SS_GCL_CBWNDEXTRA, 40u);
+    check_getlong(b, SS_GCLP_HMODULE, SS_EXE_HANDLE);
+    check_getlong(b, SS_GCLP_HICON, 0x7FDA0099u);
+    check_getlong(b, SS_GCLP_HCURSOR, 0x7FCA0098u);
+    check_getlong(b, SS_GCLP_HBRBACKGROUND, 0x5u);
+    check_getlong(b, SS_GCLP_MENUNAME, 0x404000u);
+
+    CHECK(ss_class_getlong_of("GetClassLongPtrW", a, -4, &v) == 0);
+    CHECK(ss_class_getlong_of("GetClassLongPtrW", a, -32, &v) == 0);
+    CHECK(ss_class_getlong_of("GetClassLongPtrW", a, 0, &v) == 0);
+    CHECK(v == 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "all";
@@ -1020,6 +1114,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(suite, "webview2") == 0 || strcmp(suite, "all") == 0) {
         test_webview2_host_object();
+    }
+    if (strcmp(suite, "class") == 0 || strcmp(suite, "all") == 0) {
+        test_getclasslongptrw();
     }
     return 0;
 }
@@ -1570,6 +1667,7 @@ fn run_c_runtime_suite(suite: &str) {
         .arg(runtime_dir.join("ss_oleaut.c"))
         .arg(runtime_dir.join("ss_wic.c"))
         .arg(runtime_dir.join("ss_webview2.c"))
+        .arg(runtime_dir.join("ss_class.c"))
         .arg("-lm")
         .arg("-o")
         .arg(&bin_path)
@@ -1614,6 +1712,11 @@ fn ole_load_picture_and_ipicture_render() {
 #[test]
 fn webview2_host_object_dispatch_and_isolation() {
     run_c_runtime_suite("webview2");
+}
+
+#[test]
+fn getclasslongptrw_reads_the_registered_wndclassw() {
+    run_c_runtime_suite("class");
 }
 
 fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {

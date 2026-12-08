@@ -57,8 +57,9 @@ int ss_class_lookup(const char *api, uint64_t name, uint64_t hinst, uint16_t *at
  * *prev = the previous hIcon, the class `atom` has `value` as its hIcon from now on (GetClassInfoW reports it). An atom that is not in the table stops by name. */
 #define SS_CLASS_WC_OFF_HICON 32
 void ss_class_set_hicon(const char *api, uint16_t atom, uint64_t value, uint64_t *prev);
-/* Issue #1538 (GetClassLongPtrW, GCLP_HICON): *out = the hIcon of the class `atom` (the value ss_class_set_hicon replaces). */
-void ss_class_get_hicon(const char *api, uint16_t atom, uint64_t *out);
+/* Issue #1791 (GetClassLongPtrW, the read side of decision 0119): the WNDCLASSW member that nIndex names (the nine values of ss_win.h, Learn
+ * GetClassLongPtr) of the class `atom`: 1 and *out. 0 when nIndex is not one of the nine (no state moves). An atom that is not in the table stops by name. */
+int ss_class_getlong_of(const char *api, uint16_t atom, int32_t index, uint64_t *out);
 
 /* Decision 0123 (PROVISIONAL): the name of the class that has `atom` (ss_win.c: FindWindowW compares class names): 1 and the name units when the atom is in the table, 0 otherwise. No state moves.
  * user32!UnregisterClassW: BOOL f(LPCWSTR lpClassName rcx, HINSTANCE hInstance rdx). Learn UnregisterClassW: nonzero on success; zero "If the class could not be found or if a window still exists that was created with

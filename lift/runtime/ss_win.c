@@ -1319,14 +1319,12 @@ void ss_imp_SetClassLongPtrW(void)
 
 /* user32!GetClassLongPtrW: ULONG_PTR f(HWND hWnd rcx, int nIndex rdx). Learn: "If the function fails, the return value is zero"; the requested
  * value on success. The same window rule as SetClassLongPtrW above (a choice without a source: an hWnd that is not a live window of this table
- * answers 0 and ERROR_INVALID_WINDOW_HANDLE 1400). A live window: nIndex GCLP_HICON (-14) answers the hIcon of its class (ss_class.c, Issue #1538);
- * nIndex GCL_STYLE (-26) answers the style of its class, the `style` member of the WNDCLASSW that registered it (ss_class_style_of, decision 0125),
- * zero-extended (Issue #1792); every other index stops by name. */
+ * answers 0 and ERROR_INVALID_WINDOW_HANDLE 1400). A live window: the member of its class that nIndex names answers (Issue #1791: the nine values
+ * of ss_win.h, read from the WNDCLASSW that RegisterClassW kept, ss_class.c; GCL_STYLE (-26, Issue #1792) is one of them); any other nIndex stops by name. */
 void ss_imp_GetClassLongPtrW(void)
 {
     static const char api[] = "GetClassLongPtrW";
-    uint64_t h = R[1], hicon = 0;
-    uint32_t style = 0;
+    uint64_t h = R[1], value = 0;
     int32_t index = (int32_t)(uint32_t)R[2];
     int64_t i;
     char why[160];
@@ -1337,17 +1335,11 @@ void ss_imp_GetClassLongPtrW(void)
         invalid_window();
         return;
     }
-    if (index == SS_GCL_STYLE) {
-        if (!ss_class_style_of(tab[i].atom, &style)) ss_stop(api, "the class of the window is not in the class table");
-        R[0] = style;
-        return;
-    }
-    if (index != SS_GCLP_HICON) {
-        snprintf(why, sizeof why, "nIndex %d is not GCLP_HICON (-14) or GCL_STYLE (-26): the other class values are not modelled (Issues #1538, #1792)", (int)index);
+    if (!ss_class_getlong_of(api, tab[i].atom, index, &value)) {
+        snprintf(why, sizeof why, "nIndex %d is not a class value of the table (GCL_MENUNAME -8 .. GCL_STYLE -26): not answered (Issue #1791)", (int)index);
         ss_stop(api, why);
     }
-    ss_class_get_hicon(api, tab[i].atom, &hicon);
-    R[0] = hicon;
+    R[0] = value;
 }
 
 /* The six items of a fresh window menu, in the order of the bits of win.menu_items (decision 0119, wall 16). */

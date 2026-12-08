@@ -130,8 +130,16 @@ void ss_imp_DefWindowProcW(void);
  * of WM_SETICON, say nothing about a NULL or invalid hWnd; System Error Codes lists 1400 "Invalid window handle." without naming an API). */
 #define SS_ERROR_INVALID_WINDOW_HANDLE 1400u
 #define SS_GCLP_HICON (-14)   /* Learn SetClassLongPtrW: GCLP_HICON -14 "Replaces a handle to the icon associated with the class" */
-#define SS_GCL_STYLE (-26)    /* Learn GetClassLongPtrW: GCL_STYLE -26 "Retrieves the window-class style bits" */
-void ss_imp_GetClassLongPtrW(void);   /* Issue #1538: GCLP_HICON; Issue #1792: GCL_STYLE (ss_win.c) */
+/* Issue #1791: the other nIndex values that GetClassLongPtrW answers from the class table (Learn GetClassLongPtr; the members are in ss_class.c). */
+#define SS_GCLP_MENUNAME      (-8)
+#define SS_GCLP_HBRBACKGROUND (-10)
+#define SS_GCLP_HCURSOR       (-12)
+#define SS_GCLP_HMODULE       (-16)
+#define SS_GCLP_WNDPROC       (-24)
+#define SS_GCL_CBWNDEXTRA     (-18)
+#define SS_GCL_CBCLSEXTRA     (-20)
+#define SS_GCL_STYLE          (-26)   /* Learn GetClassLongPtrW: GCL_STYLE -26 "Retrieves the window-class style bits" (Issue #1792) */
+void ss_imp_GetClassLongPtrW(void);   /* Issue #1538, #1791: the nine nIndex values of the class table (ss_win.c) */
 void ss_imp_SendMessageW(void);
 void ss_imp_SendMessageA(void);
 void ss_imp_SetClassLongPtrW(void);
