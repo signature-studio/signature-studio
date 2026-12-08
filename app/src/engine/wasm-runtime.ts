@@ -427,7 +427,7 @@ export class WasmRuntime {
       env.memory = mem;
     }
     installHostFiles(this.imports, this.opts.hostFiles);
-    installXmod(this.imports, module, this.opts.xmod);
+    installXmod(this.imports, modImports, this.opts.xmod);
     const instance = await WebAssembly.instantiate(module, this.imports);
     const ex = instance.exports as Record<string, unknown>;
     const mem = this.memory ?? (ex.memory instanceof WebAssembly.Memory ? ex.memory : null);

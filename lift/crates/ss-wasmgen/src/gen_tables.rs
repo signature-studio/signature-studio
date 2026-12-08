@@ -397,11 +397,11 @@ fn run(argv: &[String]) -> Result<(), String> {
     s += "    return 0;\n}\n\n";
     s += "__attribute__((import_module(\"dfle\"), import_name(\"direct_seh_body_fle\")))\nextern int direct_seh_body_fle(uint32_t va);\n";
     s += "int ss_direct_seh_body(uint32_t va) { return direct_seh_body_fle(va); }\n\n";
-    s += "extern int ss_xmod_dispatch_imp(uint32_t va, int count_progress);\n";
+    s += "__attribute__((import_module(\"xmod\"), import_name(\"ss_xmod_route\")))\nextern int ss_xmod_route(uint32_t va, int count_progress);\n";
     if let Some(lo) = xmod_min {
-        s += &format!("int ss_xmod_dispatch(uint32_t va, int count_progress) {{ if (va < UINT32_C({lo:#x})) return 0; return ss_xmod_dispatch_imp(va, count_progress); }}\n");
+        s += &format!("int ss_xmod_dispatch(uint32_t va, int count_progress) {{ if (va < UINT32_C({lo:#x})) return 0; return ss_xmod_route(va, count_progress); }}\n");
     } else {
-        s += "int ss_xmod_dispatch(uint32_t va, int count_progress) { return ss_xmod_dispatch_imp(va, count_progress); }\n";
+        s += "int ss_xmod_dispatch(uint32_t va, int count_progress) { return ss_xmod_route(va, count_progress); }\n";
     }
 
     fs::write(format!("{out}/common.c"), &s).map_err(|e| format!("{out}/common.c: {e}"))?;
