@@ -6,7 +6,7 @@ import { closeNew, GDPR, MAIN_FORM, newWindows, openLids, openMenu, picture, pix
 import { noThanks, sleep, waitStable, WELCOME } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
 import { decodePngRgba } from './perceptual.mjs';
-import { changedCount, noteSelectionDiff, regionHash } from './picture.mjs';
+import { changedCount, clipRect, noteSelectionDiff, regionHash } from './picture.mjs';
 import { ensureChannelRack, ensurePianoRoll, ensurePlaylist, findWin, isPianoRoll, pianoRollCentre, shiftKey, waitFor, wheelAt } from './input.mjs';
 
 export const RACK = 'TStepSeqForm';
@@ -17,7 +17,7 @@ export const SETTINGS = 'TMIDIForm';
 export const PLUGIN_LIST = 'TPlugListForm';
 
 /** the keys, as Guest.key takes them (code, key, Windows virtual key) */
-export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowUp: ['ArrowUp', 'ArrowUp', 38], ArrowDown: ['ArrowDown', 'ArrowDown', 40] };
+export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowUp: ['ArrowUp', 'ArrowUp', 38], ArrowDown: ['ArrowDown', 'ArrowDown', 40], Delete: ['Delete', 'Delete', 46] };
 
 const rect = (x, y, w, h) => ({ x, y, w, h });
 export { rect };
@@ -867,6 +867,271 @@ export async function playlistMenu(guest) {
   const { pops } = await newWindows(guest, base);
   const left = await closeNew(guest, base);
   return done(pops.length >= 1 && left.length === 0, { drops: pops.length, pop: pops[0] ? { w: pops[0].w, h: pops[0].h } : null }, [`playlist right-click: ${pops.length} drop-down(s)`]);
+}
+
+// ---- the Playlist's tools, clips, track names, zoom, snap, marker and range (Issue #1663) ------------------------------------------------
+// The places are guest px at DPR 1, scaled by the caption's height (playlistScale). The tool buttons are in the Playlist's caption (Draw 66, Delete 113 and
+// Select 192 px from its left); a bar is 60 px wide from x 282 and a track 48 px high from y 78, a cell is 56 x 44 of that box. A scenario empties the cells it
+// uses before it starts and after it ends (clearCells), so the scenarios that share the Playlist's page do not depend on the order they run in.
+const PL_TOOL = { draw: 66, erase: 113, select: 192 };
+const PL_MIN_PX = 200;
+const centre = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+
+/** the Playlist (shown by F5 when it is not): its rectangle, its scale and the places of its parts */
+async function playlistFrame(guest) {
+  const w = await ensurePlaylist(guest);
+  if (!w?.rect) throw new Error('the Playlist (TEventEditForm) is not shown after F5');
+  const cap = controlRect(await windowTable(guest), w.lid, 'TNewCaption');
+  const s = cap.h / CAPTION_H1;
+  const pl = w.rect;
+  return {
+    s,
+    pl,
+    title: place(cap, 0.4, 0.5),
+    tool: (off) => ({ x: cap.x + off * s, y: cap.y + 12 * s }),
+    icon: (off) => rect(cap.x + (off - 10) * s, cap.y, 20 * s, cap.h),
+    cell: (t, b) => ({ x: pl.x + (300 + 60 * b) * s, y: pl.y + (100 + 48 * t) * s }),
+    cellBox: (t, b) => rect(pl.x + (282 + 60 * b) * s, pl.y + (78 + 48 * t) * s, 56 * s, 44 * s),
+    ruler: (b) => rect(pl.x + (276 + 60 * b) * s, pl.y + 40 * s, 48 * s, 18 * s),
+    rulerStrip: rect(pl.x + 276 * s, pl.y + 40 * s, 1200 * s, 18 * s),
+    grid: rect(pl.x + 280 * s, pl.y + 60 * s, 1200 * s, 520 * s),
+  };
+}
+
+/** the Playlist's picture with the pointer on its caption (a hovered cell draws differently; the caption is not in the grid) */
+async function parked(guest, f) {
+  await moveTo(guest, f.title);
+  await sleep(300);
+  return picture(guest);
+}
+
+/** a caption button is pressed; true when its icon's picture changes, that is the tool was another one before */
+async function chooseTool(guest, f, off) {
+  const before = await parked(guest, f);
+  await clickAt(guest, f.tool(off));
+  await sleep(500);
+  const after = await parked(guest, f);
+  return changedCount(before, after, f.icon(off)) > 0;
+}
+
+/** a click on a cell (track t, bar b) with the tool in use: the Draw tool places a clip there */
+async function clickCell(guest, f, t, b) {
+  await clickAt(guest, f.cell(t, b));
+  await sleep(700);
+}
+
+/** the cells are emptied with the Delete tool, then the Draw tool is chosen again: the state the scenarios start from and leave */
+async function clearCells(guest, f, cells) {
+  await chooseTool(guest, f, PL_TOOL.erase);
+  for (const [t, b] of cells) {
+    await clickAt(guest, centre(f.cellBox(t, b)));
+    await sleep(500);
+  }
+  await chooseTool(guest, f, PL_TOOL.draw);
+}
+
+/** a marquee with the Select tool: from the empty cell before the clip (track t, bar b) to the cell after it; the clip is selected */
+async function marqueeOver(guest, f, t, b) {
+  const box = f.cellBox(t, b);
+  await guest.drag({ x: box.x - 30 * f.s, y: box.y - 20 * f.s }, { x: box.x + box.w + 10 * f.s, y: box.y + box.h + 6 * f.s }, 12);
+  await sleep(700);
+}
+
+/** Ctrl + wheel notches over a guest point: Control goes down first (the engine reads the Control state from its own key messages) */
+async function ctrlWheel(guest, p, notches, deltaY) {
+  const c = await guest.pointAt(p.x, p.y);
+  await guest.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 2 });
+  try {
+    for (let i = 0; i < notches; i++) {
+      await guest.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: c.x, y: c.y, deltaX: 0, deltaY, modifiers: 2, pointerType: 'mouse' });
+      await sleep(300);
+    }
+  } finally {
+    await guest.send('Input.dispatchKeyEvent', { type: 'keyUp', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 0 });
+    await sleep(300);
+  }
+}
+
+/** the pixels of a rectangle that differ from its corner pixel by more than a little (the ink of a name against its background) */
+function inkCount(pic, r) {
+  const c = clipRect(pic, r);
+  if (c === null) return 0;
+  const [x0, y0, x1, y1] = c;
+  const base = y0 * pic.stride + 4 * x0;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * pic.stride + 4 * x;
+      if (Math.abs(pic.bytes[i] - pic.bytes[base]) + Math.abs(pic.bytes[i + 1] - pic.bytes[base + 1]) + Math.abs(pic.bytes[i + 2] - pic.bytes[base + 2]) > 60) n++;
+    }
+  }
+  return n;
+}
+
+/** Erase tool: a click with the Delete tool (the ⊘ in the caption) removes the clip that the Draw tool placed in the cell */
+export async function playlistToolErase(guest) {
+  const f = await playlistFrame(guest);
+  const cell = f.cellBox(4, 3);
+  try {
+    await clearCells(guest, f, [[4, 3]]);
+    const before = await parked(guest, f);
+    await clickCell(guest, f, 4, 3);
+    const placed = await parked(guest, f);
+    const chosen = await chooseTool(guest, f, PL_TOOL.erase);
+    await clickAt(guest, f.cell(4, 3));
+    await sleep(700);
+    const erased = await parked(guest, f);
+    const drawn = changedCount(before, placed, cell), removed = changedCount(placed, erased, cell), residue = changedCount(before, erased, cell);
+    const ok = chosen && drawn >= PL_MIN_PX && removed >= PL_MIN_PX && residue < drawn / 2;
+    return done(ok, { chosen, drawn, removed, residue }, [`erase tool (chosen ${chosen}) on track 5 bar 4: clip drawn ${drawn} px, removed ${removed} px, left ${residue} px`]);
+  } finally {
+    await clearCells(guest, f, [[4, 3]]);
+  }
+}
+
+/** Clip move: a clip placed on track 5 bar 4 is dragged by its middle to bar 8 (the Draw tool moves a clip under the pointer): the old cell is emptied and the new cell is filled */
+export async function playlistClipMove(guest) {
+  const f = await playlistFrame(guest);
+  try {
+    await clearCells(guest, f, [[4, 3], [4, 7]]);
+    const before = await parked(guest, f);
+    await clickCell(guest, f, 4, 3);
+    const placed = await parked(guest, f);
+    await guest.drag(centre(f.cellBox(4, 3)), centre(f.cellBox(4, 7)), 12);
+    await sleep(700);
+    const moved = await parked(guest, f);
+    const left = changedCount(placed, moved, f.cellBox(4, 3)), arrived = changedCount(before, moved, f.cellBox(4, 7));
+    const ok = left >= PL_MIN_PX && arrived >= PL_MIN_PX;
+    return done(ok, { left, arrived }, [`clip dragged from bar 4 to bar 8: old cell changed ${left} px, new cell ${arrived} px`]);
+  } finally {
+    await clearCells(guest, f, [[4, 3], [4, 7]]);
+  }
+}
+
+/** Clip delete: a clip selected by the Select tool's marquee is removed by the Delete key; the clip's cell is read before, after the placing and after the key */
+export async function playlistClipDelete(guest) {
+  const f = await playlistFrame(guest);
+  const cell = f.cellBox(1, 1);
+  try {
+    await clearCells(guest, f, [[1, 1]]);
+    const before = await parked(guest, f);
+    await clickCell(guest, f, 1, 1);
+    const placed = await parked(guest, f);
+    await chooseTool(guest, f, PL_TOOL.select);
+    await marqueeOver(guest, f, 1, 1);
+    const selected = await parked(guest, f);
+    await guest.key(...KEYS.Delete);
+    await sleep(700);
+    const removed = await parked(guest, f);
+    const drawn = changedCount(before, placed, cell), chosen = changedCount(placed, selected, cell);
+    const gone = changedCount(selected, removed, cell), residue = changedCount(before, removed, cell);
+    const ok = drawn >= PL_MIN_PX && chosen >= 50 && gone >= PL_MIN_PX && residue < drawn / 2;
+    return done(ok, { drawn, chosen, gone, residue }, [`clip drawn ${drawn} px, selected by the marquee ${chosen} px, Delete removed ${gone} px, left ${residue} px`]);
+  } finally {
+    await clearCells(guest, f, [[1, 1]]);
+  }
+}
+
+/**
+ * Track name: a click on a track's name moves the track's marker (a frame at the grid's left edge) to that track's row. Track 2 is clicked first, so that the
+ * click on track 4 moves the frame from row 2 to row 4; the name is read as ink on its background.
+ */
+export async function playlistTrack(guest) {
+  const f = await playlistFrame(guest);
+  const name = (t) => ({ x: f.pl.x + 187 * f.s, y: f.pl.y + (77 + 48 * t) * f.s });
+  const frame = (t) => rect(f.pl.x + 266 * f.s, f.pl.y + (68 + 48 * t) * f.s, 14 * f.s, 40 * f.s);
+  const label = (t) => rect(f.pl.x + 166 * f.s, f.pl.y + (66 + 48 * t) * f.s, 52 * f.s, 22 * f.s);
+  await clickAt(guest, name(1));
+  await sleep(600);
+  const before = await parked(guest, f);
+  await clickAt(guest, name(3));
+  await sleep(600);
+  const after = await parked(guest, f);
+  const arrived = changedCount(before, after, frame(3)), left = changedCount(before, after, frame(1));
+  const ink = inkCount(after, label(3));
+  const ok = arrived >= 20 && left >= 20 && ink >= 20;
+  return done(ok, { arrived, left, ink }, [`track 4 name clicked: the frame moved to track 4 (${arrived} px) and off track 2 (${left} px); name ink ${ink} px`]);
+}
+
+/**
+ * Zoom: Ctrl + wheel (2 notches) over the grid changes the bars' width, so the ruler's and the grid's pictures change. The wheel does not take the zoom back (a
+ * Ctrl + wheel down after a zoom in changes nothing), so the zoom stays for the rest of the page. ID order runs the Playlist scenarios that place clips by their bars before this one.
+ */
+export async function playlistZoom(guest) {
+  const f = await playlistFrame(guest);
+  const before = await parked(guest, f);
+  await ctrlWheel(guest, f.cell(8, 10), 2, -120);
+  const zoomed = await parked(guest, f);
+  const ruler = changedCount(before, zoomed, f.rulerStrip), grid = changedCount(before, zoomed, f.grid);
+  const ok = ruler >= PL_MIN_PX && grid >= PL_MIN_PX;
+  return done(ok, { ruler, grid }, [`Ctrl + wheel (2 notches) over the grid: the ruler changed ${ruler} px, the grid ${grid} px`]);
+}
+
+/** Snap: the snap drop-down (Line) in the main form's toolbar is opened and the item below is chosen: its label changes; the first item is chosen again */
+export async function playlistSnap(guest) {
+  const main = (await windowTable(guest)).top.find((w) => w.cls === MAIN_FORM);
+  if (!main) throw new Error('the main form (TFruityLoopsMainForm) is not in the table');
+  const box = rect(main.x + 555, main.y + 50, 62, 22);
+  const park = async () => {
+    await moveTo(guest, { x: box.x - 300, y: box.y + box.h / 2 });
+    await sleep(300);
+    return picture(guest);
+  };
+  const choose = async (key) => {
+    await clickAt(guest, centre(box));
+    await sleep(700);
+    await guest.key(...KEYS[key]);
+    await sleep(250);
+    await guest.key('Enter', 'Enter', 13);
+    await sleep(700);
+  };
+  // the box takes the focus by the click and its list is closed again, so the first picture has the same focus as the ones after a choice
+  await clickAt(guest, centre(box));
+  await sleep(700);
+  await guest.escape();
+  await sleep(700);
+  const before = await park();
+  await choose('ArrowDown');
+  const moved = await park();
+  const changed = changedCount(before, moved, box);
+  await choose('ArrowUp');
+  const back = changedCount(before, await park(), box);
+  const ok = changed >= 20 && back < 20;
+  return done(ok, { changed, back }, [`snap: the label changed ${changed} px on the item below; back to the first item ${back < 20}`]);
+}
+
+/** Marker: a click on the ruler at bar 6: the ruler's picture changes at that bar (the changed pixels of the ruler strip) */
+export async function playlistMarker(guest) {
+  const f = await playlistFrame(guest);
+  const box = f.ruler(5);
+  const p = { x: f.pl.x + 600 * f.s, y: f.pl.y + 49 * f.s };
+  const before = await parked(guest, f);
+  await clickAt(guest, p);
+  await sleep(700);
+  const after = await parked(guest, f);
+  const flag = changedCount(before, after, box);
+  const ok = flag >= 20;
+  return done(ok, { flag }, [`ruler click at bar 6: the ruler's picture changed ${flag} px`]);
+}
+
+/** Range selection: a marquee over a clip selects it (the clip's picture changes to the selected colour); the clip is removed afterwards */
+export async function playlistRange(guest) {
+  const f = await playlistFrame(guest);
+  const cell = f.cellBox(1, 1);
+  try {
+    await clearCells(guest, f, [[1, 1]]);
+    const before = await parked(guest, f);
+    await clickCell(guest, f, 1, 1);
+    const placed = await parked(guest, f);
+    await chooseTool(guest, f, PL_TOOL.select);
+    await marqueeOver(guest, f, 1, 1);
+    const selected = await parked(guest, f);
+    const drawn = changedCount(before, placed, cell), chosen = changedCount(placed, selected, cell);
+    const ok = drawn >= PL_MIN_PX && chosen >= 50;
+    return done(ok, { drawn, chosen }, [`clip drawn ${drawn} px; the marquee over it changed ${chosen} px of its cell`]);
+  } finally {
+    await clearCells(guest, f, [[1, 1]]);
+  }
 }
 
 /** the TEdgeBrowser child under the Browser is shown (the web content of the Browser panel) */

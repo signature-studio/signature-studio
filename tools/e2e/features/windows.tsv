@@ -11,15 +11,15 @@ windows/step/toggle	step	Step sequencer: a step is pressed on and off	the row's 
 windows/step/open	step	Step sequencer: open the window	the Channel rack is shown in the window table	scenarios/windows/step-open.mjs
 windows/playlist/tool-select	playlist	Playlist tool: select	the select tool is chosen and the grid changes with a drag	scenarios/windows/playlist-tool-select.mjs
 windows/playlist/tool-draw	playlist	Playlist tool: draw	a click places a clip	scenarios/windows/playlist-tool-draw.mjs
-windows/playlist/tool-erase	playlist	Playlist tool: erase	a click removes a clip	not covered: the erase tool is not chosen
+windows/playlist/tool-erase	playlist	Playlist tool: erase	a click removes a clip	the Delete tool (the caption's ⊘) is chosen and a click on a clip the Draw tool placed removes it: the cell before, after the placing and after the click (scenarios/windows/playlist-tool-erase.mjs)
 windows/playlist/clip-place	playlist	Playlist clip: place (a click on the grid)	the grid's picture changes	click a cell of the grid (track and bar offsets from the table's rectangle)
-windows/playlist/clip-move	playlist	Playlist clip: move	the clip moves by the drag	not covered: the clip's drag is not measured
-windows/playlist/clip-delete	playlist	Playlist clip: delete	the clip is gone from the grid	not covered: the delete is not measured
-windows/playlist/track	playlist	Playlist track	a track's row is shown and its name is in the picture	not covered: the track rows' names are not read
-windows/playlist/zoom	playlist	Playlist: zoom (Ctrl + wheel)	the ruler's picture changes	not covered: the Ctrl + wheel does not change the grid's picture at the places measured
-windows/playlist/snap	playlist	Playlist: snap	the snap value changes	not covered: the snap's place is not identified
-windows/playlist/marker	playlist	Playlist: marker	a marker is placed on the ruler	not covered: the marker's place is not identified
-windows/playlist/range	playlist	Playlist: range selection	a range is selected (the picture changes)	not covered: the range drag is not measured
+windows/playlist/clip-move	playlist	Playlist clip: move	the clip moves by the drag	a clip placed on track 5 bar 4 is dragged by its middle to bar 8 (the Draw tool): the old cell is emptied and the new cell is filled (scenarios/windows/playlist-clip-move.mjs)
+windows/playlist/clip-delete	playlist	Playlist clip: delete	the clip is gone from the grid	a clip selected by the Select tool's marquee, then the Delete key: the clip's cell is read before, after the placing, after the selection and after the key (scenarios/windows/playlist-clip-delete.mjs)
+windows/playlist/track	playlist	Playlist track	a track's row is shown and its name is in the picture	a click on track 4's name moves the track's frame (at the grid's left edge) from track 2 to track 4; the name is read as ink (scenarios/windows/playlist-track.mjs)
+windows/playlist/zoom	playlist	Playlist: zoom (Ctrl + wheel)	the ruler's picture changes	Ctrl + wheel (2 notches, Control held down first) over the grid: the ruler's and the grid's pictures change; the zoom is not taken back (the wheel down does nothing after it), so this is the last Playlist scenario in ID order (scenarios/windows/playlist-zoom.mjs)
+windows/playlist/snap	playlist	Playlist: snap	the snap value changes	the snap drop-down (Line, in the main toolbar) is opened and ArrowDown and Enter choose the item below: the label's picture changes; ArrowUp and Enter put it back (scenarios/windows/playlist-snap.mjs)
+windows/playlist/marker	playlist	Playlist: marker	a marker is placed on the ruler	a click on the ruler at bar 6: the ruler's picture changes (scenarios/windows/playlist-marker.mjs)
+windows/playlist/range	playlist	Playlist: range selection	a range is selected (the picture changes)	a marquee (the Select tool) over a clip selects it: the clip's cell picture changes (scenarios/windows/playlist-range.mjs)
 windows/playlist/menu	playlist	Playlist: right-click menu	a drop-down opens on the grid	right-click the grid; count the new drop-downs
 windows/piano/open	piano	Piano roll: open (F7)	the Piano roll (a child of the main form, caption "Piano roll") is in the table	F7 with channel 1 selected; the child is read from the table
 windows/piano/close	piano	Piano roll: close	the Piano roll is gone from the table	Escape; the child is read from the table
