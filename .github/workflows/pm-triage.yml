@@ -1,7 +1,7 @@
-# Event-Driven PM Issue-Filing & Prerequisite Decomposition Workflow (zero schedule/dispatch/call/workflow_run)
-# - Triggered on issues:closed, unlinked merged pull_request:closed, or non-halting decompose-request issue_comment (L-115/L-117).
+# Event-Driven PM Backlog Repair, Issue-Filing & Prerequisite Decomposition Workflow (zero schedule/dispatch/call/workflow_run)
+# - Triggered on issues:closed, unlinked merged pull_request:closed, or non-halting decompose-request issue_comment (L-115/L-117/L-121).
 # - Privilege-separated: untrusted `pm-plan` job runs sandboxed read-only OpenCode with ZERO GH_TOKEN / GH_APP_* secrets;
-#   isolated `pm-apply` job re-validates caps/schema/paths and files Task issues into Project #3 via App token.
+#   isolated `pm-apply` job re-validates caps/schema/paths and applies unblocks, sequential, pre-checked splits, and new Task issues into Project #3 via App token.
 name: pm-triage
 on:
   issues:
@@ -70,8 +70,8 @@ jobs:
             trigger_pr=$(jq -c --argjson c "$closing" '{number:.pull_request.number,headRef:(.pull_request.head.ref//""),body:(.pull_request.body//""),closingIssuesCount:$c}' "$GITHUB_EVENT_PATH")
           fi
           node tools/harness-v2/pm-triage.mjs collect-open "$GH_REPO" > "$RUNNER_TEMP/open-issues.json"
-          gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title body createdAt closedAt stateReason}}}}' -F o="${GH_REPO%%/*}" -F n="${GH_REPO#*/}" --jq '[.data.repository.issues.nodes[]|{number,title,body,created_at:.createdAt,closed_at:(.closedAt//""),stateReason:((.stateReason//"")|ascii_upcase|if .=="" then null else . end)}]' > "$RUNNER_TEMP/closed-issues.json"
-          gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/open-prs.json"
+          node tools/harness-v2/pm-triage.mjs collect-closed "$GH_REPO" > "$RUNNER_TEMP/closed-issues.json"
+          node tools/harness-v2/pm-triage.mjs collect-open-prs "$GH_REPO" > "$RUNNER_TEMP/open-prs.json"
           git log --first-parent -n 40 --pretty=format:'%h %cs %s' > "$RUNNER_TEMP/recent-commits.txt" || : > "$RUNNER_TEMP/recent-commits.txt"
           jq -n --arg trigger "$trigger" --argjson triggerPr "$trigger_pr" --argjson decomposeTarget "$decompose" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" --rawfile recentCommits "$RUNNER_TEMP/recent-commits.txt" \
             '{trigger: $trigger, triggerPr: $triggerPr, decomposeTarget: $decomposeTarget, openIssues: $open[0], closedIssues: $closed[0], openPrs: $prs[0], recentMainCommits: $recentCommits}' > "$RUNNER_TEMP/pm-out/snapshot.json"
@@ -107,9 +107,9 @@ jobs:
           [ "$ALLOW" = "true" ] || { echo "has_actions=false" >> "$GITHUB_OUTPUT"; exit 0; }
           node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json"
           bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json"
-          jq -c '{action,reason,count:(.issues|length),titles:[.issues[].title],skipped:(.skipped//[])}' "$RUNNER_TEMP/pm-out/plan.json"
-          action=$(jq -r .action "$RUNNER_TEMP/pm-out/plan.json"); count=$(jq -r '.issues | length' "$RUNNER_TEMP/pm-out/plan.json")
-          [ "$action" = "create" ] && [ "$count" -gt 0 ] && echo "has_actions=true" >> "$GITHUB_OUTPUT" || echo "has_actions=false" >> "$GITHUB_OUTPUT"
+          jq -c '{action,reason,issues:((.issues//[])|length),unblocks:((.unblocks//[])|length),splits:((.splits//[])|length),titles:[(.issues//[])[].title,((.splits//[])[].replacements//[])[].title],skipped:(.skipped//[])}' "$RUNNER_TEMP/pm-out/plan.json"
+          has_act=$(jq -r '(.action == "apply") and (((.issues|length) + (.unblocks|length) + (.splits|length)) > 0)' "$RUNNER_TEMP/pm-out/plan.json")
+          echo "has_actions=$has_act" >> "$GITHUB_OUTPUT"
       - if: steps.validate.outputs.has_actions == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -125,7 +125,7 @@ jobs:
       group: pm-apply-singleton
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
