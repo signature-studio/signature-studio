@@ -1827,7 +1827,7 @@ mod tests {
         out
     }
 
-    /// The second wave (Issue #1379, tools/plugin-layout/wave2-plugins.mjs): 159 DLLs of the plan, with the first wave's Balance, Filter and Sytrus (lift/plugins). Their file names are
+    /// The second wave (Issue #1379, tools/plugin-layout/wave2-plugins.mjs): 158 DLLs of the plan, with the first wave's Balance, Filter and Sytrus (lift/plugins). Their file names are
     /// not unique, and their keys are. With SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) they fit the image area: each base is 64 KiB
     /// aligned, after the one before it by that one's size, from Balance's base (0xC1D0000, after oggio's end 0xC1CF000) to below GLOBAL_BASE.
     /// The wave's folders may be in lift/plugins already (Issue #1479): the test runs on a copy that has them, on a copy that has Patcher's
@@ -1847,9 +1847,9 @@ mod tests {
             .expect("node")
             .success());
         let wave = read_rows_from(&table).unwrap();
-        assert_eq!(wave.len(), 159);
+        assert_eq!(wave.len(), 158);
         assert_eq!(wave.iter().filter(|d| d.main).count(), 131);
-        assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 602_251_576);
+        assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 602_206_520);
         let state = format!("{root}/state");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -1860,8 +1860,8 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.plugin == "ilsvg");
-        let want_dlls = 166 + usize::from(has_ilsvg);
-        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, Fruity Delay 3, optional ILSvg) and the wave's 159 rows");
+        let want_dlls = 165 + usize::from(has_ilsvg);
+        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, Fruity Delay 3, optional ILSvg) and the wave's 158 rows");
         let patched = format!("{root}/patched");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -1906,7 +1906,7 @@ mod tests {
                 })
                 .map(|d| align_up(image_of(d), ALIGN))
                 .sum();
-            assert_eq!(wave_total, 748_158_976 + 524_288 + 720_896, "the wave's 748,158,976 B, Reverb's 516,096 B (aligned: 524,288) and LAMEenc's 671,744 B (aligned: 720,896) of SizeOfImage");
+            assert_eq!(wave_total, 748_027_904 + 524_288 + 720_896, "the wave's 748,027,904 B, Reverb's 516,096 B (aligned: 524,288) and LAMEenc's 671,744 B (aligned: 720,896) of SizeOfImage");
             for pair in bases.windows(2).zip(sizes.iter()) {
                 assert!(
                     pair.0[1] >= pair.0[0] + align_up(*pair.1, ALIGN),

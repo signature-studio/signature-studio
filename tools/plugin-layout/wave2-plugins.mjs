@@ -3,7 +3,8 @@
 //   node tools/plugin-layout/wave2-plugins.mjs <out dir>
 // Input: inputs/plugin-classes.tsv (the classes of the installer's DLLs). A unit is a plugin folder (Plugins\Fruity\<kind>\<folder>\); the folders
 // with a VFX DLL (VFX yes) and the four first-wave folders (Fruity Balance, Fruity Filter, Fruity Delay 2, Sytrus) are left out, as in
-// pm-work/tools/gen-wave-plugins.mjs. The result is 130 folders and 159 DLLs (131 本体, 570,656,256 B; 602,251,576 B in all).
+// pm-work/tools/gen-wave-plugins.mjs. The DLLs under a folder's Data (samples, such as Edison's Data\Scripts\Examples\testdll_x64.dll) are left out too.
+// The result is 130 folders and 158 DLLs (131 本体, 570,656,256 B; 602,206,520 B in all).
 // Output: <out dir>/<folder>/plugin.tsv, one per folder, in the format of lift/plugins/<name>/plugin.tsv. The hook column is "none" and the
 // omit column is "-" for every row (the hook points are not known to this test; the layout does not depend on them). The out dir must not be lift/plugins
 // (the test writes its files under the cargo target directory). Nothing else is written. Exit code 0 on success, 1 on a rejected input, 2 on a usage error.
@@ -42,6 +43,7 @@ for (const f of rows) {
   if (!(kind in KINDS)) fail(`${path}: kind ${kind} is not Effects or Generators`);
   if (role !== '本体' && role !== '補助') fail(`${path}: role ${role}`);
   if (vfx !== 'yes' && vfx !== 'no') fail(`${path}: VFX ${vfx}`);
+  if (path.split('\\')[4] === 'Data') continue;
   if (!folders.has(folder)) folders.set(folder, { kind, dlls: [], vfx: false });
   const g = folders.get(folder);
   g.dlls.push({ path, size, sha, role });
