@@ -1,0 +1,5 @@
+# 3x Osc（Generators、本体 1・補助 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x19190・0x33f60・0x33f80、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+# 補助の engine_x64.dll は本体が名前で読み込む依存で、hook を持たない（インストゥルメントの 2 件目ではない）。
+key	guest	role	sha256	size	hook	args	omit
+generators.3x-osc.3x_osc_x64.dll	Plugins\Fruity\Generators\3x Osc\3x Osc_x64.dll	本体	ec142d344d6c9a5b5c01467498aa8a072b5ad6e692c5c8a9ddb50b73b7bb7c4e	4348928	rva:0x19190,0x33f60,0x33f80	--pdata	-
+generators.3x-osc.engine_x64.dll	Plugins\Fruity\Generators\3x Osc\engine_x64.dll	補助	2b606f1a8fa55fd2ced2cc45b259c4930bc4f3cb07e480bd93fd88f920906eff	221696	none	--pdata	-
