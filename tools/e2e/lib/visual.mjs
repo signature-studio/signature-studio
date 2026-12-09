@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { absoluteRect, subtree } from './dump.mjs';
 import { clipRect, regionHash } from './picture.mjs';
 import { closeNew, menuBarRect, newWindows, openLids, picture, startProject, waitWindow, windowTable, MAIN_FORM } from './common.mjs';
-import { sleep } from './flow.mjs';
+import { clearProblems, sleep } from './flow.mjs';
+import { installToastWatch, RUNTIME_TELEMETRY, toastState } from './detect.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
@@ -250,7 +251,7 @@ export function scrollShift(a, b, maxShift = 320, minOverlap = 0.5) {
 /** the state of a row's page (each row has its own page: a new Guest): the theme and the language now (null until a scenario sets them: the first one always sets its own), and the ratio at the start */
 const STATE = new WeakMap();
 const stateOf = (guest) => {
-  if (!STATE.has(guest)) STATE.set(guest, { theme: null, language: null, dprBase: null });
+  if (!STATE.has(guest)) STATE.set(guest, { theme: null, language: null, restartedLanguage: null, dprBase: null });
   return STATE.get(guest);
 };
 
@@ -386,10 +387,12 @@ async function recover(ctx) {
   const s = await ctx.guest.state().catch(() => null);
   if (s && s.state === 'engine-idle') return false;
   await ctx.page.reload({ waitUntil: 'load', timeout: 120000 });
+  await installToastWatch(ctx.page);
   const start = await startProject(ctx.guest);
   const st = stateOf(ctx.guest);
   st.theme = null;
   st.language = null;
+  st.restartedLanguage = null;
   if (st.dprBase) await restoreDpr(ctx);
   if (!start.opened) throw new Error(`the page was loaded again but the project did not open (state ${start.state})`);
   return true;
@@ -404,6 +407,7 @@ export async function ensure(ctx, { theme = DEFAULT_THEME, language = 'en' } = {
   if (st.language !== language) {
     const l = await pickLanguage(ctx.guest, language);
     st.language = language;
+    st.restartedLanguage = null;
     did.push(`language ${language} (${l.matched ? `item "${l.label}"` : 'by the keys'}; restart notice ${l.notice}; the Language panel reads ${JSON.stringify(l.shown)})`);
   }
   return did;
@@ -653,26 +657,59 @@ export async function themeEdge(ctx, slug) {
   }
 }
 
+/**
+ * the language is applied at a restart: the page is loaded again after the choice and the project started (the engine idle), then the picture is taken.
+ * The scenario has a page of its own (ownPage): run.mjs has started its project already (as a shared page has it), so it is not started again here
+ * (a second start waits for a title change that does not come). The language stays for that page only.
+ * A reload clears the page's toast watch and its audio baseline: the stuck toasts and the audio late writes after the first idle are read before it (`before`, and the
+ * scenario fails on them, see cleanBeforeRestart), and the toast watch is installed again after it. Returns the notes and `before` (null when the page was not loaded again).
+ */
+async function ensureRestartedLanguage(ctx, code) {
+  const { guest, page } = ctx;
+  const idle = await guest.state().catch(() => null);
+  if (idle?.state !== 'engine-idle') throw new Error(`the page of its own is not idle (state ${idle?.state ?? 'unreadable'})`);
+  await clearProblems(guest, { settleMs: 2000 });
+  const did = await ensure(ctx, { language: code });
+  const st = stateOf(guest);
+  let before = null;
+  if (st.restartedLanguage !== code) {
+    before = { stuckToasts: (await toastState(page)).stuck, lateWriteLost: (await page.evaluate(RUNTIME_TELEMETRY)).postIdleLateWriteLost };
+    did.push(`before the restart: ${before.stuckToasts} stuck toast(s), ${before.lateWriteLost} audio late write(s) after the first idle`);
+    await page.reload({ waitUntil: 'load', timeout: 120000 });
+    const start = await startProject(guest);
+    if (!start.opened) throw new Error(`after the language the page was loaded again but the project did not open (state ${start.state})`);
+    await installToastWatch(page);
+    if (st.dprBase) await restoreDpr(ctx);
+    await clearProblems(guest, { settleMs: 2000 });
+    st.restartedLanguage = code;
+    did.push('page loaded again after the language (project open, engine idle)', ...(await ensure(ctx, { language: code })));
+  }
+  return { did, before };
+}
+
+/** the judgments before the restart are clean: no stuck toast and no audio late write (null: the page was not loaded again, so there is none before it) */
+const cleanBeforeRestart = (before) => before === null || (before.stuckToasts === 0 && before.lateWriteLost === 0);
+
 /** the top bar under the language: its picture is the golden of the language (language.tsv) */
 export async function languageTopbar(ctx, code) {
   const { guest } = ctx;
-  const did = await ensure(ctx, { language: code });
+  const { did, before } = await ensureRestartedLanguage(ctx, code);
   const rect = await topbarRect(guest);
   const dpr = await currentDpr(guest);
   const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect);
-  return result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
+  return result(ctx, GOLDEN_OK.includes(j.status) && cleanBeforeRestart(before), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr, beforeRestart: before });
 }
 
 /** the Settings window under the language: its picture is the golden of the language */
 export async function languageSettings(ctx, code) {
   const { guest } = ctx;
-  const did = await ensure(ctx, { language: code });
+  const { did, before } = await ensureRestartedLanguage(ctx, code);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
     const dpr = await currentDpr(guest);
     const j = judgeGolden('language', `${code}/settings@dpr${dpr}`, await picture(guest), w.rect);
-    return await result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
+    return await result(ctx, GOLDEN_OK.includes(j.status) && cleanBeforeRestart(before), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr, beforeRestart: before });
   } finally {
     await closeNew(guest, w.base);
   }

@@ -7,7 +7,6 @@ const SCENARIO = {
   name: 'chord-progression-start',
   report: 'R14',
   expect: 'Piano roll > TOOLS > Chord progression tool > Start creating: engine-idle 3 s after; the Piano roll picture changes (over 500 px) in its rectangle',
-  expectFail: '#1386',
 };
 const TOOLS_LABEL = { fx: 0.819, fy: 0.45 };
 const CHORD_DOWNS = 5;

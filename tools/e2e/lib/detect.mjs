@@ -131,6 +131,22 @@ export async function installToastWatch(page) {
 
 export const toastState = (page) => page.evaluate(() => (window.__e2eToast ? { ...window.__e2eToast } : { stuck: 0, ids: [], info: [], visible: 0, ids_visible: [] }));
 
+/** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
+export const RUNTIME_TELEMETRY = `(() => {
+  const a = window.__app;
+  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
+  const p = typeof a.canvasPresentedFrames === 'number'
+    ? a.canvasPresentedFrames
+    : (a.deskStats && typeof a.deskStats.presents === 'number' ? a.deskStats.presents : null);
+  const d = a.audio ? a.audio.detail() : null;
+  const lost = d && typeof d.engineLateWriteLost === 'number' ? d.engineLateWriteLost : 0;
+  const base = typeof window.__e2eFirstIdleLateLost === 'number' ? window.__e2eFirstIdleLateLost : null;
+  const settled = window.__e2eFirstIdleFrozen === true
+    || (typeof window.__e2eFirstIdleAt === 'number' && performance.now() - window.__e2eFirstIdleAt >= 1500);
+  const postIdle = base !== null && settled ? Math.max(0, lost - base) : 0;
+  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
+})()`;
+
 const CLIP_COUNT = `(() => { const c = navigator.clipboard; window.__e2eClip = { read: 0, readText: 0 }; for (const k of ['read', 'readText']) { const f = c[k].bind(c); c[k] = (...a) => { window.__e2eClip[k]++; return f(...a); }; } return true; })()`;
 export async function countClipboardReads(page) { await page.evaluate(CLIP_COUNT); }
 export const clipboardReads = (page) => page.evaluate(() => (window.__e2eClip ? { ...window.__e2eClip } : { read: 0, readText: 0 }));
