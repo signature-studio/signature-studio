@@ -4,7 +4,7 @@
 // SHA-256 of a rectangle), the engine's log lines (the theme file the engine opens), the guest's memory text (Debug, Info). Nothing is read by OCR.
 import { absoluteRect, subtree, rootOf } from './dump.mjs';
 import { windowTable, openLids, newWindows, closeNew, pixelHashRegion, guestText, waitTable, persist, picture } from './common.mjs';
-import { regionHash } from './picture.mjs';
+import { regionColours, regionHash } from './picture.mjs';
 import { sleep } from './flow.mjs';
 import { place } from './layout.mjs';
 
@@ -171,6 +171,41 @@ export function onePopup(pops) {
 /** the centre of the i-th item (0-based) of a drop-down list of n items, as the popup window's rectangle gives it (guest px) */
 export function itemPlace(pop, i, n) {
   return { x: pop.x + pop.w / 2, y: pop.y + (i + 0.5) * (pop.h / n) };
+}
+
+/** the number of items of a drop-down popup: its height over one item's height now (one item is 19.5 guest px high at DPR 1) */
+export function menuRows(pop, pn) {
+  return Math.max(2, Math.round(pop.h / ((19.5 / SETTINGS_W1.h) * pn.w.h)));
+}
+
+/** Select a row in a drawn settings menu and wait for its closing animation. */
+export async function pickSettingsItem(guest, s, pn, dx, dy, row, rows) {
+  const at = inPanel(pn.panel.rect, pn.w, dx, dy);
+  await guest.click(at.x, at.y);
+  const popup = await guest.waitFor(async () => onePopup(await s.popups()), 12000);
+  const count = popup ? menuRows(popup, pn) : 0;
+  if (count !== rows) throw new Error(`expected ${rows} menu rows in ${pn.panel.text}, found ${count}`);
+  const item = itemPlace(popup, row, rows);
+  await guest.click(item.x, item.y);
+  if (!await guest.waitFor(async () => (await s.popups()).length === 0, 12000)) {
+    throw new Error(`${pn.panel.text}: popup did not close after selecting row ${row + 1}`);
+  }
+  await sleep(1000);
+}
+
+/** Hash only the drawn value text, excluding the rest of the panel and hover feedback. */
+export async function settingsValueHash(guest, pn, { x, y, w, h }) {
+  const p = pn.panel.rect;
+  const a = inPanel(p, pn.w, x, y);
+  const b = inPanel(p, pn.w, x + w, y + h);
+  const neutral = inPanel(p, pn.w, 480, 10);
+  await guest.move(await guest.pointAt(neutral.x, neutral.y));
+  const pic = await picture(guest);
+  const crop = { ...a, w: b.x - a.x, h: b.y - a.y };
+  if (a.x < 0 || a.y < 0 || b.x > pic.w || b.y > pic.h || regionColours(pic, crop) < 2) {
+    throw new Error(`${pn.panel.text}: value text is not drawn in the expected crop`);
+  }
+  return regionHash(pic, crop);
 }
 
 /** the picture hash of a rectangle around a point (guest px): used for a check box or a short label */
@@ -413,8 +448,7 @@ export async function choicePickRun(ctx, page, title, dx, dy, pick, { gateKept =
     await sleep(900);
     const pop = onePopup(await s.popups());
     if (!pop) return { ok: false, engineState: await engineState(g), notes: ['the drop-down did not open'], results: {} };
-    // one item is 19.5 guest px high at DPR 1: the items of the drop-down are its height over the item's height now
-    const n = Math.max(2, Math.round(pop.h / ((19.5 / SETTINGS_W1.h) * pn.w.h)));
+    const n = menuRows(pop, pn);
     const k = Math.min(n - 1, pick);
     const at = itemPlace(pop, k, n);
     await g.click(at.x, at.y);
@@ -459,7 +493,7 @@ export async function uiScaleWindowRun(ctx) {
     await sleep(900);
     const pop = onePopup(await s.popups());
     if (!pop) throw new Error('setup failure: the Main GUI scaling drop-down did not open (one popup), so the window size is not judged');
-    const n = Math.max(2, Math.round(pop.h / ((19.5 / SETTINGS_W1.h) * pn.w.h)));
+    const n = menuRows(pop, pn);
     const at = itemPlace(pop, n - 1, n);
     await g.click(at.x, at.y);
     await sleep(1000);
