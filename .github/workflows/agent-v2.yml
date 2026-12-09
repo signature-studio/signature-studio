@@ -5,22 +5,18 @@
 # Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
 run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number }}
-
 on:
   issue_comment:
     types:
       - created
-
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
   AWS_REGION: auto
   RUNS_ON_S3_BUCKET_CACHE: signature-studio-cache
   RUNS_ON_S3_FORCE_PATH_STYLE: "true"
   LEFTHOOK: "0"
-
 permissions:
   contents: read
-
 concurrency:
   group: ${{ (github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')) && format('agent-v2-{0}', github.event.issue.number) || format('agent-v2-noop-{0}', github.run_id) }}
   cancel-in-progress: false
@@ -98,12 +94,18 @@ jobs:
           gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
           jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
           route=$(jq -c --arg k "$ISSUE" '.[$k]' <<<"$ROUTE_JSON")
-          tier=$(jq -r '.tier' <<<"$route"); layer=$(jq -r '.layer' <<<"$route"); attempts=$(jq -r '.failedAttempts' <<<"$route"); budget=$(jq -r '.budgetNote // ""' <<<"$route")
+          tier=$(jq -r '.tier' <<<"$route"); layer=$(jq -r '.layer' <<<"$route"); ext_groups=$(jq -r '(.externalGroups // []) | join(",")' <<<"$route"); attempts=$(jq -r '.failedAttempts' <<<"$route"); budget=$(jq -r '.budgetNote // ""' <<<"$route")
           main_sha=$(git rev-parse origin/main); base_branch=$(node tools/harness-v2/resolve-base-branch.mjs "$ISSUE"); node_bin=$(readlink -f "$(command -v node)"); node_sha=$(sha256sum "$node_bin" | awk '{print $1}')
           if awk '{ gsub(/\r/, ""); if ($0 ~ /^```accept[ \t]*$/) f = 1 } END { exit !f }' "$RUNNER_TEMP/task.md"; then node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md"; else : > "$RUNNER_TEMP/task-accept.md"; fi
           accept_b64=$(base64 -w0 < "$RUNNER_TEMP/task-accept.md")
-          printf 'tier=%s\nlayer=%s\nfailed_attempts=%s\nattempt=%s\nbudget=%s\nbase_branch=%s\nmain_sha=%s\naccept_b64=%s\nnode_bin=%s\nnode_sha=%s\n' "$tier" "$layer" "$attempts" "$((attempts + 1))" "$budget" "$base_branch" "$main_sha" "$accept_b64" "$node_bin" "$node_sha" >> "$GITHUB_OUTPUT"
+          printf 'tier=%s\nlayer=%s\nexternal_groups=%s\nfailed_attempts=%s\nattempt=%s\nbudget=%s\nbase_branch=%s\nmain_sha=%s\naccept_b64=%s\nnode_bin=%s\nnode_sha=%s\n' "$tier" "$layer" "$ext_groups" "$attempts" "$((attempts + 1))" "$budget" "$base_branch" "$main_sha" "$accept_b64" "$node_bin" "$node_sha" >> "$GITHUB_OUTPUT"
           printf '{"issue":%s,"stage":"infra"}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
+      - if: steps.prep.outputs.layer == 'engine' && steps.prep.outputs.external_groups != ''
+        uses: $/.github/actions/restore-external-extra
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          groups: ${{ steps.prep.outputs.external_groups }}
       - name: Restore read-only engine caches & wasm-tc (for engine tasks, on origin/main)
         if: steps.prep.outputs.layer == 'engine'
         uses: $/.github/actions/restore-engine-worker

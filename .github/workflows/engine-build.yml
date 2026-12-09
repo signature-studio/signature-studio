@@ -98,8 +98,7 @@ jobs:
         with:
           name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha }}
           path: ${{ runner.temp }}/dep-rust
-      - name: Build Dependabot engine & bundle (cargo-shim isolated)
-        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-engine-gates.sh
+      - run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-engine-gates.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: dependabot-bundle-unverified-dependabot-bundle-${{ needs.resolve-dependabot.outputs.head_sha }}-${{ github.run_id }}
@@ -171,6 +170,12 @@ jobs:
         with:
           path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
+      - uses: $/.github/actions/setup-external-extra
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
+          r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
       - if: steps.bundle-hit.outputs.cache-hit != 'true'
         uses: $/.github/actions/setup-engine-toolchain
         with:

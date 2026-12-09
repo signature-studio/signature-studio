@@ -1,0 +1,98 @@
+name: Setup External Extra Installer Caches
+description: Warms grouped R2 caches for additional external plugin installers on cache miss only (lookup-only fast-path).
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+  r2-art-key-id:
+    description: R2 artifacts access key ID (omitted on merge_group)
+    required: false
+    default: ""
+  r2-art-secret-key:
+    description: R2 artifacts secret access key (omitted on merge_group)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: ext-small
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/small
+        key: external-extra-small-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        lookup-only: true
+    - if: steps.ext-small.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
+      run: bash tools/harness-v2/extract-external-extra.sh small
+    - if: steps.ext-small.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/small
+        key: external-extra-small-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: steps.ext-small.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf lift/out-app/external-extra/small
+    - id: ext-massive
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/massive-xl
+        key: external-extra-massive-xl-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        lookup-only: true
+    - if: steps.ext-massive.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
+      run: bash tools/harness-v2/extract-external-extra.sh massive-xl
+    - if: steps.ext-massive.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/massive-xl
+        key: external-extra-massive-xl-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: steps.ext-massive.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf lift/out-app/external-extra/massive-xl
+    - id: ext-kilohearts
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/kilohearts
+        key: external-extra-kilohearts-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        lookup-only: true
+    - if: steps.ext-kilohearts.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
+      run: bash tools/harness-v2/extract-external-extra.sh kilohearts
+    - if: steps.ext-kilohearts.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/kilohearts
+        key: external-extra-kilohearts-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: steps.ext-kilohearts.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf lift/out-app/external-extra/kilohearts

@@ -1,0 +1,39 @@
+name: Restore External Extra Installer Caches
+description: Strictly read-only exact-key restore of requested additional external installer cache groups for agent-v2 worker.
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+  groups:
+    description: Comma-separated external-extra cache groups (small,massive-xl,kilohearts)
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: contains(format(',{0},', inputs.groups), ',small,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/small
+        key: external-extra-small-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: contains(format(',{0},', inputs.groups), ',massive-xl,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/massive-xl
+        key: external-extra-massive-xl-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: contains(format(',{0},', inputs.groups), ',kilohearts,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/kilohearts
+        key: external-extra-kilohearts-${{ hashFiles('ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
