@@ -13573,6 +13573,13 @@ test('Wave 25 (L-123/L-124): detectExternalGroups strips Non-Goals, extract-exte
   );
   assert.deepEqual(
     detectExternalGroups({
+      title: 'SnapHeap と PhasePlant の統合',
+      body: 'kHs-Reverb も対象とする。',
+    }),
+    ['kilohearts'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
       title: '内蔵インストゥルメント FL Keys を 1 プラグイン 1 wasm で届ける',
       body: 'lift/plugins/fl-keys/plugin.tsv を追加する。',
     }),
@@ -13630,7 +13637,11 @@ test('Wave 25 (L-123/L-124): detectExternalGroups strips Non-Goals, extract-exte
     const lockPath = path.join(tmpDir, 'artifacts.lock');
     fs.writeFileSync(
       lockPath,
-      `# test lock\ninstallers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air\n`,
+      [
+        '# test lock',
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${etagA}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
     );
 
     const awsStub = path.join(binDir, 'aws');
@@ -13679,7 +13690,7 @@ process.exit(2);
     });
     assert.equal(badGroup.status, 2);
 
-    // 2c. Happy path writes both files + .meta.txt with exact sha256/etag/lock-present
+    // 2c. Happy path verifies both files against ci/artifacts.lock + writes lock-verified .meta.txt
     const okRun = spawnSync('bash', [script, 'small', outRoot, manifestPath, lockPath], {
       encoding: 'utf8',
       env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
@@ -13688,21 +13699,53 @@ process.exit(2);
     const metaA = fs.readFileSync(path.join(outRoot, 'small', 'maim.meta.txt'), 'utf8');
     const metaB = fs.readFileSync(path.join(outRoot, 'small', 'fresh-air.meta.txt'), 'utf8');
     assert.match(metaA, new RegExp(`sha256: ${shaA}\\n`));
-    assert.match(metaA, /lock-present: false\n/);
+    assert.match(metaA, /lock-verified: true\n/);
     assert.match(metaB, new RegExp(`sha256: ${shaB}\\n`));
-    assert.match(metaB, /lock-present: true\n/);
+    assert.match(metaB, /lock-verified: true\n/);
 
-    // 2d. Lock mismatch fails closed
+    // 2d. Missing ci/artifacts.lock entry fails closed (zero unverified objects allowed)
+    const partialLock = path.join(tmpDir, 'partial.lock');
+    fs.writeFileSync(partialLock, `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air\n`);
+    const missingLockFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, partialLock], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(missingLockFail.status, 1);
+    assert.match(missingLockFail.stderr, /missing ci\/artifacts\.lock entry/);
+
+    // 2e. Lock sha256 mismatch fails closed
     const badLock = path.join(tmpDir, 'bad.lock');
-    fs.writeFileSync(badLock, `installers/Fresh Air.Win.zip\t${payloadB.length}\t${'0'.repeat(64)}\t${etagB}\tFresh Air\n`);
+    fs.writeFileSync(
+      badLock,
+      [
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${etagA}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${'0'.repeat(64)}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
+    );
     const lockFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, badLock], {
       encoding: 'utf8',
       env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
     });
     assert.equal(lockFail.status, 1);
-    assert.match(lockFail.stderr, /ci\/artifacts\.lock mismatch/);
+    assert.match(lockFail.stderr, /ci\/artifacts\.lock sha256 mismatch/);
 
-    // 2e. Size mismatch fails closed
+    // 2f. Lock ETag mismatch fails closed
+    const badEtagLock = path.join(tmpDir, 'bad-etag.lock');
+    fs.writeFileSync(
+      badEtagLock,
+      [
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${'9'.repeat(32)}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
+    );
+    const etagFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, badEtagLock], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(etagFail.status, 1);
+    assert.match(etagFail.stderr, /ci\/artifacts\.lock ETag mismatch/);
+
+    // 2g. Size mismatch fails closed
     const badManifest = path.join(tmpDir, 'bad-size.tsv');
     fs.writeFileSync(badManifest, `maim\tsmall\tinstallers/Maim-1.1.1-Windows.exe\t999999\tMAIM bad size\n`);
     const sizeFail = spawnSync('bash', [script, 'small', outRoot, badManifest, lockPath], {

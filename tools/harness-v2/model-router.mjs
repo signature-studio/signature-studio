@@ -981,7 +981,7 @@ export const EXTERNAL_EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts'];
 const EXTERNAL_EXTRA_GROUP_MATCHERS = [
   ['small', /\b(?:fresh\s*air|gclip|maim|valhalla\s*room|sylenth1?|sublab\s*xl)\b|external-extra\/small/i],
   ['massive-xl', /\bmassive\s*xl\b|external-extra\/massive-xl/i],
-  ['kilohearts', /\bkilohearts\b|\bheartcore\b|\bkhs\s+|\b(?:carve\s+eq|disperser|faturator|multipass|phase\s+plant|slice\s+eq|snap\s+heap)\b|external-extra\/kilohearts/i],
+  ['kilohearts', /\bkilohearts\b|\bheartcore\b|\bkhs(?:[\s_-]|$)|\b(?:carve\s*eq|disperser|faturator|multipass|phase\s*plant|slice\s*eq|snap\s*heap)\b|external-extra\/kilohearts/i],
 ];
 
 export function detectExternalGroups(issue = {}) {

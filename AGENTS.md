@@ -36,7 +36,7 @@
 - 依頼者が明示した例外（OPFS ダイアログ）を除き、`app/` 配下に独自の UI・バナー・モーダル・カードを作成しない。`app/index.html` に `hidden` 要素や HTML コメントを残さず、また「オフラインモード」の代替画面やフォールバックを作らず、オンラインで動作させる実装を行う（L-106）。
 - ゼロコストレンダリングを厳守し、SharedArrayBuffer・OffscreenCanvas・WASM 線形メモリ直読（WebGL2 `texSubImage2D`）で完結させ、1 ピクセルも JS↔WASM 境界やメイン↔Worker 境界へコピーしない（L-107）。`getImageData`・`putImageData`・`createImageData` 等のピクセルコピー API は `app/src/` への新規追加を禁止する。
 - 製品に新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を追加しない（オプションは作らず、デフォルトで全部有効にする）。
-- Python は調査と検証にだけ使い、製品・CI・ビルド補助スクリプトとしては使わない（L-008）。ただし FL Studio 内蔵の CPython 3.12 実行環境（`#1802` 等）やその他オープンソースライブラリについては、x86-64 PE の lift に加えてソースコードからの独自 WASM ビルド（`lift/harness/b2d1/` の Blend2D 先例と同様の SHA-256 固定アーカイブ＋`clang` 直接ビルド）も選択肢として許可する（L-124）。
+- Python は調査と検証にだけ使い、製品と本番の処理には使わない（L-008: ホスト側・実行時・CI/ビルド補助スクリプトでの Python 利用を禁止）。ただし FL Studio 内蔵の CPython 3.12 実行環境（`#1802` 等）やその他オープンソースライブラリについては、x86-64 PE の lift に加えてソースコードからの独自 WASM ビルド（`lift/harness/b2d1/` の Blend2D 先例と同様の SHA-256 固定アーカイブ＋`clang` 直接ビルド）も選択肢として許可する（L-124）。
 - ベンダー名と Cloudflare の識別子をファイルに書かない。
 - commit の名義を変えない（環境の git 設定のまま）。commit・タグ・PR に AI 署名行を付けない。
 - 必要の無いブランチを作らない。

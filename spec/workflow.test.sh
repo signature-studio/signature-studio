@@ -1279,17 +1279,19 @@ ok "Wave 25 (L-123/L-124): setup-external-extra & restore-external-extra cache p
     [
       ($see.inputs["r2-art-key-id"].required == false and $see.inputs["r2-art-secret-key"].required == false),
       (($saved | length) == 3 and ($lookup | length) == 3 and $saved == $lookup),
+      ([$see.runs.steps[] | ((.if // "") | contains("github.event_name != '\''merge_group'\''"))] | all),
       ([$see.runs.steps[] | select((.run // "") | contains("rm -rf lift/out-app/external-extra/"))] | length == 3),
       (($ree | tostring) | test("R2_ARTIFACT_|r2-art|GH_APP_|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not),
       (($restored | length) == 3 and ($restored | all(.rk == null)) and ([$restored[] | {path, key}] == $saved)),
+      ([$ree.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("restore-external-extra: exact-key cache miss") and contains("exit 1"))] | (length == 1) and all),
       ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-external-extra") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
       ($eb.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-external-extra") | index(true)) as $s | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $t | ($s != null and $t != null and $s < $t)),
       ([$ag.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-external-extra") | ((.if // "") | contains("steps.prep.outputs.layer == '\''engine'\''") and contains("steps.prep.outputs.external_groups != '\'''\''")) and ((.with | keys | sort) == ["groups","r2-key-id","r2-secret-key"])] | (length == 1) and all),
       ($ag.jobs.worker.steps | (map(.id == "prep") | index(true)) as $p | (map(.uses == "$/.github/actions/restore-external-extra") | index(true)) as $e | (map(.uses == "$/.github/actions/restore-engine-worker") | index(true)) as $r | ($p != null and $e != null and $r != null and $p < $e and $e < $r))
     ] | all
   ' "$T/act-setup-external-extra.json" "$T/act-restore-external-extra.json" "$T/engine-build.yml.json" "$T/agent-v2.yml.json")
-  scan_rc=$(cd "$top" && bash guard/scan.sh ci/external-extra.tsv tools/harness-v2/extract-external-extra.sh .github/actions/setup-external-extra/action.yml .github/actions/restore-external-extra/action.yml >/dev/null 2>&1; echo $?)
-  tsv_rows=$(awk -F'\t' '!/^#/ && NF > 0 { if (NF != 5 || $3 !~ /^installers\// || $4 !~ /^[1-9][0-9]*$/) exit 1; c++ } END { print c+0 }' "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
+  scan_rc=$(cd "$top" && bash guard/scan.sh ci/artifacts.lock ci/external-extra.tsv tools/harness-v2/extract-external-extra.sh .github/actions/setup-external-extra/action.yml .github/actions/restore-external-extra/action.yml pm-work/findings/v1-inventory-and-l037-archive.md >/dev/null 2>&1; echo $?)
+  tsv_rows=$(awk -F'\t' 'NR==FNR { if (!/^#/ && NF>=4) lock[$1]=$2; next } !/^#/ && NF > 0 { if (NF != 5 || $3 !~ /^installers\// || $4 !~ /^[1-9][0-9]*$/ || lock[$3] != $4) exit 1; c++ } END { print c+0 }' "$top/ci/artifacts.lock" "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
   if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 360 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 8 ] &&
     grep -qF 'export function detectExternalGroups(' "$top/tools/harness-v2/model-router.mjs" &&
     grep -qE $'^L-123\t2026-12-09\t' "$top/pm-work/ledger/instructions.tsv" &&

@@ -2,8 +2,8 @@
 # tools/harness-v2/extract-external-extra.sh GROUP [OUT_ROOT] [MANIFEST] [LOCK]
 # Fetches one group (small | massive-xl | kilohearts) of additional external plugin installers from
 # s3://signature-studio-artifacts/ using R2_ARTIFACT credentials (engine-build.yml only; NEVER worker),
-# verifies ContentLength + SHA-256 + ci/artifacts.lock consistency (when present), and writes
-# <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer for read-only caching into signature-studio-cache.
+# enforces fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag) on every installer, and
+# writes <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer for read-only caching.
 set -euo pipefail
 
 group=${1:?group required (small | massive-xl | kilohearts)}
@@ -49,6 +49,21 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
   base=${key##*/}
   [ -n "$base" ] && [ "$base" != "." ] && [ "$base" != ".." ] || { echo "extract-external-extra: invalid basename for '$key'" >&2; exit 1; }
 
+  lock_row=$(awk -F'\t' -v k="$key" '!/^#/ && NF >= 4 && $1 == k { print $2 "\t" $3 "\t" $4; exit }' "$lock_file")
+  if [ -z "$lock_row" ]; then
+    echo "extract-external-extra: missing ci/artifacts.lock entry for $slug ($key); refusing unverified object" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r lock_size lock_sha256 lock_etag <<<"$lock_row"
+  [[ "$lock_size" =~ ^[1-9][0-9]*$ ]] && [[ "$lock_sha256" =~ ^[0-9a-f]{64}$ ]] && [ -n "$lock_etag" ] || {
+    echo "extract-external-extra: malformed ci/artifacts.lock entry for $slug ($key)" >&2
+    exit 1
+  }
+  if [ "$lock_size" != "$expected_size" ]; then
+    echo "extract-external-extra: ci/artifacts.lock size mismatch for $slug ($key): lock=$lock_size manifest=$expected_size" >&2
+    exit 1
+  fi
+
   head_json=$(aws s3api head-object --bucket "$bucket" --key "$key" --output json)
   remote_size=$(jq -er '.ContentLength' <<<"$head_json")
   remote_etag=$(jq -er '.ETag | gsub("\""; "")' <<<"$head_json")
@@ -56,6 +71,10 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
 
   if [ "$remote_size" != "$expected_size" ]; then
     echo "extract-external-extra: size mismatch for $slug ($key): remote=$remote_size expected=$expected_size" >&2
+    exit 1
+  fi
+  if [ "$remote_etag" != "$lock_etag" ]; then
+    echo "extract-external-extra: ci/artifacts.lock ETag mismatch for $slug ($key)" >&2
     exit 1
   fi
 
@@ -68,20 +87,13 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
   fi
 
   computed_sha256=$(sha256sum "$dst" | awk '{print $1}')
+  if [ "$computed_sha256" != "$lock_sha256" ]; then
+    echo "extract-external-extra: ci/artifacts.lock sha256 mismatch for $slug ($key): computed=$computed_sha256 lock=$lock_sha256" >&2
+    exit 1
+  fi
   if [ -n "$meta_sha256" ] && [ "$computed_sha256" != "$meta_sha256" ]; then
     echo "extract-external-extra: R2 custom metadata sha256 mismatch for $slug: computed=$computed_sha256 metadata=$meta_sha256" >&2
     exit 1
-  fi
-
-  lock_row=$(awk -F'\t' -v k="$key" '!/^#/ && NF >= 4 && $1 == k { print $2 "\t" $3 "\t" $4; exit }' "$lock_file")
-  lock_present="false"
-  if [ -n "$lock_row" ]; then
-    lock_present="true"
-    IFS=$'\t' read -r lock_size lock_sha256 lock_etag <<<"$lock_row"
-    if [ "$lock_size" != "$expected_size" ] || [ "$lock_sha256" != "$computed_sha256" ] || [ "$lock_etag" != "$remote_etag" ]; then
-      echo "extract-external-extra: ci/artifacts.lock mismatch for $slug ($key): size($lock_size vs $expected_size) sha256($lock_sha256 vs $computed_sha256)" >&2
-      exit 1
-    fi
   fi
 
   cat > "$group_dir/$slug.meta.txt" <<EOF
@@ -92,11 +104,11 @@ file: $base
 size: $expected_size
 etag: $remote_etag
 sha256: $computed_sha256
-lock-present: $lock_present
+lock-verified: true
 description: $desc
 EOF
 
-  echo "extract-external-extra: staged $slug ($expected_size B, sha256=$computed_sha256, lock=$lock_present)"
+  echo "extract-external-extra: verified $slug ($expected_size B, sha256=$computed_sha256)"
   matched=$((matched + 1))
 done < "$manifest"
 

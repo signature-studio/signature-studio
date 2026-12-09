@@ -189,7 +189,7 @@
 
 ## 共通の前提: インストーラの一覧(inventory)
 
-- 定義: インストーラ(FL Studio の exe)の中の、インストール先の全ファイルの表（`inputs/installer-files.tsv` 27,403 行・`inputs/plugin-classes.tsv` 182 行として確定済み）。旧 V1 時代の `agent.yml`・`driver/inventory.mjs`・`queue/tasks/inventory-0.md` による初期構築記録は廃止済みであり、現行 Harness V2 では `setup-engine-assets` / `setup-external-extra` と `restore-engine-worker` / `restore-external-extra` を経由してキャッシュされた展開物を使用する。
+- 定義: インストーラ(FL Studio の exe)の中の、インストール先の全ファイルの表（`inputs/installer-files.tsv` 27,403 行・`inputs/plugin-classes.tsv` 182 行として確定済み）。2026-11-21 当時の旧 V1 実現可能性調査・`inventory-0` 実装記録・L-037 原文メモは [`pm-work/findings/v1-inventory-and-l037-archive.md`](findings/v1-inventory-and-l037-archive.md) へ退避・保全済みであり、現行 Harness V2 では `setup-engine-assets` / `setup-external-extra` と `restore-engine-worker` / `restore-external-extra` を経由してキャッシュされた展開物を使用する。
 
 ## タスクの粒度(指示一覧 L-037)
 
