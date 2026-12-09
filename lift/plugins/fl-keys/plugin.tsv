@@ -1,0 +1,3 @@
+# FL Keys (Generators)。hook: 共通 Delphi フックと先頭 5 バイトが一致しないため、inputs/plugin-hooks.tsv の FL Keys 専用 RVA 3 点を指定する。omit: - (setjmp の入口は自動検出で除外)。
+key	guest	role	sha256	size	hook	args	omit
+generators.fl-keys.fl_keys_x64.dll	Plugins\Fruity\Generators\FL Keys\FL Keys_x64.dll	本体	942a5cd2469858299b3f2892844fab6fccf55661dc19196047e0e752c80af5e5	4213248	rva:0x19190,0x33d20,0x33d40	--pdata	-
