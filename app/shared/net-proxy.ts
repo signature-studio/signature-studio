@@ -9,6 +9,7 @@ import { ISOLATION_HEADERS, PRIVACY_HEADERS } from './headers.ts';
 export const NET_RELAY_PATH = '/_net';
 export const WV2_PREFIX = '/_wv2/';
 export const WV2_BRIDGE_PATH = '/_wv2-bridge.js';
+export const WV2_HOST_COOKIE = '__wv2_host';
 
 export const NET_MAX_REQ_BYTES = 16 * 1024 * 1024; // 16 MiB upload cap
 export const NET_MAX_RESP_BYTES = 64 * 1024 * 1024; // 64 MiB download cap (FL Cloud audio packs)
@@ -480,14 +481,73 @@ function rewriteInlineCssAttr(val: string, host: string): string {
   return low.includes('url(') || low.includes('image-set(') ? rewriteWv2Css(val, host) : val;
 }
 
+/** Rewrites the target URL inside an HTTP `Refresh` header or `<meta http-equiv="refresh" content>` into `/_wv2/<host>/...`. Returns null if the target URL is disallowed or invalid. */
+export function rewriteRefreshValue(raw: string, baseUrl: URL): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let sep = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === ';' || ch === ',') {
+      sep = i;
+      break;
+    }
+  }
+  if (sep < 0) {
+    const selfProxied = toWv2ProxyUrl(baseUrl.toString());
+    return selfProxied ? `${trimmed}; url=${selfProxied}` : null;
+  }
+  const delayPart = trimmed.slice(0, sep).trim();
+  let rest = trimmed.slice(sep + 1).trim();
+  if (!rest) {
+    const selfProxied = toWv2ProxyUrl(baseUrl.toString());
+    return selfProxied ? `${delayPart}; url=${selfProxied}` : null;
+  }
+  if (rest.slice(0, 3).toLowerCase() === 'url') {
+    let p = 3;
+    while (p < rest.length && isWsCh(rest[p]!)) p++;
+    if (p < rest.length && rest[p] === '=') {
+      p++;
+      while (p < rest.length && isWsCh(rest[p]!)) p++;
+      rest = rest.slice(p);
+    }
+  }
+  let quote = '';
+  if (rest.startsWith('"') || rest.startsWith("'")) {
+    quote = rest[0]!;
+    rest = rest.slice(1);
+    const endQ = rest.indexOf(quote);
+    if (endQ >= 0) rest = rest.slice(0, endQ);
+  }
+  const targetRaw = rest.trim();
+  if (!targetRaw) return null;
+  if (targetRaw.startsWith(WV2_PREFIX)) {
+    const qOrHash = targetRaw.search(/[?#]/);
+    const pathname = qOrHash < 0 ? targetRaw : targetRaw.slice(0, qOrHash);
+    if (!parseWv2ProxyPath(pathname, '')) return null;
+    return `${delayPart}; url=${quote}${targetRaw}${quote}`;
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(targetRaw, baseUrl);
+  } catch {
+    return null;
+  }
+  const proxied = toWv2ProxyUrl(resolved.toString());
+  if (!proxied) return null;
+  return `${delayPart}; url=${quote}${proxied}${quote}`;
+}
+
 const URL_ATTRS = new Set(['href', 'src', 'action', 'poster']);
 
-function rewriteTagAttrs(tag: string, host: string): string {
+function rewriteTagAttrs(tag: string, host: string, baseUrl: URL): string {
   const n = tag.length;
   let i = 1;
   while (i < n && isTagCh(tag[i]!)) i++;
   const tagName = tag.slice(1, i).toLowerCase();
   const dropExternalSubres = tagName !== 'a' && tagName !== 'form';
+  const isMetaRefresh =
+    tagName === 'meta' && (extractTagAttr(tag, 'http-equiv') ?? '').trim().toLowerCase() === 'refresh';
   let out = tag.slice(0, i);
   while (i < n) {
     const wsStart = i;
@@ -525,7 +585,9 @@ function rewriteTagAttrs(tag: string, host: string): string {
           ? rewriteSrcset(rawVal, host)
           : name === 'style'
             ? rewriteInlineCssAttr(rawVal, host)
-            : rawVal;
+            : isMetaRefresh && name === 'content'
+              ? (rewriteRefreshValue(rawVal, baseUrl) ?? rawVal)
+              : rawVal;
       out += `${eqPrefix}${q}${nextVal}${vEnd < n ? q : ''}`;
       i = nextIdx;
     } else {
@@ -542,7 +604,9 @@ function rewriteTagAttrs(tag: string, host: string): string {
           ? rewriteSrcset(rawVal, host)
           : name === 'style'
             ? rewriteInlineCssAttr(rawVal, host)
-            : rawVal;
+            : isMetaRefresh && name === 'content'
+              ? (rewriteRefreshValue(rawVal, baseUrl) ?? rawVal)
+              : rawVal;
       out += `${eqPrefix}${nextVal}`;
       i = j;
     }
@@ -564,14 +628,19 @@ function detectNextAssetPrefix(html: string): string {
     }
   }
   const nextStatic = '/_next/static/';
-  const nsIdx = html.indexOf(nextStatic);
-  if (nsIdx > 8) {
-    const quoteIdx = Math.max(html.lastIndexOf('"', nsIdx), html.lastIndexOf("'", nsIdx));
-    if (quoteIdx >= 0 && nsIdx - quoteIdx < 256) {
-      const rawOrigin = html.slice(quoteIdx + 1, nsIdx);
-      const proxied = toWv2ProxyUrl(`${rawOrigin}/`);
-      if (proxied) return proxied.replace(/\/+$/, '');
+  let from = 0;
+  for (let tries = 0; tries < 64 && from < html.length; tries++) {
+    const nsIdx = html.indexOf(nextStatic, from);
+    if (nsIdx < 0) break;
+    if (nsIdx > 8) {
+      const quoteIdx = Math.max(html.lastIndexOf('"', nsIdx), html.lastIndexOf("'", nsIdx));
+      if (quoteIdx >= 0 && nsIdx - quoteIdx < 256) {
+        const rawOrigin = html.slice(quoteIdx + 1, nsIdx);
+        const proxied = toWv2ProxyUrl(`${rawOrigin}/`);
+        if (proxied) return proxied.replace(/\/+$/, '');
+      }
     }
+    from = nsIdx + nextStatic.length;
   }
   return '';
 }
@@ -615,8 +684,9 @@ function findRawCloseTag(
 }
 
 /** Linear O(n) HTML rewriter: rewrites root-relative / allowlisted URLs to `/_wv2/<host>/...` and injects the WebView2 bridge script at the top of `<head>`. */
-export function rewriteWv2Html(html: string, host: string): string {
+export function rewriteWv2Html(html: string, host: string, baseUrl?: URL): string {
   const safeHost = host.toLowerCase();
+  const resolvedBase = baseUrl ?? new URL(`https://${safeHost}/`);
   const assetPrefix = detectNextAssetPrefix(html);
   const prefixAttr = assetPrefix ? ` data-wv2-asset-prefix="${assetPrefix}"` : '';
   const bridgeTag = `<script src="${WV2_BRIDGE_PATH}" data-wv2-host="${safeHost}"${prefixAttr}></script>`;
@@ -672,7 +742,7 @@ export function rewriteWv2Html(html: string, host: string): string {
           continue;
         }
       }
-      out += rewriteTagAttrs(tag, safeHost);
+      out += rewriteTagAttrs(tag, safeHost, resolvedBase);
       if (!close) {
         const rest = html.slice(end);
         out +=
@@ -710,8 +780,18 @@ export function rewriteWv2Html(html: string, host: string): string {
         continue;
       }
     }
+    if (!isClose && tagName === 'meta') {
+      const httpEquiv = extractTagAttr(tag, 'http-equiv');
+      if (httpEquiv !== null && httpEquiv.trim().toLowerCase() === 'refresh') {
+        const content = extractTagAttr(tag, 'content');
+        if (content !== null && rewriteRefreshValue(content, resolvedBase) === null) {
+          i = end;
+          continue;
+        }
+      }
+    }
     if (!isClose && tagName.length > 0) {
-      out += rewriteTagAttrs(tag, safeHost);
+      out += rewriteTagAttrs(tag, safeHost, resolvedBase);
       if (tagName === 'head' && !injected) {
         out += bridgeTag;
         injected = true;
@@ -815,10 +895,25 @@ function stripAccessCookies(cookieHeader: string): string {
     if (!trimmed) continue;
     const eq = trimmed.indexOf('=');
     const name = (eq < 0 ? trimmed : trimmed.slice(0, eq)).trim().toLowerCase();
-    if (name === 'cf_authorization' || name === 'cf_appsession' || name.startsWith('cf_')) continue;
+    if (name === 'cf_authorization' || name === 'cf_appsession' || name.startsWith('cf_') || name === WV2_HOST_COOKIE)
+      continue;
     kept.push(trimmed);
   }
   return kept.join('; ');
+}
+
+function readCookieValue(cookieHeader: string, cookieName: string): string | null {
+  const target = cookieName.toLowerCase();
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) continue;
+    if (trimmed.slice(0, eq).trim().toLowerCase() === target) {
+      return trimmed.slice(eq + 1).trim();
+    }
+  }
+  return null;
 }
 
 /** Static same-origin bootstrap script served at `/_wv2-bridge.js` inside every proxied WebView2 iframe. */
@@ -835,12 +930,39 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     window.__webpack_public_path__ = cleanPrefix + '/_next/';
   }
 
+  var inHistoryState = 0;
+  if (window.History && window.History.prototype) {
+    ['pushState', 'replaceState'].forEach(function (fnName) {
+      var origFn = window.History.prototype[fnName];
+      if (typeof origFn === 'function') {
+        window.History.prototype[fnName] = function () {
+          inHistoryState++;
+          try {
+            return origFn.apply(this, arguments);
+          } finally {
+            inHistoryState--;
+          }
+        };
+      }
+    });
+  }
+
   var hostPrefix = host ? prefix + host : '';
   if (hostPrefix && window.location.pathname.startsWith(hostPrefix)) {
     var upstreamPath = window.location.pathname.slice(hostPrefix.length) || '/';
+    inHistoryState++;
     try {
       window.history.replaceState(window.history.state, '', upstreamPath + window.location.search + window.location.hash);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      inHistoryState--;
+    }
+  }
+
+  var pageUnloading = false;
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', function () { pageUnloading = true; });
+    window.addEventListener('pageshow', function () { pageUnloading = false; });
   }
 
   function isAllowedHost(h) {
@@ -850,6 +972,31 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       if (h === s || h.endsWith('.' + s)) return true;
     }
     return false;
+  }
+
+  if (host && window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function (ev) {
+      if (inHistoryState > 0 || !ev || !ev.cancelable || ev.hashChange || ev.downloadRequest || ev.formData) return;
+      var dest = ev.destination && ev.destination.url;
+      if (typeof dest !== 'string' || !dest) return;
+      try {
+        var u = new URL(dest);
+        var target = null;
+        if (u.origin === window.location.origin) {
+          if (u.pathname.startsWith(prefix) || u.pathname === '/_wv2-bridge.js') return;
+          target = prefix + host + u.pathname + u.search + u.hash;
+        } else if ((u.protocol === 'https:' || u.protocol === 'http:') && isAllowedHost(u.hostname)) {
+          target = prefix + u.hostname.toLowerCase() + u.pathname + u.search + u.hash;
+        }
+        if (!target) return;
+        ev.preventDefault();
+        if (ev.navigationType === 'replace' || ev.navigationType === 'reload') {
+          window.location.replace(target);
+        } else {
+          window.location.assign(target);
+        }
+      } catch (_) {}
+    });
   }
 
   function isDisallowedExternal(raw) {
@@ -887,7 +1034,9 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     }
     if (host && !/^[a-z][a-z0-9+.-]*:/i.test(s)) {
       try {
-        var rel = new URL(s, 'https://' + host + window.location.pathname);
+        var curPath = window.location.pathname || '/';
+        if (hostPrefix && curPath.startsWith(hostPrefix)) curPath = curPath.slice(hostPrefix.length) || '/';
+        var rel = new URL(s, 'https://' + host + curPath);
         return prefix + host + rel.pathname + rel.search + rel.hash;
       } catch (_) {}
     }
@@ -1019,6 +1168,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'src', rewriteUrl, true);
   patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'srcset', rewriteSrcsetVal, false);
   patchProp(window.HTMLIFrameElement && window.HTMLIFrameElement.prototype, 'src', rewriteUrl, true);
+  patchProp(window.HTMLFormElement && window.HTMLFormElement.prototype, 'action', rewriteUrl, false);
 
   function upperTag(el) {
     return el && el.tagName ? String(el.tagName).toUpperCase() : '';
@@ -1272,13 +1422,21 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     var patchedFetch = function fetch(input, init) {
       var raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && typeof input === 'object' && typeof input.url === 'string' ? input.url : '');
       if (isDisallowedExternal(raw)) return Promise.resolve(new Response(null, { status: 204 }));
-      if (typeof input === 'string') return origFetch.call(window, rewriteUrl(input), init);
-      if (input instanceof URL) return origFetch.call(window, rewriteUrl(input.href), init);
-      if (input && typeof input === 'object' && typeof input.url === 'string') {
+      var p;
+      if (typeof input === 'string') p = origFetch.call(window, rewriteUrl(input), init);
+      else if (input instanceof URL) p = origFetch.call(window, rewriteUrl(input.href), init);
+      else if (input && typeof input === 'object' && typeof input.url === 'string') {
         var next = rewriteUrl(input.url);
-        if (next !== input.url) return origFetch.call(window, new Request(next, input), init);
+        p = next !== input.url ? origFetch.call(window, new Request(next, input), init) : origFetch.call(window, input, init);
+      } else {
+        p = origFetch.call(window, input, init);
       }
-      return origFetch.call(window, input, init);
+      return p && typeof p.catch === 'function'
+        ? p.catch(function (err) {
+            if (pageUnloading && err && err.name === 'TypeError') return new Promise(function () {});
+            throw err;
+          })
+        : p;
     };
     try {
       Object.defineProperty(patchedFetch, 'toString', {
@@ -1430,6 +1588,18 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     }
   }, false);
 
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form || upperTag(form) !== 'FORM' || !host) return;
+    var rawAction = form.getAttribute('action');
+    var effective = rawAction ? rawAction : (window.location.pathname + window.location.search);
+    if (!effective || effective.startsWith(prefix)) return;
+    var rewritten = rewriteUrl(effective);
+    if (rewritten && rewritten.startsWith(prefix) && rewritten !== rawAction) {
+      origSetAttr.call(form, 'action', rewritten);
+    }
+  }, true);
+
   var msgListeners = [];
   function unwrapHostValue(v) {
     if (typeof v !== 'string' || v.indexOf('/_wv2/') < 0) return v;
@@ -1567,6 +1737,11 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
       }
       return;
     }
+    if (lk === 'refresh') {
+      const rewrittenRefresh = rewriteRefreshValue(val, parsed.url);
+      if (rewrittenRefresh) outHeaders.set('Refresh', rewrittenRefresh);
+      return;
+    }
     outHeaders.set(key, val);
   });
 
@@ -1592,7 +1767,11 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
   const ct = (upstream.headers.get('content-type') ?? '').toLowerCase();
   if (ct.includes('text/html')) {
     const rawHtml = await upstream.text();
-    const rewritten = rewriteWv2Html(rawHtml, parsed.host);
+    const rewritten = rewriteWv2Html(rawHtml, parsed.host, parsed.url);
+    outHeaders.append(
+      'Set-Cookie',
+      `${WV2_HOST_COOKIE}=${parsed.host}; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
+    );
     outHeaders.set('Content-Security-Policy', WV2_FRAME_CSP);
     outHeaders.set('Cache-Control', 'private, no-store');
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
@@ -1603,4 +1782,58 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
   }
   return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+}
+
+/**
+ * Server-side safety net for same-origin WebView2 iframes whose client navigation escaped `/_wv2/<host>/`
+ * onto Worker root (e.g. non-Navigation-API browsers or cross-document Back/Forward after `history.replaceState`).
+ * Only triggers for `Sec-Fetch-Dest: iframe` + `Sec-Fetch-Site: same-origin` with a strictly allowlisted upstream host.
+ */
+export function maybeRedirectEscapedWv2Iframe(request: Request, url: URL): Response | null {
+  if ((request.headers.get('Sec-Fetch-Dest') ?? '').trim().toLowerCase() !== 'iframe') return null;
+  if ((request.headers.get('Sec-Fetch-Site') ?? '').trim().toLowerCase() !== 'same-origin') return null;
+  if (
+    url.pathname.startsWith(WV2_PREFIX) ||
+    url.pathname === WV2_BRIDGE_PATH ||
+    url.pathname === NET_RELAY_PATH ||
+    url.pathname.startsWith('/assets/') ||
+    url.pathname.startsWith('/static/') ||
+    url.pathname === '/__perf' ||
+    url.pathname.startsWith('/__perf/')
+  ) {
+    return null;
+  }
+
+  let host: string | null = null;
+  const referer = request.headers.get('Referer');
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (refUrl.origin === url.origin && refUrl.pathname.startsWith(WV2_PREFIX)) {
+        host = parseWv2ProxyPath(refUrl.pathname, '')?.host ?? null;
+      }
+    } catch {
+      /* ignore malformed referer */
+    }
+  }
+  if (!host) {
+    const rawCookieHost = readCookieValue(request.headers.get('Cookie') ?? '', WV2_HOST_COOKIE);
+    if (rawCookieHost && isAllowedUpstreamHost(rawCookieHost)) {
+      host = rawCookieHost.trim().toLowerCase();
+    }
+  }
+  if (!host) return null;
+
+  const target = toWv2ProxyUrl(`https://${host}${url.pathname}${url.search}`);
+  if (!target) return null;
+
+  const h = new Headers();
+  h.set('Location', target);
+  h.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  h.set('Cross-Origin-Resource-Policy', 'same-origin');
+  h.set('X-Robots-Tag', 'noindex, nofollow');
+  h.set('X-Content-Type-Options', 'nosniff');
+  h.set('Content-Security-Policy', WV2_FRAME_CSP);
+  h.set('Cache-Control', 'no-store');
+  return new Response(null, { status: 307, headers: h });
 }

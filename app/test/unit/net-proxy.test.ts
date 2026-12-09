@@ -2,11 +2,14 @@ import { Script } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   WV2_BRIDGE_PATH,
+  WV2_HOST_COOKIE,
   handleNetRelay,
   handleWv2BridgeScript,
   handleWv2Proxy,
   isAllowedUpstreamHost,
+  maybeRedirectEscapedWv2Iframe,
   parseWv2ProxyPath,
+  rewriteRefreshValue,
   rewriteWv2Css,
   rewriteWv2Html,
   toWv2ProxyUrl,
@@ -373,5 +376,435 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
         payload: JSON.stringify({ hostObject: 'script_handler', method: 'ping', args: ['hello'] }),
       },
     ]);
+  });
+
+  it('rewrites Location and Refresh redirect headers, HTML <meta http-equiv="refresh">, and skips earlier relative /_next/static/ when detecting CDN assetPrefix', async () => {
+    const base = new URL('https://sounds.cloud.image-line.com/fl-studio?v=1');
+    expect(rewriteRefreshValue('0;url=/fl-studio-grid', base)).toBe(
+      '0; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid',
+    );
+    expect(rewriteRefreshValue("0; URL='https://www.image-line.com/fl-studio/'", base)).toBe(
+      "0; url='/_wv2/www.image-line.com/fl-studio/'",
+    );
+    expect(rewriteRefreshValue('0;url=fl-studio-grid', base)).toBe(
+      '0; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid',
+    );
+    expect(rewriteRefreshValue('5', base)).toBe('5; url=/_wv2/sounds.cloud.image-line.com/fl-studio?v=1');
+    expect(rewriteRefreshValue('0;url=https://evil.example/steal', base)).toBeNull();
+    expect(rewriteRefreshValue('0;url=javascript:alert(1)', base)).toBeNull();
+    expect(rewriteRefreshValue('0;url=/_wv2/evil.example/steal', base)).toBeNull();
+
+    // 308 Permanent Redirect with both Location and Refresh headers (matching live sounds.cloud.image-line.com)
+    const redirFetcher = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 308,
+          headers: {
+            Location: '/fl-studio-grid',
+            Refresh: '0;url=/fl-studio-grid',
+          },
+        }),
+    );
+    const redirRes = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio'),
+      redirFetcher,
+    );
+    expect(redirRes.status).toBe(308);
+    expect(redirRes.headers.get('Location')).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid');
+    expect(redirRes.headers.get('Refresh')).toBe('0; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid');
+
+    // Cross-origin disallowed redirect drops both Location and Refresh
+    const badRedirFetcher = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 307,
+          headers: {
+            Location: 'https://evil.example/phish',
+            Refresh: '0;url=https://evil.example/phish',
+          },
+        }),
+    );
+    const badRedirRes = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio'),
+      badRedirFetcher,
+    );
+    expect(badRedirRes.status).toBe(307);
+    expect(badRedirRes.headers.get('Location')).toBeNull();
+    expect(badRedirRes.headers.get('Refresh')).toBeNull();
+
+    // HTML <meta http-equiv="refresh"> rewriting + stripping disallowed meta refresh + CDN assetPrefix after relative /_next/static/
+    const html = [
+      '<!doctype html><html><head>',
+      '<meta http-equiv="refresh" content="0;url=/fl-studio-grid?tab=1">',
+      '<meta http-equiv="refresh" content="0;url=https://evil.example/bad">',
+      '<link rel="preload" href="/_next/static/css/local.css">',
+      '<script src="https://cdn.assets.cloud.image-line.com/_next/static/chunks/2idfnptj_xmxc.js"></script>',
+      '</head><body></body></html>',
+    ].join('');
+    const out = rewriteWv2Html(html, 'sounds.cloud.image-line.com', base);
+    expect(out).toContain('data-wv2-asset-prefix="/_wv2/cdn.assets.cloud.image-line.com"');
+    expect(out).toContain('content="0; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid?tab=1"');
+    expect(out).not.toContain('evil.example');
+  });
+
+  it('sets __wv2_host cookie on HTML responses, strips it from upstream Cookie headers, and recovers escaped same-origin iframe navigations in Worker', async () => {
+    let upstreamCookie: string | null = null;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      upstreamCookie = new Headers(init?.headers).get('cookie');
+      return new Response('<!doctype html><html><head></head><body>ok</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    });
+    const htmlRes = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio', {
+        headers: { Cookie: `CF_Authorization=jwt; ${WV2_HOST_COOKIE}=sounds.cloud.image-line.com; sid=ok` },
+      }),
+      fetcher,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(upstreamCookie).toBe('sid=ok');
+    const setCookies = (htmlRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    expect(
+      setCookies.some(
+        (c) =>
+          c.includes(`${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`) &&
+          c.includes('Path=/') &&
+          c.includes('HttpOnly') &&
+          c.includes('SameSite=Lax') &&
+          c.includes('Secure'),
+      ),
+    ).toBe(true);
+
+    // Escaped iframe navigation to /fl-studio-grid via __wv2_host cookie -> 307 back into /_wv2/<host>/...
+    const escapedUrl = new URL('http://127.0.0.1:33847/fl-studio-grid?tab=sounds');
+    const escapedReq = new Request(escapedUrl, {
+      headers: {
+        'Sec-Fetch-Dest': 'iframe',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+      },
+    });
+    const redir = maybeRedirectEscapedWv2Iframe(escapedReq, escapedUrl);
+    expect(redir?.status).toBe(307);
+    expect(redir?.headers.get('Location')).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid?tab=sounds');
+    expect(redir?.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(redir?.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(redir?.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+
+    // Same-origin /_wv2/<host>/ Referer takes precedence over cookie for multi-iframe isolation
+    const multiReq = new Request('http://127.0.0.1:33847/help', {
+      headers: {
+        'Sec-Fetch-Dest': 'iframe',
+        'Sec-Fetch-Site': 'same-origin',
+        Referer: 'http://127.0.0.1:33847/_wv2/gopher-fls.image-line.com/chat',
+        Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+      },
+    });
+    const multiRedir = maybeRedirectEscapedWv2Iframe(multiReq, new URL(multiReq.url));
+    expect(multiRedir?.headers.get('Location')).toBe('/_wv2/gopher-fls.image-line.com/help');
+
+    // Escaped iframe root '/' and POST form also redirect cleanly via 307
+    const rootIframeReq = new Request('http://127.0.0.1:33847/', {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Dest': 'iframe',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+      },
+    });
+    const rootRedir = maybeRedirectEscapedWv2Iframe(rootIframeReq, new URL(rootIframeReq.url));
+    expect(rootRedir?.status).toBe(307);
+    expect(rootRedir?.headers.get('Location')).toBe('/_wv2/sounds.cloud.image-line.com/');
+
+    // Must NOT hijack top-level documents, cross-site iframes, /static/*, or disallowed cookie hosts
+    for (const req of [
+      new Request('http://127.0.0.1:33847/fl-studio-grid', {
+        headers: {
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Site': 'same-origin',
+          Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+        },
+      }),
+      new Request('http://127.0.0.1:33847/fl-studio-grid', {
+        headers: {
+          'Sec-Fetch-Dest': 'iframe',
+          'Sec-Fetch-Site': 'cross-site',
+          Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+        },
+      }),
+      new Request('http://127.0.0.1:33847/static/app.js', {
+        headers: {
+          'Sec-Fetch-Dest': 'iframe',
+          'Sec-Fetch-Site': 'same-origin',
+          Cookie: `${WV2_HOST_COOKIE}=sounds.cloud.image-line.com`,
+        },
+      }),
+      new Request('http://127.0.0.1:33847/fl-studio-grid', {
+        headers: {
+          'Sec-Fetch-Dest': 'iframe',
+          'Sec-Fetch-Site': 'same-origin',
+          Cookie: `${WV2_HOST_COOKIE}=169.254.169.254`,
+        },
+      }),
+      new Request('http://127.0.0.1:33847/fl-studio-grid', {
+        headers: {
+          'Sec-Fetch-Dest': 'iframe',
+          'Sec-Fetch-Site': 'same-origin',
+          Cookie: `${WV2_HOST_COOKIE}=evil.example`,
+        },
+      }),
+    ]) {
+      expect(maybeRedirectEscapedWv2Iframe(req, new URL(req.url)), req.url).toBeNull();
+    }
+  });
+
+  it('intercepts client-side navigations in WV2_BRIDGE_SCRIPT via Navigation API, preserves SPA pushState/replaceState, proxies *.image-line.com fetches, and suppresses only post-pagehide teardown TypeErrors', async () => {
+    const bridgeJs = await handleWv2BridgeScript().text();
+    const navCalls: { op: string; url: string }[] = [];
+    const windowListeners = new Map<string, ((ev: unknown) => void)[]>();
+    let navigateHandler: ((ev: Record<string, unknown>) => void) | null = null;
+    const fetchCalls: string[] = [];
+    let fetchImpl: (url: string) => Promise<Response> = async (url) => {
+      fetchCalls.push(url);
+      return new Response('ok', { status: 200 });
+    };
+
+    class MockHistory {
+      state: unknown = null;
+      pushState(_state: unknown, _title: string, url?: string): void {
+        if (url && navigateHandler) {
+          navigateHandler({
+            navigationType: 'push',
+            destination: { url: new URL(url, 'https://app.example').href },
+            cancelable: true,
+            hashChange: false,
+            downloadRequest: null,
+            formData: null,
+            preventDefault: () => {
+              throw new Error('SPA pushState must not be prevented');
+            },
+          });
+        }
+      }
+      replaceState(_state: unknown, _title: string, url?: string): void {
+        if (url && navigateHandler) {
+          navigateHandler({
+            navigationType: 'replace',
+            destination: { url: new URL(url, 'https://app.example').href },
+            cancelable: true,
+            hashChange: false,
+            downloadRequest: null,
+            formData: null,
+            preventDefault: () => {
+              throw new Error('SPA replaceState must not be prevented');
+            },
+          });
+        }
+      }
+    }
+    const mockHistory = new MockHistory();
+    const docListeners = new Map<string, ((ev: unknown) => void)[]>();
+    const sandboxLocation = {
+      origin: 'https://app.example',
+      href: 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio?v=1',
+      pathname: '/_wv2/sounds.cloud.image-line.com/fl-studio',
+      search: '?v=1',
+      hash: '',
+      assign: (url: string) => navCalls.push({ op: 'assign', url }),
+      replace: (url: string) => navCalls.push({ op: 'replace', url }),
+    };
+    const sandboxWindow: Record<string, unknown> = {
+      location: sandboxLocation,
+      parent: { postMessage: () => undefined },
+      History: MockHistory,
+      history: mockHistory,
+      navigation: {
+        addEventListener: (type: string, fn: (ev: Record<string, unknown>) => void) => {
+          if (type === 'navigate') navigateHandler = fn;
+        },
+      },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = windowListeners.get(type) ?? [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+      fetch: (input: string | URL | Request) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return fetchImpl(u);
+      },
+    };
+    const noopProto = { prototype: {} };
+    const elementProto = {
+      setAttribute(this: { attrs?: Record<string, string> }, k: string, v: string) {
+        this.attrs = this.attrs ?? {};
+        this.attrs[k] = v;
+      },
+    };
+    const ctx: Record<string, unknown> = {
+      window: sandboxWindow,
+      self: sandboxWindow,
+      History: MockHistory,
+      document: {
+        currentScript: {
+          getAttribute: (k: string) => (k === 'data-wv2-host' ? 'sounds.cloud.image-line.com' : ''),
+        },
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          const list = docListeners.get(type) ?? [];
+          list.push(fn);
+          docListeners.set(type, list);
+        },
+        createElement: () => ({}),
+      },
+      navigator: {},
+      location: sandboxLocation,
+      Element: { prototype: elementProto },
+      HTMLElement: noopProto,
+      SVGElement: noopProto,
+      HTMLImageElement: noopProto,
+      HTMLSourceElement: noopProto,
+      HTMLLinkElement: noopProto,
+      HTMLScriptElement: noopProto,
+      HTMLAnchorElement: noopProto,
+      HTMLIFrameElement: noopProto,
+      HTMLFormElement: noopProto,
+      CSSStyleSheet: noopProto,
+      XMLHttpRequest: noopProto,
+      URL,
+      Request,
+      Response,
+      Headers,
+      Proxy,
+      Promise,
+      Object,
+      Array,
+      String,
+      JSON,
+      RegExp,
+      Math,
+      TypeError,
+      Error,
+    };
+
+    const vm = await import('node:vm');
+    vm.runInNewContext(bridgeJs, ctx);
+    expect(navigateHandler).not.toBeNull();
+
+    // 1. SPA pushState / replaceState must NOT be prevented
+    expect(() => mockHistory.pushState({}, '', '/fl-studio-grid')).not.toThrow();
+    expect(() => mockHistory.replaceState({}, '', '/fl-studio-grid?sort=new')).not.toThrow();
+    expect(navCalls).toEqual([]);
+
+    // 2. Document navigations escaping /_wv2/ (replace, push, reload, cross-origin allowlisted) MUST be intercepted
+    const fireNav = (ev: Record<string, unknown>): boolean => {
+      let prevented = false;
+      navigateHandler!({
+        cancelable: true,
+        hashChange: false,
+        downloadRequest: null,
+        formData: null,
+        ...ev,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+
+    expect(fireNav({ navigationType: 'replace', destination: { url: 'https://app.example/fl-studio-grid' } })).toBe(
+      true,
+    );
+    expect(
+      fireNav({ navigationType: 'push', destination: { url: 'https://app.example/fl-studio-grid?q=kick#top' } }),
+    ).toBe(true);
+    expect(fireNav({ navigationType: 'reload', destination: { url: 'https://app.example/fl-studio?v=1' } })).toBe(true);
+    expect(fireNav({ navigationType: 'push', destination: { url: 'https://www.image-line.com/fl-studio/' } })).toBe(
+      true,
+    );
+    expect(navCalls).toEqual([
+      { op: 'replace', url: '/_wv2/sounds.cloud.image-line.com/fl-studio-grid' },
+      { op: 'assign', url: '/_wv2/sounds.cloud.image-line.com/fl-studio-grid?q=kick#top' },
+      { op: 'replace', url: '/_wv2/sounds.cloud.image-line.com/fl-studio?v=1' },
+      { op: 'assign', url: '/_wv2/www.image-line.com/fl-studio/' },
+    ]);
+
+    // 3. Already-proxied, hash-only, non-cancelable, POST formData, and disallowed cross-origin navigations are left alone
+    expect(
+      fireNav({
+        navigationType: 'push',
+        destination: { url: 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio-grid' },
+      }),
+    ).toBe(false);
+    expect(
+      fireNav({ navigationType: 'push', hashChange: true, destination: { url: 'https://app.example/fl-studio#top' } }),
+    ).toBe(false);
+    expect(
+      fireNav({
+        navigationType: 'push',
+        cancelable: false,
+        destination: { url: 'https://app.example/fl-studio-grid' },
+      }),
+    ).toBe(false);
+    expect(
+      fireNav({ navigationType: 'push', formData: {}, destination: { url: 'https://app.example/fl-studio-grid' } }),
+    ).toBe(false);
+    expect(fireNav({ navigationType: 'push', destination: { url: 'https://evil.example/out' } })).toBe(false);
+
+    // 4. Form submit rewrites root-relative action to /_wv2/<host>/...
+    const mockForm = {
+      tagName: 'FORM',
+      attrs: { action: '/fl-studio-grid' } as Record<string, string>,
+      getAttribute(k: string) {
+        return this.attrs[k] ?? null;
+      },
+    };
+    for (const fn of docListeners.get('submit') ?? []) fn({ target: mockForm });
+    expect(mockForm.attrs.action).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid');
+
+    // 5. All *.image-line.com fetches rewrite to /_wv2/<host>/...
+    const patchedFetch = sandboxWindow.fetch as (input: string) => Promise<Response>;
+    await patchedFetch('https://unleash-edge.cloud.image-line.com/api/frontend');
+    await patchedFetch('https://image-line.com/api/time');
+    await patchedFetch('https://search.cloud.image-line.com/v2/sounds');
+    expect(fetchCalls).toEqual([
+      '/_wv2/unleash-edge.cloud.image-line.com/api/frontend',
+      '/_wv2/image-line.com/api/time',
+      '/_wv2/search.cloud.image-line.com/v2/sounds',
+    ]);
+
+    // 6. Real fetch TypeError while alive MUST still reject
+    fetchImpl = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('Failed to fetch');
+
+    // 7. Teardown TypeError after pagehide is suppressed (never settles), while non-TypeError still rejects
+    for (const fn of windowListeners.get('pagehide') ?? []) fn({});
+    let settled = false;
+    void patchedFetch('https://search.cloud.image-line.com/v2/sounds').then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    fetchImpl = async () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    };
+    await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('aborted');
+
+    // 8. After pageshow, TypeError rejects normally again
+    for (const fn of windowListeners.get('pageshow') ?? []) fn({});
+    fetchImpl = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('Failed to fetch');
   });
 });
