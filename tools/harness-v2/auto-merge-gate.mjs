@@ -297,6 +297,7 @@ export const DEFAULT_MAX_SETTLE_MS = 150_000;
 export const DEFAULT_SETTLE_POLL_DELAYS_MS = [5_000, 10_000, 10_000, 15_000];
 export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
 const ALREADY_MERGED_RE = /already merged/i;
+const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
 const STALE_PR_RE =
   /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
@@ -803,6 +804,43 @@ export function evaluateLivePrAutoMerge({
   return { decision, mergeArgs, pr };
 }
 
+export function closeOrphanPrIfIssueClosed({ repo, issueNumber, prNum, execGh = gh } = {}) {
+  const issueNum = Number(issueNumber);
+  const prNumber = Number(prNum);
+  if (!repo || !Number.isInteger(issueNum) || issueNum <= 0 || !Number.isInteger(prNumber) || prNumber <= 0) {
+    return { closed: false, issueState: null };
+  }
+  const issue = ghApiJson(`repos/${repo}/issues/${issueNum}`, execGh);
+  const issueState = String(issue?.state ?? '').toLowerCase();
+  if (issueState !== 'closed') {
+    return { closed: false, issueState: issueState || null };
+  }
+  const comment = `Closing orphan PR #${prNumber} (\`agent/issue-${issueNum}\`): linked issue #${issueNum} is already closed.`;
+  try {
+    execGh(['pr', 'close', String(prNumber), '--repo', repo, '--comment', comment]);
+    return {
+      closed: true,
+      issueState: 'closed',
+      issueNumber: issueNum,
+      prNumber,
+      reason: 'linked-issue-closed',
+    };
+  } catch (err) {
+    const msg = String(err?.stderr ?? err?.message ?? err).trim();
+    if (ALREADY_CLOSED_PR_RE.test(msg)) {
+      return {
+        closed: true,
+        alreadyClosed: true,
+        issueState: 'closed',
+        issueNumber: issueNum,
+        prNumber,
+        reason: 'linked-issue-closed',
+      };
+    }
+    throw err;
+  }
+}
+
 export function notifyMergeConflict({
   repo,
   issueNumber,
@@ -811,11 +849,26 @@ export function notifyMergeConflict({
   execGh = gh,
   nowMs = Date.now(),
   dedupeWindowMs = MERGE_CONFLICT_DEDUPE_WINDOW_MS,
+  issueState = undefined,
 } = {}) {
   const issueNum = Number(issueNumber);
   const prNumber = Number(prNum);
   if (!repo || !Number.isInteger(issueNum) || issueNum <= 0 || !Number.isInteger(prNumber) || prNumber <= 0) {
     return { notified: false, skipped: true, reason: 'invalid-target' };
+  }
+  if (String(issueState ?? '').toLowerCase() !== 'open') {
+    const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: issueNum, prNum: prNumber, execGh });
+    if (orphan.closed) {
+      return {
+        notified: false,
+        skipped: true,
+        closedPr: true,
+        reason: 'linked-issue-closed',
+        issueNumber: issueNum,
+        prNumber,
+        headSha,
+      };
+    }
   }
   const shaShort = String(headSha ?? '').slice(0, 12).toLowerCase();
   const marker = `<!-- harness-v2:restack-conflict pr=#${prNumber} -->`;
@@ -981,6 +1034,7 @@ export function runCheckAndMerge({
   }
   let mergeOutcome = null;
   let conflictNotification = null;
+  let orphanClosure = null;
   if (result.decision?.action === 'merge-conflict' && result.decision.issueNumber) {
     conflictNotification = notifyMergeConflict({
       repo,
@@ -991,18 +1045,28 @@ export function runCheckAndMerge({
       nowMs: nowFn(),
     });
   } else if (result.mergeArgs) {
-    mergeOutcome = executeMergeWithRetry({
-      mergeArgs: result.mergeArgs,
-      decision: result.decision,
-      prNum,
-      repo,
-      headSha,
-      execGh,
-      sleepFn,
-      retryDelaysMs,
-    });
+    const workerIssueNumber =
+      String(result.pr?.user?.login ?? '') === WORKER_BOT_LOGIN
+        ? extractWorkerIssueNumber(result.pr?.head?.ref ?? '')
+        : null;
+    if (workerIssueNumber) {
+      const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: workerIssueNumber, prNum, execGh });
+      if (orphan.closed) orphanClosure = orphan;
+    }
+    if (!orphanClosure) {
+      mergeOutcome = executeMergeWithRetry({
+        mergeArgs: result.mergeArgs,
+        decision: result.decision,
+        prNum,
+        repo,
+        headSha,
+        execGh,
+        sleepFn,
+        retryDelaysMs,
+      });
+    }
   }
-  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification };
+  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification, orphanClosure };
 }
 
 export function autoMergeExitCode(decision = {}) {
@@ -1024,10 +1088,20 @@ function main(argv) {
     return 2;
   }
 
-  const { decision, mergeOutcome, conflictNotification } = runCheckAndMerge({ repo, prNum, headSha, selfCheckName });
+  const { decision, mergeOutcome, conflictNotification, orphanClosure } = runCheckAndMerge({
+    repo,
+    prNum,
+    headSha,
+    selfCheckName,
+  });
   if (conflictNotification) {
     process.stderr.write(
       `auto-merge-gate: conflict-notified=${Boolean(conflictNotification.notified)} reason=${conflictNotification.reason} issue=#${conflictNotification.issueNumber ?? '?'}\n`,
+    );
+  }
+  if (orphanClosure) {
+    process.stderr.write(
+      `auto-merge-gate: orphan-pr-closed=${Boolean(orphanClosure.closed)} reason=${orphanClosure.reason} issue=#${orphanClosure.issueNumber ?? '?'}\n`,
     );
   }
   if (mergeOutcome) {
@@ -1038,6 +1112,7 @@ function main(argv) {
   const output = {
     ...decision,
     ...(conflictNotification ? { conflictNotification } : {}),
+    ...(orphanClosure ? { orphanClosure } : {}),
     ...(mergeOutcome
       ? {
           mergeOutcome: {

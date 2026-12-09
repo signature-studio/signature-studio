@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   HOLD_MERGE_LABEL,
+  closeOrphanPrIfIssueClosed,
   evaluateLivePrAutoMerge,
   extractWorkerIssueNumber,
   fetchEnforcedBranchChecks,
@@ -198,8 +199,25 @@ export function applyRestackTargets(repo, targets, execGh = gh) {
   const results = [];
   for (const t of targets) {
     let retargeted = false;
-    let phase = 'retarget';
+    let phase = 'issue-check';
+    const targetIssueNumber = extractWorkerIssueNumber(t.headRef);
     try {
+      if (targetIssueNumber) {
+        const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: targetIssueNumber, prNum: t.number, execGh });
+        if (orphan.closed) {
+          results.push({
+            number: t.number,
+            headRef: t.headRef,
+            parentBranch: t.parentBranch,
+            retargeted: false,
+            status: 'orphan-closed',
+            issueNumber: targetIssueNumber,
+            reason: orphan.reason,
+          });
+          continue;
+        }
+      }
+      phase = 'retarget';
       if (t.needsRetarget) {
         execGh(['api', '-X', 'PATCH', `repos/${repo}/pulls/${t.number}`, '-f', 'base=main']);
         retargeted = true;
@@ -221,17 +239,15 @@ export function applyRestackTargets(repo, targets, execGh = gh) {
         phase === 'update-branch' && (/merge conflict/i.test(msg) || (/422/i.test(msg) && !isStaleSha));
       const status = phase === 'update-branch' && /merge conflict|422/i.test(msg) ? 'conflict-or-skipped' : 'error';
       let conflictNotified = false;
-      const issueMatch = /^agent\/issue-([1-9]\d*)$/.exec(String(t.headRef ?? ''));
-      if (isConflict && issueMatch) {
-        const issueNum = Number(issueMatch[1]);
+      if (isConflict && targetIssueNumber) {
         const body = `<!-- harness-v2:restack-conflict pr=#${t.number} --> Stacked child PR #${t.number} (\`${t.headRef}\`) hit a merge conflict while restacking onto \`main\` after parent \`${t.parentBranch}\` merged; requesting merge-conflict recovery.`;
         try {
-          execGh(['issue', 'comment', String(issueNum), '--repo', repo, '--body', body]);
+          execGh(['issue', 'comment', String(targetIssueNumber), '--repo', repo, '--body', body]);
           conflictNotified = true;
         } catch (commentErr) {
           const cmsg = String(commentErr?.stderr ?? commentErr?.message ?? commentErr).trim().slice(0, 200);
           process.stderr.write(
-            `restack-open-prs: failed to post restack-conflict on issue #${issueNum} for PR #${t.number}: ${cmsg}\n`,
+            `restack-open-prs: failed to post restack-conflict on issue #${targetIssueNumber} for PR #${t.number}: ${cmsg}\n`,
           );
         }
       }
@@ -314,6 +330,29 @@ export function enqueueMergeReadyPrs({
   let totalPollMs = 0;
   for (const c of candidates) {
     try {
+      const candidateIssueNumber = extractWorkerIssueNumber(c.headRef);
+      let checkedIssueState;
+      if (candidateIssueNumber) {
+        const orphan = closeOrphanPrIfIssueClosed({
+          repo,
+          issueNumber: candidateIssueNumber,
+          prNum: c.number,
+          execGh,
+        });
+        if (orphan.closed) {
+          results.push({
+            number: c.number,
+            headRef: c.headRef,
+            headSha: c.headSha,
+            action: 'close-orphan',
+            status: 'orphan-closed',
+            issueNumber: candidateIssueNumber,
+            reason: orphan.reason,
+          });
+          continue;
+        }
+        checkedIssueState = orphan.issueState ?? undefined;
+      }
       let evalRes;
       for (let poll = 0; ; poll++) {
         evalRes = evaluateLivePrAutoMerge({
@@ -355,7 +394,20 @@ export function enqueueMergeReadyPrs({
           headSha: c.headSha,
           execGh,
           nowMs,
+          issueState: issueNumber === candidateIssueNumber ? checkedIssueState : undefined,
         });
+        if (notif.closedPr) {
+          results.push({
+            number: c.number,
+            headRef: c.headRef,
+            headSha: c.headSha,
+            action: 'close-orphan',
+            status: 'orphan-closed',
+            issueNumber,
+            reason: notif.reason,
+          });
+          continue;
+        }
         results.push({
           number: c.number,
           headRef: c.headRef,

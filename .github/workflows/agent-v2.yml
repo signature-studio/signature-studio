@@ -262,11 +262,12 @@ jobs:
           BASE_BRANCH: ${{ steps.meta.outputs.base_branch }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          branch="agent/issue-$ISSUE"
+          branch="agent/issue-$ISSUE"; issue_json=$(gh api "repos/$GH_REPO/issues/$ISSUE"); issue_state=$(jq -r '.state // ""' <<<"$issue_json")
+          if [ "$issue_state" != "open" ]; then echo "open-pr: issue #$ISSUE is ${issue_state:-unknown} (not open); skipping push and PR creation"; exit 0; fi
           [ "$BASE_BRANCH" = "main" ] || { test "$BASE_BRANCH" = "$(node tools/harness-v2/resolve-base-branch.mjs "$ISSUE")" && git fetch origin "refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"; }
           git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
           git merge-base --is-ancestor "$BASE_SHA" "origin/$BASE_BRANCH"
-          title=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.title // ""' | tr '\r\n' '  ' | sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI'); [ -n "${title// /}" ] || title="Issue #$ISSUE"
+          title=$(jq -r '.title // ""' <<<"$issue_json" | tr '\r\n' '  ' | sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI'); [ -n "${title// /}" ] || title="Issue #$ISSUE"
           git checkout -B "$branch" "$BASE_SHA"
           git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
           if git diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/'; then
@@ -320,12 +321,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          branch="agent/issue-$ISSUE"
+          branch="agent/issue-$ISSUE"; issue_json=$(gh api "repos/$GH_REPO/issues/$ISSUE"); issue_state=$(jq -r '.state // ""' <<<"$issue_json")
+          if [ "$issue_state" != "open" ]; then echo "diff-review: issue #$ISSUE is ${issue_state:-unknown} (not open); skipping"; printf 'rc=0\nbase_branch=\nhas_docs=false\n' >> "$GITHUB_OUTPUT"; : > "$RUNNER_TEMP/review.md"; exit 0; fi
           base_branch=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json baseRefName,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].baseRefName // empty')
           [[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$base_branch" != "$branch" ] || { echo "diff-review: missing or invalid open same-repo PR base branch: $base_branch" >&2; exit 1; }
           [ "$base_branch" = "main" ] || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$base_branch:refs/remotes/origin/$base_branch"
           git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
-          gh api "repos/$GH_REPO/issues/$ISSUE" --jq '"\(.title // "")\n\n\(.body // "")"' > "$RUNNER_TEMP/spec.md"
+          jq -r '"\(.title // "")\n\n\(.body // "")"' <<<"$issue_json" > "$RUNNER_TEMP/spec.md"
           rc=0; node tools/harness-v2/diff-review.mjs --base "origin/$base_branch" --head "origin/$branch" --head-ref "$branch" --spec "$RUNNER_TEMP/spec.md" --issue-body-file "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
           printf 'rc=%s\nbase_branch=%s\n' "$rc" "$base_branch" >> "$GITHUB_OUTPUT"
           md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against "origin/$base_branch" --head "origin/$branch" || true)
@@ -395,4 +397,4 @@ jobs:
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          bash tools/harness-v2/report-worker-attempt.sh
+          if [ "${SELECT_RES:-success}" = "success" ]; then CLAIMED=$(for n in $(jq -r '.[]' <<<"$CLAIMED"); do st=$(gh api "repos/$GH_REPO/issues/$n" --jq '.state // ""') || exit 1; if [ "$st" = "open" ]; then echo "$n"; else echo "report: issue #$n is ${st:-unknown}; skipping outcome comment" >&2; fi; done | jq -sc '.'); [ "$CLAIMED" = "[]" ] && exit 0; export CLAIMED; fi; bash tools/harness-v2/report-worker-attempt.sh

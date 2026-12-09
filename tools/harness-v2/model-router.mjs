@@ -176,6 +176,7 @@ export function analyzeAttemptHistory(comments = []) {
           const tier = prOpenedMatch[1];
           if (tier === 'slow') slowSubstantiveAttempts++;
           lastAttemptTier = tier;
+          conflictRetries = 0;
           activeMergeConflict = false;
           continue;
         }
