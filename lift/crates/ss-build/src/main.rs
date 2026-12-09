@@ -1123,6 +1123,9 @@ fn aot_counts_from_dir(dir: &Path) -> Result<(u64, u64), String> {
         }
     }
     files.sort();
+    if files.is_empty() {
+        return Err(format!("{}: no n-*.tsv reports found", dir.display()));
+    }
     let mut aot = 0u64;
     let mut total = 0u64;
     for path in files {
@@ -1136,6 +1139,9 @@ fn aot_counts_from_dir(dir: &Path) -> Result<(u64, u64), String> {
                 aot += 1;
             }
         }
+    }
+    if total == 0 {
+        return Err(format!("{}: n-*.tsv reports contained 0 functions", dir.display()));
     }
     Ok((aot, total))
 }
@@ -2015,5 +2021,30 @@ mod tests {
         assert!(json.contains("\"wasmBrBytes\": 16000000,"));
         assert!(json.contains("\"seedBrBytes\": 28000000,"));
         assert!(json.contains("\"bootTransferBrBytes\": 59000000"));
+    }
+
+    #[test]
+    fn build_stats_json_fails_closed_when_reports_are_missing_or_empty() {
+        let manifest = r#"{
+            "engine": {
+                "wasm": { "url": "/assets/ss-Oz/engine.wasm", "size": 100, "encodedSize": 50 }
+            },
+            "seedPack": { "url": "/assets/ss-Oz/seed.sspack", "size": 100, "encodedSize": 40 },
+            "dllPack": { "url": "/assets/ss-Oz/dll.sspack", "size": 100, "encodedSize": 30 }
+        }"#;
+        let empty_dir = Scratch::new("build-stats-empty");
+        let err = build_stats_json(Path::new(&empty_dir.dir()), manifest).unwrap_err();
+        assert!(err.contains("no n-*.tsv reports found"), "unexpected error: {err}");
+
+        fs::write(
+            empty_dir.path("n-empty.tsv"),
+            "va\tinsns\tnative_bytes\twasm_code_bytes\tsig_in\tsig_out\telided\tstatus\tindirect\n",
+        )
+        .expect("n-empty.tsv");
+        let err_zero = build_stats_json(Path::new(&empty_dir.dir()), manifest).unwrap_err();
+        assert!(
+            err_zero.contains("0 functions"),
+            "unexpected error for header-only report: {err_zero}"
+        );
     }
 }

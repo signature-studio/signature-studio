@@ -5547,6 +5547,102 @@ test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on 
   assert.equal(okRes.status, 0, `run-engine-assets.sh failed with all hits and SRC unset: ${okRes.stderr}`);
 });
 
+test('run-engine-assets.sh --keys scopes fl/ext hashes against external-extra lock additions and fails closed', () => {
+  const runKeys = (lockPath, extListPath) => {
+    const args = ['tools/harness-v2/run-engine-assets.sh', '--keys'];
+    if (lockPath) args.push(lockPath);
+    if (extListPath) args.push(extListPath);
+    return spawnSync('bash', args, { cwd: repo, encoding: 'utf8' });
+  };
+  const parseOut = (stdout) => {
+    const map = {};
+    for (const line of stdout.trim().split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx > 0) map[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+    return map;
+  };
+
+  // Real repo files produce two 64-char sha256 digests
+  const realRes = runKeys();
+  assert.equal(realRes.status, 0, realRes.stderr);
+  const realKeys = parseOut(realRes.stdout);
+  assert.match(realKeys.fl, /^[0-9a-f]{64}$/);
+  assert.match(realKeys.ext, /^[0-9a-f]{64}$/);
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-engine-keys-'));
+  try {
+    const baseLock = fs.readFileSync(path.join(repo, 'ci/artifacts.lock'), 'utf8');
+    const extList = path.join(repo, 'ci/external-installers.txt');
+    const lock1 = path.join(tmp, 'base.lock');
+    fs.writeFileSync(lock1, baseLock);
+    const kBase = parseOut(runKeys(lock1, extList).stdout);
+    assert.deepEqual(kBase, realKeys);
+
+    // Appending a brand-new external-extra installer row MUST NOT invalidate fl or ext
+    const lockExtra = path.join(tmp, 'extra.lock');
+    fs.writeFileSync(
+      lockExtra,
+      `${baseLock.trimEnd()}\ninstallers/NewExternalExtra.zip\t12345\t${'a'.repeat(64)}\tdeadbeef-1\tNew Extra\n`,
+    );
+    const extraRes = runKeys(lockExtra, extList);
+    assert.equal(extraRes.status, 0, extraRes.stderr);
+    assert.deepEqual(parseOut(extraRes.stdout), kBase);
+
+    // Changing FL Studio installer row MUST change fl ONLY (leaving ext unchanged)
+    const lockFlChanged = path.join(tmp, 'fl-changed.lock');
+    fs.writeFileSync(lockFlChanged, baseLock.replace('1106033456', '1106033457'));
+    const flRes = runKeys(lockFlChanged, extList);
+    assert.equal(flRes.status, 0, flRes.stderr);
+    const kFlChanged = parseOut(flRes.stdout);
+    assert.notEqual(kFlChanged.fl, kBase.fl);
+    assert.equal(kFlChanged.ext, kBase.ext);
+
+    // Changing a core external-installers.txt row MUST change ext ONLY (leaving fl unchanged)
+    const lockExtChanged = path.join(tmp, 'ext-changed.lock');
+    fs.writeFileSync(lockExtChanged, baseLock.replace('41808960', '41808961'));
+    const extRes = runKeys(lockExtChanged, extList);
+    assert.equal(extRes.status, 0, extRes.stderr);
+    const kExtChanged = parseOut(extRes.stdout);
+    assert.equal(kExtChanged.fl, kBase.fl);
+    assert.notEqual(kExtChanged.ext, kBase.ext);
+
+    // Fail-closed: missing FL row
+    const lockNoFl = path.join(tmp, 'no-fl.lock');
+    fs.writeFileSync(
+      lockNoFl,
+      baseLock
+        .split('\n')
+        .filter((l) => !l.startsWith('installers/flstudio_'))
+        .join('\n'),
+    );
+    const noFlRes = runKeys(lockNoFl, extList);
+    assert.notEqual(noFlRes.status, 0);
+    assert.match(noFlRes.stderr, /FL installer row/);
+
+    // Fail-closed: missing external-installers.txt row in lock
+    const lockNoVital = path.join(tmp, 'no-vital.lock');
+    fs.writeFileSync(
+      lockNoVital,
+      baseLock
+        .split('\n')
+        .filter((l) => !l.startsWith('installers/VitalInstaller.exe'))
+        .join('\n'),
+    );
+    const noVitalRes = runKeys(lockNoVital, extList);
+    assert.notEqual(noVitalRes.status, 0);
+    assert.match(noVitalRes.stderr, /external-installers entry/);
+
+    // Fail-closed: malformed FL row (< 4 fields)
+    const lockBadFl = path.join(tmp, 'bad-fl.lock');
+    fs.writeFileSync(lockBadFl, 'installers/flstudio_win64_26.1.7.5653.exe\t123\n');
+    const badFlRes = runKeys(lockBadFl, extList);
+    assert.notEqual(badFlRes.status, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('extract-resources.sh downloads installer once, extracts missing resources/plugins selectively, and removes i.exe', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-extract-res-'));
   try {

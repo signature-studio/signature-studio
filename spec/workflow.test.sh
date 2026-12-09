@@ -112,8 +112,8 @@ ok "agent-v2: worker has contents:read only" \
   "$(jq -r '.jobs.worker.permissions.contents' "$AJ")" read
 ok "agent-v2: worker has ZERO R2_ARTIFACT_ secrets, ZERO job-level AWS creds, ZERO cache/save, and isolated opencode run" \
   "$(jq -r '[(.jobs.worker | tostring | test("R2_ARTIFACT_|r2-art|runs-on/cache@|runs-on/cache/save") | not), ((.jobs.worker.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_") | not), ([.jobs.worker.steps[] | select((.run // "") | contains("opencode run")) | ((.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_|GH_APP_") | not)] | (length == 1) and all), ([.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-engine-worker") | (.if == "steps.prep.outputs.layer == '\''engine'\''") and ((.with | keys | sort) == ["r2-key-id","r2-secret-key"]) and (.with["r2-key-id"] == "${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}") and (.with["r2-secret-key"] == "${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}")] | (length == 1) and all)] | all' "$AJ")" true
-ok "restore-engine-worker: strictly read-only runs-on/cache/restore@v5.0.7 (11 caches, zero save/R2_ARTIFACT_/GH_APP_, verifies wasm-tc, installs rustfmt+clippy)" \
-  "$(jq -r '[(. | tostring | test("R2_ARTIFACT_|r2-art|GH_APP_|GH_REVIEW_APP_|APP_PRIVATE_KEY|botid|mint-app-token|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not), ((.inputs | keys | sort) == ["r2-key-id","r2-secret-key"]), ([.runs.steps[] | select(.uses != null) | .uses == "runs-on/cache/restore@v5.0.7"] | (length == 11) and all), ([.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("wasm32-unknown-unknown") and contains("rustup component add rustfmt clippy") and contains("GITHUB_PATH") and contains("clang++") and contains("wasm-ld") and contains("wasi-sysroot/include/c++/v1") and contains("lib/clang"))] | (length == 1) and all)] | all' "$T/act-restore-engine-worker.json")" true
+ok "restore-engine-worker: strictly read-only runs-on/cache/restore@v5.0.7 (11 caches, zero save/R2_ARTIFACT_/GH_APP_, OIDC-scrubbed lock-keys + wasm-tc verify + rustfmt/clippy)" \
+  "$(jq -r '[(. | tostring | test("R2_ARTIFACT_|r2-art|GH_APP_|GH_REVIEW_APP_|APP_PRIVATE_KEY|botid|mint-app-token|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not), ((.inputs | keys | sort) == ["r2-key-id","r2-secret-key"]), ([.runs.steps[] | select(.uses != null) | .uses == "runs-on/cache/restore@v5.0.7"] | (length == 11) and all), ([.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL"))] | (length == 2) and all), ([.runs.steps[] | select(.id == "lock-keys") | (.run | contains("tools/harness-v2/run-engine-assets.sh --keys"))] | (length == 1) and all), ([.runs.steps[] | select(.run != null and .id != "lock-keys") | (.run | contains("wasm32-unknown-unknown") and contains("rustup component add rustfmt clippy") and contains("GITHUB_PATH") and contains("clang++") and contains("wasm-ld") and contains("wasi-sysroot/include/c++/v1") and contains("lib/clang"))] | (length == 1) and all)] | all' "$T/act-restore-engine-worker.json")" true
 ok "restore-engine-worker: all 11 (path, key, restore-keys) tuples match engine-build.yml, setup-engine-toolchain & setup-engine-assets (exact-key only on install trees)" \
   "$(jq -s -r '
     .[0] as $rew | .[1] as $eb | .[2] as $sea | .[3] as $set |
@@ -609,7 +609,7 @@ ok "merge_group security: verify-merge-group.mjs runs from immutable base_sha wo
       ([$eb.jobs.scope.steps[] | select(.id == "verify-mg") | ((.if // "") == "github.event_name == '\''merge_group'\''") and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains(".merge_group.base_sha") and contains("git worktree add --detach") and contains("verify-merge-group.mjs"))] | (length == 1) and all),
       ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-engine-assets") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
       ($sea.inputs["r2-art-key-id"].required == false and $sea.inputs["r2-art-secret-key"].required == false),
-      ([$sea.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all)
+      ([$sea.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all)
     ] | all
   ' "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
 ok "engine-build: restack-children runs on push:main via immutable github.sha run-restack-children.sh with concurrency, persist-credentials=false and zero github.token" \
@@ -637,9 +637,9 @@ ok "setup-engine-assets caches blend2d archive, b2d1 in obj-cache, .br-cache, vs
   "$(jq -r '[([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.runs.steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/act-setup-engine-assets.json")" \
   "true|true|true|true|true"
 ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes 5th arg to run-engine-assets.sh" \
-  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
-ok "setup-dependabot-engine passes explicit 5th arg true to run-engine-assets.sh (L-108)" \
-  "$(jq -r '[.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | (.run | test("run-engine-assets\\.sh.* 1 \"true\"$"))] | length == 1' "$T/act-setup-dependabot-engine.json")" true
+  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
+ok "setup-dependabot-engine restores plugin-builtin-*, passes 5th arg to run-engine-assets.sh, and places plugin DLLs offline" \
+  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt")) and (.with["restore-keys"] == null)] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains(" 1 \"${{ steps.plugins-cache.outputs.cache-hit || '\''false'\'' }}\""))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("node tools/place-plugin-dlls.mjs")) | ((.env // {}) | length == 0) and (.run | contains("test -d lift/out-app/host-extra/plugins"))] | length == 1)] | all' "$T/act-setup-dependabot-engine.json")" true
 ok "setup-engine-toolchain invokes run-engine-pre.sh" \
   "$(jq -r '[.runs.steps[] | .run // ""] | join("\n") | contains("bash tools/harness-v2/run-engine-pre.sh")' "$T/act-setup-engine-toolchain.json")" \
   true
@@ -1339,6 +1339,53 @@ ok "Wave 26a (P1-4/P1-5/P1-6/P2-7): pm-triage --slurpfile decompose.json (<=160 
     grep -qF 'TRANSIENT_HTTP_STATUSES' "$pbts" &&
     grep -qF 'agent-pr-opened-closed-issue-guard' "$pbts" &&
     grep -qF 'close-orphan-pr-if-issue-closed' "$pbts"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock keys + offline place-plugin-dlls (merge_group immune to plugin & external-extra merges)" "$(
+  jq_ok=$(jq -s -r '
+    .[0] as $sea | .[1] as $rew | .[2] as $sde | .[3] as $e2e | .[4] as $pg |
+    def key_for($doc; $p): ([$doc.runs.steps[] | select(.with.path? == $p) | .with.key] | .[0]);
+    def rk_for($doc; $p): ([$doc.runs.steps[] | select(.with.path? == $p) | (.with["restore-keys"] // null)] | .[0]);
+    (key_for($sea; "lift/out-app/host")) as $k_host |
+    (key_for($sea; "lift/out-app/host-extra/resources")) as $k_res |
+    (key_for($sea; "lift/out-app/host-extra/plugins")) as $k_plug |
+    (key_for($sea; "lift/out-app/external")) as $k_ext |
+    (key_for($sea; "lift/out-app/host-extra/resources/Data/Demo projects")) as $k_demo |
+    (key_for($sea; "lift/out-app/.br-cache")) as $k_br |
+    [
+      ([$sea, $rew, $sde, $e2e, $pg] | all(
+        [.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("tools/harness-v2/run-engine-assets.sh --keys")) and ((.env // {}) | length == 0))] | length == 1
+      )),
+      ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-") and (contains("lift/plugins") | not) and (contains("ci/artifacts.lock") | not)),
+      ($k_res | startswith("extra-resources-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
+      ($k_plug | startswith("plugin-builtin-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
+      ($k_ext | startswith("external-${{ steps.lock-keys.outputs.ext }}-") and (contains("ci/artifacts.lock") | not)),
+      ($k_demo | startswith("demo-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
+      ([$sea, $rew, $sde] | all(
+        (key_for(.; "lift/out-app/host") == $k_host and rk_for(.; "lift/out-app/host") == null) and
+        (key_for(.; "lift/out-app/host-extra/resources") == $k_res and rk_for(.; "lift/out-app/host-extra/resources") == null) and
+        (key_for(.; "lift/out-app/host-extra/plugins") == $k_plug and rk_for(.; "lift/out-app/host-extra/plugins") == null) and
+        (key_for(.; "lift/out-app/external") == $k_ext and rk_for(.; "lift/out-app/external") == null) and
+        (key_for(.; "lift/out-app/.br-cache") == $k_br)
+      )),
+      ([$sde, $e2e, $pg] | all(key_for(.; "lift/out-app/host-extra/resources/Data/Demo projects") == $k_demo)),
+      ([$sea, $rew, $sde, $e2e, $pg] | tostring | contains("ci/artifacts.lock") | not),
+      ([$sea, $sde] | all(
+        .runs.steps as $st |
+        ($st | map(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | index(true)) as $ex |
+        ($st | map((.run // "") | contains("test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs")) | index(true)) as $pl |
+        ($ex != null and $pl != null and $ex < $pl and (($st[$pl].env // {}) | length == 0))
+      ))
+    ] | all
+  ' "$T/act-setup-engine-assets.json" "$T/act-restore-engine-worker.json" "$T/act-setup-dependabot-engine.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json")
+  if [ "$jq_ok" = "true" ] &&
+    grep -qF 'is_nonempty_file(&cache_oz) && is_nonempty_file(&cache_report)' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
+    grep -qF '.n.tsv' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
+    grep -qF 'no n-*.tsv reports found' "$top/lift/crates/ss-build/src/main.rs"; then
     echo true
   else
     echo false

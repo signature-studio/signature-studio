@@ -16,6 +16,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: lock-keys
+      shell: bash
+      run: bash tools/harness-v2/run-engine-assets.sh --keys >> "$GITHUB_OUTPUT"
     - id: host-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -23,7 +26,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
+        key: host-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
     - id: resources-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -31,7 +34,15 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources
-        key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+    - id: plugins-cache
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host-extra/plugins
+        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
     - id: ext-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -39,14 +50,14 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external
-        key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/resources-prefixes.txt') }}
     - id: wasm-tc
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -63,14 +74,16 @@ runs:
       run: |
         [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
         test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
-    - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+    - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
         SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
-      # Dependabot only updates package/Cargo manifests (never plugin.tsv); skip plugin-builtin extraction ("true").
-      run: bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "true"
+      run: bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+    - name: Place builtin plugin DLLs & data from host-extra/plugins
+      shell: bash
+      run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -94,5 +107,5 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/.br-cache
-        key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+        key: br-cache-v1-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
         restore-keys: br-cache-v1-

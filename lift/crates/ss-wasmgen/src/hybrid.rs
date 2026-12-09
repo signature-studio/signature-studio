@@ -513,6 +513,25 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> + 
         .collect()
 }
 
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|md| md.is_file() && md.len() > 0)
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(dst);
+    if std::fs::hard_link(src, dst).is_err() {
+        std::fs::copy(src, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(())
+}
+
+fn store_cache_atomic(src: &Path, dst: &Path, tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    if (std::fs::hard_link(src, tmp).is_ok() || std::fs::copy(src, tmp).is_ok()) && std::fs::rename(tmp, dst).is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
 fn run_tool(name: &str, prog: &str, args: &[String]) -> Result<(), String> {
     let st = Command::new(prog)
         .args(args)
@@ -649,6 +668,17 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     features.push("-g".into());
     let dir = work.join("dir");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("n-") && n.ends_with(".tsv"))
+            && path.is_file()
+        {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
     let mut extra: Vec<String> = vec![
         "--teb".into(),
         format!("0x{:x}", a.teb),
@@ -774,21 +804,22 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                     hash_file(&mut h1, &mut h2, p);
                 }
             }
-            let cache_oz = cache_dir.join(format!("{}-{:016x}{:016x}.oz.wasm", m.name, h1, h2));
-            if cache_oz.is_file() {
-                let _ = std::fs::remove_file(&oz);
-                if std::fs::hard_link(&cache_oz, &oz).is_err() {
-                    std::fs::copy(&cache_oz, &oz).map_err(|e| format!("{}: {e}", oz.display()))?;
-                }
+            let cache_stem = format!("{}-{:016x}{:016x}", m.name, h1, h2);
+            let cache_oz = cache_dir.join(format!("{cache_stem}.oz.wasm"));
+            let cache_report = cache_dir.join(format!("{cache_stem}.n.tsv"));
+            if is_nonempty_file(&cache_oz) && is_nonempty_file(&cache_report) {
+                link_or_copy(&cache_oz, &oz)?;
+                link_or_copy(&cache_report, &report)?;
             } else {
                 compile_module(m, &dll_dir, &mod_extra, None, &raw, &report)?;
                 let mut argv = mod_opt_args;
                 argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
                 run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
-                let tmp_cache = cache_dir.join(format!("{}-{:016x}{:016x}.tmp", m.name, h1, h2));
-                if std::fs::hard_link(&oz, &tmp_cache).is_ok() || std::fs::copy(&oz, &tmp_cache).is_ok() {
-                    let _ = std::fs::rename(&tmp_cache, &cache_oz);
-                }
+                let pid = std::process::id();
+                let tmp_oz = cache_dir.join(format!("{cache_stem}.{pid}.oz.tmp"));
+                let tmp_report = cache_dir.join(format!("{cache_stem}.{pid}.n.tmp"));
+                store_cache_atomic(&oz, &cache_oz, &tmp_oz);
+                store_cache_atomic(&report, &cache_report, &tmp_report);
             }
         }
         if !is_sep {
@@ -1081,5 +1112,240 @@ mod tests {
         ]
         .concat();
         assert_eq!(function_exports(&b).unwrap(), vec!["f_1".to_string()]);
+    }
+
+    /// Minimal synthetic PE32+ with one .text function (ret) and .pdata entry at RVA 0x1000, image base 0x400000.
+    fn synthetic_pe(code: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 0xc00];
+        let w16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        let (lf, opt) = (0x80usize, 0x80 + 24);
+        let sec = opt + 240;
+        w16(&mut b, 0, 0x5a4d);
+        w32(&mut b, 0x3c, lf as u32);
+        w32(&mut b, lf, 0x4550);
+        let f = lf + 4;
+        w16(&mut b, f, 0x8664);
+        w16(&mut b, f + 2, 2);
+        w16(&mut b, f + 16, 240);
+        w16(&mut b, f + 18, 0x2022);
+        w16(&mut b, opt, 0x20b);
+        w32(&mut b, opt + 16, 0x1000);
+        w64(&mut b, opt + 24, 0x400000);
+        w32(&mut b, opt + 32, 0x1000);
+        w32(&mut b, opt + 36, 0x200);
+        w32(&mut b, opt + 56, 0x3000);
+        w32(&mut b, opt + 60, 0x400);
+        w16(&mut b, opt + 68, 3);
+        w32(&mut b, opt + 108, 16);
+        w32(&mut b, opt + 112 + 3 * 8, 0x2000);
+        w32(&mut b, opt + 112 + 3 * 8 + 4, 12);
+        let mut section = |i: usize, name: &[u8], vs: u32, rva: u32, rs: u32, rp: u32, ch: u32| {
+            let s = sec + 40 * i;
+            b[s..s + name.len()].copy_from_slice(name);
+            w32(&mut b, s + 8, vs);
+            w32(&mut b, s + 12, rva);
+            w32(&mut b, s + 16, rs);
+            w32(&mut b, s + 20, rp);
+            w32(&mut b, s + 36, ch);
+        };
+        section(0, b".text", 0x400, 0x1000, 0x400, 0x400, 0x60000020);
+        section(1, b".pdata", 0x200, 0x2000, 0x400, 0x800, 0x40000040);
+        b[0x400..0x400 + code.len()].copy_from_slice(code);
+        w32(&mut b, 0x800, 0x1000);
+        w32(&mut b, 0x804, 0x1000 + code.len() as u32);
+        w32(&mut b, 0x808, 0x2100);
+        b[0x900..0x904].copy_from_slice(&[1, 0, 0, 0]);
+        b
+    }
+
+    fn count_report_ok(text: &str) -> (usize, usize) {
+        let mut ok = 0;
+        let mut total = 0;
+        for line in text.lines().skip(1) {
+            if line.is_empty() {
+                continue;
+            }
+            total += 1;
+            if line.split('\t').nth(7) == Some("ok") {
+                ok += 1;
+            }
+        }
+        (ok, total)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hybrid_cache_restores_per_module_report_and_regenerates_stale_entries_without_report() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("ss-wasmgen-hyb-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dll_dir = root.join("dll");
+        let work = root.join("work");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&dll_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Simple x86-64 function: mov eax, 42; ret
+        let pe = synthetic_pe(&[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]);
+        std::fs::write(dll_dir.join("m1.dll"), &pe).unwrap();
+
+        let modules_file = root.join("modules.tsv");
+        std::fs::write(&modules_file, "m1\tm1.dll\t--pdata\n").unwrap();
+
+        let c_imports = root.join("c-imports.txt");
+        std::fs::write(&c_imports, "").unwrap();
+
+        let fixed_args = root.join("h.args");
+        std::fs::write(
+            &fixed_args,
+            format!(
+                "--hybrid-r 0x1000 --hybrid-x 0x1200 --c-imports {} --mem-import c.memory\n",
+                c_imports.display()
+            ),
+        )
+        .unwrap();
+
+        let link_map = root.join("link.map");
+        std::fs::write(
+            &link_map,
+            "    1000    40    8 ss_teb\n    1100    4    4 ss_dispatch_hook\n    2000    400 400 ss_ctx\n",
+        )
+        .unwrap();
+
+        let c_part = root.join("c_part.wasm");
+        std::fs::write(&c_part, module_with(&[], &["ss_hyb_slice"])).unwrap();
+
+        let sub: Vec<u8> = [&[1u8, 0, 8][..], b"f_401000"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let merged_fixture = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(2, &[&b"\x01\x03env\x0dss_xmod_table\x01"[..], &[0x70, 0, 1]].concat()),
+            &sec(3, &[1, 0]),
+            &names,
+        ]
+        .concat();
+        let merged_src = root.join("merged-fixture.wasm");
+        std::fs::write(&merged_src, &merged_fixture).unwrap();
+
+        let opt_count_file = root.join("opt.count");
+        let fake_opt = bin_dir.join("wasm-opt");
+        std::fs::write(
+            &fake_opt,
+            format!(
+                "#!/bin/sh\nset -e\nout=\"\"\nin=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else in=\"$1\"; shift; fi\ndone\ncp \"$in\" \"$out\"\necho x >> {}\n",
+                opt_count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_opt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_merge = bin_dir.join("wasm-merge");
+        std::fs::write(
+            &fake_merge,
+            format!(
+                "#!/bin/sh\nset -e\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncp {} \"$out\"\n",
+                merged_src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_merge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opt_args_file = root.join("wasm-opt.args");
+        std::fs::write(&opt_args_file, "-O2 -g\n").unwrap();
+        let feat_file = root.join("features.txt");
+        std::fs::write(&feat_file, "--enable-bulk-memory\n").unwrap();
+        let out_wasm = root.join("engine.wasm");
+
+        let cli_args = vec![
+            "--modules".into(),
+            modules_file.display().to_string(),
+            "--dll-dir".into(),
+            dll_dir.display().to_string(),
+            "--args".into(),
+            fixed_args.display().to_string(),
+            "--work".into(),
+            work.display().to_string(),
+            "--link-map".into(),
+            link_map.display().to_string(),
+            "--c-part".into(),
+            c_part.display().to_string(),
+            "--out".into(),
+            out_wasm.display().to_string(),
+            "--wasm-opt".into(),
+            fake_opt.display().to_string(),
+            "--wasm-opt-args".into(),
+            opt_args_file.display().to_string(),
+            "--wasm-merge".into(),
+            fake_merge.display().to_string(),
+            "--features".into(),
+            feat_file.display().to_string(),
+        ];
+
+        // 1) Cold cache run: compiles module, runs wasm-opt, writes n-m1.tsv, populates both .oz.wasm and .n.tsv in cache.
+        hybrid(&cli_args).expect("cold hybrid run");
+        let report_path = work.join("dir/n-m1.tsv");
+        let report1 = std::fs::read_to_string(&report_path).expect("cold n-m1.tsv");
+        let (ok1, total1) = count_report_ok(&report1);
+        assert!(
+            ok1 > 0 && ok1 == total1,
+            "expected non-zero AOT count, got {ok1}/{total1}:\n{report1}"
+        );
+        assert_eq!(std::fs::read_to_string(&opt_count_file).unwrap().lines().count(), 1);
+        let cache_entries: Vec<PathBuf> = std::fs::read_dir(work.join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let cached_oz = cache_entries
+            .iter()
+            .find(|p| p.to_string_lossy().ends_with(".oz.wasm"))
+            .expect("cached .oz.wasm")
+            .clone();
+        let cached_tsv = cache_entries
+            .iter()
+            .find(|p| p.to_string_lossy().ends_with(".n.tsv"))
+            .expect("cached .n.tsv")
+            .clone();
+        assert_eq!(std::fs::read_to_string(&cached_tsv).unwrap(), report1);
+
+        // 2) Warm cache run with empty work/dir (plus a stale n-removed.tsv): must hit cache (opt count stays 1),
+        //    restore identical n-m1.tsv, and clean up stale n-removed.tsv.
+        std::fs::remove_dir_all(work.join("dir")).unwrap();
+        std::fs::create_dir_all(work.join("dir")).unwrap();
+        let stale_report = work.join("dir/n-removed.tsv");
+        std::fs::write(&stale_report, "stale\n").unwrap();
+        hybrid(&cli_args).expect("warm hybrid run");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            1,
+            "warm cache run must not re-invoke wasm-opt"
+        );
+        assert!(!stale_report.exists(), "stale n-*.tsv must be removed");
+        let report2 = std::fs::read_to_string(&report_path).expect("warm n-m1.tsv");
+        assert_eq!(report2, report1);
+        let (ok2, total2) = count_report_ok(&report2);
+        assert_eq!((ok2, total2), (ok1, total1));
+
+        // 3) Stale pre-fix cache entry (.oz.wasm exists, .n.tsv missing): must fail closed as cache MISS,
+        //    recompile cleanly, write n-m1.tsv, and repopulate .n.tsv in cache.
+        assert!(cached_oz.is_file());
+        std::fs::remove_file(&cached_tsv).unwrap();
+        std::fs::remove_dir_all(work.join("dir")).unwrap();
+        hybrid(&cli_args).expect("stale-cache recovery run");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            2,
+            "missing .n.tsv must fail closed as a cache miss"
+        );
+        let report3 = std::fs::read_to_string(&report_path).expect("recovered n-m1.tsv");
+        assert_eq!(report3, report1);
+        assert!(cached_tsv.is_file(), ".n.tsv must be repopulated in cache");
+        assert_eq!(std::fs::read_to_string(&cached_tsv).unwrap(), report1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
