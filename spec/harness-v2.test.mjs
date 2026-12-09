@@ -32,6 +32,7 @@ import {
   buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
   countFailedAttempts,
+  detectExternalGroups,
   detectLayer,
   extractActionJobId,
   extractFailedSummaries,
@@ -13545,4 +13546,222 @@ test('Wave 24 (L-121): canonical action=apply|noop, zero inferHotFileBlockers, t
     },
   );
   assert.equal(bestEffortDoneRes.splits.length, 1);
+});
+
+test('Wave 25 (L-123/L-124): detectExternalGroups strips Non-Goals, extract-external-extra.sh fails closed on bad creds/size/lock, and plan.md stays under MAX_PLAN_CHARS', () => {
+  // 1. detectExternalGroups respects Non-Goals and maps plugins strictly to their cache groups
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'MAIM 外部プラグインの統合を実装する',
+      body: '## 目的\nMAIM を統合する。\n\n## 非目標と不変条件\n- Massive XL・Kilohearts は対象外。\n',
+    }),
+    ['small'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: '外部プラグイン 5 件（MAIM・Valhalla Room・Sylenth1・SublabXL・Massive XL）の登録',
+      body: '## 対象\n- MAIM\n- Valhalla Room\n- Sylenth1\n- SublabXL\n- Massive XL\n\n## 非目標\n- Kilohearts は対象外。\n',
+    }),
+    ['small', 'massive-xl'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Kilohearts 共有コア HeartCore.core_64 を lift し、VST3 の読み込みを通す',
+      body: '## 非目標\n- MAIM や Massive XL は対象外。\n',
+    }),
+    ['kilohearts'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'SnapHeap と PhasePlant の統合',
+      body: 'kHs-Reverb も対象とする。',
+    }),
+    ['kilohearts'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: '内蔵インストゥルメント FL Keys を 1 プラグイン 1 wasm で届ける',
+      body: 'lift/plugins/fl-keys/plugin.tsv を追加する。',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: '外部 VST3 Serum 2 の統合を実装する',
+      body: 'inputs/external-plugins.tsv と ci/artifacts.lock を参照する。\n\n## 非目標と不変条件\n- MAIM・Massive XL・Kilohearts は含めない。\n',
+    }),
+    [],
+  );
+  assert.equal(
+    detectLayer({ title: '外部プラグイン登録', body: 'ci/external-extra.tsv と inputs/external-plugins.tsv を更新する。' }),
+    'engine',
+  );
+  const routed = routeTask({
+    issue: {
+      title: 'Fresh Air 外部 VST3 の統合を実装する',
+      body: 'lift/runtime/ss_wall_wrp1.c を利用する。',
+    },
+    comments: [],
+    models: { primary: 'opencode/test-model' },
+  });
+  assert.equal(routed.layer, 'engine');
+  assert.deepEqual(routed.externalGroups, ['small']);
+
+  // 2. extract-external-extra.sh fail-closed & happy-path verification with stubbed aws CLI
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-ext-extra-test-'));
+  try {
+    const binDir = path.join(tmpDir, 'bin');
+    const storeDir = path.join(tmpDir, 'store');
+    const outRoot = path.join(tmpDir, 'out');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(storeDir, 'installers'), { recursive: true });
+
+    const payloadA = Buffer.from('maim-installer-bytes-0123456789');
+    const payloadB = Buffer.from('fresh-air-zip-bytes-abcdef');
+    const shaA = crypto.createHash('sha256').update(payloadA).digest('hex');
+    const shaB = crypto.createHash('sha256').update(payloadB).digest('hex');
+    const etagA = '1'.repeat(32);
+    const etagB = `${'2'.repeat(32)}-1`;
+    fs.writeFileSync(path.join(storeDir, 'installers', 'Maim-1.1.1-Windows.exe'), payloadA);
+    fs.writeFileSync(path.join(storeDir, 'installers', 'Fresh Air.Win.zip'), payloadB);
+
+    const manifestPath = path.join(tmpDir, 'external-extra.tsv');
+    fs.writeFileSync(
+      manifestPath,
+      [
+        '# test manifest',
+        `maim\tsmall\tinstallers/Maim-1.1.1-Windows.exe\t${payloadA.length}\tMAIM test`,
+        `fresh-air\tsmall\tinstallers/Fresh Air.Win.zip\t${payloadB.length}\tFresh Air test`,
+      ].join('\n') + '\n',
+    );
+    const lockPath = path.join(tmpDir, 'artifacts.lock');
+    fs.writeFileSync(
+      lockPath,
+      [
+        '# test lock',
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${etagA}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
+    );
+
+    const awsStub = path.join(binDir, 'aws');
+    fs.writeFileSync(
+      awsStub,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const store = ${JSON.stringify(storeDir)};
+const etags = ${JSON.stringify({ 'installers/Maim-1.1.1-Windows.exe': etagA, 'installers/Fresh Air.Win.zip': etagB })};
+const args = process.argv.slice(2);
+if (args[0] === 's3api' && args[1] === 'head-object') {
+  const key = args[args.indexOf('--key') + 1];
+  const file = path.join(store, key);
+  const st = fs.statSync(file);
+  console.log(JSON.stringify({ ContentLength: st.size, ETag: JSON.stringify(etags[key] || ''), Metadata: {} }));
+  process.exit(0);
+}
+if (args[0] === 's3' && args[1] === 'cp') {
+  const src = args.find((a) => a.startsWith('s3://'));
+  const dst = args[args.length - 1];
+  const key = src.replace(/^s3:\\/\\/[^/]+\\//, '');
+  fs.copyFileSync(path.join(store, key), dst);
+  process.exit(0);
+}
+process.exit(2);
+`,
+      { mode: 0o755 },
+    );
+
+    const script = path.join(repo, 'tools/harness-v2/extract-external-extra.sh');
+    const baseEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+
+    // 2a. Missing credentials fail closed (merge_group safety)
+    const noCreds = spawnSync('bash', [script, 'small', outRoot, manifestPath, lockPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: '', AWS_SECRET_ACCESS_KEY: '' },
+    });
+    assert.equal(noCreds.status, 1);
+    assert.match(noCreds.stderr, /R2_ARTIFACT credentials unavailable/);
+
+    // 2b. Invalid group fails with exit 2
+    const badGroup = spawnSync('bash', [script, 'unknown', outRoot, manifestPath, lockPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(badGroup.status, 2);
+
+    // 2c. Happy path verifies both files against ci/artifacts.lock + writes lock-verified .meta.txt
+    const okRun = spawnSync('bash', [script, 'small', outRoot, manifestPath, lockPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    const metaA = fs.readFileSync(path.join(outRoot, 'small', 'maim.meta.txt'), 'utf8');
+    const metaB = fs.readFileSync(path.join(outRoot, 'small', 'fresh-air.meta.txt'), 'utf8');
+    assert.match(metaA, new RegExp(`sha256: ${shaA}\\n`));
+    assert.match(metaA, /lock-verified: true\n/);
+    assert.match(metaB, new RegExp(`sha256: ${shaB}\\n`));
+    assert.match(metaB, /lock-verified: true\n/);
+
+    // 2d. Missing ci/artifacts.lock entry fails closed (zero unverified objects allowed)
+    const partialLock = path.join(tmpDir, 'partial.lock');
+    fs.writeFileSync(partialLock, `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air\n`);
+    const missingLockFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, partialLock], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(missingLockFail.status, 1);
+    assert.match(missingLockFail.stderr, /missing ci\/artifacts\.lock entry/);
+
+    // 2e. Lock sha256 mismatch fails closed
+    const badLock = path.join(tmpDir, 'bad.lock');
+    fs.writeFileSync(
+      badLock,
+      [
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${etagA}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${'0'.repeat(64)}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
+    );
+    const lockFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, badLock], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(lockFail.status, 1);
+    assert.match(lockFail.stderr, /ci\/artifacts\.lock sha256 mismatch/);
+
+    // 2f. Lock ETag mismatch fails closed
+    const badEtagLock = path.join(tmpDir, 'bad-etag.lock');
+    fs.writeFileSync(
+      badEtagLock,
+      [
+        `installers/Maim-1.1.1-Windows.exe\t${payloadA.length}\t${shaA}\t${'9'.repeat(32)}\tMAIM 1.1.1`,
+        `installers/Fresh Air.Win.zip\t${payloadB.length}\t${shaB}\t${etagB}\tFresh Air`,
+      ].join('\n') + '\n',
+    );
+    const etagFail = spawnSync('bash', [script, 'small', outRoot, manifestPath, badEtagLock], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(etagFail.status, 1);
+    assert.match(etagFail.stderr, /ci\/artifacts\.lock ETag mismatch/);
+
+    // 2g. Size mismatch fails closed
+    const badManifest = path.join(tmpDir, 'bad-size.tsv');
+    fs.writeFileSync(badManifest, `maim\tsmall\tinstallers/Maim-1.1.1-Windows.exe\t999999\tMAIM bad size\n`);
+    const sizeFail = spawnSync('bash', [script, 'small', outRoot, badManifest, lockPath], {
+      encoding: 'utf8',
+      env: { ...baseEnv, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' },
+    });
+    assert.equal(sizeFail.status, 1);
+    assert.match(sizeFail.stderr, /size mismatch/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. pm-work/plan.md stays within MAX_PLAN_CHARS and lists all 5 L-123 plugins + L-124 guidance
+  const planMd = fs.readFileSync(path.join(repo, 'pm-work/plan.md'), 'utf8');
+  assert.ok(planMd.length <= MAX_PLAN_CHARS, `plan.md length ${planMd.length} must be <= ${MAX_PLAN_CHARS}`);
+  for (const needle of ['MAIM', 'Valhalla Room', 'Sylenth1', 'SublabXL', 'Massive XL', 'L-123', 'L-124']) {
+    assert.ok(planMd.includes(needle), `pm-work/plan.md must mention ${needle}`);
+  }
 });

@@ -1,0 +1,10 @@
+# ci/external-extra.tsv - additional external plugin installers in signature-studio-artifacts R2 bucket cached into signature-studio-cache for isolated GitHub Actions workers (L-094, L-123).
+# Fields (TAB separated): slug <TAB> group <TAB> r2_key <TAB> size_bytes <TAB> description
+fresh-air	small	installers/Fresh Air.Win.zip	33932552	Fresh Air (Win zip)
+gclip	small	installers/GClipWin64.zip	404479	GClip (Win64 zip)
+maim	small	installers/Maim-1.1.1-Windows.exe	5599030	MAIM 1.1.1 (Windows installer)
+valhalla-room	small	installers/Setup Valhalla Room v2.0.5.exe	13327528	Valhalla Room 2.0.5 (Windows installer)
+sylenth1	small	installers/Sylenth1 v3.075.zip	27064670	Sylenth1 3.075 (zip)
+sublabxl	small	installers/SublabXL-Installer-v1.0.0.exe	178692876	SublabXL 1.0.0 (Windows installer)
+massive-xl	massive-xl	installers/Massive XL 2.0.1 Setup PC.exe	1898139072	Massive XL 2.0.1 (Windows installer)
+kilohearts	kilohearts	installers/Kilohearts Offline Installer.zip	3833108300	Kilohearts Offline Installer (zip)

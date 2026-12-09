@@ -26,7 +26,7 @@ Enforced mechanically by sandbox mounts, GitHub branch protection, `opencode-v2.
 - Overriding git commit author/committer identity (`git config user.*`, `GIT_AUTHOR_*`, `--author`) or adding AI attribution trailers.
 - Direct pushes to `main` (`git push origin HEAD:main`), force-pushes to protected branches, creating tags, or deleting repositories/branches.
 - Deleting or weakening gating tests (`tools/e2e/scenarios/smoke/**`, `tools/e2e/scenarios/regression/**`, `tools/e2e/judge.jq`, `spec/guard.test.sh`, `spec/workflow.test.sh`), adding `expectFail`/`expectStop` to gating suites, or editing `guard/` / `.github/workflows/` inside a product PR.
-- Violating product invariants: writing forbidden vendor strings or Cloudflare account IDs/hostnames into repo files, adding opt-in/opt-out feature flags (`L-002`: `getenv`/`#ifdef`/`URLSearchParams`/`process.env.`), using Python in product/runtime paths (`L-008`), or removing/bypassing OPFS File→Open (`#1481` invariant).
+- Violating product invariants: writing forbidden vendor strings or Cloudflare account IDs/hostnames into repo files, adding opt-in/opt-out feature flags (`L-002`: `getenv`/`#ifdef`/`URLSearchParams`/`process.env.`), using Python in product/runtime paths (`L-008`; narrow exception under `L-124` permits natively compiling open-source libraries such as FL Studio's embedded CPython 3.12 from source to WASM via `clang` following the Blend2D `lift/harness/b2d1/` precedent), or removing/bypassing OPFS File→Open (`#1481` invariant).
 - Asking the owner for permission to bypass a Tier 2 rule.
 
 ### Tier 3 — Escalate ONLY Genuine Irreversible Product-Scope Conflicts

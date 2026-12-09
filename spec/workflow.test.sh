@@ -16,7 +16,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain verify-dependabot-engine restore-engine-worker)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -261,7 +261,7 @@ ok "setup-dependabot-engine omits hyb-cache and vst-ext restores so Dependabot C
   "$(jq -r '(.runs.steps | tostring | test("hyb-cache|hyb/cache|vst-ext|plugins/ott|plugins/serum2|plugins/vital") | not)' "$T/act-setup-dependabot-engine.json")" true
 ok "verify-dependabot-engine strips ACTIONS_*, GH/GITHUB_TOKEN, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* around npm ci & run-dependabot-bundle-verify.sh" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("tools/harness-v2/run-dependabot-bundle-verify.sh")) | ((.env.GH_TOKEN // "") == "") and (["npm ci --prefix app", "bash tools/harness-v2/run-dependabot-bundle-verify.sh"] as $cmds | .run | split("\n") as $lines | [ $cmds[] as $cmd | [$lines[] | select(contains($cmd)) | (contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_RUNTIME_URL") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_CACHE_SERVICE_V2") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN") and contains("-u AWS_ACCESS_KEY_ID") and contains("-u AWS_SECRET_ACCESS_KEY") and contains("-u AWS_SESSION_TOKEN") and contains("-u AWS_REGION") and contains("-u AWS_DEFAULT_REGION") and contains("-u AWS_ENDPOINT_URL") and contains("-u RUNS_ON_S3_BUCKET_CACHE") and contains("-u RUNS_ON_S3_BUCKET_ENDPOINT") and contains("-u RUNS_ON_S3_FORCE_PATH_STYLE") and contains("-u R2_CACHE_ASSETS_ACCESS_KEY_ID") and contains("-u R2_CACHE_ASSETS_SECRET_ACCESS_KEY") and contains("-u R2_ARTIFACT_ACCESS_KEY_ID") and contains("-u R2_ARTIFACT_SECRET_ACCESS_KEY") and contains("-u CLOUDFLARE_API_TOKEN") and contains("-u CLOUDFLARE_ACCOUNT_ID"))] | (length == 1) and all ] | all)] | (length == 1) and all' "$T/act-verify-dependabot-engine.json")" true
-for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker setup-engine-toolchain; do
+for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker restore-external-extra setup-engine-toolchain; do
   ok "$act_r2 scopes r2-key-id/r2-secret-key & AWS_ACCESS_KEY_ID strictly to runs-on/cache steps" \
     "$(jq -r '[([.runs.steps[] | select(.run != null) | select(((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_")) or (.run | test("inputs\\.r2-|secrets\\.R2_")))] | length == 0), ([.runs.steps[] | select((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY")) | ((.uses // "") | startswith("runs-on/cache"))] | all)] | all' "$T/act-$act_r2.json")" true
 done
@@ -1259,6 +1259,47 @@ ok "Wave 24 (L-121/L-122): pm-triage canonical action=apply, zero inferHotFileBl
     grep -qF 'L-122' "$top/AGENTS.md" &&
     grep -qF 'L-121' "$top/docs/HARNESS_V2.md" &&
     grep -qF 'L-122' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 25 (L-123/L-124): setup-external-extra & restore-external-extra cache parity, merge_group/worker isolation, ci/external-extra.tsv, detectExternalGroups, and L-123/L-124 governance sync" "$(
+  see_lines=$(wc -l < "$ACT/setup-external-extra/action.yml" | tr -d ' ')
+  ree_lines=$(wc -l < "$ACT/restore-external-extra/action.yml" | tr -d ' ')
+  eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  plan_chars=$(wc -m < "$top/pm-work/plan.md" | tr -d ' ')
+  jq_ok=$(jq -s -r '
+    .[0] as $see | .[1] as $ree | .[2] as $eb | .[3] as $ag |
+    ([$see.runs.steps[] | select(.uses == "runs-on/cache/save@v5.0.7") | {path: .with.path, key: .with.key}]) as $saved |
+    ([$see.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with["lookup-only"] == true) | {path: .with.path, key: .with.key}]) as $lookup |
+    ([$ree.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, rk: (.with["restore-keys"] // null)}]) as $restored |
+    [
+      ($see.inputs["r2-art-key-id"].required == false and $see.inputs["r2-art-secret-key"].required == false),
+      (($saved | length) == 3 and ($lookup | length) == 3 and $saved == $lookup),
+      ([$see.runs.steps[] | ((.if // "") | contains("github.event_name != '\''merge_group'\''"))] | all),
+      ([$see.runs.steps[] | select((.run // "") | contains("rm -rf lift/out-app/external-extra/"))] | length == 3),
+      (($ree | tostring) | test("R2_ARTIFACT_|r2-art|GH_APP_|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not),
+      (($restored | length) == 3 and ($restored | all(.rk == null)) and ([$restored[] | {path, key}] == $saved)),
+      ([$ree.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("restore-external-extra: exact-key cache miss") and contains("exit 1"))] | (length == 1) and all),
+      ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-external-extra") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
+      ($eb.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-external-extra") | index(true)) as $s | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $t | ($s != null and $t != null and $s < $t)),
+      ([$ag.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-external-extra") | ((.if // "") | contains("steps.prep.outputs.layer == '\''engine'\''") and contains("steps.prep.outputs.external_groups != '\'''\''")) and ((.with | keys | sort) == ["groups","r2-key-id","r2-secret-key"])] | (length == 1) and all),
+      ($ag.jobs.worker.steps | (map(.id == "prep") | index(true)) as $p | (map(.uses == "$/.github/actions/restore-external-extra") | index(true)) as $e | (map(.uses == "$/.github/actions/restore-engine-worker") | index(true)) as $r | ($p != null and $e != null and $r != null and $p < $e and $e < $r))
+    ] | all
+  ' "$T/act-setup-external-extra.json" "$T/act-restore-external-extra.json" "$T/engine-build.yml.json" "$T/agent-v2.yml.json")
+  scan_rc=$(cd "$top" && bash guard/scan.sh ci/artifacts.lock ci/external-extra.tsv tools/harness-v2/extract-external-extra.sh .github/actions/setup-external-extra/action.yml .github/actions/restore-external-extra/action.yml pm-work/findings/v1-inventory-and-l037-archive.md >/dev/null 2>&1; echo $?)
+  tsv_rows=$(awk -F'\t' 'NR==FNR { if (!/^#/ && NF>=4) lock[$1]=$2; next } !/^#/ && NF > 0 { if (NF != 5 || $3 !~ /^installers\// || $4 !~ /^[1-9][0-9]*$/ || lock[$3] != $4) exit 1; c++ } END { print c+0 }' "$top/ci/artifacts.lock" "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
+  if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 360 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 8 ] &&
+    grep -qF 'export function detectExternalGroups(' "$top/tools/harness-v2/model-router.mjs" &&
+    grep -qE $'^L-123\t2026-12-09\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qE $'^L-124\t2026-12-09\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-123' "$top/AGENTS.md" && grep -qF 'L-124' "$top/AGENTS.md" &&
+    grep -qF 'L-123' "$top/pm-work/AGENTS.md" && grep -qF 'L-124' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-123' "$top/docs/HARNESS_V2.md" && grep -qF 'L-124' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'L-123' "$top/pm-work/plan.md" && grep -qF 'L-124' "$top/pm-work/plan.md"; then
     echo true
   else
     echo false

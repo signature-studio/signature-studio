@@ -977,12 +977,28 @@ export function stripNonGoalsSections(body = '') {
   return kept.join('\n');
 }
 
+export const EXTERNAL_EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts'];
+const EXTERNAL_EXTRA_GROUP_MATCHERS = [
+  ['small', /\b(?:fresh\s*air|gclip|maim|valhalla\s*room|sylenth1?|sublab\s*xl)\b|external-extra\/small/i],
+  ['massive-xl', /\bmassive\s*xl\b|external-extra\/massive-xl/i],
+  ['kilohearts', /\bkilohearts\b|\bheartcore\b|\bkhs(?:[\s_-]|$)|\b(?:carve\s*eq|disperser|faturator|multipass|phase\s*plant|slice\s*eq|snap\s*heap)\b|external-extra\/kilohearts/i],
+];
+
+export function detectExternalGroups(issue = {}) {
+  const text = `${issue.title ?? ''}\n${stripNonGoalsSections(issue.body ?? '')}`;
+  const groups = [];
+  for (const [group, re] of EXTERNAL_EXTRA_GROUP_MATCHERS) {
+    if (re.test(text)) groups.push(group);
+  }
+  return groups;
+}
+
 export function detectLayer(issue = {}) {
   const labels = new Set((issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean));
   const text = `${issue.title ?? ''}\n${stripNonGoalsSections(issue.body ?? '')}`;
   const touchesLift = labels.has('lift') || labels.has('runtime') || labels.has('plugin-builtin')
     || labels.has('plugin-external') || labels.has('audio')
-    || /\blift\/|ss_[a-z0-9_]+\.c|ss-build|ss-wasmgen|ss-interp|ss-rt-rust/.test(text);
+    || /\blift\/|ss_[a-z0-9_]+\.c|ss-build|ss-wasmgen|ss-interp|ss-rt-rust|ci\/external-extra\.tsv|inputs\/external-plugins\.tsv/.test(text);
   const touchesApp = labels.has('ui') || labels.has('app') || /\bapp\/(src|index\.html|worker)/.test(text);
   if (touchesLift) return 'engine';
   if (touchesApp) return 'app';
@@ -992,11 +1008,13 @@ export function detectLayer(issue = {}) {
 export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
   const history = analyzeAttemptHistory(comments);
   const layer = detectLayer(issue);
+  const externalGroups = detectExternalGroups(issue);
   const primary = typeof models.primary === 'string' ? models.primary : '';
   const slow = typeof models.slow === 'string' ? models.slow : '';
 
   const stats = {
     layer,
+    externalGroups,
     failedAttempts: history.failedAttempts,
     primaryBuildFailures: history.primaryBuildFailures,
     primaryReviewFailures: history.primaryReviewFailures,

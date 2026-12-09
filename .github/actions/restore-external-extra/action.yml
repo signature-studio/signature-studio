@@ -1,0 +1,52 @@
+name: Restore External Extra Installer Caches
+description: Strictly read-only exact-key restore of requested additional external installer cache groups for agent-v2 worker.
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+  groups:
+    description: Comma-separated external-extra cache groups (small,massive-xl,kilohearts)
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: contains(format(',{0},', inputs.groups), ',small,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/small
+        key: external-extra-small-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: contains(format(',{0},', inputs.groups), ',massive-xl,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/massive-xl
+        key: external-extra-massive-xl-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - if: contains(format(',{0},', inputs.groups), ',kilohearts,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/kilohearts
+        key: external-extra-kilohearts-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+    - name: Verify requested external-extra caches restored (fail-closed)
+      shell: bash
+      run: |
+        [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
+        IFS=',' read -r -a req_groups <<< "${{ inputs.groups }}"
+        for g in "${req_groups[@]}"; do
+          [ -n "$g" ] || continue
+          d="lift/out-app/external-extra/$g"
+          if [ ! -d "$d" ] || ! compgen -G "$d/*.meta.txt" >/dev/null; then
+            echo "::error::restore-external-extra: exact-key cache miss for $d (read-only worker cannot fetch R2_ARTIFACT)" >&2
+            exit 1
+          fi
+        done
