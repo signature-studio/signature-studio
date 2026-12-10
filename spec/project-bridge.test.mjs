@@ -3906,9 +3906,11 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
     assert.deepEqual([ciRecheckRes.status, acts(ciRecheckRes)[0].autoMergeRecheck, postedCmt(ciRecheckCalls, 1597)?.body?.body], [200, true, recheckMk]);
 
     // 2. P1-6: Transient HTTP 499/500/502/503/504 & fetch network errors retry up to 2x (3 attempts total)
+    // For POST comments, postComment verifies via GET /comments?since=... before retrying (NEVER blind-retries POST)
     let tokenTries = 0;
     let gqlTries = 0;
     let postTries = 0;
+    let verifyGets = 0;
     const retryCalls = [];
     globalThis.fetch = async (url, init) => {
       const u = String(url);
@@ -3930,6 +3932,10 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
         if (q.includes('addProjectV2ItemById')) return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_I_1597' } } });
         if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1597' } } });
       }
+      if (u.includes('/issues/1597/comments?since=')) {
+        verifyGets++;
+        return Response.json([]);
+      }
       if (u.endsWith('/issues/1597/comments') && init?.method === 'POST') {
         postTries++;
         if (postTries === 1) return new Response('closed', { status: 499 });
@@ -3943,8 +3949,58 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }),
     );
     assert.deepEqual(
-      [retryRes.status, retryRes.json.ok, tokenTries, gqlTries, postTries, acts(retryRes, 1)[0].triggered, acts(retryRes, 1)[0].status],
-      [200, true, 2, 4, 3, true, 'In progress'],
+      [retryRes.status, retryRes.json.ok, tokenTries, gqlTries, postTries, verifyGets, acts(retryRes, 1)[0].triggered, acts(retryRes, 1)[0].status],
+      [200, true, 2, 4, 3, 2, true, 'In progress'],
+    );
+
+    // postComment idempotency: if attempt 1 landed on GitHub before 502/network reset, GET ?since= detects it and makes ZERO duplicate POSTs
+    let dedupePostTries = 0;
+    globalThis.fetch = mkBridgeFetch([], {
+      rest: (u, b) => {
+        if (u.includes('/issues/1597/comments?since=')) {
+          return Response.json([{ id: 777, created_at: new Date().toISOString(), user: { type: 'Bot', login: BC.botLogin }, body: BC.retryMarker }]);
+        }
+        if (u.endsWith('/issues/1597/comments') && b !== undefined) {
+          dedupePostTries++;
+          return new Response('bad gateway after commit', { status: 502 });
+        }
+      },
+      graphql: (q) =>
+        q.includes('node(id: $id)')
+          ? gJson({ node: mkBridgeNode({ status: 'In review', comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)] }) })
+          : undefined,
+    });
+    const dedupePostRes = await sendWebhook(
+      'issue_comment',
+      mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }),
+    );
+    assert.deepEqual(
+      [dedupePostRes.status, dedupePostRes.json.ok, dedupePostTries, acts(dedupePostRes, 1)[0].triggered, acts(dedupePostRes, 1)[0].status],
+      [200, true, 1, true, 'In progress'],
+    );
+
+    // postComment fail-closed: if verification GET fails after transient POST 502, NEVER blindly re-POST (rolls back In progress -> In review, HTTP 500)
+    let unverifiedPostTries = 0;
+    globalThis.fetch = mkBridgeFetch([], {
+      rest: (u, b) => {
+        if (u.includes('/issues/1597/comments?since=')) return new Response('get boom', { status: 502 });
+        if (u.endsWith('/issues/1597/comments') && b !== undefined) {
+          unverifiedPostTries++;
+          return new Response('post boom', { status: 502 });
+        }
+      },
+      graphql: (q) =>
+        q.includes('node(id: $id)')
+          ? gJson({ node: mkBridgeNode({ status: 'In review', comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)] }) })
+          : undefined,
+    });
+    const unverifiedPostRes = await sendWebhook(
+      'issue_comment',
+      mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }),
+    );
+    assert.deepEqual(
+      [unverifiedPostRes.status, unverifiedPostRes.json.ok, unverifiedPostTries, acts(unverifiedPostRes, 1)[0].triggered, acts(unverifiedPostRes, 1)[0].status],
+      [500, false, 1, false, 'In review'],
     );
 
     // mintInstallationToken permanent 503 returns clean structured JSON HTTP 500 after 3 attempts
@@ -4018,6 +4074,43 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       [200, true, 'Done', 'closed', BC.statusOptions.Done],
     );
     assert.match(postedCmt(closedGuardCalls, 1798)?.body?.body ?? '', /Closing orphan PR #1798.*#1663 is already closed/);
+
+    // Closed linked issue NOT in Project #3 (or truncated projectItems) closes orphan PR without adding it to Project #3
+    for (const [mode, issueNode, expectedReason] of [
+      ['unlinked-closed-issue', mkBridgeNode({ number: 1663, state: 'CLOSED', status: null }), 'not-in-project'],
+      ['truncated-project-items', { ...mkBridgeNode({ number: 1663, state: 'CLOSED', status: null }), projectItems: { pageInfo: { hasNextPage: true, endCursor: 'cur_x' }, nodes: [] } }, 'truncated-project-items'],
+    ]) {
+      const c = [];
+      globalThis.fetch = mkBridgeFetch(c, {
+        rest: (u) =>
+          u.endsWith('/pulls/1798')
+            ? Response.json({
+                number: 1798,
+                state: 'open',
+                merged: false,
+                head: { ref: 'agent/issue-1663', sha, repo: { full_name: REPO } },
+                base: { ref: 'main', repo: { full_name: REPO } },
+              })
+            : undefined,
+        graphql: (q) =>
+          q.includes('issue(number: $number)')
+            ? gJson({ repository: { issue: issueNode } })
+            : q.includes('projectItems(first: 20, after: $after)')
+              ? gJson({ node: { projectItems: { pageInfo: { hasNextPage: true, endCursor: null }, nodes: [] } } })
+              : undefined,
+      });
+      const r = await sendWebhook('pull_request', openedAgentPrEv);
+      assert.deepEqual(
+        [
+          r.status,
+          acts(r)[0].closedPr,
+          acts(r)[0].statusSkippedReason,
+          c.some((x) => x.url.endsWith('/graphql') && /addProjectV2ItemById|updateProjectV2ItemFieldValue/.test(String(x.body?.query ?? ''))),
+        ],
+        [200, true, expectedReason, false],
+        mode,
+      );
+    }
 
     // Under kill-switch ON, agent-pr-opened-closed-issue-guard still passively closes orphan PR (no PR comment) and enforces Done
     const ksClosedCalls = [];

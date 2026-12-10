@@ -397,4 +397,4 @@ jobs:
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          if [ "${SELECT_RES:-success}" = "success" ]; then CLAIMED=$(for n in $(jq -r '.[]' <<<"$CLAIMED"); do st=$(gh api "repos/$GH_REPO/issues/$n" --jq '.state // ""') || exit 1; if [ "$st" = "open" ]; then echo "$n"; else echo "report: issue #$n is ${st:-unknown}; skipping outcome comment" >&2; fi; done | jq -sc '.'); [ "$CLAIMED" = "[]" ] && exit 0; export CLAIMED; fi; bash tools/harness-v2/report-worker-attempt.sh
+          if [ "${SELECT_RES:-success}" = "success" ]; then CLAIMED=$(for n in $(jq -r '.[]' <<<"$CLAIMED"); do st=$(gh api "repos/$GH_REPO/issues/$n" --jq '.state // ""' 2>/dev/null || true); if [ "$st" = "closed" ]; then echo "report: issue #$n is closed; skipping outcome comment" >&2; else echo "$n"; fi; done | jq -sc '.'); [ "$CLAIMED" = "[]" ] && exit 0; export CLAIMED; fi; bash tools/harness-v2/report-worker-attempt.sh

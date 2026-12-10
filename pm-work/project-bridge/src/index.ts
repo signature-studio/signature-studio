@@ -709,8 +709,19 @@ const ghHeaders = (token: string): Record<string, string> => ({
 });
 
 const TRANSIENT_HTTP_STATUSES = new Set([499, 500, 502, 503, 504]);
+const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"]);
 const GH_RETRY_DELAYS_MS = [250, 700] as const;
+const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
 const MERGEABLE_SETTLE_DELAY_MS = 400;
+
+class GhHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -776,18 +787,22 @@ const ghRest = async <T>(
   path: string,
   body?: unknown,
   counter?: SubrequestCounter,
+  allowRetry = IDEMPOTENT_HTTP_METHODS.has(method.toUpperCase()),
 ): Promise<T> => {
-  const res = await fetchWithTransientRetry(
-    `${API_BASE}${path}`,
-    {
-      method,
-      headers: ghHeaders(token),
-      body: body === undefined ? undefined : JSON.stringify(body),
-    },
-    counter,
-  );
-  if (!res.ok)
-    throw new Error(`GitHub REST ${method} ${path} failed (${res.status}): ${await res.text()}`);
+  const init: RequestInit = {
+    method,
+    headers: ghHeaders(token),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+  const res = allowRetry
+    ? await fetchWithTransientRetry(`${API_BASE}${path}`, init, counter)
+    : await fetch(`${API_BASE}${path}`, init);
+  if (!res.ok) {
+    throw new GhHttpError(
+      `GitHub REST ${method} ${path} failed (${res.status}): ${await res.text()}`,
+      res.status,
+    );
+  }
   return (await res.json()) as T;
 };
 
@@ -806,7 +821,9 @@ const ghGraphql = async <T>(
     },
     counter,
   );
-  if (!res.ok) throw new Error(`GitHub GraphQL failed (${res.status}): ${await res.text()}`);
+  if (!res.ok) {
+    throw new GhHttpError(`GitHub GraphQL failed (${res.status}): ${await res.text()}`, res.status);
+  }
   const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
   if (json.errors && json.errors.length > 0)
     throw new Error(json.errors.map((e) => e.message).join("; "));
@@ -824,6 +841,7 @@ const mintInstallationToken = async (
     `/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,
     undefined,
     counter,
+    true,
   );
   return data.token;
 };
@@ -1428,13 +1446,99 @@ const revertStatus = async (
   }
 };
 
-const postComment = (
+const findRecentMatchingBridgeComment = async (
+  token: string,
+  issueNumber: number,
+  body: string,
+  minCreatedAtMs: number,
+  counter?: SubrequestCounter,
+): Promise<{ status: "found"; id?: number } | { status: "missing" } | { status: "unverified" }> => {
+  if (counter?.limit !== undefined && counter.used >= counter.limit) {
+    return { status: "unverified" };
+  }
+  if (counter) counter.used++;
+  const sinceIso = new Date(minCreatedAtMs).toISOString();
+  try {
+    const recent = await ghRest<RestIssueComment[]>(
+      token,
+      "GET",
+      `/repos/${REPO_FULL}/issues/${issueNumber}/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`,
+      undefined,
+      counter,
+    );
+    if (!Array.isArray(recent)) return { status: "unverified" };
+    const trimmedTarget = body.trim();
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const c = recent[i];
+      if (!c || !isBridgeRestComment(c)) continue;
+      if (c.body.trim() !== trimmedTarget) continue;
+      const createdMs = parseTimestampMs(c.created_at);
+      if (createdMs !== null && createdMs >= minCreatedAtMs) {
+        return { status: "found", ...(typeof c.id === "number" ? { id: c.id } : {}) };
+      }
+    }
+    if (recent.length >= 100) return { status: "unverified" };
+    return { status: "missing" };
+  } catch {
+    return { status: "unverified" };
+  }
+};
+
+const postComment = async (
   token: string,
   issueNumber: number,
   body: string,
   counter?: SubrequestCounter,
-): Promise<unknown> =>
-  ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body }, counter);
+): Promise<unknown> => {
+  const minCreatedAtMs = Date.now() - POST_COMMENT_DEDUPE_SKEW_MS;
+  const path = `/repos/${REPO_FULL}/issues/${issueNumber}/comments`;
+  for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0 && counter) counter.used++;
+    try {
+      return await ghRest(token, "POST", path, { body }, counter, false);
+    } catch (err) {
+      const isTransient =
+        err instanceof GhHttpError ? TRANSIENT_HTTP_STATUSES.has(err.status) : true;
+      if (
+        !isTransient ||
+        attempt >= GH_RETRY_DELAYS_MS.length ||
+        (counter?.limit !== undefined && counter.used >= counter.limit)
+      ) {
+        throw err;
+      }
+      const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
+      const delayMs = baseDelay + Math.floor(Math.random() * 100);
+      console.warn(
+        JSON.stringify({
+          kind: "gh-comment-transient-retry",
+          issue: issueNumber,
+          attempt: attempt + 1,
+          ...(err instanceof GhHttpError ? { status: err.status } : {}),
+          delayMs,
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+      await sleepMs(delayMs);
+      const check = await findRecentMatchingBridgeComment(
+        token,
+        issueNumber,
+        body,
+        minCreatedAtMs,
+        counter,
+      );
+      if (check.status === "found") {
+        return { ...(check.id !== undefined ? { id: check.id } : {}), deduped: true };
+      }
+      if (check.status === "unverified") {
+        throw err;
+      }
+      if (counter?.limit !== undefined && counter.used >= counter.limit) {
+        throw err;
+      }
+    }
+  }
+  throw new Error(`GitHub REST POST ${path} failed`);
+};
 
 const launchWithStatus = async (
   token: string,
@@ -3075,6 +3179,7 @@ type CheckRunSummary = {
 };
 
 type RestIssueComment = {
+  id?: number;
   created_at?: string | null;
   user?: { login?: string; type?: string } | null;
   body?: string | null;
@@ -3463,9 +3568,7 @@ const runAction = async (
       ) {
         return { kind: spec.kind, mode: spec.mode, skipped: true };
       }
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${prNumber}/comments`, {
-        body: `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`,
-      });
+      await postComment(token, prNumber, `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`);
       return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: headSha };
     }
     const headSha = getPath(payload, "check_suite.head_sha");
@@ -3483,9 +3586,7 @@ const runAction = async (
     if (verified.length === 0) return { kind: spec.kind, mode: spec.mode, skipped: true };
     const triggered: number[] = [];
     for (const pr of verified) {
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${pr.number}/comments`, {
-        body: `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`,
-      });
+      await postComment(token, pr.number, `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`);
       triggered.push(pr.number);
     }
     return { kind: spec.kind, mode: spec.mode, sha: headSha, triggered };
@@ -3623,9 +3724,7 @@ const runAction = async (
         }
       }
     }
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${target.number}/comments`, {
-      body: spec.body,
-    });
+    await postComment(token, target.number, spec.body);
     return { kind: spec.kind, issue: target.number };
   }
   if (spec.kind === "set-status") {
@@ -4120,9 +4219,11 @@ const runAction = async (
           await setProjectStatus(token, item.id, "Ready");
           promotedCurrent = true;
         }
-        await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${item.number}/comments`, {
-          body: item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
-        });
+        await postComment(
+          token,
+          item.number,
+          item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
+        );
         if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
@@ -4510,19 +4611,31 @@ const runAction = async (
     }
     const projectItem = getProjectItem(issue);
     let itemId = projectItem?.id;
-    if (
-      issue.projectItems?.pageInfo?.hasNextPage === false &&
-      projectItem?.isArchived !== true &&
-      projectItem?.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done
-    ) {
-      itemId = await setProjectStatus(token, issue.id, "Done", itemId);
+    let statusSkippedReason: string | undefined;
+    if (projectItem && projectItem.isArchived !== true) {
+      if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
+        itemId = await setProjectStatus(token, issue.id, "Done", itemId);
+      }
+    } else if (!projectItem && issue.projectItems?.pageInfo?.hasNextPage === true) {
+      statusSkippedReason = "truncated-project-items";
+      console.warn(
+        JSON.stringify({
+          kind: spec.kind,
+          issue: issue.number,
+          pr: prNumber,
+          reason: statusSkippedReason,
+        }),
+      );
+    } else if (!projectItem) {
+      statusSkippedReason = "not-in-project";
     }
     return {
       kind: spec.kind,
       issue: issue.number,
       pr: prNumber,
       closedPr,
-      status: "Done",
+      ...(projectItem && projectItem.isArchived !== true ? { status: "Done" } : {}),
+      ...(statusSkippedReason ? { statusSkippedReason } : {}),
       ...(typeof itemId === "string" && itemId.length > 0 ? { itemId } : {}),
     };
   }
@@ -4537,25 +4650,33 @@ const runAction = async (
       issueNode.repository?.nameWithOwner === REPO_FULL
     ) {
       const projectItem = getProjectItem(issueNode);
-      if (
-        issueNode.projectItems?.pageInfo?.hasNextPage === false &&
-        projectItem?.isArchived !== true &&
-        projectItem?.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done
-      ) {
-        const itemId = await setProjectStatus(token, issueNode.id, "Done", projectItem?.id);
-        return {
-          kind: spec.kind,
+      if (projectItem && projectItem.isArchived !== true) {
+        if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
+          const itemId = await setProjectStatus(token, issueNode.id, "Done", projectItem.id);
+          return {
+            kind: spec.kind,
+            issue: issueNode.number,
+            status: "Done",
+            itemId,
+            reason: "issue-closed",
+          };
+        }
+        return skipAct(spec.kind, {
           issue: issueNode.number,
           status: "Done",
-          itemId,
           reason: "issue-closed",
-        };
+        });
       }
-      return skipAct(spec.kind, {
-        issue: issueNode.number,
-        status: "Done",
-        reason: "issue-closed",
-      });
+      if (!projectItem && issueNode.projectItems?.pageInfo?.hasNextPage === true) {
+        console.warn(
+          JSON.stringify({
+            kind: spec.kind,
+            issue: issueNode.number,
+            reason: "truncated-project-items",
+          }),
+        );
+      }
+      return skipAct(spec.kind, { issue: issueNode.number, reason: "issue-closed" });
     }
     const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs, undefined, false);
     if (!checked.ok) return checked.result;

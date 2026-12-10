@@ -13873,6 +13873,53 @@ test('Wave 26a: P1-5 conflictRetries reset on pr-opened & P2-7 closed-issue orph
   });
   assert.deepEqual([cmOrphan.mergeOutcome, cmOrphan.orphanClosure?.closed, cmOrphanCalls.some((a) => a[0] === 'pr' && a[1] === 'merge')], [null, true, false]);
 
+  // runCheckAndMerge fails open on transient issue-state lookup errors (never aborts merge or conflict notification, zero duplicate issue GET)
+  let transientMergeIssueGets = 0;
+  const transientMergeRes = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1798,
+    headSha: sha,
+    evaluate: () => ({
+      decision: { action: 'merge-now', hasMergeQueue: true, reason: 'green' },
+      mergeArgs: ['pr', 'merge', '1798', '--repo', repoFull, '--auto', '--merge', '--match-head-commit', sha],
+      pr: {
+        number: 1798,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-1663', sha, repo: { full_name: repoFull } },
+      },
+    }),
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) {
+        transientMergeIssueGets++;
+        throw new Error('HTTP 502 Bad Gateway');
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') return '';
+      throw new Error(`unexpected call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual([transientMergeIssueGets, transientMergeRes.orphanClosure, transientMergeRes.mergeOutcome?.ok], [1, null, true]);
+
+  let transientConflictIssueGets = 0;
+  const transientConflictRes = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1798,
+    headSha: sha,
+    evaluate: () => ({
+      decision: { action: 'merge-conflict', issueNumber: 1663, prNumber: 1798, headSha: sha, reason: 'DIRTY' },
+      mergeArgs: null,
+    }),
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) {
+        transientConflictIssueGets++;
+        throw new Error('HTTP 503 Service Unavailable');
+      }
+      if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1663/comments'))) return JSON.stringify([[]]);
+      if (args[0] === 'issue' && args[1] === 'comment') return '';
+      throw new Error(`unexpected call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual([transientConflictIssueGets, transientConflictRes.conflictNotification?.notified], [1, true]);
+
   // 3. P2-7: applyRestackTargets & enqueueMergeReadyPrs close orphan PRs for CLOSED issues before restack/merge/restack-conflict
   const restackOrphanCalls = [];
   const restackOrphanRes = applyRestackTargets(

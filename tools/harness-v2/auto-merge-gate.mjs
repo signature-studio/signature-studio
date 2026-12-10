@@ -1036,22 +1036,56 @@ export function runCheckAndMerge({
   let conflictNotification = null;
   let orphanClosure = null;
   if (result.decision?.action === 'merge-conflict' && result.decision.issueNumber) {
-    conflictNotification = notifyMergeConflict({
-      repo,
-      issueNumber: result.decision.issueNumber,
-      prNum,
-      headSha,
-      execGh,
-      nowMs: nowFn(),
-    });
+    let checkedIssueState;
+    try {
+      const orphan = closeOrphanPrIfIssueClosed({
+        repo,
+        issueNumber: result.decision.issueNumber,
+        prNum,
+        execGh,
+      });
+      if (orphan.closed) orphanClosure = orphan;
+      checkedIssueState = orphan.issueState ?? undefined;
+    } catch (err) {
+      process.stderr.write(
+        `auto-merge-gate: failed to check linked issue #${result.decision.issueNumber} state before conflict notification (${String(err?.message ?? err).slice(0, 200)}); continuing\n`,
+      );
+    }
+    if (orphanClosure) {
+      conflictNotification = {
+        notified: false,
+        skipped: true,
+        closedPr: true,
+        reason: orphanClosure.reason,
+        issueNumber: orphanClosure.issueNumber,
+        prNumber: orphanClosure.prNumber,
+        headSha,
+      };
+    } else {
+      conflictNotification = notifyMergeConflict({
+        repo,
+        issueNumber: result.decision.issueNumber,
+        prNum,
+        headSha,
+        execGh,
+        nowMs: nowFn(),
+        issueState: checkedIssueState ?? 'open',
+      });
+    }
   } else if (result.mergeArgs) {
     const workerIssueNumber =
       String(result.pr?.user?.login ?? '') === WORKER_BOT_LOGIN
         ? extractWorkerIssueNumber(result.pr?.head?.ref ?? '')
         : null;
     if (workerIssueNumber) {
-      const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: workerIssueNumber, prNum, execGh });
-      if (orphan.closed) orphanClosure = orphan;
+      try {
+        const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: workerIssueNumber, prNum, execGh });
+        if (orphan.closed) orphanClosure = orphan;
+      } catch (err) {
+        process.stderr.write(
+          `auto-merge-gate: failed to check linked issue #${workerIssueNumber} state before merge (${String(err?.message ?? err).slice(0, 200)}); continuing\n`,
+        );
+      }
     }
     if (!orphanClosure) {
       mergeOutcome = executeMergeWithRetry({

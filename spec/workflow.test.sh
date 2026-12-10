@@ -1325,7 +1325,7 @@ ok "Wave 26a (P1-4/P1-5/P1-6/P2-7): pm-triage --slurpfile decompose.json (<=160 
       ($pm_runs | contains("--argjson triggerPr") | not),
       ($op_run | contains("issue_state=$(jq -r '\''.state // \"\"'\'' <<<\"$issue_json\")") and contains("if [ \"$issue_state\" != \"open\" ]; then") and (index("if [ \"$issue_state\" != \"open\" ]") < index("git push")) and (index("if [ \"$issue_state\" != \"open\" ]") < index("gh pr create"))),
       ($dr_run | contains("issue_state=$(jq -r '\''.state // \"\"'\'' <<<\"$issue_json\")") and contains("if [ \"$issue_state\" != \"open\" ]; then")),
-      ($rp_run | contains(".state // \"\"") and contains("skipping outcome comment"))
+      ($rp_run | contains(".state // \"\"") and contains("2>/dev/null || true") and contains("if [ \"$st\" = \"closed\" ]; then") and contains("skipping outcome comment"))
     ] | all
   ' "$PMJ" "$AJ")
   big_dir="$T/p1-4-big"
