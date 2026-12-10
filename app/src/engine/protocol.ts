@@ -5,7 +5,7 @@ import type { RawInput } from '../input/events.ts';
 import type { DriverStats, ResumeWhy } from './idle-driver.ts';
 import type { FileDlgAnswer, FileDlgRequest } from './filedlg.ts';
 import type { HostFileStats } from './hostfiles.ts';
-import type { LazyFileShared } from './lazy-file.ts';
+import type { LazyFileMeta, LazyShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 
@@ -49,12 +49,13 @@ export interface InterpStats {
   top: InterpStatsEntry[];
 }
 
-/** What the page loaded and verified for the engine (transferred to the Worker). The packs are where they are (loader.ts PackLocation): a stored copy the Worker opens in the OPFS, or bytes that are transferred. `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
+/** What the page loaded and verified for the engine (transferred to the Worker). The packs are where they are (loader.ts PackLocation): a stored copy the Worker opens in the OPFS, or bytes that are transferred. `lazy`: the manifest's lazy files, in its order (possibly none), and `lazyShared`: the state block they are read through (lazy-file.ts); their bytes come later, from the stored copies, so they are not transferred. */
 export interface BundleAssets {
   module: WebAssembly.Module;
   seed: PackLocation;
   dll: PackLocation;
-  lazy?: LazyFileShared[];
+  lazy: LazyFileMeta[];
+  lazyShared: LazyShared;
 }
 
 export type ToWorker =

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { Sha256, sha256Hex, sha256HexSync } from '../../src/bundle/sha256.ts';
+import { describe, expect, it, vi } from 'vitest';
+import type { StoredFile } from '../../src/bundle/loader.ts';
+import { Sha256, hashStoredBlob, sha256Hex, sha256HexSync } from '../../src/bundle/sha256.ts';
 
 const ref = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
 
@@ -41,5 +42,35 @@ describe('Sha256 (incremental)', () => {
   it('WebCrypto one-shot agrees', async () => {
     const b = new Uint8Array(randomBytes(70_000));
     expect(await sha256Hex(b)).toBe(ref(b));
+  });
+
+  it('hashes a stored copy in parts (its stream) without reading the whole File into memory', async () => {
+    const b = randomBytes(700_003);
+    const file = new Blob([b]);
+    const whole = vi.spyOn(file, 'arrayBuffer');
+    const parts = vi.spyOn(file, 'stream');
+    expect(await hashStoredBlob(file)).toBe(ref(b));
+    expect(whole).not.toHaveBeenCalled();
+    expect(parts).toHaveBeenCalledOnce();
+  });
+
+  it('gives no hash for a stored copy that is shorter than its size, or that breaks while it is read', async () => {
+    const b = randomBytes(1000);
+    const stored = (chunk: Uint8Array, breaks: boolean): StoredFile => ({
+      size: b.length,
+      arrayBuffer: async (): Promise<ArrayBuffer> => {
+        throw new Error('not used');
+      },
+      stream: () =>
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(chunk);
+            if (breaks) c.error(new Error('read failed'));
+            else c.close();
+          },
+        }),
+    });
+    expect(await hashStoredBlob(stored(b.subarray(0, 500), false))).toBeNull();
+    expect(await hashStoredBlob(stored(b.subarray(0, 500), true))).toBeNull();
   });
 });

@@ -1,6 +1,28 @@
-import { expect, it } from 'vitest';
+import type { Worker } from 'node:worker_threads';
+import { afterEach, expect, it } from 'vitest';
 import { installXmod, XmodLoader } from '../../src/engine/xmod.ts';
-import { LazyFileFeed, LazyFileSource, makeLazyFileShared } from '../../src/engine/lazy-file.ts';
+import {
+  LazyByteClient,
+  LazyFileFeed,
+  LazyFileSource,
+  makeLazyShared,
+  type LazyFileMeta,
+  type LazyShared,
+} from '../../src/engine/lazy-file.ts';
+import { startLazyServer } from './helpers/lazy-server.ts';
+
+// the plugins are read from the page's stored copies through the byte server (a thread of its own, as in the page)
+const servers: Worker[] = [];
+afterEach(async () => {
+  for (const w of servers.splice(0)) await w.terminate();
+});
+const meta = (name: string, size: number, slot: number): LazyFileMeta => ({ name, path: name, size, slot });
+const readyFiles = async (files: Uint8Array[]): Promise<{ shared: LazyShared; client: LazyByteClient }> => {
+  const shared = makeLazyShared(files.length);
+  servers.push(await startLazyServer(shared, files));
+  files.forEach((_, slot) => new LazyFileFeed(shared, slot).ready());
+  return { shared, client: new LazyByteClient(shared) };
+};
 
 const u32 = (n: number): number[] => {
   const out = [];
@@ -150,10 +172,7 @@ it('registers lazy plugins in table order and calls them with zero JS frames (JS
   };
   const p1 = xmodPluginFixture(0x1000);
   const p2 = xmodPluginFixture(0x2000);
-  const s1 = makeLazyFileShared('p1.wasm', 'p1.wasm', p1.length);
-  const s2 = makeLazyFileShared('p2.wasm', 'p2.wasm', p2.length);
-  new LazyFileFeed(s1).deliver(p1);
-  new LazyFileFeed(s2).deliver(p2);
+  const { client } = await readyFiles([p1, p2]);
   const memory = new WebAssembly.Memory({ initial: 1 });
   new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
   new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p2.dll\0'), 64);
@@ -161,7 +180,10 @@ it('registers lazy plugins in table order and calls them with zero JS frames (JS
   const state = dispatchState();
   const loader = new XmodLoader(
     '/data',
-    [new LazyFileSource(s1), new LazyFileSource(s2)],
+    [
+      new LazyFileSource(meta('p1.wasm', p1.length, 0), client),
+      new LazyFileSource(meta('p2.wasm', p2.length, 1), client),
+    ],
     () => engine && { ...engine.exports, ...state },
     () => memory,
   );
@@ -195,10 +217,9 @@ it('registers lazy plugins in table order and calls them with zero JS frames (JS
   expect(events).toEqual(['suspend:1', 'resume:1', 'suspend:0', 'resume:0']);
 });
 
-it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bound to each worker exports', () => {
+it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bound to each worker exports', async () => {
   const p1 = xmodPluginFixture(0x3000);
-  const s1 = makeLazyFileShared('p1.wasm', 'p1.wasm', p1.length);
-  new LazyFileFeed(s1).deliver(p1);
+  const { client } = await readyFiles([p1]);
   const memory = new WebAssembly.Memory({ initial: 1 });
   new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
 
@@ -211,7 +232,7 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   const state1 = dispatchState();
   const loader1 = new XmodLoader(
     '/data',
-    [new LazyFileSource(s1)],
+    [new LazyFileSource(meta('p1.wasm', p1.length, 0), client)],
     () => inst1 && { ...inst1.exports, ...state1 },
     () => memory,
   );
@@ -230,9 +251,11 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   let inst2: WebAssembly.Instance | null = null;
   const state2 = dispatchState();
   const desc = loader1.getSyncDescriptor();
+  // the worker's own client over the same shared block: no file data is sent to it, only the metadata and the block
+  const client2 = new LazyByteClient(desc.lazyShared!);
   const loader2 = new XmodLoader(
     desc.root,
-    desc.lazy.map((l) => new LazyFileSource(l)),
+    desc.lazy.map((l) => new LazyFileSource(l, client2)),
     () => inst2 && { ...inst2.exports, ...state2 },
     () => memory,
     desc.syncSab,
@@ -260,7 +283,7 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   expect(w2Hits).toBe(1);
 });
 
-it('indexes PE image pages in the engine instance using slot + 1', () => {
+it('indexes PE image pages in the engine instance using slot + 1', async () => {
   const memory = new WebAssembly.Memory({ initial: 6 }); // 6 * 64 KiB = 0x60000
   const u8 = new Uint8Array(memory.buffer);
   const dv = new DataView(memory.buffer);
@@ -278,15 +301,15 @@ it('indexes PE image pages in the engine instance using slot + 1', () => {
 
   const pA = xmodPluginFixture(0x21234);
   const pB = xmodPluginFixture(0x45678);
-  const sA = makeLazyFileShared('a.20000.wasm', 'a.20000.wasm', pA.length);
-  const sB = makeLazyFileShared('b.40000.wasm', 'b.40000.wasm', pB.length);
-  new LazyFileFeed(sA).deliver(pA);
-  new LazyFileFeed(sB).deliver(pB);
+  const { client } = await readyFiles([pA, pB]);
 
   const state = dispatchState();
   const loader = new XmodLoader(
     '/data',
-    [new LazyFileSource(sA), new LazyFileSource(sB)],
+    [
+      new LazyFileSource(meta('a.20000.wasm', pA.length, 0), client),
+      new LazyFileSource(meta('b.40000.wasm', pB.length, 1), client),
+    ],
     () => ({ ...state, cb: () => {} }),
     () => memory,
   );

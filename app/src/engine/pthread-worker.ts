@@ -6,7 +6,7 @@
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
-import { LazyFileSource } from './lazy-file.ts';
+import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { installXmod, XmodLoader, type XmodSyncDescriptor } from './xmod.ts';
 
 interface PthreadWorkerScope {
@@ -87,7 +87,12 @@ function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
 }
 
 self.onmessage = (ev: MessageEvent<PthreadWorkerInit>) => {
-  void runPthread(ev.data);
+  // a failure before the guest runs is reported to the page as the guest's own errors are (runPthread's try), so the page is never left waiting for this thread
+  runPthread(ev.data).catch((err: unknown) => {
+    self.postMessage({ t: 'error', tid: ev.data.tid, message: String((err as Error)?.stack ?? err) });
+    self.postMessage({ t: 'done', tid: ev.data.tid });
+    self.close();
+  });
 };
 
 async function runPthread(init: PthreadWorkerInit): Promise<void> {
@@ -141,7 +146,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
   let instance: WebAssembly.Instance | null = null;
   const hostFiles = new HostFiles(() => memory);
-  const lazySources = xmodDesc.lazy.map((l) => new LazyFileSource(l));
+  if (xmodDesc.lazy.length > 0 && !xmodDesc.lazyShared)
+    throw new Error('the lazy files came without their shared block');
+  const lazyClient = xmodDesc.lazyShared ? new LazyByteClient(xmodDesc.lazyShared) : null;
+  const lazySources = lazyClient ? xmodDesc.lazy.map((l) => new LazyFileSource(l, lazyClient)) : [];
   for (const lf of lazySources) hostFiles.addPersistent(`${xmodDesc.root}/${lf.path}`, lf);
   const xmodLoader = new XmodLoader(
     xmodDesc.root,

@@ -1,11 +1,13 @@
 // The engine calls each separate plugin's xmod_call through env.ss_xmod_table.
 // On the guest's first LoadLibrary, ss_xmod_load reads the lazy wasm in place
 // and instantiates it with the current engine instance's C exports.
-import type { LazyFileShared, LazyFileSource } from './lazy-file.ts';
+import type { LazyFileMeta, LazyFileSource, LazyShared } from './lazy-file.ts';
 
+/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata and the shared state/byte block (no file data) */
 export interface XmodSyncDescriptor {
   root: string;
-  lazy: LazyFileShared[];
+  lazy: LazyFileMeta[];
+  lazyShared: LazyShared | null;
   syncSab: SharedArrayBuffer;
 }
 
@@ -41,7 +43,8 @@ export class XmodLoader {
   getSyncDescriptor(): XmodSyncDescriptor {
     return {
       root: this.root,
-      lazy: this.lazy.map((f) => f.shared),
+      lazy: this.lazy.map((f) => f.meta),
+      lazyShared: this.lazy[0]?.shared ?? null,
       syncSab: this.syncSab,
     };
   }

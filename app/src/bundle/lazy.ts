@@ -1,8 +1,8 @@
 // Issue #1314 (PROVISIONAL): the downloads that start when the engine has started (manifest.lazy), one after another in the manifest's order. Each file is fetched and verified the way the
-// start-up assets are (loader.ts fetchAsset: the size and the SHA-256 from the manifest, the stored copy in OPFS), then handed to the engine's file (engine/lazy-file.ts). A file that fails
-// does not stop the others: its feed is told (a read of it then fails by name) and the failure is returned for the page to show.
+// start-up assets are (loader.ts fetchAssetToStore: the size and the SHA-256 from the manifest), written into the stored copy in OPFS as it arrives, and only then is its state set (engine/lazy-file.ts).
+// A file that fails does not stop the others: its state is set to failed (a read of it then fails by name) and the failure is returned for the page to show.
 
-import { fetchAsset, LoadError, type LoadOptions } from './loader.ts';
+import { fetchAssetToStore, LoadError, type LazyLoadOptions } from './loader.ts';
 import type { LazyRef } from './manifest.ts';
 import type { LazyFileFeed } from '../engine/lazy-file.ts';
 
@@ -18,13 +18,14 @@ export interface LazyResult {
 
 export async function downloadOneLazy(
   item: LazyDownload,
-  opts: LoadOptions,
+  opts: LazyLoadOptions,
   onResult?: (r: LazyResult) => void,
 ): Promise<LazyResult> {
   const { ref, feed } = item;
   let r: LazyResult;
   try {
-    feed.deliver(await fetchAsset(ref, ref.path, opts)); // the label is the path (the names of the Data files repeat, Issue #1478)
+    await fetchAssetToStore(ref, ref.path, opts); // the label is the path (the names of the Data files repeat, Issue #1478)
+    feed.ready();
     r = { name: ref.name, ok: true, message: null };
   } catch (e) {
     feed.fail();
@@ -40,7 +41,7 @@ export async function downloadOneLazy(
 
 export async function downloadLazy(
   items: readonly LazyDownload[],
-  opts: LoadOptions,
+  opts: LazyLoadOptions,
   onResult?: (r: LazyResult) => void,
   existing?: Map<string, Promise<LazyResult>>,
 ): Promise<LazyResult[]> {

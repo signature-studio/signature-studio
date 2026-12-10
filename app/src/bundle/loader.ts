@@ -103,6 +103,12 @@ export interface LoadOptions {
   onTrace?: (t: AssetTrace) => void;
 }
 
+export interface LazyLoadOptions extends LoadOptions {
+  store: AssetCache;
+  /** Hash a stored File in bounded chunks off the page thread. Null means the copy could not be read. */
+  hashStored: (file: StoredFile) => Promise<string | null>;
+}
+
 const hasEncoding = (res: Response): boolean => {
   const e = res.headers.get('content-encoding');
   return e !== null && e.trim() !== '' && e.trim().toLowerCase() !== 'identity';
@@ -255,8 +261,101 @@ function decodedBody(res: Response, ref: AssetRef, url: string): ReadableStream<
   }
 }
 
+/** the verified decoded bytes of one asset in memory (the same path as loadPack, with a store if opts has one): used by the tests; the app itself loads through loadWasm, loadPack and fetchAssetToStore */
 export async function fetchAsset(ref: AssetRef, label: string, opts: LoadOptions = {}): Promise<Uint8Array> {
   return (await acquire(ref, label, opts, 'bytes')).bytes as Uint8Array;
+}
+
+// Issue #1314: a lazy file goes to the stored copy as it arrives. No buffer of the whole file is kept: each chunk is hashed and written, the size and the SHA-256 are checked at the end,
+// and only then is the stored copy committed (an abort discards the bytes written so far). A copy another page is writing is awaited, not written twice.
+const STORE_WAIT_MS = 500;
+const STORE_WAIT_LIMIT = 1200;
+export async function fetchAssetToStore(ref: AssetRef, label: string, opts: LazyLoadOptions): Promise<void> {
+  const store = opts.store;
+  const url = resolveSameOrigin(ref.url, opts.baseUrl, 'fetch');
+  const t0 = now();
+  const tr: AssetTrace = {
+    label,
+    url,
+    bytes: ref.size,
+    origin: 'network',
+    hash: 'js-stream',
+    store: 'writing',
+    fail: null,
+    headersMs: 0,
+    readMs: 0,
+    hashMs: 0,
+    copyMs: 0,
+    storeMs: 0,
+    totalMs: 0,
+    compileMs: null,
+    parseMs: 0,
+  };
+  const emit = (): void => {
+    tr.totalMs = now() - t0;
+    opts.onTrace?.({ ...tr });
+  };
+  const cacheHit = (): void => {
+    tr.origin = 'storage-cache';
+    tr.store = 'hit';
+    emit();
+  };
+  const stored = await store.get(ref).catch(() => null);
+  if (stored) {
+    if ((await opts.hashStored(stored)) === ref.sha256) return cacheHit();
+    await store.discard(ref).catch(() => {});
+  }
+  let writer = await store.begin(ref);
+  for (let i = 0; !writer && i < STORE_WAIT_LIMIT; i++) {
+    await new Promise((r) => setTimeout(r, STORE_WAIT_MS));
+    const copy = await store.get(ref).catch(() => null);
+    if (copy) {
+      if ((await opts.hashStored(copy)) === ref.sha256) return cacheHit();
+      // The other page may still be replacing this copy. Only write once we own the writer lock.
+    }
+    writer = await store.begin(ref);
+  }
+  if (!writer) throw new LoadError('fetch', url, 'another page did not finish writing this file');
+  const sha = new Sha256();
+  let loaded = 0;
+  const tStore = now();
+  // the writer is open from here on: a failure of the request or of the decoding aborts it too (the file and its write lock are released)
+  try {
+    const res = await fetchChecked(url, 'fetch', opts);
+    tr.headersMs = now() - t0;
+    const reader = decodedBody(res, ref, url).getReader();
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      loaded += r.value.length;
+      if (loaded > ref.size)
+        throw new LoadError(
+          'verify',
+          url,
+          `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`,
+        );
+      sha.update(r.value);
+      await writer.write(r.value);
+      opts.onProgress?.({ label, url, loaded, total: ref.size, done: false, at: now() });
+    }
+    if (loaded !== ref.size)
+      throw new LoadError('verify', url, `size mismatch: manifest says ${ref.size} bytes, received ${loaded}`);
+    const got = toHex(sha.digest());
+    if (got !== ref.sha256)
+      throw new LoadError('verify', url, `SHA-256 mismatch: manifest ${ref.sha256}, received ${got}`);
+  } catch (e) {
+    await writer.abort().catch(() => {});
+    tr.store = 'failed';
+    tr.fail = e instanceof LoadError && e.stage === 'verify' ? 'verify' : 'fetch';
+    emit();
+    if (e instanceof LoadError) throw e;
+    throw new LoadError('fetch', url, `the transfer broke after ${loaded} bytes: ${String(e)}`, { cause: e });
+  }
+  await writer.commit();
+  tr.storeMs = now() - tStore;
+  tr.store = 'stored';
+  opts.onProgress?.({ label, url, loaded, total: ref.size, done: true, at: now() });
+  emit();
 }
 
 export async function loadWasm(ref: AssetRef, label: string, opts: LoadOptions = {}): Promise<WebAssembly.Module> {

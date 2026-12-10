@@ -21,6 +21,7 @@ import {
   type PickedFile,
 } from '../../src/engine/filedlg.ts';
 import { SigEngine } from '../../src/engine/sig-engine.ts';
+import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { ToWorker } from '../../src/engine/protocol.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
@@ -345,6 +346,8 @@ describe('the protocol between the page and the Worker', () => {
     module: {} as WebAssembly.Module,
     seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
     dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+    lazy: [],
+    lazyShared: makeLazyShared(0),
   };
   const base = {
     deskCanvas: () => ({ transferControlToOffscreen: () => ({}) }) as unknown as HTMLCanvasElement,
