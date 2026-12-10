@@ -109,6 +109,10 @@ static const char *const ss_modules[] = {
     "windowscodecs.dll",
     /* N = 45: ilvideo_x64.dll (ILVideo_LoadBitmap image decode helper for Theme thumbnails and TDIB fallback, runtime/ss_wic.c). */
     "ilvideo_x64.dll",
+    /* N = 46, Issue #1820: msimg32.dll, the DLL of AlphaBlend (runtime/ss_gdi.c). FLEngine delay-loads msimg32!AlphaBlend; with msimg32.dll absent (ss_load_absent[], decisions 0015/0029)
+     * the delay-load helper got NULL and raised 0xc06d007e (Wave Candy). Windows 10 has the DLL (decision 0014), so it is a module; its one export has a response row under it.
+     * Appended last (decision 0015). */
+    "msimg32.dll",
 };
 #define SS_MODULE_N (sizeof ss_modules / sizeof ss_modules[0])
 /* The deferred modules (decision 0096) are the SS_DEFERRED_N entries from index SS_DEFERRED_FIRST (blend2d.dll, quickfontcache_x64.dll).

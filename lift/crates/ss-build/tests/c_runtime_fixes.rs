@@ -3257,3 +3257,487 @@ fn os_worker_shadow_stack_canary_is_checked_when_the_worker_is_reaped() {
         "ss_thread_wasm_os_free must check the canary of the OS worker's region before freeing it:\n{free}",
     );
 }
+
+/// Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) and msimg32!AlphaBlend (ss_gdi.c). The harness links the loader and the module table, the GDI
+/// and raster units, and answers the window table for a visible and a hidden window. ss_desk_wrote is defined here: it records what the compositor is told.
+const C_ALPHABLEND_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_desk.h"
+#include "ss_gdc.h"
+#include "ss_gdi.h"
+#include "ss_load.h"
+#include "ss_modules.h"
+#include "ss_raster.h"
+#include "ss_win.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint64_t g_stack[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[64];
+
+static int g_expect_stop;
+static jmp_buf g_stop_jmp;
+static char g_stop_why[512];
+
+static int g_desk_calls;
+static uint32_t g_desk_lid;
+static int64_t g_desk_rect[4];
+
+#define WIN_VISIBLE UINT64_C(0x1001)
+#define WIN_HIDDEN UINT64_C(0x1002)
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        snprintf(g_stop_why, sizeof g_stop_why, "%s: %s", api ? api : "", why ? why : "");
+        longjmp(g_stop_jmp, 1);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+/* The response-table row of msimg32!AlphaBlend. ss_wasmgen emits the same row (the name and the function) with the pseudo-VA of its position in TABLE; the test needs a row, not that VA. */
+const ss_resp_entry ss_resp_table[] = {
+    { "msimg32.dll", "AlphaBlend", UINT64_C(0x7FF9000003E0), ss_imp_AlphaBlend },
+};
+const uint64_t ss_resp_count = 1;
+
+/* The compositor's side: ss_raster.c reports a written rectangle of a window's surface here. */
+void ss_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
+{
+    g_desk_calls++;
+    g_desk_lid = lid;
+    g_desk_rect[0] = x0;
+    g_desk_rect[1] = y0;
+    g_desk_rect[2] = x1;
+    g_desk_rect[3] = y1;
+}
+
+/* The window table: WIN_VISIBLE is 2 x 1 and visible (lid 3), WIN_HIDDEN is 2 x 1 and not visible (lid 4); the desktop is 8 x 8. */
+int ss_win_dc_query(uint64_t hwnd, ss_win_dcq *out)
+{
+    uint32_t lid;
+
+    memset(out, 0, sizeof *out);
+    if (hwnd == SS_DESKTOP_HANDLE) {
+        out->root = hwnd;
+        out->root_cx = out->cx = 8;
+        out->root_cy = out->cy = 8;
+        out->visible = 1;
+        return 1;
+    }
+    if (hwnd != WIN_VISIBLE && hwnd != WIN_HIDDEN) return 0;
+    lid = hwnd == WIN_VISIBLE ? 3u : 4u;
+    out->root = hwnd;
+    out->lid = out->root_lid = lid;
+    out->root_cx = out->cx = 2;
+    out->root_cy = out->cy = 1;
+    out->clip_r = 2;
+    out->clip_b = 1;
+    out->visible = hwnd == WIN_VISIBLE;
+    return 1;
+}
+
+int ss_win_dc_query_ex(uint64_t hwnd, uint32_t dcx, ss_win_dcq *out)
+{
+    (void)dcx;
+    return ss_win_dc_query(hwnd, out);
+}
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+static uint32_t bgrx(uint32_t b, uint32_t g, uint32_t r, uint32_t x)
+{
+    return b | (g << 8) | (r << 16) | (x << 24);
+}
+
+static void put_px(const ss_rsurf *v, uint32_t x, uint32_t y, uint32_t px)
+{
+    memcpy(ss_r_row(v, y) + 4u * (size_t)x, &px, 4);
+}
+
+static uint32_t get_px(const ss_rsurf *v, uint32_t x, uint32_t y)
+{
+    uint32_t px;
+
+    memcpy(&px, ss_r_row(v, y) + 4u * (size_t)x, 4);
+    return px;
+}
+
+/* A memory DC with a w x h bitmap of the screen format selected into it; its pixels in *view. */
+static uint64_t mem_dc_with_bitmap(uint32_t w, uint32_t h, ss_rsurf *view)
+{
+    uint64_t screen, mem, bmp;
+
+    R[1] = 0;
+    ss_imp_GetDC();
+    screen = R[0];
+    CHECK(screen != 0u);
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    mem = R[0];
+    CHECK(mem != 0u);
+    R[1] = screen;
+    R[2] = w;
+    R[8] = h;
+    ss_imp_CreateCompatibleBitmap();
+    bmp = R[0];
+    CHECK(bmp != 0u);
+    R[1] = mem;
+    R[2] = bmp;
+    ss_imp_SelectObject();
+    CHECK(ss_gdi_memdc_surface(mem, view) == 1);
+    CHECK(view->bpp == 32u);
+    return mem;
+}
+
+/* A 1 x 1 BI_RGB DIB section (BITMAPINFOHEADER followed by no colour table). */
+static uint64_t mem_dc_with_dib(uint32_t bpp, ss_rsurf *view)
+{
+    uint32_t bmi[10] = { 40, 1, 1, 1u | (bpp << 16) };
+    uint64_t mem, bmp, bits = 0;
+
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    mem = R[0];
+    g_stack[5] = g_stack[6] = 0;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[1] = mem;
+    R[2] = (uint64_t)(uintptr_t)bmi;
+    R[8] = 0;
+    R[9] = (uint64_t)(uintptr_t)&bits;
+    ss_imp_CreateDIBSection();
+    bmp = R[0];
+    CHECK(bmp != 0 && bits != 0);
+    R[1] = mem;
+    R[2] = bmp;
+    ss_imp_SelectObject();
+    CHECK(ss_gdi_memdc_surface(mem, view) == 1);
+    CHECK(view->bpp == bpp);
+    return mem;
+}
+
+/* ss_imp_AlphaBlend with the Microsoft x64 convention: arguments 1-4 in rcx, rdx, r8, r9; arguments 5-11 at g_stack[5..11] (ss_arg(n) reads [R[4] + 0x28 + 8 * (n - 5)]). */
+static int32_t alpha_blend(uint64_t hdst, int32_t xd, int32_t yd, int32_t wd, int32_t hd, uint64_t hsrc, int32_t xs, int32_t ys, int32_t ws, int32_t hs,
+                           uint32_t op, uint32_t flags, uint32_t sca, uint32_t afmt)
+{
+    g_stack[5] = (uint32_t)hd;
+    g_stack[6] = hsrc;
+    g_stack[7] = (uint32_t)xs;
+    g_stack[8] = (uint32_t)ys;
+    g_stack[9] = (uint32_t)ws;
+    g_stack[10] = (uint32_t)hs;
+    g_stack[11] = op | (flags << 8) | (sca << 16) | (afmt << 24);
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[1] = hdst;
+    R[2] = (uint32_t)xd;
+    R[8] = (uint32_t)yd;
+    R[9] = (uint32_t)wd;
+    ss_imp_AlphaBlend();
+    return (int32_t)(uint32_t)R[0];
+}
+
+static void suite_module(void)
+{
+    uint64_t h, va;
+
+    R[1] = wstr("msimg32.dll");
+    ss_imp_LoadLibraryW();
+    h = R[0];
+    CHECK(h != 0u);
+    R[1] = wstr("msimg32.dll");
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == h);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"AlphaBlend";
+    ss_imp_GetProcAddress();
+    va = R[0];
+    CHECK(va != 0u);
+    CHECK(va == ss_resp_table[0].va);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"NoSuchExport";
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+
+    /* propsys.dll stays absent (ss_load_absent[] keeps it) */
+    R[1] = wstr("propsys.dll");
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == 0u);
+}
+
+static void suite_pixels(void)
+{
+    ss_rsurf dv, sv, dv2, sv2, dib32, dib24;
+    uint64_t dst = mem_dc_with_bitmap(2, 1, &dv);
+    uint64_t src = mem_dc_with_bitmap(2, 1, &sv);
+    uint64_t dst2 = mem_dc_with_bitmap(4, 1, &dv2);
+    uint64_t src2 = mem_dc_with_bitmap(2, 1, &sv2);
+    uint64_t dst32 = mem_dc_with_dib(32, &dib32);
+    uint64_t dst24 = mem_dc_with_dib(24, &dib24);
+
+    /* SourceConstantAlpha 128, no per-pixel alpha: Dst = (Src * 128 + Dst * 127) / 255 per colour byte: 255 over 0 gives 128, 0 over 255 gives 127. */
+    put_px(&sv, 0, 0, bgrx(255, 255, 255, 0));
+    put_px(&sv, 1, 0, bgrx(0, 0, 0, 0));
+    put_px(&dv, 0, 0, bgrx(0, 0, 0, 0x5A));
+    put_px(&dv, 1, 0, bgrx(255, 255, 255, 0x5A));
+    CHECK(alpha_blend(dst, 0, 0, 2, 1, src, 0, 0, 2, 1, 0, 0, 128, 0) == 1);
+    CHECK(get_px(&dv, 0, 0) == bgrx(128, 128, 128, 0x5A));
+    CHECK(get_px(&dv, 1, 0) == bgrx(127, 127, 127, 0x5A));
+
+    /* AC_SRC_ALPHA (premultiplied), SCA 255: source B 0x40, G 0, R 0x80 with A 0x80 over D = (0x10, 0x20, 0x30): Dst = Src + (1 - A) * Dst = 72.46, 16.44, 152.4, rounded: 0x48, 0x10, 0x98. */
+    put_px(&sv, 0, 0, bgrx(0x40, 0x00, 0x80, 0x80));
+    put_px(&dv, 0, 0, bgrx(0x10, 0x20, 0x30, 0x5A));
+    CHECK(alpha_blend(dst, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 255, 1) == 1);
+    CHECK(get_px(&dv, 0, 0) == bgrx(0x48, 0x10, 0x98, 0x5A));
+
+    /* AC_SRC_ALPHA with SCA 128 over Dst 0: the source is scaled first (colour 255 * 128 / 255 = 128, A = 128), so Dst = 128 and the fourth byte of Dst is kept. */
+    put_px(&sv, 0, 0, bgrx(255, 255, 255, 255));
+    put_px(&dv, 0, 0, bgrx(0, 0, 0, 0x5A));
+    CHECK(alpha_blend(dst, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 128, 1) == 1);
+    CHECK(get_px(&dv, 0, 0) == bgrx(128, 128, 128, 0x5A));
+
+    /* Combined alpha: A = (128 * 128 / 255) + 64 * (1 - 128 * 128 / 65025), rounded to 112. */
+    put_px(&sv, 0, 0, bgrx(64, 32, 16, 128));
+    put_px(&dib32, 0, 0, bgrx(0, 0, 0, 64));
+    CHECK(alpha_blend(dst32, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 128, 1) == 1);
+    CHECK(get_px(&dib32, 0, 0) == bgrx(32, 16, 8, 112));
+
+    /* Without AC_SRC_ALPHA, a source with no alpha channel is opaque before SCA. */
+    put_px(&dib32, 0, 0, bgrx(0, 0, 0, 64));
+    CHECK(alpha_blend(dst32, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 128, 0) == 1);
+    CHECK(get_px(&dib32, 0, 0) == bgrx(32, 16, 8, 160));
+
+    /* The same premultiplied source converts to a 24-bit destination without touching row padding. */
+    dib24.bits[3] = 0x5A;
+    CHECK(alpha_blend(dst24, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 128, 1) == 1);
+    CHECK(dib24.bits[0] == 32 && dib24.bits[1] == 16 && dib24.bits[2] == 8 && dib24.bits[3] == 0x5A);
+
+    /* Stretch (COLORONCOLOR; CHOICE: destination column i reads source column i * wSrc / wDest): 2 source columns on 4 destination columns, so columns 0 and 1 read source 0 and columns 2 and 3 read source 1. */
+    put_px(&sv2, 0, 0, bgrx(0x10, 0x10, 0x10, 0));
+    put_px(&sv2, 1, 0, bgrx(0xE0, 0xE0, 0xE0, 0));
+    CHECK(alpha_blend(dst2, 0, 0, 4, 1, src2, 0, 0, 2, 1, 0, 0, 255, 0) == 1);
+    CHECK(get_px(&dv2, 0, 0) == bgrx(0x10, 0x10, 0x10, 0));
+    CHECK(get_px(&dv2, 1, 0) == bgrx(0x10, 0x10, 0x10, 0));
+    CHECK(get_px(&dv2, 2, 0) == bgrx(0xE0, 0xE0, 0xE0, 0));
+    CHECK(get_px(&dv2, 3, 0) == bgrx(0xE0, 0xE0, 0xE0, 0));
+}
+
+static void suite_damage(void)
+{
+    ss_rsurf sv;
+    uint64_t src = mem_dc_with_bitmap(2, 1, &sv);
+    uint64_t vis, hidden, discarded;
+
+    R[1] = WIN_VISIBLE;
+    ss_imp_GetDC();
+    vis = R[0];
+    CHECK(vis != 0u);
+    R[1] = WIN_HIDDEN;
+    ss_imp_GetDC();
+    hidden = R[0];
+    CHECK(hidden != 0u);
+
+    /* the pixels written into a visible window's surface are reported to the compositor: the written rectangle, of that window (ss_raster_wrote -> ss_desk_wrote) */
+    put_px(&sv, 0, 0, bgrx(0x10, 0x20, 0x30, 0));
+    put_px(&sv, 1, 0, bgrx(0x40, 0x50, 0x60, 0));
+    g_desk_calls = 0;
+    CHECK(alpha_blend(vis, 0, 0, 2, 1, src, 0, 0, 2, 1, 0, 0, 255, 0) == 1);
+    CHECK(g_desk_calls >= 1);
+    CHECK(g_desk_lid == 3u);
+    CHECK(g_desk_rect[0] == 0 && g_desk_rect[1] == 0 && g_desk_rect[2] == 2 && g_desk_rect[3] == 1);
+
+    /* a window that is not visible discards the call (counted) and reports nothing */
+    discarded = ss_raster_discarded_count();
+    g_desk_calls = 0;
+    CHECK(alpha_blend(hidden, 0, 0, 2, 1, src, 1, 0, 2, 1, 0, 0, 255, 0) == 0);
+    CHECK(ss_raster_discarded_count() == discarded);
+    CHECK(alpha_blend(hidden, 0, 0, 2, 1, src, 0, 0, 2, 1, 0, 0, 255, 0) == 1);
+    CHECK(ss_raster_discarded_count() == discarded + 1u);
+    CHECK(g_desk_calls == 0);
+}
+
+static void suite_stops(void)
+{
+    ss_rsurf dv, sv;
+    uint64_t dst = mem_dc_with_bitmap(2, 1, &dv);
+    uint64_t src = mem_dc_with_bitmap(2, 1, &sv);
+    uint64_t mono;
+
+    /* FALSE with ERROR_INVALID_PARAMETER (CHOICE): BlendFlags not zero, BlendOp not AC_SRC_OVER, a negative width, a source rectangle outside the source, the same surface with overlapping rectangles */
+    CHECK(alpha_blend(dst, 0, 0, 2, 1, src, 0, 0, 2, 1, 0, 1, 255, 0) == 0);
+    CHECK(g_last_err == 87u);
+    CHECK(alpha_blend(dst, 0, 0, 2, 1, src, 0, 0, 2, 1, 1, 0, 255, 0) == 0);
+    CHECK(alpha_blend(dst, 0, 0, -1, 1, src, 0, 0, 2, 1, 0, 0, 255, 0) == 0);
+    CHECK(alpha_blend(dst, 0, 0, 2, 1, src, 1, 0, 2, 1, 0, 0, 255, 0) == 0);
+    CHECK(alpha_blend(dst, 0, 0, 1, 1, dst, 0, 0, 1, 1, 0, 0, 255, 0) == 0);
+
+    /* AC_SRC_ALPHA needs a 32-bit source: a fresh memory DC has a 1-bit placeholder bitmap */
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    mono = R[0];
+    CHECK(mono != 0u);
+    CHECK(alpha_blend(dst, 0, 0, 1, 1, mono, 0, 0, 1, 1, 0, 0, 255, 1) == 0);
+
+    /* an AlphaFormat bit that the pages do not define stops by name */
+    g_expect_stop = 1;
+    if (setjmp(g_stop_jmp) == 0) {
+        (void)alpha_blend(dst, 0, 0, 1, 1, src, 0, 0, 1, 1, 0, 0, 255, 2);
+        CHECK(0 && "expected ss_stop for AlphaFormat 2");
+    }
+    g_expect_stop = 0;
+    CHECK(strstr(g_stop_why, "AlphaBlend") != NULL);
+    CHECK(strstr(g_stop_why, "AlphaFormat") != NULL);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "module") == 0) suite_module();
+    else if (strcmp(suite, "pixels") == 0) suite_pixels();
+    else if (strcmp(suite, "damage") == 0) suite_damage();
+    else if (strcmp(suite, "stops") == 0) suite_stops();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_alphablend_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_alphablend_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ALPHABLEND_HARNESS).expect("write C AlphaBlend harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_gdc.c"))
+        .arg(runtime_dir.join("ss_gdi.c"))
+        .arg(runtime_dir.join("ss_raster.c"))
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile AlphaBlend test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled AlphaBlend test");
+    assert!(
+        run.status.success(),
+        "AlphaBlend `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn gdi_alphablend_msimg32_module_answers_alphablend() {
+    run_alphablend_suite("module");
+}
+
+#[test]
+fn gdi_alphablend_composes_pixels_by_blendfunction() {
+    run_alphablend_suite("pixels");
+}
+
+#[test]
+fn gdi_alphablend_reports_the_written_rectangle_to_the_compositor() {
+    run_alphablend_suite("damage");
+}
+
+#[test]
+fn gdi_alphablend_failures_and_stops_by_name() {
+    run_alphablend_suite("stops");
+}

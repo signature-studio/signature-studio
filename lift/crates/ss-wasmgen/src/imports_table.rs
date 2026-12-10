@@ -3228,6 +3228,8 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_IsDialogMessageW",
         "jmp_imp:IsDialogMessageW",
     ),
+    // Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) answers AlphaBlend (ss_gdi.c). Appended last (decision 0015: no pseudo-VA moves).
+    ("msimg32.dll", "AlphaBlend", "ss_imp_AlphaBlend", "jmp_imp:AlphaBlend"),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of
