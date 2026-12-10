@@ -6,6 +6,7 @@
 //! The lists of the direct functions of a plugin DLL are not stored: the `lists` stage finds them by running ss-wasmgen on the DLL
 //! rebased at its base (PluginList), and the hook points of the DLL and its `omit` RVAs (the C part keeps those) are left out of them.
 
+use ss_pe::Pe;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -634,6 +635,59 @@ fn size_of_image(host_rel: &str) -> Result<u64, String> {
     pe_image(&data)
         .map(|(_, size)| size)
         .map_err(|e| format!("{path}: {e}"))
+}
+
+/// The Plugin Manager's row and its Delphi handler (Issue #1726): the derived handler of PluginManager.exe's .pdata must be this RVA, the one
+/// that the row had by hand before the derivation.
+const PLUGIN_MANAGER_KEY: &str = "plugin-manager.pluginmanager.dll";
+const PLUGIN_MANAGER_HANDLER: u32 = 0x10530;
+
+/// The `--seh-handler` of a plugin DLL (Issue #1726): the Delphi handler of its `.pdata` (`ss_decode::seh::delphi_handler`), added to the args.
+/// The args must not carry one by hand (the RVA is not written in plugin.tsv). A DLL whose two or more handlers none reads as a Delphi scope
+/// table (`NoReader`) is not a Delphi module: lameenc_x64.dll, reverb_x64.dll, ilsvg_x64.dll, comp_eng_x64.dll and the 3x-osc engine_x64.dll
+/// are such, and their rows must generate, so they get no `--seh-handler` and the generation reports it. Any other stop ends the generation.
+fn derive_seh_handler(d: &mut Dll) -> Result<(), String> {
+    if d.args.iter().any(|a| a == "--seh-handler") {
+        return Err(format!(
+            "plugin {} ({}): --seh-handler is derived from the .pdata, not written in plugin.tsv",
+            d.plugin, d.key
+        ));
+    }
+    let path = format!("{HOST_DIR}/{}", d.host_file());
+    let data = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let pe = Pe::parse(&data).map_err(|e| format!("{path}: {e}"))?;
+    let handler = match ss_decode::seh::delphi_handler(&pe) {
+        Ok(handler) => handler,
+        Err(ss_decode::seh::HandlerError::NoReader(why)) => {
+            println!("seh: {} gets no --seh-handler, not a Delphi module: {why}", d.key);
+            None
+        }
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    check_plugin_manager_handler(&d.key, handler)?;
+    add_seh_handler(d, handler);
+    Ok(())
+}
+
+/// The Plugin Manager's derived handler must be the RVA it had by hand (0x10530). Another RVA, or none, stops the generation: the row is not
+/// replaced, and the difference is reported (Issue #1726). Other rows pass.
+fn check_plugin_manager_handler(key: &str, handler: Option<u32>) -> Result<(), String> {
+    if key != PLUGIN_MANAGER_KEY || handler == Some(PLUGIN_MANAGER_HANDLER) {
+        return Ok(());
+    }
+    let derived = handler.map_or("none".to_string(), |h| format!("0x{h:x}"));
+    Err(format!(
+        "plugin {key}: the derived --seh-handler is {derived}, want 0x{PLUGIN_MANAGER_HANDLER:x} (the Delphi handler of PluginManager.exe; the row is not replaced)"
+    ))
+}
+
+/// Appends the derived handler to the args of the row (`--seh-handler 0x…`). No handler leaves the args as they are.
+fn add_seh_handler(d: &mut Dll, handler: Option<u32>) {
+    if let Some(rva) = handler {
+        d.args.push("--seh-handler".into());
+        d.args.push(format!("0x{rva:x}"));
+        println!("seh: {} gets --seh-handler 0x{rva:x}", d.key);
+    }
 }
 
 fn read_text(path: &str) -> Result<String, String> {
@@ -1329,6 +1383,19 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     write(&format!("{OUT_DIR}/vfs-seed-idle1.tsv"), &idle1)?;
     seed_copies(HOST_DIR, &dlls)?;
+    let mut stops = Vec::new();
+    for d in dlls.iter_mut() {
+        if let Err(message) = derive_seh_handler(d) {
+            stops.push(message);
+        }
+    }
+    if !stops.is_empty() {
+        return Err(format!(
+            "{} plugin DLL(s) stop the --seh-handler derivation (Issue #1726; nothing is guessed):\n{}",
+            stops.len(),
+            stops.join("\n")
+        ));
+    }
 
     let fixed = fixed_rows(FIXED_MODULES)?;
     let (fe_base, fe_size) =
@@ -1483,6 +1550,51 @@ mod tests {
         }
         let err = validate(&parse_plugin("x", &row(&key(256))).unwrap()).unwrap_err();
         assert!(err.contains("the key is 255 characters at most"), "{err}");
+    }
+
+    /// A row that writes `--seh-handler` by hand is refused before its DLL is read: the RVA is derived from the .pdata (Issue #1726).
+    #[test]
+    fn a_hand_written_seh_handler_is_refused() {
+        let text = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\nx.dll\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t--pdata --seh-handler 0x10530\t-\n",
+            "a".repeat(64)
+        );
+        let mut d = parse_plugin("x", &text).unwrap().remove(0);
+        let err = derive_seh_handler(&mut d).unwrap_err();
+        assert!(err.contains("not written in plugin.tsv"), "{err}");
+    }
+
+    /// The Plugin Manager's derived handler must be 0x10530: another RVA or none stops, and the other rows are not checked (Issue #1726).
+    #[test]
+    fn the_plugin_manager_handler_must_be_the_one_it_had_by_hand() {
+        assert!(check_plugin_manager_handler(PLUGIN_MANAGER_KEY, Some(0x10530)).is_ok());
+        let other = check_plugin_manager_handler(PLUGIN_MANAGER_KEY, Some(0x10540)).unwrap_err();
+        assert!(
+            other.contains("the derived --seh-handler is 0x10540, want 0x10530"),
+            "{other}"
+        );
+        let none = check_plugin_manager_handler(PLUGIN_MANAGER_KEY, None).unwrap_err();
+        assert!(
+            none.contains("the derived --seh-handler is none, want 0x10530"),
+            "{none}"
+        );
+        assert!(check_plugin_manager_handler("fruity-balance.x.dll", None).is_ok());
+        assert!(check_plugin_manager_handler("fruity-balance.x.dll", Some(0x10540)).is_ok());
+    }
+
+    /// The derived handler is appended to the args of its row, and a DLL with none keeps its args (Issue #1726).
+    #[test]
+    fn a_derived_seh_handler_is_appended_to_the_args() {
+        let text = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\nx.dll\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t--pdata\t-\n",
+            "a".repeat(64)
+        );
+        let mut with = parse_plugin("x", &text).unwrap().remove(0);
+        add_seh_handler(&mut with, Some(0x10530));
+        assert_eq!(with.args, ["--pdata", "--seh-handler", "0x10530"]);
+        let mut without = parse_plugin("x", &text).unwrap().remove(0);
+        add_seh_handler(&mut without, None);
+        assert_eq!(without.args, ["--pdata"]);
     }
 
     #[test]

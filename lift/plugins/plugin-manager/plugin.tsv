@@ -4,6 +4,6 @@
 # reads the host file that the extraction puts at lift/out-plugins/<key> (ci/extract-dlls.tsv). hook: the three Delphi RTL hook points of the program (no CreatePlugInstance export):
 # the same three functions that the Fruity effects patch (lift/harness/hooks/sigengine-delphi-effect-hook-points.txt), at the RVAs of the program's own copies (Issue #1501): 0x1b650
 # (55 56 53 c6 44), 0x38f50 (53 48 83 ec 20), 0x38f70 (55 48 83 ec 50). The installer (VA 0x5f6e00) installs the three hook objects that VA 0x5fa97b..0x5fa9ec makes (r8 = each original).
-# omit: - (fe-lift lift reports setjmp_landings 0). args: --pdata --seh-handler 0x10530 (Delphi _DelphiExceptionHandler RVA in PluginManager.exe .pdata, required for caught try/except blocks such as ComObj.CreateComObject during Find installed plugins). See pm-work/findings/plugin-manager-exe.md.
+# omit: - (fe-lift lift reports setjmp_landings 0). args: --pdata (its --seh-handler is derived from the .pdata of PluginManager.exe by ss-build, Issue #1726; required for caught try/except blocks such as ComObj.CreateComObject during Find installed plugins).
 key	guest	role	sha256	size	hook	args	omit
-plugin-manager.pluginmanager.dll	System\Tools\Plugin Manager\PluginManager.exe	補助	66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7	7158856	rva:0x1b650,0x38f50,0x38f70	--pdata --seh-handler 0x10530	-
+plugin-manager.pluginmanager.dll	System\Tools\Plugin Manager\PluginManager.exe	補助	66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7	7158856	rva:0x1b650,0x38f50,0x38f70	--pdata	-
