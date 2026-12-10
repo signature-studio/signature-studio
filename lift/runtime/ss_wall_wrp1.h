@@ -1,5 +1,6 @@
 /* Walls that the Fruity Wrapper (Plugins\Fruity\Generators\Fruity Wrapper\Fruity Wrapper_x64.dll) reached inside the engine (decision 0183, PROVISIONAL). Same convention as ss_imports.h: arguments in R[1] (rcx),
- * R[2] (rdx), R[8] (r8), R[9] (r9); the Win32 return value in R[0]. Each function is reached only through a row of harness/seeds/wrp1-imports.txt (a build without the row stops at the import thunk as before). */
+ * R[2] (rdx), R[8] (r8), R[9] (r9); the Win32 return value in R[0]. A build reaches a function only when a wiring table answers its import (ss-wasmgen TABLE, or the
+ * rows of harness/seeds/ship6-imports.txt for the plugin modules). The walls of the Fruity Wrapper that no table answers yet are listed in harness/seeds/wrp1-held-imports.txt. */
 #ifndef SS_WALL_WRP1_H
 #define SS_WALL_WRP1_H
 
