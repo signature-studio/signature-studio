@@ -527,9 +527,10 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
 
 fn store_cache_atomic(src: &Path, dst: &Path, tmp: &Path) {
     let _ = std::fs::remove_file(tmp);
-    let staged = std::fs::hard_link(src, tmp).is_ok() || std::fs::copy(src, tmp).is_ok();
-    if !staged || std::fs::rename(tmp, dst).is_err() {
+    let stage = std::fs::hard_link(src, tmp).or_else(|_| std::fs::copy(src, tmp).map(|_| ()));
+    if let Err(err) = stage.and_then(|()| std::fs::rename(tmp, dst)) {
         let _ = std::fs::remove_file(tmp);
+        eprintln!("hybrid: failed to cache {}: {err}", dst.display());
     }
 }
 
@@ -1181,8 +1182,18 @@ mod tests {
     fn hybrid_cache_restores_per_module_report_and_regenerates_stale_entries_without_report() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!("ss-wasmgen-hyb-cache-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(format!(".tmp-ss-wasmgen-hyb-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
         let dll_dir = root.join("dll");
         let work = root.join("work");
         let bin_dir = root.join("bin");
@@ -1346,7 +1357,5 @@ mod tests {
         assert_eq!(report3, report1);
         assert!(cached_tsv.is_file(), ".n.tsv must be repopulated in cache");
         assert_eq!(std::fs::read_to_string(&cached_tsv).unwrap(), report1);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -71,7 +71,7 @@ runs:
         bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 0 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
-      run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs
+      run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict
     - uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}

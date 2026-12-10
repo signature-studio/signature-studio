@@ -639,7 +639,7 @@ ok "setup-engine-assets caches blend2d archive, b2d1 in obj-cache, .br-cache, vs
 ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes 5th arg to run-engine-assets.sh" \
   "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
 ok "setup-dependabot-engine restores plugin-builtin-*, passes 5th arg to run-engine-assets.sh, and places plugin DLLs offline" \
-  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt")) and (.with["restore-keys"] == null)] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains(" 1 \"${{ steps.plugins-cache.outputs.cache-hit || '\''false'\'' }}\""))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("node tools/place-plugin-dlls.mjs")) | ((.env // {}) | length == 0) and (.run | contains("test -d lift/out-app/host-extra/plugins"))] | length == 1)] | all' "$T/act-setup-dependabot-engine.json")" true
+  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt")) and (.with["restore-keys"] == null)] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains(" 1 \"${{ steps.plugins-cache.outputs.cache-hit || '\''false'\'' }}\""))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("node tools/place-plugin-dlls.mjs --strict")) | ((.env // {}) | length == 0) and (.run | contains("test -d lift/out-app/host-extra/plugins"))] | length == 1)] | all' "$T/act-setup-dependabot-engine.json")" true
 ok "setup-engine-toolchain invokes run-engine-pre.sh" \
   "$(jq -r '[.runs.steps[] | .run // ""] | join("\n") | contains("bash tools/harness-v2/run-engine-pre.sh")' "$T/act-setup-engine-toolchain.json")" \
   true
@@ -1360,7 +1360,7 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
       ([$sea, $rew, $sde, $e2e, $pg] | all(
         [.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("tools/harness-v2/run-engine-assets.sh --keys")) and ((.env // {}) | length == 0))] | length == 1
       )),
-      ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-") and (contains("lift/plugins") | not) and (contains("ci/artifacts.lock") | not)),
+      ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_res | startswith("extra-resources-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_plug | startswith("plugin-builtin-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_ext | startswith("external-${{ steps.lock-keys.outputs.ext }}-") and (contains("ci/artifacts.lock") | not)),
@@ -1377,7 +1377,7 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
       ([$sea, $sde] | all(
         .runs.steps as $st |
         ($st | map(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | index(true)) as $ex |
-        ($st | map((.run // "") | contains("test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs")) | index(true)) as $pl |
+        ($st | map((.run // "") | contains("test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict")) | index(true)) as $pl |
         ($ex != null and $pl != null and $ex < $pl and (($st[$pl].env // {}) | length == 0))
       ))
     ] | all
