@@ -1,0 +1,21 @@
+# FPC の Data（Issue #1767）。inputs/installer-files.tsv の Plugins\Fruity\Generators\FPC\Data\ の下の 19 行（計 4,762 B）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
+guest	installer	sha256	size
+Plugins\Fruity\Generators\FPC\Data\default.notelayout	Plugins\Fruity\Generators\FPC\Data\default.notelayout	047eaec5b77db8d4cb17daf8aaca4c5118cca28a3473e3c66570a8e2fe346813	453
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Hard.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Hard.fnv	c652c1f95cec01eb18ab0ee8154bbbac5a857c078eac69d11ed49299b1ff9bb3	144
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Med.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Med.fnv	5dcceebf2a494ed5e7c18d1cfd47bb4f5aca704e2384f13785b24085fc4cfda9	144
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Soft.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Compression - Soft.fnv	4cd18d6464b7fc6dcbf2c44ae524dfd5fe1d8a56d754d00af12317b375edf04d	144
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Default ADSR.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Default ADSR.fnv	d5b3a966f2e407b732c08fc0b6b77aa16516bf0db7ba94ad81bae6375989e1e4	96
+Plugins\Fruity\Generators\FPC\Data\Envelopes\No attack.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\No attack.fnv	1d7c1b3da1df95e1b404fc2632e172fdd484c70222793437218148e75dd894d4	72
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Short burst.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Short burst.fnv	e1b21d6126e4b2a1eb1372100f242a3c01c2e846e5179aaf39f5a46ff84aca85	72
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Short decay.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Short decay.fnv	280d3100e6c18a80724acbf4291a8c06b4c63de29e9b2f13d2bde4bc5a8549ac	80
+Plugins\Fruity\Generators\FPC\Data\Envelopes\Shortest attack.fnv	Plugins\Fruity\Generators\FPC\Data\Envelopes\Shortest attack.fnv	ca5b8c814436801e0cd2048c60d6b2cd31fabc8fa85039d7c074841705dd7f85	96
+Plugins\Fruity\Generators\FPC\Data\FIRE.notelayout	Plugins\Fruity\Generators\FPC\Data\FIRE.notelayout	cf0092a6c53c63aaca30226443cf5ac1b6bc5decde608155d6d7c6a51f081846	453
+Plugins\Fruity\Generators\FPC\Data\Launchkey.notelayout	Plugins\Fruity\Generators\FPC\Data\Launchkey.notelayout	98b842547b8f6b671de9b3cca2a8d4e1141fca94c012e57d646eeed71038a292	453
+Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - asymmetry.fnv	Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - asymmetry.fnv	0f5018572e28dc4c957487709262a13220965c43613906a8267c6c914ea91c29	104
+Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - default.fnv	Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - default.fnv	e1bfe87814e9aca427d33d8cd9355dd3703298077e73db610d380d37f6b0d98f	104
+Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - flat.fnv	Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - flat.fnv	690959bfcbe079ce51bb37e24127de0bd3590f732bac464c86cfe6ce5d67ca38	80
+Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - small knee.fnv	Plugins\Fruity\Generators\FPC\Data\Maps\Env filter - small knee.fnv	6f303fb90f008d80d1359199fbd208433513b6b2614e99c938e96d99038404fb	128
+Plugins\Fruity\Generators\FPC\Data\MIDI\GM Drums.txt	Plugins\Fruity\Generators\FPC\Data\MIDI\GM Drums.txt	de995b75cee75555b6aa533c4e446d6a9faa5e3d2a6f2acadfc1981c03edc9cb	780
+Plugins\Fruity\Generators\FPC\Data\padKontrol.notelayout	Plugins\Fruity\Generators\FPC\Data\padKontrol.notelayout	7c2bf39d1948d9ab47862ee682ac0864a414de330f3d764f7b0bbffeca7730bb	453
+Plugins\Fruity\Generators\FPC\Data\starts at C5.notelayout	Plugins\Fruity\Generators\FPC\Data\starts at C5.notelayout	e5ef24ef0c4b369f7d3decbfbdfd8202b202dfbbce288c222e9bcb6df6fc6696	453
+Plugins\Fruity\Generators\FPC\Data\trigger finger.notelayout	Plugins\Fruity\Generators\FPC\Data\trigger finger.notelayout	dcd21b20d8a9395d867b21859375ade9d69a24107a1047e5b6df7b2e43b1187b	453
