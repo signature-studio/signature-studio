@@ -28,10 +28,10 @@ windows/piano/tool-select	piano	Piano roll tool: select	a drag selects notes	Shi
 windows/piano/note-add	piano	Piano roll: add a note	the note appears in the grid	a click on the grid; the grid's picture changes (piano-note-add)
 windows/piano/note-move	piano	Piano roll: move a note	the note moves by the drag	a click adds a note; the note is dragged 0.15 of the width: the old place and the new place change (piano-note-move)
 windows/piano/note-delete	piano	Piano roll: delete a note	the note is gone from the grid	a right-click on a note; the grid is the picture before the note (piano-note-delete)
-windows/piano/chord	piano	Piano roll: chord (the chord tool)	chord notes are added	not covered: the chord tool is not opened
+windows/piano/chord	piano	Piano roll: chord (the chord tool)	chord notes are added	Tools (the menu bar), five ArrowDown, Enter; Start creating, Generate and Accept: the editor closes without an error dialog and the grid changes by at least 500 px (piano-chord)
 windows/piano/riff	piano	Piano roll: riff (the riff machine)	riff notes are added	TOOLS > Riff machine (F7, the TOOLS drop-down, 4 ArrowDown, Enter); Accept (the riff window's lower right) changes the Piano roll's grid by at least 5000 px (the thin lines and the cursor column left out), Cancel (the window's close box) changes none; the grid is still first; the engine is engine-idle 3 s after
-windows/piano/snap	piano	Piano roll: snap	the snap value changes	not covered: the snap's place is not identified
-windows/piano/zoom	piano	Piano roll: zoom	the grid's picture changes	not covered: the zoom's place is not identified
+windows/piano/snap	piano	Piano roll: snap	the snap value changes	the caption's magnet (54 px from its left at a 23 px caption height); Main, then Bar: the grid changes by at least 40 px, and Main takes it back (piano-snap)
+windows/piano/zoom	piano	Piano roll: zoom	the grid's picture changes	Ctrl + wheel (3 notches) over the grid's centre (0.5 x, 0.45 y): the grid changes by at least 1000 px (piano-zoom)
 windows/piano/undo	piano	Piano roll: Undo	a change is taken back	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)
 windows/piano/redo	piano	Piano roll: Redo	a taken-back change is done again	not covered: after a note delete in the same page, Edit > #1 (menus/item/edit-1) restores the deleted note, not the note taken back by Ctrl+Z (Ctrl+Y does not redo; piano-note-redo, marked new)
 windows/mixer/insert-select	mixer	Mixer insert: select (a click)	the insert's picture changes	click an insert slot (the insert area's hash)
