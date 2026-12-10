@@ -107,6 +107,7 @@ import {
   MERGE_CONFLICT_DEDUPE_WINDOW_MS,
   autoMergeExitCode,
   buildMergeCommandArgs,
+  closeOrphanPrIfIssueClosed,
   dependabotExternalWorkflows,
   detectPrScope,
   evaluateAutoMerge,
@@ -302,8 +303,8 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   ck([...sf, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(12, (i) => fl(P, 'judge', i))], { m: models.primary, ps: 12, rd: true });
   const inf1 = [fl(P, 'infra', 'R2')];
   ck(inf1, { inf: 1, b: 0 }); ck([...inf1, ...rep(9, (i) => fl(P, 'open-pr', i))], { inf: 10 });
-  const cf1 = [...f4, pr(S), bb(MERGE_CONFLICT_MARKER)], cf15 = [...cf1, ...rep(14, (i) => [pr(P, i), bb(MERGE_CONFLICT_MARKER)]).flat()];
-  ck(cf1, { m: models.primary, cr: 1, cf: 0 }); ck(cf15, { cr: 15 }); ck([...cf15, bb(SENDBACK_MARKER)], { cr: 0, cf: 0 });
+  const cf1 = [...f4, pr(S), bb(MERGE_CONFLICT_MARKER)], cf15 = [...cf1, ...rep(14, (i) => [pr(P, i), bb(MERGE_CONFLICT_MARKER)]).flat()], cf15Consec = [...cf1, ...rep(14, () => bb(MERGE_CONFLICT_MARKER))];
+  ck(cf1, { m: models.primary, cr: 1, cf: 0 }); ck(cf15, { cr: 1 }); ck(cf15Consec, { cr: 15 }); ck([...cf15Consec, bb(SENDBACK_MARKER)], { cr: 0, cf: 0 });
   ck([...cf1, fl(P, 'agent', 'c')], { cf: 1, ps: 0 });
   ck([...buildFail1, pr(P), bb(MERGE_CONFLICT_MARKER), fl(P, 'judge', 'c'), bb('<!-- project-bridge:run:retry -->')], { b: 1, cf: 1 });
   ck([...f4, bb(MERGE_CONFLICT_MARKER), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #10 (1111111aaaa): n`)]);
@@ -6269,16 +6270,21 @@ test('restack-open-prs: targets ONLY true stacked child agent/issue-* PRs (Case 
       { number: 1712, retargeted: false, status: 'updated', conflictNotified: false },
     ],
   );
-  assert.equal(calls.length, 5); // PATCH 1710 + PUT 1710 + PUT 1711 (422) + issue comment #1598 restack-conflict + PUT 1712
-  assert.ok(calls[0].includes('PATCH') && calls[0].includes('base=main'));
-  assert.ok(calls[1].includes('PUT') && calls[1].includes(`expected_head_sha=${childShaA}`));
-  assert.deepEqual(calls[3].slice(0, 5), ['issue', 'comment', '1598', '--repo', repoName]);
-  assert.match(calls[3][6], /^<!-- harness-v2:restack-conflict pr=#1711 -->/);
-  assert.ok(calls[4].includes('PUT') && calls[4].includes(`expected_head_sha=${childShaB2}`));
+  assert.equal(calls.length, 8); // 3 issue-state checks + PATCH 1710 + PUT 1710 + PUT 1711 (422) + issue comment #1598 restack-conflict + PUT 1712
+  const mutCalls = calls.filter((c) => !(c[0] === 'api' && /^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(String(c[1] ?? ''))));
+  assert.equal(mutCalls.length, 5);
+  assert.ok(mutCalls[0].includes('PATCH') && mutCalls[0].includes('base=main'));
+  assert.ok(mutCalls[1].includes('PUT') && mutCalls[1].includes(`expected_head_sha=${childShaA}`));
+  assert.deepEqual(mutCalls[3].slice(0, 5), ['issue', 'comment', '1598', '--repo', repoName]);
+  assert.match(mutCalls[3][6], /^<!-- harness-v2:restack-conflict pr=#1711 -->/);
+  assert.ok(mutCalls[4].includes('PUT') && mutCalls[4].includes(`expected_head_sha=${childShaB2}`));
   assert.equal(restackExitCode(results), 0, '422 merge conflict should remain non-fatal exit 0');
   // Stale expected_head_sha 422 must NOT post restack-conflict
   const staleCalls = [];
   const staleRes = applyRestackTargets(repoName, [targets[1]], (args) => {
+    if (args[0] === 'api' && /^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(String(args[1] ?? ''))) {
+      return JSON.stringify({ state: 'open' });
+    }
     staleCalls.push(args);
     throw new Error("gh: expected head sha didn't match current head ref (HTTP 422)");
   });
@@ -6409,6 +6415,9 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
       rulesReads += 1;
       return branchRulesResp;
     }
+    if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(url)) {
+      return JSON.stringify({ state: 'open' });
+    }
     const prMatch = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/(files|reviews))?/.exec(url);
     if (prMatch) {
       const f = fixtures[Number(prMatch[1])];
@@ -6473,6 +6482,9 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
         return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
       }
       const url = args[args.length - 1];
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(url)) {
+        return JSON.stringify({ state: 'open' });
+      }
       const prMatch = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/(files|reviews))?/.exec(url);
       if (prMatch) {
         const f = raceAndErrFixtures[Number(prMatch[1])];
@@ -7981,6 +7993,9 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
   const nowMs = Date.parse('2026-12-06T00:30:00Z');
   const postedBodies = [];
   const mkNotifExec = (existingComments) => (args) => {
+    if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1669`) {
+      return JSON.stringify({ number: 1669, state: 'open' });
+    }
     if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1669/comments'))) {
       return JSON.stringify([existingComments]);
     }
@@ -8059,6 +8074,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     },
     execGh: (args) => {
       checkAndMergeGhCalls.push(args);
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1669`) return JSON.stringify({ number: 1669, state: 'open' });
       if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1669/comments'))) return JSON.stringify([[]]);
       if (args[0] === 'issue' && args[1] === 'comment') return '';
       throw new Error(`unexpected merge or gh call: ${args.join(' ')}`);
@@ -8104,6 +8120,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
         return '';
       }
       const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(p)) return JSON.stringify({ state: 'open' });
       if (p === `repos/${repoFull}/pulls/1670`) {
         pr1670Gets++;
         return JSON.stringify({
@@ -8164,6 +8181,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
         return '';
       }
       const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(p)) return JSON.stringify({ state: 'open' });
       if (p === `repos/${repoFull}/pulls/1670`) {
         const { mergeQueueEntry: _omitted, ...restPr } = baseWorkerPr;
         return JSON.stringify({ ...restPr, auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } }, mergeable: false, mergeable_state: 'dirty' });
@@ -8197,6 +8215,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
         return '';
       }
       const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(p)) return JSON.stringify({ state: 'open' });
       if (p === `repos/${repoFull}/pulls/1670`) {
         const { mergeQueueEntry: _omitted, ...restPr } = baseWorkerPr;
         return JSON.stringify({ ...restPr, auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } }, mergeable: false, mergeable_state: 'dirty' });
@@ -10521,6 +10540,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
         return '';
       }
       const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(p)) return JSON.stringify({ state: 'open' });
       if (p === `repos/${repoFull}/pulls/1705`) {
         pr1705Polls++;
         return JSON.stringify({
@@ -10593,6 +10613,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
     nowMs,
     execGh: (args) => {
       const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(p)) return JSON.stringify({ state: 'open' });
       const m = /\/pulls\/(\d+)$/.exec(p);
       if (m) {
         const num = Number(m[1]);
@@ -13764,4 +13785,184 @@ process.exit(2);
   for (const needle of ['MAIM', 'Valhalla Room', 'Sylenth1', 'SublabXL', 'Massive XL', 'L-123', 'L-124']) {
     assert.ok(planMd.includes(needle), `pm-work/plan.md must mention ${needle}`);
   }
+});
+
+test('Wave 26a: P1-5 conflictRetries reset on pr-opened & P2-7 closed-issue orphan PR cleanup in auto-merge-gate and restack-open-prs', () => {
+  const repoFull = 'signature-studio/signature-studio';
+  const sha = 'a'.repeat(40);
+  const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+
+  // 1. P1-5: model-router resets conflictRetries=0 on pr-opened so subsequent real merge-conflicts remain clean_merge eligible
+  const priorConflictThenPrOpenedThenConflict = [
+    { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+    { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR updated` },
+    { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+  ];
+  assert.equal(analyzeAttemptHistory(priorConflictThenPrOpenedThenConflict).conflictRetries, 1);
+  assert.equal(isCleanMergeEligible(priorConflictThenPrOpenedThenConflict), true);
+
+  // Two consecutive merge-conflict retries WITHOUT an intervening pr-opened still disable clean_merge (LLM steps in)
+  const twoConsecutiveConflicts = [
+    { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+    { user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> conflict fail` },
+    { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+  ];
+  assert.equal(analyzeAttemptHistory(twoConsecutiveConflicts).conflictRetries, 2);
+  assert.equal(isCleanMergeEligible(twoConsecutiveConflicts), false);
+
+  // 2. P2-7: closeOrphanPrIfIssueClosed & notifyMergeConflict close orphan PR for CLOSED issue and NEVER post restack-conflict
+  const closedPrCalls = [];
+  const notifOnClosed = notifyMergeConflict({
+    repo: repoFull,
+    issueNumber: 1663,
+    prNum: 1798,
+    headSha: sha,
+    execGh: (args) => {
+      closedPrCalls.push(args);
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) {
+        return JSON.stringify({ number: 1663, state: 'closed' });
+      }
+      if (args[0] === 'pr' && args[1] === 'close') return '';
+      throw new Error(`unexpected gh args on closed issue: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual(
+    [notifOnClosed.notified, notifOnClosed.skipped, notifOnClosed.closedPr, notifOnClosed.reason],
+    [false, true, true, 'linked-issue-closed'],
+  );
+  assert.equal(closedPrCalls.some((a) => a[0] === 'issue' && a[1] === 'comment'), false);
+  const closeCall = closedPrCalls.find((a) => a[0] === 'pr' && a[1] === 'close');
+  assert.ok(closeCall);
+  assert.equal(closeCall[2], '1798');
+  assert.match(closeCall[closeCall.indexOf('--comment') + 1], /Closing orphan PR #1798.*#1663 is already closed/);
+
+  // Already-closed PR race is handled cleanly without throwing
+  const raceClosed = closeOrphanPrIfIssueClosed({
+    repo: repoFull,
+    issueNumber: 1663,
+    prNum: 1798,
+    execGh: (args) => {
+      if (args[0] === 'api') return JSON.stringify({ number: 1663, state: 'closed' });
+      throw new Error('Pull request #1798 is already closed');
+    },
+  });
+  assert.deepEqual([raceClosed.closed, raceClosed.alreadyClosed], [true, true]);
+
+  // runCheckAndMerge on an orphan worker PR whose linked issue is CLOSED closes the PR instead of merging
+  const cmOrphanCalls = [];
+  const cmOrphan = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1798,
+    headSha: sha,
+    evaluate: () => ({
+      decision: { action: 'merge-now', hasMergeQueue: true, reason: 'green' },
+      mergeArgs: ['pr', 'merge', '1798', '--repo', repoFull, '--auto', '--merge', '--match-head-commit', sha],
+      pr: {
+        number: 1798,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-1663', sha, repo: { full_name: repoFull } },
+      },
+    }),
+    execGh: (args) => {
+      cmOrphanCalls.push(args);
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) return JSON.stringify({ state: 'closed' });
+      if (args[0] === 'pr' && args[1] === 'close') return '';
+      throw new Error(`unexpected call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual([cmOrphan.mergeOutcome, cmOrphan.orphanClosure?.closed, cmOrphanCalls.some((a) => a[0] === 'pr' && a[1] === 'merge')], [null, true, false]);
+
+  // runCheckAndMerge fails open on transient issue-state lookup errors (never aborts merge or conflict notification, zero duplicate issue GET)
+  let transientMergeIssueGets = 0;
+  const transientMergeRes = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1798,
+    headSha: sha,
+    evaluate: () => ({
+      decision: { action: 'merge-now', hasMergeQueue: true, reason: 'green' },
+      mergeArgs: ['pr', 'merge', '1798', '--repo', repoFull, '--auto', '--merge', '--match-head-commit', sha],
+      pr: {
+        number: 1798,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-1663', sha, repo: { full_name: repoFull } },
+      },
+    }),
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) {
+        transientMergeIssueGets++;
+        throw new Error('HTTP 502 Bad Gateway');
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') return '';
+      throw new Error(`unexpected call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual([transientMergeIssueGets, transientMergeRes.orphanClosure, transientMergeRes.mergeOutcome?.ok], [1, null, true]);
+
+  let transientConflictIssueGets = 0;
+  const transientConflictRes = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1798,
+    headSha: sha,
+    evaluate: () => ({
+      decision: { action: 'merge-conflict', issueNumber: 1663, prNumber: 1798, headSha: sha, reason: 'DIRTY' },
+      mergeArgs: null,
+    }),
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) {
+        transientConflictIssueGets++;
+        throw new Error('HTTP 503 Service Unavailable');
+      }
+      if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1663/comments'))) return JSON.stringify([[]]);
+      if (args[0] === 'issue' && args[1] === 'comment') return '';
+      throw new Error(`unexpected call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual([transientConflictIssueGets, transientConflictRes.conflictNotification?.notified], [1, true]);
+
+  // 3. P2-7: applyRestackTargets & enqueueMergeReadyPrs close orphan PRs for CLOSED issues before restack/merge/restack-conflict
+  const restackOrphanCalls = [];
+  const restackOrphanRes = applyRestackTargets(
+    repoFull,
+    [{ number: 1798, headRef: 'agent/issue-1663', headSha: sha, parentBranch: 'agent/issue-1660', needsRetarget: true }],
+    (args) => {
+      restackOrphanCalls.push(args);
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) return JSON.stringify({ state: 'closed' });
+      if (args[0] === 'pr' && args[1] === 'close') return '';
+      throw new Error(`must not PATCH/PUT/comment orphan PR: ${args.join(' ')}`);
+    },
+  );
+  assert.deepEqual([restackOrphanRes[0].status, restackOrphanRes[0].reason, restackExitCode(restackOrphanRes)], ['orphan-closed', 'linked-issue-closed', 0]);
+  assert.equal(restackOrphanCalls.some((a) => a.includes('PATCH') || a.includes('PUT') || a[0] === 'issue'), false);
+
+  const enqueueOrphanCalls = [];
+  const enqueueOrphanRes = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs: [
+      {
+        number: 1798,
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'agent/issue-1663',
+        headRefOid: sha,
+        mergeable: 'CONFLICTING',
+        mergeStateStatus: 'DIRTY',
+        headRepository: { nameWithOwner: repoFull },
+        baseRepository: { nameWithOwner: repoFull },
+        mergeQueueEntry: null,
+        autoMergeRequest: null,
+      },
+    ],
+    enforcedChecks: { requiredContexts: new Set(), hasMergeQueue: true, hasCodeScanningCodeQl: false },
+    execGh: (args) => {
+      enqueueOrphanCalls.push(args);
+      if (args[0] === 'api' && args[1] === `repos/${repoFull}/issues/1663`) return JSON.stringify({ state: 'closed' });
+      if (args[0] === 'pr' && args[1] === 'close') return '';
+      throw new Error(`must not evaluate/comment/merge orphan PR: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual(
+    [enqueueOrphanRes[0].action, enqueueOrphanRes[0].status, restackExitCode([], enqueueOrphanRes), enqueueOrphanCalls.some((a) => a[0] === 'issue' || (a[0] === 'pr' && a[1] === 'merge'))],
+    ['close-orphan', 'orphan-closed', 0, false],
+  );
 });

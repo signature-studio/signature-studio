@@ -29,6 +29,7 @@ import {
   handleNetRelay,
   handleWv2BridgeScript,
   handleWv2Proxy,
+  maybeRedirectEscapedWv2Iframe,
 } from '../shared/net-proxy.ts';
 
 export interface Env {
@@ -226,6 +227,8 @@ export default {
     if (url.pathname === PERF_PATH) return handlePerf(request, env);
     if (url.pathname === PERF_SUMMARY_PATH) return handlePerfSummary(request, env, url);
     if (url.pathname.startsWith(ASSET_PREFIX)) return serveAsset(request, env, url.pathname);
+    const wv2Redirect = maybeRedirectEscapedWv2Iframe(request, url);
+    if (wv2Redirect) return wv2Redirect;
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return text(405, 'method not allowed', { Allow: 'GET, HEAD' });
     const res = await env.ASSETS.fetch(request);

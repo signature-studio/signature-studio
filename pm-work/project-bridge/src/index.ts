@@ -35,7 +35,8 @@ type ActionSpec =
   | { kind: "recheck-agent-auto-merge" }
   | { kind: "recover-merge-conflict"; body: string }
   | { kind: "requeue-unmerged-pr-issue" }
-  | { kind: "recover-ci-failure" };
+  | { kind: "recover-ci-failure" }
+  | { kind: "close-orphan-pr-if-issue-closed" };
 
 type Rule = {
   name: string;
@@ -439,6 +440,19 @@ export const RULES: readonly Rule[] = [
     },
     run: [{ kind: "recover-merge-conflict", body: BRIDGE_CONFIG.mergeConflictMarker }],
   },
+  {
+    name: "agent-pr-opened-closed-issue-guard",
+    event: "pull_request",
+    action: ["opened", "reopened"],
+    match: {
+      "repository.full_name": REPO_FULL,
+      "pull_request.state": "open",
+      "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.agentBranchPrefix },
+      "pull_request.head.repo.full_name": REPO_FULL,
+      "pull_request.base.repo.full_name": REPO_FULL,
+    },
+    run: [{ kind: "close-orphan-pr-if-issue-closed" }],
+  },
 ];
 
 const API_BASE = "https://api.github.com";
@@ -694,19 +708,101 @@ const ghHeaders = (token: string): Record<string, string> => ({
   "X-GitHub-Api-Version": "2026-03-10",
 });
 
+const TRANSIENT_HTTP_STATUSES = new Set([499, 500, 502, 503, 504]);
+const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"]);
+const GH_RETRY_DELAYS_MS = [250, 700] as const;
+const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
+const MERGEABLE_SETTLE_DELAY_MS = 400;
+
+class GhHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const fetchWithTransientRetry = async (
+  url: string,
+  init: RequestInit,
+  counter?: SubrequestCounter,
+): Promise<Response> => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0 && counter) counter.used++;
+    try {
+      const res = await fetch(url, init);
+      if (
+        !res.ok &&
+        TRANSIENT_HTTP_STATUSES.has(res.status) &&
+        attempt < GH_RETRY_DELAYS_MS.length &&
+        (counter?.limit === undefined || counter.used < counter.limit)
+      ) {
+        const errText = await res.text().catch(() => "");
+        const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
+        const delayMs = baseDelay + Math.floor(Math.random() * 100);
+        console.warn(
+          JSON.stringify({
+            kind: "gh-transient-retry",
+            attempt: attempt + 1,
+            status: res.status,
+            delayMs,
+            error: errText.slice(0, 200),
+          }),
+        );
+        await sleepMs(delayMs);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (
+        attempt >= GH_RETRY_DELAYS_MS.length ||
+        (counter?.limit !== undefined && counter.used >= counter.limit)
+      ) {
+        throw err;
+      }
+      const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
+      const delayMs = baseDelay + Math.floor(Math.random() * 100);
+      console.warn(
+        JSON.stringify({
+          kind: "gh-transient-retry",
+          attempt: attempt + 1,
+          delayMs,
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+      await sleepMs(delayMs);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+};
+
 const ghRest = async <T>(
   token: string,
   method: string,
   path: string,
   body?: unknown,
+  counter?: SubrequestCounter,
+  allowRetry = IDEMPOTENT_HTTP_METHODS.has(method.toUpperCase()),
 ): Promise<T> => {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const init: RequestInit = {
     method,
     headers: ghHeaders(token),
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!res.ok)
-    throw new Error(`GitHub REST ${method} ${path} failed (${res.status}): ${await res.text()}`);
+  };
+  const res = allowRetry
+    ? await fetchWithTransientRetry(`${API_BASE}${path}`, init, counter)
+    : await fetch(`${API_BASE}${path}`, init);
+  if (!res.ok) {
+    throw new GhHttpError(
+      `GitHub REST ${method} ${path} failed (${res.status}): ${await res.text()}`,
+      res.status,
+    );
+  }
   return (await res.json()) as T;
 };
 
@@ -714,25 +810,38 @@ const ghGraphql = async <T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
+  counter?: SubrequestCounter,
 ): Promise<T> => {
-  const res = await fetch(`${API_BASE}/graphql`, {
-    method: "POST",
-    headers: ghHeaders(token),
-    body: JSON.stringify({ query, variables }),
-  });
-  if (!res.ok) throw new Error(`GitHub GraphQL failed (${res.status}): ${await res.text()}`);
+  const res = await fetchWithTransientRetry(
+    `${API_BASE}/graphql`,
+    {
+      method: "POST",
+      headers: ghHeaders(token),
+      body: JSON.stringify({ query, variables }),
+    },
+    counter,
+  );
+  if (!res.ok) {
+    throw new GhHttpError(`GitHub GraphQL failed (${res.status}): ${await res.text()}`, res.status);
+  }
   const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
   if (json.errors && json.errors.length > 0)
     throw new Error(json.errors.map((e) => e.message).join("; "));
   return json.data as T;
 };
 
-const mintInstallationToken = async (env: Bindings): Promise<string> => {
+const mintInstallationToken = async (
+  env: Bindings,
+  counter?: SubrequestCounter,
+): Promise<string> => {
   const jwt = await signAppJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
   const data = await ghRest<{ token: string }>(
     jwt,
     "POST",
     `/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,
+    undefined,
+    counter,
+    true,
   );
   return data.token;
 };
@@ -777,6 +886,7 @@ const setProjectStatus = async (
   contentNodeId: string,
   status: StatusName,
   existingItemId?: string,
+  counter?: SubrequestCounter,
 ): Promise<string> => {
   const itemId =
     typeof existingItemId === "string" && existingItemId.length > 0
@@ -786,6 +896,7 @@ const setProjectStatus = async (
             token,
             "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
             { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
+            counter,
           )
         ).addProjectV2ItemById.item.id;
   await ghGraphql<unknown>(
@@ -797,6 +908,7 @@ const setProjectStatus = async (
       field: BRIDGE_CONFIG.statusFieldId,
       option: BRIDGE_CONFIG.statusOptions[status],
     },
+    counter,
   );
   return itemId;
 };
@@ -1160,7 +1272,7 @@ type ForwardPage<T> = {
   nodes?: Array<T | null> | null;
 };
 
-type SubrequestCounter = { used: number };
+type SubrequestCounter = { used: number; limit?: number };
 
 const paginateForwardConnection = async <T>(
   token: string,
@@ -1180,7 +1292,7 @@ const paginateForwardConnection = async <T>(
     if (counter) counter.used++;
     const data: { node: Record<string, unknown> | null } = await ghGraphql<{
       node: Record<string, unknown> | null;
-    }>(token, query, { id: issueId, after });
+    }>(token, query, { id: issueId, after }, counter);
     const next = data.node ? pick(data.node) : null;
     if (!next || !Array.isArray(next.nodes)) break;
     nodes.push(...next.nodes);
@@ -1266,10 +1378,15 @@ const hydrateIssueConnections = async (
     for (let page = 0; page < MAX_GRAPHQL_PAGES && hasPrev && before; page++) {
       if (shouldStop?.()) break;
       if (counter) counter.used++;
-      const data: CommentsPageResp = await ghGraphql<CommentsPageResp>(token, COMMENTS_PAGE_QUERY, {
-        id: issue.id,
-        before,
-      });
+      const data: CommentsPageResp = await ghGraphql<CommentsPageResp>(
+        token,
+        COMMENTS_PAGE_QUERY,
+        {
+          id: issue.id,
+          before,
+        },
+        counter,
+      );
       const conn = data.node?.comments;
       if (!conn || !Array.isArray(conn.nodes)) break;
       nodes = [...conn.nodes, ...nodes];
@@ -1292,6 +1409,7 @@ const fetchIssueDetails = async (
     token,
     ISSUE_DETAILS_QUERY,
     { id: nodeId },
+    counter,
   );
   return data?.node ? hydrateIssueConnections(token, data.node, counter, shouldStop) : null;
 };
@@ -1318,17 +1436,109 @@ const revertStatus = async (
   issueId: string,
   status: StatusName,
   existingItemId?: string,
+  counter?: SubrequestCounter,
 ): Promise<string | null> => {
   try {
-    await setProjectStatus(token, issueId, status, existingItemId);
+    await setProjectStatus(token, issueId, status, existingItemId, counter);
     return null;
   } catch (rollbackErr) {
     return errorMessage(rollbackErr);
   }
 };
 
-const postComment = (token: string, issueNumber: number, body: string): Promise<unknown> =>
-  ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
+const findRecentMatchingBridgeComment = async (
+  token: string,
+  issueNumber: number,
+  body: string,
+  minCreatedAtMs: number,
+  counter?: SubrequestCounter,
+): Promise<{ status: "found"; id?: number } | { status: "missing" } | { status: "unverified" }> => {
+  if (counter?.limit !== undefined && counter.used >= counter.limit) {
+    return { status: "unverified" };
+  }
+  if (counter) counter.used++;
+  const sinceIso = new Date(minCreatedAtMs).toISOString();
+  try {
+    const recent = await ghRest<RestIssueComment[]>(
+      token,
+      "GET",
+      `/repos/${REPO_FULL}/issues/${issueNumber}/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`,
+      undefined,
+      counter,
+    );
+    if (!Array.isArray(recent)) return { status: "unverified" };
+    const trimmedTarget = body.trim();
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const c = recent[i];
+      if (!c || !isBridgeRestComment(c)) continue;
+      if (c.body.trim() !== trimmedTarget) continue;
+      const createdMs = parseTimestampMs(c.created_at);
+      if (createdMs !== null && createdMs >= minCreatedAtMs) {
+        return { status: "found", ...(typeof c.id === "number" ? { id: c.id } : {}) };
+      }
+    }
+    if (recent.length >= 100) return { status: "unverified" };
+    return { status: "missing" };
+  } catch {
+    return { status: "unverified" };
+  }
+};
+
+const postComment = async (
+  token: string,
+  issueNumber: number,
+  body: string,
+  counter?: SubrequestCounter,
+): Promise<unknown> => {
+  const minCreatedAtMs = Date.now() - POST_COMMENT_DEDUPE_SKEW_MS;
+  const path = `/repos/${REPO_FULL}/issues/${issueNumber}/comments`;
+  for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0 && counter) counter.used++;
+    try {
+      return await ghRest(token, "POST", path, { body }, counter, false);
+    } catch (err) {
+      const isTransient =
+        err instanceof GhHttpError ? TRANSIENT_HTTP_STATUSES.has(err.status) : true;
+      if (
+        !isTransient ||
+        attempt >= GH_RETRY_DELAYS_MS.length ||
+        (counter?.limit !== undefined && counter.used >= counter.limit)
+      ) {
+        throw err;
+      }
+      const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
+      const delayMs = baseDelay + Math.floor(Math.random() * 100);
+      console.warn(
+        JSON.stringify({
+          kind: "gh-comment-transient-retry",
+          issue: issueNumber,
+          attempt: attempt + 1,
+          ...(err instanceof GhHttpError ? { status: err.status } : {}),
+          delayMs,
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+      await sleepMs(delayMs);
+      const check = await findRecentMatchingBridgeComment(
+        token,
+        issueNumber,
+        body,
+        minCreatedAtMs,
+        counter,
+      );
+      if (check.status === "found") {
+        return { ...(check.id !== undefined ? { id: check.id } : {}), deduped: true };
+      }
+      if (check.status === "unverified") {
+        throw err;
+      }
+      if (counter?.limit !== undefined && counter.used >= counter.limit) {
+        throw err;
+      }
+    }
+  }
+  throw new Error(`GitHub REST POST ${path} failed`);
+};
 
 const launchWithStatus = async (
   token: string,
@@ -1340,10 +1550,11 @@ const launchWithStatus = async (
   rollbackStatus: StatusName,
   extra?: Record<string, unknown>,
   existingItemId?: string,
+  counter?: SubrequestCounter,
 ): Promise<Record<string, unknown>> => {
-  const itemId = await setProjectStatus(token, issueId, targetStatus, existingItemId);
+  const itemId = await setProjectStatus(token, issueId, targetStatus, existingItemId, counter);
   try {
-    await postComment(token, issueNumber, body);
+    await postComment(token, issueNumber, body, counter);
     return {
       kind,
       issue: issueNumber,
@@ -1354,7 +1565,7 @@ const launchWithStatus = async (
     };
   } catch (err) {
     const error = errorMessage(err);
-    const rollbackError = await revertStatus(token, issueId, rollbackStatus, itemId);
+    const rollbackError = await revertStatus(token, issueId, rollbackStatus, itemId, counter);
     const entry: Record<string, unknown> = {
       kind,
       issue: issueNumber,
@@ -1431,11 +1642,16 @@ const paginateRepoConn = async <T, R>(
   let hasNext = false;
   for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
     if (counter) counter.used++;
-    const data: R = await ghGraphql<R>(token, query, {
-      owner: BRIDGE_CONFIG.owner,
-      repo: BRIDGE_CONFIG.repo,
-      after,
-    });
+    const data: R = await ghGraphql<R>(
+      token,
+      query,
+      {
+        owner: BRIDGE_CONFIG.owner,
+        repo: BRIDGE_CONFIG.repo,
+        after,
+      },
+      counter,
+    );
     const conn = pick(data);
     for (const node of conn?.nodes ?? []) {
       if (node !== null) nodes.push(node);
@@ -1761,6 +1977,7 @@ export const sweepUnblocked = async (
         token,
         ISSUE_BATCH_DETAILS_QUERY,
         { ids: batch.map((c) => c.id) },
+        counter,
       );
       for (const rawNode of batchData.nodes ?? []) {
         const cand = rawNode?.id ? candById.get(rawNode.id) : undefined;
@@ -1796,6 +2013,7 @@ export const sweepUnblocked = async (
         token,
         ISSUE_BATCH_DETAILS_QUERY,
         { ids: batch.map((c) => c.id) },
+        counter,
       );
       const pairs: Array<{
         rawNode: IssueDetailsNode;
@@ -1876,7 +2094,7 @@ export const sweepUnblocked = async (
     try {
       if (needsPromote) {
         if (counter) counter.used += itemId ? 1 : 2;
-        itemId = await setProjectStatus(token, id, "Ready", itemId);
+        itemId = await setProjectStatus(token, id, "Ready", itemId, counter);
         statusMutated = true;
       }
       const [fresh, openPr] = await Promise.all([
@@ -1908,7 +2126,7 @@ export const sweepUnblocked = async (
           freshStatus === BRIDGE_CONFIG.statusOptions.Ready
         ) {
           if (counter) counter.used += itemId ? 1 : 2;
-          const rollbackError = await revertStatus(token, id, "Backlog", itemId);
+          const rollbackError = await revertStatus(token, id, "Backlog", itemId, counter);
           if (rollbackError !== null) {
             return {
               error: { issue: number, error: "post-write-recheck-failed", rollbackError },
@@ -1918,7 +2136,7 @@ export const sweepUnblocked = async (
         return {};
       }
       if (counter) counter.used++;
-      await postComment(token, number, body);
+      await postComment(token, number, body, counter);
       return {
         ...(needsPromote ? { promoted: number } : {}),
         triggered: number,
@@ -1930,7 +2148,7 @@ export const sweepUnblocked = async (
       };
       if (statusMutated) {
         if (counter) counter.used += itemId ? 1 : 2;
-        const rollbackError = await revertStatus(token, id, "Backlog", itemId);
+        const rollbackError = await revertStatus(token, id, "Backlog", itemId, counter);
         if (rollbackError !== null) entry.rollbackError = rollbackError;
       }
       console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
@@ -2077,6 +2295,8 @@ const evaluateResumeCandidate = async (
         token,
         "GET",
         `/repos/${REPO_FULL}/pulls/${prNumber}`,
+        undefined,
+        counter,
       );
       if (
         restPr.state !== "open" ||
@@ -2333,7 +2553,11 @@ export const reconcileKillSwitchResume = async (
 ): Promise<Record<string, unknown>> => {
   const launchLimit = Math.max(0, options?.maxLaunches ?? BRIDGE_CONFIG.maxLaunchesPerSweep);
   const maxSubrequests = options?.maxSubrequests ?? MAX_SCHEDULED_SUBREQUESTS;
-  const counter: SubrequestCounter = options?.subrequestCounter ?? { used: 0 };
+  const counter: SubrequestCounter = options?.subrequestCounter ?? {
+    used: 0,
+    limit: maxSubrequests,
+  };
+  if (counter.limit === undefined) counter.limit = maxSubrequests;
   const budgetRemaining = (): number => maxSubrequests - counter.used;
   const excluded = options?.excludeIssues;
   const [issuesResp, prsResp] = await Promise.all([
@@ -2507,6 +2731,7 @@ export const reconcileKillSwitchResume = async (
         token,
         ISSUE_BATCH_DETAILS_QUERY,
         { ids: batch.map((c) => c.id) },
+        counter,
       );
     } catch (err) {
       const errText = errorMessage(err);
@@ -2636,6 +2861,7 @@ export const reconcileKillSwitchResume = async (
             evaluation.previousStatus,
             meta,
             evaluation.existingItemId,
+            counter,
           );
           if (launchRes.triggered === true) {
             triggered.push(evaluation.issueNumber);
@@ -2661,7 +2887,7 @@ export const reconcileKillSwitchResume = async (
       } else {
         try {
           counter.used++;
-          await postComment(token, evaluation.issueNumber, evaluation.body);
+          await postComment(token, evaluation.issueNumber, evaluation.body, counter);
           triggered.push(evaluation.issueNumber);
           actions.push({ issue: evaluation.issueNumber, ...meta });
         } catch (err) {
@@ -2728,7 +2954,7 @@ export const reconcileKillSwitchResume = async (
         }
         try {
           counter.used++;
-          await postComment(token, pr.number, runMarker);
+          await postComment(token, pr.number, runMarker, counter);
           triggered.push(pr.number);
           actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-run" });
         } catch (err) {
@@ -2854,7 +3080,7 @@ export const reconcileKillSwitchResume = async (
       }
       try {
         counter.used++;
-        await postComment(token, pr.number, recheckMarker);
+        await postComment(token, pr.number, recheckMarker, counter);
         triggered.push(pr.number);
         actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-recheck" });
       } catch (err) {
@@ -2885,13 +3111,56 @@ type PullSummary = {
   number?: number;
   state?: string;
   draft?: boolean;
-  mergeable?: boolean | null;
+  merged?: boolean;
+  mergeable?: boolean | string | null;
   mergeable_state?: string | null;
+  mergeStateStatus?: string | null;
   auto_merge?: unknown;
   user?: { login?: string };
   head?: { ref?: string; sha?: string; repo?: { id?: number; full_name?: string } };
   base?: { ref?: string; repo?: { id?: number; full_name?: string } };
 };
+
+type CombinedCommitStatus = {
+  state?: string | null;
+  total_count?: number;
+};
+
+const isPrConflicting = (
+  pr: Pick<PullSummary, "mergeable" | "mergeable_state" | "mergeStateStatus">,
+): boolean =>
+  pr.mergeable === false ||
+  (typeof pr.mergeable === "string" && pr.mergeable.toUpperCase() === "CONFLICTING") ||
+  (typeof pr.mergeable_state === "string" && pr.mergeable_state.toLowerCase() === "dirty") ||
+  (typeof pr.mergeStateStatus === "string" && pr.mergeStateStatus.toUpperCase() === "DIRTY");
+
+const isPrMergeable = (
+  pr: Pick<PullSummary, "mergeable" | "mergeable_state" | "mergeStateStatus">,
+): boolean => {
+  if (isPrConflicting(pr)) return false;
+  if (pr.mergeable === true) return true;
+  if (typeof pr.mergeable === "string" && pr.mergeable.toUpperCase() === "MERGEABLE") return true;
+  const restState = typeof pr.mergeable_state === "string" ? pr.mergeable_state.toLowerCase() : "";
+  const gqlState = typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus.toUpperCase() : "";
+  return (
+    restState === "clean" ||
+    restState === "has_hooks" ||
+    restState === "behind" ||
+    restState === "blocked" ||
+    restState === "unstable" ||
+    gqlState === "CLEAN" ||
+    gqlState === "HAS_HOOKS" ||
+    gqlState === "BEHIND" ||
+    gqlState === "BLOCKED" ||
+    gqlState === "UNSTABLE"
+  );
+};
+
+const isCommitStatusBlocking = (status: CombinedCommitStatus): boolean =>
+  typeof status.total_count === "number" &&
+  status.total_count > 0 &&
+  typeof status.state === "string" &&
+  status.state.toLowerCase() !== "success";
 
 type CheckSuitePull = {
   number?: unknown;
@@ -2910,6 +3179,7 @@ type CheckRunSummary = {
 };
 
 type RestIssueComment = {
+  id?: number;
   created_at?: string | null;
   user?: { login?: string; type?: string } | null;
   body?: string | null;
@@ -3051,7 +3321,7 @@ const paginateRestArray = async <T>(
     if (shouldStop?.()) return { items, truncated: true };
     const query = page === 1 ? "per_page=100" : `per_page=100&page=${page}`;
     if (counter) counter.used++;
-    const pageItems = await ghRest<T[]>(token, "GET", `${basePath}?${query}`);
+    const pageItems = await ghRest<T[]>(token, "GET", `${basePath}?${query}`, undefined, counter);
     if (!Array.isArray(pageItems)) return { items, truncated: true };
     items.push(...pageItems);
     if (pageItems.length < 100) return { items, truncated: false };
@@ -3108,6 +3378,8 @@ const findOpenAgentPr = async (
     token,
     "GET",
     `/repos/${REPO_FULL}/pulls?state=open&head=${encodeURIComponent(`${BRIDGE_CONFIG.owner}:${ref}`)}&per_page=10`,
+    undefined,
+    counter,
   );
   return Array.isArray(pulls)
     ? (pulls.find(
@@ -3238,6 +3510,8 @@ const fetchPaginatedCheckRuns = async (
       token,
       "GET",
       `${basePath}?${query}`,
+      undefined,
+      counter,
     );
     if (!Array.isArray(resp.check_runs)) return { runs, truncated: true };
     runs.push(...resp.check_runs);
@@ -3271,7 +3545,9 @@ const fetchCommitCheckRuns = (
   );
 
 const isPassiveAction = (spec: ActionSpec): boolean =>
-  spec.kind === "set-status" || spec.kind === "requeue-unmerged-pr-issue";
+  spec.kind === "set-status" ||
+  spec.kind === "requeue-unmerged-pr-issue" ||
+  spec.kind === "close-orphan-pr-if-issue-closed";
 
 const runAction = async (
   token: string,
@@ -3292,9 +3568,7 @@ const runAction = async (
       ) {
         return { kind: spec.kind, mode: spec.mode, skipped: true };
       }
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${prNumber}/comments`, {
-        body: `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`,
-      });
+      await postComment(token, prNumber, `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`);
       return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: headSha };
     }
     const headSha = getPath(payload, "check_suite.head_sha");
@@ -3312,9 +3586,7 @@ const runAction = async (
     if (verified.length === 0) return { kind: spec.kind, mode: spec.mode, skipped: true };
     const triggered: number[] = [];
     for (const pr of verified) {
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${pr.number}/comments`, {
-        body: `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`,
-      });
+      await postComment(token, pr.number, `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`);
       triggered.push(pr.number);
     }
     return { kind: spec.kind, mode: spec.mode, sha: headSha, triggered };
@@ -3401,14 +3673,20 @@ const runAction = async (
       const issueComments = await fetchAllIssueRestComments(token, issueNumber);
       if (issueComments.truncated) return skipRecheck("unverified-issue-comments", issueNumber);
       const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${pr.number} sha=${lowerSha} -->`;
-      const alreadyRechecked = issueComments.items.some(
-        (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === marker,
-      );
-      if (alreadyRechecked) continue;
+      const inspected = inspectIssueComments(restCommentsToIssueNode(issueComments.items), nowMs);
+      const lastRecheckMs = inspected.latestAutoMergeRecheckMs.get(`${pr.number}:${lowerSha}`);
+      if (
+        lastRecheckMs !== undefined &&
+        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+      ) {
+        continue;
+      }
       await postComment(token, issueNumber, marker);
       triggered.push(pr.number);
     }
-    if (triggered.length === 0) return skipRecheck("already-rechecked", resolvedIssueNumber);
+    if (triggered.length === 0) {
+      return skipRecheck("auto-merge-recheck-cooldown", resolvedIssueNumber);
+    }
     return {
       kind: spec.kind,
       ...(resolvedIssueNumber !== null ? { issue: resolvedIssueNumber } : {}),
@@ -3446,9 +3724,7 @@ const runAction = async (
         }
       }
     }
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${target.number}/comments`, {
-      body: spec.body,
-    });
+    await postComment(token, target.number, spec.body);
     return { kind: spec.kind, issue: target.number };
   }
   if (spec.kind === "set-status") {
@@ -3459,6 +3735,13 @@ const runAction = async (
     if (spec.onlyIfLatestStart) {
       const issue = await fetchIssueDetails(token, target.nodeId);
       if (!issue) return skipAct(spec.kind, { issue: target.number, status: spec.status });
+      if (issue.state !== "OPEN" && spec.status !== "Done") {
+        return skipAct(spec.kind, {
+          issue: target.number,
+          status: spec.status,
+          reason: "issue-closed",
+        });
+      }
       const comments = inspectIssueComments(issue, nowMs);
       const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
       const webhookCommentMs =
@@ -3485,6 +3768,13 @@ const runAction = async (
     let targetStatus: StatusName = spec.status;
     if (spec.preserveBlockedBacklog || isKillSwitchFailure) {
       const issue = await fetchIssueDetails(token, target.nodeId);
+      if (issue !== null && issue.state !== "OPEN" && spec.status !== "Done") {
+        return skipAct(spec.kind, {
+          issue: target.number,
+          status: spec.status,
+          reason: "issue-closed",
+        });
+      }
       if (
         spec.preserveBlockedBacklog &&
         issue !== null &&
@@ -3704,6 +3994,8 @@ const runAction = async (
   if (spec.kind === "sendback-if-in-review") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
+    let previousStatus: StatusName = "In review";
+    let existingItemId: string | undefined;
     if (spec.allowInProgress === true) {
       const checked = checkRecoveryTarget(
         spec.kind,
@@ -3713,7 +4005,12 @@ const runAction = async (
       );
       if (!checked.ok) return checked.result;
       const { issue, comments } = checked;
-      const current = getProjectItem(issue)?.fieldValueByName?.optionId ?? null;
+      const projectItem = getProjectItem(issue);
+      existingItemId =
+        typeof projectItem?.id === "string" && projectItem.id.length > 0
+          ? projectItem.id
+          : undefined;
+      const current = projectItem?.fieldValueByName?.optionId ?? null;
       const isReadyWithPr =
         current === BRIDGE_CONFIG.statusOptions.Ready &&
         (await hasOpenAgentPr(token, target.number));
@@ -3724,6 +4021,7 @@ const runAction = async (
       ) {
         return skipAct(spec.kind, { issue: target.number, status: current });
       }
+      previousStatus = optionIdToStatusName(current) ?? "In review";
       if (comments.inFlightLease) {
         const restComments = await fetchAllIssueRestComments(token, target.number);
         const restInFlight = restComments.truncated
@@ -3763,13 +4061,19 @@ const runAction = async (
       ) {
         return skipAct(spec.kind, { issue: target.number });
       }
-      const current = getProjectItem(issue)?.fieldValueByName?.optionId ?? null;
+      const projectItem = getProjectItem(issue);
+      existingItemId =
+        typeof projectItem?.id === "string" && projectItem.id.length > 0
+          ? projectItem.id
+          : undefined;
+      const current = projectItem?.fieldValueByName?.optionId ?? null;
       if (
         current !== BRIDGE_CONFIG.statusOptions["In review"] &&
         current !== BRIDGE_CONFIG.statusOptions["In progress"]
       ) {
         return { kind: spec.kind, issue: target.number, skipped: true, status: current };
       }
+      previousStatus = optionIdToStatusName(current) ?? "In review";
       const comments = inspectIssueComments(issue, nowMs);
       if (current === BRIDGE_CONFIG.statusOptions["In progress"]) {
         if (!comments.verified) {
@@ -3780,11 +4084,17 @@ const runAction = async (
         }
       }
     }
-    const itemId = await setProjectStatus(token, target.nodeId, "In progress");
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${target.number}/comments`, {
-      body: spec.body,
-    });
-    return { kind: spec.kind, issue: target.number, status: "In progress", itemId };
+    return launchWithStatus(
+      token,
+      spec.kind,
+      target.nodeId,
+      target.number,
+      spec.body,
+      "In progress",
+      previousStatus,
+      undefined,
+      existingItemId,
+    );
   }
   if (spec.kind === "auto-retry-failed") {
     const target = await resolveIssueTarget(token, payload);
@@ -3909,9 +4219,11 @@ const runAction = async (
           await setProjectStatus(token, item.id, "Ready");
           promotedCurrent = true;
         }
-        await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${item.number}/comments`, {
-          body: item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
-        });
+        await postComment(
+          token,
+          item.number,
+          item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
+        );
         if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
@@ -4048,31 +4360,193 @@ const runAction = async (
     return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
   }
   if (spec.kind === "recover-merge-conflict") {
-    let issueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
-    let issueNode: IssueDetailsNode | null = null;
-    if (issueNumber !== null) {
-      issueNode = await fetchIssueDetailsByNumber(token, issueNumber);
-    } else {
-      const commentBody = getPath(payload, "comment.body");
-      const match =
-        typeof commentBody === "string" ? RESTACK_CONFLICT_RE.exec(commentBody.trim()) : null;
-      if (!match?.[1]) return skipAct(spec.kind);
-      const target = await resolveIssueTarget(token, payload);
-      if (!target || !target.open) return skipAct(spec.kind);
-      issueNumber = target.number;
-      const prNumber = Number.parseInt(match[1], 10);
-      const pr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
-      if (
-        pr.state !== "open" ||
-        pr.draft === true ||
-        pr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}` ||
-        pr.head?.repo?.full_name !== REPO_FULL ||
-        pr.base?.repo?.full_name !== REPO_FULL
-      ) {
-        return skipAct(spec.kind, { issue: issueNumber, pr: prNumber, reason: "stale-restack-pr" });
+    const dequeuedIssueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
+    if (dequeuedIssueNumber !== null) {
+      const prNumber = getPath(payload, "pull_request.number");
+      if (typeof prNumber !== "number" || !Number.isInteger(prNumber) || prNumber <= 0) {
+        return skipAct(spec.kind, { issue: dequeuedIssueNumber, reason: "invalid-pr" });
       }
-      issueNode = await fetchIssueDetails(token, target.nodeId);
+      const expectedRef = `${BRIDGE_CONFIG.agentBranchPrefix}${dequeuedIssueNumber}`;
+      const isValidDequeuedPr = (pr: PullSummary): boolean =>
+        pr.state === "open" &&
+        pr.merged !== true &&
+        pr.draft !== true &&
+        pr.head?.ref === expectedRef &&
+        pr.head?.repo?.full_name === REPO_FULL &&
+        pr.base?.repo?.full_name === REPO_FULL;
+      let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+      if (!isValidDequeuedPr(livePr)) {
+        return skipAct(spec.kind, {
+          issue: dequeuedIssueNumber,
+          pr: prNumber,
+          reason: "stale-dequeued-pr",
+        });
+      }
+      const issueNode = await fetchIssueDetailsByNumber(token, dequeuedIssueNumber);
+      const checked = checkRecoveryTarget(spec.kind, dequeuedIssueNumber, issueNode, nowMs, {
+        pr: prNumber,
+      });
+      if (!checked.ok) return checked.result;
+      const { issue, comments } = checked;
+      if (comments.inFlightLease) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          reason: "in-flight-lease",
+        });
+      }
+      if (!isPrConflicting(livePr) && !isPrMergeable(livePr)) {
+        await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
+        livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+        if (!isValidDequeuedPr(livePr)) {
+          return skipAct(spec.kind, {
+            issue: issue.number,
+            pr: prNumber,
+            reason: "stale-dequeued-pr",
+          });
+        }
+      }
+      if (isPrConflicting(livePr)) {
+        if (
+          comments.latestMergeConflictMs !== null &&
+          nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
+        ) {
+          return skipAct(spec.kind, {
+            issue: issue.number,
+            pr: prNumber,
+            reason: "merge-conflict-cooldown",
+          });
+        }
+        return launchWithStatus(
+          token,
+          spec.kind,
+          issue.id,
+          issue.number,
+          spec.body,
+          "In progress",
+          "In review",
+          { pr: prNumber },
+        );
+      }
+      if (livePr.auto_merge != null) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          reason: "auto-merge-armed",
+        });
+      }
+      if (livePr.base?.ref !== "main") {
+        return skipAct(spec.kind, { issue: issue.number, pr: prNumber, reason: "non-main-base" });
+      }
+      const rawSha = livePr.head?.sha;
+      if (typeof rawSha !== "string" || !SHA40_RE.test(rawSha)) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          reason: "invalid-head-sha",
+        });
+      }
+      const lowerSha = rawSha.toLowerCase();
+      const [reviews, commitRuns, commitStatus] = await Promise.all([
+        fetchAllPullReviews(token, prNumber),
+        fetchCommitCheckRuns(token, lowerSha),
+        ghRest<CombinedCommitStatus>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/commits/${lowerSha}/status`,
+        ),
+      ]);
+      if (reviews.truncated || commitRuns.truncated) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "unverified-pr-state",
+        });
+      }
+      const latestReview = findLatestOcPmReviewOnHead(
+        normalizeRestReviews(reviews.items),
+        lowerSha,
+      );
+      if (latestReview?.state === "CHANGES_REQUESTED") {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "review-changes-requested",
+        });
+      }
+      if (latestReview?.state !== "APPROVED") {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "review-not-approved",
+        });
+      }
+      const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
+        ocPmApprovedOnHead: true,
+      });
+      if (checkState === "checks-pending") {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "checks-pending",
+        });
+      }
+      if (checkState !== "ready" || isCommitStatusBlocking(commitStatus)) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "checks-failing",
+        });
+      }
+      const lastRecheckMs = comments.latestAutoMergeRecheckMs.get(`${prNumber}:${lowerSha}`);
+      if (
+        lastRecheckMs !== undefined &&
+        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+      ) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "auto-merge-recheck-cooldown",
+        });
+      }
+      await postComment(
+        token,
+        issue.number,
+        `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${lowerSha} -->`,
+      );
+      return {
+        kind: spec.kind,
+        issue: issue.number,
+        pr: prNumber,
+        sha: lowerSha,
+        autoMergeRecheck: true,
+      };
     }
+    const commentBody = getPath(payload, "comment.body");
+    const match =
+      typeof commentBody === "string" ? RESTACK_CONFLICT_RE.exec(commentBody.trim()) : null;
+    if (!match?.[1]) return skipAct(spec.kind);
+    const target = await resolveIssueTarget(token, payload);
+    if (!target || !target.open) return skipAct(spec.kind);
+    const issueNumber = target.number;
+    const prNumber = Number.parseInt(match[1], 10);
+    const pr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+    if (
+      pr.state !== "open" ||
+      pr.draft === true ||
+      pr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}` ||
+      pr.head?.repo?.full_name !== REPO_FULL ||
+      pr.base?.repo?.full_name !== REPO_FULL
+    ) {
+      return skipAct(spec.kind, { issue: issueNumber, pr: prNumber, reason: "stale-restack-pr" });
+    }
+    const issueNode = await fetchIssueDetails(token, target.nodeId);
     const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs);
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
@@ -4094,17 +4568,117 @@ const runAction = async (
       "In review",
     );
   }
+  if (spec.kind === "close-orphan-pr-if-issue-closed") {
+    const issueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
+    const prNumber = getPath(payload, "pull_request.number");
+    if (
+      issueNumber === null ||
+      typeof prNumber !== "number" ||
+      !Number.isInteger(prNumber) ||
+      prNumber <= 0
+    ) {
+      return skipAct(spec.kind);
+    }
+    const issue = await fetchIssueDetailsByNumber(token, issueNumber);
+    if (
+      !issue?.id ||
+      typeof issue.number !== "number" ||
+      issue.repository?.nameWithOwner !== REPO_FULL
+    ) {
+      return skipAct(spec.kind, { issue: issueNumber, pr: prNumber, reason: "issue-not-found" });
+    }
+    if (issue.state !== "CLOSED") {
+      return skipAct(spec.kind, { issue: issue.number, pr: prNumber, reason: "issue-open" });
+    }
+    const pr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+    let closedPr = false;
+    if (
+      pr.state === "open" &&
+      pr.merged !== true &&
+      pr.head?.ref === `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}` &&
+      pr.head?.repo?.full_name === REPO_FULL &&
+      pr.base?.repo?.full_name === REPO_FULL
+    ) {
+      if (!killSwitch) {
+        await postComment(
+          token,
+          prNumber,
+          `Closing orphan PR #${prNumber} (\`agent/issue-${issueNumber}\`): linked issue #${issueNumber} is already closed.`,
+        );
+      }
+      await ghRest(token, "PATCH", `/repos/${REPO_FULL}/pulls/${prNumber}`, { state: "closed" });
+      closedPr = true;
+    }
+    const projectItem = getProjectItem(issue);
+    let itemId = projectItem?.id;
+    let statusSkippedReason: string | undefined;
+    if (projectItem && projectItem.isArchived !== true) {
+      if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
+        itemId = await setProjectStatus(token, issue.id, "Done", itemId);
+      }
+    } else if (!projectItem && issue.projectItems?.pageInfo?.hasNextPage === true) {
+      statusSkippedReason = "truncated-project-items";
+      console.warn(
+        JSON.stringify({
+          kind: spec.kind,
+          issue: issue.number,
+          pr: prNumber,
+          reason: statusSkippedReason,
+        }),
+      );
+    } else if (!projectItem) {
+      statusSkippedReason = "not-in-project";
+    }
+    return {
+      kind: spec.kind,
+      issue: issue.number,
+      pr: prNumber,
+      closedPr,
+      ...(projectItem && projectItem.isArchived !== true ? { status: "Done" } : {}),
+      ...(statusSkippedReason ? { statusSkippedReason } : {}),
+      ...(typeof itemId === "string" && itemId.length > 0 ? { itemId } : {}),
+    };
+  }
   if (spec.kind === "requeue-unmerged-pr-issue") {
     const issueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
     if (issueNumber === null) return skipAct(spec.kind);
-    const checked = checkRecoveryTarget(
-      spec.kind,
-      issueNumber,
-      await fetchIssueDetailsByNumber(token, issueNumber),
-      nowMs,
-      undefined,
-      false,
-    );
+    const issueNode = await fetchIssueDetailsByNumber(token, issueNumber);
+    if (
+      issueNode?.id &&
+      typeof issueNode.number === "number" &&
+      issueNode.state === "CLOSED" &&
+      issueNode.repository?.nameWithOwner === REPO_FULL
+    ) {
+      const projectItem = getProjectItem(issueNode);
+      if (projectItem && projectItem.isArchived !== true) {
+        if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
+          const itemId = await setProjectStatus(token, issueNode.id, "Done", projectItem.id);
+          return {
+            kind: spec.kind,
+            issue: issueNode.number,
+            status: "Done",
+            itemId,
+            reason: "issue-closed",
+          };
+        }
+        return skipAct(spec.kind, {
+          issue: issueNode.number,
+          status: "Done",
+          reason: "issue-closed",
+        });
+      }
+      if (!projectItem && issueNode.projectItems?.pageInfo?.hasNextPage === true) {
+        console.warn(
+          JSON.stringify({
+            kind: spec.kind,
+            issue: issueNode.number,
+            reason: "truncated-project-items",
+          }),
+        );
+      }
+      return skipAct(spec.kind, { issue: issueNode.number, reason: "issue-closed" });
+    }
+    const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs, undefined, false);
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
     if (comments.inFlightLease)
@@ -4366,9 +4940,13 @@ const runAction = async (
         );
       }
       if (latestReview?.state === "APPROVED") {
+        const lastRecheckMs = comments.latestAutoMergeRecheckMs.get(
+          `${targetPr.number}:${lowerSha}`,
+        );
         if (
           targetPr.base?.ref === "main" &&
-          !comments.latestAutoMergeRecheckMs.has(`${targetPr.number}:${lowerSha}`)
+          (lastRecheckMs === undefined ||
+            nowMs - lastRecheckMs >= BRIDGE_CONFIG.autoMergeRecheckCooldownMs)
         ) {
           const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
           if (
@@ -4506,7 +5084,22 @@ app.post("/webhook", async (c) => {
     );
     return c.json({ ok: true, killSwitch: true, results });
   }
-  const token = await mintInstallationToken(c.env);
+  let token: string;
+  try {
+    token = await mintInstallationToken(c.env);
+  } catch (err) {
+    const error = errorMessage(err);
+    console.error(
+      JSON.stringify({
+        delivery,
+        event,
+        action: getPath(payload, "action"),
+        kind: "mint-installation-token",
+        error,
+      }),
+    );
+    return c.json({ ok: false, error }, 500);
+  }
   const results: Array<{ rule: string; actions: Array<Record<string, unknown>> }> = [];
   const recentlyTriggered = new Set<number>();
   for (const rule of matched) {
@@ -4583,8 +5176,9 @@ export const handleScheduled = async (
     console.error(JSON.stringify({ level: "error", kind: "bridge-state-kv-unbound" }));
   }
   const resumeState = await readKillSwitchResumeState(env);
-  const subrequestCounter: SubrequestCounter = { used: 1 };
-  const token = await mintInstallationToken(env);
+  const maxSubrequests = options?.maxSubrequests ?? MAX_SCHEDULED_SUBREQUESTS;
+  const subrequestCounter: SubrequestCounter = { used: 1, limit: maxSubrequests };
+  const token = await mintInstallationToken(env, subrequestCounter);
   if (resumeState?.resumePending !== true) {
     const sweep = await sweepUnblocked(token, options);
     const out = { scheduled: true, cron: controller.cron ?? "", sweep };
@@ -4592,7 +5186,6 @@ export const handleScheduled = async (
     return out;
   }
   const maxLaunches = options?.maxLaunchesPerSweep ?? BRIDGE_CONFIG.maxLaunchesPerSweep;
-  const maxSubrequests = options?.maxSubrequests ?? MAX_SCHEDULED_SUBREQUESTS;
   const nextResumeTicks = (resumeState.resumeTicks ?? 0) + 1;
   let sweep: Record<string, unknown> = skipAct("sweep-unblocked", { reason: "snapshot-failed" });
   const finishResumeTick = async (

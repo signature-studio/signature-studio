@@ -1306,6 +1306,45 @@ ok "Wave 25 (L-123/L-124): setup-external-extra & restore-external-extra cache p
   fi
 )" true
 
+ok "Wave 26a (P1-4/P1-5/P1-6/P2-7): pm-triage --slurpfile decompose.json (<=160 lines, 512KB argv-safe), agent-v2 closed-issue guard (<=400 lines), bridge 499/5xx retry + smart dequeued recheck + closed-issue PR guard" "$(
+  pm_lines=$(wc -l < "$WF/pm-triage.yml" | tr -d ' ')
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  jq_ok=$(jq -s -r '
+    .[0] as $pm | .[1] as $ag |
+    ([$pm.jobs["pm-plan"].steps[] | .run // ""] | join("\n")) as $pm_runs |
+    ([$ag.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push"))][0] // "") as $op_run |
+    ([$ag.jobs["diff-review"].steps[] | select(.id == "review") | .run // ""][0] // "") as $dr_run |
+    ([$ag.jobs.report.steps[] | (.run // "") | select(contains("report-worker-attempt.sh"))][0] // "") as $rp_run |
+    [
+      ($pm_runs | contains("collect-decompose \"$GH_REPO\" \"$ISSUE_NUM\" \"$GITHUB_EVENT_PATH\" > \"$RUNNER_TEMP/decompose.json\"")),
+      ($pm_runs | contains("--slurpfile decomposeTarget \"$RUNNER_TEMP/decompose.json\"")),
+      ($pm_runs | contains("decomposeTarget: $decomposeTarget[0]")),
+      ($pm_runs | contains("--argjson decomposeTarget") | not),
+      ($pm_runs | contains("--slurpfile triggerPr \"$RUNNER_TEMP/trigger-pr.json\"")),
+      ($pm_runs | contains("--argjson triggerPr") | not),
+      ($op_run | contains("issue_state=$(jq -r '\''.state // \"\"'\'' <<<\"$issue_json\")") and contains("if [ \"$issue_state\" != \"open\" ]; then") and (index("if [ \"$issue_state\" != \"open\" ]") < index("git push")) and (index("if [ \"$issue_state\" != \"open\" ]") < index("gh pr create"))),
+      ($dr_run | contains("issue_state=$(jq -r '\''.state // \"\"'\'' <<<\"$issue_json\")") and contains("if [ \"$issue_state\" != \"open\" ]; then")),
+      ($rp_run | contains(".state // \"\"") and contains("2>/dev/null || true") and contains("if [ \"$st\" = \"closed\" ]; then") and contains("skipping outcome comment"))
+    ] | all
+  ' "$PMJ" "$AJ")
+  big_dir="$T/p1-4-big"
+  mkdir -p "$big_dir"
+  node -e 'const fs=require("node:fs");fs.writeFileSync(process.argv[1],JSON.stringify({number:1790,comments:Array.from({length:250},(_,i)=>({body:"x".repeat(2200)+i}))}));' "$big_dir/decompose.json"
+  printf 'null\n' > "$big_dir/trigger-pr.json"; printf '[]\n' > "$big_dir/open.json"; printf '[]\n' > "$big_dir/closed.json"; printf '[]\n' > "$big_dir/prs.json"; : > "$big_dir/commits.txt"
+  slurp_ok=$(jq -n --arg trigger "decompose-request on issue #1790" --slurpfile triggerPr "$big_dir/trigger-pr.json" --slurpfile decomposeTarget "$big_dir/decompose.json" --slurpfile open "$big_dir/open.json" --slurpfile closed "$big_dir/closed.json" --slurpfile prs "$big_dir/prs.json" --rawfile recentCommits "$big_dir/commits.txt" '{trigger: $trigger, triggerPr: $triggerPr[0], decomposeTarget: $decomposeTarget[0], openIssues: $open[0], closedIssues: $closed[0], openPrs: $prs[0], recentMainCommits: $recentCommits}' | jq -r '(.triggerPr == null) and (.decomposeTarget.number == 1790) and ((.decomposeTarget.comments | length) == 250)' 2>/dev/null || echo false)
+  if [ "$pm_lines" -le 160 ] && [ "$ag_lines" -le 400 ] && [ "$jq_ok" = "true" ] && [ "$slurp_ok" = "true" ] &&
+    grep -qF 'export function closeOrphanPrIfIssueClosed(' "$top/tools/harness-v2/auto-merge-gate.mjs" &&
+    grep -qF 'closeOrphanPrIfIssueClosed' "$top/tools/harness-v2/restack-open-prs.mjs" &&
+    grep -qF 'TRANSIENT_HTTP_STATUSES' "$pbts" &&
+    grep -qF 'agent-pr-opened-closed-issue-guard' "$pbts" &&
+    grep -qF 'close-orphan-pr-if-issue-closed' "$pbts"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
