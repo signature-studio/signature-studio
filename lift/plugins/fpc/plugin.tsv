@@ -1,0 +1,5 @@
+# FPC（Generators、内蔵インストゥルメント）。hook: inputs/plugin-hooks.tsv の Delphi 系 3 点（RVA 0x1b7b0・0x38b50・0x38b70）。omit: -（setjmp エントリは自動検出で除外、#1370）。args: --pdata。
+# 起動確認の前に lift/target/release/ss-build engine（bundle は web/engine.wasm と plugins/seed.args を読む）と npm run build --prefix app（plugin-run は app/dist を配信する）を実行する。シーン (c) は Data/System/Render tests/FPC.flp を開く。
+# Data（data.tsv の 19 行）は起動後に届く（@lazy-file）。host の木のキャッシュキー（setup-engine-assets・restore-engine-worker）は plugin.tsv の内容だけで決まり data.tsv を含まないため、data.tsv だけを変えると Data の無い古い木が使われる。data.tsv を変えたときは、この plugin.tsv も変えてキャッシュキーを替える。
+key	guest	role	sha256	size	hook	args	omit
+generators.fpc.fpc_x64.dll	Plugins\Fruity\Generators\FPC\FPC_x64.dll	本体	9f08db42570c41215fcc7fdafa761a054e942b0636587c0387ac931e47a5c193	6067200	rva:0x1b7b0,0x38b50,0x38b70	--pdata	-
