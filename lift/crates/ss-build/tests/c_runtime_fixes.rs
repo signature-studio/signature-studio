@@ -3029,3 +3029,231 @@ fn ilvideo_load_defers_cooperative_slice() {
         String::from_utf8_lossy(&run.stderr),
     );
 }
+
+const C_OS_WORKER_CAP_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include "ss_thread_wasm.h"
+#include <stdio.h>
+
+static int fake_cores = 16;
+int emscripten_num_logical_cores(void) { return fake_cores; }
+
+/* The guest memory of the classification checks: a ThreadWrapper param, its TThread object, the VMT, the class name and a TSTBThread bank, at guest addresses inside this array
+ * (the test is linked with -no-pie, so the array lies below the 4 GiB limit of guest_read_ok, and the native ss_addr maps a guest address to itself). */
+static uint8_t fake_guest[0x2000] __attribute__((aligned(16)));
+#define FAKE_BASE ((uint64_t)(uintptr_t)fake_guest)
+int ss_guest_readable(uint64_t a) { return a >= FAKE_BASE && a < FAKE_BASE + sizeof fake_guest; }
+int ss_asio_has_driver(void) { return 1; }
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+static unsigned resident_os(void)
+{
+    unsigned i, n = 0;
+
+    for (i = 1; i < nthr; i++)
+        if (T[i].is_os && T[i].os_done_futex < 3u) n++;
+    return n;
+}
+
+/* A ThreadWrapper param ({ thread_proc, tthread_obj }) at guest offset `base` whose object's class has the name `name`; for a TSTBThread the bank has the Pro Audio flag when `pro`. */
+static uint64_t build_param(uint64_t base, const char *name, int pro)
+{
+    uint64_t param = FAKE_BASE + base, obj = param + 0x100, vmt = param + 0x300, nm = param + 0x400, bank = param + 0x500;
+    uint8_t len = (uint8_t)strlen(name), flags = pro ? 1u : 0u;
+
+    memcpy((void *)(uintptr_t)(param + 8), &obj, 8);
+    memcpy((void *)(uintptr_t)obj, &vmt, 8);
+    memcpy((void *)(uintptr_t)(obj + 0x50), &bank, 8);
+    memcpy((void *)(uintptr_t)(vmt - 0xC8), &vmt, 8);
+    memcpy((void *)(uintptr_t)(vmt - 0x88), &nm, 8);
+    memcpy((void *)(uintptr_t)nm, &len, 1);
+    memcpy((void *)(uintptr_t)(nm + 1), name, len);
+    memcpy((void *)(uintptr_t)(bank + 0x18), &flags, 1);
+    return param;
+}
+
+/* A suspended thread at slot i that has not started: its start parameter and the priority that SetThreadPriority set before the resume. */
+static void park_thread(unsigned i, uint64_t param, int32_t prio)
+{
+    memset(&T[i], 0, sizeof T[i]);
+    T[i].idx = i;
+    T[i].state = T_READY;
+    T[i].suspend = 1;
+    T[i].param = param;
+    T[i].ps.prio = prio;
+}
+
+int main(void)
+{
+    uint64_t pool_param = build_param(0x0000, "TSTBThread", 1);
+    uint64_t plain_param = build_param(0x0800, "TSTBThread", 0);
+    uint64_t mixer_param = build_param(0x1000, "TMixerThread_ASIO", 0);
+    unsigned i;
+    int kind;
+
+    CHECK(FAKE_BASE < UINT64_C(0xFFFF0000) - sizeof fake_guest);
+    fake_cores = 1;
+    CHECK(ss_sys_nproc() == 2u);
+    fake_cores = 3;
+    CHECK(ss_sys_nproc() == 3u);
+    fake_cores = 8;
+    CHECK(ss_sys_nproc() == 4u);
+    fake_cores = 16;
+    CHECK(ss_sys_nproc() == 4u);
+
+    CHECK(SS_THREAD_WASM_OS_CSTACK_BYTES >= (2u << 20));
+    CHECK(SS_THREAD_WASM_OS_CSTACK_BYTES <= (4u << 20));
+    CHECK(SS_THREAD_WASM_OS_CSTACK_BYTES < SS_THREAD_WASM_CSTACK_BYTES);
+
+    /* The class at ResumeThread: the mixer is known by its name, at any priority. */
+    nthr = 2;
+    park_thread(1, mixer_param, 0);
+    CHECK(resume_asio_kind(&T[1]) == SS_ASIO_MIXER);
+    park_thread(1, mixer_param, 15);
+    CHECK(resume_asio_kind(&T[1]) == SS_ASIO_MIXER);
+
+    /* A TSTBThread without the Pro Audio flag is not a pool thread, and at priority 0 it is not a mixer either. */
+    park_thread(1, plain_param, 0);
+    CHECK(resume_asio_kind(&T[1]) == SS_ASIO_NONE);
+
+    /* A Pro Audio pool thread stays in the pool class at ResumeThread, also when SetThreadPriority(15) ran before the resume. Classed as a mixer it would be admitted past the cap. */
+    park_thread(1, pool_param, 0);
+    CHECK(resume_asio_kind(&T[1]) == SS_ASIO_POOL);
+    park_thread(1, pool_param, 15);
+    CHECK(resume_asio_kind(&T[1]) == SS_ASIO_POOL);
+
+    /* ss_asio (slot 1) and TMixerThread_ASIO (slot 2) hold their workers; the mixer is never refused. */
+    nthr = 3;
+    T[1].is_os = 1;
+    T[2].is_os = 1;
+    CHECK(os_promote_admitted(SS_ASIO_MIXER));
+    CHECK(!os_promote_admitted(SS_ASIO_NONE));
+
+    /* An 8-processor pool has 7 Pro Audio pool threads (slots 3..9), each resumed at TIME_CRITICAL: only SS_OS_POOL_WORKERS of them get a worker, the rest stay cooperative. */
+    for (i = 3; i < 10; i++) {
+        park_thread(i, pool_param, 15);
+        nthr = i + 1;
+        kind = resume_asio_kind(&T[i]);
+        CHECK(kind == SS_ASIO_POOL);
+        if (os_promote_admitted(kind)) {
+            T[i].is_os = 1;
+            T[i].os_pool = 1;
+            T[i].os_done_futex = 0;
+        }
+    }
+    CHECK(os_pool_live() == SS_OS_POOL_WORKERS);
+    CHECK(resident_os() == 2u + SS_OS_POOL_WORKERS);
+    CHECK(resident_os() <= 4u);
+    CHECK(!T[5].is_os);
+    CHECK(!os_promote_admitted(SS_ASIO_POOL));
+    CHECK(os_promote_admitted(SS_ASIO_MIXER));
+
+    /* A reaped pool worker frees its place; a finished worker that nobody has reaped yet still holds it. */
+    T[3].os_done_futex = 3u;
+    CHECK(os_pool_live() == 1u);
+    CHECK(os_promote_admitted(SS_ASIO_POOL));
+    T[3].os_done_futex = 0u;
+    T[4].os_done_futex = 2u;
+    CHECK(os_pool_live() == 2u);
+    CHECK(!os_promote_admitted(SS_ASIO_POOL));
+    T[4].os_done_futex = 3u;
+    CHECK(os_pool_live() == 1u);
+
+    return 0;
+}
+"#;
+
+#[test]
+fn os_workers_cap_pro_audio_pool_threads_and_shrink_their_stack() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_os_worker_cap_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_OS_WORKER_CAP_HARNESS).expect("write C OS worker cap harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-Wno-clobbered",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_sys.c"))
+        // The harness calls only ss_sys_nproc() and the thread table functions; the rest of the runtime that ss_thread.c references (the guest registers, ss_stop, ...)
+        // is never reached, so it is left unresolved instead of being stubbed.
+        .args([
+            "-no-pie",
+            "-Wl,--unresolved-symbols=ignore-all",
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile OS worker cap test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled OS worker cap test");
+
+    assert!(
+        run.status.success(),
+        "OS worker cap test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// The text of the C function whose definition starts with `signature`, up to its closing brace at column 0.
+fn c_function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} is not defined"));
+    let rest = &source[start..];
+    let end = rest.find("\n}\n").expect("the function has a closing brace");
+    &rest[..end]
+}
+
+#[test]
+fn os_worker_shadow_stack_canary_is_checked_when_the_worker_is_reaped() {
+    // ss_thread_wasm.c is compiled only for emscripten, so the canary path is checked on the source text.
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let source = fs::read_to_string(runtime_dir.join("ss_thread_wasm.c")).expect("read ss_thread_wasm.c");
+
+    let spawn = c_function_body(
+        &source,
+        "int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)",
+    );
+    assert!(
+        spawn.contains("SS_THREAD_WASM_OS_CSTACK_BYTES") && spawn.contains("memcpy(stk_aligned + i, &c, 8u)"),
+        "ss_thread_wasm_os_spawn must give the reduced OS region its canary:\n{spawn}",
+    );
+
+    let free = c_function_body(&source, "void ss_thread_wasm_os_free(unsigned idx)");
+    assert!(
+        free.contains("check_region(idx, 0,"),
+        "ss_thread_wasm_os_free must check the canary of the OS worker's region before freeing it:\n{free}",
+    );
+}

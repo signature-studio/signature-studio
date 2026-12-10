@@ -7,13 +7,16 @@
 #ifndef SS_THREAD_WASM_H
 #define SS_THREAD_WASM_H
 
-#ifdef __EMSCRIPTEN__
-
-#include <stddef.h>
-
 /* The size of the shadow stack region of a thread other than the first (a choice without a source: it must hold the C frames of the lifted code of one thread; the first thread keeps
  * emscripten's stack, STACK_SIZE of the link). The low end holds a canary that every switch away from the thread checks. */
 #define SS_THREAD_WASM_CSTACK_BYTES (8u << 20)  /* decision 0140: 8 MiB (was 1 MiB: the C stack of guest thread 2 overflowed once the virtual clock ran with SEH landings; PM decision) */
+/* The size of the region of a thread that runs on a dedicated OS Web Worker (ss_thread.c: the audio mixers, ss_asio and the Pro Audio pool threads with a worker). The worker runs the
+ * lifted code of that one thread, so it gets half of the cooperative size (a choice; the canary check of ss_thread_wasm.c covers it). */
+#define SS_THREAD_WASM_OS_CSTACK_BYTES (4u << 20)
+
+#ifdef __EMSCRIPTEN__
+
+#include <stddef.h>
 
 /* Makes the shadow stack region of thread idx (1 when it succeeded, 0 when memory ran out). */
 int ss_thread_wasm_stack_alloc(unsigned idx);

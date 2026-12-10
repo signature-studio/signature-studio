@@ -38,11 +38,13 @@ double ss_audio_now_ms(void) __attribute__((weak));
 int ss_thread_wall_paced(void) __attribute__((weak));
 extern int emscripten_num_logical_cores(void) __attribute__((weak));
 
+/* At most 4: the Pro Audio pool of TSharedThreadBank starts a TSTBThread for each processor (7 on an 8-processor host), and each resident OS worker costs a WebAssembly instance; ss_thread.c
+ * SS_OS_POOL_WORKERS caps the pool threads that get a worker. */
 uint32_t ss_sys_nproc(void)
 {
     int n = emscripten_num_logical_cores ? emscripten_num_logical_cores() : 4;
     if (n < 2) n = 2;
-    if (n > 8) n = 8;
+    if (n > 4) n = 4;
     return (uint32_t)n;
 }
 

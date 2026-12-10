@@ -590,6 +590,11 @@ export class WasmRuntime {
     return this.osWorkerSpawns;
   }
 
+  /** The OS Web Workers that are alive now (a worker leaves the pool when it reports done or fails). */
+  get osThreadsAlive(): number {
+    return this.osWorkers.size;
+  }
+
   /** Registers the host callback that forwards untruncated WebView2 operations to the page. */
   setWebView2Handler(fn: ((ev: WebView2EngineOp) => void) | null): void {
     this.wv2Handler = fn;
@@ -617,14 +622,7 @@ export class WasmRuntime {
       return 0;
     }
     const prev = this.osWorkers.get(tid);
-    if (prev) {
-      try {
-        prev.terminate();
-      } catch {
-        /* ignore */
-      }
-      this.osWorkers.delete(tid);
-    }
+    if (prev) this.releaseOsWorker(tid, prev);
     const scope = globalThis as unknown as AudioGlobalScope;
     const g = scope.ssAudioSab;
     const audioSab: PthreadAudioSab | null = g
@@ -652,7 +650,7 @@ export class WasmRuntime {
       } else if (m.t === 'stderr' && typeof m.line === 'string') {
         this.opts.stderr(m.line);
       } else if (m.t === 'done') {
-        if (this.osWorkers.get(tid) === w) this.osWorkers.delete(tid);
+        this.releaseOsWorker(tid, w);
       } else if (m.t === 'error') {
         const msg = typeof m.message === 'string' ? m.message : 'OS pthread error';
         this.opts.stderr(`[os-pthread ${tid}] ${msg}`);
@@ -662,6 +660,7 @@ export class WasmRuntime {
     w.onerror = (ev: ErrorEvent) => {
       const msg = ev.message || `OS pthread ${tid} worker error`;
       this.opts.stderr(`[os-pthread ${tid}] ${msg}`);
+      this.releaseOsWorker(tid, w);
       this.opts.onThreadFailed(tid, ev.error ?? new Error(msg), msg);
     };
     this.osWorkers.set(tid, w);
@@ -680,6 +679,16 @@ export class WasmRuntime {
     };
     w.postMessage(initMsg);
     return 1;
+  }
+
+  /** Drops the pool's reference to an OS worker that finished, failed, or was replaced, and terminates it (a worker that already closed itself ignores it). */
+  private releaseOsWorker(tid: number, w: Worker): void {
+    if (this.osWorkers.get(tid) === w) this.osWorkers.delete(tid);
+    try {
+      w.terminate();
+    } catch {
+      /* ignore */
+    }
   }
 
   // ---- Internal helpers for cooperative JSPI threads ----

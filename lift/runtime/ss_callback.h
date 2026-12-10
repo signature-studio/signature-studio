@@ -21,7 +21,7 @@
  * stack only, so the run stops when the stack of the running thread is nearly used up, by name and with the numbers:
  *   - the guest stack: rsp at the call less than SS_CB_GUEST_RESERVE (a quarter of the stack when the stack is smaller than 4 x the reserve: the tests use 64 KiB) above the StackLimit of the thread's TEB
  *     (ss_teb_set_stack; the bounds of the memory the guest runs on);
- *   - the host (C) stack of the lifted code, in a wasm build: the shadow stack of the running thread (emscripten's STACK_SIZE for the first thread, SS_THREAD_WASM_CSTACK_BYTES for the others) less
+ *   - the host (C) stack of the lifted code, in a wasm build: the shadow stack of the running thread (emscripten's STACK_SIZE for the first thread, SS_THREAD_WASM_CSTACK_BYTES for the others, SS_THREAD_WASM_OS_CSTACK_BYTES for a thread on its own OS worker) less
  *     SS_CB_HOST_RESERVE. The most one nested level used in the measurement of decision 0319 (display change, 17 levels, wizard open) is 34,912 bytes of host stack (a window message sent from
  *     SetWindowPos) and 1,500 bytes of guest stack.
  * SS_CB_MAX_DEPTH stays only as a backstop against a runaway recursion in a build that cannot ask its host stack (native tests); 17 levels were measured in a real run, a window tree is never near this deep. */

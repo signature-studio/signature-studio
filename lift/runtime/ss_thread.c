@@ -150,6 +150,7 @@ typedef struct {
     uint32_t suspend;
     int started, closed;
     int is_os;
+    uint8_t os_pool;        /* 1 when the dedicated OS worker was given to a Pro Audio pool thread (SS_OS_POOL_WORKERS) */
     uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
     uint8_t is_dwm;
     uint8_t is_dwm_timer;        /* 1 once this thread calls DwmFlush (cleared if it calls UpdateLayeredWindow) */
@@ -229,6 +230,28 @@ static void reap_os_threads(void)
             __atomic_store_n(&T[i].os_done_futex, 3u, __ATOMIC_RELEASE);
         }
     }
+}
+
+/* A dedicated OS worker: ss_asio and the audio mixers (TMixerThread_ASIO and TMixerThread_ASIOHM, TIME_CRITICAL threads with an ASIO driver) always get one; they are not counted in
+ * os_pool_live(). A Pro Audio pool thread (TSTBThread whose bank has the Pro Audio flag) gets one only while fewer than SS_OS_POOL_WORKERS of them have one. With one mixer, ss_asio + the
+ * mixer + the pool workers are 4 resident OS workers (the Pro Audio pool starts a TSTBThread for each processor, 7 on an 8-processor host; before, each of them got a worker). The other
+ * pool threads run cooperatively on Worker #1. */
+#define SS_OS_POOL_WORKERS 2u
+enum { SS_ASIO_NONE = 0, SS_ASIO_MIXER = 1, SS_ASIO_POOL = 2 };
+
+static unsigned os_pool_live(void)
+{
+    unsigned i, n = __atomic_load_n(&nthr, __ATOMIC_ACQUIRE), c = 0;
+
+    for (i = 1; i < n; i++)
+        if (T[i].is_os && T[i].os_pool && __atomic_load_n(&T[i].os_done_futex, __ATOMIC_ACQUIRE) < 3u) c++;
+    return c;
+}
+
+static int os_promote_admitted(int kind)
+{
+    if (kind == SS_ASIO_MIXER) return 1;
+    return kind == SS_ASIO_POOL && os_pool_live() < SS_OS_POOL_WORKERS;
 }
 
 /* decision 0147: the pseudo-preemption (see ss_thread.h) */
@@ -2123,34 +2146,34 @@ static int guest_read_ok(uint64_t a, uint64_t n)
  *  2) QuickFontCache's TSTBThread whose TSharedThreadBank ([obj+0x50]) has Pro Audio flag bit 0 set
  *     ([bank+0x18] & 1, set before TThread.Start()/ResumeThread; causes Execute() to register MMCSS
  *     "Pro Audio"). Non-audio TSTBThread banks (bit 0 == 0, e.g. Theme Settings TLoadThumbJob using
- *     non-locked VFS/WIC/GDI) stay cooperative on Worker #1. */
-static int is_asio_mixer_thread(uint64_t param)
+ *     non-locked VFS/WIC/GDI) stay cooperative on Worker #1. Case 2 is SS_ASIO_POOL (see os_promote_admitted). */
+static int asio_thread_kind(uint64_t param)
 {
     uint64_t obj, vmt, name_va;
     uint8_t len;
 
-    if (!guest_read_ok(param, 16u)) return 0;
+    if (!guest_read_ok(param, 16u)) return SS_ASIO_NONE;
     obj = ss_ld(param + 8u, 8);
-    if (!guest_read_ok(obj, 8u)) return 0;
+    if (!guest_read_ok(obj, 8u)) return SS_ASIO_NONE;
     vmt = ss_ld(obj, 8);
-    if (vmt < UINT64_C(0x100D0) || !guest_read_ok(vmt - 0xC8u, 0xD0u)) return 0;
-    if (ss_ld(vmt - 0xC8u, 8) != vmt) return 0;
+    if (vmt < UINT64_C(0x100D0) || !guest_read_ok(vmt - 0xC8u, 0xD0u)) return SS_ASIO_NONE;
+    if (ss_ld(vmt - 0xC8u, 8) != vmt) return SS_ASIO_NONE;
     name_va = ss_ld(vmt - 0x88u, 8);
-    if (!guest_read_ok(name_va, 11u)) return 0;
+    if (!guest_read_ok(name_va, 11u)) return SS_ASIO_NONE;
     len = (uint8_t)ss_ld(name_va, 1);
     if (len >= 17u && guest_read_ok(name_va, 18u) &&
         memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0) {
-        return 1;
+        return SS_ASIO_MIXER;
     }
     if (len == 10u && memcmp((const void *)(uintptr_t)(name_va + 1u), "TSTBThread", 10u) == 0) {
         if (guest_read_ok(obj + 0x50u, 8u)) {
             uint64_t bank = ss_ld(obj + 0x50u, 8);
             if (bank != 0 && guest_read_ok(bank + 0x18u, 1u) && (ss_ld(bank + 0x18u, 1) & 1u) != 0) {
-                return 1;
+                return SS_ASIO_POOL;
             }
         }
     }
-    return 0;
+    return SS_ASIO_NONE;
 }
 
 static int try_promote_os(thr *t)
@@ -2161,9 +2184,31 @@ static int try_promote_os(thr *t)
     __atomic_store_n(&t->state, T_RUNNING, __ATOMIC_RELEASE);
     if (ss_thread_wasm_os_spawn(t->idx, &t->os_done_futex)) return 1;
     t->is_os = 0;
+    t->os_pool = 0;
     t->started = 0;
     __atomic_store_n(&t->state, T_READY, __ATOMIC_RELEASE);
     return 0;
+}
+
+/* Gives the thread t (not started yet) a dedicated OS worker when kind allows it. A refused thread, or one whose spawn fails, stays cooperative on Worker #1 at TIME_CRITICAL priority. */
+static int promote_asio_thread(thr *t, int kind)
+{
+    if (kind == SS_ASIO_NONE) return 0;
+    if (t->ps.prio < 15) t->ps.prio = 15;
+    if (!os_promote_admitted(kind)) return 0;
+    t->os_pool = kind == SS_ASIO_POOL;
+    return try_promote_os(t);
+}
+
+/* The class of a suspended thread at its first ResumeThread. A Pro Audio pool thread keeps its class when SetThreadPriority(15) ran before the resume: the priority alone must not admit it past
+ * SS_OS_POOL_WORKERS. Any other thread at priority 15 is the mixer when a driver exists (the thread is not known by its name). */
+static int resume_asio_kind(const thr *t)
+{
+    int kind = t->nbody ? SS_ASIO_NONE : asio_thread_kind(t->param);
+
+    if (kind == SS_ASIO_POOL) return kind;
+    if (t->ps.prio >= 15 && ss_asio_has_driver && ss_asio_has_driver()) return SS_ASIO_MIXER;
+    return kind;
 }
 
 /* The body of CreateThread (R[0] = the handle, or 0 with the last error set). `nbody` is NULL for a CreateThread of the guest; ss_thread_spawn passes a C function (decision 0171). */
@@ -2279,10 +2324,7 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
         if (ptid) ss_st(ptid, 4, t->vid);
         tlog("create", i, (unsigned)flags);
         R[0] = handle_of(i);
-        if (!ss_is_os_worker && !(flags & SS_CREATE_SUSPENDED) && !nbody && is_asio_mixer_thread(param)) {
-            t->ps.prio = 15;
-            (void)try_promote_os(t);
-        }
+        if (!ss_is_os_worker && !(flags & SS_CREATE_SUSPENDED) && !nbody) (void)promote_asio_thread(t, asio_thread_kind(param));
     }
 }
 
@@ -2405,12 +2447,9 @@ void ss_imp_ResumeThread(void)
     prev = t->suspend;
     if (prev > 0) t->suspend--;
     R[0] = prev;
-    if (prev > 0 && t->suspend == 0 && !t->started && !t->is_os && !ss_is_os_worker &&
-        ((t->ps.prio >= 15 && ss_asio_has_driver && ss_asio_has_driver()) ||
-         (!t->nbody && is_asio_mixer_thread(t->param)))) {
+    if (prev > 0 && t->suspend == 0 && !t->started && !t->is_os && !ss_is_os_worker) {
         /* Promote FL's TIME_CRITICAL ASIO mixer thread (TMixerThread_ASIO) to a dedicated OS Web Worker. */
-        if (t->ps.prio < 15) t->ps.prio = 15;
-        if (try_promote_os(t)) return;
+        if (promote_asio_thread(t, resume_asio_kind(t))) return;
     }
     if (prev > 0 && t->suspend == 0) ss_thread_wake_check();
 }
