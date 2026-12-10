@@ -195,6 +195,21 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(exits).toEqual([42]);
   });
 
+  it('tells the page that the saved records were copied only by the call that copies them (the size query copies nothing)', async () => {
+    const saved = new Uint8Array([1, 2, 3, 4]);
+    const copied: number[] = [];
+    const { rt, attachRefs } = makeRuntime({ regSaved: () => saved, regSavedCopied: () => copied.push(1) });
+    const { memory } = await attachRefs(makeSharedMemModule());
+    const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+    expect(env.ss_js_reg_saved!(0, 0)).toBe(4);
+    expect(copied).toEqual([]);
+    expect(env.ss_js_reg_saved!(64, 2)).toBe(4);
+    expect(copied).toEqual([]);
+    expect(env.ss_js_reg_saved!(64, 4)).toBe(4);
+    expect(copied).toEqual([1]);
+    expect([...new Uint8Array(memory.buffer, 64, 4)]).toEqual([1, 2, 3, 4]);
+  });
+
   it('implements ss_js_collate, ss_js_normalize, ss_js_reg_*, and refreshes views after emscripten_resize_heap', async () => {
     const saved = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
     const written: Uint8Array[] = [];

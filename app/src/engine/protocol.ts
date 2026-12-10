@@ -1,4 +1,5 @@
 // Messages between the page and the engine Worker (module worker). Plain structured-clone data plus the transferables named in the comments.
+import type { PackLocation, StoredPackLocation } from '../bundle/loader.ts';
 import type { Manifest } from '../bundle/manifest.ts';
 import type { RawInput } from '../input/events.ts';
 import type { DriverStats, ResumeWhy } from './idle-driver.ts';
@@ -48,11 +49,11 @@ export interface InterpStats {
   top: InterpStatsEntry[];
 }
 
-/** What the page loaded and verified for the engine (transferred to the Worker). `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
+/** What the page loaded and verified for the engine (transferred to the Worker). The packs are where they are (loader.ts PackLocation): a stored copy the Worker opens in the OPFS, or bytes that are transferred. `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
 export interface BundleAssets {
   module: WebAssembly.Module;
-  seed: Uint8Array;
-  dll: Uint8Array;
+  seed: PackLocation;
+  dll: PackLocation;
   lazy?: LazyFileShared[];
 }
 
@@ -81,6 +82,8 @@ export type ToWorker =
   | { cmd: 'window-api-trace'; on: boolean }
   /** Issue #1402: the rate the page measured for requestAnimationFrame (24..1000); the engine is paced at it from its next idle (IdleDriver.setHz) */
   | { cmd: 'hz'; hz: number }
+  /** Issue #1816: a pack that the engine started from as bytes is stored in the OPFS now: from here the engine reads that stored copy (worker.ts packStored) */
+  | { cmd: 'pack-stored'; which: 'seed' | 'dll'; location: StoredPackLocation }
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation that the engine asked for */
   | { cmd: 'webview2-loaded'; id: number }
   /** Issue #1362: a message the page posted to the engine's WebView2 (window.chrome.webview.postMessage in the face's document) */

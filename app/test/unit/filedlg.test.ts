@@ -343,8 +343,8 @@ describe('the protocol between the page and the Worker', () => {
   const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as never;
   const assets = {
     module: {} as WebAssembly.Module,
-    seed: new Uint8Array(0),
-    dll: new Uint8Array(0),
+    seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+    dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
   };
   const base = {
     deskCanvas: () => ({ transferControlToOffscreen: () => ({}) }) as unknown as HTMLCanvasElement,

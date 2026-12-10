@@ -32,8 +32,8 @@ afterEach(() => {
 const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as unknown as Manifest;
 const assets = {
   module: {} as WebAssembly.Module,
-  seed: new Uint8Array(0),
-  dll: new Uint8Array(0),
+  seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+  dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
 };
 const events = { log: () => undefined, exit: () => undefined, error: () => undefined };
 const canvasOf = (transfer: () => unknown = () => ({})) => ({

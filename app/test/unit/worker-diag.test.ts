@@ -105,8 +105,8 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
   const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as unknown as Manifest;
   const assets = {
     module: {} as WebAssembly.Module,
-    seed: new Uint8Array(0),
-    dll: new Uint8Array(0),
+    seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+    dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
   };
   const run = async (ev: { message: string; filename: string; lineno: number }) => {
     const workers: { onerror: ((e: unknown) => void) | null }[] = [];

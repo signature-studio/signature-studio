@@ -2,7 +2,7 @@
 // WebAssembly.compileStreaming for the engine wasm. Every failure is a LoadError that says WHAT failed (message) and WHERE (stage + url).
 
 import { type AssetRef, type Manifest, type PackRef, formatErrors, validateManifest } from './manifest.ts';
-import { parsePack, type PackEntry } from './pack.ts';
+import { type PackFormat, parsePack } from './pack.ts';
 import { Sha256, toHex } from './sha256.ts';
 
 export type LoadStage = 'manifest' | 'fetch' | 'decode' | 'verify' | 'compile' | 'pack';
@@ -44,9 +44,17 @@ export interface AssetWriter {
   commit(): Promise<void>;
   abort(): Promise<void>;
 }
+/** a stored copy as the loader reads it: whole (arrayBuffer) for the assets it keeps, in parts (stream) for a pack, which is checked and not kept */
+export interface StoredFile {
+  size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  stream(): ReadableStream<Uint8Array>;
+}
 export interface AssetCache {
   /** the stored copy of the asset (its size already matches), or null */
-  get(ref: AssetRef): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  get(ref: AssetRef): Promise<StoredFile | null>;
+  /** where the stored copy of the asset is: its directories under the origin's OPFS root and its file name (the engine Worker opens a stored pack by it) */
+  locate(ref: AssetRef): { dir: readonly string[]; name: string };
   /** null: nothing to write (another page is writing it) */
   begin(ref: AssetRef): Promise<AssetWriter | null>;
   /** removes a stored copy that failed verification */
@@ -78,7 +86,7 @@ export interface AssetTrace {
   totalMs: number;
   /** wasm only: from the start of the asset's load to the compiled module (null for the other assets) */
   compileMs: number | null;
-  /** packs only: reading the pack's index (and, on the original path, hashing every member again in JS); 0 for the other assets */
+  /** packs only, on the network path: checking the pack's index of the verified bytes (a stored pack's index is read by the engine Worker, not measured here); 0 for the other assets */
   parseMs: number;
 }
 
@@ -248,13 +256,13 @@ function decodedBody(res: Response, ref: AssetRef, url: string): ReadableStream<
 }
 
 export async function fetchAsset(ref: AssetRef, label: string, opts: LoadOptions = {}): Promise<Uint8Array> {
-  return (await acquire(ref, label, opts, false)).bytes as Uint8Array;
+  return (await acquire(ref, label, opts, 'bytes')).bytes as Uint8Array;
 }
 
 export async function loadWasm(ref: AssetRef, label: string, opts: LoadOptions = {}): Promise<WebAssembly.Module> {
   // all the decoded bytes are kept in one buffer (for the WebCrypto digest and the stored copy): if the browser cannot allocate it, the wasm is streamed and nothing is kept
   try {
-    return (await acquire(ref, label, opts, true)).module as WebAssembly.Module;
+    return (await acquire(ref, label, opts, 'wasm')).module as WebAssembly.Module;
   } catch (e) {
     if (!(e instanceof BufferUnavailable)) throw e;
   }
@@ -283,39 +291,27 @@ export function explainCompileError(e: unknown): string {
   return `WebAssembly.compileStreaming failed: ${String(e)}`;
 }
 
+/** where a verified pack is: a stored copy in the OPFS (the page holds no bytes of it; the engine Worker opens the file and reads the index), or the bytes, when they could not be stored */
+export type PackLocation =
+  | { kind: 'stored'; dir: readonly string[]; name: string; size: number }
+  | { kind: 'memory'; bytes: Uint8Array };
+export type StoredPackLocation = Extract<PackLocation, { kind: 'stored' }>;
 export interface LoadedPack {
-  files: Map<string, PackEntry>;
-  bytes: Uint8Array;
+  location: PackLocation;
+  /** a pack handed over as bytes while its stored copy is written (the engine starts at once): the stored copy's location when the commit succeeded, null when it could not be stored */
+  stored?: Promise<StoredPackLocation | null>;
 }
 
+/** the pack is verified (size and SHA-256 against the manifest) and, on the network path, its index is checked; its members are not read here */
 export async function loadPack(ref: PackRef, label: string, opts: LoadOptions = {}): Promise<LoadedPack> {
-  let bytes: Uint8Array;
-  let trace: AssetTrace | undefined;
-  const a = await acquire(ref, label, opts, false);
-  bytes = a.bytes as Uint8Array;
-  trace = a.trace;
-  try {
-    const t = now();
-    // on the new path the SHA-256 of the whole pack (WebCrypto or JS, against the manifest) has been checked above, and it covers the index and every member: hashing each member again in JS (about the same work again) adds nothing
-    const files = parsePack(bytes, { verifyFiles: false, format: ref.format });
-    if (trace) {
-      trace.parseMs = now() - t;
-      opts.onTrace?.({ ...trace });
-    }
-    return { files, bytes };
-  } catch (e) {
-    throw new LoadError(
-      'pack',
-      ref.url,
-      `${label} is not a valid ${ref.format} pack: ${String((e as Error).message ?? e)}`,
-      { cause: e },
-    );
-  }
+  const a = await acquire(ref, label, opts, { pack: ref.format });
+  return { location: a.location as PackLocation, ...(a.stored ? { stored: a.stored } : {}) };
 }
 
 // ---- decision 0220: the stored-copy and WebCrypto path --------------------------------------------------------------------------------------------------------------------------------------------
 // The only path. A browser without OPFS has no store (LoadOptions.store null); a browser without WebCrypto hashes in JS while the bytes arrive ('js-stream').
-//   1. a stored copy (OPFS) named by the manifest's SHA-256 is read whole, hashed with WebCrypto, and used if it matches (the wasm is compiled while it is hashed); a copy that does not match is discarded
+//   1. a stored copy (OPFS) named by the manifest's SHA-256 is read whole, hashed with WebCrypto, and used if it matches (the wasm is compiled while it is hashed); a copy that does not match is discarded.
+//      A stored pack is not kept here (Issue #1816): the copy is read through once, in parts, to check that it can be read; its location is handed over and the engine Worker opens the file and reads only its index. The copy was verified when it was committed, so a hit does not hash it again.
 //   2. otherwise the network: one read loop hands each decoded chunk to (a) the WebAssembly.compileStreaming stream, (b) the one buffer, (c) the JS hash ('js-stream') and (d) the storage writer, and the asset
 //      is released to the caller only after the size and the SHA-256 matched. The stored copy is committed after that (a file that was not committed does not exist).
 const now = (): number => performance.now();
@@ -341,10 +337,15 @@ class BufferUnavailable extends Error {}
 interface Acquired {
   bytes?: Uint8Array;
   module?: WebAssembly.Module;
+  location?: PackLocation;
+  stored?: Promise<StoredPackLocation | null>;
   trace?: AssetTrace;
 }
 
-async function acquire(ref: AssetRef, label: string, opts: LoadOptions, wasm: boolean): Promise<Acquired> {
+/** what the caller wants of the asset: its bytes, a compiled module, or a pack of this format (its location: a stored copy is not read into this page) */
+type Want = 'bytes' | 'wasm' | { pack: PackFormat };
+
+async function acquire(ref: AssetRef, label: string, opts: LoadOptions, want: Want): Promise<Acquired> {
   const url = resolveSameOrigin(ref.url, opts.baseUrl, 'fetch');
   const mode: HashMode = hashModeOfThisBrowser();
   const t0 = now();
@@ -378,7 +379,10 @@ async function acquire(ref: AssetRef, label: string, opts: LoadOptions, wasm: bo
       tr.fail = failCode(e);
     }
     if (stored) {
-      const r = await fromStore(stored, ref, label, url, wasm, opts, tr, t0);
+      const r =
+        typeof want === 'object'
+          ? await fromStoredPack(stored, ref, label, url, opts.store, opts, tr, t0)
+          : await fromStore(stored, ref, label, url, want === 'wasm', opts, tr, t0);
       if (r) {
         tr.origin = 'storage-cache';
         tr.store = 'hit';
@@ -393,7 +397,7 @@ async function acquire(ref: AssetRef, label: string, opts: LoadOptions, wasm: bo
     }
   }
   try {
-    const r = await fromNetwork(ref, label, url, wasm, opts, tr, t0);
+    const r = await fromNetwork(ref, label, url, want, opts, tr, t0);
     emit();
     return { ...r, trace: tr };
   } catch (e) {
@@ -419,8 +423,40 @@ const failCode = (e: unknown): string => {
   return 'other';
 };
 
+/** a stored pack is not read into this page (Issue #1816): its location is handed over and the engine Worker opens the file and reads its index. The copy is read through once, in parts that are let go at once, so a copy that cannot be read is a miss here (discarded, then the network), as it is for the other assets */
+async function fromStoredPack(
+  file: StoredFile,
+  ref: AssetRef,
+  label: string,
+  url: string,
+  store: AssetCache,
+  opts: LoadOptions,
+  tr: AssetTrace,
+  t0: number,
+): Promise<Acquired | null> {
+  opts.onProgress?.({ label, url, loaded: 0, total: ref.size, done: false, at: now() });
+  const t1 = now();
+  tr.headersMs = t1 - t0;
+  if (!(await readWhole(file))) return null;
+  tr.readMs = now() - t1;
+  opts.onProgress?.({ label, url, loaded: ref.size, total: ref.size, done: true, at: now() });
+  return { location: { kind: 'stored', ...store.locate(ref), size: ref.size } };
+}
+
+/** reads every byte of the stored copy, a part at a time (the parts are not kept): true when all of them could be read */
+async function readWhole(file: StoredFile): Promise<boolean> {
+  try {
+    const reader = file.stream().getReader();
+    let n = 0;
+    for (let r = await reader.read(); !r.done; r = await reader.read()) n += r.value.length;
+    return n === file.size;
+  } catch {
+    return false;
+  }
+}
+
 async function fromStore(
-  file: { size: number; arrayBuffer(): Promise<ArrayBuffer> },
+  file: StoredFile,
   ref: AssetRef,
   label: string,
   url: string,
@@ -462,11 +498,12 @@ async function fromNetwork(
   ref: AssetRef,
   label: string,
   url: string,
-  wasm: boolean,
+  want: Want,
   opts: LoadOptions,
   tr: AssetTrace,
   t0: number,
 ): Promise<Acquired> {
+  const wasm = want === 'wasm';
   const res = await fetchChecked(url, 'fetch', opts);
   const tHeaders = now();
   tr.headersMs = tHeaders - t0;
@@ -592,6 +629,16 @@ async function fromNetwork(
     tr.hashMs = h.ms;
   }
   if (hex !== ref.sha256) return fail('verify', `SHA-256 mismatch: manifest ${ref.sha256}, received ${hex}`);
+  if (typeof want === 'object') {
+    // the SHA-256 of the whole pack covers the index and every member: only the index's shape is checked here
+    const tp = now();
+    try {
+      parsePack(buf, { verifyFiles: false, format: want.pack });
+    } catch (e) {
+      return fail('pack', `${label} is not a valid ${want.pack} pack: ${String((e as Error).message ?? e)}`, e);
+    }
+    tr.parseMs = now() - tp;
+  }
   let module: WebAssembly.Module | undefined;
   if (compiled) {
     try {
@@ -603,16 +650,19 @@ async function fromNetwork(
     }
   }
   opts.onProgress?.({ label, url, loaded, total: ref.size, done: true, at: now() });
+  let committed: Promise<boolean> | null = null;
   if (writer) {
     // verified: the rest of the bytes are written and the file is committed in the background (the caller does not wait for the disk)
     flush(at);
     const w = writer;
-    const finish = (async (): Promise<void> => {
+    committed = (async (): Promise<boolean> => {
+      let ok = false;
       try {
         await writeChain;
         if (writeFailed !== null) throw writeFailed;
         await w.commit();
         tr.store = 'stored';
+        ok = true;
       } catch (e) {
         tr.store = 'failed';
         tr.fail = failCode(e);
@@ -620,8 +670,19 @@ async function fromNetwork(
       }
       tr.storeMs = now() - storeStart;
       opts.onTrace?.({ ...tr });
+      return ok;
     })();
-    void finish;
+    if (typeof want !== 'object') void committed;
+  }
+  if (typeof want === 'object') {
+    // a pack is handed over as its bytes at once (the engine starts now, Issue #1816); the stored copy, once committed, is what the engine reads from then on.
+    // Limit: a pack that is not stored (another page is writing it, or the write fails) stays as bytes for this session
+    const store = opts.store;
+    const stored =
+      committed && store
+        ? committed.then((ok) => (ok ? { kind: 'stored' as const, ...store.locate(ref), size: ref.size } : null))
+        : null;
+    return { location: { kind: 'memory', bytes: buf }, ...(stored ? { stored } : {}) };
   }
   return wasm ? { module: module as WebAssembly.Module } : { bytes: buf };
 }

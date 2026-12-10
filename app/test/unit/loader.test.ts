@@ -13,6 +13,7 @@ import {
 } from '../../src/bundle/loader.ts';
 import type { AssetRef } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
+import { MemorySource, readPackIndex } from '../../src/engine/hostfiles.ts';
 
 const sha = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
 // a small valid module: it imports env.memory (one page) and exports one function, `convert`
@@ -349,9 +350,13 @@ describe("fetchManifest: the server's explanation of an error status is shown as
 });
 
 describe('loadPack and fetchManifest', () => {
-  it('loads a pack and verifies every file inside it', async () => {
+  it('loads a pack as verified bytes when there is no store: its index is checked and the bytes are handed over as they came', async () => {
     const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', { baseUrl: base });
-    expect(new TextDecoder().decode(p.files.get('a.txt')?.data)).toBe('hello');
+    expect(p.location.kind).toBe('memory');
+    if (p.location.kind !== 'memory') throw new Error('expected the bytes of the pack');
+    const m = readPackIndex(new MemorySource(p.location.bytes)).members.get('a.txt');
+    expect(m).toBeDefined();
+    expect(new TextDecoder().decode(p.location.bytes.subarray(m!.offset, m!.offset + m!.size))).toBe('hello');
   });
   it('a pack whose bytes match the manifest but are not a pack is a pack error', async () => {
     await expectLoadError(

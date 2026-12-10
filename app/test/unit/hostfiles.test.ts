@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { SigEngine, type EngineAssets, type EngineHost } from '../../src/engine/sig-engine.ts';
@@ -7,8 +7,11 @@ import {
   HostFilesUnsupported,
   hostPackFromBytes,
   hostPackFromSource,
+  hostPackOf,
   installHostFiles,
   MemorySource,
+  OPFS_SCRATCH_BYTES,
+  OpfsSyncSource,
   SUPPORTED_HOST_FILES_ABI,
   unsupportedImports,
   type ByteSource,
@@ -17,7 +20,8 @@ import {
 // The libc side is played by hand: the arguments are what Emscripten's musl passes to the imports (pointers into the engine's memory, offsets as BigInt).
 const ENOENT = 44,
   EISDIR = 31,
-  EINVAL = 28;
+  EINVAL = 28,
+  EIO = 29;
 
 function rig(extra: Array<[string, Uint8Array]> = []) {
   const mem = new WebAssembly.Memory({ initial: 4 });
@@ -512,5 +516,311 @@ describe('SigEngine refuses a bundle whose file calls it cannot answer', () => {
     await expect(
       SigEngine.create(newFormat(), await assetsFor(await WebAssembly.compile(bytes)), host()),
     ).rejects.toThrow(/imports __syscall_mkdirat/);
+  });
+});
+
+/** a file of the page's OPFS as the Worker's sync access handle sees it: a read refuses a view of shared memory and answers at most `chunk` bytes */
+function fakeSyncFile(bytes: Uint8Array, chunk = Infinity) {
+  const reads: number[] = [];
+  let closes = 0;
+  return {
+    reads,
+    get closes() {
+      return closes;
+    },
+    getSize: () => bytes.length,
+    read(buf: Uint8Array, o: { at: number }): number {
+      if (typeof SharedArrayBuffer !== 'undefined' && buf.buffer instanceof SharedArrayBuffer)
+        throw new TypeError('a view of shared memory');
+      reads.push(buf.length);
+      const n = Math.min(buf.length, chunk, Math.max(0, bytes.length - o.at));
+      buf.set(bytes.subarray(o.at, o.at + n));
+      return n;
+    },
+    close(): void {
+      closes++;
+    },
+  };
+}
+
+describe('OpfsSyncSource and the stored packs', () => {
+  const big = new Uint8Array(600 * 1024).map((_, i) => (i * 7) & 0xff);
+  const pack = buildPack([
+    { path: 'a/b.bin', data: new Uint8Array([1, 2, 3]) },
+    { path: 'c.bin', data: new Uint8Array(20) },
+  ]);
+  it('copies a file into shared memory in parts of at most OPFS_SCRATCH_BYTES, never through a shared buffer', () => {
+    const h = fakeSyncFile(big);
+    const src = new OpfsSyncSource(h);
+    const dst = new Uint8Array(new SharedArrayBuffer(big.length));
+    expect(src.readInto(dst, 0)).toBe(big.length);
+    expect(Buffer.from(dst).equals(Buffer.from(big))).toBe(true);
+    expect(Math.max(...h.reads)).toBeLessThanOrEqual(OPFS_SCRATCH_BYTES);
+    expect(h.reads.length).toBeGreaterThan(2);
+  });
+  it('asks again for the rest when the handle answers less than asked, and gives the bytes at any offset', () => {
+    const src = new OpfsSyncSource(fakeSyncFile(big, 100));
+    const dst = new Uint8Array(1000);
+    expect(src.readInto(dst, 50)).toBe(1000);
+    expect(Buffer.from(dst).equals(Buffer.from(big.subarray(50, 1050)))).toBe(true);
+  });
+  it('answers the end of the file: the bytes left, then 0', () => {
+    const src = new OpfsSyncSource(fakeSyncFile(pack));
+    expect(src.size).toBe(pack.length);
+    expect(src.readInto(new Uint8Array(10), pack.length - 4)).toBe(4);
+    expect(src.readInto(new Uint8Array(10), pack.length)).toBe(0);
+    expect(src.readInto(new Uint8Array(10), pack.length + 5)).toBe(0);
+  });
+  it('an error, not a short read, when the handle keeps answering nothing inside the file (no endless loop)', () => {
+    const src = new OpfsSyncSource(fakeSyncFile(big, 0));
+    expect(() => src.readInto(new Uint8Array(64), 0)).toThrow(/gives no bytes/);
+  });
+  it('the engine gets EIO for that read (the call fails; it does not see a short file)', () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const files = new HostFiles(() => mem);
+    files.add('/f', new OpfsSyncSource(fakeSyncFile(big, 0)), 0, big.length);
+    const sc = files.overrides({}) as unknown as Record<string, (...a: unknown[]) => number>;
+    const u8 = new Uint8Array(mem.buffer),
+      dv = new DataView(mem.buffer);
+    u8.set(new TextEncoder().encode('/f\0'), 100);
+    const fd = sc.__syscall_openat!(-100, 100, 0, 0)!;
+    dv.setUint32(200, 300, true);
+    dv.setUint32(204, 8, true);
+    expect(sc.fd_read!(fd, 200, 1, 600)).toBe(EIO);
+    expect(dv.getUint32(600, true)).toBe(0);
+  });
+  it('closes the handle once, and a later read returns 0 bytes', () => {
+    const h = fakeSyncFile(pack);
+    const src = new OpfsSyncSource(h);
+    src.close();
+    src.close();
+    expect(h.closes).toBe(1);
+    expect(src.readInto(new Uint8Array(4), 0)).toBe(0);
+  });
+  it('reads the index of a pack from its source (the members are read when the engine asks)', () => {
+    const hp = hostPackFromSource(new OpfsSyncSource(fakeSyncFile(pack, 7)));
+    expect([...hp.members.keys()]).toEqual(['a/b.bin', 'c.bin']);
+    const m = hp.members.get('a/b.bin')!;
+    expect(m.size).toBe(3);
+  });
+  it('opens a stored pack through its directories and a sync access handle, waits out a handle that is still held, and gives it back with the host files', async () => {
+    const h = fakeSyncFile(pack);
+    const names: string[] = [];
+    let busy = 1;
+    const dirAt = (): {
+      getDirectoryHandle(n: string): Promise<unknown>;
+      getFileHandle(n: string): Promise<unknown>;
+    } => ({
+      getDirectoryHandle: async (n: string) => (names.push(n), dirAt()),
+      getFileHandle: async (n: string) => (
+        names.push(n),
+        {
+          createSyncAccessHandle: async () => {
+            if (busy-- > 0)
+              throw Object.assign(new Error('the file is locked'), { name: 'NoModificationAllowedError' });
+            return h;
+          },
+        }
+      ),
+    });
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => dirAt() } });
+    try {
+      const hp = await hostPackOf({
+        kind: 'stored',
+        dir: ['ss', 'cache', 'assets'],
+        name: 'x.sspack',
+        size: pack.length,
+      });
+      expect([...hp.members.keys()]).toEqual(['a/b.bin', 'c.bin']);
+      expect(names).toEqual(['ss', 'cache', 'assets', 'x.sspack']);
+      const files = new HostFiles(() => null);
+      files.mountPack('/data', hp, true);
+      files.close();
+      expect(h.closes).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('a stored pack whose handle fails for another reason is refused at once: only a lock is waited for', async () => {
+    let opens = 0;
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => {
+            throw new Error('no directories expected');
+          },
+          getFileHandle: async () => ({
+            createSyncAccessHandle: async () => {
+              opens++;
+              throw Object.assign(new Error('the file cannot be read'), { name: 'NotReadableError' });
+            },
+          }),
+        }),
+      },
+    });
+    try {
+      await expect(hostPackOf({ kind: 'stored', dir: [], name: 'x.sspack', size: pack.length })).rejects.toThrow(
+        /cannot be read/,
+      );
+      expect(opens).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('refuses a stored pack whose size differs from the manifest, and gives its handle back', async () => {
+    const h = fakeSyncFile(pack);
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => {
+            throw new Error('no directories expected');
+          },
+          getFileHandle: async () => ({ createSyncAccessHandle: async () => h }),
+        }),
+      },
+    });
+    try {
+      await expect(hostPackOf({ kind: 'stored', dir: [], name: 'x.sspack', size: pack.length + 1 })).rejects.toThrow(
+        /manifest says/,
+      );
+      expect(h.closes).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('replaceSource: the files that read the bytes read the stored copy from then on, and the bytes are let go', () => {
+    const bytes = new MemorySource(pack);
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const files = new HostFiles(() => mem);
+    files.mountPack('/data', hostPackFromSource(bytes), true);
+    const h = fakeSyncFile(pack);
+    files.replaceSource(bytes, new OpfsSyncSource(h));
+    expect(bytes.bytes.length).toBe(0);
+    expect(h.reads.length).toBe(0);
+    const sc = files.overrides({}) as unknown as Record<string, (...a: unknown[]) => number>;
+    const u8 = new Uint8Array(mem.buffer),
+      dv = new DataView(mem.buffer);
+    u8.set(new TextEncoder().encode('/data/a/b.bin\0'), 100);
+    const fd = sc.__syscall_openat!(-100, 100, 0, 0);
+    dv.setUint32(200, 300, true);
+    dv.setUint32(204, 3, true);
+    expect(sc.fd_read!(fd, 200, 1, 600)).toBe(0);
+    expect(dv.getUint32(600, true)).toBe(3);
+    expect([...u8.subarray(300, 303)]).toEqual([1, 2, 3]);
+    expect(h.reads.length).toBeGreaterThan(0);
+  });
+  it('replaceSource refuses a copy of another size (the bytes stay as they were)', () => {
+    const bytes = new MemorySource(pack);
+    const files = new HostFiles(() => null);
+    files.mountPack('/data', hostPackFromSource(bytes), true);
+    expect(() => files.replaceSource(bytes, new OpfsSyncSource(fakeSyncFile(big)))).toThrow(/replacement/);
+    expect(bytes.bytes.length).toBe(pack.length);
+  });
+  it('a pack in memory is read from its bytes', async () => {
+    const hp = await hostPackOf({ kind: 'memory', bytes: pack });
+    expect([...hp.members.keys()]).toEqual(['a/b.bin', 'c.bin']);
+  });
+});
+
+describe('SigEngine.replacePackSource (Issue #1816)', () => {
+  const dllData = Uint8Array.from({ length: 300 }, (_, i) => (i * 3) & 0xff);
+  const dllBytes = buildPack([{ path: 'FLEngine_x64.dll', data: dllData }]);
+  for (const when of ['before', 'after'] as const) {
+    it(`the engine reads the stored copy when it is swapped in ${when} its packs are mounted, and the bytes are let go`, async () => {
+      const bytes = new MemorySource(dllBytes);
+      const handle = fakeSyncFile(dllBytes);
+      const copy = new OpfsSyncSource(handle);
+      const assets: EngineAssets = {
+        module: await WebAssembly.compile(MIN_ENGINE),
+        seed: hostPackFromBytes(buildPack([{ path: 'seed/l.tsv', data: new Uint8Array([1, 2]) }])),
+        dll: hostPackFromSource(bytes),
+      };
+      let eng!: SigEngine;
+      let read: number[] = [];
+      const h: EngineHost = {
+        mark: (n) => {
+          if (n === 'files_ready' && when === 'after') eng.replacePackSource('dll', copy);
+          if (n !== 'main_start') return;
+          const mem = eng.memory!;
+          const sc = eng.runtime.imports.env as Record<string, (...a: unknown[]) => number>;
+          const wasi = eng.runtime.imports.wasi_snapshot_preview1 as Record<string, (...a: unknown[]) => number>;
+          new Uint8Array(mem.buffer).set(new TextEncoder().encode('/data/FLEngine_x64.dll\0'), 64);
+          const fd = sc.__syscall_openat!(-100, 64, 0, 0)!;
+          const dv = new DataView(mem.buffer);
+          dv.setUint32(256, 512, true);
+          dv.setUint32(260, dllData.length, true);
+          wasi.fd_read!(fd, 256, 1, 300);
+          read = [...new Uint8Array(mem.buffer, 512, dv.getUint32(300, true))];
+          wasi.proc_exit!(0);
+        },
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        idle: () => {},
+      };
+      eng = await SigEngine.create(newFormat(), assets, h);
+      if (when === 'before') eng.replacePackSource('dll', copy);
+      expect(await eng.run()).toEqual({ kind: 'exit', code: 0 });
+      expect(read).toEqual([...dllData]);
+      expect(handle.reads.length).toBeGreaterThan(0);
+      expect(bytes.bytes.length).toBe(0);
+    });
+  }
+  const quietHost = (extra: Partial<EngineHost>): EngineHost => ({
+    mark: () => {},
+    stdout: () => {},
+    stderr: () => {},
+    log: () => {},
+    idle: () => {},
+    ...extra,
+  });
+  it('the saved records are let go when the guest has its copy (a size query alone does not let them go)', async () => {
+    let done = 0,
+      afterSize = -1,
+      afterCopy = -1;
+    let eng!: SigEngine;
+    const h = quietHost({
+      regSaved: () => new Uint8Array([1, 2, 3, 4]),
+      regSavedDone: () => done++,
+      mark: (n) => {
+        if (n !== 'main_start') return;
+        const env = eng.runtime.imports.env as Record<string, (...a: unknown[]) => number>;
+        const wasi = eng.runtime.imports.wasi_snapshot_preview1 as Record<string, (...a: unknown[]) => number>;
+        env.ss_js_reg_saved!(0, 0);
+        afterSize = done;
+        env.ss_js_reg_saved!(64, 4);
+        afterCopy = done;
+        wasi.proc_exit!(0);
+      },
+    });
+    eng = await SigEngine.create(
+      newFormat(),
+      {
+        module: await WebAssembly.compile(MIN_ENGINE),
+        seed: hostPackFromBytes(buildPack([{ path: 'seed/l.tsv', data: new Uint8Array([1, 2]) }])),
+        dll: hostPackFromBytes(dllBytes),
+      },
+      h,
+    );
+    expect(await eng.run()).toEqual({ kind: 'exit', code: 0 });
+    expect(afterSize).toBe(0);
+    expect(afterCopy).toBe(1);
+    expect(done).toBe(1);
+  });
+  it('a copy of another size is refused and given back, and the pack keeps its bytes', async () => {
+    const bytes = new MemorySource(dllBytes);
+    const eng = await SigEngine.create(
+      newFormat(),
+      {
+        module: await WebAssembly.compile(MIN_ENGINE),
+        seed: hostPackFromBytes(buildPack([{ path: 'seed/l.tsv', data: new Uint8Array([1, 2]) }])),
+        dll: hostPackFromSource(bytes),
+      },
+      quietHost({}),
+    );
+    const other = fakeSyncFile(new Uint8Array(dllBytes.length + 1));
+    expect(() => eng.replacePackSource('dll', new OpfsSyncSource(other))).toThrow(/replacement/);
+    expect(other.closes).toBe(1);
+    expect(bytes.bytes.length).toBe(dllBytes.length);
   });
 });

@@ -1,8 +1,9 @@
 // The engine Worker (module worker). Owns the engine instance. The lifted FL engine runs in Module(). The runtime composes the windows into one picture of the screen (decision 0223). Since C-2 this Worker only
 // composes: it says to the render Worker (render-worker.ts, over a MessagePort) that the picture changed, and that Worker draws it from the engine's shared memory (desk-link.ts is the handshake). The page gets no pixel and knows no window.
 // Input arrives through a SharedArrayBuffer ring (input/ring.ts), the cursor and the title as small messages.
+import type { StoredPackLocation } from '../bundle/loader.ts';
 import { classifyEngineError, SigEngine, type EngineHost } from './sig-engine.ts';
-import { hostPackFromBytes } from './hostfiles.ts';
+import { hostPackOf, openStoredPack, type ByteSource } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyFileSource } from './lazy-file.ts';
@@ -126,6 +127,9 @@ async function handle(m: ToWorker): Promise<void> {
       activeHz = m.hz;
       ensureDriver()?.setHz(m.hz);
       break; // Issue #1402: the engine is paced at the page's rate from its next idle
+    case 'pack-stored':
+      await packStored(m.which, m.location);
+      break;
     case 'webview2-loaded':
       onWebView2Loaded(m.id);
       break;
@@ -178,6 +182,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   recentList = recentListOf(regState.saved);
   const host: EngineHost = {
     regSaved: () => regState?.saved ?? null,
+    regSavedDone: () => regState?.releaseSaved(),
     regPut: (record) => {
       regState?.put(record);
     },
@@ -219,11 +224,21 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     },
     deskPoll: deskNotify,
   };
-  // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
-  const dllPack = hostPackFromBytes(m.assets.dll);
-  const seedPack = hostPackFromBytes(m.assets.seed);
-  mark('pack_source_dll', { how: 'memory' });
-  mark('pack_source_seed', { how: 'memory' });
+  // the engine reads its packs (decision 0221: the libc file calls are answered from them): a stored pack from the OPFS, read in parts straight into the engine's memory (Issue #1816); only its index is read here
+  // both are settled first: a pack that did open is given back when the other one fails, so that no access handle stays held
+  const [dllRes, seedRes] = await Promise.allSettled([hostPackOf(m.assets.dll), hostPackOf(m.assets.seed)]);
+  if (dllRes.status === 'rejected') {
+    if (seedRes.status === 'fulfilled') seedRes.value.source.close?.();
+    throw dllRes.reason;
+  }
+  if (seedRes.status === 'rejected') {
+    dllRes.value.source.close?.();
+    throw seedRes.reason;
+  }
+  const dllPack = dllRes.value,
+    seedPack = seedRes.value;
+  mark('pack_source_dll', { how: m.assets.dll.kind });
+  mark('pack_source_seed', { how: m.assets.seed.kind });
   // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes signals 'lazy-need' immediately and waits for delivery (lazy-file.ts)
   const lazy = (m.assets.lazy ?? []).map(
     (l) =>
@@ -244,6 +259,34 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
   );
   post({ t: 'ready', kind: m.manifest.engine.kind });
+}
+
+/** Issue #1816: a pack the engine started from as bytes is in the OPFS now: the engine reads the stored copy from here on (the files mounted from the bytes and the mount at its start), and the bytes are let go.
+ * The engine cannot read its packs without a copy that opens, so a copy that does not open is an engine error: it is reported, and the Worker stops with the bytes (no resident copy is kept, L-103 / L-108). */
+async function packStored(which: 'seed' | 'dll', location: StoredPackLocation): Promise<void> {
+  const f = fruity;
+  if (!f) {
+    log('warn', `the ${which} pack was stored before the engine was up: it stays in memory for this session`);
+    return;
+  }
+  let next: ByteSource;
+  try {
+    next = await openStoredPack(location);
+  } catch (e) {
+    post({
+      t: 'error',
+      phase: 'pack-stored',
+      message: `the stored ${which} pack could not be opened: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
+    });
+    self.close();
+    return;
+  }
+  if (runEnded) {
+    next.close?.();
+    return;
+  }
+  f.replacePackSource(which, next);
+  mark('pack_stored', { which });
 }
 
 function readAsioStats(): AsioStatsSnapshot | null {

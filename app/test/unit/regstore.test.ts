@@ -95,6 +95,22 @@ describe('regstore: partial journal transfers', () => {
     reopened.close();
   });
 
+  it('releases the saved records after the start-up replay, and the journal keeps persisting (put, reopen)', async () => {
+    const original = value('Theme', 'Ash');
+    const { file, root } = fakeFile(['ok'], original);
+    vi.stubGlobal('navigator', { storage: root });
+    const state = await openRegState(vi.fn());
+    expect(state.saved.length).toBeGreaterThan(0);
+    state.releaseSaved();
+    expect(state.saved.length).toBe(0);
+    expect(state.put(record)).toBe(true);
+    expect(file.data.slice(-record.length)).toEqual(record);
+    state.close();
+    const reopened = await openRegState(vi.fn());
+    expect(reopened.saved.length).toBeGreaterThan(original.length);
+    reopened.close();
+  });
+
   it('rolls an incomplete append back without replacing an existing value', async () => {
     const original = value('Theme', 'Ash');
     const { file, root } = fakeFile(['stalled-write', 'ok'], original);
