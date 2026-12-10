@@ -1293,7 +1293,14 @@ fn external_steps() -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// Takes the installers into lift/out-app/external, unless they are all there and match ci/artifacts.lock (external_in is true): then
+/// nothing is taken from R2, so the check needs no credentials. Otherwise (none, some, a mismatch, or a check that cannot run) they are
+/// taken and checked.
 fn external() -> Result<(), String> {
+    let dir = format!("{OUT_APP_DIR}/external");
+    if let Ok(true) = external_in(&dir, &external_names()?) {
+        return Ok(());
+    }
     for step in &external_steps()? {
         run(step)?;
     }
