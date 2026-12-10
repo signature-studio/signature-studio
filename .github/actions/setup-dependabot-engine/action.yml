@@ -26,7 +26,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
+        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
     - id: resources-cache
       uses: runs-on/cache/restore@v5.0.7
       env:

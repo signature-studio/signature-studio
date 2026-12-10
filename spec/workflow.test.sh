@@ -1360,7 +1360,7 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
       ([$sea, $rew, $sde, $e2e, $pg] | all(
         [.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("tools/harness-v2/run-engine-assets.sh --keys")) and ((.env // {}) | length == 0))] | length == 1
       )),
-      ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-") and (contains("lift/plugins") | not) and (contains("ci/artifacts.lock") | not)),
+      ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-") and (contains("lift/plugins") | not) and (contains("ci/artifacts.lock") | not)),
       ($k_res | startswith("extra-resources-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_plug | startswith("plugin-builtin-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_ext | startswith("external-${{ steps.lock-keys.outputs.ext }}-") and (contains("ci/artifacts.lock") | not)),

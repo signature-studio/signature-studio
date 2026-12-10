@@ -1,39 +1,43 @@
 #!/usr/bin/env bash
 # tools/harness-v2/run-engine-assets.sh HOST_HIT RESOURCES_HIT EXT_HIT BUILD_SS_BUILD PLUGINS_HIT
-# tools/harness-v2/run-engine-assets.sh --keys [LOCK_FILE] [EXT_LIST]
+# tools/harness-v2/run-engine-assets.sh --keys [LOCK_FILE] [EXT_LIST] [PREFIX_FILE] [PLUGINS_DIR]
 # Extracts host, resources, builtin plugins, and external engine assets when R2 caches miss,
-# or emits scoped lock hashes (fl=<sha256>, ext=<sha256>) for GitHub Actions cache keys.
+# or emits scoped hashes (fl, ext, host_plugins) for GitHub Actions cache keys.
 set -euo pipefail
 
 if [ "${1:-}" = "--keys" ]; then
   lock_file=${2:-ci/artifacts.lock}
   ext_list=${3:-ci/external-installers.txt}
+  prefix_file=${4:-ci/plugin-builtin-prefixes.txt}
+  plugins_dir=${5:-lift/plugins}
   [ -f "$lock_file" ] || { echo "run-engine-assets: missing lock file $lock_file" >&2; exit 1; }
-  [ -f "$ext_list" ] || { echo "run-engine-assets: missing external list $ext_list" >&2; exit 1; }
+  [ -s "$ext_list" ] || { echo "run-engine-assets: missing or empty external list $ext_list" >&2; exit 1; }
+  [ -s "$prefix_file" ] || { echo "run-engine-assets: missing or empty prefix file $prefix_file" >&2; exit 1; }
   fl_rows=$(awk -F'\t' '
     { sub(/\r$/, "") }
     !/^#/ && $1 ~ /^installers\/flstudio_/ {
-      if (NF < 4 || $2 == "" || $3 == "" || $4 == "") exit 1
+      if (NF < 4 || $2 == "" || $3 == "" || $4 == "") { err = 1; exit 1 }
       print $1 "\t" $2 "\t" $3 "\t" $4
       c++
     }
-    END { exit (c == 0) }
+    END { exit (err || c == 0) }
   ' "$lock_file") || {
     echo "run-engine-assets: missing or malformed FL installer row in $lock_file" >&2
     exit 1
   }
-  ext_rows=$(awk -F'\t' '
+  ext_rows=$(awk -F'\t' -v extf="$ext_list" '
     { sub(/\r$/, "") }
-    NR == FNR {
+    FILENAME == extf {
       if ($0 != "" && !/^#/) want[$0] = 1
       next
     }
     !/^#/ && ($1 in want) {
-      if (NF < 4 || $2 == "" || $3 == "" || $4 == "") exit 1
+      if (NF < 4 || $2 == "" || $3 == "" || $4 == "") { err = 1; exit 1 }
       print $1 "\t" $2 "\t" $3 "\t" $4
       seen[$1] = 1
     }
     END {
+      if (err) exit 1
       n = 0
       for (k in want) {
         if (!(k in seen)) exit 1
@@ -45,8 +49,58 @@ if [ "${1:-}" = "--keys" ]; then
     echo "run-engine-assets: missing or malformed external-installers entry in $lock_file" >&2
     exit 1
   }
+  plugin_tsvs=()
+  if [ -d "$plugins_dir" ]; then
+    while IFS= read -r -d '' f; do
+      [ -s "$f" ] || { echo "run-engine-assets: empty plugin manifest $f" >&2; exit 1; }
+      plugin_tsvs+=("$f")
+    done < <(find "$plugins_dir" -mindepth 2 -maxdepth 2 -name plugin.tsv -type f -print0 | LC_ALL=C sort -z)
+  fi
+  host_plugin_rows=""
+  if [ "${#plugin_tsvs[@]}" -gt 0 ]; then
+    host_plugin_rows=$(awk -F'\t' -v pfile="$prefix_file" '
+      { sub(/\r$/, "") }
+      FILENAME == pfile {
+        if ($0 != "" && !/^#/) {
+          p = tolower($0)
+          if (substr(p, length(p), 1) == "\\") prefixes[++np] = p
+          else exact[p] = 1
+        }
+        next
+      }
+      FNR == 1 {
+        if (in_plugins && !seen_header) { err = 1; exit 1 }
+        in_plugins = 1
+        seen_header = 0
+      }
+      /^[[:space:]]*$/ || /^#/ { next }
+      !seen_header {
+        if ($1 != "key" || $2 != "guest" || NF < 4) { err = 1; exit 1 }
+        seen_header = 1
+        next
+      }
+      {
+        if (NF < 4 || $1 == "" || $2 == "" || $4 == "") { err = 1; exit 1 }
+        g = tolower($2)
+        covered = (g in exact)
+        for (i = 1; !covered && i <= np; i++) {
+          if (index(g, prefixes[i]) == 1) covered = 1
+        }
+        if (!covered) print $1 "\t" $2 "\t" $4
+      }
+      END { if (err || (in_plugins && !seen_header)) exit 1 }
+    ' "$prefix_file" "${plugin_tsvs[@]}" | LC_ALL=C sort) || {
+      echo "run-engine-assets: malformed plugin.tsv under $plugins_dir" >&2
+      exit 1
+    }
+  fi
   printf 'fl=%s\n' "$(printf '%s\n' "$fl_rows" | sha256sum | cut -d' ' -f1)"
   printf 'ext=%s\n' "$(printf '%s\n' "$ext_rows" | sha256sum | cut -d' ' -f1)"
+  if [ -n "$host_plugin_rows" ]; then
+    printf 'host_plugins=%s\n' "$(printf '%s\n' "$host_plugin_rows" | sha256sum | cut -d' ' -f1)"
+  else
+    printf 'host_plugins=%s\n' "$(printf '' | sha256sum | cut -d' ' -f1)"
+  fi
   exit 0
 fi
 

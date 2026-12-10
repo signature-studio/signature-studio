@@ -527,7 +527,8 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
 
 fn store_cache_atomic(src: &Path, dst: &Path, tmp: &Path) {
     let _ = std::fs::remove_file(tmp);
-    if (std::fs::hard_link(src, tmp).is_ok() || std::fs::copy(src, tmp).is_ok()) && std::fs::rename(tmp, dst).is_err() {
+    let staged = std::fs::hard_link(src, tmp).is_ok() || std::fs::copy(src, tmp).is_ok();
+    if !staged || std::fs::rename(tmp, dst).is_err() {
         let _ = std::fs::remove_file(tmp);
     }
 }

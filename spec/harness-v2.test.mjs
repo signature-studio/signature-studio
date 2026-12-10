@@ -5547,11 +5547,13 @@ test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on 
   assert.equal(okRes.status, 0, `run-engine-assets.sh failed with all hits and SRC unset: ${okRes.stderr}`);
 });
 
-test('run-engine-assets.sh --keys scopes fl/ext hashes against external-extra lock additions and fails closed', () => {
-  const runKeys = (lockPath, extListPath) => {
+test('run-engine-assets.sh --keys scopes fl/ext/host_plugins hashes and fails closed', () => {
+  const runKeys = (lockPath, extListPath, prefixPath, pluginsDir) => {
     const args = ['tools/harness-v2/run-engine-assets.sh', '--keys'];
     if (lockPath) args.push(lockPath);
     if (extListPath) args.push(extListPath);
+    if (prefixPath) args.push(prefixPath);
+    if (pluginsDir) args.push(pluginsDir);
     return spawnSync('bash', args, { cwd: repo, encoding: 'utf8' });
   };
   const parseOut = (stdout) => {
@@ -5563,49 +5565,93 @@ test('run-engine-assets.sh --keys scopes fl/ext hashes against external-extra lo
     return map;
   };
 
-  // Real repo files produce two 64-char sha256 digests
+  // Real repo files produce three 64-char sha256 digests
   const realRes = runKeys();
   assert.equal(realRes.status, 0, realRes.stderr);
   const realKeys = parseOut(realRes.stdout);
   assert.match(realKeys.fl, /^[0-9a-f]{64}$/);
   assert.match(realKeys.ext, /^[0-9a-f]{64}$/);
+  assert.match(realKeys.host_plugins, /^[0-9a-f]{64}$/);
 
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-engine-keys-'));
   try {
     const baseLock = fs.readFileSync(path.join(repo, 'ci/artifacts.lock'), 'utf8');
     const extList = path.join(repo, 'ci/external-installers.txt');
+    const prefixFile = path.join(repo, 'ci/plugin-builtin-prefixes.txt');
     const lock1 = path.join(tmp, 'base.lock');
     fs.writeFileSync(lock1, baseLock);
-    const kBase = parseOut(runKeys(lock1, extList).stdout);
-    assert.deepEqual(kBase, realKeys);
 
-    // Appending a brand-new external-extra installer row MUST NOT invalidate fl or ext
+    const makePlugins = (name, entries) => {
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [slug, content] of Object.entries(entries)) {
+        const sub = path.join(dir, slug);
+        fs.mkdirSync(sub, { recursive: true });
+        fs.writeFileSync(path.join(sub, 'plugin.tsv'), content);
+      }
+      return dir;
+    };
+    const HDR = 'key\tguest\trole\tsha256\tsize\thook\targs\tomit\n';
+    const basePlugins = makePlugins('plugins-base', {
+      reverb: `${HDR}reverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${'1'.repeat(64)}\t492544\tnone\t--pdata\t-\n`,
+      'fruity-balance': `${HDR}effects.fruity-balance.fruity_balance_x64.dll\tPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\t本体\t${'2'.repeat(64)}\t1000\texisting\t--pdata\t-\n`,
+    });
+    const kBase = parseOut(runKeys(lock1, extList, prefixFile, basePlugins).stdout);
+    assert.equal(kBase.fl, realKeys.fl);
+    assert.equal(kBase.ext, realKeys.ext);
+
+    // Appending a brand-new external-extra installer row MUST NOT invalidate fl, ext, or host_plugins
     const lockExtra = path.join(tmp, 'extra.lock');
     fs.writeFileSync(
       lockExtra,
       `${baseLock.trimEnd()}\ninstallers/NewExternalExtra.zip\t12345\t${'a'.repeat(64)}\tdeadbeef-1\tNew Extra\n`,
     );
-    const extraRes = runKeys(lockExtra, extList);
+    const extraRes = runKeys(lockExtra, extList, prefixFile, basePlugins);
     assert.equal(extraRes.status, 0, extraRes.stderr);
     assert.deepEqual(parseOut(extraRes.stdout), kBase);
 
-    // Changing FL Studio installer row MUST change fl ONLY (leaving ext unchanged)
+    // Adding a C-4 builtin plugin OR a prefix-listed Shared DLL MUST NOT change host_plugins
+    const builtinAddedPlugins = makePlugins('plugins-builtin-added', {
+      reverb: `${HDR}reverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${'1'.repeat(64)}\t492544\tnone\t--pdata --reloc-seeds\t0x10\n`,
+      'fruity-balance': `${HDR}effects.fruity-balance.fruity_balance_x64.dll\tPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\t本体\t${'2'.repeat(64)}\t1000\texisting\t--pdata\t-\n`,
+      'fl-slayer': `# comment\n${HDR}generators.fl-slayer.fl_slayer_x64.dll\tPlugins\\Fruity\\Generators\\FL Slayer\\FL Slayer_x64.dll\t本体\t${'3'.repeat(64)}\t2000\tnone\t--pdata\t-\n`,
+      sg: `${HDR}sg_x64.dll\tShared\\SG_x64.dll\t補助\t${'4'.repeat(64)}\t3000\tnone\t--pdata\t-\n`,
+    });
+    const builtinAddedRes = runKeys(lock1, extList, prefixFile, builtinAddedPlugins);
+    assert.equal(builtinAddedRes.status, 0, builtinAddedRes.stderr);
+    assert.deepEqual(parseOut(builtinAddedRes.stdout), kBase);
+
+    // Adding a non-prefix DLL (e.g. Shared\elastique_x64.dll) MUST invalidate host_plugins ONLY
+    const nonPrefixAddedPlugins = makePlugins('plugins-nonprefix-added', {
+      reverb: `${HDR}reverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${'1'.repeat(64)}\t492544\tnone\t--pdata\t-\n`,
+      elastique: `${HDR}elastique_x64.dll\tShared\\elastique_x64.dll\t補助\t${'5'.repeat(64)}\t4997632\tnone\t--pdata\t-\n`,
+    });
+    const nonPrefixRes = runKeys(lock1, extList, prefixFile, nonPrefixAddedPlugins);
+    assert.equal(nonPrefixRes.status, 0, nonPrefixRes.stderr);
+    const kNonPrefix = parseOut(nonPrefixRes.stdout);
+    assert.equal(kNonPrefix.fl, kBase.fl);
+    assert.equal(kNonPrefix.ext, kBase.ext);
+    assert.notEqual(kNonPrefix.host_plugins, kBase.host_plugins);
+
+    // Changing FL Studio installer row MUST change fl ONLY (leaving ext & host_plugins unchanged)
     const lockFlChanged = path.join(tmp, 'fl-changed.lock');
     fs.writeFileSync(lockFlChanged, baseLock.replace('1106033456', '1106033457'));
-    const flRes = runKeys(lockFlChanged, extList);
+    const flRes = runKeys(lockFlChanged, extList, prefixFile, basePlugins);
     assert.equal(flRes.status, 0, flRes.stderr);
     const kFlChanged = parseOut(flRes.stdout);
     assert.notEqual(kFlChanged.fl, kBase.fl);
     assert.equal(kFlChanged.ext, kBase.ext);
+    assert.equal(kFlChanged.host_plugins, kBase.host_plugins);
 
-    // Changing a core external-installers.txt row MUST change ext ONLY (leaving fl unchanged)
+    // Changing a core external-installers.txt row MUST change ext ONLY (leaving fl & host_plugins unchanged)
     const lockExtChanged = path.join(tmp, 'ext-changed.lock');
     fs.writeFileSync(lockExtChanged, baseLock.replace('41808960', '41808961'));
-    const extRes = runKeys(lockExtChanged, extList);
+    const extRes = runKeys(lockExtChanged, extList, prefixFile, basePlugins);
     assert.equal(extRes.status, 0, extRes.stderr);
     const kExtChanged = parseOut(extRes.stdout);
     assert.equal(kExtChanged.fl, kBase.fl);
     assert.notEqual(kExtChanged.ext, kBase.ext);
+    assert.equal(kExtChanged.host_plugins, kBase.host_plugins);
 
     // Fail-closed: missing FL row
     const lockNoFl = path.join(tmp, 'no-fl.lock');
@@ -5616,7 +5662,7 @@ test('run-engine-assets.sh --keys scopes fl/ext hashes against external-extra lo
         .filter((l) => !l.startsWith('installers/flstudio_'))
         .join('\n'),
     );
-    const noFlRes = runKeys(lockNoFl, extList);
+    const noFlRes = runKeys(lockNoFl, extList, prefixFile, basePlugins);
     assert.notEqual(noFlRes.status, 0);
     assert.match(noFlRes.stderr, /FL installer row/);
 
@@ -5629,15 +5675,28 @@ test('run-engine-assets.sh --keys scopes fl/ext hashes against external-extra lo
         .filter((l) => !l.startsWith('installers/VitalInstaller.exe'))
         .join('\n'),
     );
-    const noVitalRes = runKeys(lockNoVital, extList);
+    const noVitalRes = runKeys(lockNoVital, extList, prefixFile, basePlugins);
     assert.notEqual(noVitalRes.status, 0);
     assert.match(noVitalRes.stderr, /external-installers entry/);
 
-    // Fail-closed: malformed FL row (< 4 fields)
-    const lockBadFl = path.join(tmp, 'bad-fl.lock');
-    fs.writeFileSync(lockBadFl, 'installers/flstudio_win64_26.1.7.5653.exe\t123\n');
-    const badFlRes = runKeys(lockBadFl, extList);
+    // Fail-closed: malformed FL row AFTER a valid FL row must still exit non-zero
+    const lockBadFlAfterValid = path.join(tmp, 'bad-fl-after-valid.lock');
+    fs.writeFileSync(
+      lockBadFlAfterValid,
+      `${baseLock.trimEnd()}\ninstallers/flstudio_win64_bad.exe\t123\n`,
+    );
+    const badFlRes = runKeys(lockBadFlAfterValid, extList, prefixFile, basePlugins);
     assert.notEqual(badFlRes.status, 0);
+
+    // Fail-closed: malformed or empty plugin.tsv
+    const badPlugins = makePlugins('plugins-bad', {
+      broken: `${HDR}only_two\tfields\n`,
+    });
+    assert.notEqual(runKeys(lock1, extList, prefixFile, badPlugins).status, 0);
+    const emptyPlugins = makePlugins('plugins-empty', {
+      empty: '',
+    });
+    assert.notEqual(runKeys(lock1, extList, prefixFile, emptyPlugins).status, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
