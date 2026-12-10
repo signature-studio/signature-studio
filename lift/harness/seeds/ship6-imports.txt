@@ -1,5 +1,5 @@
 # Decision 0302 (mt3, PROVISIONAL): the shipping EXTRA_IMPORTS from decision 0302 on = ship5-imports.txt (decision 0230) UNCHANGED and FIRST + dwmti-imports.txt (the one row dwmapi!DwmGetCompositionTimingInfo) LAST, so that the pseudo-VAs
-# of the earlier rows do not move. Made by `cat ship5-imports.txt dwmti-imports.txt > ship6-imports.txt` (checked: ci/test-hybrid.sh). The original files are not edited; a change to one of them has to be repeated here.
+# of the earlier rows do not move. Made by `cat ship5-imports.txt dwmti-imports.txt > ship6-imports.txt` (checked: ci/test-hybrid.sh), then the Issue #1742 rows at its end (the last three rows). The original files are not edited; a change to one of them has to be repeated here.
 # Decision 0230 (ship4, PROVISIONAL): the shipping EXTRA_IMPORTS of SHIP_PRESET=F2xH5 = ship4-imports.txt (decision 0218, 196 rows) UNCHANGED and FIRST + ref1-imports.txt (decision 0229: the 13 msacm32 rows and user32 SendMessageA, 14 rows)
 # LAST, so that the pseudo-VAs of the earlier rows do not move (fe-lift gives a row its pseudo VA by its position). Made by `cat ship4-imports.txt ref1-imports.txt` with this header and a line before each part. 210 rows, no (dll, API) pair twice
 # (checked: ci/test-ship5-imports.sh). The original files are not edited; a change to one of them has to be repeated here.
@@ -300,7 +300,7 @@ msacm32.dll acmStreamMessage ss_imp_acm_StreamMessage
 # wall W7 (user32!SendMessageA: runtime/ss_win.c)
 user32.dll SendMessageA ss_imp_SendMessageA
 # Decision 0302 (mt3, PROVISIONAL): the one import row of dwmapi!DwmGetCompositionTimingInfo (runtime/ss_dwm.c). The engine's QuickFontCache looks the function up with GetProcAddress and, when it is there, takes the DWM branch
-# of its frame-time function (f_1e857b0) instead of the EnumDisplaySettingsW branch (decision 0299). Format of decision 0156: <dll> <API> <runtime function>. Appended LAST (decision 0015: append only; ship6-imports.txt = ship5 + this file).
+# of its frame-time function (f_1e857b0) instead of the EnumDisplaySettingsW branch (decision 0299). Format of decision 0156: <dll> <API> <runtime function>. Appended LAST (decision 0015: append only; ship6-imports.txt = ship5 + this file + the Issue #1742 rows at its end).
 dwmapi.dll DwmGetCompositionTimingInfo ss_imp_DwmGetCompositionTimingInfo
 # Decision 0319 (alpha1, PROVISIONAL): user32!ScrollWindow (runtime/ss_wall_ia2w.c: ScrollWindowEx's older form, on the window model of ss_win_scroll). The engine imports it (like ScrollDC, which is not here). Appended LAST (decision 0015: append only).
 user32.dll ScrollWindow ss_imp_ScrollWindow
@@ -375,3 +375,9 @@ ole32.dll CoMarshalInterThreadInterfaceInStream ss_imp_CoMarshalInterThreadInter
 ole32.dll CoGetInterfaceAndReleaseStream ss_imp_CoGetInterfaceAndReleaseStream
 ole32.dll CreateILockBytesOnHGlobal ss_imp_CreateILockBytesOnHGlobal
 ole32.dll StgCreateDocfileOnILockBytes ss_imp_StgCreateDocfileOnILockBytes
+# Issue #1742 (wrp1, decision 0183): the three rows of the Fruity Wrapper's direct calls that have a wall (the pairs with status row-missing in harness/seeds/wrp1-held-imports.txt),
+# appended LAST (the pseudo VAs of the rows above do not move). The walls: TextOutW in runtime/ss_gdi.c (#1728) and the two job-object walls in runtime/ss_wall_wrp1.c.
+# The 22 direct calls without a wall stay held: a row for one of them would make GetProcAddress answer a stub (not NULL) for every plugin module.
+gdi32.dll TextOutW ss_imp_TextOutW
+kernel32.dll CreateJobObjectW ss_imp_CreateJobObjectW
+kernel32.dll SetInformationJobObject ss_imp_SetInformationJobObject

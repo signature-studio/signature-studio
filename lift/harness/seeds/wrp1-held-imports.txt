@@ -1,0 +1,42 @@
+# Issue #1742: the (dll, API) pairs that the two Fruity Wrapper bodies import (Effects and Generators: the same import directory, 584 pairs, measured by objdump -p on the
+# extracted DLLs with sha256 31f012f6d741a1136ec87087c91b03ca67a15027f9a971c903d0a44f680528ec and 372bbc84e85f427d2419d04d548a9b763b96b85975b056f31d807fe480dba472) and that no wiring table answers.
+# The 3 pairs with a direct call and a wall (row-missing: TextOutW, CreateJobObjectW, SetInformationJobObject) are wired by the last rows of harness/seeds/ship6-imports.txt, so they are not held any more.
+# Format: <dll> <API> <status>, '#' starts a comment. Status: row-missing = a wall exists and no row answers it; direct = a direct call and no wall (the call stops at the import thunk);
+# no-direct-call = no wall and no direct call (a call through a function pointer is not measured). A direct wall is not added for the 22 pairs of status direct: a row for a name without a wall
+# would make GetProcAddress answer a stub (not NULL) for every plugin module, and the stub would stop by name.
+# Method (measured 2026-12-08): objdump -d over the whole image (the disassembly's addresses are the IAT's VA + 0x400000). The rows of the wiring tables and the definitions are checked by
+# lift/crates/ss-build/tests/wrp1_imports.rs. A pair leaves this list when its row is in ship6-imports.txt (or TABLE) and its wall exists.
+# Hook points: inputs/plugin-hooks.tsv has them for both bodies (RVA 0x1b700, 0x39630, 0x39650, confidence 高).
+comdlg32.dll GetOpenFileNameW no-direct-call
+comdlg32.dll GetSaveFileNameW no-direct-call
+gdi32.dll CreateDCW no-direct-call
+gdi32.dll CreateICW no-direct-call
+gdi32.dll EndDoc direct
+gdi32.dll EndPage direct
+gdi32.dll EnumFontsW direct
+gdi32.dll SetAbortProc direct
+gdi32.dll StartDocW direct
+gdi32.dll StartPage direct
+imagehlp.dll ImageDirectoryEntryToData direct
+imagehlp.dll ImageRvaToVa direct
+kernel32.dll AddVectoredExceptionHandler direct
+kernel32.dll EnumCalendarInfoW direct
+kernel32.dll GetCPInfoExW direct
+kernel32.dll RtlUnwind no-direct-call
+shell32.dll SHAppBarMessage direct
+shell32.dll Shell_NotifyIconW direct
+user32.dll DefFrameProcW direct
+user32.dll DefMDIChildProcW no-direct-call
+user32.dll EnableScrollBar no-direct-call
+user32.dll FindWindowExW direct
+user32.dll GetDlgItem direct
+user32.dll GetScrollPos no-direct-call
+user32.dll GetScrollRange no-direct-call
+user32.dll SetScrollPos no-direct-call
+user32.dll SetScrollRange no-direct-call
+user32.dll TranslateMDISysAccel direct
+winspool.drv ClosePrinter direct
+winspool.drv DocumentPropertiesW direct
+winspool.drv EnumPrintersW direct
+winspool.drv GetDefaultPrinterW direct
+winspool.drv OpenPrinterW direct

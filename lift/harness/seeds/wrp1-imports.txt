@@ -1,6 +1,7 @@
 # Decision 0171 (PROVISIONAL), LAYER 1 + LAYER 2 (layer 1 alone: ia1-imports-l1.txt): the import rows that the user operations of the main window reached (fe-lift lift ... --extra-imports THIS FILE; lift/harness/two/gen_two.sh: SS_EXTRA_IMPORTS=THIS FILE).
 # Format of decision 0156: <dll> <API> <runtime function>, '#' starts a comment. Without the option the generated C is the one of the earlier decisions (the rows are not in TABLE).
 # The rows of delay-loaded imports (LogicalToPhysicalPoint ...) matter through the response table (GetProcAddress, ss_resp_table), which is built from the same rows.
+# Issue #1742: the wrp1 section (from its Decision 0183 line on) is not read by a build: the shipping rows of the Fruity Wrapper are in harness/seeds/ship6-imports.txt. lift/crates/ss-build/tests/wrp1_imports.rs checks that each of its rows names a defined runtime function. The shipping list is harness/seeds/ship6-imports.txt (plugins.rs EXTRA_IMPORTS, read by module_row of every plugin module), and it lists the wrp1 rows of the Fruity Wrapper walls (Issue #1742) at its end.
 # wall ia1-W1: the clipboard (runtime/ss_clip.c)
 user32.dll OpenClipboard ss_imp_OpenClipboard
 user32.dll CloseClipboard ss_imp_CloseClipboard

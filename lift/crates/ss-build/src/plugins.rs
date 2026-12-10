@@ -1597,6 +1597,29 @@ mod tests {
     }
 
     #[test]
+    fn the_fruity_wrapper_bodies_are_two_folders_one_per_category() {
+        let mut dlls = parse_plugin(
+            "fruity-wrapper-effects",
+            include_str!("../../../plugins/fruity-wrapper-effects/plugin.tsv"),
+        )
+        .unwrap();
+        dlls.extend(
+            parse_plugin(
+                "fruity-wrapper-generators",
+                include_str!("../../../plugins/fruity-wrapper-generators/plugin.tsv"),
+            )
+            .unwrap(),
+        );
+        assert_eq!(dlls.len(), 2);
+        assert!(dlls.iter().all(|d| d.main));
+        assert_eq!(
+            plugin_db_names(&dlls).unwrap(),
+            [("Effects", "Fruity Wrapper"), ("Generators", "Fruity Wrapper")]
+        );
+        validate(&dlls).unwrap();
+    }
+
+    #[test]
     fn the_filter_row_is_the_installer_file_and_its_entry_is_found_by_setjmp_entries() {
         let d = parse_plugin(
             "fruity-filter",
