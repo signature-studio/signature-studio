@@ -3741,3 +3741,268 @@ fn gdi_alphablend_reports_the_written_rectangle_to_the_compositor() {
 fn gdi_alphablend_failures_and_stops_by_name() {
     run_alphablend_suite("stops");
 }
+
+/// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
+/// maps two PE images at fixed addresses (native: guest address = host address), Serum 2's base 0x8000000 and a second
+/// base 0x9000000 that the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
+/// IAT pseudo-VAs, ordinal table and address range.
+const C_WRP1_VST3_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define SERUM_BASE UINT64_C(0x8000000)
+#define OTHER_BASE UINT64_C(0x9000000)
+#define UNREGISTERED_BASE UINT64_C(0xa000000)
+#define IMAGE_SIZE 0x4000u
+
+typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
+
+/* the answers of the runtime that the glue needs (the test links harness/two/wrp1_vst3.c alone) */
+uint64_t R[16];
+uint8_t ss_teb[4096];
+uint64_t ss_tls_values[64];
+static uint64_t thread_slots[64];
+static uint64_t next_tls_index;
+void ss_imp_TlsAlloc(void) { R[0] = next_tls_index++; }
+uint64_t *ss_thread_tls_values(void) { return thread_slots; }
+unsigned ss_thread_current(void) { return 0; }
+void __real_ss_imp_LockResource(void) { R[0] = 0; }
+void __real_ss_imp_FormatMessageW(void) { R[0] = 0; }
+
+const struct { const char *dll; const char *name; uint64_t va; void (*fn)(void); } ss_resp_table[] = { { "kernel32.dll", "Foo", 0x7000, 0 } };
+const uint64_t ss_resp_count = 1;
+
+/* Serum 2's ordinal rows (the generated table of the engine) */
+const wrp1_ord_row wrp1_ord_table[] = { { "kernel32.dll", 7, 0x6007 }, { "comctl.dll", 3, 0x6103 } };
+const unsigned wrp1_ord_count = 2;
+
+static struct { uint64_t va, rcx, rdx; } calls[16];
+static int ncalls;
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)r8; (void)r9;
+    CHECK(ncalls < 16);
+    calls[ncalls].va = va; calls[ncalls].rcx = rcx; calls[ncalls].rdx = rdx;
+    ncalls++;
+    return 0;
+}
+
+void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *nord);
+void wrp1_after_image_load(uint64_t base, uint64_t size);
+void ss_realmod_pre_attach(uint64_t base, int idx);
+void ss_realmod_pre_thread(uint32_t reason);
+int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);
+int wrp1_vst3_virtualprotect(void);
+void __wrap_ss_imp_LockResource(void);
+
+static void put(uint8_t *p, uint64_t v, unsigned n) { memcpy(p, &v, n); }
+static uint64_t rd(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
+static uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+
+/* A PE32+ image mapped at base. One code section at RVA 0x1000 holds the import directory (KERNEL32.dll: "Foo" by name and
+ * ordinal 7; COMCTL.dll: ordinal 3), and the TLS directory: a 16-byte template filled with fill, the index slot at 0x1240 and
+ * one callback at cb_va. */
+static void build_image(uint64_t base, uint8_t fill, uint64_t cb_va)
+{
+    void *p = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint8_t *m = (uint8_t *)(uintptr_t)base;
+    uint32_t lfa = 0x80, dd = 0x80 + 24 + 112, sec = 0x80 + 24 + 0xf0;
+    if (p != (void *)(uintptr_t)base) { fprintf(stderr, "mmap at %#llx failed\n", (unsigned long long)base); exit(1); }
+    memcpy(m + 0x3c, &lfa, 4);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m + lfa + 6, 1, 2);
+    put(m + lfa + 20, 0xf0, 2);
+    put(m + lfa + 24, 0x20b, 2);
+    put(m + dd + 8, 0x1000, 4); put(m + dd + 12, 0x3c, 4);
+    put(m + dd + 72, 0x1200, 4); put(m + dd + 76, 0x28, 4);
+    memcpy(m + sec, ".text\0\0\0", 8);
+    put(m + sec + 8, 0x1000, 4); put(m + sec + 12, 0x1000, 4); put(m + sec + 36, 0x60000020u, 4);
+
+    put(m + 0x1000, 0x1100, 4); put(m + 0x1000 + 12, 0x1040, 4); put(m + 0x1000 + 16, 0x1140, 4);
+    put(m + 0x1014, 0x1120, 4); put(m + 0x1014 + 12, 0x1060, 4); put(m + 0x1014 + 16, 0x1160, 4);
+    memcpy(m + 0x1040, "KERNEL32.dll", 13);
+    memcpy(m + 0x1060, "COMCTL.dll", 11);
+    put(m + 0x1100, 0x1180, 8); put(m + 0x1108, UINT64_C(0x8000000000000007), 8);
+    put(m + 0x1120, UINT64_C(0x8000000000000003), 8);
+    put(m + 0x1140, 0x1180, 8); put(m + 0x1148, UINT64_C(0x8000000000000007), 8);
+    put(m + 0x1160, UINT64_C(0x8000000000000003), 8);
+    memcpy(m + 0x1182, "Foo", 4);
+
+    put(m + 0x1200, base + 0x1300, 8); put(m + 0x1208, base + 0x1310, 8);
+    put(m + 0x1210, base + 0x1240, 8); put(m + 0x1218, base + 0x1250, 8);
+    put(m + 0x1220, 0x20, 4);
+    memset(m + 0x1300, fill, 16);
+    put(m + 0x1250, cb_va, 8);
+}
+
+static void suite_glue(void)
+{
+    static const wrp1_ord_row ord2[] = { { "comctl.dll", 3, 0x6203 } };
+    static const unsigned nord2 = 1;
+    uint64_t idx1, idx2;
+
+    wrp1_after_image_load(UNREGISTERED_BASE, IMAGE_SIZE);
+    ss_realmod_pre_attach(UNREGISTERED_BASE, 2);
+    CHECK(ncalls == 0);
+
+    wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
+    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
+    build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
+    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
+    wrp1_after_image_load(OTHER_BASE, IMAGE_SIZE);
+
+    CHECK(rd(SERUM_BASE + 0x1140) == 0x7000);
+    CHECK(rd(SERUM_BASE + 0x1148) == 0x6007);
+    CHECK(rd(SERUM_BASE + 0x1160) == 0x6103);
+    CHECK(rd(OTHER_BASE + 0x1140) == 0x7000);
+    CHECK(rd(OTHER_BASE + 0x1148) == UINT64_C(0x8000000000000007));
+    CHECK(rd(OTHER_BASE + 0x1160) == 0x6203);
+
+    idx1 = rd32(SERUM_BASE + 0x1240);
+    idx2 = rd32(OTHER_BASE + 0x1240);
+    CHECK(idx1 != idx2);
+    CHECK(ss_tls_values[idx1] != 0 && ss_tls_values[idx2] != 0 && ss_tls_values[idx1] != ss_tls_values[idx2]);
+    CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx1])[15] == 0x11);
+    CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx2])[15] == 0x22);
+
+    ss_realmod_pre_attach(SERUM_BASE, 0);
+    ss_realmod_pre_attach(OTHER_BASE, 1);
+    ss_realmod_pre_attach(UNREGISTERED_BASE, 2);
+    CHECK(ncalls == 2);
+    CHECK(calls[0].va == SERUM_BASE + 0x1400 && calls[0].rcx == SERUM_BASE && calls[0].rdx == 1);
+    CHECK(calls[1].va == OTHER_BASE + 0x1400 && calls[1].rcx == OTHER_BASE && calls[1].rdx == 1);
+
+    ss_realmod_pre_thread(2);
+    CHECK(thread_slots[idx1] != 0 && thread_slots[idx2] != 0 && thread_slots[idx1] != thread_slots[idx2]);
+    CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx1])[15] == 0x11);
+    CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx2])[15] == 0x22);
+    CHECK(ncalls == 4);
+    CHECK(calls[2].va == SERUM_BASE + 0x1400 && calls[2].rcx == SERUM_BASE && calls[2].rdx == 2);
+    CHECK(calls[3].va == OTHER_BASE + 0x1400 && calls[3].rcx == OTHER_BASE && calls[3].rdx == 2);
+
+    ss_realmod_pre_thread(3);
+    CHECK(ncalls == 6);
+    CHECK(calls[4].va == SERUM_BASE + 0x1400 && calls[4].rcx == SERUM_BASE && calls[4].rdx == 3);
+    CHECK(calls[5].va == OTHER_BASE + 0x1400 && calls[5].rcx == OTHER_BASE && calls[5].rdx == 3);
+}
+
+static void suite_range(void)
+{
+    static const wrp1_ord_row ord2[] = { { "comctl.dll", 3, 0x6203 } };
+    static const unsigned nord2 = 1;
+    uint64_t b = 0, s = 0;
+    uint32_t old = 0;
+
+    wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
+    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
+    build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
+    CHECK(wrp1_vst3_range(SERUM_BASE + 0x10, &b, &s) == 0);
+    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
+    wrp1_after_image_load(OTHER_BASE, IMAGE_SIZE);
+
+    CHECK(wrp1_vst3_range(SERUM_BASE + 0x10, &b, &s) == 1 && b == SERUM_BASE && s == IMAGE_SIZE);
+    CHECK(wrp1_vst3_range(OTHER_BASE + IMAGE_SIZE - 1, &b, &s) == 1 && b == OTHER_BASE && s == IMAGE_SIZE);
+    CHECK(wrp1_vst3_range(OTHER_BASE + IMAGE_SIZE, &b, &s) == 0);
+    CHECK(wrp1_vst3_range(0x7000000, &b, &s) == 0);
+    CHECK(wrp1_vst3_range(UNREGISTERED_BASE + 0x10, &b, &s) == 0);
+
+    R[1] = OTHER_BASE + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
+    CHECK(wrp1_vst3_virtualprotect() == 1);
+    CHECK(R[0] == 1 && old == 0x20);
+
+    R[1] = SERUM_BASE + IMAGE_SIZE - 0x80; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
+    CHECK(wrp1_vst3_virtualprotect() == 0);
+
+    R[1] = OTHER_BASE + 0x2000;
+    __wrap_ss_imp_LockResource();
+    CHECK(R[0] == OTHER_BASE + 0x2000);
+    R[1] = UNREGISTERED_BASE + 0x10;
+    __wrap_ss_imp_LockResource();
+    CHECK(R[0] == 0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "glue") == 0) suite_glue();
+    else if (strcmp(suite, "range") == 0) suite_range();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_wrp1_vst3_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let harness_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two");
+    let base = env::temp_dir().join(format!("ss_wrp1_vst3_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_WRP1_VST3_HARNESS).expect("write C VST3 glue harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(harness_dir.join("wrp1_vst3.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the VST3 glue test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled VST3 glue test");
+
+    assert!(
+        run.status.success(),
+        "VST3 glue `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn wrp1_vst3_glue_serves_each_registered_base_with_its_own_tls_and_imports() {
+    run_wrp1_vst3_suite("glue");
+}
+
+#[test]
+fn wrp1_vst3_range_and_protect_answer_per_registered_module() {
+    run_wrp1_vst3_suite("range");
+}

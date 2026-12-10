@@ -142,7 +142,7 @@ void ss_imp_FreeLibraryAndExitThread(void)
 }
 
 /* ---- ported from harness/vst3a/vst_env3a.c (decision 0165) ---- */
-int wrp1_vst3_range(uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
+int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
 
 /* S-vst3a-srw-try: TryAcquireSRWLockExclusive must answer FALSE for a held lock (Learn); the runtime stops by name when a held lock is acquired. The four Acquire/Release functions are wrapped to keep a copy of
  * "address -> mode, count"; TryAcquire answers 0 when the copy says held, otherwise it takes the lock through the runtime and answers 1. */
@@ -234,10 +234,9 @@ void __wrap_ss_imp_GetModuleHandleExW(void)
 {
     uint32_t flags = (uint32_t)R[1];
     uint64_t name = R[2], ph = R[8], b, s;
-    int have = wrp1_vst3_range(&b, &s);
     if (!ph) { ss_set_last_error(87); R[0] = 0; return; }
     if (flags & 4u) {
-        if (have && name >= b && name < b + s) { ss_st(ph, 8, b); R[0] = 1; return; }
+        if (wrp1_vst3_range(name, &b, &s)) { ss_st(ph, 8, b); R[0] = 1; return; }
         ss_st(ph, 8, 0);
         ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
         R[0] = 0;
