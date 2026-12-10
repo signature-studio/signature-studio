@@ -142,7 +142,7 @@ void ss_realmod_map_image(const char *api, int idx) {
     }
     if (fruity_add_image) fruity_add_image(rimg.base, rimg.size);
     ss_vmap_register_image(rimg.base); /* decision 0123 */
-    if (wrp1_after_image_load) wrp1_after_image_load(rimg.base, rimg.size); /* decision 0183 (harness/two/wrp1_vst3.c; for a module that is not at WRP1_VST3_BASE it does nothing) */
+    if (wrp1_after_image_load) wrp1_after_image_load(rimg.base, rimg.size); /* decision 0183 (harness/two/wrp1_vst3.c; a module that has no row in its table does nothing) */
 }
 
 int main(int argc, char **argv) {
