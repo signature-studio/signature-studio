@@ -83,6 +83,10 @@ int ss_vmap_is_handle(uint64_t h);
 int ss_vmap_dup_handle(uint64_t h, uint64_t *out);
 int ss_vmap_close_handle(uint64_t h);
 
+/* For ss_imagehlp.c (ImageNtHeader, Issue #1830): 1 and the view's length in *len when `base` is exactly the base of a live
+ * view; 0 otherwise. An address inside a view is not its base. */
+int ss_vmap_view_at_base(uint64_t base, uint64_t *len);
+
 /* Live file mapping handles, live views, and live mapping objects (for tests and tools). */
 uint64_t ss_vmap_handle_count(void);
 uint64_t ss_vmap_view_count(void);
