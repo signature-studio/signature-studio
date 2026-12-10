@@ -2,7 +2,7 @@
 // The engine is linked with -sFILESYSTEM=0 (no file system in the Emscripten glue); the page answers the libc system calls itself, from the bytes of the packs. Nothing is copied
 // into a file system first: a read copies from the pack straight into the engine's memory (the PE sections of the DLLs are read with pread into their image addresses).
 //
-// ByteSource: where the bytes of a pack are (MemorySource = a Uint8Array the page holds). HostFiles: the table of paths -> (source, offset, size) and the system calls over it.
+// ByteSource: where the bytes of a pack are (MemorySource = a Uint8Array held in memory; OpfsSyncSource = a stored copy in the OPFS, read by the Worker through a sync access handle in parts). HostFiles: the table of paths -> (source, offset, size) and the system calls over it.
 //
 // The system calls are the ones of Emscripten's wasm32 musl (library_syscall.js / library_wasi.js of emsdk 6.0.12 with -sFILESYSTEM=0 are stubs; this file replaces them in the imports object that
 // instantiateWasm is given): __syscall_openat, __syscall_stat64, __syscall_lstat64, __syscall_newfstatat, __syscall_fstat64, fd_read, fd_pread, fd_seek, fd_close. The files are read-only packs:
@@ -12,6 +12,7 @@
 // The system-call ABI is that of the Emscripten that linked the glue: SUPPORTED_EMSCRIPTEN lists the versions this file was written and tested for (the manifest names the one that linked the bundle),
 // and unsupportedImports() lists what the engine wasm imports from the system-call layer that this file neither handles nor knows to be harmless.
 
+import type { PackLocation } from '../bundle/loader.ts';
 import type { PackFormat } from '../bundle/pack.ts';
 import { isRelativePackPath } from '../bundle/schema.ts';
 
@@ -41,6 +42,96 @@ export class MemorySource implements ByteSource {
     const n = Math.min(dst.length, this.bytes.length - at);
     dst.set(this.bytes.subarray(at, at + n));
     return n;
+  }
+}
+
+/** the part of a FileSystemSyncAccessHandle that is used (the Worker's synchronous access to a file of the page's OPFS) */
+export interface SyncFile {
+  getSize(): number;
+  read(buf: Uint8Array, o: { at: number }): number;
+  close(): void;
+}
+
+/** the most bytes one read of a sync access handle copies: the handle refuses a view of shared memory, so every read goes through this scratch buffer (not shared) */
+export const OPFS_SCRATCH_BYTES = 256 * 1024;
+/** a read that answers 0 bytes inside the file is asked again this many times (a short answer is not the end of the file) */
+const SHORT_READ_TRIES = 3;
+
+/** a pack in the page's OPFS, read by the Worker through a synchronous access handle: the bytes go from the file into `dst` (the engine's memory) in parts of OPFS_SCRATCH_BYTES, never all at once in the heap */
+export class OpfsSyncSource implements ByteSource {
+  private handle: SyncFile | null;
+  private readonly length: number;
+  private readonly scratch = new Uint8Array(OPFS_SCRATCH_BYTES);
+  constructor(handle: SyncFile) {
+    this.handle = handle;
+    this.length = handle.getSize();
+  }
+  get size(): number {
+    return this.length;
+  }
+  readInto(dst: Uint8Array, at: number): number {
+    const h = this.handle;
+    if (!h || at >= this.length) return 0;
+    let done = 0,
+      short = 0;
+    while (done < dst.length && at + done < this.length) {
+      const want = Math.min(dst.length - done, this.length - at - done, this.scratch.length);
+      const n = h.read(this.scratch.subarray(0, want), { at: at + done });
+      if (n <= 0) {
+        // a short answer is asked again; a handle that keeps giving nothing inside the file is an error (readv answers EIO), not a short read
+        if (++short > SHORT_READ_TRIES)
+          throw new Error(`the stored pack gives no bytes at ${at + done} (of ${this.length})`);
+        continue;
+      }
+      short = 0;
+      dst.set(this.scratch.subarray(0, n), done);
+      done += n;
+    }
+    return done;
+  }
+  /** gives the access handle back (the file can be removed or opened by another page); a later read returns 0 bytes */
+  close(): void {
+    const h = this.handle;
+    this.handle = null;
+    h?.close();
+  }
+}
+
+interface OpfsDir {
+  getDirectoryHandle(name: string): Promise<OpfsDir>;
+  getFileHandle(name: string): Promise<{ createSyncAccessHandle(): Promise<SyncFile> }>;
+}
+const OPEN_TRIES = 50,
+  OPEN_WAIT_MS = 100;
+
+/** opens the stored copy of a pack (assetstore.ts: its directory under the origin's OPFS root and its file name) for the Worker. The handle is asked again while an earlier page still holds the file (as regstore.ts does). */
+export async function openStoredPack(loc: {
+  dir: readonly string[];
+  name: string;
+  size: number;
+}): Promise<OpfsSyncSource> {
+  const storage = (
+    globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined
+  )?.storage;
+  if (!storage?.getDirectory) throw new Error('OPFS persistent storage is required to read a stored pack');
+  let dir = (await storage.getDirectory()) as OpfsDir;
+  for (const part of loc.dir) dir = await dir.getDirectoryHandle(part);
+  const fh = await dir.getFileHandle(loc.name);
+  for (let tries = 0; ; tries++) {
+    let h: SyncFile;
+    try {
+      h = await fh.createSyncAccessHandle();
+    } catch (e) {
+      // only the lock of an earlier page is waited for; any other failure is the file's (the page then discards the copy)
+      if ((e as { name?: string } | null)?.name !== 'NoModificationAllowedError' || tries >= OPEN_TRIES) throw e;
+      await new Promise((r) => setTimeout(r, OPEN_WAIT_MS));
+      continue;
+    }
+    if (h.getSize() !== loc.size) {
+      h.close();
+      throw new Error(`the stored pack ${loc.name} has ${h.getSize()} bytes, the manifest says ${loc.size}`);
+    }
+    return new OpfsSyncSource(h);
   }
 }
 
@@ -224,6 +315,16 @@ export class HostFiles {
    */
   addPersistent(path: string, source: ByteSource): void {
     this.add(path, source, 0, source.size, true);
+  }
+
+  /**
+   * Issue #1816: the files that read `prev` read `next` from now on (a stored copy of the same bytes: the offsets are the same), and `prev` is closed so that its bytes can be freed.
+   */
+  replaceSource(prev: ByteSource, next: ByteSource): void {
+    if (next.size !== prev.size)
+      throw new Error(`the replacement has ${next.size} bytes, the source it replaces has ${prev.size}`);
+    for (const f of this.files.values()) if (f.source === prev) f.source = next;
+    prev.close?.();
   }
 
   /** the message of the last read a source could not answer (for the page to show), or null */
@@ -602,4 +703,15 @@ export function hostPackFromSource(source: ByteSource): HostPack {
 
 export function hostPackFromBytes(bytes: Uint8Array): HostPack {
   return hostPackFromSource(new MemorySource(bytes));
+}
+
+/** the engine's pack where the page put it (loader.ts PackLocation): a stored copy is read from the OPFS, bytes that were not stored are held in memory. Only the index is read here. */
+export async function hostPackOf(loc: PackLocation): Promise<HostPack> {
+  const source = loc.kind === 'memory' ? new MemorySource(loc.bytes) : await openStoredPack(loc);
+  try {
+    return hostPackFromSource(source);
+  } catch (e) {
+    source.close?.();
+    throw e;
+  }
 }

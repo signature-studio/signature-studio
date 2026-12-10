@@ -52,8 +52,10 @@ interface StateDir {
 }
 
 export interface RegState {
-  /** the records the engine replays before the guest runs (HKCU registry + real OPFS C:\ tree excluding /ss) */
+  /** the records the engine replays before the guest runs (HKCU registry + real OPFS C:\ tree excluding /ss); empty after releaseSaved() */
   readonly saved: Uint8Array;
+  /** Issue #1816: the start-up replay is over: the saved records are let go (the journal and the file are not touched: put, flush, discard and close work as before) */
+  releaseSaved(): void;
   /** the bytes of /ss/state/hkcu.log now */
   readonly bytes: number;
   /** one change: HKCU ops (1..4) write synchronously to hkcu.log (false = not kept); C:\ file/dir ops (5..7) validate synchronously (false = malformed/outside C:\) and enqueue onto the OPFS write queue (await flush() for completion) */
@@ -324,7 +326,7 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
   } catch (e) {
     log('warn', `OPFS profile directory setup failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
-  const saved = profileRecords.length > 0 ? concatBytes([regImg, ...profileRecords]) : regImg;
+  let saved = profileRecords.length > 0 ? concatBytes([regImg, ...profileRecords]) : regImg;
 
   let broken = false,
     warned = false;
@@ -337,7 +339,12 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     return false;
   };
   return {
-    saved,
+    get saved() {
+      return saved;
+    },
+    releaseSaved(): void {
+      saved = new Uint8Array(0);
+    },
     get bytes() {
       return bytes;
     },

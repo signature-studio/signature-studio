@@ -1,5 +1,6 @@
 // Page side of the engine Worker: spawns it and the render Worker (C-2), sends the loaded bundle, hands the engine the input ring and the link to the render Worker, and hands the render Worker the one desktop canvas (decision 0223).
 import type { Manifest } from '../bundle/manifest.ts';
+import type { StoredPackLocation } from '../bundle/loader.ts';
 import { IN, type RawInput } from '../input/events.ts';
 import { browserWorkerDiagHost, diagnoseWorkerStart, isPlainWorkerStartEvent } from './worker-diag.ts';
 import { parseRequest, type FileDlgAnswer, type FileDlgRequest } from './filedlg.ts';
@@ -131,6 +132,10 @@ export class EngineClient {
   setHz(hz: number): void {
     this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker);
   }
+  /** Issue #1816: a pack the engine started from as bytes is stored now; the engine reads the stored copy from here on */
+  packStored(which: 'seed' | 'dll', location: StoredPackLocation): void {
+    this.worker?.postMessage({ cmd: 'pack-stored', which, location } satisfies ToWorker);
+  }
   /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas */
   deskGlPixels(): Promise<{ width: number; height: number; data: ArrayBuffer }> {
     return new Promise((res, rej) => {
@@ -186,9 +191,9 @@ export class EngineClient {
     const ready = new Promise<void>((res) => {
       this.readyResolve = res;
     });
-    const transfer: Transferable[] = [assets.seed, assets.dll]
-      .filter((b): b is Uint8Array => b != null)
-      .map((b) => b.buffer as ArrayBuffer);
+    const transfer: Transferable[] = [assets.seed, assets.dll].flatMap((p) =>
+      p.kind === 'memory' ? [p.bytes.buffer as ArrayBuffer] : [],
+    );
     const off = this.events.deskCanvas().transferControlToOffscreen();
     const sab = newRingBuffer();
     this.ring = new RingWriter(sab);

@@ -227,17 +227,43 @@ describe('the stored copy (decision 0220)', () => {
 });
 
 describe('packs and the other checks of the new path', () => {
-  it('loadPack: the pack is parsed on both loads, the second from the verified stored copy', async () => {
+  it('loadPack: the first load hands over the verified bytes at once and resolves its stored copy when the commit is done; the second checks that copy (read through, not kept) and hands over its location', async () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
     const r = { ...ref(`${base}/d/pack.sspack`, pack), format: 'sspack1' as const };
     const t = traces();
     const p1 = await loadPack(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
-    expect([...p1.files.keys()]).toEqual(['a/one.bin', 'b/two.bin']);
-    await settle(store, r, root);
+    const stored = { kind: 'stored', dir: ['ss', 'cache', 'assets'], name: `${r.sha256}.sspack`, size: pack.length };
+    expect(p1.location.kind).toBe('memory');
+    expect(await p1.stored).toEqual(stored);
+    expect(last(t.list).store).toBe('stored');
     expect(last(t.list).parseMs).toBeGreaterThanOrEqual(0);
-    const p2 = await loadPack(r, 'DLL pack', { baseUrl: base, store });
-    expect(p2.files.size).toBe(2);
+    const p2 = await loadPack(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
+    expect(p2.location).toEqual(stored);
+    expect(last(t.list)).toMatchObject({ origin: 'storage-cache', store: 'hit', hashMs: 0 });
+  });
+  it('a stored pack that cannot be read is a miss, as for the other assets: it is discarded, the bytes come from the network, and the copy is stored again', async () => {
+    hits = {};
+    const root = new FakeDir();
+    const store = AssetStore.open(fakeEnv(root))!;
+    const r = { ...ref(`${base}/d/pack.sspack`, pack), format: 'sspack1' as const };
+    await (
+      await loadPack(r, 'DLL pack', { baseUrl: base, store })
+    ).stored;
+    root.at(PATH + entryName(r))!.unreadable = true;
+    const t = traces();
+    const p = await loadPack(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
+    expect(hits['/d/pack.sspack']).toBe(2);
+    expect(p.location.kind).toBe('memory');
+    expect(t.list[0]).toMatchObject({ origin: 'network', fail: 'verify' });
+    expect(await p.stored).toEqual({
+      kind: 'stored',
+      dir: ['ss', 'cache', 'assets'],
+      name: `${r.sha256}.sspack`,
+      size: pack.length,
+    });
+    expect(root.at(PATH + entryName(r))!.unreadable).toBe(false);
+    expect(Buffer.from(root.at(PATH + entryName(r))!.data).equals(pack)).toBe(true);
   });
   it('the new path rejects bytes that do not match the manifest, with or without a store: SHA-256 (WebCrypto), too many bytes, too few bytes', async () => {
     const good = ref(`${base}/d/big.sspack`, big);
@@ -270,7 +296,7 @@ describe('packs and the other checks of the new path', () => {
     routes['/d/badmember.sspack'] = bad;
     const r = { ...ref(`${base}/d/badmember.sspack`, bad), format: 'sspack1' as const };
     const ok = await loadPack(r, 'seed pack', { baseUrl: base });
-    expect(ok.files.size).toBe(2);
+    expect(ok.location.kind).toBe('memory');
     const e = await loadPack({ ...r, sha256: '3'.repeat(64) }, 'seed pack', { baseUrl: base }).then(
       () => null,
       (x: unknown) => x,

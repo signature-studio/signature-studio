@@ -6,7 +6,7 @@
 // Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'ss-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
 // Persistent storage is required and gated before boot (engine/persist-check.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
 
-import type { AssetCache, AssetWriter } from './loader.ts';
+import type { AssetCache, AssetWriter, StoredFile } from './loader.ts';
 import type { AssetRef } from './manifest.ts';
 
 export const STORE_PATH: readonly string[] = ['ss', 'cache', 'assets'];
@@ -41,7 +41,7 @@ export interface StoreDirectory {
   entries(): AsyncIterable<[string, { kind: 'file' | 'directory' }]>;
 }
 export interface StoreFile {
-  getFile(): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> }>;
+  getFile(): Promise<StoredFile>;
   createWritable(options?: {
     keepExistingData?: boolean;
   }): Promise<{ write(data: Uint8Array): Promise<void>; close(): Promise<void>; abort(): Promise<void> }>;
@@ -120,7 +120,7 @@ export class AssetStore implements AssetCache {
     return this.dir;
   }
 
-  async get(ref: AssetRef): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> } | null> {
+  async get(ref: AssetRef): Promise<StoredFile | null> {
     const d = await this.directory();
     let fh: StoreFile;
     try {
@@ -133,6 +133,10 @@ export class AssetStore implements AssetCache {
     if (f.size !== ref.size) return null;
     this.hold(ref.sha256);
     return f;
+  }
+
+  locate(ref: AssetRef): { dir: readonly string[]; name: string } {
+    return { dir: STORE_PATH, name: entryName(ref) };
   }
 
   async begin(ref: AssetRef): Promise<AssetWriter | null> {

@@ -1473,7 +1473,14 @@ async function boot(): Promise<void> {
     setState('loaded', 'starting engine');
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
-    await client.init(manifest, { module, seed: seed.bytes, dll: dll.bytes, lazy: lazyShared });
+    await client.init(manifest, { module, seed: seed.location, dll: dll.location, lazy: lazyShared });
+    // Issue #1816: the packs started as bytes; once each one is stored, the engine reads the stored copy and the bytes are let go
+    void seed.stored?.then((loc) => {
+      if (loc) client.packStored('seed', loc);
+    });
+    void dll.stored?.then((loc) => {
+      if (loc) client.packStored('dll', loc);
+    });
     stamp('worker_ready');
     setState('running', 'engine starting');
     stamp('engine_start');

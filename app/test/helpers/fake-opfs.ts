@@ -17,9 +17,31 @@ class FakeFile implements StoreFile {
   writeCalls = 0;
   /** each write waits this long BEFORE it reads the caller's bytes (a real writable reads them when its queue gets to the chunk, not when write() is called) */
   writeDelayMs = 0;
+  /** reading the file fails (a damaged entry): the first part is answered, then the read errors */
+  unreadable = false;
   async getFile() {
     const d = this.data;
-    return { size: d.length, arrayBuffer: async () => d.slice().buffer as ArrayBuffer };
+    const bad = this.unreadable;
+    const fail = (): never => {
+      throw new DomErr('NotReadableError');
+    };
+    return {
+      size: d.length,
+      arrayBuffer: async () => (bad ? fail() : (d.slice().buffer as ArrayBuffer)),
+      stream: () =>
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            const half = Math.max(1, d.length >> 1);
+            if (bad) {
+              c.enqueue(d.slice(0, half));
+              c.error(new DomErr('NotReadableError'));
+              return;
+            }
+            c.enqueue(d.slice());
+            c.close();
+          },
+        }),
+    };
   }
   async createWritable() {
     const parts: Uint8Array[] = [];

@@ -134,6 +134,8 @@ export interface WasmRuntimeOptions {
   inputPoll?: (ptr: number, max: number) => number;
   inputDone?: (ptr: number, n: number) => void;
   regSaved?: () => Uint8Array | null;
+  /** Issue #1816: called once the guest has its copy of the saved records (ss_js_reg_saved's second call) */
+  regSavedCopied?: () => void;
   regPut?: (record: Uint8Array) => void;
   fileDlg?: (id: number, request: unknown) => void;
   fileDlgProgress?: (id: number, done: number, total: number) => void;
@@ -1002,7 +1004,10 @@ export class WasmRuntime {
         if (!d) return 0;
         const p = buf >>> 0;
         const c = cap >>> 0;
-        if (p !== 0 && c >= d.length) this.views().u8.set(d, p);
+        if (p !== 0 && c >= d.length) {
+          this.views().u8.set(d, p);
+          this.opts.regSavedCopied?.();
+        }
         return d.length;
       },
       ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {

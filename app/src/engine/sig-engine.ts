@@ -11,6 +11,7 @@ import { type AppView, readAppView } from './appview.ts';
 import { type CursorPictureRead, readCursorPicture } from './cursor-picture.ts';
 import type { DeskApi } from './desk.ts';
 import {
+  type ByteSource,
   HostFiles,
   type HostFileStats,
   type HostPack,
@@ -52,6 +53,8 @@ export interface EngineHost {
   deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): Uint8Array | null;
+  /** Issue #1816: the saved records have been replayed (the guest has its copy, or the engine reached its first idle): the page lets them go */
+  regSavedDone?(): void;
   regPut?(record: Uint8Array): void;
   /** M3-B: wake the idle Worker #1 when a dedicated OS Web Worker signals an event, posts a message, or exits */
   onOsWake?(): void;
@@ -120,6 +123,7 @@ export class SigEngine {
           host.mark('idle', { n, now, next, hostFiles: { ...hostFiles.stats } });
           hostFiles.release();
           host.mark('host_files_released', { ...hostFiles.stats });
+          host.regSavedDone?.(); // the start-up replay is over whether or not the guest asked for the saved records
         }
         host.idle(n, now, next);
       },
@@ -130,6 +134,7 @@ export class SigEngine {
       ...(host.inputPoll ? { inputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0 } : {}),
       ...(host.inputDone ? { inputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),
       ...(host.regSaved ? { regSaved: () => host.regSaved?.() ?? null } : {}),
+      ...(host.regSavedDone ? { regSavedCopied: () => host.regSavedDone?.() } : {}),
       ...(host.regPut ? { regPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request) } : {}),
       ...(host.fileDlgProgress
@@ -402,6 +407,19 @@ export class SigEngine {
   }
   get idleStartedAt(): number | null {
     return this.idleSince;
+  }
+
+  /** Issue #1816: the pack `which` is read from `next` (a stored copy of the same bytes) from now on. The files already mounted from the old source are switched over, and the mount at the engine's start takes the new source;
+   * the old source is closed, so its bytes can be freed whichever of the two comes first. */
+  replacePackSource(which: 'seed' | 'dll', next: ByteSource): void {
+    const pack = this.assets[which];
+    try {
+      this.hostFiles.replaceSource(pack.source, next);
+    } catch (e) {
+      next.close?.(); // refused (another size): the copy's access handle is given back, the pack stays as it was
+      throw e;
+    }
+    pack.source = next;
   }
 
   /** resumes an idle engine: < 0 ends the session, 0 = input was queued (or only the clock moved), > 0 = move the virtual clock to that many ticks (decision 0136) */
