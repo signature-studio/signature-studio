@@ -1270,6 +1270,16 @@ pub fn seed_table(fixed: &str, dlls: &[Dll], data: &[Data]) -> String {
     seed
 }
 
+/// The arguments of the seed pack (seed.args): the fixed ones, then `--lazy` and the seed file of each DLL (not of an .exe). The file is read
+/// one argument per line (Issue #1841), so a seed file whose folders have a space (`FL Studio Mobile\Installed`) is one argument.
+pub fn seed_args(fixed: &str, dlls: &[Dll]) -> String {
+    let mut args = fixed.to_string();
+    for d in dlls.iter().filter(|d| !d.is_exe()) {
+        args.push_str(&format!("--lazy\n{}\n", d.seed_file()));
+    }
+    args
+}
+
 fn write(path: &str, text: &str) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("{path}: {e}"))
 }
@@ -1309,17 +1319,16 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     let data = read_data(&dlls)?;
     fs::create_dir_all(OUT_DIR).map_err(|e| format!("{OUT_DIR}: {e}"))?;
     let mut extract = read_text(FIXED_EXTRACT)?;
-    let mut seed_args = read_text(FIXED_SEED_ARGS)?;
     for d in &dlls {
         extract.push_str(&format!("{}\n", extract_row(d)));
-        if !d.is_exe() {
-            seed_args.push_str(&format!("--lazy\n{}\n", d.seed_file()));
-        }
     }
     write(&format!("{OUT_DIR}/extract-dlls.tsv"), &extract)?;
     let seed = seed_table(&read_text(FIXED_SEED)?, &dlls, &data);
     write(&format!("{OUT_DIR}/vfs-seed-extract.tsv"), &seed)?;
-    write(&format!("{OUT_DIR}/seed.args"), &seed_args)?;
+    write(
+        &format!("{OUT_DIR}/seed.args"),
+        &seed_args(&read_text(FIXED_SEED_ARGS)?, &dlls),
+    )?;
     if !with_base {
         return Ok(());
     }
