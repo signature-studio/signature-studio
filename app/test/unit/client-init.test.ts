@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { EngineClient } from '../../src/engine/client.ts';
+import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { ToRender, ToWorker } from '../../src/engine/protocol.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 
@@ -34,6 +35,8 @@ const assets = {
   module: {} as WebAssembly.Module,
   seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
   dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+  lazy: [],
+  lazyShared: makeLazyShared(0),
 };
 const events = { log: () => undefined, exit: () => undefined, error: () => undefined };
 const canvasOf = (transfer: () => unknown = () => ({})) => ({

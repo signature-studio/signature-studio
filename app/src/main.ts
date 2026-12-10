@@ -12,9 +12,12 @@ import {
   loadPack,
   loadWasm,
   LoadError,
+  type LazyLoadOptions,
   type LoadedPack,
   type Progress,
+  type StoredFile,
 } from './bundle/loader.ts';
+import { hashLazyStoredCopy } from './bundle/lazy-cache-hash.ts';
 import { sha256Hex } from './bundle/sha256.ts';
 import type { EngineOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, type ExitInfo } from './engine/client.ts';
@@ -85,7 +88,7 @@ import type { FileDlgRequest } from './engine/filedlg.ts';
 import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
 import { checkPersistentStorage, type StorageGateResult } from './engine/persist-check.ts';
-import { AssetStore } from './bundle/assetstore.ts';
+import { AssetStore, entryName } from './bundle/assetstore.ts';
 import { isSafeExternalUrl } from './engine/open-url.ts';
 import {
   AssetsRecorder,
@@ -93,9 +96,17 @@ import {
   resourceLookupFromPerformance,
   type AssetsReport,
 } from './bundle/assets-report.ts';
-import type { AssetRef } from './bundle/manifest.ts';
+import type { AssetRef, LazyRef } from './bundle/manifest.ts';
 import { downloadLazy, downloadOneLazy, type LazyDownload, type LazyResult } from './bundle/lazy.ts';
-import { LAZY_FAILED, LAZY_READY, LazyFileFeed, makeLazyFileShared, type LazyFileShared } from './engine/lazy-file.ts';
+import {
+  LAZY_FAILED,
+  LAZY_READY,
+  LazyFileFeed,
+  makeLazyShared,
+  type LazyFileMeta,
+  type LazyShared,
+} from './engine/lazy-file.ts';
+import type { LazyByteStart } from './engine/worker-lazy-bytes.ts';
 import { WebView2Face } from './ui/webview2-surface.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -496,7 +507,11 @@ function applyDisplay(): void {
 // Issue #1481: the page is the guest's screen and nothing else (the header, the monitor panel and the notes are hidden in index.html; the stage fills the window)
 document.body.classList.add('screen-fit');
 // Issue #1362: the Browser panel's WebView2 face (ui/webview2-surface.ts). Its document is the bundle's lazy file that Navigate names: the bytes come once the download has arrived
-const lazyByPath = new Map<string, LazyFileShared>();
+// the lazy documents by path: their slot in the shared state table, and the stored copy they are read from (set at boot). Read on demand from OPFS, nothing is kept
+const lazyDocs = new Map<string, { slot: number; file: () => Promise<StoredFile | null> }>();
+let lazyDocStates: Int32Array | null = null;
+// the byte server's Worker (Issue #1815): kept referenced for the life of the page
+let lazyByteWorker: Worker | null = null;
 let lazyFetchOne: ((path: string) => Promise<LazyResult> | null) | null = null;
 let pendingLazyStart: (() => void) | null = null;
 function startPendingLazy(): void {
@@ -505,13 +520,19 @@ function startPendingLazy(): void {
   fn?.();
 }
 async function lazyResource(path: string): Promise<Uint8Array | null> {
-  const s = lazyByPath.get(path);
-  if (!s) return null;
+  const d = lazyDocs.get(path);
+  if (!d || !lazyDocStates) return null;
   void lazyFetchOne?.(path);
-  const state = new Int32Array(s.state);
   for (let i = 0; i < 600; i++) {
-    const v = Atomics.load(state, 0);
-    if (v === LAZY_READY) return new Uint8Array(s.data).slice();
+    const v = Atomics.load(lazyDocStates, d.slot);
+    if (v === LAZY_READY) {
+      try {
+        const f = await d.file();
+        return f ? new Uint8Array(await f.arrayBuffer()) : null;
+      } catch {
+        return null;
+      }
+    }
     if (v === LAZY_FAILED) return null;
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -1367,6 +1388,7 @@ async function finishAssets(
 // Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded after first idle in the manifest's order; any file read earlier (e.g. non-English language files during boot or immediate plugin loads) is fetched on demand via lazy-need and deduplicated in `inFlight`.
 function startLazy(
   items: readonly LazyDownload[],
+  opts: LazyLoadOptions,
   store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
@@ -1375,10 +1397,45 @@ function startLazy(
 ): void {
   if (items.length === 0) return;
   stamp('lazy_start');
-  void downloadLazy(items, { store, onTrace: recorder.trace }, onResult, inFlight).then(async () => {
+  void downloadLazy(items, opts, onResult, inFlight).then(async () => {
     stamp('lazy_done');
     await finishAssets(store, recorder, keep, false);
   });
+}
+
+// Issue #1314: the lazy downloads that start after the engine has started: one feed per file (its state word), the download of a file the engine reads first (on demand), and the start after first idle.
+// Kept outside boot(): the closures it makes live as long as the page does and must not hold boot's locals (the compiled engine module).
+function wireLazyDownloads(
+  refs: readonly LazyRef[],
+  shared: LazyShared,
+  store: AssetStore,
+  recorder: AssetsRecorder,
+  keep: AssetRef[],
+): void {
+  const lazyItems: LazyDownload[] = refs.map((ref, i) => ({ ref, feed: new LazyFileFeed(shared, i) }));
+  const lazyItemByPath = new Map<string, LazyDownload>(lazyItems.map((it) => [it.ref.path, it]));
+  const lazyInFlight = new Map<string, Promise<LazyResult>>();
+  const opts = { store, onTrace: recorder.trace, hashStored: hashLazyStoredCopy };
+  const onLazyResult = (r: LazyResult): void => {
+    app.lazy.push(r);
+    addLog(
+      r.ok ? 'info' : 'error',
+      r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`,
+    );
+  };
+  lazyFetchOne = (path: string): Promise<LazyResult> | null => {
+    const existing = lazyInFlight.get(path);
+    if (existing) return existing;
+    const item = lazyItemByPath.get(path);
+    if (!item) return null;
+    const p = downloadOneLazy(item, opts, onLazyResult);
+    lazyInFlight.set(path, p);
+    return p;
+  };
+  pendingLazyStart = () => {
+    void finishAssets(store, recorder, keep);
+    startLazy(lazyItems, opts, store, recorder, keep, onLazyResult, lazyInFlight);
+  };
 }
 
 async function boot(): Promise<void> {
@@ -1451,10 +1508,23 @@ async function boot(): Promise<void> {
       ['seed pack', manifest.seedPack],
       ['DLL pack', manifest.dllPack],
     ];
-    // Issue #1314: the lazy files are not part of the start-up downloads above; their shared buffers exist before the Worker does (the engine reads them through its host files)
+    // Issue #1314: the lazy files are not part of the start-up downloads above. Their state words are in one shared block that exists before the Worker does; their bytes are
+    // written to the stored copies as they arrive and read back from there on demand by the byte server (its own Worker, Issue #1815), so no file is held in memory
     const lazyRefs = manifest.lazy ?? [];
-    const lazyShared = lazyRefs.map((r) => makeLazyFileShared(r.name, r.path, r.size));
-    for (const s of lazyShared) lazyByPath.set(s.path, s); // Issue #1362: the face finds its document by the path
+    const lazyShared: LazyShared = makeLazyShared(lazyRefs.length);
+    const lazyMeta: LazyFileMeta[] = lazyRefs.map((r, slot) => ({ name: r.name, path: r.path, size: r.size, slot }));
+    lazyRefs.forEach((r, slot) => lazyDocs.set(r.path, { slot, file: () => store.get(r as AssetRef) })); // Issue #1362: the face finds its document by the path
+    lazyDocStates = new Int32Array(lazyShared.states);
+    lazyByteWorker = new Worker(new URL('./engine/worker-lazy-bytes.ts', import.meta.url), {
+      type: 'module',
+      name: 'ss-lazy-bytes',
+    });
+    lazyByteWorker.onerror = (e) => addLog('warn', `the lazy byte server stopped: ${e.message}`);
+    lazyByteWorker.postMessage({
+      type: 'start',
+      shared: lazyShared,
+      entries: lazyRefs.map((r) => ({ entry: entryName(r as AssetRef), size: r.size })),
+    } satisfies LazyByteStart);
     for (const [label, r] of refs) recorder.expect(label, r, base);
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];
@@ -1473,7 +1543,7 @@ async function boot(): Promise<void> {
     setState('loaded', 'starting engine');
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
-    await client.init(manifest, { module, seed: seed.location, dll: dll.location, lazy: lazyShared });
+    await client.init(manifest, { module, seed: seed.location, dll: dll.location, lazy: lazyMeta, lazyShared });
     // Issue #1816: the packs started as bytes; once each one is stored, the engine reads the stored copy and the bytes are let go
     void seed.stored?.then((loc) => {
       if (loc) client.packStored('seed', loc);
@@ -1487,32 +1557,7 @@ async function boot(): Promise<void> {
     clock.startedAt = nowAbs();
     perfRecorder.start(clock.startedAt);
     if (apiTraceWanted) client.windowApiTrace(true); // #1347: on before the engine's first instruction, so the start-up's DPI answers are traced
-    const lazyItems: LazyDownload[] = lazyRefs.map((ref, i) => ({
-      ref,
-      feed: new LazyFileFeed(lazyShared[i] as LazyFileShared),
-    }));
-    const lazyItemByPath = new Map<string, LazyDownload>(lazyItems.map((it) => [it.ref.path, it]));
-    const lazyInFlight = new Map<string, Promise<LazyResult>>();
-    const onLazyResult = (r: LazyResult): void => {
-      app.lazy.push(r);
-      addLog(
-        r.ok ? 'info' : 'error',
-        r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`,
-      );
-    };
-    lazyFetchOne = (path: string): Promise<LazyResult> | null => {
-      const existing = lazyInFlight.get(path);
-      if (existing) return existing;
-      const item = lazyItemByPath.get(path);
-      if (!item) return null;
-      const p = downloadOneLazy(item, { store, onTrace: recorder.trace }, onLazyResult);
-      lazyInFlight.set(path, p);
-      return p;
-    };
-    pendingLazyStart = () => {
-      void finishAssets(store, recorder, keep);
-      startLazy(lazyItems, store, recorder, keep, onLazyResult, lazyInFlight);
-    };
+    wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
     client.start();
     installHzTracking();
   } catch (e) {

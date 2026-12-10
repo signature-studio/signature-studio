@@ -1,5 +1,6 @@
 // A small in-memory stand-in for the part of FileSystemDirectoryHandle that src/bundle/assetstore.ts uses, with the semantics that matter: a file written through createWritable() only shows its new bytes at close(),
 // abort() leaves the old bytes, removeEntry() of a file with an open writable fails (NoModificationAllowedError), Web Locks with shared / exclusive / ifAvailable.
+// A sync access handle is exclusive: a second one, or a writable, on a file with an open handle fails (NoModificationAllowedError), as in OPFS.
 import type { StoreDirectory, StoreEnv, StoreFile, StoreLocks } from '../../src/bundle/assetstore.ts';
 
 class DomErr extends Error {
@@ -43,7 +44,32 @@ class FakeFile implements StoreFile {
         }),
     };
   }
+  /** test hooks: how many sync access handles were opened, and how many are open now */
+  syncOpens = 0;
+  syncOpen = 0;
+  /** a sync access handle reads the bytes as they are now; like a real one, only one is open at a time, and it is refused while a writable is open */
+  async createSyncAccessHandle() {
+    if (this.writers > 0 || this.syncOpen > 0) throw new DomErr('NoModificationAllowedError');
+    this.syncOpens++;
+    this.syncOpen++;
+    let open = true;
+    return {
+      getSize: () => this.data.length,
+      read: (buf: Uint8Array, o: { at: number }) => {
+        const n = Math.max(0, Math.min(buf.length, this.data.length - o.at));
+        buf.set(this.data.subarray(o.at, o.at + n));
+        return n;
+      },
+      close: () => {
+        if (open) {
+          open = false;
+          this.syncOpen--;
+        }
+      },
+    };
+  }
   async createWritable() {
+    if (this.syncOpen > 0) throw new DomErr('NoModificationAllowedError');
     const parts: Uint8Array[] = [];
     this.writers++;
     let open = true;
@@ -101,7 +127,7 @@ export class FakeDir implements StoreDirectory {
   async removeEntry(name: string) {
     const f = this.files.get(name);
     if (f) {
-      if (f.writers > 0) throw new DomErr('NoModificationAllowedError');
+      if (f.writers > 0 || f.syncOpen > 0) throw new DomErr('NoModificationAllowedError');
       this.files.delete(name);
       return;
     }

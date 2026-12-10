@@ -1,5 +1,6 @@
 // Incremental SHA-256 (FIPS 180-4). WebCrypto's digest() takes the whole input at once; the engine wasm is hundreds of MB and is streamed into
 // WebAssembly.compileStreaming, so the hash is computed on the chunks as they pass. Checked against node:crypto in test/unit/sha256.test.ts.
+import type { StoredFile } from './loader.ts';
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
@@ -121,6 +122,22 @@ export function toHex(u8: Uint8Array): string {
 
 export function sha256HexSync(data: Uint8Array): string {
   return new Sha256().update(data).hex();
+}
+
+/** Hash a disk-backed stored copy in parts (its stream) without materializing the whole asset. Run on a Worker for large files. */
+export async function hashStoredBlob(file: StoredFile): Promise<string | null> {
+  const sha = new Sha256();
+  let n = 0;
+  try {
+    const reader = file.stream().getReader();
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      n += r.value.length;
+      sha.update(r.value);
+    }
+  } catch {
+    return null;
+  }
+  return n === file.size ? sha.hex() : null;
 }
 
 // One-shot hash through WebCrypto (used for small inputs and for canvas read-backs, where the browser's own implementation is the independent check).

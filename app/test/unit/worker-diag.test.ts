@@ -7,6 +7,7 @@ import {
   isWorkerScriptName,
   type WorkerDiagHost,
 } from '../../src/engine/worker-diag.ts';
+import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 
 const host = (over: Partial<WorkerDiagHost> = {}): WorkerDiagHost => {
@@ -107,6 +108,8 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
     module: {} as WebAssembly.Module,
     seed: { kind: 'memory' as const, bytes: new Uint8Array(0) },
     dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
+    lazy: [],
+    lazyShared: makeLazyShared(0),
   };
   const run = async (ev: { message: string; filename: string; lineno: number }) => {
     const workers: { onerror: ((e: unknown) => void) | null }[] = [];

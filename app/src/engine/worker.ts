@@ -6,7 +6,7 @@ import { classifyEngineError, SigEngine, type EngineHost } from './sig-engine.ts
 import { hostPackOf, openStoredPack, type ByteSource } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
 import { webView2Message } from './webview2-log.ts';
-import { LazyFileSource } from './lazy-file.ts';
+import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
 import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
 import { IdleTrace } from './idle-trace.ts';
@@ -240,9 +240,10 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   mark('pack_source_dll', { how: m.assets.dll.kind });
   mark('pack_source_seed', { how: m.assets.seed.kind });
   // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes signals 'lazy-need' immediately and waits for delivery (lazy-file.ts)
-  const lazy = (m.assets.lazy ?? []).map(
+  const lazyClient = new LazyByteClient(m.assets.lazyShared);
+  const lazy = m.assets.lazy.map(
     (l) =>
-      new LazyFileSource(l, {
+      new LazyFileSource(l, lazyClient, {
         timeoutMs: LAZY_TIMEOUT_MS,
         onNeed: (path) => post({ t: 'lazy-need', path }),
         onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
