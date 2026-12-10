@@ -183,6 +183,21 @@ int ss_realmod_image_mapped(int idx)
     return idx >= 0 && (uint64_t)idx < ss_realmod_count && (!ss_realmod_map_image || mods[idx].headers);
 }
 
+/* Issue #1826: the index of the real module whose image holds address a (SizeOfImage from its PE headers, read by ss_realmod_load), or -1. A stop of VirtualProtect names the module and its base by this. */
+int ss_realmod_image_at(uint64_t a)
+{
+    uint64_t i;
+
+    table_check("ss_realmod_image_at");
+    for (i = 0; i < ss_realmod_count; i++) {
+        const rm_t *m = &mods[i];
+        uint64_t base = ss_realmod_table[i].base;
+
+        if (m->headers && a >= base && a - base < m->size) return (int)i;
+    }
+    return -1;
+}
+
 /* Captures a program's (.exe) PE TLS template and pristine post-load writable sections before its entry point runs. */
 static void program_capture_pristine(const char *api, int idx, uint64_t base, uint64_t lfanew, uint64_t opt)
 {

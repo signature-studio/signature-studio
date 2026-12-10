@@ -1,0 +1,7 @@
+# SG_x64.dll (Issue #1826): the SG DLL of the installer's Shared folder (5,892,096 B). Vocodex (Issue #1685) needs it by its bare name: without it the run stops with
+# "SG_x64.dll is missing." (run 48453449553), and with the file loaded it stops in VirtualProtect (run 48420478366). Lifted as a real module, so the key is the bare name:
+# ss_realmod_find compares it with the normalized name. A helper (補助): a library that the engine loads, not a plugin of the Browser (no Plugin database entry).
+# hook none: the VirtualProtect stop after the lift was not observed in this change (no run of Vocodex here), so no hook RVA is guessed (Issue #1826).
+# args --pdata only: the lift needs no seeds or jump tables until ss-build engine asks for them.
+key	guest	role	sha256	size	hook	args	omit
+sg_x64.dll	Shared\SG_x64.dll	補助	e6acc2707eaa3fac77d98ba0ac213136fb90f60f19d89527a4d4ed12ddbef9c0	5892096	none	--pdata	-

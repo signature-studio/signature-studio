@@ -83,6 +83,9 @@ uint64_t ss_realmod_base_of(int idx) SS_REALMOD_REF;
 /* 1 when the image of real module idx is in memory (every image when the link maps them all at start; else once ss_realmod_load has read its headers, at the first LoadLibrary, issue #1341), else 0. */
 int ss_realmod_image_mapped(int idx) SS_REALMOD_REF;
 
+/* Issue #1826: the index of the real module whose image is in memory (its headers are read) and holds address a, or -1. */
+int ss_realmod_image_at(uint64_t a) SS_REALMOD_REF;
+
 /* The module's own file name: the Name field of its export directory (IMAGE_EXPORT_DIRECTORY.Name, ASCII), copied to out (n bytes
  * including the NUL). Returns its length, or -1 when the image has no export directory or the name does not fit or is not ASCII.
  * A module that is not loaded stops. Decision 0104 (provisional): used for GetModuleFileNameW of a real module (ss_vfs.c). */
