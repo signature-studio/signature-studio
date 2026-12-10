@@ -622,3 +622,4 @@ vcruntime140.dll memset ss_imp_memset
 api-ms-win-crt-string-l1-1-0.dll memset ss_imp_memset
 user32.dll IsDialogMessageA ss_imp_IsDialogMessageA
 user32.dll IsDialogMessageW ss_imp_IsDialogMessageW
+msimg32.dll AlphaBlend ss_imp_AlphaBlend

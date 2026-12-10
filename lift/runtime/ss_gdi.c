@@ -17,6 +17,8 @@
 #include "ss_env.h"
 #include "ss_gdi.h"
 #include "ss_gdc.h"
+#include "ss_desk.h"
+#include "ss_layered.h"
 #include "ss_raster.h"
 #include "ss_visrgn.h"
 #include "ss_win.h"
@@ -2467,6 +2469,141 @@ void ss_imp_BitBlt(void)
 
     ss_gdi_check_thread(api);
     blit_call(api, "pixel transfer between DCs", R[1], x, y, cx, cy, ss_arg(6), x1, y1, rop, 0, 0, 0);
+}
+
+/* AlphaBlend applies the BLENDFUNCTION formula to RGB and, when the destination has alpha, to A too. Without AC_SRC_ALPHA the source has no per-pixel alpha (CHOICE: use opaque source alpha before applying SCA).
+ * With AC_SRC_ALPHA, reuse the desktop compositor's premultiplied over for each channel. CHOICE: round to nearest and keep the unused fourth byte of a BGRX-only destination. */
+static uint32_t alpha_px(uint32_t s, uint32_t d, uint32_t sca, int premul, int dst_alpha)
+{
+    uint32_t a = premul ? s >> 24 : 255u, out = 0, c;
+
+    for (c = 0; c < 24; c += 8) {
+        uint32_t sv = (s >> c) & 0xFFu, dv = (d >> c) & 0xFFu, v;
+
+        if (premul) v = ss_desk_over_premul_byte(sv, dv, a, sca);
+        else v = (sv * sca + dv * (255u - sca) + 127u) / 255u;
+        out |= v << c;
+    }
+    if (dst_alpha) return out | (ss_desk_over_premul_byte(a, d >> 24, a, sca) << 24);
+    return out | (d & 0xFF000000u);
+}
+
+/* Read a direct pixel without reading the next pixel or the padding of a 24-bit row. */
+static uint32_t alpha_read_px(const uint8_t *p, uint32_t bytes)
+{
+    uint32_t v = p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+
+    if (bytes == 4) v |= (uint32_t)p[3] << 24;
+    return v;
+}
+
+static void alpha_fail(void)
+{
+    ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);   /* CHOICE: the page names no error code for AlphaBlend's FALSE (as ss_layered.c's S-ulw-error-*) */
+    R[0] = 0;
+}
+
+/* msimg32!AlphaBlend (Issue #1820): BOOL f(HDC hdcDest rcx, int xoriginDest edx, int yoriginDest r8d, int wDest r9d, int hDest [5], HDC hdcSrc [6], int xoriginSrc [7], int yoriginSrc [8], int wSrc [9], int hSrc [10],
+ * BLENDFUNCTION ftn [11], passed by value: BlendOp, BlendFlags, SourceConstantAlpha and AlphaFormat are the bytes of its low 32 bits, from the low byte up). Learn (AlphaBlend): "displays bitmaps that have transparent or
+ * semitransparent pixels"; TRUE on success, FALSE on failure. The rules of the page: a negative width or height fails; the source rectangle must lie completely inside the source; the same surface with overlapping rectangles fails;
+ * the source is stretched to the destination rectangle (COLORONCOLOR, the only mode the page keeps); no mirroring. BLENDFUNCTION (ss_layered.c): BlendOp AC_SRC_OVER only, BlendFlags zero, and AC_SRC_ALPHA needs a 32-bit source.
+ * FALSE for these and for the rules above, with ERROR_INVALID_PARAMETER (CHOICE: the page gives no error code). An AlphaFormat bit the pages do not define, and a source or destination that is not a direct 24- or 32-bit surface, stop by name.
+ * The DCs' origins (SetWindowOrgEx, SetViewportOrgEx) and the surface origin of a window DC are applied as in BitBlt (dev_rect); a DC that is not in MM_TEXT stops by name (mode_check, decision 0126). Destination column i reads source
+ * column i * wSrc / wDest (CHOICE: the page gives no sample positions; i counts from the left edge of the whole destination rectangle, so a part clipped away does not move the source). CHOICE for zero extents: an empty source fails,
+ * a valid source onto an empty destination succeeds. A hidden destination discards a valid draw as in ss_gdi_dc_blend32 (CHOICE). The written rectangle is reported as in ss_gdi_dc_blend32. */
+void ss_imp_AlphaBlend(void)
+{
+    static const char api[] = "AlphaBlend";
+    static const char pre[] = "msimg32 AlphaBlend";
+    uint64_t hdst = R[1], hsrc = ss_arg(6), ftn = ss_arg(11);
+    int64_t xd = (int32_t)(uint32_t)R[2], yd = (int32_t)(uint32_t)R[8], wd = (int32_t)(uint32_t)R[9], hd = (int32_t)(uint32_t)ss_arg(5);
+    int64_t xs = (int32_t)(uint32_t)ss_arg(7), ys = (int32_t)(uint32_t)ss_arg(8), ws = (int32_t)(uint32_t)ss_arg(9), hs = (int32_t)(uint32_t)ss_arg(10);
+    uint32_t op = (uint32_t)ftn & 0xFFu, flags = ((uint32_t)ftn >> 8) & 0xFFu, sca = ((uint32_t)ftn >> 16) & 0xFFu, afmt = ((uint32_t)ftn >> 24) & 0xFFu;
+    int premul;
+    gdi_dc *dd, *sd;
+    ss_rrect rd, rs, srcbounds;
+    target td, ts;
+
+    ss_gdi_check_thread(api);
+    if (flags != 0 || op != SS_AC_SRC_OVER) {
+        alpha_fail();
+        return;
+    }
+    if (afmt & ~SS_AC_SRC_ALPHA) pixel_stop(api, pre, "AlphaFormat has a bit other than AC_SRC_ALPHA: the pages define no other value");
+    if (wd < 0 || hd < 0 || ws < 0 || hs < 0) {
+        alpha_fail();
+        return;
+    }
+    premul = afmt == SS_AC_SRC_ALPHA;
+    get_target(api, pre, hdst, "hdcDest", &td);
+    get_target0(api, pre, hsrc, "hdcSrc", &ts);
+    dd = target_attrs(hdst);
+    mode_check(api, pre, dd, "hdcDest");
+    sd = target_attrs(hsrc);
+    mode_check(api, pre, sd, "hdcSrc");
+    /* a window with no area has no surface (get_target0): its source rectangle is not inside it */
+    if (!ts.s.bits || ws == 0 || hs == 0 || (premul && ts.s.bpp != 32)) {
+        alpha_fail();
+        return;
+    }
+    if (!ss_r_direct(&ts.s)) pixel_stop(api, pre, "the source is not a direct 24- or 32-bit surface: its conversion to the destination format is not modelled");
+    rd = dev_rect(dd, &td, xd, yd, wd, hd);
+    rs = dev_rect(sd, &ts, xs, ys, ws, hs);
+    srcbounds = ss_r_bounds(&ts.s);
+    if (rs.x0 < srcbounds.x0 || rs.y0 < srcbounds.y0 || rs.x1 > srcbounds.x1 || rs.y1 > srcbounds.y1) {
+        alpha_fail();
+        return;
+    }
+    if (wd == 0 || hd == 0) {
+        R[0] = 1;
+        return;
+    }
+    if (td.s.bits == ts.s.bits && rd.x0 < rs.x1 && rs.x0 < rd.x1 && rd.y0 < rs.y1 && rs.y0 < rd.y1) {
+        alpha_fail();
+        return;
+    }
+    if (!target_live(api, &td)) {
+        R[0] = 1;
+        return;
+    }
+    if (!ss_r_direct(&td.s)) pixel_stop(api, pre, "the destination is not a direct 24- or 32-bit surface: its conversion from the source format is not modelled");
+    {
+        ss_rrect dr = rd, c = ss_r_bounds(&td.s), bnd = { 0, 0, 0, 0 };
+        uint32_t db = td.s.bpp / 8u, sb = ts.s.bpp / 8u;
+        /* CHOICE: 32-bit DIBs and extended-frame surfaces carry alpha; ordinary window surfaces and DDBs are BGRX. */
+        int dst_alpha = db == 4 && td.s.keep_x;
+        uint64_t n = 0;
+        int have = 0;
+        int64_t i, j;
+
+        /* only the destination pixels inside the surface and the clip are visited (a huge wDest or hDest costs its visible part); i and j stay the indexes in the whole rectangle, so the source of a pixel does not move */
+        ss_r_clip(&c, &td.clip);
+        ss_r_clip(&dr, &c);
+        for (j = dr.y0 - rd.y0; j < dr.y1 - rd.y0; j++) {
+            int64_t dy = rd.y0 + j, sy = rs.y0 + j * hs / hd;
+
+            for (i = dr.x0 - rd.x0; i < dr.x1 - rd.x0; i++) {
+                int64_t dx = rd.x0 + i, sx = rs.x0 + i * ws / wd;
+                uint8_t *p;
+                const uint8_t *s;
+                uint32_t d;
+
+                if (!target_has_point(&td, dx, dy)) continue;
+                p = ss_r_row(&td.s, (uint32_t)dy) + db * (size_t)dx;
+                s = ss_r_row(&ts.s, (uint32_t)sy) + sb * (size_t)sx;
+                d = alpha_px(alpha_read_px(s, sb), alpha_read_px(p, db), sca, premul, dst_alpha);
+                memcpy(p, &d, db);
+                n++;
+                if (!have) { bnd.x0 = dx; bnd.y0 = dy; bnd.x1 = dx + 1; bnd.y1 = dy + 1; have = 1; }
+                if (dx < bnd.x0) bnd.x0 = dx;
+                if (dy < bnd.y0) bnd.y0 = dy;
+                if (dx + 1 > bnd.x1) bnd.x1 = dx + 1;
+                if (dy + 1 > bnd.y1) bnd.y1 = dy + 1;
+            }
+        }
+        if (n) target_wrote(api, &td, bnd, n);
+    }
+    R[0] = 1;
 }
 
 /* Decision 0319 section 14 (alpha1, PROVISIONAL): the 32-bit pixels of a rectangle of a DC, for the drag image of ImageList_DragEnter / DragMove / DragShowNolock (ss_imagelist.c). Device units of the DC (a window DC from

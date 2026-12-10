@@ -27,6 +27,8 @@
 
 #include <stdint.h>
 
+#include "ss_ai.h"
+
 #define SS_DESK_MAGIC 0x4b534544u      /* "DESK" as bytes 'D' 'E' 'S' 'K' */
 #define SS_DESK_VERSION 1u
 #define SS_DESK_MAX_RECTS 32u
@@ -123,5 +125,15 @@ int ss_desk_scene_dirty(void);
 void ss_desk_mark_dirty(void);
 /* The description of the picture as the window table is now; the collected rectangles are consumed. Always the same address. */
 const ss_scene *ss_desk_scene(void);
+
+/* One colour byte of a premultiplied over (BLENDFUNCTION, AC_SRC_ALPHA: ss_desk.c over_premul for the picture, msimg32!AlphaBlend in ss_gdi.c for a DC): c the source byte, d the destination byte, a the source
+ * alpha and sca the SourceConstantAlpha (0..255). Dst' = (c * sca * 255 + d * (255 * 255 - a * sca) + 32512) / (255 * 255), the Src = Src * SCA / 255 of the page followed by Dst = Src + (1 - Src.A) * Dst evaluated with one
+ * rounding; clamped at 255 (a colour above its alpha, which the guest must not make, adds light). */
+static inline SS_AI uint32_t ss_desk_over_premul_byte(uint32_t c, uint32_t d, uint32_t a, uint32_t sca)
+{
+    uint32_t v = (c * sca * 255u + d * (65025u - a * sca) + 32512u) / 65025u;
+
+    return v > 255u ? 255u : v;
+}
 
 #endif

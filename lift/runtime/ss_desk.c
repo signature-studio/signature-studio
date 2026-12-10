@@ -223,16 +223,12 @@ static uint32_t bgrx_to_rgba(uint32_t p) { return 0xFF000000u | ((p >> 16) & 0xF
  * above its alpha, which the guest must not make, adds light). A pixel with A = 0 and no colour leaves d as it is (the formula gives d exactly). The result is opaque (the picture has A = 255). */
 static uint32_t over_premul(uint32_t p, uint32_t d, uint32_t sca)
 {
-    uint32_t b = p & 0xFFu, g = (p >> 8) & 0xFFu, r = (p >> 16) & 0xFFu, a = p >> 24, k, o, v;
+    uint32_t b = p & 0xFFu, g = (p >> 8) & 0xFFu, r = (p >> 16) & 0xFFu, a = p >> 24, o;
 
     if (a == 0 && (b | g | r) == 0) return d;
-    k = 65025u - a * sca;
-    v = (r * sca * 255u + (d & 0xFFu) * k + 32512u) / 65025u;
-    o = v > 255u ? 255u : v;
-    v = (g * sca * 255u + ((d >> 8) & 0xFFu) * k + 32512u) / 65025u;
-    o |= (v > 255u ? 255u : v) << 8;
-    v = (b * sca * 255u + ((d >> 16) & 0xFFu) * k + 32512u) / 65025u;
-    o |= (v > 255u ? 255u : v) << 16;
+    o = ss_desk_over_premul_byte(r, d & 0xFFu, a, sca);
+    o |= ss_desk_over_premul_byte(g, (d >> 8) & 0xFFu, a, sca) << 8;
+    o |= ss_desk_over_premul_byte(b, (d >> 16) & 0xFFu, a, sca) << 16;
     return 0xFF000000u | o;
 }
 

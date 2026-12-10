@@ -70,9 +70,10 @@
  * (docs/investigations/loadlibrary-names-classification.md #22: "NULL を許容"); the installer ships the DLL (bundled-dll-inventory.md) but the virtual file system holds no module file for it, so "the search ends without a
  * module" (case 2): the alternative is to load it and answer CreateCoreWebView2Environment and the WebView2 COM interfaces, a COM / network model ((d') of decision 0126). The claim "this machine does not find
  * WebView2Loader.dll" differs from a real installation (where the loader is in the application directory). Withdrawn when a module lane (M2) loads the product's DLLs or a WebView2 model exists.
- * Issue #1355 withdrew it: webview2loader.dll is a virtual module now (ss_modules.c, N = 42), and its exports are modelled by ss_webview2.c (the record of what FLEngine hands to WebView2).) */
+ * Issue #1355 withdrew it: webview2loader.dll is a virtual module now (ss_modules.c, N = 42), and its exports are modelled by ss_webview2.c (the record of what FLEngine hands to WebView2).
+ * Issue #1820 made msimg32.dll virtual module N = 46 for the delay-load of msimg32!AlphaBlend (ss_gdi.c) and took it out of this list; propsys.dll remains.) */
 static const char *const ss_load_absent[] = {
-    "msimg32.dll", "propsys.dll",
+    "propsys.dll",
 };
 #define LOAD_ABSENT_N (sizeof ss_load_absent / sizeof ss_load_absent[0])
 

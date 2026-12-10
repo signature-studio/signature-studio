@@ -216,6 +216,7 @@ void ss_imp_CreateHalftonePalette(void);
 void ss_imp_GetSysColor(void);
 void ss_imp_CreateIconIndirect(void);
 void ss_imp_BitBlt(void);
+void ss_imp_AlphaBlend(void);   /* msimg32!AlphaBlend, Issue #1820 (see ss_gdi.c) */
 void ss_imp_PatBlt(void);
 void ss_imp_FillRect(void);
 void ss_imp_ScrollDC(void);   /* decision 0319 */
