@@ -14,7 +14,7 @@
 #include "ss_sys.h"
 
 /* Default fallback processor mask when emscripten_num_logical_cores() is unavailable (4 logical cores).
- * Runtime callers query ss_sys_proc_mask() (clamped to [2, 8] logical cores) so GetSystemInfo,
+ * Runtime callers query ss_sys_proc_mask() (clamped to [2, 4] logical cores) so GetSystemInfo,
  * GetLogicalProcessorInformation, and GetProcessAffinityMask stay consistent. */
 #define SS_SYSINFO_PROC_MASK UINT64_C(15)
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
 import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
@@ -267,6 +267,48 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       expect(env.ss_js_consumed!()).toBe(2);
     } finally {
       g.ssAudioSab = prev;
+    }
+  });
+
+  it('drops and terminates an OS pthread worker when it reports done or fails, so the pool holds only live workers', async () => {
+    const created: FakeOsWorker[] = [];
+    class FakeOsWorker {
+      terminated = 0;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string; error?: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(): void {
+        /* the init message is not inspected */
+      }
+      terminate(): void {
+        this.terminated++;
+      }
+    }
+    vi.stubGlobal('Worker', FakeOsWorker);
+    try {
+      const { rt, attachRefs } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      const spawn = (tid: number): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(tid, 0, 0, 0, 0);
+      expect(spawn(1)).toBe(1);
+      expect(spawn(2)).toBe(1);
+      expect(rt.osThreadsAlive).toBe(2);
+      created[0].onmessage?.({ data: { t: 'done', tid: 1 } });
+      expect(created[0].terminated).toBe(1);
+      expect(rt.osThreadsAlive).toBe(1);
+      created[1].onerror?.({ message: 'worker failed to load' });
+      expect(created[1].terminated).toBe(1);
+      expect(rt.osThreadsAlive).toBe(0);
+      expect(rt.osThreadSpawns).toBe(2);
+      created[1].onmessage?.({ data: { t: 'done', tid: 2 } });
+      expect(created[1].terminated).toBe(2);
+      expect(rt.osThreadsAlive).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

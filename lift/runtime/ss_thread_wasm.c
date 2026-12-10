@@ -52,6 +52,7 @@ int ss_xmod_sync(void)
 #define CANARY_BYTES 32u
 
 static uint8_t *region[SS_THREAD_MAX];   /* aligned start of the region of thread idx */
+static size_t region_bytes[SS_THREAD_MAX]; /* its size: SS_THREAD_WASM_CSTACK_BYTES, or SS_THREAD_WASM_OS_CSTACK_BYTES once the thread has a dedicated OS worker */
 static void *raw_ptr[SS_THREAD_MAX];     /* what malloc returned (for free) */
 static void *os_tls_raw[SS_THREAD_MAX];
 static void *os_pthread_raw[SS_THREAD_MAX];
@@ -62,7 +63,7 @@ static int js_ready;
 
 static uintptr_t top_of(unsigned idx)
 {
-    return ((uintptr_t)region[idx] + SS_THREAD_WASM_CSTACK_BYTES) & ~(uintptr_t)15;
+    return ((uintptr_t)region[idx] + region_bytes[idx]) & ~(uintptr_t)15;
 }
 
 static void check_region(unsigned idx, uintptr_t sp_now, const char *what)
@@ -74,7 +75,7 @@ static void check_region(unsigned idx, uintptr_t sp_now, const char *what)
     memcpy(&c, region[idx], 8);
     if (c != CANARY) {
         snprintf(why, sizeof why, "the canary at the low end of the shadow stack of thread %u was overwritten (%s): the C frames of the thread are deeper than %u bytes", idx, what,
-                 (unsigned)SS_THREAD_WASM_CSTACK_BYTES);
+                 (unsigned)region_bytes[idx]);
         ss_stop("scheduler", why);
     }
     if (sp_now && (sp_now < (uintptr_t)region[idx] + CANARY_BYTES || sp_now > top_of(idx))) {
@@ -97,6 +98,7 @@ int ss_thread_wasm_stack_alloc(unsigned idx)
     raw_ptr[idx] = p;
     p = (uint8_t *)(((uintptr_t)p + 15) & ~(uintptr_t)15);
     region[idx] = p;
+    region_bytes[idx] = SS_THREAD_WASM_CSTACK_BYTES;
     {
         uint64_t c = CANARY;
         unsigned i;
@@ -113,6 +115,7 @@ void ss_thread_wasm_stack_free(unsigned idx)
     free(raw_ptr[idx]);
     raw_ptr[idx] = NULL;
     region[idx] = NULL;
+    region_bytes[idx] = 0;
 }
 
 /* ss_seh.c's probe of a guest address outside the images (its stop record reads a Delphi object's class): the linear memory holds the address's 8 bytes. */
@@ -164,17 +167,18 @@ EMSCRIPTEN_KEEPALIVE void ss_wasm_thread_entry(unsigned idx)
     ss_thread_wasm_entry_cur(idx);
 }
 
-/* Allocates (or reuses existing) 8 MiB C shadow stack + aligned TLS block + initialized musl struct pthread, then spawns an OS Web Worker. */
+/* Gives thread idx a dedicated OS Web Worker: a shadow stack region of SS_THREAD_WASM_OS_CSTACK_BYTES (with the canary at its low end) replaces the cooperative one (the thread has not
+ * started, so no frame is on it), with the TLS block and the initialized musl struct pthread, then the worker is spawned. When the spawn fails, the cooperative region is kept and the
+ * thread stays on Worker #1. */
 int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)
 {
-    uint8_t *stk_raw, *stk_aligned, *tls_raw, *pb;
-    size_t tls_sz, tls_al;
+    uint8_t *stk_raw, *stk_aligned, *tls_raw, *pb, *old_raw, *old_aligned;
+    size_t old_bytes, tls_sz, tls_al;
     uintptr_t cstack_top, tls_ptr;
     uint32_t u32;
     int32_t i32;
     uint64_t c = CANARY;
     unsigned i;
-    int reused = 0;
 
     if (idx == 0 || idx >= SS_THREAD_MAX) return 0;
     if (os_tls_raw[idx]) {
@@ -185,24 +189,18 @@ int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)
         free(os_pthread_raw[idx]);
         os_pthread_raw[idx] = NULL;
     }
-    if (raw_ptr[idx] && region[idx]) {
-        stk_raw = raw_ptr[idx];
-        stk_aligned = region[idx];
-        reused = 1;
-    } else {
-        stk_raw = (uint8_t *)malloc(SS_THREAD_WASM_CSTACK_BYTES + 16u);
-        if (!stk_raw) return 0;
-        stk_aligned = (uint8_t *)(((uintptr_t)stk_raw + 15u) & ~(uintptr_t)15u);
-        for (i = 0; i < CANARY_BYTES; i += 8u) memcpy(stk_aligned + i, &c, 8u);
-    }
-    cstack_top = ((uintptr_t)stk_aligned + SS_THREAD_WASM_CSTACK_BYTES) & ~(uintptr_t)15u;
+    stk_raw = (uint8_t *)malloc(SS_THREAD_WASM_OS_CSTACK_BYTES + 16u);
+    if (!stk_raw) return 0;
+    stk_aligned = (uint8_t *)(((uintptr_t)stk_raw + 15u) & ~(uintptr_t)15u);
+    for (i = 0; i < CANARY_BYTES; i += 8u) memcpy(stk_aligned + i, &c, 8u);
+    cstack_top = ((uintptr_t)stk_aligned + SS_THREAD_WASM_OS_CSTACK_BYTES) & ~(uintptr_t)15u;
 
     tls_sz = __builtin_wasm_tls_size();
     tls_al = __builtin_wasm_tls_align();
     if (tls_al < 64u) tls_al = 64u;
     tls_raw = (uint8_t *)calloc(1u, tls_sz + tls_al);
     if (!tls_raw) {
-        if (!reused) free(stk_raw);
+        free(stk_raw);
         return 0;
     }
     tls_ptr = ((uintptr_t)tls_raw + tls_al - 1u) & ~(tls_al - 1u);
@@ -210,7 +208,7 @@ int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)
     pb = (uint8_t *)calloc(1u, 256u);
     if (!pb) {
         free(tls_raw);
-        if (!reused) free(stk_raw);
+        free(stk_raw);
         return 0;
     }
     /* Emscripten musl wasm32 struct pthread ABI offsets: self=+0, tid=+24, stack=+48, stack_size=+52, robust_list.head=+72. */
@@ -220,13 +218,17 @@ int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)
     memcpy(pb + 24, &i32, 4u);
     u32 = (uint32_t)cstack_top;
     memcpy(pb + 48, &u32, 4u);
-    u32 = (uint32_t)SS_THREAD_WASM_CSTACK_BYTES;
+    u32 = (uint32_t)SS_THREAD_WASM_OS_CSTACK_BYTES;
     memcpy(pb + 52, &u32, 4u);
     u32 = (uint32_t)((uintptr_t)pb + 72u);
     memcpy(pb + 72, &u32, 4u);
 
+    old_raw = raw_ptr[idx];
+    old_aligned = region[idx];
+    old_bytes = region_bytes[idx];
     raw_ptr[idx] = stk_raw;
     region[idx] = stk_aligned;
+    region_bytes[idx] = SS_THREAD_WASM_OS_CSTACK_BYTES;
     os_tls_raw[idx] = tls_raw;
     os_pthread_raw[idx] = pb;
 
@@ -235,23 +237,27 @@ int ss_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex)
         os_tls_raw[idx] = NULL;
         free(os_pthread_raw[idx]);
         os_pthread_raw[idx] = NULL;
-        if (!reused) {
-            free(raw_ptr[idx]);
-            raw_ptr[idx] = NULL;
-            region[idx] = NULL;
-        }
+        free(stk_raw);
+        raw_ptr[idx] = old_raw;
+        region[idx] = old_aligned;
+        region_bytes[idx] = old_bytes;
         return 0;
     }
+    free(old_raw);
     return 1;
 }
 
+/* Called when the OS worker of thread idx has returned (ss_thread.c reap_os_threads): the region is no longer in use, so its canary (the low end, where an overflow of the worker's C stack ends)
+ * is checked here. The worker runs no switch that would check it. */
 void ss_thread_wasm_os_free(unsigned idx)
 {
     if (idx == 0 || idx >= SS_THREAD_MAX) return;
     if (raw_ptr[idx]) {
+        check_region(idx, 0, "at the end of the thread on its OS worker");
         free(raw_ptr[idx]);
         raw_ptr[idx] = NULL;
         region[idx] = NULL;
+        region_bytes[idx] = 0;
     }
     if (os_tls_raw[idx]) {
         free(os_tls_raw[idx]);
