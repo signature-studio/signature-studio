@@ -493,11 +493,12 @@ export function rewriteRefreshValue(raw: string, baseUrl: URL): string | null {
       break;
     }
   }
+  const delayPart = (sep < 0 ? trimmed : trimmed.slice(0, sep)).trim();
+  if (!/^\d+(?:\.\d*)?$/.test(delayPart)) return null;
   if (sep < 0) {
     const selfProxied = toWv2ProxyUrl(baseUrl.toString());
-    return selfProxied ? `${trimmed}; url=${selfProxied}` : null;
+    return selfProxied ? `${delayPart}; url=${selfProxied}` : null;
   }
-  const delayPart = trimmed.slice(0, sep).trim();
   let rest = trimmed.slice(sep + 1).trim();
   if (!rest) {
     const selfProxied = toWv2ProxyUrl(baseUrl.toString());
@@ -579,15 +580,23 @@ function rewriteTagAttrs(tag: string, host: string, baseUrl: URL): string {
         i = nextIdx;
         continue;
       }
+      if (isMetaRefresh && name === 'content') {
+        const nextRefresh = rewriteRefreshValue(rawVal, baseUrl);
+        if (nextRefresh === null) {
+          i = nextIdx;
+          continue;
+        }
+        out += `${eqPrefix}${q}${nextRefresh}${vEnd < n ? q : ''}`;
+        i = nextIdx;
+        continue;
+      }
       const nextVal = URL_ATTRS.has(name)
         ? rewriteHtmlAttrUrl(rawVal, host)
         : name === 'srcset' || name === 'imagesrcset'
           ? rewriteSrcset(rawVal, host)
           : name === 'style'
             ? rewriteInlineCssAttr(rawVal, host)
-            : isMetaRefresh && name === 'content'
-              ? (rewriteRefreshValue(rawVal, baseUrl) ?? rawVal)
-              : rawVal;
+            : rawVal;
       out += `${eqPrefix}${q}${nextVal}${vEnd < n ? q : ''}`;
       i = nextIdx;
     } else {
@@ -598,15 +607,23 @@ function rewriteTagAttrs(tag: string, host: string, baseUrl: URL): string {
         i = j;
         continue;
       }
+      if (isMetaRefresh && name === 'content') {
+        const nextRefresh = rewriteRefreshValue(rawVal, baseUrl);
+        if (nextRefresh === null) {
+          i = j;
+          continue;
+        }
+        out += `${eqPrefix}${nextRefresh}`;
+        i = j;
+        continue;
+      }
       const nextVal = URL_ATTRS.has(name)
         ? rewriteHtmlAttrUrl(rawVal, host)
         : name === 'srcset' || name === 'imagesrcset'
           ? rewriteSrcset(rawVal, host)
           : name === 'style'
             ? rewriteInlineCssAttr(rawVal, host)
-            : isMetaRefresh && name === 'content'
-              ? (rewriteRefreshValue(rawVal, baseUrl) ?? rawVal)
-              : rawVal;
+            : rawVal;
       out += `${eqPrefix}${nextVal}`;
       i = j;
     }
@@ -981,11 +998,13 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       if (typeof dest !== 'string' || !dest) return;
       try {
         var u = new URL(dest);
+        var isHttp = u.protocol === 'https:' || u.protocol === 'http:';
+        if (!isHttp) return;
         var target = null;
         if (u.origin === window.location.origin) {
           if (u.pathname.startsWith(prefix) || u.pathname === '/_wv2-bridge.js') return;
           target = prefix + host + u.pathname + u.search + u.hash;
-        } else if ((u.protocol === 'https:' || u.protocol === 'http:') && isAllowedHost(u.hostname)) {
+        } else if (isAllowedHost(u.hostname)) {
           target = prefix + u.hostname.toLowerCase() + u.pathname + u.search + u.hash;
         }
         if (!target) return;
@@ -1417,6 +1436,15 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     };
   }
 
+  function suppressUnloadTypeError(p) {
+    return p && typeof p.catch === 'function'
+      ? p.catch(function (err) {
+          if (pageUnloading && err && err.name === 'TypeError') return new Promise(function () {});
+          throw err;
+        })
+      : p;
+  }
+
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     var patchedFetch = function fetch(input, init) {
@@ -1431,12 +1459,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       } else {
         p = origFetch.call(window, input, init);
       }
-      return p && typeof p.catch === 'function'
-        ? p.catch(function (err) {
-            if (pageUnloading && err && err.name === 'TypeError') return new Promise(function () {});
-            throw err;
-          })
-        : p;
+      return suppressUnloadTypeError(p);
     };
     try {
       Object.defineProperty(patchedFetch, 'toString', {
@@ -1445,6 +1468,25 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       });
     } catch (_) {}
     window.fetch = patchedFetch;
+  }
+
+  if (window.Response && window.Response.prototype) {
+    ['json', 'text', 'arrayBuffer', 'blob', 'bytes', 'formData'].forEach(function (m) {
+      var origBodyFn = window.Response.prototype[m];
+      if (typeof origBodyFn === 'function') {
+        window.Response.prototype[m] = function () {
+          return suppressUnloadTypeError(origBodyFn.apply(this, arguments));
+        };
+      }
+    });
+  }
+  if (window.ReadableStreamDefaultReader && window.ReadableStreamDefaultReader.prototype) {
+    var origReaderRead = window.ReadableStreamDefaultReader.prototype.read;
+    if (typeof origReaderRead === 'function') {
+      window.ReadableStreamDefaultReader.prototype.read = function () {
+        return suppressUnloadTypeError(origReaderRead.apply(this, arguments));
+      };
+    }
   }
 
   function patchSandboxIframe(node) {

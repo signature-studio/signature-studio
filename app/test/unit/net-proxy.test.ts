@@ -390,6 +390,12 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       '0; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid',
     );
     expect(rewriteRefreshValue('5', base)).toBe('5; url=/_wv2/sounds.cloud.image-line.com/fl-studio?v=1');
+    expect(rewriteRefreshValue('0.5;url=/fl-studio-grid', base)).toBe(
+      '0.5; url=/_wv2/sounds.cloud.image-line.com/fl-studio-grid',
+    );
+    expect(rewriteRefreshValue('abc;url=/fl-studio-grid', base)).toBeNull();
+    expect(rewriteRefreshValue('-1;url=/fl-studio-grid', base)).toBeNull();
+    expect(rewriteRefreshValue('not-a-delay', base)).toBeNull();
     expect(rewriteRefreshValue('0;url=https://evil.example/steal', base)).toBeNull();
     expect(rewriteRefreshValue('0;url=javascript:alert(1)', base)).toBeNull();
     expect(rewriteRefreshValue('0;url=/_wv2/evil.example/steal', base)).toBeNull();
@@ -614,11 +620,46 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       assign: (url: string) => navCalls.push({ op: 'assign', url }),
       replace: (url: string) => navCalls.push({ op: 'replace', url }),
     };
+    class MockResponse {
+      private readonly fn: () => Promise<unknown>;
+      constructor(fn: () => Promise<unknown>) {
+        this.fn = fn;
+      }
+      json(): Promise<unknown> {
+        return this.fn();
+      }
+      text(): Promise<unknown> {
+        return this.fn();
+      }
+      arrayBuffer(): Promise<unknown> {
+        return this.fn();
+      }
+      blob(): Promise<unknown> {
+        return this.fn();
+      }
+      bytes(): Promise<unknown> {
+        return this.fn();
+      }
+      formData(): Promise<unknown> {
+        return this.fn();
+      }
+    }
+    class MockReader {
+      private readonly fn: () => Promise<unknown>;
+      constructor(fn: () => Promise<unknown>) {
+        this.fn = fn;
+      }
+      read(): Promise<unknown> {
+        return this.fn();
+      }
+    }
     const sandboxWindow: Record<string, unknown> = {
       location: sandboxLocation,
       parent: { postMessage: () => undefined },
       History: MockHistory,
       history: mockHistory,
+      Response: MockResponse,
+      ReadableStreamDefaultReader: MockReader,
       navigation: {
         addEventListener: (type: string, fn: (ev: Record<string, unknown>) => void) => {
           if (type === 'navigate') navigateHandler = fn;
@@ -748,6 +789,12 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(
       fireNav({ navigationType: 'push', formData: {}, destination: { url: 'https://app.example/fl-studio-grid' } }),
     ).toBe(false);
+    expect(
+      fireNav({
+        navigationType: 'push',
+        destination: { url: 'blob:https://app.example/11111111-2222-3333-4444-555555555555' },
+      }),
+    ).toBe(false);
     expect(fireNav({ navigationType: 'push', destination: { url: 'https://evil.example/out' } })).toBe(false);
 
     // 4. Form submit rewrites root-relative action to /_wv2/<host>/...
@@ -772,23 +819,38 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       '/_wv2/search.cloud.image-line.com/v2/sounds',
     ]);
 
-    // 6. Real fetch TypeError while alive MUST still reject
+    // 6. Real fetch, Response.json(), and ReadableStreamDefaultReader.read() TypeErrors while alive MUST still reject
     fetchImpl = async () => {
       throw new TypeError('Failed to fetch');
     };
     await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('Failed to fetch');
+    const failingResp = new MockResponse(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    const failingReader = new MockReader(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(failingResp.json()).rejects.toThrow('Failed to fetch');
+    await expect(failingReader.read()).rejects.toThrow('Failed to fetch');
 
-    // 7. Teardown TypeError after pagehide is suppressed (never settles), while non-TypeError still rejects
+    // 7. Teardown TypeErrors after pagehide are suppressed on fetch(), Response body consumers, and stream reader,
+    // while non-TypeErrors (AbortError / SyntaxError) still reject
     for (const fn of windowListeners.get('pagehide') ?? []) fn({});
     let settled = false;
-    void patchedFetch('https://search.cloud.image-line.com/v2/sounds').then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      },
-    );
+    for (const p of [
+      patchedFetch('https://search.cloud.image-line.com/v2/sounds'),
+      failingResp.json(),
+      failingReader.read(),
+    ]) {
+      void p.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+    }
     await Promise.resolve();
     await Promise.resolve();
     expect(settled).toBe(false);
@@ -799,12 +861,18 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       throw err;
     };
     await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('aborted');
+    const badJsonResp = new MockResponse(async () => {
+      throw new SyntaxError('Unexpected token');
+    });
+    await expect(badJsonResp.json()).rejects.toThrow('Unexpected token');
 
-    // 8. After pageshow, TypeError rejects normally again
+    // 8. After pageshow, TypeError rejects normally again across fetch, Response body, and stream reader
     for (const fn of windowListeners.get('pageshow') ?? []) fn({});
     fetchImpl = async () => {
       throw new TypeError('Failed to fetch');
     };
     await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('Failed to fetch');
+    await expect(failingResp.json()).rejects.toThrow('Failed to fetch');
+    await expect(failingReader.read()).rejects.toThrow('Failed to fetch');
   });
 });
