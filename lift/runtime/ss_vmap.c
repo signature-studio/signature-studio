@@ -582,6 +582,7 @@ void ss_imp_VirtualProtect(void)
     uint64_t from, to, i;
     ss_sys_region_view r;
     const ih_mod *m;
+    char why[512]; /* a real module's name is up to 255 characters (Issue #1523) */
 
     ss_vmap_check_thread(api);
     if (!is_private_protection(np)) ss_stop(api, "flNewProtect is not one of the six protections modelled");
@@ -601,8 +602,21 @@ void ss_imp_VirtualProtect(void)
     from = down(addr, SS_PAGE_SIZE);
     to = up(addr + size, SS_PAGE_SIZE);
     if (!ss_sys_region_at(from, &r)) {
+        int ri;
+
         if (view_containing(from)) ss_stop(api, "changing the protection of a file view is not implemented");
-        ss_stop(api, "address is not in a VirtualAlloc region (the runtime does not track other memory)");
+        ri = SS_REALMOD_PRESENT() ? ss_realmod_image_at(addr) : -1;
+        if (ri >= 0) {
+            snprintf(why, sizeof why,
+                     "address is not in a VirtualAlloc region (the runtime does not track other memory): address %#llx, size %llu, new protection %#x; real module \"%s\" holds the address: image base %#llx, RVA %#llx",
+                     (unsigned long long)addr, (unsigned long long)size, (unsigned)np, ss_realmod_name(ri),
+                     (unsigned long long)ss_realmod_base_of(ri), (unsigned long long)(addr - ss_realmod_base_of(ri)));
+        } else {
+            snprintf(why, sizeof why,
+                     "address is not in a VirtualAlloc region (the runtime does not track other memory): address %#llx, size %llu, new protection %#x; no image with hook points or real module holds the address",
+                     (unsigned long long)addr, (unsigned long long)size, (unsigned)np);
+        }
+        ss_stop(api, why);
     }
     if (to > r.base + r.size) {
         fail(SS_ERR_INVALID_ADDRESS_A, 0);
