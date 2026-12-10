@@ -1364,3 +1364,127 @@ export async function welcomeValue(guest, { welcome, usagePrompt }) {
   return done(still && changed && restored && shown, { gridLid: grid.lid, still, changed, restored, shown },
     [`Welcome demo list: still ${still}, ArrowDown changed the selection ${changed}, ArrowUp restored it ${restored}, Welcome still shown ${shown}`]);
 }
+
+// ---- the Piano roll's snap, zoom and chord (windows/piano/snap, zoom, chord) -----------------------------------------------------
+// The snap magnet is 54 px from the caption's left at a 23 px caption height (DPR 1); the Main and Bar rows of its popup are at 0.03 and 0.84 of its height.
+// The zoom is Ctrl + wheel over the grid's centre (ctrlWheel). The chord tool is the menu bar's Tools (five ArrowDown, Enter); its window is TPRChordToolForm.
+const SNAP_MAGNET = 54;
+const SNAP_MAIN = 0.03;
+const SNAP_BAR = 0.84;
+const SNAP_MIN_PX = 40;
+const ZOOM_AT = [0.5, 0.45];
+const ZOOM_MIN_PX = 1000;
+const CHORD_DOWNS = 5;
+const CHORD_MIN_PX = 500;
+const TOOL_CHORD_CLS = 'TPRChordToolForm';
+const CHORD = { start: [0.5, 0.847], generate: [0.5, 0.106], accept: [0.95, 0.965] };
+
+/** the snap drop-down: its magnet in the Piano roll's caption is clicked and the row (a fraction of the popup's height) chosen; true when the popup closes */
+async function choosePianoSnap(guest, cap, row) {
+  const base = await openLids(guest);
+  await guest.click(cap.x + SNAP_MAGNET * (cap.h / CAPTION_H1), cap.y + cap.h / 2);
+  const pop = await waitFor(async () => (await newWindows(guest, base)).pops[0], 5000);
+  if (!pop) return false;
+  await guest.click(pop.x + pop.w / 2, pop.y + pop.h * row);
+  return waitGone(guest, [pop.lid], 5000);
+}
+
+/** Main → Bar: the snap changes the grid's picture; Main takes it back, and the grid is the picture it was */
+export async function pianoSnap(guest) {
+  return withRoll(guest, async (r) => {
+    const cap = (await pianoRollPlace(guest))?.cap;
+    if (!cap || !(await choosePianoSnap(guest, cap, SNAP_MAIN))) return done(false, {}, ['could not select Main in the Piano roll snap menu']);
+    const g = noteGrid(r);
+    const before = await gridPicture(guest, r);
+    if (!(await choosePianoSnap(guest, cap, SNAP_BAR))) return done(false, {}, ['could not select Bar in the Piano roll snap menu']);
+    const changed = changedCount(before, await gridPicture(guest, r), g);
+    const main = await choosePianoSnap(guest, cap, SNAP_MAIN);
+    const restored = main && changedCount(before, await gridPicture(guest, r), g) < NOTE_MIN_PX;
+    return done(changed >= SNAP_MIN_PX && restored, { changed, restored }, [`Main → Bar snap: ${changed} grid px changed (need ${SNAP_MIN_PX}); Main restored the grid: ${restored}`]);
+  });
+}
+
+/** Ctrl + wheel (3 notches) over the grid's centre zooms it: the grid's picture changes; the wheel back takes the zoom out again */
+export async function pianoZoom(guest) {
+  return withRoll(guest, async (r) => {
+    const g = noteGrid(r);
+    const p = place(r, ZOOM_AT[0], ZOOM_AT[1]);
+    const before = await gridPicture(guest, r);
+    await ctrlWheel(guest, p, 3, -120);
+    await sleep(800);
+    const n = changedCount(before, await gridPicture(guest, r), g);
+    await ctrlWheel(guest, p, 3, 120);
+    return done(n >= ZOOM_MIN_PX, { at: ZOOM_AT, changed: n }, [`Ctrl + wheel (3 notches) over the grid at ${ZOOM_AT}: ${n} px of the grid changed (need ${ZOOM_MIN_PX})`]);
+  });
+}
+
+/** the count of the engine's failed loads of python312.dll (LoadLibraryW 126) in its log: a count, since the log keeps its last 50000 lines and its length stops growing */
+const pythonLoadFailures = async (guest) => Number(await guest.ev(`window.__app.engineLog().filter((line) => line.includes('LoadLibraryW 126') && /python312\\.dll/i.test(line)).length`)) || 0;
+
+/** the Tools menu (the menu bar), five ArrowDown and Enter: the chord progression tool's window (TPRChordToolForm), or null when its drop-down does not open */
+async function openChordTool(guest) {
+  await guest.focusDesktop();
+  const base = await openLids(guest);
+  await openMenu(guest, 'Tools');
+  if (!(await newWindows(guest, base)).pops.length) return null;
+  for (let i = 0; i < CHORD_DOWNS; i++) { await guest.key(...KEYS.ArrowDown); await sleep(250); }
+  await guest.key('Enter', 'Enter', 13);
+  return waitFor(() => guest.findWindow((w) => w.cls === TOOL_CHORD_CLS && !base.has(w.lid)), 10000);
+}
+
+/** the windows shown since the baseline, as "class (title)" (a drop-down or any other new window) */
+async function unexpectedSince(guest, base) {
+  const { pops, others } = await newWindows(guest, base);
+  return [...pops, ...others].map((w) => `${w.cls} (${w.title})`);
+}
+
+/**
+ * Start creating, Generate and Accept in the chord progression editor: the editor closes without an error dialog, and the grid changes once the tool is gone.
+ * Generate loads the Python runtime (python312.dll); a loader error there fails the scenario at once.
+ */
+export async function pianoChord(guest) {
+  return withRoll(guest, async (r) => {
+    const g = noteGrid(r);
+    const before = await gridPicture(guest, r);
+    const base = await openLids(guest);
+    const loadsBefore = await pythonLoadFailures(guest);
+    try {
+      const tool = await openChordTool(guest);
+      if (!tool) return done(false, {}, ['the chord progression tool (TPRChordToolForm) did not open']);
+      await guest.click(tool.x + CHORD.start[0] * tool.w, tool.y + CHORD.start[1] * tool.h);
+      const editor = await waitFor(() => guest.findWindow((w) => w.lid === tool.lid && w.h > tool.h), 10000);
+      if (!editor) return done(false, {}, ['the chord progression editor did not open']);
+      const clickEditor = ([fx, fy]) => guest.click(editor.x + fx * editor.w, editor.y + fy * editor.h);
+      const editorLids = await openLids(guest);
+      await clickEditor(CHORD.generate);
+      await sleep(3000);
+      const state = (await guest.state())?.state;
+      if ((await pythonLoadFailures(guest)) > loadsBefore) return done(false, { state }, ['the chord tool could not load its Python runtime (python312.dll, LoadLibraryW 126): no chord notes are made (#1802)']);
+      const unexpected = await unexpectedSince(guest, editorLids);
+      if (state !== 'engine-idle' || unexpected.length) {
+        return done(false, { state, unexpected }, [`Generate: engine ${state}; unexpected windows: ${unexpected.join(', ') || 'none'}`]);
+      }
+      await clickEditor(CHORD.accept);
+      const closed = await waitGone(guest, [tool.lid], 10000);
+      const errors = await unexpectedSince(guest, editorLids);
+      if (!closed || errors.length || !(await pianoRollPlace(guest))) {
+        return done(false, { closed, unexpected: errors }, [`Accept: editor closed ${closed}; unexpected windows: ${errors.join(', ') || 'none'}; Piano roll shown ${!!(await pianoRollPlace(guest))}`]);
+      }
+      const n = changedCount(before, await gridPicture(guest, r), g);
+      return done(n >= CHORD_MIN_PX, { changed: n }, [`Generate and Accept: ${n} grid px changed after closing the editor (need ${CHORD_MIN_PX})`]);
+    } finally {
+      const { others } = await newWindows(guest, base);
+      const tool = others.find((w) => w.cls === TOOL_CHORD_CLS);
+      if (tool) {
+        await closeNew(guest, new Set([...base, tool.lid]));
+        const t = await windowTable(guest);
+        const cap = t.children.find((c) => c.parent === tool.lid && c.cls === 'TNewCaption' && c.vis);
+        if (cap) {
+          const p = captionPoint(absoluteRect(t, cap.lid), 11);
+          await guest.click(p.x, p.y);
+          await waitGone(guest, [tool.lid], 5000);
+        }
+      } else await closeNew(guest, base);
+    }
+  });
+}
