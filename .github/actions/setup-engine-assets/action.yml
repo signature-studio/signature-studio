@@ -18,6 +18,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: lock-keys
+      shell: bash
+      run: bash tools/harness-v2/run-engine-assets.sh --keys >> "$GITHUB_OUTPUT"
     - id: host-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -25,7 +28,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
+        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
     - id: resources-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -33,7 +36,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources
-        key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
     - id: plugins-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -41,7 +44,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/plugins
-        key: plugin-builtin-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
+        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
     - id: ext-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -49,14 +52,14 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external
-        key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
     - uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/resources-prefixes.txt') }}
     - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
@@ -66,6 +69,9 @@ runs:
       run: |
         [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }
         bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 0 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+    - name: Place builtin plugin DLLs & data from host-extra/plugins
+      shell: bash
+      run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict
     - uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -88,7 +94,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/hyb/cache
-        key: hyb-cache-v2-${{ hashFiles('ci/artifacts.lock', 'lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+        key: hyb-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
         restore-keys: hyb-cache-v2-
     - uses: runs-on/cache@v5.0.7
       env:
@@ -99,7 +105,7 @@ runs:
           lift/out-app/plugins/ott
           lift/out-app/plugins/serum2
           lift/out-app/plugins/vital
-        key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
+        key: vst-ext-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
         restore-keys: vst-ext-
     - uses: runs-on/cache@v5.0.7
       env:
@@ -107,5 +113,5 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/.br-cache
-        key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+        key: br-cache-v1-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
         restore-keys: br-cache-v1-

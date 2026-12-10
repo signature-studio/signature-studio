@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// tools/place-plugin-dlls.mjs [--root DIR] : 作業の抽出ツリー(lift/out-app/host)に無い、lift/plugins/<名前>/plugin.tsv・data.tsv の行の実物を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する。
-// 置き先と綴りは app/scripts/extract-installer.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。在る置き先は触らず、sha256 が違えば警告だけ。
+// tools/place-plugin-dlls.mjs [--root DIR] [--strict] : 作業の抽出ツリー(lift/out-app/host)に無い、lift/plugins/<名前>/plugin.tsv・data.tsv の行の実物を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する。
+// 置き先と綴りは app/scripts/extract-installer.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。通常は在る置き先を触らず sha256 が違えば警告だけ。--strict は sha256 不一致の置き先を検証済みソースで上書きし、源の欠落/不一致・接頭辞外の欠落/不一致・host-extra/plugins 不在で exit 1。
 // .exe の行(Issue #1499: PluginManager.exe)は、取り出しツリー(host-extra/plugins)でなく、resources の実物(lift/out-app/host/resources)から複写する(接頭辞の外でも置く)。
 // 源が無い行は missing、源の sha256 が行と違う行は mismatch。接頭辞(ci/plugin-builtin-prefixes.txt)の外の DLL の行は skipped(ci/extract-dlls.tsv が扱う)。
 // 標準出力に JSON の 1 行(placed・present・missing・mismatch は行の数)。標準エラーに、missing・mismatch・warning の行を 1 件ずつ。
@@ -38,22 +38,40 @@ export function rowsOf(root) {
 }
 
 // 行を置く。戻り値は行の数(placed・present・missing・mismatch・skipped)。log は 1 件ずつの標準エラー
-export function placeRows(root, rows, log = (m) => console.error(m)) {
+export function placeRows(root, rows, log = (m) => console.error(m), { strict = false } = {}) {
   const host = path.join(root, HOST), extra = path.join(root, EXTRA);
   const list = fs.readFileSync(path.join(root, 'ci/plugin-builtin-prefixes.txt'), 'utf8').split(/\r\n|\r|\n/).filter((l) => l !== '').map((l) => l.toLowerCase());
   const builtin = (guest) => list.some((p) => (p.endsWith('\\') ? guest.toLowerCase().startsWith(p) : guest.toLowerCase() === p));
   const count = { placed: 0, present: 0, missing: 0, mismatch: 0, skipped: 0 };
   for (const { guest, sha, targets, from: where } of rows) {
+    const stale = [];
+    const absent = [];
     for (const t of targets) {
-      if (fs.existsSync(path.join(host, t)) && sha256(fs.readFileSync(path.join(host, t))) !== sha) log(`place-plugin-dlls: warning: ${t} は在るが sha256 が違う(触らない)`);
+      const dst = path.join(host, t);
+      if (!fs.existsSync(dst)) {
+        absent.push(t);
+      } else if (sha256(fs.readFileSync(dst)) !== sha) {
+        stale.push(t);
+        if (!strict) log(`place-plugin-dlls: warning: ${t} は在るが sha256 が違う(触らない)`);
+      }
     }
-    const absent = targets.filter((t) => !fs.existsSync(path.join(host, t)));
-    if (absent.length === 0) {
+    const need = strict ? [...absent, ...stale] : absent;
+    if (need.length === 0) {
       count.present++;
       continue;
     }
     if (where !== 'resources' && !builtin(guest)) {
-      count.skipped++;
+      if (strict) {
+        if (stale.length > 0) {
+          count.mismatch++;
+          log(`place-plugin-dlls: mismatch ${guest}(置き先の sha256 が行と違う)`);
+        } else {
+          count.missing++;
+          log(`place-plugin-dlls: missing ${guest}(接頭辞の外で置き先が無い)`);
+        }
+      } else {
+        count.skipped++;
+      }
       continue;
     }
     const from = where === 'resources' ? path.join(host, 'resources', ...guest.split('\\')) : path.join(extra, ...guest.split('\\'));
@@ -68,9 +86,12 @@ export function placeRows(root, rows, log = (m) => console.error(m)) {
       log(`place-plugin-dlls: mismatch ${guest}(源の sha256 が行と違う)`);
       continue;
     }
-    for (const t of absent) {
+    for (const t of need) {
       fs.mkdirSync(path.dirname(path.join(host, t)), { recursive: true });
       fs.writeFileSync(path.join(host, t), data);
+    }
+    if (strict) {
+      for (const t of stale) log(`place-plugin-dlls: replaced stale ${t}(検証済み源で上書き)`);
     }
     count.placed++;
   }
@@ -79,13 +100,15 @@ export function placeRows(root, rows, log = (m) => console.error(m)) {
 
 function main(argv) {
   const i = argv.indexOf('--root');
+  const strict = argv.includes('--strict');
   try {
     const root = path.resolve(i >= 0 ? argv[i + 1] : ROOT);
-    const { skipped, ...count } = placeRows(root, rowsOf(root));
+    const { skipped, ...count } = placeRows(root, rowsOf(root), undefined, { strict });
     console.log(JSON.stringify(count));
     if (skipped > 0) console.error(`place-plugin-dlls: skipped ${skipped}(接頭辞の外。ci/extract-dlls.tsv が扱う)`);
     const hasExtra = fs.existsSync(path.join(root, EXTRA));
-    return (count.missing === 0 && count.mismatch === 0) || !hasExtra ? 0 : 1;
+    const ok = strict ? hasExtra && count.missing === 0 && count.mismatch === 0 : (count.missing === 0 && count.mismatch === 0) || !hasExtra;
+    return ok ? 0 : 1;
   } catch (e) {
     console.error(`place-plugin-dlls: ${e.message}`);
     return 1;

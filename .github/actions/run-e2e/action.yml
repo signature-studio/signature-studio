@@ -51,6 +51,9 @@ runs:
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
+    - id: lock-keys
+      shell: bash
+      run: bash tools/harness-v2/run-engine-assets.sh --keys >> "$GITHUB_OUTPUT"
     - name: Restore demo projects from R2 cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -58,7 +61,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/resources-prefixes.txt') }}
         restore-keys: demo-
         fail-on-cache-miss: true
     - name: Stage demo projects

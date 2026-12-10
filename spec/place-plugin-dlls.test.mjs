@@ -63,8 +63,8 @@ function repo({ plugins = {}, data = {}, extra = null } = {}) {
   return r;
 }
 const host = (r, rel) => path.join(r, 'lift/out-app/host', rel);
-const run = (r) => {
-  const res = spawnSync(process.execPath, [TOOL, '--root', r], { encoding: 'utf8' });
+const run = (r, extraArgs = []) => {
+  const res = spawnSync(process.execPath, [TOOL, '--root', r, ...extraArgs], { encoding: 'utf8' });
   return { code: res.status, out: res.stdout.trim(), err: res.stderr };
 };
 
@@ -198,6 +198,66 @@ try {
   const k = repo({ plugins: { 'alpha-box': `${HEADER}\n${ALPHA_KEY}\tPlugins\\Fruity\\Effects\\..\\Alpha.dll\t本体\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` }, extra: { [ALPHA_SRC]: ALPHA } });
   const rk = run(k);
   ok('guest に .. の段があれば、exit 1(木の外へ出ない)', [rk.code, /unsafe/.test(rk.err)], [1, true]);
+
+  // (l1) --strict: 在る置き先の sha256 が違っても、host-extra/plugins の検証済みソースが一致すれば上書きして exit 0
+  const l1 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: ALPHA } });
+  fs.mkdirSync(path.dirname(host(l1, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
+  fs.writeFileSync(host(l1, `lift/out-plugins/${ALPHA_KEY}`), 'stale-dll');
+  fs.mkdirSync(path.dirname(host(l1, ALPHA_SEED)), { recursive: true });
+  fs.writeFileSync(host(l1, ALPHA_SEED), ALPHA);
+  const rl1 = run(l1, ['--strict']);
+  ok('--strict: sha256 不一致の置き先を検証済みソースで上書きし placed 1 / exit 0',
+    [rl1.code, rl1.out, same(host(l1, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), same(host(l1, ALPHA_SEED), ALPHA), /replaced stale/.test(rl1.err)],
+    [0, OUT(1, 0, 0, 0), true, true, true]);
+
+  // (l2) --strict: 在る置き先の sha256 が違い、源も sha256 不一致なら上書きせず mismatch 1 / exit 1 (fail-closed)
+  const l2 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: Buffer.from('tampered\n') } });
+  fs.mkdirSync(path.dirname(host(l2, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
+  fs.writeFileSync(host(l2, `lift/out-plugins/${ALPHA_KEY}`), 'stale-dll');
+  fs.mkdirSync(path.dirname(host(l2, ALPHA_SEED)), { recursive: true });
+  fs.writeFileSync(host(l2, ALPHA_SEED), 'stale-seed');
+  const rl2 = run(l2, ['--strict']);
+  ok('--strict: 在る置き先と源の両方が sha256 不一致なら exit 1(fail-closed)',
+    [rl2.code, rl2.out, fs.readFileSync(host(l2, `lift/out-plugins/${ALPHA_KEY}`), 'utf8'), /mismatch/.test(rl2.err)],
+    [1, OUT(0, 0, 0, 1), 'stale-dll', true]);
+
+  // (l3) --strict: 在る置き先の sha256 が違い、源が欠落していれば missing 1 / exit 1 (fail-closed)
+  const l3 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: {} });
+  fs.mkdirSync(path.dirname(host(l3, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
+  fs.writeFileSync(host(l3, `lift/out-plugins/${ALPHA_KEY}`), 'stale-dll');
+  fs.mkdirSync(path.dirname(host(l3, ALPHA_SEED)), { recursive: true });
+  fs.writeFileSync(host(l3, ALPHA_SEED), ALPHA);
+  const rl3 = run(l3, ['--strict']);
+  ok('--strict: 在る置き先が sha256 不一致で源も欠落なら exit 1(fail-closed)',
+    [rl3.code, rl3.out, /missing/.test(rl3.err)],
+    [1, OUT(0, 0, 1, 0), true]);
+
+  // (l4) --strict: 接頭辞外(Shared\Reverb_x64.dll)でも、在って一致すれば present 1 / exit 0、欠落または sha256 不一致なら exit 1
+  const revTsv = `${HEADER}\nreverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n`;
+  const l4Ok = repo({ plugins: { reverb: revTsv }, extra: {} });
+  for (const t of ['lift/out-plugins/reverb_x64.dll', 'lift/out-idle1/inputs/install/reverb_x64.dll']) {
+    fs.mkdirSync(path.dirname(host(l4Ok, t)), { recursive: true });
+    fs.writeFileSync(host(l4Ok, t), ALPHA);
+  }
+  const rl4Ok = run(l4Ok, ['--strict']);
+  ok('--strict: 接頭辞外でも置き先が一致していれば present 1 / exit 0', [rl4Ok.code, rl4Ok.out], [0, OUT(0, 1, 0, 0)]);
+
+  const l4Stale = repo({ plugins: { reverb: revTsv }, extra: {} });
+  for (const t of ['lift/out-plugins/reverb_x64.dll', 'lift/out-idle1/inputs/install/reverb_x64.dll']) {
+    fs.mkdirSync(path.dirname(host(l4Stale, t)), { recursive: true });
+    fs.writeFileSync(host(l4Stale, t), 'stale');
+  }
+  const rl4Stale = run(l4Stale, ['--strict']);
+  ok('--strict: 接頭辞外の置き先が sha256 不一致なら mismatch 1 / exit 1', [rl4Stale.code, rl4Stale.out], [1, OUT(0, 0, 0, 1)]);
+
+  const l4Miss = repo({ plugins: { reverb: revTsv }, extra: {} });
+  const rl4Miss = run(l4Miss, ['--strict']);
+  ok('--strict: 接頭辞外の置き先が欠落なら missing 1 / exit 1', [rl4Miss.code, rl4Miss.out], [1, OUT(0, 0, 1, 0)]);
+
+  // (l5) --strict: host-extra/plugins 不在は exit 1 (fail-closed)
+  const l5 = repo({ plugins: { 'alpha-box': alphaTsv() } });
+  const rl5 = run(l5, ['--strict']);
+  ok('--strict: host-extra/plugins 不在なら exit 1', rl5.code, 1);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
