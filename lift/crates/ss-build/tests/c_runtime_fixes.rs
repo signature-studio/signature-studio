@@ -4006,3 +4006,237 @@ fn wrp1_vst3_glue_serves_each_registered_base_with_its_own_tls_and_imports() {
 fn wrp1_vst3_range_and_protect_answer_per_registered_module() {
     run_wrp1_vst3_suite("range");
 }
+
+/// An anonymous PAGE_READWRITE object is mapped (ss_vmap.c, the mmap path of the native build), and ImageNtHeader answers
+/// on the base of that view (ss_imagehlp.c). The view is zero-filled, so the headers are written into it by the harness.
+const C_IMAGEHLP_VIEW_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sys.h"
+#include "ss_vfs.h"
+#include "ss_vmap.h"
+#include "ss_imagehlp.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define VIEW_BYTES 8192u
+#define PAGE_READWRITE_ 0x04u
+#define FILE_MAP_WRITE_ 0x02u
+
+uint64_t R[16];
+static uint64_t g_stack[16];
+
+static int g_expect_stop;
+static jmp_buf g_stop_jmp;
+static char g_stop_why[512];
+static uint64_t g_probe;
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        snprintf(g_stop_why, sizeof g_stop_why, "%s: %s", api ? api : "", why ? why : "");
+        longjmp(g_stop_jmp, 1);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+/* ss_vmap.c links these. The test only creates and maps an anonymous object, so none of them is reached. */
+int ss_sys_region_at(uint64_t addr, ss_sys_region_view *out)
+{
+    (void)addr;
+    (void)out;
+    abort();
+}
+
+void ss_sys_set_protection(uint64_t from, uint64_t to, uint32_t win_prot)
+{
+    (void)from;
+    (void)to;
+    (void)win_prot;
+    abort();
+}
+
+int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read,
+                     unsigned *can_write)
+{
+    (void)api;
+    (void)h;
+    (void)data;
+    (void)size;
+    (void)can_read;
+    (void)can_write;
+    abort();
+}
+
+void ss_vfs_add_close_hook(int (*hook)(uint64_t h))
+{
+    (void)hook;
+}
+
+static void put_u32(uint8_t *b, uint64_t o, uint32_t v)
+{
+    memcpy(b + o, &v, 4);
+}
+
+static void write_headers(uint8_t *img, uint32_t lfanew)
+{
+    img[0] = 'M';
+    img[1] = 'Z';
+    put_u32(img, 0x3cu, lfanew);
+    memcpy(img + lfanew, "PE\0\0", 4);
+}
+
+static uint64_t image_nt_header(uint64_t base)
+{
+    R[1] = base;
+    ss_imp_ImageNtHeader();
+    return R[0];
+}
+
+static int probe_stops(void)
+{
+    g_expect_stop = 1;
+    if (setjmp(g_stop_jmp) == 0) {
+        (void)image_nt_header(g_probe);
+        g_expect_stop = 0;
+        return 0;
+    }
+    g_expect_stop = 0;
+    return strstr(g_stop_why, "ImageNtHeader") != NULL;
+}
+
+int main(void)
+{
+    uint64_t mapping, view, len = 0;
+    uint8_t *img;
+
+    /* CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, VIEW_BYTES, NULL) */
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = VIEW_BYTES;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[1] = SS_INVALID_HANDLE_VALUE;
+    R[2] = 0;
+    R[8] = PAGE_READWRITE_;
+    R[9] = 0;
+    ss_imp_CreateFileMappingW();
+    mapping = R[0];
+    CHECK(mapping != 0);
+
+    /* MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0): the view is the whole object */
+    memset(g_stack, 0, sizeof g_stack);
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[1] = mapping;
+    R[2] = FILE_MAP_WRITE_;
+    R[8] = 0;
+    R[9] = 0;
+    ss_imp_MapViewOfFile();
+    view = R[0];
+    CHECK(view != 0);
+    img = (uint8_t *)(uintptr_t)view;
+
+    CHECK(ss_vmap_view_at_base(view, &len) == 1 && len == VIEW_BYTES);
+    CHECK(ss_vmap_view_at_base(view + 0x80u, &len) == 0);
+
+    write_headers(img, 0x80u);
+    CHECK(image_nt_header(view) == view + 0x80u);
+
+    /* the PE signature in the last four bytes of the view lies inside it */
+    write_headers(img, VIEW_BYTES - 4u);
+    CHECK(image_nt_header(view) == view + VIEW_BYTES - 4u);
+
+    /* a header that fails the check answers NULL */
+    write_headers(img, 0x80u);
+    img[0] = 'X';
+    CHECK(image_nt_header(view) == 0);
+
+    write_headers(img, 0x80u);
+    img[0x80] = 'Q';
+    CHECK(image_nt_header(view) == 0);
+
+    write_headers(img, 0x10u);
+    CHECK(image_nt_header(view) == 0);
+
+    /* e_lfanew whose signature would start inside the view but end past it: only the field is written */
+    write_headers(img, 0x80u);
+    put_u32(img, 0x3cu, VIEW_BYTES - 3u);
+    CHECK(image_nt_header(view) == 0);
+
+    /* an address inside the view, and the address just past its end, are not the base of a view: ImageNtHeader stops */
+    g_probe = view + 0x80u;
+    CHECK(probe_stops());
+    g_probe = view + VIEW_BYTES;
+    CHECK(probe_stops());
+
+    return 0;
+}
+"#;
+
+#[test]
+fn imagehlp_answers_the_pe_header_of_a_mapped_view() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_imagehlp_view_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_IMAGEHLP_VIEW_HARNESS).expect("write C ImageNtHeader view harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_imagehlp.c"))
+        .arg(runtime_dir.join("ss_vmap.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the ImageNtHeader view test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled ImageNtHeader view test");
+
+    assert!(
+        run.status.success(),
+        "ImageNtHeader view test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}

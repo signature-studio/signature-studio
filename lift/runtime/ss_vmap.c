@@ -121,6 +121,21 @@ static vm_view *view_containing(uint64_t a)
     return NULL;
 }
 
+/* For ss_imagehlp.c (ImageNtHeader on a mapped view, Issue #1830): 1 and the view's length in *len when `base` is exactly
+ * the base of a live view, 0 otherwise. Both mapping paths (the arena and the mmap of the native build) record the view here. */
+int ss_vmap_view_at_base(uint64_t base, uint64_t *len)
+{
+    uint64_t i;
+
+    for (i = 0; i < views_n; i++) {
+        if (views[i].live && views[i].base == base) {
+            *len = views[i].len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef SS_VMEM_ARENA
 static int view_at_base(uint64_t a)
 {
