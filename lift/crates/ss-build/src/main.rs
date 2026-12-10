@@ -112,8 +112,6 @@ enum Step {
     RunLines(Vec<String>, String),
     /// the arguments are the command's, then the lines of pack.args (read when the step runs; without the external plugins, their lazy files are left out)
     RunPack(Vec<String>, bool),
-    /// the arguments are the command's, then the words of the file (read when the step runs: the file is generated)
-    RunWords(Vec<String>, String),
     /// the arguments are the command's, with stdin read from the file (e.g. `patch -p1 < file.patch`)
     RunStdin(Vec<String>, String),
     RemoveFile(String),
@@ -149,7 +147,6 @@ impl Step {
             Step::BuildInterp => format!("cargo build --release --locked --target wasm32-unknown-unknown --manifest-path lift/crates/ss-interp/Cargo.toml -> {INTERP_LIB}"),
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
-            Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
             Step::RunStdin(argv, stdin_file) => format!("{} < {stdin_file}", argv.join(" ")),
             Step::RemoveFile(path) => format!("rm -f {path}"),
             Step::RemoveDir(dir) => format!("rm -rf {dir}"),
@@ -847,11 +844,6 @@ fn run(step: &Step) -> Result<(), String> {
             all.extend(lines(file)?);
             exec(Command::new(&all[0]).args(&all[1..]), &all[0])
         }
-        Step::RunWords(argv, file) => {
-            let mut all = argv.clone();
-            all.extend(words(file)?);
-            exec(Command::new(&all[0]).args(&all[1..]), &all[0])
-        }
         Step::RunPack(argv, external) => {
             let mut all = argv.clone();
             all.extend(pack_args(*external)?);
@@ -1056,7 +1048,7 @@ fn stage_lines(name: &str, steps: &[Step]) -> Vec<String> {
 }
 
 fn seed_step() -> Step {
-    Step::RunWords(
+    Step::RunLines(
         vec!["node".into(), "app/scripts/pack-seed.mjs".into()],
         format!("{}/seed.args", plugins::OUT_DIR),
     )
@@ -1712,8 +1704,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extract_json_string_field, extract_steps, keep_lazies, manifest_r2_allowlist, percent_decode,
-        plan, plugins, stage_lines, stale_r2_keys, upload_steps,
+        external_steps, extract_json_string_field, extract_steps, keep_lazies, lines, manifest_r2_allowlist,
+        percent_decode, plan, plugins, seed_step, stage_lines, stale_r2_keys, upload_steps, Step,
     };
     use std::cell::Cell;
     use std::fs;
@@ -1818,6 +1810,30 @@ mod tests {
             stage_lines("external", &external_steps().expect("external plan")).join("\n") + "\n",
             include_str!("../tests/plan/external.txt")
         );
+    }
+
+    /// The seed step reads seed.args one argument per line. A seed file whose folders have a space (`FL Studio Mobile\Installed`, the
+    /// inputs/plugin-classes.tsv line 134 DLL) is then one `--lazy` argument of pack-seed.mjs, not two (Issue #1841).
+    #[test]
+    fn a_seed_file_with_a_space_is_one_lazy_argument() {
+        at_root();
+        let row = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\nflm.dll\tPlugins\\Fruity\\Generators\\FL Studio Mobile\\Installed\\DLL\\FLMManagedBridge_x64.dll\t補助\t{}\t10\tnone\t\t-\n",
+            "a".repeat(64)
+        );
+        let dlls = plugins::parse_plugin("x", &row).expect("the plugin row");
+        let fixed = fs::read_to_string("lift/harness/web/seed.args").expect("the fixed seed arguments");
+        let dir = Scratch::new("seed-args");
+        fs::write(dir.path("seed.args"), plugins::seed_args(&fixed, &dlls)).expect("seed.args");
+        let Step::RunLines(argv, _) = seed_step() else {
+            panic!("the seed step reads one argument per line");
+        };
+        let mut all = argv;
+        all.extend(lines(&dir.path("seed.args")).expect("seed.args"));
+        let seed = "lift/out-idle1/inputs/install/Plugins/Fruity/Generators/FL Studio Mobile/Installed/flm.dll";
+        let tail: Vec<&str> = all[all.len() - 2..].iter().map(String::as_str).collect();
+        assert_eq!(tail, ["--lazy", seed]);
+        assert_eq!(all.len(), 2 + fixed.lines().count() + 2);
     }
 
     #[test]
