@@ -517,8 +517,16 @@ fn is_nonempty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|md| md.is_file() && md.len() > 0)
 }
 
+fn unlink_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(dst);
+    unlink_if_exists(dst)?;
     if std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
@@ -780,10 +788,12 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             if is_sep {
                 mod_extra.push("--xmod-dispatch".into());
             }
+            unlink_if_exists(&report)?;
             compile_module(m, &dll_dir, &mod_extra, Some(&list_path), &raw, &report)?;
             check_listed(&m.name, &want, &report)?;
             let mut argv = mod_opt_args;
             argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
+            unlink_if_exists(&oz)?;
             run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
         } else {
             if is_sep {
@@ -813,9 +823,11 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 link_or_copy(&cache_oz, &oz)?;
                 link_or_copy(&cache_report, &report)?;
             } else {
+                unlink_if_exists(&report)?;
                 compile_module(m, &dll_dir, &mod_extra, None, &raw, &report)?;
                 let mut argv = mod_opt_args;
                 argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
+                unlink_if_exists(&oz)?;
                 run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
                 let pid = std::process::id();
                 let tmp_oz = cache_dir.join(format!("{cache_stem}.{pid}.oz.tmp"));
@@ -1357,5 +1369,65 @@ mod tests {
         assert_eq!(report3, report1);
         assert!(cached_tsv.is_file(), ".n.tsv must be repopulated in cache");
         assert_eq!(std::fs::read_to_string(&cached_tsv).unwrap(), report1);
+
+        // 4) Subsequent cold miss in the same workspace (work/dir STILL contains hard-linked n-m1.oz.wasm
+        //    and n-m1.tsv): wasm-opt -o must NOT overwrite the previous cache entry's inode in place.
+        let orig_oz_bytes = std::fs::read(&cached_oz).unwrap();
+        let orig_tsv_bytes = std::fs::read(&cached_tsv).unwrap();
+        let oz_path = work.join("dir/n-m1.oz.wasm");
+        assert!(oz_path.is_file(), "n-m1.oz.wasm should still be present in work/dir");
+        // Different function body: mov eax, 7; add eax, 3; ret
+        let pe2 = synthetic_pe(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x03, 0xc3]);
+        std::fs::write(dll_dir.join("m1.dll"), &pe2).unwrap();
+        hybrid(&cli_args).expect("second cold hybrid run in existing work/dir");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            3,
+            "modified DLL must miss cache and invoke wasm-opt"
+        );
+        let new_oz_bytes = std::fs::read(&oz_path).unwrap();
+        assert_ne!(
+            new_oz_bytes, orig_oz_bytes,
+            "modified DLL must produce distinct optimized wasm bytes"
+        );
+        assert_eq!(
+            std::fs::read(&cached_oz).unwrap(),
+            orig_oz_bytes,
+            "previous cached .oz.wasm inode must not be overwritten in place"
+        );
+        assert_eq!(
+            std::fs::read(&cached_tsv).unwrap(),
+            orig_tsv_bytes,
+            "previous cached .n.tsv inode must not be overwritten in place"
+        );
+        let cache_entries2: Vec<PathBuf> = std::fs::read_dir(work.join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            cache_entries2
+                .iter()
+                .filter(|p| p.to_string_lossy().ends_with(".oz.wasm"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            cache_entries2
+                .iter()
+                .filter(|p| p.to_string_lossy().ends_with(".n.tsv"))
+                .count(),
+            2
+        );
+
+        // Switching back to original PE hits the uncorrupted first cache entry without re-running wasm-opt.
+        std::fs::write(dll_dir.join("m1.dll"), &pe).unwrap();
+        hybrid(&cli_args).expect("warm hit back to first cache entry");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            3,
+            "original cache entry must still be a warm cache hit"
+        );
+        assert_eq!(std::fs::read(&oz_path).unwrap(), orig_oz_bytes);
+        assert_eq!(std::fs::read(&report_path).unwrap(), orig_tsv_bytes);
     }
 }

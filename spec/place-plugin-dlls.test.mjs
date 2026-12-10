@@ -207,8 +207,8 @@ try {
   fs.writeFileSync(host(l1, ALPHA_SEED), ALPHA);
   const rl1 = run(l1, ['--strict']);
   ok('--strict: sha256 不一致の置き先を検証済みソースで上書きし placed 1 / exit 0',
-    [rl1.code, rl1.out, same(host(l1, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), same(host(l1, ALPHA_SEED), ALPHA)],
-    [0, OUT(1, 0, 0, 0), true, true]);
+    [rl1.code, rl1.out, same(host(l1, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), same(host(l1, ALPHA_SEED), ALPHA), /replaced stale/.test(rl1.err)],
+    [0, OUT(1, 0, 0, 0), true, true, true]);
 
   // (l2) --strict: 在る置き先の sha256 が違い、源も sha256 不一致なら上書きせず mismatch 1 / exit 1 (fail-closed)
   const l2 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: Buffer.from('tampered\n') } });

@@ -90,6 +90,9 @@ export function placeRows(root, rows, log = (m) => console.error(m), { strict = 
       fs.mkdirSync(path.dirname(path.join(host, t)), { recursive: true });
       fs.writeFileSync(path.join(host, t), data);
     }
+    if (strict) {
+      for (const t of stale) log(`place-plugin-dlls: replaced stale ${t}(検証済み源で上書き)`);
+    }
     count.placed++;
   }
   return count;
