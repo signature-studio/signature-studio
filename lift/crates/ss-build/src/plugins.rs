@@ -731,10 +731,12 @@ pub fn seed_row(d: &Dll) -> String {
     format!("{}\t{}\t{}", d.guest_path(), d.seed_file(), d.sha256)
 }
 
-/// The names of the Plugin database's entries: one per plugin, the folder of its main DLL in the installer (`Plugins\Fruity\Effects\Fruity Balance\...`
-/// gives `Fruity Balance`). A plugin has one main DLL, and the names are unique and usable as file names. A folder that has only helpers (補助,
+/// The Plugin database's entries as (category, name): one per plugin, the category and the folder of its main DLL in the installer
+/// (`Plugins\Fruity\Effects\Fruity Balance\...` gives `Effects` and `Fruity Balance`). A plugin has one main DLL, and the pair is unique
+/// and its name is usable as a file name. The entries are sorted by name and then by category, as the rows of the Plugin database always
+/// were by name. The same name may be in both categories (an effect and a generator, Issue #1742). A folder that has only helpers (補助,
 /// e.g. `Shared\Reverb_x64.dll`, a library that a plugin loads) is no plugin: it has no entry (Issue #1429).
-pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<String>, String> {
+pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
     let mut plugins: BTreeMap<&str, Vec<&Dll>> = BTreeMap::new();
     for d in dlls {
         plugins.entry(d.plugin.as_str()).or_default().push(d);
@@ -755,14 +757,14 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<String>, String> {
         if parts.len() < 3 {
             return Err(format!("{plugin}/plugin.tsv: the main DLL {} has no folder of its own (the Plugin database entry is that folder)", mains[0].guest));
         }
-        let name = parts[parts.len() - 2];
-        if name.is_empty() || name.chars().any(|c| "\\/:*?\"<>|".contains(c)) || !names.insert(name.to_string()) {
+        let (category, name) = (parts[parts.len() - 3], parts[parts.len() - 2]);
+        if name.is_empty() || name.chars().any(|c| "\\/:*?\"<>|".contains(c)) || !names.insert((name, category)) {
             return Err(format!(
-                "{plugin}/plugin.tsv: the Plugin database name {name} is empty, not a file name, or another plugin's"
+                "{plugin}/plugin.tsv: the Plugin database name {category}\\{name} is empty, not a file name, or another plugin's"
             ));
         }
     }
-    Ok(names.into_iter().collect())
+    Ok(names.into_iter().map(|(name, category)| (category, name)).collect())
 }
 
 struct PluginDbEntry {
@@ -967,28 +969,26 @@ fn scan_simple_plugin_db(host_dir: &str) -> Result<BTreeMap<(String, String), Si
 fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut by_name: BTreeMap<String, &Dll> = BTreeMap::new();
+    let mut by_name: BTreeMap<(&str, &str), &Dll> = BTreeMap::new();
     for d in dlls.iter().filter(|d| d.main) {
         let parts: Vec<&str> = d.guest.split('\\').collect();
         if parts.len() >= 3 {
-            by_name.insert(parts[parts.len() - 2].to_string(), d);
+            by_name.insert((parts[parts.len() - 3], parts[parts.len() - 2]), d);
         }
     }
-    for name in plugin_db_names(dlls)? {
+    for (category, name) in plugin_db_names(dlls)? {
         let d = by_name
-            .get(&name)
-            .ok_or_else(|| format!("{name}: missing main DLL row"))?;
-        let parts: Vec<&str> = d.guest.split('\\').collect();
-        let category = parts[parts.len() - 3].to_string();
+            .get(&(category, name))
+            .ok_or_else(|| format!("{category}\\{name}: missing main DLL row"))?;
         if category != "Effects" && category != "Generators" {
             return Err(format!(
                 "{name}: the category folder {category} is neither Effects nor Generators"
             ));
         }
-        seen.insert((category.clone(), name.clone()));
+        seen.insert((category, name));
         entries.push(PluginDbEntry {
-            name,
-            category,
+            name: name.into(),
+            category: category.into(),
             format: "Fruity",
             guest_file: format!("%FLPath%{}", d.guest),
             size: d.size,
@@ -997,7 +997,7 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
         });
     }
     // Fixed core lifted Fruity effect (modules.tsv, not in lift/plugins/).
-    if seen.insert(("Effects".into(), "Fruity Delay 2".into())) {
+    if seen.insert(("Effects", "Fruity Delay 2")) {
         let delay2_size = fs::metadata(format!("{HOST_DIR}/lift/out-plugins/fruity_delay2_x64.dll"))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1021,7 +1021,7 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
         ("Layer", "Misc"),
         ("Sampler", "Sampler"),
     ] {
-        if seen.insert(("Generators".into(), name.into())) {
+        if seen.insert(("Generators", name)) {
             entries.push(PluginDbEntry {
                 name: name.into(),
                 category: "Generators".into(),
@@ -1057,7 +1057,7 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
             "Synth",
         ),
     ] {
-        if seen.insert((category.into(), name.into())) {
+        if seen.insert((category, name)) {
             entries.push(PluginDbEntry {
                 name: name.into(),
                 category: category.into(),
@@ -1516,8 +1516,84 @@ mod tests {
     fn the_plugin_database_names_are_the_folders_of_the_main_dlls() {
         let mut dlls = vec![balance()];
         dlls.extend(parse_plugin("sytrus", include_str!("../../../plugins/sytrus/plugin.tsv")).unwrap());
-        assert_eq!(plugin_db_names(&dlls).unwrap(), ["Fruity Balance", "Sytrus"]);
+        assert_eq!(
+            plugin_db_names(&dlls).unwrap(),
+            [("Effects", "Fruity Balance"), ("Generators", "Sytrus")]
+        );
         assert!(plugin_db_names(&[balance(), balance()]).is_err());
+    }
+
+    #[test]
+    fn a_name_is_unique_per_category_so_an_effect_and_a_generator_may_share_one() {
+        let main = |plugin: &str, key: &str, guest: &str, size: u64| {
+            parse_plugin(
+                plugin,
+                &format!(
+                    "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\t{guest}\t本体\t{}\t{size}\tnone\t\t-\n",
+                    "a".repeat(64)
+                ),
+            )
+            .unwrap()
+        };
+        let mut dlls = main(
+            "wrapper-effect",
+            "effects.fruity-wrapper.fruity_wrapper_x64.dll",
+            "Plugins\\Fruity\\Effects\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+            10,
+        );
+        dlls.extend(main(
+            "wrapper-generator",
+            "generators.fruity-wrapper.fruity_wrapper_x64.dll",
+            "Plugins\\Fruity\\Generators\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+            20,
+        ));
+        dlls.extend(main(
+            "generator-alpha",
+            "generators.alpha.alpha_x64.dll",
+            "Plugins\\Fruity\\Generators\\Alpha\\Alpha_x64.dll",
+            30,
+        ));
+        validate(&dlls).unwrap();
+        assert_eq!(
+            plugin_db_names(&dlls).unwrap(),
+            [
+                ("Generators", "Alpha"),
+                ("Effects", "Fruity Wrapper"),
+                ("Generators", "Fruity Wrapper")
+            ]
+        );
+        let entries = collect_plugin_db_entries(&dlls).unwrap();
+        let wrappers: Vec<_> = entries
+            .iter()
+            .filter(|e| e.name == "Fruity Wrapper")
+            .map(|e| (e.category.as_str(), e.guest_file.as_str(), e.size))
+            .collect();
+        assert_eq!(
+            wrappers,
+            [
+                (
+                    "Effects",
+                    "%FLPath%Plugins\\Fruity\\Effects\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+                    10,
+                ),
+                (
+                    "Generators",
+                    "%FLPath%Plugins\\Fruity\\Generators\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+                    20,
+                ),
+            ]
+        );
+
+        dlls.extend(main(
+            "wrapper-twin",
+            "effects.other-wrapper.other_x64.dll",
+            "Plugins\\Other\\Effects\\Fruity Wrapper\\Other_x64.dll",
+            40,
+        ));
+        validate(&dlls).unwrap();
+        let err = plugin_db_names(&dlls).unwrap_err();
+        assert!(err.contains("the Plugin database name Effects\\Fruity Wrapper"));
+        assert_eq!(collect_plugin_db_entries(&dlls).err().as_deref(), Some(err.as_str()));
     }
 
     #[test]
@@ -1567,7 +1643,10 @@ mod tests {
         dlls.extend(parse_plugin("reverb", include_str!("../../../plugins/reverb/plugin.tsv")).unwrap());
         assert_eq!(dlls[2].guest, "Shared\\Reverb_x64.dll");
         assert!(!dlls[2].main);
-        assert_eq!(plugin_db_names(&dlls).unwrap(), ["Fruity Balance", "Sytrus"]);
+        assert_eq!(
+            plugin_db_names(&dlls).unwrap(),
+            [("Effects", "Fruity Balance"), ("Generators", "Sytrus")]
+        );
         assert!(validate(&dlls).is_ok());
         assert_eq!(dlls[2].seed_file(), "lift/out-idle1/inputs/install/reverb_x64.dll");
         assert_eq!(dlls[2].host_file(), "lift/out-plugins/reverb_x64.dll");
