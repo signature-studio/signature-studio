@@ -128,6 +128,17 @@ export function createHost(opts: HostOptions): Host {
       ss_clip_host_probe: () => 0,
       // #1389: the text a plugin copies has no page to go to here, so it is dropped
       ss_clip_host_write: () => undefined,
+      // The engine's /_net relay (wasm-runtime.ts) is not here: a request fails at its start (ss_act1_net.c takes a handle <= 0 as a failure), and the plug-in sees the browser's connection state.
+      ss_js_online: () => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
+      ss_js_http_start: () => -1,
+      ss_js_http_poll: () => -1,
+      ss_js_http_close: () => undefined,
+      // The audio ring and the WebView2 bridge belong to the engine: a plug-in Worker has neither, so these hooks are no-ops.
+      ss_js_asio_wait: () => undefined,
+      ss_js_asio_wake: () => undefined,
+      ss_js_publish_planar: () => undefined,
+      ss_js_capture_planar: () => undefined,
+      ss_js_wv2_op: () => undefined,
       __asyncjs__ss_js_wait: () => 2,
       _emscripten_throw_longjmp: () => {
         throw new Error('wasm longjmp: not modelled by the plugin worker');

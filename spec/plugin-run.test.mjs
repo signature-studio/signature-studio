@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, workerPluginOf, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -67,6 +67,13 @@ ok('resolveNames: インストゥルメント(Sytrus)は 1 行(folder sytrus、k
 let threw = false;
 try { resolveNames(['No Such Plugin']); } catch { threw = true; }
 ok('resolveNames: 存在しない名前は投げる', threw);
+
+// 6b) 専用 Worker の外部 VST3(Issue #1745: ott)は名前で引け、効果の行にはならない。判定(passes)は worker の行を通す
+const wk = workerPluginOf('OTT');
+ok('workerPluginOf: OTT は専用 Worker の外部 VST3(folder ott)、効果の名前ではない', wk?.folder === 'ott' && workerPluginOf('Fruity Balance') === null && workerPluginOf('constructor') === null, JSON.stringify(wk));
+const wr = { plugin: 'OTT', runner: 'worker', instantiated: true, blockFrames: 4096, processed: true, error: null, engineStop: null, sceneKind: null, sceneFile: null, candidatesTried: 0 };
+ok('passes: 非無音に処理した worker の行は通る', passes(wr) === true);
+ok('passes: worker の行でも処理できなければ落ちる', passes({ ...wr, processed: false }) === false && passes({ ...wr, error: 'output: x' }) === false);
 
 // 7) 分離 wasm の読み(image-read の行の名前)は、本体の stem の後に任意の基底と .wasm
 const re = wasmReadRe('effects.fruity-balance.fruity_balance_x64');

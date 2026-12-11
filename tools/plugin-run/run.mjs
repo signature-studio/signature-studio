@@ -22,6 +22,8 @@
 //   quantaWhilePlaying and nonSilentQuanta are the rises during the play; outputRms is audio.detail().rms after it. error is set only when the scene failed or the guest did not ask for the plug-in (a failure of the play is in playFailures).
 //   sceneKind is "c" or "d" for the scene that asked for the plug-in (null when none did); sceneFile is the project of scene (c) relative to the repository (null for scene (d) and when none asked); candidatesTried is the number of scene (c)'s projects tried (0 to 5).
 // stderr: the scene's steps, the play's numbers, and on a scene error, play failure (!processed), or engine stop the last engine lines. A failed run leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
+// The external VST3 plug-ins of WORKER_PLUGINS (Issue #1745: ott) run in their own Worker (app/src/plugins/, tools/plugin-run/measure.mjs) on lift/out-app/plugins/<folder>: one block, runner "worker",
+//   processed = a non-silent output. They read no page, so the bundle directory is not read when only they are named.
 // Exit: 0 only when every target passes passes(r) (error === null, instantiated === true, processed === true, engineStop === null, sceneKind === 'c' or 'd'), 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +34,7 @@ import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.
 import { stageAssets } from '../boot-check/stage-assets.mjs';
 import { encodeFlp, generatorPluginsOf, insertPluginsOf, parseFlp, renameGeneratorPlugin, renamePlugin } from './flp.mjs';
 import { stopOf } from '../e2e/lib/stop.mjs';
+import { measureWorkerPlugin } from './measure.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -108,6 +111,12 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
+
+/** the external VST3 plug-ins that run in their own Worker, not in the guest (app/src/plugins/, Issue #1745): the key of the name -> the plug-in's name and the folder of its build output under lift/out-app/plugins/ */
+export const WORKER_PLUGINS = new Map([['ott', { name: 'OTT', folder: 'ott' }]]);
+
+/** the worker plug-in of a name, or null */
+export const workerPluginOf = (n) => WORKER_PLUGINS.get(keyOf(n)) ?? null;
 
 /** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus"), `stem` the DLL's key without .dll */
 export function effectRows(pluginsDir = PLUGINS_DIR) {
@@ -265,14 +274,24 @@ export function playFailuresOf({ lines, state, stateNote = '', quanta, note = ''
   return out;
 }
 
-/** a result line passes (Issue #1524): the guest asked for the plug-in in scene (c) or (d), the plug-in was instantiated and processed, error is null, and engineStop is null */
+/** a result line passes (Issue #1524): the guest asked for the plug-in in scene (c) or (d), or the worker plug-in ran (runner 'worker', Issue #1745); the plug-in was instantiated and processed, error is null, and engineStop is null */
 export const passes = (r) =>
   r !== null && typeof r === 'object' &&
   r.error === null &&
   r.instantiated === true &&
   r.processed === true &&
   r.engineStop === null &&
-  (r.sceneKind === 'c' || r.sceneKind === 'd');
+  (r.runner === 'worker' || r.sceneKind === 'c' || r.sceneKind === 'd');
+
+/** a worker plug-in run by name (Issue #1745): one block through its own Worker; processed is a non-silent output without error */
+export async function measureWorker(n, dir = path.join(repo, 'lift', 'out-app', 'plugins')) {
+  const { name, folder } = workerPluginOf(n);
+  const m = await measureWorkerPlugin(path.join(dir, folder), folder);
+  return {
+    plugin: name, runner: 'worker', instantiated: m.instantiated, blockFrames: m.blockFrames,
+    processed: m.error === null && m.nonSilent, error: m.error, engineStop: null, sceneKind: null, sceneFile: null, candidatesTried: 0,
+  };
+}
 
 /** the windows of a window list: the lid at (x, y) and the class of each line (the page's format: lid N at (x, y) WxH ... class "..." title "...") */
 function parseWindows(text) {
@@ -1004,10 +1023,20 @@ async function main() {
   }
   let targets;
   try {
-    targets = resolveNames(names);
+    targets = resolveNames(names.filter((n) => !workerPluginOf(n)));
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exit(1);
+  }
+  let ok = true;
+  for (const n of names.filter((n) => workerPluginOf(n))) {
+    const r = await measureWorker(n);
+    process.stdout.write(`${JSON.stringify(r)}\n`);
+    if (!passes(r)) ok = false;
+  }
+  if (targets.length === 0) {
+    process.exitCode = ok ? 0 : 1;
+    return;
   }
   const bundleDir = path.resolve(bundleArg);
   const BUNDLE = path.basename(bundleDir);
@@ -1017,7 +1046,6 @@ async function main() {
   const top = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
   const assets = path.join(top, 'assets');
   let server = null;
-  let ok = true;
   try {
     if (!fs.existsSync(brDir)) throw new Error(`no ${brDir}: the brotli directory of the bundle must be next to raw/`);
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
