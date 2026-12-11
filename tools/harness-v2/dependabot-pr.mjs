@@ -14,7 +14,7 @@ import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN } from './constants.mjs';
 
 export const DEPENDABOT_RUN_RE = /^<!-- project-bridge:dependabot:(run|recheck) ([0-9a-f]{40}) -->$/i;
 export const PR_AUTO_MERGE_RECHECK_RE =
-  /^<!-- project-bridge:auto-merge:recheck pr=#([1-9][0-9]*) sha=([0-9a-f]{40}) -->$/i;
+  /^<!-- project-bridge:auto-merge:recheck pr=#([1-9][0-9]*) sha=([0-9a-f]{40})(?: source=dequeued)? -->$/i;
 export const PR_REVIEW_RERUN_RE =
   /^<!-- project-bridge:pr-review:rerun pr=#([1-9][0-9]*) sha=([0-9a-f]{40}) -->$/i;
 const STACKED_BASE_REF_RE = /^agent\/issue-[1-9][0-9]*$/;

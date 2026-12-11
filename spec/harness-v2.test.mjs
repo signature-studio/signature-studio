@@ -14579,8 +14579,35 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
     assert.equal(upToDate.outputs.clean_merge, 'false', 'already-up-to-date branch must NOT skip OpenCode via clean_merge');
     assert.equal(upToDate.outputs.allow_unchanged_pr_diff, 'true', 'already-up-to-date MQ escalation must allow clean-tree verification pass-through');
     assert.match(upToDate.handoff, /Merge Queue rejected `agent\/issue-1838`.*PR #1839.*already up to date with `origin\/main`/);
-    assert.match(upToDate.handoff, /merge_group/);
+    assert.match(upToDate.handoff, /gh run list --event merge_group/);
     assert.match(upToDate.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 1b: dependabot-pr.mjs accepts source=dequeued auto-merge:recheck marker and rejects unknown suffixes fail-closed
+    const mkIssCmtEv = (body) => ({
+      action: 'created',
+      issue: { number: 1838 },
+      comment: { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body },
+    });
+    const deqParsed = extractPrReviewEventTrigger(
+      'issue_comment',
+      mkIssCmtEv(`<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} source=dequeued -->`),
+    );
+    assert.deepEqual(
+      [deqParsed.ok, deqParsed.kind, deqParsed.mode, deqParsed.issueNumber, deqParsed.prNumber, deqParsed.expectedSha],
+      [true, 'auto-merge-recheck', 'recheck', 1838, 1839, prSha.toLowerCase()],
+    );
+    assert.equal(
+      extractPrReviewEventTrigger(
+        'issue_comment',
+        mkIssCmtEv(`<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} source=other -->`),
+      ).ok,
+      false,
+    );
+
+    // Case 1c: branch up to date with NO open PR (pr_num empty) -> up_to_date_pr_escalation does not fire (consistent across clean_merge / handoff / allow_unchanged_pr_diff)
+    const upToDateNoPr = runPrep({ reviews: [], comments: escalatedComments, prInfo: '', checkRuns: [] });
+    assert.equal(upToDateNoPr.outputs.clean_merge, 'true');
+    assert.equal(upToDateNoPr.outputs.allow_unchanged_pr_diff, 'false');
 
     // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED
     // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false (reviewer changes required!)

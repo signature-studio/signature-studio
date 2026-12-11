@@ -3784,6 +3784,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
   const approvedRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha, submitted_at: agoIso(10) }];
   const changesRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: sha, submitted_at: agoIso(10) }];
   const recheckMk = `${BC.autoMergeRecheckPrefix}pr=#1788 sha=${sha} -->`;
+  const deqRecheckMk = `${BC.autoMergeRecheckPrefix}pr=#1788 sha=${sha} source=dequeued -->`;
   const cleanPr = {
     number: 1788,
     state: 'open',
@@ -3812,11 +3813,12 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
   try {
     // 1. P1-5: pull_request.dequeued inspects live PR mergeability, oc-pm review, check-runs, and commit status
     for (const [mode, prData, reviews, runs, commitStatus, extraCmts, reason, expectBody, expectReason] of [
-      ['clean-approved-green-rearms-auto-merge', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', recheckMk, null],
-      ['mergeable-blocked-approved-green-rearms', { ...cleanPr, mergeable: 'MERGEABLE', mergeable_state: null, mergeStateStatus: 'BLOCKED' }, approvedRev, greenRuns, { state: 'success', total_count: 1 }, [], 'TIMEOUT', recheckMk, null],
-      ['same-sha-within-120s-escalates-merge-conflict', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(1), B_BOT, recheckMk)], 'CHECKS_FAILED', BC.mergeConflictMarker, null],
-      ['same-sha-after-120s-escalates-merge-conflict', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(3), B_BOT, recheckMk)], 'CHECKS_FAILED', BC.mergeConflictMarker, null],
-      ['same-sha-escalation-respects-mc-cooldown', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(4), B_BOT, recheckMk), botCmt(agoIso(2), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(1), W_BOT, prM)], 'CHECKS_FAILED', undefined, 'merge-conflict-cooldown'],
+      ['clean-approved-green-rearms-auto-merge', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', deqRecheckMk, null],
+      ['mergeable-blocked-approved-green-rearms', { ...cleanPr, mergeable: 'MERGEABLE', mergeable_state: null, mergeStateStatus: 'BLOCKED' }, approvedRev, greenRuns, { state: 'success', total_count: 1 }, [], 'TIMEOUT', deqRecheckMk, null],
+      ['non-dequeue-recheck-within-120s-cooldown-skips', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(1), B_BOT, recheckMk)], 'CHECKS_FAILED', undefined, 'auto-merge-recheck-cooldown'],
+      ['non-dequeue-recheck-after-120s-allows-1st-dequeue-rearm', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(3), B_BOT, recheckMk)], 'CHECKS_FAILED', deqRecheckMk, null],
+      ['dequeued-same-sha-escalates-merge-conflict', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(3), B_BOT, deqRecheckMk)], 'CHECKS_FAILED', BC.mergeConflictMarker, null],
+      ['dequeued-same-sha-escalation-respects-mc-cooldown', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(4), B_BOT, deqRecheckMk), botCmt(agoIso(2), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(1), W_BOT, prM)], 'CHECKS_FAILED', undefined, 'merge-conflict-cooldown'],
       ['clean-failing-head-check-skips', cleanPr, approvedRev, [...greenRuns, okRun(4, 'Tier-1 E2E', 'failure')], { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', undefined, 'checks-failing'],
       ['clean-failing-commit-status-skips', cleanPr, approvedRev, greenRuns, { state: 'failure', total_count: 1 }, [], 'CHECKS_FAILED', undefined, 'checks-failing'],
       ['clean-pending-head-check-skips', cleanPr, approvedRev, [...greenRuns, okRun(4, 'Tier-1 E2E', null, 'in_progress')], { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', undefined, 'checks-pending'],
@@ -3843,7 +3845,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       assert.equal(res.status, 200, mode);
       const posted = postedCmt(calls, 1597);
       assert.equal(posted?.body?.body, expectBody, mode);
-      if (expectBody === recheckMk) {
+      if (expectBody === deqRecheckMk) {
         assert.equal(acts(res)[0].autoMergeRecheck, true, mode);
         assert.equal(
           calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')),
@@ -3858,7 +3860,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
     // UNKNOWN mergeability on 1st GET settles on 2nd GET (DIRTY -> merge-conflict; still UNKNOWN + APPROVED + green -> auto-merge:recheck)
     for (const [mode, secondPr, expectBody] of [
       ['unknown-settles-dirty', { ...cleanPr, mergeable: false, mergeable_state: 'dirty' }, BC.mergeConflictMarker],
-      ['unknown-stays-unknown-rearms-recheck', { ...cleanPr, mergeable: null, mergeable_state: 'unknown' }, recheckMk],
+      ['unknown-stays-unknown-rearms-recheck', { ...cleanPr, mergeable: null, mergeable_state: 'unknown' }, deqRecheckMk],
     ]) {
       const calls = [];
       let prGets = 0;
@@ -4550,7 +4552,8 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
   const sha1 = '1'.repeat(40);
   const sha2 = '2'.repeat(40);
   const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
-  const recheckMk = (s) => `${BC.autoMergeRecheckPrefix}pr=#1839 sha=${s} -->`;
+  const ciRecheckMk = (s) => `${BC.autoMergeRecheckPrefix}pr=#1839 sha=${s} -->`;
+  const deqRecheckMk = (s) => `${BC.autoMergeRecheckPrefix}pr=#1839 sha=${s} source=dequeued -->`;
   const okRun = (id, name, conclusion = 'success', status = 'completed') => ({ id, name, status, conclusion });
   const greenRuns = [okRun(1, 'Tier-0 Fast Gate'), okRun(2, 'LLM Code Review'), okRun(3, 'CodeQL')];
   const approvedRev = (s) => [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: s, submitted_at: agoIso(20) }];
@@ -4588,30 +4591,42 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
   const origFetch = globalThis.fetch;
 
   try {
-    // Unit check: inspectIssueComments tracks autoMergeRecheckCount per PR:SHA and resets on sendback/unblocked-retry
+    // Unit check: inspectIssueComments counts ONLY source=dequeued markers in dequeuedAutoMergeRecheckCount (ignoring non-dequeue CI/CodeQL/reconcile markers while updating latestAutoMergeRecheckMs for all) and resets on sendback
     const counted = inspectIssueComments(
       mkBridgeNode({
         number: 1838,
         comments: [
-          botCmt(agoIso(40), B_BOT, recheckMk(sha1)),
-          botCmt(agoIso(20), B_BOT, recheckMk(sha1)),
-          botCmt(agoIso(10), B_BOT, recheckMk(sha2)),
+          botCmt(agoIso(50), B_BOT, ciRecheckMk(sha1)),
+          botCmt(agoIso(40), B_BOT, deqRecheckMk(sha1)),
+          botCmt(agoIso(20), B_BOT, deqRecheckMk(sha1)),
+          botCmt(agoIso(15), B_BOT, ciRecheckMk(sha2)),
+          botCmt(agoIso(10), B_BOT, deqRecheckMk(sha2)),
         ],
       }),
       nowMs,
     );
-    assert.equal(counted.autoMergeRecheckCount.get(`1839:${sha1}`), 2);
-    assert.equal(counted.autoMergeRecheckCount.get(`1839:${sha2}`), 1);
-    const resetAfterSendback = inspectIssueComments(
+    assert.equal(counted.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), 2);
+    assert.equal(counted.dequeuedAutoMergeRecheckCount.get(`1839:${sha2}`), 1);
+    assert.equal(counted.latestAutoMergeRecheckMs.has(`1839:${sha1}`), true);
+    const nonDeqOnly = inspectIssueComments(
       mkBridgeNode({
         number: 1838,
-        comments: [botCmt(agoIso(40), B_BOT, recheckMk(sha1)), botCmt(agoIso(10), B_BOT, BC.sendbackMarker)],
+        comments: [botCmt(agoIso(30), B_BOT, ciRecheckMk(sha1))],
       }),
       nowMs,
     );
-    assert.equal(resetAfterSendback.autoMergeRecheckCount.get(`1839:${sha1}`), undefined);
+    assert.equal(nonDeqOnly.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), undefined);
+    assert.equal(nonDeqOnly.latestAutoMergeRecheckMs.has(`1839:${sha1}`), true);
+    const resetAfterSendback = inspectIssueComments(
+      mkBridgeNode({
+        number: 1838,
+        comments: [botCmt(agoIso(40), B_BOT, deqRecheckMk(sha1)), botCmt(agoIso(10), B_BOT, BC.sendbackMarker)],
+      }),
+      nowMs,
+    );
+    assert.equal(resetAfterSendback.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), undefined);
 
-    // Test 1: 1st pull_request.dequeued (CHECKS_FAILED) on MERGEABLE + APPROVED + green PR checks -> posts auto-merge:recheck (no In progress, no merge-conflict)
+    // Test 1: 1st pull_request.dequeued (CHECKS_FAILED) on MERGEABLE + APPROVED + green PR checks -> posts source=dequeued auto-merge:recheck (no In progress, no merge-conflict)
     {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4628,12 +4643,48 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       });
       const res = await sendWebhook('pull_request', mkDeqEv(sha1));
       assert.equal(res.status, 200);
-      assert.equal(postedCmt(calls, 1838)?.body?.body, recheckMk(sha1));
+      assert.equal(postedCmt(calls, 1838)?.body?.body, deqRecheckMk(sha1));
       assert.equal(acts(res)[0].autoMergeRecheck, true);
       assert.equal(hasStatusMutation(calls, BC.statusOptions['In progress']), false);
     }
 
-    // Test 2: 2nd pull_request.dequeued (CHECKS_FAILED) on exact same headSha (1 prior auto-merge:recheck) -> escalates to merge-conflict + In progress
+    // Test 1b (oc-pm blocking regression): prior non-dequeue CI/CodeQL auto-merge:recheck (>120s ago, e.g. arming MQ before entry) MUST NOT consume the 1st-dequeue fast re-arm; 2nd dequeue (seeing source=dequeued) escalates!
+    for (const [step, extraCmts, expectBody, expectInProgress, expectSkipReason] of [
+      ['ci-recheck-before-1st-dequeue-still-rearms', [botCmt(agoIso(33), B_BOT, ciRecheckMk(sha1))], deqRecheckMk(sha1), false, null],
+      ['ci-recheck-within-120s-respects-cooldown', [botCmt(agoIso(1), B_BOT, ciRecheckMk(sha1))], undefined, false, 'auto-merge-recheck-cooldown'],
+      ['ci-recheck-plus-1st-dequeued-escalates-on-2nd', [botCmt(agoIso(33), B_BOT, ciRecheckMk(sha1)), botCmt(agoIso(6), B_BOT, deqRecheckMk(sha1))], BC.mergeConflictMarker, true, null],
+    ]) {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
+          if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
+          if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
+        },
+        graphql: (q) =>
+          q.includes('issue(number: $number)')
+            ? gJson({
+                repository: {
+                  issue: mkBridgeNode({
+                    number: 1838,
+                    status: 'In review',
+                    comments: [botCmt(agoIso(40), W_BOT, prM), ...extraCmts],
+                  }),
+                },
+              })
+            : undefined,
+      });
+      const res = await sendWebhook('pull_request', mkDeqEv(sha1));
+      assert.equal(res.status, 200, step);
+      assert.equal(postedCmt(calls, 1838)?.body?.body, expectBody, step);
+      assert.equal(hasStatusMutation(calls, BC.statusOptions['In progress']), expectInProgress, step);
+      if (expectSkipReason) {
+        assert.deepEqual([acts(res)[0].skipped, acts(res)[0].reason], [true, expectSkipReason], step);
+      }
+    }
+
+    // Test 2: 2nd pull_request.dequeued (CHECKS_FAILED) on exact same headSha (1 prior source=dequeued auto-merge:recheck) -> escalates to merge-conflict + In progress
     {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4650,7 +4701,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
                   issue: mkBridgeNode({
                     number: 1838,
                     status: 'In review',
-                    comments: [botCmt(agoIso(30), W_BOT, prM), botCmt(agoIso(6), B_BOT, recheckMk(sha1))],
+                    comments: [botCmt(agoIso(30), W_BOT, prM), botCmt(agoIso(6), B_BOT, deqRecheckMk(sha1))],
                   }),
                 },
               })
@@ -4666,10 +4717,10 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(hasStatusMutation(calls, BC.statusOptions['In progress']), true);
     }
 
-    // Test 3: After a NEW headSha (sha2) is pushed, 1st pull_request.dequeued on sha2 posts auto-merge:recheck cleanly even with sha1's prior recheck in comments; 2nd dequeue on sha2 escalates
+    // Test 3: After a NEW headSha (sha2) is pushed, 1st pull_request.dequeued on sha2 posts source=dequeued auto-merge:recheck cleanly even with sha1's prior recheck in comments; 2nd dequeue on sha2 escalates
     for (const [step, extraCmts, expectBody, expectInProgress] of [
-      ['new-sha-1st-dequeue-rearms', [botCmt(agoIso(40), B_BOT, recheckMk(sha1)), botCmt(agoIso(30), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(15), W_BOT, prM)], recheckMk(sha2), false],
-      ['new-sha-2nd-dequeue-escalates', [botCmt(agoIso(40), B_BOT, recheckMk(sha1)), botCmt(agoIso(30), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(15), W_BOT, prM), botCmt(agoIso(5), B_BOT, recheckMk(sha2))], BC.mergeConflictMarker, true],
+      ['new-sha-1st-dequeue-rearms', [botCmt(agoIso(40), B_BOT, deqRecheckMk(sha1)), botCmt(agoIso(30), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(15), W_BOT, prM)], deqRecheckMk(sha2), false],
+      ['new-sha-2nd-dequeue-escalates', [botCmt(agoIso(40), B_BOT, deqRecheckMk(sha1)), botCmt(agoIso(30), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(15), W_BOT, prM), botCmt(agoIso(5), B_BOT, deqRecheckMk(sha2))], BC.mergeConflictMarker, true],
     ]) {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4691,7 +4742,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
     }
 
     // Test 4: >1,000-comment issues (zero 10-page REST cliff!)
-    // (4a) Prior recheck for sha1 in GraphQL last:100 tail on >1,000-comment issue -> escalates immediately with 0 REST comment calls and 0 extra GraphQL pages
+    // (4a) Prior source=dequeued recheck for sha1 in GraphQL last:100 tail on >1,000-comment issue -> escalates immediately with 0 REST comment calls and 0 extra GraphQL pages
     {
       const calls = [];
       let extraGqlPages = 0;
@@ -4710,7 +4761,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
                 issue: mkBridgeNode({
                   number: 1838,
                   status: 'In review',
-                  comments: [botCmt(agoIso(200), W_BOT, prM), botCmt(agoIso(8), B_BOT, recheckMk(sha1))],
+                  comments: [botCmt(agoIso(200), W_BOT, prM), botCmt(agoIso(8), B_BOT, deqRecheckMk(sha1))],
                   commentsHasPrev: true,
                   commentsCursor: 'c_1400',
                 }),
@@ -4727,7 +4778,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(calls.some((c) => c.method === 'GET' && c.url.includes('/issues/1838/comments')), false);
     }
 
-    // (4b) >1,000-comment issue with burst (>100 comments in last 3h) pushing 5h-old same-SHA recheck outside GraphQL tail -> uses ?since= (24h window, no 10-page REST cliff) and escalates to merge-conflict
+    // (4b) >1,000-comment issue with burst (>100 comments in last 3h) pushing 5h-old same-SHA source=dequeued recheck outside GraphQL tail -> uses ?since= (24h window, no 10-page REST cliff) and escalates to merge-conflict
     {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4738,7 +4789,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
           if (u.includes('/issues/1838/comments?since=')) {
             return Response.json([
-              { id: 1395, created_at: agoIso(300), user: { login: BC.botLogin, type: 'Bot' }, body: recheckMk(sha1) },
+              { id: 1395, created_at: agoIso(300), user: { login: BC.botLogin, type: 'Bot' }, body: deqRecheckMk(sha1) },
               { id: 1500, created_at: agoIso(10), user: { login: 'pycabbage', type: 'User' }, body: 'recent note' },
             ]);
           }
@@ -4770,7 +4821,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(sinceGets.length, 1);
     }
 
-    // (4c) >1,000-comment issue on 1st dequeue where GraphQL tail already spans >=24h -> posts auto-merge:recheck with 0 REST comment calls
+    // (4c) >1,000-comment issue on 1st dequeue where GraphQL tail already spans >=24h -> posts source=dequeued auto-merge:recheck with 0 REST comment calls
     {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4799,11 +4850,11 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
             : undefined,
       });
       const res = await sendWebhook('pull_request', mkDeqEv(sha1));
-      assert.deepEqual([res.status, postedCmt(calls, 1838)?.body?.body, acts(res)[0].autoMergeRecheck], [200, recheckMk(sha1), true]);
+      assert.deepEqual([res.status, postedCmt(calls, 1838)?.body?.body, acts(res)[0].autoMergeRecheck], [200, deqRecheckMk(sha1), true]);
       assert.equal(calls.some((c) => c.method === 'GET' && c.url.includes('/issues/1838/comments')), false);
     }
 
-    // (4d) >1,000-comment issue on 1st dequeue with short (<24h) GraphQL tail -> checks ?since= (returns []) and posts auto-merge:recheck cleanly
+    // (4d) >1,000-comment issue on 1st dequeue with short (<24h) GraphQL tail -> checks ?since= (returns []) and posts source=dequeued auto-merge:recheck cleanly
     {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -4830,7 +4881,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
             : undefined,
       });
       const res = await sendWebhook('pull_request', mkDeqEv(sha1));
-      assert.deepEqual([res.status, postedCmt(calls, 1838)?.body?.body, acts(res)[0].autoMergeRecheck], [200, recheckMk(sha1), true]);
+      assert.deepEqual([res.status, postedCmt(calls, 1838)?.body?.body, acts(res)[0].autoMergeRecheck], [200, deqRecheckMk(sha1), true]);
       assert.equal(calls.filter((c) => c.method === 'GET' && c.url.includes('/issues/1838/comments?since=')).length, 1);
     }
   } finally {

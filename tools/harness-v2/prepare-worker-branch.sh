@@ -132,22 +132,26 @@ if [ -n "$remote_ref" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq
     clean_merge_eligible="true"
   fi
 fi
-if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 0 ]; then
+up_to_date_pr_escalation=0
+if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 1 ] && [ -n "$pr_num" ]; then
+  up_to_date_pr_escalation=1
+fi
+if [ "$clean_merge_eligible" = "true" ] && [ "$up_to_date_pr_escalation" -eq 0 ]; then
   clean_merge="true"
 fi
-if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 1 ] && [ -n "$pr_num" ] && [ -z "$prior_fail_reason" ]; then
+if [ "$up_to_date_pr_escalation" -eq 1 ] && [ -z "$prior_fail_reason" ]; then
   prior_fail_reason=$(cat <<EOF
 Merge Queue rejected \`$branch\` (\`${prior_sha:0:12}\`, PR #$pr_num) repeatedly on the same SHA while the branch is already up to date with \`origin/$base_branch\` (\`${base_sha:0:12}\`) and all PR head checks are green (0 git conflicts; 0 new commits from merging \`origin/$base_branch\`).
 
 Action:
-- Inspect the failing \`merge_group\` workflow/check runs for \`${prior_sha:0:12}\` (for example, merge-queue-only test/build regressions, cache-key mismatches, or \`setup-engine-assets\` failures) and fix and commit any real defect cleanly.
+- Inspect recent failing \`merge_group\` workflow runs via \`gh run list --event merge_group\` (GitHub attaches \`merge_group\` check runs to the speculative merge-group commit SHA rather than \`${prior_sha:0:12}\`) for merge-queue-only test/build regressions, cache-key mismatches, or \`setup-engine-assets\` failures, and fix and commit any real defect cleanly.
 - If local verification confirms there is no code defect and the Merge Queue ejection was purely transient or cache-warming related, leave a clean working tree and exit \`0\` so the harness runs full \`judge\` and pushes a fresh commit SHA without dummy edits.
 EOF
 )
 fi
 allow_unchanged_pr_diff="false"
 if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && ! git diff --quiet "$base_sha...HEAD"; then
-  if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 1 ]; then
+  if [ "$up_to_date_pr_escalation" -eq 1 ]; then
     allow_unchanged_pr_diff="true"
   elif [ "$(node "$script_dir/model-router.mjs" check-ci-rerun-eligible "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
     allow_unchanged_pr_diff="true"

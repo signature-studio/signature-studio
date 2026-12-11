@@ -1435,15 +1435,19 @@ ok "Wave 27a: zero botid downloads (direct node:crypto App token minting), buffe
   fi
 )" true
 
-ok "Wave 28a: oc-bridge pull_request.dequeued same-SHA escalation (MAX_MQ_RECHECK_PER_SHA=1, >1000-comment safe) & prepare-worker-branch up-to-date branch guard" "$(
+ok "Wave 28a: oc-bridge pull_request.dequeued same-SHA escalation (MAX_MQ_RECHECK_PER_SHA=1, source=dequeued, >1000-comment safe) & prepare-worker-branch up-to-date branch guard" "$(
   pbts="$top/pm-work/project-bridge/src/index.ts"
   pwb="$top/tools/harness-v2/prepare-worker-branch.sh"
+  dpjs="$top/tools/harness-v2/dependabot-pr.mjs"
   if bash -n "$pwb" &&
     grep -qF 'export const MAX_MQ_RECHECK_PER_SHA = 1;' "$pbts" &&
-    grep -qF 'autoMergeRecheckCount' "$pbts" &&
+    grep -qF 'dequeuedAutoMergeRecheckCount' "$pbts" &&
+    grep -qF 'source=dequeued -->' "$pbts" &&
     grep -qF 'mqSameShaEscalation: true' "$pbts" &&
+    grep -qF '(?: source=dequeued)?' "$dpjs" &&
     grep -qF 'git merge-base --is-ancestor "$base_sha" "$prior_sha"' "$pwb" &&
-    grep -qF 'branch_up_to_date' "$pwb" &&
+    grep -qF 'up_to_date_pr_escalation' "$pwb" &&
+    grep -qF 'gh run list --event merge_group' "$pwb" &&
     grep -qF 'Wave 28a' "$top/docs/HARNESS_V2.md" &&
     grep -qF 'Wave 28a' "$top/pm-work/AGENTS.md"; then
     echo true
