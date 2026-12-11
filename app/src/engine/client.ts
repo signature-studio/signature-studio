@@ -66,6 +66,8 @@ export interface ClientEvents {
   webview2Op?(m: Extract<FromWorker, { t: 'webview2-op' }>): void;
   /** External browser bridge: ShellExecuteW/A/ExW requested opening a validated http(s):// URL */
   openUrl?(url: string): void;
+  /** Issue #1848: the guest took this refresh rate for its DwmFlush pace; it does not change after this */
+  dwmLatched?(hz: number): void;
   /** #1389: the engine's Copy: the text to write to the operating system's clipboard */
   clipboardWrite?(text: string): void;
   /** #1389: the engine's Paste asks for the operating system's clipboard text; answer with EngineClient.clipboardAnswer(id, text | null) */
@@ -456,6 +458,9 @@ export class EngineClient {
       }
       case 'open-url':
         this.events.openUrl?.(m.url);
+        break;
+      case 'dwm-latched':
+        this.events.dwmLatched?.(m.hz);
         break;
       case 'clipboard-write':
         this.events.clipboardWrite?.(m.text);

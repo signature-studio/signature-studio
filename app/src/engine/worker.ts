@@ -5,6 +5,7 @@ import type { StoredPackLocation } from '../bundle/loader.ts';
 import { classifyEngineError, SigEngine, type EngineHost } from './sig-engine.ts';
 import { hostPackOf, openStoredPack, type ByteSource } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
+import { parseDwmLatch } from './hz.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
@@ -195,6 +196,8 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
       const openUrl = parseOpenUrl(line);
       if (openUrl !== null) post({ t: 'open-url', url: openUrl });
+      const latched = parseDwmLatch(line); // Issue #1848: the rate the guest took for its DwmFlush pace (ss_thread.c), which the page then reports as the engine's rate
+      if (latched !== null) post({ t: 'dwm-latched', hz: latched });
       const w = webView2Message(line); // Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages
       if (w) {
         if (w.op === 'close') {

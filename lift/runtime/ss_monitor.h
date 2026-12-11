@@ -98,6 +98,7 @@ int ss_monitor_rect_intersects(int32_t l, int32_t t, int32_t r, int32_t b);
  * the call fails (f_666d50 returns -60 then). */
 /* ui1 (decision 0166, PROVISIONAL): SS_DISPLAYSETTINGS_FREQUENCY is the DEFAULT (60); the number EnumDisplaySettingsW reports is ss_display_settings_hz() of ss_thread.c:
  * the environment variable SS_DISPLAYSETTINGS_FREQUENCY if set (24..1000), else the same value as DwmFlush's SS_DWM_HZ (ss_display_hz()), else this default.
+ * Once the guest has taken its rate from DwmGetCompositionTimingInfo (Issue #1848), that rate wins over the environment variable (ss_thread.c, ss_display_settings_hz).
  * If both variables are set and differ, a line goes to stderr: the guest reads the refresh rate from this call and is paced by DwmFlush, and nothing says what it does when the two disagree. */
 #define SS_DISPLAYSETTINGS_FREQUENCY 60
 void ss_imp_EnumDisplaySettingsW(void);

@@ -26,10 +26,12 @@ import {
   applyHz,
   HZ_DEFAULT,
   hzEnv,
+  hzUpdate,
   measureFrameRate,
-  roundToStandardHz,
+  measureStartHz,
   type FrameHost,
   type HzMeasurement,
+  type StartPage,
 } from './engine/hz.ts';
 import { blockingMissing, describeMissing, detectFeatures, type FeatureReport } from './engine/features.ts';
 import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/engine-log.ts';
@@ -117,6 +119,18 @@ const hzFrames: FrameHost = {
   },
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+const startPage: StartPage = {
+  hidden: () => document.hidden,
+  whenVisible: () =>
+    new Promise((resolve) => {
+      const shown = (): void => {
+        if (document.hidden) return;
+        document.removeEventListener('visibilitychange', shown);
+        resolve();
+      };
+      document.addEventListener('visibilitychange', shown);
+    }),
 };
 // decision 0175/0211: the AudioWorklet output is always on; it wraps the Worker constructor, so it must run before the engine client makes the Worker.
 const audio = installAudio();
@@ -233,6 +247,8 @@ interface AppApi {
   deskGlPixelsBase64(): Promise<{ width: number; height: number; base64: string }>;
   /** C-6 (#1310, a test aid): the engine's window-API trace (window-api: lines in engineLog()) on or off; off at the start */
   windowApiTrace(on: boolean): void;
+  /** a test aid (tools/e2e r24): the refresh rate put into the engine now, as a screen change puts it (the engine's next idle; once the guest has taken its rate the pace stays as it was given) */
+  setHz(hz: number): void;
   /** sends a raw event as the desktop would (for the tests that cannot use a pointer) */
   sendRaw(ev: RawInput): void;
   /** decision 0272: the restore button of a minimized window (the Worker reports the window; a build without the engine's taskbar entry never does) */
@@ -385,6 +401,7 @@ const app: AppApi = {
     apiTraceWanted = on;
     client.windowApiTrace(on);
   },
+  setHz: (hz) => client.setHz(hz),
   deskGlPixelsBase64: async () => {
     const d = await client.deskGlPixels();
     let s = '';
@@ -1106,6 +1123,17 @@ const client = new EngineClient({
   openUrl(url) {
     openExternalUrl(url);
   },
+  dwmLatched(hz) {
+    addLog(
+      'info',
+      `the guest took ${hz} Hz for its animation pace (DwmGetCompositionTimingInfo): DwmFlush keeps that pace from now on, a later change of the screen's rate does not change it (Issue #1848)`,
+    );
+    hzLatched = hz;
+    if (app.hz.hz !== hz) {
+      app.hz.hz = hz;
+      if (app.manifest) Object.assign(app.manifest.engine.env, hzEnv(hz));
+    }
+  },
   clipboardWrite(text) {
     addLog('info', `the engine's Copy: ${text.length} characters for the clipboard`);
     void pageClipboard.write(text);
@@ -1177,8 +1205,7 @@ const client = new EngineClient({
       beacons.firstIdle(); // after the state is "engine-idle": the beacon carries it
       startPendingLazy(); // begin background lazy downloads and OPFS cleanup only after boot reaches first idle
       if (app.screen.asked) followRoom(measureRoom()); // decision 0212: the room may have changed while the engine started
-      // Boot-time rAF measurement runs during WASM compile/initial layout and can either fall back to 60 Hz (on high-refresh displays)
-      // or lock a transient startup burst (e.g. 144/300 Hz on 55-60 Hz headless environments); always re-check once idle settles.
+      // the guest may not have taken its rate yet: a re-check once idle settles can still put the screen's rate in (until the guest takes it, Issue #1848)
       scheduleHzRecheck(150);
     }
     app.idles.push({ at, busyMs: m.busyMs, n: m.n, now: m.now, next: m.next, dwm: m.dwm ?? null });
@@ -1293,8 +1320,8 @@ for (const type of ['pointerdown', 'pointerup', 'keydown'])
   $('desktop').addEventListener(type, (e) => detachedDesktop.gesture(e), { capture: true });
 document.addEventListener('visibilitychange', () => client.openerVisibility(document.hidden));
 
-// decision 0182: the refresh rate goes into the engine's environment before the Worker is given the manifest. The page measures its frame rate from the start of boot() (the manifest fetch and the downloads
-// wait for the network meanwhile) and applies the result after the downloads: the measurement does not delay the start (decision 0243).
+// decision 0182: the refresh rate goes into the engine's environment before the Worker is given the manifest. The page measures its frame rate after the downloads and the compile
+// (during them the page's frames are late: a 120-240 Hz screen read 60 Hz, Issue #1848). This short, bounded measurement is on the startup critical path; a hidden page waits to be shown first.
 function applyHzParam(manifest: Manifest, measured: HzMeasurement | null): void {
   const r = applyHz(measured, manifest.engine.env);
   app.hz.measurement = measured;
@@ -1303,13 +1330,14 @@ function applyHzParam(manifest: Manifest, measured: HzMeasurement | null): void 
   for (const l of r.lines) addLog(l.level, l.text);
 }
 
-// Event-driven refresh rate re-check: measure once at startup and re-measure ONLY on monitor/DPR/resize/visibility changes
-// (eliminates continuous main-thread rAF polling which coalesced pointermove events and added 10-20 ms input latency).
+// Event-driven refresh rate re-check: re-measure ONLY on monitor/DPR/resize/visibility changes (eliminates continuous main-thread rAF polling which coalesced pointermove events
+// and added 10-20 ms input latency). Until the guest takes its rate (dwmLatched) a new rate is put into the engine; after that it is not (Issue #1848).
 const HZ_RECHECK_WINDOW_MS = 350;
 let hzTrackEnabled = false;
 let hzRechecking = false;
 let hzRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 let pointerHzMeasured = false;
+let hzLatched: number | null = null;
 function recheckHz(): void {
   if (!hzTrackEnabled || hzRechecking || document.visibilityState === 'hidden') return;
   hzRechecking = true;
@@ -1323,8 +1351,8 @@ function recheckHz(): void {
       if (m.measuredHz === null) return;
       pointerHzMeasured = true;
       app.hz.measurement = m;
-      const hz = roundToStandardHz(m.measuredHz);
-      if (hz === app.hz.hz) return;
+      const hz = hzUpdate(app.hz.hz, m, hzLatched);
+      if (hz === null) return;
       addLog(
         'info',
         `display refresh rate ${hz} Hz for the engine (the page's requestAnimationFrame measures ${m.measuredHz.toFixed(1)} Hz now)`,
@@ -1440,7 +1468,6 @@ function wireLazyDownloads(
 
 async function boot(): Promise<void> {
   stamp('page_script');
-  const hzMeasuring = measureFrameRate(hzFrames, { skipIntervals: 5, windowMs: 350, minIntervals: 15, giveUpMs: 900 });
   try {
     // Check browser capabilities and persistent OPFS storage BEFORE any download or Worker startup (zero ramfs fallback).
     const features = detectFeatures();
@@ -1538,7 +1565,12 @@ async function boot(): Promise<void> {
       loadPack(manifest.dllPack, 'DLL pack', opts),
     ]);
     stamp('download_done');
-    applyHzParam(manifest, await hzMeasuring);
+    if (startPage.hidden())
+      addLog(
+        'info',
+        'the page is hidden: the engine starts once it is visible and its refresh rate is measured (Issue #1848)',
+      );
+    applyHzParam(manifest, await measureStartHz(hzFrames, startPage));
     applyScreenParam(manifest);
     setState('loaded', 'starting engine');
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall

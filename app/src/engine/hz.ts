@@ -5,7 +5,7 @@
 
 export const HZ_MIN = 24;
 export const HZ_MAX = 1000;
-/** S-hz-window: the stretch of frames that is measured, ms. 500 ms is 30 frames at 60 Hz and 120 at 240 Hz, which the median needs for the rounding to the standard rates (decision 0243: it was 1000 ms; the measurement runs while the assets download, and the part of it that is still running when they are done is added to the start-up) */
+/** S-hz-window: the default measurement window, ms. 500 ms is 30 frames at 60 Hz and 120 at 240 Hz. Startup uses a shorter window, after the assets are ready. */
 export const HZ_WINDOW_MS = 500;
 /** the engine's default (ss_thread.c SS_DWM_HZ, ss_monitor.h SS_DISPLAYSETTINGS_FREQUENCY): what the engine runs at until the screen's rate is measured */
 export const HZ_DEFAULT = 60;
@@ -25,6 +25,24 @@ export function roundToStandardHz(measured: number): number {
     }
   }
   return best;
+}
+
+/** the update after a re-measurement (the page's frame clock, once the engine runs): the rate to put into the engine, or null when there is nothing to put. A measurement that found too few frames puts nothing (the rate in use stands); so does the rate in use.
+ * `latched`: the rate the guest has taken (parseDwmLatch); once it has, nothing is put, because the guest's cached tick fixes the pace it was given (Issue #1848). */
+export function hzUpdate(current: number | null, measured: HzMeasurement, latched: number | null): number | null {
+  if (latched !== null || measured.measuredHz === null) return null;
+  const hz = roundToStandardHz(measured.measuredHz);
+  return hz === current ? null : hz;
+}
+
+// The prefix is not "fle: ": the harness reads the newest "fle: " line as the engine's stop reason (exit-message.ts), and this line is not a reason.
+const DWM_LATCH_LINE = /^hz: DwmGetCompositionTimingInfo gave the guest (\d+) Hz: /;
+/** Issue #1848: the engine's stderr line that says the guest has taken its rate (ss_thread.c ss_thread_latch_dwm_hz): the rate, or null for any other line */
+export function parseDwmLatch(line: string): number | null {
+  const m = DWM_LATCH_LINE.exec(line);
+  if (!m) return null;
+  const hz = Number(m[1]);
+  return hz >= HZ_MIN && hz <= HZ_MAX ? hz : null;
 }
 
 /** the engine environment for a rate: both variables, the same value */
@@ -117,6 +135,24 @@ export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Pr
     };
     host.frame(tick);
   });
+}
+
+/** the page's visibility for the start measurement: a hidden page delivers no animation frames */
+export interface StartPage {
+  hidden(): boolean;
+  /** resolves when the page is visible */
+  whenVisible(): Promise<void>;
+}
+/** Measures the rate before the engine starts (Issue #1848). The guest takes the rate it is given at its first DwmGetCompositionTimingInfo and keeps that pace for the session,
+ * so the engine must not start on a guess. A hidden page is not measured: it waits until it is visible (also when it was hidden at the deadline, and measured again then).
+ * A visible page that delivers too few frames by the 900 ms deadline gets the default (60 Hz): the one fallback. The guest then keeps 60 Hz for the session, so on a 120-240 Hz
+ * screen its DwmFlush pace is 60 Hz (P2 cost), and a later clean measurement cannot correct it. */
+export async function measureStartHz(host: FrameHost, page: StartPage): Promise<HzMeasurement> {
+  for (;;) {
+    if (page.hidden()) await page.whenVisible();
+    const m = await measureFrameRate(host, { skipIntervals: 3, windowMs: 200, minIntervals: 12, giveUpMs: 900 });
+    if (m.measuredHz !== null || !page.hidden()) return m;
+  }
 }
 
 export interface HzApplied {
