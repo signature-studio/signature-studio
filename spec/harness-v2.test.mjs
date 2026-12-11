@@ -26,6 +26,7 @@ import {
   PRIMARY_BUILD_FAILURE_THRESHOLD,
   PRIMARY_REVIEW_FAILURE_THRESHOLD,
   PRIMARY_TOTAL_FAILURE_THRESHOLD,
+  RETRY_MARKER,
   SENDBACK_MARKER,
   STATUS_IN_PROGRESS_MARKER,
   UNBLOCKED_RETRY_MARKER,
@@ -45,6 +46,7 @@ import {
   formatPrReviewExcerpt,
   isCiRerunEligible,
   isCleanMergeEligible,
+  isUpToDateMergeConflictRecovery,
   isValidModelRef,
   routeTask,
   selectFailingActionJobIds,
@@ -14573,12 +14575,29 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
       return { outputs, handoff };
     };
 
-    // Case 1: PR is ALREADY up to date with origin/main + APPROVED + green PR checks + escalated merge-conflict
-    // -> MUST set clean_merge=false, allow_unchanged_pr_diff=true, and write clear Merge Queue context into .handoff.md
+    // Unit assertions for isUpToDateMergeConflictRecovery (carries across attempt:failed -> run:retry AND conflictRetries >= 2; clears on pr-opened / sendback / llm-sendback / review changes; requires APPROVED & no failing checks)
+    const retryAfterFailComments = [
+      ...escalatedComments,
+      { user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> worker failed` },
+      { user: bridgeUser, body: RETRY_MARKER },
+    ];
+    const thirdDequeueComments = [...escalatedComments, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }];
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], greenRuns), true);
+    assert.equal(isUpToDateMergeConflictRecovery(retryAfterFailComments, [ocPmApproved], greenRuns), true, 'must stay true across attempt:failed -> run:retry');
+    assert.equal(isUpToDateMergeConflictRecovery(thirdDequeueComments, [ocPmApproved], greenRuns), true, 'must stay true across conflictRetries >= 2');
+    assert.equal(isUpToDateMergeConflictRecovery([...retryAfterFailComments, { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR` }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns), false, 'attempt:pr-opened must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: SENDBACK_MARKER }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns), false, 'sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: LLM_SENDBACK_MARKER }], [ocPmApproved], greenRuns), false, 'llm-sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [], greenRuns), false, 'unapproved PR must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmChanges], greenRuns), false, 'CHANGES_REQUESTED must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], [{ id: 2, name: CHECK_TIER0, status: 'completed', conclusion: 'failure' }]), false, 'failing PR head check must not qualify');
+
+    // Case 1: PR is ALREADY up to date with origin/main + APPROVED + no failing PR head checks + escalated merge-conflict
+    // -> MUST set clean_merge=false, allow_unchanged_pr_diff=true, and write clear recovery context into .handoff.md
     const upToDate = runPrep({ reviews: [ocPmApproved], comments: escalatedComments });
     assert.equal(upToDate.outputs.clean_merge, 'false', 'already-up-to-date branch must NOT skip OpenCode via clean_merge');
-    assert.equal(upToDate.outputs.allow_unchanged_pr_diff, 'true', 'already-up-to-date MQ escalation must allow clean-tree verification pass-through');
-    assert.match(upToDate.handoff, /Merge Queue rejected `agent\/issue-1838`.*PR #1839.*already up to date with `origin\/main`/);
+    assert.equal(upToDate.outputs.allow_unchanged_pr_diff, 'true', 'already-up-to-date merge-conflict recovery must allow clean-tree verification pass-through');
+    assert.match(upToDate.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`.*PR #1839.*already up to date with `origin\/main`/);
     assert.match(upToDate.handoff, /gh run list --event merge_group/);
     assert.match(upToDate.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
 
@@ -14604,27 +14623,44 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
       false,
     );
 
-    // Case 1c: branch up to date with NO open PR (pr_num empty) -> up_to_date_pr_escalation does not fire (consistent across clean_merge / handoff / allow_unchanged_pr_diff)
+    // Case 1c: branch up to date with NO open PR (pr_num empty) -> up_to_date_merge_recovery does not fire (consistent across clean_merge / handoff / allow_unchanged_pr_diff)
     const upToDateNoPr = runPrep({ reviews: [], comments: escalatedComments, prInfo: '', checkRuns: [] });
     assert.equal(upToDateNoPr.outputs.clean_merge, 'true');
     assert.equal(upToDateNoPr.outputs.allow_unchanged_pr_diff, 'false');
 
-    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED
-    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false (reviewer changes required!)
+    // Case 1d (oc-pm blocking regression): failed merge-conflict attempt followed by automatic run:retry on up-to-date APPROVED PR
+    // -> MUST keep clean_merge=false, allow_unchanged_pr_diff=true, AND retain MQ recovery guidance in .handoff.md
+    const retryAfterFail = runPrep({ reviews: [ocPmApproved], comments: retryAfterFailComments });
+    assert.equal(retryAfterFail.outputs.clean_merge, 'false');
+    assert.equal(retryAfterFail.outputs.allow_unchanged_pr_diff, 'true', 'run:retry after failed up-to-date merge-conflict must NOT fall back into 0-commit trap');
+    assert.match(retryAfterFail.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`/);
+    assert.match(retryAfterFail.handoff, /gh run list --event merge_group/);
+    assert.match(retryAfterFail.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED OR unapproved
+    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false
     const withChanges = runPrep({ reviews: [ocPmChanges], comments: escalatedComments });
     assert.equal(withChanges.outputs.clean_merge, 'false');
     assert.equal(withChanges.outputs.allow_unchanged_pr_diff, 'false');
     assert.match(withChanges.handoff, /fix regression/);
     assert.doesNotMatch(withChanges.handoff, /CI-rerun note:/);
 
-    // Case 3: PR is ALREADY up to date + 2 consecutive merge-conflict markers without intervening pr-opened
-    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false
+    const unapproved = runPrep({ reviews: [], comments: escalatedComments });
+    assert.equal(unapproved.outputs.clean_merge, 'false');
+    assert.equal(unapproved.outputs.allow_unchanged_pr_diff, 'false');
+    assert.doesNotMatch(unapproved.handoff, /CI-rerun note:/);
+
+    // Case 3 (oc-pm blocking regression): 3rd dequeue / conflictRetries >= 2 on already up-to-date APPROVED PR
+    // -> MUST keep clean_merge=false, allow_unchanged_pr_diff=true, AND retain MQ recovery guidance in .handoff.md
     const doubleMc = runPrep({
       reviews: [ocPmApproved],
-      comments: [...escalatedComments, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }],
+      comments: thirdDequeueComments,
     });
     assert.equal(doubleMc.outputs.clean_merge, 'false');
-    assert.equal(doubleMc.outputs.allow_unchanged_pr_diff, 'false');
+    assert.equal(doubleMc.outputs.allow_unchanged_pr_diff, 'true', 'conflictRetries >= 2 on up-to-date APPROVED PR must NOT fall back into 0-commit trap');
+    assert.match(doubleMc.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`/);
+    assert.match(doubleMc.handoff, /gh run list --event merge_group/);
+    assert.match(doubleMc.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
 
     // Case 4: Advance origin/main cleanly (exact PR #1839 scenario after Wave 27b landed on main)
     // -> clean_merge=true fast-path merges origin/main cleanly, skips OpenCode, removes .handoff.md

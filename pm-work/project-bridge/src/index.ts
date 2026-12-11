@@ -976,6 +976,7 @@ type CommentInspection = {
   retriedCiFailureShas: ReadonlySet<string>;
   latestPrReviewRerunMs: ReadonlyMap<string, number>;
   latestAutoMergeRecheckMs: ReadonlyMap<string, number>;
+  latestDequeuedAutoMergeRecheckMs: ReadonlyMap<string, number>;
   dequeuedAutoMergeRecheckCount: ReadonlyMap<string, number>;
   llmReviewChangesRequestedShas: ReadonlySet<string>;
   pendingLlmReview: PendingLlmReview | null;
@@ -1096,6 +1097,7 @@ export const inspectIssueComments = (
   const retriedCiFailureShas = new Set<string>();
   const latestPrReviewRerunMs = new Map<string, number>();
   const latestAutoMergeRecheckMs = new Map<string, number>();
+  const latestDequeuedAutoMergeRecheckMs = new Map<string, number>();
   const dequeuedAutoMergeRecheckCount = new Map<string, number>();
   const llmReviewChangesRequestedShas = new Set<string>();
 
@@ -1153,6 +1155,11 @@ export const inspectIssueComments = (
           prev === undefined ? effectiveMs : Math.max(prev, effectiveMs),
         );
         if (recheckMatch[3]?.toLowerCase() === "dequeued") {
+          const prevDeq = latestDequeuedAutoMergeRecheckMs.get(key);
+          latestDequeuedAutoMergeRecheckMs.set(
+            key,
+            prevDeq === undefined ? effectiveMs : Math.max(prevDeq, effectiveMs),
+          );
           dequeuedAutoMergeRecheckCount.set(key, (dequeuedAutoMergeRecheckCount.get(key) ?? 0) + 1);
         }
         continue;
@@ -1179,6 +1186,7 @@ export const inspectIssueComments = (
           retriedCiFailureShas.clear();
           latestPrReviewRerunMs.clear();
           latestAutoMergeRecheckMs.clear();
+          latestDequeuedAutoMergeRecheckMs.clear();
           dequeuedAutoMergeRecheckCount.clear();
           latestMergeConflictMs = null;
           hasRetryAfterLatestFailed = false;
@@ -1288,6 +1296,7 @@ export const inspectIssueComments = (
     retriedCiFailureShas,
     latestPrReviewRerunMs,
     latestAutoMergeRecheckMs,
+    latestDequeuedAutoMergeRecheckMs,
     dequeuedAutoMergeRecheckCount,
     llmReviewChangesRequestedShas,
     pendingLlmReview,
@@ -4744,7 +4753,7 @@ const runAction = async (
       }
       const recheckKey = `${prNumber}:${lowerSha}`;
       let priorDequeuedRecheckCount = comments.dequeuedAutoMergeRecheckCount.get(recheckKey) ?? 0;
-      let lastRecheckMs = comments.latestAutoMergeRecheckMs.get(recheckKey);
+      let lastDequeuedRecheckMs = comments.latestDequeuedAutoMergeRecheckMs.get(recheckKey);
       if (
         priorDequeuedRecheckCount < MAX_MQ_RECHECK_PER_SHA &&
         !comments.verified &&
@@ -4762,19 +4771,18 @@ const runAction = async (
             priorDequeuedRecheckCount,
             recentInspected.dequeuedAutoMergeRecheckCount.get(recheckKey) ?? 0,
           );
-          const recentLastMs = recentInspected.latestAutoMergeRecheckMs.get(recheckKey);
-          if (recentLastMs !== undefined) {
-            lastRecheckMs =
-              lastRecheckMs === undefined ? recentLastMs : Math.max(lastRecheckMs, recentLastMs);
+          const recentDeqMs = recentInspected.latestDequeuedAutoMergeRecheckMs.get(recheckKey);
+          if (recentDeqMs !== undefined) {
+            lastDequeuedRecheckMs =
+              lastDequeuedRecheckMs === undefined
+                ? recentDeqMs
+                : Math.max(lastDequeuedRecheckMs, recentDeqMs);
           }
         }
       }
-      if (priorDequeuedRecheckCount >= MAX_MQ_RECHECK_PER_SHA) {
-        return launchMergeConflict({ sha: lowerSha, mqSameShaEscalation: true });
-      }
       if (
-        lastRecheckMs !== undefined &&
-        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+        lastDequeuedRecheckMs !== undefined &&
+        nowMs - lastDequeuedRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
       ) {
         return skipAct(spec.kind, {
           issue: issue.number,
@@ -4782,6 +4790,9 @@ const runAction = async (
           sha: lowerSha,
           reason: "auto-merge-recheck-cooldown",
         });
+      }
+      if (priorDequeuedRecheckCount >= MAX_MQ_RECHECK_PER_SHA) {
+        return launchMergeConflict({ sha: lowerSha, mqSameShaEscalation: true });
       }
       await postComment(
         token,

@@ -3815,8 +3815,9 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
     for (const [mode, prData, reviews, runs, commitStatus, extraCmts, reason, expectBody, expectReason] of [
       ['clean-approved-green-rearms-auto-merge', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', deqRecheckMk, null],
       ['mergeable-blocked-approved-green-rearms', { ...cleanPr, mergeable: 'MERGEABLE', mergeable_state: null, mergeStateStatus: 'BLOCKED' }, approvedRev, greenRuns, { state: 'success', total_count: 1 }, [], 'TIMEOUT', deqRecheckMk, null],
-      ['non-dequeue-recheck-within-120s-cooldown-skips', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(1), B_BOT, recheckMk)], 'CHECKS_FAILED', undefined, 'auto-merge-recheck-cooldown'],
+      ['non-dequeue-recheck-within-120s-still-rearms-1st-dequeue', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(1), B_BOT, recheckMk)], 'CHECKS_FAILED', deqRecheckMk, null],
       ['non-dequeue-recheck-after-120s-allows-1st-dequeue-rearm', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(3), B_BOT, recheckMk)], 'CHECKS_FAILED', deqRecheckMk, null],
+      ['dequeued-same-sha-within-120s-cooldown-skips', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(1), B_BOT, deqRecheckMk)], 'CHECKS_FAILED', undefined, 'auto-merge-recheck-cooldown'],
       ['dequeued-same-sha-escalates-merge-conflict', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(3), B_BOT, deqRecheckMk)], 'CHECKS_FAILED', BC.mergeConflictMarker, null],
       ['dequeued-same-sha-escalation-respects-mc-cooldown', cleanPr, approvedRev, greenRuns, { state: 'pending', total_count: 0 }, [botCmt(agoIso(4), B_BOT, deqRecheckMk), botCmt(agoIso(2), B_BOT, BC.mergeConflictMarker), botCmt(agoIso(1), W_BOT, prM)], 'CHECKS_FAILED', undefined, 'merge-conflict-cooldown'],
       ['clean-failing-head-check-skips', cleanPr, approvedRev, [...greenRuns, okRun(4, 'Tier-1 E2E', 'failure')], { state: 'pending', total_count: 0 }, [], 'CHECKS_FAILED', undefined, 'checks-failing'],
@@ -4608,6 +4609,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
     assert.equal(counted.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), 2);
     assert.equal(counted.dequeuedAutoMergeRecheckCount.get(`1839:${sha2}`), 1);
     assert.equal(counted.latestAutoMergeRecheckMs.has(`1839:${sha1}`), true);
+    assert.equal(counted.latestDequeuedAutoMergeRecheckMs.has(`1839:${sha1}`), true);
     const nonDeqOnly = inspectIssueComments(
       mkBridgeNode({
         number: 1838,
@@ -4616,6 +4618,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       nowMs,
     );
     assert.equal(nonDeqOnly.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), undefined);
+    assert.equal(nonDeqOnly.latestDequeuedAutoMergeRecheckMs.get(`1839:${sha1}`), undefined);
     assert.equal(nonDeqOnly.latestAutoMergeRecheckMs.has(`1839:${sha1}`), true);
     const resetAfterSendback = inspectIssueComments(
       mkBridgeNode({
@@ -4625,6 +4628,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       nowMs,
     );
     assert.equal(resetAfterSendback.dequeuedAutoMergeRecheckCount.get(`1839:${sha1}`), undefined);
+    assert.equal(resetAfterSendback.latestDequeuedAutoMergeRecheckMs.get(`1839:${sha1}`), undefined);
 
     // Test 1: 1st pull_request.dequeued (CHECKS_FAILED) on MERGEABLE + APPROVED + green PR checks -> posts source=dequeued auto-merge:recheck (no In progress, no merge-conflict)
     {
@@ -4648,10 +4652,11 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(hasStatusMutation(calls, BC.statusOptions['In progress']), false);
     }
 
-    // Test 1b (oc-pm blocking regression): prior non-dequeue CI/CodeQL auto-merge:recheck (>120s ago, e.g. arming MQ before entry) MUST NOT consume the 1st-dequeue fast re-arm; 2nd dequeue (seeing source=dequeued) escalates!
+    // Test 1b (oc-pm blocking + non-blocking regressions): prior non-dequeue CI/CodeQL auto-merge:recheck (even <120s ago!) MUST NOT block or consume the 1st-dequeue fast re-arm; duplicate dequeued within 120s of source=dequeued dedupes via cooldown; 2nd dequeue after 120s escalates!
     for (const [step, extraCmts, expectBody, expectInProgress, expectSkipReason] of [
       ['ci-recheck-before-1st-dequeue-still-rearms', [botCmt(agoIso(33), B_BOT, ciRecheckMk(sha1))], deqRecheckMk(sha1), false, null],
-      ['ci-recheck-within-120s-respects-cooldown', [botCmt(agoIso(1), B_BOT, ciRecheckMk(sha1))], undefined, false, 'auto-merge-recheck-cooldown'],
+      ['ci-recheck-within-120s-does-not-strand-1st-dequeue', [botCmt(agoIso(1), B_BOT, ciRecheckMk(sha1))], deqRecheckMk(sha1), false, null],
+      ['duplicate-dequeued-within-120s-skips-via-cooldown', [botCmt(agoIso(33), B_BOT, ciRecheckMk(sha1)), botCmt(agoIso(1), B_BOT, deqRecheckMk(sha1))], undefined, false, 'auto-merge-recheck-cooldown'],
       ['ci-recheck-plus-1st-dequeued-escalates-on-2nd', [botCmt(agoIso(33), B_BOT, ciRecheckMk(sha1)), botCmt(agoIso(6), B_BOT, deqRecheckMk(sha1))], BC.mergeConflictMarker, true, null],
     ]) {
       const calls = [];

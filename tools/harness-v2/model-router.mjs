@@ -19,6 +19,7 @@ export const STATUS_IN_PROGRESS_MARKER = '<!-- harness-v2:status:in-progress -->
 export const DECOMPOSE_REQUEST_MARKER = '<!-- harness-v2:decompose-request -->';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
+export const RETRY_MARKER = '<!-- project-bridge:run:retry -->';
 export const MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
 export const UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
 export const CI_FAILURE_MARKER_RE = /<!--\s*project-bridge:run:ci-failure\s+sha=([0-9a-f]{40})\s*-->/i;
@@ -86,6 +87,7 @@ export function analyzeAttemptHistory(comments = []) {
   let unblockedRetries = 0;
   let lastAttemptTier = 'primary';
   let activeMergeConflict = false;
+  let mergeConflictCycle = false;
   let decomposeRequestedSeen = false;
   let pmDecomposedSeen = false;
   let substantiveFailuresSinceDecomposeRequest = 0;
@@ -112,6 +114,7 @@ export function analyzeAttemptHistory(comments = []) {
           unblockedRetries = 0;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
+          mergeConflictCycle = false;
           decomposeRequestedSeen = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
@@ -134,6 +137,7 @@ export function analyzeAttemptHistory(comments = []) {
           unblockedRetries++;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
+          mergeConflictCycle = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
@@ -141,15 +145,20 @@ export function analyzeAttemptHistory(comments = []) {
         if (body.includes(MERGE_CONFLICT_MARKER)) {
           conflictRetries++;
           activeMergeConflict = true;
+          mergeConflictCycle = true;
           continue;
         }
         if (CI_FAILURE_MARKER_RE.test(body)) {
           ciFailureRetries++;
           activeMergeConflict = false;
+          mergeConflictCycle = false;
           continue;
         }
         if (body.includes(LLM_SENDBACK_MARKER) || body.includes('<!-- project-bridge:run')) {
           activeMergeConflict = false;
+          if (!body.includes(RETRY_MARKER)) {
+            mergeConflictCycle = false;
+          }
           continue;
         }
       }
@@ -178,6 +187,7 @@ export function analyzeAttemptHistory(comments = []) {
           lastAttemptTier = tier;
           conflictRetries = 0;
           activeMergeConflict = false;
+          mergeConflictCycle = false;
           continue;
         }
         const failedMatch = ATTEMPT_FAILED_RE.exec(body);
@@ -210,6 +220,7 @@ export function analyzeAttemptHistory(comments = []) {
       }
 
       if (login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER)) {
+        mergeConflictCycle = false;
         const m = /PR #(\d+) \(([0-9a-f]{7,40})\)/.exec(body);
         if (m) {
           const key = `${m[1]}:${m[2]}`;
@@ -259,6 +270,7 @@ export function analyzeAttemptHistory(comments = []) {
     unblockedRetries,
     lastAttemptTier,
     activeMergeConflict,
+    mergeConflictCycle,
     decomposeRequestedSeen,
     pmDecomposedSeen,
     substantiveFailuresSinceDecomposeRequest,
@@ -271,8 +283,10 @@ export function countFailedAttempts(comments = []) {
   return analyzeAttemptHistory(comments).failedAttempts;
 }
 
-function hasPendingChangesRequested(prReviews = []) {
-  if (!Array.isArray(prReviews) || prReviews.length === 0) return false;
+function inspectPrReviewVerdicts(prReviews = []) {
+  if (!Array.isArray(prReviews) || prReviews.length === 0) {
+    return { hasApproved: false, hasPendingChangesRequested: false };
+  }
   const latestByAuthor = new Map();
   for (const r of prReviews) {
     const login = String(r?.user?.login ?? '');
@@ -282,16 +296,34 @@ function hasPendingChangesRequested(prReviews = []) {
     const prev = latestByAuthor.get(login);
     if (!prev || Number(r?.id ?? 0) >= Number(prev.id ?? 0)) latestByAuthor.set(login, r);
   }
+  let hasApproved = false;
+  let hasPendingChangesRequested = false;
   for (const r of latestByAuthor.values()) {
-    if (String(r?.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') return true;
+    const state = String(r?.state ?? '').toUpperCase();
+    if (state === 'CHANGES_REQUESTED') hasPendingChangesRequested = true;
+    else if (state === 'APPROVED') hasApproved = true;
   }
-  return false;
+  return { hasApproved, hasPendingChangesRequested };
+}
+
+function hasPendingChangesRequested(prReviews = []) {
+  return inspectPrReviewVerdicts(prReviews).hasPendingChangesRequested;
 }
 
 export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = []) {
   const history = analyzeAttemptHistory(comments);
   if (!history.activeMergeConflict || history.conflictRetries > 1) return false;
   if (hasPendingChangesRequested(prReviews)) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (formatFailingCheckRunsSummary(checkRuns)) return false;
+  return true;
+}
+
+export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], checkRuns = []) {
+  const history = analyzeAttemptHistory(comments);
+  if (!history.mergeConflictCycle) return false;
+  const verdicts = inspectPrReviewVerdicts(prReviews);
+  if (!verdicts.hasApproved || verdicts.hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
   if (formatFailingCheckRunsSummary(checkRuns)) return false;
   return true;
@@ -1193,6 +1225,14 @@ function main(argv) {
     process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
     return 0;
   }
+  if (cmd === 'check-up-to-date-merge-recovery') {
+    const [commentsFile = '', prReviewsFile = '', checkRunsFile = ''] = rest;
+    const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
+    const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
+    process.stdout.write(`${isUpToDateMergeConflictRecovery(comments, prReviews, checkRuns)}\n`);
+    return 0;
+  }
   if (cmd === 'check-ci-rerun-eligible') {
     const [commentsFile = '', prReviewsFile = '', checkRunsFile = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
@@ -1266,7 +1306,7 @@ function main(argv) {
     if (diag) process.stdout.write(`${diag}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR] | extract-judge-diag FILE [MAX_LINES] [MAX_CHARS]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-up-to-date-merge-recovery [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR] | extract-judge-diag FILE [MAX_LINES] [MAX_CHARS]\n');
   return 2;
 }
 
