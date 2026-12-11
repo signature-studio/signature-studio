@@ -2,7 +2,7 @@
 # The plugin-worker wasm of one external VST3 (app/src/plugins/plugin-worker.ts; #1367, Project Crucible M4-C):
 # <output>/vst-ext.wasm, the module (<output>/<name>.vst3, rebased to ImageBase 0x2000000), <output>/seed.tsv, and <output>/build.key.
 # Zero emcc, zero fe-lift: builds directly with bare clang + wasm-ld + ss-wasmgen + wasm-opt + wasm-merge.
-# usage: bash lift/harness/web/mt1/plugin-worker/build.sh <ott|serum2|vital> <installer dir> <output dir>
+# usage: bash lift/harness/web/mt1/plugin-worker/build.sh <ott|serum2|vital|valhalla-room> <installer dir> <output dir>
 set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../../.." && pwd)
@@ -19,14 +19,16 @@ INITMEM=$((0x28000000))
 MAXMEM=$((0xF0000000))
 GLOBAL_BASE=268435456
 
+INNO=
 case ${1:-} in
     ott) SLUG=ott; NAME=ott ;;
     serum2) SLUG=serum-2; NAME=serum2 ;;
     vital) SLUG=vital; NAME=vital ;;
-    *) echo "usage: build.sh <ott|serum2|vital> <installer dir> <output dir>" >&2; exit 64 ;;
+    valhalla-room) SLUG=valhalla-room; NAME=valhalla-room; INNO='Setup Valhalla Room v2.0.5.exe' ;;
+    *) echo "usage: build.sh <ott|serum2|vital|valhalla-room> <installer dir> <output dir>" >&2; exit 64 ;;
 esac
-INST=${2:?usage: build.sh <ott|serum2|vital> <installer dir> <output dir>}
-OUT=${3:?usage: build.sh <ott|serum2|vital> <installer dir> <output dir>}
+INST=${2:?usage: build.sh <ott|serum2|vital|valhalla-room> <installer dir> <output dir>}
+OUT=${3:?usage: build.sh <ott|serum2|vital|valhalla-room> <installer dir> <output dir>}
 RMNAME=$NAME.vst3
 WORK=$ROOT/.tmp-plugin-$NAME
 RTCACHE_ROOT=$ROOT/.tmp-plugin-rt-cache
@@ -122,12 +124,17 @@ RUST_RT_LIB="$ST_CARGO_DIR/wasm32-unknown-unknown/release/libss_rt_rust.a"
 INTERP_LIB="$ST_CARGO_DIR/interp/wasm32-unknown-unknown/release/libss_interp.a"
 
 stage check
-node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
-    || { cat "$WORK/check.json" "$WORK/check.err" >&2; fail check "the installers do not match ci/artifacts.lock"; }
-echo "build: check $(cat "$WORK/check.json")" >&2
+# An Inno Setup installer outside ci/external-installers.txt (INNO) is checked against ci/artifacts.lock by extract.mjs --inno, before anything is taken out
+if [ -z "$INNO" ]; then
+    node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
+        || { cat "$WORK/check.json" "$WORK/check.err" >&2; fail check "the installers do not match ci/artifacts.lock"; }
+    echo "build: check $(cat "$WORK/check.json")" >&2
+fi
 
 stage extract
-node "$ROOT/tools/external-inputs/extract.mjs" "$INST" "$WORK/ext" > "$WORK/extract.txt" 2> "$WORK/extract.err" \
+EXTRACT_IN=("$INST")
+[ -n "$INNO" ] && EXTRACT_IN=(--inno "$INST/$INNO")
+node "$ROOT/tools/external-inputs/extract.mjs" "${EXTRACT_IN[@]}" "$WORK/ext" > "$WORK/extract.txt" 2> "$WORK/extract.err" \
     || { cat "$WORK/extract.err" >&2; fail extract "no VST3 binary for $NAME"; }
 MOD=$(ls "$WORK/ext/$SLUG"/*.vst3 2> /dev/null | head -1)
 [ -n "$MOD" ] || fail extract "no $SLUG/*.vst3 in the extraction"
