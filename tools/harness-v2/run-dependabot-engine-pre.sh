@@ -18,6 +18,7 @@ cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --all-tar
 cargo clippy --locked --manifest-path lift/Cargo.toml -p ss-rt-rust --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
+cargo test --locked --manifest-path lift/Cargo.toml -p ss-rt-rust
 cargo test --locked --manifest-path lift/crates/ss-interp/Cargo.toml
 
 npm ci --prefix app
