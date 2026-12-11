@@ -40,7 +40,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DISPLAY, launchBrowser, newPage, startFrameClock, installRafCounter, startRafSampler } from './lib/browser.mjs';
 import { startProxy } from './lib/proxy.mjs';
 import { Guest } from './lib/guest.mjs';
-import { attachDetectors, installToastWatch, toastState, watchEngine } from './lib/detect.mjs';
+import { attachDetectors, installToastWatch, RUNTIME_TELEMETRY, toastState, watchEngine } from './lib/detect.mjs';
 import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
@@ -132,22 +132,6 @@ const linesSince = (guest, mark) => guest.ev(`(() => {
   const L = window.__app ? window.__app.engineLog() : [];
   return { lines: L.slice(reloaded ? 0 : ${Number(mark.n)}), reloaded };
 })()`);
-
-/** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
-const RUNTIME_TELEMETRY = `(() => {
-  const a = window.__app;
-  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
-  const p = typeof a.canvasPresentedFrames === 'number'
-    ? a.canvasPresentedFrames
-    : (a.deskStats && typeof a.deskStats.presents === 'number' ? a.deskStats.presents : null);
-  const d = a.audio ? a.audio.detail() : null;
-  const lost = d && typeof d.engineLateWriteLost === 'number' ? d.engineLateWriteLost : 0;
-  const base = typeof window.__e2eFirstIdleLateLost === 'number' ? window.__e2eFirstIdleLateLost : null;
-  const settled = window.__e2eFirstIdleFrozen === true
-    || (typeof window.__e2eFirstIdleAt === 'number' && performance.now() - window.__e2eFirstIdleAt >= 1500);
-  const postIdle = base !== null && settled ? Math.max(0, lost - base) : 0;
-  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
-})()`;
 
 /** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */
 const countsOf = (det, watch, guest) => ({ pageErrors: det.pageErrors, consoleErrors: det.consoleErrors, failedRequests: det.failedRequests, stops: watch.w.stops, dumpRetries: guest.dumpRetries });

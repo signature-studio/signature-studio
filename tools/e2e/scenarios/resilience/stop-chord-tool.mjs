@@ -1,7 +1,6 @@
 // resilience/stop-chord-tool: the demo song is opened, the Piano roll is opened with F7, its TOOLS menu's chord progression tool is opened and "Start creating" is pressed (the ordinary
-// way; no test hook stops the engine). The known defect #1386 stops the engine there. Expected: the stop is shown on the page (the engine's state is exited or error), and a reload
-// brings the engine back to idle (the start completes). The stop's report (its reason and the last fle: line) is taken before the reload and kept in results.engineStop.
-// Marked #1386 (expectFail): the scenario's ok is not required; the counts of the page's exceptions and failed requests must be 0.
+// way; no test hook). Issue #1635: the defect #1386 (the start stops the engine there) is closed and is not a mark. Expected: 3 s after Start creating the engine is engine-idle
+// (no stop), and a reload brings it back to engine-idle. Every step must be reached: a step that is not reached fails the scenario (there is no expected stop to fall back on).
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
@@ -21,9 +20,8 @@ const START_CREATING = { fx: 0.5, fy: 0.847 };
 
 export default defineScenario({
   id: 'resilience/stop-chord-tool',
-  covers: ['resilience/stop/state-shown', 'resilience/stop/reload-recovers'],
+  covers: ['resilience/chord/start-no-stop', 'resilience/chord/reload-idle'],
   displays: ['4k-dpr1'],
-  expectFail: '#1386',
   async run({ guest, page, cdp, repo, log }) {
     await startIfStopped(guest, page, log);
     const notes = [];
@@ -52,34 +50,16 @@ export default defineScenario({
       await guest.click(rect.x + START_CREATING.fx * rect.w, rect.y + START_CREATING.fy * rect.h);
       reached.startCreating = true;
     }
-    const stopped = await waitUntil(async () => { const s = await stateName(guest); return s === 'error' || s === 'exited'; }, 30000, 300);
-    const st = await guest.state().catch(() => null);
-    const shown = st ? (st.state === 'error' || st.state === 'exited') : false;
-    const statusText = await guest.ev('window.__app?.statusText ?? null').catch(() => null);
-    let engineStop = null;
-    if (stopped) {
-      const lines = await guest.ev('window.__app.engineLog()').catch(() => []);
-      engineStop = stopOf(lines, st?.exit ?? null);
-    }
-    // the reload right after the stop, and the reload 45 s after it (a load soon after a stop found the stopped engine's files still held: see startIfStopped)
-    let recoveredNow = false, recoveredLater = false;
-    if (stopped) {
-      const r = await persist(page, guest);
-      await installToastWatch(page);
-      recoveredNow = r.state === 'engine-idle';
-      if (!recoveredNow) {
-        await sleep(45000);
-        const r2 = await persist(page, guest);
-        await installToastWatch(page);
-        recoveredLater = r2.state === 'engine-idle';
-      }
-    }
-    const recovered = recoveredNow || recoveredLater;
-    const reason = engineStop ? `${engineStop.exit?.reason ?? st?.state} ${engineStop.exit?.code ?? ''}: ${String(engineStop.message ?? '').slice(0, 160)}` : 'no stop';
-    notes.push(`reached ${JSON.stringify(reached)}; stopped ${stopped}, shown as ${st?.state ?? 'unreadable'} (page status "${String(statusText ?? '').slice(0, 80)}"), reload at once ${recoveredNow ? 'idle' : 'not idle'}, reload 45 s later ${stopped && !recoveredNow ? (recoveredLater ? 'idle' : 'not idle') : 'not needed'}; ${reason}`);
-    return {
-      ok: stopped && shown && recovered, engineState: await stateName(guest), notes,
-      results: { reached, stopped, stateShown: st?.state ?? null, exit: st?.exit ?? null, statusText, engineStop, recoveredNow, recoveredLater, recovered },
-    };
+    await sleep(3000);
+    const afterStart = await stateName(guest);
+    // a stop here is a failure (#1386 is closed): its reason (engineStop) is kept in results so that a run shows which stop it was
+    const st = afterStart === 'engine-idle' ? null : await guest.state().catch(() => null);
+    const engineStop = st ? stopOf(await guest.ev('window.__app.engineLog()').catch(() => []), st.exit ?? null) : null;
+    const r = await persist(page, guest);
+    await installToastWatch(page);
+    const reason = engineStop ? `${engineStop.exit?.reason ?? afterStart} ${engineStop.exit?.code ?? ''}: ${String(engineStop.message ?? '').slice(0, 160)}` : 'no stop';
+    notes.push(`reached ${JSON.stringify(reached)}; 3 s after Start creating the engine is ${afterStart}; after the reload ${r.state ?? 'unreadable'}; ${reason}`);
+    const ok = Object.values(reached).every(Boolean) && afterStart === 'engine-idle' && r.state === 'engine-idle';
+    return { ok, engineState: await stateName(guest), notes, results: { reached, afterStart, engineStop, reloaded: r.state ?? null } };
   },
 });
