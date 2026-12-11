@@ -1,4 +1,5 @@
-// The items of an NSIS installer through 7-Zip (7z), which reads the NSIS script and its Deflate or LZMA streams. The installer is read, never run.
+// The items of an installer through 7-Zip (7z): an NSIS installer (its script and its Deflate or LZMA streams), or an InstallAware installer, a PE with a 7z
+// archive inside (Massive XL 2.0.1: 7z -slt gives Type = PE for the installer and Type = 7z for the archive, whose items are listed by their paths). The installer is read, never run.
 import { execFileSync } from 'node:child_process';
 
 const MAX_BUFFER = 1 << 30;
