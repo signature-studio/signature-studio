@@ -4165,3 +4165,282 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
     globalThis.fetch = origFetch;
   }
 });
+
+test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & terminal-failure fallback, ?since= REST comments (>1,000 comments), and >2,100-comment GraphQL tail verification', async () => {
+  const sendWebhook = mkSignedWebhook(mkTestEnv('wave27a-secret'));
+  const nowMs = Date.now();
+  const agoIso = (m) => new Date(nowMs - m * 60_000).toISOString();
+  const sha = 'c'.repeat(40);
+  const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+  const failM = `${BC.attemptFailedPrefix} tier=primary stage=judge --> fail`;
+  const recheckMk = `${BC.autoMergeRecheckPrefix}pr=#1722 sha=${sha} -->`;
+  const agentPr = {
+    number: 1722,
+    state: 'open',
+    merged: false,
+    draft: false,
+    auto_merge: null,
+    head: { ref: 'agent/issue-1599', sha, repo: { full_name: REPO } },
+    base: { ref: 'main', repo: { full_name: REPO } },
+  };
+  const okRun = (id, name, conclusion = 'success', status = 'completed') => ({
+    id,
+    name,
+    status,
+    conclusion,
+    app: { slug: 'github-actions' },
+  });
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. recover-ci-failure: transient checks-pending read-replica lag resolves on settle retry #1 (only 2 check-runs fetches)
+    let settleReads = 0;
+    const settleCalls = [];
+    globalThis.fetch = mkBridgeFetch(settleCalls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
+        if (u.includes('/check-suites/970/check-runs')) {
+          settleReads++;
+          if (settleReads === 1) {
+            return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure'), okRun(2, 'Build Engine', null, 'in_progress')] });
+          }
+          return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure'), okRun(2, 'Build Engine', 'success')] });
+        }
+      },
+      graphql: (q) =>
+        q.includes('issue(number: $number)')
+          ? gJson({ repository: { issue: mkBridgeNode({ number: 1599, status: 'In review', comments: [botCmt(agoIso(15), W_BOT, prM)] }) } })
+          : undefined,
+    });
+    const settleRes = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 970, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    assert.deepEqual(
+      [settleRes.status, settleReads, postedCmt(settleCalls, 1599)?.body?.body],
+      [200, 2, `${BC.ciFailurePrefix}sha=${sha} -->`],
+    );
+
+    // 2. recover-ci-failure: terminal failure suite (#1726/#1838 incident) with persistent lagging sibling check + completed blocking failure proceeds after 2 settle retries (does NOT skip as checks-pending)
+    let lagReads = 0;
+    const lagCalls = [];
+    globalThis.fetch = mkBridgeFetch(lagCalls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
+        if (u.includes('/check-suites/971/check-runs')) {
+          lagReads++;
+          return Response.json({
+            check_runs: [
+              okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure'),
+              okRun(2, 'Merge Gate (engine-build)', 'failure'),
+              okRun(3, 'Tier-1 Perf Gate', 'cancelled'),
+              okRun(4, 'Build Engine', null, 'in_progress'),
+            ],
+          });
+        }
+      },
+      graphql: (q) =>
+        q.includes('issue(number: $number)')
+          ? gJson({ repository: { issue: mkBridgeNode({ number: 1599, status: 'In review', comments: [botCmt(agoIso(15), W_BOT, prM)] }) } })
+          : undefined,
+    });
+    const lagRes = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 971, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    assert.deepEqual(
+      [lagRes.status, lagReads, postedCmt(lagCalls, 1599)?.body?.body],
+      [200, 3, `${BC.ciFailurePrefix}sha=${sha} -->`],
+    );
+
+    // 3. recover-ci-failure: terminal failure suite with ZERO completed blocking failures (all pending) STILL fails closed as checks-pending
+    let allPendingReads = 0;
+    const allPendingCalls = [];
+    globalThis.fetch = mkBridgeFetch(allPendingCalls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
+        if (u.includes('/check-suites/972/check-runs')) {
+          allPendingReads++;
+          return Response.json({
+            check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', null, 'in_progress'), okRun(2, 'Build Engine', null, 'queued')],
+          });
+        }
+      },
+    });
+    const allPendingRes = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 972, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    assert.deepEqual(
+      [allPendingRes.status, allPendingReads, acts(allPendingRes)[0].skipped, acts(allPendingRes)[0].reason, postedCmt(allPendingCalls, 1599)],
+      [200, 3, true, 'checks-pending', undefined],
+    );
+
+    // 4. sendback-if-in-review & recheck-agent-auto-merge use ?since= REST comment check on >1,000-comment issues (1 REST call, never truncating at MAX_REST_PAGES=10)
+    const sb1000Calls = [];
+    globalThis.fetch = mkBridgeFetch(sb1000Calls, {
+      rest: (u) => {
+        if (u.endsWith('/pulls/1722')) return Response.json(agentPr);
+        if (u.includes('/issues/1599/comments?')) {
+          assert.match(u, /[?&]since=/, 'sendback-if-in-review MUST pass ?since= to avoid 1,000-comment REST cliff');
+          assert.match(u, /[?&]per_page=100/, 'sendback-if-in-review MUST request per_page=100');
+          return Response.json([
+            { created_at: agoIso(10), user: { type: 'Bot', login: BC.workerBotLogin }, body: `${BC.startedMarker} run` },
+            { created_at: agoIso(5), user: { type: 'Bot', login: BC.workerBotLogin }, body: prM },
+          ]);
+        }
+      },
+      graphql: (q) =>
+        q.includes('node(id: $id)')
+          ? gJson({
+              node: mkBridgeNode({
+                number: 1599,
+                status: 'In progress',
+                comments: [
+                  botCmt(agoIso(200), W_BOT, failM),
+                  botCmt(agoIso(10), W_BOT, `${BC.startedMarker} stale-gql`),
+                ],
+                commentsHasPrev: true,
+                commentsCursor: 'cur_2400',
+              }),
+            })
+          : undefined,
+    });
+    const sb1000Res = await sendWebhook(
+      'issue_comment',
+      {
+        ...mkCmtEv({ login: BC.reviewBotLogin, type: 'Bot' }, `${BC.llmReviewMarker} PR #1722 (${sha.slice(0, 12)}): fix`),
+        issue: { number: 1599, node_id: 'I_1599', state: 'open' },
+      },
+    );
+    const sbRestGets = sb1000Calls.filter((c) => c.method === 'GET' && c.url.includes('/issues/1599/comments?'));
+    const sbGqlPages = sb1000Calls.filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('comments(last: 100, before: $before)'));
+    assert.deepEqual(
+      [sb1000Res.status, sbRestGets.length, sbGqlPages.length, postedCmt(sb1000Calls, 1599)?.body?.body],
+      [200, 1, 0, BC.llmSendbackMarker],
+    );
+
+    const rc1000Calls = [];
+    globalThis.fetch = mkBridgeFetch(rc1000Calls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/check-runs`)) return Response.json({ check_runs: [okRun(1, 'Tier-0 Fast Gate'), okRun(2, 'CodeQL')] });
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([{ ...agentPr, auto_merge: undefined }]);
+        if (u.endsWith('/pulls/1722')) return Response.json(agentPr);
+        if (u.includes('/pulls/1722/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha }]);
+        if (u.includes('/issues/1599/comments?')) {
+          assert.match(u, /[?&]since=/, 'recheck-agent-auto-merge MUST pass ?since= to avoid 1,000-comment REST cliff');
+          return Response.json([]);
+        }
+      },
+    });
+    const rc1000Res = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 973, app: { slug: 'github-advanced-security' }, conclusion: 'success', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    const rcRestGets = rc1000Calls.filter((c) => c.method === 'GET' && c.url.includes('/issues/1599/comments?'));
+    assert.deepEqual(
+      [rc1000Res.status, rcRestGets.length, postedCmt(rc1000Calls, 1599)?.body?.body],
+      [200, 1, recheckMk],
+    );
+
+    // 5. >2,100-comment GraphQL tail verification:
+    // (a) inspectIssueComments unit invariants for tailVerified & pmDecomposedVerified
+    const tailOk = inspectIssueComments(
+      mkBridgeNode({
+        number: 1599,
+        comments: [botCmt(agoIso(200), W_BOT, failM), botCmt(agoIso(5), W_BOT, prM)],
+        commentsHasPrev: true,
+        commentsCursor: 'c_2400',
+      }),
+      nowMs,
+    );
+    assert.deepEqual([tailOk.verified, tailOk.tailVerified, tailOk.pmDecomposedVerified], [false, true, false]);
+
+    const tailWithSendback = inspectIssueComments(
+      mkBridgeNode({
+        number: 1599,
+        comments: [botCmt(agoIso(200), B_BOT, BC.sendbackMarker), botCmt(agoIso(180), W_BOT, failM)],
+        commentsHasPrev: true,
+        commentsCursor: 'c_2400',
+      }),
+      nowMs,
+    );
+    assert.deepEqual([tailWithSendback.verified, tailWithSendback.tailVerified, tailWithSendback.pmDecomposedVerified, tailWithSendback.hasPmDecomposed], [false, true, true, false]);
+
+    const tailTooShort = inspectIssueComments(
+      mkBridgeNode({
+        number: 1599,
+        comments: [botCmt(agoIso(30), W_BOT, prM)],
+        commentsHasPrev: true,
+        commentsCursor: 'c_2400',
+      }),
+      nowMs,
+    );
+    assert.deepEqual([tailTooShort.verified, tailTooShort.tailVerified, tailTooShort.pmDecomposedVerified], [false, false, false]);
+
+    const tailWithNull = inspectIssueComments(
+      mkBridgeNode({
+        number: 1599,
+        comments: [null, botCmt(agoIso(250), W_BOT, prM)],
+        commentsHasPrev: true,
+        commentsCursor: 'c_2400',
+      }),
+      nowMs,
+    );
+    assert.deepEqual([tailWithNull.verified, tailWithNull.tailVerified, tailWithNull.hasNullNode], [false, false, true]);
+
+    // (b) 2,500-comment issue with burst tail (page 1 spans 30m < 130m, page 2 extends to 220m >= 130m, 23 older pages still remain) -> walks ONLY 1 extra GraphQL page and recovers cleanly!
+    let burstPagesFetched = 0;
+    const burstCalls = [];
+    globalThis.fetch = mkBridgeFetch(burstCalls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
+        if (u.includes('/check-suites/974/check-runs')) {
+          return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure')] });
+        }
+      },
+      graphql: (q, v) => {
+        if (q.includes('issue(number: $number)')) {
+          return gJson({
+            repository: {
+              issue: mkBridgeNode({
+                number: 1599,
+                status: 'In review',
+                comments: [botCmt(agoIso(30), W_BOT, `${BC.startedMarker} s`), botCmt(agoIso(5), W_BOT, prM)],
+                commentsHasPrev: true,
+                commentsCursor: 'c_2400',
+              }),
+            },
+          });
+        }
+        if (q.includes('comments(last: 100, before: $before)')) {
+          burstPagesFetched++;
+          assert.equal(v.before, 'c_2400');
+          return gJson({
+            node: {
+              comments: {
+                pageInfo: { hasPreviousPage: true, startCursor: 'c_2300' },
+                nodes: [botCmt(agoIso(220), W_BOT, failM)],
+              },
+            },
+          });
+        }
+      },
+    });
+    const burstRes = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 974, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    assert.deepEqual(
+      [burstRes.status, burstPagesFetched, postedCmt(burstCalls, 1599)?.body?.body],
+      [200, 1, `${BC.ciFailurePrefix}sha=${sha} -->`],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -11,22 +11,36 @@ set -euo pipefail
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
 gh_api_retry() {
-  local attempt=1
+  local attempt=1 tmp delay
+  local delays=(2 4 8 12)
+  tmp=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-retry.XXXXXX")
   while true; do
-    if gh "$@"; then return 0; fi
-    if [ "$attempt" -ge 3 ]; then return 1; fi
-    sleep $((attempt * 2))
+    if gh "$@" > "$tmp"; then
+      cat "$tmp"
+      rm -f "$tmp"
+      return 0
+    fi
+    if [ "$attempt" -ge 5 ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    delay=${delays[$((attempt - 1))]}
+    sleep "$delay"
     attempt=$((attempt + 1))
   done
 }
 
 post_comment_idempotent() {
-  local issue_num=$1 prefix=$2 dedupe_token=$3 body=$4 attempt=1 existing post_trigger
+  local issue_num=$1 prefix=$2 dedupe_token=$3 body=$4 attempt=1 since_ts raw_existing existing post_trigger delay
+  local delays=(2 4 8 12)
+  since_ts=$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
   while true; do
     if [ "$attempt" -gt 1 ]; then
-      if ! existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" | jq -s '[.[][]]'); then
-        if [ "$attempt" -ge 3 ]; then return 1; fi
-        sleep $((attempt * 2))
+      if ! raw_existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100") \
+        || ! existing=$(jq -s '[.[][]]' <<<"$raw_existing"); then
+        if [ "$attempt" -ge 5 ]; then return 1; fi
+        delay=${delays[$((attempt - 1))]}
+        sleep "$delay"
         attempt=$((attempt + 1))
         continue
       fi
@@ -38,9 +52,10 @@ post_comment_idempotent() {
         return 0
       fi
     fi
-    if gh issue comment "$issue_num" --repo "$GH_REPO" --body "$body"; then return 0; fi
-    if [ "$attempt" -ge 3 ]; then return 1; fi
-    sleep $((attempt * 2))
+    if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null; then return 0; fi
+    if [ "$attempt" -ge 5 ]; then return 1; fi
+    delay=${delays[$((attempt - 1))]}
+    sleep "$delay"
     attempt=$((attempt + 1))
   done
 }
@@ -53,7 +68,9 @@ routes="{}"
 for n in $(jq -r '.[]' <<<"$targets"); do
   [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "run-select-and-route: invalid target issue: $n" >&2; exit 2; }
   gh_api_retry api "repos/$GH_REPO/issues/$n" > "$RUNNER_TEMP/issue-$n.json"
-  gh_api_retry api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments-$n.json"
+  gh_api_retry api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" > "$RUNNER_TEMP/comments-$n.raw.json"
+  jq -s '[.[][]]' "$RUNNER_TEMP/comments-$n.raw.json" > "$RUNNER_TEMP/comments-$n.json"
+  rm -f "$RUNNER_TEMP/comments-$n.raw.json"
   dec=$(node tools/harness-v2/model-router.mjs route "$RUNNER_TEMP/issue-$n.json" "$RUNNER_TEMP/comments-$n.json")
   eligible=$(jq -c --argjson n "$n" '. + [$n]' <<<"$eligible")
   routes=$(jq -c --arg k "$n" --argjson v "$dec" '.[$k] = $v' <<<"$routes")

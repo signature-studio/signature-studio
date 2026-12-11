@@ -713,6 +713,7 @@ const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"
 const GH_RETRY_DELAYS_MS = [250, 700] as const;
 const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
 const MERGEABLE_SETTLE_DELAY_MS = 400;
+const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
 
 class GhHttpError extends Error {
   readonly status: number;
@@ -956,8 +957,13 @@ type PendingLlmReview = {
   shaPrefix: string | null;
 };
 
+type CommentHydrationMode = "none" | "tail" | "pm-decomposed" | "full";
+
 type CommentInspection = {
   verified: boolean;
+  tailVerified: boolean;
+  pmDecomposedVerified: boolean;
+  hasNullNode: boolean;
   hasAnyRunSignal: boolean;
   hasPmDecomposed: boolean;
   leaseActive: boolean;
@@ -1064,8 +1070,11 @@ export const inspectIssueComments = (
     node.comments?.pageInfo?.hasPreviousPage === false && Array.isArray(node.comments.nodes);
   const nodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
   let hasNullNode = false;
+  let hasInvalidTimestamp = false;
+  let earliestCommentMs: number | null = null;
   let hasAnyRunSignal = false;
   let hasPmDecomposed = false;
+  let pmDecomposedResolved = false;
   let leaseActive = false;
   let latestLeaseStartMs: number | null = null;
   let latestMergeConflictMs: number | null = null;
@@ -1089,6 +1098,13 @@ export const inspectIssueComments = (
       hasNullNode = true;
       continue;
     }
+    const parsedMs = typeof comment.createdAt === "string" ? Date.parse(comment.createdAt) : NaN;
+    if (Number.isNaN(parsedMs)) {
+      hasInvalidTimestamp = true;
+    } else {
+      earliestCommentMs =
+        earliestCommentMs === null ? parsedMs : Math.min(earliestCommentMs, parsedMs);
+    }
     const author = comment.author;
     const body = comment.body;
     if (
@@ -1100,7 +1116,6 @@ export const inspectIssueComments = (
     }
     const bot = stripBotSuffix(author.login);
     const trimmed = body.trim();
-    const parsedMs = typeof comment.createdAt === "string" ? Date.parse(comment.createdAt) : NaN;
     const effectiveMs = Number.isNaN(parsedMs) ? nowMs : parsedMs;
 
     if (bot === BRIDGE_BOT_SHORT) {
@@ -1149,6 +1164,7 @@ export const inspectIssueComments = (
           trimmed === BRIDGE_CONFIG.unblockedRetryMarker
         ) {
           hasPmDecomposed = false;
+          pmDecomposedResolved = true;
           retriedCiFailureShas.clear();
           latestPrReviewRerunMs.clear();
           latestAutoMergeRecheckMs.clear();
@@ -1191,6 +1207,7 @@ export const inspectIssueComments = (
         pendingRestackConflictPr = null;
       } else if (PM_DECOMPOSED_RE.test(trimmed)) {
         hasPmDecomposed = true;
+        pmDecomposedResolved = true;
       } else if (body.startsWith(BRIDGE_CONFIG.attemptPrefix)) {
         leaseActive = false;
         latestWorkerLifecycleKind = "finished";
@@ -1228,6 +1245,15 @@ export const inspectIssueComments = (
   }
 
   const verified = hasPage && !hasNullNode;
+  const tailVerified =
+    verified ||
+    (Array.isArray(node.comments?.nodes) &&
+      nodes.length > 0 &&
+      !hasNullNode &&
+      !hasInvalidTimestamp &&
+      earliestCommentMs !== null &&
+      nowMs - earliestCommentMs >= BRIDGE_CONFIG.leaseWindowMs);
+  const pmDecomposedVerified = verified || (tailVerified && pmDecomposedResolved);
   const inFlightLease =
     leaseActive &&
     latestLeaseStartMs !== null &&
@@ -1235,6 +1261,9 @@ export const inspectIssueComments = (
 
   return {
     verified,
+    tailVerified,
+    pmDecomposedVerified,
+    hasNullNode,
     hasAnyRunSignal,
     hasPmDecomposed,
     leaseActive,
@@ -1259,7 +1288,7 @@ export const inspectIssueComments = (
 };
 
 export const inspectRunSignal = (node: IssueDetailsNode): RunSignalStatus => {
-  if (node.comments?.pageInfo?.hasPreviousPage !== false || !Array.isArray(node.comments.nodes)) {
+  if (!Array.isArray(node.comments?.nodes)) {
     return "unverified-comments";
   }
   const inspected = inspectIssueComments(node);
@@ -1304,11 +1333,27 @@ const paginateForwardConnection = async <T>(
 
 type CommentsPageResp = { node: { comments?: IssueDetailsNode["comments"] } | null };
 
+const needsCommentPagination = (
+  comments: IssueDetailsNode["comments"],
+  mode: CommentHydrationMode,
+  nowMs: number,
+): boolean => {
+  if (mode === "none") return false;
+  if (comments?.pageInfo?.hasPreviousPage !== true || !comments.pageInfo.startCursor) return false;
+  const inspected = inspectIssueComments({ comments }, nowMs);
+  if (inspected.hasNullNode) return false;
+  if (mode === "tail") return !inspected.tailVerified;
+  if (mode === "pm-decomposed") return !inspected.pmDecomposedVerified;
+  return !inspected.hasAnyRunSignal;
+};
+
 const hydrateIssueConnections = async (
   token: string,
   issue: IssueDetailsNode,
   counter?: SubrequestCounter,
   shouldStop?: () => boolean,
+  commentMode: CommentHydrationMode = "tail",
+  nowMs = Date.now(),
 ): Promise<IssueDetailsNode> => {
   if (!issue.id) return issue;
   let blockedBy: ForwardPage<{ state?: string }> | null | undefined;
@@ -1371,9 +1416,9 @@ const hydrateIssueConnections = async (
     ]);
   }
   let comments = issue.comments;
-  if (comments?.pageInfo?.hasPreviousPage === true && comments.pageInfo.startCursor) {
-    let nodes = [...(comments.nodes ?? [])];
-    let before: string | null = comments.pageInfo.startCursor;
+  if (needsCommentPagination(comments, commentMode, nowMs)) {
+    let nodes = [...(comments?.nodes ?? [])];
+    let before: string | null = comments?.pageInfo?.startCursor ?? null;
     let hasPrev = true;
     for (let page = 0; page < MAX_GRAPHQL_PAGES && hasPrev && before; page++) {
       if (shouldStop?.()) break;
@@ -1392,6 +1437,8 @@ const hydrateIssueConnections = async (
       nodes = [...conn.nodes, ...nodes];
       hasPrev = conn.pageInfo?.hasPreviousPage === true;
       before = conn.pageInfo?.startCursor ?? null;
+      comments = { pageInfo: { hasPreviousPage: hasPrev, startCursor: before }, nodes };
+      if (!needsCommentPagination(comments, commentMode, nowMs)) break;
     }
     comments = { pageInfo: { hasPreviousPage: hasPrev, startCursor: before }, nodes };
   }
@@ -1403,6 +1450,8 @@ const fetchIssueDetails = async (
   nodeId: string,
   counter?: SubrequestCounter,
   shouldStop?: () => boolean,
+  commentMode: CommentHydrationMode = "tail",
+  nowMs = Date.now(),
 ): Promise<IssueDetailsNode | null> => {
   if (counter) counter.used++;
   const data = await ghGraphql<{ node?: IssueDetailsNode | null } | undefined>(
@@ -1411,12 +1460,16 @@ const fetchIssueDetails = async (
     { id: nodeId },
     counter,
   );
-  return data?.node ? hydrateIssueConnections(token, data.node, counter, shouldStop) : null;
+  return data?.node
+    ? hydrateIssueConnections(token, data.node, counter, shouldStop, commentMode, nowMs)
+    : null;
 };
 
 const fetchIssueDetailsByNumber = async (
   token: string,
   issueNumber: number,
+  commentMode: CommentHydrationMode = "tail",
+  nowMs = Date.now(),
 ): Promise<IssueDetailsNode | null> => {
   const data = await ghGraphql<{
     repository: { issue: IssueDetailsNode | null } | null;
@@ -1426,7 +1479,9 @@ const fetchIssueDetailsByNumber = async (
     number: issueNumber,
   });
   const issue = data.repository?.issue ?? null;
-  return issue ? hydrateIssueConnections(token, issue) : null;
+  return issue
+    ? hydrateIssueConnections(token, issue, undefined, undefined, commentMode, nowMs)
+    : null;
 };
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -1627,7 +1682,7 @@ const checkRecoveryTarget = (
     return skip(issue.number);
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (!comments.verified) return skip(issue.number, "unverified-comments");
+  if (!comments.tailVerified) return skip(issue.number, "unverified-comments");
   return { ok: true, issue: issue as IssueDetailsNode & { id: string; number: number }, comments };
 };
 
@@ -1986,7 +2041,7 @@ export const sweepUnblocked = async (
           rawNode.blockedBy?.pageInfo?.hasNextPage === true ||
           rawNode.projectItems?.pageInfo?.hasNextPage === true ||
           rawNode.labels?.pageInfo?.hasNextPage === true ||
-          rawNode.comments?.pageInfo?.hasPreviousPage === true;
+          needsCommentPagination(rawNode.comments, "pm-decomposed", nowMs);
         if (needsPagination && remainingSubrequests() <= minRemainingSubrequests) {
           reserveExhausted = true;
           break;
@@ -1996,6 +2051,8 @@ export const sweepUnblocked = async (
           rawNode,
           counter,
           stopForReserve,
+          "pm-decomposed",
+          nowMs,
         );
         if (needsPagination && remainingSubrequests() <= minRemainingSubrequests) {
           reserveExhausted = true;
@@ -2030,7 +2087,14 @@ export const sweepUnblocked = async (
       READ_CONCURRENCY,
       async ({ rawNode, cand }) => ({
         cand,
-        issue: await hydrateIssueConnections(token, rawNode, counter),
+        issue: await hydrateIssueConnections(
+          token,
+          rawNode,
+          counter,
+          undefined,
+          "pm-decomposed",
+          nowMs,
+        ),
       }),
     );
   }
@@ -2053,7 +2117,7 @@ export const sweepUnblocked = async (
     if (openPrIssues.has(issue.number) || excluded?.has(issue.number)) continue;
     if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) continue;
     if (inspectNeedsOwner(issue) !== "none") continue;
-    if (!comments.verified || comments.hasPmDecomposed) continue;
+    if (!comments.pmDecomposedVerified || comments.hasPmDecomposed) continue;
     if (comments.leaseActive) {
       expiredReadyRuns.push(issue.number);
       continue;
@@ -2098,7 +2162,7 @@ export const sweepUnblocked = async (
         statusMutated = true;
       }
       const [fresh, openPr] = await Promise.all([
-        fetchIssueDetails(token, id, counter, stopForReserve),
+        fetchIssueDetails(token, id, counter, stopForReserve, "pm-decomposed", nowMs),
         hasOpenAgentPr(token, number, counter),
       ]);
       const freshItem = fresh ? getProjectItem(fresh) : undefined;
@@ -2114,7 +2178,7 @@ export const sweepUnblocked = async (
         freshItem?.isArchived !== true &&
         freshStatus === BRIDGE_CONFIG.statusOptions.Ready &&
         freshComments !== null &&
-        freshComments.verified &&
+        freshComments.pmDecomposedVerified &&
         !freshComments.hasPmDecomposed &&
         !freshComments.leaseActive &&
         !freshComments.inFlightLease &&
@@ -2273,7 +2337,7 @@ const evaluateResumeCandidate = async (
     return { kind: "none" };
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (!comments.verified || comments.inFlightLease) return { kind: "none" };
+  if (!comments.tailVerified || comments.inFlightLease) return { kind: "none" };
   const existingItemId = projectItem?.id ?? knownProject.existingItemId;
 
   if (openPr !== undefined) {
@@ -2511,6 +2575,7 @@ const evaluateResumeCandidate = async (
   }
 
   if (hasAnyOpenPr) return { kind: "none" };
+  if (!comments.pmDecomposedVerified) return { kind: "none" };
 
   if (comments.hasPmDecomposed) {
     return {
@@ -2757,11 +2822,14 @@ export const reconcileKillSwitchResume = async (
       );
     const hydratedPairs: Array<{ cand: (typeof batch)[number]; issue: IssueDetailsNode }> = [];
     for (const pair of orderedPairs) {
+      const commentMode: CommentHydrationMode = openAnyPrIssues.has(pair.cand.number)
+        ? "tail"
+        : "pm-decomposed";
       const needsPagination =
         pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
         pair.node.projectItems?.pageInfo?.hasNextPage === true ||
         pair.node.labels?.pageInfo?.hasNextPage === true ||
-        pair.node.comments?.pageInfo?.hasPreviousPage === true;
+        needsCommentPagination(pair.node.comments, commentMode, nowMs);
       if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
         remainingResumable++;
         budgetExhausted = true;
@@ -2773,6 +2841,8 @@ export const reconcileKillSwitchResume = async (
           pair.node,
           counter,
           () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
+          commentMode,
+          nowMs,
         );
         if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
           remainingResumable++;
@@ -3316,12 +3386,19 @@ const paginateRestArray = async <T>(
   counter?: SubrequestCounter,
   shouldStop?: () => boolean,
 ): Promise<{ items: T[]; truncated: boolean }> => {
+  const sep = basePath.includes("?") ? "&" : "?";
   const items: T[] = [];
   for (let page = 1; page <= MAX_REST_PAGES; page++) {
     if (shouldStop?.()) return { items, truncated: true };
     const query = page === 1 ? "per_page=100" : `per_page=100&page=${page}`;
     if (counter) counter.used++;
-    const pageItems = await ghRest<T[]>(token, "GET", `${basePath}?${query}`, undefined, counter);
+    const pageItems = await ghRest<T[]>(
+      token,
+      "GET",
+      `${basePath}${sep}${query}`,
+      undefined,
+      counter,
+    );
     if (!Array.isArray(pageItems)) return { items, truncated: true };
     items.push(...pageItems);
     if (pageItems.length < 100) return { items, truncated: false };
@@ -3350,6 +3427,20 @@ const fetchAllIssueRestComments = (
   paginateRestArray<RestIssueComment>(
     token,
     `/repos/${REPO_FULL}/issues/${issueNumber}/comments`,
+    counter,
+    shouldStop,
+  );
+
+const fetchIssueRestCommentsSince = (
+  token: string,
+  issueNumber: number,
+  sinceIso: string,
+  counter?: SubrequestCounter,
+  shouldStop?: () => boolean,
+): Promise<{ items: RestIssueComment[]; truncated: boolean }> =>
+  paginateRestArray<RestIssueComment>(
+    token,
+    `/repos/${REPO_FULL}/issues/${issueNumber}/comments?since=${encodeURIComponent(sinceIso)}`,
     counter,
     shouldStop,
   );
@@ -3544,6 +3635,45 @@ const fetchCommitCheckRuns = (
     shouldStop,
   );
 
+const hasPendingBlockingCheckRun = (runs: readonly CheckRunSummary[]): boolean =>
+  runs.some(
+    (r) =>
+      !isNonBlockingCheckRun(r.name) && !isCancelledMatrixPlaceholder(r) && isCheckRunPending(r),
+  );
+
+const fetchCheckSuiteRunsSettled = async (
+  token: string,
+  checkSuiteId: number,
+  counter?: SubrequestCounter,
+): Promise<{ runs: CheckRunSummary[]; dedupedRuns: CheckRunSummary[]; truncated: boolean }> => {
+  let { runs, truncated } = await fetchAllCheckRuns(token, checkSuiteId, counter);
+  let dedupedRuns = latestCheckRuns(runs);
+  if (truncated || dedupedRuns.length === 0 || !hasPendingBlockingCheckRun(dedupedRuns)) {
+    return { runs, dedupedRuns, truncated };
+  }
+  for (let attempt = 0; attempt < CHECK_SUITE_SETTLE_DELAYS_MS.length; attempt++) {
+    if (counter?.limit !== undefined && counter.used >= counter.limit) break;
+    const delayMs = CHECK_SUITE_SETTLE_DELAYS_MS[attempt] ?? 3000;
+    console.warn(
+      JSON.stringify({
+        kind: "check-suite-settle-retry",
+        checkSuiteId,
+        attempt: attempt + 1,
+        delayMs,
+      }),
+    );
+    await sleepMs(delayMs);
+    const refreshed = await fetchAllCheckRuns(token, checkSuiteId, counter);
+    runs = refreshed.runs;
+    truncated = refreshed.truncated;
+    dedupedRuns = latestCheckRuns(runs);
+    if (truncated || dedupedRuns.length === 0 || !hasPendingBlockingCheckRun(dedupedRuns)) {
+      break;
+    }
+  }
+  return { runs, dedupedRuns, truncated };
+};
+
 const isPassiveAction = (spec: ActionSpec): boolean =>
   spec.kind === "set-status" ||
   spec.kind === "requeue-unmerged-pr-issue" ||
@@ -3556,6 +3686,7 @@ const runAction = async (
   nowMs = Date.now(),
   recentlyTriggered?: ReadonlySet<number>,
   killSwitch = false,
+  counter?: SubrequestCounter,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -3670,7 +3801,10 @@ const runAction = async (
           issueNumber,
         );
       }
-      const issueComments = await fetchAllIssueRestComments(token, issueNumber);
+      const sinceIso = new Date(
+        nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
+      ).toISOString();
+      const issueComments = await fetchIssueRestCommentsSince(token, issueNumber, sinceIso);
       if (issueComments.truncated) return skipRecheck("unverified-issue-comments", issueNumber);
       const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${pr.number} sha=${lowerSha} -->`;
       const inspected = inspectIssueComments(restCommentsToIssueNode(issueComments.items), nowMs);
@@ -3698,7 +3832,14 @@ const runAction = async (
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
     if (spec.requireReadyTask || spec.requireEligibleTask) {
-      const issue = await fetchIssueDetails(token, target.nodeId);
+      const issue = await fetchIssueDetails(
+        token,
+        target.nodeId,
+        undefined,
+        undefined,
+        "tail",
+        nowMs,
+      );
       if (
         !issue ||
         !isLeafTask(issue) ||
@@ -3713,7 +3854,7 @@ const runAction = async (
           return skipAct(spec.kind, { issue: target.number, reason: needsOwner });
         }
         const comments = inspectIssueComments(issue, nowMs);
-        if (!comments.verified) {
+        if (!comments.tailVerified) {
           return skipAct(spec.kind, { issue: target.number, reason: "unverified-comments" });
         }
         if (comments.inFlightLease) {
@@ -3733,7 +3874,14 @@ const runAction = async (
       return { kind: spec.kind, skipped: true };
     }
     if (spec.onlyIfLatestStart) {
-      const issue = await fetchIssueDetails(token, target.nodeId);
+      const issue = await fetchIssueDetails(
+        token,
+        target.nodeId,
+        undefined,
+        undefined,
+        "tail",
+        nowMs,
+      );
       if (!issue) return skipAct(spec.kind, { issue: target.number, status: spec.status });
       if (issue.state !== "OPEN" && spec.status !== "Done") {
         return skipAct(spec.kind, {
@@ -3767,7 +3915,14 @@ const runAction = async (
       commentBody.startsWith(BRIDGE_CONFIG.attemptFailedPrefix);
     let targetStatus: StatusName = spec.status;
     if (spec.preserveBlockedBacklog || isKillSwitchFailure) {
-      const issue = await fetchIssueDetails(token, target.nodeId);
+      const issue = await fetchIssueDetails(
+        token,
+        target.nodeId,
+        undefined,
+        undefined,
+        "none",
+        nowMs,
+      );
       if (issue !== null && issue.state !== "OPEN" && spec.status !== "Done") {
         return skipAct(spec.kind, {
           issue: target.number,
@@ -3808,7 +3963,7 @@ const runAction = async (
     const checked = checkRecoveryTarget(
       spec.kind,
       target.number,
-      await fetchIssueDetails(token, target.nodeId),
+      await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
       nowMs,
     );
     if (!checked.ok) return checked.result;
@@ -4000,7 +4155,7 @@ const runAction = async (
       const checked = checkRecoveryTarget(
         spec.kind,
         target.number,
-        await fetchIssueDetails(token, target.nodeId),
+        await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
         nowMs,
       );
       if (!checked.ok) return checked.result;
@@ -4023,7 +4178,8 @@ const runAction = async (
       }
       previousStatus = optionIdToStatusName(current) ?? "In review";
       if (comments.inFlightLease) {
-        const restComments = await fetchAllIssueRestComments(token, target.number);
+        const sinceIso = new Date(nowMs - BRIDGE_CONFIG.leaseWindowMs - 60_000).toISOString();
+        const restComments = await fetchIssueRestCommentsSince(token, target.number, sinceIso);
         const restInFlight = restComments.truncated
           ? true
           : inspectIssueComments(restCommentsToIssueNode(restComments.items), nowMs).inFlightLease;
@@ -4050,7 +4206,14 @@ const runAction = async (
         }
       }
     } else {
-      const issue = await fetchIssueDetails(token, target.nodeId);
+      const issue = await fetchIssueDetails(
+        token,
+        target.nodeId,
+        undefined,
+        undefined,
+        "tail",
+        nowMs,
+      );
       if (
         !issue?.id ||
         typeof issue.number !== "number" ||
@@ -4076,7 +4239,7 @@ const runAction = async (
       previousStatus = optionIdToStatusName(current) ?? "In review";
       const comments = inspectIssueComments(issue, nowMs);
       if (current === BRIDGE_CONFIG.statusOptions["In progress"]) {
-        if (!comments.verified) {
+        if (!comments.tailVerified) {
           return skipAct(spec.kind, { issue: target.number, reason: "unverified-comments" });
         }
         if (comments.inFlightLease) {
@@ -4102,7 +4265,7 @@ const runAction = async (
     const checked = checkRecoveryTarget(
       spec.kind,
       target.number,
-      await fetchIssueDetails(token, target.nodeId),
+      await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
       nowMs,
     );
     if (!checked.ok) return checked.result;
@@ -4156,7 +4319,14 @@ const runAction = async (
       READ_CONCURRENCY,
       async (downstream): Promise<UnblockCandidate> => {
         try {
-          const issue = await fetchIssueDetails(token, downstream.node_id);
+          const issue = await fetchIssueDetails(
+            token,
+            downstream.node_id,
+            undefined,
+            undefined,
+            "pm-decomposed",
+            nowMs,
+          );
           if (
             !issue?.id ||
             typeof issue.number !== "number" ||
@@ -4169,7 +4339,7 @@ const runAction = async (
           }
           const comments = inspectIssueComments(issue, nowMs);
           const isDecomposedUnblock = comments.hasPmDecomposed;
-          if (!comments.verified || comments.inFlightLease) {
+          if (!comments.pmDecomposedVerified || comments.inFlightLease) {
             return { kind: "skip" };
           }
           if (issue.projectItems?.pageInfo?.hasNextPage !== false) return { kind: "skip" };
@@ -4254,7 +4424,17 @@ const runAction = async (
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    const issue = await fetchIssueDetails(token, target.nodeId);
+    const eventAction = getPath(payload, "action");
+    const isReopened = eventAction === "reopened";
+    const commentMode: CommentHydrationMode = isReopened ? "tail" : "full";
+    const issue = await fetchIssueDetails(
+      token,
+      target.nodeId,
+      undefined,
+      undefined,
+      commentMode,
+      nowMs,
+    );
     if (!issue?.id || typeof issue.number !== "number" || !isLeafTask(issue)) {
       return { kind: spec.kind, issue: target.number, skipped: true };
     }
@@ -4262,12 +4442,10 @@ const runAction = async (
     if (needsOwner !== "none") {
       return { kind: spec.kind, issue: issue.number, skipped: true, reason: needsOwner };
     }
-    const eventAction = getPath(payload, "action");
-    const isReopened = eventAction === "reopened";
     const comments = inspectIssueComments(issue, nowMs);
-    if (!comments.verified)
-      return skipAct(spec.kind, { issue: issue.number, reason: "unverified-comments" });
     if (isReopened) {
+      if (!comments.tailVerified)
+        return skipAct(spec.kind, { issue: issue.number, reason: "unverified-comments" });
       if (comments.inFlightLease)
         return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
     } else {
@@ -4335,7 +4513,14 @@ const runAction = async (
       );
     }
     const itemId = await setProjectStatus(token, issue.id, "Backlog");
-    const rechecked = await fetchIssueDetails(token, issue.id);
+    const rechecked = await fetchIssueDetails(
+      token,
+      issue.id,
+      undefined,
+      undefined,
+      commentMode,
+      nowMs,
+    );
     if (rechecked && isLeafTask(rechecked) && isIssueUnblocked(rechecked)) {
       const recheckedComments = inspectIssueComments(rechecked, nowMs);
       const recheckedReady =
@@ -4343,8 +4528,9 @@ const runAction = async (
         getProjectItem(rechecked)?.fieldValueByName?.optionId ===
           BRIDGE_CONFIG.statusOptions.Backlog &&
         inspectNeedsOwner(rechecked) === "none" &&
-        recheckedComments.verified &&
-        (isReopened ? !recheckedComments.inFlightLease : !recheckedComments.hasAnyRunSignal);
+        (isReopened
+          ? recheckedComments.tailVerified && !recheckedComments.inFlightLease
+          : recheckedComments.verified && !recheckedComments.hasAnyRunSignal);
       if (recheckedReady) {
         return launchWithStatus(
           token,
@@ -4382,7 +4568,7 @@ const runAction = async (
           reason: "stale-dequeued-pr",
         });
       }
-      const issueNode = await fetchIssueDetailsByNumber(token, dequeuedIssueNumber);
+      const issueNode = await fetchIssueDetailsByNumber(token, dequeuedIssueNumber, "tail", nowMs);
       const checked = checkRecoveryTarget(spec.kind, dequeuedIssueNumber, issueNode, nowMs, {
         pr: prNumber,
       });
@@ -4546,7 +4732,14 @@ const runAction = async (
     ) {
       return skipAct(spec.kind, { issue: issueNumber, pr: prNumber, reason: "stale-restack-pr" });
     }
-    const issueNode = await fetchIssueDetails(token, target.nodeId);
+    const issueNode = await fetchIssueDetails(
+      token,
+      target.nodeId,
+      undefined,
+      undefined,
+      "tail",
+      nowMs,
+    );
     const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs);
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
@@ -4579,7 +4772,7 @@ const runAction = async (
     ) {
       return skipAct(spec.kind);
     }
-    const issue = await fetchIssueDetailsByNumber(token, issueNumber);
+    const issue = await fetchIssueDetailsByNumber(token, issueNumber, "none", nowMs);
     if (
       !issue?.id ||
       typeof issue.number !== "number" ||
@@ -4642,7 +4835,7 @@ const runAction = async (
   if (spec.kind === "requeue-unmerged-pr-issue") {
     const issueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
     if (issueNumber === null) return skipAct(spec.kind);
-    const issueNode = await fetchIssueDetailsByNumber(token, issueNumber);
+    const issueNode = await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs);
     if (
       issueNode?.id &&
       typeof issueNode.number === "number" &&
@@ -4749,32 +4942,30 @@ const runAction = async (
     let autoMergeGateOnlyFailure = false;
     const checkSuiteId = getPath(payload, "check_suite.id");
     if (typeof checkSuiteId === "number") {
-      const { runs, truncated } = await fetchAllCheckRuns(token, checkSuiteId);
-      const dedupedRuns = latestCheckRuns(runs);
+      const { dedupedRuns, truncated } = await fetchCheckSuiteRunsSettled(
+        token,
+        checkSuiteId,
+        counter,
+      );
       if (isCancelledOrStaleSuite) {
         if (truncated) return skipCi("unverified-check-runs");
         if (dedupedRuns.length === 0) return skipCi("no-fatal-check-runs");
       }
       if (!truncated && dedupedRuns.length > 0) {
-        const hasPendingBlocking = dedupedRuns.some(
-          (r) =>
-            !isNonBlockingCheckRun(r.name) &&
-            !isCancelledMatrixPlaceholder(r) &&
-            isCheckRunPending(r),
-        );
-        if (hasPendingBlocking) {
-          return skipCi("checks-pending");
-        }
+        const hasPendingBlocking = hasPendingBlockingCheckRun(dedupedRuns);
         const failedRuns = dedupedRuns.filter(
           (r) =>
             typeof r.conclusion === "string" &&
             FATAL_CHECK_CONCLUSIONS.has(r.conclusion.toLowerCase()) &&
             !isCancelledMatrixPlaceholder(r),
         );
+        const blockingFailedRuns = failedRuns.filter((r) => !isNonBlockingCheckRun(r.name));
+        if (hasPendingBlocking && (isCancelledOrStaleSuite || blockingFailedRuns.length === 0)) {
+          return skipCi("checks-pending");
+        }
         if (failedRuns.length === 0) {
           return skipCi("no-fatal-check-runs");
         }
-        const blockingFailedRuns = failedRuns.filter((r) => !isNonBlockingCheckRun(r.name));
         if (blockingFailedRuns.length === 0) {
           if (failedRuns.some((r) => isAutoMergeGateCheckRun(r.name))) {
             autoMergeGateOnlyFailure = true;
@@ -4782,12 +4973,17 @@ const runAction = async (
             return skipCi("non-blocking-or-llm-review");
           }
         } else {
+          const hasNonCancelledBlockingFailure = blockingFailedRuns.some((r) => {
+            const conc = String(r.conclusion ?? "").toLowerCase();
+            return conc !== "cancelled" && conc !== "stale";
+          });
           const needsCommitWideVerify =
             isCancelledOrStaleSuite ||
-            blockingFailedRuns.some((r) => {
-              const conc = String(r.conclusion ?? "").toLowerCase();
-              return conc === "cancelled" || conc === "stale";
-            });
+            (!hasNonCancelledBlockingFailure &&
+              blockingFailedRuns.some((r) => {
+                const conc = String(r.conclusion ?? "").toLowerCase();
+                return conc === "cancelled" || conc === "stale";
+              }));
           let verifiedBlockingFailed = blockingFailedRuns;
           if (needsCommitWideVerify) {
             const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
@@ -4862,7 +5058,7 @@ const runAction = async (
       const checked = checkRecoveryTarget(
         spec.kind,
         issueNumber,
-        await fetchIssueDetailsByNumber(token, issueNumber),
+        await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs),
         nowMs,
         { sha: headSha },
       );
@@ -4892,7 +5088,7 @@ const runAction = async (
     const checked = checkRecoveryTarget(
       spec.kind,
       issueNumber,
-      await fetchIssueDetailsByNumber(token, issueNumber),
+      await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs),
       nowMs,
       { sha: headSha },
     );

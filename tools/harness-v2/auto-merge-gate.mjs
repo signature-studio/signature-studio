@@ -64,6 +64,7 @@ const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/']
 const REVIEW_GATE_FILES = new Set([
   '.github/workflows/pr-review.yml',
   'tools/harness-v2/mint-app-token.sh',
+  'tools/harness-v2/mint-app-token.mjs',
 ]);
 const DEPENDABOT_ALLOWED_FILE_RE =
   /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;

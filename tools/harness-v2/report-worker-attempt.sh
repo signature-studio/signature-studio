@@ -71,22 +71,36 @@ sanitize_diag_tail() {
 }
 
 gh_api_retry() {
-  local attempt=1
+  local attempt=1 tmp delay
+  local delays=(2 4 8 12)
+  tmp=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-retry.XXXXXX")
   while true; do
-    if gh "$@"; then return 0; fi
-    if [ "$attempt" -ge 3 ]; then return 1; fi
-    sleep $((attempt * 2))
+    if gh "$@" > "$tmp"; then
+      cat "$tmp"
+      rm -f "$tmp"
+      return 0
+    fi
+    if [ "$attempt" -ge 5 ]; then
+      rm -f "$tmp"
+      return 1
+    fi
+    delay=${delays[$((attempt - 1))]}
+    sleep "$delay"
     attempt=$((attempt + 1))
   done
 }
 
 post_comment_idempotent() {
-  local issue_num=$1 body=$2 attempt=1 existing
+  local issue_num=$1 body=$2 attempt=1 since_ts raw_existing existing delay
+  local delays=(2 4 8 12)
+  since_ts=$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
   while true; do
     if [ "$attempt" -gt 1 ]; then
-      if ! existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" | jq -s '[.[][]]'); then
-        if [ "$attempt" -ge 3 ]; then return 1; fi
-        sleep $((attempt * 2))
+      if ! raw_existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100") \
+        || ! existing=$(jq -s '[.[][]]' <<<"$raw_existing"); then
+        if [ "$attempt" -ge 5 ]; then return 1; fi
+        delay=${delays[$((attempt - 1))]}
+        sleep "$delay"
         attempt=$((attempt + 1))
         continue
       fi
@@ -94,17 +108,24 @@ post_comment_idempotent() {
         return 0
       fi
     fi
-    if gh issue comment "$issue_num" --repo "$GH_REPO" --body "$body"; then return 0; fi
-    if [ "$attempt" -ge 3 ]; then return 1; fi
-    sleep $((attempt * 2))
+    if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null; then return 0; fi
+    if [ "$attempt" -ge 5 ]; then return 1; fi
+    delay=${delays[$((attempt - 1))]}
+    sleep "$delay"
     attempt=$((attempt + 1))
   done
 }
 
 report_select_failure() {
-  local select_res=$1 issue_num=$2 comments_json post_trigger tier
+  local select_res=$1 issue_num=$2 raw_file comments_json post_trigger tier
   [[ "$issue_num" =~ ^[1-9][0-9]*$ ]] || { echo "report-worker-attempt: invalid EVENT_ISSUE: $issue_num" >&2; exit 2; }
-  comments_json=$(gh_api_retry api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" | jq -s '[.[][]]' 2>/dev/null || echo '[]')
+  raw_file=$(mktemp "${RUNNER_TEMP:-/tmp}/select-comments.XXXXXX")
+  if gh_api_retry api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" > "$raw_file"; then
+    comments_json=$(jq -s '[.[][]]' "$raw_file" 2>/dev/null || echo '[]')
+  else
+    comments_json='[]'
+  fi
+  rm -f "$raw_file"
   post_trigger=$(jq -c '
     (to_entries | map(select(.value.user.type == "Bot" and .value.user.login == "oc-bridge-for-signature-studio[bot]" and ((.value.body // "") | contains("<!-- project-bridge:run")))) | last | .key // -1) as $idx |
     if $idx >= 0 then .[($idx + 1):] else . end

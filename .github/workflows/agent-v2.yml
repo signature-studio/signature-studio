@@ -1,7 +1,7 @@
 # Harness V2 Autonomous Agent Workflow (Project-driven, isolated credentials, L-113 2-model policy, zero direct push to main)
 # Strict Policy: issue_comment only (Project #3 via project-bridge App; zero state labels or /retry), 100% 40-char SHA-pinned actions.lock + Composite Actions.
 # L-113 Model Policy: OPENCODE_MODEL handles ~100% of runs; OPENCODE_MODEL_SLOW is strictly single-shot last-resort ONLY when OPENCODE_MODEL is confirmed unable to continue.
-# Untrusted `worker` job has ZERO GH_APP_PEM / botid / R2_ARTIFACT_* credentials, read-only GitHub perms, and job-only `id-token: write` (OIDC env wiped via `exec env -u` on every step outside `setup-opencode`).
+# Untrusted `worker` job has ZERO GH_APP_PEM / mint-app-token / R2_ARTIFACT_* credentials, read-only GitHub perms, and job-only `id-token: write` (OIDC env wiped via `exec env -u` on every step outside `setup-opencode`).
 # Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
 run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number }}
