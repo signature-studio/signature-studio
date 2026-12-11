@@ -1,27 +1,47 @@
 // Reads the files of an Inno Setup installer in place (no program is run): the offset table in the loader, the setup data (the header and the file entries in the first
 // compressed block, the file locations in the second), and the file data in the embedded slice, decoded and checked by the hash of each file.
-// Two layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
-// Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.1.0: 32-bit offsets, SHA-1 per file, LZMA1 or LZMA2 file data
-// (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's setup/header.cpp). Both keep the CRC32 per 4096-byte chunk of the blocks
-// and the CALL/JMP transform of Compression.Base.pas.
+// Three layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
+// Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas
+// at tag is-6_4_0). Inno Setup 6.1.0: 32-bit offsets, SHA-1 per file (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's
+// setup/header.cpp). All keep the CRC32 per 4096-byte chunk of the blocks and the CALL/JMP transform of Compression.Base.pas.
 import crypto from 'node:crypto';
 import { lzmaDecode } from '../../app/scripts/lib/lzma1.mjs';
 import { lzma2Decode } from './lzma2.mjs';
 
 const OFFSET_TABLE_ID = Buffer.from([0x72, 0x44, 0x6c, 0x50, 0x74, 0x53, 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a]);
-const SETUP_IDS = { 1: 'Inno Setup Setup Data (6.1.0) (u)', 2: 'Inno Setup Setup Data (6.7.0)' };
-const VERSIONS = { 1: '6.1.0', 2: '6.7.0' };
+/** the setup data IDs (64 bytes, NUL padded) of the supported versions, with the version of the offset table that comes with each */
+const SETUP_DATA = [
+  { id: 'Inno Setup Setup Data (6.7.0)', table: 2, version: '6.7.0' },
+  { id: 'Inno Setup Setup Data (6.4.0.1)', table: 1, version: '6.4.0.1' },
+  { id: 'Inno Setup Setup Data (6.1.0) (u)', table: 1, version: '6.1.0' },
+];
 const ZLIB_ID = Buffer.from('zlb\x1a', 'latin1');
 const CHUNK = 4096;
 const CMP_LZMA = 3;
 const CMP_LZMA2 = 4;
 const LOCATION_SIZE_67 = 89;
-const LOCATION_SIZE_61 = 74;
 const FLAG_CALL_INSTRUCTION_OPTIMIZED_67 = 4;
 const FLAG_CHUNK_COMPRESSED_67 = 16;
-const FLAG_CALL_INSTRUCTION_OPTIMIZED_61 = 16;
-const FLAG_CHUNK_COMPRESSED_61 = 128;
-const OPTION_ENCRYPTION_USED_61 = 36;
+const FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67 = 16;
+const FLAG_CHUNK_COMPRESSED_PRE67 = 128;
+const FLAG_CHUNK_ENCRYPTED_PRE67 = 64;
+
+/**
+ * The layouts before 6.7.0: 6.1.0 (Projects/Struct.pas at is-6_1_0) and 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0). Both have no encryption header and
+ * 4-byte block sizes, and their file entries are the same; they differ in the header and in the file locations. header: the UTF-16 strings of the header (before
+ * its 4 AnsiStrings), the offset of CompressMethod and the size of the fixed part after the 16 counts, the offset of the Options set in that part and the bit of
+ * shEncryptionUsed in the set. location: the size of a file location record, its hash (hashBytes long), and the offset and size of its flags.
+ */
+const PRE_67 = {
+  '6.1.0': {
+    header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
+    location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
+  },
+  '6.4.0.1': {
+    header: { strings: 32, compressMethod: 96, fixed: 113, options: 107, encryption: 31 },
+    location: { size: 87, hash: 'sha256', hashBytes: 32, flagsAt: 84, flagBytes: 2 },
+  },
+};
 
 const CRC_TABLE = (() => {
   const t = new Int32Array(256);
@@ -60,7 +80,7 @@ function unchunk(buf, start, total) {
 
 /**
  * a compressed block at `at` (CRC32, stored size, compressed flag, then the chunks): the decoded bytes and the offset after it. The stored size is 8 bytes in
- * 6.7.0 and 4 bytes in 6.1.0 (sizeBytes); the CRC32 covers the size and the flag.
+ * 6.7.0 and 4 bytes in 6.1.0 and 6.4.0.1 (sizeBytes); the CRC32 covers the size and the flag.
  */
 function readBlock(buf, at, sizeBytes) {
   const headLen = sizeBytes + 1;
@@ -154,20 +174,20 @@ function readEntries67(h) {
 }
 
 /**
- * The entries that the file extraction needs (6.1.0, Projects/Struct.pas): 30 strings and 4 AnsiStrings in the header, then 16 counts, then the fixed part of
- * the header (103 bytes: CompressMethod at 84, the Options set of 6 bytes at 97, so that the first entries start at 103), and the entries of the same kinds as in 6.7.0.
+ * The entries that the file extraction needs (6.1.0 and 6.4.0.1, the header as in PRE_67): the header's strings and 4 AnsiStrings, then 16 counts, then the fixed
+ * part of the header, and the entries of the same kinds as in 6.7.0 (the file entries are 10 UTF-16 strings, 20 bytes, the location, and 19 bytes).
  */
-function readEntries61(h) {
+function readEntriesPre67(h, header) {
   const c = new Cursor(h);
-  for (let i = 0; i < 30; i++) c.text('utf16le');
+  for (let i = 0; i < header.strings; i++) c.text('utf16le');
   for (let i = 0; i < 4; i++) c.text('latin1');
   const counts = [];
   for (let i = 0; i < 16; i++) counts.push(c.int());
   const [numLang, numMsg, numPerm, numType, numComp, numTask, numDir, numFile, numLoc] = counts;
   const fixed = c.p;
-  const compressMethod = h[fixed + 84];
-  const encryptionUsed = (h[fixed + 97 + (OPTION_ENCRYPTION_USED_61 >> 3)] >> (OPTION_ENCRYPTION_USED_61 & 7)) & 1;
-  c.skip(103);
+  const compressMethod = h[fixed + header.compressMethod];
+  const encryptionUsed = (h[fixed + header.options + (header.encryption >> 3)] >> (header.encryption & 7)) & 1;
+  c.skip(header.fixed);
   for (let i = 0; i < numLang; i++) {
     for (let k = 0; k < 6; k++) c.text('utf16le');
     for (let k = 0; k < 4; k++) c.text('latin1');
@@ -253,12 +273,17 @@ function findOffsetTable(buf) {
   }
 }
 
-/** the version of the Inno Setup installer `buf` ('6.7.0' or '6.1.0'), by its offset table and its setup data ID. Throws for any other version. */
+/** the version of the setup data at the offset table's offset0 (its ID must be one of SETUP_DATA with that table's version). Throws for any other. */
+function setupVersion(buf, table) {
+  const id = buf.toString('latin1', table.offset0, table.offset0 + 64).split('\0')[0];
+  const known = SETUP_DATA.find((s) => s.table === table.version && s.id === id);
+  if (!known) throw new Error(`Inno: setup data ${id} is not a supported version (${SETUP_DATA.map((s) => s.version).join(', ')})`);
+  return known.version;
+}
+
+/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.0.1' or '6.1.0'), by its offset table and its setup data ID. Throws for any other version. */
 export function innoVersion(buf) {
-  const table = findOffsetTable(buf);
-  const id = SETUP_IDS[table.version];
-  if (!id || buf.toString('latin1', table.offset0, table.offset0 + id.length) !== id) throw new Error('Inno: setup data is not Inno Setup 6.7.0 or 6.1.0');
-  return VERSIONS[table.version];
+  return setupVersion(buf, findOffsetTable(buf));
 }
 
 /** the 6.7.0 setup data: the locations as { firstSlice, lastSlice, startOffset, chunkSuboffset, originalSize, chunkCompressedSize, hash, flags } */
@@ -286,25 +311,26 @@ function setupData67(buf, offset0) {
   return { compressMethod, files, locs };
 }
 
-/** the 6.1.0 setup data: the same shape as setupData67. The stored size of a block is 4 bytes; the hash of a location is a SHA-1. */
-function setupData61(buf, offset0) {
+/** the setup data of 6.1.0 or 6.4.0.1 (PRE_67[version]): the same shape as setupData67. The block sizes are 4 bytes; the location fields are at the layout's offsets. */
+function setupDataPre67(buf, offset0, version) {
+  const { header, location } = PRE_67[version];
   const b1 = readBlock(buf, offset0 + 64, 4);
-  const { compressMethod, numLoc, files, encryptionUsed } = readEntries61(b1.data);
+  const { compressMethod, numLoc, files, encryptionUsed } = readEntriesPre67(b1.data, header);
   if (encryptionUsed) throw new Error('Inno: the installer is encrypted (not supported)');
   if (compressMethod !== CMP_LZMA && compressMethod !== CMP_LZMA2) throw new Error(`Inno: compression ${compressMethod} is not LZMA (not supported)`);
   const b2 = readBlock(buf, b1.next, 4);
-  if (b2.data.length !== numLoc * LOCATION_SIZE_61) throw new Error('Inno: the file locations are not as long as their count');
+  if (b2.data.length !== numLoc * location.size) throw new Error('Inno: the file locations are not as long as their count');
   const locs = [];
   for (let i = 0; i < numLoc; i++) {
-    const q = i * LOCATION_SIZE_61, d = b2.data;
-    const flags = d[q + 72];
-    if (flags & 0x40) throw new Error('Inno: a file chunk is encrypted (not supported)');
+    const q = i * location.size, d = b2.data;
+    const flags = location.flagBytes === 2 ? d.readUInt16LE(q + location.flagsAt) : d[q + location.flagsAt];
+    if (flags & FLAG_CHUNK_ENCRYPTED_PRE67) throw new Error('Inno: a file chunk is encrypted (not supported)');
     locs.push({
       firstSlice: d.readInt32LE(q), lastSlice: d.readInt32LE(q + 4),
       startOffset: d.readInt32LE(q + 8), chunkSuboffset: Number(d.readBigInt64LE(q + 12)),
       originalSize: Number(d.readBigInt64LE(q + 20)), chunkCompressedSize: Number(d.readBigInt64LE(q + 28)),
-      hash: { algorithm: 'sha1', hex: d.subarray(q + 36, q + 56).toString('hex') },
-      flags: { callOptimized: (flags & 0x10) !== 0, chunkCompressed: (flags & 0x80) !== 0 },
+      hash: { algorithm: location.hash, hex: d.subarray(q + 36, q + 36 + location.hashBytes).toString('hex') },
+      flags: { callOptimized: (flags & FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67) !== 0, chunkCompressed: (flags & FLAG_CHUNK_COMPRESSED_PRE67) !== 0 },
     });
   }
   return { compressMethod, files, locs };
@@ -312,15 +338,14 @@ function setupData61(buf, offset0) {
 
 /**
  * The files of the Inno Setup installer `buf`: [{ dest, data }], dest as the installer names it (with its {constant} prefix), data checked by the hash of
- * the file entry (SHA-256 in 6.7.0, SHA-1 in 6.1.0). `want(dest)` picks the files to decode (all by default); the others are not decoded.
- * Throws when the installer is neither layout, is encrypted, uses a slice file, or fails a check.
+ * the file entry (SHA-256 in 6.7.0 and 6.4.0.1, SHA-1 in 6.1.0). `want(dest)` picks the files to decode (all by default); the others are not decoded.
+ * Throws when the installer is none of the layouts, is encrypted, uses a slice file, or fails a check.
  */
 export function innoFiles(buf, want = () => true) {
   const table = findOffsetTable(buf);
   if (table.offset1 === 0) throw new Error('Inno: the file data is in separate slice files (not supported)');
-  const id = SETUP_IDS[table.version];
-  if (!id || buf.toString('latin1', table.offset0, table.offset0 + id.length) !== id) throw new Error('Inno: setup data is not Inno Setup 6.7.0 or 6.1.0');
-  const setup = table.version === 2 ? setupData67(buf, table.offset0) : setupData61(buf, table.offset0);
+  const version = setupVersion(buf, table);
+  const setup = version === '6.7.0' ? setupData67(buf, table.offset0) : setupDataPre67(buf, table.offset0, version);
   const { compressMethod, locs } = setup;
   const offset1 = table.offset1;
 

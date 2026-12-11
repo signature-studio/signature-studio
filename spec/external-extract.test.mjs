@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合)を確かめる。
 // 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra/small の SublabXL のインストーラ
-// (Inno Setup 6.1.0)。無いときは skip する。ただし GITHUB_ACTIONS が true のときは、SublabXL のインストーラが無ければ失敗させる(作業者は読み取り専用で復元する)。
+// (Inno Setup 6.1.0)と MAIM のインストーラ(Inno Setup 6.4.0.1)。無いときは skip する。ただし GITHUB_ACTIONS が true のときは、SublabXL と MAIM のインストーラが無ければ失敗させる(作業者は読み取り専用で復元する)。
 // 終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -125,6 +125,24 @@ if (!fs.existsSync(sublabFile)) {
     ['SubLabXL.vst3', true, 68775936, '9ca22d3e0ca3e7ef0c8289bb2df32e2de65a66b13e18f99e5815e3c8eeb32652'],
     ['SubLabXL.dll', true, 68637184, '3846b60083b7c0239da6bff1abd4a32ee7f19b397d7b4349ced122b000658dc8'],
   ]);
+}
+
+const MAIM = 'Maim-1.1.1-Windows.exe';
+const maimFile = path.join(ROOT, 'lift/out-app/external-extra/small', MAIM);
+if (!fs.existsSync(maimFile)) {
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    failed++;
+    console.log(`FAIL ${MAIM} が無い（GITHUB_ACTIONS では空振りの合格にしない）`);
+  } else {
+    console.log(`skip ${MAIM} が無いので、MAIM の取り出しを試さない`);
+  }
+} else {
+  const buf = fs.readFileSync(maimFile);
+  ok('innoVersion は MAIM のインストーラを 6.4.0.1 と判定する', innoVersion(buf), '6.4.0.1');
+  const vst3 = innoFiles(buf).find((f) => f.dest.toLowerCase().endsWith('\\contents\\x86_64-win\\maim.vst3'));
+  ok('MAIM の VST3 本体は PE で、TSV の大きさと sha256 のとおりに取り出せる', vst3 && [isPe(vst3.data), vst3.data.length, sha256(vst3.data)], [true, 8948224, 'ccfdb841a4201e77528bbffad1f747d3cbe98f2c5def9e5c49b157d0e22f0592']);
+  const unknown = Buffer.from(buf.toString('latin1').split('Inno Setup Setup Data (6.4.0.1)').join('Inno Setup Setup Data (6.4.0.2)'), 'latin1');
+  ok('innoFiles は未知の版 (6.4.0.2) の setup data を例外で拒否する', threw(() => innoFiles(unknown)), true);
 }
 
 const synthData = Buffer.from('synthetic plugin bytes');
