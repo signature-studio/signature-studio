@@ -886,6 +886,18 @@ impl<'a> Pe<'a> {
     pub fn function_start_vas(&self) -> Result<Vec<u64>, PeError> {
         Ok(self.function_starts()?.into_iter().map(|r| self.rva_to_va(r)).collect())
     }
+
+    /// The distinct handler RVAs that the UNWIND_INFOs of the RUNTIME_FUNCTIONs name (UNW_FLAG_EHANDLER or UNW_FLAG_UHANDLER), ascending.
+    /// A chained piece names none. Which handler belongs to which language is not decided here.
+    pub fn exception_handler_rvas(&self) -> Result<Vec<u32>, PeError> {
+        let mut out = std::collections::BTreeSet::new();
+        for rf in self.runtime_functions()? {
+            if let Some(handler) = self.unwind_info(rf.unwind_rva)?.handler_rva {
+                out.insert(handler);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
 }
 
 const MAX_RELOC_BLOCKS_BYTES: u32 = 1 << 28;

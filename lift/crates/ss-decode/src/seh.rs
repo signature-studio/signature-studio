@@ -10,8 +10,8 @@
 //!   f2 >  2   try..except on ... : f2 = the RVA of  u32 count; count x { u32 type-cell RVA, u32 landing RVA }
 //! ```
 //! This module lists the landings (f2 == 2 and the `on` tables) of the functions whose UNWIND_INFO names a given handler RVA. The caller
-//! gives the handler RVAs: nothing here decides that a handler is the Delphi one. Every range is checked (`begin < end` inside the
-//! function, a landing inside the function and inside its scope's function); one that fails is an error, not a guess.
+//! gives the handler RVAs to `delphi_landings`, or leaves the choice to `delphi_handler` (Issue #1726). Every range is checked
+//! (`begin < end` inside the function, a landing inside the function and inside its scope's function); one that fails is an error, not a guess.
 
 use ss_pe::Pe;
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,4 +139,69 @@ pub fn delphi_landings(pe: &Pe<'_>, handlers: &[u32]) -> Result<SehLandings, Str
         v.sort_unstable();
     }
     Ok(out)
+}
+
+/// Why `delphi_handler` gives no handler (Issue #1726). The message holds the handler RVAs and the reason each one does not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandlerError {
+    /// The `.pdata` of the DLL cannot be read.
+    Unreadable(String),
+    /// Two or more handlers are named and none reads as a Delphi scope table: they are not Delphi's (the handlers of a C or C++ runtime).
+    NoReader(String),
+    /// Two or more handlers read as a Delphi scope table, and exactly one is wanted.
+    Ambiguous(String),
+}
+
+impl std::fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(message) | Self::NoReader(message) | Self::Ambiguous(message) => f.write_str(message),
+        }
+    }
+}
+
+/// The Delphi handler of a DLL (Issue #1726), from the distinct handler RVAs that its UNWIND_INFOs name. No handler gives `Ok(None)`, and one
+/// handler is taken as it is: the lift reads its table when it makes the landings (`delphi_landings` stops on one that does not read). Two or
+/// more are narrowed to the ones whose table `delphi_landings` reads, and exactly one reader is taken. Two or more with no reader give
+/// `NoReader`, and several readers give `Ambiguous`; both stop with the RVAs and the reasons (nothing is guessed). The caller decides what a
+/// `NoReader` DLL gets (ss-build attaches nothing to it: see `plugins::derive_seh_handler`).
+pub fn delphi_handler(pe: &Pe<'_>) -> Result<Option<u32>, HandlerError> {
+    let handlers = pe
+        .exception_handler_rvas()
+        .map_err(|e| HandlerError::Unreadable(format!(".pdata: {e}")))?;
+    if handlers.len() <= 1 {
+        return Ok(handlers.first().copied());
+    }
+    let mut readers = Vec::new();
+    let mut reasons = Vec::new();
+    for h in &handlers {
+        match delphi_landings(pe, &[*h]) {
+            Ok(_) => readers.push(*h),
+            Err(e) => reasons.push(format!("{h:#x}: {e}")),
+        }
+    }
+    match readers.as_slice() {
+        [] => Err(HandlerError::NoReader(format!(
+            "none of the {} handler RVAs reads as a Delphi scope table (handlers: {}; reasons: {})",
+            handlers.len(),
+            rva_list(&handlers),
+            reasons.join("; ")
+        ))),
+        [one] => Ok(Some(*one)),
+        _ => Err(HandlerError::Ambiguous(format!(
+            "{} of the {} handler RVAs read as a Delphi scope table, and exactly one is wanted (handlers: {}; read: {}; reasons: {})",
+            readers.len(),
+            handlers.len(),
+            rva_list(&handlers),
+            rva_list(&readers),
+            if reasons.is_empty() { "none".into() } else { reasons.join("; ") }
+        ))),
+    }
+}
+
+fn rva_list(rvas: &[u32]) -> String {
+    if rvas.is_empty() {
+        return "none".into();
+    }
+    rvas.iter().map(|h| format!("{h:#x}")).collect::<Vec<_>>().join(", ")
 }
