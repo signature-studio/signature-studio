@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // tools/perf-gate/run.mjs — Always-On GitHub Actions Performance Regression Gate (L-105).
 // Runs 3 suites against local production delivery (wrangler dev --local + Access proxy) in headless Chromium:
-//   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget.
+//   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget, engine wasm memory (engineMemoryBytes),
+//      peak browser resident memory over the run (rssMb, VmRSS of the Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
 //   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, ss-interp delta.
 //   3. P3 Real-Time Audio: Basic 808 with limiter 4-channel drum beat (Kick/Clap/Hat/Snare + Limiter) 15s playback (5s steady + 10s 200Hz mouse/UI load) — 0 underruns, 0 gaps, 0 lateWriteLost, ASIO CPU %.
 // Usage: node tools/perf-gate/run.mjs [--baseline FILE] [--summary FILE] [--out FILE] [--runs N]
@@ -19,7 +20,8 @@ import { snap, space } from '../e2e/lib/audio.mjs';
 import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer, meanRgbOfPng, shiftedRegionDiff } from '../e2e/lib/perceptual.mjs';
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
-import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, median, percentile, round2 } from './eval.mjs';
+import { descendants } from '../boot-check/cdp.mjs';
+import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, median, parseVmRssKiB, percentile, round2, sumRssMb } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -60,6 +62,7 @@ const READ_TELEMETRY = `(async () => {
     state: a.state ?? null,
     timeline: a.timeline ?? {},
     presents,
+    engineMemoryBytes: typeof a.engineMemoryBytes === 'number' ? a.engineMemoryBytes : null,
     desk: {
       presents,
       composeMs: ds.composeMs ?? 0,
@@ -117,10 +120,86 @@ function readBuildStats() {
   };
 }
 
-async function runBootProbe(browser, browserCdp, delivery, runs) {
+/**
+ * Issue #1819: the Chromium root process of the Playwright launch: a descendant of this process started with --remote-debugging-pipe
+ * (Playwright adds it to the root only; --type= marks the renderer, GPU and utility processes). chromium.launch() returns a Browser without
+ * process() (only launchServer's BrowserServer has it), so the root is found in /proc.
+ */
+function browserRootPid() {
+  for (const pid of descendants(process.pid)) {
+    try {
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      if (cmd.includes('--remote-debugging-pipe') && !cmd.includes('--type=')) return pid;
+    } catch {
+      /* the process has gone */
+    }
+  }
+  return null;
+}
+
+/**
+ * Issue #1819: samples the browser's resident memory (the root process and every process under it, VmRSS) and the live OS pthread workers of the
+ * active page's browser context every 500 ms, from the browser's launch until stop(). The peaks are the p1 memory metrics (rssMb, osWorkerCount).
+ * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker counts, not transients.
+ * Each tick scans /proc on the gate's own event loop (descendants() reads every /proc/<pid>/stat). The scan cost grows with the process
+ * count and has not been measured for a full Chrome process tree.
+ */
+function startMemorySampler(browserCdp) {
+  const rootPid = browserRootPid();
+  if (rootPid === null) log('memory: the Chromium root process (--remote-debugging-pipe) was not found; rssMb is reported as missing');
+  let peakRssMb = null;
+  let peakWorkers = null;
+  let contextId = null;
+  let busy = false;
+  let stopped = null;
+  const sampleRss = () => {
+    if (rootPid === null) return;
+    const mb = sumRssMb(descendants(rootPid).map((pid) => {
+      try {
+        return parseVmRssKiB(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+      } catch {
+        return null;
+      }
+    }));
+    if (mb !== null && (peakRssMb === null || mb > peakRssMb)) peakRssMb = mb;
+  };
+  const sampleWorkers = async () => {
+    if (busy || contextId === null) return;
+    busy = true;
+    try {
+      const { targetInfos } = await browserCdp.send('Target.getTargets', {});
+      const n = countOsPthreadWorkers(targetInfos, contextId);
+      if (peakWorkers === null || n > peakWorkers) peakWorkers = n;
+    } catch {
+      /* the next sample tries again */
+    } finally {
+      busy = false;
+    }
+  };
+  const timer = setInterval(() => {
+    sampleRss();
+    sampleWorkers();
+  }, 500);
+  return {
+    setContext: (id) => {
+      contextId = id;
+    },
+    stop: async () => {
+      if (stopped) return stopped;
+      clearInterval(timer);
+      for (let i = 0; i < 40 && busy; i++) await sleep(50);
+      sampleRss();
+      stopped = { rssMb: peakRssMb, osWorkerCount: peakWorkers };
+      return stopped;
+    },
+  };
+}
+
+async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
   const firstPixels = [];
   const engineIdles = [];
   const bootInsns = [];
+  const engineMems = [];
   let maxStalls = 0;
   let topInterp = [];
 
@@ -133,6 +212,7 @@ async function runBootProbe(browser, browserCdp, delivery, runs) {
       token: delivery.newToken(),
       browserCdp,
     });
+    mem.setContext(pg.browserContextId);
     try {
       const t0 = Date.now();
       await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
@@ -176,13 +256,14 @@ async function runBootProbe(browser, browserCdp, delivery, runs) {
       const idleMs = typeof tel.timeline?.idle === 'number' ? tel.timeline.idle : elapsed;
       firstPixels.push(fp);
       engineIdles.push(idleMs);
+      engineMems.push(tel.engineMemoryBytes ?? null);
       if (tel.interp && typeof tel.interp.insns === 'number') {
         bootInsns.push(tel.interp.insns);
         topInterp = tel.interp.top ?? topInterp;
       } else {
         bootInsns.push(0);
       }
-      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(fp)}ms engine_idle=${round2(idleMs)}ms interpInsns=${bootInsns[bootInsns.length - 1]}`);
+      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(fp)}ms engine_idle=${round2(idleMs)}ms interpInsns=${bootInsns[bootInsns.length - 1]} engineMemoryBytes=${tel.engineMemoryBytes ?? 'null'}`);
     } finally {
       await pg.context.close().catch(() => {});
     }
@@ -192,8 +273,9 @@ async function runBootProbe(browser, browserCdp, delivery, runs) {
     engineIdleMs: median(engineIdles),
     startStalls: maxStalls,
     bootInterpInsns: median(bootInsns),
+    engineMemoryBytes: median(engineMems),
     topInterp,
-    samples: { firstPixels, engineIdles, bootInsns },
+    samples: { firstPixels, engineIdles, bootInsns, engineMems },
   };
 }
 
@@ -480,13 +562,24 @@ async function main() {
   log(`Runner CPU calibration: calibMs=${calib.calibMs}ms cpuScale=${calib.cpuScale}x`);
 
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-perf-gate-'));
-  let delivery = null, proxy = null, browser = null, browserCdp = null;
+  let delivery = null, proxy = null, browser = null, browserCdp = null, mem = null;
   let software = true;
   let p1 = null;
   let p2 = null;
   let p3Out = null;
   const allHot = [];
   let wroteOutputs = false;
+
+  const finishMemory = async () => {
+    if (!mem) return null;
+    const peak = await mem.stop();
+    if (p1) {
+      p1.rssMb = peak.rssMb;
+      p1.osWorkerCount = peak.osWorkerCount;
+    }
+    log(`memory peaks over the run: rssMb=${peak.rssMb ?? 'null'} osWorkerCount=${peak.osWorkerCount ?? 'null'}`);
+    return peak;
+  };
 
   const writeErrorOutputs = (err) => {
     if (wroteOutputs) return;
@@ -528,10 +621,11 @@ async function main() {
     proxy = await startProxy({ origin: delivery.origin, token: delivery.newToken() });
     browser = await launchBrowser('raf', proxy.port);
     browserCdp = await browser.newBrowserCDPSession();
+    mem = startMemorySampler(browserCdp);
 
     // Suite 1: P1 Boot & Size
     const buildStats = readBuildStats();
-    const boot = await runBootProbe(browser, browserCdp, delivery, args.runs);
+    const boot = await runBootProbe(browser, browserCdp, delivery, args.runs, mem);
     allHot.push(...(boot.topInterp ?? []));
     p1 = {
       wasmBrBytes: buildStats.wasmBrBytes,
@@ -542,6 +636,9 @@ async function main() {
       engineIdleMs: boot.engineIdleMs,
       startStalls: boot.startStalls,
       bootInterpInsns: boot.bootInterpInsns,
+      engineMemoryBytes: boot.engineMemoryBytes,
+      rssMb: null,
+      osWorkerCount: null,
     };
 
     // Suite 2: P2 Interactive UI & Drag on a clean 1920x1080 dpr1 page
@@ -553,6 +650,7 @@ async function main() {
       token: delivery.newToken(),
       browserCdp,
     });
+    mem.setContext(pg2.browserContextId);
     try {
       await pg2.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
       const guest = new Guest(pg2.page, pg2.cdp, delivery.origin);
@@ -641,6 +739,7 @@ async function main() {
       token: delivery.newToken(),
       browserCdp,
     });
+    mem.setContext(pg3.browserContextId);
     try {
       await pg3.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
       const guest3 = new Guest(pg3.page, pg3.cdp, delivery.origin);
@@ -653,6 +752,7 @@ async function main() {
       await pg3.context.close().catch(() => {});
     }
 
+    await finishMemory();
     const measured = { p1, p2, p3: p3Out.p3, hotInterpTop: allHot };
     const report = evaluatePerfReport(measured, baseline, { softwareRenderer: software, cpuScale: calib.cpuScale });
     const full = {
@@ -675,9 +775,11 @@ async function main() {
     process.stderr.write(`\n${md}\n`);
     process.exitCode = report.pass ? 0 : 1;
   } catch (err) {
+    await finishMemory().catch(() => {});
     writeErrorOutputs(err);
     throw err;
   } finally {
+    if (mem) await mem.stop().catch(() => {});
     if (browser) await browser.close().catch(() => {});
     if (proxy) await proxy.close().catch(() => {});
     if (delivery) await delivery.close().catch(() => {});

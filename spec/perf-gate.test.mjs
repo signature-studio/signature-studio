@@ -4,11 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown } from '../tools/perf-gate/eval.mjs';
+import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, sumRssMb } from '../tools/perf-gate/eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
 const baseline = JSON.parse(fs.readFileSync(path.join(repo, 'tools', 'perf-gate', 'baseline.json'), 'utf8'));
+// The worst CI run recorded for the rssMb / engineMemoryBytes ceilings (run 48774465332; pm-work/perf-gate/memory-baseline.md).
+const MEASURED_RSS_MIB = 2762.15;
+const MEASURED_ENGINE_BYTES = 2_057_830_400;
 
 const healthyMeasured = (sw = false) => ({
   p1: {
@@ -20,6 +23,9 @@ const healthyMeasured = (sw = false) => ({
     engineIdleMs: sw ? 20300 : 7400,
     startStalls: 0,
     bootInterpInsns: 171_600,
+    engineMemoryBytes: MEASURED_ENGINE_BYTES,
+    rssMb: MEASURED_RSS_MIB,
+    osWorkerCount: 4,
   },
   p2: {
     playlistPresentFps: sw ? 9.6 : 55,
@@ -98,6 +104,150 @@ test('perf-gate: healthy GPU & software-CI reports pass all checks and render su
   assert.match(md, /Tier-1 Performance Regression Gate \(L-105\): PASS/);
   assert.match(md, /NewStuff\.flp/);
   assert.match(md, /`underrunQuanta`/);
+  assert.match(md, /`rssMb`/);
+  assert.match(md, /`engineMemoryBytes`/);
+  assert.match(md, /`osWorkerCount`/);
+});
+
+test('perf-gate: rssMb and engineMemoryBytes overruns fail the memory ceilings', () => {
+  const cases = [
+    ['rssMb', (m) => { m.p1.rssMb = 3_300; }],
+    ['rssMb', (m) => { m.p1.rssMb = 3_600; }],
+    ['rssMb', (m) => { m.p1.rssMb = 6_000; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 2_200_000_000; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 2_500_000_000; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 3_800_000_000; }],
+  ];
+  for (const sw of [false, true]) {
+    for (const [name, mutate] of cases) {
+      const measured = healthyMeasured(sw);
+      mutate(measured);
+      const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.0 });
+      assert.equal(res.pass, false, `${name} must fail the gate (software=${sw})`);
+      assert.ok(res.failures.some((f) => f.name === name && f.group === 'p1'), `expected failure for ${name} (software=${sw})`);
+    }
+  }
+});
+
+test('perf-gate: osWorkerCount above 4 fails the production gate', () => {
+  assert.equal(baseline.p1.osWorkerCount.absMax, 4, 'the Issue #1819 requirement: at most 4 OS pthread workers');
+  for (const sw of [false, true]) {
+    const measured = healthyMeasured(sw);
+    measured.p1.osWorkerCount = 5;
+    const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.0 });
+    assert.equal(res.pass, false, `osWorkerCount 5 must fail the gate (software=${sw})`);
+    assert.ok(res.failures.some((f) => f.name === 'osWorkerCount' && f.group === 'p1'), `expected failure for osWorkerCount (software=${sw})`);
+  }
+});
+
+test('perf-gate: missing rssMb, engineMemoryBytes and osWorkerCount fail the production gate', () => {
+  const cases = [
+    ['rssMb', (m) => { m.p1.rssMb = null; }],
+    ['rssMb', (m) => { m.p1.rssMb = Number.NaN; }],
+    ['rssMb', (m) => { delete m.p1.rssMb; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = null; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = Number.NaN; }],
+    ['osWorkerCount', (m) => { m.p1.osWorkerCount = null; }],
+    ['osWorkerCount', (m) => { m.p1.osWorkerCount = Number.NaN; }],
+  ];
+  for (const sw of [false, true]) {
+    for (const [name, mutate] of cases) {
+      const measured = healthyMeasured(sw);
+      mutate(measured);
+      const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.0 });
+      assert.equal(res.pass, false, `missing ${name} must fail the gate (software=${sw})`);
+      const f = res.failures.find((x) => x.name === name && x.group === 'p1');
+      assert.ok(f, `expected failure for missing ${name} (software=${sw})`);
+      assert.match(f.reason, /missing\/NaN metric/, `missing ${name} must fail as a missing value, not via the ceiling (software=${sw})`);
+    }
+  }
+  const missing = evaluatePerfReport({ ...healthyMeasured(false), p1: { ...healthyMeasured(false).p1, osWorkerCount: null } }, baseline, { softwareRenderer: false });
+  assert.match(formatSummaryMarkdown(missing), /`osWorkerCount` \| missing/);
+
+  for (const name of ['rssMb', 'engineMemoryBytes', 'osWorkerCount']) {
+    const p1 = { ...baseline.p1 };
+    delete p1[name];
+    const res = evaluatePerfReport(healthyMeasured(false), { ...baseline, p1 }, { softwareRenderer: false });
+    assert.equal(res.pass, false, `a baseline without ${name} must fail the gate`);
+    assert.ok(res.failures.some((f) => f.name === name && f.group === 'p1'), `expected failure for the missing ${name} entry`);
+  }
+});
+
+test('perf-gate: rssMb fails on a relative regression against its baseline', () => {
+  const measured = healthyMeasured(false);
+  measured.p1.rssMb = 3_300;
+  const res = evaluatePerfReport(measured, baseline, { softwareRenderer: false, cpuScale: 1.0 });
+  const f = res.failures.find((x) => x.name === 'rssMb' && x.group === 'p1');
+  assert.ok(f, 'rssMb 3300 MiB must fail against the shipped 2695.24 MiB baseline (1.15x = 3099.53 MiB)');
+  assert.match(f.reason, /regressed vs baseline/);
+  assert.ok(!/hard ceiling/.test(f.reason), 'rssMb has no absolute ceiling, so the failure must be the relative one');
+});
+
+test('perf-gate: a memory metric without a ceiling fails even at healthy values', () => {
+  const variants = {
+    rssMb: [{ unit: 'MiB' }, { baseline: 2000, unit: 'MiB' }],
+    engineMemoryBytes: [{ unit: 'B' }, { baseline: 2_000_000_000, unit: 'B' }],
+  };
+  for (const [name, specs] of Object.entries(variants)) {
+    for (const spec of specs) {
+      const p1 = { ...baseline.p1, [name]: spec };
+      const res = evaluatePerfReport(healthyMeasured(false), { ...baseline, p1 }, { softwareRenderer: false, cpuScale: 1.0 });
+      assert.equal(res.pass, false, `${name} ${JSON.stringify(spec)} has no ceiling and must fail the gate`);
+      assert.ok(res.failures.some((f) => f.name === name && f.group === 'p1' && /no ceiling/.test(f.reason)), `expected no-ceiling failure for ${name}`);
+    }
+  }
+});
+
+test('perf-gate: the shipped baseline pins a ceiling for rssMb and engineMemoryBytes and passes healthy values', () => {
+  for (const name of ['rssMb', 'engineMemoryBytes']) {
+    assert.ok(Number.isFinite(baseline.p1[name].baseline) && baseline.p1[name].maxRatio > 1, `${name} must have a baseline and a maxRatio`);
+  }
+  for (const sw of [false, true]) {
+    const res = evaluatePerfReport(healthyMeasured(sw), baseline, { softwareRenderer: sw, cpuScale: sw ? 1.15 : 1.0 });
+    assert.equal(res.pass, true, JSON.stringify(res.failures));
+  }
+});
+
+test('perf-gate: the shipped baseline fails rssMb and engineMemoryBytes overruns', () => {
+  for (const sw of [false, true]) {
+    for (const [name, value] of [['rssMb', 6_000], ['engineMemoryBytes', 3_800_000_000]]) {
+      const measured = healthyMeasured(sw);
+      measured.p1[name] = value;
+      const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.0 });
+      assert.equal(res.pass, false, `${name} ${value} must not pass the shipped gate (software=${sw})`);
+      assert.ok(res.failures.some((f) => f.name === name && f.group === 'p1'), `expected failure for ${name} (software=${sw})`);
+    }
+  }
+});
+
+test('perf-gate: parseVmRssKiB reads VmRSS and sumRssMb totals the browser processes in MiB', () => {
+  const status = 'Name:\tchrome\nVmPeak:\t 9000000 kB\nVmSize:\t 8000000 kB\nVmRSS:\t   2048 kB\nThreads:\t3\n';
+  assert.equal(parseVmRssKiB(status), 2048);
+  assert.equal(parseVmRssKiB('Name:\tkthreadd\nVmPeak:\t0 kB\n'), null, 'a process without VmRSS');
+  assert.equal(parseVmRssKiB(''), null);
+  assert.equal(parseVmRssKiB(undefined), null);
+  assert.equal(sumRssMb([1024, 2048, null, 1024]), 4, 'KiB to MiB, the unread processes are left out');
+  assert.equal(sumRssMb([1_048_576, 524_288]), 1536);
+  assert.equal(sumRssMb([null, undefined]), null, 'no process read');
+  assert.equal(sumRssMb([]), null);
+});
+
+test('perf-gate: countOsPthreadWorkers counts only the OS pthread workers of the given browser context', () => {
+  const pthread = 'http://127.0.0.1:8787/static/pthread-worker-BBHax9C-.js';
+  const targets = [
+    { type: 'worker', browserContextId: 'ctx-a', url: pthread, title: pthread },
+    { type: 'worker', browserContextId: 'ctx-a', url: pthread, title: pthread },
+    { type: 'worker', browserContextId: 'ctx-a', url: '', title: 'fl-pthread-3' },
+    { type: 'worker', browserContextId: 'ctx-a', url: 'http://127.0.0.1:8787/static/worker-Di5ZeIhH.js', title: '' },
+    { type: 'worker', browserContextId: 'ctx-a', url: 'http://127.0.0.1:8787/static/render-worker-C9inLeBc.js', title: '' },
+    { type: 'worklet', browserContextId: 'ctx-a', url: 'http://127.0.0.1:8787/static/ss-out.worklet-B3pVa__F.js', title: '' },
+    { type: 'page', browserContextId: 'ctx-a', url: 'http://127.0.0.1:8787/pthread-worker', title: 'pthread-worker' },
+    { type: 'worker', browserContextId: 'ctx-b', url: pthread, title: pthread },
+  ];
+  assert.equal(countOsPthreadWorkers(targets, 'ctx-a'), 3);
+  assert.equal(countOsPthreadWorkers(targets, 'ctx-b'), 1);
+  assert.equal(countOsPthreadWorkers(targets, 'ctx-c'), 0);
+  assert.equal(countOsPthreadWorkers(undefined, 'ctx-a'), 0);
 });
 
 test('perf-gate: catches P1 boot/size, P2 drag/LED, P3 audio underrun/ASIO, and ss-interp regressions', () => {

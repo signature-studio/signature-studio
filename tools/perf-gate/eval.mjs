@@ -70,6 +70,28 @@ export function deltaInterpStats(before, after) {
   };
 }
 
+/** Issue #1819: the resident set size (VmRSS, KiB) from the text of one /proc/<pid>/status; null when the text has no VmRSS line (the process has gone). */
+export function parseVmRssKiB(statusText) {
+  const m = /^VmRSS:\s+(\d+)\s+kB/m.exec(String(statusText ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+/** Issue #1819: the total resident memory in MiB (1 MiB = 1,048,576 B) of the processes whose VmRSS (KiB) was read; null when none was read. */
+export function sumRssMb(rssKiBs) {
+  const vals = (rssKiBs ?? []).filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (vals.length === 0) return null;
+  return round2(vals.reduce((a, b) => a + b, 0) / 1024);
+}
+
+const OS_PTHREAD_WORKER = /pthread-worker|fl-pthread-/;
+
+/** Issue #1819: the dedicated OS pthread workers (the engine's fl-pthread-<tid>, app/src/engine/pthread-worker.ts) of one browser context among Target.getTargets entries. */
+export function countOsPthreadWorkers(targetInfos, browserContextId) {
+  return (targetInfos ?? []).filter((t) => t?.type === 'worker'
+    && t.browserContextId === browserContextId
+    && (OS_PTHREAD_WORKER.test(String(t.url ?? '')) || OS_PTHREAD_WORKER.test(String(t.title ?? '')))).length;
+}
+
 function resolveModeNum(spec, key, softwareRenderer) {
   const suffixed = softwareRenderer ? `${key}Sw` : `${key}Gpu`;
   if (typeof spec[suffixed] === 'number') return spec[suffixed];
@@ -135,6 +157,16 @@ function evalMetric(group, name, value, spec, { softwareRenderer, cpuScale }) {
   };
 }
 
+/** Issue #1819: the p1 memory metrics the gate must always evaluate; a baseline without one of their entries, or without a ceiling for it, fails. */
+const REQUIRED_P1_MEMORY = ['rssMb', 'engineMemoryBytes', 'osWorkerCount'];
+
+/** Issue #1819: a metric has a ceiling when it sets an absolute maximum or a baseline with a maxRatio; without one no measured value can exceed it. */
+function hasCeiling(spec) {
+  const absolute = ['absMax', 'absMaxGpu', 'absMaxSw'].some((k) => typeof spec[k] === 'number');
+  const relative = typeof spec.maxRatio === 'number' && ['baseline', 'baselineGpu', 'baselineSw'].some((k) => typeof spec[k] === 'number');
+  return absolute || relative;
+}
+
 /**
  * Evaluates a complete L-105 perf-gate measurement payload against pinned baseline.json.
  * `measured` shape: { p1: {...}, p2: {...}, p3: {...}, hotInterpTop?: [...] }
@@ -145,7 +177,17 @@ export function evaluatePerfReport(measured, baseline, { softwareRenderer = fals
     const specs = baseline[group] ?? {};
     const vals = measured[group] ?? {};
     for (const [name, spec] of Object.entries(specs)) {
-      checks.push(evalMetric(group, name, vals[name], spec, { softwareRenderer, cpuScale }));
+      const check = evalMetric(group, name, vals[name], spec, { softwareRenderer, cpuScale });
+      if (group === 'p1' && REQUIRED_P1_MEMORY.includes(name) && !hasCeiling(spec)) {
+        check.ok = false;
+        check.reason = [check.reason, 'no ceiling (absMax, or baseline with maxRatio)'].filter(Boolean).join('; ');
+      }
+      checks.push(check);
+    }
+  }
+  for (const name of REQUIRED_P1_MEMORY) {
+    if (!(baseline.p1 && Object.hasOwn(baseline.p1, name))) {
+      checks.push({ group: 'p1', name, value: null, unit: '', baseline: null, budget: '-', ok: false, reason: 'no baseline entry' });
     }
   }
   const failures = checks.filter((c) => !c.ok);
