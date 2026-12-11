@@ -2109,8 +2109,8 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.plugin == "ilsvg");
-        let want_dlls = 166 + usize::from(has_ilsvg);
-        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
+        let want_dlls = 167 + usize::from(has_ilsvg);
+        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
         let patched = format!("{root}/patched");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -2199,10 +2199,10 @@ mod tests {
 
     /// The first wave's folders (tools/plugin-layout/wave2-plugins.mjs, FIRST_WAVE): their DLLs are in lift/plugins, and not in the table.
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
-    /// is in lift/plugins too, and not in the table. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too.
+    /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 10] = [
+        const FIRST_WAVE: [&str; 11] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -2210,6 +2210,7 @@ mod tests {
             r"Plugins\Fruity\Generators\Sytrus",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
+            r"System\Tools\Control Creator\ControlCreator.exe",
             r"Shared\LAMEenc_x64.dll",
             r"Shared\ILSvg_x64.dll",
             r"Shared\SG_x64.dll",

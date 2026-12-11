@@ -281,6 +281,8 @@ lift/out-app/plugins/vital/vst-ext.wasm=plugins/vital.wasm
 --lazy-file
 lift/out-app/host/resources/System/Tools/Plugin Manager/PluginManager.exe=seed/resources/System/Tools/Plugin Manager/PluginManager.exe
 --lazy-file
+lift/out-app/host/resources/System/Tools/Control Creator/ControlCreator.exe=seed/resources/System/Tools/Control Creator/ControlCreator.exe
+--lazy-file
 lift/out-app/host/resources/System/Languages/de.moe=seed/resources/System/Languages/de.moe
 --lazy-file
 lift/out-app/host/resources/System/Languages/de.svg=seed/resources/System/Languages/de.svg
