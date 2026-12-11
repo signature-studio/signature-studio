@@ -4,7 +4,7 @@
 // the names are the installer's (inputs/installer-files.tsv). The save and the export are checked by what the engine wrote, not by the browser's download.
 import path from 'node:path';
 import { clearProblems, clickElement, clickRow, MISSING_PLUGINS, openProjectFile, sleep, uploadToWindow, WINDOW, waitListing } from './flow.mjs';
-import { closeNew, MAIN_FORM, menuPath, openLids, newWindows, windowTable } from './common.mjs';
+import { closeNew, guestText, MAIN_FORM, menuPath, openLids, newWindows, POPUP, windowTable } from './common.mjs';
 
 export { clickElement };
 export const SHOP = 'TInAppShopForm';
@@ -23,6 +23,77 @@ export function clearMissingPlugins(guest, settleMs = 3000) {
 /** the absolute path of an installer file (`Data\Templates\...` as in inputs/installer-files.tsv) in the host resources of the bundle */
 export function dataPath(repo, rel) {
   return path.join(repo, 'lift', 'out-app', 'host', 'resources', ...String(rel).split('\\'));
+}
+
+/** whether a menu caption is in the engine's memory (ASCII or UTF-16LE): the item's name is read this way, not from the picture (no OCR) */
+export async function captionInMemory(guest, caption) {
+  return (await guestText(guest, [caption])).best !== null;
+}
+
+/** the height of one row of a drop-down (CSS px at DPR 1): measured on File > Import's sub-menu of one row ("MIDI file...", 85 x 23 px at DPR 1, Issue #1657); the drop-downs scale with the page's DPR */
+export const MENU_ROW_PX = 23;
+
+/** the file types of a box's filters (the engine's own request: [label, pattern] pairs), as labels */
+export function filterLabels(filters) {
+  return (filters ?? []).map((f) => f[0]).join(', ');
+}
+
+/** File > Import (File's item #10 by its Down count in this build: the greyed items above it are not counted): its sub-menu is opened, its rows are counted from its height, and the drop-downs are closed again */
+export async function importRows(guest, base) {
+  await menuPath(guest, ['File', '#10']);
+  await sleep(500);
+  const pops = (await windowTable(guest)).top.filter((w) => w.cls === POPUP && !base.has(w.lid)).sort((a, b) => a.lid - b.lid);
+  const sub = pops.length > 1 ? pops[pops.length - 1] : null;
+  const dpr = Number(await guest.ev('window.devicePixelRatio')) || 1;
+  await closeNew(guest, base);
+  return sub ? { w: sub.w, h: sub.h, rows: Math.max(1, Math.round(sub.h / (MENU_ROW_PX * dpr))) } : { w: 0, h: 0, rows: 0 };
+}
+
+/** File > Import's row i (File > #10 > #i): chosen by its place; the box it opens (if any) is read: the file types the engine asked for (its filters) */
+export async function importRowBox(guest, i) {
+  await menuPath(guest, ['File', '#10', `#${i}`]);
+  const box = await waitBox(guest, 10000);
+  const filters = box === 'explorer' ? await guest.ev("(() => { const r = window.__app.fileDlg.requests; const l = r[r.length - 1]; return l ? l.request.filters : []; })()") : [];
+  return { box, filters: filters ?? [] };
+}
+
+/** closes the engine's file box with its close button (#fx-close); true when it is gone */
+export async function closeBox(guest) {
+  if ((await guest.ev(WINDOW)) === null) return true;
+  await clickElement(guest, '#fx-close');
+  const t0 = Date.now();
+  while (Date.now() - t0 < 10000) {
+    if ((await guest.ev(WINDOW)) === null) return true;
+    await sleep(300);
+  }
+  return false;
+}
+
+/**
+ * File > Import, row by row: the row whose box asks for the wanted file types (`want(filters)`) is given `file` (the box closes); the other rows' boxes are closed.
+ * Returns the facts: the sub-menu, each row's box and file types, and the give (null when no row asked for them).
+ */
+export async function importCase(ctx, { want, file }) {
+  const { guest, cdp } = ctx;
+  await clearMissingPlugins(guest);
+  const base = await openLids(guest);
+  const sub = await importRows(guest, base);
+  const seen = [];
+  let given = null;
+  for (let i = 0; i < sub.rows && given === null; i++) {
+    const r = await importRowBox(guest, i);
+    seen.push(`row ${i}: box ${r.box}${r.box === 'explorer' ? `, types ${filterLabels(r.filters)}` : ''}`);
+    if (r.box === 'explorer' && want(r.filters)) {
+      given = await giveFiles(guest, cdp, [file]);
+      if (given.gone === false) await closeBox(guest);
+    } else if (r.box === 'explorer') {
+      await closeBox(guest);
+    }
+    await closeNew(guest, base);
+  }
+  const left = await closeNew(guest, base);
+  const { state } = await guest.state();
+  return { sub, seen, given, state, left: left.length };
 }
 
 /** the engine's log lines from `from` on (the page keeps them; a scenario marks its start with the length) */
