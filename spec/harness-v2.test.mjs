@@ -26,6 +26,7 @@ import {
   PRIMARY_BUILD_FAILURE_THRESHOLD,
   PRIMARY_REVIEW_FAILURE_THRESHOLD,
   PRIMARY_TOTAL_FAILURE_THRESHOLD,
+  RETRY_MARKER,
   SENDBACK_MARKER,
   STATUS_IN_PROGRESS_MARKER,
   UNBLOCKED_RETRY_MARKER,
@@ -45,6 +46,7 @@ import {
   formatPrReviewExcerpt,
   isCiRerunEligible,
   isCleanMergeEligible,
+  isUpToDateMergeConflictRecovery,
   isValidModelRef,
   routeTask,
   selectFailingActionJobIds,
@@ -14481,6 +14483,209 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
     assert.equal(rsrCalls.some((c) => c[0] === 'issue' && c[1] === 'comment'), false, 'run-select-and-route.sh must use REST POST instead of gh issue comment');
   } finally {
     await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 28a: prepare-worker-branch.sh handles behind-main clean_merge fast-path vs already-up-to-date MQ same-SHA escalation without 0-commit trap', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave28a-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rt, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === 'pr' && a[1] === 'list') process.stdout.write(process.env.MOCK_PR_INFO || '');
+else if (a[0] === 'api' && a.some((x) => x.includes('/reviews'))) process.stdout.write(process.env.MOCK_REVIEWS_JSON || '[]');
+else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON || '{"check_runs":[]}');
+`,
+      { mode: 0o755 },
+    );
+    const { env: baseEnv, g } = mkIsoGit({
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: rt,
+      GH_REPO: 'signature-studio/signature-studio',
+    });
+    fs.mkdirSync(originDir, { recursive: true });
+    g(originDir, 'init', '--bare', '-b', 'main');
+    g(tmp, 'clone', originDir, seedDir);
+    g(seedDir, 'config', 'user.name', 't');
+    g(seedDir, 'config', 'user.email', 't@e');
+    fs.mkdirSync(path.join(seedDir, 'tools/harness-v2'), { recursive: true });
+    for (const f of ['prepare-worker-branch.sh', 'model-router.mjs', 'auto-merge-gate.mjs', 'constants.mjs', 'opencode-v2.jsonc']) {
+      fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(seedDir, 'tools/harness-v2', f));
+    }
+    fs.writeFileSync(path.join(seedDir, '.gitignore'), '.handoff.md\n');
+    fs.writeFileSync(path.join(seedDir, 'base.txt'), 'base\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'base');
+    g(seedDir, 'push', 'origin', 'main');
+
+    // Create PR branch directly on current main (already up to date with origin/main!)
+    g(seedDir, 'checkout', '-b', 'agent/issue-1838');
+    fs.writeFileSync(path.join(seedDir, 'plugin-rows.txt'), 'pr change\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'pr change');
+    const prSha = g(seedDir, 'rev-parse', 'HEAD');
+    g(seedDir, 'push', 'origin', 'agent/issue-1838');
+
+    g(tmp, 'clone', originDir, workDir);
+    const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+    const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+    const reviewBot = { type: 'Bot', login: REVIEW_BOT_LOGIN };
+    const ocPmApproved = { id: 10, user: reviewBot, state: 'APPROVED', commit_id: prSha, body: 'looks good', submitted_at: '2026-12-11T03:00:00Z' };
+    const ocPmApprovedStaleSha = { id: 10, user: reviewBot, state: 'APPROVED', commit_id: '0'.repeat(40), body: 'old sha ok', submitted_at: '2026-12-11T02:50:00Z' };
+    const ocPmChanges = { id: 11, user: reviewBot, state: 'CHANGES_REQUESTED', commit_id: prSha, body: 'fix regression', submitted_at: '2026-12-11T03:05:00Z' };
+    const greenRuns = [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }];
+    const escalatedComments = [
+      { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened` },
+      { user: bridgeUser, body: `<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} -->` },
+      { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+    ];
+
+    const runPrep = ({ reviews, comments, prInfo = `1839\t${prSha}\n`, checkRuns = greenRuns }) => {
+      const outPath = path.join(rt, 'gh-out.txt');
+      fs.rmSync(outPath, { force: true });
+      fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+      fs.writeFileSync(path.join(rt, 'comments.json'), JSON.stringify(comments));
+      const res = spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '1838', 'main', 'primary', '0'], {
+        cwd: workDir,
+        env: {
+          ...baseEnv,
+          GITHUB_OUTPUT: outPath,
+          MOCK_PR_INFO: prInfo,
+          MOCK_REVIEWS_JSON: JSON.stringify(reviews),
+          MOCK_CHECK_RUNS_JSON: JSON.stringify({ check_runs: checkRuns }),
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const outputs = Object.fromEntries(
+        fs.readFileSync(outPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => {
+          const idx = l.indexOf('=');
+          return [l.slice(0, idx), l.slice(idx + 1)];
+        }),
+      );
+      const handoff = fs.existsSync(path.join(workDir, '.handoff.md'))
+        ? fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8')
+        : '';
+      return { outputs, handoff };
+    };
+
+    // Unit assertions for isUpToDateMergeConflictRecovery (carries across attempt:failed -> run:retry AND conflictRetries >= 2; clears on pr-opened / sendback / llm-sendback / review changes; requires APPROVED & no failing checks)
+    const retryAfterFailComments = [
+      ...escalatedComments,
+      { user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> worker failed` },
+      { user: bridgeUser, body: RETRY_MARKER },
+    ];
+    const thirdDequeueComments = [...escalatedComments, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }];
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], greenRuns, prSha), true);
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApprovedStaleSha], greenRuns, prSha), false, 'stale-SHA APPROVED must not satisfy head-scoped approval');
+    assert.equal(isUpToDateMergeConflictRecovery(retryAfterFailComments, [ocPmApproved], greenRuns, prSha), true, 'must stay true across attempt:failed -> run:retry');
+    assert.equal(isUpToDateMergeConflictRecovery(thirdDequeueComments, [ocPmApproved], greenRuns, prSha), true, 'must stay true across conflictRetries >= 2');
+    assert.equal(isUpToDateMergeConflictRecovery([...retryAfterFailComments, { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR` }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'attempt:pr-opened must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: SENDBACK_MARKER }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: LLM_SENDBACK_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'llm-sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [], greenRuns, prSha), false, 'unapproved PR must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmChanges], greenRuns, prSha), false, 'CHANGES_REQUESTED must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], [{ id: 2, name: CHECK_TIER0, status: 'completed', conclusion: 'failure' }], prSha), false, 'failing PR head check must not qualify');
+
+    // Case 1: PR is ALREADY up to date with origin/main + APPROVED + no failing PR head checks + escalated merge-conflict
+    // -> MUST set clean_merge=false, allow_unchanged_pr_diff=true, and write clear recovery context into .handoff.md
+    const upToDate = runPrep({ reviews: [ocPmApproved], comments: escalatedComments });
+    assert.equal(upToDate.outputs.clean_merge, 'false', 'already-up-to-date branch must NOT skip OpenCode via clean_merge');
+    assert.equal(upToDate.outputs.allow_unchanged_pr_diff, 'true', 'already-up-to-date merge-conflict recovery must allow clean-tree verification pass-through');
+    assert.match(upToDate.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`.*PR #1839.*already up to date with `origin\/main`/);
+    assert.match(upToDate.handoff, /gh run list --event merge_group/);
+    assert.match(upToDate.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 1b: dependabot-pr.mjs accepts source=dequeued auto-merge:recheck marker and rejects unknown suffixes fail-closed
+    const mkIssCmtEv = (body) => ({
+      action: 'created',
+      issue: { number: 1838 },
+      comment: { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body },
+    });
+    const deqParsed = extractPrReviewEventTrigger(
+      'issue_comment',
+      mkIssCmtEv(`<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} source=dequeued -->`),
+    );
+    assert.deepEqual(
+      [deqParsed.ok, deqParsed.kind, deqParsed.mode, deqParsed.issueNumber, deqParsed.prNumber, deqParsed.expectedSha],
+      [true, 'auto-merge-recheck', 'recheck', 1838, 1839, prSha.toLowerCase()],
+    );
+    assert.equal(
+      extractPrReviewEventTrigger(
+        'issue_comment',
+        mkIssCmtEv(`<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} source=other -->`),
+      ).ok,
+      false,
+    );
+
+    // Case 1c: branch up to date with NO open PR (pr_num empty) -> up_to_date_merge_recovery does not fire (consistent across clean_merge / handoff / allow_unchanged_pr_diff)
+    const upToDateNoPr = runPrep({ reviews: [], comments: escalatedComments, prInfo: '', checkRuns: [] });
+    assert.equal(upToDateNoPr.outputs.clean_merge, 'true');
+    assert.equal(upToDateNoPr.outputs.allow_unchanged_pr_diff, 'false');
+
+    // Case 1d (oc-pm blocking regression): failed merge-conflict attempt followed by automatic run:retry on up-to-date APPROVED PR
+    // -> MUST keep clean_merge=false, allow_unchanged_pr_diff=true, AND retain MQ recovery guidance in .handoff.md
+    const retryAfterFail = runPrep({ reviews: [ocPmApproved], comments: retryAfterFailComments });
+    assert.equal(retryAfterFail.outputs.clean_merge, 'false');
+    assert.equal(retryAfterFail.outputs.allow_unchanged_pr_diff, 'true', 'run:retry after failed up-to-date merge-conflict must NOT fall back into 0-commit trap');
+    assert.match(retryAfterFail.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`/);
+    assert.match(retryAfterFail.handoff, /gh run list --event merge_group/);
+    assert.match(retryAfterFail.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED
+    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false (reviewer changes required!)
+    const withChanges = runPrep({ reviews: [ocPmChanges], comments: escalatedComments });
+    assert.equal(withChanges.outputs.clean_merge, 'false');
+    assert.equal(withChanges.outputs.allow_unchanged_pr_diff, 'false');
+    assert.match(withChanges.handoff, /fix regression/);
+    assert.doesNotMatch(withChanges.handoff, /CI-rerun note:/);
+
+    // Case 2b (oc-pm blocking regression): unapproved (or stale-SHA approved) up-to-date merge-conflict PR (activeMergeConflict, conflictRetries <= 1, no CHANGES_REQUESTED)
+    // -> up_to_date_merge_recovery=false falls through cleanly to base check-clean-merge (clean_merge=true, preserving exact base behavior without 0-commit trap)
+    const unapproved = runPrep({ reviews: [], comments: escalatedComments });
+    assert.equal(unapproved.outputs.clean_merge, 'true', 'unapproved up-to-date merge-conflict PR must preserve base check-clean-merge fallthrough');
+    assert.equal(unapproved.outputs.allow_unchanged_pr_diff, 'false');
+    assert.equal(unapproved.handoff, '');
+    const staleShaApproved = runPrep({ reviews: [ocPmApprovedStaleSha], comments: escalatedComments });
+    assert.equal(staleShaApproved.outputs.clean_merge, 'true', 'stale-SHA approved PR must fall through cleanly to base check-clean-merge');
+    assert.equal(staleShaApproved.outputs.allow_unchanged_pr_diff, 'false');
+
+    // Case 3 (oc-pm blocking regression): 3rd dequeue / conflictRetries >= 2 on already up-to-date APPROVED PR
+    // -> MUST keep clean_merge=false, allow_unchanged_pr_diff=true, AND retain MQ recovery guidance in .handoff.md
+    const doubleMc = runPrep({
+      reviews: [ocPmApproved],
+      comments: thirdDequeueComments,
+    });
+    assert.equal(doubleMc.outputs.clean_merge, 'false');
+    assert.equal(doubleMc.outputs.allow_unchanged_pr_diff, 'true', 'conflictRetries >= 2 on up-to-date APPROVED PR must NOT fall back into 0-commit trap');
+    assert.match(doubleMc.handoff, /Merge-conflict recovery\/retry triggered for `agent\/issue-1838`/);
+    assert.match(doubleMc.handoff, /gh run list --event merge_group/);
+    assert.match(doubleMc.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 4: Advance origin/main cleanly (exact PR #1839 scenario after Wave 27b landed on main)
+    // -> clean_merge=true fast-path merges origin/main cleanly, skips OpenCode, removes .handoff.md
+    g(seedDir, 'checkout', 'main');
+    fs.writeFileSync(path.join(seedDir, 'resources-prefixes.txt'), 'updated on main\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'advance main');
+    g(seedDir, 'push', 'origin', 'main');
+    g(workDir, 'fetch', 'origin', 'main');
+
+    const behindMain = runPrep({ reviews: [ocPmApproved], comments: escalatedComments });
+    assert.equal(behindMain.outputs.clean_merge, 'true', 'behind-main conflict-free PR must take zero-OpenCode clean_merge fast-path');
+    assert.equal(behindMain.outputs.allow_unchanged_pr_diff, 'false');
+    assert.equal(behindMain.handoff, '', 'clean_merge=true must remove .handoff.md');
+    assert.equal(fs.existsSync(path.join(workDir, 'resources-prefixes.txt')), true, 'merged branch must include latest origin/main');
+    assert.equal(fs.existsSync(path.join(workDir, 'plugin-rows.txt')), true, 'merged branch must preserve PR changes');
+    assert.notEqual(g(workDir, 'rev-parse', 'HEAD'), prSha, 'clean_merge must produce a new commit combining origin/main and PR branch');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
