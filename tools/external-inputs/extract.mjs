@@ -3,17 +3,23 @@
 // DIR's installers are first checked against the lock (as check.mjs does); nothing is taken out when a check fails. NSIS installers are read by 7-Zip (sevenzip.mjs),
 // Inno Setup installers by inno.mjs. No installer is run. --tsv FILE writes the list (plugin, path, bytes, sha256, imports; TAB separated).
 // Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
+// tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one Inno Setup 6.1.0 installer (the SublabXL installer) out of FILE, and writes
+// each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of its row in inputs/external-plugins.tsv
+// before anything is written (fail closed). Exit: 0 when every row gives a binary, 1 when a check fails, 64 for a usage error.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkDir, externalEntries, LIST_FILE } from './check.mjs';
-import { innoFiles } from './inno.mjs';
+import { checkDir, externalEntries, LIST_FILE, lockEntry } from './check.mjs';
+import { innoFiles, innoVersion } from './inno.mjs';
 import { isPe, peImports } from './pe.mjs';
 import { sevenZipList, sevenZipRead } from './sevenzip.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const VST3 = /\.vst3$/i;
+const PLUGIN_TSV = path.join(ROOT, 'inputs/external-plugins.tsv');
+const PLUGIN_TSV_COLUMNS = 10;
+const INNO_FORMATS = ['VST3', 'VST2'];
 
 /** the plugin name of a lock description: "Serum 2 2.1.5 (VST3)" -> "Serum 2" */
 export function pluginName(used) {
@@ -35,8 +41,76 @@ function binariesOf(file) {
     .map((f) => ({ path: f.dest.replace(/^\{[^}]*\}[\\/]/, '').replace(/\\/g, '/'), data: f.data }));
 }
 
+/** the rows of inputs/external-plugins.tsv for the installer `name` (its VST3 and VST2 rows): the path column is code$<constant>/<base> */
+export function inventoryRows(tsvText, name) {
+  const [head, ...lines] = tsvText.split(/\r\n|\r|\n/).filter((ln) => ln !== '');
+  const cols = (head ?? '').split('\t');
+  if (cols.length !== PLUGIN_TSV_COLUMNS || cols[PLUGIN_TSV_COLUMNS - 1] !== 'sha256') throw new Error('inputs/external-plugins.tsv の見出しが sha256 で終わる 10 列ではない');
+  return lines.map((ln) => ln.split('\t')).filter((c) => c[1] === name && INNO_FORMATS.includes(c[2])).map((c) => {
+    const m = /^code\$([^/]+)\/([^/]+)$/.exec(c[3]);
+    if (!m) throw new Error(`${c[0]} の PE の相対パスが code$<定数>/<名前> の形ではない`);
+    return { plugin: c[0], constant: m[1], base: m[2], bytes: Number(c[4]), sha256: c[9] };
+  });
+}
+
+const rowDest = (r) => `{code:${r.constant}}/${r.base}`;
+
+/**
+ * the binary of each row, from `files` ([{ dest, data }] as innoFiles gives them): throws when one is missing, or when its size or sha256 is not the row's,
+ * so that nothing is taken out
+ */
+export function matchRows(rows, files) {
+  return rows.map((r) => {
+    const f = files.find((x) => x.dest.replace(/\\/g, '/') === rowDest(r));
+    if (!f) throw new Error(`${r.plugin}: ${r.base} が installer に無い`);
+    const sha256 = crypto.createHash('sha256').update(f.data).digest('hex');
+    if (f.data.length !== r.bytes || sha256 !== r.sha256) throw new Error(`${r.plugin}: ${r.base} の大きさか sha256 が inputs/external-plugins.tsv と違う`);
+    return { plugin: r.plugin, base: r.base, data: f.data, sha256 };
+  });
+}
+
+/** the binaries of the rows, read from the Inno Setup installer `buf` (only the files of the rows are decoded) */
+export function innoPlugins(buf, rows) {
+  return matchRows(rows, innoFiles(buf, (dest) => rows.some((r) => dest.replace(/\\/g, '/') === rowDest(r))));
+}
+
+/** the VST3 and VST2 binaries of one Inno Setup 6.1.0 installer, written to out/<plugin>/ only when each matches its row of the inventory */
+function extractInno(file, out) {
+  const name = path.basename(file);
+  const checked = checkDir([lockEntry(fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8'), `installers/${name}`)], path.dirname(file));
+  if (!checked.ok) {
+    process.stdout.write(`${JSON.stringify(checked)}\n`);
+    return 1;
+  }
+  const data = fs.readFileSync(file);
+  const version = innoVersion(data);
+  if (version !== '6.1.0') throw new Error(`Inno Setup ${version} の installer は、この入口の対象（6.1.0）ではない`);
+  const rows = inventoryRows(fs.readFileSync(PLUGIN_TSV, 'utf8'), name);
+  if (rows.length === 0) throw new Error(`${name} は inputs/external-plugins.tsv に無い`);
+  const binaries = innoPlugins(data, rows);
+  for (const b of binaries) {
+    const dest = path.join(out, b.plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), b.base);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, b.data);
+    process.stdout.write(`${JSON.stringify({ plugin: b.plugin, path: b.base, bytes: b.data.length, sha256: b.sha256 })}\n`);
+  }
+  return 0;
+}
+
 function main(argv) {
   const args = [...argv];
+  if (args[0] === '--inno') {
+    if (args.length !== 3) {
+      process.stderr.write('usage: tools/external-inputs/extract.mjs --inno FILE OUT\n');
+      return 64;
+    }
+    try {
+      return extractInno(args[1], args[2]);
+    } catch (e) {
+      process.stderr.write(`${e.message}\n`);
+      return 1;
+    }
+  }
   let lock = path.join(ROOT, 'ci/artifacts.lock');
   let tsv = null;
   for (const [flag, set] of [['--lock', (v) => (lock = v)], ['--tsv', (v) => (tsv = v)]]) {

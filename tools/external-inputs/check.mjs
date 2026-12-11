@@ -12,14 +12,25 @@ const CHUNK = 1 << 24;
 
 export const LIST_FILE = path.join(ROOT, 'ci/external-installers.txt');
 
+function lockRows(lockText) {
+  return lockText.split(/\r\n|\r|\n/)
+    .filter((ln) => ln !== '' && !ln.startsWith('#'))
+    .map((ln) => ln.split('\t'));
+}
+
 /** the rows of the lock whose key is in the list (one key per line, lock order). A key of the list that the lock does not have is an error. */
 export function externalEntries(lockText, listText) {
   const keys = listText.split(/\r\n|\r|\n/).filter((ln) => ln !== '');
-  const rows = lockText.split(/\r\n|\r|\n/)
-    .filter((ln) => ln !== '' && !ln.startsWith('#'))
-    .map((ln) => ln.split('\t'));
+  const rows = lockRows(lockText);
   if (!keys.every((k) => rows.some((c) => c[0] === k))) throw new Error('ci/external-installers.txt の key が ci/artifacts.lock に無い');
   return rows.filter((c) => keys.includes(c[0])).map((c) => ({ name: path.posix.basename(c[0]), size: Number(c[1]), sha256: c[2], used: c[4] }));
+}
+
+/** the row of the lock whose key is `key` (for an installer that is not in the list), in the form of checkDir's entries */
+export function lockEntry(lockText, key) {
+  const row = lockRows(lockText).find((c) => c[0] === key);
+  if (!row) throw new Error(`ci/artifacts.lock に ${key} が無い`);
+  return { name: path.posix.basename(row[0]), size: Number(row[1]), sha256: row[2], used: row[4] };
 }
 
 function sha256File(file) {
