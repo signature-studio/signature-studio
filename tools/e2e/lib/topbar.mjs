@@ -8,6 +8,7 @@ import { absoluteRect } from './dump.mjs';
 import { closeNew, guestText, newWindows, openLids, picture, pixelHashRegion, windowTable } from './common.mjs';
 import { sleep } from './flow.mjs';
 import { regionColours } from './picture.mjs';
+import { PLACE, clickChangesPicture } from './audio.mjs';
 
 const CLASS_OF = { twpcontrol: 'TWPControl', tquickcontrolbar: 'TQuickControlBar', tquickedittoolbar: 'TQuickEditToolBar', tquickedittoolbarpanel: 'TQuickEditToolbarPanel', tnewmenu: 'TNewMenu' };
 const OPS = ['click', 'rclick', 'wheel', 'drag'];
@@ -162,4 +163,63 @@ export async function memoryValue(guest) {
   };
   const note = `memory label ${shown ? `${shown.mb} MB` : 'not found'}; K32 calls ${calls.length}, last ${last ?? 'none'} B (floor ${row.floorMiB ?? 'none'} MiB, tolerance ${MEMORY_TOLERANCE_MIB})`;
   return { ok: shown !== null, engineState: (await guest.state())?.state ?? null, notes: [note], results: [row] };
+}
+
+// The lit buttons whose places are measured (lib/audio.mjs PLACE, the audio checks that click them). A left click changes the button's picture; the second click restores it.
+const LIT = { metronome: PLACE.metronome, precount: PLACE.countIn, 'loop-record': PLACE.loop };
+
+/** one lit button of the top bar (LIT): ok when its picture changes on the click; the second click restores it (the note says whether it did) */
+export async function litButton(guest, name) {
+  const place = LIT[name];
+  if (!place) throw new Error(`litButton ${name}: no measured place (${Object.keys(LIT).join(', ')})`);
+  const c = await clickChangesPicture(guest, place);
+  const row = { part: name, place, changed: c.changed, restored: c.restored };
+  return { ok: c.changed, engineState: (await guest.state())?.state ?? null, notes: [`${name} at ${place.x},${place.y}: picture changed on the click ${c.changed}, restored by the second ${c.restored}`], results: [row] };
+}
+
+/** the visibility of each window of the table, by lid */
+const shownLids = (t) => new Map(t.children.map((c) => [c.lid, c.vis]));
+
+/**
+ * a top bar view button drawn on the bar at a measured guest px point (no window part of its own): a click shows or hides a window, so the window table's visibility
+ * changes (ok). The second click puts the window back; the note says whether it did. Returns { ok, engineState, notes, results }.
+ */
+export async function viewToggle(guest, name, at) {
+  const t0 = await windowTable(guest);
+  const v0 = shownLids(t0);
+  const base = await openLids(guest);
+  await guest.click(at.x, at.y);
+  await sleep(1500);
+  const t1 = await windowTable(guest);
+  const flipped = t1.children.filter((c) => v0.has(c.lid) && v0.get(c.lid) !== c.vis);
+  await closeNew(guest, base);
+  await guest.click(at.x, at.y);
+  await sleep(1500);
+  const t2 = await windowTable(guest);
+  const v2 = shownLids(t2);
+  const restored = flipped.every((c) => v2.get(c.lid) === v0.get(c.lid));
+  await closeNew(guest, await openLids(guest));
+  const shown = flipped.map((c) => `${c.cls} ${c.vis ? 'shown' : 'hidden'}`);
+  const row = { part: name, at, flipped: shown, restored };
+  const ok = flipped.length > 0;
+  return {
+    ok, engineState: (await guest.state())?.state ?? null,
+    notes: [`${name} at ${at.x},${at.y}: windows changed by the click ${shown.join(', ') || 'none'}; put back by the second click ${restored}`],
+    results: [row],
+  };
+}
+
+/**
+ * a top bar part with no measured place in this build (no guest px place in the repo, and the window table holds no part names): the check fails, and its notes list the
+ * shown TQuickEditToolbarPanel parts with their window-table rectangles, so a run can measure the place. It is not marked (no expectFail).
+ */
+export async function unmeasuredPart(guest, name) {
+  const t = await windowTable(guest);
+  const panels = t.children.filter((c) => c.cls === 'TQuickEditToolbarPanel' && c.vis).sort((a, b) => a.lid - b.lid).map((c, i) => {
+    const r = absoluteRect(t, c.lid);
+    return `#${i + 1} lid ${c.lid} ${r ? `${r.x},${r.y} ${r.w}x${r.h}` : 'no rect'}`;
+  });
+  const notes = [`${name}: no measured place in this build (the window table has no part names); shown TQuickEditToolbarPanel parts (${panels.length}):`];
+  for (let i = 0; i < panels.length; i += 6) notes.push(panels.slice(i, i + 6).join('; '));
+  return { ok: false, engineState: (await guest.state())?.state ?? null, notes, results: [] };
 }
