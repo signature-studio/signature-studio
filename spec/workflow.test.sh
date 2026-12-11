@@ -1435,6 +1435,23 @@ ok "Wave 27a: zero botid downloads (direct node:crypto App token minting), buffe
   fi
 )" true
 
+ok "Wave 28a: oc-bridge pull_request.dequeued same-SHA escalation (MAX_MQ_RECHECK_PER_SHA=1, >1000-comment safe) & prepare-worker-branch up-to-date branch guard" "$(
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  pwb="$top/tools/harness-v2/prepare-worker-branch.sh"
+  if bash -n "$pwb" &&
+    grep -qF 'export const MAX_MQ_RECHECK_PER_SHA = 1;' "$pbts" &&
+    grep -qF 'autoMergeRecheckCount' "$pbts" &&
+    grep -qF 'mqSameShaEscalation: true' "$pbts" &&
+    grep -qF 'git merge-base --is-ancestor "$base_sha" "$prior_sha"' "$pwb" &&
+    grep -qF 'branch_up_to_date' "$pwb" &&
+    grep -qF 'Wave 28a' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'Wave 28a' "$top/pm-work/AGENTS.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

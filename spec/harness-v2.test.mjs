@@ -14484,3 +14484,138 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Wave 28a: prepare-worker-branch.sh handles behind-main clean_merge fast-path vs already-up-to-date MQ same-SHA escalation without 0-commit trap', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave28a-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rt, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === 'pr' && a[1] === 'list') process.stdout.write(process.env.MOCK_PR_INFO || '');
+else if (a[0] === 'api' && a.some((x) => x.includes('/reviews'))) process.stdout.write(process.env.MOCK_REVIEWS_JSON || '[]');
+else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON || '{"check_runs":[]}');
+`,
+      { mode: 0o755 },
+    );
+    const { env: baseEnv, g } = mkIsoGit({
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: rt,
+      GH_REPO: 'signature-studio/signature-studio',
+    });
+    fs.mkdirSync(originDir, { recursive: true });
+    g(originDir, 'init', '--bare', '-b', 'main');
+    g(tmp, 'clone', originDir, seedDir);
+    g(seedDir, 'config', 'user.name', 't');
+    g(seedDir, 'config', 'user.email', 't@e');
+    fs.mkdirSync(path.join(seedDir, 'tools/harness-v2'), { recursive: true });
+    for (const f of ['prepare-worker-branch.sh', 'model-router.mjs', 'auto-merge-gate.mjs', 'constants.mjs', 'opencode-v2.jsonc']) {
+      fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(seedDir, 'tools/harness-v2', f));
+    }
+    fs.writeFileSync(path.join(seedDir, '.gitignore'), '.handoff.md\n');
+    fs.writeFileSync(path.join(seedDir, 'base.txt'), 'base\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'base');
+    g(seedDir, 'push', 'origin', 'main');
+
+    // Create PR branch directly on current main (already up to date with origin/main!)
+    g(seedDir, 'checkout', '-b', 'agent/issue-1838');
+    fs.writeFileSync(path.join(seedDir, 'plugin-rows.txt'), 'pr change\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'pr change');
+    const prSha = g(seedDir, 'rev-parse', 'HEAD');
+    g(seedDir, 'push', 'origin', 'agent/issue-1838');
+
+    g(tmp, 'clone', originDir, workDir);
+    const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+    const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+    const reviewBot = { type: 'Bot', login: REVIEW_BOT_LOGIN };
+    const ocPmApproved = { id: 10, user: reviewBot, state: 'APPROVED', body: 'looks good', submitted_at: '2026-12-11T03:00:00Z' };
+    const ocPmChanges = { id: 11, user: reviewBot, state: 'CHANGES_REQUESTED', body: 'fix regression', submitted_at: '2026-12-11T03:05:00Z' };
+    const greenRuns = [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }];
+    const escalatedComments = [
+      { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened` },
+      { user: bridgeUser, body: `<!-- project-bridge:auto-merge:recheck pr=#1839 sha=${prSha} -->` },
+      { user: bridgeUser, body: MERGE_CONFLICT_MARKER },
+    ];
+
+    const runPrep = ({ reviews, comments, prInfo = `1839\t${prSha}\n`, checkRuns = greenRuns }) => {
+      const outPath = path.join(rt, 'gh-out.txt');
+      fs.rmSync(outPath, { force: true });
+      fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+      fs.writeFileSync(path.join(rt, 'comments.json'), JSON.stringify(comments));
+      const res = spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '1838', 'main', 'primary', '0'], {
+        cwd: workDir,
+        env: {
+          ...baseEnv,
+          GITHUB_OUTPUT: outPath,
+          MOCK_PR_INFO: prInfo,
+          MOCK_REVIEWS_JSON: JSON.stringify(reviews),
+          MOCK_CHECK_RUNS_JSON: JSON.stringify({ check_runs: checkRuns }),
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const outputs = Object.fromEntries(
+        fs.readFileSync(outPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => {
+          const idx = l.indexOf('=');
+          return [l.slice(0, idx), l.slice(idx + 1)];
+        }),
+      );
+      const handoff = fs.existsSync(path.join(workDir, '.handoff.md'))
+        ? fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8')
+        : '';
+      return { outputs, handoff };
+    };
+
+    // Case 1: PR is ALREADY up to date with origin/main + APPROVED + green PR checks + escalated merge-conflict
+    // -> MUST set clean_merge=false, allow_unchanged_pr_diff=true, and write clear Merge Queue context into .handoff.md
+    const upToDate = runPrep({ reviews: [ocPmApproved], comments: escalatedComments });
+    assert.equal(upToDate.outputs.clean_merge, 'false', 'already-up-to-date branch must NOT skip OpenCode via clean_merge');
+    assert.equal(upToDate.outputs.allow_unchanged_pr_diff, 'true', 'already-up-to-date MQ escalation must allow clean-tree verification pass-through');
+    assert.match(upToDate.handoff, /Merge Queue rejected `agent\/issue-1838`.*PR #1839.*already up to date with `origin\/main`/);
+    assert.match(upToDate.handoff, /merge_group/);
+    assert.match(upToDate.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+
+    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED
+    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false (reviewer changes required!)
+    const withChanges = runPrep({ reviews: [ocPmChanges], comments: escalatedComments });
+    assert.equal(withChanges.outputs.clean_merge, 'false');
+    assert.equal(withChanges.outputs.allow_unchanged_pr_diff, 'false');
+    assert.match(withChanges.handoff, /fix regression/);
+    assert.doesNotMatch(withChanges.handoff, /CI-rerun note:/);
+
+    // Case 3: PR is ALREADY up to date + 2 consecutive merge-conflict markers without intervening pr-opened
+    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false
+    const doubleMc = runPrep({
+      reviews: [ocPmApproved],
+      comments: [...escalatedComments, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }],
+    });
+    assert.equal(doubleMc.outputs.clean_merge, 'false');
+    assert.equal(doubleMc.outputs.allow_unchanged_pr_diff, 'false');
+
+    // Case 4: Advance origin/main cleanly (exact PR #1839 scenario after Wave 27b landed on main)
+    // -> clean_merge=true fast-path merges origin/main cleanly, skips OpenCode, removes .handoff.md
+    g(seedDir, 'checkout', 'main');
+    fs.writeFileSync(path.join(seedDir, 'resources-prefixes.txt'), 'updated on main\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'advance main');
+    g(seedDir, 'push', 'origin', 'main');
+    g(workDir, 'fetch', 'origin', 'main');
+
+    const behindMain = runPrep({ reviews: [ocPmApproved], comments: escalatedComments });
+    assert.equal(behindMain.outputs.clean_merge, 'true', 'behind-main conflict-free PR must take zero-OpenCode clean_merge fast-path');
+    assert.equal(behindMain.outputs.allow_unchanged_pr_diff, 'false');
+    assert.equal(behindMain.handoff, '', 'clean_merge=true must remove .handoff.md');
+    assert.equal(fs.existsSync(path.join(workDir, 'resources-prefixes.txt')), true, 'merged branch must include latest origin/main');
+    assert.equal(fs.existsSync(path.join(workDir, 'plugin-rows.txt')), true, 'merged branch must preserve PR changes');
+    assert.notEqual(g(workDir, 'rev-parse', 'HEAD'), prSha, 'clean_merge must produce a new commit combining origin/main and PR branch');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

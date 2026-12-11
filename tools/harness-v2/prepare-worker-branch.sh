@@ -28,11 +28,14 @@ base_sha=$(git rev-parse "origin/$base_branch")
 git update-ref -d refs/harness/prior-attempt 2>/dev/null || true
 git checkout -B "$branch" "$base_sha"
 
-conflict_detected=0; prior_diff_stat=""; prior_fail_reason=""
+conflict_detected=0; branch_up_to_date=0; prior_sha=""; prior_diff_stat=""; prior_fail_reason=""
 remote_ref=$(gfetch ls-remote --heads origin "refs/heads/$branch")
 if [ -n "$remote_ref" ]; then
   gfetch fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
   prior_sha=$(git rev-parse "origin/$branch")
+  if git merge-base --is-ancestor "$base_sha" "$prior_sha"; then
+    branch_up_to_date=1
+  fi
   if git merge --no-edit --no-gpg-sign "origin/$branch"; then
     prior_diff_stat=$(git diff --stat "$base_sha...HEAD" || true)
   else
@@ -123,14 +126,30 @@ if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
 fi
 
 clean_merge="false"
+clean_merge_eligible="false"
 if [ -n "$remote_ref" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && [ -z "$prior_fail_reason" ] && ! git diff --quiet "$base_sha...HEAD"; then
   if [ "$(node "$script_dir/model-router.mjs" check-clean-merge "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
-    clean_merge="true"
+    clean_merge_eligible="true"
   fi
+fi
+if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 0 ]; then
+  clean_merge="true"
+fi
+if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 1 ] && [ -n "$pr_num" ] && [ -z "$prior_fail_reason" ]; then
+  prior_fail_reason=$(cat <<EOF
+Merge Queue rejected \`$branch\` (\`${prior_sha:0:12}\`, PR #$pr_num) repeatedly on the same SHA while the branch is already up to date with \`origin/$base_branch\` (\`${base_sha:0:12}\`) and all PR head checks are green (0 git conflicts; 0 new commits from merging \`origin/$base_branch\`).
+
+Action:
+- Inspect the failing \`merge_group\` workflow/check runs for \`${prior_sha:0:12}\` (for example, merge-queue-only test/build regressions, cache-key mismatches, or \`setup-engine-assets\` failures) and fix and commit any real defect cleanly.
+- If local verification confirms there is no code defect and the Merge Queue ejection was purely transient or cache-warming related, leave a clean working tree and exit \`0\` so the harness runs full \`judge\` and pushes a fresh commit SHA without dummy edits.
+EOF
+)
 fi
 allow_unchanged_pr_diff="false"
 if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && ! git diff --quiet "$base_sha...HEAD"; then
-  if [ "$(node "$script_dir/model-router.mjs" check-ci-rerun-eligible "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
+  if [ "$clean_merge_eligible" = "true" ] && [ "$branch_up_to_date" -eq 1 ]; then
+    allow_unchanged_pr_diff="true"
+  elif [ "$(node "$script_dir/model-router.mjs" check-ci-rerun-eligible "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
     allow_unchanged_pr_diff="true"
   fi
 fi

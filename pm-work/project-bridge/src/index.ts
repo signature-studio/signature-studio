@@ -121,6 +121,8 @@ export const BRIDGE_CONFIG = {
 const REPO_FULL = `${BRIDGE_CONFIG.owner}/${BRIDGE_CONFIG.repo}`;
 const MAX_GRAPHQL_PAGES = 20;
 const MAX_REST_PAGES = 10;
+export const MAX_MQ_RECHECK_PER_SHA = 1;
+const MQ_RECHECK_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const READ_CONCURRENCY = 5;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const CI_FAILURE_COMMENT_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
@@ -964,6 +966,7 @@ type CommentInspection = {
   tailVerified: boolean;
   pmDecomposedVerified: boolean;
   hasNullNode: boolean;
+  earliestCommentMs: number | null;
   hasAnyRunSignal: boolean;
   hasPmDecomposed: boolean;
   leaseActive: boolean;
@@ -973,6 +976,7 @@ type CommentInspection = {
   retriedCiFailureShas: ReadonlySet<string>;
   latestPrReviewRerunMs: ReadonlyMap<string, number>;
   latestAutoMergeRecheckMs: ReadonlyMap<string, number>;
+  autoMergeRecheckCount: ReadonlyMap<string, number>;
   llmReviewChangesRequestedShas: ReadonlySet<string>;
   pendingLlmReview: PendingLlmReview | null;
   latestWorkerLifecycleKind: "started" | "finished" | null;
@@ -1092,6 +1096,7 @@ export const inspectIssueComments = (
   const retriedCiFailureShas = new Set<string>();
   const latestPrReviewRerunMs = new Map<string, number>();
   const latestAutoMergeRecheckMs = new Map<string, number>();
+  const autoMergeRecheckCount = new Map<string, number>();
   const llmReviewChangesRequestedShas = new Set<string>();
 
   for (const comment of nodes) {
@@ -1147,6 +1152,7 @@ export const inspectIssueComments = (
           key,
           prev === undefined ? effectiveMs : Math.max(prev, effectiveMs),
         );
+        autoMergeRecheckCount.set(key, (autoMergeRecheckCount.get(key) ?? 0) + 1);
         continue;
       }
       if (body.startsWith("<!-- project-bridge:run")) {
@@ -1171,6 +1177,7 @@ export const inspectIssueComments = (
           retriedCiFailureShas.clear();
           latestPrReviewRerunMs.clear();
           latestAutoMergeRecheckMs.clear();
+          autoMergeRecheckCount.clear();
           latestMergeConflictMs = null;
           hasRetryAfterLatestFailed = false;
         }
@@ -1269,6 +1276,7 @@ export const inspectIssueComments = (
     tailVerified,
     pmDecomposedVerified,
     hasNullNode,
+    earliestCommentMs,
     hasAnyRunSignal,
     hasPmDecomposed,
     leaseActive,
@@ -1278,6 +1286,7 @@ export const inspectIssueComments = (
     retriedCiFailureShas,
     latestPrReviewRerunMs,
     latestAutoMergeRecheckMs,
+    autoMergeRecheckCount,
     llmReviewChangesRequestedShas,
     pendingLlmReview,
     latestWorkerLifecycleKind,
@@ -4630,7 +4639,7 @@ const runAction = async (
           });
         }
       }
-      if (isPrConflicting(livePr)) {
+      const launchMergeConflict = (extra: Record<string, unknown> = {}) => {
         if (
           comments.latestMergeConflictMs !== null &&
           nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
@@ -4638,6 +4647,7 @@ const runAction = async (
           return skipAct(spec.kind, {
             issue: issue.number,
             pr: prNumber,
+            ...extra,
             reason: "merge-conflict-cooldown",
           });
         }
@@ -4649,8 +4659,11 @@ const runAction = async (
           spec.body,
           "In progress",
           "In review",
-          { pr: prNumber },
+          { pr: prNumber, ...extra },
         );
+      };
+      if (isPrConflicting(livePr)) {
+        return launchMergeConflict();
       }
       if (livePr.auto_merge != null) {
         return skipAct(spec.kind, {
@@ -4727,17 +4740,29 @@ const runAction = async (
           reason: "checks-failing",
         });
       }
-      const lastRecheckMs = comments.latestAutoMergeRecheckMs.get(`${prNumber}:${lowerSha}`);
+      const recheckKey = `${prNumber}:${lowerSha}`;
+      let priorRecheckCount = comments.autoMergeRecheckCount.get(recheckKey) ?? 0;
       if (
-        lastRecheckMs !== undefined &&
-        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+        priorRecheckCount < MAX_MQ_RECHECK_PER_SHA &&
+        !comments.verified &&
+        (comments.earliestCommentMs === null ||
+          nowMs - comments.earliestCommentMs < MQ_RECHECK_LOOKBACK_MS)
       ) {
-        return skipAct(spec.kind, {
-          issue: issue.number,
-          pr: prNumber,
-          sha: lowerSha,
-          reason: "auto-merge-recheck-cooldown",
-        });
+        const sinceIso = new Date(nowMs - MQ_RECHECK_LOOKBACK_MS).toISOString();
+        const recentComments = await fetchIssueRestCommentsSince(token, issue.number, sinceIso);
+        if (!recentComments.truncated) {
+          const recentInspected = inspectIssueComments(
+            restCommentsToIssueNode(recentComments.items),
+            nowMs,
+          );
+          priorRecheckCount = Math.max(
+            priorRecheckCount,
+            recentInspected.autoMergeRecheckCount.get(recheckKey) ?? 0,
+          );
+        }
+      }
+      if (priorRecheckCount >= MAX_MQ_RECHECK_PER_SHA) {
+        return launchMergeConflict({ sha: lowerSha, mqSameShaEscalation: true });
       }
       await postComment(
         token,
