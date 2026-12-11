@@ -12,9 +12,16 @@ use std::path::Path;
 
 pub const PLUGINS_DIR: &str = "lift/plugins";
 pub const OUT_DIR: &str = "lift/out-app/plugins";
+/// The VST3 modules of the external installers (Issue #1838), taken out by tools/external-inputs/extract.mjs (the extract stage's external step):
+/// the files of the external rows are read from here by extract-installer.mjs (`--external`).
+pub const EXTERNAL_MODULES_DIR: &str = "lift/out-app/external-vst3";
 const HOST_DIR: &str = "lift/out-app/host";
 const HOST_EXTRA_DIR: &str = "lift/out-app/host-extra";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
+/// The folder above the VST3 modules of the external installers (Issue #1838): `C:\Program Files\Common Files\VST3\<file>.vst3`. A row whose guest
+/// path starts with EXTERNAL_PREFIX is such a module; its guest path is the part after this folder.
+const COMMON_FILES_ROOT: &str = "C:\\Program Files\\Common Files\\";
+const EXTERNAL_PREFIX: &str = "VST3\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
@@ -143,7 +150,18 @@ impl Dll {
     }
 
     pub fn guest_path(&self) -> String {
-        format!("{GUEST_ROOT}{}", self.guest)
+        let root = if self.is_external() {
+            COMMON_FILES_ROOT
+        } else {
+            GUEST_ROOT
+        };
+        format!("{root}{}", self.guest)
+    }
+
+    /// A module of an external installer (Issue #1838): a VST3 module in Common Files\VST3, taken out of that installer (its file is
+    /// tools/external-inputs/extract.mjs's), not out of the FL Studio installer. Its guest path is `VST3\<file>.vst3`.
+    pub fn is_external(&self) -> bool {
+        self.guest.starts_with(EXTERNAL_PREFIX)
     }
 
     /// the file of the seed list (relative to HOST_DIR): the folders of the DLL's path above its own folder, and the name (the key, unique).
@@ -447,14 +465,24 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
             return Err(at("the key is not unique"));
         }
         let parts = d.guest.split('\\').count();
-        if (parts < 3 && !(parts == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
+        if d.is_external() {
+            if parts != 2 || d.guest.contains('/') {
+                return Err(at(
+                    "the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)",
+                ));
+            }
+        } else if (parts < 3 && !(parts == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
             return Err(at("the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)"));
         }
         if !guests.insert(d.guest.to_lowercase()) {
             return Err(at("the guest path is not unique"));
         }
         let file = d.basename().to_lowercase();
-        if !file.ends_with(".dll") && !file.ends_with(".exe") {
+        if d.is_external() {
+            if !file.ends_with(".vst3") {
+                return Err(at("the file of an external module is a .vst3"));
+            }
+        } else if !file.ends_with(".dll") && !file.ends_with(".exe") {
             return Err(at("the file is not a DLL or an .exe"));
         }
         if d.sha256.len() != 64
@@ -572,6 +600,11 @@ pub fn read_seeds_from(dir: &str) -> Result<Vec<(String, u64)>, String> {
 
 pub fn read_plugins() -> Result<Vec<Dll>, String> {
     read_plugins_from(PLUGINS_DIR)
+}
+
+/// Whether a plugin row names an external module (Issue #1838): then the extract stage takes the external installers' modules first.
+pub fn has_external() -> Result<bool, String> {
+    Ok(read_plugins()?.iter().any(Dll::is_external))
 }
 
 /// The Data rows of lift/plugins, after the checks against the installer list (validate_data).
@@ -735,7 +768,8 @@ pub fn seed_row(d: &Dll) -> String {
 /// (`Plugins\Fruity\Effects\Fruity Balance\...` gives `Effects` and `Fruity Balance`). A plugin has one main DLL, and the pair is unique
 /// and its name is usable as a file name. The entries are sorted by name and then by category, as the rows of the Plugin database always
 /// were by name. The same name may be in both categories (an effect and a generator, Issue #1742). A folder that has only helpers (補助,
-/// e.g. `Shared\Reverb_x64.dll`, a library that a plugin loads) is no plugin: it has no entry (Issue #1429).
+/// e.g. `Shared\Reverb_x64.dll`, a library that a plugin loads) is no plugin: it has no entry (Issue #1429). An external module (Issue #1838)
+/// has no entry here: the external plugins' entries are listed by collect_plugin_db_entries (their own folders come with Issue #1745).
 pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
     let mut plugins: BTreeMap<&str, Vec<&Dll>> = BTreeMap::new();
     for d in dlls {
@@ -743,7 +777,7 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
     }
     let mut names = BTreeSet::new();
     for (plugin, rows) in &plugins {
-        let mains: Vec<&&Dll> = rows.iter().filter(|d| d.main).collect();
+        let mains: Vec<&&Dll> = rows.iter().filter(|d| d.main && !d.is_external()).collect();
         if mains.is_empty() {
             continue;
         }
@@ -1286,11 +1320,13 @@ fn write(path: &str, text: &str) -> Result<(), String> {
 
 /// The seed file of a DLL is the installer's file, which the extraction puts in the host tree `tree` (HOST_DIR) from the seed rows. A host tree
 /// that was extracted before the plugin row was there (the base of a run) has the DLL under its key and not the seed file: the seed file is
-/// then copied from the key's file, whose SHA-256 must be the row's. A seed file that is there is kept. An .exe has no seed row (seed_table).
+/// then copied from the key's file, whose SHA-256 must be the row's. A seed file that is there is kept, except that of an external module
+/// (Issue #1838): its host file is checked (SHA-256 and size) and copied every time, so no copy of an earlier installer is left behind.
+/// An .exe has no seed row (seed_table).
 fn seed_copies(tree: &str, dlls: &[Dll]) -> Result<(), String> {
     for d in dlls.iter().filter(|d| !d.is_exe()) {
         let seed = format!("{tree}/{}", d.seed_file());
-        if Path::new(&seed).exists() {
+        if Path::new(&seed).exists() && !d.is_external() {
             continue;
         }
         let host = format!("{tree}/{}", d.host_file());
@@ -1300,6 +1336,15 @@ fn seed_copies(tree: &str, dlls: &[Dll]) -> Result<(), String> {
                 "{host}: SHA-256 {got}, expected {} (the plugin row of {})",
                 d.sha256, d.key
             ));
+        }
+        if d.is_external() {
+            let size = fs::metadata(&host).map_err(|e| format!("{host}: {e}"))?.len();
+            if size != d.size {
+                return Err(format!(
+                    "{host}: {size} bytes, expected {} (the plugin row of {})",
+                    d.size, d.key
+                ));
+            }
         }
         if let Some(dir) = Path::new(&seed).parent() {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1318,12 +1363,16 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     let mut dlls = read_plugins()?;
     let data = read_data(&dlls)?;
     fs::create_dir_all(OUT_DIR).map_err(|e| format!("{OUT_DIR}: {e}"))?;
+    let fixed_seed = read_text(FIXED_SEED)?;
+    // The extraction of the FL Studio installer and its seed table read the installer's files only: the external modules (Issue #1838)
+    // are left out of them. Their files come from the external installers (extract-installer.mjs checks them).
+    let fl: Vec<Dll> = dlls.iter().filter(|d| !d.is_external()).cloned().collect();
     let mut extract = read_text(FIXED_EXTRACT)?;
-    for d in &dlls {
+    for d in &fl {
         extract.push_str(&format!("{}\n", extract_row(d)));
     }
     write(&format!("{OUT_DIR}/extract-dlls.tsv"), &extract)?;
-    let seed = seed_table(&read_text(FIXED_SEED)?, &dlls, &data);
+    let seed = seed_table(&fixed_seed, &fl, &data);
     write(&format!("{OUT_DIR}/vfs-seed-extract.tsv"), &seed)?;
     write(
         &format!("{OUT_DIR}/seed.args"),
@@ -1332,7 +1381,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     if !with_base {
         return Ok(());
     }
-    let mut idle1 = seed;
+    let mut idle1 = seed_table(&fixed_seed, &dlls, &data);
     for row in plugin_db_rows(&dlls)? {
         idle1.push_str(&format!("{row}\n"));
     }
@@ -1707,6 +1756,95 @@ mod tests {
         assert!(validate(&parse_plugin("plugin-manager", &wrong).unwrap()).is_err());
         let not_dll_key = text.replace("pluginmanager.dll\t", "pluginmanager.exe\t");
         assert!(validate(&parse_plugin("plugin-manager", &not_dll_key).unwrap()).is_err());
+    }
+
+    /// Issue #1838: the OTT module of the external installer (ci/artifacts.lock, inputs/external-plugins.tsv) is a 本体 row of Common Files\VST3:
+    /// its guest path, its file (.vst3), its host and seed files and its checks are those of an external module. It has no Plugin database
+    /// entry here (Issue #1745).
+    #[test]
+    fn an_external_module_is_a_main_row_in_common_files() {
+        let sha = "8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a";
+        let text = |guest: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.ott.ott.dll\t{guest}\t本体\t{sha}\t3244032\tnone\t\t-\n")
+        };
+        let dlls = parse_plugin("ott", &text("VST3\\OTT.vst3")).unwrap();
+        validate(&dlls).unwrap();
+        let d = &dlls[0];
+        assert!(d.is_external() && d.main && !d.is_exe());
+        assert_eq!(d.guest_path(), "C:\\Program Files\\Common Files\\VST3\\OTT.vst3");
+        assert_eq!(d.installer_name(), "ott.vst3");
+        assert_eq!(d.host_file(), "lift/out-plugins/effects.ott.ott.dll");
+        assert_eq!(d.seed_file(), "lift/out-idle1/inputs/install/effects.ott.ott.dll");
+        assert_eq!(d.suffix(), "vst3/ott.vst3");
+        assert_eq!(
+            seed_row(d),
+            format!("C:\\Program Files\\Common Files\\VST3\\OTT.vst3\tlift/out-idle1/inputs/install/effects.ott.ott.dll\t{sha}")
+        );
+        assert!(plugin_db_names(&dlls).unwrap().is_empty());
+        for (guest, want) in [
+            ("VST3\\sub\\OTT.vst3", "the guest path of an external module"),
+            ("VST3\\OTT.dll", "the file of an external module is a .vst3"),
+            ("OTT.vst3", "the guest path is Plugins"),
+            (
+                "Plugins\\Fruity\\Effects\\OTT\\OTT.vst3",
+                "the file is not a DLL or an .exe",
+            ),
+        ] {
+            let err = validate(&parse_plugin("ott", &text(guest)).unwrap()).unwrap_err();
+            assert!(err.contains(want), "{guest}: {err}");
+        }
+    }
+
+    /// Issue #1838: the FL installer's tables hold the FL rows, as before (the extraction row, and the seed table of the extraction). The bundle's
+    /// seed table holds the external module's seed row after them.
+    #[test]
+    fn the_fl_rows_of_the_tables_do_not_change_for_an_external_module() {
+        let ott = parse_plugin(
+            "ott",
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.ott.ott.dll\tVST3\\OTT.vst3\t本体\t8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a\t3244032\tnone\t\t-\n",
+        )
+        .unwrap();
+        let mut all = vec![balance()];
+        all.extend(ott);
+        validate(&all).unwrap();
+        let fl: Vec<Dll> = all.iter().filter(|d| !d.is_external()).cloned().collect();
+        assert_eq!(fl, vec![balance()]);
+        assert_eq!(seed_table("", &fl, &[]), format!("{}\n", seed_row(&balance())));
+        assert_eq!(
+            extract_row(&balance()),
+            "fruity balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\ta399cbe060ec3002a920f62fdcc2a2fb36bb1f3918281e01cdd5fc70724b8064"
+        );
+        assert_eq!(
+            seed_table("", &all, &[]),
+            format!("{}\n{}\n", seed_row(&balance()), seed_row(&all[1]))
+        );
+    }
+
+    /// Issue #1838: an external module's file is copied to its seed file only when its size and SHA-256 are the row's (fail-closed).
+    #[test]
+    fn an_external_module_is_copied_only_at_its_size_and_sha256() {
+        let tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-ext-seed");
+        let _scratch = Scratch::new(tree);
+        let host = format!("{tree}/lift/out-plugins/effects.ott.ott.dll");
+        fs::create_dir_all(Path::new(&host).parent().unwrap()).unwrap();
+        fs::write(&host, b"an external module").unwrap();
+        let sha = crate::sha256_hex(&host).unwrap();
+        let row = |size: u64| {
+            parse_plugin(
+                "ott",
+                &format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.ott.ott.dll\tVST3\\OTT.vst3\t本体\t{sha}\t{size}\tnone\t\t-\n"),
+            )
+            .unwrap()
+        };
+        let err = seed_copies(tree, &row(19)).unwrap_err();
+        assert!(err.contains("18 bytes, expected 19"), "{err}");
+        let seed = format!("{tree}/lift/out-idle1/inputs/install/effects.ott.ott.dll");
+        assert!(!Path::new(&seed).exists());
+        seed_copies(tree, &row(18)).unwrap();
+        assert_eq!(fs::read(&seed).unwrap(), b"an external module");
+        fs::write(&seed, b"an earlier installer's copy").unwrap();
+        seed_copies(tree, &row(18)).unwrap();
+        assert_eq!(fs::read(&seed).unwrap(), b"an external module");
     }
 
     #[test]
