@@ -295,6 +295,10 @@ const under = (kids, p) => kids.filter((c) => c.rect && p.x >= c.rect[0] && p.x 
 const SAVE_AS_BUTTON_EXPR = {
   Save: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] .fx-window[data-mode=\"save\"] #fx-ok'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
   Cancel: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] .fx-window[data-mode=\"save\"] #fx-cancel-dialog'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
+  // the "Replace the file?" question of the box (a file of the same name is in the folder): its Replace button
+  Replace: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] #fx-modal-ok'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
+  // its Cancel: the question sits on the box, so the box's own Cancel does not reach it
+  ReplaceCancel: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] #fx-modal-cancel'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
 };
 const saveAsButton = (label) => {
   const expr = SAVE_AS_BUTTON_EXPR[label];
@@ -306,7 +310,12 @@ const saveAsOpen = async (guest) => (await guest.ev(saveAsButton('Save'))) !== n
 /** the render form and the Save box are closed when they are still open after a save that did not come: the box by its Cancel, the form by Escape or its Cancel or Close caption */
 async function closeExport(guest, form) {
   const formOpen = async () => (await windowTable(guest)).top.some((w) => w.cls === 'TWAVRenderForm');
-  const out = { saveAsClosedBy: null, formClosedBy: null };
+  const out = { replaceClosedBy: null, saveAsClosedBy: null, formClosedBy: null };
+  const replaceCancel = await guest.ev(saveAsButton('ReplaceCancel'));
+  if (replaceCancel) {
+    await guest.clickCss(replaceCancel.x, replaceCancel.y);
+    out.replaceClosedBy = (await waitUntil(async () => (await guest.ev(saveAsButton('Replace'))) === null, 3000, 200)) ? 'cancel' : null;
+  }
   const cancel = await guest.ev(saveAsButton('Cancel'));
   if (cancel) {
     await guest.clickCss(cancel.x, cancel.y);
@@ -353,7 +362,15 @@ export async function exportWav(guest, { limit = 30000 } = {}) {
   const save = await guest.ev(saveAsButton('Save'));
   diag.saveBy = save ? 'button' : 'none';
   if (save) await guest.clickCss(save.x, save.y);
-  await waitUntil(async () => (await guest.ev(lastKey)) !== k0 || (await windowTable(guest)).top.some((w) => w.cls === 'TWAVRenderForm'), 8000, 300);
+  const formShown = async () => (await windowTable(guest)).top.some((w) => w.cls === 'TWAVRenderForm');
+  await waitUntil(async () => (await guest.ev(lastKey)) !== k0 || (await formShown()) || (await guest.ev(saveAsButton('Replace'))) !== null, 8000, 300);
+  // a file of the same name is in the folder (an earlier export of this run): the box asks, and the person's Replace writes the new file
+  const replace = await guest.ev(saveAsButton('Replace'));
+  diag.replaceBy = replace ? 'button' : 'none';
+  if (replace) {
+    await guest.clickCss(replace.x, replace.y);
+    await waitUntil(async () => (await guest.ev(lastKey)) !== k0 || (await formShown()), 8000, 300);
+  }
   steps.push({ step: 'Save', windows: await snap(), saveAs: await saveAsOpen(guest) });
   await shotAt('export-d-save');
   const shown = await windowTable(guest);
@@ -383,7 +400,7 @@ export async function exportWav(guest, { limit = 30000 } = {}) {
   if (!got) {
     const closed = await closeExport(guest, form);
     diag.afterClose = await snap().catch(() => null);
-    return { valid: false, reason: `no file was saved within ${limit} ms`, leftOpen: closed.leftOpen, saveAsOpen: closed.saveAsStillOpen, closedBy: { saveAs: closed.saveAsClosedBy, form: closed.formClosedBy }, diag };
+    return { valid: false, reason: `no file was saved within ${limit} ms`, leftOpen: closed.leftOpen, saveAsOpen: closed.saveAsStillOpen, closedBy: { replace: closed.replaceClosedBy, saveAs: closed.saveAsClosedBy, form: closed.formClosedBy }, diag };
   }
   const b64 = await guest.ev(`(() => { const f = window.__app.saved[window.__app.saved.length - 1]; const u = new Uint8Array(f.data); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); })()`);
   const name = await guest.ev('window.__app.saved[window.__app.saved.length - 1].name');
