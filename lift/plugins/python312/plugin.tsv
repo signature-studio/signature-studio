@@ -1,0 +1,3 @@
+# Embedded CPython used by the Piano roll scripting tools (#1802).
+key	guest	role	sha256	size	hook	args	omit
+python312.dll	Shared\Python\python312.dll	補助	0cc4e557972488eb99ea4aeb3d29f3ade974ef3bcd47c211911489a189a0b6f2	7003928	none	--pdata --reloc-seeds	-

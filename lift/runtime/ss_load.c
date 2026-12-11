@@ -122,8 +122,6 @@ const uint16_t *ss_load_dll_directory(void) { return dll_dir; }
 
 /* Turns the name (n code units, any above 0x7F becomes '?', which no table name has) into the table spelling:
  * ASCII letters folded to lower case, ".dll" appended when there is no '.', a trailing '.' removed. */
-extern int ss_ia2_path_absent(const uint16_t *u, size_t n) __attribute__((weak));   /* decision 0191: ss_wall_ia2.c; weak: a link without it is as before */
-
 static void normalize(const char *api, const uint16_t *u, size_t n, char *out)
 {
     size_t i, len = 0;
@@ -375,8 +373,19 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
         }
     }
     if (!rooted_other && search_volume(api, u, n, full, 0, found)) {   /* 2. */
+        if (SS_REALMOD_PRESENT() && (rm = ss_realmod_find_path(found, ss_w_len(found))) >= 0) {
+            R[0] = ss_realmod_load(api, rm);
+            return;
+        }
         ascii_of(found, shown, sizeof shown);
         stop_file_not_a_module(api, shown);
+    }
+    /* The engine addresses bundled helpers such as Python relative to Shared. Only
+     * paths registered as real modules in that directory participate in this lookup. */
+    if (!full && SS_REALMOD_PRESENT() && join_ascii_dir(found, SS_VIRTUAL_SHARED_DIR, u, n) &&
+        (rm = ss_realmod_find_path(found, ss_w_len(found))) >= 0 && volume_file(api, found)) {
+        R[0] = ss_realmod_load(api, rm);
+        return;
     }
     {   /* 3. the base name is a virtual module or a DLL on the roster, in a folder where Windows keeps its DLLs */
         size_t bn = n - base;
@@ -479,10 +488,6 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
          * pages of LoadLibraryW / LoadLibraryExW say what happens then: "If the function cannot find the module, the function fails" and "If the function fails, the return value is NULL". The pages name no error
          * code; ERROR_MOD_NOT_FOUND (126, "The specified module could not be found") is the code this file gives for every module that is not there (S-ref1-loadlib-empty-code: ERROR_INVALID_PARAMETER (87) is the other
          * candidate; a real machine's code for an empty name was not read). The engine asks for an empty name after the file of a plugin DLL was not found on the volume (46 times while the reference project loads). */
-        not_found(api, u, n);
-        return;
-    }
-    if (ss_ia2_path_absent != NULL && ss_ia2_path_absent(u, n)) {   /* decision 0191 (opt-in: the layer-4 marker row), wall ia2-W21: see ss_wall_ia2.c */
         not_found(api, u, n);
         return;
     }

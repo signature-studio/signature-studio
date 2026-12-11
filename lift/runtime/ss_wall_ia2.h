@@ -11,8 +11,6 @@
 void ss_imp_GetKeyNameTextW(void);
 
 /* (decision 0284: the primary sort weights of CompareStringW, ss_ia2_cmp_weight / ss_ia2_cmp_primary, live in ss_locale.c now, as static functions) */
-/* LoadLibraryW with a relative path that the virtual volume is read as not holding (wall ia2-W21): 1 when the name (n code units) is in the list */
-int ss_ia2_path_absent(const uint16_t *u, size_t n);
 
 /* kernel32!GetPrivateProfileStringW (wall ia2-W17), the parser alone (ss_wall_ia2v.c): data = the file's bytes (ASCII), app / key NULL = list the sections / the keys; writes at most nsize units (nsize >= 3) as the Learn page says
  * and returns the count it gives. */
@@ -41,4 +39,3 @@ void ss_imp_InvalidateRgn(void);
 void ss_imp_DoDragDrop(void);
 
 #endif
-

@@ -2225,13 +2225,12 @@ void ss_imp_GetTempPathW(void)
 /* Decision 0104 (provisional): the directory of a real module's path. "Shared" is the directory the installer puts the bundled DLLs in
  * (docs/investigations/bundled-dll-inventory.md section 4); the part before it is the install directory of SS_VIRTUAL_DLL_PATH
  * (the PM's value of decision 0018, itself not a Windows rule). */
-#define SS_VIRTUAL_SHARED_DIR "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\"
 
 /* The virtual path of a module for GetModuleFileNameW/A: NULL is the executable file of the process, SS_VIRTUAL_EXE_PATH (decision 0118,
  * provisional: it was SS_VIRTUAL_DLL_PATH from decision 0018 to 0117); the lifted DLL's handle (0x400000, decision 0015) is SS_VIRTUAL_DLL_PATH
  * (decision 0018, the PM's value, not a Windows rule; GetModuleHandleW(NULL) still answers 0x400000, so NULL and 0x400000 are no longer the same module
  * here, which is decision 0118's open point). The handle (= base) of a real module (ss_realmod.h) is
- * SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional; this also settles the
+ * its installed path for a nested Shared helper, otherwise SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional; this also settles the
  * value that decision 0082 D6 left open and that decision 0102 W1 first set to the directory of SS_VIRTUAL_DLL_PATH + the table name).
  * Any other handle stops (the other virtual modules have no path). */
 static const char *module_path(const char *api, uint64_t h, char *buf, size_t cap)
@@ -2255,7 +2254,18 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     if (rm >= 0 && ss_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
     if (rm < 0 || ss_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
         ss_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
-    snprintf(buf, cap, "%s%s", SS_VIRTUAL_SHARED_DIR, nm);
+    /* Preserve the installed subdirectory for helpers that locate resources beside their DLL. */
+    for (uint64_t i = 0; i < ss_realmod_path_count; i++) {
+        const ss_realmod_path_entry *entry = &ss_realmod_path_table[i];
+        static const char shared[] = "shared\\";
+        if (strcmp(entry->name, ss_realmod_name(rm)) == 0 &&
+            strncmp(entry->suffix, shared, sizeof shared - 1) == 0 &&
+            strchr(entry->suffix + sizeof shared - 1, '\\') != NULL) {
+            snprintf(buf, cap, "%s\\%s", SS_VIRTUAL_SHARED_DIR, entry->suffix + sizeof shared - 1);
+            return buf;
+        }
+    }
+    snprintf(buf, cap, "%s\\%s", SS_VIRTUAL_SHARED_DIR, nm);
     return buf;
 }
 

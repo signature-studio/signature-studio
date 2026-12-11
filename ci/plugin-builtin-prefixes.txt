@@ -11,3 +11,4 @@ Shared\SG_x64.dll
 Shared\svctl64.dll
 Shared\sveng64.dll
 Shared\wavpackdll_x64.dll
+Shared\Python\python312.dll

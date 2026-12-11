@@ -84,29 +84,6 @@ void ss_imp_GetKeyNameTextW(void)
 }
 
 
-/* ---- kernel32!LoadLibraryW with a relative path (wall ia2-W21: the channel rack's settings icon asks for "Python\\Python312.dll") ----
- * Learn (LoadLibraryW): a relative name with a path is searched by the standard search order; "If the function fails, the return value is NULL. To get extended error information, call GetLastError"; System Error Codes:
- * ERROR_MOD_NOT_FOUND 126 "The specified module could not be found." The product's installer does not hold Python312.dll (docs/investigations/external-modules-usage.md, section 3: python312.dll, "Python\" prepended: no
- * EXTRACTFILE entry), the virtual volume holds no module file, so the module is not found: NULL and 126. Only the names of this list are answered so; any other name with a path stops as before (S-ia2-loadlib-path:
- * a CHOICE of the list; a real machine that has the file would load a third-party module that is not lifted). (Decision 0284: no longer behind the layer-4 marker row; every shipped configuration had it.) */
-int ss_ia2_path_absent(const uint16_t *u, size_t n)
-{
-    static const char *const absent[] = { "python\\python312.dll" };
-    size_t k, i;
-
-    for (k = 0; k < sizeof absent / sizeof absent[0]; k++) {
-        size_t m = strlen(absent[k]);
-        if (n != m) continue;
-        for (i = 0; i < m; i++) {
-            uint16_t c = u[i];
-            if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
-            if (c != (uint16_t)(unsigned char)absent[k][i]) break;
-        }
-        if (i == m) return 1;
-    }
-    return 0;
-}
-
 /* ---- user32!MessageBoxW (wall ia2-W28: Tools > Riff machine) ----
  * int f(HWND hWnd rcx, LPCWSTR lpText rdx, LPCWSTR lpCaption r8, UINT uType r9d). Learn (winuser.h, "MessageBox function"): "Displays a modal dialog box that contains a system icon, a set of buttons, and a brief
  * application-specific message"; uType: the buttons MB_OK 0x0, MB_OKCANCEL 0x1, MB_ABORTRETRYIGNORE 0x2, MB_YESNOCANCEL 0x3, MB_YESNO 0x4, MB_RETRYCANCEL 0x5, MB_CANCELTRYCONTINUE 0x6 (+ MB_HELP 0x4000 adds Help); the default
@@ -521,4 +498,3 @@ void ss_imp_DoDragDrop(void)
     in_drag = 0;
     R[0] = result;
 }
-
