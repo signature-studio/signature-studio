@@ -78,8 +78,12 @@
 uint32_t ss_display_hz(void) SS_THREAD_REF;
 /* The refresh rate EnumDisplaySettingsW reports (see ss_thread.c): SS_DISPLAYSETTINGS_FREQUENCY in the environment, else ss_display_hz(). */
 uint32_t ss_display_settings_hz(void) SS_THREAD_REF;
-/* Issue #1402: the page's measured rate of requestAnimationFrame, put in at an idle (ss_g3_hz): 24..1000, else 0 and nothing changes. Once put, ss_display_hz() and ss_display_settings_hz() answer it. */
+/* Issue #1402: the page's measured rate of requestAnimationFrame, put in at an idle (ss_g3_hz): 24..1000, else 0 and nothing changes. Once put, and until the guest has taken its rate
+ * (ss_thread_latch_dwm_hz), ss_display_hz() and ss_display_settings_hz() answer it; after that they answer the latched rate and a put does not change them. */
 int ss_display_hz_put(uint32_t hz) SS_THREAD_REF;
+/* The rate the guest was first given by DwmGetCompositionTimingInfo (ss_dwm.c), latched at that first call. From then on ss_display_hz() answers it (DwmFlush and the frame pacing
+ * use it) and a later ss_display_hz_put does not change that pace: the guest caches 1000 / rate ms per tick (TSharedAnimTimer, Start), so the flush rate must stay the rate it was told. 0 = not latched yet. */
+void ss_thread_latch_dwm_hz(uint32_t hz) SS_THREAD_REF;
 /* Issue #1402: the number of DwmFlush calls so far. */
 uint64_t ss_thread_dwm_flushes(void) SS_THREAD_REF;
 /* Marks the calling cooperative thread as an active UI overlay animator (e.g. TLayeredControlThread / TDragThumbForm) so post-boot scheduling does not starve it at below-normal priority. */

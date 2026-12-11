@@ -5,9 +5,14 @@ import {
   STANDARD_HZ,
   applyHz,
   hzEnv,
+  hzUpdate,
   measureFrameRate,
+  measureStartHz,
+  parseDwmLatch,
   roundToStandardHz,
   type FrameHost,
+  type HzMeasurement,
+  type StartPage,
 } from '../../src/engine/hz.ts';
 
 // a fake frame clock: `intervals(i)` is the time from frame i to frame i+1; `stopAfter` frames are delivered, then requestAnimationFrame goes quiet (a hidden tab); the timer fires when the fake time passes it
@@ -228,6 +233,101 @@ describe('measureFrameRate (a fake frame clock)', () => {
     const m = await p;
     expect(m.hz).toBe(120);
     expect(m.intervals).toBeLessThan(20);
+  });
+});
+
+describe('the start-up measurement and its update (Issue #1848)', () => {
+  const measured = (measuredHz: number | null): HzMeasurement => ({
+    measuredHz,
+    intervals: 20,
+    hz: measuredHz === null ? HZ_DEFAULT : roundToStandardHz(measuredHz),
+    note: '',
+  });
+  it('a clean measurement of a higher rate is put in, once', () => {
+    expect(hzUpdate(HZ_DEFAULT, measured(239.8), null)).toBe(240);
+    expect(hzUpdate(240, measured(240.4), null)).toBeNull();
+  });
+  it('a measurement that found too few frames puts nothing: the rate in use stands', () => {
+    expect(hzUpdate(240, measured(null), null)).toBeNull();
+    expect(hzUpdate(HZ_DEFAULT, measured(null), null)).toBeNull();
+  });
+  it('a starved measurement puts nothing, a clean one puts the screen rate in (the re-check path, before the guest takes its rate)', async () => {
+    const starved = fakeHost(() => 400);
+    const ps = measureFrameRate(starved.host, { skipIntervals: 3, windowMs: 350, minIntervals: 12, giveUpMs: 900 });
+    run(starved.host);
+    const s = await ps;
+    expect(s.measuredHz).toBeNull();
+    expect(s.hz).toBe(HZ_DEFAULT);
+    expect(hzUpdate(HZ_DEFAULT, s, null)).toBeNull();
+    const clean = fakeHost(() => 1000 / 240);
+    const pc = measureFrameRate(clean.host, { skipIntervals: 3, windowMs: 350, minIntervals: 12, giveUpMs: 1000 });
+    run(clean.host);
+    expect(hzUpdate(HZ_DEFAULT, await pc, null)).toBe(240);
+  });
+  const visiblePage: StartPage = { hidden: () => false, whenVisible: () => Promise.resolve() };
+  const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+  it.each([120, 144, 165, 240])('a clean %i Hz startup measurement completes within 350 ms', async (hz) => {
+    const f = fakeHost((i) => (i < 3 ? 35 : 1000 / hz));
+    const t = f.time();
+    const start = measureStartHz(f.host, visiblePage);
+    run(f.host);
+    expect((await start).hz).toBe(hz);
+    expect(f.time() - t).toBeLessThan(350);
+  });
+  it('a visible page with stopped frames starts at the default after one 900 ms deadline', async () => {
+    const f = fakeHost(() => 1000 / 120, 0);
+    const t = f.time();
+    const start = measureStartHz(f.host, visiblePage);
+    run(f.host);
+    const m = await start;
+    expect(m.measuredHz).toBeNull();
+    expect(applyHz(m, {}).hz).toBe(HZ_DEFAULT);
+    expect(f.time() - t).toBe(900);
+    expect(f.timers).toBe(0);
+  });
+  it('a hidden page is not measured until it is visible: no frame is asked for while hidden, so no fallback rate is handed to the guest (Issue #1848)', async () => {
+    let hidden = true;
+    let show!: () => void;
+    const visible = new Promise<void>((r) => (show = r));
+    const f = fakeHost(() => 1000 / 144);
+    let asked = 0;
+    const frame = f.host.frame.bind(f.host);
+    f.host.frame = (cb) => {
+      asked++;
+      frame(cb);
+    };
+    const start = measureStartHz(f.host, { hidden: () => hidden, whenVisible: () => visible });
+    await flush();
+    expect(asked).toBe(0);
+    hidden = false;
+    show();
+    await flush();
+    expect(asked).toBeGreaterThan(0);
+    run(f.host);
+    const m = await start;
+    expect(m.hz).toBe(144);
+    expect(m.measuredHz).not.toBeNull();
+  });
+  it('once the guest has taken its rate nothing is put, whatever the screen measures (its DwmFlush pace is fixed)', () => {
+    expect(hzUpdate(60, measured(240), 60)).toBeNull();
+    expect(hzUpdate(60, measured(59.9), 60)).toBeNull();
+  });
+  it('the engine line that says the guest took its rate gives that rate; any other line gives nothing', () => {
+    expect(
+      parseDwmLatch(
+        'hz: DwmGetCompositionTimingInfo gave the guest 240 Hz: DwmFlush keeps that pace (a display rate put in later does not change it)',
+      ),
+    ).toBe(240);
+    expect(
+      parseDwmLatch('fle: DwmGetCompositionTimingInfo gave the guest 240 Hz: DwmFlush keeps that pace'),
+    ).toBeNull();
+    expect(
+      parseDwmLatch("hz: the page's refresh rate 240 Hz is put in: DwmFlush follows it from the next call"),
+    ).toBeNull();
+    expect(parseDwmLatch('fle: SS_DWM_HZ="x" is not a number of hertz in 24..1000: ignored, 60 Hz')).toBeNull();
+    expect(
+      parseDwmLatch('hz: DwmGetCompositionTimingInfo gave the guest 2000 Hz: DwmFlush keeps that pace'),
+    ).toBeNull();
   });
 });
 

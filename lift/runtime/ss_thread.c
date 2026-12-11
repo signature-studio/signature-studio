@@ -1765,12 +1765,22 @@ static void preempt_arm(void)
 
 /* Issue #1402: the rate the page measured for requestAnimationFrame, put in at an idle (ss_g3_hz, lift/harness/sigengine_idle.c). 0 = none put: the environment's rate stands. */
 static uint32_t display_hz_put;
+static uint32_t dwm_latched_hz;
 
 int ss_display_hz_put(uint32_t hz)
 {
     if (hz < 24u || hz > 1000u) return 0;
     display_hz_put = hz;
+    fprintf(stderr, "hz: the page's refresh rate %u Hz is put in%s\n", (unsigned)hz,
+            dwm_latched_hz ? ": the guest took its rate, so DwmFlush keeps that pace" : ": DwmFlush follows it from the next call");
     return 1;
+}
+
+void ss_thread_latch_dwm_hz(uint32_t hz)
+{
+    if (dwm_latched_hz || hz < 24u || hz > 1000u) return;
+    dwm_latched_hz = hz;
+    fprintf(stderr, "hz: DwmGetCompositionTimingInfo gave the guest %u Hz: DwmFlush keeps that pace (a display rate put in later does not change it)\n", (unsigned)hz);
 }
 
 /* Issue #1402: the number of DwmFlush calls so far (the page reads it at each idle; ss_g3_dwm_count). */
@@ -1807,16 +1817,19 @@ uint32_t ss_display_hz(void)
             else fprintf(stderr, "fle: SS_DWM_HZ=\"%s\" is not a number of hertz in 24..1000: ignored, %u Hz\n", e, (unsigned)hz);
         }
     }
+    if (dwm_latched_hz) return dwm_latched_hz;
     return display_hz_put ? display_hz_put : hz;
 }
 
 /* ui1 (decision 0166): the number EnumDisplaySettingsW reports (ss_monitor.c calls this through a weak reference). SS_DISPLAYSETTINGS_FREQUENCY in the environment (24..1000) if set, else the same value as DwmFlush (ss_display_hz), else the compile-time default
- * SS_DISPLAYSETTINGS_FREQUENCY of ss_monitor.h. If both variables are set and differ, a line goes to stderr. */
+ * SS_DISPLAYSETTINGS_FREQUENCY of ss_monitor.h. If both variables are set and differ, a line goes to stderr.
+ * Precedence (Issue #1848): the rate the guest took from DwmGetCompositionTimingInfo, once it has taken one; then the page's put (Issue #1402); then the environment variable above. */
 #define SS_DISPLAYSETTINGS_FREQUENCY 60
 uint32_t ss_display_settings_hz(void)
 {
     static uint32_t hz;
 
+    if (dwm_latched_hz) return dwm_latched_hz;
     if (display_hz_put) return display_hz_put;
     if (!hz) {
         const char *e = getenv("SS_DISPLAYSETTINGS_FREQUENCY");

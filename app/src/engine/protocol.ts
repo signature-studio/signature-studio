@@ -257,6 +257,8 @@ export type FromWorker =
   | { t: 'interp-stats'; stats: InterpStats | null }
   /** External browser bridge: ShellExecuteW / ShellExecuteA / ShellExecuteExW asked to open a validated http(s):// URL */
   | { t: 'open-url'; url: string }
+  /** Issue #1848: the guest took its refresh rate (DwmGetCompositionTimingInfo) and its DwmFlush pace is fixed to it: later rate puts do not change it */
+  | { t: 'dwm-latched'; hz: number }
   /** #1389: the engine's Copy (SetClipboardData, CF_UNICODETEXT): the text the page writes to the operating system's clipboard */
   | { t: 'clipboard-write'; text: string }
   /** #1389: the engine's Paste asks for the operating system's text (GetClipboardData); the page answers with {cmd: 'clipboard-text'} (the same id) */

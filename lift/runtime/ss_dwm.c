@@ -86,6 +86,7 @@ void ss_imp_DwmGetCompositionTimingInfo(void)
     now = ss_sys_clock_ticks();
     ss_sys_clock_advance_to(now + SS_CLOCK_READ_TICKS);
     hz = ss_display_hz ? ss_display_hz() : SS_DWM_HZ;
+    if (ss_thread_latch_dwm_hz) ss_thread_latch_dwm_hz((uint32_t)hz);
     k = now * hz / qpf;                              /* the last vblank at or before now: ceil(k * qpf / hz) <= now  <=>  k <= now * hz / qpf */
     vb = (k * qpf + (hz - 1u)) / hz;                 /* its tick (the boundary DwmFlush waits for) */
     period = (qpf + hz / 2u) / hz;                   /* the refresh period in ticks, rounded to nearest */

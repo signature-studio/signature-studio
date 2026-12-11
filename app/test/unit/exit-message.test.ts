@@ -128,6 +128,16 @@ describe('engineExitMessage: which line says why', () => {
     expect(engineExitMessage([], null)).toBeNull();
     expect(engineExitMessage(['sigengine: runtime message: '], info)).toBeNull();
   });
+  it('the engine\'s rate lines ("hz: ", Issue #1848) are no reason: a trap after them gives the trap\'s first line, a "fle:" line before them still wins', () => {
+    const trap = { reason: 'trap', code: 1, message: 'RuntimeError: unreachable\n at f' };
+    const latch =
+      'hz: DwmGetCompositionTimingInfo gave the guest 60 Hz: DwmFlush keeps that pace (a display rate put in later does not change it)';
+    const put = "hz: the page's refresh rate 240 Hz is put in: DwmFlush follows it from the next call";
+    expect(engineExitMessage(['x', latch, put], trap)).toBe('RuntimeError: unreachable');
+    expect(engineExitMessage(['fle: CreateFileW: not modelled', latch, put], trap)).toBe(
+      'fle: CreateFileW: not modelled',
+    );
+  });
   it('the import of the thunk and the guest return address of the stop report are added in brackets; the import only when the message does not name the API', () => {
     const rep = [
       'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
