@@ -85,6 +85,9 @@ const PLUGIN_DB_SIMPLE_DIR: &str = "resources/Data/System/Plugin databases/Plugi
 const PLUGIN_DB_DEFAULT_GEN_DIR: &str = "resources/Data/System/Default/Installed plugins/Generators/Fruity";
 const PLUGIN_DB_THUMBNAILS_DIR: &str = "resources/System/Config/Thumbnails";
 const PLUGIN_DB_HOST: &str = "lift/out-plugindb";
+/// The FL Studio event that carries a plugin's descriptor (52 bytes), and the descriptor's plugin kind of a native Fruity plugin.
+const EV_NEW_PLUGIN: u8 = 0xd4;
+const PLUGIN_KIND_NATIVE: u32 = 2;
 const FIXED_SEED_ARGS: &str = "lift/harness/web/seed.args";
 const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
 const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
@@ -829,9 +832,12 @@ fn push_fl_data_event(out: &mut Vec<u8>, ev: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Builds a valid minimal FL Studio `.fst` plugin preset header (`FLhd` + `FLdt`) carrying the UTF-16LE plugin name.
-pub fn build_fruity_fst(name: &str) -> Vec<u8> {
-    let mut data = Vec::with_capacity(96);
+/// Builds a valid minimal FL Studio `.fst` plugin preset (`FLhd` + `FLdt`) carrying the UTF-16LE plugin name and the native plugin
+/// descriptor (`EV_NEW_PLUGIN` 212, 52 bytes). Without the descriptor, loading the preset into a Mixer slot or a channel instantiates nothing.
+/// `u32[2]` is 2 (a native Fruity plugin); `u32[4]` holds the plugin's flags: 0x140 for an effect, 0x51 for a generator (bit 0x10 marks a generator,
+/// as in the presets FL Studio saves).
+pub fn build_fruity_fst(name: &str, category: &str) -> Vec<u8> {
+    let mut data = Vec::with_capacity(160);
     push_fl_data_event(&mut data, 0xc7, b"21.0.0\0");
     data.extend_from_slice(&[0x1c, 0x03]);
     let mut utf16 = Vec::with_capacity((name.len() + 1) * 2);
@@ -840,6 +846,11 @@ pub fn build_fruity_fst(name: &str) -> Vec<u8> {
     }
     utf16.extend_from_slice(&0u16.to_le_bytes());
     push_fl_data_event(&mut data, 0xc9, &utf16);
+    let mut descriptor = [0u8; 52];
+    descriptor[8..12].copy_from_slice(&PLUGIN_KIND_NATIVE.to_le_bytes());
+    let flags: u32 = if category == "Generators" { 0x51 } else { 0x140 };
+    descriptor[16..20].copy_from_slice(&flags.to_le_bytes());
+    push_fl_data_event(&mut data, EV_NEW_PLUGIN, &descriptor);
     let mut out = Vec::with_capacity(22 + data.len());
     out.extend_from_slice(b"FLhd");
     out.extend_from_slice(&6u32.to_le_bytes());
@@ -943,55 +954,83 @@ fn scan_config_thumbnails(
     Ok(map)
 }
 
-/// Indexes categorized `.fst`/`.nfo`/`.png` presets from `Plugin database (simple)` in the extracted host tree.
-fn scan_simple_plugin_db(host_dir: &str) -> Result<BTreeMap<(String, String), SimplePreset>, String> {
-    let mut map = BTreeMap::new();
-    let simple_root = Path::new(host_dir).join(PLUGIN_DB_SIMPLE_DIR);
-    if !simple_root.is_dir() {
-        return Ok(map);
+/// Stages a file of the installer's resources (`rel`, relative to the extraction root) for the host tree: the file of `host_dir`, or else the
+/// file of `host_extra_dir` (CI extracts `ci/resources-prefixes.txt` there), copied under PLUGIN_DB_HOST so that the seed pack reads it from
+/// `host_dir`. Returns the path relative to `host_dir`, or `None` when neither tree has the file.
+fn host_resource(rel: &str, host_dir: &str, host_extra_dir: &str) -> Result<Option<String>, String> {
+    if Path::new(host_dir).join(rel).is_file() {
+        return Ok(Some(rel.to_string()));
     }
-    for category in ["Effects", "Generators"] {
-        let cat_dir = simple_root.join(category);
-        if !cat_dir.is_dir() {
+    let src = Path::new(host_extra_dir).join(rel);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let dst_rel = format!("{PLUGIN_DB_HOST}/{rel}");
+    let dst = Path::new(host_dir).join(&dst_rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(Some(dst_rel))
+}
+
+/// Indexes categorized `.fst`/`.nfo`/`.png` presets from `Plugin database (simple)`, in `host_dir` or else in `host_extra_dir` (the host tree
+/// first). The presets are staged for the host tree (host_resource), so their paths are relative to `host_dir`.
+fn scan_simple_plugin_db(
+    host_dir: &str,
+    host_extra_dir: &str,
+) -> Result<BTreeMap<(String, String), SimplePreset>, String> {
+    let mut map = BTreeMap::new();
+    for base in [host_dir, host_extra_dir] {
+        let simple_root = Path::new(base).join(PLUGIN_DB_SIMPLE_DIR);
+        if !simple_root.is_dir() {
             continue;
         }
-        let mut subdirs: Vec<String> = fs::read_dir(&cat_dir)
-            .map_err(|e| format!("{}: {e}", cat_dir.display()))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        subdirs.sort();
-        for sub in subdirs {
-            let sub_path = cat_dir.join(&sub);
-            let mut files: Vec<String> = fs::read_dir(&sub_path)
-                .map_err(|e| format!("{}: {e}", sub_path.display()))?
+        for category in ["Effects", "Generators"] {
+            let cat_dir = simple_root.join(category);
+            if !cat_dir.is_dir() {
+                continue;
+            }
+            let mut subdirs: Vec<String> = fs::read_dir(&cat_dir)
+                .map_err(|e| format!("{}: {e}", cat_dir.display()))?
                 .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
+                .filter(|e| e.path().is_dir())
                 .filter_map(|e| e.file_name().into_string().ok())
                 .collect();
-            files.sort();
-            for fname in files {
-                let Some(stem) = fname.strip_suffix(".fst") else {
-                    continue;
-                };
-                let rel_base = format!("{PLUGIN_DB_SIMPLE_DIR}/{category}/{sub}/{stem}");
-                let fst_host = format!("{rel_base}.fst");
-                let nfo_host = Path::new(host_dir)
-                    .join(format!("{rel_base}.nfo"))
-                    .is_file()
-                    .then(|| format!("{rel_base}.nfo"));
-                let png_host = Path::new(host_dir)
-                    .join(format!("{rel_base}.png"))
-                    .is_file()
-                    .then(|| format!("{rel_base}.png"));
-                map.entry((category.to_string(), stem.to_string()))
-                    .or_insert(SimplePreset {
-                        subcategory: sub.clone(),
-                        fst_host,
-                        nfo_host,
-                        png_host,
-                    });
+            subdirs.sort();
+            for sub in subdirs {
+                let sub_path = cat_dir.join(&sub);
+                let mut files: Vec<String> = fs::read_dir(&sub_path)
+                    .map_err(|e| format!("{}: {e}", sub_path.display()))?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                files.sort();
+                for fname in files {
+                    let Some(stem) = fname.strip_suffix(".fst") else {
+                        continue;
+                    };
+                    let key = (category.to_string(), stem.to_string());
+                    if map.contains_key(&key) {
+                        continue;
+                    }
+                    let rel_base = format!("{PLUGIN_DB_SIMPLE_DIR}/{category}/{sub}/{stem}");
+                    let Some(fst_host) = host_resource(&format!("{rel_base}.fst"), host_dir, host_extra_dir)? else {
+                        continue;
+                    };
+                    let nfo_host = host_resource(&format!("{rel_base}.nfo"), host_dir, host_extra_dir)?;
+                    let png_host = host_resource(&format!("{rel_base}.png"), host_dir, host_extra_dir)?;
+                    map.insert(
+                        key,
+                        SimplePreset {
+                            subcategory: sub.clone(),
+                            fst_host,
+                            nfo_host,
+                            png_host,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1133,12 +1172,12 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     };
 
     for (rel_guest, host) in PLUGIN_DB_NODE_NFO {
-        if Path::new(&format!("{HOST_DIR}/{host}")).is_file() {
-            push_row(rel_guest, host)?;
+        if let Some(host_rel) = host_resource(host, HOST_DIR, HOST_EXTRA_DIR)? {
+            push_row(rel_guest, &host_rel)?;
         }
     }
 
-    let simple = scan_simple_plugin_db(HOST_DIR)?;
+    let simple = scan_simple_plugin_db(HOST_DIR, HOST_EXTRA_DIR)?;
     let thumbnails = scan_config_thumbnails(HOST_DIR, HOST_EXTRA_DIR)?;
     let entries = collect_plugin_db_entries(dlls)?;
     let mut subcat_nfos = BTreeSet::new();
@@ -1172,26 +1211,33 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             .unwrap_or(entry.default_subcategory);
 
         // Determine the best real `.fst` file for this plugin.
+        let def_gen = if simple_match.is_none() && entry.category == "Generators" {
+            host_resource(
+                &format!("{PLUGIN_DB_DEFAULT_GEN_DIR}/{}.fst", entry.name),
+                HOST_DIR,
+                HOST_EXTRA_DIR,
+            )?
+        } else {
+            None
+        };
         let fst_host_rel = if let Some(s) = simple_match {
             s.fst_host.clone()
+        } else if let Some(def_gen) = def_gen {
+            def_gen
         } else {
-            let def_gen = format!("{PLUGIN_DB_DEFAULT_GEN_DIR}/{}.fst", entry.name);
-            if entry.category == "Generators" && Path::new(&format!("{HOST_DIR}/{def_gen}")).is_file() {
-                def_gen
-            } else {
-                let gen_fst = format!("{PLUGIN_DB_HOST}/fst/{}/{}.fst", entry.category, entry.name);
-                let full_fst = format!("{HOST_DIR}/{gen_fst}");
-                if let Some(parent) = Path::new(&full_fst).parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-                let fst_name = if entry.format == "VST3" {
-                    "Fruity Wrapper"
-                } else {
-                    entry.name.as_str()
-                };
-                fs::write(&full_fst, build_fruity_fst(fst_name)).map_err(|e| format!("{full_fst}: {e}"))?;
-                gen_fst
+            let gen_fst = format!("{PLUGIN_DB_HOST}/fst/{}/{}.fst", entry.category, entry.name);
+            let full_fst = format!("{HOST_DIR}/{gen_fst}");
+            if let Some(parent) = Path::new(&full_fst).parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
+            let fst_name = if entry.format == "VST3" {
+                "Fruity Wrapper"
+            } else {
+                entry.name.as_str()
+            };
+            fs::write(&full_fst, build_fruity_fst(fst_name, &entry.category))
+                .map_err(|e| format!("{full_fst}: {e}"))?;
+            gen_fst
         };
 
         // 1) Favorites tree (`Plugin database\{Effects,Generators}\{Subcategory}\<Name>.{fst,nfo,png}`)
@@ -1250,8 +1296,8 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     // Subcategory folder metadata `.nfo` files from `Plugin database (simple)` (when present).
     for (category, subcat) in subcat_nfos {
         let host_nfo = format!("{PLUGIN_DB_SIMPLE_DIR}/{category}/{subcat}.nfo");
-        if Path::new(&format!("{HOST_DIR}/{host_nfo}")).is_file() {
-            push_row(&format!("{category}\\{subcat}.nfo"), &host_nfo)?;
+        if let Some(host_rel) = host_resource(&host_nfo, HOST_DIR, HOST_EXTRA_DIR)? {
+            push_row(&format!("{category}\\{subcat}.nfo"), &host_rel)?;
         }
     }
 
@@ -2512,7 +2558,7 @@ mod tests {
 
     #[test]
     fn build_fruity_fst_produces_valid_flhd_fldt_header() {
-        let bytes = build_fruity_fst("Fruity Center");
+        let bytes = build_fruity_fst("Fruity Center", "Effects");
         assert_eq!(&bytes[..4], b"FLhd");
         assert_eq!(&bytes[4..8], &6u32.to_le_bytes());
         assert_eq!(&bytes[8..10], &0x0030u16.to_le_bytes());
@@ -2525,6 +2571,101 @@ mod tests {
             needle.extend_from_slice(&u.to_le_bytes());
         }
         assert!(bytes[22..].windows(needle.len()).any(|w| w == needle.as_slice()));
+    }
+
+    /// Issue #1847: the preset carries the native plugin descriptor (EV_NEW_PLUGIN 212, 52 bytes) after its name; without it, loading the preset into
+    /// a Mixer slot or a channel instantiates nothing. u32[2] is 2 (native Fruity); u32[4] is the flags of an effect (0x140) or a generator (0x51).
+    #[test]
+    fn build_fruity_fst_carries_the_native_plugin_descriptor_after_the_name() {
+        for (category, flags) in [("Effects", 0x140u32), ("Generators", 0x51u32)] {
+            let bytes = build_fruity_fst("Fruity Center", category);
+            let name_at = bytes.iter().position(|&b| b == 0xc9).expect("the EV_PLUGIN_NAME event");
+            let at = bytes
+                .windows(2)
+                .position(|w| w == [0xd4, 0x34])
+                .expect("an EV_NEW_PLUGIN event of 52 bytes");
+            assert!(name_at < at, "{category}: the descriptor follows the name");
+            assert_eq!(bytes.len(), at + 2 + 52, "{category}: the descriptor is the last event");
+            let d = &bytes[at + 2..];
+            assert_eq!(&d[8..12], &2u32.to_le_bytes(), "{category}: a native Fruity plugin");
+            assert_eq!(&d[16..20], &flags.to_le_bytes(), "{category}: the plugin's flags");
+        }
+    }
+
+    /// Issue #1847: `Plugin database (simple)` of the resources extraction (`host_extra_dir`, CI) is indexed and its presets are staged under the host
+    /// tree, so that the seed pack reads them; the host tree's own file is used when it has one.
+    #[test]
+    fn scan_simple_plugin_db_stages_the_presets_of_the_resources_extraction() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-simple-db");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let extra = format!("{root}/host-extra");
+        let rel_dir = format!("{PLUGIN_DB_SIMPLE_DIR}/Effects/Delay reverb");
+        let extra_dir = Path::new(&extra).join(&rel_dir);
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(extra_dir.join("Fruity Convolver.fst"), b"extra-fst").unwrap();
+        fs::write(extra_dir.join("Fruity Convolver.nfo"), b"extra-nfo").unwrap();
+        fs::write(extra_dir.join("Fruity Convolver.png"), b"extra-png").unwrap();
+        fs::create_dir_all(Path::new(&host)).unwrap();
+        let simple = scan_simple_plugin_db(&host, &extra).unwrap();
+        let key = ("Effects".to_string(), "Fruity Convolver".to_string());
+        let p = simple.get(&key).expect("a preset of the extraction is indexed");
+        assert_eq!(p.subcategory, "Delay reverb");
+        let staged = format!("{PLUGIN_DB_HOST}/{rel_dir}/Fruity Convolver");
+        assert_eq!(p.fst_host, format!("{staged}.fst"));
+        assert_eq!(fs::read(format!("{host}/{}", p.fst_host)).unwrap(), b"extra-fst");
+        assert_eq!(p.nfo_host.as_deref(), Some(format!("{staged}.nfo").as_str()));
+        assert_eq!(
+            fs::read(format!("{host}/{}", p.nfo_host.as_deref().unwrap())).unwrap(),
+            b"extra-nfo"
+        );
+        assert_eq!(p.png_host.as_deref(), Some(format!("{staged}.png").as_str()));
+
+        let host_dir = Path::new(&host).join(&rel_dir);
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::write(host_dir.join("Fruity Convolver.fst"), b"host-fst").unwrap();
+        let simple = scan_simple_plugin_db(&host, &extra).unwrap();
+        let p = simple.get(&key).unwrap();
+        assert_eq!(p.fst_host, format!("{rel_dir}/Fruity Convolver.fst"));
+        assert_eq!(fs::read(format!("{host}/{}", p.fst_host)).unwrap(), b"host-fst");
+    }
+
+    /// Issue #1847: `host_resource` uses the host tree's file when it has one (nothing is copied); otherwise it copies the extraction's file under
+    /// PLUGIN_DB_HOST and returns that path relative to the host tree; when neither tree has the file, it returns None.
+    #[test]
+    fn host_resource_prefers_the_host_tree_and_stages_the_extraction_otherwise() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-host-resource");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let extra = format!("{root}/host-extra");
+        let both = format!("{PLUGIN_DB_SIMPLE_DIR}/Generators/Synths/Fruity Both.nfo");
+        let extra_only = format!("{PLUGIN_DB_SIMPLE_DIR}/Generators/Synths/Fruity Extra.nfo");
+        let missing = format!("{PLUGIN_DB_SIMPLE_DIR}/Generators/Synths/Fruity Missing.nfo");
+        let put = |base: &str, rel: &str, bytes: &[u8]| {
+            let path = Path::new(base).join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        put(&host, &both, b"host-nfo");
+        put(&extra, &both, b"extra-nfo");
+        put(&extra, &extra_only, b"extra-only");
+
+        assert_eq!(
+            host_resource(&both, &host, &extra).unwrap().as_deref(),
+            Some(both.as_str())
+        );
+        assert_eq!(fs::read(Path::new(&host).join(&both)).unwrap(), b"host-nfo");
+        assert!(!Path::new(&host).join(format!("{PLUGIN_DB_HOST}/{both}")).exists());
+
+        let staged = format!("{PLUGIN_DB_HOST}/{extra_only}");
+        assert_eq!(
+            host_resource(&extra_only, &host, &extra).unwrap().as_deref(),
+            Some(staged.as_str())
+        );
+        assert_eq!(fs::read(Path::new(&host).join(&staged)).unwrap(), b"extra-only");
+
+        assert_eq!(host_resource(&missing, &host, &extra).unwrap(), None);
+        assert!(!Path::new(&host).join(format!("{PLUGIN_DB_HOST}/{missing}")).exists());
     }
 
     #[test]
