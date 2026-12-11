@@ -16,6 +16,7 @@
 /* weak: a link without ss_win.c (the unit tests of this file) has no window-API trace (ss_win.c) */
 int ss_win_api_trace_on(void) __attribute__((weak));
 #include "ss_com.h"
+#include "ss_callback.h"
 #include "ss_thread.h"
 #include "ss_realmod.h"
 #include "ss_sys.h"
@@ -24,6 +25,41 @@ static void ss_proc_check_thread(const char *api)
 {
     (void)api;
 }
+
+/* UCRT _initialize_onexit_table: a fresh table consists of three null guest
+ * pointers. Initializing an already allocated table does not discard callbacks. */
+void ss_imp_ucrt_initialize_onexit_table(void)
+{
+    uint64_t table = R[1];
+    if (table == 0) {
+        R[0] = UINT32_MAX;
+        return;
+    }
+    if (ss_ld(table, 8) == ss_ld(table + 16, 8)) {
+        ss_st(table, 8, 0);
+        ss_st(table + 8, 8, 0);
+        ss_st(table + 16, 8, 0);
+    }
+    R[0] = 0;
+}
+
+/* UCRT _initterm/_initterm_e walk a half-open range of x64 function pointers.
+ * Only the int-returning form stops and propagates a nonzero result. */
+static uint32_t run_crt_initializers(int checked)
+{
+    uint64_t first = R[1], end = R[2];
+    for (; first < end; first += 8) {
+        uint64_t callback = ss_ld(first, 8);
+        if (callback != 0) {
+            uint32_t result = ss_call_guest(callback, 0, 0, 0, 0);
+            if (checked && result != 0) return result;
+        }
+    }
+    return 0;
+}
+
+void ss_imp_ucrt_initterm(void) { (void)run_crt_initializers(0); }
+void ss_imp_ucrt_initterm_e(void) { R[0] = run_crt_initializers(1); }
 
 /* MSDN GetCurrentProcess: the pseudo handle is "currently (HANDLE)-1". */
 void ss_imp_GetCurrentProcess(void)

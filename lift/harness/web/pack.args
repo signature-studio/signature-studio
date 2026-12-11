@@ -308,3 +308,125 @@ lift/out-app/host/resources/System/Languages/vi.svg=seed/resources/System/Langua
 lift/out-app/host/resources/System/Languages/zh.moe=seed/resources/System/Languages/zh.moe
 --lazy-file
 lift/out-app/host/resources/System/Languages/zh.svg=seed/resources/System/Languages/zh.svg
+--lazy-file
+lift/out-app/host/resources/Shared/Python/python312._pth=seed/resources/Shared/Python/python312._pth
+--lazy-file
+lift/out-app/host/resources/Shared/Python/python312.zip=seed/resources/Shared/Python/python312.zip
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/__init__.pyc=seed/resources/System/Tools/Chord progression/Chords/__init__.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/analyse.pyc=seed/resources/System/Tools/Chord progression/Chords/analyse.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/cpt_config.pyc=seed/resources/System/Tools/Chord progression/Chords/cpt_config.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/data.pyc=seed/resources/System/Tools/Chord progression/Chords/data.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/helpers.pyc=seed/resources/System/Tools/Chord progression/Chords/helpers.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/pool.pyc=seed/resources/System/Tools/Chord progression/Chords/pool.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/presets.cpt=seed/resources/System/Tools/Chord progression/Chords/presets.cpt
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/rhythm.pyc=seed/resources/System/Tools/Chord progression/Chords/rhythm.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/rhythm_presets.cpt=seed/resources/System/Tools/Chord progression/Chords/rhythm_presets.cpt
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Chords/static_data.pyc=seed/resources/System/Tools/Chord progression/Chords/static_data.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/__init__.pyc=seed/resources/System/Tools/Chord progression/Notes/__init__.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/arpeggiate.pyc=seed/resources/System/Tools/Chord progression/Notes/arpeggiate.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/audio.pyc=seed/resources/System/Tools/Chord progression/Notes/audio.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/bass_line.pyc=seed/resources/System/Tools/Chord progression/Notes/bass_line.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/chopper.pyc=seed/resources/System/Tools/Chord progression/Notes/chopper.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/chord_writer.pyc=seed/resources/System/Tools/Chord progression/Notes/chord_writer.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Afrobeats presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Afrobeats presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Amapiano presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Amapiano presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Boom bap orig presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Boom bap orig presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Boom bap presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Boom bap presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/D&B presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/D&B presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Drill presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Drill presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Dubstep presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Dubstep presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Lo-fi orig presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Lo-fi orig presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Lo-fi presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Lo-fi presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Phonk presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Phonk presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Reggaeton presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Reggaeton presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Trance presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Trance presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/content/Trap presets.lstj=seed/resources/System/Tools/Chord progression/Notes/content/Trap presets.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/drum_patterns.pyc=seed/resources/System/Tools/Chord progression/Notes/drum_patterns.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/drum_setup.pyc=seed/resources/System/Tools/Chord progression/Notes/drum_setup.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/drums.pyc=seed/resources/System/Tools/Chord progression/Notes/drums.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/genres.lstj=seed/resources/System/Tools/Chord progression/Notes/genres.lstj
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/harmonic_setup.pyc=seed/resources/System/Tools/Chord progression/Notes/harmonic_setup.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/humanise.pyc=seed/resources/System/Tools/Chord progression/Notes/humanise.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/melody.pyc=seed/resources/System/Tools/Chord progression/Notes/melody.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/melody_patterns.pyc=seed/resources/System/Tools/Chord progression/Notes/melody_patterns.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/pattern_presets test.cpt=seed/resources/System/Tools/Chord progression/Notes/pattern_presets test.cpt
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/pattern_presets.cpt=seed/resources/System/Tools/Chord progression/Notes/pattern_presets.cpt
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/patterns.pyc=seed/resources/System/Tools/Chord progression/Notes/patterns.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/Notes/seq.pyc=seed/resources/System/Tools/Chord progression/Notes/seq.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/States/__init__.pyc=seed/resources/System/Tools/Chord progression/States/__init__.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/States/markov.pyc=seed/resources/System/Tools/Chord progression/States/markov.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/States/sequencer.pyc=seed/resources/System/Tools/Chord progression/States/sequencer.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/asset_io.pyc=seed/resources/System/Tools/Chord progression/asset_io.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/consonance/__init__.pyc=seed/resources/System/Tools/Chord progression/consonance/__init__.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/consonance/consonance.pyc=seed/resources/System/Tools/Chord progression/consonance/consonance.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/constants.pyc=seed/resources/System/Tools/Chord progression/constants.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/constants_rack.pyc=seed/resources/System/Tools/Chord progression/constants_rack.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/control.pyc=seed/resources/System/Tools/Chord progression/control.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/control_rack.pyc=seed/resources/System/Tools/Chord progression/control_rack.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/cpt.pyscript=seed/resources/System/Tools/Chord progression/cpt.pyscript
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/flcpt_proxy.pyc=seed/resources/System/Tools/Chord progression/flcpt_proxy.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/rack.pyc=seed/resources/System/Tools/Chord progression/rack.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/stack.pyscript=seed/resources/System/Tools/Chord progression/stack.pyscript
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/toolbox/__init__.pyc=seed/resources/System/Tools/Chord progression/toolbox/__init__.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/toolbox/toolbox.pyc=seed/resources/System/Tools/Chord progression/toolbox/toolbox.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/util.pyc=seed/resources/System/Tools/Chord progression/util.pyc
+--lazy-file
+lift/out-app/host/resources/System/Tools/Chord progression/util_rack.pyc=seed/resources/System/Tools/Chord progression/util_rack.pyc
