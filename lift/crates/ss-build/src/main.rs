@@ -1643,10 +1643,17 @@ fn endpoint() -> Result<(), String> {
         .map_err(|e| format!("{path}: {e}"))
 }
 
-fn extract_steps() -> Vec<Step> {
+/// The steps of the extract stage in run order: the VST3 modules of the external installers (`external_modules`, Issue #1838), then those of the
+/// additional groups (`groups`, Issue #1866), then the FL installer's extraction, which reads the modules from plugins::EXTERNAL_MODULES_DIR.
+fn extract_steps(external_modules: bool, groups: &[&str]) -> Vec<Step> {
     let host = format!("{OUT_APP_DIR}/host");
     let installer = format!("{OUT_APP_DIR}/in.exe");
-    vec![
+    let mut steps = Vec::new();
+    if external_modules {
+        steps.push(external_modules_step());
+    }
+    steps.extend(groups.iter().map(|group| extra_modules_step(group)));
+    steps.extend([
         Step::Mkdir(vec![host.clone()]),
         aws_step(&["s3", "cp", INSTALLER, &installer]),
         Step::Run(vec![
@@ -1661,7 +1668,8 @@ fn extract_steps() -> Vec<Step> {
             "--external".into(),
             plugins::EXTERNAL_MODULES_DIR.into(),
         ]),
-    ]
+    ]);
+    steps
 }
 
 /// The VST3 modules of the external installers into plugins::EXTERNAL_MODULES_DIR, which extract_steps reads the external rows' files from. The
@@ -1675,15 +1683,36 @@ fn external_modules_step() -> Step {
     ])
 }
 
+/// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866).
+/// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123).
+const EXTRA_GROUPS: [&str; 1] = ["massive-xl"];
+
+/// The VST3 modules of one group of the additional installers into plugins::EXTERNAL_MODULES_DIR (tools/external-inputs/extract.mjs --extra). The
+/// installers are read from lift/out-app/external-extra/<group> (restored by the workflow).
+fn extra_modules_step(group: &str) -> Step {
+    Step::Run(vec![
+        "node".into(),
+        "tools/external-inputs/extract.mjs".into(),
+        "--extra".into(),
+        group.into(),
+        plugins::EXTERNAL_MODULES_DIR.into(),
+    ])
+}
+
 /// The extraction. A plugin row that names an external module needs its installer (the extract stage runs before `external` in the
 /// harness, so the installers are made ready here, fail-closed), then its module is taken out before the FL installer's extraction.
+/// The modules of the restored additional groups (EXTRA_GROUPS) are taken out too (Issue #1866).
 fn extract() -> Result<(), String> {
     plugins::generate(false)?;
-    if plugins::has_external()? {
+    let external_modules = plugins::has_external()?;
+    if external_modules {
         external()?;
-        run(&external_modules_step())?;
     }
-    for step in &extract_steps() {
+    let groups: Vec<&str> = EXTRA_GROUPS
+        .into_iter()
+        .filter(|group| Path::new(&format!("{OUT_APP_DIR}/external-extra/{group}")).is_dir())
+        .collect();
+    for step in &extract_steps(external_modules, &groups) {
         run(step)?;
     }
     Ok(())
@@ -1723,8 +1752,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extract_json_string_field, extract_steps, keep_lazies, lines, manifest_r2_allowlist,
-        percent_decode, plan, plugins, seed_step, stage_lines, stale_r2_keys, upload_steps, Step,
+        external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
+        manifest_r2_allowlist, percent_decode, plan, plugins, seed_step, stage_lines, stale_r2_keys, upload_steps,
+        Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::fs;
@@ -1822,7 +1852,7 @@ mod tests {
             include_str!("../tests/plan/bundle-no-external.txt")
         );
         assert_eq!(
-            stage_lines("extract", &extract_steps()).join("\n") + "\n",
+            stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS)).join("\n") + "\n",
             include_str!("../tests/plan/extract.txt")
         );
         assert_eq!(
@@ -1867,6 +1897,23 @@ mod tests {
         assert_eq!(
             keep_lazies(&args, false),
             lazy("lift/out-app/xmod/a.wasm=a.wasm").to_vec()
+        );
+    }
+
+    #[test]
+    fn external_extra_modules_step_takes_the_group_into_the_external_folder() {
+        let Step::Run(argv) = extra_modules_step("massive-xl") else {
+            panic!("a node step");
+        };
+        assert_eq!(
+            argv,
+            [
+                "node",
+                "tools/external-inputs/extract.mjs",
+                "--extra",
+                "massive-xl",
+                "lift/out-app/external-vst3"
+            ]
         );
     }
 

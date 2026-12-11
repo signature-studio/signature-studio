@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合)を確かめる。
-// 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra/small の SublabXL のインストーラ
-// (Inno Setup 6.1.0)と MAIM のインストーラ(Inno Setup 6.4.0.1)。無いときは skip する。ただし GITHUB_ACTIONS が true のときは、SublabXL と MAIM のインストーラが無ければ失敗させる(作業者は読み取り専用で復元する)。
+// spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目)を確かめる。
+// 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra/massive-xl の Massive XL のインストーラ
+// (InstallAware の PE。7z の項目に VST3 が在る)。無いときは skip する。ただし Massive XL のインストーラが無いときは、GITHUB_ACTIONS が true なら失敗させる
+// (この受け入れは massive-xl を読み取り専用で復元した作業者だけが走らせる。空振りの合格にしない)。SublabXL と MAIM は spec/external-inno-small.test.mjs で確かめる。
 // 終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
-import { innoPlugins, inventoryRows, matchRows, pluginName } from '../tools/external-inputs/extract.mjs';
+import { extraInstallers, inventoryRows, matchPathRows, matchRows, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
+import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let failed = 0;
@@ -108,43 +111,6 @@ if (fs.existsSync(tsvFile)) {
   console.log('skip inputs/external-plugins.tsv が無い');
 }
 
-const realRows = fs.existsSync(tsvFile) ? inventoryRows(fs.readFileSync(tsvFile, 'utf8'), SUBLAB) : [];
-const sublabFile = path.join(ROOT, 'lift/out-app/external-extra/small', SUBLAB);
-if (!fs.existsSync(sublabFile)) {
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    failed++;
-    console.log(`FAIL ${SUBLAB} が無い（GITHUB_ACTIONS では空振りの合格にしない）`);
-  } else {
-    console.log(`skip ${SUBLAB} が無いので、SublabXL の取り出しを試さない`);
-  }
-} else {
-  const buf = fs.readFileSync(sublabFile);
-  ok('innoVersion は SublabXL のインストーラを 6.1.0 と判定する', innoVersion(buf), '6.1.0');
-  const bins = innoPlugins(buf, realRows);
-  ok('SublabXL の VST3・VST2 は PE で、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['SubLabXL.vst3', true, 68775936, '9ca22d3e0ca3e7ef0c8289bb2df32e2de65a66b13e18f99e5815e3c8eeb32652'],
-    ['SubLabXL.dll', true, 68637184, '3846b60083b7c0239da6bff1abd4a32ee7f19b397d7b4349ced122b000658dc8'],
-  ]);
-}
-
-const MAIM = 'Maim-1.1.1-Windows.exe';
-const maimFile = path.join(ROOT, 'lift/out-app/external-extra/small', MAIM);
-if (!fs.existsSync(maimFile)) {
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    failed++;
-    console.log(`FAIL ${MAIM} が無い（GITHUB_ACTIONS では空振りの合格にしない）`);
-  } else {
-    console.log(`skip ${MAIM} が無いので、MAIM の取り出しを試さない`);
-  }
-} else {
-  const buf = fs.readFileSync(maimFile);
-  ok('innoVersion は MAIM のインストーラを 6.4.0.1 と判定する', innoVersion(buf), '6.4.0.1');
-  const vst3 = innoFiles(buf).find((f) => f.dest.toLowerCase().endsWith('\\contents\\x86_64-win\\maim.vst3'));
-  ok('MAIM の VST3 本体は PE で、TSV の大きさと sha256 のとおりに取り出せる', vst3 && [isPe(vst3.data), vst3.data.length, sha256(vst3.data)], [true, 8948224, 'ccfdb841a4201e77528bbffad1f747d3cbe98f2c5def9e5c49b157d0e22f0592']);
-  const unknown = Buffer.from(buf.toString('latin1').split('Inno Setup Setup Data (6.4.0.1)').join('Inno Setup Setup Data (6.4.0.2)'), 'latin1');
-  ok('innoFiles は未知の版 (6.4.0.2) の setup data を例外で拒否する', threw(() => innoFiles(unknown)), true);
-}
-
 const synthData = Buffer.from('synthetic plugin bytes');
 const synthFiles = [{ dest: '{code:GetVST3_64Dir}\\SubLabXL.vst3', data: synthData }];
 const synthRow = (over) => ({ plugin: 'SublabXL', constant: 'GetVST3_64Dir', base: 'SubLabXL.vst3', bytes: synthData.length, sha256: sha256(synthData), ...over });
@@ -152,5 +118,42 @@ ok('matchRows は行どおりの file なら、その binary を返す', matchRo
 ok('matchRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ sha256: '0'.repeat(64) })], synthFiles)), true);
 ok('matchRows は大きさが違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ bytes: synthData.length + 1 })], synthFiles)), true);
 ok('matchRows は行の file が installer に無ければ例外', threw(() => matchRows([synthRow({ base: 'Other.vst3' })], synthFiles)), true);
+
+const MASSIVE = 'Massive XL 2.0.1 Setup PC.exe';
+const MASSIVE_VST3 = 'data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3';
+const MASSIVE_SHA = '2dd57547fb73f49d432c685387a72ae5619e1155de534579244fbc34ebd71659';
+const pluginText = fs.readFileSync(tsvFile, 'utf8');
+const extraText = fs.readFileSync(path.join(ROOT, 'ci/external-extra.tsv'), 'utf8');
+ok('extraInstallers は ci/external-extra.tsv の massive-xl の installer を、その file 名で返す', extraInstallers(extraText, 'massive-xl'), [MASSIVE]);
+ok('extraInstallers は無い group では空', extraInstallers(extraText, 'no-such-group'), []);
+ok('vst3Rows は Massive XL の VST3 の 1 行だけを、PE の相対パス・大きさ・sha256 で返す(共有コアの DLL の行は除く)', vst3Rows(pluginText, MASSIVE).map((r) => [r.plugin, r.path, r.bytes, r.sha256]), [
+  ['Massive XL', MASSIVE_VST3, 92751856, MASSIVE_SHA],
+]);
+
+const massiveData = Buffer.from('synthetic massive bytes');
+const massiveRow = (over) => ({ plugin: 'Massive XL', path: MASSIVE_VST3, bytes: massiveData.length, sha256: sha256(massiveData), ...over });
+const massiveRead = () => massiveData;
+ok('matchPathRows は行どおりの item なら、その binary を返す', matchPathRows([massiveRow({})], [MASSIVE_VST3], massiveRead).map((b) => [b.base, b.sha256]), [['Massive XL.vst3', sha256(massiveData)]]);
+ok('matchPathRows は item が installer に無ければ例外', threw(() => matchPathRows([massiveRow({})], ['data/other.vst3'], massiveRead)), true);
+ok('matchPathRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ sha256: '0'.repeat(64) })], [MASSIVE_VST3], massiveRead)), true);
+ok('matchPathRows は大きさが違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ bytes: massiveData.length + 1 })], [MASSIVE_VST3], massiveRead)), true);
+
+const massiveDir = path.join(ROOT, 'lift/out-app/external-extra/massive-xl');
+const massiveFile = path.join(massiveDir, MASSIVE);
+if (!fs.existsSync(massiveFile)) {
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    failed++;
+    console.log(`FAIL ${MASSIVE} が無い（GITHUB_ACTIONS では空振りの合格にしない）`);
+  } else {
+    console.log(`skip ${MASSIVE} が無いので、Massive XL の取り出しを試さない`);
+  }
+} else {
+  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
+  ok('Massive XL のインストーラは ci/artifacts.lock の大きさと sha256 のとおり', checkDir([lockEntry(lock, `installers/${MASSIVE}`)], massiveDir).ok, true);
+  const bins = matchPathRows(vst3Rows(pluginText, MASSIVE), sevenZipList(massiveFile).paths, (item) => sevenZipRead(massiveFile, item));
+  ok('Massive XL の VST3 は PE で、TSV の大きさと sha256 のとおりに 7-Zip で取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
+    ['Massive XL.vst3', true, 92751856, MASSIVE_SHA],
+  ]);
+}
 
 process.exitCode = failed ? 1 : 0;
