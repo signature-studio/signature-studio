@@ -1,6 +1,12 @@
 {
   "version": 1,
   "policy": "L-105",
+  "provenance": {
+    "memory": {
+      "status": "暫定固定。p1.rssMb と p1.engineMemoryBytes の上限は、前提 #1818 を含まない PR head の CI 実測 2 回（run 48774465332・48777629373）から固定した。#1818 が main にマージされた後に再固定する（手順は pm-work/perf-gate/memory-baseline.md）。osWorkerCount の上限 4 は Issue #1819 の要件。",
+      "document": "pm-work/perf-gate/memory-baseline.md"
+    }
+  },
   "calibration": {
     "refMs": 14,
     "minScale": 0.85,
@@ -55,6 +61,21 @@
     "bootInterpInsns": {
       "absMax": 500000,
       "unit": "insns"
+    },
+    "engineMemoryBytes": {
+      "baseline": 2057830400,
+      "maxRatio": 1.05,
+      "unit": "B"
+    },
+    "rssMb": {
+      "method": "ルートと全子孫プロセスの VmRSS（KiB を 1024 で割った MiB）の合計のピーク。共有ページはプロセスごとに二重計上されるため、実際の常駐量より大きく出る。baseline は CI 実測 2 回（2762.15・2628.32 MiB）の中央値。上限は baseline × maxRatio（pm-work/perf-gate/memory-baseline.md）。",
+      "baseline": 2695.24,
+      "maxRatio": 1.15,
+      "unit": "MiB"
+    },
+    "osWorkerCount": {
+      "absMax": 4,
+      "unit": "workers"
     }
   },
   "p2": {
