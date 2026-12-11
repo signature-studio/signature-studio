@@ -189,8 +189,8 @@ ok "pr-review: llm-review has ZERO GH_APP_/botid/mint-app-token, read-only GitHu
   "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|APP_|botid|mint-app-token") | not), (.jobs["llm-review"].permissions.contents == "read"), (.jobs["llm-review"].permissions["id-token"] == "write"), ((.jobs["llm-review"].permissions | to_entries | map(select(.key != "id-token" and .value == "write")) | length) == 0), (.jobs["llm-review"].env.GH_TOKEN == null), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/main\"") and (contains("trusted-main\" \"origin/$BASE_REF\"") | not) and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs") and contains("refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF") and contains("origin/$BASE_REF...FETCH_HEAD"))] | all' "$PRJ")" true
 ok "pr-review: on.pull_request.branches includes main and agent/issue-* for stacked PR reviews" \
   "$(jq -c '.on.pull_request.branches | sort' "$PRJ")" '["agent/issue-*","main"]'
-ok "pr-review: submit-review runs isolated after llm-review with ZERO checkout, Reviewer App botid, and gates auto-merge" \
-  "$(jq -r '[((.jobs["submit-review"].needs == "llm-review") or ((.jobs["submit-review"].needs // []) | index("llm-review") != null)), (.jobs["submit-review"].permissions.contents == "read"), ([.jobs["submit-review"].steps[] | select((.uses // "") | startswith("actions/checkout@"))] | length == 0), (.jobs["submit-review"] | tostring | contains("secrets.GH_REVIEW_APP_PEM")), (.jobs["submit-review"] | tostring | test("github\\.token|GITHUB_TOKEN") | not), (.jobs["submit-review"] | tostring | contains("botid")), ((.jobs["auto-merge"].needs | index("llm-review") != null) and (.jobs["auto-merge"].needs | index("submit-review") != null))] | all' "$PRJ")" true
+ok "pr-review: submit-review runs isolated after llm-review with ZERO checkout, direct Node.js Reviewer App token minting (zero botid), and gates auto-merge" \
+  "$(jq -r '[((.jobs["submit-review"].needs == "llm-review") or ((.jobs["submit-review"].needs // []) | index("llm-review") != null)), (.jobs["submit-review"].permissions.contents == "read"), ([.jobs["submit-review"].steps[] | select((.uses // "") | startswith("actions/checkout@"))] | length == 0), (.jobs["submit-review"] | tostring | contains("secrets.GH_REVIEW_APP_PEM")), (.jobs["submit-review"] | tostring | test("github\\.token|GITHUB_TOKEN|botid") | not), (.jobs["submit-review"] | tostring | contains("node:crypto") and contains("/app/installations/") and contains("access_tokens") and contains("hosts.yml")), ((.jobs["auto-merge"].needs | index("llm-review") != null) and (.jobs["auto-merge"].needs | index("submit-review") != null))] | all' "$PRJ")" true
 ok "pr-review: llm-review exposes outputs.parsed, uploads review-out before failing on non-APPROVE, and submit-review gates on !cancelled() && parsed == true" \
   "$(jq -r '[(.jobs["llm-review"].outputs.parsed == "${{ steps.parse.outputs.parsed }}"), (.jobs["llm-review"].steps | (map(.id == "parse") | index(true)) as $p | (map((.uses // "") | startswith("actions/upload-artifact@")) | index(true)) as $u | (map((.run // "") | contains("jq -r .verdict") and contains("APPROVE")) | index(true)) as $g | ($p != null and $u != null and $g != null and $p < $u and $u < $g and (.[$p].run | contains("parsed=true") and contains("GITHUB_OUTPUT")))), ((.jobs["submit-review"].if // "") | contains("!cancelled()") and contains("needs.llm-review.outputs.parsed == '\''true'\''"))] | all' "$PRJ")" true
 ok "pr-review: upload-artifact enables overwrite and submit-review pins review to resolved HEAD_SHA via commit_id" \
@@ -327,13 +327,14 @@ ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + 
       (($pr.jobs["auto-merge"].if // "") | (contains("<!-- project-bridge:pr-review:rerun ") | not)),
       ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") == "")] | (length == 1) and all),
       ([$pr.jobs.resolve.steps[] | select(.id == "out") | (.run | contains("dependabot-pr.mjs resolve \"$GITHUB_EVENT_PATH\" --pr-review"))] | (length == 1) and all),
-      ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("--retry 4") and contains("for _a in 1 2 3") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("continue;")] | (length == 1) and all),
+      ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("node:crypto") and contains("for _a in 1 2 3 4 5") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("comments?since=${t0}&per_page=100") and contains("continue;")] | (length == 1) and all),
       ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 2) and all)
     ] | all
   ' "$AJ" "$PRJ" "$T/act-setup-opencode.json")
   [ "$jq_ok" = "true" ] && [ -x "$rsr" ] && bash -n "$rsr" \
     && ! grep -vE '^[[:space:]]*#' "$rsr" | grep -qE 'github\.token|GITHUB_TOKEN' \
-    && grep -qF -- '--retry 4' "$top/tools/harness-v2/mint-app-token.sh" \
+    && grep -qF 'mint-app-token.mjs' "$top/tools/harness-v2/mint-app-token.sh" \
+    && ! grep -qF 'botid' "$top/tools/harness-v2/mint-app-token.sh" \
     && ! grep -qF 'halt-rerun-crash' "$top/tools/harness-v2/run-auto-merge.sh" \
     && grep -qF 'post_comment_idempotent' "$rsr" \
     && grep -qF 'post_comment_idempotent' "$top/tools/harness-v2/report-worker-attempt.sh" \
@@ -442,7 +443,7 @@ ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_
       ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL")] | all)
     )
   ' "$AJ" "$PRJ" "$PMJ")" true
-ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \
+ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or direct App access_tokens minting" \
   "$(jq -s -r '
     [ .[] as $doc |
       (
@@ -453,7 +454,7 @@ ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh,
       select(
         (((.jenv + (.step.env // {})) | tostring) | test("github\\.token|GITHUB_TOKEN")) or
         ((.step.run // "") | test("github\\.token|GITHUB_TOKEN")) or
-        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh|botid")) | not)
+        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh|/app/installations/.*access_tokens")) | not)
       ) | .name
     ] | length' \
     "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
@@ -1186,8 +1187,9 @@ ok "Wave 22 (L-119): edge-triggered kill-switch resume governance + N1-A/N2-B/N2
     ! grep -qF "'hold-merge'" "$rop" &&
     ! grep -qF 'isStuckArmedConflict' "$rop" &&
     grep -qF 'openBaseRefs' "$rop" &&
-    grep -qF 'for attempt in 1 2 3; do' "$mat" &&
-    grep -qF 'sleep $((attempt * 2))' "$mat" &&
+    grep -qF 'node "$script_dir/mint-app-token.mjs"' "$mat" &&
+    ! grep -qF 'botid' "$mat" &&
+    grep -qF 'DEFAULT_RETRY_DELAYS_MS = [2000, 4000, 8000, 12000]' "$top/tools/harness-v2/mint-app-token.mjs" &&
     grep -qF 'isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback })' "$stjs" &&
     ! grep -qE 'KILL_SWITCH_KV\??\.(put|delete)' "$pbts" &&
     grep -qE $'^L-119\t2026-12-07\t' "$top/pm-work/ledger/instructions.tsv" &&
@@ -1386,6 +1388,46 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
     grep -qF 'is_nonempty_file(&cache_oz) && is_nonempty_file(&cache_report)' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
     grep -qF '.n.tsv' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
     grep -qF 'no n-*.tsv reports found' "$top/lift/crates/ss-build/src/main.rs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 27a: zero botid downloads (direct node:crypto App token minting), buffered gh_api_retry + REST/?since= comments, select-targets 5x retry, and oc-bridge checks-pending settle + >1000/>2100-comment cliff elimination" "$(
+  mat_sh="$top/tools/harness-v2/mint-app-token.sh"
+  mat_js="$top/tools/harness-v2/mint-app-token.mjs"
+  rwa="$top/tools/harness-v2/report-worker-attempt.sh"
+  rsr="$top/tools/harness-v2/run-select-and-route.sh"
+  stjs="$top/tools/select-targets.mjs"
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  if ! grep -rqE 'botid|pycabbage/botid' "$WF" "$top/tools/harness-v2" &&
+    bash -n "$mat_sh" && bash -n "$rwa" && bash -n "$rsr" &&
+    grep -qF "from 'node:crypto'" "$mat_js" &&
+    grep -qF 'createPrivateKey' "$mat_js" &&
+    grep -qF 'DEFAULT_RETRY_DELAYS_MS = [2000, 4000, 8000, 12000]' "$mat_js" &&
+    grep -qF 'cred-helper.sh' "$mat_js" &&
+    grep -qF "'tools/harness-v2/mint-app-token.mjs'" "$top/tools/harness-v2/auto-merge-gate.mjs" &&
+    ! grep -qE 'gh_api_retry[^|]*\|[[:space:]]*jq' "$rwa" "$rsr" &&
+    ! grep -qF 'gh issue comment' "$rwa" "$rsr" &&
+    grep -qF 'gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body"' "$rwa" &&
+    grep -qF 'gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body"' "$rsr" &&
+    grep -qF 'comments?since=${since_ts}&per_page=100' "$rwa" &&
+    grep -qF 'comments?since=${since_ts}&per_page=100' "$rsr" &&
+    grep -qF 'delays=(2 4 8 12)' "$rwa" &&
+    grep -qF 'delays=(2 4 8 12)' "$rsr" &&
+    grep -qF 'export function execGhWithRetry(' "$stjs" &&
+    grep -qF 'export function isTransientGhError(' "$stjs" &&
+    grep -qF 'export function computeTriggerSinceIso(' "$stjs" &&
+    grep -qF 'CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000]' "$pbts" &&
+    grep -qF 'fetchCheckSuiteRunsSettled' "$pbts" &&
+    grep -qF 'fetchIssueRestCommentsSince' "$pbts" &&
+    grep -qF 'needsCommentPagination' "$pbts" &&
+    grep -qF 'tailVerified' "$pbts" &&
+    grep -qF 'pmDecomposedVerified' "$pbts" &&
+    grep -qF 'mint-app-token.mjs' "$top/AGENTS.md" &&
+    grep -qF 'Wave 27a' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'mint-app-token.mjs' "$top/pm-work/AGENTS.md"; then
     echo true
   else
     echo false

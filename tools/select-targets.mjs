@@ -17,10 +17,62 @@ export const BRIDGE_UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-
 export const BRIDGE_CI_FAILURE_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
 
 const maxBuffer = 256 * 1024 * 1024;
-const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'inherit'] });
+export const DEFAULT_GH_RETRY_DELAYS_MS = [2000, 4000, 8000, 12000];
+const TRANSIENT_GH_ERROR_RE =
+  /\b(?:HTTP\s+(?:499|50[0234])|(?:499|500|502|503|504)\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Client Closed Request)|No server is currently available|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|connection reset|connection refused|socket hang up|TLS handshake timeout|i\/o timeout|unexpected EOF|temporary failure|dial tcp|context deadline exceeded|EOF)\b|"status"\s*:\s*"?(?:499|50[0234])"?/i;
+
+const defaultSyncSleep = (ms) => {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+const readErrStream = (v) => (Buffer.isBuffer(v) ? v.toString('utf8') : typeof v === 'string' ? v : '');
+
+export function isTransientGhError(err) {
+  if (!err) return false;
+  const text = [readErrStream(err.stderr), readErrStream(err.stdout), String(err.message ?? ''), String(err.code ?? '')].join('\n');
+  return TRANSIENT_GH_ERROR_RE.test(text);
+}
+
+export function execGhWithRetry(
+  args,
+  {
+    execFn = execFileSync,
+    sleepFn = defaultSyncSleep,
+    retryDelaysMs = DEFAULT_GH_RETRY_DELAYS_MS,
+    logFn = log,
+    stderrWrite = (chunk) => process.stderr.write(chunk),
+  } = {},
+) {
+  const maxAttempts = retryDelaysMs.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return execFn('gh', args, { encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      const stderr = readErrStream(err?.stderr);
+      if (isTransientGhError(err) && attempt < retryDelaysMs.length) {
+        const delayMs = retryDelaysMs[attempt];
+        logFn(`gh ${args[0] ?? ''} transient failure (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms`);
+        sleepFn(delayMs);
+        continue;
+      }
+      if (stderr) stderrWrite(stderr);
+      throw err;
+    }
+  }
+  throw new Error('gh retry loop exhausted unexpectedly');
+}
+
+const gh = (...args) => execGhWithRetry(args);
 const api = (path, jq) => JSON.parse(gh('api', path, ...(jq ? ['--jq', jq] : [])));
 const names = (issue) => new Set((issue.labels ?? []).map((l) => l.name));
 const log = (message) => process.stderr.write(`select: ${message}\n`);
+
+export function computeTriggerSinceIso(createdAt, skewMs = 60_000) {
+  if (typeof createdAt !== 'string' || !createdAt.trim()) return null;
+  const ms = Date.parse(createdAt);
+  if (Number.isNaN(ms)) return null;
+  return new Date(Math.max(0, ms - skewMs)).toISOString();
+}
 
 export function parseTriggerComment(comment) {
   if (!comment || comment.user?.type !== 'Bot' || comment.user?.login !== BRIDGE_BOT_LOGIN) {
@@ -81,10 +133,14 @@ export function reason(issue, { openBlockers, subIssues, openAgentPrs = 0, super
 }
 
 function readEventContext() {
-  if (!process.env.GITHUB_EVENT_PATH) return { triggerCommentId: null, sendback: false };
+  if (!process.env.GITHUB_EVENT_PATH) return { triggerCommentId: null, triggerSinceIso: null, sendback: false };
   const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   const trig = parseTriggerComment(ev?.comment);
-  return { triggerCommentId: typeof ev?.comment?.id === 'number' ? ev.comment.id : null, sendback: trig.sendback };
+  return {
+    triggerCommentId: typeof ev?.comment?.id === 'number' ? ev.comment.id : null,
+    triggerSinceIso: computeTriggerSinceIso(ev?.comment?.created_at),
+    sendback: trig.sendback,
+  };
 }
 
 function state(repo, n, ctx = {}) {
@@ -95,8 +151,11 @@ function state(repo, n, ctx = {}) {
   }
   const blocked = api(`repos/${repo}/issues/${n}/dependencies/blocked_by?per_page=100`, '[.[] | {number, state}]');
   const subs = api(`repos/${repo}/issues/${n}/sub_issues?per_page=100`, '[.[] | {number}]');
+  const commentsPath = ctx.triggerSinceIso
+    ? `repos/${repo}/issues/${n}/comments?since=${encodeURIComponent(ctx.triggerSinceIso)}&per_page=100`
+    : `repos/${repo}/issues/${n}/comments?per_page=100`;
   const comments = ctx.triggerCommentId
-    ? JSON.parse(gh('api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments?per_page=100`)).flat()
+    ? JSON.parse(gh('api', '--paginate', '--slurp', commentsPath)).flat()
     : [];
   const superseded = isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback });
   let openAgentPrs = 0;
@@ -126,7 +185,11 @@ export function candidates(eventName, event) {
 function select(repo) {
   const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   const { numbers, sendback } = candidates(process.env.GITHUB_EVENT_NAME, event);
-  const ctx = { triggerCommentId: typeof event?.comment?.id === 'number' ? event.comment.id : null, sendback };
+  const ctx = {
+    triggerCommentId: typeof event?.comment?.id === 'number' ? event.comment.id : null,
+    triggerSinceIso: computeTriggerSinceIso(event?.comment?.created_at),
+    sendback,
+  };
   const targets = [];
   const labels = new Set();
   const issueLabels = {};

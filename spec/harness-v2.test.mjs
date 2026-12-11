@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
@@ -148,8 +149,22 @@ import {
   BRIDGE_MERGE_CONFLICT_MARKER,
   BRIDGE_RUN_MARKER,
   BRIDGE_SENDBACK_MARKER,
+  DEFAULT_GH_RETRY_DELAYS_MS,
+  computeTriggerSinceIso,
+  execGhWithRetry,
+  isTransientGhError,
   isTriggerSuperseded,
 } from '../tools/select-targets.mjs';
+import {
+  DEFAULT_API_BASE,
+  DEFAULT_RETRY_DELAYS_MS,
+  TRANSIENT_HTTP_STATUSES,
+  fetchJsonWithRetry,
+  mintAppTokenToDir,
+  mintInstallationAuth,
+  signAppJwt,
+  writeAuthFiles,
+} from '../tools/harness-v2/mint-app-token.mjs';
 import {
   collectQueuePrNumbersUpToHead,
   evaluateMergeGroupTrust,
@@ -7271,8 +7286,10 @@ test('report-worker-attempt.sh: handles flat single-artifact, multi-artifact sub
       const lines = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
       return lines.map((line) => {
         const args = JSON.parse(line);
-        const bodyIdx = args.indexOf('--body');
-        return { issue: args[2], repo: args[args.indexOf('--repo') + 1], body: bodyIdx >= 0 ? args[bodyIdx + 1] : '' };
+        const pathArg = args.find((a) => /^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/.test(a)) ?? '';
+        const m = /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/.exec(pathArg);
+        const bodyArg = args.find((a) => typeof a === 'string' && a.startsWith('body=')) ?? '';
+        return { issue: m ? m[2] : '', repo: m ? m[1] : '', body: bodyArg ? bodyArg.slice('body='.length) : '' };
       });
     };
 
@@ -7662,40 +7679,45 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   try {
     const binDir = path.join(tmp, 'bin'), ghLog = path.join(tmp, 'gh.jsonl'), failFlag = path.join(tmp, 'fail1');
     fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, 'gh'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments')))process.stdout.write(process.env.MOCK_COMMENTS_JSON||'[]');else if(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');else if(a[0]==='api'&&a.some(x=>x.includes('/check-runs'))){if(process.env.MOCK_CHECK_RUNS_FAIL)process.exit(1);process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');}else if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write(process.env.MOCK_REVIEWS_JSON||'[]');else if(a[0]==='issue'&&a[1]==='comment'&&process.env.FAIL1&&!fs.existsSync(process.env.FAIL1)){fs.writeFileSync(process.env.FAIL1,'1');process.exit(1);}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    const isCommentPost = (a) => a[0] === 'api' && a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST' && a.some((x) => /\/issues\/\d+\/comments$/.test(x));
+    const postBody = (a) => (a.find((x) => typeof x === 'string' && x.startsWith('body=')) ?? '').slice('body='.length);
+    fs.writeFileSync(path.join(binDir, 'gh'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');const isPost=a[0]==='api'&&a.includes('-X')&&a[a.indexOf('-X')+1]==='POST';if(a[0]==='api'&&!isPost&&a.some(x=>x.includes('/comments')))process.stdout.write(process.env.MOCK_COMMENTS_JSON||'[]');else if(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');else if(a[0]==='api'&&a.some(x=>x.includes('/check-runs'))){if(process.env.MOCK_CHECK_RUNS_FAIL)process.exit(1);process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');}else if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write(process.env.MOCK_REVIEWS_JSON||'[]');else if(isPost&&a.some(x=>x.includes('/comments'))&&process.env.FAIL1&&!fs.existsSync(process.env.FAIL1)){fs.writeFileSync(process.env.FAIL1,'1');process.exit(1);}\n`, { mode: 0o755 });
 
     const repEnv = { PATH: `${binDir}:${process.env.PATH}`, GH_LOG_FILE: ghLog, FAIL1: failFlag, RUNNER_TEMP: path.join(tmp, 'rt1'), GH_REPO: 'signature-studio/signature-studio', RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/999', SELECT_RES: 'failure', EVENT_ISSUE: '1640', WORKER_RES: 'skipped', PR_RES: 'skipped', REVIEW_RES: 'skipped', MOCK_COMMENTS_JSON: JSON.stringify([{ user: bridgeUser, body: '<!-- project-bridge:run -->' }, { user: workerUser, body: '<!-- harness-v2:status:in-progress --> Worker started (attempt 2, tier slow).' }]) };
     fs.mkdirSync(repEnv.RUNNER_TEMP, { recursive: true });
     assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: repEnv, encoding: 'utf8' }).status, 0);
-    const posted = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment');
+    const posted = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter(isCommentPost);
     assert.equal(posted.length, 2);
-    assert.match(posted[1][posted[1].indexOf('--body') + 1], /^<!-- harness-v2:attempt:failed tier=slow stage=infra -->/);
+    assert.match(postBody(posted[1]), /^<!-- harness-v2:attempt:failed tier=slow stage=infra -->/);
 
-    // Idempotent retry: if attempt 1 landed on GitHub (lost HTTP response), retry checks comments for RUN_URL and does NOT double-post
+    // Idempotent retry: if attempt 1 landed on GitHub (lost HTTP response), retry checks comments with ?since= for RUN_URL and does NOT double-post
     const lostFlag = path.join(tmp, 'lost1');
     fs.writeFileSync(ghLog, '');
-    fs.writeFileSync(path.join(binDir, 'gh-lost'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments'))){const c=fs.existsSync(process.env.LOST1)?[{user:{type:'Bot',login:'oc-worker-for-signature-studio[bot]'},body:'<!-- harness-v2:attempt:failed tier=primary stage=infra --> Run: '+process.env.RUN_URL}]:[];process.stdout.write(JSON.stringify(c));}else if(a[0]==='issue'&&a[1]==='comment'){fs.writeFileSync(process.env.LOST1,'1');process.exit(1);}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, 'gh-lost'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');const isPost=a[0]==='api'&&a.includes('-X')&&a[a.indexOf('-X')+1]==='POST';if(a[0]==='api'&&!isPost&&a.some(x=>x.includes('/comments'))){const c=fs.existsSync(process.env.LOST1)?[{user:{type:'Bot',login:'oc-worker-for-signature-studio[bot]'},body:'<!-- harness-v2:attempt:failed tier=primary stage=infra --> Run: '+process.env.RUN_URL}]:[];process.stdout.write(JSON.stringify(c));}else if(isPost&&a.some(x=>x.includes('/comments'))){fs.writeFileSync(process.env.LOST1,'1');process.exit(1);}\n`, { mode: 0o755 });
     fs.renameSync(path.join(binDir, 'gh'), path.join(binDir, 'gh-orig'));
     fs.renameSync(path.join(binDir, 'gh-lost'), path.join(binDir, 'gh'));
     assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, LOST1: lostFlag, SELECT_RES: 'success', CLAIMED: '[1640]', ROUTES_JSON: '{"1640":{"tier":"primary"}}', WORKER_RES: 'failure' }, encoding: 'utf8' }).status, 0);
-    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 1, 'idempotent retry must not double-post after lost HTTP response');
+    const lostLog = fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(lostLog.filter(isCommentPost).length, 1, 'idempotent retry must not double-post after lost HTTP response');
+    assert.ok(lostLog.some((a) => a[0] === 'api' && !a.includes('-X') && a.some((x) => x.includes('/comments?since='))), 'idempotent retry dedupe GET must pass ?since=');
     fs.renameSync(path.join(binDir, 'gh-orig'), path.join(binDir, 'gh'));
 
     // Read failure on idempotent retry MUST fail closed without blindly re-POSTing (never double-posts when GET /comments fails)
     fs.writeFileSync(ghLog, '');
-    fs.writeFileSync(path.join(binDir, 'gh-readfail'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments')))process.exit(1);else if(a[0]==='issue'&&a[1]==='comment')process.exit(1);\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, 'gh-readfail'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments')))process.exit(1);\n`, { mode: 0o755 });
     fs.renameSync(path.join(binDir, 'gh'), path.join(binDir, 'gh-orig2'));
     fs.renameSync(path.join(binDir, 'gh-readfail'), path.join(binDir, 'gh'));
     assert.notEqual(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, SELECT_RES: 'success', CLAIMED: '[1640]', ROUTES_JSON: '{"1640":{"tier":"primary"}}', WORKER_RES: 'failure' }, encoding: 'utf8' }).status, 0);
-    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 1, 'read failure on retry must NOT blindly re-POST');
+    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter(isCommentPost).length, 1, 'read failure on retry must NOT blindly re-POST');
     fs.renameSync(path.join(binDir, 'gh-orig2'), path.join(binDir, 'gh'));
     const ro = path.join(tmp, 'ro'), evP = path.join(tmp, 'ev'), rbD = path.join(tmp, 'rb');
     fs.mkdirSync(rbD, { recursive: true }); fs.writeFileSync(ghLog, '');
     fs.writeFileSync(evP, JSON.stringify({ issue: { number: 1640 }, comment: { id: 500, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' } }));
-    fs.writeFileSync(path.join(rbD, 'gh'), `#!${process.execPath}\nconst f=require('node:fs'),a=process.argv.slice(2);f.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]=='api')process.stdout.write(a.some(x=>x.includes('/comments'))?process.env.MC:a.some(x=>/blocked_by|sub_issues/.test(x))?'[]':'{"number":1640,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}');\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(rbD, 'gh'), `#!${process.execPath}\nconst f=require('node:fs'),a=process.argv.slice(2);f.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');const isPost=a[0]==='api'&&a.includes('-X')&&a[a.indexOf('-X')+1]==='POST';if(a[0]=='api'&&!isPost)process.stdout.write(a.some(x=>x.includes('/comments'))?process.env.MC:a.some(x=>/blocked_by|sub_issues/.test(x))?'[]':'{"number":1640,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}');\n`, { mode: 0o755 });
     const mc = [...Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => ({ id: i + 1, user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> f` })), { id: 9, user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> s` }, { id: 500, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' }];
     assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], { cwd: repo, env: { ...repEnv, PATH: `${rbD}:${process.env.PATH}`, GITHUB_OUTPUT: ro, GITHUB_EVENT_NAME: 'issue_comment', GITHUB_EVENT_PATH: evP, OPENCODE_MODEL: 'console-t/p', OPENCODE_MODEL_SLOW: 'console-t/s', MC: JSON.stringify(mc) } }).status, 0);
-    const o = fs.readFileSync(ro, 'utf8'), b = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse).filter((a) => a[0] === 'issue').map((a) => a[a.indexOf('--body') + 1]);
+    const o = fs.readFileSync(ro, 'utf8'), b = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse).filter(isCommentPost).map(postBody);
     assert.ok(/^claimed=\[1640\]$/m.test(o) && !o.includes('halted=') && b.length === 2 && b[0].startsWith(DECOMPOSE_REQUEST_MARKER) && b[1].startsWith(STATUS_IN_PROGRESS_MARKER) && /tier primary/.test(b[1]));
 
     const ghOut = path.join(tmp, 'gh-out.txt'), rtPrep = path.join(tmp, 'rt-prep'); fs.mkdirSync(rtPrep, { recursive: true });
@@ -10183,7 +10205,8 @@ test('Wave 17: report-worker-attempt.sh uses extract-judge-diag (filtering spam,
     });
     assert.equal(res.status, 0, res.stderr);
     const args = JSON.parse(fs.readFileSync(logFile, 'utf8').trim());
-    const body = args[args.indexOf('--body') + 1];
+    const bodyArg = args.find((a) => typeof a === 'string' && a.startsWith('body=')) ?? '';
+    const body = bodyArg.slice('body='.length);
     assert.match(body, /\[err\] fle: ExitProcess\(0\) in Autogun/);
     assert.match(body, /run: Autogun .*processed false/);
     assert.equal(body.includes('TPUtilWindow'), false);
@@ -10896,49 +10919,35 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
     true,
   );
 
-  // 7. N1-A (mint-app-token.sh): 3x retry with 2s/4s backoff around botid issue & env, cleans up config.json on both success and failure
+  // 7. N1-A (mint-app-token.sh): delegates to direct Node.js mint-app-token.mjs (zero external binary download), exports GH_CONFIG_DIR & GIT_CONFIG_GLOBAL, and cleans up temp dir via EXIT trap on both success and failure
   const tmpMint = fs.mkdtempSync(path.join(repo, '.tmp-mint-retry-'));
   try {
-    const fakeHome = path.join(tmpMint, 'home');
     const fakeBin = path.join(tmpMint, 'bin');
     const runnerTemp = path.join(tmpMint, 'rt');
-    const botidDir = path.join(runnerTemp, 'botid-bin');
-    fs.mkdirSync(fakeHome, { recursive: true });
     fs.mkdirSync(fakeBin, { recursive: true });
-    fs.mkdirSync(botidDir, { recursive: true });
+    fs.mkdirSync(runnerTemp, { recursive: true });
     fs.writeFileSync(
-      path.join(fakeBin, 'sleep'),
-      '#!/usr/bin/env bash\necho "$1" >> "$TEST_SLEEP_LOG"\n',
-      { mode: 0o755 },
-    );
-    fs.writeFileSync(
-      path.join(botidDir, 'botid'),
+      path.join(fakeBin, 'node'),
       [
         '#!/usr/bin/env bash',
-        'if [ "$1" = "issue" ]; then',
-        '  n=$(($(cat "$TEST_COUNT_FILE" 2>/dev/null || echo 0) + 1))',
-        '  echo "$n" > "$TEST_COUNT_FILE"',
-        '  [ "$n" -ge "$TEST_SUCCEED_ON" ] || exit 1',
-        '  exit 0',
-        'fi',
-        'if [ "$1" = "env" ]; then',
-        '  printf \'{"GIT_CONFIG_GLOBAL":"%s/gitcfg","GH_CONFIG_DIR":"%s/ghcfg"}\\n\' "$RUNNER_TEMP" "$RUNNER_TEMP"',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        'set -euo pipefail',
+        'script=$1; dir=$2',
+        '[[ "$script" == */mint-app-token.mjs ]] || exit 9',
+        '[ "$TEST_FAIL_MINT" = "0" ] || exit 1',
+        'mkdir -p "$dir/gh" "$dir/git"',
+        'printf "github.com:\\n  oauth_token: ghs_fake\\n" > "$dir/gh/hosts.yml"',
+        'printf "[user]\\n\\tname = test[bot]\\n" > "$dir/git/config"',
       ].join('\n'),
       { mode: 0o755 },
     );
-    const runMint = (succeedOn, tag) => {
-      const sleepLog = path.join(tmpMint, `sleep-${tag}.log`);
-      const countFile = path.join(tmpMint, `count-${tag}.txt`);
-      const res = spawnSync(
+    const runMintSh = (failMint) =>
+      spawnSync(
         'bash',
         [
           '-euo',
           'pipefail',
           '-c',
-          '. "$1"; printf "%s|%s\\n" "$GIT_CONFIG_GLOBAL" "$GH_CONFIG_DIR"',
+          '. "$1"; printf "%s|%s|%s\\n" "$GIT_CONFIG_GLOBAL" "$GH_CONFIG_DIR" "$_MINT_APP_TOKEN_DIR"',
           '_',
           path.join(repo, 'tools/harness-v2/mint-app-token.sh'),
         ],
@@ -10946,33 +10955,26 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
           encoding: 'utf8',
           env: {
             ...process.env,
-            HOME: fakeHome,
             RUNNER_TEMP: runnerTemp,
             PATH: `${fakeBin}:${process.env.PATH}`,
             APP_CLIENT_ID: 'Iv1.test',
             APP_PRIVATE_KEY: 'dummy-pem',
             APP_INSTALLATION_ID: '12345',
-            TEST_SLEEP_LOG: sleepLog,
-            TEST_COUNT_FILE: countFile,
-            TEST_SUCCEED_ON: String(succeedOn),
+            TEST_FAIL_MINT: failMint ? '1' : '0',
           },
         },
       );
-      const sleeps = fs.existsSync(sleepLog) ? fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean) : [];
-      const configLeft = fs.existsSync(path.join(fakeHome, '.config/botid/config.json'));
-      return { status: res.status, stdout: res.stdout.trim(), stderr: res.stderr.trim(), sleeps, configLeft };
-    };
 
-    const okOnThird = runMint(3, 'ok3');
-    assert.equal(okOnThird.status, 0, okOnThird.stderr);
-    assert.equal(okOnThird.stdout, `${runnerTemp}/gitcfg|${runnerTemp}/ghcfg`);
-    assert.deepEqual(okOnThird.sleeps, ['2', '4']);
-    assert.equal(okOnThird.configLeft, false);
+    const okRes = runMintSh(false);
+    assert.equal(okRes.status, 0, okRes.stderr);
+    const [gitCfg, ghCfg, tokenDir] = okRes.stdout.trim().split('|');
+    assert.equal(gitCfg, path.join(tokenDir, 'git', 'config'));
+    assert.equal(ghCfg, path.join(tokenDir, 'gh'));
+    assert.equal(fs.existsSync(tokenDir), false, 'EXIT trap must remove minted temp dir after shell exits');
 
-    const failAllThree = runMint(4, 'fail3');
-    assert.equal(failAllThree.status, 1);
-    assert.deepEqual(failAllThree.sleeps, ['2', '4']);
-    assert.equal(failAllThree.configLeft, false);
+    const failRes = runMintSh(true);
+    assert.equal(failRes.status, 1);
+    assert.deepEqual(fs.readdirSync(runnerTemp), [], 'failed mint must leave zero leftover app-token temp dirs');
   } finally {
     fs.rmSync(tmpMint, { recursive: true, force: true });
   }
@@ -14120,4 +14122,365 @@ test('Wave 26a: P1-5 conflictRetries reset on pr-opened & P2-7 closed-issue orph
     [enqueueOrphanRes[0].action, enqueueOrphanRes[0].status, restackExitCode([], enqueueOrphanRes), enqueueOrphanCalls.some((a) => a[0] === 'issue' || (a[0] === 'pr' && a[1] === 'merge'))],
     ['close-orphan', 'orphan-closed', 0, false],
   );
+});
+
+test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient retry, 0700/0600 cred helper), gh_api_retry stdout-corruption regression, select-targets 5x retry + ?since=, and REST post_comment_idempotent', async () => {
+  // 1. Review-gate protection includes mint-app-token.mjs alongside mint-app-token.sh
+  assert.equal(touchesReviewGateFiles([{ filename: 'tools/harness-v2/mint-app-token.mjs' }]), true);
+  assert.equal(DEFAULT_API_BASE, 'https://api.github.com');
+  assert.deepEqual(DEFAULT_RETRY_DELAYS_MS, [2000, 4000, 8000, 12000]);
+  assert.deepEqual([...TRANSIENT_HTTP_STATUSES].sort((a, b) => a - b), [499, 500, 502, 503, 504]);
+
+  // 2. Direct Node.js mint-app-token.mjs with ephemeral RSA keys (PKCS#1 + PKCS#8) & real local HTTP server
+  const { privateKey: pkcs8Key, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const pkcs1Key = crypto.createPrivateKey(pkcs8Key).export({ type: 'pkcs1', format: 'pem' });
+  const verifyJwt = (authHeader, expectedIss) => {
+    assert.match(String(authHeader ?? ''), /^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    const jwt = authHeader.slice('Bearer '.length);
+    const [hB64, pB64, sB64] = jwt.split('.');
+    const header = JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8'));
+    assert.deepEqual(header, { alg: 'RS256', typ: 'JWT' });
+    assert.equal(payload.iss, expectedIss);
+    assert.equal(payload.exp - payload.iat, 600);
+    const okSig = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${hB64}.${pB64}`),
+      publicKey,
+      Buffer.from(sB64, 'base64url'),
+    );
+    assert.equal(okSig, true, 'RS256 JWT signature must verify against public key');
+    return payload;
+  };
+
+  let tokenAttempts = 0;
+  let appAttempts = 0;
+  let userAttempts = 0;
+  let serverMode = 'transient-then-ok';
+  const mintedToken = 'ghs_wave27a_ephemeral_secret_token';
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/app/installations/987654/access_tokens') {
+      tokenAttempts++;
+      verifyJwt(req.headers.authorization, 'Iv23liTestClient');
+      if (serverMode === 'transient-then-ok') {
+        if (tokenAttempts === 1) { res.writeHead(499); res.end('closed'); return; }
+        if (tokenAttempts === 2) { res.writeHead(502); res.end('bad gateway'); return; }
+        if (tokenAttempts === 3) { res.writeHead(503); res.end('unavailable'); return; }
+        if (tokenAttempts === 4) { res.writeHead(504); res.end('timeout'); return; }
+      } else if (serverMode === '401-fail-fast') {
+        res.writeHead(401); res.end('unauthorized'); return;
+      } else if (serverMode === '500-exhaust') {
+        res.writeHead(500); res.end('boom'); return;
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: mintedToken }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/app') {
+      appAttempts++;
+      verifyJwt(req.headers.authorization, 'Iv23liTestClient');
+      if (serverMode === 'transient-then-ok' && appAttempts === 1) {
+        res.writeHead(503); res.end('retry /app'); return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ slug: 'oc-worker-for-signature-studio' }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/users/oc-worker-for-signature-studio%5Bbot%5D') {
+      userAttempts++;
+      assert.equal(req.headers.authorization, `Bearer ${mintedToken}`);
+      if (serverMode === 'transient-then-ok' && userAttempts === 1) {
+        res.writeHead(504); res.end('retry /users'); return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 358648564 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave27a-'));
+  try {
+    await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+    const { port } = server.address();
+    const apiBase = `http://127.0.0.1:${port}`;
+
+    // 2a. PKCS#1 key: survives 4 transient errors (499/502/503/504 -> succeeds on attempt 5) + /app & /users retries, writes 0700/0600 files, zero token in git/config or logs
+    const recordedSleeps = [];
+    const logs = [];
+    const baseDir1 = path.join(tmp, 'mint-pkcs1');
+    const out1 = await mintAppTokenToDir({
+      baseDir: baseDir1,
+      clientId: 'Iv23liTestClient',
+      privateKey: pkcs1Key,
+      installationId: '987654',
+      apiBase,
+      jitterMs: 0,
+      sleepFn: async (ms) => { recordedSleeps.push(ms); },
+      logFn: (m) => logs.push(m),
+    });
+    assert.deepEqual([tokenAttempts, appAttempts, userAttempts], [5, 2, 2]);
+    assert.deepEqual(recordedSleeps, [2000, 4000, 8000, 12000, 2000, 2000]);
+    assert.equal(out1.gitName, 'oc-worker-for-signature-studio[bot]');
+    assert.equal(out1.gitEmail, '358648564+oc-worker-for-signature-studio[bot]@users.noreply.github.com');
+    assert.equal(fs.statSync(baseDir1).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(out1.hostsPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(out1.tokenPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(out1.credHelperPath).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(out1.gitConfigGlobal).mode & 0o777, 0o600);
+    const gitCfgText = fs.readFileSync(out1.gitConfigGlobal, 'utf8');
+    assert.equal(gitCfgText.includes(mintedToken), false, 'token MUST NOT be embedded in git/config');
+    assert.equal(logs.join('\n').includes(mintedToken), false, 'logs MUST NOT leak minted token');
+    assert.equal(logs.join('\n').includes('PRIVATE KEY'), false, 'logs MUST NOT leak private key');
+    const credFilled = execFileSync('git', ['credential', 'fill'], {
+      input: 'protocol=https\nhost=github.com\npath=signature-studio/signature-studio\n\n',
+      encoding: 'utf8',
+      env: { ...process.env, GIT_CONFIG_GLOBAL: out1.gitConfigGlobal },
+    });
+    assert.match(credFilled, /username=x-access-token/);
+    assert.match(credFilled, new RegExp(`password=${mintedToken}`));
+    assert.equal(
+      execFileSync('git', ['config', '--get', 'user.email'], {
+        encoding: 'utf8',
+        env: { ...process.env, GIT_CONFIG_GLOBAL: out1.gitConfigGlobal },
+      }).trim(),
+      '358648564+oc-worker-for-signature-studio[bot]@users.noreply.github.com',
+    );
+    const hostsYaml = fs.readFileSync(out1.hostsPath, 'utf8');
+    assert.match(hostsYaml, new RegExp(`oauth_token: ${mintedToken}`));
+    assert.match(hostsYaml, /user: oc-worker-for-signature-studio\[bot\]/);
+
+    // 2b. PKCS#8 key works cleanly too
+    serverMode = 'ok';
+    tokenAttempts = 0; appAttempts = 0; userAttempts = 0;
+    const authPkcs8 = await mintInstallationAuth({
+      clientId: 'Iv23liTestClient',
+      privateKey: pkcs8Key,
+      installationId: '987654',
+      apiBase,
+      jitterMs: 0,
+      sleepFn: async () => {},
+      logFn: () => {},
+    });
+    assert.deepEqual([tokenAttempts, authPkcs8.token, authPkcs8.gitName], [1, mintedToken, 'oc-worker-for-signature-studio[bot]']);
+
+    // 2c. Non-transient HTTP 401 fails fast in 1 attempt (0 retries); 500 exhausts all 5 attempts; network errors retry 5x
+    serverMode = '401-fail-fast';
+    tokenAttempts = 0;
+    await assert.rejects(
+      () => mintInstallationAuth({ clientId: 'Iv23liTestClient', privateKey: pkcs8Key, installationId: '987654', apiBase, jitterMs: 0, sleepFn: async () => {}, logFn: () => {} }),
+      /HTTP 401/,
+    );
+    assert.equal(tokenAttempts, 1, 'HTTP 401 must fail fast with zero retries');
+
+    serverMode = '500-exhaust';
+    tokenAttempts = 0;
+    const exhaustSleeps = [];
+    await assert.rejects(
+      () => mintInstallationAuth({ clientId: 'Iv23liTestClient', privateKey: pkcs8Key, installationId: '987654', apiBase, jitterMs: 0, sleepFn: async (ms) => { exhaustSleeps.push(ms); }, logFn: () => {} }),
+      /HTTP 500/,
+    );
+    assert.equal(tokenAttempts, 5);
+    assert.deepEqual(exhaustSleeps, [2000, 4000, 8000, 12000]);
+
+    let netAttempts = 0;
+    const netSleeps = [];
+    const netRes = await fetchJsonWithRetry(
+      'https://api.github.com/app',
+      { method: 'GET' },
+      {
+        jitterMs: 0,
+        sleepFn: async (ms) => { netSleeps.push(ms); },
+        logFn: () => {},
+        fetchFn: async () => {
+          netAttempts++;
+          if (netAttempts < 3) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+          return Response.json({ slug: 'ok-app' });
+        },
+      },
+    );
+    assert.deepEqual([netAttempts, netSleeps, netRes.slug], [3, [2000, 4000], 'ok-app']);
+
+    // 3. select-targets.mjs: 5x transient retry on HTTP 503/504/499/network errors, fail-fast on 404, and ?since= helper
+    assert.deepEqual(DEFAULT_GH_RETRY_DELAYS_MS, [2000, 4000, 8000, 12000]);
+    assert.equal(isTransientGhError({ stderr: 'gh: No server is currently available to service your request. (HTTP 503)' }), true);
+    assert.equal(isTransientGhError({ stderr: 'gh: Gateway Timeout (HTTP 504)' }), true);
+    assert.equal(isTransientGhError({ stderr: 'dial tcp: i/o timeout' }), true);
+    assert.equal(isTransientGhError({ stderr: 'read tcp: connection reset by peer' }), true);
+    assert.equal(isTransientGhError({ stderr: 'gh: Not Found (HTTP 404)' }), false);
+    assert.equal(isTransientGhError({ stderr: 'gh: Validation Failed (HTTP 422)' }), false);
+    assert.equal(computeTriggerSinceIso('2026-12-11T10:00:00Z'), '2026-12-11T09:59:00.000Z');
+    assert.equal(computeTriggerSinceIso(null), null);
+
+    let selTries = 0;
+    const selSleeps = [];
+    const selOk = execGhWithRetry(['api', 'repos/signature-studio/signature-studio/issues/1658'], {
+      sleepFn: (ms) => selSleeps.push(ms),
+      logFn: () => {},
+      stderrWrite: () => {},
+      execFn: () => {
+        selTries++;
+        if (selTries < 5) {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: `gh: No server is currently available (HTTP ${selTries === 1 ? 503 : selTries === 2 ? 504 : selTries === 3 ? 499 : 502})`,
+          });
+        }
+        return '{"number":1658}';
+      },
+    });
+    assert.deepEqual([selTries, selSleeps, selOk], [5, [2000, 4000, 8000, 12000], '{"number":1658}']);
+
+    let sel404Tries = 0;
+    assert.throws(
+      () => execGhWithRetry(['api', 'repos/x/y/issues/1'], {
+        sleepFn: () => { throw new Error('must not sleep on 404'); },
+        logFn: () => {},
+        stderrWrite: () => {},
+        execFn: () => {
+          sel404Tries++;
+          throw Object.assign(new Error('Command failed'), { stderr: 'gh: Not Found (HTTP 404)' });
+        },
+      }),
+    );
+    assert.equal(sel404Tries, 1);
+
+    // 4. gh_api_retry stdout-corruption regression test + REST post_comment_idempotent 5x (2/4/8/12s) + ?since= on BOTH report-worker-attempt.sh and run-select-and-route.sh
+    const corruptBin = path.join(tmp, 'corrupt-bin');
+    const sleepLog = path.join(tmp, 'sleeps.log');
+    const ghLog = path.join(tmp, 'gh-corrupt.jsonl');
+    const rtDir = path.join(tmp, 'rt');
+    const getCountFile = path.join(tmp, 'get-count.txt');
+    const postCountFile = path.join(tmp, 'post-count.txt');
+    fs.mkdirSync(corruptBin, { recursive: true });
+    fs.mkdirSync(rtDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptBin, 'sleep'), '#!/usr/bin/env bash\necho "$1" >> "$TEST_SLEEP_LOG"\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(corruptBin, 'gh'),
+      [
+        `#!${process.execPath}`,
+        "const fs = require('node:fs');",
+        'const a = process.argv.slice(2);',
+        "fs.appendFileSync(process.env.GH_LOG_FILE, JSON.stringify(a) + '\\n');",
+        "const isPost = a[0] === 'api' && a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';",
+        "if (a[0] === 'api' && !isPost && a.some((x) => x.includes('/comments'))) {",
+        "  const isDedupe = a.some((x) => x.includes('?since='));",
+        '  if (!isDedupe) {',
+        "    const n = Number(fs.existsSync(process.env.GET_COUNT_FILE) ? fs.readFileSync(process.env.GET_COUNT_FILE, 'utf8') : '0') + 1;",
+        "    fs.writeFileSync(process.env.GET_COUNT_FILE, String(n));",
+        '    if (n === 1) {',
+        '      // Simulate GitHub HTTP 503 writing JSON error object to stdout before exiting non-zero (#1744 incident)',
+        '      process.stdout.write(\'{"message":"No server is currently available to service your request.","status":"503"}\\n\');',
+        '      process.exit(1);',
+        '    }',
+        "    process.stdout.write(process.env.MOCK_COMMENTS_JSON || '[]');",
+        '    process.exit(0);',
+        '  }',
+        "  process.stdout.write('[]');",
+        '  process.exit(0);',
+        '}',
+        "if (isPost && a.some((x) => x.includes('/comments'))) {",
+        "  const p = Number(fs.existsSync(process.env.POST_COUNT_FILE) ? fs.readFileSync(process.env.POST_COUNT_FILE, 'utf8') : '0') + 1;",
+        "  fs.writeFileSync(process.env.POST_COUNT_FILE, String(p));",
+        '  if (p < Number(process.env.POST_SUCCEED_ON || 1)) {',
+        '    process.stdout.write(\'{"message":"504 Gateway Timeout"}\\n\');',
+        '    process.exit(1);',
+        '  }',
+        "  process.stdout.write('{\"id\":12345}\\n');",
+        '  process.exit(0);',
+        '}',
+        "if (a[0] === 'api' && a.some((x) => /blocked_by|sub_issues/.test(x))) { process.stdout.write('[]'); process.exit(0); }",
+        'process.stdout.write(\'{"number":1744,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}\');',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+    const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+    // 4a. report-worker-attempt.sh (report_select_failure): attempt 1 GET prints 503 error JSON to stdout & exits 1; attempt 2 succeeds; POST fails 4x and succeeds on attempt 5 (delays 2,4,8,12)
+    const repCorrupt = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${corruptBin}:${process.env.PATH}`,
+        RUNNER_TEMP: rtDir,
+        GH_REPO: 'signature-studio/signature-studio',
+        RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/48540652511',
+        SELECT_RES: 'failure',
+        EVENT_ISSUE: '1744',
+        WORKER_RES: 'skipped',
+        PR_RES: 'skipped',
+        REVIEW_RES: 'skipped',
+        GH_LOG_FILE: ghLog,
+        TEST_SLEEP_LOG: sleepLog,
+        GET_COUNT_FILE: getCountFile,
+        POST_COUNT_FILE: postCountFile,
+        POST_SUCCEED_ON: '5',
+        MOCK_COMMENTS_JSON: JSON.stringify([
+          { user: bridgeUser, body: '<!-- project-bridge:run -->' },
+          { user: workerUser, body: '<!-- harness-v2:status:in-progress --> Worker started (attempt 1, tier slow).' },
+        ]),
+      },
+    });
+    assert.equal(repCorrupt.status, 0, `report-worker-attempt.sh must survive 503 stdout error JSON + 4x POST retry: ${repCorrupt.stderr}`);
+    const repSleeps = fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.deepEqual(repSleeps, ['2', '2', '4', '8', '12'], 'expected 1 GET retry (2s) + 4 POST retries (2,4,8,12s)');
+    const repCalls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse);
+    const repDedupeGets = repCalls.filter((c) => c[0] === 'api' && !c.includes('-X') && c.some((x) => x.includes('/issues/1744/comments?since=')));
+    const repPosts = repCalls.filter((c) => c[0] === 'api' && c.includes('-X') && c[c.indexOf('-X') + 1] === 'POST');
+    assert.equal(repDedupeGets.length, 4, '4 retries must each run a ?since= dedupe GET');
+    assert.equal(repPosts.length, 5, 'POST must retry up to 5 attempts via REST gh api -X POST');
+    assert.equal(repCalls.some((c) => c[0] === 'issue' && c[1] === 'comment'), false, 'must NOT invoke flaky GraphQL gh issue comment');
+    assert.match(repPosts[4].find((x) => x.startsWith('body=')) ?? '', /^body=<!-- harness-v2:attempt:failed tier=slow stage=infra -->/);
+
+    // 4b. run-select-and-route.sh: attempt 1 GET comments prints 503 error JSON to stdout & exits 1; attempt 2 succeeds cleanly + select-targets passes ?since= when event.comment.created_at is present
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(sleepLog, '');
+    fs.rmSync(getCountFile, { force: true });
+    fs.rmSync(postCountFile, { force: true });
+    const evPath = path.join(tmp, 'ev-1744.json');
+    const outPath = path.join(tmp, 'gh-out-1744.txt');
+    fs.writeFileSync(
+      evPath,
+      JSON.stringify({
+        issue: { number: 1744 },
+        comment: { id: 900, created_at: '2026-12-11T11:57:45Z', user: bridgeUser, body: '<!-- project-bridge:run:retry -->' },
+      }),
+    );
+    const rsrCorrupt = spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        PATH: `${corruptBin}:${process.env.PATH}`,
+        RUNNER_TEMP: rtDir,
+        GH_REPO: 'signature-studio/signature-studio',
+        RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/48540652512',
+        GITHUB_OUTPUT: outPath,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        GITHUB_EVENT_PATH: evPath,
+        OPENCODE_MODEL: 'console-t/p',
+        OPENCODE_MODEL_SLOW: 'console-t/s',
+        GH_LOG_FILE: ghLog,
+        TEST_SLEEP_LOG: sleepLog,
+        GET_COUNT_FILE: getCountFile,
+        POST_COUNT_FILE: postCountFile,
+        POST_SUCCEED_ON: '2',
+        MOCK_COMMENTS_JSON: JSON.stringify([{ id: 900, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' }]),
+      },
+    });
+    assert.equal(rsrCorrupt.status, 0, `run-select-and-route.sh must survive 503 stdout error JSON: ${rsrCorrupt.stderr}`);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^claimed=\[1744\]$/m);
+    const rsrCalls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(
+      rsrCalls.some((c) => c[0] === 'api' && c.some((x) => x.includes('/issues/1744/comments?since=2026-12-11T11%3A56%3A45.000Z&per_page=100'))),
+      'select-targets.mjs must scope trigger supersession GET with ?since=<created_at-60s>',
+    );
+    assert.equal(rsrCalls.some((c) => c[0] === 'issue' && c[1] === 'comment'), false, 'run-select-and-route.sh must use REST POST instead of gh issue comment');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
