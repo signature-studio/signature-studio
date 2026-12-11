@@ -678,3 +678,4 @@ C:\Windows\Fonts\arialbd.ttf	lift/harness/seeds/os-fonts/LiberationSans-Bold.ttf
 C:\Windows\Fonts\tahomabd.ttf	lift/harness/seeds/os-fonts/DejaVuSans-Bold.ttf	e1d733afbbfce842a1b43dced0c9885a76a4e67290dc7e690c4e9b76ebfc7d23
 C:\Program Files\Image-Line\FL Studio 21\Plugins\Fruity\Effects\Fruity Delay 2\Fruity Delay 2_x64.dll	lift/out-idle1/inputs/install/Plugins/Fruity/Effects/Fruity_Delay_2_x64.dll	c4fed60da5034d5c04019a4992563334aa6eb89e2adc211214aaca520ea928fc
 C:\Program Files\Image-Line\FL Studio 21\System\Tools\Plugin Manager\PluginManager.exe	@lazy-file:resources/System/Tools/Plugin Manager/PluginManager.exe	66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7
+C:\Program Files\Image-Line\FL Studio 21\System\Tools\Control Creator\ControlCreator.exe	@lazy-file:resources/System/Tools/Control Creator/ControlCreator.exe	4199922f4f2608c26f0a31f7ccc2d14528dc676624895ffddeee31de3b4dc884

@@ -1,0 +1,9 @@
+# The Control Creator (Tools item #6, Issue #1853): ControlCreator.exe, a program of its own (x86-64, GUI, Delphi), not a plugin. Its role is 補助, and its folder
+# has no 本体 row, so it has no Plugin database entry. The key ends with .dll: the engine finds a realmod by the rebased file's name without its base, so the key is the
+# name the realmod has. Its VFS row is in lift/harness/seeds/vfs-seed-idle1.tsv (a lazy file of the resources) and its pack line in lift/harness/web/pack.args; the lift
+# reads the host file that the extraction puts at lift/out-plugins/<key>. hook: the three Delphi RTL functions that the installer's hook objects patch (the same
+# three as PluginManager.exe, lift/plugins/plugin-manager/plugin.tsv): found by the installer's constructor calls (lea r8 = each original, lea r9 = its replacement),
+# at 0x1c250 (55 56 53 c6 44), 0x3b9f0 (53 48 83 ec 20), 0x3ba10 (55 48 83 ec 50). omit: - (no setjmp landings). args: --pdata --seh-handler 0x10b20 (the Delphi
+# _DelphiExceptionHandler RVA in ControlCreator.exe .pdata: the most common handler of its unwind entries, with the same first bytes as PluginManager's 0x10530).
+key	guest	role	sha256	size	hook	args	omit
+control-creator.controlcreator.dll	System\Tools\Control Creator\ControlCreator.exe	補助	4199922f4f2608c26f0a31f7ccc2d14528dc676624895ffddeee31de3b4dc884	6556232	rva:0x1c250,0x3b9f0,0x3ba10	--pdata --seh-handler 0x10b20	-

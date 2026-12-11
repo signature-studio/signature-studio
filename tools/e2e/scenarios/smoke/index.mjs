@@ -8,6 +8,7 @@ import playlistDrag from './playlist-drag.mjs';
 import fileOpen from './file-open-demo.mjs';
 import cursorSize from './cursor-size.mjs';
 import pluginManager from './plugin-manager-opens.mjs';
+import controlCreator from './control-creator-opens.mjs';
 import pluginDatabase from './plugin-database-lists-builtins.mjs';
 import pluginDatabaseRows from './plugin-database-rows-drawn.mjs';
 import pageChrome from './page-chrome.mjs';
@@ -29,6 +30,7 @@ export default [
   fileOpen,
   cursorSize,
   pluginManager,
+  controlCreator,
   pluginDatabase,
   pluginDatabaseRows,
   pageChrome,
