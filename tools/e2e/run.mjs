@@ -46,7 +46,7 @@ import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
 import { AREAS, checkMarks, legacyScenario, marksOf } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
-import { resetProject, startProject } from './lib/common.mjs';
+import { resetProject, stageDemoProjects, startProject } from './lib/common.mjs';
 import { readFeatures } from './coverage.mjs';
 
 export { displayRows, rowPasses } from './lib/plan.mjs';
@@ -503,6 +503,8 @@ async function main() {
   const shotsDir = args.shots ? path.resolve(args.shots) : null;
   const logsDir = args['engine-logs'] ? path.resolve(args['engine-logs']) : null;
   if (!fs.existsSync(bundleDir)) throw new Error(`no bundle at ${bundleDir} (ss-build bundle)`);
+  // run-e2e stages the demo projects in its action; the worker's tree (its accept runs this runner) has them only in host-extra/resources. A no-op where they are already staged.
+  stageDemoProjects(repo);
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-e2e-'));
   const wranglerDirs = [path.join(appDir, '.wrangler'), path.join(repo, '.wrangler')];
   const hadWrangler = wranglerDirs.map((d) => fs.existsSync(d));

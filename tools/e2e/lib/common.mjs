@@ -24,6 +24,23 @@ export const LABEL_FY = 0.45;
 
 export const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
 
+/** the demo projects (Data\Demo projects) are read from host/resources (file.mjs dataPath). Where only host-extra/resources has them (the worker's tree, the same extraction), they are copied to host/resources (as run-e2e stages them). The copy is renamed into place only when complete, so an interrupted copy is not taken for a finished one. Returns the copy's path, or null when nothing was copied */
+export function stageDemoProjects(repo) {
+  const src = path.join(repo, 'lift', 'out-app', 'host-extra', 'resources', 'Data', 'Demo projects');
+  const dst = path.join(repo, 'lift', 'out-app', 'host', 'resources', 'Data', 'Demo projects');
+  if (fs.existsSync(dst)) return null;
+  if (!fs.existsSync(src)) {
+    console.error('::warning::stageDemoProjects: host-extra/resources has no demo projects (the demo-open scenarios will fail)');
+    return null;
+  }
+  const tmp = `${dst}.tmp`;
+  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.cpSync(src, tmp, { recursive: true });
+  fs.renameSync(tmp, dst);
+  return dst;
+}
+
 /** the window table of the page as parseDump gives it (the table is asked again while the picture is being shown, as Guest.windows does) */
 export async function windowTable(guest) {
   const t0 = Date.now();
