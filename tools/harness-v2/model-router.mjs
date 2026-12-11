@@ -283,10 +283,11 @@ export function countFailedAttempts(comments = []) {
   return analyzeAttemptHistory(comments).failedAttempts;
 }
 
-function inspectPrReviewVerdicts(prReviews = []) {
+function inspectPrReviewVerdicts(prReviews = [], headSha = '') {
   if (!Array.isArray(prReviews) || prReviews.length === 0) {
     return { hasApproved: false, hasPendingChangesRequested: false };
   }
+  const targetSha = /^[0-9a-f]{40}$/i.test(String(headSha ?? '')) ? String(headSha).toLowerCase() : '';
   const latestByAuthor = new Map();
   for (const r of prReviews) {
     const login = String(r?.user?.login ?? '');
@@ -301,7 +302,10 @@ function inspectPrReviewVerdicts(prReviews = []) {
   for (const r of latestByAuthor.values()) {
     const state = String(r?.state ?? '').toUpperCase();
     if (state === 'CHANGES_REQUESTED') hasPendingChangesRequested = true;
-    else if (state === 'APPROVED') hasApproved = true;
+    else if (state === 'APPROVED') {
+      const commitId = String(r?.commit_id ?? '').toLowerCase();
+      if (!targetSha || commitId === targetSha) hasApproved = true;
+    }
   }
   return { hasApproved, hasPendingChangesRequested };
 }
@@ -319,10 +323,10 @@ export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = 
   return true;
 }
 
-export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], checkRuns = []) {
+export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], checkRuns = [], headSha = '') {
   const history = analyzeAttemptHistory(comments);
   if (!history.mergeConflictCycle) return false;
-  const verdicts = inspectPrReviewVerdicts(prReviews);
+  const verdicts = inspectPrReviewVerdicts(prReviews, headSha);
   if (!verdicts.hasApproved || verdicts.hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
   if (formatFailingCheckRunsSummary(checkRuns)) return false;
@@ -1226,11 +1230,11 @@ function main(argv) {
     return 0;
   }
   if (cmd === 'check-up-to-date-merge-recovery') {
-    const [commentsFile = '', prReviewsFile = '', checkRunsFile = ''] = rest;
+    const [commentsFile = '', prReviewsFile = '', checkRunsFile = '', headSha = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
     const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
-    process.stdout.write(`${isUpToDateMergeConflictRecovery(comments, prReviews, checkRuns)}\n`);
+    process.stdout.write(`${isUpToDateMergeConflictRecovery(comments, prReviews, checkRuns, headSha)}\n`);
     return 0;
   }
   if (cmd === 'check-ci-rerun-eligible') {
@@ -1306,7 +1310,7 @@ function main(argv) {
     if (diag) process.stdout.write(`${diag}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-up-to-date-merge-recovery [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR] | extract-judge-diag FILE [MAX_LINES] [MAX_CHARS]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-up-to-date-merge-recovery [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] [HEAD_SHA] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR] | extract-judge-diag FILE [MAX_LINES] [MAX_CHARS]\n');
   return 2;
 }
 

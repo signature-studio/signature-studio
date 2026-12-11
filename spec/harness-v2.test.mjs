@@ -14537,8 +14537,9 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
     const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
     const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
     const reviewBot = { type: 'Bot', login: REVIEW_BOT_LOGIN };
-    const ocPmApproved = { id: 10, user: reviewBot, state: 'APPROVED', body: 'looks good', submitted_at: '2026-12-11T03:00:00Z' };
-    const ocPmChanges = { id: 11, user: reviewBot, state: 'CHANGES_REQUESTED', body: 'fix regression', submitted_at: '2026-12-11T03:05:00Z' };
+    const ocPmApproved = { id: 10, user: reviewBot, state: 'APPROVED', commit_id: prSha, body: 'looks good', submitted_at: '2026-12-11T03:00:00Z' };
+    const ocPmApprovedStaleSha = { id: 10, user: reviewBot, state: 'APPROVED', commit_id: '0'.repeat(40), body: 'old sha ok', submitted_at: '2026-12-11T02:50:00Z' };
+    const ocPmChanges = { id: 11, user: reviewBot, state: 'CHANGES_REQUESTED', commit_id: prSha, body: 'fix regression', submitted_at: '2026-12-11T03:05:00Z' };
     const greenRuns = [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }];
     const escalatedComments = [
       { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened` },
@@ -14582,15 +14583,16 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
       { user: bridgeUser, body: RETRY_MARKER },
     ];
     const thirdDequeueComments = [...escalatedComments, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }];
-    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], greenRuns), true);
-    assert.equal(isUpToDateMergeConflictRecovery(retryAfterFailComments, [ocPmApproved], greenRuns), true, 'must stay true across attempt:failed -> run:retry');
-    assert.equal(isUpToDateMergeConflictRecovery(thirdDequeueComments, [ocPmApproved], greenRuns), true, 'must stay true across conflictRetries >= 2');
-    assert.equal(isUpToDateMergeConflictRecovery([...retryAfterFailComments, { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR` }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns), false, 'attempt:pr-opened must clear mergeConflictCycle');
-    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: SENDBACK_MARKER }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns), false, 'sendback must clear mergeConflictCycle');
-    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: LLM_SENDBACK_MARKER }], [ocPmApproved], greenRuns), false, 'llm-sendback must clear mergeConflictCycle');
-    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [], greenRuns), false, 'unapproved PR must not qualify');
-    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmChanges], greenRuns), false, 'CHANGES_REQUESTED must not qualify');
-    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], [{ id: 2, name: CHECK_TIER0, status: 'completed', conclusion: 'failure' }]), false, 'failing PR head check must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], greenRuns, prSha), true);
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApprovedStaleSha], greenRuns, prSha), false, 'stale-SHA APPROVED must not satisfy head-scoped approval');
+    assert.equal(isUpToDateMergeConflictRecovery(retryAfterFailComments, [ocPmApproved], greenRuns, prSha), true, 'must stay true across attempt:failed -> run:retry');
+    assert.equal(isUpToDateMergeConflictRecovery(thirdDequeueComments, [ocPmApproved], greenRuns, prSha), true, 'must stay true across conflictRetries >= 2');
+    assert.equal(isUpToDateMergeConflictRecovery([...retryAfterFailComments, { user: workerUser, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR` }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'attempt:pr-opened must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: SENDBACK_MARKER }, { user: bridgeUser, body: RETRY_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery([...escalatedComments, { user: bridgeUser, body: LLM_SENDBACK_MARKER }], [ocPmApproved], greenRuns, prSha), false, 'llm-sendback must clear mergeConflictCycle');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [], greenRuns, prSha), false, 'unapproved PR must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmChanges], greenRuns, prSha), false, 'CHANGES_REQUESTED must not qualify');
+    assert.equal(isUpToDateMergeConflictRecovery(escalatedComments, [ocPmApproved], [{ id: 2, name: CHECK_TIER0, status: 'completed', conclusion: 'failure' }], prSha), false, 'failing PR head check must not qualify');
 
     // Case 1: PR is ALREADY up to date with origin/main + APPROVED + no failing PR head checks + escalated merge-conflict
     // -> MUST set clean_merge=false, allow_unchanged_pr_diff=true, and write clear recovery context into .handoff.md
@@ -14637,18 +14639,23 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
     assert.match(retryAfterFail.handoff, /gh run list --event merge_group/);
     assert.match(retryAfterFail.handoff, /CI-rerun note:.*leave a clean working tree and exit `0`/);
 
-    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED OR unapproved
-    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false
+    // Case 2: PR is ALREADY up to date with origin/main + pending CHANGES_REQUESTED
+    // -> MUST keep clean_merge=false AND allow_unchanged_pr_diff=false (reviewer changes required!)
     const withChanges = runPrep({ reviews: [ocPmChanges], comments: escalatedComments });
     assert.equal(withChanges.outputs.clean_merge, 'false');
     assert.equal(withChanges.outputs.allow_unchanged_pr_diff, 'false');
     assert.match(withChanges.handoff, /fix regression/);
     assert.doesNotMatch(withChanges.handoff, /CI-rerun note:/);
 
+    // Case 2b (oc-pm blocking regression): unapproved (or stale-SHA approved) up-to-date merge-conflict PR (activeMergeConflict, conflictRetries <= 1, no CHANGES_REQUESTED)
+    // -> up_to_date_merge_recovery=false falls through cleanly to base check-clean-merge (clean_merge=true, preserving exact base behavior without 0-commit trap)
     const unapproved = runPrep({ reviews: [], comments: escalatedComments });
-    assert.equal(unapproved.outputs.clean_merge, 'false');
+    assert.equal(unapproved.outputs.clean_merge, 'true', 'unapproved up-to-date merge-conflict PR must preserve base check-clean-merge fallthrough');
     assert.equal(unapproved.outputs.allow_unchanged_pr_diff, 'false');
-    assert.doesNotMatch(unapproved.handoff, /CI-rerun note:/);
+    assert.equal(unapproved.handoff, '');
+    const staleShaApproved = runPrep({ reviews: [ocPmApprovedStaleSha], comments: escalatedComments });
+    assert.equal(staleShaApproved.outputs.clean_merge, 'true', 'stale-SHA approved PR must fall through cleanly to base check-clean-merge');
+    assert.equal(staleShaApproved.outputs.allow_unchanged_pr_diff, 'false');
 
     // Case 3 (oc-pm blocking regression): 3rd dequeue / conflictRetries >= 2 on already up-to-date APPROVED PR
     // -> MUST keep clean_merge=false, allow_unchanged_pr_diff=true, AND retain MQ recovery guidance in .handoff.md

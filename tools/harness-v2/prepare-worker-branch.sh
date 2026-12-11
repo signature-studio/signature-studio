@@ -128,10 +128,8 @@ fi
 clean_merge="false"
 up_to_date_merge_recovery="false"
 if [ -n "$remote_ref" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && [ -z "$prior_fail_reason" ] && ! git diff --quiet "$base_sha...HEAD"; then
-  if [ "$branch_up_to_date" -eq 1 ] && [ -n "$pr_num" ]; then
-    if [ "$(node "$script_dir/model-router.mjs" check-up-to-date-merge-recovery "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
-      up_to_date_merge_recovery="true"
-    fi
+  if [ "$branch_up_to_date" -eq 1 ] && [ -n "$pr_num" ] && [ "$(node "$script_dir/model-router.mjs" check-up-to-date-merge-recovery "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json" "$pr_head_sha")" = "true" ]; then
+    up_to_date_merge_recovery="true"
   elif [ "$(node "$script_dir/model-router.mjs" check-clean-merge "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
     clean_merge="true"
   fi
