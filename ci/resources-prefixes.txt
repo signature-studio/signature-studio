@@ -43,3 +43,4 @@ Data\Patches\Packs\Risers\Riser Vocal.wv
 Data\Patches\Packs\Risers\Riser Yoyo.wv
 Data\Patches\Packs\SFX\SFX SubBass Drop.wav
 System\Tools\Plugin Manager\PluginManager.exe
+System\Tools\Control Creator\ControlCreator.exe

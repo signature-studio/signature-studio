@@ -29,4 +29,5 @@ else
   done
 fi
 cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
+cargo test --locked --manifest-path lift/Cargo.toml -p ss-rt-rust
 cargo test --locked --manifest-path lift/crates/ss-interp/Cargo.toml

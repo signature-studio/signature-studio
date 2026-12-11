@@ -42,8 +42,8 @@ const BLUR_ROW = `${BLUR_GUEST}\t${BLUR_GUEST}\t5840b4347a0fdbc0dfe37d2fc372a2d1
 
 const tmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-pd-'));
 let seq = 0;
-// 一時ツリー。plugins: フォルダ名 → plugin.tsv の中身、data: フォルダ名 → data.tsv の中身、extra: host-extra/plugins の下の相対のパス → 中身(null なら host-extra/plugins を作らない)
-function repo({ plugins = {}, data = {}, extra = null } = {}) {
+// 一時ツリー。plugins: フォルダ名 → plugin.tsv の中身、data: フォルダ名 → data.tsv の中身、extra: host-extra/plugins の下の相対パス → 中身(null なら作らない)、extraResources: host-extra/resources の下の相対パス → 中身(null なら作らない)
+function repo({ plugins = {}, data = {}, extra = null, extraResources = null } = {}) {
   const r = path.join(tmp, `r${seq++}`);
   fs.mkdirSync(path.join(r, 'ci'), { recursive: true });
   fs.copyFileSync(path.join(ROOT, 'ci/plugin-builtin-prefixes.txt'), path.join(r, 'ci/plugin-builtin-prefixes.txt'));
@@ -56,6 +56,14 @@ function repo({ plugins = {}, data = {}, extra = null } = {}) {
     fs.mkdirSync(path.join(r, 'lift/out-app/host-extra/plugins'), { recursive: true });
     for (const [rel, body] of Object.entries(extra)) {
       const p = path.join(r, 'lift/out-app/host-extra/plugins', rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, body);
+    }
+  }
+  if (extraResources) {
+    fs.mkdirSync(path.join(r, 'lift/out-app/host-extra/resources'), { recursive: true });
+    for (const [rel, body] of Object.entries(extraResources)) {
+      const p = path.join(r, 'lift/out-app/host-extra/resources', rel);
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, body);
     }
@@ -161,7 +169,7 @@ try {
   const counts = mod ? mod.placeRows(f3, [{ guest: BLUR_GUEST, sha: digest(BLUR), targets: [BLUR_HOST] }], () => {}) : {};
   ok('Data の複写: 置き先(_ の綴り)に、源と同じ中身を置く', [counts.placed, same(host(f3, BLUR_HOST), BLUR)], [1, true]);
 
-  // (j) .exe の行(Issue #1499: PluginManager.exe): 取り出しの先が無ければ、resources の実物から複写する。源は接頭辞の外でも使う。seed の行は作らない
+  // (j) .exe の行(PluginManager.exe): host-extra/resources が無くても host/resources の実物から lift/out-plugins/<key> へ複写する(接頭辞の外でも使う)
   const EXE_GUEST = 'System\\Tools\\Plugin Manager\\PluginManager.exe';
   const EXE_KEY = 'plugin-manager.pluginmanager.dll';
   const EXE_RES = 'resources/System/Tools/Plugin Manager/PluginManager.exe';
@@ -173,16 +181,131 @@ try {
     return r;
   };
   const je = exeRepo(ALPHA);
-  ok('exe の行: 取り出しの先だけが targets(源は resources の実物。seed の行は無い)',
-    mod ? mod.rowsOf(je).map((r) => [r.guest, r.targets, r.from]) : null, [[EXE_GUEST, [EXE_OUT], 'resources']]);
+  ok('exe の行: targets は lift/out-plugins/<key> と resources/<guest> の 2 つ(from: resources)',
+    mod ? mod.rowsOf(je).map((r) => [r.guest, r.targets, r.from]) : null, [[EXE_GUEST, [EXE_OUT, EXE_RES], 'resources']]);
   const rje = run(je);
-  ok('exe の行: 取り出しの先が無ければ、resources の実物から複写する', [rje.code, rje.out, same(host(je, EXE_OUT), ALPHA)], [0, OUT(1, 0, 0, 0), true]);
+  ok('exe の行: host-extra/resources 不在時は host/resources の実物から lift/out-plugins/<key> へ複写する',
+    [rje.code, rje.out, same(host(je, EXE_OUT), ALPHA), same(host(je, EXE_RES), ALPHA)],
+    [0, OUT(1, 0, 0, 0), true, true]);
   const jt = exeRepo(Buffer.from('tampered\n'));
   const rjt = run(jt);
   ok('exe の行: resources の実物の sha256 が違えば、複写せず mismatch に数えて exit 1', [rjt.code, rjt.out, fs.existsSync(host(jt, EXE_OUT)), /mismatch/.test(rjt.err)], [1, OUT(0, 0, 0, 1), false, true]);
   const jm = exeRepo(null);
   const rjm = run(jm);
   ok('exe の行: resources に実物が無ければ、missing に数えて exit 1', [rjm.code, rjm.out, /missing/.test(rjm.err)], [1, OUT(0, 0, 1, 0), true]);
+
+  // (j2) .exe の行(ControlCreator.exe): host-extra/resources から lift/out-plugins/<key> と host/resources/<guest> の両方へ複写する(既定・--strict 両方)
+  const CC = Buffer.from('control creator exe bytes\n');
+  const CC_GUEST = 'System\\Tools\\Control Creator\\ControlCreator.exe';
+  const CC_REL = 'System/Tools/Control Creator/ControlCreator.exe';
+  const CC_KEY = 'control-creator.controlcreator.dll';
+  const CC_OUT = `lift/out-plugins/${CC_KEY}`;
+  const CC_RES = `resources/${CC_REL}`;
+  const ccTsv = () => `${HEADER}\n${CC_KEY}\t${CC_GUEST}\t補助\t${digest(CC)}\t${CC.length}\tnone\t\t-\n`;
+
+  const j2 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: CC } });
+  const rj2 = run(j2);
+  ok('exe (host-extra/resources): 既定モードで lift/out-plugins と host/resources の両方へ複写する',
+    [rj2.code, rj2.out, same(host(j2, CC_OUT), CC), same(host(j2, CC_RES), CC)],
+    [0, OUT(1, 0, 0, 0), true, true]);
+  const rj2Again = run(j2);
+  ok('exe (host-extra/resources): 両方揃っていれば present 1 / exit 0',
+    [rj2Again.code, rj2Again.out],
+    [0, OUT(0, 1, 0, 0)]);
+
+  // (j3) 既定モードで host/resources が古い・lift/out-plugins が欠落のとき、host-extra/resources から欠落先のみ置き既存は触らない
+  const j3 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: CC } });
+  fs.mkdirSync(path.dirname(host(j3, CC_RES)), { recursive: true });
+  fs.writeFileSync(host(j3, CC_RES), 'keep-stale-res');
+  const rj3 = run(j3);
+  ok('exe (host-extra/resources): 既定モードは欠落先のみ複写し既存不一致は警告して触らない',
+    [rj3.code, rj3.out, same(host(j3, CC_OUT), CC), fs.readFileSync(host(j3, CC_RES), 'utf8'), /warning/.test(rj3.err)],
+    [0, OUT(1, 0, 0, 0), true, 'keep-stale-res', true]);
+
+  // (j4) host-extra/resources の sha256 不一致は既定モードでも fail-closed(host/resources が正しくても隠蔽せず mismatch 1 / exit 1)
+  const j4 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: Buffer.from('tampered-extra\n') } });
+  fs.mkdirSync(path.dirname(host(j4, CC_RES)), { recursive: true });
+  fs.writeFileSync(host(j4, CC_RES), CC);
+  const rj4 = run(j4);
+  ok('exe (host-extra/resources): 源の sha256 不一致なら複写せず mismatch 1 / exit 1',
+    [rj4.code, rj4.out, fs.existsSync(host(j4, CC_OUT)), /mismatch/.test(rj4.err)],
+    [1, OUT(0, 0, 0, 1), false, true]);
+
+  // (j5) --strict: host-extra/resources から両方へ配置し、両方の古いファイルを検証済みソースで上書きする
+  const j5 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: CC } });
+  const rj5 = run(j5, ['--strict']);
+  ok('--strict exe (host-extra/resources): 欠落した両先へ配置して placed 1 / exit 0',
+    [rj5.code, rj5.out, same(host(j5, CC_OUT), CC), same(host(j5, CC_RES), CC)],
+    [0, OUT(1, 0, 0, 0), true, true]);
+  const rj5Present = run(j5, ['--strict']);
+  ok('--strict exe (host-extra/resources): 両先一致なら present 1 / exit 0',
+    [rj5Present.code, rj5Present.out],
+    [0, OUT(0, 1, 0, 0)]);
+
+  const j5Stale = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: CC } });
+  fs.mkdirSync(path.dirname(host(j5Stale, CC_OUT)), { recursive: true });
+  fs.writeFileSync(host(j5Stale, CC_OUT), 'stale-out');
+  fs.mkdirSync(path.dirname(host(j5Stale, CC_RES)), { recursive: true });
+  fs.writeFileSync(host(j5Stale, CC_RES), 'stale-res');
+  const rj5Stale = run(j5Stale, ['--strict']);
+  ok('--strict exe (host-extra/resources): sha256 不一致の両先を検証済みソースで上書きし placed 1 / exit 0',
+    [rj5Stale.code, rj5Stale.out, same(host(j5Stale, CC_OUT), CC), same(host(j5Stale, CC_RES), CC), rj5Stale.err.split('\n').filter((l) => /replaced stale/.test(l)).length],
+    [0, OUT(1, 0, 0, 0), true, true, 2]);
+
+  // (j6) --strict: host-extra/resources が無くても host/resources が検証済みなら stale な lift/out-plugins を修復できる(PluginManager.exe 経路)
+  const j6 = exeRepo(ALPHA);
+  fs.mkdirSync(path.dirname(host(j6, EXE_OUT)), { recursive: true });
+  fs.writeFileSync(host(j6, EXE_OUT), 'stale-pm-out');
+  const rj6 = run(j6, ['--strict']);
+  ok('--strict exe (host/resources): host-extra/resources 不在でも検証済み host/resources で stale 先を上書きして exit 0',
+    [rj6.code, rj6.out, same(host(j6, EXE_OUT), ALPHA), same(host(j6, EXE_RES), ALPHA), /replaced stale/.test(rj6.err)],
+    [0, OUT(1, 0, 0, 0), true, true, true]);
+
+  // (j7) --strict: 源の sha256 不一致または欠落は fail-closed (既存を上書きせず exit 1)
+  const j7Bad = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: Buffer.from('bad-extra\n') } });
+  fs.mkdirSync(path.dirname(host(j7Bad, CC_OUT)), { recursive: true });
+  fs.writeFileSync(host(j7Bad, CC_OUT), 'stale-out');
+  fs.mkdirSync(path.dirname(host(j7Bad, CC_RES)), { recursive: true });
+  fs.writeFileSync(host(j7Bad, CC_RES), 'stale-res');
+  const rj7Bad = run(j7Bad, ['--strict']);
+  ok('--strict exe: host-extra/resources の sha256 不一致なら上書きせず mismatch 1 / exit 1 (fail-closed)',
+    [rj7Bad.code, rj7Bad.out, fs.readFileSync(host(j7Bad, CC_OUT), 'utf8'), fs.readFileSync(host(j7Bad, CC_RES), 'utf8'), /mismatch/.test(rj7Bad.err)],
+    [1, OUT(0, 0, 0, 1), 'stale-out', 'stale-res', true]);
+
+  const j7Miss = repo({ plugins: { 'control-creator': ccTsv() }, extra: {} });
+  fs.mkdirSync(path.dirname(host(j7Miss, CC_OUT)), { recursive: true });
+  fs.writeFileSync(host(j7Miss, CC_OUT), 'stale-out');
+  const rj7Miss = run(j7Miss, ['--strict']);
+  ok('--strict exe: host-extra/resources と host/resources の両方に源が無ければ missing 1 / exit 1 (fail-closed)',
+    [rj7Miss.code, rj7Miss.out, fs.readFileSync(host(j7Miss, CC_OUT), 'utf8'), /missing/.test(rj7Miss.err)],
+    [1, OUT(0, 0, 1, 0), 'stale-out', true]);
+
+  const j7StaleRes = exeRepo(Buffer.from('stale-host-res\n'));
+  const rj7StaleRes = run(j7StaleRes, ['--strict']);
+  ok('--strict exe: host-extra/resources 不在かつ host/resources が sha256 不一致なら mismatch 1 / exit 1 (fail-closed)',
+    [rj7StaleRes.code, rj7StaleRes.out, fs.existsSync(host(j7StaleRes, EXE_OUT)), /mismatch/.test(rj7StaleRes.err)],
+    [1, OUT(0, 0, 0, 1), false, true]);
+
+  // (j8) .exe の guest に .. 段があれば exit 1
+  const j8 = repo({
+    plugins: { badexe: `${HEADER}\n${CC_KEY}\tSystem\\Tools\\..\\ControlCreator.exe\t補助\t${digest(CC)}\t${CC.length}\tnone\t\t-\n` },
+    extra: {},
+    extraResources: { [CC_REL]: CC },
+  });
+  const rj8 = run(j8);
+  ok('exe の guest に .. の段があれば exit 1', [rj8.code, /unsafe/.test(rj8.err)], [1, true]);
+
+  // (j9) host-extra/plugins 不在でも host-extra/resources だけあれば .exe は配置でき、sha256 不一致は fail-closed で exit 1
+  const j9Ok = repo({ plugins: { 'control-creator': ccTsv() }, extraResources: { [CC_REL]: CC } });
+  const rj9Ok = run(j9Ok);
+  ok('exe (host-extra/plugins 不在): host-extra/resources から両先へ配置し placed 1 / exit 0',
+    [rj9Ok.code, rj9Ok.out, same(host(j9Ok, CC_OUT), CC), same(host(j9Ok, CC_RES), CC)],
+    [0, OUT(1, 0, 0, 0), true, true]);
+  const j9Bad = repo({ plugins: { 'control-creator': ccTsv() }, extraResources: { [CC_REL]: Buffer.from('bad\n') } });
+  const rj9Bad = run(j9Bad);
+  ok('exe (host-extra/plugins 不在): host-extra/resources の sha256 不一致なら exit 1 (fail-closed)',
+    [rj9Bad.code, rj9Bad.out, fs.existsSync(host(j9Bad, CC_OUT)), fs.existsSync(host(j9Bad, CC_RES))],
+    [1, OUT(0, 0, 0, 1), false, false]);
 
   // (h) 検査に落ちる plugin.tsv: exit 1 で、理由を標準エラーに出す(判定は、受け入れの結果で続く)
   const h = repo({ plugins: { bad: 'key\tguest\trole\n' } });
