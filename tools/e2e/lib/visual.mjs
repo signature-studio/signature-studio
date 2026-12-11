@@ -40,7 +40,7 @@ const SETTINGS = 'TMIDIForm', BAR = 'TQuickSheetSelector', SHEET = 'TVectorSheet
 const TOPBAR = 'TQuickControlBar';
 const SLOTS = 10;
 // the tiles of the Theme page's grid (three columns; a row is TILE_PITCH of a column's width; the image is TILE_IMAGE_DY below the grid's top) (tools/theme-switch)
-const TILE_PITCH = 0.7, TILE_IMAGE_DY = 47, TILE_MARGIN = 24;
+const TILE_PITCH = 0.7, TILE_IMAGE_DY = 47, TILE_INSET = 8, TILE_MARGIN = 24;
 const TEXT_LIMIT = { colours: 8, range: 40 };
 const lum = (pic, x, y) => { const i = y * pic.stride + 4 * x; return 0.299 * pic.bytes[i] + 0.587 * pic.bytes[i + 1] + 0.114 * pic.bytes[i + 2]; };
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
@@ -327,6 +327,15 @@ export async function tilePoint(guest, g, sr, k) {
   const range = scrollShift(top, bottom, top.length, 0.2);
   const y = content - (range ?? 0);
   return y < g.y + TILE_MARGIN || y > g.y + g.h - TILE_MARGIN ? null : { x: cx, y };
+}
+
+/** the grid is scrolled to its top (the view tilePoint and tileImageBox measure from) */
+export const scrollGridTop = (guest, sr) => dragThumb(guest, sr, true);
+
+/** the box of a tile's image in the top view: the column less the cell insets, its height keeps the artwork's aspect (width / height) */
+export function tileImageBox(g, k, aspect) {
+  const colW = g.w / 3, w = colW - 2 * TILE_INSET;
+  return { x: g.x + (k % 3) * colW + TILE_INSET, y: g.y + Math.floor(k / 3) * colW * TILE_PITCH + TILE_INSET, w, h: w / aspect };
 }
 
 /** the Theme page: the tile of the theme is pressed (the theme is applied at the press), then the Settings window is closed */
