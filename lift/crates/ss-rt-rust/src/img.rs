@@ -817,6 +817,9 @@ impl JpgHuff {
                         let entry = (sym << 4) | (bits as u16);
                         let start = c << shift;
                         let end = (c + 1) << shift;
+                        if end > h.fast.len() {
+                            return None;
+                        }
                         h.fast[start..end].fill(entry);
                     }
                 }
@@ -922,17 +925,16 @@ impl<'a> JpgBitReader<'a> {
     }
 
     #[inline]
-    fn receive_extend(&mut self, nbits: u32) -> i32 {
+    fn receive_extend(&mut self, nbits: u32) -> Option<i32> {
         if nbits == 0 {
-            return 0;
+            return Some(0);
+        }
+        if nbits > 15 {
+            return None;
         }
         let v = self.get_bits(nbits) as i32;
         let vt = 1i32 << (nbits - 1);
-        if v < vt {
-            v - ((1i32 << nbits) - 1)
-        } else {
-            v
-        }
+        Some(if v < vt { v - ((1i32 << nbits) - 1) } else { v })
     }
 
     fn consume_restart(&mut self) {
@@ -982,28 +984,31 @@ fn jpg_idct_block(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8; 64]) {
         x
     }
     const C0: i32 = 2217; // 0.5411961 * 4096
-    const C1: i32 = 5352; // 1.3065630 * 4096
-    const C2: i32 = -7567; // -1.8477591 * 4096
+    const C1: i32 = 4816; // 1.1758756 * 4096
+    const C2: i32 = -7568; // -1.8477591 * 4096
     const C3: i32 = 3135; // 0.7653669 * 4096
     const C4: i32 = 1223; // 0.2986313 * 4096
     const C5: i32 = 8410; // 2.0531199 * 4096
     const C6: i32 = 12586; // 3.0727110 * 4096
     const C7: i32 = 6149; // 1.5013211 * 4096
-    const C8: i32 = -3685; // -0.8999762 * 4096
-    const C9: i32 = -10497; // -2.5629154 * 4096
-    const C10: i32 = -8034; // -1.9615706 * 4096
-    const C11: i32 = -1597; // -0.3901806 * 4096
+    const C8: i32 = -3686; // -0.8999762 * 4096
+    const C9: i32 = -10498; // -2.5629154 * 4096
+    const C10: i32 = -8035; // -1.9615706 * 4096
+    const C11: i32 = -1598; // -0.3901806 * 4096
 
+    // A valid 8-bit JPEG dequantizes to within about +-1152 (|F(u,v)| <= 1024 plus half a quantizer step), so the clamp leaves real
+    // images unchanged. It bounds the fixed-point sums below for crafted input: no overflow panic in debug, no silent wrap in release.
+    let dq = |i: usize| ((coeffs[i] as i32) * (quant[i] as i32)).clamp(-2048, 2047);
     let mut tmp = [0i32; 64];
     for c in 0..8 {
-        let s0 = (coeffs[c] as i32) * (quant[c] as i32);
-        let s1 = (coeffs[8 + c] as i32) * (quant[8 + c] as i32);
-        let s2 = (coeffs[16 + c] as i32) * (quant[16 + c] as i32);
-        let s3 = (coeffs[24 + c] as i32) * (quant[24 + c] as i32);
-        let s4 = (coeffs[32 + c] as i32) * (quant[32 + c] as i32);
-        let s5 = (coeffs[40 + c] as i32) * (quant[40 + c] as i32);
-        let s6 = (coeffs[48 + c] as i32) * (quant[48 + c] as i32);
-        let s7 = (coeffs[56 + c] as i32) * (quant[56 + c] as i32);
+        let s0 = dq(c);
+        let s1 = dq(8 + c);
+        let s2 = dq(16 + c);
+        let s3 = dq(24 + c);
+        let s4 = dq(32 + c);
+        let s5 = dq(40 + c);
+        let s6 = dq(48 + c);
+        let s7 = dq(56 + c);
 
         if s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && s6 == 0 && s7 == 0 {
             let dc = s0 << 2;
@@ -1013,7 +1018,7 @@ fn jpg_idct_block(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8; 64]) {
             continue;
         }
 
-        let mut p1 = (s2 + s6) * f2f(C0);
+        let p1 = (s2 + s6) * f2f(C0);
         let t2 = p1 + s6 * f2f(C2);
         let t3 = p1 + s2 * f2f(C3);
         let t0 = (s0 + s4) << 12;
@@ -1027,19 +1032,19 @@ fn jpg_idct_block(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8; 64]) {
         let mut o1 = s5;
         let mut o2 = s3;
         let mut o3 = s1;
-        p1 = o0 + o2;
-        let p2 = o1 + o3;
-        let p3 = o0 + o3;
-        let p4 = o1 + o2;
+        let p1 = o0 + o3;
+        let p2 = o1 + o2;
+        let p3 = o0 + o2;
+        let p4 = o1 + o3;
         let p5 = (p3 + p4) * f2f(C1);
         o0 *= f2f(C4);
         o1 *= f2f(C5);
         o2 *= f2f(C6);
         o3 *= f2f(C7);
-        let m1 = p5 + p1 * f2f(C8);
-        let m2 = p5 + p2 * f2f(C9);
-        let m3 = p3 * f2f(C10);
-        let m4 = p4 * f2f(C11);
+        let m1 = p1 * f2f(C8);
+        let m2 = p2 * f2f(C9);
+        let m3 = p5 + p3 * f2f(C10);
+        let m4 = p5 + p4 * f2f(C11);
         o0 += m1 + m3;
         o1 += m2 + m4;
         o2 += m2 + m3;
@@ -1057,7 +1062,7 @@ fn jpg_idct_block(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8; 64]) {
 
     for r in 0..8 {
         let row = &tmp[r * 8..r * 8 + 8];
-        let mut p1 = (row[2] + row[6]) * f2f(C0);
+        let p1 = (row[2] + row[6]) * f2f(C0);
         let t2 = p1 + row[6] * f2f(C2);
         let t3 = p1 + row[2] * f2f(C3);
         let t0 = (row[0] + row[4]) << 12;
@@ -1071,19 +1076,19 @@ fn jpg_idct_block(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8; 64]) {
         let mut o1 = row[5];
         let mut o2 = row[3];
         let mut o3 = row[1];
-        p1 = o0 + o2;
-        let p2 = o1 + o3;
-        let p3 = o0 + o3;
-        let p4 = o1 + o2;
+        let p1 = o0 + o3;
+        let p2 = o1 + o2;
+        let p3 = o0 + o2;
+        let p4 = o1 + o3;
         let p5 = (p3 + p4) * f2f(C1);
         o0 *= f2f(C4);
         o1 *= f2f(C5);
         o2 *= f2f(C6);
         o3 *= f2f(C7);
-        let m1 = p5 + p1 * f2f(C8);
-        let m2 = p5 + p2 * f2f(C9);
-        let m3 = p3 * f2f(C10);
-        let m4 = p4 * f2f(C11);
+        let m1 = p1 * f2f(C8);
+        let m2 = p2 * f2f(C9);
+        let m3 = p5 + p3 * f2f(C10);
+        let m4 = p5 + p4 * f2f(C11);
         o0 += m1 + m3;
         o1 += m2 + m4;
         o2 += m2 + m3;
@@ -1334,19 +1339,29 @@ fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
                             return None;
                         }
                     }
-                    for my in 0..mcu_h {
-                        for mx in 0..mcu_w {
+                    // ITU-T T.81 A.2.2: a non-interleaved scan visits the component's own block grid in raster order (one block per MCU).
+                    let single = ns == 1;
+                    let (scan_mw, scan_mh) = if single {
+                        let c = &comps[scan_comps[0].0];
+                        (
+                            ((width as usize) * c.h).div_ceil(h_max * 8),
+                            ((height as usize) * c.v).div_ceil(v_max * 8),
+                        )
+                    } else {
+                        (mcu_w, mcu_h)
+                    };
+                    for my in 0..scan_mh {
+                        for mx in 0..scan_mw {
                             for &(cidx, td, ta) in &scan_comps {
-                                let ch = comps[cidx].h;
-                                let cv = comps[cidx].v;
+                                let (ch, cv) = if single { (1, 1) } else { (comps[cidx].h, comps[cidx].v) };
                                 let tq = comps[cidx].tq;
                                 let stride = comps[cidx].stride;
                                 for bv in 0..cv {
                                     for bh in 0..ch {
                                         let mut block = [0i16; 64];
                                         let s = br.decode_huff(&dc_huff[td])?;
-                                        let diff = br.receive_extend(s as u32);
-                                        dc_pred[cidx] += diff;
+                                        let diff = br.receive_extend(s as u32)?;
+                                        dc_pred[cidx] = dc_pred[cidx].wrapping_add(diff);
                                         block[0] = dc_pred[cidx] as i16;
                                         let mut k = 1usize;
                                         while k < 64 {
@@ -1364,7 +1379,7 @@ fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
                                                 if k >= 64 {
                                                     break;
                                                 }
-                                                block[JPG_ZIGZAG[k]] = br.receive_extend(s) as i16;
+                                                block[JPG_ZIGZAG[k]] = br.receive_extend(s)? as i16;
                                                 k += 1;
                                             }
                                         }
@@ -1382,7 +1397,7 @@ fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
                             }
                             if restart_interval > 0 {
                                 mcu_left -= 1;
-                                if mcu_left == 0 && !(mx + 1 == mcu_w && my + 1 == mcu_h) {
+                                if mcu_left == 0 && !(mx + 1 == scan_mw && my + 1 == scan_mh) {
                                     br.consume_restart();
                                     dc_pred = [0; 4];
                                     mcu_left = restart_interval;
@@ -1425,7 +1440,7 @@ fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
                                             if k > se {
                                                 break;
                                             }
-                                            blk[JPG_ZIGZAG[k]] = (br.receive_extend(s) << al) as i16;
+                                            blk[JPG_ZIGZAG[k]] = (br.receive_extend(s)? << al) as i16;
                                             k += 1;
                                         }
                                     }
@@ -1534,8 +1549,8 @@ fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
                                         let bidx = (my * cv + bv) * full_bw + (mx * ch + bh);
                                         if ah == 0 {
                                             let s = br.decode_huff(&dc_huff[td])?;
-                                            let diff = br.receive_extend(s as u32);
-                                            dc_pred[cidx] += diff;
+                                            let diff = br.receive_extend(s as u32)?;
+                                            dc_pred[cidx] = dc_pred[cidx].wrapping_add(diff);
                                             comps[cidx].coeffs[bidx][0] = (dc_pred[cidx] << al) as i16;
                                         } else {
                                             let bit = br.get_bits(1) as i16;
@@ -2001,5 +2016,459 @@ mod tests {
         assert!(decode_image(b"hello world").is_none());
         assert!(decode_image(b"\x89PNG\r\n\x1a\n").is_none());
         assert!(decode_image(b"\xFF\xD8\xFF\xD9").is_none());
+    }
+
+    fn dct_c(i: usize) -> f64 {
+        if i == 0 {
+            core::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        }
+    }
+
+    fn dct_basis(x: usize, y: usize, u: usize, v: usize) -> f64 {
+        let pi = core::f64::consts::PI;
+        ((2 * x + 1) as f64 * u as f64 * pi / 16.0).cos() * ((2 * y + 1) as f64 * v as f64 * pi / 16.0).cos()
+    }
+
+    /// Exact 2D IDCT in f64 (ITU-T T.81 A.3.3), natural-order input, level-shifted output.
+    fn idct_ref(coef: &[f64; 64]) -> [f64; 64] {
+        let mut out = [0f64; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut s = 0f64;
+                for v in 0..8 {
+                    for u in 0..8 {
+                        s += dct_c(u) * dct_c(v) * coef[v * 8 + u] * dct_basis(x, y, u, v);
+                    }
+                }
+                out[y * 8 + x] = s / 4.0 + 128.0;
+            }
+        }
+        out
+    }
+
+    /// Exact forward 2D DCT in f64 (inverse of `idct_ref` before the level shift).
+    fn fdct_ref(p: &[f64; 64]) -> [f64; 64] {
+        let mut out = [0f64; 64];
+        for v in 0..8 {
+            for u in 0..8 {
+                let mut s = 0f64;
+                for y in 0..8 {
+                    for x in 0..8 {
+                        s += p[y * 8 + x] * dct_basis(x, y, u, v);
+                    }
+                }
+                out[v * 8 + u] = dct_c(u) * dct_c(v) * s / 4.0;
+            }
+        }
+        out
+    }
+
+    fn assert_idct_matches_ref(coeffs: &[i16; 64], quant: &[u16; 64], what: &str) {
+        let mut out = [0u8; 64];
+        jpg_idct_block(coeffs, quant, &mut out);
+        let mut deq = [0f64; 64];
+        for i in 0..64 {
+            deq[i] = coeffs[i] as f64 * quant[i] as f64;
+        }
+        let exp = idct_ref(&deq);
+        for i in 0..64 {
+            let want = exp[i].round().clamp(0.0, 255.0) as i32;
+            assert!(
+                (out[i] as i32 - want).abs() <= 1,
+                "{what}: pixel {i} = {} want {want}",
+                out[i]
+            );
+        }
+    }
+
+    #[test]
+    fn idct_matches_f64_reference_on_all_basis_vectors() {
+        let quant = [1u16; 64];
+        for k in 0..64 {
+            let mut coeffs = [0i16; 64];
+            coeffs[k] = 400;
+            assert_idct_matches_ref(&coeffs, &quant, &format!("basis {k}"));
+        }
+    }
+
+    #[test]
+    fn idct_matches_f64_reference_on_random_blocks() {
+        let mut seed = 0x2545_F491u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for b in 0..1000 {
+            let mut coeffs = [0i16; 64];
+            let mut quant = [0u16; 64];
+            for i in 0..64 {
+                coeffs[i] = ((next() % 65) as i32 - 32) as i16;
+                quant[i] = 1 + (next() % 8) as u16;
+            }
+            assert_idct_matches_ref(&coeffs, &quant, &format!("random block {b}"));
+        }
+    }
+
+    /// Bit writer for the synthetic JPEG encoder (0xFF stuffing, 1-bit padding).
+    struct Bits {
+        out: Vec<u8>,
+        acc: u32,
+        n: u32,
+    }
+
+    impl Bits {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                acc: 0,
+                n: 0,
+            }
+        }
+
+        fn put(&mut self, code: u32, len: u32) {
+            for i in (0..len).rev() {
+                self.acc = (self.acc << 1) | ((code >> i) & 1);
+                self.n += 1;
+                if self.n == 8 {
+                    let b = self.acc as u8;
+                    self.out.push(b);
+                    if b == 0xFF {
+                        self.out.push(0);
+                    }
+                    self.acc = 0;
+                    self.n = 0;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            while self.n != 0 {
+                self.put(1, 1);
+            }
+            self.out
+        }
+    }
+
+    /// Test Huffman tables use 8-bit codes assigned in symbol-list order (canonical, no shorter codes).
+    /// DC: categories 0..=11. AC: EOB (0x00), ZRL (0xF0), then (run 0..=15, size 1..=11).
+    fn dc_syms() -> Vec<u8> {
+        (0..12u8).collect()
+    }
+
+    fn ac_syms() -> Vec<u8> {
+        let mut v = vec![0x00, 0xF0];
+        for r in 0..16u8 {
+            for s in 1..=11u8 {
+                v.push((r << 4) | s);
+            }
+        }
+        v
+    }
+
+    fn ac_index(sym: u8) -> u32 {
+        match sym {
+            0x00 => 0,
+            0xF0 => 1,
+            _ => 2 + (sym >> 4) as u32 * 11 + ((sym & 0x0F) as u32 - 1),
+        }
+    }
+
+    fn amp(v: i32) -> (u32, u32) {
+        if v == 0 {
+            return (0, 0);
+        }
+        let size = 32 - v.unsigned_abs().leading_zeros();
+        let bits = if v > 0 { v } else { v + (1i32 << size) - 1 };
+        (size, bits as u32)
+    }
+
+    fn put_dc(bw: &mut Bits, dc: i32, pred: &mut i32) {
+        let (s, b) = amp(dc - *pred);
+        *pred = dc;
+        bw.put(s, 8);
+        bw.put(b, s);
+    }
+
+    fn put_ac(bw: &mut Bits, z: &[i32; 64]) {
+        let mut run = 0u32;
+        for &v in &z[1..] {
+            if v == 0 {
+                run += 1;
+                continue;
+            }
+            while run >= 16 {
+                bw.put(ac_index(0xF0), 8);
+                run -= 16;
+            }
+            let (s, b) = amp(v);
+            bw.put(ac_index(((run << 4) | s) as u8), 8);
+            bw.put(b, s);
+            run = 0;
+        }
+        if run > 0 {
+            bw.put(ac_index(0x00), 8);
+        }
+    }
+
+    fn zigzag(nat: &[i32; 64]) -> [i32; 64] {
+        let mut z = [0i32; 64];
+        for k in 0..64 {
+            z[k] = nat[JPG_ZIGZAG[k]];
+        }
+        z
+    }
+
+    /// High-contrast luma test pattern: edges every 5 px (x) and 3 px (y), so odd DCT frequencies dominate.
+    fn pattern(x: usize, y: usize) -> u8 {
+        if (x / 5 + y / 3).is_multiple_of(2) {
+            235
+        } else {
+            20
+        }
+    }
+
+    fn seg(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
+        out.extend([0xFF, marker]);
+        out.extend(((body.len() + 2) as u16).to_be_bytes());
+        out.extend(body);
+    }
+
+    fn dht_body(tc_th: u8, syms: &[u8]) -> Vec<u8> {
+        let mut b = vec![tc_th];
+        let mut counts = [0u8; 16];
+        counts[7] = syms.len() as u8;
+        b.extend(counts);
+        b.extend(syms);
+        b
+    }
+
+    #[derive(Clone, Copy)]
+    enum Scans {
+        Interleaved,
+        NonInterleaved,
+        Progressive,
+    }
+
+    fn put_mcus(
+        bw: &mut Bits,
+        coefs: &[Vec<[i32; 64]>],
+        sampling: &[(u8, usize, usize)],
+        mcu: (usize, usize),
+        ac: bool,
+    ) {
+        let mut pred = [0i32; 4];
+        for my in 0..mcu.1 {
+            for mx in 0..mcu.0 {
+                for (c, &(_, hs, vs)) in sampling.iter().enumerate() {
+                    for bv in 0..vs {
+                        for bh in 0..hs {
+                            let z = zigzag(&coefs[c][(my * vs + bv) * (mcu.0 * hs) + mx * hs + bh]);
+                            put_dc(bw, z[0], &mut pred[c]);
+                            if ac {
+                                put_ac(bw, &z);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synthesizes a 3-component JPEG (Y = `pattern`, Cb/Cr = 128, quantization step 1) with
+    /// the forward DCT of `fdct_ref`, so the decoder output must reproduce `pattern` closely.
+    fn encode_test_jpeg(w: usize, h: usize, sampling: &[(u8, usize, usize)], scans: Scans) -> Vec<u8> {
+        let hmax = sampling.iter().map(|s| s.1).max().unwrap();
+        let vmax = sampling.iter().map(|s| s.2).max().unwrap();
+        let mcu = (w.div_ceil(hmax * 8), h.div_ceil(vmax * 8));
+        let mut coefs: Vec<Vec<[i32; 64]>> = Vec::new();
+        for (c, &(_, hs, vs)) in sampling.iter().enumerate() {
+            let (gw, gh) = (mcu.0 * hs, mcu.1 * vs);
+            let mut blocks = Vec::with_capacity(gw * gh);
+            for by in 0..gh {
+                for bx in 0..gw {
+                    let mut p = [0f64; 64];
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let sample = if c == 0 {
+                                pattern((bx * 8 + x).min(w - 1), (by * 8 + y).min(h - 1)) as f64
+                            } else {
+                                128.0
+                            };
+                            p[y * 8 + x] = sample - 128.0;
+                        }
+                    }
+                    blocks.push(fdct_ref(&p).map(|f| f.round() as i32));
+                }
+            }
+            coefs.push(blocks);
+        }
+
+        let mut out = vec![0xFF, 0xD8];
+        let mut dqt = vec![0u8];
+        dqt.extend([1u8; 64]);
+        seg(&mut out, 0xDB, &dqt);
+        let mut sof = vec![8u8];
+        sof.extend((h as u16).to_be_bytes());
+        sof.extend((w as u16).to_be_bytes());
+        sof.push(sampling.len() as u8);
+        for &(id, hs, vs) in sampling {
+            sof.extend([id, ((hs << 4) | vs) as u8, 0]);
+        }
+        let sof_marker = match scans {
+            Scans::Progressive => 0xC2,
+            _ => 0xC0,
+        };
+        seg(&mut out, sof_marker, &sof);
+        seg(&mut out, 0xC4, &dht_body(0x00, &dc_syms()));
+        seg(&mut out, 0xC4, &dht_body(0x10, &ac_syms()));
+
+        let sos = |out: &mut Vec<u8>, comps: &[usize], ss: u8, se: u8| {
+            let mut body = vec![comps.len() as u8];
+            for &c in comps {
+                body.extend([sampling[c].0, 0x00]);
+            }
+            body.extend([ss, se, 0x00]);
+            seg(out, 0xDA, &body);
+        };
+        let all: Vec<usize> = (0..sampling.len()).collect();
+        let comp_grid = |c: usize| {
+            (
+                (w * sampling[c].1).div_ceil(hmax * 8),
+                (h * sampling[c].2).div_ceil(vmax * 8),
+            )
+        };
+        match scans {
+            Scans::Interleaved => {
+                sos(&mut out, &all, 0, 63);
+                let mut bw = Bits::new();
+                put_mcus(&mut bw, &coefs, sampling, mcu, true);
+                out.extend(bw.finish());
+            }
+            Scans::NonInterleaved => {
+                for c in 0..sampling.len() {
+                    sos(&mut out, &[c], 0, 63);
+                    let (cw, ch) = comp_grid(c);
+                    let gw = mcu.0 * sampling[c].1;
+                    let mut bw = Bits::new();
+                    let mut pred = 0i32;
+                    for by in 0..ch {
+                        for bx in 0..cw {
+                            let z = zigzag(&coefs[c][by * gw + bx]);
+                            put_dc(&mut bw, z[0], &mut pred);
+                            put_ac(&mut bw, &z);
+                        }
+                    }
+                    out.extend(bw.finish());
+                }
+            }
+            Scans::Progressive => {
+                sos(&mut out, &all, 0, 0);
+                let mut bw = Bits::new();
+                put_mcus(&mut bw, &coefs, sampling, mcu, false);
+                out.extend(bw.finish());
+                for c in 0..sampling.len() {
+                    sos(&mut out, &[c], 1, 63);
+                    let (cw, ch) = comp_grid(c);
+                    let gw = mcu.0 * sampling[c].1;
+                    let mut bw = Bits::new();
+                    for by in 0..ch {
+                        for bx in 0..cw {
+                            put_ac(&mut bw, &zigzag(&coefs[c][by * gw + bx]));
+                        }
+                    }
+                    out.extend(bw.finish());
+                }
+            }
+        }
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    fn assert_decodes_pattern(jpeg: &[u8], w: usize, h: usize) {
+        let img = decode_image(jpeg).expect("synthetic JPEG decodes");
+        assert_eq!(
+            (img.width as usize, img.height as usize, img.format),
+            (w, h, IMG_FMT_JPEG)
+        );
+        let mut worst = 0i32;
+        for y in 0..h {
+            for x in 0..w {
+                let px = &img.bgra[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                assert_eq!(px[3], 255);
+                assert!(
+                    px[0] == px[1] && px[1] == px[2],
+                    "chroma must stay neutral at ({x}, {y})"
+                );
+                worst = worst.max((px[2] as i32 - pattern(x, y) as i32).abs());
+            }
+        }
+        assert!(worst <= 2, "worst pixel error {worst} exceeds the quantization bound");
+    }
+
+    #[test]
+    fn decodes_baseline_444_high_contrast_edges() {
+        let j = encode_test_jpeg(40, 24, &[(1, 1, 1), (2, 1, 1), (3, 1, 1)], Scans::Interleaved);
+        assert_decodes_pattern(&j, 40, 24);
+    }
+
+    #[test]
+    fn decodes_baseline_420_interleaved_with_mcu_padding() {
+        let j = encode_test_jpeg(40, 24, &[(1, 2, 2), (2, 1, 1), (3, 1, 1)], Scans::Interleaved);
+        assert_decodes_pattern(&j, 40, 24);
+    }
+
+    #[test]
+    fn decodes_baseline_420_non_interleaved_single_component_scans() {
+        let j = encode_test_jpeg(40, 24, &[(1, 2, 2), (2, 1, 1), (3, 1, 1)], Scans::NonInterleaved);
+        assert_decodes_pattern(&j, 40, 24);
+    }
+
+    #[test]
+    fn decodes_progressive_420_spectral_scans() {
+        let j = encode_test_jpeg(40, 24, &[(1, 2, 2), (2, 1, 1), (3, 1, 1)], Scans::Progressive);
+        assert_decodes_pattern(&j, 40, 24);
+    }
+
+    #[test]
+    fn rejects_malformed_huffman_and_bit_lengths_without_panic() {
+        // Over-subscribed DC table: three 1-bit codes.
+        let mut dqt = vec![0u8];
+        dqt.extend([1u8; 64]);
+        let mut over = vec![0xFF, 0xD8];
+        seg(&mut over, 0xDB, &dqt);
+        seg(&mut over, 0xC0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        let mut dht = vec![0x00, 3];
+        dht.extend([0u8; 15]);
+        dht.extend([0u8, 1, 2]);
+        seg(&mut over, 0xC4, &dht);
+        seg(&mut over, 0xC4, &dht_body(0x10, &[0x00]));
+        seg(&mut over, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
+        over.extend([0x00; 16]);
+        over.extend([0xFF, 0xD9]);
+        assert!(decode_image(&over).is_none());
+
+        // DC symbol 0xFF (category > 15) on a 1-bit code: receive_extend must reject it.
+        let mut bad_size = vec![0xFF, 0xD8];
+        seg(&mut bad_size, 0xDB, &dqt);
+        seg(&mut bad_size, 0xC0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        let mut dc = vec![0x00, 1];
+        dc.extend([0u8; 15]);
+        dc.push(0xFF);
+        seg(&mut bad_size, 0xC4, &dc);
+        seg(&mut bad_size, 0xC4, &dht_body(0x10, &[0x00]));
+        seg(&mut bad_size, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
+        bad_size.extend([0x00; 16]);
+        bad_size.extend([0xFF, 0xD9]);
+        assert!(decode_image(&bad_size).is_none());
+
+        // Truncated scans must not panic.
+        let full = encode_test_jpeg(40, 24, &[(1, 2, 2), (2, 1, 1), (3, 1, 1)], Scans::Interleaved);
+        for cut in [full.len() / 3, full.len() / 2, full.len() - 3] {
+            let _ = decode_image(&full[..cut]);
+        }
     }
 }
