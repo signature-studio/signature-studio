@@ -4234,7 +4234,7 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
             check_runs: [
               okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure'),
               okRun(2, 'Merge Gate (engine-build)', 'failure'),
-              okRun(3, 'Tier-1 Perf Gate', 'cancelled'),
+              okRun(3, 'Auto-Merge Gate (engine-build)', 'skipped'),
               okRun(4, 'Build Engine', null, 'in_progress'),
             ],
           });
@@ -4360,6 +4360,21 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
     );
     assert.deepEqual([tailOk.verified, tailOk.tailVerified, tailOk.pmDecomposedVerified], [false, true, false]);
 
+    const tailWithPmDecomposedOnly = inspectIssueComments(
+      mkBridgeNode({
+        number: 1599,
+        comments: [botCmt(agoIso(200), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#1700 --> split')],
+        commentsHasPrev: true,
+        commentsCursor: 'c_2400',
+      }),
+      nowMs,
+    );
+    assert.deepEqual(
+      [tailWithPmDecomposedOnly.tailVerified, tailWithPmDecomposedOnly.pmDecomposedVerified, tailWithPmDecomposedOnly.hasPmDecomposed],
+      [true, false, true],
+      'pm-decomposed alone without a lifecycle boundary must not bypass lifecycle resolution',
+    );
+
     const tailWithSendback = inspectIssueComments(
       mkBridgeNode({
         number: 1599,
@@ -4393,28 +4408,23 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
     );
     assert.deepEqual([tailWithNull.verified, tailWithNull.tailVerified, tailWithNull.hasNullNode], [false, false, true]);
 
-    // (b) 2,500-comment issue with burst tail (page 1 spans 30m < 130m, page 2 extends to 220m >= 130m, 23 older pages still remain) -> walks ONLY 1 extra GraphQL page and recovers cleanly!
+    // (b) 2,500-comment issue with burst tail on lease-only sendback-if-in-review (page 1 spans 30m < 130m, page 2 extends to 220m >= 130m, 23 older pages remain) -> walks ONLY 1 extra GraphQL page and recovers cleanly!
     let burstPagesFetched = 0;
     const burstCalls = [];
     globalThis.fetch = mkBridgeFetch(burstCalls, {
       rest: (u) => {
-        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
-        if (u.includes('/check-suites/974/check-runs')) {
-          return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure')] });
-        }
+        if (u.endsWith('/pulls/1722')) return Response.json(agentPr);
       },
       graphql: (q, v) => {
-        if (q.includes('issue(number: $number)')) {
+        if (q.includes('node(id: $id)') && q.includes('comments(last: 100)')) {
           return gJson({
-            repository: {
-              issue: mkBridgeNode({
-                number: 1599,
-                status: 'In review',
-                comments: [botCmt(agoIso(30), W_BOT, `${BC.startedMarker} s`), botCmt(agoIso(5), W_BOT, prM)],
-                commentsHasPrev: true,
-                commentsCursor: 'c_2400',
-              }),
-            },
+            node: mkBridgeNode({
+              number: 1599,
+              status: 'In review',
+              comments: [botCmt(agoIso(30), W_BOT, `${BC.startedMarker} s`), botCmt(agoIso(5), W_BOT, prM)],
+              commentsHasPrev: true,
+              commentsCursor: 'c_2400',
+            }),
           });
         }
         if (q.includes('comments(last: 100, before: $before)')) {
@@ -4431,14 +4441,99 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
         }
       },
     });
-    const burstRes = await sendWebhook('check_suite', {
-      action: 'completed',
-      repository: { full_name: REPO },
-      check_suite: { id: 974, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    const burstRes = await sendWebhook('issue_comment', {
+      ...mkCmtEv({ login: BC.reviewBotLogin, type: 'Bot' }, `${BC.llmReviewMarker} PR #1722 (${sha.slice(0, 12)}): fix`),
+      issue: { number: 1599, node_id: 'I_1599', state: 'open' },
     });
     assert.deepEqual(
       [burstRes.status, burstPagesFetched, postedCmt(burstCalls, 1599)?.body?.body],
-      [200, 1, `${BC.ciFailurePrefix}sha=${sha} -->`],
+      [200, 1, BC.llmSendbackMarker],
+    );
+
+    // (c) Persistent dedupe regression (>100 comments): old ci-failure SHA marker beyond the 100-comment tail boundary MUST still be loaded and honored (no duplicate ci-failure dispatch)
+    let oldCiPagesFetched = 0;
+    const oldCiCalls = [];
+    globalThis.fetch = mkBridgeFetch(oldCiCalls, {
+      rest: (u) => {
+        if (u.includes(`/commits/${sha}/pulls`)) return Response.json([agentPr]);
+        if (u.includes('/check-suites/975/check-runs')) {
+          return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure')] });
+        }
+      },
+      graphql: (q, v) => {
+        if (q.includes('issue(number: $number)')) {
+          return gJson({
+            repository: {
+              issue: mkBridgeNode({
+                number: 1599,
+                status: 'In review',
+                comments: [
+                  { createdAt: agoIso(200), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion 1' },
+                  botCmt(agoIso(5), W_BOT, prM),
+                ],
+                commentsHasPrev: true,
+                commentsCursor: 'c_old_ci',
+              }),
+            },
+          });
+        }
+        if (q.includes('comments(last: 100, before: $before)')) {
+          oldCiPagesFetched++;
+          assert.equal(v.before, 'c_old_ci');
+          return gJson({
+            node: {
+              comments: {
+                pageInfo: { hasPreviousPage: false, startCursor: null },
+                nodes: [botCmt(agoIso(400), B_BOT, `${BC.ciFailurePrefix}sha=${sha} -->`)],
+              },
+            },
+          });
+        }
+      },
+    });
+    const oldCiRes = await sendWebhook('check_suite', {
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: { id: 975, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1599', head_sha: sha, pull_requests: [] },
+    });
+    assert.deepEqual(
+      [oldCiRes.status, oldCiPagesFetched, acts(oldCiRes)[0].skipped, acts(oldCiRes)[0].reason, postedCmt(oldCiCalls, 1599)],
+      [200, 1, true, 'already-retried-sha', undefined],
+    );
+
+    // (d) Persistent kill-switch resume regression (>100 comments): old unhandled attempt:failed marker beyond the 100-comment tail boundary MUST still be loaded and retried (L-119)
+    let oldResumePagesFetched = 0;
+    const oldResumeCalls = [];
+    const oldResumeNode = mkBridgeNode({
+      number: 1599,
+      status: 'In review',
+      comments: [{ createdAt: agoIso(200), author: { __typename: 'User', login: 'pycabbage' }, body: 'recent note' }],
+      commentsHasPrev: true,
+      commentsCursor: 'c_old_resume',
+    });
+    globalThis.fetch = mkBridgeFetch(oldResumeCalls, {
+      graphql: (q, v) => {
+        if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([oldResumeNode]) } });
+        if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+        if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: [oldResumeNode] });
+        if (q.includes('comments(last: 100, before: $before)')) {
+          oldResumePagesFetched++;
+          assert.equal(v.before, 'c_old_resume');
+          return gJson({
+            node: {
+              comments: {
+                pageInfo: { hasPreviousPage: false, startCursor: null },
+                nodes: [botCmt(agoIso(400), W_BOT, failM)],
+              },
+            },
+          });
+        }
+      },
+    });
+    const oldResumeRes = await reconcileKillSwitchResume('ghs_resume_tok', nowMs);
+    assert.deepEqual(
+      [oldResumePagesFetched, oldResumeRes.triggered, postedCmt(oldResumeCalls, 1599)?.body?.body],
+      [1, [1599], BC.retryMarker],
     );
   } finally {
     globalThis.fetch = origFetch;

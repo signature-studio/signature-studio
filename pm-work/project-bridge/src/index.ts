@@ -957,7 +957,7 @@ type PendingLlmReview = {
   shaPrefix: string | null;
 };
 
-type CommentHydrationMode = "none" | "tail" | "pm-decomposed" | "full";
+type CommentHydrationMode = "none" | "tail" | "pm-decomposed" | "run-signal" | "full";
 
 type CommentInspection = {
   verified: boolean;
@@ -1075,6 +1075,7 @@ export const inspectIssueComments = (
   let hasAnyRunSignal = false;
   let hasPmDecomposed = false;
   let pmDecomposedResolved = false;
+  let attemptLifecycleResolved = false;
   let leaseActive = false;
   let latestLeaseStartMs: number | null = null;
   let latestMergeConflictMs: number | null = null;
@@ -1121,6 +1122,7 @@ export const inspectIssueComments = (
     if (bot === BRIDGE_BOT_SHORT) {
       if (body.startsWith(BRIDGE_CONFIG.requeueMarker)) {
         leaseActive = false;
+        attemptLifecycleResolved = true;
         pendingLlmReview = null;
         hasUnhandledAttemptFailed = false;
         hasPendingRestackConflict = false;
@@ -1150,6 +1152,7 @@ export const inspectIssueComments = (
       if (body.startsWith("<!-- project-bridge:run")) {
         hasAnyRunSignal = true;
         leaseActive = true;
+        attemptLifecycleResolved = true;
         pendingLlmReview = null;
         latestWorkerLifecycleKind = null;
         hasUnhandledAttemptFailed = false;
@@ -1198,6 +1201,7 @@ export const inspectIssueComments = (
       }
       if (body.startsWith(BRIDGE_CONFIG.startedMarker)) {
         leaseActive = true;
+        attemptLifecycleResolved = true;
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
         pendingLlmReview = null;
@@ -1253,7 +1257,8 @@ export const inspectIssueComments = (
       !hasInvalidTimestamp &&
       earliestCommentMs !== null &&
       nowMs - earliestCommentMs >= BRIDGE_CONFIG.leaseWindowMs);
-  const pmDecomposedVerified = verified || (tailVerified && pmDecomposedResolved);
+  const pmDecomposedVerified =
+    verified || (tailVerified && pmDecomposedResolved && attemptLifecycleResolved);
   const inFlightLease =
     leaseActive &&
     latestLeaseStartMs !== null &&
@@ -1344,7 +1349,8 @@ const needsCommentPagination = (
   if (inspected.hasNullNode) return false;
   if (mode === "tail") return !inspected.tailVerified;
   if (mode === "pm-decomposed") return !inspected.pmDecomposedVerified;
-  return !inspected.hasAnyRunSignal;
+  if (mode === "run-signal") return !inspected.hasAnyRunSignal;
+  return true;
 };
 
 const hydrateIssueConnections = async (
@@ -1657,6 +1663,7 @@ const checkRecoveryTarget = (
   nowMs: number,
   extra?: Record<string, unknown>,
   requireLeafUnblocked = true,
+  requireFullCommentHistory = true,
 ): RecoveryCheck => {
   const skip = (issueNum: number, reason?: string): RecoveryCheck => ({
     ok: false,
@@ -1682,7 +1689,9 @@ const checkRecoveryTarget = (
     return skip(issue.number);
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (!comments.tailVerified) return skip(issue.number, "unverified-comments");
+  if (requireFullCommentHistory ? !comments.verified : !comments.tailVerified) {
+    return skip(issue.number, "unverified-comments");
+  }
   return { ok: true, issue: issue as IssueDetailsNode & { id: string; number: number }, comments };
 };
 
@@ -2337,7 +2346,7 @@ const evaluateResumeCandidate = async (
     return { kind: "none" };
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (!comments.tailVerified || comments.inFlightLease) return { kind: "none" };
+  if (!comments.verified || comments.inFlightLease) return { kind: "none" };
   const existingItemId = projectItem?.id ?? knownProject.existingItemId;
 
   if (openPr !== undefined) {
@@ -2575,7 +2584,6 @@ const evaluateResumeCandidate = async (
   }
 
   if (hasAnyOpenPr) return { kind: "none" };
-  if (!comments.pmDecomposedVerified) return { kind: "none" };
 
   if (comments.hasPmDecomposed) {
     return {
@@ -2822,14 +2830,11 @@ export const reconcileKillSwitchResume = async (
       );
     const hydratedPairs: Array<{ cand: (typeof batch)[number]; issue: IssueDetailsNode }> = [];
     for (const pair of orderedPairs) {
-      const commentMode: CommentHydrationMode = openAnyPrIssues.has(pair.cand.number)
-        ? "tail"
-        : "pm-decomposed";
       const needsPagination =
         pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
         pair.node.projectItems?.pageInfo?.hasNextPage === true ||
         pair.node.labels?.pageInfo?.hasNextPage === true ||
-        needsCommentPagination(pair.node.comments, commentMode, nowMs);
+        needsCommentPagination(pair.node.comments, "full", nowMs);
       if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
         remainingResumable++;
         budgetExhausted = true;
@@ -2841,7 +2846,7 @@ export const reconcileKillSwitchResume = async (
           pair.node,
           counter,
           () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
-          commentMode,
+          "full",
           nowMs,
         );
         if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
@@ -3963,7 +3968,7 @@ const runAction = async (
     const checked = checkRecoveryTarget(
       spec.kind,
       target.number,
-      await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
+      await fetchIssueDetails(token, target.nodeId, undefined, undefined, "full", nowMs),
       nowMs,
     );
     if (!checked.ok) return checked.result;
@@ -4157,6 +4162,9 @@ const runAction = async (
         target.number,
         await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
         nowMs,
+        undefined,
+        true,
+        false,
       );
       if (!checked.ok) return checked.result;
       const { issue, comments } = checked;
@@ -4262,17 +4270,28 @@ const runAction = async (
   if (spec.kind === "auto-retry-failed") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    const checked = checkRecoveryTarget(
-      spec.kind,
-      target.number,
-      await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
-      nowMs,
-    );
-    if (!checked.ok) return checked.result;
-    const { issue, comments } = checked;
     const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
     const webhookCommentMs =
       typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
+    const useTailWindow = !Number.isNaN(webhookCommentMs);
+    const checked = checkRecoveryTarget(
+      spec.kind,
+      target.number,
+      await fetchIssueDetails(
+        token,
+        target.nodeId,
+        undefined,
+        undefined,
+        useTailWindow ? "tail" : "full",
+        nowMs,
+      ),
+      nowMs,
+      undefined,
+      true,
+      !useTailWindow,
+    );
+    if (!checked.ok) return checked.result;
+    const { issue, comments } = checked;
     const alreadyRetried = Number.isNaN(webhookCommentMs)
       ? comments.hasRetryAfterLatestFailed
       : comments.latestRetryAtMs !== null &&
@@ -4353,11 +4372,24 @@ const runAction = async (
             return { kind: "skip" };
           }
           const openPr = await findOpenAgentPr(token, issue.number);
-          if (
-            openPr !== null &&
-            (!isDecomposedUnblock || !(await openAgentPrNeedsRecovery(token, openPr, comments)))
-          ) {
-            return { kind: "skip" };
+          if (openPr !== null) {
+            if (!isDecomposedUnblock) return { kind: "skip" };
+            let recoveryComments = comments;
+            if (!recoveryComments.verified) {
+              const fullIssue = await hydrateIssueConnections(
+                token,
+                issue,
+                undefined,
+                undefined,
+                "full",
+                nowMs,
+              );
+              recoveryComments = inspectIssueComments(fullIssue, nowMs);
+              if (!recoveryComments.verified) return { kind: "skip" };
+            }
+            if (!(await openAgentPrNeedsRecovery(token, openPr, recoveryComments))) {
+              return { kind: "skip" };
+            }
           }
           return {
             kind: "ready",
@@ -4426,7 +4458,7 @@ const runAction = async (
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
     const eventAction = getPath(payload, "action");
     const isReopened = eventAction === "reopened";
-    const commentMode: CommentHydrationMode = isReopened ? "tail" : "full";
+    const commentMode: CommentHydrationMode = isReopened ? "tail" : "run-signal";
     const issue = await fetchIssueDetails(
       token,
       target.nodeId,
@@ -4569,9 +4601,15 @@ const runAction = async (
         });
       }
       const issueNode = await fetchIssueDetailsByNumber(token, dequeuedIssueNumber, "tail", nowMs);
-      const checked = checkRecoveryTarget(spec.kind, dequeuedIssueNumber, issueNode, nowMs, {
-        pr: prNumber,
-      });
+      const checked = checkRecoveryTarget(
+        spec.kind,
+        dequeuedIssueNumber,
+        issueNode,
+        nowMs,
+        { pr: prNumber },
+        true,
+        false,
+      );
       if (!checked.ok) return checked.result;
       const { issue, comments } = checked;
       if (comments.inFlightLease) {
@@ -4740,7 +4778,15 @@ const runAction = async (
       "tail",
       nowMs,
     );
-    const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs);
+    const checked = checkRecoveryTarget(
+      spec.kind,
+      issueNumber,
+      issueNode,
+      nowMs,
+      undefined,
+      true,
+      false,
+    );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
     if (comments.inFlightLease)
@@ -4871,7 +4917,15 @@ const runAction = async (
       }
       return skipAct(spec.kind, { issue: issueNode.number, reason: "issue-closed" });
     }
-    const checked = checkRecoveryTarget(spec.kind, issueNumber, issueNode, nowMs, undefined, false);
+    const checked = checkRecoveryTarget(
+      spec.kind,
+      issueNumber,
+      issueNode,
+      nowMs,
+      undefined,
+      false,
+      false,
+    );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
     if (comments.inFlightLease)
@@ -4973,17 +5027,12 @@ const runAction = async (
             return skipCi("non-blocking-or-llm-review");
           }
         } else {
-          const hasNonCancelledBlockingFailure = blockingFailedRuns.some((r) => {
-            const conc = String(r.conclusion ?? "").toLowerCase();
-            return conc !== "cancelled" && conc !== "stale";
-          });
           const needsCommitWideVerify =
             isCancelledOrStaleSuite ||
-            (!hasNonCancelledBlockingFailure &&
-              blockingFailedRuns.some((r) => {
-                const conc = String(r.conclusion ?? "").toLowerCase();
-                return conc === "cancelled" || conc === "stale";
-              }));
+            blockingFailedRuns.some((r) => {
+              const conc = String(r.conclusion ?? "").toLowerCase();
+              return conc === "cancelled" || conc === "stale";
+            });
           let verifiedBlockingFailed = blockingFailedRuns;
           if (needsCommitWideVerify) {
             const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
@@ -5061,6 +5110,8 @@ const runAction = async (
         await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs),
         nowMs,
         { sha: headSha },
+        true,
+        false,
       );
       if (!checked.ok) return checked.result;
       const { issue, comments } = checked;
@@ -5088,7 +5139,7 @@ const runAction = async (
     const checked = checkRecoveryTarget(
       spec.kind,
       issueNumber,
-      await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs),
+      await fetchIssueDetailsByNumber(token, issueNumber, "full", nowMs),
       nowMs,
       { sha: headSha },
     );
@@ -5298,6 +5349,7 @@ app.post("/webhook", async (c) => {
   }
   const results: Array<{ rule: string; actions: Array<Record<string, unknown>> }> = [];
   const recentlyTriggered = new Set<number>();
+  const webhookCounter: SubrequestCounter = { used: 1, limit: 900 };
   for (const rule of matched) {
     const actions: Array<Record<string, unknown>> = [];
     for (const spec of rule.run) {
@@ -5313,6 +5365,7 @@ app.post("/webhook", async (c) => {
           Date.now(),
           recentlyTriggered,
           killSwitch,
+          webhookCounter,
         );
         if (typeof res.issue === "number" && res.triggered === true) {
           recentlyTriggered.add(res.issue);

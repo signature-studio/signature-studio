@@ -93,7 +93,7 @@ gh_api_retry() {
 post_comment_idempotent() {
   local issue_num=$1 body=$2 attempt=1 since_ts raw_existing existing delay
   local delays=(2 4 8 12)
-  since_ts=$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
+  since_ts=$(date -u -d '60 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
   while true; do
     if [ "$attempt" -gt 1 ]; then
       if ! raw_existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100") \
