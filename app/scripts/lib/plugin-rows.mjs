@@ -16,6 +16,8 @@ const DATA_COLUMNS = ['guest', 'installer', 'sha256', 'size'];
 const DATA_PREFIX = 'Plugins\\Fruity\\';
 const LAZY_FILE = '@lazy-file:';
 const GUEST_ROOT = 'C:\\Program Files\\Image-Line\\FL Studio 21\\';
+// Issue #1838: a module of an external installer has the guest path VST3\<file>.vst3 (under Common Files); plugins.rs has the same prefix.
+const EXTERNAL_PREFIX = 'VST3\\';
 const SEED_ROOT = 'lift/out-idle1/inputs/install';
 const HOST_ROOT = 'lift/out-plugins';
 
@@ -44,15 +46,17 @@ function parsePlugin(plugin, text) {
     }
     if (omit !== '-' && !omit.split(',').every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v)))
       throw at(`omit ${omit}: want - or comma separated hex RVAs`);
-    out.push({ plugin, key, guest, sha256 });
+    out.push({ plugin, key, guest, sha256, size: Number(size) });
   });
   if (!header) throw new Error(`${plugin}/plugin.tsv: no header`);
   if (out.length === 0) throw new Error(`${plugin}/plugin.tsv: no DLL row`);
   return out;
 }
 
+const isExternal = (guest) => guest.startsWith(EXTERNAL_PREFIX);
+
 // The checks of plugins.rs validate(): the keys (the realmod names, and the stems of the rebased files) and the guest paths are unique;
-// the file names need not be (Issue #1379: 18 DLLs are engine_x64.dll).
+// the file names need not be (Issue #1379: 18 DLLs are engine_x64.dll). An external module (Issue #1838) is VST3\<file>.vst3 and a .vst3 file.
 function validate(dlls) {
   const keys = new Set(),
     guests = new Set();
@@ -65,13 +69,18 @@ function validate(dlls) {
     if (keys.has(d.key)) throw at('the key is not unique');
     keys.add(d.key);
     const parts = d.guest.split('\\').length;
-    if ((parts < 3 && !(parts === 2 && d.guest.startsWith('Shared\\'))) || d.guest.includes('/'))
+    if (isExternal(d.guest)) {
+      if (parts !== 2 || d.guest.includes('/'))
+        throw at('the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)');
+    } else if ((parts < 3 && !(parts === 2 && d.guest.startsWith('Shared\\'))) || d.guest.includes('/'))
       throw at(
         'the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)',
       );
     if (guests.has(d.guest.toLowerCase())) throw at('the guest path is not unique');
     guests.add(d.guest.toLowerCase());
-    if (!/\.(dll|exe)$/.test(base.toLowerCase())) throw at('the file is not a DLL or an .exe');
+    if (isExternal(d.guest)) {
+      if (!/\.vst3$/.test(base.toLowerCase())) throw at('the file of an external module is a .vst3');
+    } else if (!/\.(dll|exe)$/.test(base.toLowerCase())) throw at('the file is not a DLL or an .exe');
     if (!/^[0-9a-f]{64}$/.test(d.sha256)) throw at('sha256 is 64 lower case hex digits');
   }
 }
@@ -150,9 +159,11 @@ function validateData(data, dlls) {
   }
 }
 
-// { extract: [[installer name, host path, SHA-256]], seed: [[guest path, host path, SHA-256]] }, in the order of the keys (the DLLs), then the Data rows by guest path.
-// The host path is named by the key (plugins.rs host_file, seed_file); the installer name is the file's name in lower case (installer_name).
-// A row whose file is an .exe (Issue #1499) is extracted, but it has no seed row here: its VFS row is the fixed seed table's (plugins.rs seed_table).
+// The rows of the FL Studio installer: { extract: [[installer name, host path, SHA-256]], seed: [[guest path, host path, SHA-256]] }, in the order of the keys
+// (the DLLs), then the Data rows by guest path. The host path is named by the key (plugins.rs host_file, seed_file); the installer name is the file's
+// name in lower case (installer_name). A row whose file is an .exe (Issue #1499) is extracted, but it has no seed row here: its VFS row is the fixed seed
+// table's (plugins.rs seed_table). The external modules (Issue #1838) are not in those two: they are `external`, { name, host, sha256, size } each, and
+// extract-installer.mjs takes them from the external installers' files (see there).
 function readPlugins(dir) {
   const folders = fs
     .readdirSync(dir)
@@ -177,12 +188,13 @@ function readPlugins(dir) {
 const isExe = (guest) => /\.exe$/i.test(guest.split('\\').pop());
 
 export function pluginRows(dir) {
-  if (!fs.existsSync(dir)) return { extract: [], seed: [] };
+  if (!fs.existsSync(dir)) return { extract: [], seed: [], external: [] };
   const { dlls, data } = readPlugins(dir);
+  const fl = dlls.filter((d) => !isExternal(d.guest));
   return {
-    extract: dlls.map((d) => [d.guest.split('\\').pop().toLowerCase(), `${HOST_ROOT}/${d.key}`, d.sha256]),
+    extract: fl.map((d) => [d.guest.split('\\').pop().toLowerCase(), `${HOST_ROOT}/${d.key}`, d.sha256]),
     seed: [
-      ...dlls
+      ...fl
         .filter((d) => !isExe(d.guest))
         .map((d) => {
           const parts = d.guest.split('\\');
@@ -190,6 +202,14 @@ export function pluginRows(dir) {
         }),
       ...data.map((d) => [GUEST_ROOT + d.guest, `${LAZY_FILE}${dataHost(d.guest)}`, d.sha256]),
     ],
+    external: dlls
+      .filter((d) => isExternal(d.guest))
+      .map((d) => ({
+        name: d.guest.split('\\').pop().toLowerCase(),
+        host: `${HOST_ROOT}/${d.key}`,
+        sha256: d.sha256,
+        size: d.size,
+      })),
   };
 }
 

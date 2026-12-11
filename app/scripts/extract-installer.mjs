@@ -2,7 +2,7 @@
 // Extracts, from the FL Studio NSIS installer, the product files that the engine bundle build reads, into HOST_ROOT, and checks every file's SHA-256.
 // The port of ci/lib/extract_fl.py (the same rows, the same checks, the same manifest); the NSIS reading is in lib/nsis.mjs and lib/nsis-script.mjs.
 //
-//   node app/scripts/extract-installer.mjs INSTALLER HOST_ROOT --dlls ci/extract-dlls.tsv --seed lift/harness/seeds/vfs-seed-idle1.tsv [--plugins lift/plugins] [--manifest OUT.sha256]
+//   node app/scripts/extract-installer.mjs INSTALLER HOST_ROOT --dlls ci/extract-dlls.tsv --seed lift/harness/seeds/vfs-seed-idle1.tsv [--plugins lift/plugins] [--external DIR] [--manifest OUT.sha256]
 //
 //   * --dlls: the engine DLL and the bundled DLLs, found by name in the installer's EXTRACTFILE list, each with the SHA-256 it must have.
 //   * --seed: every row of the VFS seed list that has a host file (guest path TAB host path TAB SHA-256): the guest path is looked up in the install tree of the NSIS
@@ -11,7 +11,11 @@
 //             and checked against the row's SHA-256 like the others.
 //   * --plugins: the folder of the plugins (Issue #1369). Each lift/plugins/<name>/plugin.tsv adds its DLL rows to --dlls and its seed rows to --seed (lib/plugin-rows.mjs).
 //             Without the folder, nothing is added.
-// The installer is only read. Nothing is written when a SHA-256 differs: the run stops with exit 2.
+//   * --external: the folder of the external modules (Issue #1838; default lift/out-app/external-vst3). A row of an external module (its guest path is
+//             VST3\<file>.vst3) is not in the FL installer: its file is taken from this folder, the file of its name (at any depth) whose size and
+//             SHA-256 are the row's. ss-build's extract stage writes this folder before this script runs (tools/external-inputs/extract.mjs DIR OUT,
+//             OUT/<plugin>/<file>), so a row without its file is exit 2.
+// The installer is only read. A row whose SHA-256 differs stops the run with exit 2; the files written before it stay in HOST_ROOT.
 // --manifest writes `SHA-256  relative path` for every written file (sorted): its SHA-256 is the identity of the extraction.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -26,6 +30,26 @@ const PLUGINS = 'lift/plugins';
 const REPO_ROWS = 'lift/harness/seeds/os-fonts/';
 const LAZY_FILE = '@lazy-file:'; // Issue #1345: the host field of a row the page serves after the start (the file is still extracted)
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
+const EXTERNAL = 'lift/out-app/external-vst3';
+
+// The files named `name` (lower case) under dir, at any depth.
+function filesNamed(dir, name) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((ent) => {
+    const file = path.join(dir, ent.name);
+    if (ent.isDirectory()) return filesNamed(file, name);
+    return ent.name.toLowerCase() === name ? [file] : [];
+  });
+}
+
+// The file of an external module e (lib/plugin-rows.mjs): the one of its name whose size and SHA-256 are the row's, or null when none is.
+function externalModule(dir, e) {
+  for (const file of filesNamed(dir, e.name)) {
+    const data = fs.readFileSync(file);
+    if (data.length === e.size && sha256(data) === e.sha256) return data;
+  }
+  return null;
+}
 
 function rows(file) {
   return fs
@@ -43,14 +67,17 @@ function place(dest, data) {
 
 function main(argv) {
   if (argv.length < 3 || !argv.includes('--dlls') || !argv.includes('--seed')) {
-    console.log('usage: extract-installer.mjs INSTALLER HOST_ROOT --dlls TSV --seed TSV [--manifest OUT]');
+    console.log(
+      'usage: extract-installer.mjs INSTALLER HOST_ROOT --dlls TSV --seed TSV [--plugins DIR] [--external DIR] [--manifest OUT]',
+    );
     return 64;
   }
   const [instFile, rootArg] = argv;
   const opt = (k) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : undefined);
   const dlls = opt('--dlls'),
     seed = opt('--seed'),
-    manifest = opt('--manifest');
+    manifest = opt('--manifest'),
+    externalDir = opt('--external') ?? EXTERNAL;
   const root = path.resolve(rootArg);
   let extra;
   try {
@@ -83,6 +110,17 @@ function main(argv) {
         return 2;
       }
       written.set(rel, want);
+    }
+    for (const e of extra.external) {
+      const data = externalModule(externalDir, e);
+      if (!data) {
+        console.error(
+          `extract_fl: external module ${e.name}: no file of ${externalDir} has ${e.size} bytes and SHA-256 ${e.sha256}`,
+        );
+        return 2;
+      }
+      place(path.join(root, e.host), data);
+      written.set(e.host, e.sha256);
     }
     const tree = new Map();
     for (const [, p, off] of installTree(new Script(inst))) tree.set(p.toLowerCase(), off);

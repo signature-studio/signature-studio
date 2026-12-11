@@ -102,8 +102,8 @@ try {
   ok('Rust の試験の期待値(seed_row)と、同じ seed の行', rs.includes(rustLit(rb.seed[0].join('\t'))), true);
 
   // 3. 無い フォルダ・フォルダの無い plugins は、行が無い(今の main と同じ動作)
-  ok('lift/plugins が無ければ、行は無い', pluginRows(path.join(tmp, 'none')), { extract: [], seed: [] });
-  ok('フォルダが空なら、行は無い', pluginRows(plugins({})), { extract: [], seed: [] });
+  ok('lift/plugins が無ければ、行は無い', pluginRows(path.join(tmp, 'none')), { extract: [], seed: [], external: [] });
+  ok('フォルダが空なら、行は無い', pluginRows(plugins({})), { extract: [], seed: [], external: [] });
 
   // 4. 検査: 失敗する行は、例外になる(抽出は止まる)。失敗の文言に合う物を 'yes' とし、違えば文言を返す
   const fails = (dir, re) => (re.test(error(dir)) ? 'yes' : error(dir));
@@ -160,6 +160,22 @@ try {
   const exe = pluginRows(plugins({ 'plugin-manager': `${HEADER}\n${EXE_ROW}\n` }));
   ok('exe(#1499): 抽出の行は取り出し先の鍵の名。seed の行は無い(VFS は固定の表の行)', [exe.extract, exe.seed], [[['pluginmanager.exe', 'lift/out-plugins/plugin-manager.pluginmanager.dll', SHA_EXE]], []]);
   ok('exe(#1499): 鍵が .exe で終わるなら、例外', fails(plugins({ 'plugin-manager': `${HEADER}\n${EXE_ROW.replace('.dll\t', '.exe\t')}\n` }), /ends with \.dll/), 'yes');
+
+  // 8. 外部の VST3 モジュール(Issue #1838): 本体の行は Common Files\VST3 の VST3\<file>.vst3。FL の表(抽出・seed)には載らず、external に載る
+  const SHA_OTT = '8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a';
+  const OTT_ROW = `effects.ott.ott.dll\tVST3\\OTT.vst3\t本体\t${SHA_OTT}\t3244032\tnone\t\t-`;
+  const both = pluginRows(plugins({ 'fruity-balance': `${HEADER}\n${BALANCE_ROW}\n`, ott: `${HEADER}\n${OTT_ROW}\n` }));
+  ok('外部: FL の抽出・seed の表には、外部の行が載らない(FL の行だけ)',
+    [both.extract.map((r) => r[0]), both.seed.map((r) => r[0])],
+    [['fruity balance_x64.dll'], [`${GUEST}Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll`]]);
+  ok('外部: external の行は、取り出しの名前・host の先(鍵)・SHA-256・大きさ',
+    both.external, [{ name: 'ott.vst3', host: 'lift/out-plugins/effects.ott.ott.dll', sha256: SHA_OTT, size: 3244032 }]);
+  const ottOnly = pluginRows(plugins({ ott: `${HEADER}\n${OTT_ROW}\n` }));
+  ok('外部だけのフォルダ: FL の表は空、external は 1 行', [ottOnly.extract, ottOnly.seed, ottOnly.external.length], [[], [], 1]);
+  ok('外部: 検査は通る(VST3\\OTT.vst3・.vst3)', (() => { try { pluginRows(plugins({ ott: `${HEADER}\n${OTT_ROW}\n` })); return 'pass'; } catch (e) { return e.message; } })(), 'pass');
+  ok('外部: 場所が VST3\\ の 1 段の下でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\sub\\OTT.vst3')}\n` }), /external module/), 'yes');
+  ok('外部: ファイルが .vst3 でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\OTT.dll')}\n` }), /\.vst3/), 'yes');
+  ok('外部: FL の形(Plugins\\...)で .vst3 なら、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'Plugins\\Fruity\\Effects\\OTT\\OTT.vst3')}\n` }), /DLL or an .exe/), 'yes');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

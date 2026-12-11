@@ -1658,12 +1658,31 @@ fn extract_steps() -> Vec<Step> {
             format!("{}/extract-dlls.tsv", plugins::OUT_DIR),
             "--seed".into(),
             format!("{}/vfs-seed-extract.tsv", plugins::OUT_DIR),
+            "--external".into(),
+            plugins::EXTERNAL_MODULES_DIR.into(),
         ]),
     ]
 }
 
+/// The VST3 modules of the external installers into plugins::EXTERNAL_MODULES_DIR, which extract_steps reads the external rows' files from. The
+/// installers are read from lift/out-app/external (`external`, Issue #1838).
+fn external_modules_step() -> Step {
+    Step::Run(vec![
+        "node".into(),
+        "tools/external-inputs/extract.mjs".into(),
+        format!("{OUT_APP_DIR}/external"),
+        plugins::EXTERNAL_MODULES_DIR.into(),
+    ])
+}
+
+/// The extraction. A plugin row that names an external module needs its installer (the extract stage runs before `external` in the
+/// harness, so the installers are made ready here, fail-closed), then its module is taken out before the FL installer's extraction.
 fn extract() -> Result<(), String> {
     plugins::generate(false)?;
+    if plugins::has_external()? {
+        external()?;
+        run(&external_modules_step())?;
+    }
     for step in &extract_steps() {
         run(step)?;
     }
