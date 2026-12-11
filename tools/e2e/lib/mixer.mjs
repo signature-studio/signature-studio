@@ -117,20 +117,26 @@ async function slotLabelHash(guest, mx, slot) {
   return presentedHash(guest, { x: slotX(mx, 206), y: slotY(mx, slot) - 6, w: 110, h: 12 });
 }
 
+// Slot 2's menu > More plugins... > Select effect plugin > Fruity Balance (double-click). Found by name so adding or recategorizing other effects cannot shift the target.
+async function chooseEffect(guest, mx) {
+  const picker = await slotMenu(guest, mx, 2);
+  if (!picker) return { ok: false, reason: 'Slot 2 did not show the effect menu' };
+  await guest.click(picker.x + 58, picker.y + 10); // More plugins...
+  const chooser = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPluginListForm' && w.title === 'Select effect plugin'), TIMEOUT);
+  if (!chooser) return { ok: false, reason: 'The slot menu did not open the effect chooser' };
+  await guest.click(chooser.x + 231, chooser.y + chooser.h - 29);
+  await typeText(guest, 'fruity balance');
+  await guest.dblclick(chooser.x + 80, chooser.y + 65);
+  if (!await waitGone(guest, [chooser.lid, picker.lid], TIMEOUT)) return { ok: false, reason: 'The effect chooser did not accept the selection' };
+  return { ok: true };
+}
+
 export async function mixerFxSlot(ctx) {
   const { guest } = ctx;
   const mx = await fixtureMixer(ctx);
   const empty = await slotLabelHash(guest, mx, 2);
-  const picker = await slotMenu(guest, mx, 2);
-  if (!picker) return done(false, {}, ['Slot 2 did not show the effect menu']);
-  await guest.click(picker.x + 58, picker.y + 10); // More plugins...
-  const chooser = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPluginListForm' && w.title === 'Select effect plugin'), TIMEOUT);
-  if (!chooser) return done(false, {}, ['The slot menu did not open the effect chooser']);
-  // Find by name so adding or recategorizing other effects cannot shift the target.
-  await guest.click(chooser.x + 231, chooser.y + chooser.h - 29);
-  await typeText(guest, 'fruity balance');
-  await guest.dblclick(chooser.x + 80, chooser.y + 65);
-  if (!await waitGone(guest, [chooser.lid, picker.lid], TIMEOUT)) return done(false, {}, ['The effect chooser did not accept the selection']);
+  const chosen = await chooseEffect(guest, mx);
+  if (!chosen.ok) return done(false, {}, [chosen.reason]);
   const editor = await waitEditor(guest);
   if (editor && !await escapeEditor(guest, editor)) return done(false, { editor }, ['The editor obscured the desk after the effect was added']);
   const added = Boolean(editor && empty !== await slotLabelHash(guest, mx, 2));
@@ -149,6 +155,52 @@ export async function mixerFxSlot(ctx) {
   const diag = removed ? [] : await guest.ev(`window.__app.engineLog().slice(${mark}).filter(l => l.includes('(delete) effect.fst')).slice(-2)`);
   return done(added && removed, { added, removed }, [...diag,
     `Slot 2: ${EFFECT} opened and label changed ${added}; Slot 1: label changed after Delete ${removed}`]);
+}
+
+// Issue #1847: an effect chosen for an empty Mixer FX slot is inserted by both routes. (a) Insert 1 > Slot 2 > More plugins... > Select effect plugin.
+// (b) Insert 2 selected, then the plugin list (F8, TPlugListForm): the search finds Fruity Balance, which is double-clicked on its row.
+const editorOf = (insert) => (t) => findWin(t, (w) => w.vis && w.cls === 'TPluginForm' && w.label.startsWith(EFFECT) && w.label.includes(`(Insert ${insert})`));
+const waitEditorOf = (guest, insert) => waitTable(guest, async (t) => editorOf(insert)(t), TIMEOUT);
+
+async function chooserRoute(guest, mx) {
+  const empty = await slotLabelHash(guest, mx, 2);
+  const chosen = await chooseEffect(guest, mx);
+  if (!chosen.ok) return { ok: false, notes: [`(a) ${chosen.reason}`] };
+  const editor = await waitEditorOf(guest, 1);
+  const closed = editor ? await escapeEditor(guest, editor) : false;
+  const changed = Boolean(editor) && empty !== await slotLabelHash(guest, mx, 2);
+  return { ok: changed && closed, notes: [`(a) Insert 1 Slot 2 > More plugins... > Select effect plugin: editor opened ${Boolean(editor)}, closed ${closed}, label changed ${changed}`] };
+}
+
+async function listRoute(guest, mx) {
+  await mixerInsert(guest, 1); // Insert 2 is the selected insert, so the FX panel shows its slots
+  const empty = await slotLabelHash(guest, mx, 1);
+  const base = await openLids(guest);
+  await fkeyPress(guest, 8);
+  const list = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPlugListForm' && !base.has(w.lid)), TIMEOUT);
+  if (!list) return { ok: false, notes: ['(b) F8 did not open the plugin list'] };
+  // The picker covers the desk and shows the plug-ins as tiles (Generators left, Effects right, All selected). Fruity Balance's tile (Gain) lies at
+  // (2200, 1014) from the plugin list window's origin (list.x, list.y) at 4k-dpr1, the display of this scenario. The search is not used: its typed text is not kept in order.
+  // The tiles are drawn after the window appears, and a slower run draws them later: the wait is the one of the other F8 scenarios (pluginListOpen).
+  await sleep(1500);
+  await guest.dblclick(list.x + 2200, list.y + 1014);
+  const closed = await waitGone(guest, [list.lid], TIMEOUT);
+  const editor = await waitEditorOf(guest, 2);
+  const escaped = editor ? await escapeEditor(guest, editor) : false;
+  const changed = Boolean(editor) && empty !== await slotLabelHash(guest, mx, 1);
+  const titles = (await windowTable(guest)).top.filter((w) => w.cls === 'TPluginForm').map((w) => w.title);
+  return {
+    ok: closed && changed && escaped,
+    notes: [`(b) Insert 2 Slot 1 > F8 plugin list > Fruity Balance: list closed ${closed}, editor opened ${Boolean(editor)}, closed ${escaped}, label changed ${changed}${closed ? '' : `; plugin editors after the pick: ${titles.join(' | ') || 'none'}`}`],
+  };
+}
+
+export async function mixerFxInsert(ctx) {
+  const { guest } = ctx;
+  const mx = await fixtureMixer(ctx);
+  const a = await chooserRoute(guest, mx);
+  const b = await listRoute(guest, mx);
+  return done(a.ok && b.ok, { chooser: a.ok, list: b.ok }, [...a.notes, ...b.notes]);
 }
 
 export async function mixerMeter({ guest }) {
