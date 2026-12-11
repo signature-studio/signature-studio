@@ -48,6 +48,19 @@ void ss_imp_CoCreateGuid(void)
     R[0] = 0;
 }
 
+/* kernel32!GetThreadTimes(HANDLE rcx, LPFILETIME creation rdx, LPFILETIME exit r8, LPFILETIME kernel r9, LPFILETIME user [rsp+0x28]): BOOL. The plug-in Worker
+ * has no thread CPU clock (app/src/plugins/ott-host.ts), so every FILETIME given is 0 (no time used) and the call succeeds (#1807). */
+void ss_imp_GetThreadTimes(void)
+{
+    uint64_t out[4] = { R[2], R[8], R[9], vst3a_arg(5) };
+    vst3a_note("GetThreadTimes");
+    for (int k = 0; k < 4; k++) {
+        if (!out[k]) continue;
+        for (int i = 0; i < 8; i++) ss_st(out[k] + (uint64_t)i, 1, 0);
+    }
+    R[0] = 1;
+}
+
 void ss_imp_RegisterClassW(void);
 /* user32!RegisterClassExW(const WNDCLASSEXW *lpwcx rcx): ATOM. Learn: as RegisterClassW, with cbSize and hIconSm in front of and behind the WNDCLASSW fields. The copy
  * of the fields (style at 4 and the pointers from 8 on, 64 bytes) goes to a WNDCLASSW in host memory, and RegisterClassW (runtime/ss_class.c) answers (#1367). */

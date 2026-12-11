@@ -84,7 +84,10 @@ export class PluginInstance {
           const [first, ...rest] = m.error.split('\n');
           const harness = m.lines.length ? ` [harness: ${m.lines.join(' | ')}]` : '';
           const e = new Error([`plugin worker: ${first}${harness}`, ...rest].join('\n'));
-          if (!inst) reject(e);
+          if (!inst) {
+            worker.terminate();
+            reject(e);
+          }
           rejectDone(e);
         }
       });

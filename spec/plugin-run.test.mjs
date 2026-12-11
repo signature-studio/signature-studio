@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, workerPluginOf, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, passesWorker, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -67,6 +67,17 @@ ok('resolveNames: インストゥルメント(Sytrus)は 1 行(folder sytrus、k
 let threw = false;
 try { resolveNames(['No Such Plugin']); } catch { threw = true; }
 ok('resolveNames: 存在しない名前は投げる', threw);
+
+// 6b) 専用 Worker の外部 VST3(Issue #1745: ott, Issue #1807: Valhalla Room)は名前で引け、効果の行にはならない。判定は worker 専用(passesWorker)で、場面の判定(passes)は通さない
+const wk = workerPluginOf('OTT');
+ok('workerPluginOf: OTT は専用 Worker の外部 VST3(folder ott、installer は external)、効果の名前ではない', wk?.folder === 'ott' && wk?.installDir === 'external' && workerPluginOf('Fruity Balance') === null && workerPluginOf('constructor') === null, JSON.stringify(wk));
+const wv = workerPluginOf('Valhalla Room');
+ok('workerPluginOf: Valhalla Room は専用 Worker の外部 VST3(folder valhalla-room、installer は external-extra/small, Issue #1807)', wv?.folder === 'valhalla-room' && wv?.name === 'Valhalla Room' && wv?.installDir === 'external-extra/small', JSON.stringify(wv));
+const wr = { plugin: 'OTT', runner: 'worker', instantiated: true, blockFrames: 4096, processed: true, error: null, engineStop: null, sceneKind: null, sceneFile: null, candidatesTried: 0 };
+ok('passesWorker: 非無音に処理した worker の行は通る', passesWorker(wr) === true);
+ok('passesWorker: worker の行でも処理できなければ落ちる', passesWorker({ ...wr, processed: false }) === false && passesWorker({ ...wr, error: 'output: x' }) === false && passesWorker({ ...wr, instantiated: false }) === false);
+ok('passesWorker: 場面の行(runner が無い)は通らない', passesWorker({ ...wr, runner: undefined, sceneKind: 'c' }) === false);
+ok('passes: 場面を使わない worker の行は通らない(ゲートを緩めない)', passes(wr) === false);
 
 // 7) 分離 wasm の読み(image-read の行の名前)は、本体の stem の後に任意の基底と .wasm
 const re = wasmReadRe('effects.fruity-balance.fruity_balance_x64');
