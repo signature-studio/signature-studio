@@ -8,11 +8,14 @@ inputs:
     description: R2 cache secret access key
     required: true
   groups:
-    description: Comma-separated external-extra cache groups (small,massive-xl,kilohearts)
+    description: Comma-separated external-extra cache groups (small,massive-xl,kilohearts,bundles,softube)
     required: true
 runs:
   using: composite
   steps:
+    - id: extra-keys
+      shell: bash
+      run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash tools/harness-v2/extract-external-extra.sh --keys >> "$GITHUB_OUTPUT"
     - if: contains(format(',{0},', inputs.groups), ',small,')
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -20,7 +23,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/small
-        key: external-extra-small-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-small-${{ steps.extra-keys.outputs.small }}
     - if: contains(format(',{0},', inputs.groups), ',massive-xl,')
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -28,7 +31,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/massive-xl
-        key: external-extra-massive-xl-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-massive-xl-${{ steps.extra-keys.outputs.massive_xl }}
     - if: contains(format(',{0},', inputs.groups), ',kilohearts,')
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -36,7 +39,23 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/kilohearts
-        key: external-extra-kilohearts-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-kilohearts-${{ steps.extra-keys.outputs.kilohearts }}
+    - if: contains(format(',{0},', inputs.groups), ',bundles,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/bundles
+        key: external-extra-bundles-${{ steps.extra-keys.outputs.bundles }}
+    - if: contains(format(',{0},', inputs.groups), ',softube,')
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/softube
+        key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
     - name: Verify requested external-extra caches restored (fail-closed)
       shell: bash
       run: |

@@ -1014,11 +1014,13 @@ export function stripNonGoalsSections(body = '') {
   return kept.join('\n');
 }
 
-export const EXTERNAL_EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts'];
+export const EXTERNAL_EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube'];
 const EXTERNAL_EXTRA_GROUP_MATCHERS = [
   ['small', /\b(?:fresh\s*air|gclip|maim|valhalla\s*room|sylenth1?|sublab\s*xl)\b|external-extra\/small/i],
   ['massive-xl', /\bmassive\s*xl\b|external-extra\/massive-xl/i],
   ['kilohearts', /\bkilohearts\b|\bheartcore\b|\bkhs(?:[\s_-]|$)|\b(?:carve\s*eq|disperser|faturator|multipass|phase\s*plant|slice\s*eq|snap\s*heap)\b|external-extra\/kilohearts/i],
+  ['bundles', /\b(?:fab\s*filter|pro-(?:q\s*\d+|l\s*2|c\s*2|mb|r\s*2|ds)|kickstart\s*2|u-?he[\s_-]*(?:(?:all\s*)?effects|satin|presswerk|twangstrom|colour\s*copy|filterscape|uhbik|protoverb|bundle|installer|plugin|vst[23]?|プラグイン|バンドル|外部|統合)|presswerk|twangstrom|colour\s*copy|filterscape|uhbik|protoverb|aom\s+(?:total\s+bundle|invisible\s+limiter|tranquilizr|stereo\s+imager|cyclic\s+panner|sakura\s+dither|wave\s+shredder|nu\s+compressor|koko\s+filter))\b|(?<![a-z0-9])a\.o\.m\.?(?![a-z0-9])|external-extra\/bundles/i],
+  ['softube', /\b(?:softube|amp\s*room(?:\s*cab\s*loader)?|amproomcabloader|flow\s*mixing\s*suite|loadir|saturation\s*knob|volume\s*pan\s*utility)\b|external-extra\/softube/i],
 ];
 
 export function detectExternalGroups(issue = {}) {

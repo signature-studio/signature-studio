@@ -1,4 +1,4 @@
-# ci/external-extra.tsv - additional external plugin installers in signature-studio-artifacts R2 bucket cached into signature-studio-cache for isolated GitHub Actions workers (L-094, L-123).
+# ci/external-extra.tsv - additional external plugin installers in signature-studio-artifacts R2 bucket cached into signature-studio-cache for isolated GitHub Actions workers (L-094, L-123, L-125).
 # Fields (TAB separated): slug <TAB> group <TAB> r2_key <TAB> size_bytes <TAB> description
 fresh-air	small	installers/Fresh Air.Win.zip	33932552	Fresh Air (Win zip)
 gclip	small	installers/GClipWin64.zip	404479	GClip (Win64 zip)
@@ -8,3 +8,14 @@ sylenth1	small	installers/Sylenth1 v3.075.zip	27064670	Sylenth1 3.075 (zip)
 sublabxl	small	installers/SublabXL-Installer-v1.0.0.exe	178692876	SublabXL 1.0.0 (Windows installer)
 massive-xl	massive-xl	installers/Massive XL 2.0.1 Setup PC.exe	1898139072	Massive XL 2.0.1 (Windows installer)
 kilohearts	kilohearts	installers/Kilohearts Offline Installer.zip	3833108300	Kilohearts Offline Installer (zip)
+fabfilter	bundles	installers/FabFilter Total Bundle_1797102848.exe	62647737	FabFilter Total Bundle (VST3/VST2)
+kickstart-2	bundles	installers/Kickstart 2.0.6 Setup.exe	6079648	Kickstart 2 2.0.6 (VST3/VST2)
+aom	bundles	installers/A.O.M. Total Bundle v1.18.10.exe	195953069	A.O.M. Total Bundle v1.18.10 (VST3/VST2)
+u-he	bundles	installers/u-he All Effects 2019.3 CE.exe	113580558	u-he All Effects 2019.3 CE (VST3/VST2)
+softube-amproom-cabloader	softube	installers/Softube/Softube AmpRoomCabLoader Installer (64-bit) 2.6.48 902b28b5.exe	36310312	Softube AmpRoomCabLoader 2.6.48
+softube-amplifiers	softube	installers/Softube/Softube Amplifiers Installer (64-bit) 2.6.48 902b28b5.exe	65830616	Softube Amplifiers 2.6.48
+softube-flow-mixing-suite	softube	installers/Softube/Softube Flow Mixing Suite Installer (64-bit) 2.6.48 902b28b5.exe	72737176	Softube Flow Mixing Suite 2.6.48
+softube-load-ir	softube	installers/Softube/Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe	36676360	Softube LoadIR 2.6.48
+softube-saturation-knob	softube	installers/Softube/Softube Saturation Knob Installer (64-bit) 2.6.48 902b28b5.exe	73933312	Softube Saturation Knob 2.6.48
+softube-plugin-scanner	softube	installers/Softube/Softube Softube Plug-in Scanner Installer (64-bit) 2.6.48 902b28b5.exe	19271520	Softube Plug-in Scanner 2.6.48
+softube-volume-pan-utility	softube	installers/Softube/Softube Volume Pan Utility Installer (64-bit) 2.6.48 902b28b5.exe	34601248	Softube Volume Pan Utility 2.6.48

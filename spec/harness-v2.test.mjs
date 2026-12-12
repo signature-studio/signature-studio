@@ -20,6 +20,7 @@ import {
   ATTEMPT_MARKER,
   DECOMPOSE_REQUEST_MARKER,
   DECOMPOSE_RETRIGGER_INTERVAL,
+  EXTERNAL_EXTRA_GROUPS,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
   MERGE_CONFLICT_MARKER,
@@ -14687,5 +14688,252 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.std
     assert.notEqual(g(workDir, 'rev-parse', 'HEAD'), prSha, 'clean_merge must produce a new commit combining origin/main and PR branch');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 29 (L-125): detectExternalGroups bundles/softube, extract-external-extra.sh --keys group isolation & nested Softube extraction', () => {
+  // 1. EXTERNAL_EXTRA_GROUPS and detectExternalGroups coverage for bundles & softube
+  assert.deepEqual(EXTERNAL_EXTRA_GROUPS, ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube']);
+
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'FabFilter Pro-Q 3 外部 VST3 プラグイン統合',
+      body: '## 目的\nFabFilter Total Bundle から Pro-Q 3 を抽出する。\n\n## 非目標と不変条件\n- Softube Saturation Knob と Massive XL は対象外。\n',
+    }),
+    ['bundles'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Kickstart 2 外部 VST3 統合',
+      body: '## 非目標\n- A.O.M. や Softube は含めない。\n',
+    }),
+    ['bundles'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'A.O.M. Total Bundle の PE インベントリを登録する',
+      body: 'A.O.M.を統合する前段として inputs/external-plugins.tsv を更新する。',
+    }),
+    ['bundles'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'u-he All Effects（Presswerk / Satin）統合',
+      body: 'external-extra/bundles の u-he インストーラを参照する。',
+    }),
+    ['bundles'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Softube 7 インストーラの PE インベントリ登録',
+      body: 'AmpRoomCabLoader / Flow Mixing Suite / LoadIR / Saturation Knob / Volume Pan Utility を検査する。\n\n## Non-Goals\n- FabFilter Pro-L 2 and Kickstart 2 are out of scope.\n',
+    }),
+    ['softube'],
+  );
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Saturation Knob 外部プラグイン統合',
+      body: 'external-extra/softube を参照する。',
+    }),
+    ['softube'],
+  );
+  // Bare "amplifiers", bare "kickstart", bare "aom", spaced "load IR", and bare "u-he" MUST NOT trigger false positives
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Audio amplifiers gain stage clipping fix',
+      body: 'Fix stereo amplifiers headroom calculation, kickstart worker loop, aom codec probe, load IR impulse response in Fruity Convolver, and u-he note.',
+    }),
+    [],
+  );
+  // Both bundles and softube when explicitly requested in scope
+  assert.deepEqual(
+    detectExternalGroups({
+      title: 'Pro-L 2 と LoadIR の検証',
+      body: '対象: Pro-L 2、LoadIR。',
+    }),
+    ['bundles', 'softube'],
+  );
+
+  // 2. extract-external-extra.sh --keys group isolation & fail-closed behavior + nested Softube fetch
+  const script = path.join(repo, 'tools/harness-v2/extract-external-extra.sh');
+  const parseKeys = (stdout) => {
+    const out = {};
+    for (const ln of stdout.trim().split('\n')) {
+      const i = ln.indexOf('=');
+      if (i > 0) out[ln.slice(0, i)] = ln.slice(i + 1);
+    }
+    return out;
+  };
+
+  // Real repo files emit 5 valid 64-hex digests
+  const realRes = spawnSync('bash', [script, '--keys'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(realRes.status, 0, realRes.stderr);
+  const realKeys = parseKeys(realRes.stdout);
+  assert.deepEqual(Object.keys(realKeys).sort(), ['bundles', 'kilohearts', 'massive_xl', 'small', 'softube']);
+  for (const [k, v] of Object.entries(realKeys)) {
+    assert.match(v, /^[0-9a-f]{64}$/, `--keys output ${k} must be 64-hex sha256`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-wave29-extra-'));
+  try {
+    const binDir = path.join(tmpDir, 'bin');
+    const storeDir = path.join(tmpDir, 'store');
+    const outRoot = path.join(tmpDir, 'out');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(storeDir, 'installers', 'Softube'), { recursive: true });
+
+    const pSmall = Buffer.from('small-payload');
+    const pMassive = Buffer.from('massive-payload');
+    const pKhs = Buffer.from('kilohearts-payload');
+    const pBundle = Buffer.from('fabfilter-bundle-payload');
+    const pSoftube = Buffer.from('softube-saturation-knob-payload');
+    const h = (b) => crypto.createHash('sha256').update(b).digest('hex');
+
+    const softubeKey = 'installers/Softube/Softube Saturation Knob Installer (64-bit) 2.6.48 902b28b5.exe';
+    const bundleKey = 'installers/FabFilter Total Bundle_1797102848.exe';
+    fs.writeFileSync(path.join(storeDir, softubeKey), pSoftube);
+    fs.writeFileSync(path.join(storeDir, bundleKey), pBundle);
+
+    const manifest1 = path.join(tmpDir, 'extra1.tsv');
+    const baseManifestRows = [
+      '# synthetic 5-group manifest',
+      `maim\tsmall\tinstallers/Maim-1.1.1-Windows.exe\t${pSmall.length}\tMAIM`,
+      `massive-xl\tmassive-xl\tinstallers/Massive XL 2.0.1 Setup PC.exe\t${pMassive.length}\tMassive XL`,
+      `kilohearts\tkilohearts\tinstallers/Kilohearts Offline Installer.zip\t${pKhs.length}\tKilohearts`,
+      `fabfilter\tbundles\t${bundleKey}\t${pBundle.length}\tFabFilter Total Bundle`,
+      `softube-saturation-knob\tsoftube\t${softubeKey}\t${pSoftube.length}\tSoftube Saturation Knob 2.6.48`,
+    ];
+    fs.writeFileSync(manifest1, `${baseManifestRows.join('\n')}\n`);
+
+    const lock1 = path.join(tmpDir, 'lock1.tsv');
+    const baseLockRows = [
+      '# synthetic lock',
+      `installers/flstudio_win64_26.1.7.5653.exe\t999\t${'f'.repeat(64)}\t${'a'.repeat(32)}\tFL`,
+      `installers/Maim-1.1.1-Windows.exe\t${pSmall.length}\t${h(pSmall)}\t${'1'.repeat(32)}\tMAIM`,
+      `installers/Massive XL 2.0.1 Setup PC.exe\t${pMassive.length}\t${h(pMassive)}\t${'2'.repeat(32)}\tMassive XL`,
+      `installers/Kilohearts Offline Installer.zip\t${pKhs.length}\t${h(pKhs)}\t${'3'.repeat(32)}\tKilohearts`,
+      `${bundleKey}\t${pBundle.length}\t${h(pBundle)}\t${'4'.repeat(32)}\tFabFilter`,
+      `${softubeKey}\t${pSoftube.length}\t${h(pSoftube)}\t${'5'.repeat(32)}\tSoftube Saturation Knob`,
+    ];
+    fs.writeFileSync(lock1, `${baseLockRows.join('\n')}\n`);
+
+    const scriptCopyA = path.join(tmpDir, 'scriptA.sh');
+    const scriptCopyB = path.join(tmpDir, 'scriptB.sh');
+    fs.writeFileSync(scriptCopyA, '# script v1\n');
+    fs.writeFileSync(scriptCopyB, '# script v2\n');
+
+    const k1 = parseKeys(spawnSync('bash', [script, '--keys', manifest1, lock1, scriptCopyA], { encoding: 'utf8' }).stdout);
+
+    // Changing an unrelated FL Studio row in lock MUST NOT change any of the 5 group keys
+    const lockFlChanged = path.join(tmpDir, 'lock-fl.tsv');
+    fs.writeFileSync(lockFlChanged, `${baseLockRows.join('\n').replace('999', '1000')}\n`);
+    const kFl = parseKeys(spawnSync('bash', [script, '--keys', manifest1, lockFlChanged, scriptCopyA], { encoding: 'utf8' }).stdout);
+    assert.deepEqual(kFl, k1);
+
+    // Changing ONLY bundles in lock changes ONLY bundles key (small, massive_xl, kilohearts, softube untouched!)
+    const lockBundleChanged = path.join(tmpDir, 'lock-bundle.tsv');
+    fs.writeFileSync(lockBundleChanged, `${baseLockRows.join('\n').replace('4'.repeat(32), 'b'.repeat(32))}\n`);
+    const kBundle = parseKeys(spawnSync('bash', [script, '--keys', manifest1, lockBundleChanged, scriptCopyA], { encoding: 'utf8' }).stdout);
+    assert.notEqual(kBundle.bundles, k1.bundles);
+    assert.equal(kBundle.small, k1.small);
+    assert.equal(kBundle.massive_xl, k1.massive_xl);
+    assert.equal(kBundle.kilohearts, k1.kilohearts);
+    assert.equal(kBundle.softube, k1.softube);
+
+    // Adding a second row to softube changes ONLY softube key
+    const manifestSoftube2 = path.join(tmpDir, 'extra-softube2.tsv');
+    const softube2Key = 'installers/Softube/Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe';
+    fs.writeFileSync(
+      manifestSoftube2,
+      `${baseManifestRows.join('\n')}\nsoftube-load-ir\tsoftube\t${softube2Key}\t1234\tSoftube LoadIR 2.6.48\n`,
+    );
+    const lockSoftube2 = path.join(tmpDir, 'lock-softube2.tsv');
+    fs.writeFileSync(lockSoftube2, `${baseLockRows.join('\n')}\n${softube2Key}\t1234\t${'c'.repeat(64)}\t${'6'.repeat(32)}\tLoadIR\n`);
+    const kSoftube2 = parseKeys(spawnSync('bash', [script, '--keys', manifestSoftube2, lockSoftube2, scriptCopyA], { encoding: 'utf8' }).stdout);
+    assert.notEqual(kSoftube2.softube, k1.softube);
+    assert.equal(kSoftube2.small, k1.small);
+    assert.equal(kSoftube2.massive_xl, k1.massive_xl);
+    assert.equal(kSoftube2.kilohearts, k1.kilohearts);
+    assert.equal(kSoftube2.bundles, k1.bundles);
+
+    // Changing the extractor script invalidates all 5 keys
+    const kScriptB = parseKeys(spawnSync('bash', [script, '--keys', manifest1, lock1, scriptCopyB], { encoding: 'utf8' }).stdout);
+    for (const g of ['small', 'massive_xl', 'kilohearts', 'bundles', 'softube']) {
+      assert.notEqual(kScriptB[g], k1[g]);
+    }
+
+    // Missing small lock row fails closed in --keys
+    const lockMissingSmall = path.join(tmpDir, 'lock-no-small.tsv');
+    fs.writeFileSync(lockMissingSmall, `${baseLockRows.filter((r) => !r.includes('Maim')).join('\n')}\n`);
+    const missingSmallRes = spawnSync('bash', [script, '--keys', manifest1, lockMissingSmall, scriptCopyA], { encoding: 'utf8' });
+    assert.equal(missingSmallRes.status, 1);
+
+    // Malformed size mismatch in lock for bundles/softube fails closed in --keys
+    const lockBadSoftubeSize = path.join(tmpDir, 'lock-bad-softube.tsv');
+    fs.writeFileSync(lockBadSoftubeSize, `${baseLockRows.join('\n').replace(`${softubeKey}\t${pSoftube.length}`, `${softubeKey}\t99999`)}\n`);
+    const badSoftubeRes = spawnSync('bash', [script, '--keys', manifest1, lockBadSoftubeSize, scriptCopyA], { encoding: 'utf8' });
+    assert.equal(badSoftubeRes.status, 1);
+
+    // Stubbed aws CLI: nested Softube key with parens & spaces extracts and verifies against lock (AND prints LOCK_ROW when bootstrapping unlocked Phase 1)
+    const awsStub = path.join(binDir, 'aws');
+    fs.writeFileSync(
+      awsStub,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const store = ${JSON.stringify(storeDir)};
+const etags = ${JSON.stringify({ [softubeKey]: '5'.repeat(32), [bundleKey]: '4'.repeat(32) })};
+const args = process.argv.slice(2);
+if (args[0] === 's3api' && args[1] === 'head-object') {
+  const key = args[args.indexOf('--key') + 1];
+  const st = fs.statSync(path.join(store, key));
+  console.log(JSON.stringify({ ContentLength: st.size, ETag: JSON.stringify(etags[key] || ''), Metadata: {} }));
+  process.exit(0);
+}
+if (args[0] === 's3' && args[1] === 'cp') {
+  const src = args.find((a) => a.startsWith('s3://'));
+  const dst = args[args.length - 1];
+  const key = src.replace(/^s3:\\/\\/[^/]+\\//, '');
+  fs.copyFileSync(path.join(store, key), dst);
+  process.exit(0);
+}
+process.exit(2);
+`,
+      { mode: 0o755 },
+    );
+    const awsEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, AWS_ACCESS_KEY_ID: 'k', AWS_SECRET_ACCESS_KEY: 's' };
+
+    const softubeLockedRun = spawnSync('bash', [script, 'softube', outRoot, manifest1, lock1], { encoding: 'utf8', env: awsEnv });
+    assert.equal(softubeLockedRun.status, 0, softubeLockedRun.stderr);
+    const softubeMeta = fs.readFileSync(path.join(outRoot, 'softube', 'softube-saturation-knob.meta.txt'), 'utf8');
+    assert.match(softubeMeta, /lock-verified: true\n/);
+    assert.match(softubeMeta, new RegExp(`sha256: ${h(pSoftube)}\\n`));
+    assert.equal(fs.existsSync(path.join(outRoot, 'softube', path.posix.basename(softubeKey))), true);
+
+    // Missing softube or bundles lock row MUST fail closed in BOTH --keys and fetch mode (zero fail-open paths!)
+    const lockUnlockedSoftube = path.join(tmpDir, 'lock-unlocked-softube.tsv');
+    fs.writeFileSync(lockUnlockedSoftube, `${baseLockRows.filter((r) => !r.startsWith(softubeKey)).join('\n')}\n`);
+    const missingSoftubeKeys = spawnSync('bash', [script, '--keys', manifest1, lockUnlockedSoftube, scriptCopyA], { encoding: 'utf8' });
+    assert.equal(missingSoftubeKeys.status, 1);
+    const softubeMissingLockRun = spawnSync('bash', [script, 'softube', outRoot, manifest1, lockUnlockedSoftube], { encoding: 'utf8', env: awsEnv });
+    assert.equal(softubeMissingLockRun.status, 1);
+    assert.match(softubeMissingLockRun.stderr, /missing ci\/artifacts\.lock entry/);
+
+    const lockUnlockedBundle = path.join(tmpDir, 'lock-unlocked-bundle.tsv');
+    fs.writeFileSync(lockUnlockedBundle, `${baseLockRows.filter((r) => !r.startsWith(bundleKey)).join('\n')}\n`);
+    const missingBundleKeys = spawnSync('bash', [script, '--keys', manifest1, lockUnlockedBundle, scriptCopyA], { encoding: 'utf8' });
+    assert.equal(missingBundleKeys.status, 1);
+    const bundleMissingLockRun = spawnSync('bash', [script, 'bundles', outRoot, manifest1, lockUnlockedBundle], { encoding: 'utf8', env: awsEnv });
+    assert.equal(bundleMissingLockRun.status, 1);
+    assert.match(bundleMissingLockRun.stderr, /missing ci\/artifacts\.lock entry/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. pm-work/plan.md stays within MAX_PLAN_CHARS and records L-125
+  const planMd = fs.readFileSync(path.join(repo, 'pm-work/plan.md'), 'utf8');
+  assert.ok(planMd.length <= MAX_PLAN_CHARS, `plan.md length ${planMd.length} must be <= ${MAX_PLAN_CHARS}`);
+  for (const needle of ['L-125', 'FabFilter Total Bundle', 'Kickstart 2', 'A.O.M. Total Bundle', 'u-he All Effects', 'Softube']) {
+    assert.ok(planMd.includes(needle), `pm-work/plan.md must mention ${needle}`);
   }
 });

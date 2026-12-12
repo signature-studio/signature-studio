@@ -12,9 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
-import { extraInstallers, innoName, inventoryRows, installerBinaries, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
+import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
+import { spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let failed = 0;
@@ -36,6 +38,33 @@ const threw = (fn) => {
 };
 
 ok('crc32 は標準の CRC-32(123456789 で 0xCBF43926)', crc32(Buffer.from('123456789')), 0xcbf43926);
+
+const xxhFill = (len) => {
+  const b = Buffer.alloc(len);
+  let g = 2654435761n;
+  for (let i = 0; i < len; i++) {
+    b[i] = Number((g >> 56n) & 0xffn);
+    g = (g * 11400714785074694797n) & ((1n << 64n) - 1n);
+  }
+  return b;
+};
+ok('xxh32 は xxHash v0.8.3 の公式テストベクタ(0・1・14・222)と一致する', [0, 1, 14, 222].map((n) => xxh32(xxhFill(n))), [0x02cc5d05, 0xcf65b03e, 0x1208e7e2, 0x5bd11dbd]);
+ok('xxh3_128 は xxHash v0.8.3 の全サイズ分岐の公式テストベクタと一致する', [
+  [0, 0x6001c324468d497fn, 0x99aa06d3014798d8n],
+  [1, 0xc44bdff4074eecdbn, 0xa6cd5e9392000f6an],
+  [6, 0x3e7039bdda43cfc6n, 0x082afe0b8162d12an],
+  [12, 0x061a192713f69ad9n, 0x6e3efd8fc7802b18n],
+  [24, 0x1e7044d28b1b901dn, 0x0ce966e4678d3761n],
+  [48, 0xf942219aed80f67bn, 0xa002ac4e5478227en],
+  [81, 0x5e8bafb9f95fb803n, 0x4952f58181ab0042n],
+  [222, 0xf1aebd597cec6b3an, 0x337e09641b948717n],
+  [403, 0xcdeb804d65c6dea4n, 0x1b6de21e332dd73dn],
+  [512, 0x617e49599013cb6bn, 0x18d2d110dcc9bca1n],
+  [2048, 0xdd59e2c3a5f038e0n, 0xf736557fd47073a5n],
+].every(([n, lo, hi]) => {
+  const got = xxh3_128(xxhFill(n));
+  return got.lo === lo && got.hi === hi;
+}), true);
 
 const stored = Buffer.concat([
   Buffer.from([0x18]),
@@ -141,7 +170,24 @@ const MASSIVE_VST3 = 'data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3';
 const MASSIVE_SHA = '2dd57547fb73f49d432c685387a72ae5619e1155de534579244fbc34ebd71659';
 const pluginText = fs.readFileSync(tsvFile, 'utf8');
 const extraText = fs.readFileSync(path.join(ROOT, 'ci/external-extra.tsv'), 'utf8');
-ok('extraInstallers は ci/external-extra.tsv の massive-xl の installer を、その file 名で返す', extraInstallers(extraText, 'massive-xl'), [MASSIVE]);
+ok('extraInstallers は ci/external-extra.tsv の massive-xl を { group, slug, key, name } で返す', extraInstallers(extraText, 'massive-xl'), [
+  { group: 'massive-xl', slug: 'massive-xl', key: `installers/${MASSIVE}`, name: MASSIVE },
+]);
+ok('extraInstallers は bundles の 4 件をフル key 付きで返す', extraInstallers(extraText, 'bundles').map((x) => [x.slug, x.key, x.name]), [
+  ['fabfilter', 'installers/FabFilter Total Bundle_1797102848.exe', 'FabFilter Total Bundle_1797102848.exe'],
+  ['kickstart-2', 'installers/Kickstart 2.0.6 Setup.exe', 'Kickstart 2.0.6 Setup.exe'],
+  ['aom', 'installers/A.O.M. Total Bundle v1.18.10.exe', 'A.O.M. Total Bundle v1.18.10.exe'],
+  ['u-he', 'installers/u-he All Effects 2019.3 CE.exe', 'u-he All Effects 2019.3 CE.exe'],
+]);
+ok('extraInstallers は softube のネストされた key と basename を保持して 7 件返す', extraInstallers(extraText, 'softube').map((x) => [x.group, x.slug, x.key, x.name]), [
+  ['softube', 'softube-amproom-cabloader', 'installers/Softube/Softube AmpRoomCabLoader Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube AmpRoomCabLoader Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-amplifiers', 'installers/Softube/Softube Amplifiers Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube Amplifiers Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-flow-mixing-suite', 'installers/Softube/Softube Flow Mixing Suite Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube Flow Mixing Suite Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-load-ir', 'installers/Softube/Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-saturation-knob', 'installers/Softube/Softube Saturation Knob Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube Saturation Knob Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-plugin-scanner', 'installers/Softube/Softube Softube Plug-in Scanner Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube Softube Plug-in Scanner Installer (64-bit) 2.6.48 902b28b5.exe'],
+  ['softube', 'softube-volume-pan-utility', 'installers/Softube/Softube Volume Pan Utility Installer (64-bit) 2.6.48 902b28b5.exe', 'Softube Volume Pan Utility Installer (64-bit) 2.6.48 902b28b5.exe'],
+]);
 ok('extraInstallers は無い group では空', extraInstallers(extraText, 'no-such-group'), []);
 ok('vst3Rows は Massive XL の VST3 の 1 行だけを、PE の相対パス・大きさ・sha256 で返す(共有コアの DLL の行は除く)', vst3Rows(pluginText, MASSIVE).map((r) => [r.plugin, r.path, r.bytes, r.sha256]), [
   ['Massive XL', MASSIVE_VST3, 92751856, MASSIVE_SHA],
@@ -220,6 +266,140 @@ try {
   ok('isInnoSetupFile は offset table の ID を持つファイルを Inno Setup と見て、TSV は見ない', [isInnoSetupFile(unknownFile), isInnoSetupFile(notInstaller)], [true, false]);
   const reason = errorOf(() => installerBinaries(unknownFile, vst3Rows(pluginText, SYLENTH)));
   ok('installerBinaries は知らない版(6.4.0.2)の Inno Setup を 7-Zip に回さず、版の例外で拒否する', /not a supported version/.test(reason), true);
+
+  /** builds a synthetic Inno Setup 6.4.2-xxhash installer containing one stored PE file */
+  const synthInno642Xxh = (destName, payload) => {
+    const strBuf = (s, enc) => {
+      const d = Buffer.from(s, enc);
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(d.length, 0);
+      return Buffer.concat([len, d]);
+    };
+    const wrapBlock = (raw) => {
+      const chunks = [];
+      for (let i = 0; i < raw.length; i += 4096) {
+        const piece = raw.subarray(i, Math.min(i + 4096, raw.length));
+        const c = Buffer.alloc(4);
+        c.writeUInt32LE(xxh32(piece), 0);
+        chunks.push(c, piece);
+      }
+      const body = Buffer.concat(chunks);
+      const head = Buffer.alloc(5);
+      head.writeUInt32LE(body.length, 0);
+      head[4] = 0;
+      const hcrc = Buffer.alloc(4);
+      hcrc.writeUInt32LE(xxh32(head), 0);
+      return Buffer.concat([hcrc, head, body]);
+    };
+    const b1Parts = [];
+    for (let i = 0; i < 33; i++) b1Parts.push(strBuf('', 'utf16le'));
+    for (let i = 0; i < 4; i++) b1Parts.push(strBuf('', 'latin1'));
+    const counts = Buffer.alloc(64);
+    counts.writeInt32LE(1, 7 * 4);
+    counts.writeInt32LE(1, 8 * 4);
+    b1Parts.push(counts);
+    const fixed = Buffer.alloc(161);
+    fixed[144] = 5;
+    b1Parts.push(fixed);
+    b1Parts.push(strBuf('src', 'utf16le'), strBuf(destName, 'utf16le'));
+    for (let i = 2; i < 10; i++) b1Parts.push(strBuf('', 'utf16le'));
+    const feTail = Buffer.alloc(43);
+    feTail.writeInt32LE(0, 20);
+    b1Parts.push(feTail);
+    const b1 = wrapBlock(Buffer.concat(b1Parts));
+
+    const loc = Buffer.alloc(71);
+    loc.writeBigInt64LE(BigInt(payload.length), 20);
+    loc.writeBigInt64LE(BigInt(payload.length), 28);
+    Buffer.from(xxh3_128Hex(payload), 'hex').copy(loc, 36);
+    const b2 = wrapBlock(loc);
+
+    const slice = Buffer.concat([Buffer.from('zlb\x1a', 'latin1'), payload]);
+    const setupId = Buffer.alloc(64);
+    setupId.write('Inno Setup Setup Data (6.4.2)', 0, 'latin1');
+    const offset1 = 0x80;
+    const offset0 = offset1 + slice.length;
+    const tbl = Buffer.alloc(56);
+    Buffer.from([0x72, 0x44, 0x6c, 0x50, 0x74, 0x53, 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a]).copy(tbl, 0);
+    tbl.writeUInt32LE(1, 12);
+    tbl.writeBigInt64LE(BigInt(offset0), 36);
+    tbl.writeBigInt64LE(BigInt(offset1), 44);
+    tbl.writeUInt32LE(xxh32(tbl.subarray(0, 52)), 52);
+    return Buffer.concat([Buffer.alloc(0x40), tbl, Buffer.alloc(offset1 - 0x40 - tbl.length), slice, setupId, b1, b2]);
+  };
+  const pePayload = synthPe('KERNEL32.dll');
+  const xxhBuf = synthInno642Xxh('{cf}\\VST3\\Demo\\Demo Synth.vst3', pePayload);
+  ok('innoVersion は 6.4.2-xxhash のオフセット表と ID を 6.4.2-xxhash と判定する', innoVersion(xxhBuf), '6.4.2-xxhash');
+  ok('innoVersion は標準 6.4.2 のオフセット表と ID を 6.4.2 と判定する', innoVersion(synthInno('Inno Setup Setup Data (6.4.2)')), '6.4.2');
+  const xxhFiles = innoFiles(xxhBuf);
+  ok('innoFiles は 6.4.2-xxhash の PE を XXH32・XXH3-128 照合を通して返す', xxhFiles.map((f) => [f.dest, sha256(f.data)]), [
+    ['{cf}\\VST3\\Demo\\Demo Synth.vst3', sha256(pePayload)],
+  ]);
+  const xxhExe = path.join(tmpDir, 'demo-642-xxh.exe');
+  const xxhOut = path.join(tmpDir, 'out');
+  fs.writeFileSync(xxhExe, xxhBuf);
+  const cli = spawnSync(process.execPath, [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--file', xxhExe, xxhOut], { encoding: 'utf8' });
+  const extractedFile = path.join(xxhOut, 'demo-synth', 'Demo Synth.vst3');
+  ok('extract.mjs --file は未登録の単体 Inno Setup 6.4.2-xxhash から VST3 PE を抽出する', [
+    cli.status,
+    fs.existsSync(extractedFile),
+    fs.existsSync(extractedFile) ? sha256(fs.readFileSync(extractedFile)) : '',
+    JSON.parse(cli.stdout.trim()).plugin,
+  ], [0, true, sha256(pePayload), 'Demo Synth']);
+
+  // Nested R2 key (installers/Softube/... (64-bit) ...) in lockKeyForName, extractExtra, and extractInno
+  const nestedName = 'Softube Saturation Knob Installer (64-bit) 2.6.48 902b28b5.exe';
+  const nestedKey = `installers/Softube/${nestedName}`;
+  const nestedBuf = synthInno642Xxh('{cf}\\VST3\\Saturation Knob.vst3', pePayload);
+  const nestedDir = path.join(tmpDir, 'ext-extra', 'softube');
+  fs.mkdirSync(nestedDir, { recursive: true });
+  const nestedExe = path.join(nestedDir, nestedName);
+  fs.writeFileSync(nestedExe, nestedBuf);
+  const nestedLockPath = path.join(tmpDir, 'nested.lock');
+  const nestedLockText = `# nested test lock\n${nestedKey}\t${nestedBuf.length}\t${sha256(nestedBuf)}\tabcd1234\tSoftube Saturation Knob 2.6.48\n`;
+  fs.writeFileSync(nestedLockPath, nestedLockText);
+  const dupLockPath = path.join(tmpDir, 'dup.lock');
+  fs.writeFileSync(dupLockPath, `${nestedLockText}installers/Other/${nestedName}\t${nestedBuf.length}\t${sha256(nestedBuf)}\tabcd1234\tDup\n`);
+  const nestedExtraTsv = path.join(tmpDir, 'nested-extra.tsv');
+  fs.writeFileSync(nestedExtraTsv, `# nested extra\nsoftube-saturation-knob\tsoftube\t${nestedKey}\t${nestedBuf.length}\tSoftube Saturation Knob 2.6.48\n`);
+  const nestedPluginTsv = path.join(tmpDir, 'nested-plugins.tsv');
+  fs.writeFileSync(
+    nestedPluginTsv,
+    [
+      'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256',
+      `Saturation Knob\t${nestedName}\tVST3\tcf/VST3/Saturation Knob.vst3\t${pePayload.length}\tx64\tkernel32.dll\t-\t-\t${sha256(pePayload)}`,
+    ].join('\n') + '\n',
+  );
+  ok('lockKeyForName はネストされた installers/Softube/... key を一意に解決する', lockKeyForName(nestedLockText, nestedName), nestedKey);
+  ok('lockKeyForName は該当無しの basename を拒否する', threw(() => lockKeyForName(nestedLockText, 'Missing.exe')), true);
+  ok('lockKeyForName は重複する basename を拒否する（fail-closed）', threw(() => lockKeyForName(fs.readFileSync(dupLockPath, 'utf8'), nestedName)), true);
+
+  const nestedExtraOut = path.join(tmpDir, 'out-nested-extra');
+  const extraRc = extractExtra('softube', nestedExtraOut, {
+    extraTsvPath: nestedExtraTsv,
+    extraDir: path.join(tmpDir, 'ext-extra'),
+    lockPath: nestedLockPath,
+    pluginTsvPath: nestedPluginTsv,
+  });
+  const nestedExtraBin = path.join(nestedExtraOut, 'saturation-knob', 'Saturation Knob.vst3');
+  ok('extractExtra はネストされた installers/Softube/... (64-bit) key を lock と照合して抽出する', [
+    extraRc,
+    fs.existsSync(nestedExtraBin),
+    fs.existsSync(nestedExtraBin) ? sha256(fs.readFileSync(nestedExtraBin)) : '',
+  ], [0, true, sha256(pePayload)]);
+
+  const nestedInnoOut = path.join(tmpDir, 'out-nested-inno');
+  const innoRc = extractInno(nestedExe, nestedInnoOut, { lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv });
+  const nestedInnoBin = path.join(nestedInnoOut, 'saturation-knob', 'Saturation Knob.vst3');
+  ok('extractInno はネストされた installers/Softube/... (64-bit) key を lock から一意解決して抽出する', [
+    innoRc,
+    fs.existsSync(nestedInnoBin),
+    fs.existsSync(nestedInnoBin) ? sha256(fs.readFileSync(nestedInnoBin)) : '',
+  ], [0, true, sha256(pePayload)]);
+  const emptyLockPath = path.join(tmpDir, 'empty.lock');
+  fs.writeFileSync(emptyLockPath, '# empty lock\n');
+  ok('extractInno は重複 basename の lock では例外で拒否する（fail-closed）', /2 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-dup-inno'), { lockPath: dupLockPath, pluginTsvPath: nestedPluginTsv }))), true);
+  ok('extractInno は未登録 basename の lock では例外で拒否する（fail-closed）', /0 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-miss-inno'), { lockPath: emptyLockPath, pluginTsvPath: nestedPluginTsv }))), true);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -1,28 +1,31 @@
 // Reads the files of an Inno Setup installer in place (no program is run): the offset table in the loader, the setup data (the header and the file entries in the first
 // compressed block, the file locations in the second), and the file data in the embedded slice, decoded and checked by the hash of each file.
-// Four layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
-// Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas
-// at tag is-6_4_0). Inno Setup 6.1.0: 32-bit offsets, SHA-1 per file (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's
-// setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1 per file, stored, LZMA1 or LZMA2 file data (Projects/Struct.pas at tag is-5_5_7). All keep the CRC32
-// per 4096-byte chunk of the blocks and the CALL/JMP transform of Compression.Base.pas.
+// Six layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
+// Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.4.2: 32-bit offsets, 33 header strings, SHA-256 per file (tag is-6_4_2).
+// Inno Setup 6.4.2-xxhash: 64-bit offset table (56 bytes, Version = 1) and 4096-byte block chunks checked by XXH32, 33 header strings with a 64-byte KDF salt
+// (161-byte fixed header), reordered CompressMethod (cmFastLZMA2=0, cmLZMA=1, cmLZMA2=2, cmZip=3, cmBzip=4, cmStored=5), and 71-byte file locations checked by
+// little-endian XXH3-128. Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas at tag is-6_4_0). Inno Setup 6.1.0: 32-bit offsets,
+// SHA-1 per file (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1
+// per file, stored, LZMA1 or LZMA2 file data (Projects/Struct.pas at tag is-5_5_7). All keep the CALL/JMP transform of Compression.Base.pas.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { lzmaDecode } from '../../app/scripts/lib/lzma1.mjs';
 import { lzma2Decode } from './lzma2.mjs';
+import { xxh32, xxh3_128Hex } from './xxhash.mjs';
 
 const OFFSET_TABLE_ID = Buffer.from([0x72, 0x44, 0x6c, 0x50, 0x74, 0x53, 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a]);
 const PROBE_CHUNK = 8 << 20;
 /** the setup data IDs (64 bytes, NUL padded) of the supported versions, with the version of the offset table that comes with each */
 const SETUP_DATA = [
   { id: 'Inno Setup Setup Data (6.7.0)', table: 2, version: '6.7.0' },
+  { id: 'Inno Setup Setup Data (6.4.2)', table: 1, version: '6.4.2' },
+  { id: 'Inno Setup Setup Data (6.4.2)', table: '1-xxh', version: '6.4.2-xxhash' },
   { id: 'Inno Setup Setup Data (6.4.0.1)', table: 1, version: '6.4.0.1' },
   { id: 'Inno Setup Setup Data (6.1.0) (u)', table: 1, version: '6.1.0' },
   { id: 'Inno Setup Setup Data (5.5.7) (u)', table: 1, version: '5.5.7' },
 ];
 const ZLIB_ID = Buffer.from('zlb\x1a', 'latin1');
 const CHUNK = 4096;
-const CMP_STORED = 0;
-const CMP_LZMA = 3;
 const CMP_LZMA2 = 4;
 const LOCATION_SIZE_67 = 89;
 const FLAG_CALL_INSTRUCTION_OPTIMIZED_67 = 4;
@@ -32,25 +35,39 @@ const FLAG_CHUNK_COMPRESSED_PRE67 = 128;
 const FLAG_CHUNK_ENCRYPTED_PRE67 = 64;
 
 /**
- * The layouts before 6.7.0: 6.1.0 (Projects/Struct.pas at is-6_1_0), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0) and 5.5.7 (Projects/Struct.pas at is-5_5_7).
- * All have no encryption header and 4-byte block sizes, and their file entries are the same; they differ in the header and in the file locations. header: the
- * UTF-16 strings of the header (before its 4 AnsiStrings), the offset of CompressMethod and the size of the fixed part after the 16 counts, the offset of the Options
- * set in that part and the bit of shEncryptionUsed in the set. location: the size of a file location record, its hash (hashBytes long), and the offset and size
- * of its flags (5.5.7 has 9 flags, so its set is 2 bytes). methods: the CompressMethod values the version may have (5.5.7 may store its data uncompressed).
+ * The layouts before 6.7.0: 6.1.0 (Projects/Struct.pas at is-6_1_0), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0), 6.4.2 (is-6_4_2), 6.4.2-xxhash (the
+ * XXH32/XXH3-128 variant), and 5.5.7 (Projects/Struct.pas at is-5_5_7). All have no encryption header and 4-byte block sizes, and their file entries are the same;
+ * they differ in the header, the file locations, the block checksum (crc32 or xxh32), and the CompressMethod numbering (methods maps the byte to 'stored', 'lzma1'
+ * or 'lzma2').
  */
 const PRE_67 = {
   '6.1.0': {
-    methods: [CMP_LZMA, CMP_LZMA2],
+    checksum: 'crc32',
+    methods: { 3: 'lzma1', 4: 'lzma2' },
     header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
     location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
   },
   '6.4.0.1': {
-    methods: [CMP_LZMA, CMP_LZMA2],
+    checksum: 'crc32',
+    methods: { 3: 'lzma1', 4: 'lzma2' },
     header: { strings: 32, compressMethod: 96, fixed: 113, options: 107, encryption: 31 },
     location: { size: 87, hash: 'sha256', hashBytes: 32, flagsAt: 84, flagBytes: 2 },
   },
+  '6.4.2': {
+    checksum: 'crc32',
+    methods: { 3: 'lzma1', 4: 'lzma2' },
+    header: { strings: 33, compressMethod: 96, fixed: 113, options: 107, encryption: 31 },
+    location: { size: 87, hash: 'sha256', hashBytes: 32, flagsAt: 84, flagBytes: 2 },
+  },
+  '6.4.2-xxhash': {
+    checksum: 'xxh32',
+    methods: { 0: 'lzma2', 1: 'lzma1', 2: 'lzma2', 5: 'stored' },
+    header: { strings: 33, compressMethod: 144, fixed: 161, options: 155, encryption: 31 },
+    location: { size: 71, hash: 'xxh3-128-le', hashBytes: 16, flagsAt: 68, flagBytes: 2 },
+  },
   '5.5.7': {
-    methods: [CMP_STORED, CMP_LZMA, CMP_LZMA2],
+    checksum: 'crc32',
+    methods: { 0: 'stored', 3: 'lzma1', 4: 'lzma2' },
     header: { strings: 28, compressMethod: 74, fixed: 93, options: 87, encryption: 37 },
     location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 2 },
   },
@@ -72,8 +89,8 @@ export function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-/** the data of a compressed block: its chunks are [CRC32 4 bytes][at most 4096 bytes], the CRC of each checked */
-function unchunk(buf, start, total) {
+/** the data of a compressed block: its chunks are [checksum 4 bytes][at most 4096 bytes], each checked by `check` (crc32 or xxh32) */
+function unchunk(buf, start, total, check = crc32) {
   const parts = [];
   let q = start, left = total;
   while (left > 0) {
@@ -83,7 +100,7 @@ function unchunk(buf, start, total) {
     left -= 4;
     const len = Math.min(left, CHUNK);
     const data = buf.subarray(q, q + len);
-    if (crc32(data) !== crc) throw new Error('Inno: a compressed block chunk fails its CRC32');
+    if (check(data) !== crc) throw new Error('Inno: a compressed block chunk fails its checksum');
     parts.push(data);
     q += len;
     left -= len;
@@ -92,16 +109,16 @@ function unchunk(buf, start, total) {
 }
 
 /**
- * a compressed block at `at` (CRC32, stored size, compressed flag, then the chunks): the decoded bytes and the offset after it. The stored size is 8 bytes in
- * 6.7.0 and 4 bytes in 5.5.7, 6.1.0 and 6.4.0.1 (sizeBytes); the CRC32 covers the size and the flag.
+ * a compressed block at `at` (checksum, stored size, compressed flag, then the chunks): the decoded bytes and the offset after it. The stored size is 8 bytes in
+ * 6.7.0 and 4 bytes in pre-6.7 layouts (sizeBytes); `check` (crc32 or xxh32) covers the size and the flag.
  */
-function readBlock(buf, at, sizeBytes) {
+function readBlock(buf, at, sizeBytes, check = crc32) {
   const headLen = sizeBytes + 1;
   const head = buf.subarray(at + 4, at + 4 + headLen);
-  if (crc32(head) !== buf.readUInt32LE(at)) throw new Error('Inno: a compressed block header fails its CRC32');
+  if (check(head) !== buf.readUInt32LE(at)) throw new Error('Inno: a compressed block header fails its checksum');
   const stored = sizeBytes === 8 ? Number(buf.readBigUInt64LE(at + 4)) : buf.readUInt32LE(at + 4);
   const compressed = head[sizeBytes] === 1;
-  const body = unchunk(buf, at + 4 + headLen, stored);
+  const body = unchunk(buf, at + 4 + headLen, stored, check);
   const data = compressed ? lzmaDecode(body.subarray(0, 5), body.subarray(5)) : body;
   return { data, next: at + 4 + headLen + stored };
 }
@@ -269,18 +286,21 @@ function untransformCalls(buf) {
   }
 }
 
-/** the offset table of the loader: the first copy of the ID whose version and CRC32 are right (the ID may also be in the code) */
+/** the offset table of the loader: the first copy of the ID whose version and checksum (CRC32 or XXH32) are right (the ID may also be in the code) */
 function findOffsetTable(buf) {
   let from = 0;
   for (;;) {
     const at = buf.indexOf(OFFSET_TABLE_ID, from);
-    if (at < 0 || at + 64 > buf.length) throw new Error('Inno: no offset table (not an Inno Setup loader)');
+    if (at < 0 || at + 44 > buf.length) throw new Error('Inno: no offset table (not an Inno Setup loader)');
     const version = buf.readUInt32LE(at + 12);
-    if (version === 2 && crc32(buf.subarray(at, at + 60)) === buf.readUInt32LE(at + 60)) {
+    if (version === 2 && at + 64 <= buf.length && crc32(buf.subarray(at, at + 60)) === buf.readUInt32LE(at + 60)) {
       return { version, offset0: Number(buf.readBigInt64LE(at + 40)), offset1: Number(buf.readBigInt64LE(at + 48)) };
     }
     if (version === 1 && crc32(buf.subarray(at, at + 40)) === buf.readUInt32LE(at + 40)) {
       return { version, offset0: buf.readUInt32LE(at + 32), offset1: buf.readUInt32LE(at + 36) };
+    }
+    if (version === 1 && at + 56 <= buf.length && xxh32(buf.subarray(at, at + 52)) === buf.readUInt32LE(at + 52)) {
+      return { version: '1-xxh', offset0: Number(buf.readBigInt64LE(at + 36)), offset1: Number(buf.readBigInt64LE(at + 44)) };
     }
     from = at + 1;
   }
@@ -294,7 +314,7 @@ function setupVersion(buf, table) {
   return known.version;
 }
 
-/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.0.1', '6.1.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
+/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.2', '6.4.2-xxhash', '6.4.0.1', '6.1.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
 export function innoVersion(buf) {
   return setupVersion(buf, findOffsetTable(buf));
 }
@@ -339,17 +359,19 @@ function setupData67(buf, offset0) {
       flags: { callOptimized: (flags & FLAG_CALL_INSTRUCTION_OPTIMIZED_67) !== 0, chunkCompressed: (flags & FLAG_CHUNK_COMPRESSED_67) !== 0 },
     });
   }
-  return { compressMethod, files, locs };
+  return { codec: 'lzma2', files, locs };
 }
 
-/** the setup data of 5.5.7, 6.1.0 or 6.4.0.1 (PRE_67[version]): the same shape as setupData67. The block sizes are 4 bytes; the location fields are at the layout's offsets. */
+/** the setup data of pre-6.7 layouts (PRE_67[version]): the same shape as setupData67. The block sizes are 4 bytes; the location fields are at the layout's offsets. */
 function setupDataPre67(buf, offset0, version) {
-  const { methods, header, location } = PRE_67[version];
-  const b1 = readBlock(buf, offset0 + 64, 4);
+  const { checksum, methods, header, location } = PRE_67[version];
+  const check = checksum === 'xxh32' ? xxh32 : crc32;
+  const b1 = readBlock(buf, offset0 + 64, 4, check);
   const { compressMethod, numLoc, files, encryptionUsed } = readEntriesPre67(b1.data, header);
   if (encryptionUsed) throw new Error('Inno: the installer is encrypted (not supported)');
-  if (!methods.includes(compressMethod)) throw new Error(`Inno: compression ${compressMethod} is not supported`);
-  const b2 = readBlock(buf, b1.next, 4);
+  const codec = methods[compressMethod];
+  if (!codec) throw new Error(`Inno: compression ${compressMethod} is not supported`);
+  const b2 = readBlock(buf, b1.next, 4, check);
   if (b2.data.length !== numLoc * location.size) throw new Error('Inno: the file locations are not as long as their count');
   const locs = [];
   for (let i = 0; i < numLoc; i++) {
@@ -364,20 +386,20 @@ function setupDataPre67(buf, offset0, version) {
       flags: { callOptimized: (flags & FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67) !== 0, chunkCompressed: (flags & FLAG_CHUNK_COMPRESSED_PRE67) !== 0 },
     });
   }
-  return { compressMethod, files, locs };
+  return { codec, files, locs };
 }
 
 /**
  * The files of the Inno Setup installer `buf`: [{ dest, data }], dest as the installer names it (with its {constant} prefix), data checked by the hash of
- * the file entry (SHA-256 in 6.7.0 and 6.4.0.1, SHA-1 in 6.1.0 and 5.5.7). `want(dest)` picks the files to decode (all by default); the others are not decoded.
- * Throws when the installer is none of the layouts, is encrypted, uses a slice file, or fails a check.
+ * the file entry (SHA-256 in 6.7.0, 6.4.2 and 6.4.0.1, XXH3-128 LE in 6.4.2-xxhash, SHA-1 in 6.1.0 and 5.5.7). `want(dest)` picks the files to decode (all by
+ * default); the others are not decoded. Throws when the installer is none of the layouts, is encrypted, uses a slice file, or fails a check.
  */
 export function innoFiles(buf, want = () => true) {
   const table = findOffsetTable(buf);
   if (table.offset1 === 0) throw new Error('Inno: the file data is in separate slice files (not supported)');
   const version = setupVersion(buf, table);
   const setup = version === '6.7.0' ? setupData67(buf, table.offset0) : setupDataPre67(buf, table.offset0, version);
-  const { compressMethod, locs } = setup;
+  const { codec, locs } = setup;
   const offset1 = table.offset1;
 
   const chunks = new Map();
@@ -390,7 +412,7 @@ export function innoFiles(buf, want = () => true) {
     const body = buf.subarray(p + 4, p + 4 + loc.chunkCompressedSize);
     let data = body;
     if (loc.flags.chunkCompressed) {
-      data = compressMethod === CMP_LZMA2 ? lzma2Decode(body) : lzmaDecode(body.subarray(0, 5), body.subarray(5));
+      data = codec === 'lzma2' ? lzma2Decode(body) : codec === 'lzma1' ? lzmaDecode(body.subarray(0, 5), body.subarray(5)) : body;
     }
     chunks.set(key, data);
     return data;
@@ -403,7 +425,8 @@ export function innoFiles(buf, want = () => true) {
     if (loc.chunkSuboffset + loc.originalSize > chunk.length) throw new Error(`Inno: the chunk is shorter than the file ${f.dest}`);
     const data = Buffer.from(chunk.subarray(loc.chunkSuboffset, loc.chunkSuboffset + loc.originalSize));
     if (loc.flags.callOptimized) untransformCalls(data);
-    if (crypto.createHash(loc.hash.algorithm).update(data).digest('hex') !== loc.hash.hex) throw new Error(`Inno: ${f.dest} fails its ${loc.hash.algorithm.toUpperCase()}`);
+    const got = loc.hash.algorithm === 'xxh3-128-le' ? xxh3_128Hex(data) : crypto.createHash(loc.hash.algorithm).update(data).digest('hex');
+    if (got !== loc.hash.hex) throw new Error(`Inno: ${f.dest} fails its ${loc.hash.algorithm.toUpperCase()}`);
     return { dest: f.dest, data };
   });
 }
