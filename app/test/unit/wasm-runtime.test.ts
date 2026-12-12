@@ -1,7 +1,12 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { HEAP_GROW_STEP_BYTES, heapGrowTarget, resizeHeap } from '../../src/engine/heap-grow.ts';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
-import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
+import { DEFAULT_INITIAL_PAGES, hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
+
+const REPO = process.env.APP_REPO_ROOT || path.resolve(import.meta.dirname, '../../..');
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -379,5 +384,40 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(rt.deliverIdle(77)).toBe(true);
     expect(await p).toBe(77);
     expect(rt.isIdleWaiting()).toBe(false);
+  });
+});
+
+describe('linear memory size (Issue #1818)', () => {
+  const MiB = 1024 * 1024;
+  const PAGE = 65536;
+
+  it('starts at GLOBAL_BASE (1152 MiB) plus 128 MiB, the size link.rsp gives the module', () => {
+    const link = fs.readFileSync(path.join(REPO, 'lift/harness/web/link.rsp'), 'utf8').split('\n');
+    expect(link).toContain(`--initial-memory=${1280 * MiB}`);
+    expect(link).toContain(`--global-base=${1152 * MiB}`);
+    expect(DEFAULT_INITIAL_PAGES * PAGE).toBe(1280 * MiB);
+    expect(DEFAULT_INITIAL_PAGES * PAGE).toBe(1152 * MiB + 128 * MiB);
+  });
+
+  it('grows the heap in steps of 32 MiB at most', () => {
+    expect(HEAP_GROW_STEP_BYTES).toBe(32 * MiB);
+    expect(heapGrowTarget(1280 * MiB, 1280 * MiB + 1, 4096 * MiB, PAGE)).toBe(1312 * MiB);
+    expect(heapGrowTarget(1312 * MiB, 1312 * MiB + PAGE, 4096 * MiB, PAGE)).toBe(1344 * MiB);
+  });
+
+  it('doubles a small heap and keeps the page alignment', () => {
+    expect(heapGrowTarget(16 * MiB, 16 * MiB + 1, 4096 * MiB, PAGE)).toBe(32 * MiB);
+    expect(heapGrowTarget(8 * MiB, 8 * MiB + 1, 4096 * MiB, PAGE)).toBe(16 * MiB);
+  });
+
+  it('grows to the request when it is larger, and never past the maximum', () => {
+    expect(heapGrowTarget(1280 * MiB, 2000 * MiB, 4096 * MiB, PAGE)).toBe(2000 * MiB);
+    expect(heapGrowTarget(1280 * MiB, 1290 * MiB, 1300 * MiB, PAGE)).toBe(1300 * MiB);
+  });
+
+  it('reports a grow the memory rejects as 0 and leaves the memory as it was', () => {
+    const memory = new WebAssembly.Memory({ initial: 16, maximum: 17 });
+    expect(resizeHeap(memory, 16 * PAGE + 1, 32, PAGE)).toBe(0);
+    expect(memory.buffer.byteLength).toBe(16 * PAGE);
   });
 });

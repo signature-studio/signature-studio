@@ -3,6 +3,7 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
+import { resizeHeap } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
@@ -85,7 +86,7 @@ function decodeNetHeaders(b64: string | null): Uint8Array {
   }
 }
 
-export const DEFAULT_INITIAL_PAGES = 24576; // 1.5 GiB (1610612736 / 65536)
+export const DEFAULT_INITIAL_PAGES = 20480; // 1.25 GiB (1342177280 / 65536)
 export const DEFAULT_MAX_PAGES = 65536; // 4.0 GiB (4294967296 / 65536)
 const WASM_PAGE_BYTES = 65536;
 const DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
@@ -1620,27 +1621,8 @@ export class WasmRuntime {
       emscripten_get_now: (): number => performance.now(),
       emscripten_date_now: (): number => Date.now(),
       emscripten_get_heap_max: (): number => Math.min(this.maxPages * WASM_PAGE_BYTES, 4294901760),
-      emscripten_resize_heap: (requestedSize: number): number => {
-        const mem = this.memory;
-        if (!mem) return 0;
-        const want = requestedSize >>> 0;
-        const maxBytes = this.maxPages * WASM_PAGE_BYTES;
-        if (want > maxBytes) return 0;
-        const oldBytes = mem.buffer.byteLength;
-        if (want <= oldBytes) return 1;
-        const growStep = Math.min(oldBytes, 128 * 1024 * 1024);
-        const target = Math.min(
-          maxBytes,
-          Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES,
-        );
-        const deltaPages = Math.ceil((target - oldBytes) / WASM_PAGE_BYTES);
-        try {
-          mem.grow(deltaPages);
-          return 1;
-        } catch {
-          return 0;
-        }
-      },
+      emscripten_resize_heap: (requestedSize: number): number =>
+        this.memory ? resizeHeap(this.memory, requestedSize, this.maxPages, WASM_PAGE_BYTES) : 0,
       emscripten_notify_memory_growth: (_idx: number): void => {
         /* views refresh lazily in views() */
       },

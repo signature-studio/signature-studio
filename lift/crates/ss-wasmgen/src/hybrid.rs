@@ -4,9 +4,9 @@
 //! hybrid: ss-wasmgen with the addresses of the link map of the C part; wasm-opt -Oz of each direct module; wasm-merge of the direct modules,
 //! then into the C part; the output has no import of module c and no import of a lifted function (f_<va>) from env.
 //! --separate NAMES (Issue #1342): the named modules are not merged; each is written to --separate-dir as <DLL stem>.wasm, a module of its own
-//! that the page instantiates, without a names section (its table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
+//! that the page instantiates, without any custom section (its table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
 //! A module whose list is missing or empty is skipped (as the shell did). The lists are lowered-<module>.txt in --lists, one VA per line.
-//! The merges keep the names (-g): the table of the function names (names_table) is written to the work directory, and the output has no names section.
+//! The merges keep the names (-g): the table of the function names (names_table) is written to the work directory, and the output has no custom section (names, producers, DWARF).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -388,12 +388,13 @@ fn names_table(b: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
-/// The module without its names section: the shipped engine has none (the table of names_table has them).
-fn without_names(b: &[u8]) -> Result<Vec<u8>, String> {
+/// The module without its custom sections (id 0): the names (the table of names_table has them), and the producers, the DWARF of -g and the
+/// source map. The shipped engine reads none of them, so it has no metadata of the build.
+fn without_custom_sections(b: &[u8]) -> Result<Vec<u8>, String> {
     let secs = sections(b)?;
     let mut out = b[..8].to_vec();
     for s in secs {
-        if s.id == 0 && name_section(s.body)?.is_some() {
+        if s.id == 0 {
             continue;
         }
         out.extend_from_slice(&b[s.start..s.end]);
@@ -845,14 +846,14 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("no file stem in {}", m.pe))?;
         std::fs::create_dir_all(&sep_dir).map_err(|e| format!("{}: {e}", sep_dir.display()))?;
         let dst = sep_dir.join(format!("{stem}.wasm"));
-        // the shipped module has no names section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
+        // the shipped module has no custom section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
         let bytes = std::fs::read(&oz).map_err(|e| format!("{}: {e}", oz.display()))?;
         std::fs::write(
             work.join(format!("wasm-func-names-{}.tsv", m.name)),
             names_table(&bytes)?,
         )
         .map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
-        std::fs::write(&dst, without_names(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
+        std::fs::write(&dst, without_custom_sections(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
         Ok(Some(Built {
             oz,
             separated: Some(dst),
@@ -924,7 +925,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         check_separate_module(&dst.display().to_string(), &b, &c_exports)?;
     }
     std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
-    let shipped = without_names(&bytes)?;
+    let shipped = without_custom_sections(&bytes)?;
     std::fs::write(&out, &shipped).map_err(|e| format!("{}: {e}", out.display()))?;
     println!(
         "hybrid: {} bytes, {} direct modules, {} separate modules, the function names in {}",
@@ -1037,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn names_table_lists_every_function_and_the_names_section_is_dropped() {
+    fn names_table_lists_every_function_and_the_custom_sections_are_dropped() {
         let sub: Vec<u8> = [&[2u8, 1, 4][..], b"f_40", &[2, 17][..], b"ss_progress_slice"].concat();
         let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
         let imp = sec(2, &[&[1u8, 1][..], b"c", &[2], b"f1", &[0, 0]].concat());
@@ -1055,7 +1056,7 @@ mod tests {
             "index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tss_progress_slice\n"
         );
         assert_eq!(
-            without_names(&module).unwrap(),
+            without_custom_sections(&module).unwrap(),
             [
                 &b"\0asm\x01\0\0\0"[..],
                 &sec(1, &[1, 0x60, 0, 0]),
@@ -1063,6 +1064,30 @@ mod tests {
                 &sec(3, &[2, 0, 0])
             ]
             .concat()
+        );
+    }
+
+    #[test]
+    fn the_shipped_module_has_no_custom_section_and_the_names_table_is_complete() {
+        let custom = |name: &[u8]| sec(0, &[&[name.len() as u8][..], name, &[0u8, 1]].concat());
+        let sub: Vec<u8> = [&[1u8, 0, 4][..], b"f_40"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let module = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(3, &[1, 0]),
+            &names,
+            &custom(b"producers"),
+            &custom(b".debug_info"),
+        ]
+        .concat();
+        assert_eq!(
+            names_table(&module).unwrap(),
+            "index\tkind\tva\tname\n0\tf\t0x40\tf_40\n"
+        );
+        assert_eq!(
+            without_custom_sections(&module).unwrap(),
+            [&b"\0asm\x01\0\0\0"[..], &sec(1, &[1, 0x60, 0, 0]), &sec(3, &[1, 0]),].concat()
         );
     }
 

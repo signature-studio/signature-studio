@@ -7,7 +7,7 @@ lift/out-app/web/sigengine.wasm
 --import-memory
 --export-memory
 --shared-memory
---initial-memory=1610612736
+--initial-memory=1342177280
 --max-memory=4294967296
 --global-base=1207959552
 -z

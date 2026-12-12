@@ -14,8 +14,8 @@
 
 /* SS_VMEM_ARENA: VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery and the file-mapping objects do not use the
  * host's mmap, mprotect, madvise, memfd_create (emscripten has no usable ones: mprotect and madvise do nothing, an
- * anonymous mmap cannot be placed at an address, memfd_create is missing). Regions are cut out of one linear-memory
- * arena and the page protections are kept only in the runtime's tables (ss_sys.c, ss_vmap.c). Set automatically
+ * anonymous mmap cannot be placed at an address, memfd_create is missing). Each reservation is a heap block of its own
+ * (ss_sys.c) and the page protections are kept only in the runtime's tables (ss_sys.c, ss_vmap.c). Set automatically
  * for emscripten; a native build may set it by hand to run the same code (tests/wasm_port.rs). */
 #if defined(__EMSCRIPTEN__) && !defined(SS_VMEM_ARENA)
 #define SS_VMEM_ARENA 1
