@@ -308,10 +308,8 @@ static trk trks[TRK_MAX];
 static uint64_t cursor_win;   /* the window the pointer was in at the last translated move */
 
 /* S-hover-defaults: Learn TRACKMOUSEEVENT: "The system default hover time-out is initially the menu drop-down time, which is 400 milliseconds"; "The system default hover rectangle is the same as the double-click rectangle"
- * (SM_CXDOUBLECLK x SM_CYDOUBLECLK; the page gives no size: 4 x 4 pixels, the value ss_sysmetrics.c answers for SM_CXDOUBLECLK, is used, centred on the point where the hover began). */
+ * (SM_CXDOUBLECLK x SM_CYDOUBLECLK; the page gives no size: 4 x 4 pixels at 96 DPI, SS_SM_HOVER_96 of ss_sysmetrics.h scaled to the DPI of the screen by in_pointer_rect, is used, centred on the point where the hover began). */
 #define HOVER_DEFAULT_MS 400u
-#define HOVER_RECT_W 4
-#define HOVER_RECT_H 4
 
 static trk *trk_find(uint64_t h)
 {
@@ -482,7 +480,7 @@ static uint64_t mouse_target(uint64_t root, int32_t x, int32_t y, unsigned *thre
     return h;
 }
 
-static uint64_t key_target(uint64_t root, unsigned *thread)
+static uint64_t key_target(uint64_t root, unsigned *thread, int keyboard)
 {
     uint64_t h = ss_win_input_key_target(thread);
     int hosted;
@@ -491,6 +489,7 @@ static uint64_t key_target(uint64_t root, unsigned *thread)
 
     if (!root) return hosted ? 0 : h;
     if (hosted && SS_WIN_HANDLE_BASE + 4u * (uint64_t)group == root) return h;
+    if (keyboard && !hosted && ss_win_input_is_modal(h)) return h;
     if (!ss_win_input_view(root, &v) || !v.visible || !v.enabled) return 0;
     *thread = v.owner;
     return root;
@@ -537,7 +536,7 @@ static int ev_thread(const hwev *e, unsigned *thread)
         if (!ss_win_detached_view(e->hwnd, &x, &y, thread)) return 0;
         if (e->kind == SS_IN_DETACHED_CLOSE || e->kind == SS_IN_DETACHED_SIZE) return 1;
     }
-    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) return key_target(e->hwnd, thread) != 0;
+    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) return key_target(e->hwnd, thread, 1) != 0;
     if (e->kind == SS_IN_WHEEL && !e->hwnd) return ss_win_input_key_target(thread) != 0;
     if (e->kind == SS_IN_DISPLAY) {   /* decision 0212: a system event, for the GUI thread: every window of this guest is owned by thread 0 (S-display-thread, a choice) */
         *thread = 0;
@@ -596,7 +595,14 @@ static const uint32_t btn_down[3] = { 0x0201u, 0x0204u, 0x0207u };      /* WM_LB
 static uint64_t last_click_ticks, last_click_win;
 static int32_t last_click_x, last_click_y;
 static int last_click_btn = -1;
-/* S-doubleclick-time: GetDoubleClickTime has no default on its page ("the current double-click time", at most 5000 ms): 500 ms is the value used. The double-click rectangle is 4 x 4 (SM_CXDOUBLECLK). */
+
+static int in_pointer_rect(int32_t x, int32_t y, int32_t ax, int32_t ay, uint32_t size_at_96_dpi)
+{
+    int32_t half = (int32_t)(ss_sm_scale_for_dpi(size_at_96_dpi, ss_screen_dpi()) / 2u);
+
+    return x >= ax - half && x <= ax + half && y >= ay - half && y <= ay + half;
+}
+/* S-doubleclick-time: GetDoubleClickTime has no default on its page ("the current double-click time", at most 5000 ms): 500 ms is the value used. The double-click rectangle is 4 x 4 at 96 DPI (SS_SM_DOUBLECLK_96, scaled to the DPI of the screen by in_pointer_rect; SM_CXDOUBLECLK itself is not answered to the guest). */
 #define DOUBLE_CLICK_MS 500u
 
 /* Learn WM_PARENTNOTIFY (inputmsg/wm-parentnotify): sent to the ancestors of a child window while the child is WS_CHILD and has no WS_EX_NOPARENTNOTIFY ("All child windows, except those that have the WS_EX_NOPARENTNOTIFY
@@ -746,7 +752,7 @@ static void translate_mouse(const hwev *e)
         tr = trk_find(w);
         if (tr && (tr->flags & SS_TME_HOVER)) {
             /* Learn TrackMouseEvent Remarks: the pointer "is considered to be hovering when it stays within a specified rectangle for a specified period of time": a move out of the rectangle restarts the time */
-            if (e->x < tr->ax - HOVER_RECT_W / 2 || e->x > tr->ax + HOVER_RECT_W / 2 || e->y < tr->ay - HOVER_RECT_H / 2 || e->y > tr->ay + HOVER_RECT_H / 2) {
+            if (!in_pointer_rect(e->x, e->y, tr->ax, tr->ay, SS_SM_HOVER_96)) {
                 tr->ax = e->x;
                 tr->ay = e->y;
                 tr->hover_due = t + (uint64_t)tr->hover_ms * SS_TICKS_PER_MS;
@@ -785,7 +791,7 @@ static void translate_mouse(const hwev *e)
             }
             /* double click: the class has CS_DBLCLKS (0x8), the same button and window, within the double-click time and rectangle */
             if (ht == SS_HTCLIENT && (v.class_style & 0x8u) && last_click_btn == (int)b && last_click_win == w && t - last_click_ticks <= (uint64_t)DOUBLE_CLICK_MS * SS_TICKS_PER_MS &&
-                e->x >= last_click_x - 2 && e->x <= last_click_x + 2 && e->y >= last_click_y - 2 && e->y <= last_click_y + 2) {
+                in_pointer_rect(e->x, e->y, last_click_x, last_click_y, SS_SM_DOUBLECLK_96)) {
                 msg += 2u;
                 last_click_btn = -1;
             } else {
@@ -795,6 +801,7 @@ static void translate_mouse(const hwev *e)
                 last_click_x = e->x;
                 last_click_y = e->y;
             }
+            if (ss_win_api_trace_on()) fprintf(stderr, "input: button down lid=%u cls=%s class-style=%#x msg=%#x dpi=%u ticks=%" PRIu64 "\n", v.lid, v.cls, v.class_style, msg, ss_screen_dpi(), t);
         }
         set_key(key_sync, vkb, e->kind == SS_IN_BDOWN);
         if (ht == SS_HTCLIENT) out_push(v.owner, w, msg, mk, lparam_xy(e->x - v.ox, e->y - v.oy), t, e->x, e->y);
@@ -817,7 +824,7 @@ static void translate_wheel(const hwev *e)
         if (ht == SS_HTERROR) w = 0;
     }
     if (!w || !ss_win_input_view(w, &v)) {
-        w = key_target(e->hwnd, &tt);
+        w = key_target(e->hwnd, &tt, 0);
         if (!w || !ss_win_input_view(w, &v)) return;
     }
     out_push(v.owner, w, SS_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
@@ -826,7 +833,7 @@ static void translate_wheel(const hwev *e)
 static void translate_key(const hwev *e)
 {
     unsigned tt = 0;
-    uint64_t w = key_target(e->hwnd, &tt);
+    uint64_t w = key_target(e->hwnd, &tt, 1);
     ss_win_iview v;
     uint32_t vk = e->vk, msg, sc = e->scan, lp;
     int down = e->kind == SS_IN_KDOWN, alt, prev;

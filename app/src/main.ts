@@ -769,6 +769,7 @@ app.taskbar = new TaskbarRestore(createLazyTaskbarButton($('stage')), {
 });
 attachDesktopInput($('desktop'), {
   enabled: inputEnabled,
+  modalOpen: () => fileDlgView.open,
   sendTab: () => false,
   onRaw: sendRaw,
   rect: () => view.rect(),

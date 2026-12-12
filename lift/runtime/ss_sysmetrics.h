@@ -43,6 +43,15 @@
 #define SS_SM_SIZEFRAME_96     4
 #define SS_SM_PADDEDBORDER_96  4
 
+/* Full pointer rectangle dimensions at 96 DPI, used by ss_input.c (the double-click and hover rectangles). They are not an answer to SM_CXDOUBLECLK / SM_CYDOUBLECLK: no value of this page set is decided for those. */
+#define SS_SM_DOUBLECLK_96 4u
+#define SS_SM_HOVER_96     4u
+
+static inline uint32_t ss_sm_scale_for_dpi(uint32_t size, uint32_t dpi)
+{
+    return (size * dpi + 48u) / 96u;
+}
+
 /* Decided values (decision 0057). CXSCREEN, CYSCREEN, CXVIRTUALSCREEN, CYVIRTUALSCREEN are SS_GDC_HORZRES and SS_GDC_VERTRES
  * (ss_gdc.h): the page says SM_CXSCREEN / SM_CYSCREEN equal GetDeviceCaps(HORZRES / VERTRES). */
 /* System icon sizes: the Learn page "About Icons" (System icon sizes) lists, at 96 DPI, SM_CXSMICON / SM_CYSMICON 16x16 and

@@ -31,9 +31,10 @@ const rect = { left: 100, top: 50, width: 960, height: 540 };
 function make(enabled = true, sendTab = false) {
   const el = new FakeEl();
   const raws: [RawInput, string][] = [];
-  const on = { enabled, sendTab };
+  const on = { enabled, sendTab, modalOpen: false };
   const h = attachDesktopInput(el as unknown as HTMLElement, {
     enabled: () => on.enabled,
+    modalOpen: () => on.modalOpen,
     sendTab: () => on.sendTab,
     onRaw: (r, from) => raws.push([r, from]),
     rect: () => rect,
@@ -61,6 +62,40 @@ function key(type: string, code: string, o: Record<string, unknown> = {}): Event
 }
 
 describe('attachDesktopInput', () => {
+  it('recovers Escape on the page body without stealing focus from host modals or text input', () => {
+    const { el, raws, h, on } = make();
+    const body = new FakeEl();
+    const doc = Object.assign(docT, { body, activeElement: body });
+    el.focus = () => {
+      doc.activeElement = el;
+    };
+    const bodyEscape = (): Event => {
+      const e = key('keydown', 'Escape');
+      Object.defineProperty(e, 'target', { value: body });
+      doc.dispatchEvent(e);
+      return e;
+    };
+    on.modalOpen = true;
+    expect(bodyEscape().defaultPrevented).toBe(false);
+    on.modalOpen = false;
+    on.enabled = false;
+    expect(bodyEscape().defaultPrevented).toBe(false);
+    on.enabled = true;
+    doc.activeElement = Object.assign(new FakeEl(), { tagName: 'INPUT' });
+    expect(bodyEscape().defaultPrevented).toBe(false);
+    expect(raws).toHaveLength(0);
+    doc.activeElement = body;
+    expect(bodyEscape().defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(el);
+    el.dispatchEvent(key('keyup', 'Escape'));
+    expect(raws.map(([r]) => r)).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0x1b, scan: 1, ext: 0 },
+      { k: 'key', kind: IN.KUP, vk: 0x1b, scan: 1, ext: 0 },
+    ]);
+    h.detach();
+    doc.activeElement = body;
+    expect(bodyEscape().defaultPrevented).toBe(false);
+  });
   it('decision 0260: the browser moves the focus from the desktop to another control on its own: the desktop gets it back; not after a pointer press or a Tab, not from a text field', async () => {
     const { el } = make();
     let contains = false;
