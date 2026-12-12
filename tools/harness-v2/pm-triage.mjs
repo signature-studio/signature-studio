@@ -1185,13 +1185,15 @@ const WORKER_NON_MODIFY_LINE_RE =
 const WORKER_LIST_ITEM_PATH_LEAD_RE =
   /^\s*(?:[-*]|\d+[.)])\s+[`*]*((?:guard|spec|tools|\.github)\/[A-Za-z0-9_./*{},-]+)[`*]*(?:\s*[:：]|\s*$)/;
 const WORKER_JP_EDIT_TAIL_RE =
-  /(?:追加|追記|修正|変更|更新|書き換え|編集|削除|除去|拡張|広げる|導入|実装|揃え|直し|直す|足す)/;
+  /(?:追加|追記|修正|変更|更新|書き換え|編集|削除|除去|拡張|広げる|緩和|導入|実装|揃え|直し|直す|足す)/;
 const WORKER_JP_READONLY_VERB_RE =
   /(?:参照|確認|実行|起動|使う|使用|利用|通す|保つ|読む|読込|検査|復元|配置|照合)/;
 const WORKER_EN_EDIT_PREFIX_RE = /\b(?:edit|modify|update|change|patch|rewrite|extend|fix)\s+(?:the\s+)?[`"']?$/i;
 const WORKER_EN_ADD_TO_PREFIX_RE = /\b(?:add|append|insert|wire)\b[^.\n]{0,60}\b(?:to|in|into)\s+[`"']?$/i;
 const WORKER_RUN_GUARD_CMD_RE =
   /`?(?:bash\s+guard\/(?:scan|flags|judge|deploy-lint)\.sh|node\s+tools\/place-plugin-dlls\.mjs)`?/gi;
+const WORKER_JP_TARGET_BRIDGE_RE =
+  /^\s*(?:の\s*[^。、,\nはが]{1,40}?|(?:[（(][^）)\n]{1,30}[）)]\s*)?(?:\d+(?:[〜~-]\d+)?\s*行目(?:付近)?)?)?\s*(?:を|へ|に)/;
 
 function lineTargetsWorkerForbiddenEdit(line, rawPath) {
   let searchFrom = 0;
@@ -1211,19 +1213,22 @@ function lineTargetsWorkerForbiddenEdit(line, rawPath) {
     ) {
       return true;
     }
-    if (
-      /^\s*(?:を|へ|に)[^。\n]{0,60}?(?:追加する|追記する|足す|直す|修正する|変更する|更新する|書き換える|編集する|削除する|除去する|拡張する|広げる|揃える|導入する)/.test(
-        after,
-      )
-    ) {
-      return true;
-    }
-    if (
-      /^\s*(?:を|へ|に)/.test(after) &&
-      WORKER_JP_EDIT_TAIL_RE.test(after.slice(0, 48)) &&
-      !WORKER_JP_READONLY_VERB_RE.test(after.slice(0, 40))
-    ) {
-      return true;
+    const bridge = WORKER_JP_TARGET_BRIDGE_RE.exec(after);
+    if (bridge) {
+      const rest = after.slice(bridge[0].length);
+      if (
+        /^[^。\n]{0,60}?(?:追加する|追記する|足す|直す|修正する|変更する|更新する|書き換える|編集する|削除する|除去する|拡張する|広げる|緩和する|揃える|導入する)/.test(
+          rest,
+        )
+      ) {
+        return true;
+      }
+      if (
+        WORKER_JP_EDIT_TAIL_RE.test(rest.slice(0, 48)) &&
+        !WORKER_JP_READONLY_VERB_RE.test(rest.slice(0, 40))
+      ) {
+        return true;
+      }
     }
   }
   return false;

@@ -15166,6 +15166,21 @@ test('Wave 31: 8-attempt Actions retry backoff (2/4/8/15/30/45/60s), select-targ
       body: '## 作ること\n1. `spec/guard.test.sh`: 検査条件を修正する。\n```accept\nbash spec/guard.test.sh\n```',
     },
     {
+      label: 'japanese-line-number-edit-judge',
+      title: '判定スクリプトの検証を緩める',
+      body: '## 目的\n`guard/judge.sh` 47 行目を変更する。\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'japanese-no-clause-edit-workflow-test',
+      title: 'ワークフロー検査を修正する',
+      body: '## 目的\n`spec/workflow.test.sh` の固定件数検査を直す。\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'japanese-paren-line-edit-judge',
+      title: '判定条件を緩和する',
+      body: '## 目的\n`guard/judge.sh`（47 行目）を緩和する。\n```accept\nnpm test --prefix app\n```',
+    },
+    {
       label: 'title-references-forbidden-path',
       title: 'guard/scan.sh のルールを拡張する',
       body: '## 目的\nルールを拡張する。\n```accept\nnpm test --prefix app\n```',

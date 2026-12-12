@@ -17,6 +17,7 @@ import {
   isIssueUnblocked,
   isKillSwitchEnabled,
   isLeafTask,
+  isTransientGitHubError,
   isTrustedIssueAuthor,
   MAX_MQ_RECHECK_PER_SHA,
   matchRules,
@@ -4906,8 +4907,8 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
   }
 });
 
-test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retries, existingItemId/no-op status skip, and bounded event-driven waitUntil webhook retry', async () => {
-  assert.deepEqual([...GH_RETRY_DELAYS_MS], [500, 1500, 3000]);
+test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retries, existingItemId/same-delivery skip, and bounded event-driven waitUntil webhook retry', async () => {
+  assert.deepEqual([...GH_RETRY_DELAYS_MS], [250, 750, 1500]);
   assert.equal(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS, 15_000);
   await defaultBridgeSleep(1);
 
@@ -4976,7 +4977,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
   try {
     const env = mkTestEnv('wave31-secret');
 
-    // 1. ghGraphql retries HTTP 200 transient GraphQL errors ("Something went wrong...", partial data) and truncated JSON (SyntaxError) with [500, 1500, 3000]ms delays
+    // 1. ghGraphql retries HTTP 200 transient GraphQL errors ("Something went wrong...", partial data) and truncated JSON (SyntaxError) with [250, 750, 1500]ms delays
     {
       sleeps.length = 0;
       let gqlReadTries = 0;
@@ -5024,12 +5025,12 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.equal(res.status, 200);
       assert.equal(res.json.ok, true);
       assert.equal(gqlReadTries, 4, 'set-status retried twice (3 calls) + auto-retry-failed succeeded (1 call)');
-      assert.equal(gqlMutTries, 2, 'updateProjectV2ItemFieldValue retried once on transient partial-data GraphQL error');
+      assert.equal(gqlMutTries, 3, 'set-status retried once (2 calls, never skipped on cross-delivery read) + auto-retry-failed (1 call)');
       assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker);
       assert.equal(sleeps.length, 3);
-      assert.ok(sleeps[0] >= 500 && sleeps[0] < 600, `1st retry delay should be ~500ms, got ${sleeps[0]}`);
-      assert.ok(sleeps[1] >= 1500 && sleeps[1] < 1600, `2nd retry delay should be ~1500ms, got ${sleeps[1]}`);
-      assert.ok(sleeps[2] >= 500 && sleeps[2] < 600, `mutation 1st retry delay should be ~500ms, got ${sleeps[2]}`);
+      assert.ok(sleeps[0] >= 250 && sleeps[0] < 350, `1st retry delay should be ~250ms, got ${sleeps[0]}`);
+      assert.ok(sleeps[1] >= 750 && sleeps[1] < 850, `2nd retry delay should be ~750ms, got ${sleeps[1]}`);
+      assert.ok(sleeps[2] >= 250 && sleeps[2] < 350, `mutation 1st retry delay should be ~250ms, got ${sleeps[2]}`);
       assert.equal(
         calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')),
         false,
@@ -5112,49 +5113,75 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.deepEqual([res.status, res.json.ok, tokenTries, postTries, getVerifyTries, acts(res, 1)[0].triggered], [200, true, 2, 1, 2, true]);
     }
 
-    // 4. Exact #1807/#1829 no-op status write skip: when set-status -> In review fails (leaving card In progress), auto-retry-failed makes ZERO Projects V2 mutations and posts retry immediately
+    // 4a. Cross-delivery read-replica lag safety: a fresh webhook reading stale "In review" from GraphQL MUST NOT skip updateProjectV2ItemFieldValue (only same-delivery writtenStatuses skips)
     {
-      sleeps.length = 0;
       const calls = [];
-      let statusUpdates = 0;
+      const writtenOptions = [];
       let addItems = 0;
       globalThis.fetch = mkBridgeFetch(calls, {
-        graphql: (q) => {
+        graphql: (q, v) => {
           if (q.includes('node(id: $id)')) {
             return gJson({
               node: mkNodeWithItemId({
                 number: 1829,
-                status: 'In progress',
-                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, prM)],
               }),
             });
           }
           if (q.includes('addProjectV2ItemById')) {
             addItems++;
-            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_I_1829' } } });
           }
           if (q.includes('updateProjectV2ItemFieldValue')) {
-            statusUpdates++;
-            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
           }
           return undefined;
         },
       });
-      const { pending, ctx } = mkCtx();
       const res = await sendWithCtx(
         env,
         'issue_comment',
-        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
-        ctx,
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        mkCtx().ctx,
       );
-      assert.equal(addItems, 0, 'existingItemId must avoid addProjectV2ItemById on both set-status and auto-retry-failed');
-      assert.equal(statusUpdates, 4, 'only set-status (In progress -> In review) attempted updateProjectV2ItemFieldValue (4x); auto-retry-failed made 0 mutations');
-      assert.equal(acts(res, 1)[0].triggered, true, 'auto-retry-failed succeeded with 0 Projects V2 mutations');
-      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker);
-      assert.equal(pending.length, 0, 'passive set-status failure alone must NOT schedule waitUntil when non-passive auto-retry-failed already succeeded');
+      assert.equal(res.status, 200);
+      assert.equal(addItems, 0, 'existingItemId still skips redundant addProjectV2ItemById');
+      assert.deepEqual(writtenOptions, [BC.statusOptions['In review']], 'cross-delivery stale GraphQL read MUST still write updateProjectV2ItemFieldValue unconditionally');
     }
 
-    // 4b. Read-replica lag safety: if Rule 1 (set-status -> In review) SUCCEEDS, and Rule 2 (auto-retry-failed) reads stale "In progress" from GraphQL replica, writtenStatuses forces updateProjectV2ItemFieldValue("In progress")
+    // 4b. Same-delivery authoritative skip & rollback: when THIS delivery already wrote "In progress" and postComment fails with 422, rollback In progress -> In progress skips redundant mutation; and Rule 1 -> Rule 2 still writes both statuses despite stale replica
+    {
+      const calls = [];
+      const writtenOptions = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('unprocessable', { status: 422 }) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({ node: mkNodeWithItemId({ status: 'In progress' }) });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 500);
+      assert.deepEqual(
+        writtenOptions,
+        [BC.statusOptions['In progress']],
+        'same-delivery rollback In progress -> In progress skips redundant second updateProjectV2ItemFieldValue',
+      );
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+    }
     {
       const calls = [];
       const writtenOptions = [];
@@ -5186,6 +5213,55 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.deepEqual(writtenOptions, [BC.statusOptions['In review'], BC.statusOptions['In progress']]);
       assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
       assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker);
+    }
+
+    // 4c. Exact #1807/#1829 transient outage on updateProjectV2ItemFieldValue: existingItemId eliminates addProjectV2ItemById, sync retries use [250, 750, 1500]ms, and waitUntil recovers auto-retry-failed at +15s
+    {
+      sleeps.length = 0;
+      const calls = [];
+      let outageActive = true;
+      let statusUpdates = 0;
+      let addItems = 0;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            addItems++;
+            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusUpdates++;
+            if (outageActive) {
+              return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseRetry = armWaitUntilGate();
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        ctx,
+      );
+      assert.equal(addItems, 0, 'existingItemId must avoid addProjectV2ItemById on both set-status and auto-retry-failed');
+      assert.equal(statusUpdates, 8, 'set-status (4x) + auto-retry-failed (4x) both attempted updateProjectV2ItemFieldValue unconditionally');
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+      outageActive = false;
+      releaseRetry();
+      await Promise.all(pending);
+      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker, 'waitUntil recovered auto-retry-failed cleanly after outage');
     }
 
     // 5. ExistingItemId + no-op skip across flush-pending-llm-sendback & recover-ci-failure
@@ -5407,6 +5483,33 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
         ctx,
       );
       assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, undefined, 0]);
+    }
+
+    // 11. isTransientGitHubError matches network TypeErrors by message, never programming TypeErrors (fails fast with 0 retries and 0 waitUntil)
+    {
+      assert.equal(isTransientGitHubError(new TypeError("Cannot read properties of undefined (reading 'foo')")), false);
+      assert.equal(isTransientGitHubError(new TypeError('x is not a function')), false);
+      assert.equal(isTransientGitHubError(new TypeError('fetch failed')), true);
+      assert.equal(isTransientGitHubError(new TypeError('Failed to fetch')), true);
+      assert.equal(isTransientGitHubError(new TypeError('network connection reset')), true);
+      assert.equal(isTransientGitHubError(new TypeError('TLS handshake failed')), true);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unexpected end of JSON input')), true);
+
+      sleeps.length = 0;
+      let tries = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = async (url) => {
+        if (String(url).endsWith('/access_tokens')) return Response.json({ token: 'ghs_tok' });
+        tries++;
+        throw new TypeError("Cannot read properties of undefined (reading 'foo')");
+      };
+      const r = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, tries, sleeps.length, pending.length], [500, false, undefined, 1, 0, 0]);
     }
   } finally {
     bridgeRuntime.sleep = origSleep;

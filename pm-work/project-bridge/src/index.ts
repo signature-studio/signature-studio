@@ -712,7 +712,7 @@ const ghHeaders = (token: string): Record<string, string> => ({
 
 const TRANSIENT_HTTP_STATUSES = new Set([499, 500, 502, 503, 504]);
 const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"]);
-export const GH_RETRY_DELAYS_MS = [500, 1500, 3000] as const;
+export const GH_RETRY_DELAYS_MS = [250, 750, 1500] as const;
 export const WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS = 15_000;
 const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
 const MERGEABLE_SETTLE_DELAY_MS = 400;
@@ -720,7 +720,7 @@ const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
 const TRANSIENT_GRAPHQL_ERROR_RE =
   /Something went wrong while executing your query|Internal server error|timed out|Please try again|service unavailable/i;
 const TRANSIENT_NETWORK_ERROR_RE =
-  /network|fetch failed|connection reset|connection refused|socket hang up|timed out|timeout|unexpected eof|unexpected end of json|econnreset|etimedout|econnrefused|epipe|abort/i;
+  /failed to fetch|network|fetch failed|connection reset|connection refused|socket hang up|timed out|timeout|unexpected eof|unexpected end of json|econnreset|etimedout|econnrefused|epipe|abort|dns|tls|ssl|handshake/i;
 
 export const bridgeRuntime = {
   sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -744,10 +744,10 @@ class GhGraphqlError extends Error {
   }
 }
 
-const isTransientGitHubError = (err: unknown): boolean => {
+export const isTransientGitHubError = (err: unknown): boolean => {
   if (err instanceof GhHttpError) return TRANSIENT_HTTP_STATUSES.has(err.status);
   if (err instanceof GhGraphqlError) return err.transient;
-  if (err instanceof SyntaxError || err instanceof TypeError) return true;
+  if (err instanceof SyntaxError) return true;
   return err instanceof Error && TRANSIENT_NETWORK_ERROR_RE.test(err.message);
 };
 
@@ -765,7 +765,7 @@ const sleepMs = (ms: number): Promise<void> => bridgeRuntime.sleep(ms);
 
 const retryDelayMs = (attempt: number): number => {
   const baseDelay =
-    GH_RETRY_DELAYS_MS[attempt] ?? GH_RETRY_DELAYS_MS[GH_RETRY_DELAYS_MS.length - 1] ?? 3000;
+    GH_RETRY_DELAYS_MS[attempt] ?? GH_RETRY_DELAYS_MS[GH_RETRY_DELAYS_MS.length - 1] ?? 1500;
   return baseDelay + Math.floor(Math.random() * 100);
 };
 
@@ -1003,11 +1003,11 @@ const setProjectStatus = async (
   status: StatusName,
   existingItemId?: string,
   counter?: SubrequestCounter,
-  currentOptionId?: string | null,
+  authoritativeOptionId?: string | null,
 ): Promise<string> => {
   const hasExistingItemId = typeof existingItemId === "string" && existingItemId.length > 0;
   const targetOptionId = BRIDGE_CONFIG.statusOptions[status];
-  if (hasExistingItemId && currentOptionId === targetOptionId) {
+  if (hasExistingItemId && authoritativeOptionId === targetOptionId) {
     return existingItemId;
   }
   const itemId = hasExistingItemId
@@ -1139,7 +1139,7 @@ const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
 
 type ProjectItemRef = {
   itemId?: string;
-  currentOptionId?: string | null;
+  authoritativeOptionId?: string | null;
 };
 
 const extractProjectItemRef = (
@@ -1152,13 +1152,9 @@ const extractProjectItemRef = (
   const itemId =
     typeof projectItem.id === "string" && projectItem.id.length > 0 ? projectItem.id : undefined;
   const writtenStatus = issue.id ? writtenStatuses?.get(issue.id) : undefined;
-  const currentOptionId =
-    writtenStatus !== undefined
-      ? BRIDGE_CONFIG.statusOptions[writtenStatus]
-      : typeof projectItem.fieldValueByName?.optionId === "string"
-        ? projectItem.fieldValueByName.optionId
-        : null;
-  return { itemId, currentOptionId };
+  const authoritativeOptionId =
+    writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : null;
+  return { itemId, authoritativeOptionId };
 };
 
 export const isLeafTask = (node: IssueDetailsNode): boolean =>
@@ -1660,10 +1656,10 @@ const revertStatus = async (
   status: StatusName,
   existingItemId?: string,
   counter?: SubrequestCounter,
-  currentOptionId?: string | null,
+  authoritativeOptionId?: string | null,
 ): Promise<string | null> => {
   try {
-    await setProjectStatus(token, issueId, status, existingItemId, counter, currentOptionId);
+    await setProjectStatus(token, issueId, status, existingItemId, counter, authoritativeOptionId);
     return null;
   } catch (rollbackErr) {
     return errorMessage(rollbackErr);
@@ -1769,7 +1765,8 @@ const launchWithStatus = async (
   extra?: Record<string, unknown>,
   existingItemId?: string,
   counter?: SubrequestCounter,
-  currentOptionId?: string | null,
+  authoritativeOptionId?: string | null,
+  writtenStatuses?: Map<string, StatusName>,
 ): Promise<Record<string, unknown>> => {
   const itemId = await setProjectStatus(
     token,
@@ -1777,8 +1774,9 @@ const launchWithStatus = async (
     targetStatus,
     existingItemId,
     counter,
-    currentOptionId,
+    authoritativeOptionId,
   );
+  writtenStatuses?.set(issueId, targetStatus);
   try {
     await postComment(token, issueNumber, body, counter);
     return {
@@ -1799,6 +1797,7 @@ const launchWithStatus = async (
       counter,
       BRIDGE_CONFIG.statusOptions[targetStatus],
     );
+    if (rollbackError === null) writtenStatuses?.set(issueId, rollbackStatus);
     const entry: Record<string, unknown> = {
       kind,
       issue: issueNumber,
@@ -4136,7 +4135,7 @@ const runAction = async (
       targetStatus,
       itemRef.itemId,
       counter,
-      itemRef.currentOptionId,
+      itemRef.authoritativeOptionId,
     );
     writtenStatuses?.set(target.nodeId, targetStatus);
     return { kind: spec.kind, issue: target.number, status: targetStatus, itemId };
@@ -4203,7 +4202,8 @@ const runAction = async (
         undefined,
         itemRef.itemId,
         counter,
-        itemRef.currentOptionId,
+        itemRef.authoritativeOptionId,
+        writtenStatuses,
       );
     }
     const launchMergeConflict = (): Promise<Record<string, unknown>> => {
@@ -4226,7 +4226,8 @@ const runAction = async (
         undefined,
         itemRef.itemId,
         counter,
-        itemRef.currentOptionId,
+        itemRef.authoritativeOptionId,
+        writtenStatuses,
       );
     };
     if (comments.hasPendingRestackConflict) {
@@ -4328,7 +4329,8 @@ const runAction = async (
                   { sha: headSha },
                   itemRef.itemId,
                   counter,
-                  itemRef.currentOptionId,
+                  itemRef.authoritativeOptionId,
+                  writtenStatuses,
                 );
               }
             }
@@ -4344,7 +4346,8 @@ const runAction = async (
               { sha: headSha },
               itemRef.itemId,
               counter,
-              itemRef.currentOptionId,
+              itemRef.authoritativeOptionId,
+              writtenStatuses,
             );
           }
         }
@@ -4357,7 +4360,9 @@ const runAction = async (
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
     let previousStatus: StatusName = "In review";
     let existingItemId: string | undefined;
-    let currentOptionId: string | null = null;
+    const writtenStatus = writtenStatuses?.get(target.nodeId);
+    const authoritativeOptionId =
+      writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : null;
     if (spec.allowInProgress === true) {
       const checked = checkRecoveryTarget(
         spec.kind,
@@ -4376,9 +4381,6 @@ const runAction = async (
           ? projectItem.id
           : undefined;
       const current = projectItem?.fieldValueByName?.optionId ?? null;
-      const writtenStatus = writtenStatuses?.get(target.nodeId);
-      currentOptionId =
-        writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : current;
       const isReadyWithPr =
         current === BRIDGE_CONFIG.statusOptions.Ready &&
         (await hasOpenAgentPr(token, target.number));
@@ -4443,9 +4445,6 @@ const runAction = async (
           ? projectItem.id
           : undefined;
       const current = projectItem?.fieldValueByName?.optionId ?? null;
-      const writtenStatus = writtenStatuses?.get(target.nodeId);
-      currentOptionId =
-        writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : current;
       if (
         current !== BRIDGE_CONFIG.statusOptions["In review"] &&
         current !== BRIDGE_CONFIG.statusOptions["In progress"]
@@ -4474,7 +4473,8 @@ const runAction = async (
       undefined,
       existingItemId,
       counter,
-      currentOptionId,
+      authoritativeOptionId,
+      writtenStatuses,
     );
   }
   if (spec.kind === "auto-retry-failed") {
@@ -4527,7 +4527,8 @@ const runAction = async (
       undefined,
       itemRef.itemId,
       counter,
-      itemRef.currentOptionId,
+      itemRef.authoritativeOptionId,
+      writtenStatuses,
     );
   }
   if (spec.kind === "unblock-ready") {
@@ -4646,13 +4647,16 @@ const runAction = async (
       let promotedItemId = item.existingItemId;
       try {
         if (needsPromote) {
+          const writtenStatus = writtenStatuses?.get(item.id);
           promotedItemId = await setProjectStatus(
             token,
             item.id,
             "Ready",
             item.existingItemId,
             counter,
+            writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : null,
           );
+          writtenStatuses?.set(item.id, "Ready");
           promotedCurrent = true;
         }
         await postComment(
@@ -4676,7 +4680,9 @@ const runAction = async (
             item.previousStatus,
             promotedItemId,
             counter,
+            BRIDGE_CONFIG.statusOptions.Ready,
           );
+          if (rollbackError === null) writtenStatuses?.set(item.id, item.previousStatus);
           if (rollbackError !== null) entry.rollbackError = rollbackError;
         }
         console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));
@@ -4778,7 +4784,7 @@ const runAction = async (
         }
       }
     }
-    const itemRef = extractProjectItemRef(issue);
+    const itemRef = extractProjectItemRef(issue, writtenStatuses);
     if (isIssueUnblocked(issue)) {
       return launchWithStatus(
         token,
@@ -4791,7 +4797,8 @@ const runAction = async (
         undefined,
         itemRef.itemId,
         counter,
-        itemRef.currentOptionId,
+        itemRef.authoritativeOptionId,
+        writtenStatuses,
       );
     }
     const itemId = await setProjectStatus(
@@ -4800,8 +4807,9 @@ const runAction = async (
       "Backlog",
       itemRef.itemId,
       counter,
-      itemRef.currentOptionId,
+      itemRef.authoritativeOptionId,
     );
+    writtenStatuses?.set(issue.id, "Backlog");
     const rechecked = await fetchIssueDetails(
       token,
       issue.id,
@@ -4821,7 +4829,7 @@ const runAction = async (
           ? recheckedComments.tailVerified && !recheckedComments.inFlightLease
           : recheckedComments.verified && !recheckedComments.hasAnyRunSignal);
       if (recheckedReady) {
-        const recheckedRef = extractProjectItemRef(rechecked);
+        const recheckedRef = extractProjectItemRef(rechecked, writtenStatuses);
         return launchWithStatus(
           token,
           spec.kind,
@@ -4833,7 +4841,8 @@ const runAction = async (
           undefined,
           recheckedRef.itemId ?? itemId,
           counter,
-          recheckedRef.currentOptionId,
+          recheckedRef.authoritativeOptionId,
+          writtenStatuses,
         );
       }
     }
@@ -4904,7 +4913,7 @@ const runAction = async (
             reason: "merge-conflict-cooldown",
           });
         }
-        const itemRef = extractProjectItemRef(issue);
+        const itemRef = extractProjectItemRef(issue, writtenStatuses);
         return launchWithStatus(
           token,
           spec.kind,
@@ -4916,7 +4925,8 @@ const runAction = async (
           { pr: prNumber, ...extra },
           itemRef.itemId,
           counter,
-          itemRef.currentOptionId,
+          itemRef.authoritativeOptionId,
+          writtenStatuses,
         );
       };
       if (isPrConflicting(livePr)) {
@@ -5098,7 +5108,7 @@ const runAction = async (
     ) {
       return skipAct(spec.kind, { issue: issue.number, reason: "merge-conflict-cooldown" });
     }
-    const restackItemRef = extractProjectItemRef(issue);
+    const restackItemRef = extractProjectItemRef(issue, writtenStatuses);
     return launchWithStatus(
       token,
       spec.kind,
@@ -5110,7 +5120,8 @@ const runAction = async (
       undefined,
       restackItemRef.itemId,
       counter,
-      restackItemRef.currentOptionId,
+      restackItemRef.authoritativeOptionId,
+      writtenStatuses,
     );
   }
   if (spec.kind === "close-orphan-pr-if-issue-closed") {
@@ -5243,15 +5254,16 @@ const runAction = async (
     if (currentStatus === BRIDGE_CONFIG.statusOptions.Backlog) {
       return skipAct(spec.kind, { issue: issue.number, reason: "already-backlog" });
     }
-    const requeueItemRef = extractProjectItemRef(issue);
+    const requeueItemRef = extractProjectItemRef(issue, writtenStatuses);
     const itemId = await setProjectStatus(
       token,
       issue.id,
       "Backlog",
       requeueItemRef.itemId,
       counter,
-      requeueItemRef.currentOptionId,
+      requeueItemRef.authoritativeOptionId,
     );
+    writtenStatuses?.set(issue.id, "Backlog");
     if (!killSwitch) {
       await postComment(token, issue.number, BRIDGE_CONFIG.requeueMarker);
     }
@@ -5459,7 +5471,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
-    const ciItemRef = extractProjectItemRef(issue);
+    const ciItemRef = extractProjectItemRef(issue, writtenStatuses);
     if (llmReviewOnlyFailure) {
       if ([...comments.llmReviewChangesRequestedShas].some((s) => lowerSha.startsWith(s))) {
         if (comments.pendingLlmReview === null) {
@@ -5477,7 +5489,8 @@ const runAction = async (
           { sha: lowerSha },
           ciItemRef.itemId,
           counter,
-          ciItemRef.currentOptionId,
+          ciItemRef.authoritativeOptionId,
+          writtenStatuses,
         );
       }
       const reviews = await fetchAllPullReviews(token, targetPr.number);
@@ -5504,7 +5517,8 @@ const runAction = async (
           { sha: lowerSha },
           ciItemRef.itemId,
           counter,
-          ciItemRef.currentOptionId,
+          ciItemRef.authoritativeOptionId,
+          writtenStatuses,
         );
       }
       if (latestReview?.state === "APPROVED") {
@@ -5586,7 +5600,8 @@ const runAction = async (
         { sha: lowerSha },
         ciItemRef.itemId,
         counter,
-        ciItemRef.currentOptionId,
+        ciItemRef.authoritativeOptionId,
+        writtenStatuses,
       );
     }
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
@@ -5601,7 +5616,8 @@ const runAction = async (
       { sha: lowerSha },
       ciItemRef.itemId,
       counter,
-      ciItemRef.currentOptionId,
+      ciItemRef.authoritativeOptionId,
+      writtenStatuses,
     );
   }
   return { kind: (spec as ActionSpec).kind, skipped: true };

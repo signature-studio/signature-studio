@@ -1424,8 +1424,8 @@ ok "Wave 27a: zero botid downloads (direct node:crypto App token minting), buffe
     grep -qF 'gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body"' "$rsr" &&
     grep -qF 'comments?since=${since_ts}&per_page=100' "$rwa" &&
     grep -qF 'comments?since=${since_ts}&per_page=100' "$rsr" &&
-    grep -qF 'delays=(2 4 8 12)' "$rwa" &&
-    grep -qF 'delays=(2 4 8 12)' "$rsr" &&
+    grep -qF 'delays=(2 4 8 15 30 45 60)' "$rwa" &&
+    grep -qF 'delays=(2 4 8 15 30 45 60)' "$rsr" &&
     grep -qF 'export function execGhWithRetry(' "$stjs" &&
     grep -qF 'export function isTransientGhError(' "$stjs" &&
     grep -qF 'export function computeTriggerSinceIso(' "$stjs" &&
