@@ -1,0 +1,12 @@
+# BooBass（Generators、本体 1・補助 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x17bc0・0x31d70・0x31d90、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+# 補助の BooBass_Eng_x64.dll は本体が LoadLibraryW で開くエンジンで、hook を持たない（インストゥルメントの 2 件目ではない）。
+# 本体の完全パスは GetModuleFileNameW のフォルダ（実モジュールは Shared\ 配下、lift/runtime/ss_vfs.c module_path・decision 0104）から組まれるため、補助の guest は Shared\ に置く（ilsvg・lameenc・sg と同じ形）。
+# installer 上の場所は Plugins\Fruity\Generators\BooBass\（inputs/plugin-classes.tsv）。tools/plugin-layout/wave2-plugins.mjs の分類表は、この guest を同じ値で写す（Issue #1760）。
+# 検証（Issue #1760、attempt 196）: 補助の guest（Shared\BooBass_Eng_x64.dll）では次の 2 点が止まる。解消は、この行の外の変更（別タスク）が要る。
+# (a) app/scripts/extract-installer.mjs の seed 行は install tree の guest で引く。inputs/installer-files.tsv の BooBass_Eng は Plugins\Fruity\Generators\BooBass\ の 1 件だけで、Shared\ 綴りは無い（engine-build の extract_fl が「not in the install tree」で止まる）。
+# (b) 局所（SHA-256 1c215748… の BooBass_Eng_x64.dll を lift/out-app/host/lift/out-plugins/ へ置いた状態）では ss-build engine・bundle・plugin-run boobass が通った（processed true、nonSilentQuanta 2459、engineStop null）。
+#     ci/plugin-builtin-prefixes.txt に Shared\ の BooBass 行が無いため place-plugin-dlls は補助を skipped にし、seed 先（lift/out-idle1/inputs/install/generators.boobass.boobass_eng_x64.dll）が worker の host に置かれない（推定）。その状態の engine は indirect call to 0 で SIGABRT する。
+# Plugins\ 綴りへ変えれば (a) は通るが、decision 0104 により実モジュールの GetModuleFileNameW は Shared\ を返すため、BooBass の LoadLibrary 先（Shared\BooBass_Eng_x64.dll）と path 表の接尾辞が一致しない見込み（未検証）。install tree の綴りと実行時の経路を一致させる変更（app/scripts/extract-installer.mjs か lift/runtime/ss_vfs.c の module_path）が要る。
+key	guest	role	sha256	size	hook	args	omit
+generators.boobass.boobass_x64.dll	Plugins\Fruity\Generators\BooBass\BooBass_x64.dll	本体	c397752665738f8b73e6c14476189947af199d06ebe8c2fe36ed74f2aa2c2d87	3685376	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
+generators.boobass.boobass_eng_x64.dll	Shared\BooBass_Eng_x64.dll	補助	1c215748eb1f0f34f66a04e40a8c911978ac11cd53d655911b849d40c97efe82	851968	none	--pdata	-

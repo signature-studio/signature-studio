@@ -27,6 +27,8 @@ if (out === join(root, 'lift', 'plugins') || out.startsWith(join(root, 'lift', '
 const PREFIX = 'Plugins\\Fruity\\';
 const FIRST_WAVE = ['Plugins\\Fruity\\Effects\\Fruity Balance', 'Plugins\\Fruity\\Effects\\Fruity Filter', 'Plugins\\Fruity\\Effects\\Fruity Delay 2', 'Plugins\\Fruity\\Generators\\Sytrus'];
 const KINDS = { Effects: 'effects', Generators: 'generators' };
+// Issue #1760: the helper that the main DLL opens from the Shared folder (decision 0104: a real module's folder is Shared), with the guest lift/plugins/boobass has.
+const ENGINE_GUEST = new Map([['Plugins\\Fruity\\Generators\\BooBass\\BooBass_Eng_x64.dll', 'Shared\\BooBass_Eng_x64.dll']]);
 
 const text = readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8');
 const rows = text.replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => l.split('\t'));
@@ -65,7 +67,7 @@ for (const [folder, g] of selected) {
   const lines = ['key\tguest\trole\tsha256\tsize\thook\targs\tomit'];
   for (const d of g.dlls) {
     const base = d.path.split('\\').pop();
-    lines.push([keyOf(g.kind, slug, base), d.path, d.role, d.sha, d.size, 'none', '', '-'].join('\t'));
+    lines.push([keyOf(g.kind, slug, base), ENGINE_GUEST.get(d.path) ?? d.path, d.role, d.sha, d.size, 'none', '', '-'].join('\t'));
     dlls++;
     total += Number(d.size);
     if (d.role === '本体') main++;
