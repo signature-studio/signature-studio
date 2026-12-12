@@ -16,7 +16,7 @@ import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.
 import { stageAssets } from '../boot-check/stage-assets.mjs';
 import { armExpression, takeExpression, pcmReport } from './waveform.mjs';
 
-const USAGE = 'usage: node tools/p3-audio-probe/measure-live.mjs <absolute path to the bundle directory raw/<name>> [--dpr D] [--play 0|1] [--hz H] [--mouse S] [--project <absolute path to a .flp>] [--app <dir>] [--sound]\n';
+const USAGE = 'usage: node tools/p3-audio-probe/measure-live.mjs <absolute path to the bundle directory raw/<name>> [--dpr D] [--play 0|1] [--hz H] [--mouse S] [--project <absolute path to a .flp>] [--profile FILE] [--app <dir>] [--sound]\n';
 const argv = process.argv.slice(2);
 const valueOf = (name) => { const i = argv.indexOf(name); return i < 0 ? undefined : argv[i + 1]; };
 const VALUE_OPTS = ['--dpr', '--play', '--hz', '--mouse', '--project', '--profile', '--app'];
@@ -113,8 +113,13 @@ const READ = `(() => {
     driver: a.driverStats,
     presents: a.deskStats ? a.deskStats.presents : null,
     guest: { w: a.screen.guest.width, h: a.screen.guest.height },
+    pace: a.audio.reports.length ? a.audio.reports[a.audio.reports.length - 1].pace : null,
+    drift: a.audio.reports.length ? { waits: a.audio.reports[a.audio.reports.length - 1].waits, maxWaitDrift: a.audio.reports[a.audio.reports.length - 1].maxWaitDrift } : null,
+    pulse: a.audio.pulses.length ? { threads: a.audio.pulses[a.audio.pulses.length - 1].threads, mixer: a.audio.pulses[a.audio.pulses.length - 1].mixer, uc: a.audio.pulses[a.audio.pulses.length - 1].unlockCompute } : null,
     dpr: window.devicePixelRatio,
     pm: window.__pm ? { disp: window.__pm.disp, coal: window.__pm.coal } : null,
+    pnow: performance.now(),
+    fminLow: a.audio.samples.filter((s) => typeof s.fmin === 'number' && s.fmin < 512).map((s) => [Math.round(s.page), s.fmin]),
     now: Date.now(),
   };
 })()`;
@@ -207,6 +212,7 @@ async function main() {
     await ev("window.__pm = { disp: 0, coal: 0 }; document.addEventListener('pointermove', (e) => { const n = e.getCoalescedEvents ? e.getCoalescedEvents().length : 0; window.__pm.disp++; window.__pm.coal += n > 0 ? n : 1; }, { capture: true, passive: true }); true");
     const pcmIdx = await ev(armExpression());
     if (play === 1) {
+      if (soundOn) await dismissProblemsBox(S, ev);
       await tapKey(S, 'Space', ' ', 32);
       out.keyAtGuest = await keyShown(ev, 'vk 0x20', 2000);
       log('Space sent', { reachedGuest: out.keyAtGuest });
@@ -232,6 +238,8 @@ async function main() {
       playing: a1.deviceState === 'playing', nonSilentQuanta: a1.nonSilentQuanta, nonSilentDelta: a1.nonSilentQuanta - a0.nonSilentQuanta, last60sUnderruns: a1.underrunQuantaLast60s,
       underrunDelta: a1.underrunQuanta - a0.underrunQuanta, quantaDelta: a1.quantaWhilePlaying - a0.quantaWhilePlaying,
       engineGapFrames: a1.engineGapFrames, engineGapFramesDelta: a1.engineGapFrames === null || a0.engineGapFrames === null ? null : a1.engineGapFrames - a0.engineGapFrames,
+      engineSkippedDelta: a1.engineSkippedFrames === null || a0.engineSkippedFrames === null ? null : a1.engineSkippedFrames - a0.engineSkippedFrames,
+      fillFramesAt70: a0.fillFrames, fillFramesAt130: a1.fillFrames, fillMinFrames: a1.fillMinFrames,
       presentsDelta: d70.presents === null || d130.presents === null ? null : d130.presents - d70.presents,
       inputSentPerSec: round((d130.inputEvents - d70.inputEvents) / winSec), inputProcessedPerSec: round((d130.driver.injected - d70.driver.injected) / winSec),
       engineCyclePerSec: round((d130.driver.idleCount - d70.driver.idleCount) / winSec),
@@ -242,6 +250,17 @@ async function main() {
       pointerSent: pointerDone === null ? null : pointerDone.sent, pointerErrors: pointerDone === null ? null : pointerDone.errors, pointerMaxInFlight: pointerDone === null ? null : pointerDone.maxInFlight,
       guestMouseMovePerSec: null,
     });
+    // the pacing's maxima (lateMaxMs, stretchMaxMs) are only raised by the engine, so they are not window values: they are reported as cumulative at the end
+    const paceCumulative = d130.pace ? { lateMaxMs: d130.pace.lateMaxMs, stretchMaxMs: d130.pace.stretchMaxMs } : null;
+    out.paceWindow = d70.pace && d130.pace ? Object.fromEntries(Object.keys(d130.pace).filter((k) => k !== 'lateMaxMs' && k !== 'stretchMaxMs').map((k) => [k, Number.isFinite(d70.pace[k]) && Number.isFinite(d130.pace[k]) ? Math.round((d130.pace[k] - d70.pace[k]) * 10) / 10 : null])) : null;
+    out.paceMaxCumulative = paceCumulative;
+    out.paceEnd = d130.pace;
+    // the engine's waits (JSPI timers) in the window, and the largest lateness of a wait so far (cumulative: the report keeps no window maximum)
+    out.waitsWindow = d70.drift && d130.drift ? d130.drift.waits - d70.drift.waits : null;
+    out.maxWaitDriftCumulativeMs = d130.drift ? round(d130.drift.maxWaitDrift) : null;
+    out.threadRuns = threadRuns(d70.pulse, d130.pulse);
+    // the worklet's smallest fill per post below 512 frames (diagnosis only): [ms before the window's end, fmin], oldest first
+    out.fminLow = d130.fminLow.map(([p, f]) => [Math.round(p - d130.pnow), f]).slice(-200);
     if (pcmIdx !== null) Object.assign(out, await takePcm(ev, pcmIdx));
     out.endedAtMs = endAt - tIdle;
     log('window', { last60sAt10s: out.last60sUnderrunsAtIdle10s, last60sAt130s: out.last60sUnderruns, underrunDelta: out.underrunDelta, nonSilentQuanta: out.nonSilentQuanta, nonSilentDelta: out.nonSilentDelta, playing: out.playing, sent: out.inputSentPerSec, processed: out.inputProcessedPerSec, cycles: out.engineCyclePerSec, pointer: pointerDone, rateOk: out.inputRateOk });
@@ -250,6 +269,7 @@ async function main() {
     probeError = String(e?.message ?? e).slice(0, 500);
   } finally {
     out.error = probeError;
+    if (probeError !== null) log('error', probeError);
     if (navAt !== null) out.elapsedMs = Date.now() - navAt;
     out.loadavg = os.loadavg();
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
@@ -283,6 +303,17 @@ async function tapKey(S, code, key, vk, modifiers = 0) {
   await S('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers, ...(text ? { text } : {}) });
   await sleep(40);
   await S('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+}
+
+// "Problems loading the project" is the guest's own modal warning (the Default project names plugins or samples it cannot find). It can open after the start-up boxes were closed (closeStartBoxes) and then takes the keys and the metronome click, so the metronome gives no sound. Enter is the box's default button (Ok), the same as tools/p2-frames/measure.mjs --load b, which presses its OK before its steps. The check is problemsOpen (no key is sent without the box)
+async function dismissProblemsBox(S, ev) {
+  for (let i = 0; i < 4 && (await problemsOpen(ev)); i++) {
+    const key = { code: 'Enter', key: 'Enter', windowsVirtualKeyCode: 0x0d, nativeVirtualKeyCode: 0x0d };
+    await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
+    await sleep(40);
+    await S('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+    await sleep(1000);
+  }
 }
 
 // window.__app.lastInputDesc names the last key the guest was given ("key up vk 0x20" for Space)
@@ -339,6 +370,18 @@ async function sampleRates(ev, seconds) {
   return { perSec, minPerSec: known.length ? Math.min(...known) : null, totalPerWindow };
 }
 
+// the engine's threads in the window (the pulses' per-thread run times between switches): runs, avgMs and totMs are the window's (the differences of the pulses); maxMsCumulative is the longest run since the start (the pulse keeps no per-window maximum, so it is not a window value)
+function threadRuns(a, b) {
+  if (!a || !b) return null;
+  const rows = [];
+  b.threads.forEach(([tot, max, cnt], i) => {
+    const [tot0, , cnt0] = a.threads[i] ?? [0, 0, 0];
+    if (cnt - cnt0 > 0) rows.push({ thread: i, runs: cnt - cnt0, avgMs: round((tot - tot0) / (cnt - cnt0), 3), maxMsCumulative: round(max, 1), totMs: round(tot - tot0, 1) });
+  });
+  rows.sort((x, y) => y.maxMsCumulative - x.maxMsCumulative);
+  return { mixer: b.mixer, uc: b.uc, top: rows.slice(0, 8) };
+}
+
 // the project file is opened with the engine's File > Open, by its shortcut Ctrl+O (the menu's pixels are for another screen size, so they are not used). The dialog is the page's own (fileDlg) and takes the file through the browser's file chooser.
 async function openProject(S, ev, chooser, file) {
   const stem = path.basename(file, path.extname(file));
@@ -359,6 +402,7 @@ async function openProject(S, ev, chooser, file) {
 // --sound (#1422): the metronome button is pressed at its guest pixel (CSS px x the page's device pixel ratio, as tools/p2-frames/measure.mjs --load b does). Returns the ms until the non-silent quanta had risen by SOUND_RISE_QUANTA; throws when they did not within SOUND_WAIT_MS (with the state of the guest).
 async function pressMetronome(S, ev) {
   const pageDpr = await ev('window.devicePixelRatio');
+  await dismissProblemsBox(S, ev);
   const n0 = (await ev('window.__app.audio.detail()')).nonSilentQuanta;
   await clickGuest(S, ev, Math.round(METRONOME.x * pageDpr), Math.round(METRONOME.y * pageDpr));
   const t0 = Date.now();
@@ -388,13 +432,7 @@ async function closeStartBoxes(S, ev) {
     await clickGuest(S, ev, wiz.x + wiz.w - 18, wiz.y + 18);
     await until(async () => !(await windowsOf(ev)).some((w) => w.cls === WELCOME_CLASS), 30000, 'the Welcome window closed');
   }
-  for (let i = 0; i < 4 && (await problemsOpen(ev)); i++) {
-    const key = { code: 'Enter', key: 'Enter', windowsVirtualKeyCode: 0x0d, nativeVirtualKeyCode: 0x0d };
-    await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
-    await sleep(40);
-    await S('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
-    await sleep(1000);
-  }
+  await dismissProblemsBox(S, ev);
 }
 async function problemsOpen(ev) {
   const front = (await ev("window.__app ? window.__app.pageTitle().title : ''")) ?? '';
