@@ -4,9 +4,11 @@ import { execFileSync } from 'node:child_process';
 
 const MAX_BUFFER = 1 << 30;
 
-/** whether 7-Zip reads the file `file` as an NSIS installer, and the paths of its items (7z l -slt) */
+/**
+ * whether 7-Zip reads the file `file` as an NSIS installer, and the paths of its items (7z l -slt). A file 7-Zip cannot open throws (its stderr is not printed)
+ */
 export function sevenZipList(file) {
-  const out = execFileSync('7z', ['l', '-slt', '-bd', '--', file], { encoding: 'utf8', maxBuffer: MAX_BUFFER });
+  const out = execFileSync('7z', ['l', '-slt', '-bd', '--', file], { encoding: 'utf8', maxBuffer: MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
   return {
     nsis: out.split('\n').includes('Type = Nsis'),
     paths: out.split('\n').filter((ln) => ln.startsWith('Path = ')).map((ln) => ln.slice('Path = '.length)),
