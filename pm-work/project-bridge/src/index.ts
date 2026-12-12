@@ -719,6 +719,8 @@ const MERGEABLE_SETTLE_DELAY_MS = 400;
 const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
 const TRANSIENT_GRAPHQL_ERROR_RE =
   /Something went wrong while executing your query|Internal server error|timed out|Please try again|service unavailable/i;
+const TRANSIENT_JSON_SYNTAX_ERROR_RE =
+  /unexpected end of json|unexpected eof|unterminated string in json|end of data while reading|expected ['",}[\]]+ (?:or ['",}[\]]+ )?after .* in json/i;
 const TRANSIENT_NETWORK_ERROR_RE =
   /fetch failed|failed to fetch|networkerror|network error|network connection lost|connection reset|connection refused|econnreset|econnrefused|etimedout|eai_again|epipe|socket hang up|unexpected end of json input|unexpected eof|tls handshake|dns lookup/i;
 
@@ -747,7 +749,7 @@ class GhGraphqlError extends Error {
 export const isTransientGitHubError = (err: unknown): boolean => {
   if (err instanceof GhHttpError) return TRANSIENT_HTTP_STATUSES.has(err.status);
   if (err instanceof GhGraphqlError) return err.transient;
-  if (err instanceof SyntaxError) return true;
+  if (err instanceof SyntaxError) return TRANSIENT_JSON_SYNTAX_ERROR_RE.test(err.message);
   return err instanceof Error && TRANSIENT_NETWORK_ERROR_RE.test(err.message);
 };
 
@@ -1709,9 +1711,28 @@ const postComment = async (
   issueNumber: number,
   body: string,
   counter?: SubrequestCounter,
+  retryVerifySinceMs?: number,
 ): Promise<unknown> => {
-  const minCreatedAtMs = Date.now() - POST_COMMENT_DEDUPE_SKEW_MS;
+  const minCreatedAtMs =
+    retryVerifySinceMs !== undefined
+      ? retryVerifySinceMs - POST_COMMENT_DEDUPE_SKEW_MS
+      : Date.now() - POST_COMMENT_DEDUPE_SKEW_MS;
   const path = `/repos/${REPO_FULL}/issues/${issueNumber}/comments`;
+  if (retryVerifySinceMs !== undefined) {
+    const precheck = await findRecentMatchingBridgeComment(
+      token,
+      issueNumber,
+      body,
+      minCreatedAtMs,
+      counter,
+    );
+    if (precheck.status === "found") {
+      return { ...(precheck.id !== undefined ? { id: precheck.id } : {}), deduped: true };
+    }
+    if (precheck.status === "unverified") {
+      throw new Error(`GitHub REST POST ${path} skipped: prior delivery comment state unverified`);
+    }
+  }
   for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
     if (attempt > 0 && counter) counter.used++;
     try {
@@ -1767,6 +1788,7 @@ const launchWithStatus = async (
   counter?: SubrequestCounter,
   authoritativeOptionId?: string | null,
   writtenStatuses?: Map<string, StatusName>,
+  retryVerifySinceMs?: number,
 ): Promise<Record<string, unknown>> => {
   const itemId = await setProjectStatus(
     token,
@@ -1778,7 +1800,7 @@ const launchWithStatus = async (
   );
   writtenStatuses?.set(issueId, targetStatus);
   try {
-    await postComment(token, issueNumber, body, counter);
+    await postComment(token, issueNumber, body, counter, retryVerifySinceMs);
     return {
       kind,
       issue: issueNumber,
@@ -2092,6 +2114,7 @@ export const sweepUnblocked = async (
     prefetchedIssues?: { nodes: IssueDetailsNode[]; truncated: boolean };
     prefetchedPrs?: { openPrIssues: Set<number>; truncated: boolean };
     subrequestCounter?: SubrequestCounter;
+    retryVerifySinceMs?: number;
   },
 ): Promise<Record<string, unknown>> => {
   const nowMs = options?.nowMs ?? Date.now();
@@ -2382,7 +2405,7 @@ export const sweepUnblocked = async (
         return {};
       }
       if (counter) counter.used++;
-      await postComment(token, number, body, counter);
+      await postComment(token, number, body, counter, options?.retryVerifySinceMs);
       return {
         ...(needsPromote ? { promoted: number } : {}),
         triggered: number,
@@ -3870,6 +3893,7 @@ const runAction = async (
   killSwitch = false,
   counter?: SubrequestCounter,
   writtenStatuses?: Map<string, StatusName>,
+  retryVerifySinceMs?: number,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -3882,7 +3906,13 @@ const runAction = async (
       ) {
         return { kind: spec.kind, mode: spec.mode, skipped: true };
       }
-      await postComment(token, prNumber, `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`);
+      await postComment(
+        token,
+        prNumber,
+        `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`,
+        undefined,
+        retryVerifySinceMs,
+      );
       return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: headSha };
     }
     const headSha = getPath(payload, "check_suite.head_sha");
@@ -3901,7 +3931,13 @@ const runAction = async (
     const triggered: number[] = [];
     for (const pr of verified) {
       if (recentlyTriggered?.has(pr.number)) continue;
-      await postComment(token, pr.number, `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`);
+      await postComment(
+        token,
+        pr.number,
+        `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`,
+        undefined,
+        retryVerifySinceMs,
+      );
       recentlyTriggered?.add(pr.number);
       triggered.push(pr.number);
     }
@@ -4001,7 +4037,7 @@ const runAction = async (
       ) {
         continue;
       }
-      await postComment(token, issueNumber, marker);
+      await postComment(token, issueNumber, marker, undefined, retryVerifySinceMs);
       recentlyTriggered?.add(pr.number);
       triggered.push(pr.number);
     }
@@ -4052,7 +4088,7 @@ const runAction = async (
         }
       }
     }
-    await postComment(token, target.number, spec.body);
+    await postComment(token, target.number, spec.body, undefined, retryVerifySinceMs);
     return { kind: spec.kind, issue: target.number };
   }
   if (spec.kind === "set-status") {
@@ -4208,6 +4244,7 @@ const runAction = async (
         counter,
         itemRef.authoritativeOptionId,
         writtenStatuses,
+        retryVerifySinceMs,
       );
     }
     const launchMergeConflict = (): Promise<Record<string, unknown>> => {
@@ -4232,6 +4269,7 @@ const runAction = async (
         counter,
         itemRef.authoritativeOptionId,
         writtenStatuses,
+        retryVerifySinceMs,
       );
     };
     if (comments.hasPendingRestackConflict) {
@@ -4307,6 +4345,8 @@ const runAction = async (
                     token,
                     issue.number,
                     `${BRIDGE_CONFIG.prReviewRerunPrefix}pr=#${openPr.number} sha=${headSha} -->`,
+                    undefined,
+                    retryVerifySinceMs,
                   );
                   return {
                     kind: spec.kind,
@@ -4335,6 +4375,7 @@ const runAction = async (
                   counter,
                   itemRef.authoritativeOptionId,
                   writtenStatuses,
+                  retryVerifySinceMs,
                 );
               }
             }
@@ -4352,6 +4393,7 @@ const runAction = async (
               counter,
               itemRef.authoritativeOptionId,
               writtenStatuses,
+              retryVerifySinceMs,
             );
           }
         }
@@ -4479,6 +4521,7 @@ const runAction = async (
       counter,
       authoritativeOptionId,
       writtenStatuses,
+      retryVerifySinceMs,
     );
   }
   if (spec.kind === "auto-retry-failed") {
@@ -4533,6 +4576,7 @@ const runAction = async (
       counter,
       itemRef.authoritativeOptionId,
       writtenStatuses,
+      retryVerifySinceMs,
     );
   }
   if (spec.kind === "unblock-ready") {
@@ -4670,6 +4714,7 @@ const runAction = async (
           item.number,
           item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
           counter,
+          retryVerifySinceMs,
         );
         recentlyTriggered?.add(item.number);
         if (needsPromote) promoted.push(item.number);
@@ -4708,7 +4753,12 @@ const runAction = async (
     return unblockOut;
   }
   if (spec.kind === "sweep-unblocked") {
-    return sweepUnblocked(token, { nowMs, body: spec.body, excludeIssues: recentlyTriggered });
+    return sweepUnblocked(token, {
+      nowMs,
+      body: spec.body,
+      excludeIssues: recentlyTriggered,
+      retryVerifySinceMs,
+    });
   }
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
@@ -4775,7 +4825,7 @@ const runAction = async (
       }
       if (allowedTypedReady) {
         try {
-          await postComment(token, issue.number, spec.body, counter);
+          await postComment(token, issue.number, spec.body, counter, retryVerifySinceMs);
           return { kind: spec.kind, issue: issue.number, status: "Ready", triggered: true };
         } catch (err) {
           const entry: Record<string, unknown> = {
@@ -4806,6 +4856,7 @@ const runAction = async (
         counter,
         itemRef.authoritativeOptionId,
         writtenStatuses,
+        retryVerifySinceMs,
       );
     }
     const itemId = await setProjectStatus(
@@ -4850,6 +4901,7 @@ const runAction = async (
           counter,
           recheckedRef.authoritativeOptionId,
           writtenStatuses,
+          retryVerifySinceMs,
         );
       }
     }
@@ -4934,6 +4986,7 @@ const runAction = async (
           counter,
           itemRef.authoritativeOptionId,
           writtenStatuses,
+          retryVerifySinceMs,
         );
       };
       if (isPrConflicting(livePr)) {
@@ -5061,6 +5114,8 @@ const runAction = async (
         token,
         issue.number,
         `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${lowerSha} source=dequeued -->`,
+        undefined,
+        retryVerifySinceMs,
       );
       return {
         kind: spec.kind,
@@ -5129,6 +5184,7 @@ const runAction = async (
       counter,
       restackItemRef.authoritativeOptionId,
       writtenStatuses,
+      retryVerifySinceMs,
     );
   }
   if (spec.kind === "close-orphan-pr-if-issue-closed") {
@@ -5167,6 +5223,8 @@ const runAction = async (
           token,
           prNumber,
           `Closing orphan PR #${prNumber} (\`agent/issue-${issueNumber}\`): linked issue #${issueNumber} is already closed.`,
+          undefined,
+          retryVerifySinceMs,
         );
       }
       await ghRest(token, "PATCH", `/repos/${REPO_FULL}/pulls/${prNumber}`, { state: "closed" });
@@ -5272,7 +5330,13 @@ const runAction = async (
     );
     writtenStatuses?.set(issue.id, "Backlog");
     if (!killSwitch) {
-      await postComment(token, issue.number, BRIDGE_CONFIG.requeueMarker);
+      await postComment(
+        token,
+        issue.number,
+        BRIDGE_CONFIG.requeueMarker,
+        undefined,
+        retryVerifySinceMs,
+      );
     }
     return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId };
   }
@@ -5460,6 +5524,8 @@ const runAction = async (
         token,
         issue.number,
         `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`,
+        undefined,
+        retryVerifySinceMs,
       );
       return {
         kind: spec.kind,
@@ -5498,6 +5564,7 @@ const runAction = async (
           counter,
           ciItemRef.authoritativeOptionId,
           writtenStatuses,
+          retryVerifySinceMs,
         );
       }
       const reviews = await fetchAllPullReviews(token, targetPr.number);
@@ -5526,6 +5593,7 @@ const runAction = async (
           counter,
           ciItemRef.authoritativeOptionId,
           writtenStatuses,
+          retryVerifySinceMs,
         );
       }
       if (latestReview?.state === "APPROVED") {
@@ -5560,6 +5628,8 @@ const runAction = async (
                 token,
                 issue.number,
                 `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`,
+                undefined,
+                retryVerifySinceMs,
               );
               return {
                 kind: spec.kind,
@@ -5582,7 +5652,7 @@ const runAction = async (
         return skipCi("pr-review-rerun-cooldown");
       }
       const rerunMarker = `${BRIDGE_CONFIG.prReviewRerunPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`;
-      await postComment(token, issue.number, rerunMarker);
+      await postComment(token, issue.number, rerunMarker, undefined, retryVerifySinceMs);
       return {
         kind: spec.kind,
         issue: issue.number,
@@ -5609,6 +5679,7 @@ const runAction = async (
         counter,
         ciItemRef.authoritativeOptionId,
         writtenStatuses,
+        retryVerifySinceMs,
       );
     }
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
@@ -5625,6 +5696,7 @@ const runAction = async (
       counter,
       ciItemRef.authoritativeOptionId,
       writtenStatuses,
+      retryVerifySinceMs,
     );
   }
   return { kind: (spec as ActionSpec).kind, skipped: true };
@@ -5651,6 +5723,7 @@ const executeWebhookSpecs = async (
   event: string,
   recentlyTriggered: Set<number>,
   webhookCounter: SubrequestCounter,
+  retryVerifySinceMs?: number,
 ): Promise<{
   results: Array<{ rule: string; actions: Array<Record<string, unknown>> }>;
   retryTargets: Array<{ rule: Rule; spec: ActionSpec }>;
@@ -5680,6 +5753,7 @@ const executeWebhookSpecs = async (
         killSwitch,
         webhookCounter,
         writtenStatuses,
+        retryVerifySinceMs,
       );
       if (typeof res.issue === "number" && res.triggered === true) {
         recentlyTriggered.add(res.issue);
@@ -5835,6 +5909,7 @@ app.post("/webhook", async (c) => {
   }
   const recentlyTriggered = new Set<number>();
   const webhookCounter: SubrequestCounter = { used: 1, limit: 900 };
+  const deliveryStartedAtMs = Date.now();
   const { results, retryTargets } = await executeWebhookSpecs(
     token,
     initialSpecs,
@@ -5884,6 +5959,7 @@ app.post("/webhook", async (c) => {
             event,
             retrySeedTriggered,
             webhookCounter,
+            deliveryStartedAtMs,
           );
           console.log(
             JSON.stringify({

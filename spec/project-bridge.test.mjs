@@ -5223,6 +5223,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       let statusUpdates = 0;
       let addItems = 0;
       globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.includes('/comments?since=') && b === undefined ? Response.json([]) : undefined),
         graphql: (q, v) => {
           if (q.includes('node(id: $id)')) {
             return gJson({
@@ -5316,6 +5317,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       const calls = [];
       let outageActive = true;
       globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.includes('/comments?since=') && b === undefined ? Response.json([]) : undefined),
         graphql: (q) => {
           if (q.includes('node(id: $id)')) {
             return gJson({
@@ -5502,6 +5504,14 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.equal(isTransientGitHubError(new Error('DNS lookup failed')), true);
       assert.equal(isTransientGitHubError(new Error('getaddrinfo EAI_AGAIN api.github.com')), true);
       assert.equal(isTransientGitHubError(new SyntaxError('Unexpected end of JSON input')), true);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unterminated string in JSON at position 12')), true);
+      assert.equal(
+        isTransientGitHubError(new SyntaxError("Expected ',' or '}' after property value in JSON at position 10")),
+        true,
+      );
+      assert.equal(isTransientGitHubError(new SyntaxError("Unexpected token 'x'")), false);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unexpected identifier')), false);
+      assert.equal(isTransientGitHubError(new SyntaxError('Invalid regular expression: /[/')), false);
 
       sleeps.length = 0;
       let tries = 0;
@@ -5614,6 +5624,110 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.deepEqual(postedA, [BC.runMarker], 'downstream A (#1605) must receive EXACTLY ONE comment across pass 1 + waitUntil retry');
       assert.deepEqual(postedB, [BC.runMarker], 'downstream B (#1615) recovered and received EXACTLY ONE comment on waitUntil retry');
       assert.equal(statusB, 'Ready', 'downstream B (#1615) promoted to Ready on waitUntil retry');
+    }
+
+    // 13. postComment pre-POST dedupe GET on waitUntil retry:
+    //     (a) Pass 1 POST lands (truncated JSON) + all 4 sync GET dedupes fail -> Pass 2 pre-POST GET finds landed comment -> EXACT 1 POST total (0 duplicates)
+    //     (b) Pass 1 POST returns 503 without landing + all 4 sync GET dedupes fail -> Pass 2 pre-POST GET returns missing -> Pass 2 POST lands cleanly (exact 1 comment)
+    //     (c) Pass 1 POST lands + Pass 2 pre-POST GET STILL fails 4x (unverified) -> fails closed with ZERO 2nd POST
+    for (const mode of ['landed-then-found', 'failed-503-then-missing', 'landed-still-unverified']) {
+      sleeps.length = 0;
+      let getFails = true;
+      let postCalls = 0;
+      let getCalls = 0;
+      let statusC = 'Backlog';
+      const landed = [];
+      const capturedSince = [];
+      const deliveryBeforeMs = Date.now();
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_dedupe_wu_tok' });
+        if (u.includes('/dependencies/blocking')) {
+          return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
+        }
+        if (u.endsWith('/issues/1605/comments') && init?.method === 'POST') {
+          postCalls++;
+          if (postCalls === 1 && mode !== 'failed-503-then-missing') {
+            landed.push({
+              id: 7801,
+              created_at: new Date().toISOString(),
+              user: { type: 'Bot', login: BC.botLogin },
+              body: reqBody?.body,
+            });
+            return new Response('{"id":7801', { status: 200 });
+          }
+          if (postCalls === 1 && mode === 'failed-503-then-missing') {
+            return new Response('service unavailable', { status: 503 });
+          }
+          landed.push({
+            id: 7802,
+            created_at: new Date().toISOString(),
+            user: { type: 'Bot', login: BC.botLogin },
+            body: reqBody?.body,
+          });
+          return Response.json({ id: 7802 });
+        }
+        if (u.includes('/issues/1605/comments?since=')) {
+          getCalls++;
+          const m = /since=([^&]+)/.exec(u);
+          if (m) capturedSince.push(Date.parse(decodeURIComponent(m[1])));
+          if (getFails) return new Response('get unavailable', { status: 503 });
+          return Response.json(landed);
+        }
+        if (u.includes('/pulls?state=open')) return Response.json([]);
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({ number: 1605, status: statusC, blockedBy: [{ state: 'CLOSED' }] }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return gJson({ addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const opt = reqBody?.variables?.option;
+            if (reqBody?.variables?.item === 'PVTI_I_1605') {
+              statusC = opt === BC.statusOptions.Ready ? 'Ready' : 'Backlog';
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } });
+          }
+        }
+        return Response.json({});
+      };
+      const { pending, ctx } = mkCtx();
+      const release = armWaitUntilGate();
+      const res = await sendWithCtx(
+        env,
+        'issues',
+        {
+          action: 'closed',
+          repository: { full_name: REPO },
+          issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+        },
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1], `${mode}: pass 1`);
+      assert.deepEqual([postCalls, getCalls, statusC], [1, 4, 'Backlog'], `${mode}: pass 1 ran 1 POST + 4 failed GET dedupes + rolled back`);
+
+      if (mode !== 'landed-still-unverified') getFails = false;
+      release();
+      await Promise.all(pending);
+
+      assert.ok(
+        capturedSince.length >= 5 && capturedSince[4] <= deliveryBeforeMs - 9_000,
+        `${mode}: pass 2 pre-POST dedupe GET must use original deliveryStartedAtMs - skew`,
+      );
+      if (mode === 'landed-then-found') {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [1, 5, 1, 'Ready'], 'landed-then-found: exact 1 POST (0 duplicates) and status restored to Ready');
+      } else if (mode === 'failed-503-then-missing') {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [2, 5, 1, 'Ready'], 'failed-503-then-missing: precheck saw missing and pass 2 POST landed cleanly');
+      } else {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [1, 8, 1, 'Backlog'], 'landed-still-unverified: fails closed with ZERO 2nd POST');
+      }
     }
   } finally {
     bridgeRuntime.sleep = origSleep;
