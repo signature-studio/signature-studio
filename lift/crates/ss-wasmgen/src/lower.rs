@@ -9,6 +9,18 @@ use crate::wasm::{Body, Code, Ty};
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{HashMap, HashSet};
 
+/// Pushes the table index of an indirect call to the target in local `tt`: (target - text_lo) >> text_shift. When the table is shifted, the
+/// index comes from the function `slot_fn` (lib.rs slot_of_offset_body), which gives an unaligned target its own slot and traps on any other offset.
+fn push_indirect_index(c: &mut Code, tt: u32, text_lo: u32, text_shift: u32, slot_fn: u32) {
+    c.local_get(tt);
+    c.i32_wrap_i64();
+    c.i32_const(text_lo as i32);
+    c.i32_sub();
+    if text_shift != 0 {
+        c.call(slot_fn);
+    }
+}
+
 // decision 0259: x87 in the direct wasm = calls of the C runtime's own functions (a child module: it works on the lowering state `L`)
 #[path = "x87.rs"]
 pub mod x87;
@@ -66,9 +78,13 @@ pub struct Ctx<'a> {
     pub opts: &'a Opts,
     /// Dry run: calls need no signature (the callees are recorded in the stats).
     pub dry: bool,
-    /// Type index of the indirect-call signature (rsp, rcx, rdx, r8, r9) -> rax, and the first address of the code (table index = target - text_lo).
+    /// Type index of the indirect-call signature (rsp, rcx, rdx, r8, r9) -> rax, and the first address of the code (table index = (target - text_lo) >> text_shift).
     pub ui_ty: u32,
     pub text_lo: u32,
+    /// Shift of the table index of an indirect call: 0 unless the `.text` span is above V8's table limit (lib.rs indirect_table_shift).
+    pub text_shift: u32,
+    /// Function index of the table index of an indirect call when text_shift is not 0 (lib.rs slot_of_offset_body); unused otherwise.
+    pub slot_fn: u32,
     /// Function indices of the helpers `mulhu64(a, b) -> hi` and `mulhs64(a, b) -> hi`.
     pub mulhu: u32,
     pub mulhs: u32,
@@ -2133,10 +2149,7 @@ impl<'a> L<'a> {
             let l = self.reg_loc(r);
             self.c.local_get(l);
         }
-        self.c.local_get(tt);
-        self.c.i32_wrap_i64();
-        self.c.i32_const(self.cx.text_lo as i32);
-        self.c.i32_sub();
+        push_indirect_index(&mut self.c, tt, self.cx.text_lo, self.cx.text_shift, self.cx.slot_fn);
         self.c.call_indirect(self.cx.ui_ty, 0);
         let ra = self.reg_loc(RAX);
         self.c.local_set(ra);
@@ -8104,10 +8117,7 @@ impl<'a> L<'a> {
                     let l = self.reg_loc(r);
                     self.c.local_get(l);
                 }
-                self.c.local_get(tt);
-                self.c.i32_wrap_i64();
-                self.c.i32_const(self.cx.text_lo as i32);
-                self.c.i32_sub();
+                push_indirect_index(&mut self.c, tt, self.cx.text_lo, self.cx.text_shift, self.cx.slot_fn);
                 self.c.call_indirect(self.cx.ui_ty, 0);
                 let ra = self.reg_loc(RAX);
                 self.c.local_set(ra);
