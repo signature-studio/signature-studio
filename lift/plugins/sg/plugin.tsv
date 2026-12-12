@@ -1,7 +1,9 @@
-# SG_x64.dll (Issue #1826): the SG DLL of the installer's Shared folder (5,892,096 B). Vocodex (Issue #1685) needs it by its bare name: without it the run stops with
-# "SG_x64.dll is missing." (run 48453449553), and with the file loaded it stops in VirtualProtect (run 48420478366). Lifted as a real module, so the key is the bare name:
-# ss_realmod_find compares it with the normalized name. A helper (補助): a library that the engine loads, not a plugin of the Browser (no Plugin database entry).
-# hook none: the VirtualProtect stop after the lift was not observed in this change (no run of Vocodex here), so no hook RVA is guessed (Issue #1826).
-# args --pdata only: the lift needs no seeds or jump tables until ss-build engine asks for them.
+# SG_x64.dll（Issue #1826 の補助。Issue #1685 の Vocodex が読み込む）: インストーラの Shared フォルダの SG（5,892,096 B）。素の名前をキーにする（ss_realmod_find が正規化名で照合する）。
+# 補助（helper）: エンジンが読み込むライブラリで、Browser のプラグインではない（Plugin database の項目は無い）。
+# hook（Issue #1685）: SG 自身の Delphi 系の hook 点 3 つ（RVA 0x1b800・0x38a30・0x38a50）。hook none のままだと、Vocodex の実行で SG の VirtualProtect（0x1b800、5 バイト、保護 0x40）が、登録のない hook 点として止まる（lift/runtime/ss_vmap.c の ih_protect、decision 0105）。
+#   3 点は inputs/plugin-hooks.tsv の Shared\SG_x64.dll の行であり、tools/plugin-hooks/detect.mjs が MANIFEST の大きさ・SHA-256 で照合したツリーの SG 自身の DLL から検出した（確信 高）。表の --check が行を検出し直して照らす。
+#   Maximus_x64.dll の行と同じ値になるのは、検出器が各 DLL のバイト列（先頭 5 バイトとコンストラクタの呼び出し）から求めたため（行の写しではない）。Issue #1826 の「hook none」は、この注釈で置き換える。
+#   実測: hook none のまま Vocodex を起動すると、SG の 0x1b800 への VirtualProtect（5 バイト、保護 0x40）で止まった（Issue #1685 の judge 記録）。3 点を入れると、受け入れの run が通る（instantiated・processed とも true、error・engineStop は null）。
+# args --pdata のみ: ss-build engine が要求するまで seed とジャンプテーブルは要らない。
 key	guest	role	sha256	size	hook	args	omit
-sg_x64.dll	Shared\SG_x64.dll	補助	e6acc2707eaa3fac77d98ba0ac213136fb90f60f19d89527a4d4ed12ddbef9c0	5892096	none	--pdata	-
+sg_x64.dll	Shared\SG_x64.dll	補助	e6acc2707eaa3fac77d98ba0ac213136fb90f60f19d89527a4d4ed12ddbef9c0	5892096	rva:0x1b800,0x38a30,0x38a50	--pdata	-

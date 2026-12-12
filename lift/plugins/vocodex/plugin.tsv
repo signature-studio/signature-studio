@@ -1,0 +1,5 @@
+# Vocodex（Effects, Issue #1685）。本体 Vocodex_x64.dll の hook 点は inputs/plugin-hooks.tsv の 3 点（Delphi 系）。
+# 補助 Synthesizer\Sytrus_x64.dll は hook none。補助 Shared\SG_x64.dll（lift/plugins/sg）は Vocodex が読み込み、その hook 点 3 点は lift/plugins/sg/plugin.tsv の header に従う。
+key	guest	role	sha256	size	hook	args	omit
+effects.vocodex.vocodex_x64.dll	Plugins\Fruity\Effects\Vocodex\Vocodex_x64.dll	本体	68e3560956c8af8d1b50b926d8819a69a40aef28c0e1efd2b0dfa5941b680d17	5957632	rva:0x1b7b0,0x389e0,0x38a00	--pdata	-
+effects.vocodex.sytrus_x64.dll	Plugins\Fruity\Effects\Vocodex\Synthesizer\Sytrus_x64.dll	補助	e9c163265d11bb066cd87592638e51e2e367a587aa2249abd4993397c25bedd0	6308352	none	--pdata	-
