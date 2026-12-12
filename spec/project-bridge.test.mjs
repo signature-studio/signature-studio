@@ -5485,14 +5485,22 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, undefined, 0]);
     }
 
-    // 11. isTransientGitHubError matches network TypeErrors by message, never programming TypeErrors (fails fast with 0 retries and 0 waitUntil)
+    // 11. isTransientGitHubError matches concrete network/transport errors only, rejecting programming TypeErrors and broad deterministic non-network Errors
     {
       assert.equal(isTransientGitHubError(new TypeError("Cannot read properties of undefined (reading 'foo')")), false);
       assert.equal(isTransientGitHubError(new TypeError('x is not a function')), false);
+      assert.equal(isTransientGitHubError(new Error('timeout config invalid')), false);
+      assert.equal(isTransientGitHubError(new Error('abort controller missing')), false);
+      assert.equal(isTransientGitHubError(new Error('invalid tls certificate path')), false);
+      assert.equal(isTransientGitHubError(new Error('dns label syntax error')), false);
       assert.equal(isTransientGitHubError(new TypeError('fetch failed')), true);
       assert.equal(isTransientGitHubError(new TypeError('Failed to fetch')), true);
+      assert.equal(isTransientGitHubError(new TypeError('NetworkError when attempting to fetch resource')), true);
+      assert.equal(isTransientGitHubError(new Error('Network connection lost.')), true);
       assert.equal(isTransientGitHubError(new TypeError('network connection reset')), true);
       assert.equal(isTransientGitHubError(new TypeError('TLS handshake failed')), true);
+      assert.equal(isTransientGitHubError(new Error('DNS lookup failed')), true);
+      assert.equal(isTransientGitHubError(new Error('getaddrinfo EAI_AGAIN api.github.com')), true);
       assert.equal(isTransientGitHubError(new SyntaxError('Unexpected end of JSON input')), true);
 
       sleeps.length = 0;
@@ -5510,6 +5518,102 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
         ctx,
       );
       assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, tries, sleeps.length, pending.length], [500, false, undefined, 1, 0, 0]);
+    }
+
+    // 12. unblock-ready partial transient failure + waitUntil retry deduplicates already-triggered downstream issues via recentlyTriggered (exact 1 comment on downstream A, recovery on downstream B)
+    {
+      sleeps.length = 0;
+      let failB = true;
+      let statusA = 'Backlog';
+      let statusB = 'Backlog';
+      const postedA = [];
+      const postedB = [];
+      const fetchedIdsPass = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_retry_tok' });
+        if (u.includes('/dependencies/blocking')) {
+          return Response.json([
+            { number: 1605, node_id: 'I_1605', state: 'open' },
+            { number: 1615, node_id: 'I_1615', state: 'open' },
+          ]);
+        }
+        if (u.endsWith('/issues/1605/comments') && init?.method === 'POST') {
+          postedA.push(reqBody?.body);
+          return Response.json({ id: 7701 });
+        }
+        if (u.endsWith('/issues/1615/comments') && init?.method === 'POST') {
+          if (failB) return new Response('service unavailable', { status: 503 });
+          postedB.push(reqBody?.body);
+          return Response.json({ id: 7702 });
+        }
+        if (u.includes('/issues/1615/comments?since=')) {
+          return Response.json([]);
+        }
+        if (u.includes('/pulls?state=open')) {
+          return Response.json([]);
+        }
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('node(id: $id)')) {
+            const id = reqBody?.variables?.id;
+            fetchedIdsPass.push(id);
+            if (id === 'I_1605') {
+              return gJson({
+                node: mkNodeWithItemId({ number: 1605, status: statusA, blockedBy: [{ state: 'CLOSED' }] }),
+              });
+            }
+            if (id === 'I_1615') {
+              return gJson({
+                node: mkNodeWithItemId({ number: 1615, status: statusB, blockedBy: [{ state: 'CLOSED' }] }),
+              });
+            }
+            return gJson({ node: null });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return gJson({ addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const item = reqBody?.variables?.item;
+            const opt = reqBody?.variables?.option;
+            const name = opt === BC.statusOptions.Ready ? 'Ready' : opt === BC.statusOptions.Backlog ? 'Backlog' : 'Done';
+            if (item === 'PVTI_I_1605') statusA = name;
+            if (item === 'PVTI_I_1615') statusB = name;
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: item } } });
+          }
+        }
+        return Response.json({});
+      };
+      const { pending, ctx } = mkCtx();
+      const releaseUnblockRetry = armWaitUntilGate();
+      const initRes = await sendWithCtx(
+        env,
+        'issues',
+        {
+          action: 'closed',
+          repository: { full_name: REPO },
+          issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+        },
+        ctx,
+      );
+      assert.deepEqual([initRes.status, initRes.json.ok, initRes.json.retryScheduled, pending.length], [500, false, true, 1]);
+      assert.deepEqual(postedA, [BC.runMarker], 'downstream A (#1605) succeeded on pass 1');
+      assert.deepEqual(postedB, [], 'downstream B (#1615) failed transiently on pass 1');
+      assert.equal(statusA, 'Ready', 'downstream A (#1605) is now Ready (which unblock-ready normally accepts without recentlyTriggered dedupe)');
+      assert.equal(statusB, 'Backlog', 'downstream B (#1615) rolled back to Backlog on pass 1');
+
+      fetchedIdsPass.length = 0;
+      failB = false;
+      releaseUnblockRetry();
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'waitUntil must remain strictly ONE bounded retry');
+      assert.deepEqual(fetchedIdsPass, ['I_1615'], 'waitUntil rerun must skip already-triggered #1605 and inspect only #1615');
+      assert.deepEqual(postedA, [BC.runMarker], 'downstream A (#1605) must receive EXACTLY ONE comment across pass 1 + waitUntil retry');
+      assert.deepEqual(postedB, [BC.runMarker], 'downstream B (#1615) recovered and received EXACTLY ONE comment on waitUntil retry');
+      assert.equal(statusB, 'Ready', 'downstream B (#1615) promoted to Ready on waitUntil retry');
     }
   } finally {
     bridgeRuntime.sleep = origSleep;

@@ -14310,8 +14310,8 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
     );
     assert.deepEqual([netAttempts, netSleeps, netRes.slug], [3, [2000, 4000], 'ok-app']);
 
-    // 3. select-targets.mjs: 5x transient retry on HTTP 503/504/499/network errors, fail-fast on 404, and ?since= helper
-    assert.deepEqual(DEFAULT_GH_RETRY_DELAYS_MS, [2000, 4000, 8000, 12000]);
+    // 3. select-targets.mjs: transient retry on HTTP 503/504/499/network errors, fail-fast on 404, and ?since= helper
+    assert.deepEqual(DEFAULT_GH_RETRY_DELAYS_MS, [2000, 4000, 8000, 15000, 30000, 45000, 60000]);
     assert.equal(isTransientGhError({ stderr: 'gh: No server is currently available to service your request. (HTTP 503)' }), true);
     assert.equal(isTransientGhError({ stderr: 'gh: Gateway Timeout (HTTP 504)' }), true);
     assert.equal(isTransientGhError({ stderr: 'dial tcp: i/o timeout' }), true);
@@ -14337,7 +14337,7 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
         return '{"number":1658}';
       },
     });
-    assert.deepEqual([selTries, selSleeps, selOk], [5, [2000, 4000, 8000, 12000], '{"number":1658}']);
+    assert.deepEqual([selTries, selSleeps, selOk], [5, [2000, 4000, 8000, 15000], '{"number":1658}']);
 
     let sel404Tries = 0;
     assert.throws(
@@ -14940,7 +14940,8 @@ process.exit(2);
 });
 
 test('Wave 31: 8-attempt Actions retry backoff (2/4/8/15/30/45/60s), select-targets truncated JSON retry, and pm-triage worker-forbidden-path guard (#1837)', () => {
-  // 1. select-targets.mjs: Go gh api & Node truncated JSON errors trigger transient retry
+  // 1. select-targets.mjs: 8-attempt backoff (2/4/8/15/30/45/60s) + Go gh api & Node truncated JSON errors trigger transient retry
+  assert.deepEqual(DEFAULT_GH_RETRY_DELAYS_MS, [2000, 4000, 8000, 15000, 30000, 45000, 60000]);
   assert.equal(isTransientGhError({ stderr: 'unexpected end of JSON input' }), true);
   assert.equal(isTransientGhError({ message: 'Unexpected end of JSON input' }), true);
   let truncTries = 0;
@@ -14951,13 +14952,18 @@ test('Wave 31: 8-attempt Actions retry backoff (2/4/8/15/30/45/60s), select-targ
     stderrWrite: () => {},
     execFn: () => {
       truncTries++;
-      if (truncTries <= 2) {
-        throw Object.assign(new Error('Command failed'), { stderr: 'unexpected end of JSON input\n' });
+      if (truncTries < 8) {
+        throw Object.assign(new Error('Command failed'), {
+          stderr: truncTries % 2 === 1 ? 'unexpected end of JSON input\n' : 'gh: Service Unavailable (HTTP 503)\n',
+        });
       }
       return '{"number":1745}';
     },
   });
-  assert.deepEqual([truncTries, truncSleeps, truncOut], [3, [2000, 4000], '{"number":1745}']);
+  assert.deepEqual(
+    [truncTries, truncSleeps, truncOut],
+    [8, [2000, 4000, 8000, 15000, 30000, 45000, 60000], '{"number":1745}'],
+  );
 
   // 2. report-worker-attempt.sh & run-select-and-route.sh: 8-attempt backoff (2,4,8,15,30,45,60 = 164s) + pre-loop ?since= idempotency
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave31-'));

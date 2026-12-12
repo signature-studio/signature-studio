@@ -720,7 +720,7 @@ const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
 const TRANSIENT_GRAPHQL_ERROR_RE =
   /Something went wrong while executing your query|Internal server error|timed out|Please try again|service unavailable/i;
 const TRANSIENT_NETWORK_ERROR_RE =
-  /failed to fetch|network|fetch failed|connection reset|connection refused|socket hang up|timed out|timeout|unexpected eof|unexpected end of json|econnreset|etimedout|econnrefused|epipe|abort|dns|tls|ssl|handshake/i;
+  /fetch failed|failed to fetch|networkerror|network error|network connection lost|connection reset|connection refused|econnreset|econnrefused|etimedout|eai_again|epipe|socket hang up|unexpected end of json input|unexpected eof|tls handshake|dns lookup/i;
 
 export const bridgeRuntime = {
   sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -3866,7 +3866,7 @@ const runAction = async (
   spec: ActionSpec,
   payload: Payload,
   nowMs = Date.now(),
-  recentlyTriggered?: ReadonlySet<number>,
+  recentlyTriggered?: Set<number>,
   killSwitch = false,
   counter?: SubrequestCounter,
   writtenStatuses?: Map<string, StatusName>,
@@ -3900,7 +3900,9 @@ const runAction = async (
     if (verified.length === 0) return { kind: spec.kind, mode: spec.mode, skipped: true };
     const triggered: number[] = [];
     for (const pr of verified) {
+      if (recentlyTriggered?.has(pr.number)) continue;
       await postComment(token, pr.number, `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`);
+      recentlyTriggered?.add(pr.number);
       triggered.push(pr.number);
     }
     return { kind: spec.kind, mode: spec.mode, sha: headSha, triggered };
@@ -3969,6 +3971,7 @@ const runAction = async (
     const triggered: number[] = [];
     let resolvedIssueNumber = directIssueNumber;
     for (const pr of unarmed) {
+      if (recentlyTriggered?.has(pr.number)) continue;
       const issueNumber = directIssueNumber ?? parseAgentIssueNumber(pr.head?.ref);
       if (issueNumber === null) continue;
       resolvedIssueNumber = issueNumber;
@@ -3999,6 +4002,7 @@ const runAction = async (
         continue;
       }
       await postComment(token, issueNumber, marker);
+      recentlyTriggered?.add(pr.number);
       triggered.push(pr.number);
     }
     if (triggered.length === 0) {
@@ -4538,7 +4542,9 @@ const runAction = async (
     if (blocking.truncated) {
       console.warn(JSON.stringify({ kind: spec.kind, closed: closedNumber, truncated: true }));
     }
-    const openDownstream = blocking.items.filter((d) => d.state === "open");
+    const openDownstream = blocking.items.filter(
+      (d) => d.state === "open" && !recentlyTriggered?.has(d.number),
+    );
     type UnblockCandidate =
       | { kind: "skip" }
       | { kind: "error"; issue: number; error: string; transient: boolean }
@@ -4665,6 +4671,7 @@ const runAction = async (
           item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
           counter,
         );
+        recentlyTriggered?.add(item.number);
         if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
