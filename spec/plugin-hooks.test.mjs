@@ -9,7 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/plugin-hooks/detect.mjs');
 const TABLE = path.join(ROOT, 'inputs/plugin-hooks.tsv');
 const HEADER = ['パス', 'hook 1 RVA', 'hook 2 RVA', 'hook 3 RVA', 'hook 1 先頭 5 バイト', 'hook 2 先頭 5 バイト', 'hook 3 先頭 5 バイト', '検出の根拠', '確信', '備考'];
-const ROWS = 132;
+const ROWS = 133;
 let failed = 0;
 const ok = (name, got, want) => {
   if (JSON.stringify(got) === JSON.stringify(want)) console.log(`ok   ${name}`);

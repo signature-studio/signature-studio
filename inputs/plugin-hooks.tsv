@@ -131,3 +131,4 @@ Plugins\Fruity\Generators\Transistor Bass\Transistor Bass_x64.dll	0x17f80	0x322f
 Plugins\Fruity\Generators\Wasp XT\Wasp XT_x64.dll	0x17bd0	0x31d80	0x31da0	55 56 53 c6 44	53 48 83 ec 20	55 48 83 ec 50	コンストラクタ 0x1c5ed0 を 3 回呼ぶ(組 3 件)。VirtualProtect: 2 段階(経由 0x1c62f0)	高	(i)(ii)(iii) を満たす。
 Plugins\Fruity\Generators\Wasp\Wasp_x64.dll	0x17bd0	0x31d80	0x31da0	55 56 53 c6 44	53 48 83 ec 20	55 48 83 ec 50	コンストラクタ 0x1c5ed0 を 3 回呼ぶ(組 3 件)。VirtualProtect: 2 段階(経由 0x1c62f0)	高	(i)(ii)(iii) を満たす。
 Plugins\Fruity\Generators\Wave Traveller\Wave Traveller_x64.dll	0x17d00	0x32d00	0x32d20	55 56 53 c6 44	53 48 83 ec 20	55 48 83 ec 50	コンストラクタ 0x1d8130 を 3 回呼ぶ(組 3 件)。VirtualProtect: 2 段階(経由 0x1d8350)	高	(i)(ii)(iii) を満たす。
+Shared\SG_x64.dll	0x1b800	0x38a30	0x38a50	55 56 53 c6 44	53 48 83 ec 20	55 48 83 ec 50	コンストラクタ 0x1dc690 を 3 回呼ぶ(組 3 件)。VirtualProtect: 2 段階(経由 0x1dc810)	高	(i)(ii)(iii) を満たす。

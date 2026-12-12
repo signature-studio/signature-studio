@@ -10,13 +10,12 @@
 //         コンストラクタが呼ぶ関数の中で呼ぶ(2 段階)。Balance: コンストラクタ 0x5c2d70 → 0x5c2ef0 → thunk 0x41d5b0。
 //         同じ規則で 3 組を持つ呼び出し先が複数あるときは、(i)(ii)(iii) を全部満たす物を採る(残りは対象が .pdata の先頭でなく、データのアドレスを指す)。
 // 確信: 高 = 候補が 1 件あり、(i)(ii)(iii) を満たす。中 = 候補はあるが (i)(ii)(iii) のどれかが外れる、または満たす候補が複数。低 = 3 組の呼び出し先が無い(RVA と先頭 5 バイトは空)。
-// 読む物: ツリーの中の DLL(lift/out-app/host-extra/plugins。MANIFEST.tsv の大きさと SHA-256 で照合する)と inputs/plugin-classes.tsv(本体 で hook の要否 が 要 か 既存 の行)。
-// 出力: inputs/plugin-hooks.tsv(TAB 区切り。見出しは HEADER、行は plugin-classes.tsv の順)。--check は、表の形と行(a)、コメントの 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
+// 読む物: ツリーの中の DLL(lift/out-app/host-extra/plugins。MANIFEST.tsv の大きさと SHA-256 で照合する)と inputs/plugin-classes.tsv(本体 で hook の要否 が 要 か 既存 の行)と HELPERS(補助の SG_x64.dll)。
+// 出力: inputs/plugin-hooks.tsv(TAB 区切り。見出しは HEADER、行は plugin-classes.tsv の順、続けて HELPERS の順)。--check は、表の形と行(a)、コメントの 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { peLayout } from '../plugin-classes/pe.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLASSES = path.join(REPO, 'inputs/plugin-classes.tsv');
@@ -50,7 +49,24 @@ const firstAt = (d, pat, from, to) => {
   return -1;
 };
 
-// The PE image that the scan reads: the bytes, the ImageBase of its header, the sections, the data directories, and the RVA-to-offset map of pe.mjs.
+// The RVA-to-offset map of a PE file: the section that holds the RVA gives the offset, and only the raw bytes of a section are in the file (none: -1). null when d is not a PE file.
+function peLayout(d) {
+  const nt = d.readUInt32LE(0x3c);
+  if (d.toString('latin1', nt, nt + 4) !== 'PE\0\0') return null;
+  const nSec = d.readUInt16LE(nt + 6), optSize = d.readUInt16LE(nt + 20), opt = nt + 24;
+  const secs = [];
+  for (let i = 0; i < nSec; i++) {
+    const s = opt + optSize + 40 * i;
+    secs.push({ va: d.readUInt32LE(s + 12), vsz: d.readUInt32LE(s + 8), raw: d.readUInt32LE(s + 16), ptr: d.readUInt32LE(s + 20) });
+  }
+  const off = (rva) => {
+    const s = secs.find((x) => rva >= x.va && rva < x.va + (x.vsz ? Math.min(x.vsz, x.raw) : x.raw));
+    return s && s.ptr ? s.ptr + rva - s.va : -1;
+  };
+  return { off };
+}
+
+// The PE image that the scan reads: the bytes, the ImageBase of its header, the sections, the data directories, and the RVA-to-offset map (peLayout above).
 export function image(d) {
   const L = peLayout(d);
   if (!L) throw new Error('PE ではない');
@@ -224,13 +240,17 @@ function annotation(text) {
   return out;
 }
 
-// The rows of the 本体 DLLs that need a hook point check (要 or 既存), in the order of inputs/plugin-classes.tsv.
+// The 補助 DLLs that the engine loads and that run the Delphi hook themselves (Issue #1685: Vocodex loads SG_x64.dll, and the stop is in its VirtualProtect).
+const HELPERS = [['Shared\\SG_x64.dll', '要']];
+
+// The rows of the 本体 DLLs that need a hook point check (要 or 既存), in the order of inputs/plugin-classes.tsv, then HELPERS.
 function targets() {
   const [head, ...rows] = fs.readFileSync(CLASSES, 'utf8').split('\n').filter(Boolean).map((l) => l.split('\t'));
   const col = (name) => head.indexOf(name);
   const [guestCol, roleCol, hookCol] = ['パス', '本体か補助か', 'hook の要否'].map(col);
   if ([guestCol, roleCol, hookCol].some((c) => c < 0)) throw new Error('plugin-classes.tsv: 見出しが違う');
-  return rows.filter((r) => r[roleCol] === '本体' && (r[hookCol] === '要' || r[hookCol] === '既存')).map((r) => ({ guest: r[guestCol], cls: r[hookCol] }));
+  const main = rows.filter((r) => r[roleCol] === '本体' && (r[hookCol] === '要' || r[hookCol] === '既存')).map((r) => ({ guest: r[guestCol], cls: r[hookCol] }));
+  return [...main, ...HELPERS.map(([guest, cls]) => ({ guest, cls }))];
 }
 
 function manifest() {
@@ -281,7 +301,7 @@ function check() {
   const wanted = new Set(want.map((t) => t.guest));
   const shape = head?.join('\t') === HEADER.join('\t') && body.every((r) => r.length === HEADER.length);
   const rows = paths.length === want.length && new Set(paths).size === paths.length && paths.every((p) => wanted.has(p));
-  report('(a) 表の形と行', shape && rows, `見出し・列数 ${shape ? '合う' : '合わない'}、行 ${body.length} 件(本体 で 要 か 既存 の ${want.length} 件と ${rows ? '一致' : '一致しない'})`);
+  report('(a) 表の形と行', shape && rows, `見出し・列数 ${shape ? '合う' : '合わない'}、行 ${body.length} 件(本体 で 要 か 既存 と HELPERS の ${want.length} 件と ${rows ? '一致' : '一致しない'})`);
 
   const ann = annotation(fs.readFileSync(ANNOTATION, 'utf8'));
   for (const name of REFERENCE) {
