@@ -6,6 +6,7 @@ Shared\DirectWaveCtEngine_x64.dll
 Shared\EasyFLAC_x64.dll
 Shared\ildsp_x64.dll
 Shared\ILRemoteServer_x64.dll
+Shared\Python\python312.dll
 Shared\REX Shared Library_x64.dll
 Shared\SG_x64.dll
 Shared\svctl64.dll
