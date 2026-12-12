@@ -3226,6 +3226,113 @@ fn os_workers_cap_pro_audio_pool_threads_and_shrink_their_stack() {
     );
 }
 
+const C_TERMINATE_OS_STACK_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+
+uint64_t R[16];
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+/* ss_thread_terminate_prog ends the threads of a program. The stack of a dedicated OS worker that still runs stays reserved
+ * (its body releases it when it ends); the stack of a cooperative thread is released by terminate. */
+int main(void)
+{
+    uint64_t before = ss_sys_region_count(), os_stack, cs_stack;
+
+    os_stack = va_alloc(UINT64_C(0x10000));
+    cs_stack = va_alloc(UINT64_C(0x10000));
+    CHECK(os_stack != 0 && cs_stack != 0);
+    CHECK(ss_sys_region_count() == before + 2u);
+
+    memset(&T[1], 0, sizeof T[1]);
+    T[1].idx = 1;
+    T[1].prog_slot = 4;
+    T[1].is_os = 1;
+    T[1].state = T_RUNNING;
+    T[1].stack_base = os_stack;
+    memset(&T[2], 0, sizeof T[2]);
+    T[2].idx = 2;
+    T[2].prog_slot = 4;
+    T[2].state = T_WAITING;
+    T[2].stack_base = cs_stack;
+    nthr = 3;
+    cur = 0;
+
+    ss_thread_terminate_prog(4, 7);
+    CHECK(T[1].state == T_DONE && T[2].state == T_DONE);
+    CHECK(T[1].stack_base == os_stack);
+    CHECK(T[2].stack_base == 0);
+    CHECK(ss_sys_region_count() == before + 1u);
+
+    va_free(T[1].stack_base);
+    T[1].stack_base = 0;
+    CHECK(ss_sys_region_count() == before);
+    return 0;
+}
+"#;
+
+#[test]
+fn terminate_keeps_the_stack_of_a_running_os_worker_until_its_body_ends() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_terminate_os_stack_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_TERMINATE_OS_STACK_HARNESS).expect("write C terminate OS stack harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-Wno-clobbered",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_sys.c"))
+        .args([
+            "-no-pie",
+            "-Wl,--unresolved-symbols=ignore-all",
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile terminate OS stack test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled terminate OS stack test");
+
+    assert!(
+        run.status.success(),
+        "terminate OS stack test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 /// The text of the C function whose definition starts with `signature`, up to its closing brace at column 0.
 fn c_function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source
@@ -4235,6 +4342,272 @@ fn imagehlp_answers_the_pe_header_of_a_mapped_view() {
     assert!(
         run.status.success(),
         "ImageNtHeader view test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// The arena of the wasm build (SS_VMEM_ARENA, ss_sys.c, Issue #1818 item 1). Nothing is taken up front: a reservation is its
+/// own heap block of its size rounded up to SS_ALLOC_GRANULARITY, aligned to it, and releasing the reservation gives the block
+/// back with free(). A given address is refused with ERROR_INVALID_ADDRESS (487) because the heap places each block. The driver
+/// includes ss_sys.c with aligned_alloc and free redirected to a deterministic stand-in heap (first fit over one static block of
+/// granules), so the blocks are known exactly. A commit reads zero.
+const C_ARENA_TEST: &str = r##"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void *ss_test_aligned_alloc(size_t align, size_t size);
+void ss_test_free(void *p);
+#define aligned_alloc ss_test_aligned_alloc
+#define free ss_test_free
+#include "ss_sys.c"
+#undef aligned_alloc
+#undef free
+
+uint64_t R[16];
+static uint32_t last_error;
+void ss_set_last_error(uint32_t code) { last_error = code; }
+unsigned ss_thread_current(void) { return 0; }
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "check failed at line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+#define MIB (UINT64_C(1) << 20)
+#define GRAN SS_ALLOC_GRANULARITY
+#define MEM_RESERVE 0x2000u
+#define MEM_RESERVE_TOP_DOWN 0x102000u
+#define MEM_RESERVE_COMMIT 0x3000u
+#define MEM_RESERVE_COMMIT_TOP_DOWN 0x103000u
+#define MEM_COMMIT 0x1000u
+#define MEM_DECOMMIT 0x4000u
+#define MEM_RELEASE 0x8000u
+#define PAGE_RW 0x04u
+
+/* The stand-in heap: FAKE_GRANS granules of one static block, first fit (a 40 MiB block needs 640 of them). fake_len[i] is the
+ * length, in granules, of the block that starts at granule i. fake_in_use counts the bytes of the blocks handed out, and
+ * fake_largest is the largest size asked of the heap. */
+#define FAKE_GRANS 2048u
+static uint8_t fake_raw[(FAKE_GRANS + 1) * GRAN];
+static uint8_t fake_used[FAKE_GRANS];
+static uint32_t fake_len[FAKE_GRANS];
+static uint64_t fake_in_use, fake_largest;
+
+static uint8_t *fake_start(void)
+{
+    return (uint8_t *)(((uintptr_t)fake_raw + GRAN - 1) & ~(uintptr_t)(GRAN - 1));
+}
+
+/* The first granule at which k free granules in a row begin, or FAKE_GRANS when there is none. */
+static uint32_t fake_find(uint32_t k)
+{
+    uint32_t i, j;
+
+    for (i = 0; i + k <= FAKE_GRANS; i++) {
+        for (j = 0; j < k && !fake_used[i + j]; j++) {}
+        if (j == k) return i;
+    }
+    return FAKE_GRANS;
+}
+
+void *ss_test_aligned_alloc(size_t align, size_t size)
+{
+    uint32_t k, i;
+
+    if (size > fake_largest) fake_largest = size;
+    if (align != GRAN || size == 0 || size % GRAN != 0 || size / GRAN > FAKE_GRANS) return NULL;
+    k = (uint32_t)(size / GRAN);
+    i = fake_find(k);
+    if (i == FAKE_GRANS) return NULL;
+    memset(&fake_used[i], 1, k);
+    fake_len[i] = k;
+    fake_in_use += (uint64_t)k * GRAN;
+    return fake_start() + (uint64_t)i * GRAN;
+}
+
+void ss_test_free(void *p)
+{
+    uintptr_t a = (uintptr_t)p, b = (uintptr_t)fake_start();
+    uint32_t i, k;
+
+    if (a >= b && a < b + FAKE_GRANS * GRAN) {
+        i = (uint32_t)((a - b) / GRAN);
+        k = fake_len[i];
+        memset(&fake_used[i], 0, k);
+        fake_len[i] = 0;
+        fake_in_use -= (uint64_t)k * GRAN;
+        return;
+    }
+    free(p);
+}
+
+static uint64_t virtual_alloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t prot)
+{
+    R[1] = addr;
+    R[2] = size;
+    R[8] = type;
+    R[9] = prot;
+    ss_imp_VirtualAlloc();
+    return R[0];
+}
+
+static uint64_t virtual_free(uint64_t addr, uint64_t size, uint32_t type)
+{
+    R[1] = addr;
+    R[2] = size;
+    R[8] = type;
+    ss_imp_VirtualFree();
+    return R[0];
+}
+
+/* The live reservation that starts at base, or NULL when there is none. */
+static ss_span *span_at(uint64_t base)
+{
+    uint64_t i;
+
+    for (i = 0; i < ss_span_n; i++)
+        if (ss_spans[i].base == base) return &ss_spans[i];
+    return NULL;
+}
+
+/* Every live block is granule aligned and sized, the blocks do not overlap, and the heap holds exactly the live blocks. */
+static int arena_consistent(void)
+{
+    uint64_t i, j, bytes = 0;
+
+    for (i = 0; i < ss_span_n; i++) {
+        if (ss_spans[i].base % GRAN != 0 || ss_spans[i].size == 0 || ss_spans[i].size % GRAN != 0) return 0;
+        bytes += ss_spans[i].size;
+        for (j = i + 1; j < ss_span_n; j++)
+            if (ss_spans[i].base < ss_spans[j].base + ss_spans[j].size && ss_spans[j].base < ss_spans[i].base + ss_spans[i].size) return 0;
+    }
+    return bytes == fake_in_use;
+}
+
+int main(void)
+{
+    uint64_t a, a2, t, s, m, big;
+    uint8_t *p;
+
+    /* Nothing is taken up front: no block, range or region until one is asked for. */
+    CHECK(ss_span_n == 0 && ss_region_n == 0 && fake_in_use == 0 && fake_largest == 0);
+
+    /* A zero size and a size above 4 GiB are refused, and nothing is taken. */
+    CHECK(ss_sys_host_reserve(0, 0) == 0);
+    CHECK(ss_sys_host_reserve(0, UINT64_C(0x100001000)) == 0);
+    CHECK(ss_span_n == 0 && fake_in_use == 0);
+
+    /* A reservation is one heap block of the granule size (not the 512 MiB block of before), aligned to the granule. */
+    a = virtual_alloc(0, 4096, MEM_RESERVE, PAGE_RW);
+    CHECK(a != 0 && a % GRAN == 0 && span_at(a) && span_at(a)->size == GRAN && ss_region_n == 1);
+    CHECK(fake_largest == GRAN && fake_in_use == GRAN && arena_consistent());
+
+    /* Every reservation is a block of its own. */
+    a2 = virtual_alloc(0, 4096, MEM_RESERVE, PAGE_RW);
+    CHECK(a2 != 0 && a2 != a && ss_span_n == 2 && fake_in_use == 2 * GRAN && arena_consistent());
+
+    /* A given address is refused with ERROR_INVALID_ADDRESS (487), inside a live block or not, and takes nothing. */
+    last_error = 0;
+    CHECK(virtual_alloc(a + 2048, 4096, MEM_RESERVE, PAGE_RW) == 0 && last_error == SS_ERROR_INVALID_ADDRESS);
+    last_error = 0;
+    CHECK(virtual_alloc(UINT64_C(0x100000000), 4096, MEM_RESERVE, PAGE_RW) == 0 && last_error == SS_ERROR_INVALID_ADDRESS);
+    CHECK(ss_sys_host_reserve(a2 + 1, 4096) == 0 && ss_span_n == 2 && ss_region_n == 2 && arena_consistent());
+
+    /* MEM_TOP_DOWN without a given address takes a block as well. */
+    t = virtual_alloc(0, 3 * 4096, MEM_RESERVE_TOP_DOWN, PAGE_RW);
+    CHECK(t != 0 && t % GRAN == 0 && span_at(t) && ss_span_n == 3 && arena_consistent());
+
+    /* Giving a block back returns it to the heap at once. */
+    p = (uint8_t *)(uintptr_t)t;
+    memset(p, 0xAB, 3 * 4096);
+    CHECK(virtual_free(t, 0, MEM_RELEASE) == 1 && span_at(t) == NULL && fake_in_use == 2 * GRAN && arena_consistent());
+
+    /* A commit reads zero: the reservation that takes the heap place again is zeroed by its commit. */
+    s = virtual_alloc(0, 4096, MEM_RESERVE_COMMIT_TOP_DOWN, PAGE_RW);
+    p = (uint8_t *)(uintptr_t)s;
+    CHECK(s != 0 && p[0] == 0 && p[4095] == 0 && arena_consistent());
+
+    /* A reservation larger than the granule takes a block of its own size, and giving it back returns that block. */
+    big = virtual_alloc(0, 40 * MIB, MEM_RESERVE, PAGE_RW);
+    CHECK(big != 0 && span_at(big) && span_at(big)->size == 40 * MIB && fake_largest == 40 * MIB && arena_consistent());
+    CHECK(virtual_free(big, 0, MEM_RELEASE) == 1 && span_at(big) == NULL && arena_consistent());
+
+    /* A range decommitted with its bytes still set does not leak them into the next commit. */
+    m = virtual_alloc(0, MIB, MEM_RESERVE_COMMIT, PAGE_RW);
+    CHECK(m != 0 && m % GRAN == 0 && span_at(m) && arena_consistent());
+    p = (uint8_t *)(uintptr_t)m;
+    CHECK(p[0] == 0 && p[MIB - 1] == 0);
+    memset(p, 0xAB, MIB);
+    CHECK(virtual_free(m, 8192, MEM_DECOMMIT) == 1);
+    CHECK(virtual_alloc(m, 8192, MEM_COMMIT, PAGE_RW) == m);
+    CHECK(p[0] == 0 && p[8191] == 0 && p[8192] == 0xAB);
+
+    /* Each block is given back with its reservation, and the heap holds no block once every reservation is released. */
+    CHECK(virtual_free(a, 0, MEM_RELEASE) == 1 && span_at(a) == NULL && arena_consistent());
+    CHECK(virtual_free(a2, 0, MEM_RELEASE) == 1 && ss_span_n == 2 && arena_consistent());
+    CHECK(virtual_free(s, 0, MEM_RELEASE) == 1 && ss_span_n == 1 && arena_consistent());
+    CHECK(virtual_free(m, 0, MEM_RELEASE) == 1 && ss_span_n == 0 && ss_region_n == 0 && fake_in_use == 0 && arena_consistent());
+
+    /* A base that is not a live reservation does nothing. */
+    ss_sys_host_release(a);
+    ss_sys_host_release(1);
+    CHECK(ss_span_n == 0 && fake_in_use == 0 && arena_consistent());
+
+    /* A given address whose block was given back is refused: the heap owns that memory now. */
+    last_error = 0;
+    CHECK(virtual_alloc(a, 4096, MEM_RESERVE, PAGE_RW) == 0 && last_error == SS_ERROR_INVALID_ADDRESS && ss_span_n == 0 && ss_region_n == 0);
+    CHECK(virtual_alloc(0, 4096, MEM_RESERVE, PAGE_RW) != 0 && ss_span_n == 1 && arena_consistent());
+    CHECK(virtual_free(ss_spans[0].base, 0, MEM_RELEASE) == 1 && ss_span_n == 0 && fake_in_use == 0);
+
+    printf("arena reservations ok\n");
+    return 0;
+}
+"##;
+
+#[test]
+fn arena_reservations_are_heap_blocks_freed_on_release() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_c_arena_reserve_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ARENA_TEST).expect("write C arena reservation test");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-DSS_VMEM_ARENA",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile C arena reservation test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled C arena reservation test");
+
+    assert!(
+        run.status.success(),
+        "C arena reservation test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),

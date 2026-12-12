@@ -2527,7 +2527,8 @@ void ss_thread_terminate_prog(int slot, uint32_t code)
         if (__atomic_load_n(&T[i].state, __ATOMIC_ACQUIRE) == T_DONE) continue;
         if (ss_win_cleanup_thread) ss_win_cleanup_thread(i);
         T[i].exit_code = code;
-        if (T[i].stack_base) {
+        /* A dedicated OS worker may still run on its stack: its body releases the stack when it ends (ss_thread_os_entry_cur). */
+        if (T[i].stack_base && !T[i].is_os) {
             va_free(T[i].stack_base);
             T[i].stack_base = 0;
         }
