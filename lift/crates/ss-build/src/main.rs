@@ -1683,9 +1683,9 @@ fn external_modules_step() -> Step {
     ])
 }
 
-/// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866).
+/// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869).
 /// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123).
-const EXTRA_GROUPS: [&str; 1] = ["massive-xl"];
+const EXTRA_GROUPS: [&str; 2] = ["massive-xl", "small"];
 
 /// The VST3 modules of one group of the additional installers into plugins::EXTERNAL_MODULES_DIR (tools/external-inputs/extract.mjs --extra). The
 /// installers are read from lift/out-app/external-extra/<group> (restored by the workflow).
@@ -1901,20 +1901,22 @@ mod tests {
     }
 
     #[test]
-    fn external_extra_modules_step_takes_the_group_into_the_external_folder() {
-        let Step::Run(argv) = extra_modules_step("massive-xl") else {
-            panic!("a node step");
-        };
-        assert_eq!(
-            argv,
-            [
-                "node",
-                "tools/external-inputs/extract.mjs",
-                "--extra",
-                "massive-xl",
-                "lift/out-app/external-vst3"
-            ]
-        );
+    fn external_extra_modules_step_takes_each_group_into_the_external_folder() {
+        for group in EXTRA_GROUPS {
+            let Step::Run(argv) = extra_modules_step(group) else {
+                panic!("a node step");
+            };
+            assert_eq!(
+                argv,
+                [
+                    "node",
+                    "tools/external-inputs/extract.mjs",
+                    "--extra",
+                    group,
+                    "lift/out-app/external-vst3"
+                ]
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
-stage extract: 5 step(s)
+stage extract: 6 step(s)
   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
   node tools/external-inputs/extract.mjs --extra massive-xl lift/out-app/external-vst3
+  node tools/external-inputs/extract.mjs --extra small lift/out-app/external-vst3
   mkdir -p lift/out-app/host
   aws s3 cp s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe lift/out-app/in.exe
   node app/scripts/extract-installer.mjs lift/out-app/in.exe lift/out-app/host --dlls lift/out-app/plugins/extract-dlls.tsv --seed lift/out-app/plugins/vfs-seed-extract.tsv --external lift/out-app/external-vst3

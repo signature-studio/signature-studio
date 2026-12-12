@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 // spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目)を確かめる。
-// 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra/massive-xl の Massive XL のインストーラ
-// (InstallAware の PE。7z の項目に VST3 が在る)。無いときは skip する。ただし Massive XL のインストーラが無いときは、GITHUB_ACTIONS が true なら失敗させる
-// (この受け入れは massive-xl を読み取り専用で復元した作業者だけが走らせる。空振りの合格にしない)。SublabXL と MAIM は spec/external-inno-small.test.mjs で確かめる。
-// 終了コード 0 = 全部通った。
+// 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra の small の Sylenth1(zip)・
+// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)の VST3 の行と、massive-xl の Massive XL のインストーラ(InstallAware の PE。7z の項目に VST3 が在る)。
+// 実物は、そのグループのフォルダが復元されているときだけ確かめ、無いときは skip する(small だけの作業者は Massive XL を skip する)。
+// GITHUB_ACTIONS が true のときは空振りの合格にしない: massive-xl も small も無いときは失敗し、復元したフォルダに installer が無いときも失敗する。
+// SublabXL は spec/external-inno-small.test.mjs で確かめる。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
-import { crc32, innoFiles, innoVersion } from '../tools/external-inputs/inno.mjs';
+import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
-import { extraInstallers, inventoryRows, matchPathRows, matchRows, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { extraInstallers, innoName, inventoryRows, installerBinaries, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
 
@@ -113,11 +114,27 @@ if (fs.existsSync(tsvFile)) {
 
 const synthData = Buffer.from('synthetic plugin bytes');
 const synthFiles = [{ dest: '{code:GetVST3_64Dir}\\SubLabXL.vst3', data: synthData }];
-const synthRow = (over) => ({ plugin: 'SublabXL', constant: 'GetVST3_64Dir', base: 'SubLabXL.vst3', bytes: synthData.length, sha256: sha256(synthData), ...over });
+const synthRow = (over) => ({ plugin: 'SublabXL', path: 'code$GetVST3_64Dir/SubLabXL.vst3', bytes: synthData.length, sha256: sha256(synthData), ...over });
+ok('innoName は Inno の宛先を inputs/external-plugins.tsv の綴りにする(定数と内部名)', [
+  innoName('{code:GetDir|VST3x64}\\ValhallaRoom.vst3'), innoName('{commoncf64}\\VST3\\Maim.vst3\\Contents\\x86_64-win\\Maim.vst3'),
+], ['code$GetDir$VST3x64/ValhallaRoom.vst3', 'commoncf64/VST3/Maim.vst3/Contents/x86_64-win/Maim.vst3']);
 ok('matchRows は行どおりの file なら、その binary を返す', matchRows([synthRow({})], synthFiles).map((b) => [b.base, b.sha256]), [['SubLabXL.vst3', sha256(synthData)]]);
 ok('matchRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ sha256: '0'.repeat(64) })], synthFiles)), true);
 ok('matchRows は大きさが違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ bytes: synthData.length + 1 })], synthFiles)), true);
-ok('matchRows は行の file が installer に無ければ例外', threw(() => matchRows([synthRow({ base: 'Other.vst3' })], synthFiles)), true);
+ok('matchRows は行の file が installer に無ければ例外', threw(() => matchRows([synthRow({ path: 'code$GetVST3_64Dir/Other.vst3' })], synthFiles)), true);
+
+const vendorData = Buffer.from('synthetic vendor-placed bytes');
+const vendorRow = { plugin: 'Synth', path: 'C__Program Files__Common Files__<提供元>__Synth/Synth.vst3', bytes: vendorData.length, sha256: sha256(vendorData) };
+const vendorItem = (vendor) => `Top/C__Program Files__Common Files__${vendor}__Synth/Synth.vst3`;
+const vendorRead = () => vendorData;
+ok('伏せ字 <提供元> は 1 セグメントの任意文字列として、項目の末尾に当たる(最上位フォルダは外す)', matchPathRows([vendorRow], [vendorItem('VendorA')], vendorRead).map((b) => [b.base, b.sha256]), [['Synth.vst3', sha256(vendorData)]]);
+ok('伏せ字に当たる項目が 0 件なら例外（何も取り出さない）', threw(() => matchPathRows([vendorRow], ['Top/other.vst3'], vendorRead)), true);
+ok('伏せ字に当たる項目が 2 件なら例外（何も取り出さない）', threw(() => matchPathRows([vendorRow], [vendorItem('VendorA'), vendorItem('VendorB')], vendorRead)), true);
+ok('伏せ字は 1 セグメント: / をまたぐ項目には当たらない', threw(() => matchPathRows([vendorRow], ['Top/C__Program Files__Common Files__VST3/VendorA__Synth/Synth.vst3'], vendorRead)), true);
+ok('namesItem は行の先頭フォルダ(Fresh Air.Win/)が項目に無くても、末尾の段が揃えば当たる', namesItem('Fresh Air.Win/Fresh Air/C__Program Files_Common Files_VST3/<提供元>/Fresh Air.vst3', 'Fresh Air/C__Program Files_Common Files_VST3/VendorB/Fresh Air.vst3'), true);
+ok('namesItem は項目の先頭フォルダ(Sylenth1 v3.075/)を外して当たる', namesItem('C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.vst3', 'Sylenth1 v3.075/C__Program Files__Common Files__VendorA__Sylenth1/Sylenth1.vst3'), true);
+ok('namesItem は段が違う項目(Sylenth1 のローダーの置き場所)には当たらない', namesItem('C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.vst3', 'Sylenth1 v3.075/C__Program Files__Common Files__VST3__VendorA/Sylenth1.vst3'), false);
+ok('namesItem は先頭の段の差が 2 段以上の項目には当たらない(root フォルダは 1 段だけ)', [namesItem('Synth/Synth.vst3', 'Top/Synth/Synth.vst3'), namesItem('Synth/Synth.vst3', 'Top/Sub/Synth/Synth.vst3')], [true, false]);
 
 const MASSIVE = 'Massive XL 2.0.1 Setup PC.exe';
 const MASSIVE_VST3 = 'data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3';
@@ -138,21 +155,98 @@ ok('matchPathRows は item が installer に無ければ例外', threw(() => mat
 ok('matchPathRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ sha256: '0'.repeat(64) })], [MASSIVE_VST3], massiveRead)), true);
 ok('matchPathRows は大きさが違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ bytes: massiveData.length + 1 })], [MASSIVE_VST3], massiveRead)), true);
 
-const massiveDir = path.join(ROOT, 'lift/out-app/external-extra/massive-xl');
-const massiveFile = path.join(massiveDir, MASSIVE);
-if (!fs.existsSync(massiveFile)) {
-  if (process.env.GITHUB_ACTIONS === 'true') {
+const CI = process.env.GITHUB_ACTIONS === 'true';
+const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
+const massiveDir = path.join(EXTRA_DIR, 'massive-xl');
+const smallDir = path.join(EXTRA_DIR, 'small');
+if (CI && !fs.existsSync(massiveDir) && !fs.existsSync(smallDir)) {
+  failed++;
+  console.log('FAIL external-extra の massive-xl も small も復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
+}
+/**
+ * whether the installer `name` of the group folder `dir` is here to check. A group folder that is not restored is skipped (a small-only worker does not check
+ * Massive XL). A restored folder must have its installers: in GITHUB_ACTIONS a missing one fails; elsewhere it is skipped.
+ */
+function checkable(dir, name, what) {
+  if (fs.existsSync(path.join(dir, name))) return true;
+  if (!fs.existsSync(dir)) console.log(`skip ${path.basename(dir)} が無いので、${what} を試さない（この作業は復元していない）`);
+  else if (CI) {
     failed++;
-    console.log(`FAIL ${MASSIVE} が無い（GITHUB_ACTIONS では空振りの合格にしない）`);
-  } else {
-    console.log(`skip ${MASSIVE} が無いので、Massive XL の取り出しを試さない`);
-  }
-} else {
+    console.log(`FAIL ${name} が無い（${path.basename(dir)} は復元されている。GITHUB_ACTIONS では ${what} を空振りの合格にしない）`);
+  } else console.log(`skip ${name} が無いので、${what} を試さない`);
+  return false;
+}
+
+if (checkable(massiveDir, MASSIVE, 'Massive XL の取り出し')) {
+  const massiveFile = path.join(massiveDir, MASSIVE);
   const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
   ok('Massive XL のインストーラは ci/artifacts.lock の大きさと sha256 のとおり', checkDir([lockEntry(lock, `installers/${MASSIVE}`)], massiveDir).ok, true);
   const bins = matchPathRows(vst3Rows(pluginText, MASSIVE), sevenZipList(massiveFile).paths, (item) => sevenZipRead(massiveFile, item));
   ok('Massive XL の VST3 は PE で、TSV の大きさと sha256 のとおりに 7-Zip で取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Massive XL.vst3', true, 92751856, MASSIVE_SHA],
+  ]);
+}
+
+const SYLENTH = 'Sylenth1 v3.075.zip';
+const MAIM = 'Maim-1.1.1-Windows.exe';
+const VALHALLA = 'Setup Valhalla Room v2.0.5.exe';
+const smallItem = (name) => path.join(smallDir, name);
+const errorOf = (fn) => {
+  try {
+    fn();
+    return '';
+  } catch (e) {
+    return e.message;
+  }
+};
+const notInstaller = path.join(ROOT, 'inputs/external-plugins.tsv');
+ok('installerBinaries は Inno Setup の loader でも 7-Zip で開ける installer でもないファイルを拒否する', threw(() => installerBinaries(notInstaller, vst3Rows(pluginText, SYLENTH))), true);
+/** a file with the offset table of an Inno Setup loader (version 1) whose setup data is named `id` */
+function synthInno(id) {
+  const b = Buffer.alloc(0x200);
+  const at = 0x40;
+  Buffer.from([0x72, 0x44, 0x6c, 0x50, 0x74, 0x53, 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a]).copy(b, at);
+  b.writeUInt32LE(1, at + 12);
+  b.writeUInt32LE(0x100, at + 32);
+  b.writeUInt32LE(0x180, at + 36);
+  b.writeUInt32LE(crc32(b.subarray(at, at + 40)), at + 40);
+  b.write(`${id}\0`, 0x100, 'latin1');
+  return b;
+}
+const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-'));
+try {
+  const unknownFile = path.join(tmpDir, 'unknown.exe');
+  fs.writeFileSync(unknownFile, synthInno('Inno Setup Setup Data (6.4.0.2)'));
+  ok('isInnoSetupFile は offset table の ID を持つファイルを Inno Setup と見て、TSV は見ない', [isInnoSetupFile(unknownFile), isInnoSetupFile(notInstaller)], [true, false]);
+  const reason = errorOf(() => installerBinaries(unknownFile, vst3Rows(pluginText, SYLENTH)));
+  ok('installerBinaries は知らない版(6.4.0.2)の Inno Setup を 7-Zip に回さず、版の例外で拒否する', /not a supported version/.test(reason), true);
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+if (checkable(smallDir, SYLENTH, 'Sylenth1 の取り出し')) {
+  const bins = installerBinaries(smallItem(SYLENTH), vst3Rows(pluginText, SYLENTH));
+  ok('Sylenth1 の VST3 とそのローダーは、伏せ字の行が zip の 1 項目ずつに当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
+    ['Sylenth1 ローダー', 'Sylenth1.vst3', true, 6656, '51f327ac661c63d74df257fd096b950cc1f07d02a87591c905b8036b6eb1e2b4'],
+    ['Sylenth1', 'Sylenth1.vst3', true, 9724008, '43df78fb10151572977fe944e8985667d2a911bb1ea3b47f908d02ecb8cda5fc'],
+  ]);
+}
+const FRESH = 'Fresh Air.Win.zip';
+if (checkable(smallDir, FRESH, 'Fresh Air の取り出し')) {
+  const bins = installerBinaries(smallItem(FRESH), vst3Rows(pluginText, FRESH));
+  ok('Fresh Air の VST3 は、行の先頭フォルダ(Fresh Air.Win)が zip に無くても項目に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
+    ['Fresh Air', 'Fresh Air.vst3', true, 250368, '58b22db6b2cd32cfc08e11ebe1fbabd4246cae8cf30fe39c53ada5886ef5aaaf'],
+  ]);
+}
+if (checkable(smallDir, MAIM, 'MAIM(Inno Setup 6.4.0.1)の取り出し')) {
+  const bins = installerBinaries(smallItem(MAIM), vst3Rows(pluginText, MAIM));
+  ok('MAIM(Inno Setup 6.4.0.1)の VST3 は、7-Zip で開けず Inno Setup として、行の内部名で 1 件に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
+    ['MAIM', 'Maim.vst3', true, 8948224, 'ccfdb841a4201e77528bbffad1f747d3cbe98f2c5def9e5c49b157d0e22f0592'],
+  ]);
+}
+if (checkable(smallDir, VALHALLA, 'Valhalla Room(Inno Setup 5.5.7)の取り出し')) {
+  const bins = installerBinaries(smallItem(VALHALLA), vst3Rows(pluginText, VALHALLA));
+  ok('Valhalla Room(Inno Setup 5.5.7)の VST3 は、7-Zip で開けず Inno Setup として、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
+    ['Valhalla Room', 'ValhallaRoom.vst3', true, 4051456, '2ff9c28dfc927c24535518a978ed85dbc4d0c37c432db69eb04b3190065a7c98'],
   ]);
 }
 

@@ -6,10 +6,12 @@
 // setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1 per file, stored, LZMA1 or LZMA2 file data (Projects/Struct.pas at tag is-5_5_7). All keep the CRC32
 // per 4096-byte chunk of the blocks and the CALL/JMP transform of Compression.Base.pas.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { lzmaDecode } from '../../app/scripts/lib/lzma1.mjs';
 import { lzma2Decode } from './lzma2.mjs';
 
 const OFFSET_TABLE_ID = Buffer.from([0x72, 0x44, 0x6c, 0x50, 0x74, 0x53, 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a]);
+const PROBE_CHUNK = 8 << 20;
 /** the setup data IDs (64 bytes, NUL padded) of the supported versions, with the version of the offset table that comes with each */
 const SETUP_DATA = [
   { id: 'Inno Setup Setup Data (6.7.0)', table: 2, version: '6.7.0' },
@@ -295,6 +297,24 @@ function setupVersion(buf, table) {
 /** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.0.1', '6.1.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
 export function innoVersion(buf) {
   return setupVersion(buf, findOffsetTable(buf));
+}
+
+/**
+ * whether the file `file` has the offset table ID of an Inno Setup loader, whatever its version (innoVersion tells the version). The file is read in chunks of
+ * 8 MiB, each overlapping the last by the ID's length less one, so that a large installer (such as a 1.9 GB InstallAware one) is not read whole.
+ */
+export function isInnoSetupFile(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(PROBE_CHUNK);
+    for (let pos = 0; ; pos += PROBE_CHUNK - OFFSET_TABLE_ID.length + 1) {
+      const n = fs.readSync(fd, buf, 0, PROBE_CHUNK, pos);
+      if (buf.subarray(0, n).includes(OFFSET_TABLE_ID)) return true;
+      if (n < PROBE_CHUNK) return false;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** the 6.7.0 setup data: the locations as { firstSlice, lastSlice, startOffset, chunkSuboffset, originalSize, chunkCompressedSize, hash, flags } */
