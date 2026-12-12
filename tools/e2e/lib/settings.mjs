@@ -478,6 +478,94 @@ export async function uiScaleWindowRun(ctx) {
   }, { openFailureThrows: true });
 }
 
+// The Autosave interval drop-down (File > Backup): the first drop-down of the Backup panel. The places are the 4k-dpr1 guest pixels: the click at (175, 39) of the
+// panel; the value text band is 315 x 15 at (14, 32); the popup has six rows (19.5 px each); the rows are 0-based (2 = the 3rd row, 3 = the 4th row).
+const AUTOSAVE = { open: { x: 175, y: 39 }, off: { x: 410, y: 39 }, value: { x: 14, y: 32, w: 315, h: 15 }, rows: 6, rowH: 19.5 };
+const AUTOSAVE_ROW = { occasionally: 2, regularly: 3 };
+
+function autosaveBackupPanel(table) {
+  const w = settingsWin(table);
+  const sheet = w && sheetNamed(table, w.lid, 'File');
+  return sheet && panelNamed(table, sheet.lid, 'Backup');
+}
+
+async function autosaveRect(guest) {
+  const panel = await waitTable(guest, async (table) => autosaveBackupPanel(table), 8000);
+  if (!panel) throw new Error('Backup panel not found on File settings');
+  return panel.rect;
+}
+
+/** the Autosave value's text band now, as a picture hash (the pointer is moved off the drop-down first, the File sheet stays the visible one) */
+async function autosaveBand(guest) {
+  const r = await autosaveRect(guest);
+  await guest.move(await guest.pointAt(r.x + AUTOSAVE.off.x, r.y + AUTOSAVE.off.y));
+  await sleep(1000);
+  const frame = await picture(guest);
+  const crop = { x: r.x + AUTOSAVE.value.x, y: r.y + AUTOSAVE.value.y, w: AUTOSAVE.value.w, h: AUTOSAVE.value.h };
+  if (crop.x < 0 || crop.y < 0 || crop.x + crop.w > frame.w || crop.y + crop.h > frame.h) throw new Error('Autosave value is outside the guest picture');
+  return regionHash(frame, crop);
+}
+
+/** the drop-down is opened, the row (0-based) is chosen: the popup must close; then the value band is read */
+async function autosaveChoose(guest, s, row) {
+  const r = await autosaveRect(guest);
+  await guest.click(r.x + AUTOSAVE.open.x, r.y + AUTOSAVE.open.y);
+  const popup = await guest.waitFor(async () => onePopup(await s.popups()), 8000);
+  if (!popup || Math.round(popup.h / AUTOSAVE.rowH) !== AUTOSAVE.rows) {
+    throw new Error(`expected the six-row Autosave popup; height ${popup?.h ?? 'missing'}`);
+  }
+  const item = itemPlace(popup, row, AUTOSAVE.rows);
+  await guest.click(item.x, item.y);
+  if (!await guest.waitFor(async () => (await s.popups()).length === 0, 8000)) {
+    throw new Error(`Autosave popup did not close after choosing row ${row + 1}`);
+  }
+  await sleep(1000);
+  return autosaveBand(guest);
+}
+
+/** the Autosave interval: the 3rd row, then the 4th row, then the 3rd row again. The band changes with the row; the 3rd row again gives its first band; the engine is idle */
+export async function autosaveChangeRun(ctx) {
+  return withSettings(ctx, async (s) => {
+    const { guest } = ctx;
+    if (await goTab(guest, 'File') === null) throw new Error('File settings did not open');
+    const occasionally = await autosaveChoose(guest, s, AUTOSAVE_ROW.occasionally);
+    const regularly = await autosaveChoose(guest, s, AUTOSAVE_ROW.regularly);
+    const changed = regularly !== occasionally;
+    const again = await autosaveChoose(guest, s, AUTOSAVE_ROW.occasionally);
+    const sameAgain = again === occasionally;
+    const state = await engineState(guest);
+    return {
+      ok: changed && sameAgain && state === 'engine-idle',
+      engineState: state,
+      notes: [`Autosave value band: the 3rd row, then the 4th row changed the band ${changed}; the 3rd row chosen again gives its band again ${sameAgain}`],
+      results: { changed, sameAgain },
+    };
+  });
+}
+
+/** the Autosave interval is kept after a reload: the 4th row is chosen (its band differs from the start band); after a reload the band must be the 4th row's band */
+export async function autosaveKeptRun(ctx) {
+  return withSettings(ctx, async (s) => {
+    const { guest } = ctx;
+    if (await goTab(guest, 'File') === null) throw new Error('File settings did not open');
+    const initial = await autosaveBand(guest);
+    const regularly = await autosaveChoose(guest, s, AUTOSAVE_ROW.regularly);
+    const changed = regularly !== initial;
+    await s.reopen();
+    if (await goTab(guest, 'File') === null) throw new Error('File settings did not open after the reload');
+    const afterReload = await autosaveBand(guest);
+    const keptAfterReload = afterReload === regularly;
+    const reloadedAsInitial = afterReload === initial;
+    const state = await engineState(guest);
+    return {
+      ok: changed && keptAfterReload && state === 'engine-idle',
+      engineState: state,
+      notes: [`Autosave value band: the 4th row changed the band from the start band ${changed}; after a reload the band is the 4th row's band ${keptAfterReload} and the start band ${reloadedAsInitial}`],
+      results: { changed, keptAfterReload, reloadedAsInitial },
+    };
+  });
+}
+
 /** a check box (a small square at dx, dy of the panel): one click changes its picture; the value is kept after a reload */
 export async function checkRun(ctx, page, title, dx, dy) {
   return withSettings(ctx, async (s) => {
