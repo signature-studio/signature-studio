@@ -1174,6 +1174,120 @@ export function validateReferencedRepoPaths(
   return { ok: true, invalidPaths: [], existingPaths };
 }
 
+const WORKER_FORBIDDEN_PATH_RE =
+  /^(?:guard(?:\/|$)|spec\/(?:guard\.test\.sh|workflow\.test\.sh|harness-v2\.test\.mjs)$|tools\/harness-v2(?:\/|$)|tools\/place-plugin-dlls\.mjs$|\.github\/(?:workflows|actions)(?:\/|$))/i;
+const WORKER_EDIT_HEADING_RE =
+  /^#{1,6}\s+(?:作ること|変更(?:対象|ファイル|箇所|内容|点)|修正(?:対象|ファイル|箇所|内容)|実装(?:内容|要件|方針|対象|手順)?|作業(?:内容|手順)?|対象(?:ファイル)?|編集(?:対象|ファイル)|Concrete\s+File\s+Pointers\b|Files?\s+to\s+(?:edit|modify|change|update)\b|Changes?\b|Implementation\b|Scope\b)/i;
+const WORKER_BACKGROUND_HEADING_RE =
+  /^#{1,6}\s+(?:背景|原因|症状|検証済みの根拠|根拠|現状|経緯|参考|参照|前提|Context\b|Background\b|Evidence\b|Root\s+Cause\b|Verified\b)/i;
+const WORKER_NON_MODIFY_LINE_RE =
+  /(?:確認のみ|変更しない|変えない|触れない|参照のみ|参照[（(]変えない[）)]|編集しない|修正しない|対象外|を緑に保つ|を\s*0\s*指摘で通す|が\s*0\s*指摘になることを確認|照合が通ることを確かめる|の順でビルドし|do\s+not\s+(?:modify|edit|change|touch)|without\s+modifying|read-?only\s+(?:reference|check))/i;
+const WORKER_LIST_ITEM_PATH_LEAD_RE =
+  /^\s*(?:[-*]|\d+[.)])\s+[`*]*((?:guard|spec|tools|\.github)\/[A-Za-z0-9_./*{},-]+)[`*]*(?:\s*[:：]|\s*$)/;
+const WORKER_JP_EDIT_TAIL_RE =
+  /(?:追加|追記|修正|変更|更新|書き換え|編集|削除|除去|拡張|広げる|導入|実装|揃え|直し|直す|足す)/;
+const WORKER_JP_READONLY_VERB_RE =
+  /(?:参照|確認|実行|起動|使う|使用|利用|通す|保つ|読む|読込|検査|復元|配置|照合)/;
+const WORKER_EN_EDIT_PREFIX_RE = /\b(?:edit|modify|update|change|patch|rewrite|extend|fix)\s+(?:the\s+)?[`"']?$/i;
+const WORKER_EN_ADD_TO_PREFIX_RE = /\b(?:add|append|insert|wire)\b[^.\n]{0,60}\b(?:to|in|into)\s+[`"']?$/i;
+const WORKER_RUN_GUARD_CMD_RE =
+  /`?(?:bash\s+guard\/(?:scan|flags|judge|deploy-lint)\.sh|node\s+tools\/place-plugin-dlls\.mjs)`?/gi;
+
+function lineTargetsWorkerForbiddenEdit(line, rawPath) {
+  let searchFrom = 0;
+  while (searchFrom < line.length) {
+    const idx = line.indexOf(rawPath, searchFrom);
+    if (idx < 0) return false;
+    searchFrom = idx + rawPath.length;
+    const before = line.slice(Math.max(0, idx - 80), idx);
+    const after = line.slice(idx + rawPath.length).replace(/^[`"']+/, '');
+    if (WORKER_EN_EDIT_PREFIX_RE.test(before) || WORKER_EN_ADD_TO_PREFIX_RE.test(before)) {
+      return true;
+    }
+    if (
+      /^\s*[:：]/.test(after) &&
+      (WORKER_JP_EDIT_TAIL_RE.test(after) ||
+        /\b(?:add|edit|modify|update|change|patch|rewrite|extend|fix|remove|replace)\b/i.test(after))
+    ) {
+      return true;
+    }
+    if (
+      /^\s*(?:を|へ|に)[^。\n]{0,60}?(?:追加する|追記する|足す|直す|修正する|変更する|更新する|書き換える|編集する|削除する|除去する|拡張する|広げる|揃える|導入する)/.test(
+        after,
+      )
+    ) {
+      return true;
+    }
+    if (
+      /^\s*(?:を|へ|に)/.test(after) &&
+      WORKER_JP_EDIT_TAIL_RE.test(after.slice(0, 48)) &&
+      !WORKER_JP_READONLY_VERB_RE.test(after.slice(0, 40))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateWorkerAllowedTargetPaths(candidate = {}) {
+  const title = String(candidate?.title ?? '').trim();
+  const body = String(candidate?.body ?? '').trim();
+  const forbiddenTargets = new Set();
+
+  const titlePaths = extractRawReferencedPaths(title).filter((p) => WORKER_FORBIDDEN_PATH_RE.test(p));
+  if (titlePaths.length > 0 && !WORKER_NON_MODIFY_LINE_RE.test(title)) {
+    for (const p of titlePaths) forbiddenTargets.add(p);
+  }
+
+  const scoped = stripNonGoalsSections(body);
+  const lines = scoped.replace(/\r/g, '').split('\n');
+  let inAccept = false;
+  let sectionKind = 'default';
+  for (const line of lines) {
+    if (!inAccept && /^```accept(?:\s|$)/.test(line)) {
+      inAccept = true;
+      continue;
+    }
+    if (inAccept) {
+      if (/^```[ \t]*$/.test(line)) inAccept = false;
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(line)) {
+      const heading = line.trim();
+      if (WORKER_EDIT_HEADING_RE.test(heading)) sectionKind = 'edit';
+      else if (WORKER_BACKGROUND_HEADING_RE.test(heading)) sectionKind = 'background';
+      else sectionKind = 'default';
+      continue;
+    }
+    if (WORKER_NON_MODIFY_LINE_RE.test(line)) continue;
+    const withoutRunCmd = line.replace(WORKER_RUN_GUARD_CMD_RE, '');
+    const lineForbidden = extractRawReferencedPaths(withoutRunCmd).filter((p) => WORKER_FORBIDDEN_PATH_RE.test(p));
+    if (lineForbidden.length === 0) continue;
+    const leadMatch = WORKER_LIST_ITEM_PATH_LEAD_RE.exec(line);
+    if (sectionKind === 'edit' && leadMatch && WORKER_FORBIDDEN_PATH_RE.test(leadMatch[1])) {
+      forbiddenTargets.add(leadMatch[1]);
+      continue;
+    }
+    if (sectionKind !== 'background') {
+      for (const p of lineForbidden) {
+        if (lineTargetsWorkerForbiddenEdit(withoutRunCmd, p)) {
+          forbiddenTargets.add(p);
+        }
+      }
+    }
+  }
+
+  if (forbiddenTargets.size > 0) {
+    const list = [...forbiddenTargets].sort();
+    return {
+      ok: false,
+      forbiddenPaths: list,
+      reason: `task instructs worker to modify worker-forbidden harness/CI path(s) (${list.join(', ')}); guard/judge.sh and agent-v2.yml hard-reject worker PRs touching guard/, spec/{guard,workflow}.test.sh, spec/harness-v2.test.mjs, tools/harness-v2/, tools/place-plugin-dlls.mjs, or .github/{workflows,actions}/ (return noop if the fix requires a harness PR)`,
+    };
+  }
+  return { ok: true, forbiddenPaths: [] };
+}
+
 function normalizeGraphqlIssueAuthor(author) {
   if (!author || typeof author !== 'object') return null;
   const rawLogin = String(author.login ?? '').trim();
@@ -2138,6 +2252,10 @@ export function validatePmPlan(
       if (!pathCheck.ok) {
         return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${pathCheck.reason}` };
       }
+      const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate);
+      if (!forbiddenPathCheck.ok) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${forbiddenPathCheck.reason}` };
+      }
       const granularityCheck = validateL037Granularity(candidate, { repoRoot });
       if (!granularityCheck.ok) {
         return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${granularityCheck.reason}` };
@@ -2257,6 +2375,10 @@ export function validatePmPlan(
     const pathCheck = validateReferencedRepoPaths(candidate, repoRoot, { requireAtLeastOne: isDecompose });
     if (!pathCheck.ok) {
       return { ok: false, error: `issue "${title}" rejected: ${pathCheck.reason}` };
+    }
+    const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate);
+    if (!forbiddenPathCheck.ok) {
+      return { ok: false, error: `issue "${title}" rejected: ${forbiddenPathCheck.reason}` };
     }
     const granularityCheck = validateL037Granularity(candidate, { repoRoot });
     if (!granularityCheck.ok) {
@@ -2495,7 +2617,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
       : [
           '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[],"unblocks":[],"splits":[]}` — NEVER file vague, speculative, or busywork tickets.',
         ]),
-    '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
+    '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected. NEVER file a Task instructing a worker to edit worker-forbidden harness/CI paths (`guard/`, `spec/guard.test.sh`, `spec/workflow.test.sh`, `spec/harness-v2.test.mjs`, `tools/harness-v2/`, `tools/place-plugin-dlls.mjs`, `.github/workflows/`, `.github/actions/`) — `guard/judge.sh` and `agent-v2.yml` mechanically reject worker PRs touching those paths; if the verified blocker requires a harness/workflow PR, return `noop`.',
     '5. Size calibration (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Calibrate honestly: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — file C-4 built-in plugin onboarding strictly as 1 plugin per `M` Task rather than 3–4+ plugin batches that exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork, pure `.tsv` `not covered` reason-text edits, or investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」 — perform all code reading, existence checks, and root-cause investigation yourself during this read-only planning run and file only concrete implementation/fix Tasks, or return `noop`). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml` because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — target specific `--only <id[,id]>` scenarios or fast unit/coverage tests like `node --test tools/e2e/test/coverage.test.mjs`, since full-area E2E runs in Tier-1 CI; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or its dependents) in \`blocked_by\` — the harness links #${targetNum} blocked_by your prerequisite, moves #${targetNum} to Backlog when not In progress, and re-ignites #${targetNum} (Backlog or In review) once the prerequisite closes.`,
     '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-124); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`. Note L-123 (`ci/external-extra.tsv` + `lift/out-app/external-extra/<group>/` restored read-only for external plugin workers) and L-124 (open-source libraries such as CPython 3.12 on #1802 may be natively compiled from source to WASM via `clang`, following the `lift/harness/b2d1/` Blend2D precedent, instead of requiring x86-64 PE lifting).',
@@ -2578,7 +2700,7 @@ export function buildRetryPrompt({ originalPrompt = '', priorOutput = '', valida
     '```',
     '',
     '### Required Fix',
-    '- Fix the exact error above (for example: use `"action":"apply"` or `"action":"noop"` — NEVER `"create"`; never emit reserved `<!-- harness-v2:...` markers in titles, bodies, or rationales; replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD; fix non-existent repository paths; fix the single-line ```accept command; ensure `unblocks` target trusted-author open `Task` issues with currently attached non-`pm-decomposed` blockers and `rationale` 10..1000 chars; ensure `splits` target mutually-independent trusted-author open `Task` issues with zero cross-split dependency edges, zero open worker PRs, `blockedTruncated=false`, and `blockingTruncated=false`, have `>=2` valid non-duplicate replacements with concrete existing paths, `blocked_by_local` indices `0 <= j < ownIndex`, only list currently attached non-`pm-decomposed` blockers in `drop_target_blockers`, detach spurious open dependents in `unblocks`, and do not re-split non-churning split children; ensure replenish tasks have empty `blocked_by` and `blocked_by_local`; avoid duplicate titles; bundle micro-E2E rows into a coherent whole-area Task of >= 5 uncovered features with no `not covered` reason-edit escape hatch; or perform code reading/root-cause investigation directly and convert any check/investigation-only title into a concrete fix/implementation Task per L-118).',
+    '- Fix the exact error above (for example: use `"action":"apply"` or `"action":"noop"` — NEVER `"create"`; never emit reserved `<!-- harness-v2:...` markers in titles, bodies, or rationales; replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD; fix non-existent repository paths; NEVER ask workers to modify worker-forbidden harness/CI paths under `guard/`, `spec/{guard,workflow}.test.sh`, `spec/harness-v2.test.mjs`, `tools/harness-v2/`, `tools/place-plugin-dlls.mjs`, or `.github/{workflows,actions}/` — return `noop` if only a harness PR can fix the blocker; fix the single-line ```accept command; ensure `unblocks` target trusted-author open `Task` issues with currently attached non-`pm-decomposed` blockers and `rationale` 10..1000 chars; ensure `splits` target mutually-independent trusted-author open `Task` issues with zero cross-split dependency edges, zero open worker PRs, `blockedTruncated=false`, and `blockingTruncated=false`, have `>=2` valid non-duplicate replacements with concrete existing paths, `blocked_by_local` indices `0 <= j < ownIndex`, only list currently attached non-`pm-decomposed` blockers in `drop_target_blockers`, detach spurious open dependents in `unblocks`, and do not re-split non-churning split children; ensure replenish tasks have empty `blocked_by` and `blocked_by_local`; avoid duplicate titles; bundle micro-E2E rows into a coherent whole-area Task of >= 5 uncovered features with no `not covered` reason-edit escape hatch; or perform code reading/root-cause investigation directly and convert any check/investigation-only title into a concrete fix/implementation Task per L-118).',
     '- If no valid non-duplicate action can satisfy all constraints, return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}`.',
     '- Respond with ONLY a single valid ```json code block.',
     '',
@@ -2609,7 +2731,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, or `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
     '4. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-5 external VST3 plugins, C-4 built-in plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. Return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}` when no backlog anomalies remain and all ready/unblocked roadmap tracks are already covered or verified done.',
     '5. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
-    '6. Every Task body (both `issues` and `splits[*].replacements`) MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml`, because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); split replacements MUST include at least one existing repo path; hallucinated paths are deterministically rejected.',
+    '6. Every Task body (both `issues` and `splits[*].replacements`) MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml`, because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); split replacements MUST include at least one existing repo path; hallucinated paths are deterministically rejected. NEVER file a Task instructing a worker to modify worker-forbidden harness/CI paths (`guard/`, `spec/guard.test.sh`, `spec/workflow.test.sh`, `spec/harness-v2.test.mjs`, `tools/harness-v2/`, `tools/place-plugin-dlls.mjs`, `.github/workflows/`, `.github/actions/`) — `guard/judge.sh` and `agent-v2.yml` hard-reject worker PRs touching those paths (read-only background references and running `bash guard/scan.sh` or `node tools/place-plugin-dlls.mjs` in `accept` remain permitted; return `noop` for harness-only work).',
     '7. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
     '8. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-124). Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); treat `pm-work/issue-drafts/` or `pm-work/findings/` (`pm-work/findings/*.md`) strictly as historical snapshots (often predating `main` refactors) — NEVER copy retired legacy names, `[retired-legacy-name]` placeholders, or unverified technical premises (imports, codegen flags, dead fallbacks) from them into issue titles, bodies, or accept blocks; always verify all symbols, paths, and technical claims directly against current `lift/`, `app/`, `inputs/`, and `tools/` code before filing. Note L-123 (`ci/external-extra.tsv` + `lift/out-app/external-extra/<group>/` restored read-only for external plugin workers) and L-124 (open-source libraries such as CPython 3.12 on #1802 may be natively compiled from source to WASM via `clang`, following the `lift/harness/b2d1/` Blend2D precedent, instead of requiring x86-64 PE lifting).',
     `9. Explicit technical prerequisites ONLY (L-121 supersedes L-117 automatic hot-file blocking): automatic hot-file blocking is abolished across all creation paths (\`issues\`, \`decompose\`, \`splits\`, \`replenish\`). \`inferHotFiles\` strips Non-Goals (\`## 非目標と不変条件\` etc.) and surfaces \`[hot files: ...]\` (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) strictly as a read-only visibility hint; GitHub Merge Queue + \`restack-open-prs.mjs\` + \`agent-v2.yml\` \`clean_merge\` resolve file overlaps cleanly without deadlocking unrelated Tasks. Attach \`blocked_by\` (excluding split targets) and \`blocked_by_local\` (0-based indices \`0 <= j < ownIndex\`) ONLY for genuine technical prerequisites.`,

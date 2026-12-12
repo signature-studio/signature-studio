@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   app,
   BRIDGE_CONFIG,
+  bridgeRuntime,
+  GH_RETRY_DELAYS_MS,
   handleScheduled,
   inspectCommitChecksForRecheck,
   inspectIssueComments,
@@ -26,6 +28,7 @@ import {
   signAppJwt,
   sweepUnblocked,
   verifySignature,
+  WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
 } from '../pm-work/project-bridge/src/index.ts';
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import { LLM_REVIEW_CHECK_NAMES } from '../tools/harness-v2/auto-merge-gate.mjs';
@@ -56,6 +59,14 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
 const bridgeDir = path.join(repo, 'pm-work', 'project-bridge');
+
+const defaultBridgeSleep = bridgeRuntime.sleep;
+before(() => {
+  bridgeRuntime.sleep = async () => {};
+});
+after(() => {
+  bridgeRuntime.sleep = defaultBridgeSleep;
+});
 
 function signBody(secret, body) {
   return `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
@@ -858,6 +869,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         rollbackFails
           ? [
               BRIDGE_CONFIG.statusOptions.Ready,
+              BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
@@ -4008,7 +4020,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       [500, false, 1, false, 'In review'],
     );
 
-    // mintInstallationToken permanent 503 returns clean structured JSON HTTP 500 after 3 attempts
+    // mintInstallationToken permanent 503 returns clean structured JSON HTTP 500 after 4 attempts
     let mintFailTries = 0;
     globalThis.fetch = async (url) => {
       if (String(url).endsWith('/access_tokens')) {
@@ -4021,7 +4033,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       'issue_comment',
       mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }),
     );
-    assert.deepEqual([mintFailRes.status, mintFailRes.json.ok, mintFailTries], [500, false, 3]);
+    assert.deepEqual([mintFailRes.status, mintFailRes.json.ok, mintFailTries], [500, false, 4]);
 
     // Non-transient HTTP 422 fails fast in 1 attempt (0 retries), and sendback-if-in-review rolls back cleanly via launchWithStatus
     let nonTransientTries = 0;
@@ -4890,6 +4902,514 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(calls.filter((c) => c.method === 'GET' && c.url.includes('/issues/1838/comments?since=')).length, 1);
     }
   } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retries, existingItemId/no-op status skip, and bounded event-driven waitUntil webhook retry', async () => {
+  assert.deepEqual([...GH_RETRY_DELAYS_MS], [500, 1500, 3000]);
+  assert.equal(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS, 15_000);
+  await defaultBridgeSleep(1);
+
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  const sleeps = [];
+  let waitUntilGate = null;
+  bridgeRuntime.sleep = async (ms) => {
+    sleeps.push(ms);
+    if (ms === WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS && waitUntilGate) {
+      await waitUntilGate;
+    }
+  };
+  const armWaitUntilGate = () => {
+    let release;
+    waitUntilGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    return () => {
+      waitUntilGate = null;
+      release();
+    };
+  };
+
+  const mkCtx = () => {
+    const pending = [];
+    return {
+      pending,
+      ctx: {
+        waitUntil: (p) => pending.push(p),
+        passThroughOnException: () => {},
+      },
+    };
+  };
+  const sendWithCtx = async (env, event, payload, ctx) => {
+    const body = JSON.stringify(payload);
+    const res = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body,
+        headers: {
+          'x-github-event': event,
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, body),
+        },
+      },
+      env,
+      ctx,
+    );
+    return { status: res.status, json: await res.json() };
+  };
+
+  const nowIso = new Date().toISOString();
+  const agoIso = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  const failM = `${BC.attemptFailedPrefix} tier=primary stage=judge --> fail`;
+  const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+  const sha = 'd'.repeat(40);
+  const mkNodeWithItemId = (opts = {}) => {
+    const node = mkBridgeNode(opts);
+    if (node.projectItems.nodes.length > 0) {
+      node.projectItems.nodes[0].id = opts.itemId ?? `PVTI_I_${node.number}`;
+    }
+    return node;
+  };
+
+  try {
+    const env = mkTestEnv('wave31-secret');
+
+    // 1. ghGraphql retries HTTP 200 transient GraphQL errors ("Something went wrong...", partial data) and truncated JSON (SyntaxError) with [500, 1500, 3000]ms delays
+    {
+      sleeps.length = 0;
+      let gqlReadTries = 0;
+      let gqlMutTries = 0;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            gqlReadTries++;
+            if (gqlReadTries === 1) {
+              return Response.json({
+                errors: [{ message: 'Something went wrong while executing your query on 2026-12-11T21:56:00Z. Please include `326B`.' }],
+              });
+            }
+            if (gqlReadTries === 2) {
+              return new Response('{"data":{"node":', { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            gqlMutTries++;
+            if (gqlMutTries === 1) {
+              return Response.json({
+                data: { updateProjectV2ItemFieldValue: null },
+                errors: [{ message: 'Internal server error; Please try again' }],
+              });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.json.ok, true);
+      assert.equal(gqlReadTries, 4, 'set-status retried twice (3 calls) + auto-retry-failed succeeded (1 call)');
+      assert.equal(gqlMutTries, 2, 'updateProjectV2ItemFieldValue retried once on transient partial-data GraphQL error');
+      assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker);
+      assert.equal(sleeps.length, 3);
+      assert.ok(sleeps[0] >= 500 && sleeps[0] < 600, `1st retry delay should be ~500ms, got ${sleeps[0]}`);
+      assert.ok(sleeps[1] >= 1500 && sleeps[1] < 1600, `2nd retry delay should be ~1500ms, got ${sleeps[1]}`);
+      assert.ok(sleeps[2] >= 500 && sleeps[2] < 600, `mutation 1st retry delay should be ~500ms, got ${sleeps[2]}`);
+      assert.equal(
+        calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')),
+        false,
+        'existingItemId from fetchIssueDetails must eliminate redundant addProjectV2ItemById mutations',
+      );
+    }
+
+    // 2. ghGraphql fails fast (1 attempt, 0 retries) on permanent GraphQL errors and mixed transient+permanent errors; permanent errors NEVER schedule waitUntil
+    for (const [label, errorsPayload] of [
+      ['permanent-not-found', { errors: [{ message: "Could not resolve to a node with the global id of 'I_999'." }] }],
+      ['mixed-transient-and-permanent', { errors: [{ message: 'Internal server error' }, { message: "Field 'bogus' doesn't exist" }] }],
+    ]) {
+      sleeps.length = 0;
+      let tries = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            tries++;
+            return Response.json(errorsPayload);
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, tries, sleeps.length, pending.length, res.json.retryScheduled], [500, false, 1, 0, 0, undefined], label);
+    }
+
+    // 3. ghRest retries truncated JSON (SyntaxError) on allowRetry=true (access_tokens & GET); postComment deduplicates truncated JSON POST via GET ?since=
+    {
+      sleeps.length = 0;
+      let tokenTries = 0;
+      let postTries = 0;
+      let getVerifyTries = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) {
+          tokenTries++;
+          if (tokenTries === 1) return new Response('{"token":', { status: 200 });
+          return Response.json({ token: 'ghs_trunc_ok' });
+        }
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+        }
+        if (u.endsWith('/issues/1807/comments') && init?.method === 'POST') {
+          postTries++;
+          return new Response('{"id":7636', { status: 200 });
+        }
+        if (u.includes('/issues/1807/comments?since=')) {
+          getVerifyTries++;
+          if (getVerifyTries === 1) return new Response('[{"id":', { status: 200 });
+          return Response.json([{ id: 7636131103, created_at: new Date().toISOString(), user: { type: 'Bot', login: BC.botLogin }, body: BC.retryMarker }]);
+        }
+        return Response.json({});
+      };
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, tokenTries, postTries, getVerifyTries, acts(res, 1)[0].triggered], [200, true, 2, 1, 2, true]);
+    }
+
+    // 4. Exact #1807/#1829 no-op status write skip: when set-status -> In review fails (leaving card In progress), auto-retry-failed makes ZERO Projects V2 mutations and posts retry immediately
+    {
+      sleeps.length = 0;
+      const calls = [];
+      let statusUpdates = 0;
+      let addItems = 0;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            addItems++;
+            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusUpdates++;
+            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        ctx,
+      );
+      assert.equal(addItems, 0, 'existingItemId must avoid addProjectV2ItemById on both set-status and auto-retry-failed');
+      assert.equal(statusUpdates, 4, 'only set-status (In progress -> In review) attempted updateProjectV2ItemFieldValue (4x); auto-retry-failed made 0 mutations');
+      assert.equal(acts(res, 1)[0].triggered, true, 'auto-retry-failed succeeded with 0 Projects V2 mutations');
+      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker);
+      assert.equal(pending.length, 0, 'passive set-status failure alone must NOT schedule waitUntil when non-passive auto-retry-failed already succeeded');
+    }
+
+    // 4b. Read-replica lag safety: if Rule 1 (set-status -> In review) SUCCEEDS, and Rule 2 (auto-retry-failed) reads stale "In progress" from GraphQL replica, writtenStatuses forces updateProjectV2ItemFieldValue("In progress")
+    {
+      const calls = [];
+      const writtenOptions = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.deepEqual(writtenOptions, [BC.statusOptions['In review'], BC.statusOptions['In progress']]);
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker);
+    }
+
+    // 5. ExistingItemId + no-op skip across flush-pending-llm-sendback & recover-ci-failure
+    {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.includes(`/commits/${sha}/pulls`)) {
+            return Response.json([
+              {
+                number: 1868,
+                state: 'open',
+                merged: false,
+                draft: false,
+                head: { ref: 'agent/issue-1807', sha, repo: { full_name: REPO } },
+                base: { ref: 'main', repo: { full_name: REPO } },
+              },
+            ]);
+          }
+          if (u.includes('/check-suites/991/check-runs')) {
+            return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } }] });
+          }
+        },
+        graphql: (q) =>
+          q.includes('issue(number: $number)')
+            ? gJson({
+                repository: {
+                  issue: mkNodeWithItemId({ number: 1807, status: 'In review', comments: [botCmt(agoIso(15), W_BOT, prM)] }),
+                },
+              })
+            : undefined,
+      });
+      const ciRes = await sendWithCtx(
+        env,
+        'check_suite',
+        {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 991, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1807', head_sha: sha, pull_requests: [] },
+        },
+        mkCtx().ctx,
+      );
+      assert.equal(ciRes.status, 200);
+      assert.equal(postedCmt(calls, 1807)?.body?.body, `${BC.ciFailurePrefix}sha=${sha} -->`);
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+      assert.equal(calls.filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')).length, 1);
+    }
+
+    // 6. Bounded single waitUntil retry on transient non-passive webhook failure (#1807/#1829 recovery at +15s, re-runs ONLY failed non-passive action)
+    {
+      sleeps.length = 0;
+      const calls = [];
+      let outageActive = true;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            if (outageActive) {
+              return Response.json({ errors: [{ message: 'Something went wrong while executing your query on 2026-12-11T21:56:02Z.' }] });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseRetry = armWaitUntilGate();
+      const initialRes = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        ctx,
+      );
+      assert.deepEqual([initialRes.status, initialRes.json.ok, initialRes.json.retryScheduled, pending.length], [500, false, true, 1]);
+      assert.equal(postedCmt(calls, 1807), undefined, 'initial attempt failed before posting retry comment');
+
+      outageActive = false;
+      releaseRetry();
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'waitUntil must schedule strictly ONE bounded retry');
+      assert.ok(sleeps.includes(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS), 'waitUntil retry must sleep 15s');
+      assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker, 'waitUntil retry recovered and posted retry comment');
+    }
+
+    // 7. Bounded waitUntil retry NEVER loops when outage persists past +15s
+    {
+      sleeps.length = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return new Response('still down', { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        ctx,
+      );
+      assert.equal(pending.length, 1);
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'persistent failure inside waitUntil must NOT schedule a 2nd waitUntil');
+      assert.equal(res.status, 500);
+    }
+
+    // 8. Permanent 4xx (HTTP 422 on postComment or HTTP 401 on mintInstallationToken) NEVER schedules waitUntil; transient 503 on mintInstallationToken DOES schedule ONE waitUntil retry
+    {
+      const { pending: p422, ctx: ctx422 } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('unprocessable', { status: 422 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const r422 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx422,
+      );
+      assert.deepEqual([r422.status, r422.json.retryScheduled, p422.length], [500, undefined, 0], 'permanent 422 must NEVER schedule waitUntil');
+
+      const { pending: p401, ctx: ctx401 } = mkCtx();
+      globalThis.fetch = async (url) => (String(url).endsWith('/access_tokens') ? new Response('bad jwt', { status: 401 }) : Response.json({}));
+      const r401 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx401,
+      );
+      assert.deepEqual([r401.status, r401.json.retryScheduled, p401.length], [500, undefined, 0], 'permanent 401 on token mint must NEVER schedule waitUntil');
+
+      let mintDown = true;
+      const mintRetryCalls = [];
+      const { pending: p503, ctx: ctx503 } = mkCtx();
+      const releaseMintRetry = armWaitUntilGate();
+      globalThis.fetch = mkBridgeFetch(mintRetryCalls, {
+        rest: (u) => (u.endsWith('/access_tokens') && mintDown ? new Response('unavailable', { status: 503 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const r503 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx503,
+      );
+      assert.deepEqual([r503.status, r503.json.retryScheduled, p503.length], [500, true, 1]);
+      mintDown = false;
+      releaseMintRetry();
+      await Promise.all(p503);
+      assert.equal(postedCmt(mintRetryCalls, 1597)?.body?.body, BC.sendbackMarker, 'transient mint 503 recovered inside waitUntil');
+    }
+
+    // 9. Kill-switch flipped ON before waitUntil retry fires aborts retry cleanly and marks BRIDGE_STATE_KV resumePending
+    {
+      let ks = 'off';
+      const kvStore = new Map();
+      const ksEnv = {
+        ...mkTestEnv('wave31-ks-secret', async () => ks),
+        BRIDGE_STATE_KV: {
+          get: async (k) => kvStore.get(k) ?? null,
+          put: async (k, v) => {
+            kvStore.set(k, v);
+          },
+        },
+      };
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('boom', { status: 503 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseKsRetry = armWaitUntilGate();
+      const r = await sendWithCtx(
+        ksEnv,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.equal(pending.length, 1);
+      assert.equal(r.status, 500);
+      const callsBefore = calls.length;
+      ks = 'on';
+      releaseKsRetry();
+      await Promise.all(pending);
+      assert.equal(calls.length, callsBefore, 'kill-switch ON must prevent any GitHub API calls during waitUntil retry');
+      const resumeRaw = kvStore.get(BC.killSwitchResumeStateKey);
+      assert.ok(resumeRaw && JSON.parse(resumeRaw).resumePending === true, 'kill-switch ON during waitUntil must mark resumePending=true');
+    }
+
+    // 10. Passive-only webhook transient failure does NOT schedule waitUntil
+    {
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => (q.includes('node(id: $id)') ? new Response('boom', { status: 503 }) : undefined),
+      });
+      const r = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} started`, { created_at: nowIso }),
+        ctx,
+      );
+      assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, undefined, 0]);
+    }
+  } finally {
+    bridgeRuntime.sleep = origSleep;
     globalThis.fetch = origFetch;
   }
 });

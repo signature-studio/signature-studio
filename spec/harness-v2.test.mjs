@@ -247,6 +247,7 @@ import {
   validateL037Granularity,
   validatePmPlan,
   validateReferencedRepoPaths,
+  validateWorkerAllowedTargetPaths,
 } from '../tools/harness-v2/pm-triage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -14430,7 +14431,7 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
     });
     assert.equal(repCorrupt.status, 0, `report-worker-attempt.sh must survive 503 stdout error JSON + 4x POST retry: ${repCorrupt.stderr}`);
     const repSleeps = fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean);
-    assert.deepEqual(repSleeps, ['2', '2', '4', '8', '12'], 'expected 1 GET retry (2s) + 4 POST retries (2,4,8,12s)');
+    assert.deepEqual(repSleeps, ['2', '2', '4', '8', '15'], 'expected 1 GET retry (2s) + 4 POST retries (2,4,8,15s)');
     const repCalls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse);
     const repDedupeGets = repCalls.filter((c) => c[0] === 'api' && !c.includes('-X') && c.some((x) => x.includes('/issues/1744/comments?since=')));
     const repPosts = repCalls.filter((c) => c[0] === 'api' && c.includes('-X') && c[c.indexOf('-X') + 1] === 'POST');
@@ -14935,5 +14936,368 @@ process.exit(2);
   assert.ok(planMd.length <= MAX_PLAN_CHARS, `plan.md length ${planMd.length} must be <= ${MAX_PLAN_CHARS}`);
   for (const needle of ['L-125', 'FabFilter Total Bundle', 'Kickstart 2', 'A.O.M. Total Bundle', 'u-he All Effects', 'Softube']) {
     assert.ok(planMd.includes(needle), `pm-work/plan.md must mention ${needle}`);
+  }
+});
+
+test('Wave 31: 8-attempt Actions retry backoff (2/4/8/15/30/45/60s), select-targets truncated JSON retry, and pm-triage worker-forbidden-path guard (#1837)', () => {
+  // 1. select-targets.mjs: Go gh api & Node truncated JSON errors trigger transient retry
+  assert.equal(isTransientGhError({ stderr: 'unexpected end of JSON input' }), true);
+  assert.equal(isTransientGhError({ message: 'Unexpected end of JSON input' }), true);
+  let truncTries = 0;
+  const truncSleeps = [];
+  const truncOut = execGhWithRetry(['api', 'repos/signature-studio/signature-studio/issues/1745'], {
+    sleepFn: (ms) => truncSleeps.push(ms),
+    logFn: () => {},
+    stderrWrite: () => {},
+    execFn: () => {
+      truncTries++;
+      if (truncTries <= 2) {
+        throw Object.assign(new Error('Command failed'), { stderr: 'unexpected end of JSON input\n' });
+      }
+      return '{"number":1745}';
+    },
+  });
+  assert.deepEqual([truncTries, truncSleeps, truncOut], [3, [2000, 4000], '{"number":1745}']);
+
+  // 2. report-worker-attempt.sh & run-select-and-route.sh: 8-attempt backoff (2,4,8,15,30,45,60 = 164s) + pre-loop ?since= idempotency
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave31-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rtDir = path.join(tmp, 'rt');
+    const sleepLog = path.join(tmp, 'sleeps.log');
+    const ghLog = path.join(tmp, 'gh.jsonl');
+    const postCountFile = path.join(tmp, 'post-count.txt');
+    const getCountFile = path.join(tmp, 'get-count.txt');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rtDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'sleep'), '#!/usr/bin/env bash\necho "$1" >> "$TEST_SLEEP_LOG"\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      [
+        `#!${process.execPath}`,
+        "const fs = require('node:fs');",
+        'const a = process.argv.slice(2);',
+        "fs.appendFileSync(process.env.GH_LOG_FILE, JSON.stringify(a) + '\\n');",
+        "const isPost = a[0] === 'api' && a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';",
+        "const isDedupeGet = a[0] === 'api' && !isPost && a.some((x) => x.includes('/comments?since='));",
+        'if (isDedupeGet) {',
+        "  const g = Number(fs.existsSync(process.env.GET_COUNT_FILE) ? fs.readFileSync(process.env.GET_COUNT_FILE, 'utf8') : '0') + 1;",
+        "  fs.writeFileSync(process.env.GET_COUNT_FILE, String(g));",
+        '  if (process.env.DEDUPE_FAIL_UNTIL && g < Number(process.env.DEDUPE_FAIL_UNTIL)) {',
+        "    process.stderr.write('unexpected end of JSON input\\n');",
+        '    process.exit(1);',
+        '  }',
+        '  if (process.env.DEDUPE_FOUND_ON && g >= Number(process.env.DEDUPE_FOUND_ON)) {',
+        '    process.stdout.write(JSON.stringify([{ user: { type: "Bot", login: "oc-worker-for-signature-studio[bot]" }, body: "<!-- harness-v2:attempt:failed tier=primary stage=judge --> Run: " + process.env.RUN_URL }]));',
+        '    process.exit(0);',
+        '  }',
+        "  process.stdout.write('[]');",
+        '  process.exit(0);',
+        '}',
+        'if (isPost && a.some((x) => x.includes("/comments"))) {',
+        "  const p = Number(fs.existsSync(process.env.POST_COUNT_FILE) ? fs.readFileSync(process.env.POST_COUNT_FILE, 'utf8') : '0') + 1;",
+        "  fs.writeFileSync(process.env.POST_COUNT_FILE, String(p));",
+        '  if (p < Number(process.env.POST_SUCCEED_ON || 1)) {',
+        "    process.stderr.write('unexpected end of JSON input\\n');",
+        '    process.exit(1);',
+        '  }',
+        "  process.stdout.write('{\"id\":7636131103}\\n');",
+        '  process.exit(0);',
+        '}',
+        "if (a[0] === 'api' && !isPost && a.some((x) => /blocked_by|sub_issues/.test(x))) { process.stdout.write('[]'); process.exit(0); }",
+        "if (a[0] === 'api' && !isPost && a.some((x) => x.includes('/comments'))) { process.stdout.write(process.env.MOCK_COMMENTS_JSON || '[]'); process.exit(0); }",
+        'process.stdout.write(\'{"number":1745,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}\');',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const baseEnv = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: rtDir,
+      GH_REPO: 'signature-studio/signature-studio',
+      RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/48882875497',
+      GH_LOG_FILE: ghLog,
+      TEST_SLEEP_LOG: sleepLog,
+      POST_COUNT_FILE: postCountFile,
+      GET_COUNT_FILE: getCountFile,
+    };
+
+    // 2a. report-worker-attempt.sh survives 7 consecutive truncated-JSON failures and succeeds on attempt 8 with exact backoff [2,4,8,15,30,45,60]
+    const rep8 = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        SELECT_RES: 'success',
+        CLAIMED: '[1745]',
+        ROUTES_JSON: '{"1745":{"tier":"primary"}}',
+        WORKER_RES: 'failure',
+        PR_RES: 'skipped',
+        REVIEW_RES: 'skipped',
+        POST_SUCCEED_ON: '8',
+      },
+    });
+    assert.equal(rep8.status, 0, `report-worker-attempt.sh must survive 7 retries (164s backoff): ${rep8.stderr}`);
+    assert.deepEqual(
+      fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean),
+      ['2', '4', '8', '15', '30', '45', '60'],
+      'expected 7 backoff sleeps totaling 164s',
+    );
+    const rep8Calls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse);
+    const rep8DedupeUrls = rep8Calls
+      .filter((c) => c[0] === 'api' && !c.includes('-X'))
+      .map((c) => c.find((x) => x.includes('/comments?since=')))
+      .filter(Boolean);
+    assert.equal(rep8DedupeUrls.length, 7, 'attempts 2..8 must each query ?since=');
+    assert.equal(new Set(rep8DedupeUrls).size, 1, 'pre-loop since_ts must stay constant across all retries for idempotency');
+
+    // 2b. Exact #1807/#1829 recovery: POST attempt 1 lands on GitHub before truncated JSON; dedupe GET fails 4x then succeeds on attempt 6 -> exits 0 with ZERO duplicate POST
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(sleepLog, '');
+    fs.rmSync(postCountFile, { force: true });
+    fs.rmSync(getCountFile, { force: true });
+    const repDedupe = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        SELECT_RES: 'success',
+        CLAIMED: '[1745]',
+        ROUTES_JSON: '{"1745":{"tier":"primary"}}',
+        WORKER_RES: 'failure',
+        PR_RES: 'skipped',
+        REVIEW_RES: 'skipped',
+        POST_SUCCEED_ON: '99',
+        DEDUPE_FAIL_UNTIL: '5',
+        DEDUPE_FOUND_ON: '5',
+      },
+    });
+    assert.equal(repDedupe.status, 0, `report-worker-attempt.sh must dedupe persisted comment after 4 failed GETs: ${repDedupe.stderr}`);
+    const dedupePosts = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse).filter((c) => c.includes('POST'));
+    assert.equal(dedupePosts.length, 1, 'must NEVER double-post when attempt 1 already persisted');
+    assert.deepEqual(fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean), ['2', '4', '8', '15', '30']);
+
+    // 2c. run-select-and-route.sh survives 7 consecutive failures on status:in-progress POST and succeeds on attempt 8 with exact backoff [2,4,8,15,30,45,60]
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(sleepLog, '');
+    fs.rmSync(postCountFile, { force: true });
+    fs.rmSync(getCountFile, { force: true });
+    const evPath = path.join(tmp, 'ev-1745.json');
+    const outPath = path.join(tmp, 'out-1745.txt');
+    const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+    fs.writeFileSync(
+      evPath,
+      JSON.stringify({
+        issue: { number: 1745 },
+        comment: { id: 910, created_at: '2026-12-11T21:54:00Z', user: bridgeUser, body: '<!-- project-bridge:run:retry -->' },
+      }),
+    );
+    const rsr8 = spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        GITHUB_OUTPUT: outPath,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        GITHUB_EVENT_PATH: evPath,
+        OPENCODE_MODEL: 'console-t/p',
+        OPENCODE_MODEL_SLOW: 'console-t/s',
+        POST_SUCCEED_ON: '8',
+        MOCK_COMMENTS_JSON: JSON.stringify([{ id: 910, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' }]),
+      },
+    });
+    assert.equal(rsr8.status, 0, `run-select-and-route.sh must survive 7 POST retries: ${rsr8.stderr}`);
+    assert.deepEqual(
+      fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean),
+      ['2', '4', '8', '15', '30', '45', '60'],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. pm-triage.mjs worker-forbidden-path guard (#1837 regression)
+  const issue1837Like = {
+    title: '作業者の E2E 環境にデモ曲を配置する（restore-engine-worker に揃える）',
+    body: [
+      '## 目的',
+      '作業者の E2E 環境にデモ曲を配置する。',
+      '## 作ること',
+      '1. `.github/actions/restore-engine-worker/action.yml`: 読み取り専用の `runs-on/cache/restore@v5.0.7` を 1 件追加する。',
+      '2. `spec/workflow.test.sh`: 固定件数検査を 12 件・3 件に直す。',
+      '## 非対象・不変条件',
+      '- `tools/e2e/lib/file.mjs` は変えない。',
+      '## 受け入れ',
+      '```accept',
+      'bash spec/workflow.test.sh',
+      '```',
+    ].join('\n'),
+  };
+  const check1837 = validateWorkerAllowedTargetPaths(issue1837Like);
+  assert.equal(check1837.ok, false, '#1837 must be rejected by validateWorkerAllowedTargetPaths');
+  assert.deepEqual(check1837.forbiddenPaths, ['.github/actions/restore-engine-worker/action.yml', 'spec/workflow.test.sh']);
+
+  const forbiddenCases = [
+    {
+      label: 'english-edit-action-yml',
+      title: 'Restore demo projects in worker cache',
+      body: 'Edit `.github/actions/restore-engine-worker/action.yml` to add demo restore.\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'english-add-to-guard-judge',
+      title: 'Relax judge check for plugins',
+      body: 'Add an exception to `guard/judge.sh` for plugin runs.\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'japanese-edit-workflow-yml',
+      title: '作業者のタイムアウトを延長する',
+      body: '## 目的\n`.github/workflows/agent-v2.yml` を更新してタイムアウトを延ばす。\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'edit-section-bare-bullet-harness-v2',
+      title: 'PM トリアージの検証を修正する',
+      body: '## 変更対象ファイル\n- `tools/harness-v2/pm-triage.mjs`\n```accept\nnpm test --prefix app\n```',
+    },
+    {
+      label: 'edit-section-place-plugin-dlls',
+      title: 'DLL 配置スクリプトを修正する',
+      body: '## 変更対象ファイル\n- `tools/place-plugin-dlls.mjs`\n```accept\nnode --test spec/place-plugin-dlls.test.mjs\n```',
+    },
+    {
+      label: 'edit-section-spec-guard',
+      title: 'ガードテストの期待値を更新する',
+      body: '## 作ること\n1. `spec/guard.test.sh`: 検査条件を修正する。\n```accept\nbash spec/guard.test.sh\n```',
+    },
+    {
+      label: 'title-references-forbidden-path',
+      title: 'guard/scan.sh のルールを拡張する',
+      body: '## 目的\nルールを拡張する。\n```accept\nnpm test --prefix app\n```',
+    },
+  ];
+  for (const tc of forbiddenCases) {
+    const check = validateWorkerAllowedTargetPaths(tc);
+    assert.equal(check.ok, false, `${tc.label} must be rejected`);
+  }
+
+  // Zero false positives on legitimate product tasks referencing guards/workflows in Non-Goals, accept, or read-only background
+  const allowedCases = [
+    {
+      label: 'guard-scan-in-accept-and-prose',
+      title: 'MAIM 外部プラグインの統合を実装する',
+      body: [
+        '## 変更対象ファイル',
+        '- `lift/plugins/maim/plugin.tsv`',
+        '## 作業',
+        '1. `lift/target/release/ss-build tables` で確認し、`bash guard/scan.sh` を 0 指摘で通す。',
+        '- `guard/scan.sh`（L-008）を緑に保つためホストの実行環境を呼ばない。',
+        '## 非目標と不変条件',
+        '- ハーネス保護対象ファイル（`tools/harness-v2/`、`.github/`、`guard/`）には触れない。',
+        '## 受け入れ',
+        '```accept',
+        'npm test --prefix app && bash guard/scan.sh',
+        '```',
+      ].join('\n'),
+    },
+    {
+      label: 'readonly-background-workflow-and-place-plugin-dlls',
+      title: 'ci/plugin-builtin-prefixes.txt に共有 DLL を追加する',
+      body: [
+        '## 検証済みの根拠',
+        '- `.github/actions/restore-engine-worker/action.yml` 55 行目は `ci/plugin-builtin-prefixes.txt` のハッシュでキャッシュ復元する。',
+        '- `guard/judge.sh` 47 行目が `tools/place-plugin-dlls.mjs` を呼ぶ。',
+        '## 変更対象ファイル',
+        '- `ci/plugin-builtin-prefixes.txt`',
+        '- `.github/actions/restore-engine-worker/action.yml`（確認のみ）',
+        '- `tools/place-plugin-dlls.mjs`（確認のみ。変更しない）',
+        '## 受け入れ',
+        '```accept',
+        'node tools/place-plugin-dlls.mjs && lift/target/release/ss-build tables',
+        '```',
+      ].join('\n'),
+    },
+  ];
+  for (const tc of allowedCases) {
+    const check = validateWorkerAllowedTargetPaths(tc);
+    assert.equal(check.ok, true, `${tc.label} must be allowed, got: ${check.reason}`);
+  }
+
+  // validatePmPlan rejects forbidden-path tasks in apply, decompose, and splits[*].replacements
+  const basePlanCtx = { openIssues: [], closedIssues: [], openPrs: [], repoRoot: repo, nowMs: Date.now() };
+  const applyForbidden = validatePmPlan(
+    { action: 'apply', reason: 'Fix worker demo restore', issues: [{ title: issue1837Like.title, size: 'S', body: issue1837Like.body }] },
+    basePlanCtx,
+  );
+  assert.equal(applyForbidden.ok, false);
+  assert.match(applyForbidden.error, /worker-forbidden/);
+
+  const decompForbidden = validatePmPlan(
+    { action: 'apply', reason: 'Unblock #1657', issues: [{ title: issue1837Like.title, size: 'S', body: issue1837Like.body }] },
+    {
+      ...basePlanCtx,
+      decomposeTarget: {
+        number: 1657,
+        title: 'Demo import',
+        body: '## 目的\n`tools/e2e/scenarios/file/import-project.mjs`',
+        state: 'open',
+        issueType: 'Task',
+        user: { type: 'User', login: 'pycabbage' },
+        comments: [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: DECOMPOSE_REQUEST_MARKER }],
+        openBlockers: [],
+        blockingDependents: [],
+      },
+    },
+  );
+  assert.equal(decompForbidden.ok, false);
+  assert.match(decompForbidden.error, /worker-forbidden/);
+
+  const splitForbidden = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split monolith #900',
+      splits: [
+        {
+          target_issue: 900,
+          rationale: 'Split oversized task into two focused tasks',
+          replacements: [
+            {
+              title: '音声バッファの境界チェックを修正する',
+              size: 'S',
+              body: '## 変更対象ファイル\n- `app/package.json`\n```accept\nnpm test --prefix app\n```',
+            },
+            {
+              title: 'ワークフローのデモ曲キャッシュ復元を追加する',
+              size: 'S',
+              body: '## 変更対象ファイル\n- `.github/actions/restore-engine-worker/action.yml`\n```accept\nnpm test --prefix app\n```',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      ...basePlanCtx,
+      openIssues: [
+        {
+          number: 900,
+          title: 'Oversized monolith task',
+          body: '## 目的\n`app/package.json`',
+          trustedAuthor: true,
+          issueType: 'Task',
+          openBlockers: [],
+          openBlocking: [],
+          blockedTruncated: false,
+          blockingTruncated: false,
+        },
+      ],
+    },
+  );
+  assert.equal(splitForbidden.ok, false);
+  assert.match(splitForbidden.error, /worker-forbidden/);
+
+  // Prompts explicitly instruct PM never to file worker-forbidden harness/CI tasks
+  const pmPrompt = buildPmPrompt({ snapshot: { openIssues: [], closedIssues: [], openPrs: [] } });
+  const decompPrompt = buildDecomposePrompt({
+    snapshot: { openIssues: [], closedIssues: [], openPrs: [], decomposeTarget: { number: 1657, title: 'T', body: 'B', comments: [] } },
+  });
+  const retryPrompt = buildRetryPrompt({ originalPrompt: pmPrompt, priorOutput: '{}', validationError: 'worker-forbidden' });
+  for (const [name, p] of [['pmPrompt', pmPrompt], ['decompPrompt', decompPrompt], ['retryPrompt', retryPrompt]]) {
+    assert.match(p, /worker-forbidden/, `${name} must warn against worker-forbidden paths`);
+    assert.match(p, /restore-engine-worker|\.github\/\{?workflows/, `${name} must mention .github/{workflows,actions}`);
   }
 });

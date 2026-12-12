@@ -712,10 +712,19 @@ const ghHeaders = (token: string): Record<string, string> => ({
 
 const TRANSIENT_HTTP_STATUSES = new Set([499, 500, 502, 503, 504]);
 const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"]);
-const GH_RETRY_DELAYS_MS = [250, 700] as const;
+export const GH_RETRY_DELAYS_MS = [500, 1500, 3000] as const;
+export const WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS = 15_000;
 const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
 const MERGEABLE_SETTLE_DELAY_MS = 400;
 const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
+const TRANSIENT_GRAPHQL_ERROR_RE =
+  /Something went wrong while executing your query|Internal server error|timed out|Please try again|service unavailable/i;
+const TRANSIENT_NETWORK_ERROR_RE =
+  /network|fetch failed|connection reset|connection refused|socket hang up|timed out|timeout|unexpected eof|unexpected end of json|econnreset|etimedout|econnrefused|epipe|abort/i;
+
+export const bridgeRuntime = {
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+};
 
 class GhHttpError extends Error {
   readonly status: number;
@@ -726,50 +735,113 @@ class GhHttpError extends Error {
   }
 }
 
-const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+class GhGraphqlError extends Error {
+  readonly transient: boolean;
 
-const fetchWithTransientRetry = async (
-  url: string,
-  init: RequestInit,
+  constructor(message: string, transient: boolean) {
+    super(message);
+    this.transient = transient;
+  }
+}
+
+const isTransientGitHubError = (err: unknown): boolean => {
+  if (err instanceof GhHttpError) return TRANSIENT_HTTP_STATUSES.has(err.status);
+  if (err instanceof GhGraphqlError) return err.transient;
+  if (err instanceof SyntaxError || err instanceof TypeError) return true;
+  return err instanceof Error && TRANSIENT_NETWORK_ERROR_RE.test(err.message);
+};
+
+const TRANSIENT_ERROR_RESULTS = new WeakSet<Record<string, unknown>>();
+
+const markTransientErrorResult = <T extends Record<string, unknown>>(entry: T): T => {
+  TRANSIENT_ERROR_RESULTS.add(entry);
+  return entry;
+};
+
+const isTransientErrorResult = (entry: Record<string, unknown>): boolean =>
+  TRANSIENT_ERROR_RESULTS.has(entry);
+
+const sleepMs = (ms: number): Promise<void> => bridgeRuntime.sleep(ms);
+
+const retryDelayMs = (attempt: number): number => {
+  const baseDelay =
+    GH_RETRY_DELAYS_MS[attempt] ?? GH_RETRY_DELAYS_MS[GH_RETRY_DELAYS_MS.length - 1] ?? 3000;
+  return baseDelay + Math.floor(Math.random() * 100);
+};
+
+const canRetryAttempt = (attempt: number, counter?: SubrequestCounter): boolean =>
+  attempt < GH_RETRY_DELAYS_MS.length &&
+  (counter?.limit === undefined || counter.used < counter.limit);
+
+const hasAbsentOrPartialGraphqlData = (data: unknown, depth = 0): boolean => {
+  if (data === null || data === undefined) return true;
+  if (typeof data !== "object") return false;
+  if (depth >= 4) return false;
+  if (Array.isArray(data)) {
+    return data.some((item) => item === null || item === undefined);
+  }
+  const values = Object.values(data as Record<string, unknown>);
+  if (values.length === 0) return true;
+  return values.some((v) => hasAbsentOrPartialGraphqlData(v, depth + 1));
+};
+
+const ghRest = async <T>(
+  token: string,
+  method: string,
+  path: string,
+  body?: unknown,
   counter?: SubrequestCounter,
-): Promise<Response> => {
+  allowRetry = IDEMPOTENT_HTTP_METHODS.has(method.toUpperCase()),
+): Promise<T> => {
+  const url = `${API_BASE}${path}`;
+  const init: RequestInit = {
+    method,
+    headers: ghHeaders(token),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+  const maxRetries = allowRetry ? GH_RETRY_DELAYS_MS.length : 0;
   let lastError: unknown;
-  for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (attempt > 0 && counter) counter.used++;
     try {
       const res = await fetch(url, init);
-      if (
-        !res.ok &&
-        TRANSIENT_HTTP_STATUSES.has(res.status) &&
-        attempt < GH_RETRY_DELAYS_MS.length &&
-        (counter?.limit === undefined || counter.used < counter.limit)
-      ) {
+      if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
-        const delayMs = baseDelay + Math.floor(Math.random() * 100);
-        console.warn(
-          JSON.stringify({
-            kind: "gh-transient-retry",
-            attempt: attempt + 1,
-            status: res.status,
-            delayMs,
-            error: errText.slice(0, 200),
-          }),
+        if (
+          allowRetry &&
+          TRANSIENT_HTTP_STATUSES.has(res.status) &&
+          canRetryAttempt(attempt, counter)
+        ) {
+          const delayMs = retryDelayMs(attempt);
+          console.warn(
+            JSON.stringify({
+              kind: "gh-transient-retry",
+              attempt: attempt + 1,
+              status: res.status,
+              delayMs,
+              error: errText.slice(0, 200),
+            }),
+          );
+          await sleepMs(delayMs);
+          continue;
+        }
+        throw new GhHttpError(
+          `GitHub REST ${method} ${path} failed (${res.status}): ${errText}`,
+          res.status,
         );
-        await sleepMs(delayMs);
-        continue;
       }
-      return res;
+      return (await res.json()) as T;
     } catch (err) {
       lastError = err;
-      if (
-        attempt >= GH_RETRY_DELAYS_MS.length ||
-        (counter?.limit !== undefined && counter.used >= counter.limit)
-      ) {
+      const retryable =
+        allowRetry &&
+        !(err instanceof GhHttpError) &&
+        isTransientGitHubError(err) &&
+        canRetryAttempt(attempt, counter);
+      if (!retryable) {
         throw err;
       }
-      const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
-      const delayMs = baseDelay + Math.floor(Math.random() * 100);
+      const delayMs = retryDelayMs(attempt);
       console.warn(
         JSON.stringify({
           kind: "gh-transient-retry",
@@ -784,53 +856,94 @@ const fetchWithTransientRetry = async (
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 };
 
-const ghRest = async <T>(
-  token: string,
-  method: string,
-  path: string,
-  body?: unknown,
-  counter?: SubrequestCounter,
-  allowRetry = IDEMPOTENT_HTTP_METHODS.has(method.toUpperCase()),
-): Promise<T> => {
-  const init: RequestInit = {
-    method,
-    headers: ghHeaders(token),
-    body: body === undefined ? undefined : JSON.stringify(body),
-  };
-  const res = allowRetry
-    ? await fetchWithTransientRetry(`${API_BASE}${path}`, init, counter)
-    : await fetch(`${API_BASE}${path}`, init);
-  if (!res.ok) {
-    throw new GhHttpError(
-      `GitHub REST ${method} ${path} failed (${res.status}): ${await res.text()}`,
-      res.status,
-    );
-  }
-  return (await res.json()) as T;
-};
-
 const ghGraphql = async <T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
   counter?: SubrequestCounter,
 ): Promise<T> => {
-  const res = await fetchWithTransientRetry(
-    `${API_BASE}/graphql`,
-    {
-      method: "POST",
-      headers: ghHeaders(token),
-      body: JSON.stringify({ query, variables }),
-    },
-    counter,
-  );
-  if (!res.ok) {
-    throw new GhHttpError(`GitHub GraphQL failed (${res.status}): ${await res.text()}`, res.status);
+  const url = `${API_BASE}/graphql`;
+  const init: RequestInit = {
+    method: "POST",
+    headers: ghHeaders(token),
+    body: JSON.stringify({ query, variables }),
+  };
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= GH_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0 && counter) counter.used++;
+    try {
+      const res = await fetch(url, init);
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        if (TRANSIENT_HTTP_STATUSES.has(res.status) && canRetryAttempt(attempt, counter)) {
+          const delayMs = retryDelayMs(attempt);
+          console.warn(
+            JSON.stringify({
+              kind: "gh-transient-retry",
+              attempt: attempt + 1,
+              status: res.status,
+              delayMs,
+              error: errText.slice(0, 200),
+            }),
+          );
+          await sleepMs(delayMs);
+          continue;
+        }
+        throw new GhHttpError(`GitHub GraphQL failed (${res.status}): ${errText}`, res.status);
+      }
+      const json = (await res.json()) as { data?: T; errors?: Array<{ message?: string }> } | null;
+      if (!json || typeof json !== "object") {
+        throw new SyntaxError("Empty GitHub GraphQL JSON response");
+      }
+      if (Array.isArray(json.errors) && json.errors.length > 0) {
+        const msg = json.errors.map((e) => String(e?.message ?? "")).join("; ");
+        const transient =
+          hasAbsentOrPartialGraphqlData(json.data) &&
+          json.errors.every(
+            (e) => typeof e?.message === "string" && TRANSIENT_GRAPHQL_ERROR_RE.test(e.message),
+          );
+        if (transient && canRetryAttempt(attempt, counter)) {
+          const delayMs = retryDelayMs(attempt);
+          console.warn(
+            JSON.stringify({
+              kind: "gh-transient-retry",
+              attempt: attempt + 1,
+              status: res.status,
+              graphql: true,
+              delayMs,
+              error: msg.slice(0, 200),
+            }),
+          );
+          await sleepMs(delayMs);
+          continue;
+        }
+        throw new GhGraphqlError(msg, transient);
+      }
+      return json.data as T;
+    } catch (err) {
+      lastError = err;
+      const retryable =
+        !(err instanceof GhHttpError) &&
+        !(err instanceof GhGraphqlError) &&
+        isTransientGitHubError(err) &&
+        canRetryAttempt(attempt, counter);
+      if (!retryable) {
+        throw err;
+      }
+      const delayMs = retryDelayMs(attempt);
+      console.warn(
+        JSON.stringify({
+          kind: "gh-transient-retry",
+          attempt: attempt + 1,
+          graphql: true,
+          delayMs,
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+      await sleepMs(delayMs);
+    }
   }
-  const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
-  if (json.errors && json.errors.length > 0)
-    throw new Error(json.errors.map((e) => e.message).join("; "));
-  return json.data as T;
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 };
 
 const mintInstallationToken = async (
@@ -890,18 +1003,23 @@ const setProjectStatus = async (
   status: StatusName,
   existingItemId?: string,
   counter?: SubrequestCounter,
+  currentOptionId?: string | null,
 ): Promise<string> => {
-  const itemId =
-    typeof existingItemId === "string" && existingItemId.length > 0
-      ? existingItemId
-      : (
-          await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
-            token,
-            "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
-            { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
-            counter,
-          )
-        ).addProjectV2ItemById.item.id;
+  const hasExistingItemId = typeof existingItemId === "string" && existingItemId.length > 0;
+  const targetOptionId = BRIDGE_CONFIG.statusOptions[status];
+  if (hasExistingItemId && currentOptionId === targetOptionId) {
+    return existingItemId;
+  }
+  const itemId = hasExistingItemId
+    ? existingItemId
+    : (
+        await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
+          token,
+          "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
+          { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
+          counter,
+        )
+      ).addProjectV2ItemById.item.id;
   await ghGraphql<unknown>(
     token,
     "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
@@ -909,7 +1027,7 @@ const setProjectStatus = async (
       project: BRIDGE_CONFIG.projectId,
       item: itemId,
       field: BRIDGE_CONFIG.statusFieldId,
-      option: BRIDGE_CONFIG.statusOptions[status],
+      option: targetOptionId,
     },
     counter,
   );
@@ -1018,6 +1136,30 @@ const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
   node.projectItems?.nodes?.find(
     (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
   );
+
+type ProjectItemRef = {
+  itemId?: string;
+  currentOptionId?: string | null;
+};
+
+const extractProjectItemRef = (
+  issue: IssueDetailsNode | null | undefined,
+  writtenStatuses?: ReadonlyMap<string, StatusName>,
+): ProjectItemRef => {
+  if (!issue) return {};
+  const projectItem = getProjectItem(issue);
+  if (!projectItem || projectItem.isArchived === true) return {};
+  const itemId =
+    typeof projectItem.id === "string" && projectItem.id.length > 0 ? projectItem.id : undefined;
+  const writtenStatus = issue.id ? writtenStatuses?.get(issue.id) : undefined;
+  const currentOptionId =
+    writtenStatus !== undefined
+      ? BRIDGE_CONFIG.statusOptions[writtenStatus]
+      : typeof projectItem.fieldValueByName?.optionId === "string"
+        ? projectItem.fieldValueByName.optionId
+        : null;
+  return { itemId, currentOptionId };
+};
 
 export const isLeafTask = (node: IssueDetailsNode): boolean =>
   node.state === "OPEN" &&
@@ -1518,9 +1660,10 @@ const revertStatus = async (
   status: StatusName,
   existingItemId?: string,
   counter?: SubrequestCounter,
+  currentOptionId?: string | null,
 ): Promise<string | null> => {
   try {
-    await setProjectStatus(token, issueId, status, existingItemId, counter);
+    await setProjectStatus(token, issueId, status, existingItemId, counter, currentOptionId);
     return null;
   } catch (rollbackErr) {
     return errorMessage(rollbackErr);
@@ -1578,17 +1721,11 @@ const postComment = async (
     try {
       return await ghRest(token, "POST", path, { body }, counter, false);
     } catch (err) {
-      const isTransient =
-        err instanceof GhHttpError ? TRANSIENT_HTTP_STATUSES.has(err.status) : true;
-      if (
-        !isTransient ||
-        attempt >= GH_RETRY_DELAYS_MS.length ||
-        (counter?.limit !== undefined && counter.used >= counter.limit)
-      ) {
+      const isTransient = isTransientGitHubError(err);
+      if (!isTransient || !canRetryAttempt(attempt, counter)) {
         throw err;
       }
-      const baseDelay = GH_RETRY_DELAYS_MS[attempt] ?? 700;
-      const delayMs = baseDelay + Math.floor(Math.random() * 100);
+      const delayMs = retryDelayMs(attempt);
       console.warn(
         JSON.stringify({
           kind: "gh-comment-transient-retry",
@@ -1632,8 +1769,16 @@ const launchWithStatus = async (
   extra?: Record<string, unknown>,
   existingItemId?: string,
   counter?: SubrequestCounter,
+  currentOptionId?: string | null,
 ): Promise<Record<string, unknown>> => {
-  const itemId = await setProjectStatus(token, issueId, targetStatus, existingItemId, counter);
+  const itemId = await setProjectStatus(
+    token,
+    issueId,
+    targetStatus,
+    existingItemId,
+    counter,
+    currentOptionId,
+  );
   try {
     await postComment(token, issueNumber, body, counter);
     return {
@@ -1646,7 +1791,14 @@ const launchWithStatus = async (
     };
   } catch (err) {
     const error = errorMessage(err);
-    const rollbackError = await revertStatus(token, issueId, rollbackStatus, itemId, counter);
+    const rollbackError = await revertStatus(
+      token,
+      issueId,
+      rollbackStatus,
+      itemId,
+      counter,
+      BRIDGE_CONFIG.statusOptions[targetStatus],
+    );
     const entry: Record<string, unknown> = {
       kind,
       issue: issueNumber,
@@ -1657,6 +1809,7 @@ const launchWithStatus = async (
       ...(rollbackError !== null ? { rollbackError } : {}),
       ...extra,
     };
+    if (isTransientGitHubError(err)) markTransientErrorResult(entry);
     console.error(JSON.stringify(entry));
     return entry;
   }
@@ -2169,6 +2322,7 @@ export const sweepUnblocked = async (
     promoted?: number;
     triggered?: number;
     error?: { issue: number; error: string; rollbackError?: string };
+    transient?: boolean;
   };
   const launchSelected = async ({
     id,
@@ -2245,7 +2399,7 @@ export const sweepUnblocked = async (
         if (rollbackError !== null) entry.rollbackError = rollbackError;
       }
       console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
-      return { error: entry };
+      return { error: entry, transient: isTransientGitHubError(err) };
     }
   };
 
@@ -2277,7 +2431,7 @@ export const sweepUnblocked = async (
 
   inProgressIssues.sort((a, b) => a - b);
   expiredReadyRuns.sort((a, b) => a - b);
-  return {
+  const out: Record<string, unknown> = {
     kind: "sweep-unblocked",
     openTasks,
     activeCount: activeIssues.size,
@@ -2289,6 +2443,10 @@ export const sweepUnblocked = async (
     ...(expiredReadyRuns.length > 0 ? { expiredReadyRuns } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
+  if (outcomes.some((outcome) => outcome.transient === true)) {
+    markTransientErrorResult(out);
+  }
+  return out;
 };
 
 type ResumeEvaluation =
@@ -3712,6 +3870,7 @@ const runAction = async (
   recentlyTriggered?: ReadonlySet<number>,
   killSwitch = false,
   counter?: SubrequestCounter,
+  writtenStatuses?: Map<string, StatusName>,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -3898,16 +4057,18 @@ const runAction = async (
     if (!target || (!target.open && spec.status !== "Done")) {
       return { kind: spec.kind, skipped: true };
     }
+    let fetchedIssue: IssueDetailsNode | null = null;
     if (spec.onlyIfLatestStart) {
       const issue = await fetchIssueDetails(
         token,
         target.nodeId,
-        undefined,
+        counter,
         undefined,
         "tail",
         nowMs,
       );
       if (!issue) return skipAct(spec.kind, { issue: target.number, status: spec.status });
+      fetchedIssue = issue;
       if (issue.state !== "OPEN" && spec.status !== "Done") {
         return skipAct(spec.kind, {
           issue: target.number,
@@ -3940,14 +4101,10 @@ const runAction = async (
       commentBody.startsWith(BRIDGE_CONFIG.attemptFailedPrefix);
     let targetStatus: StatusName = spec.status;
     if (spec.preserveBlockedBacklog || isKillSwitchFailure) {
-      const issue = await fetchIssueDetails(
-        token,
-        target.nodeId,
-        undefined,
-        undefined,
-        "none",
-        nowMs,
-      );
+      const issue =
+        fetchedIssue ??
+        (await fetchIssueDetails(token, target.nodeId, counter, undefined, "none", nowMs));
+      fetchedIssue = issue;
       if (issue !== null && issue.state !== "OPEN" && spec.status !== "Done") {
         return skipAct(spec.kind, {
           issue: target.number,
@@ -3972,7 +4129,16 @@ const runAction = async (
         targetStatus = isIssueUnblocked(issue) ? "Ready" : "Backlog";
       }
     }
-    const itemId = await setProjectStatus(token, target.nodeId, targetStatus);
+    const itemRef = extractProjectItemRef(fetchedIssue, writtenStatuses);
+    const itemId = await setProjectStatus(
+      token,
+      target.nodeId,
+      targetStatus,
+      itemRef.itemId,
+      counter,
+      itemRef.currentOptionId,
+    );
+    writtenStatuses?.set(target.nodeId, targetStatus);
     return { kind: spec.kind, issue: target.number, status: targetStatus, itemId };
   }
   if (spec.kind === "flush-pending-llm-sendback") {
@@ -3993,6 +4159,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
+    const itemRef = extractProjectItemRef(issue, writtenStatuses);
     const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
     const webhookCommentMs =
       typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
@@ -4033,6 +4200,10 @@ const runAction = async (
         spec.body,
         "In progress",
         "In review",
+        undefined,
+        itemRef.itemId,
+        counter,
+        itemRef.currentOptionId,
       );
     }
     const launchMergeConflict = (): Promise<Record<string, unknown>> => {
@@ -4052,6 +4223,10 @@ const runAction = async (
         BRIDGE_CONFIG.mergeConflictMarker,
         "In progress",
         "In review",
+        undefined,
+        itemRef.itemId,
+        counter,
+        itemRef.currentOptionId,
       );
     };
     if (comments.hasPendingRestackConflict) {
@@ -4151,6 +4326,9 @@ const runAction = async (
                   "In progress",
                   "In review",
                   { sha: headSha },
+                  itemRef.itemId,
+                  counter,
+                  itemRef.currentOptionId,
                 );
               }
             }
@@ -4164,6 +4342,9 @@ const runAction = async (
               "In progress",
               "In review",
               { sha: headSha },
+              itemRef.itemId,
+              counter,
+              itemRef.currentOptionId,
             );
           }
         }
@@ -4176,11 +4357,12 @@ const runAction = async (
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
     let previousStatus: StatusName = "In review";
     let existingItemId: string | undefined;
+    let currentOptionId: string | null = null;
     if (spec.allowInProgress === true) {
       const checked = checkRecoveryTarget(
         spec.kind,
         target.number,
-        await fetchIssueDetails(token, target.nodeId, undefined, undefined, "tail", nowMs),
+        await fetchIssueDetails(token, target.nodeId, counter, undefined, "tail", nowMs),
         nowMs,
         undefined,
         true,
@@ -4194,6 +4376,9 @@ const runAction = async (
           ? projectItem.id
           : undefined;
       const current = projectItem?.fieldValueByName?.optionId ?? null;
+      const writtenStatus = writtenStatuses?.get(target.nodeId);
+      currentOptionId =
+        writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : current;
       const isReadyWithPr =
         current === BRIDGE_CONFIG.statusOptions.Ready &&
         (await hasOpenAgentPr(token, target.number));
@@ -4237,7 +4422,7 @@ const runAction = async (
       const issue = await fetchIssueDetails(
         token,
         target.nodeId,
-        undefined,
+        counter,
         undefined,
         "tail",
         nowMs,
@@ -4258,6 +4443,9 @@ const runAction = async (
           ? projectItem.id
           : undefined;
       const current = projectItem?.fieldValueByName?.optionId ?? null;
+      const writtenStatus = writtenStatuses?.get(target.nodeId);
+      currentOptionId =
+        writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : current;
       if (
         current !== BRIDGE_CONFIG.statusOptions["In review"] &&
         current !== BRIDGE_CONFIG.statusOptions["In progress"]
@@ -4285,6 +4473,8 @@ const runAction = async (
       previousStatus,
       undefined,
       existingItemId,
+      counter,
+      currentOptionId,
     );
   }
   if (spec.kind === "auto-retry-failed") {
@@ -4300,7 +4490,7 @@ const runAction = async (
       await fetchIssueDetails(
         token,
         target.nodeId,
-        undefined,
+        counter,
         undefined,
         useTailWindow ? "tail" : "full",
         nowMs,
@@ -4312,6 +4502,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
+    const itemRef = extractProjectItemRef(issue, writtenStatuses);
     const alreadyRetried = Number.isNaN(webhookCommentMs)
       ? comments.hasRetryAfterLatestFailed
       : comments.latestRetryAtMs !== null &&
@@ -4333,6 +4524,10 @@ const runAction = async (
       spec.body,
       "In progress",
       "In review",
+      undefined,
+      itemRef.itemId,
+      counter,
+      itemRef.currentOptionId,
     );
   }
   if (spec.kind === "unblock-ready") {
@@ -4345,11 +4540,12 @@ const runAction = async (
     const openDownstream = blocking.items.filter((d) => d.state === "open");
     type UnblockCandidate =
       | { kind: "skip" }
-      | { kind: "error"; issue: number; error: string }
+      | { kind: "error"; issue: number; error: string; transient: boolean }
       | {
           kind: "ready";
           id: string;
           number: number;
+          existingItemId?: string;
           previousStatus: "Backlog" | "In review" | "Ready";
           isDecomposedUnblock: boolean;
         };
@@ -4415,20 +4611,31 @@ const runAction = async (
             kind: "ready",
             id: issue.id,
             number: issue.number,
+            existingItemId:
+              typeof projectItem.id === "string" && projectItem.id.length > 0
+                ? projectItem.id
+                : undefined,
             previousStatus: wasBacklog ? "Backlog" : wasInReview ? "In review" : "Ready",
             isDecomposedUnblock,
           };
         } catch (err) {
-          return { kind: "error", issue: downstream.number, error: errorMessage(err) };
+          return {
+            kind: "error",
+            issue: downstream.number,
+            error: errorMessage(err),
+            transient: isTransientGitHubError(err),
+          };
         }
       },
     );
     const triggered: number[] = [];
     const promoted: number[] = [];
     const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
+    let hasTransientError = false;
     for (const item of inspected) {
       if (item.kind === "skip") continue;
       if (item.kind === "error") {
+        if (item.transient) hasTransientError = true;
         const entry = { issue: item.issue, error: item.error };
         console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));
         errors.push(entry);
@@ -4436,32 +4643,47 @@ const runAction = async (
       }
       const needsPromote = item.previousStatus !== "Ready";
       let promotedCurrent = false;
+      let promotedItemId = item.existingItemId;
       try {
         if (needsPromote) {
-          await setProjectStatus(token, item.id, "Ready");
+          promotedItemId = await setProjectStatus(
+            token,
+            item.id,
+            "Ready",
+            item.existingItemId,
+            counter,
+          );
           promotedCurrent = true;
         }
         await postComment(
           token,
           item.number,
           item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
+          counter,
         );
         if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
+        if (isTransientGitHubError(err)) hasTransientError = true;
         const entry: { issue: number; error: string; rollbackError?: string } = {
           issue: item.number,
           error: errorMessage(err),
         };
         if (promotedCurrent) {
-          const rollbackError = await revertStatus(token, item.id, item.previousStatus);
+          const rollbackError = await revertStatus(
+            token,
+            item.id,
+            item.previousStatus,
+            promotedItemId,
+            counter,
+          );
           if (rollbackError !== null) entry.rollbackError = rollbackError;
         }
         console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));
         errors.push(entry);
       }
     }
-    return {
+    const unblockOut: Record<string, unknown> = {
       kind: spec.kind,
       closed: closedNumber,
       triggered,
@@ -4469,6 +4691,8 @@ const runAction = async (
       ...(blocking.truncated ? { truncated: true } : {}),
       ...(errors.length > 0 ? { errors } : {}),
     };
+    if (hasTransientError) markTransientErrorResult(unblockOut);
+    return unblockOut;
   }
   if (spec.kind === "sweep-unblocked") {
     return sweepUnblocked(token, { nowMs, body: spec.body, excludeIssues: recentlyTriggered });
@@ -4538,21 +4762,23 @@ const runAction = async (
       }
       if (allowedTypedReady) {
         try {
-          await postComment(token, issue.number, spec.body);
+          await postComment(token, issue.number, spec.body, counter);
           return { kind: spec.kind, issue: issue.number, status: "Ready", triggered: true };
         } catch (err) {
-          const entry = {
+          const entry: Record<string, unknown> = {
             kind: spec.kind,
             issue: issue.number,
             status: "Ready",
             triggered: false,
             error: errorMessage(err),
           };
+          if (isTransientGitHubError(err)) markTransientErrorResult(entry);
           console.error(JSON.stringify(entry));
           return entry;
         }
       }
     }
+    const itemRef = extractProjectItemRef(issue);
     if (isIssueUnblocked(issue)) {
       return launchWithStatus(
         token,
@@ -4562,13 +4788,24 @@ const runAction = async (
         spec.body,
         "Ready",
         "Backlog",
+        undefined,
+        itemRef.itemId,
+        counter,
+        itemRef.currentOptionId,
       );
     }
-    const itemId = await setProjectStatus(token, issue.id, "Backlog");
+    const itemId = await setProjectStatus(
+      token,
+      issue.id,
+      "Backlog",
+      itemRef.itemId,
+      counter,
+      itemRef.currentOptionId,
+    );
     const rechecked = await fetchIssueDetails(
       token,
       issue.id,
-      undefined,
+      counter,
       undefined,
       commentMode,
       nowMs,
@@ -4584,6 +4821,7 @@ const runAction = async (
           ? recheckedComments.tailVerified && !recheckedComments.inFlightLease
           : recheckedComments.verified && !recheckedComments.hasAnyRunSignal);
       if (recheckedReady) {
+        const recheckedRef = extractProjectItemRef(rechecked);
         return launchWithStatus(
           token,
           spec.kind,
@@ -4592,6 +4830,10 @@ const runAction = async (
           spec.body,
           "Ready",
           "Backlog",
+          undefined,
+          recheckedRef.itemId ?? itemId,
+          counter,
+          recheckedRef.currentOptionId,
         );
       }
     }
@@ -4662,6 +4904,7 @@ const runAction = async (
             reason: "merge-conflict-cooldown",
           });
         }
+        const itemRef = extractProjectItemRef(issue);
         return launchWithStatus(
           token,
           spec.kind,
@@ -4671,6 +4914,9 @@ const runAction = async (
           "In progress",
           "In review",
           { pr: prNumber, ...extra },
+          itemRef.itemId,
+          counter,
+          itemRef.currentOptionId,
         );
       };
       if (isPrConflicting(livePr)) {
@@ -4852,6 +5098,7 @@ const runAction = async (
     ) {
       return skipAct(spec.kind, { issue: issue.number, reason: "merge-conflict-cooldown" });
     }
+    const restackItemRef = extractProjectItemRef(issue);
     return launchWithStatus(
       token,
       spec.kind,
@@ -4860,6 +5107,10 @@ const runAction = async (
       spec.body,
       "In progress",
       "In review",
+      undefined,
+      restackItemRef.itemId,
+      counter,
+      restackItemRef.currentOptionId,
     );
   }
   if (spec.kind === "close-orphan-pr-if-issue-closed") {
@@ -4992,7 +5243,15 @@ const runAction = async (
     if (currentStatus === BRIDGE_CONFIG.statusOptions.Backlog) {
       return skipAct(spec.kind, { issue: issue.number, reason: "already-backlog" });
     }
-    const itemId = await setProjectStatus(token, issue.id, "Backlog");
+    const requeueItemRef = extractProjectItemRef(issue);
+    const itemId = await setProjectStatus(
+      token,
+      issue.id,
+      "Backlog",
+      requeueItemRef.itemId,
+      counter,
+      requeueItemRef.currentOptionId,
+    );
     if (!killSwitch) {
       await postComment(token, issue.number, BRIDGE_CONFIG.requeueMarker);
     }
@@ -5200,6 +5459,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
+    const ciItemRef = extractProjectItemRef(issue);
     if (llmReviewOnlyFailure) {
       if ([...comments.llmReviewChangesRequestedShas].some((s) => lowerSha.startsWith(s))) {
         if (comments.pendingLlmReview === null) {
@@ -5215,6 +5475,9 @@ const runAction = async (
           "In progress",
           "In review",
           { sha: lowerSha },
+          ciItemRef.itemId,
+          counter,
+          ciItemRef.currentOptionId,
         );
       }
       const reviews = await fetchAllPullReviews(token, targetPr.number);
@@ -5239,6 +5502,9 @@ const runAction = async (
           "In progress",
           "In review",
           { sha: lowerSha },
+          ciItemRef.itemId,
+          counter,
+          ciItemRef.currentOptionId,
         );
       }
       if (latestReview?.state === "APPROVED") {
@@ -5318,6 +5584,9 @@ const runAction = async (
         "In progress",
         "In review",
         { sha: lowerSha },
+        ciItemRef.itemId,
+        counter,
+        ciItemRef.currentOptionId,
       );
     }
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
@@ -5330,9 +5599,90 @@ const runAction = async (
       "In progress",
       "In review",
       { sha: lowerSha },
+      ciItemRef.itemId,
+      counter,
+      ciItemRef.currentOptionId,
     );
   }
   return { kind: (spec as ActionSpec).kind, skipped: true };
+};
+
+type WaitUntilContext = {
+  waitUntil: (promise: Promise<unknown>) => void;
+};
+
+const getExecutionCtx = (c: { executionCtx: WaitUntilContext }): WaitUntilContext | null => {
+  try {
+    return c.executionCtx;
+  } catch {
+    return null;
+  }
+};
+
+const executeWebhookSpecs = async (
+  token: string,
+  specs: ReadonlyArray<{ rule: Rule; spec: ActionSpec }>,
+  payload: Payload,
+  killSwitch: boolean,
+  delivery: string,
+  event: string,
+  recentlyTriggered: Set<number>,
+  webhookCounter: SubrequestCounter,
+): Promise<{
+  results: Array<{ rule: string; actions: Array<Record<string, unknown>> }>;
+  retryTargets: Array<{ rule: Rule; spec: ActionSpec }>;
+}> => {
+  const byRule = new Map<string, Array<Record<string, unknown>>>();
+  const orderedRules: string[] = [];
+  const retryTargets: Array<{ rule: Rule; spec: ActionSpec }> = [];
+  const writtenStatuses = new Map<string, StatusName>();
+  for (const { rule, spec } of specs) {
+    let actions = byRule.get(rule.name);
+    if (!actions) {
+      actions = [];
+      byRule.set(rule.name, actions);
+      orderedRules.push(rule.name);
+    }
+    if (killSwitch && !isPassiveAction(spec)) {
+      actions.push({ kind: spec.kind, skipped: true, reason: "kill-switch" });
+      continue;
+    }
+    try {
+      const res = await runAction(
+        token,
+        spec,
+        payload,
+        Date.now(),
+        recentlyTriggered,
+        killSwitch,
+        webhookCounter,
+        writtenStatuses,
+      );
+      if (typeof res.issue === "number" && res.triggered === true) {
+        recentlyTriggered.add(res.issue);
+      }
+      if (Array.isArray(res.triggered)) {
+        for (const item of res.triggered) {
+          if (typeof item === "number") recentlyTriggered.add(item);
+        }
+      }
+      if (!killSwitch && !isPassiveAction(spec) && isTransientErrorResult(res)) {
+        retryTargets.push({ rule, spec });
+      }
+      actions.push(res);
+    } catch (err) {
+      const entry = { kind: spec.kind, error: errorMessage(err) };
+      console.error(JSON.stringify({ delivery, event, rule: rule.name, ...entry }));
+      if (!killSwitch && !isPassiveAction(spec) && isTransientGitHubError(err)) {
+        retryTargets.push({ rule, spec });
+      }
+      actions.push(entry);
+    }
+  }
+  return {
+    results: orderedRules.map((rule) => ({ rule, actions: byRule.get(rule) ?? [] })),
+    retryTargets,
+  };
 };
 
 export const app = new Hono<{ Bindings: Bindings }>();
@@ -5386,11 +5736,16 @@ app.post("/webhook", async (c) => {
     );
     return c.json({ ok: true, killSwitch: true, results });
   }
+  const execCtx = getExecutionCtx(c);
+  const initialSpecs = matched.flatMap((rule) => rule.run.map((spec) => ({ rule, spec })));
+  const hasNonPassiveMatched =
+    !killSwitch && initialSpecs.some(({ spec }) => !isPassiveAction(spec));
   let token: string;
   try {
     token = await mintInstallationToken(c.env);
   } catch (err) {
     const error = errorMessage(err);
+    const retryScheduled = hasNonPassiveMatched && isTransientGitHubError(err) && execCtx !== null;
     console.error(
       JSON.stringify({
         delivery,
@@ -5398,46 +5753,136 @@ app.post("/webhook", async (c) => {
         action: getPath(payload, "action"),
         kind: "mint-installation-token",
         error,
+        ...(retryScheduled ? { retryScheduled: true } : {}),
       }),
     );
-    return c.json({ ok: false, error }, 500);
+    if (retryScheduled) {
+      execCtx.waitUntil(
+        (async () => {
+          try {
+            await sleepMs(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS);
+            if (await isKillSwitchEnabled(c.env)) {
+              await markKillSwitchResumePending(c.env);
+              console.log(
+                JSON.stringify({
+                  kind: "webhook-wait-until-retry",
+                  delivery,
+                  event,
+                  skipped: true,
+                  reason: "kill-switch",
+                }),
+              );
+              return;
+            }
+            const retryCounter: SubrequestCounter = { used: 1, limit: 900 };
+            const retryToken = await mintInstallationToken(c.env, retryCounter);
+            const retried = await executeWebhookSpecs(
+              retryToken,
+              initialSpecs,
+              payload,
+              false,
+              delivery,
+              event,
+              new Set<number>(),
+              retryCounter,
+            );
+            console.log(
+              JSON.stringify({
+                kind: "webhook-wait-until-retry",
+                delivery,
+                event,
+                action: getPath(payload, "action"),
+                results: retried.results,
+              }),
+            );
+          } catch (retryErr) {
+            console.error(
+              JSON.stringify({
+                kind: "webhook-wait-until-retry-error",
+                delivery,
+                event,
+                error: errorMessage(retryErr),
+              }),
+            );
+          }
+        })(),
+      );
+    }
+    return c.json({ ok: false, error, ...(retryScheduled ? { retryScheduled: true } : {}) }, 500);
   }
-  const results: Array<{ rule: string; actions: Array<Record<string, unknown>> }> = [];
   const recentlyTriggered = new Set<number>();
   const webhookCounter: SubrequestCounter = { used: 1, limit: 900 };
-  for (const rule of matched) {
-    const actions: Array<Record<string, unknown>> = [];
-    for (const spec of rule.run) {
-      if (killSwitch && !isPassiveAction(spec)) {
-        actions.push({ kind: spec.kind, skipped: true, reason: "kill-switch" });
-        continue;
-      }
-      try {
-        const res = await runAction(
-          token,
-          spec,
-          payload,
-          Date.now(),
-          recentlyTriggered,
-          killSwitch,
-          webhookCounter,
-        );
-        if (typeof res.issue === "number" && res.triggered === true) {
-          recentlyTriggered.add(res.issue);
-        }
-        if (Array.isArray(res.triggered)) {
-          for (const item of res.triggered) {
-            if (typeof item === "number") recentlyTriggered.add(item);
+  const { results, retryTargets } = await executeWebhookSpecs(
+    token,
+    initialSpecs,
+    payload,
+    killSwitch,
+    delivery,
+    event,
+    recentlyTriggered,
+    webhookCounter,
+  );
+  const retryScheduled = !killSwitch && retryTargets.length > 0 && execCtx !== null;
+  if (retryScheduled) {
+    const retrySeedTriggered = new Set(recentlyTriggered);
+    console.warn(
+      JSON.stringify({
+        kind: "webhook-wait-until-retry-scheduled",
+        delivery,
+        event,
+        action: getPath(payload, "action"),
+        delayMs: WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
+        targets: retryTargets.map((t) => ({ rule: t.rule.name, kind: t.spec.kind })),
+      }),
+    );
+    execCtx.waitUntil(
+      (async () => {
+        try {
+          await sleepMs(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS);
+          if (await isKillSwitchEnabled(c.env)) {
+            await markKillSwitchResumePending(c.env);
+            console.log(
+              JSON.stringify({
+                kind: "webhook-wait-until-retry",
+                delivery,
+                event,
+                skipped: true,
+                reason: "kill-switch",
+              }),
+            );
+            return;
           }
+          const retried = await executeWebhookSpecs(
+            token,
+            retryTargets,
+            payload,
+            false,
+            delivery,
+            event,
+            retrySeedTriggered,
+            webhookCounter,
+          );
+          console.log(
+            JSON.stringify({
+              kind: "webhook-wait-until-retry",
+              delivery,
+              event,
+              action: getPath(payload, "action"),
+              results: retried.results,
+            }),
+          );
+        } catch (retryErr) {
+          console.error(
+            JSON.stringify({
+              kind: "webhook-wait-until-retry-error",
+              delivery,
+              event,
+              error: errorMessage(retryErr),
+            }),
+          );
         }
-        actions.push(res);
-      } catch (err) {
-        const entry = { kind: spec.kind, error: errorMessage(err) };
-        console.error(JSON.stringify({ delivery, event, rule: rule.name, ...entry }));
-        actions.push(entry);
-      }
-    }
-    results.push({ rule: rule.name, actions });
+      })(),
+    );
   }
   const hasActionErrors = results.some((r) =>
     r.actions.some(
@@ -5450,11 +5895,17 @@ app.post("/webhook", async (c) => {
       event,
       action: getPath(payload, "action"),
       ...(killSwitch ? { killSwitch: true } : {}),
+      ...(retryScheduled ? { retryScheduled: true } : {}),
       results,
     }),
   );
   return c.json(
-    { ok: !hasActionErrors, ...(killSwitch ? { killSwitch: true } : {}), results },
+    {
+      ok: !hasActionErrors,
+      ...(killSwitch ? { killSwitch: true } : {}),
+      ...(retryScheduled ? { retryScheduled: true } : {}),
+      results,
+    },
     hasActionErrors ? 500 : 200,
   );
 });

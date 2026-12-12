@@ -19,7 +19,7 @@ export const BRIDGE_CI_FAILURE_RE = /^<!-- project-bridge:run:ci-failure sha=([0
 const maxBuffer = 256 * 1024 * 1024;
 export const DEFAULT_GH_RETRY_DELAYS_MS = [2000, 4000, 8000, 12000];
 const TRANSIENT_GH_ERROR_RE =
-  /\b(?:HTTP\s+(?:499|50[0234])|(?:499|500|502|503|504)\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Client Closed Request)|No server is currently available|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|connection reset|connection refused|socket hang up|TLS handshake timeout|i\/o timeout|unexpected EOF|temporary failure|dial tcp|context deadline exceeded|EOF)\b|"status"\s*:\s*"?(?:499|50[0234])"?/i;
+  /\b(?:HTTP\s+(?:499|50[0234])|(?:499|500|502|503|504)\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Client Closed Request)|No server is currently available|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE|connection reset|connection refused|socket hang up|TLS handshake timeout|i\/o timeout|unexpected EOF|unexpected end of JSON input|temporary failure|dial tcp|context deadline exceeded|EOF)\b|"status"\s*:\s*"?(?:499|50[0234])"?/i;
 
 const defaultSyncSleep = (ms) => {
   if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
