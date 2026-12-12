@@ -4,8 +4,12 @@
 // Inno Setup installers by inno.mjs. No installer is run. --tsv FILE writes the list (plugin, path, bytes, sha256, imports; TAB separated).
 // Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
 // tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads: 5.5.7 (u), 6.1.0,
-// 6.4.0.1 or 6.7.0) out of FILE, and writes each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of
+// 6.4.0.1, 6.4.2, 6.4.2-xxhash or 6.7.0) out of FILE, and writes each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of
 // its row in inputs/external-plugins.tsv before anything is written (fail closed). Exit: 0 when every row gives a binary, 1 when a check fails, 64 for a usage error.
+// tools/external-inputs/extract.mjs --file FILE OUT [--tsv FILE] : inspection aid only (outputs MUST NOT be wired into lift/ without ci/artifacts.lock and
+// inputs/external-plugins.tsv verification per L-009): takes all VST3 PE binaries out of one standalone installer FILE (Inno Setup, NSIS or 7-Zip archive)
+// without requiring ci/artifacts.lock or inputs/external-plugins.tsv, writing each one to OUT/<plugin>/<base> and printing one JSON line per binary. Exit: 0 when at
+// least one binary is extracted, 1 otherwise, 64 for a usage error.
 // tools/external-inputs/extract.mjs --extra GROUP OUT : takes the VST3 modules out of the additional installers of GROUP (ci/external-extra.tsv, read from
 // lift/out-app/external-extra/GROUP/), and writes each one to OUT/<plugin>/. The rows are the VST3 rows (format VST3, VST3(...)) of inputs/external-plugins.tsv for each
 // installer. An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
@@ -39,18 +43,20 @@ export function pluginName(used) {
 }
 
 /** the VST3 binaries of one installer: [{ path, data }], with the path under the VST3 folder (the install prefix left out) */
-function binariesOf(file) {
-  const list = sevenZipList(file);
-  if (list.nsis) {
-    return list.paths.filter((p) => VST3.test(p)).flatMap((p) => {
-      const data = sevenZipRead(file, p);
-      const i = p.toLowerCase().indexOf('/vst3/');
-      return isPe(data) && i >= 0 ? [{ path: p.slice(i + '/vst3/'.length), data }] : [];
-    });
+export function binariesOf(file) {
+  if (isInnoSetupFile(file)) {
+    return innoFiles(fs.readFileSync(file), (dest) => VST3.test(dest))
+      .filter((f) => isPe(f.data))
+      .map((f) => ({ path: f.dest.replace(/^\{[^}]*\}[\\/]/, '').replace(/\\/g, '/'), data: f.data }));
   }
-  return innoFiles(fs.readFileSync(file))
-    .filter((f) => VST3.test(f.dest) && isPe(f.data))
-    .map((f) => ({ path: f.dest.replace(/^\{[^}]*\}[\\/]/, '').replace(/\\/g, '/'), data: f.data }));
+  const list = sevenZipList(file);
+  return list.paths.filter((p) => VST3.test(p)).flatMap((p) => {
+    const data = sevenZipRead(file, p);
+    if (!isPe(data)) return [];
+    const i = p.toLowerCase().indexOf('/vst3/');
+    if (list.nsis) return i >= 0 ? [{ path: p.slice(i + '/vst3/'.length), data }] : [];
+    return [{ path: i >= 0 ? p.slice(i + '/vst3/'.length) : p, data }];
+  });
 }
 
 /** the columns of each row of inputs/external-plugins.tsv (after its header, checked to be the 10 columns ending in sha256) */
@@ -78,10 +84,20 @@ export function vst3Rows(tsvText, name) {
   return rowsOf(tsvText, name, (format) => VST3_FORMAT.test(format));
 }
 
-/** the file names of the installers of `group` in ci/external-extra.tsv (the base names of their keys) */
+/** the installers of `group` in ci/external-extra.tsv: [{ group, slug, key, name }] (preserves full R2 key for nested paths) */
 export function extraInstallers(tsvText, group) {
   return tsvText.split(/\r\n|\r|\n/).filter((ln) => ln !== '' && !ln.startsWith('#')).map((ln) => ln.split('\t'))
-    .filter((c) => c[1] === group).map((c) => path.posix.basename(c[2]));
+    .filter((c) => c[1] === group).map((c) => ({ group: c[1], slug: c[0], key: c[2], name: path.posix.basename(c[2]) }));
+}
+
+/** resolves the unique ci/artifacts.lock key whose basename is `name` (handles nested keys such as installers/Softube/...; fails closed if missing or ambiguous) */
+export function lockKeyForName(lockText, name) {
+  const hits = lockText.split(/\r\n|\r|\n/)
+    .filter((ln) => ln !== '' && !ln.startsWith('#'))
+    .map((ln) => ln.split('\t')[0])
+    .filter((key) => key && path.posix.basename(key) === name);
+  if (hits.length !== 1) throw new Error(`ci/artifacts.lock で ${name} に一致する key が ${hits.length} 件ある（1 件でなければ拒否）`);
+  return hits[0];
 }
 
 /** a destination of an Inno Setup installer, named as inputs/external-plugins.tsv names the PE's path: {code:GetDir|VST3x64}\X.vst3 is code$GetDir$VST3x64/X.vst3 */
@@ -162,14 +178,15 @@ function writeBinaries(binaries, out) {
 }
 
 /** the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads), written to out/<plugin>/ only when each matches its row of the inventory */
-function extractInno(file, out) {
+export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifacts.lock'), pluginTsvPath = PLUGIN_TSV } = {}) {
   const name = path.basename(file);
-  const checked = checkDir([lockEntry(fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8'), `installers/${name}`)], path.dirname(file));
+  const lock = fs.readFileSync(lockPath, 'utf8');
+  const checked = checkDir([lockEntry(lock, lockKeyForName(lock, name))], path.dirname(file));
   if (!checked.ok) {
     process.stdout.write(`${JSON.stringify(checked)}\n`);
     return 1;
   }
-  const rows = inventoryRows(fs.readFileSync(PLUGIN_TSV, 'utf8'), name);
+  const rows = inventoryRows(fs.readFileSync(pluginTsvPath, 'utf8'), name);
   if (rows.length === 0) throw new Error(`${name} は inputs/external-plugins.tsv に無い`);
   writeBinaries(innoPlugins(fs.readFileSync(file), rows), out);
   return 0;
@@ -189,25 +206,87 @@ export function installerBinaries(file, rows) {
  * the VST3 modules of the additional installers of `group` (ci/external-extra.tsv), written to out/<plugin>/ only when every row matches: each installer is
  * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass)
  */
-function extractExtra(group, out) {
-  const installers = extraInstallers(fs.readFileSync(EXTRA_TSV, 'utf8'), group);
+export function extractExtra(group, out, {
+  extraTsvPath = EXTRA_TSV,
+  extraDir = EXTRA_DIR,
+  lockPath = path.join(ROOT, 'ci/artifacts.lock'),
+  pluginTsvPath = PLUGIN_TSV,
+} = {}) {
+  const installers = extraInstallers(fs.readFileSync(extraTsvPath, 'utf8'), group);
   if (installers.length === 0) throw new Error(`${group} は ci/external-extra.tsv に無い`);
-  const dir = path.join(EXTRA_DIR, group);
-  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
-  const checked = checkDir(installers.map((name) => lockEntry(lock, `installers/${name}`)), dir);
+  const dir = path.join(extraDir, group);
+  const lock = fs.readFileSync(lockPath, 'utf8');
+  const checked = checkDir(installers.map(({ key }) => lockEntry(lock, key)), dir);
   if (!checked.ok) {
     process.stdout.write(`${JSON.stringify(checked)}\n`);
     return 1;
   }
-  const tsv = fs.readFileSync(PLUGIN_TSV, 'utf8');
-  const binaries = installers.flatMap((name) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name)));
+  const tsv = fs.readFileSync(pluginTsvPath, 'utf8');
+  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name)));
   if (binaries.length === 0) throw new Error(`${group} の installer に VST3 の行が無い`);
   writeBinaries(binaries, out);
   return 0;
 }
 
+/** writes each extracted binary to out/<plugin>/<base>, prints its JSON line, and appends its TSV row */
+function emitBinary(plugin, b, out, rows) {
+  const target = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(b.path));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, b.data);
+  const row = {
+    plugin, path: b.path, bytes: b.data.length,
+    sha256: crypto.createHash('sha256').update(b.data).digest('hex'),
+    imports: peImports(b.data).join(';'),
+  };
+  rows.push(row);
+  process.stdout.write(`${JSON.stringify({ plugin, path: row.path, bytes: row.bytes, sha256: row.sha256 })}\n`);
+}
+
+function writeTsv(tsv, rows) {
+  const lines = ['plugin\tpath\tbytes\tsha256\timports', ...rows.map((r) => [r.plugin, r.path, r.bytes, r.sha256, r.imports].join('\t'))];
+  fs.mkdirSync(path.dirname(tsv), { recursive: true });
+  fs.writeFileSync(tsv, `${lines.join('\n')}\n`);
+}
+
+/** takes all VST3 PE binaries out of one standalone installer FILE without lock/TSV checks */
+function extractFile(file, out, tsv) {
+  const bins = binariesOf(file);
+  if (bins.length === 0) throw new Error(`${file} から VST3 バイナリが見つからない`);
+  const rows = [];
+  for (const b of bins) {
+    const base = path.posix.basename(b.path);
+    const plugin = base.slice(0, base.length - path.posix.extname(base).length);
+    emitBinary(plugin, b, out, rows);
+  }
+  if (tsv) writeTsv(tsv, rows);
+  return 0;
+}
+
 function main(argv) {
   const args = [...argv];
+  if (args[0] === '--file') {
+    args.shift();
+    let tsv = null;
+    const at = args.indexOf('--tsv');
+    if (at >= 0) {
+      tsv = args[at + 1];
+      if (!tsv) {
+        process.stderr.write('usage: tools/external-inputs/extract.mjs --file FILE OUT [--tsv FILE]\n');
+        return 64;
+      }
+      args.splice(at, 2);
+    }
+    if (args.length !== 2) {
+      process.stderr.write('usage: tools/external-inputs/extract.mjs --file FILE OUT [--tsv FILE]\n');
+      return 64;
+    }
+    try {
+      return extractFile(args[0], args[1], tsv);
+    } catch (e) {
+      process.stderr.write(`${e.message}\n`);
+      return 1;
+    }
+  }
   if (args[0] === '--extra') {
     if (args.length !== 3) {
       process.stderr.write('usage: tools/external-inputs/extract.mjs --extra GROUP OUT\n');
@@ -263,24 +342,11 @@ function main(argv) {
   for (const e of entries) {
     const plugin = pluginName(e.used);
     for (const b of binariesOf(path.join(dir, e.name))) {
-      const target = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(b.path));
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, b.data);
-      const row = {
-        plugin, path: b.path, bytes: b.data.length,
-        sha256: crypto.createHash('sha256').update(b.data).digest('hex'),
-        imports: peImports(b.data).join(';'),
-      };
-      rows.push(row);
+      emitBinary(plugin, b, out, rows);
       plugins.add(plugin);
-      process.stdout.write(`${JSON.stringify({ plugin, path: row.path, bytes: row.bytes, sha256: row.sha256 })}\n`);
     }
   }
-  if (tsv) {
-    const lines = ['plugin\tpath\tbytes\tsha256\timports', ...rows.map((r) => [r.plugin, r.path, r.bytes, r.sha256, r.imports].join('\t'))];
-    fs.mkdirSync(path.dirname(tsv), { recursive: true });
-    fs.writeFileSync(tsv, `${lines.join('\n')}\n`);
-  }
+  if (tsv) writeTsv(tsv, rows);
   return entries.every((e) => plugins.has(pluginName(e.used))) ? 0 : 1;
 }
 

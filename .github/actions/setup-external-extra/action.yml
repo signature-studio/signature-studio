@@ -2,22 +2,22 @@ name: Setup External Extra Installer Caches
 description: Warms grouped R2 caches for additional external plugin installers on cache miss only (skipped on merge_group; lookup-only fast-path).
 inputs:
   r2-key-id:
-    description: R2 cache access key ID
     required: true
   r2-secret-key:
-    description: R2 cache secret access key
     required: true
   r2-art-key-id:
-    description: R2 artifacts access key ID (omitted on merge_group)
     required: false
     default: ""
   r2-art-secret-key:
-    description: R2 artifacts secret access key (omitted on merge_group)
     required: false
     default: ""
 runs:
   using: composite
   steps:
+    - id: extra-keys
+      if: github.event_name != 'merge_group'
+      shell: bash
+      run: bash tools/harness-v2/extract-external-extra.sh --keys >> "$GITHUB_OUTPUT"
     - id: ext-small
       if: github.event_name != 'merge_group'
       uses: runs-on/cache/restore@v5.0.7
@@ -26,25 +26,8 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/small
-        key: external-extra-small-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-small-${{ steps.extra-keys.outputs.small }}
         lookup-only: true
-    - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: bash tools/harness-v2/extract-external-extra.sh small
-    - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@v5.0.7
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
-      with:
-        path: lift/out-app/external-extra/small
-        key: external-extra-small-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
-    - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
-      shell: bash
-      run: rm -rf lift/out-app/external-extra/small
     - id: ext-massive
       if: github.event_name != 'merge_group'
       uses: runs-on/cache/restore@v5.0.7
@@ -53,25 +36,8 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/massive-xl
-        key: external-extra-massive-xl-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-massive-xl-${{ steps.extra-keys.outputs.massive_xl }}
         lookup-only: true
-    - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: bash tools/harness-v2/extract-external-extra.sh massive-xl
-    - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@v5.0.7
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
-      with:
-        path: lift/out-app/external-extra/massive-xl
-        key: external-extra-massive-xl-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
-    - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
-      shell: bash
-      run: rm -rf lift/out-app/external-extra/massive-xl
     - id: ext-kilohearts
       if: github.event_name != 'merge_group'
       uses: runs-on/cache/restore@v5.0.7
@@ -80,14 +46,50 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/kilohearts
-        key: external-extra-kilohearts-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
+        key: external-extra-kilohearts-${{ steps.extra-keys.outputs.kilohearts }}
         lookup-only: true
-    - if: github.event_name != 'merge_group' && steps.ext-kilohearts.outputs.cache-hit != 'true'
+    - id: ext-bundles
+      if: github.event_name != 'merge_group'
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/bundles
+        key: external-extra-bundles-${{ steps.extra-keys.outputs.bundles }}
+        lookup-only: true
+    - id: ext-softube
+      if: github.event_name != 'merge_group'
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/softube
+        key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
+        lookup-only: true
+    - if: github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive.outputs.cache-hit != 'true' || steps.ext-kilohearts.outputs.cache-hit != 'true' || steps.ext-bundles.outputs.cache-hit != 'true' || steps.ext-softube.outputs.cache-hit != 'true')
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: bash tools/harness-v2/extract-external-extra.sh kilohearts
+      run: for p in "small:${{ steps.ext-small.outputs.cache-hit }}" "massive-xl:${{ steps.ext-massive.outputs.cache-hit }}" "kilohearts:${{ steps.ext-kilohearts.outputs.cache-hit }}" "bundles:${{ steps.ext-bundles.outputs.cache-hit }}" "softube:${{ steps.ext-softube.outputs.cache-hit }}"; do [ "${p#*:}" = "true" ] || bash tools/harness-v2/extract-external-extra.sh "${p%%:*}"; done
+    - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/small
+        key: external-extra-small-${{ steps.extra-keys.outputs.small }}
+    - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/massive-xl
+        key: external-extra-massive-xl-${{ steps.extra-keys.outputs.massive_xl }}
     - if: github.event_name != 'merge_group' && steps.ext-kilohearts.outputs.cache-hit != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:
@@ -95,7 +97,23 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external-extra/kilohearts
-        key: external-extra-kilohearts-${{ hashFiles('ci/artifacts.lock', 'ci/external-extra.tsv', 'tools/harness-v2/extract-external-extra.sh') }}
-    - if: github.event_name != 'merge_group' && steps.ext-kilohearts.outputs.cache-hit != 'true'
+        key: external-extra-kilohearts-${{ steps.extra-keys.outputs.kilohearts }}
+    - if: github.event_name != 'merge_group' && steps.ext-bundles.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/bundles
+        key: external-extra-bundles-${{ steps.extra-keys.outputs.bundles }}
+    - if: github.event_name != 'merge_group' && steps.ext-softube.outputs.cache-hit != 'true'
+      uses: runs-on/cache/save@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external-extra/softube
+        key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
+    - if: github.event_name != 'merge_group'
       shell: bash
-      run: rm -rf lift/out-app/external-extra/kilohearts
+      run: rm -rf lift/out-app/external-extra

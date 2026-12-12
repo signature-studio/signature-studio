@@ -1268,7 +1268,7 @@ ok "Wave 24 (L-121/L-122): pm-triage canonical action=apply, zero inferHotFileBl
   fi
 )" true
 
-ok "Wave 25 (L-123/L-124): setup-external-extra & restore-external-extra cache parity, merge_group/worker isolation, ci/external-extra.tsv, detectExternalGroups, and L-123/L-124 governance sync" "$(
+ok "Wave 25/29 (L-123/L-124/L-125): setup-external-extra & restore-external-extra per-group --keys cache parity (5 groups, <=120 lines), merge_group/worker isolation, ci/external-extra.tsv (19 locked rows), detectExternalGroups, and L-123/L-124/L-125 governance sync" "$(
   see_lines=$(wc -l < "$ACT/setup-external-extra/action.yml" | tr -d ' ')
   ree_lines=$(wc -l < "$ACT/restore-external-extra/action.yml" | tr -d ' ')
   eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
@@ -1281,28 +1281,37 @@ ok "Wave 25 (L-123/L-124): setup-external-extra & restore-external-extra cache p
     ([$ree.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, rk: (.with["restore-keys"] // null)}]) as $restored |
     [
       ($see.inputs["r2-art-key-id"].required == false and $see.inputs["r2-art-secret-key"].required == false),
-      (($saved | length) == 3 and ($lookup | length) == 3 and $saved == $lookup),
+      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | contains("tools/harness-v2/extract-external-extra.sh --keys")) and ((.env // {}) | length == 0))] | length == 1),
+      (($saved | length) == 5 and ($lookup | length) == 5 and $saved == $lookup),
+      ([$saved[] | (.key | contains("steps.extra-keys.outputs.") and (contains("ci/artifacts.lock") | not) and (contains("ci/external-extra.tsv") | not))] | all),
       ([$see.runs.steps[] | ((.if // "") | contains("github.event_name != '\''merge_group'\''"))] | all),
-      ([$see.runs.steps[] | select((.run // "") | contains("rm -rf lift/out-app/external-extra/"))] | length == 3),
+      ($see.runs.steps | ([to_entries[] | select(.value.uses == "runs-on/cache/save@v5.0.7") | .key] | max) as $last_save | ([to_entries[] | select((.value.run // "") | contains("rm -rf lift/out-app/external-extra")) | .key]) as $rm | (($rm | length) == 1 and $last_save != null and $rm[0] > $last_save)),
       (($ree | tostring) | test("R2_ARTIFACT_|r2-art|GH_APP_|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not),
-      (($restored | length) == 3 and ($restored | all(.rk == null)) and ([$restored[] | {path, key}] == $saved)),
-      ([$ree.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("restore-external-extra: exact-key cache miss") and contains("exit 1"))] | (length == 1) and all),
+      ([$ree.runs.steps[] | select(.id == "extra-keys" and ((.env // {}) | length == 0) and ((.run // "") | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("tools/harness-v2/extract-external-extra.sh --keys")))] | length == 1),
+      (($restored | length) == 5 and ($restored | all(.rk == null)) and ([$restored[] | {path, key}] == $saved)),
+      ([$ree.runs.steps[] | select(.run != null and .id != "extra-keys") | ((.env // {}) | length == 0) and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("restore-external-extra: exact-key cache miss") and contains("exit 1"))] | (length == 1) and all),
+      ([$ree.runs.steps[] | select(.run != null)] | length == 2),
       ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-external-extra") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
       ($eb.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-external-extra") | index(true)) as $s | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $t | ($s != null and $t != null and $s < $t)),
       ([$ag.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-external-extra") | ((.if // "") | contains("steps.prep.outputs.layer == '\''engine'\''") and contains("steps.prep.outputs.external_groups != '\'''\''")) and ((.with | keys | sort) == ["groups","r2-key-id","r2-secret-key"])] | (length == 1) and all),
       ($ag.jobs.worker.steps | (map(.id == "prep") | index(true)) as $p | (map(.uses == "$/.github/actions/restore-external-extra") | index(true)) as $e | (map(.uses == "$/.github/actions/restore-engine-worker") | index(true)) as $r | ($p != null and $e != null and $r != null and $p < $e and $e < $r))
     ] | all
   ' "$T/act-setup-external-extra.json" "$T/act-restore-external-extra.json" "$T/engine-build.yml.json" "$T/agent-v2.yml.json")
-  scan_rc=$(cd "$top" && bash guard/scan.sh ci/artifacts.lock ci/external-extra.tsv tools/harness-v2/extract-external-extra.sh .github/actions/setup-external-extra/action.yml .github/actions/restore-external-extra/action.yml pm-work/findings/v1-inventory-and-l037-archive.md >/dev/null 2>&1; echo $?)
-  tsv_rows=$(awk -F'\t' 'NR==FNR { if (!/^#/ && NF>=4) lock[$1]=$2; next } !/^#/ && NF > 0 { if (NF != 5 || $3 !~ /^installers\// || $4 !~ /^[1-9][0-9]*$/ || lock[$3] != $4) exit 1; c++ } END { print c+0 }' "$top/ci/artifacts.lock" "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
-  if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 360 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 8 ] &&
+  scan_rc=$(cd "$top" && bash guard/scan.sh ci/artifacts.lock ci/external-extra.tsv tools/harness-v2/extract-external-extra.sh tools/external-inputs/xxhash.mjs tools/external-inputs/inno.mjs tools/external-inputs/extract.mjs .github/actions/setup-external-extra/action.yml .github/actions/restore-external-extra/action.yml pm-work/findings/v1-inventory-and-l037-archive.md >/dev/null 2>&1; echo $?)
+  tsv_rows=$(awk -F'\t' 'NR==FNR { if (!/^#/ && NF>=4) lock[$1]=$2; next } !/^#/ && NF > 0 { if (NF != 5 || $2 !~ /^(small|massive-xl|kilohearts|bundles|softube)$/ || $3 !~ /^installers\// || substr($3, length($3), 1) == "/" || $4 !~ /^[1-9][0-9]*$/ || lock[$3] != $4) { err=1; exit 1 } c++ } END { if (err) exit 1; print c+0 }' "$top/ci/artifacts.lock" "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
+  keys_out=$(cd "$top" && bash tools/harness-v2/extract-external-extra.sh --keys 2>/dev/null || true)
+  keys_ok=$(printf '%s\n' "$keys_out" | awk -F= 'NF == 2 && $1 ~ /^(small|massive_xl|kilohearts|bundles|softube)$/ && length($2) == 64 && $2 ~ /^[0-9a-f]+$/ && !seen[$1]++ { c++ } END { print (NR == 5 && c == 5) ? "true" : "false" }')
+  if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 360 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 19 ] && [ "$keys_ok" = "true" ] &&
+    ! grep -qE 'BOOTSTRAP|LOCK_ROW|lock-verified: false' "$top/tools/harness-v2/extract-external-extra.sh" &&
     grep -qF 'export function detectExternalGroups(' "$top/tools/harness-v2/model-router.mjs" &&
+    grep -qF 'export function lockKeyForName(' "$top/tools/external-inputs/extract.mjs" &&
     grep -qE $'^L-123\t2026-12-09\t' "$top/pm-work/ledger/instructions.tsv" &&
     grep -qE $'^L-124\t2026-12-09\t' "$top/pm-work/ledger/instructions.tsv" &&
-    grep -qF 'L-123' "$top/AGENTS.md" && grep -qF 'L-124' "$top/AGENTS.md" &&
-    grep -qF 'L-123' "$top/pm-work/AGENTS.md" && grep -qF 'L-124' "$top/pm-work/AGENTS.md" &&
-    grep -qF 'L-123' "$top/docs/HARNESS_V2.md" && grep -qF 'L-124' "$top/docs/HARNESS_V2.md" &&
-    grep -qF 'L-123' "$top/pm-work/plan.md" && grep -qF 'L-124' "$top/pm-work/plan.md"; then
+    grep -qE $'^L-125\t2026-12-12\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-123' "$top/AGENTS.md" && grep -qF 'L-124' "$top/AGENTS.md" && grep -qF 'L-125' "$top/AGENTS.md" &&
+    grep -qF 'L-123' "$top/pm-work/AGENTS.md" && grep -qF 'L-124' "$top/pm-work/AGENTS.md" && grep -qF 'L-125' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-123' "$top/docs/HARNESS_V2.md" && grep -qF 'L-124' "$top/docs/HARNESS_V2.md" && grep -qF 'L-125' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'L-123' "$top/pm-work/plan.md" && grep -qF 'L-124' "$top/pm-work/plan.md" && grep -qF 'L-125' "$top/pm-work/plan.md"; then
     echo true
   else
     echo false

@@ -1,21 +1,77 @@
 #!/usr/bin/env bash
 # tools/harness-v2/extract-external-extra.sh GROUP [OUT_ROOT] [MANIFEST] [LOCK]
-# Fetches one group (small | massive-xl | kilohearts) of additional external plugin installers from
-# s3://signature-studio-artifacts/ using R2_ARTIFACT credentials (engine-build.yml only; NEVER worker),
-# enforces fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag) on every installer, and
-# writes <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer for read-only caching.
+# tools/harness-v2/extract-external-extra.sh --keys [MANIFEST] [LOCK] [SCRIPT]
+# Fetches one group (small | massive-xl | kilohearts | bundles | softube) of additional external plugin
+# installers from s3://signature-studio-artifacts/ using R2_ARTIFACT credentials (engine-build.yml only;
+# NEVER worker), enforces fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag) on every
+# installer, and writes <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer for read-only caching.
+# With --keys, emits per-group SHA-256 digests scoped strictly to each group's manifest/lock rows + script.
 set -euo pipefail
 
-group=${1:?group required (small | massive-xl | kilohearts)}
+if [ "${1:-}" = "--keys" ]; then
+  manifest=${2:-ci/external-extra.tsv}
+  lock_file=${3:-ci/artifacts.lock}
+  script_file=${4:-$0}
+  [ -s "$manifest" ] || { echo "extract-external-extra: missing or empty manifest $manifest" >&2; exit 1; }
+  [ -f "$lock_file" ] || { echo "extract-external-extra: missing lock $lock_file" >&2; exit 1; }
+  [ -f "$script_file" ] || { echo "extract-external-extra: missing script $script_file" >&2; exit 1; }
+  script_sha=$(sha256sum "$script_file" | cut -d' ' -f1)
+  for g in small massive-xl kilohearts bundles softube; do
+    rows=$(awk -F'\t' -v grp="$g" -v mf="$manifest" '
+      { sub(/\r$/, "") }
+      FILENAME == mf {
+        if ($0 == "" || /^#/) next
+        if (NF != 5 || $5 == "") { err = 1; exit 1 }
+        if ($2 !~ /^(small|massive-xl|kilohearts|bundles|softube)$/) { err = 1; exit 1 }
+        if ($1 !~ /^[a-z0-9][a-z0-9-]*$/ || ($1 in seen_slug)) { err = 1; exit 1 }
+        seen_slug[$1] = 1
+        if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") { err = 1; exit 1 }
+        if ($4 !~ /^[1-9][0-9]*$/) { err = 1; exit 1 }
+        if ($2 != grp) next
+        base = $3
+        sub(/^.*\//, "", base)
+        if (base == "" || base == "." || base == ".." || (base in seen_base)) { err = 1; exit 1 }
+        seen_base[base] = 1
+        if ($3 in want) { err = 1; exit 1 }
+        want[$3] = $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5
+        want_size[$3] = $4
+        next
+      }
+      !/^#/ && ($1 in want) {
+        if (NF < 4 || $2 != want_size[$1] || length($3) != 64 || $3 !~ /^[0-9a-f]+$/ || $4 == "") { err = 1; exit 1 }
+        if ($1 in locked) { err = 1; exit 1 }
+        locked[$1] = $3 "\t" $4
+      }
+      END {
+        if (err) exit 1
+        n = 0
+        for (k in want) {
+          if (!(k in locked)) exit 1
+          print want[k] "\t" locked[k]
+          n++
+        }
+        exit (n == 0)
+      }
+    ' "$manifest" "$lock_file" | LC_ALL=C sort) || {
+      echo "extract-external-extra: missing or malformed entry for group '$g' in $manifest / $lock_file" >&2
+      exit 1
+    }
+    out_key=${g//-/_}
+    printf '%s=%s\n' "$out_key" "$(printf 'script\t%s\n%s\n' "$script_sha" "$rows" | sha256sum | cut -d' ' -f1)"
+  done
+  exit 0
+fi
+
+group=${1:?group required (small | massive-xl | kilohearts | bundles | softube)}
 out_root=${2:-lift/out-app/external-extra}
 manifest=${3:-ci/external-extra.tsv}
 lock_file=${4:-ci/artifacts.lock}
 bucket="signature-studio-artifacts"
 
 case "$group" in
-  small|massive-xl|kilohearts) ;;
+  small|massive-xl|kilohearts|bundles|softube) ;;
   *)
-    echo "extract-external-extra: invalid group '$group' (expected small | massive-xl | kilohearts)" >&2
+    echo "extract-external-extra: invalid group '$group' (expected small | massive-xl | kilohearts | bundles | softube)" >&2
     exit 2
     ;;
 esac
@@ -32,8 +88,11 @@ group_dir="$out_root/$group"
 rm -rf "$group_dir"
 mkdir -p "$group_dir"
 
+declare -A seen_base=()
 matched=0
 while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
+  desc=${desc%$'\r'}
+  extra=${extra%$'\r'}
   [ -n "${slug:-}" ] || continue
   case "$slug" in \#*) continue ;; esac
   [ "$row_group" = "$group" ] || continue
@@ -43,13 +102,18 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
     exit 1
   fi
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "extract-external-extra: invalid slug '$slug'" >&2; exit 1; }
-  [[ "$key" == installers/* ]] && [[ "$key" != *".."* ]] && [[ "$key" != /* ]] || { echo "extract-external-extra: invalid R2 key '$key'" >&2; exit 1; }
+  [[ "$key" == installers/* ]] && [[ "$key" != *".."* ]] && [[ "$key" != /* ]] && [[ "$key" != */ ]] || { echo "extract-external-extra: invalid R2 key '$key'" >&2; exit 1; }
   [[ "$expected_size" =~ ^[1-9][0-9]*$ ]] || { echo "extract-external-extra: invalid size '$expected_size' for '$slug'" >&2; exit 1; }
 
   base=${key##*/}
   [ -n "$base" ] && [ "$base" != "." ] && [ "$base" != ".." ] || { echo "extract-external-extra: invalid basename for '$key'" >&2; exit 1; }
+  if [ -n "${seen_base[$base]:-}" ]; then
+    echo "extract-external-extra: duplicate basename '$base' in group '$group'" >&2
+    exit 1
+  fi
+  seen_base[$base]=1
 
-  lock_row=$(awk -F'\t' -v k="$key" '!/^#/ && NF >= 4 && $1 == k { print $2 "\t" $3 "\t" $4; exit }' "$lock_file")
+  lock_row=$(awk -F'\t' -v k="$key" '{ sub(/\r$/, "") } !/^#/ && NF >= 4 && $1 == k { print $2 "\t" $3 "\t" $4; exit }' "$lock_file")
   if [ -z "$lock_row" ]; then
     echo "extract-external-extra: missing ci/artifacts.lock entry for $slug ($key); refusing unverified object" >&2
     exit 1
