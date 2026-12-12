@@ -48,7 +48,7 @@ static const struct {
  * At 96 DPI this is the value itself. */
 static uint32_t ss_sm_scaled(uint32_t v)
 {
-    return (v * ss_screen_dpi() + 48u) / 96u;
+    return ss_sm_scale_for_dpi(v, ss_screen_dpi());
 }
 
 static void ss_sm_answer(void)

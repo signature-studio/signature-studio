@@ -353,17 +353,26 @@ describe('multi-WebView2 per-controller isolation', () => {
     face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://example.org/docs' });
     expect(openExternal).toHaveBeenCalledWith('https://example.org/docs');
 
-    // Full occlusion hides iframe via valid CSS inset(100%) + visibility/pointer-events (never Chrome-rejected path(evenodd, ""))
+    // Full occlusion hides the focused iframe and restores desktop focus.
+    const doc = document as unknown as { activeElement: FakeNode | null };
+    doc.activeElement = frame;
+    const focus = vi.fn(() => {
+      doc.activeElement = root;
+    });
+    Object.assign(root, { focus });
     face.handle({ t: 'webview2', id: 2, op: 'front', rects: [800, 200, 1400, 900] });
     expect(frame.style.clipPath).toBe(FULLY_OCCLUDED_CLIP);
     expect(frame.style.visibility).toBe('hidden');
     expect(frame.style.pointerEvents).toBe('none');
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(doc.activeElement).toBe(root);
 
     // Partial occlusion (e.g. menu or tooltip) keeps iframe visible with valid cutout path
     face.handle({ t: 'webview2', id: 2, op: 'front', rects: [860, 230, 960, 330] });
     expect(frame.style.clipPath).toContain('path(evenodd, "M');
     expect(frame.style.visibility).toBe('');
     expect(frame.style.pointerEvents).toBe('auto');
+    expect(focus).toHaveBeenCalledTimes(1);
 
     // Uncovering restores full unclipped interactive visibility
     face.handle({ t: 'webview2', id: 2, op: 'front', rects: [] });

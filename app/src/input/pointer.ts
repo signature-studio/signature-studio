@@ -5,7 +5,7 @@
 //    so a drag that leaves the view still ends with a pointerup here;
 //  - keys: KeyboardEvent.code, the physical key (src/input/keymap.ts); the browser's own action is suppressed only while the desktop has the focus (keyPolicy);
 //  - the desktop is a focusable element (tabindex 0): a pointerdown on it focuses it; losing the focus (blur), a hidden tab or a pointercancel releases every key and button the engine was told about;
-//  - decision 0260: the key listeners are on the desktop only, so when the browser moves the focus to another control of the page on its own (observed in headless Chrome, about once in 30 clicks: the "Monitor" button, no script call, no pointer press, no Tab) every key, an Escape that closes a menu included, is dropped until the next click: the focus goes back to the desktop (also when it fell to the page body) unless the user moved it (a pointer press on that control or outside the desktop, or a Tab, in the last second) or the control is a text field.
+//  - decision 0260: the key listeners are on the desktop only, so when the browser moves the focus to another control of the page on its own (observed in headless Chrome, about once in 30 clicks: the "Monitor" button, no script call, no pointer press, no Tab) every key, an Escape that closes a menu included, is dropped until the next click: the focus goes back to the desktop (also when it fell to the page body) unless the user moved it (a pointer press on that control or outside the desktop, or a Tab, in the last second) or the control is a text field. A key that reaches the bare page body first (Issue #1849: a WebView2 occlusion or a host modal takes the focus) focuses the desktop and is handled too, unless a host modal is open (modalOpen).
 import type { RawInput } from './events.ts';
 import type { InputMeta } from '../ui/latency.ts';
 import { keyPolicy } from './keymap.ts';
@@ -14,6 +14,8 @@ import { clientToScreen, InputTracker, WheelAccumulator, type ViewRect } from '.
 export interface DesktopInputOptions {
   /** false while the engine cannot take input (starting, stopped): the listeners then do nothing and the browser keeps every key */
   enabled(): boolean;
+  /** A host modal owns focus and keys even when focus temporarily falls back to the page body. */
+  modalOpen?(): boolean;
   /** Tab goes to the engine (default: Tab leaves the desktop) */
   sendTab?(): boolean;
   /** `meta` (decision 0202): when the browser made the DOM event (event.timeStamp) and when its listener started, on the clock performance.timeOrigin + performance.now(); absent for a cause that is not an input event (blur, hidden tab) */
@@ -88,10 +90,15 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     if (d !== 0) tracker.wheel(p.x, p.y, d);
   };
   const onKey =
-    (down: boolean) =>
+    (down: boolean, recoverBody = false) =>
     (e: KeyboardEvent): void => {
       if (!opts.enabled()) return;
       const d = keyPolicy(e, { sendTab: opts.sendTab?.() ?? false });
+      if (recoverBody) {
+        if (!d.forward || opts.modalOpen?.()) return;
+        el.focus({ preventScroll: true });
+        if (doc.activeElement !== el) return;
+      }
       if (d.prevent) e.preventDefault();
       if (!d.forward) return;
       cur(down ? 'keydown' : 'keyup');
@@ -129,7 +136,7 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     if (byUser) return;
     setTimeout(() => {
       const a = doc.activeElement;
-      if (opts.enabled() && a !== el && (to ? a === to : a === null || a === doc.body))
+      if (opts.enabled() && !opts.modalOpen?.() && a !== el && (to ? a === to : a === null || a === doc.body))
         el.focus({ preventScroll: true });
     }, 0);
   };
@@ -138,6 +145,11 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
   };
   const stop = (e: Event): void => {
     if (opts.enabled()) e.preventDefault();
+  };
+  const recoverBodyKey = onKey(true, true);
+  const onBodyKeyDown = (e: KeyboardEvent): void => {
+    if (e.defaultPrevented || e.target !== doc.body || doc.activeElement !== doc.body) return;
+    recoverBodyKey(e);
   };
 
   // the DOM events that carry a user's input: their own timeStamp and the instant their listener starts go with every RawInput they cause
@@ -172,11 +184,13 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     o,
   ]);
   for (const [t, f, o] of added) el.addEventListener(t, f as EventListener, o);
+  const bodyKeyDown = withMeta('keydown', onBodyKeyDown as unknown as AnyListener) as EventListener;
   win.addEventListener('blur', release);
   if (!opts.document) {
     el.addEventListener('focusout', onDesktopFocusOut);
     doc.addEventListener('pointerdown', notePress, true);
     doc.addEventListener('keydown', noteTab, true);
+    doc.addEventListener('keydown', bodyKeyDown);
   }
   doc.addEventListener('visibilitychange', onVisibility);
   return {
@@ -187,6 +201,7 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       el.removeEventListener('focusout', onDesktopFocusOut);
       doc.removeEventListener('pointerdown', notePress, true);
       doc.removeEventListener('keydown', noteTab, true);
+      doc.removeEventListener('keydown', bodyKeyDown);
       doc.removeEventListener('visibilitychange', onVisibility);
     },
   };
