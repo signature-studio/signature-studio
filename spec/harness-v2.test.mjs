@@ -5798,7 +5798,7 @@ printf 'aws:%s\\n' "$*" >> ${JSON.stringify(logPath)}
       path.join(binDir, 'node'),
       `#!/usr/bin/env bash
 set -euo pipefail
-printf 'node:%s:%s:%s\\n' "$1" "$3" "$#" >> ${JSON.stringify(logPath)}
+printf 'node:%s:%s:%s:%s\\n' "$1" "$3" "\${4:-}" "$#" >> ${JSON.stringify(logPath)}
 `,
       { mode: 0o755 },
     );
@@ -5828,7 +5828,7 @@ printf 'node:%s:%s:%s\\n' "$1" "$3" "$#" >> ${JSON.stringify(logPath)}
     assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
     const resMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
     assert.equal(resMissLines.filter((l) => l.startsWith('aws:')).length, 1);
-    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources')).length, 1);
+    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4')).length, 1);
     assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 0);
 
     fs.rmSync(logPath, { force: true });
@@ -5846,7 +5846,7 @@ printf 'node:%s:%s:%s\\n' "$1" "$3" "$#" >> ${JSON.stringify(logPath)}
     assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
     const bothMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
     assert.equal(bothMissLines.filter((l) => l.startsWith('aws:')).length, 1);
-    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources')).length, 1);
+    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4')).length, 1);
     assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -16731,4 +16731,59 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
   );
   assert.equal(merges3.length, 1);
   assert.equal(merges3[0][2], '1800');
+});
+
+test('Wave 33 (L-127): Stage 1 full-tree extraction, action cache keys, and governance docs stay in sync', async () => {
+  const ledgerLines = fs.readFileSync(path.join(repo, 'pm-work/ledger/instructions.tsv'), 'utf8').trimEnd().split('\n');
+  const l127 = ledgerLines.find((l) => l.startsWith('L-127\t'));
+  assert.ok(l127, 'pm-work/ledger/instructions.tsv must contain L-127');
+  const cols = l127.split('\t');
+  assert.equal(cols.length, 5, 'L-127 row must have exactly 5 TSV columns');
+  assert.equal(cols[1], '2026-12-13');
+  assert.match(cols[3], /1 バイトでも未同梱/);
+  assert.match(cols[4], /FLVFSIX1/);
+
+  const planMd = fs.readFileSync(path.join(repo, 'pm-work/plan.md'), 'utf8');
+  assert.ok(planMd.length <= MAX_PLAN_CHARS, `plan.md length ${planMd.length} must be <= ${MAX_PLAN_CHARS}`);
+  for (const needle of ['L-127', 'FLVFSIX1', 'RESIDUALS.tsv', 'Task 1', 'Task 2', 'Task 3', 'Task 4']) {
+    assert.ok(planMd.includes(needle), `pm-work/plan.md must mention ${needle}`);
+  }
+  for (const doc of ['AGENTS.md', 'pm-work/AGENTS.md', 'docs/HARNESS_V2.md']) {
+    const text = fs.readFileSync(path.join(repo, doc), 'utf8');
+    assert.ok(text.includes('L-127'), `${doc} must mention L-127`);
+    assert.ok(text.includes('FLVFSIX1'), `${doc} must mention FLVFSIX1`);
+    assert.ok(text.includes('RESIDUALS.tsv'), `${doc} must mention RESIDUALS.tsv`);
+  }
+
+  assert.equal(fs.existsSync(path.join(repo, 'ci/resources-prefixes.txt')), false, 'ci/resources-prefixes.txt must be deleted (L-103)');
+  for (const act of [
+    '.github/actions/setup-engine-assets/action.yml',
+    '.github/actions/restore-engine-worker/action.yml',
+    '.github/actions/setup-dependabot-engine/action.yml',
+  ]) {
+    const actText = fs.readFileSync(path.join(repo, act), 'utf8');
+    assert.doesNotMatch(actText, /ci\/resources-prefixes\.txt/, `${act} must not reference deleted ci/resources-prefixes.txt`);
+    const extraLine = actText.split('\n').find((l) => l.includes('extra-resources-'));
+    assert.ok(extraLine, `${act} must define an extra-resources cache key`);
+    for (const req of ['tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh']) {
+      assert.ok(extraLine.includes(req), `${act} extra-resources key must hash ${req}`);
+    }
+  }
+  for (const act of ['.github/actions/run-e2e/action.yml', '.github/actions/run-perf-gate/action.yml']) {
+    const actText = fs.readFileSync(path.join(repo, act), 'utf8');
+    assert.doesNotMatch(actText, /ci\/resources-prefixes\.txt/, `${act} must not reference deleted ci/resources-prefixes.txt`);
+  }
+
+  const installerFiles = await import(pathToFileURL(path.join(repo, 'tools/installer-files.mjs')).href);
+  assert.equal(installerFiles.hashed, undefined, 'obsolete always-true hashed() must be deleted (L-103)');
+  assert.equal(installerFiles.installTreeEntries, undefined, 'unused installTreeEntries export must be removed (L-103)');
+  assert.equal(installerFiles.buildInventory({ files: [['Shared\\a.ilfont', 1]], read: () => Buffer.from('abc') })[0].bytes, '3');
+  assert.doesNotThrow(() => installerFiles.assertSafeGuest('Data\\$100 Bill.wav'));
+  assert.throws(() => installerFiles.assertSafeGuest('C:evil.dll'));
+  assert.throws(() => installerFiles.assertSafeGuest('Data\\..\\x'));
+  assert.throws(() => installerFiles.assertSafeGuest('$0'));
+
+  const extractSh = fs.readFileSync(path.join(repo, 'tools/harness-v2/extract-resources.sh'), 'utf8');
+  assert.match(extractSh, /tools\/installer-extract\.mjs\s+"\$RUNNER_TEMP\/i\.exe"\s+lift\/out-app\/host-extra\/resources\s+--all/);
+  assert.doesNotMatch(extractSh, /ci\/resources-prefixes\.txt/);
 });

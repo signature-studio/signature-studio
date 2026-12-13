@@ -61,7 +61,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('ci/resources-prefixes.txt') }}
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'app/scripts/lib/*.mjs') }}
         restore-keys: demo-
         fail-on-cache-miss: true
     - name: Stage demo projects

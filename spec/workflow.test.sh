@@ -1585,6 +1585,39 @@ ok "Wave 32b (hotfix): GraphQL-only collectOpenIssues (comments(last: 50), zero 
   fi
 )" true
 
+ok "Wave 33 (L-127): Stage 1 Section-0 full extraction (--all + RESIDUALS.tsv), full-row inventory hashing (--from-dir), ci/resources-prefixes.txt retirement, rewired action cache keys, and L-127 governance sync" "$(
+  plan_chars=$(wc -m < "$top/pm-work/plan.md" | tr -d ' ')
+  l127_nf=$(awk -F'\t' '$1 == "L-127" && $2 == "2026-12-13" { print NF }' "$top/pm-work/ledger/instructions.tsv")
+  if bash -n "$top/tools/harness-v2/extract-resources.sh" &&
+    bash -n "$top/tools/harness-v2/verify-engine-bundle.sh" &&
+    [ "$plan_chars" -le 40000 ] &&
+    [ "$l127_nf" = "5" ] &&
+    [ ! -e "$top/ci/resources-prefixes.txt" ] &&
+    ! grep -qF 'ci/resources-prefixes.txt' \
+      "$top/.github/actions/setup-engine-assets/action.yml" \
+      "$top/.github/actions/restore-engine-worker/action.yml" \
+      "$top/.github/actions/setup-dependabot-engine/action.yml" \
+      "$top/.github/actions/run-e2e/action.yml" \
+      "$top/.github/actions/run-perf-gate/action.yml" &&
+    grep -qF 'tools/installer-files.mjs' "$top/.github/actions/setup-engine-assets/action.yml" &&
+    grep -qF 'tools/installer-files.mjs' "$top/.github/actions/restore-engine-worker/action.yml" &&
+    grep -qF 'tools/installer-files.mjs' "$top/.github/actions/setup-dependabot-engine/action.yml" &&
+    grep -qF 'tools/harness-v2/extract-resources.sh' "$top/.github/actions/setup-engine-assets/action.yml" &&
+    grep -qF 'tools/harness-v2/extract-resources.sh' "$top/.github/actions/restore-engine-worker/action.yml" &&
+    grep -qF 'tools/harness-v2/extract-resources.sh' "$top/.github/actions/setup-dependabot-engine/action.yml" &&
+    grep -qF 'node tools/installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources --all' "$top/tools/harness-v2/extract-resources.sh" &&
+    ! grep -qF 'ci/resources-prefixes.txt' "$top/tools/harness-v2/extract-resources.sh" &&
+    grep -qF 'RESIDUALS.tsv' "$top/tools/installer-extract.mjs" &&
+    grep -qF 'L-127' "$top/AGENTS.md" &&
+    grep -qF 'L-127' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-127' "$top/pm-work/plan.md" &&
+    grep -qF 'L-127' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, Cargo merge_group isolation <=360 lines, 13 non-skipped statuses + externalRunsCache, 1-at-a-time sweep MQ drain, oc-bridge allowlist/unstarted handleScheduled sweep/neutral/non-halting source=dequeued, L-128 docs)" "$(
   eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
   sde_lines=$(wc -l < "$ACT/setup-dependabot-engine/action.yml" | tr -d ' ')
@@ -1658,6 +1691,8 @@ for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tool
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
 done
 ok "node --test spec/harness-v2.test.mjs" "$(cd "$top" && node --test spec/harness-v2.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node spec/installer-files.test.mjs" "$(cd "$top" && node spec/installer-files.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node spec/installer-extract.test.mjs" "$(cd "$top" && node spec/installer-extract.test.mjs >/dev/null 2>&1; echo $?)" 0
 if [ -d "$top/pm-work/project-bridge/node_modules" ]; then
   ok "node --test spec/project-bridge.test.mjs" "$(cd "$top" && node --test spec/project-bridge.test.mjs >/dev/null 2>&1; echo $?)" 0
 fi

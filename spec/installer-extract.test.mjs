@@ -82,15 +82,24 @@ function lzmaLiterals(data) {
 const PROPS = Buffer.from([0x5d, 0, 0, 1, 0]);
 const MAGIC = Buffer.concat([Buffer.from([0xef, 0xbe, 0xad, 0xde]), Buffer.from('NullsoftInst')]);
 
-// 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir) と ExtractFile(name) を並べる。dir は '' か相対パス。name に $PLUGINSDIR を書けば、表から外れる
+const NSIS_TOKENS = new Map([
+  ...Array.from({ length: 10 }, (_, i) => [`$${i}`, i]),
+  ...Array.from({ length: 10 }, (_, i) => [`$R${i}`, 10 + i]),
+  ['$INSTDIR', 21],
+  ['$TEMP', 25],
+  ['$PLUGINSDIR', 26],
+]);
+const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
+
+// 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・ExtractFile(name) を並べる。
 function nsisInstaller(files) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
-    s.split('$INSTDIR').forEach((piece, i) => {
-      if (i > 0) units.push(3, 21);
-      for (const ch of piece) units.push(ch.charCodeAt(0));
-    });
+    for (const part of s.split(NSIS_TOKEN_RE)) {
+      if (NSIS_TOKENS.has(part)) units.push(3, NSIS_TOKENS.get(part));
+      else for (const ch of part) units.push(ch.charCodeAt(0));
+    }
     units.push(0);
     return at;
   };
@@ -99,6 +108,7 @@ function nsisInstaller(files) {
   let streamOff = 0;
   for (const f of files) {
     entries.push([11, str(f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`), 1, 0, 0, 0, 0]);
+    if (f.assignVar) entries.push([27, f.assignVar[0], str(f.assignVar[1]), 0, 0, 0, 0]);
     entries.push([20, 1, str(f.name), streamOff, 0, 0, 0]);
     const w = Buffer.alloc(4);
     w.writeUInt32LE(f.data.length, 0);
@@ -165,6 +175,16 @@ const FILES = [
   ok('selectExact: 接頭辞の一致では選ばない(FL64 では何も選ばない)', m.selectExact(exactList, ['FL64']), []);
   ok('selectExact: 同じ guest は後の物', m.selectExact([['FL64.exe', 1], ['fl64.exe', 2]], ['FL64.exe']), [{ guest: 'fl64.exe', off: 2 }]);
   ok('selectExact: 指定の無い物は選ばない', m.selectExact(exactList, []), []);
+  ok('selectAll: 全件を重複除去(後勝ち)・小文字順で返す', m.selectAll([['Shared\\b.png', 1], ['Artwork\\A.png', 2], ['artwork\\a.PNG', 3], ['Program.exe', 4]]), [
+    { guest: 'artwork\\a.PNG', off: 3 },
+    { guest: 'Program.exe', off: 4 },
+    { guest: 'Shared\\b.png', off: 1 },
+  ]);
+  ok('selectAll: 危険なパス・未解決 NSIS 変数・予約済みメタデータ名衝突は落ちる', [
+    'Artwork\\..\\x', 'Artwork\\C:x', '$0', 'MANIFEST.tsv', 'manifest.tsv\\nested.bin', 'RESIDUALS.tsv', 'residuals.tsv\\nested.bin',
+  ].map((g) => {
+    try { m.selectAll([[g, 1]]); return 'accepted'; } catch { return 'threw'; }
+  }), ['threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw']);
 }
 
 // 2. 合成のインストーラを、ツールで読む(CLI)
@@ -217,7 +237,7 @@ try {
   ok('CLI --file: 中身はインストーラの物と同じ', [fs.readFileSync(path.join(exactOut, 'Program.exe'), 'utf8'), fs.readFileSync(path.join(exactOut, 'Artwork/Themes/Ash.flstheme'), 'utf8')], ['MZ outside', 'theme']);
   const exactNone = spawnSync(process.execPath, [TOOL, inst, path.join(T, 'o6'), '--file', 'Nope.exe'], { encoding: 'utf8' });
   ok('CLI --file: 一致が無ければ 1 で終わり、何も書かず、エラーを 1 件出す', [exactNone.status, fs.existsSync(path.join(T, 'o6')), exactNone.stderr.split('\n').filter((l) => l.includes('エラー') && l.includes('Nope.exe')).length], [1, false, 1]);
-  // 一覧(ci/resources-prefixes.txt)の行は、行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(一覧に無ければ失敗)
+  // 接頭辞一覧ファイル(ci/plugin-builtin-prefixes.txt 等)の行は、行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(一覧に無ければ失敗)
   const mixOut = path.join(T, 'o9');
   const mix = spawnSync(process.execPath, [TOOL, inst, mixOut, 'Plugins\\Fruity\\Effects\\', 'artwork\\THEMES\\ash.flstheme'], { encoding: 'utf8' });
   ok('CLI 混在: 接頭辞の行と完全なパスの行が、どちらも一致すれば、終了コード 0', mix.status, 0);
@@ -233,6 +253,63 @@ try {
   ok('CLI --file: 末尾が \\ の物は完全なパスではないので、終了コード 64 で、何も書かない', [exactSlash.status, fs.existsSync(path.join(T, 'o7'))], [64, false]);
   const exactNoValue = spawnSync(process.execPath, [TOOL, inst, path.join(T, 'o8'), '--file'], { encoding: 'utf8' });
   ok('CLI --file: 値が無ければ、終了コード 64 で、何も書かない', [exactNoValue.status, fs.existsSync(path.join(T, 'o8'))], [64, false]);
+
+  // 3. --all モード(L-127 Stage 1): Section 0 の $INSTDIR ファイルを単一パスで展開し、残余命令を RESIDUALS.tsv へ機械出力する
+  const allInst = path.join(T, 'all.exe');
+  fs.writeFileSync(allInst, nsisInstaller([
+    ...FILES,
+    { dir: 'Data\\Patches', name: '$100 Bill.wav', data: Buffer.from('wav') },
+    { dir: '', name: '$0', assignVar: [0, '$TEMP\\bootstrap.exe'], data: Buffer.from('tmp') },
+  ]));
+  const allOut = path.join(T, 'all-out');
+  const allRun = spawnSync(process.execPath, [TOOL, allInst, allOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: Section 0 の $INSTDIR ファイルを展開し終了コード 0', allRun.status, 0);
+  const allListed = fs.readdirSync(allOut, { recursive: true }).filter((f) => fs.statSync(path.join(allOut, f)).isFile()).sort();
+  ok('CLI --all: $PLUGINSDIR と $TEMP 宛 $0 を除く全 11 件と MANIFEST.tsv・RESIDUALS.tsv を書く', allListed, [
+    'Artwork/Themes/Ash.flstheme',
+    'Data/Patches/$100 Bill.wav',
+    'Data/System/Empty.flp',
+    'Data/System/Sub/deep.txt',
+    'MANIFEST.tsv',
+    'Plugins/Fruity/Effects/DUP.dll',
+    'Plugins/Fruity/Effects/Fruity Balance_x64.dll',
+    'Plugins/Fruity/Effects/Readme.txt',
+    'Plugins/Fruity/EffectsX/Other.dll',
+    'Plugins/Fruity/Generators/FLEX/engine_x64.dll',
+    'Program.exe',
+    'RESIDUALS.tsv',
+    'Shared/Artwork/x.png',
+  ].sort());
+  const residualsLines = fs.readFileSync(path.join(allOut, 'RESIDUALS.tsv'), 'utf8').trimEnd().split('\n');
+  const tmpSha = sha256(Buffer.from('tmp'));
+  ok('CLI --all: RESIDUALS.tsv に 7 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き)を機械出力し生 opcode ヒストグラムを標準出力する', [
+    residualsLines[0],
+    residualsLines.length,
+    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
+  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', 3, true, true, true]);
+
+  const allMixed = spawnSync(process.execPath, [TOOL, allInst, path.join(T, 'all-mix'), '--all', 'Artwork\\'], { encoding: 'utf8' });
+  ok('CLI --all: 他引数との混在は終了コード 64 で何も書かない', [allMixed.status, fs.existsSync(path.join(T, 'all-mix'))], [64, false]);
+
+  const unresInst = path.join(T, 'unres.exe');
+  fs.writeFileSync(unresInst, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('bad') }]));
+  const unresRun = spawnSync(process.execPath, [TOOL, unresInst, path.join(T, 'all-unres'), '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 未解決の $0 は終了コード 1 で何も書かない', [unresRun.status, fs.existsSync(path.join(T, 'all-unres'))], [1, false]);
+
+  for (const [label, badEntry] of [
+    ['MANIFEST ルート衝突', { dir: '', name: 'MANIFEST.tsv', data: Buffer.from('x') }],
+    ['MANIFEST ネスト衝突', { dir: 'manifest.tsv', name: 'nested.bin', data: Buffer.from('x') }],
+    ['RESIDUALS ルート衝突', { dir: '', name: 'RESIDUALS.tsv', data: Buffer.from('x') }],
+    ['RESIDUALS ネスト衝突', { dir: 'residuals.tsv', name: 'nested.bin', data: Buffer.from('x') }],
+  ]) {
+    const colInst = path.join(T, `${label}.exe`);
+    const colOut = path.join(T, `out-${label}`);
+    fs.writeFileSync(colInst, nsisInstaller([badEntry]));
+    const colRun = spawnSync(process.execPath, [TOOL, colInst, colOut, '--all'], { encoding: 'utf8' });
+    ok(`CLI --all (${label}): 終了コード 1 で何も書かない`, [colRun.status, fs.existsSync(colOut)], [1, false]);
+  }
 } finally {
   fs.rmSync(T, { recursive: true, force: true });
 }
