@@ -107,7 +107,7 @@ void ss_vfs_note_quiet(int on);
 
 /* wintrust!WinVerifyTrust and the crypt32 calls behind the engine's signer-name check (decision 0117, PROVISIONAL; the notes are in ss_vfs.c).
  * The runtime vouches for a file only through a table of CLAIMS that the harness fills before the guest runs (harness/authenticode_claims.h, from
- * harness/seeds/authenticode-claims.tsv, written by tools/authenticode_check.py); a build whose harness registers nothing has an empty table and every
+ * harness/seeds/authenticode-claims.tsv; the tool that wrote that table, tools/authenticode_check.py, is not in this tree); a build whose harness registers nothing has an empty table and every
  * call stops by name, as before the decision. A claim is keyed by the guest's path of the file (compared without case). `established` is the
  * tool's result: the digest of the file and the signature value were found to match the embedded signer certificate. It is NOT a statement that the
  * certificate chain, revocation or time were verified (they were not). All strings and byte strings are copied. */
