@@ -6,7 +6,8 @@
 
 #include "ss_env.h"
 
-int ss_thread_wasm_stack_alloc(unsigned idx)
+/* weak: a plug-in build may give its own definition (thread_stub_maim.c, Issue #1806); the other plug-ins keep this stop */
+__attribute__((weak)) int ss_thread_wasm_stack_alloc(unsigned idx)
 {
     (void)idx;
     ss_stop("thread", "JSPI thread switching is not in the plugin worker");

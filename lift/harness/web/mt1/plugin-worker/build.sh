@@ -2,7 +2,8 @@
 # The plugin-worker wasm of one external VST3 (app/src/plugins/plugin-worker.ts; #1367, Project Crucible M4-C):
 # <output>/vst-ext.wasm, the module (<output>/<name>.vst3, rebased to ImageBase 0x2000000), <output>/seed.tsv, and <output>/build.key.
 # Zero emcc, zero fe-lift: builds directly with bare clang + wasm-ld + ss-wasmgen + wasm-opt + wasm-merge.
-# usage: bash lift/harness/web/mt1/plugin-worker/build.sh <ott|serum2|vital> <installer dir> <output dir>
+# usage: bash lift/harness/web/mt1/plugin-worker/build.sh <ott|serum2|vital|maim> <installer dir> <output dir>
+# maim (Issue #1806) reads Maim-1.1.1-Windows.exe in the installer dir (lift/out-app/external-extra/small).
 set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../../.." && pwd)
@@ -19,14 +20,16 @@ INITMEM=$((0x28000000))
 MAXMEM=$((0xF0000000))
 GLOBAL_BASE=268435456
 
+EXTRA_SRC=
 case ${1:-} in
     ott) SLUG=ott; NAME=ott ;;
     serum2) SLUG=serum-2; NAME=serum2 ;;
     vital) SLUG=vital; NAME=vital ;;
-    *) echo "usage: build.sh <ott|serum2|vital> <installer dir> <output dir>" >&2; exit 64 ;;
+    maim) SLUG=maim; NAME=maim; EXTRA_SRC=$HERE/thread_stub_maim.c ;;
+    *) echo "usage: build.sh <ott|serum2|vital|maim> <installer dir> <output dir>" >&2; exit 64 ;;
 esac
-INST=${2:?usage: build.sh <ott|serum2|vital> <installer dir> <output dir>}
-OUT=${3:?usage: build.sh <ott|serum2|vital> <installer dir> <output dir>}
+INST=${2:?usage: build.sh <ott|serum2|vital|maim> <installer dir> <output dir>}
+OUT=${3:?usage: build.sh <ott|serum2|vital|maim> <installer dir> <output dir>}
 RMNAME=$NAME.vst3
 WORK=$ROOT/.tmp-plugin-$NAME
 RTCACHE_ROOT=$ROOT/.tmp-plugin-rt-cache
@@ -39,7 +42,7 @@ stage() { echo "build: stage $1" >&2; }
 compute_key() {
     {
         sha256sum "$ROOT/ci/artifacts.lock" \
-            "$HERE/build.sh" "$HERE/main_vst_ext.c" "$HERE/thread_stub.c" "$HERE/vst_crt.c" "$HERE/vst_hybrid.c" \
+            "$HERE/build.sh" "$HERE/main_vst_ext.c" "$HERE/thread_stub.c" ${EXTRA_SRC:+"$EXTRA_SRC"} "$HERE/vst_crt.c" "$HERE/vst_hybrid.c" \
             "$VST/mkrows.sh" "$VST/mk_stubs.mjs" "$VST/mk_vst_tables.mjs" "$VST/imports-vst.txt" "$VST/ordinals-vst.txt" "$VST/win32-resp.txt" "$VST/vfs-seed-vst.tsv" "$VST/vst_hm.def" "$VST/vst_host.h" \
             "$VST3A"/vst_host3a.c "$VST3A"/vst_env3a.c "$VST3A"/vst3a_imp.c "$VST3A"/vst_stream3a.c "$VST3A"/vst_msg3a.c "$VST3A"/vst_exc3a.c "$VST3A/vst3a.h" "$VST3A/wraps.txt" \
             "$LIFT/harness/image.c" "$HYB1/hybrid_glue.c" \
@@ -122,13 +125,20 @@ RUST_RT_LIB="$ST_CARGO_DIR/wasm32-unknown-unknown/release/libss_rt_rust.a"
 INTERP_LIB="$ST_CARGO_DIR/interp/wasm32-unknown-unknown/release/libss_interp.a"
 
 stage check
-node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
-    || { cat "$WORK/check.json" "$WORK/check.err" >&2; fail check "the installers do not match ci/artifacts.lock"; }
-echo "build: check $(cat "$WORK/check.json")" >&2
+if [ "$NAME" = maim ]; then
+    # MAIM is one installer of ci/external-extra.tsv (group small): --inno checks it against ci/artifacts.lock, then takes out its VST3 row only (Issue #1806)
+    stage extract
+    node "$ROOT/tools/external-inputs/extract.mjs" --inno "$INST/Maim-1.1.1-Windows.exe" "$WORK/ext" > "$WORK/extract.txt" 2> "$WORK/extract.err" \
+        || { cat "$WORK/extract.err" >&2; fail extract "no VST3 binary for $NAME"; }
+else
+    node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
+        || { cat "$WORK/check.json" "$WORK/check.err" >&2; fail check "the installers do not match ci/artifacts.lock"; }
+    echo "build: check $(cat "$WORK/check.json")" >&2
 
-stage extract
-node "$ROOT/tools/external-inputs/extract.mjs" "$INST" "$WORK/ext" > "$WORK/extract.txt" 2> "$WORK/extract.err" \
-    || { cat "$WORK/extract.err" >&2; fail extract "no VST3 binary for $NAME"; }
+    stage extract
+    node "$ROOT/tools/external-inputs/extract.mjs" "$INST" "$WORK/ext" > "$WORK/extract.txt" 2> "$WORK/extract.err" \
+        || { cat "$WORK/extract.err" >&2; fail extract "no VST3 binary for $NAME"; }
+fi
 MOD=$(ls "$WORK/ext/$SLUG"/*.vst3 2> /dev/null | head -1)
 [ -n "$MOD" ] || fail extract "no $SLUG/*.vst3 in the extraction"
 echo "build: extract $(wc -c < "$MOD") bytes" >&2
@@ -213,7 +223,7 @@ RT_OBJS=()
     echo "$WORK/src/common-$NAME.c $WORK/h/common-$NAME.o gen"
     echo "$WORK/src/realmod-$NAME.c $WORK/h/realmod-$NAME.o gen"
     for f in "$VST3A"/vst_host3a.c "$VST3A"/vst_env3a.c "$VST3A"/vst3a_imp.c "$VST3A"/vst_stream3a.c "$VST3A"/vst_msg3a.c "$VST3A"/vst_exc3a.c \
-             "$HERE/main_vst_ext.c" "$HERE/thread_stub.c" "$HERE/vst_crt.c" "$HERE/vst_hybrid.c" "$WORK/rows/vst3a_stubs.c"; do
+             "$HERE/main_vst_ext.c" "$HERE/thread_stub.c" ${EXTRA_SRC:+"$EXTRA_SRC"} "$HERE/vst_crt.c" "$HERE/vst_hybrid.c" "$WORK/rows/vst3a_stubs.c"; do
         echo "$f $WORK/h/$(basename "$f" .c).o harness"
     done
 } > "$WORK/compile.list"

@@ -1301,8 +1301,10 @@ fn write_build_stats() -> Result<(), String> {
 /// The bundle. The external plugins' wasm is in it only when their installers are there (external_present).
 fn bundle() -> Result<(), String> {
     let external = external_present()?;
-    if external {
-        run_parallel(&plugin_steps())?;
+    let mut plugins = if external { plugin_steps() } else { Vec::new() };
+    plugins.extend(maim_step());
+    if !plugins.is_empty() {
+        run_parallel(&plugins)?;
     }
     run(&seed_step())?;
     let sha = sha256_hex(&format!("{OUT_APP_DIR}/web/engine.wasm"))?;
@@ -1389,16 +1391,28 @@ fn external_in(dir: &str, names: &[String]) -> Result<bool, String> {
 fn plugin_steps() -> Vec<Step> {
     ["ott", "serum2", "vital"]
         .iter()
-        .map(|name| {
-            Step::Run(vec![
-                "bash".into(),
-                format!("{HARNESS_DIR}/web/mt1/plugin-worker/build.sh"),
-                name.to_string(),
-                format!("{OUT_APP_DIR}/external"),
-                format!("{OUT_APP_DIR}/plugins/{name}"),
-            ])
-        })
+        .map(|name| plugin_step(name, &format!("{OUT_APP_DIR}/external")))
         .collect()
+}
+
+/// The wasm of one external plugin, built by build.sh from the installer of `installers` (the name is the one of build.sh).
+fn plugin_step(name: &str, installers: &str) -> Step {
+    Step::Run(vec![
+        "bash".into(),
+        format!("{HARNESS_DIR}/web/mt1/plugin-worker/build.sh"),
+        name.to_string(),
+        installers.to_string(),
+        format!("{OUT_APP_DIR}/plugins/{name}"),
+    ])
+}
+
+/// MAIM (Issue #1806): its installer is a row of ci/external-extra.tsv (group small), so it is read from lift/out-app/external-extra/small, not from
+/// lift/out-app/external. The bundle builds it only when that installer is there; build.sh checks it against ci/artifacts.lock.
+fn maim_step() -> Option<Step> {
+    let installer = format!("{OUT_APP_DIR}/external-extra/small/Maim-1.1.1-Windows.exe");
+    Path::new(&installer)
+        .is_file()
+        .then(|| plugin_step("maim", &format!("{OUT_APP_DIR}/external-extra/small")))
 }
 
 fn aws_step(args: &[&str]) -> Step {
@@ -1810,8 +1824,8 @@ mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
         external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
-        manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step, stage_lines, stale_r2_keys,
-        upload_steps, Step, EXTRA_GROUPS,
+        manifest_r2_allowlist, percent_decode, plan, plugin_step, plugins, prune_obj_cache, seed_step, stage_lines,
+        stale_r2_keys, upload_steps, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -1851,6 +1865,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// MAIM (Issue #1806): build.sh reads its installer from external-extra/small, and writes its output under the plugin's name.
+    #[test]
+    fn the_maim_step_reads_its_small_group_installer() {
+        let Step::Run(argv) = plugin_step("maim", "lift/out-app/external-extra/small") else {
+            panic!("the maim step runs build.sh");
+        };
+        assert_eq!(
+            argv[2..].join(" "),
+            "maim lift/out-app/external-extra/small lift/out-app/plugins/maim"
+        );
     }
 
     /// The engine plan for the two fixed dummy plugins (tests/plugins), so that the recorded text does not change when a plugin is added.
