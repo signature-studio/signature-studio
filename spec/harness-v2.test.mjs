@@ -15477,7 +15477,7 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
     'split child must NEVER split while In progress',
   );
 
-  // collectOpenIssues telemetry & Backlog Health Audit surface recent_failed and HIGH_CHURN
+  // collectOpenIssues telemetry & Backlog Health Audit surface windowed recent_failed_window and HIGH_CHURN with ZERO REST calls
   const mappedPages = collectOpenIssues('signature-studio/signature-studio', {
     fetchOpenIssuePages: () => [
       {
@@ -15510,30 +15510,22 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
       },
     ],
     fetchIssueComments: () => {
-      throw new Error('must not paginate REST comments when totalCount <= windowed nodes');
+      throw new Error('collectOpenIssues must NEVER invoke REST fetchIssueComments');
     },
   });
-  assert.equal(mappedPages[0].attemptFailedCount, 3);
+  assert.equal(mappedPages[0].recentFailedWindowCount, 3);
+  assert.equal(mappedPages[0].recentFailedWindowTruncated, false);
+  assert.equal(mappedPages[0].decomposedPrereqsTruncated, false);
   assert.deepEqual(detectBacklogAlerts(mappedPages[0], []), ['MULTI_PLUGIN_BATCH', 'HIGH_CHURN']);
   assert.deepEqual(detectBacklogAlerts(mappedPages[0], [1888]), ['MULTI_PLUGIN_BATCH']);
   const promptWithFailed = buildPmPrompt({ snapshot: { openIssues: mappedPages, closedIssues: [], openPrs: [] } });
-  assert.match(promptWithFailed, /recent_failed=3/);
+  assert.match(promptWithFailed, /\[recent_failed_window=3\]/);
+  assert.match(promptWithFailed, /comments\(last: 50\)/);
   assert.match(promptWithFailed, /stalled `NO_PR` non-split-child `In progress` monoliths/);
 
-  // >20-comment thread where 4 substantive failures predate the GraphQL last:20 window MUST paginate
-  // full comments via fetchIssueComments so attemptFailedCount / [recent_failed=N] never undercount,
-  // while a >20-comment thread with a bridge SENDBACK inside the last:20 window skips REST pagination cleanly.
-  const paginatedCalls = [];
-  const longHistoryFullComments = [
-    failCmt('agent', 'primary', 1),
-    failCmt('judge', 'primary', 2),
-    sendbackCmt,
-    failCmt('agent', 'primary', 3),
-    failCmt('judge', 'primary', 4),
-    failCmt('agent', 'slow', 5),
-    failCmt('diff-review', 'primary', 6),
-    ...Array.from({ length: 20 }, (_, i) => ({ user: workerUser, body: `${STATUS_IN_PROGRESS_MARKER} run ${i + 1}` })),
-  ];
+  // Wave 32b: collectOpenIssues MUST stay strictly GraphQL-only (0 REST fetchIssueComments calls even when
+  // totalCount > 50 with no in-window reset), labeling truncated telemetry honestly as recent_failed_window=N+
+  // while HIGH_CHURN still fires on commentsCount >= 15 and applyPlan verifies exact full history strictly on split targets.
   const longOpen = collectOpenIssues('signature-studio/signature-studio', {
     fetchOpenIssuePages: () => [
       {
@@ -15549,8 +15541,8 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
                   author: { login: 'pycabbage', __typename: 'User' },
                   issueType: { name: 'Task' },
                   comments: {
-                    totalCount: longHistoryFullComments.length,
-                    nodes: Array.from({ length: 20 }, (_, i) => ({
+                    totalCount: 80,
+                    nodes: Array.from({ length: 50 }, (_, i) => ({
                       author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' },
                       body: `${STATUS_IN_PROGRESS_MARKER} run ${i + 1}`,
                     })),
@@ -15566,10 +15558,27 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
                   author: { login: 'pycabbage', __typename: 'User' },
                   issueType: { name: 'Task' },
                   comments: {
-                    totalCount: 30,
+                    totalCount: 60,
                     nodes: [
                       { author: { login: 'oc-bridge-for-signature-studio', __typename: 'Bot' }, body: sendbackCmt.body },
                       { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'primary', 9).body },
+                    ],
+                  },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+                {
+                  number: 1645,
+                  title: monolithIssue.title,
+                  body: monolithIssue.body,
+                  createdAt: '2026-12-05T00:00:00Z',
+                  author: { login: 'pycabbage', __typename: 'User' },
+                  issueType: { name: 'Task' },
+                  comments: {
+                    totalCount: 75,
+                    nodes: [
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'primary', 10).body },
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('judge', 'primary', 11).body },
                     ],
                   },
                   blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
@@ -15581,16 +15590,24 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
         },
       },
     ],
-    fetchIssueComments: (_r, n) => {
-      paginatedCalls.push(n);
-      assert.equal(n, 1643);
-      return longHistoryFullComments;
+    fetchIssueComments: () => {
+      throw new Error('collectOpenIssues must NEVER invoke REST fetchIssueComments even on >50-comment issues');
     },
   });
-  assert.deepEqual(paginatedCalls, [1643], 'must paginate only >20-comment issue without window reset');
-  assert.equal(longOpen[0].attemptFailedCount, 4, 'must recover exact post-sendback failure count predating last:20 window');
-  assert.equal(longOpen[1].attemptFailedCount, 1, 'must preserve post-sendback count inside window without extra REST fetch');
-  assert.match(buildPmPrompt({ snapshot: { openIssues: longOpen, closedIssues: [], openPrs: [] } }), /recent_failed=4/);
+  assert.equal(longOpen[0].recentFailedWindowCount, 0);
+  assert.equal(longOpen[0].recentFailedWindowTruncated, true);
+  assert.equal(longOpen[0].decomposedPrereqsTruncated, true);
+  assert.deepEqual(detectBacklogAlerts(longOpen[0], []), ['MULTI_PLUGIN_BATCH', 'HIGH_CHURN']);
+  assert.equal(longOpen[1].recentFailedWindowCount, 1);
+  assert.equal(longOpen[1].recentFailedWindowTruncated, false, 'in-window bridge sendback reset makes windowed count exact');
+  assert.equal(longOpen[1].decomposedPrereqsTruncated, true, 'sendback reset does not un-truncate older pm-decomposed markers');
+  assert.equal(longOpen[2].recentFailedWindowCount, 2);
+  assert.equal(longOpen[2].recentFailedWindowTruncated, true);
+  assert.equal(longOpen[2].decomposedPrereqsTruncated, true);
+  const longPrompt = buildPmPrompt({ snapshot: { openIssues: longOpen, closedIssues: [], openPrs: [] } });
+  assert.match(longPrompt, /#1643[^\n]*\[recent_failed_window=0\+\]/);
+  assert.match(longPrompt, /#1644[^\n]*\[recent_failed_window=1\]/);
+  assert.match(longPrompt, /#1645[^\n]*\[recent_failed_window=2\+\]/);
 
   // applyPlan end-to-end: stalled NO_PR In progress monolith splits cleanly; open PR or split child or brand-new attempt 1 refuses; late PR aborts & compensates
   const mockProject = () => ({
@@ -15634,15 +15651,21 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
 
   let nextNum = 2100;
   const closedCalls = [];
-  const stalledComments = [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3)];
+  const splitCommentFetches = [];
+  const stalledComments = [
+    failCmt('agent', 'primary', 1),
+    failCmt('judge', 'primary', 2),
+    failCmt('agent', 'slow', 3),
+    ...Array.from({ length: 55 }, (_, i) => ({ user: workerUser, body: `${STATUS_IN_PROGRESS_MARKER} run ${i + 1}` })),
+  ];
   const okSplit = applyPlan('signature-studio/signature-studio', splitPlan, {
     repoRoot: repo,
     fetchProject: mockProject,
-    fetchOpenIssues: () => [monolithIssue],
+    fetchOpenIssues: () => [{ ...monolithIssue, commentsCount: stalledComments.length, recentFailedWindowCount: 0, recentFailedWindowTruncated: true }],
     fetchClosedIssues: () => [],
     fetchOpenPrs: () => [],
     fetchIssue: () => ({ ...monolithIssue, comments: 150 }),
-    fetchIssueComments: () => stalledComments,
+    fetchIssueComments: (_r, n) => { splitCommentFetches.push(n); return stalledComments; },
     fetchIssueBlockers: () => [],
     fetchIssueBlocking: () => [],
     fetchProjectItemStatus: () => 'In progress',
@@ -15653,7 +15676,8 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
     addProjectItem: (_p, nid) => `PVTI_${nid}`,
     setProjectField: () => {},
   });
-  assert.equal(okSplit.splits.length, 1, 'stalled NO_PR In progress monolith must split cleanly');
+  assert.equal(okSplit.splits.length, 1, 'stalled NO_PR In progress monolith must split cleanly via full-history REST verification even when failures predate last:50 window');
+  assert.ok(splitCommentFetches.length > 0 && splitCommentFetches.every((n) => n === 1642), 'applyPlan must verify full comments strictly on proposed split target #1642');
   assert.equal(okSplit.splits[0].created.length, 2);
   assert.equal(closedCalls.length, 1);
   assert.equal(closedCalls[0].n, 1642);
@@ -15713,7 +15737,7 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
   assert.equal(sendbackReject.splits.length, 0);
   assert.match(sendbackReject.skipped?.[0]?.reason ?? '', /failedAttempts=0\/3/);
 
-  // mapOpenIssueNode also resets attemptFailedCount on bridge SENDBACK_MARKER so collect-open does not leak stale churn
+  // mapOpenIssueNode also resets recentFailedWindowCount on bridge SENDBACK_MARKER so collect-open does not leak stale churn
   const resetMapped = mapOpenIssueNode({
     number: 1642,
     title: monolithIssue.title,
@@ -15733,7 +15757,8 @@ test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoli
     blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
     blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
   });
-  assert.equal(resetMapped.attemptFailedCount, 0);
+  assert.equal(resetMapped.recentFailedWindowCount, 0);
+  assert.equal(resetMapped.recentFailedWindowTruncated, false);
 
   // Late PR race on stalled In progress target MUST abort & compensate (pm-split-aborted) leaving target open
   let createdDuringRace = 0;

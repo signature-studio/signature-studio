@@ -184,7 +184,7 @@ query($owner: String!, $name: String!, $endCursor: String) {
         createdAt
         author { login __typename }
         issueType { name }
-        comments(last: 20) {
+        comments(last: 50) {
           totalCount
           nodes {
             author { login __typename }
@@ -1456,6 +1456,13 @@ const EXTERNAL_VST3_PLUGIN_RES = [/serum\s*2/i, /\bvital\b/i, /\bott\b/i, /fresh
 const SUBSTANTIVE_ATTEMPT_FAILED_RE =
   /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(agent|judge|export|diff-review)\s*-->/;
 
+function isSubstantiveFailureResetComment(comment) {
+  if (comment?.user?.type !== 'Bot') return false;
+  if (String(comment?.user?.login ?? '') !== BRIDGE_BOT_LOGIN) return false;
+  const body = String(comment?.body ?? '');
+  return body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER);
+}
+
 /**
  * Counts worker `attempt:failed` comments on substantive stages (`agent`, `judge`, `export`,
  * `diff-review`) after the latest bridge `SENDBACK_MARKER` or `UNBLOCKED_RETRY_MARKER` comment.
@@ -1468,12 +1475,12 @@ export function countSubstantiveAttemptFailures(comments = []) {
   let count = 0;
   for (const c of comments) {
     if (c?.user?.type !== 'Bot') continue;
-    const login = String(c?.user?.login ?? '');
-    const body = String(c?.body ?? '');
-    if (login === BRIDGE_BOT_LOGIN && (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER))) {
+    if (isSubstantiveFailureResetComment(c)) {
       count = 0;
       continue;
     }
+    const login = String(c?.user?.login ?? '');
+    const body = String(c?.body ?? '');
     if (login === WORKER_BOT_LOGIN && SUBSTANTIVE_ATTEMPT_FAILED_RE.test(body)) {
       count++;
     }
@@ -1520,7 +1527,7 @@ export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
   const alerts = [];
   const openBlockers = Array.isArray(issue?.openBlockers) ? issue.openBlockers : [];
   const commentsCount = Number(issue?.commentsCount ?? 0);
-  const attemptFailedCount = Number(issue?.attemptFailedCount ?? 0);
+  const recentFailedWindowCount = Number(issue?.recentFailedWindowCount ?? 0);
   const title = String(issue?.title ?? '');
   const body = String(issue?.body ?? '');
   const scopedBody = stripNonGoalsSections(body);
@@ -1541,7 +1548,7 @@ export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
     alerts.push('MULTI_PLUGIN_BATCH');
   }
   const hasOpenPr = Array.isArray(linkedPrs) && linkedPrs.length > 0;
-  if ((commentsCount >= 15 || attemptFailedCount >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS) && !hasOpenPr) {
+  if ((commentsCount >= 15 || recentFailedWindowCount >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS) && !hasOpenPr) {
     alerts.push('HIGH_CHURN');
   }
   return alerts;
@@ -2689,13 +2696,20 @@ function formatSnapshotSummaries(snapshot = {}) {
               : '';
         const commentsCount = Number(i.commentsCount ?? 0);
         const commentsTag = i.commentsCount !== undefined ? ` [comments=${commentsCount}]` : '';
-        const attemptFailedCount = Number(i.attemptFailedCount ?? 0);
-        const failedTag = attemptFailedCount > 0 ? ` [recent_failed=${attemptFailedCount}]` : '';
+        const recentFailedWindowCount = Number(i.recentFailedWindowCount ?? 0);
+        const failedSuffix = i.recentFailedWindowTruncated ? '+' : '';
+        const failedTag =
+          recentFailedWindowCount > 0 || i.recentFailedWindowTruncated
+            ? ` [recent_failed_window=${recentFailedWindowCount}${failedSuffix}]`
+            : '';
         const isEligibleForAudit = i.trustedAuthor === true && i.issueType === 'Task';
         const alerts = isEligibleForAudit ? detectBacklogAlerts(i, linkedPrs) : [];
         const alertTag = alerts.length > 0 ? ` [ALERTS: ${alerts.join(', ')}]` : '';
         if (alerts.length > 0) {
-          const fPart = attemptFailedCount > 0 ? `, recent_failed=${attemptFailedCount}` : '';
+          const fPart =
+            recentFailedWindowCount > 0 || i.recentFailedWindowTruncated
+              ? `, recent_failed_window=${recentFailedWindowCount}${failedSuffix}`
+              : '';
           const bPart = blockerNums.length > 0 ? `, blocked_by=[${blockerNums.map((n) => `#${n}`).join(', ')}]` : '';
           const dPart = blockingNums.length > 0 ? `, blocking=[${blockingNums.map((n) => `#${n}`).join(', ')}]` : '';
           const pPart = linkedPrs.length > 0 ? `, open_prs=[${linkedPrs.map((n) => `#${n}`).join(', ')}]` : '';
@@ -2899,7 +2913,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '### Autonomous Backlog Repair & Planning Priority (L-121)',
     'Execute repairs and filings in this strict priority order using `"action": "apply"` (or `"action": "noop"` when nothing needs repair or filing):',
     '1. **PRIORITY 1 — `unblocks` (Anti-Deadlock Repair)**: Audit EVERY `[STALE_BLOCKED]` or `[BLOCKED by ...]` trusted-author open `Task` issue in `## Backlog Health Audit (Action Required)` and `## Current Open Issues` against real `HEAD` source code. Proactively remove spurious or non-prerequisite `blocked_by` edges (such as legacy hot-file auto-blocks caused by Non-Goals mentions or unrelated monoliths blocking independent fixes). NEVER attempt to remove harness-created `pm-decomposed` prerequisite links (`<!-- harness-v2:pm-decomposed prereq=#P -->`). Removing the last open blocker automatically promotes `Backlog` -> `Ready`.',
-    '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, `blockedTruncated=true`, `blockingTruncated=true`, or live Status outside `Backlog`/`Ready`/unassigned EXCEPT genuinely stalled `NO_PR` non-split-child `In progress` monoliths with `>= 3` substantive failed attempts, and protecting split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
+    '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, `blockedTruncated=true`, `blockingTruncated=true`, or live Status outside `Backlog`/`Ready`/unassigned EXCEPT genuinely stalled `NO_PR` non-split-child `In progress` monoliths with `>= 3` substantive failed attempts — snapshot `recent_failed_window` reflects the GraphQL `comments(last: 50)` window with `+` when older comments predate the window without an in-window reset, while `pm-apply` verifies the exact full comment history strictly on proposed split targets — and protecting split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
     '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, or `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
     '4. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-5 external VST3 plugins, C-4 built-in plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. Return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}` when no backlog anomalies remain and all ready/unblocked roadmap tracks are already covered or verified done.',
     '5. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
@@ -3046,7 +3060,13 @@ export function mapOpenIssueNode(node) {
     body: String(c?.body ?? ''),
   }));
   const decomposedPrereqs = extractPmDecomposedPrereqs(normalizedComments);
-  const attemptFailedCount = countSubstantiveAttemptFailures(normalizedComments);
+  // Windowed telemetry from GraphQL comments(last: 50) (zero REST pagination in collect-open;
+  // applyPlan verifies exact full live comment history strictly on proposed split/unblock targets).
+  const recentFailedWindowCount = countSubstantiveAttemptFailures(normalizedComments);
+  const hasWindowReset = normalizedComments.some(isSubstantiveFailureResetComment);
+  const commentsWindowTruncated = commentsCount > normalizedComments.length;
+  const recentFailedWindowTruncated = commentsWindowTruncated && !hasWindowReset;
+  const decomposedPrereqsTruncated = commentsWindowTruncated;
   return {
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
@@ -3055,8 +3075,10 @@ export function mapOpenIssueNode(node) {
     trustedAuthor,
     issueType,
     commentsCount,
-    attemptFailedCount,
+    recentFailedWindowCount,
+    recentFailedWindowTruncated,
     decomposedPrereqs,
+    decomposedPrereqsTruncated,
     openBlockers,
     openBlocking,
     blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
@@ -3081,34 +3103,7 @@ export function collectOpenIssues(repo, deps = {}) {
     throw new Error(`invalid repo for collect-open: ${repo}`);
   }
   const fetchPages = deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }));
-  const fetchIssueComments =
-    deps.fetchIssueComments ?? ((r, num) => ghApiPaginate(`repos/${r}/issues/${num}/comments?per_page=100`));
-  const pages = fetchPages(owner, name);
-  const list = Array.isArray(pages) ? pages : pages ? [pages] : [];
-  const out = [];
-  for (const page of list) {
-    for (const node of page?.data?.repository?.issues?.nodes ?? []) {
-      if (!node) continue;
-      const item = mapOpenIssueNode(node);
-      const windowedNodes = Array.isArray(node?.comments?.nodes) ? node.comments.nodes : [];
-      const hasWindowReset = windowedNodes.some((c) => {
-        const author = normalizeGraphqlIssueAuthor(c?.author);
-        const body = String(c?.body ?? '');
-        return (
-          author?.type === 'Bot' &&
-          author.login === BRIDGE_BOT_LOGIN &&
-          (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER))
-        );
-      });
-      if (item.number > 0 && item.commentsCount > windowedNodes.length && !hasWindowReset) {
-        const fullComments = fetchIssueComments(repo, item.number) ?? [];
-        item.attemptFailedCount = countSubstantiveAttemptFailures(fullComments);
-        item.decomposedPrereqs = extractPmDecomposedPrereqs(fullComments);
-      }
-      out.push(item);
-    }
-  }
-  return out;
+  return mapOpenIssuePages(fetchPages(owner, name));
 }
 
 export function mapOpenPrNode(node) {
