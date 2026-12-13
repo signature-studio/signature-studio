@@ -1,6 +1,7 @@
 import { Script } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  NET_MAX_RESP_BYTES,
   WV2_BRIDGE_PATH,
   WV2_HOST_COOKIE,
   handleNetRelay,
@@ -135,6 +136,183 @@ describe('POST /_net WinINet HTTP relay', () => {
     expect(failRes.status).toBe(200);
     expect(failRes.headers.get('X-Net-Status')).toBe('0');
     expect(failRes.headers.get('X-Net-Error-Code')).toBe('-1');
+  });
+
+  const relayRequest = (payload: Record<string, unknown>): Request =>
+    new Request('https://app.example/_net', { method: 'POST', body: JSON.stringify(payload) });
+
+  it('refuses plaintext http and non-443 ports for allowlisted hosts without contacting upstream', async () => {
+    expect(validateUpstreamUrl('http://support.image-line.com/api')).toBeNull();
+    expect(validateUpstreamUrl('https://support.image-line.com:80/api')).toBeNull();
+    expect(validateUpstreamUrl('https://support.image-line.com:443/api')).not.toBeNull();
+
+    const fetcher = vi.fn(async () => new Response('ok'));
+    for (const url of ['http://support.image-line.com/api', 'https://support.image-line.com:80/api']) {
+      const res = await handleNetRelay(relayRequest({ method: 'GET', url }), fetcher);
+      expect(res.status, url).toBe(403);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('blocks HTTPS to HTTP downgrade and port 80 on a redirect hop', async () => {
+    for (const location of ['http://support.image-line.com/plain', 'https://support.image-line.com:80/plain']) {
+      const fetcher = vi.fn(async () => new Response(null, { status: 302, headers: { Location: location } }));
+      const res = await handleNetRelay(
+        relayRequest({ method: 'GET', url: 'https://support.image-line.com/secure' }),
+        fetcher,
+      );
+      expect(res.headers.get('X-Net-Status'), location).toBe('0');
+      expect(res.headers.get('X-Net-Error-Code'), location).toBe('-2');
+      expect(fetcher, location).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('strips Authorization and Cookie on a cross-origin redirect and keeps them on a same-origin redirect', async () => {
+    const credentials = { Authorization: 'Bearer tok123', Cookie: 'sid=abc' };
+    for (const [location, crossOrigin] of [
+      ['https://www.image-line.com/landing', true],
+      ['/same-origin-next', false],
+    ] as const) {
+      const sent: Headers[] = [];
+      const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(new Headers(init?.headers));
+        return sent.length === 1
+          ? new Response(null, { status: 302, headers: { Location: location } })
+          : new Response(new Uint8Array([7]), { status: 200 });
+      });
+      const res = await handleNetRelay(
+        relayRequest({ method: 'GET', url: 'https://support.image-line.com/redirect/me', headers: credentials }),
+        fetcher,
+      );
+      expect(res.headers.get('X-Net-Status'), location).toBe('200');
+      expect(sent[0]!.get('authorization')).toBe('Bearer tok123');
+      expect(sent[0]!.get('cookie')).toBe('sid=abc');
+      expect(sent[1]!.get('authorization'), location).toBe(crossOrigin ? null : 'Bearer tok123');
+      expect(sent[1]!.get('cookie'), location).toBe(crossOrigin ? null : 'sid=abc');
+    }
+  });
+
+  it('rejects a declared Content-Length over the cap and cancels the upstream body without reading it', async () => {
+    let cancelled = false;
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (++pulls > 4) return controller.close();
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetcher = vi.fn(
+      async () => new Response(body, { status: 200, headers: { 'Content-Length': String(NET_MAX_RESP_BYTES + 1) } }),
+    );
+    const res = await handleNetRelay(
+      relayRequest({ method: 'GET', url: 'https://support.image-line.com/big' }),
+      fetcher,
+    );
+    expect(res.headers.get('X-Net-Status')).toBe('0');
+    expect(res.headers.get('X-Net-Error-Code')).toBe('-1');
+    expect(cancelled).toBe(true);
+  });
+
+  it('cancels a streamed upstream response once it passes the cap instead of buffering it whole', async () => {
+    const chunk = new Uint8Array(8 * 1024 * 1024);
+    let pulls = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (++pulls > 16) return controller.close();
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetcher = vi.fn(async () => new Response(body, { status: 200 }));
+    const res = await handleNetRelay(
+      relayRequest({ method: 'GET', url: 'https://support.image-line.com/endless' }),
+      fetcher,
+    );
+    expect(res.headers.get('X-Net-Status')).toBe('0');
+    expect(res.headers.get('X-Net-Error-Code')).toBe('-1');
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(16);
+  });
+
+  it('relays a streamed response of exactly the cap', async () => {
+    const fetcher = vi.fn(async () => new Response(new Uint8Array(NET_MAX_RESP_BYTES), { status: 200 }));
+    const res = await handleNetRelay(
+      relayRequest({ method: 'GET', url: 'https://support.image-line.com/exact' }),
+      fetcher,
+    );
+    expect(res.headers.get('X-Net-Status')).toBe('200');
+    const decodedHdrs = JSON.parse(atob(res.headers.get('X-Net-Headers') ?? '')) as [string, string][];
+    expect(decodedHdrs).toContainEqual(['content-length', String(NET_MAX_RESP_BYTES)]);
+  });
+
+  it('stops reading an oversized request body at the cap and answers 413', async () => {
+    const chunk = new Uint8Array(4 * 1024 * 1024);
+    let pulls = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (++pulls > 10) return controller.close();
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const req = new Request('https://app.example/_net', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    const res = await handleNetRelay(req, vi.fn());
+    expect(res.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(10);
+  });
+
+  it('relays a multi-chunk upstream body in order with the matching Content-Length', async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2]));
+              controller.enqueue(new Uint8Array([3]));
+              controller.enqueue(new Uint8Array([4, 5, 6]));
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const res = await handleNetRelay(
+      relayRequest({ method: 'GET', url: 'https://support.image-line.com/chunks' }),
+      fetcher,
+    );
+    expect(res.headers.get('X-Net-Status')).toBe('200');
+    expect(res.headers.get('Content-Length')).toBe('6');
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6]));
+  });
+
+  it('decodes a request payload whose multibyte character is split across body chunks', async () => {
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ method: 'GET', url: 'https://support.image-line.com/utf', headers: { 'x-note': 'ü' } }),
+    );
+    const split = bytes.indexOf(0xc3) + 1;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, split));
+        controller.enqueue(bytes.slice(split));
+        controller.close();
+      },
+    });
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
+    const req = new Request('https://app.example/_net', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    const res = await handleNetRelay(req, fetcher);
+    expect(res.headers.get('X-Net-Status')).toBe('200');
+    const sentHeaders = (fetcher.mock.calls[0]![1] as RequestInit).headers as Headers;
+    expect(sentHeaders.get('x-note')).toBe('ü');
   });
 });
 

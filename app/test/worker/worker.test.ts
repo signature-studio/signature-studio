@@ -539,6 +539,12 @@ describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
     );
     expect(ssrf.status).toBe(403);
     expect((await rawGetPath(DEV, '/_wv2/169.254.169.254/latest')).status).toBe(403);
+    for (const url of [
+      'http://support.image-line.com/action/api/fl-cloud-state',
+      'https://support.image-line.com:80/action/api/fl-cloud-state',
+    ]) {
+      expect((await post(DEV, JSON.stringify({ method: 'GET', url }), {}, 'POST', '/_net')).status, url).toBe(403);
+    }
     const bridge = await rawGetPath(DEV, '/_wv2-bridge.js');
     expect(bridge.status).toBe(200);
     expect(bridge.headers['cross-origin-embedder-policy']).toBe('require-corp');
