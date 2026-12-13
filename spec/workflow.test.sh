@@ -308,7 +308,7 @@ ok "L-110 auto-merge-gate CHECK_* constants match workflow job names" "$(
 ok "pm-triage: event-driven issues/PR closed + non-halting decompose-request issue_comment only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, zero 24h cap query (L-117), read-only config + auth scrub" \
   "$(jq -r '[((.on | keys | sort) == ["issue_comment","issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since=") | not)] | all' "$PMJ")" true
 ok "pm-triage: suppresses double-firing on linked-issue PR merges, fetches 100-closed-issue dedupe window via collect-closed, uses action=apply has_actions, isolates noop/decompose concurrency, wires 1-shot validate retry, and restricts issue_comment strictly to worker decompose-request (L-115/L-117/L-121)" \
-  "$(jq -r '[((.concurrency.group // "") | contains("pm-triage-decompose-") and contains("pm-triage-singleton") and contains("pm-triage-noop-") and contains("<!-- harness-v2:decompose-request -->")), (.jobs["pm-plan"]["timeout-minutes"] >= 20), (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton" and .jobs["pm-apply"].concurrency["cancel-in-progress"] == false), ((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:decompose-request -->")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("collect-open") and contains("collect-closed") and contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains(".action == \"apply\"") and contains("build-retry-prompt") and contains("for _t in 1 2")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
+  "$(jq -r '[((.concurrency.group // "") | contains("pm-triage-decompose-") and contains("pm-triage-singleton") and contains("pm-triage-noop-") and contains("<!-- harness-v2:decompose-request -->")), (.concurrency["cancel-in-progress"] == false), (.jobs["pm-plan"]["timeout-minutes"] >= 20), (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton" and .jobs["pm-apply"].concurrency["cancel-in-progress"] == false), ((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:decompose-request -->")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("collect-open") and contains("collect-closed") and contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains(".action == \"apply\"") and contains("build-retry-prompt") and contains("for _t in 1 2")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
 ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + run-select-and-route.sh + report fallback + clean_merge + pr-review recheck/rerun + idempotent retries" "$(
   rsr="$top/tools/harness-v2/run-select-and-route.sh"
   jq_ok=$(jq -s -r '
@@ -1555,6 +1555,30 @@ ok "Wave 32 (L-126): open-pr fail-closed pre-commit & pre-push state==open guard
     grep -qF 'L-126' "$top/pm-work/AGENTS.md" &&
     ! grep -qF 'MAX_DECOMPOSE_PER_ISSUE=1' "$top/docs/HARNESS_V2.md" &&
     grep -qF 'Wave 32' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 32b (hotfix): GraphQL-only collectOpenIssues (comments(last: 50), zero REST pagination, honest recent_failed_window + decomposedPrereqsTruncated) & zero-silent-drop per-issue decompose concurrency" "$(
+  pm_lines=$(wc -l < "$WF/pm-triage.yml" | tr -d ' ')
+  pmjs="$top/tools/harness-v2/pm-triage.mjs"
+  collect_fn=$(node -e '
+    const fs = require("node:fs");
+    const src = fs.readFileSync(process.argv[1], "utf8");
+    const m = /export function collectOpenIssues\([\s\S]*?\n\}/.exec(src);
+    console.log(m ? m[0] : "");
+  ' "$pmjs")
+  pm_conc_ok=$(jq -r '[((.concurrency.group // "") | contains("pm-triage-decompose-") and contains("pm-triage-singleton") and contains("pm-triage-noop-")), (.concurrency["cancel-in-progress"] == false)] | all' "$PMJ")
+  if [ "$pm_lines" -le 160 ] && [ "$pm_conc_ok" = "true" ] &&
+    grep -qF 'comments(last: 50)' "$pmjs" &&
+    grep -qF 'recent_failed_window=' "$pmjs" &&
+    grep -qF 'decomposedPrereqsTruncated' "$pmjs" &&
+    [ -n "$collect_fn" ] &&
+    ! grep -qE 'fetchIssueComments|ghApiPaginate' <<<"$collect_fn" &&
+    grep -qF 'recentFailedWindowCount' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'recentFailedWindowCount' "$top/pm-work/AGENTS.md"; then
     echo true
   else
     echo false
