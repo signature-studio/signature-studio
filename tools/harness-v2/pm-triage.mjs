@@ -172,10 +172,10 @@ export function sanitizePromptLegacyTokens(text = '') {
   return out;
 }
 
-const Q_OPEN_ISSUES = `
+export const Q_OPEN_ISSUES = `
 query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    issues(states: OPEN, first: 100, after: $endCursor) {
+    issues(states: OPEN, first: 25, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
@@ -3017,26 +3017,200 @@ function ghApiPaginate(path) {
   return Array.isArray(pages) ? pages.flat() : [];
 }
 
-function ghGql(query, variables) {
-  const res = ghApi('POST', 'graphql', { query, variables });
-  if (res?.errors?.length) throw new Error(res.errors.map((e) => e.message).join('; '));
-  return res.data;
+export const GQL_RETRY_DELAYS_MS = [1500, 3000, 6000];
+export const GQL_MAX_ATTEMPTS = GQL_RETRY_DELAYS_MS.length + 1;
+
+const DETERMINISTIC_GQL_ERROR_TYPE_RE =
+  /^(?:FORBIDDEN|NOT_FOUND|UNPROCESSABLE|UNAUTHORIZED|BAD_USER_INPUT|VALIDATION_FAILED|PARSE_ERROR|INSUFFICIENT_SCOPES|RATE_LIMITED|RATE_LIMIT|MAX_NODE_LIMIT_EXCEEDED|RESOURCE_LIMITS_EXCEEDED)$/i;
+const DETERMINISTIC_GQL_ERROR_RE =
+  /\b(?:HTTP\s+4(?:0[013459]|1[03]|22|29)|400\s+Bad\s+Request|401\s+Unauthorized|403\s+Forbidden|404\s+Not\s+Found|422\s+Unprocessable(?:\s+Entity|\s+Content)?|429\s+Too\s+Many\s+Requests|FORBIDDEN|NOT_FOUND|UNPROCESSABLE|UNAUTHORIZED|INSUFFICIENT_SCOPES|BAD_USER_INPUT|VALIDATION_FAILED|PARSE_ERROR|RATE_LIMITED|RATE_LIMIT|MAX_NODE_LIMIT_EXCEEDED|RESOURCE_LIMITS_EXCEEDED|secondary\s+rate\s+limit|API\s+rate\s+limit|rate\s+limit(?:\s+exceeded)?|quota\s+exhaust\w*|abuse\s+detection|Parse\s+error\s+on|doesn't\s+exist\s+on\s+type|Type\s+mismatch\s+on\s+variable|Selections\s+can't\s+be\s+made|already\s+exists\s+in\s+this\s+project)\b|\bSyntax\s+Error\s*:|\bVariable\s+\$[^\s]+\s+(?:is\s+used|of\s+type)\b|"status"\s*:\s*"?4(?:0[013459]|1[03]|22|29)"?/i;
+const TRANSIENT_GQL_QUERY_EXEC_RE = /Something\s+went\s+wrong\s+while\s+executing\s+your\s+query/i;
+const TRANSIENT_GQL_ERROR_RE =
+  /\b(?:HTTP\s+50[234]|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout|Something\s+went\s+wrong\s+while\s+executing\s+your\s+query|unexpected\s+end\s+of\s+JSON\s+input|Unterminated\s+string\s+in\s+JSON|ECONNRESET|ETIMEDOUT|EAI_AGAIN|TLS\s+handshake\s+timeout|socket\s+hang\s+up|connection\s+reset|i\/o\s+timeout|unexpected\s+EOF|EOF)\b|"status"\s*:\s*"?50[234]"?/i;
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
 }
 
-function ghGqlPaginate(query, variables = {}) {
+function readErrStream(value) {
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  return typeof value === 'string' ? value : '';
+}
+
+function isDeterministicGraphqlErrorEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (typeof entry.type === 'string' && DETERMINISTIC_GQL_ERROR_TYPE_RE.test(entry.type.trim())) return true;
+  return DETERMINISTIC_GQL_ERROR_RE.test(String(entry.message ?? ''));
+}
+
+function areAllTransientGraphqlErrors(errors) {
+  if (!Array.isArray(errors) || errors.length === 0) return false;
+  return errors.every(
+    (e) =>
+      e &&
+      typeof e === 'object' &&
+      !isDeterministicGraphqlErrorEntry(e) &&
+      TRANSIENT_GQL_QUERY_EXEC_RE.test(String(e.message ?? '')),
+  );
+}
+
+function parseGraphqlStdoutErrors(stdoutText) {
+  const errors = [];
+  const messages = [];
+  if (!stdoutText) return { errors, errorText: '' };
+  let parsed;
+  try {
+    parsed = JSON.parse(stdoutText);
+  } catch {
+    return { errors, errorText: '' };
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.errors)) {
+      for (const e of item.errors) {
+        if (e && typeof e === 'object') {
+          errors.push(e);
+          if (e.type) messages.push(String(e.type));
+          if (e.message) messages.push(String(e.message));
+        }
+      }
+    } else if (!('data' in item)) {
+      if (item.status != null) messages.push(`"status":${JSON.stringify(item.status)}`);
+      if (typeof item.message === 'string' && item.message) messages.push(item.message);
+    }
+  }
+  return { errors, errorText: messages.join('\n') };
+}
+
+export function isTransientGqlError(err) {
+  if (!err) return false;
+  if (Array.isArray(err.graphqlErrors) && err.graphqlErrors.length > 0) {
+    return areAllTransientGraphqlErrors(err.graphqlErrors);
+  }
+  if (err instanceof SyntaxError || err?.name === 'SyntaxError') {
+    return !DETERMINISTIC_GQL_ERROR_RE.test(String(err?.message ?? ''));
+  }
+  const stderr = readErrStream(err.stderr).trim();
+  const rawMessage = typeof err.message === 'string' ? err.message.trim() : '';
+  const code = typeof err.code === 'string' ? err.code : typeof err.cause?.code === 'string' ? err.cause.code : '';
+  const stdoutInfo = parseGraphqlStdoutErrors(readErrStream(err.stdout).trim());
+  const messagePart = (stderr || stdoutInfo.errorText) && rawMessage.startsWith('Command failed:') ? '' : rawMessage;
+  if (stdoutInfo.errors.some(isDeterministicGraphqlErrorEntry)) return false;
+  const diagnosticText = [stderr, messagePart, code, stdoutInfo.errorText].filter(Boolean).join('\n');
+  if (DETERMINISTIC_GQL_ERROR_RE.test(diagnosticText)) return false;
+  if (stdoutInfo.errors.length > 0) {
+    return areAllTransientGraphqlErrors(stdoutInfo.errors);
+  }
+  return TRANSIENT_GQL_ERROR_RE.test(diagnosticText);
+}
+
+function summarizeGqlError(err) {
+  const stderr = readErrStream(err?.stderr).trim();
+  const raw = stderr || String(err?.message ?? err ?? 'unknown error').trim() || 'unknown error';
+  const compact = raw.replace(/\s+/g, ' ');
+  return compact.length > 400 ? `${compact.slice(0, 400)}...` : compact;
+}
+
+function buildGraphqlErrorsError(errors) {
+  const msg = errors
+    .map((e) => {
+      const type = typeof e?.type === 'string' && e.type.trim() ? e.type.trim() : '';
+      const text = typeof e?.message === 'string' && e.message.trim() ? e.message.trim() : String(e ?? 'GraphQL error');
+      return type && !text.includes(type) ? `${type}: ${text}` : text;
+    })
+    .join('; ');
+  return Object.assign(new Error(msg || 'GitHub GraphQL error'), { graphqlErrors: errors });
+}
+
+function runWithGqlRetry(
+  label,
+  fn,
+  {
+    sleepFn = sleepSync,
+    retryDelaysMs = GQL_RETRY_DELAYS_MS,
+    logFn = (msg) => process.stderr.write(`pm-triage: ${msg}\n`),
+  } = {},
+) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : GQL_RETRY_DELAYS_MS;
+  const maxAttempts = delays.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return fn(attempt);
+    } catch (err) {
+      if (!isTransientGqlError(err)) throw err;
+      const detail = summarizeGqlError(err);
+      if (attempt < delays.length) {
+        const delayMs = Math.max(0, Number(delays[attempt]) || 0);
+        logFn(`${label} transient failure (attempt ${attempt + 1}/${maxAttempts}): ${detail}; retrying in ${delayMs}ms`);
+        sleepFn(delayMs);
+        continue;
+      }
+      throw new Error(
+        `${label} failed after ${maxAttempts} attempt${maxAttempts === 1 ? '' : 's'} (transient error exhausted): ${detail}`,
+        { cause: err },
+      );
+    }
+  }
+  throw new Error(`${label} retry loop exhausted unexpectedly`);
+}
+
+export function ghGql(query, variables, opts = {}) {
+  const runGh = opts.runGh ?? gh;
+  const args = ['api', '-X', 'POST', 'graphql', '--input', '-'];
+  const payload = JSON.stringify({ query, variables });
+  return runWithGqlRetry(
+    'ghGql',
+    () => {
+      const out = runGh(args, payload);
+      if (typeof out !== 'string' || !out.trim()) {
+        throw new SyntaxError('Unexpected end of JSON input (empty GraphQL response)');
+      }
+      const res = JSON.parse(out);
+      if (res?.errors?.length) throw buildGraphqlErrorsError(res.errors);
+      if (!res || typeof res !== 'object' || Array.isArray(res) || !res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+        const statusPart = res?.status != null ? `HTTP ${res.status} ` : '';
+        const detail = typeof res?.message === 'string' && res.message.trim() ? res.message.trim() : 'response missing data';
+        throw new Error(`GitHub GraphQL error: ${statusPart}${detail}`);
+      }
+      return res.data;
+    },
+    opts,
+  );
+}
+
+export function ghGqlPaginate(query, variables = {}, opts = {}) {
+  const runGh = opts.runGh ?? gh;
   const args = ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`];
   for (const [k, v] of Object.entries(variables)) {
     if (v === undefined || v === null) continue;
     args.push('-F', `${k}=${v}`);
   }
-  const out = gh(args);
-  if (!out.trim()) return [];
-  const parsed = JSON.parse(out);
-  const pages = Array.isArray(parsed) ? parsed : [parsed];
-  for (const page of pages) {
-    if (page?.errors?.length) throw new Error(page.errors.map((e) => e.message).join('; '));
-  }
-  return pages;
+  return runWithGqlRetry(
+    'ghGqlPaginate',
+    () => {
+      const out = runGh(args);
+      if (typeof out !== 'string' || !out.trim()) {
+        throw new SyntaxError('Unexpected end of JSON input (empty GraphQL response)');
+      }
+      const parsed = JSON.parse(out);
+      const pages = Array.isArray(parsed) ? parsed : [parsed];
+      if (pages.length === 0) {
+        throw new SyntaxError('Unexpected end of JSON input (empty GraphQL page array)');
+      }
+      for (const page of pages) {
+        if (page?.errors?.length) throw buildGraphqlErrorsError(page.errors);
+        if (!page || typeof page !== 'object' || Array.isArray(page) || !page.data || typeof page.data !== 'object' || Array.isArray(page.data)) {
+          const statusPart = page?.status != null ? `HTTP ${page.status} ` : '';
+          const detail = typeof page?.message === 'string' && page.message.trim() ? page.message.trim() : 'page missing data';
+          throw new Error(`GitHub GraphQL error: ${statusPart}${detail}`);
+        }
+      }
+      return pages;
+    },
+    opts,
+  );
 }
 
 export function mapOpenIssueNode(node) {
@@ -3102,7 +3276,8 @@ export function collectOpenIssues(repo, deps = {}) {
   if (!owner || !name) {
     throw new Error(`invalid repo for collect-open: ${repo}`);
   }
-  const fetchPages = deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }));
+  const fetchPages =
+    deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }, deps.gqlOpts));
   return mapOpenIssuePages(fetchPages(owner, name));
 }
 
@@ -3132,7 +3307,8 @@ export function collectOpenPrs(repo, deps = {}) {
   if (!owner || !name) {
     throw new Error(`invalid repo for collect-open-prs: ${repo}`);
   }
-  const fetchPages = deps.fetchOpenPrPages ?? ((o, n) => ghGqlPaginate(Q_OPEN_PRS, { owner: o, name: n }));
+  const fetchPages =
+    deps.fetchOpenPrPages ?? ((o, n) => ghGqlPaginate(Q_OPEN_PRS, { owner: o, name: n }, deps.gqlOpts));
   return mapOpenPrPages(fetchPages(owner, name));
 }
 
@@ -3143,7 +3319,7 @@ export function collectClosedIssues(repo, deps = {}) {
   }
   const fetchClosed =
     deps.fetchClosedQuery ??
-    ((o, n) => ghGql(Q_CLOSED_ISSUES, { owner: o, name: n })?.repository?.issues?.nodes ?? []);
+    ((o, n) => ghGql(Q_CLOSED_ISSUES, { owner: o, name: n }, deps.gqlOpts)?.repository?.issues?.nodes ?? []);
   return (fetchClosed(owner, name) ?? []).slice(0, CLOSED_DEDUP_WINDOW).map((node) => ({
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
@@ -3236,11 +3412,6 @@ export function collectDecomposeTarget(repo, issueNum, eventPayload = null, deps
 }
 
 const COMPENSATE_CLOSE_MAX_ATTEMPTS = 3;
-
-function sleepSync(ms) {
-  if (ms <= 0) return;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
-}
 
 function isNotFoundError(err) {
   const status = Number(err?.status ?? err?.statusCode ?? 0);

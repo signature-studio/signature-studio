@@ -186,6 +186,8 @@ import {
 } from '../tools/harness-v2/dependabot-pr.mjs';
 import {
   CLOSED_DEDUP_WINDOW,
+  GQL_MAX_ATTEMPTS,
+  GQL_RETRY_DELAYS_MS,
   HIGH_TITLE_DUP_THRESHOLD,
   MAX_GITHUB_ISSUE_BODY_CHARS,
   MAX_INSTRUCTIONS_CHARS,
@@ -203,6 +205,7 @@ import {
   PM_SPLIT_CHILD_MARKER_PREFIX,
   PM_SPLIT_MARKER_PREFIX,
   PM_UNBLOCKED_MARKER_PREFIX,
+  Q_OPEN_ISSUES,
   SHARED_HOT_FILES,
   VALID_SIZES,
   addProjectItemIdempotent,
@@ -235,11 +238,14 @@ import {
   extractWaveOrdinals,
   formatDecomposeComments,
   formatRecentMainCommits,
+  ghGql,
+  ghGqlPaginate,
   hasActiveDecomposeRequest,
   hasDistinctTitleSubjects,
   inferHotFiles,
   isDecomposeRequestComment,
   isSupersededSplitMonolith,
+  isTransientGqlError,
   issueSimilarity,
   mapOpenIssueNode,
   mapOpenIssuePages,
@@ -16786,4 +16792,384 @@ test('Wave 33 (L-127): Stage 1 full-tree extraction, action cache keys, and gove
   const extractSh = fs.readFileSync(path.join(repo, 'tools/harness-v2/extract-resources.sh'), 'utf8');
   assert.match(extractSh, /tools\/installer-extract\.mjs\s+"\$RUNNER_TEMP\/i\.exe"\s+lift\/out-app\/host-extra\/resources\s+--all/);
   assert.doesNotMatch(extractSh, /ci\/resources-prefixes\.txt/);
+});
+
+test('Hotfix 32c: Q_OPEN_ISSUES uses first: 25 and ghGql/ghGqlPaginate retry transient gateway/truncation errors while failing closed on deterministic errors', () => {
+  // 1. Q_OPEN_ISSUES requests first: 25 (not first: 100) while preserving cursor pagination and comments(last: 50)
+  assert.match(Q_OPEN_ISSUES, /issues\s*\(\s*states:\s*OPEN\s*,\s*first:\s*25\s*,\s*after:\s*\$endCursor\s*\)/);
+  assert.doesNotMatch(Q_OPEN_ISSUES, /issues\s*\(\s*states:\s*OPEN\s*,\s*first:\s*100\b/);
+  assert.match(Q_OPEN_ISSUES, /comments\s*\(\s*last:\s*50\s*\)/);
+  assert.deepEqual(GQL_RETRY_DELAYS_MS, [1500, 3000, 6000]);
+  assert.equal(GQL_MAX_ATTEMPTS, 4);
+
+  // 2. Transient vs deterministic error classification
+  let truncatedObjSyntaxErr;
+  try {
+    JSON.parse('{"data":{"repository":');
+  } catch (e) {
+    truncatedObjSyntaxErr = e;
+  }
+  let truncatedStrSyntaxErr;
+  try {
+    JSON.parse('[{"data":{"body":"unterminated');
+  } catch (e) {
+    truncatedStrSyntaxErr = e;
+  }
+  const transientCases = [
+    { stderr: 'gh: HTTP 502\n' },
+    { stderr: 'gh: HTTP 503\n' },
+    { stderr: 'gh: HTTP 504\n' },
+    { stderr: 'gh: 502 Bad Gateway\n' },
+    { stderr: 'gh: 503 Service Unavailable\n' },
+    { stderr: 'gh: 504 Gateway Timeout\n' },
+    { stderr: 'gh: Something went wrong while executing your query. Please include 1234:5678\n' },
+    { stderr: 'unexpected end of JSON input\n' },
+    truncatedObjSyntaxErr,
+    truncatedStrSyntaxErr,
+    { code: 'ECONNRESET', message: 'read ECONNRESET' },
+    { code: 'ETIMEDOUT', message: 'spawnSync gh ETIMEDOUT' },
+    { cause: { code: 'EAI_AGAIN' }, message: 'lookup failed' },
+    { stderr: 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout\n' },
+    { stderr: 'socket hang up\n' },
+    { stderr: 'Post "https://api.github.com/graphql": EOF\n' },
+    { graphqlErrors: [{ message: 'Something went wrong while executing your query. Please include ABCD:1234' }] },
+  ];
+  for (const err of transientCases) {
+    assert.equal(isTransientGqlError(err), true, `expected transient for ${JSON.stringify(err?.stderr ?? err?.message ?? err)}`);
+  }
+
+  const deterministicCases = [
+    { graphqlErrors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] },
+    { graphqlErrors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] },
+    { graphqlErrors: [{ type: 'UNPROCESSABLE', message: 'Unprocessable entity' }] },
+    { graphqlErrors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] },
+    { graphqlErrors: [{ message: "Field 'bogus' doesn't exist on type 'Issue'" }] },
+    {
+      graphqlErrors: [
+        { message: 'Something went wrong while executing your query.' },
+        { type: 'FORBIDDEN', message: 'Resource not accessible' },
+      ],
+    },
+    { stderr: 'gh: HTTP 400\n' },
+    { stderr: 'gh: HTTP 401\n' },
+    { stderr: 'gh: HTTP 403\n' },
+    { stderr: 'gh: HTTP 404\n' },
+    { stderr: 'gh: HTTP 422\n' },
+    { stderr: 'gh: HTTP 429\n' },
+    { stderr: 'gh: You have exceeded a secondary rate limit. Please wait.\n' },
+    { stderr: 'gh: API rate limit already exceeded for user ID 1\n' },
+    { stderr: 'gh: quota exhausted for installation\n' },
+    { stderr: 'gh: Syntax Error: Expected Name, found <EOF>\n' },
+    { stderr: 'gh: Parse error on "issues" (EOF) at [1, 10]\n' },
+    { stderr: 'gh: Content already exists in this project\n' },
+    // Partial stdout data mentioning "HTTP 502" must NEVER mask a deterministic stderr/GraphQL error
+    {
+      stderr: 'gh: Resource not accessible (HTTP 403)\n',
+      stdout: JSON.stringify({
+        data: { repository: { issues: { nodes: [{ body: 'HTTP 502 ECONNRESET EOF' }] } } },
+        errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible' }],
+      }),
+    },
+    {
+      stderr: 'gh: Field error\n',
+      stdout: JSON.stringify({
+        data: { repository: { issues: { nodes: [{ body: 'HTTP 502' }] } } },
+        errors: [{ message: "Field 'foo' doesn't exist on type 'Issue'" }],
+      }),
+    },
+  ];
+  for (const err of deterministicCases) {
+    assert.equal(isTransientGqlError(err), false, `expected deterministic (no retry) for ${JSON.stringify(err?.stderr ?? err?.graphqlErrors ?? err)}`);
+  }
+
+  // 3. collectOpenIssues + ghGqlPaginate retries transient HTTP 502 -> truncated JSON -> "Something went wrong..." and succeeds on attempt 4
+  let paginateAttempts = 0;
+  const paginateSleeps = [];
+  const paginateLogs = [];
+  let capturedArgs = null;
+  const openIssues = collectOpenIssues('signature-studio/signature-studio', {
+    gqlOpts: {
+      sleepFn: (ms) => paginateSleeps.push(ms),
+      logFn: (msg) => paginateLogs.push(msg),
+      runGh: (args) => {
+        capturedArgs = args;
+        paginateAttempts++;
+        if (paginateAttempts === 1) {
+          throw Object.assign(new Error('Command failed: gh api graphql ...'), { stderr: 'gh: HTTP 502\n' });
+        }
+        if (paginateAttempts === 2) {
+          return '[{"data":{"repository":{"issues":{"nodes":[{"number":1';
+        }
+        if (paginateAttempts === 3) {
+          return JSON.stringify([
+            { errors: [{ message: 'Something went wrong while executing your query. Please include DEAD:BEEF' }] },
+          ]);
+        }
+        return JSON.stringify([
+          {
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: true, endCursor: 'c1' },
+                  nodes: [
+                    {
+                      number: 101,
+                      title: 'Issue 101',
+                      body: 'Body 101',
+                      createdAt: '2026-12-13T00:00:00Z',
+                      author: { login: 'pycabbage', __typename: 'User' },
+                      issueType: { name: 'Task' },
+                      comments: { totalCount: 0, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          {
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      number: 102,
+                      title: 'Issue 102',
+                      body: 'Body 102',
+                      createdAt: '2026-12-13T01:00:00Z',
+                      author: { login: 'pycabbage', __typename: 'User' },
+                      issueType: { name: 'Task' },
+                      comments: { totalCount: 0, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ]);
+      },
+    },
+  });
+  assert.equal(paginateAttempts, 4);
+  assert.deepEqual(paginateSleeps, [1500, 3000, 6000]);
+  assert.equal(paginateLogs.length, 3);
+  assert.ok(Array.isArray(capturedArgs));
+  const queryArg = capturedArgs.find((a) => String(a).startsWith('query='));
+  assert.match(queryArg, /issues\(states:\s*OPEN,\s*first:\s*25,\s*after:\s*\$endCursor\)/);
+  assert.deepEqual(
+    openIssues.map((i) => i.number),
+    [101, 102],
+  );
+
+  // 4. ghGqlPaginate retries Go gh CLI stderr "unexpected end of JSON input" and succeeds on attempt 2
+  let eofJsonAttempts = 0;
+  const eofJsonSleeps = [];
+  const eofPages = ghGqlPaginate(
+    Q_OPEN_ISSUES,
+    { owner: 'signature-studio', name: 'signature-studio' },
+    {
+      sleepFn: (ms) => eofJsonSleeps.push(ms),
+      logFn: () => {},
+      runGh: () => {
+        eofJsonAttempts++;
+        if (eofJsonAttempts === 1) {
+          throw Object.assign(new Error('Command failed'), { stderr: 'unexpected end of JSON input\n' });
+        }
+        return JSON.stringify([{ data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [] } } } }]);
+      },
+    },
+  );
+  assert.equal(eofJsonAttempts, 2);
+  assert.deepEqual(eofJsonSleeps, [1500]);
+  assert.equal(eofPages.length, 1);
+
+  // 5. ghGql retries transient 503 + empty truncated response and succeeds on attempt 3
+  let gqlAttempts = 0;
+  const gqlSleeps = [];
+  const gqlData = ghGql(
+    'query { viewer { login } }',
+    {},
+    {
+      sleepFn: (ms) => gqlSleeps.push(ms),
+      logFn: () => {},
+      runGh: () => {
+        gqlAttempts++;
+        if (gqlAttempts === 1) {
+          throw Object.assign(new Error('Command failed'), { stderr: 'gh: 503 Service Unavailable (HTTP 503)\n' });
+        }
+        if (gqlAttempts === 2) return '';
+        return JSON.stringify({ data: { viewer: { login: 'oc-pm' } } });
+      },
+    },
+  );
+  assert.equal(gqlAttempts, 3);
+  assert.deepEqual(gqlSleeps, [1500, 3000]);
+  assert.deepEqual(gqlData, { viewer: { login: 'oc-pm' } });
+
+  // 6. Deterministic GraphQL FORBIDDEN & HTTP 422 fail immediately on attempt 1 (0 retries, 0 sleeps)
+  let forbiddenAttempts = 0;
+  assert.throws(
+    () =>
+      ghGql(
+        'query { viewer { login } }',
+        {},
+        {
+          sleepFn: () => {
+            throw new Error('must not sleep on FORBIDDEN');
+          },
+          logFn: () => {},
+          runGh: () => {
+            forbiddenAttempts++;
+            return JSON.stringify({ errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
+          },
+        },
+      ),
+    /FORBIDDEN: Resource not accessible by integration/,
+  );
+  assert.equal(forbiddenAttempts, 1);
+
+  let http422Attempts = 0;
+  assert.throws(
+    () =>
+      ghGqlPaginate(
+        Q_OPEN_ISSUES,
+        { owner: 'signature-studio', name: 'signature-studio' },
+        {
+          sleepFn: () => {
+            throw new Error('must not sleep on HTTP 422');
+          },
+          logFn: () => {},
+          runGh: () => {
+            http422Attempts++;
+            throw Object.assign(new Error('Command failed'), { stderr: 'gh: Validation Failed (HTTP 422)\n' });
+          },
+        },
+      ),
+    /Command failed/,
+  );
+  assert.equal(http422Attempts, 1);
+
+  let rateLimitAttempts = 0;
+  assert.throws(
+    () =>
+      ghGql(
+        'query { viewer { login } }',
+        {},
+        {
+          sleepFn: () => {
+            throw new Error('must not sleep on secondary rate limit');
+          },
+          logFn: () => {},
+          runGh: () => {
+            rateLimitAttempts++;
+            throw Object.assign(new Error('Command failed'), {
+              stderr: 'gh: HTTP 403\n',
+              stdout: JSON.stringify({ message: 'You have exceeded a secondary rate limit' }),
+            });
+          },
+        },
+      ),
+  );
+  assert.equal(rateLimitAttempts, 1);
+
+  let nullDataAttempts = 0;
+  assert.throws(
+    () =>
+      ghGql(
+        'query { viewer { login } }',
+        {},
+        {
+          sleepFn: () => {
+            throw new Error('must not sleep on null data');
+          },
+          logFn: () => {},
+          runGh: () => {
+            nullDataAttempts++;
+            return JSON.stringify({ data: null });
+          },
+        },
+      ),
+    /response missing data/,
+  );
+  assert.equal(nullDataAttempts, 1);
+
+  // 7. addProjectItemIdempotent still resolves existing item immediately without retrying already-exists error
+  let alreadyInProjectAttempts = 0;
+  const existingItemId = addProjectItemIdempotent('PROJ_1', 'NODE_1', {
+    mutateAdd: (project, content) =>
+      ghGql(
+        'mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }',
+        { project, content },
+        {
+          sleepFn: () => {
+            throw new Error('must not sleep on already-in-project error');
+          },
+          logFn: () => {},
+          runGh: () => {
+            alreadyInProjectAttempts++;
+            return JSON.stringify({ errors: [{ message: 'Content already exists in this project' }] });
+          },
+        },
+      )?.addProjectV2ItemById?.item?.id,
+    queryProjectItems: () => [{ id: 'ITEM_EXISTING', project: { id: 'PROJ_1' } }],
+  });
+  assert.equal(alreadyInProjectAttempts, 1);
+  assert.equal(existingItemId, 'ITEM_EXISTING');
+
+  // 8. Exhausted transient retries fail closed with diagnostic message and cause
+  let exhaustedPaginateAttempts = 0;
+  const exhaustedPaginateSleeps = [];
+  assert.throws(
+    () =>
+      ghGqlPaginate(
+        Q_OPEN_ISSUES,
+        { owner: 'signature-studio', name: 'signature-studio' },
+        {
+          sleepFn: (ms) => exhaustedPaginateSleeps.push(ms),
+          logFn: () => {},
+          runGh: () => {
+            exhaustedPaginateAttempts++;
+            throw Object.assign(new Error('Command failed'), { stderr: 'gh: HTTP 502\n' });
+          },
+        },
+      ),
+    (err) => {
+      assert.match(err.message, /ghGqlPaginate failed after 4 attempts \(transient error exhausted\): gh: HTTP 502/);
+      assert.ok(err.cause instanceof Error);
+      return true;
+    },
+  );
+  assert.equal(exhaustedPaginateAttempts, 4);
+  assert.deepEqual(exhaustedPaginateSleeps, [1500, 3000, 6000]);
+
+  let exhaustedGqlAttempts = 0;
+  const exhaustedGqlSleeps = [];
+  assert.throws(
+    () =>
+      ghGql(
+        'query { viewer { login } }',
+        {},
+        {
+          sleepFn: (ms) => exhaustedGqlSleeps.push(ms),
+          logFn: () => {},
+          runGh: () => {
+            exhaustedGqlAttempts++;
+            throw Object.assign(new Error('Command failed'), {
+              stderr: 'Post "https://api.github.com/graphql": TLS handshake timeout\n',
+            });
+          },
+        },
+      ),
+    (err) => {
+      assert.match(err.message, /ghGql failed after 4 attempts \(transient error exhausted\): .*TLS handshake timeout/);
+      assert.ok(err.cause instanceof Error);
+      return true;
+    },
+  );
+  assert.equal(exhaustedGqlAttempts, 4);
+  assert.deepEqual(exhaustedGqlSleeps, [1500, 3000, 6000]);
 });
