@@ -8,6 +8,7 @@ import type { HostFileStats } from './hostfiles.ts';
 import type { LazyFileMeta, LazyShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
+import type { MidiPortInfo } from '../midi/bridge.ts';
 
 /** decision 0223: what the page hands the engine Worker for the desktop: the input ring (shared), the handshake block with the render Worker (desk-link.ts) and the port to the render Worker. The engine composes; it does not draw. */
 export interface DeskHandover {
@@ -105,6 +106,10 @@ export type ToWorker =
   | { cmd: 'exit-request' }
   /** #1406: the page's answer to a clipboard-probe request (whether the clipboard holds text; no content is read for it) */
   | { cmd: 'clipboard-probe-answer'; id: number; has: boolean }
+  /** Issue #1948: the page's MIDI ports (the whole list, each time it changes; the engine sees the connected ones) */
+  | { cmd: 'midi-ports'; ports: MidiPortInfo[] }
+  /** Issue #1948: an input message of a MIDI port (its bytes, and the page's time in ms) */
+  | { cmd: 'midi-in'; port: string; data: Uint8Array; at: number }
   | { cmd: 'ping'; id: number };
 
 /** C-2: the messages the page sends the render Worker (the canvas is drawn only here) */

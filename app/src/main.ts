@@ -110,6 +110,7 @@ import {
 } from './engine/lazy-file.ts';
 import type { LazyByteStart } from './engine/worker-lazy-bytes.ts';
 import { WebView2Face } from './ui/webview2-surface.ts';
+import { MidiBridge, requestMidiAccess } from './midi/bridge.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const manifestUrl = '/assets/manifest.json';
@@ -1322,6 +1323,12 @@ const client = new EngineClient({
   },
 });
 
+// Issue #1948: the page's MIDI ports and input messages go to the engine (the bridge starts after the engine's Worker exists, see boot)
+const midi = new MidiBridge({
+  ports: (ports) => client.midiPorts(ports),
+  input: (port, data, at) => client.midiInput(port, data, at),
+});
+
 const detachedDesktop = new DetachedDesktop(window, {
   enabled: inputEnabled,
   attach: (lid, id, canvas) => client.attachDetached(lid, id, canvas),
@@ -1605,6 +1612,7 @@ async function boot(): Promise<void> {
     if (apiTraceWanted) client.windowApiTrace(true); // #1347: on before the engine's first instruction, so the start-up's DPI answers are traced
     wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
     client.start();
+    void requestMidiAccess(navigator).then((access) => midi.start(access)); // Issue #1948: not awaited: a permission prompt must not hold the start
     installHzTracking();
   } catch (e) {
     releaseEngineResources(); // the start failed: nothing of the engine's runs on (no exit is told for a start that did not begin)

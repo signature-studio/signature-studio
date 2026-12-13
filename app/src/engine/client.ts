@@ -2,6 +2,7 @@
 import type { Manifest } from '../bundle/manifest.ts';
 import type { StoredPackLocation } from '../bundle/loader.ts';
 import { IN, type RawInput } from '../input/events.ts';
+import type { MidiPortInfo } from '../midi/bridge.ts';
 import { browserWorkerDiagHost, diagnoseWorkerStart, isPlainWorkerStartEvent } from './worker-diag.ts';
 import { parseRequest, type FileDlgAnswer, type FileDlgRequest } from './filedlg.ts';
 import type {
@@ -300,6 +301,16 @@ export class EngineClient {
       this.ringStats.viaMessage++;
     }
     this.worker?.postMessage({ cmd: 'input', seq, tPage, ev } satisfies ToWorker);
+  }
+
+  /** Issue #1948: the page's MIDI ports (the whole list) go to the engine Worker */
+  midiPorts(ports: MidiPortInfo[]): void {
+    this.worker?.postMessage({ cmd: 'midi-ports', ports } satisfies ToWorker);
+  }
+
+  /** Issue #1948: an input message of a MIDI port goes to the engine Worker */
+  midiInput(port: string, data: Uint8Array, at: number): void {
+    this.worker?.postMessage({ cmd: 'midi-in', port, data, at } satisfies ToWorker);
   }
 
   attachDetached(lid: number, id: number, el: HTMLCanvasElement): void {

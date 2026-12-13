@@ -7,6 +7,7 @@ import { hostPackOf, openStoredPack, type ByteSource } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
 import { parseDwmLatch } from './hz.ts';
 import { webView2Message } from './webview2-log.ts';
+import { MidiHost } from './midi-host.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
 import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
@@ -51,6 +52,7 @@ const LAZY_TIMEOUT_MS = 120000;
 /** Issue #1341: the engine's line for the read of a real module's image (harness/two/main_two.c): the file name and whether the guest asked for it */
 const IMAGE_READ = /^image-read: (.+) requested=([01]) /;
 let fruity: SigEngine | null = null;
+const midiHost = new MidiHost(); // Issue #1948: the page's MIDI ports and input messages
 let driver: IdleDriver | null = null;
 /** Issue #1383: the saved HKCU tree of the virtual registry (regstore.ts); null when the browser keeps none */
 let regState: RegState | null = null;
@@ -154,6 +156,12 @@ async function handle(m: ToWorker): Promise<void> {
     case 'clipboard-probe-answer':
       fruity?.answerClipProbe(m.id, m.has);
       break; // #1406: the engine waits for this answer (a question about the formats)
+    case 'midi-ports':
+      midiHost.setPorts(m.ports);
+      break; // #1948: the page's ports, kept for the engine (its WinMM side reads them: not wired yet)
+    case 'midi-in':
+      midiHost.push({ port: m.port, data: m.data, at: m.at });
+      break; // #1948: an input message, kept in order (bounded: midi-host.ts)
     case 'ping':
       post({ t: 'pong', id: m.id });
       break;
