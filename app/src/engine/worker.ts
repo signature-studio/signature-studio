@@ -25,14 +25,14 @@ import type {
   ToWorker,
 } from './protocol.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
-import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from './filedlg.ts';
+import { MAX_FILE_BYTES, type FileDlgAnswer, type FileDlgItem, type FileDlgRequest } from './filedlg.ts';
 import { osStateKey, osStateOf } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
 import { IN, SC, isPointerMove, sameMoveTarget, type DetachedRaw, type MouseRaw } from '../input/events.ts';
-import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
+import { openRegState, type RegState } from './regstore.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
 import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
@@ -180,7 +180,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
   regState = await openRegState(log);
   mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
-  recentList = recentListOf(regState.saved);
+  recentList = recentListOf(regState.registry);
   const host: EngineHost = {
     regSaved: () => regState?.saved ?? null,
     regSavedDone: () => regState?.releaseSaved(),
@@ -782,7 +782,7 @@ function onFileDlgAnswer(id: number, answer: FileDlgAnswer): void {
  * FL's own exit does not write the list here, so the page records the open; the records go to the journal as the engine's own changes do (regstore.ts). Nothing is kept when the journal is not. */
 function keepOpened(items: FileDlgItem[]): void {
   const item = items.find((i) => i.role === 'R');
-  if (!regState || !item || !item.file || item.file.size === 0 || item.file.size > REG_STATE_LIMIT) return;
+  if (!regState || !item || !item.file || item.file.size > MAX_FILE_BYTES) return;
   // Other guest dialogs (including license file import) also return R items.
   // An OPFS file is already stored; only projects belong in the guest's Recent list.
   if (!item.path.toLowerCase().endsWith('.flp')) return;
@@ -844,6 +844,7 @@ async function closeRegState(): Promise<void> {
   const s = regState;
   regState = null;
   if (!s) return;
+  s.releaseSaved();
   try {
     await s.flush();
   } finally {

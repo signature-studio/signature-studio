@@ -4,6 +4,7 @@
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
+import type { SavedRecords } from './regstore.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
@@ -135,7 +136,7 @@ export interface WasmRuntimeOptions {
   onSurfaceEvent?: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number) => void;
   inputPoll?: (ptr: number, max: number) => number;
   inputDone?: (ptr: number, n: number) => void;
-  regSaved?: () => Uint8Array | null;
+  regSaved?: () => SavedRecords | null;
   /** Issue #1816: called once the guest has its copy of the saved records (ss_js_reg_saved's second call) */
   regSavedCopied?: () => void;
   regPut?: (record: Uint8Array) => void;
@@ -1020,13 +1021,15 @@ export class WasmRuntime {
       ss_js_reg_saved: (buf: number, cap: number): number => {
         const d = this.opts.regSaved?.() ?? null;
         if (!d) return 0;
+        // The guest compares the two returned lengths; the callback may release the image.
+        const len = d.length;
         const p = buf >>> 0;
         const c = cap >>> 0;
-        if (p !== 0 && c >= d.length) {
-          this.views().u8.set(d, p);
+        if (p !== 0 && c >= len) {
+          d.copyTo(this.views().u8, p);
           this.opts.regSavedCopied?.();
         }
-        return d.length;
+        return len;
       },
       ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
         const ic = (flags & 1) !== 0;

@@ -3,7 +3,7 @@
 
 import { type AssetRef, type Manifest, type PackRef, formatErrors, validateManifest } from './manifest.ts';
 import { type PackFormat, parsePack } from './pack.ts';
-import { Sha256, toHex } from './sha256.ts';
+import { hashStoredBlob, Sha256, toHex } from './sha256.ts';
 
 export type LoadStage = 'manifest' | 'fetch' | 'decode' | 'verify' | 'compile' | 'pack';
 
@@ -101,6 +101,8 @@ export interface LoadOptions {
   store?: AssetCache | null;
   /** decision 0220: called per asset with what was measured (also when a stored copy failed verification and the network was used instead); called AGAIN for the same label when the background write of a stored copy ends (store 'stored' / 'failed', storeMs) */
   onTrace?: (t: AssetTrace) => void;
+  /** Issue #1910: hashes a stored copy in parts before it is used (null: it could not be read). The app passes a hasher that runs in a Worker, so a start-up hash of a pack never runs on the page thread; without one the copy is hashed on the calling thread. */
+  hashStored?: (file: StoredFile) => Promise<string | null>;
 }
 
 export interface LazyLoadOptions extends LoadOptions {
@@ -409,8 +411,8 @@ export async function loadPack(ref: PackRef, label: string, opts: LoadOptions = 
 
 // ---- decision 0220: the stored-copy and WebCrypto path --------------------------------------------------------------------------------------------------------------------------------------------
 // The only path. A browser without OPFS has no store (LoadOptions.store null); a browser without WebCrypto hashes in JS while the bytes arrive ('js-stream').
-//   1. a stored copy (OPFS) named by the manifest's SHA-256 is read whole, hashed with WebCrypto, and used if it matches (the wasm is compiled while it is hashed); a copy that does not match is discarded.
-//      A stored pack is not kept here (Issue #1816): the copy is read through once, in parts, to check that it can be read; its location is handed over and the engine Worker opens the file and reads only its index. The copy was verified when it was committed, so a hit does not hash it again.
+//   1. a stored copy (OPFS) named by the manifest's SHA-256 is used if it matches: a wasm module is read whole and validated by WebAssembly.compile (no hash); any other asset is hashed first (opts.hashStored, a Worker in the app) and read whole only when it matches. A copy that does not match is discarded.
+//      A stored pack is not kept here (Issue #1816): the copy is hashed in parts by opts.hashStored as it is read through once (Issue #1910; a copy that does not match is discarded); its location is handed over and the engine Worker opens the file and reads only its index.
 //   2. otherwise the network: one read loop hands each decoded chunk to (a) the WebAssembly.compileStreaming stream, (b) the one buffer, (c) the JS hash ('js-stream') and (d) the storage writer, and the asset
 //      is released to the caller only after the size and the SHA-256 matched. The stored copy is committed after that (a file that was not committed does not exist).
 const now = (): number => performance.now();
@@ -522,7 +524,7 @@ const failCode = (e: unknown): string => {
   return 'other';
 };
 
-/** a stored pack is not read into this page (Issue #1816): its location is handed over and the engine Worker opens the file and reads its index. The copy is read through once, in parts that are let go at once, so a copy that cannot be read is a miss here (discarded, then the network), as it is for the other assets */
+/** a stored pack is not read into this page (Issue #1816): its location is handed over and the engine Worker opens the file and reads its index. The copy is read through once, in parts that are let go at once, and its SHA-256 is checked against the manifest: a copy that cannot be read or whose bytes differ is a miss here (discarded, then the network), as it is for the other assets */
 async function fromStoredPack(
   file: StoredFile,
   ref: AssetRef,
@@ -536,21 +538,22 @@ async function fromStoredPack(
   opts.onProgress?.({ label, url, loaded: 0, total: ref.size, done: false, at: now() });
   const t1 = now();
   tr.headersMs = t1 - t0;
-  if (!(await readWhole(file))) return null;
-  tr.readMs = now() - t1;
+  const th = now();
+  const hex = await hashCopy(file, opts);
+  tr.hashMs = now() - th;
+  tr.hash = 'js-stream';
+  if (hex !== ref.sha256) return null;
+  tr.readMs = now() - t1 - tr.hashMs;
   opts.onProgress?.({ label, url, loaded: ref.size, total: ref.size, done: true, at: now() });
   return { location: { kind: 'stored', ...store.locate(ref), size: ref.size } };
 }
 
-/** reads every byte of the stored copy, a part at a time (the parts are not kept): true when all of them could be read */
-async function readWhole(file: StoredFile): Promise<boolean> {
+/** the SHA-256 of a stored copy, or null when the copy cannot be read or the hasher fails: both are a miss (discarded, then the network), never a failed load */
+async function hashCopy(file: StoredFile, opts: LoadOptions): Promise<string | null> {
   try {
-    const reader = file.stream().getReader();
-    let n = 0;
-    for (let r = await reader.read(); !r.done; r = await reader.read()) n += r.value.length;
-    return n === file.size;
+    return await (opts.hashStored ?? hashStoredBlob)(file);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -567,18 +570,24 @@ async function fromStore(
   opts.onProgress?.({ label, url, loaded: 0, total: ref.size, done: false, at: now() });
   const t1 = now();
   tr.headersMs = t1 - t0;
+  // A wasm module is validated by WebAssembly.compile below (no hash on a cache hit: 345 MB of re-hashing at start-up).
+  // Any other asset has no validator of its own: its SHA-256 must match the manifest before its bytes are read, so a copy of the same size with other bytes is discarded.
+  if (!wasm) {
+    const th = now();
+    const hex = await hashCopy(file, opts);
+    tr.hashMs = now() - th;
+    tr.hash = 'js-stream';
+    if (hex !== ref.sha256) return null;
+  }
+  const tRead = now();
   let buf: Uint8Array;
   try {
     buf = new Uint8Array(await file.arrayBuffer());
   } catch {
     return null;
   }
-  tr.readMs = now() - t1;
+  tr.readMs = now() - tRead;
   if (buf.length !== ref.size) return null;
-  // Content-addressed OPFS cache entry (<sha256>.<ext>) is only committed after full network SHA-256 verification:
-  // skip redundant 345 MB WebCrypto SHA-256 re-hashing on cache hits (size + content key verified; wasm is fully validated by WebAssembly.compile).
-  tr.hash = hasSubtle() ? 'subtle' : 'js-stream';
-  tr.hashMs = 0;
   let module: WebAssembly.Module | undefined;
   if (wasm) {
     try {

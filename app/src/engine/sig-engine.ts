@@ -22,6 +22,7 @@ import {
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
+import type { SavedRecords } from './regstore.ts';
 import { hasJspi, WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
@@ -52,7 +53,7 @@ export interface EngineHost {
   /** Issue #1578: a slice end of the engine inside a callback offers the desk's compose */
   deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
-  regSaved?(): Uint8Array | null;
+  regSaved?(): SavedRecords | null;
   /** Issue #1816: the saved records have been replayed (the guest has its copy, or the engine reached its first idle): the page lets them go */
   regSavedDone?(): void;
   regPut?(record: Uint8Array): void;

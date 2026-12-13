@@ -3,6 +3,9 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  type AssetCache,
+  type AssetTrace,
+  type AssetWriter,
   explainCompileError,
   fetchAsset,
   fetchManifest,
@@ -10,9 +13,11 @@ import {
   loadWasm,
   LoadError,
   type Progress,
+  type StoredFile,
 } from '../../src/bundle/loader.ts';
 import type { AssetRef } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
+import { hashStoredBlob } from '../../src/bundle/sha256.ts';
 import { MemorySource, readPackIndex } from '../../src/engine/hostfiles.ts';
 
 const sha = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
@@ -399,5 +404,197 @@ describe('explainCompileError', () => {
     expect(explainCompileError(new Error('CompileError: expected magic word'))).toBe(
       'WebAssembly.compileStreaming failed: Error: CompileError: expected magic word',
     );
+  });
+});
+
+/** a stored-copy store in memory, keyed by SHA-256; `discarded` lists the copies that were removed */
+class MemStore implements AssetCache {
+  readonly files = new Map<string, Uint8Array>();
+  readonly discarded: string[] = [];
+  async get(ref: AssetRef): Promise<StoredFile | null> {
+    const b = this.files.get(ref.sha256);
+    if (!b) return null;
+    return {
+      size: b.length,
+      arrayBuffer: async () => b.slice().buffer,
+      stream: () =>
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(b.slice());
+            c.close();
+          },
+        }),
+    };
+  }
+  locate(ref: AssetRef): { dir: readonly string[]; name: string } {
+    return { dir: ['memstore'], name: ref.sha256 };
+  }
+  async begin(ref: AssetRef): Promise<AssetWriter | null> {
+    const parts: Uint8Array[] = [];
+    return {
+      write: async (d) => {
+        parts.push(d.slice());
+      },
+      commit: async () => {
+        this.files.set(ref.sha256, new Uint8Array(Buffer.concat(parts)));
+      },
+      abort: async () => {},
+    };
+  }
+  async discard(ref: AssetRef): Promise<void> {
+    this.discarded.push(ref.sha256);
+    this.files.delete(ref.sha256);
+  }
+}
+
+describe('the stored copies are checked against the manifest (a copy of the same size with other bytes is discarded)', () => {
+  it('a stored asset that matches is used, and the network is not asked', async () => {
+    const store = new MemStore();
+    store.files.set(sha(big), new Uint8Array(big));
+    let fetches = 0;
+    const counting = ((input: RequestInfo | URL, init?: RequestInit) => {
+      fetches++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const traces: AssetTrace[] = [];
+    const out = await fetchAsset(ref('/d/big.bin', big), 'big', {
+      baseUrl: base,
+      store,
+      fetchImpl: counting,
+      onTrace: (t) => traces.push(t),
+    });
+    expect(Buffer.from(out).equals(big)).toBe(true);
+    expect(fetches).toBe(0);
+    expect(store.discarded).toEqual([]);
+    expect(traces.at(-1)).toMatchObject({ origin: 'storage-cache', store: 'hit' });
+  });
+
+  it('a stored asset of the same size with other bytes is discarded and fetched from the network again, then stored', async () => {
+    const store = new MemStore();
+    const bad = Buffer.from(big);
+    bad[12345] ^= 0xff;
+    store.files.set(sha(big), new Uint8Array(bad));
+    const traces: AssetTrace[] = [];
+    const out = await fetchAsset(ref('/d/big.bin', big), 'big', {
+      baseUrl: base,
+      store,
+      onTrace: (t) => traces.push(t),
+    });
+    expect(Buffer.from(out).equals(big)).toBe(true);
+    expect(store.discarded).toEqual([sha(big)]);
+    expect(traces[0]).toMatchObject({ origin: 'network', fail: 'verify' });
+    await vi.waitFor(() => expect(store.files.get(sha(big))).toBeDefined());
+    expect(Buffer.from(store.files.get(sha(big))!).equals(big)).toBe(true);
+  });
+
+  it('a stored pack of the same size with other bytes is discarded and loaded from the network', async () => {
+    const store = new MemStore();
+    const bad = Buffer.from(pack);
+    bad[bad.length - 1] ^= 0x01;
+    store.files.set(sha(pack), new Uint8Array(bad));
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', {
+      baseUrl: base,
+      store,
+    });
+    if (p.location.kind !== 'memory') throw new Error('expected the bytes of the pack from the network');
+    expect(Buffer.from(p.location.bytes).equals(pack)).toBe(true);
+    expect(store.discarded).toEqual([sha(pack)]);
+    expect(await p.stored).toMatchObject({ kind: 'stored' });
+    expect(Buffer.from(store.files.get(sha(pack))!).equals(pack)).toBe(true);
+  });
+
+  it('a stored pack that matches is handed over as its stored copy, and the network is not asked', async () => {
+    const store = new MemStore();
+    store.files.set(sha(pack), new Uint8Array(pack));
+    let fetches = 0;
+    const counting = ((input: RequestInfo | URL, init?: RequestInit) => {
+      fetches++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', {
+      baseUrl: base,
+      store,
+      fetchImpl: counting,
+    });
+    expect(p.location).toMatchObject({ kind: 'stored', size: pack.length });
+    expect(fetches).toBe(0);
+    expect(store.discarded).toEqual([]);
+  });
+
+  it('the stored pack is hashed by the hasher the caller passes (the app: a Worker), and its result decides', async () => {
+    const store = new MemStore();
+    store.files.set(sha(pack), new Uint8Array(pack));
+    const hashed: string[] = [];
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', {
+      baseUrl: base,
+      store,
+      hashStored: async (file) => {
+        const hex = await hashStoredBlob(file);
+        hashed.push(hex ?? 'unreadable');
+        return hex;
+      },
+    });
+    expect(hashed).toEqual([sha(pack)]);
+    expect(p.location).toMatchObject({ kind: 'stored', size: pack.length });
+    expect(store.discarded).toEqual([]);
+  });
+
+  it('a stored pack that the caller hasher reports as other bytes is discarded and loaded from the network', async () => {
+    const store = new MemStore();
+    store.files.set(sha(pack), new Uint8Array(pack));
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', {
+      baseUrl: base,
+      store,
+      hashStored: async () => 'e'.repeat(64),
+    });
+    if (p.location.kind !== 'memory') throw new Error('expected the bytes of the pack from the network');
+    expect(Buffer.from(p.location.bytes).equals(pack)).toBe(true);
+    expect(store.discarded).toEqual([sha(pack)]);
+  });
+
+  it('a stored pack whose caller hasher fails is a miss: discarded and loaded from the network, the load does not fail', async () => {
+    const store = new MemStore();
+    store.files.set(sha(pack), new Uint8Array(pack));
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', {
+      baseUrl: base,
+      store,
+      hashStored: async () => {
+        throw new Error('the lazy cache hash worker stopped');
+      },
+    });
+    if (p.location.kind !== 'memory') throw new Error('expected the bytes of the pack from the network');
+    expect(Buffer.from(p.location.bytes).equals(pack)).toBe(true);
+    expect(store.discarded).toEqual([sha(pack)]);
+  });
+
+  it('a stored asset whose caller hasher fails is a miss: discarded and fetched from the network', async () => {
+    const store = new MemStore();
+    store.files.set(sha(big), new Uint8Array(big));
+    const out = await fetchAsset(ref('/d/big.bin', big), 'big', {
+      baseUrl: base,
+      store,
+      hashStored: async () => {
+        throw new Error('the lazy cache hash worker stopped');
+      },
+    });
+    expect(Buffer.from(out).equals(big)).toBe(true);
+    expect(store.discarded).toEqual([sha(big)]);
+  });
+
+  it('a stored asset that is not a wasm module is hashed by the caller hasher before its bytes are read', async () => {
+    const store = new MemStore();
+    store.files.set(sha(big), new Uint8Array(big));
+    const hashedSizes: number[] = [];
+    const out = await fetchAsset(ref('/d/big.bin', big), 'big', {
+      baseUrl: base,
+      store,
+      hashStored: async (file) => {
+        hashedSizes.push(file.size);
+        return hashStoredBlob(file);
+      },
+    });
+    expect(Buffer.from(out).equals(big)).toBe(true);
+    expect(hashedSizes).toEqual([big.length]);
+    expect(store.discarded).toEqual([]);
   });
 });
