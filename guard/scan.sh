@@ -33,7 +33,11 @@ if [ "${1:-}" = --redact ]; then
   [ "$#" -gt 0 ] || { echo "scan: --redact には PATH が要る" >&2; exit 2; }
 fi
 if [ "$#" -gt 0 ]; then files=("$@")
-else mapfile -t files < <(git diff --name-only --diff-filter=AM "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }; fi
+else
+  diff_out=$(git diff --name-only --diff-filter=AM "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }
+  files=()
+  if [ -n "$diff_out" ]; then mapfile -t files <<<"$diff_out"; fi
+fi
 n=0
 rep() { printf '%s\t%s\n' "$1" "$2"; n=$((n+1)); }
 # cfhex の検査に渡す行。ci/artifacts.lock の 4 列目(ETag)および L-032 で追跡する app/wrangler.jsonc の account_id 値だけを伏せる(行番号は変えない)。他の行・ファイルは従来どおり検査する

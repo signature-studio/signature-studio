@@ -9,7 +9,15 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
+import {
+  BRIDGE_BOT_LOGIN,
+  REGRESSION_INDEX_FILE,
+  REVIEW_BOT_LOGIN,
+  TRUSTED_OPERATOR_LOGINS,
+  WORKER_BOT_LOGIN,
+  isLockedGatingTarget,
+  isNewRegressionScenarioPath,
+} from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
 import {
@@ -1181,8 +1189,6 @@ export function validateReferencedRepoPaths(
   return { ok: true, invalidPaths: [], existingPaths };
 }
 
-const WORKER_FORBIDDEN_PATH_RE =
-  /^(?:guard(?:\/|$)|spec\/(?:guard\.test\.sh|workflow\.test\.sh|harness-v2\.test\.mjs)$|tools\/harness-v2(?:\/|$)|tools\/place-plugin-dlls\.mjs$|\.github\/(?:workflows|actions)(?:\/|$))/i;
 const WORKER_EDIT_HEADING_RE =
   /^#{1,6}\s+(?:作ること|変更(?:対象|ファイル|箇所|内容|点)|修正(?:対象|ファイル|箇所|内容)|実装(?:内容|要件|方針|対象|手順)?|作業(?:内容|手順)?|対象(?:ファイル)?|編集(?:対象|ファイル)|Concrete\s+File\s+Pointers\b|Files?\s+to\s+(?:edit|modify|change|update)\b|Changes?\b|Implementation\b|Scope\b)/i;
 const WORKER_BACKGROUND_HEADING_RE =
@@ -1195,7 +1201,8 @@ const WORKER_JP_EDIT_TAIL_RE =
   /(?:追加|追記|修正|変更|更新|書き換え|編集|削除|除去|拡張|広げる|緩和|導入|実装|揃え|直し|直す|足す)/;
 const WORKER_JP_READONLY_VERB_RE =
   /(?:参照|確認|実行|起動|使う|使用|利用|通す|保つ|読む|読込|検査|復元|配置|照合)/;
-const WORKER_EN_EDIT_PREFIX_RE = /\b(?:edit|modify|update|change|patch|rewrite|extend|fix)\s+(?:the\s+)?[`"']?$/i;
+const WORKER_EN_EDIT_PREFIX_RE =
+  /\b(?:create|add|edit|modify|update|change|patch|rewrite|extend|fix|delete|remove|write)\s+(?:(?:a|an|new|the)\s+)*[`"']?$/i;
 const WORKER_EN_ADD_TO_PREFIX_RE = /\b(?:add|append|insert|wire)\b[^.\n]{0,60}\b(?:to|in|into)\s+[`"']?$/i;
 const WORKER_RUN_GUARD_CMD_RE =
   /`?(?:bash\s+guard\/(?:scan|flags|judge|deploy-lint)\.sh|node\s+tools\/place-plugin-dlls\.mjs)`?/gi;
@@ -1241,17 +1248,27 @@ function lineTargetsWorkerForbiddenEdit(line, rawPath) {
   return false;
 }
 
-export function validateWorkerAllowedTargetPaths(candidate = {}) {
+export function validateWorkerAllowedTargetPaths(candidate = {}, { repoRoot = DEFAULT_REPO_ROOT } = {}) {
   const title = String(candidate?.title ?? '').trim();
   const body = String(candidate?.body ?? '').trim();
+  const scoped = stripNonGoalsSections(body);
   const forbiddenTargets = new Set();
+  const hasNewRegressionTarget = [
+    ...extractRawReferencedPaths(title),
+    ...extractRawReferencedPaths(scoped),
+  ].some((p) => isNewRegressionScenarioPath(p) && !existsSync(resolve(repoRoot, p)));
+  const isForbiddenWorkerTarget = (p) => {
+    if (!isLockedGatingTarget(p)) return false;
+    if (isNewRegressionScenarioPath(p) && !existsSync(resolve(repoRoot, p))) return false;
+    if (String(p ?? '').trim().toLowerCase() === REGRESSION_INDEX_FILE && hasNewRegressionTarget) return false;
+    return true;
+  };
 
-  const titlePaths = extractRawReferencedPaths(title).filter((p) => WORKER_FORBIDDEN_PATH_RE.test(p));
+  const titlePaths = extractRawReferencedPaths(title).filter((p) => isForbiddenWorkerTarget(p));
   if (titlePaths.length > 0 && !WORKER_NON_MODIFY_LINE_RE.test(title)) {
     for (const p of titlePaths) forbiddenTargets.add(p);
   }
 
-  const scoped = stripNonGoalsSections(body);
   const lines = scoped.replace(/\r/g, '').split('\n');
   let inAccept = false;
   let sectionKind = 'default';
@@ -1273,10 +1290,10 @@ export function validateWorkerAllowedTargetPaths(candidate = {}) {
     }
     if (WORKER_NON_MODIFY_LINE_RE.test(line)) continue;
     const withoutRunCmd = line.replace(WORKER_RUN_GUARD_CMD_RE, '');
-    const lineForbidden = extractRawReferencedPaths(withoutRunCmd).filter((p) => WORKER_FORBIDDEN_PATH_RE.test(p));
+    const lineForbidden = extractRawReferencedPaths(withoutRunCmd).filter((p) => isForbiddenWorkerTarget(p));
     if (lineForbidden.length === 0) continue;
     const leadMatch = WORKER_LIST_ITEM_PATH_LEAD_RE.exec(line);
-    if (sectionKind === 'edit' && leadMatch && WORKER_FORBIDDEN_PATH_RE.test(leadMatch[1])) {
+    if (sectionKind === 'edit' && leadMatch && isForbiddenWorkerTarget(leadMatch[1])) {
       forbiddenTargets.add(leadMatch[1]);
       continue;
     }
@@ -1294,7 +1311,7 @@ export function validateWorkerAllowedTargetPaths(candidate = {}) {
     return {
       ok: false,
       forbiddenPaths: list,
-      reason: `task instructs worker to modify worker-forbidden harness/CI path(s) (${list.join(', ')}); guard/judge.sh and agent-v2.yml hard-reject worker PRs touching guard/, spec/{guard,workflow}.test.sh, spec/harness-v2.test.mjs, tools/harness-v2/, tools/place-plugin-dlls.mjs, or .github/{workflows,actions}/ (return noop if the fix requires a harness PR)`,
+      reason: `task instructs worker to modify worker-forbidden gating/harness/CI path(s) (${list.join(', ')}); guard/judge.sh, diff-review.mjs, and agent-v2.yml hard-reject worker PRs touching isLockedGatingTarget paths (guard/, harness specs, tools/harness-v2/, tools/place-plugin-dlls.mjs, tools/select-targets.mjs, tools/plugin-run/{run,flp}.mjs, tools/e2e/{run,judge*,coverage,lib,test,scenarios/smoke}, existing scenarios/regression/, tools/perf-gate/, tools/boot-check/, tools/smoke/, tools/ab/gates.mjs, or .github/{workflows,actions}/; return noop if the fix requires a harness PR)`,
     };
   }
   return { ok: true, forbiddenPaths: [] };
@@ -2428,7 +2445,7 @@ export function validatePmPlan(
       if (!pathCheck.ok) {
         return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${pathCheck.reason}` };
       }
-      const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate);
+      const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate, { repoRoot });
       if (!forbiddenPathCheck.ok) {
         return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${forbiddenPathCheck.reason}` };
       }
@@ -2552,7 +2569,7 @@ export function validatePmPlan(
     if (!pathCheck.ok) {
       return { ok: false, error: `issue "${title}" rejected: ${pathCheck.reason}` };
     }
-    const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate);
+    const forbiddenPathCheck = validateWorkerAllowedTargetPaths(candidate, { repoRoot });
     if (!forbiddenPathCheck.ok) {
       return { ok: false, error: `issue "${title}" rejected: ${forbiddenPathCheck.reason}` };
     }

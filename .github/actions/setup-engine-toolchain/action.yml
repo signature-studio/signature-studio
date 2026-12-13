@@ -1,5 +1,5 @@
 name: Setup Engine Rust & Bare WASI-LLVM Toolchain
-description: Restores rust-ss-build-v3 (read-only; saved on merge_group/main via save-engine-caches) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
+description: Restores rust-ss-build-v3 and wasm-tc caches, pins origin/main lock & placer digests before PR prebuild gates, verifies staged installer SHA-256 inline, runs secret-free extraction, and places builtin plugin DLLs from pinned origin/main.
 inputs:
   r2-key-id:
     description: R2 cache access key ID
@@ -34,16 +34,83 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: ${{ runner.temp }}/wasm-tc
-        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh', '.github/actions/setup-engine-toolchain/action.yml') }}
     - if: steps.wasm-tc.outputs.cache-hit != 'true'
       uses: emscripten-core/setup-emsdk@v16
       with:
         version: 7.0.0
+    - id: trusted
+      name: Pin trusted origin/main SHA & lock digests before PR build steps
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+          git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
+          sha=$(git rev-parse --verify origin/main^{commit})
+        else
+          sha=$(git rev-parse --verify HEAD^{commit})
+        fi
+        lock_sha=$(GIT_NO_REPLACE_OBJECTS=1 git show "$sha:ci/artifacts.lock" | sha256sum | awk '{print $1}')
+        ext_sha=$(GIT_NO_REPLACE_OBJECTS=1 git show "$sha:ci/external-installers.txt" | sha256sum | awk '{print $1}')
+        place_sha=$(GIT_NO_REPLACE_OBJECTS=1 git show "$sha:tools/place-plugin-dlls.mjs" | sha256sum | awk '{print $1}')
+        printf 'sha=%s\nlock_sha=%s\next_sha=%s\nplace_sha=%s\n' "$sha" "$lock_sha" "$ext_sha" "$place_sha" >> "$GITHUB_OUTPUT"
     - shell: bash
       env:
         RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
       run: |
         [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
-        test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+        test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" && test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
         echo "HIT_RUST=${RUST_CACHE_HIT:-}" >> "$GITHUB_ENV"
         bash tools/harness-v2/run-engine-pre.sh
+    - name: Verify staged installer SHA-256 against pinned origin/main lock & run secret-free PR extraction
+      if: env.HIT_HOST != 'true' || env.HIT_RES != 'true' || env.HIT_PLUGINS != 'true' || env.HIT_EXT != 'true'
+      shell: bash
+      run: |
+        va="$RUNNER_TEMP/verified-assets"
+        ref="${{ steps.trusted.outputs.sha }}"
+        exp_lock="${{ steps.trusted.outputs.lock_sha }}"
+        exp_ext="${{ steps.trusted.outputs.ext_sha }}"
+        [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_lock" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_ext" =~ ^[0-9a-f]{64}$ ]] || { echo "setup-engine-toolchain: invalid pinned trusted ref" >&2; exit 1; }
+        tm="$RUNNER_TEMP/trusted-main-extract"
+        trap 'rm -rf "$va"; git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
+        GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"
+        [ "$(sha256sum "$tm/ci/artifacts.lock" | awk '{print $1}')" = "$exp_lock" ] || { echo "setup-engine-toolchain: trusted artifacts.lock digest mismatch" >&2; exit 1; }
+        [ "$(sha256sum "$tm/ci/external-installers.txt" | awk '{print $1}')" = "$exp_ext" ] || { echo "setup-engine-toolchain: trusted external-installers.txt digest mismatch" >&2; exit 1; }
+        vf() {
+          local k=$1 f=$2 r sz sh _ ls cs
+          [ -f "$f" ] && [ ! -L "$f" ] || return 1
+          r=$(awk -F'\t' -v k="$k" '{sub(/\r$/,"")} !/^#/&&NF>=4&&$1==k{print $2"\t"$3"\t"$4;exit}' "$tm/ci/artifacts.lock")
+          [ -n "$r" ] || return 1
+          IFS=$'\t' read -r sz sh _ <<<"$r"
+          [[ "$sz" =~ ^[1-9][0-9]*$ ]] && [[ "$sh" =~ ^[0-9a-f]{64}$ ]] || return 1
+          ls=$(stat -c %s "$f")
+          cs=$(sha256sum "$f" | awk '{print $1}')
+          [ "$ls" = "$sz" ] && [ "$cs" = "$sh" ]
+        }
+        fk=installers/flstudio_win64_26.1.7.5653.exe
+        if [ "${HIT_HOST:-false}" != "true" ] || [ "${HIT_RES:-false}" != "true" ] || [ "${HIT_PLUGINS:-false}" != "true" ]; then
+          vf "$fk" "$va/host-installer.exe" || { echo "setup-engine-toolchain: failed inline lock verify $fk" >&2; exit 1; }
+        fi
+        if [ "${HIT_EXT:-false}" != "true" ] || [ "${HIT_HOST:-false}" != "true" ]; then
+          while IFS= read -r k; do
+            k=${k%$'\r'}
+            [ -n "$k" ] || continue
+            case "$k" in \#*) continue ;; esac
+            [[ "$k" == installers/* && "$k" != *".."* && "$k" != */ ]] || { echo "setup-engine-toolchain: invalid key $k" >&2; exit 1; }
+            vf "$k" "$va/external/${k##*/}" || { echo "setup-engine-toolchain: failed inline lock verify $k" >&2; exit 1; }
+          done < "$tm/ci/external-installers.txt"
+        fi
+        # run-engine-assets.sh is C-03 locked and hashed into all 5 asset cache keys (host/extra-resources/plugin-builtin/external/demo), so any PR edit isolates its own cache key; origin/main does not yet support --extract-only pre-merge, so switching this call to "$tm" is a 1-line post-merge follow-up.
+        LOCK_FILE="$tm/ci/artifacts.lock" EXT_LIST="$tm/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" VERIFIED_EXT_DIR="$va/external" SRC="s3://signature-studio-artifacts/$fk" bash tools/harness-v2/run-engine-assets.sh --extract-only "${HIT_HOST:-false}" "${HIT_RES:-false}" "${HIT_EXT:-false}" 0 "${HIT_PLUGINS:-false}"
+    - name: Place builtin plugin DLLs & data from host-extra/plugins
+      shell: bash
+      run: |
+        ref="${{ steps.trusted.outputs.sha }}"
+        exp_place="${{ steps.trusted.outputs.place_sha }}"
+        [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_place" =~ ^[0-9a-f]{64}$ ]] || { echo "setup-engine-toolchain: invalid pinned trusted ref" >&2; exit 1; }
+        tm="$RUNNER_TEMP/trusted-main-place"
+        trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
+        GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"
+        [ "$(sha256sum "$tm/tools/place-plugin-dlls.mjs" | awk '{print $1}')" = "$exp_place" ] || { echo "setup-engine-toolchain: trusted place-plugin-dlls.mjs digest mismatch" >&2; exit 1; }
+        test -d lift/out-app/host-extra/plugins && node "$tm/tools/place-plugin-dlls.mjs" --root "$PWD" --strict

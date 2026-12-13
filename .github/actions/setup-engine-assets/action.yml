@@ -18,7 +18,7 @@ runs:
   steps:
     - id: lock-keys
       shell: bash
-      run: bash tools/harness-v2/run-engine-assets.sh --keys >> "$GITHUB_OUTPUT"
+      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; git worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - id: host-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -26,7 +26,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
+        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'tools/harness-v2/run-engine-assets.sh') }}
     - id: resources-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -34,7 +34,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources
-        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'app/scripts/lib/*.mjs') }}
+        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
     - id: plugins-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -42,7 +42,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/plugins
-        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
+        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
     - id: ext-cache
       uses: runs-on/cache@v5.0.7
       env:
@@ -50,24 +50,22 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external
-        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs', 'tools/harness-v2/run-engine-assets.sh') }}
     - uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'app/scripts/lib/*.mjs') }}
-    - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
+    - name: Fetch locked installers from R2
+      if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
       run: |
-        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }; SRC=s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 0 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
-    - name: Place builtin plugin DLLs & data from host-extra/plugins
-      shell: bash
-      run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict
+        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }; case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-fetch"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; git worktree add --detach "$tm" "$ref"; vf(){ local k=$1 f=$2 r sz sh _ ls cs; [ -f "$f" ] && [ ! -L "$f" ] || return 1; r=$(awk -F'\t' -v k="$k" '{sub(/\r$/,"")} !/^#/&&NF>=4&&$1==k{print $2"\t"$3"\t"$4;exit}' "$tm/ci/artifacts.lock"); [ -n "$r" ] || return 1; IFS=$'\t' read -r sz sh _ <<<"$r"; [[ "$sz" =~ ^[1-9][0-9]*$ ]] && [[ "$sh" =~ ^[0-9a-f]{64}$ ]] || return 1; ls=$(stat -c %s "$f"); cs=$(sha256sum "$f"|awk '{print $1}'); [ "$ls" = "$sz" ] && [ "$cs" = "$sh" ]; }; va="$RUNNER_TEMP/verified-assets"; rm -rf "$va"; mkdir -p "$va/external"; H="${{ steps.host-cache.outputs.cache-hit }}"; R="${{ steps.resources-cache.outputs.cache-hit }}"; P="${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"; E="${{ steps.ext-cache.outputs.cache-hit }}"; fk=installers/flstudio_win64_26.1.7.5653.exe; if [ "$H" != true ] || [ "$R" != true ] || [ "$P" != true ]; then aws s3 cp "s3://signature-studio-artifacts/$fk" "$va/host-installer.exe" && vf "$fk" "$va/host-installer.exe" || { rm -f "$va/host-installer.exe"; echo "setup-engine-assets: failed lock verify $fk" >&2; exit 1; }; fi; if [ "$E" != true ] || [ "$H" != true ]; then mkdir -p lift/out-app/external; while IFS= read -r k; do k=${k%$'\r'}; [ -n "$k" ] || continue; case "$k" in \#*) continue ;; esac; [[ "$k" == installers/* && "$k" != *".."* && "$k" != */ ]] || exit 1; d="$va/external/${k##*/}"; e="lift/out-app/external/${k##*/}"; if [ -f "$e" ] && vf "$k" "$e"; then [ "$e" -ef "$d" ] || cp -f "$e" "$d"; else aws s3 cp "s3://signature-studio-artifacts/$k" "$d" && vf "$k" "$d" || { rm -f "$d"; echo "setup-engine-assets: failed lock verify $k" >&2; exit 1; }; [ "$d" -ef "$e" ] || cp -f "$d" "$e"; fi; done < "$tm/ci/external-installers.txt"; fi
     - id: b2d-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -117,4 +115,4 @@ runs:
         key: br-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
         restore-keys: br-cache-v2-
     - shell: bash
-      run: printf 'HIT_B2D=%s\nHIT_OBJ=%s\nHIT_HYB=%s\nHIT_VST=%s\nHIT_BR=%s\n' "${{ steps.b2d-cache.outputs.cache-hit }}" "${{ steps.obj-cache.outputs.cache-hit }}" "${{ steps.hyb-cache.outputs.cache-hit }}" "${{ steps.vst-cache.outputs.cache-hit }}" "${{ steps.br-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
+      run: printf 'HIT_B2D=%s\nHIT_OBJ=%s\nHIT_HYB=%s\nHIT_VST=%s\nHIT_BR=%s\nHIT_HOST=%s\nHIT_RES=%s\nHIT_PLUGINS=%s\nHIT_EXT=%s\n' "${{ steps.b2d-cache.outputs.cache-hit }}" "${{ steps.obj-cache.outputs.cache-hit }}" "${{ steps.hyb-cache.outputs.cache-hit }}" "${{ steps.vst-cache.outputs.cache-hit }}" "${{ steps.br-cache.outputs.cache-hit }}" "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}" "${{ steps.ext-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"

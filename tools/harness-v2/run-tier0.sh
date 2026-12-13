@@ -83,6 +83,7 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
 fi
 
 BASE="HEAD~1"
+ENG_BASE=""
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   BASE="origin/${GITHUB_BASE_REF:?GITHUB_BASE_REF required}"
   if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
@@ -90,37 +91,46 @@ if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   fi
 elif [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
   BASE=$(jq -er '.merge_group.base_sha' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH required}")
+  mg_ref=$(jq -r '.merge_group.base_ref // ""' "$GITHUB_EVENT_PATH")
+  mg_branch=${mg_ref#refs/heads/}
+  if [ -n "$mg_branch" ] && git rev-parse --verify "origin/${mg_branch}^{commit}" >/dev/null 2>&1; then
+    ENG_BASE="origin/$mg_branch"
+  elif git rev-parse --verify "origin/main^{commit}" >/dev/null 2>&1; then
+    ENG_BASE="origin/main"
+  else
+    echo "run-tier0: cannot resolve origin/${mg_branch:-main} on merge_group (fail-closed per #510)" >&2
+    exit 1
+  fi
 elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
   before=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
   if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${before}^{commit}" >/dev/null 2>&1; then
     BASE="$before"
   fi
 fi
-eng_diff=$(git diff --name-only "$BASE"...HEAD -- lift/ ci/ inputs/ app/scripts/ app/src/bundle/ 'tools/installer-*.mjs' tools/external-inputs/ tools/plugin-layout/ .github/workflows/engine-build.yml .github/actions/ 'tools/harness-v2/run-engine-*.sh' 'tools/harness-v2/extract-*.sh')
+# On merge_group, eng_diff compares against ENG_BASE (live origin/<base_ref>) so an app-only PR stacked behind an unmerged
+# engine PR still detects engine changes (#510), while app_diff compares against BASE (merge_group.base_sha).
+ENG_BASE=${ENG_BASE:-$BASE}
+eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- lift/ ci/ inputs/ app/scripts/ app/src/bundle/ 'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ .github/workflows/engine-build.yml .github/actions/ 'tools/harness-v2/run-engine-*.sh' 'tools/harness-v2/extract-*.sh')
 app_diff=$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
-{
-  echo "engine_changed=$eng"
-  echo "app_or_harness_changed=$app"
-  echo "sha=${GITHUB_SHA:?GITHUB_SHA required}"
-} >> "$GITHUB_OUTPUT"
+sha=${GITHUB_SHA:?GITHUB_SHA required}
 
 if [ "$app" = "true" ]; then
-  npm ci --prefix app
-  npm run fmt:check --prefix app
-  npm run lint --prefix app
-  npm run build --prefix app
-  npm test --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run fmt:check --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run lint --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run build --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm test --prefix app
 fi
 
-bash guard/scan.sh
-bash guard/flags.sh "$BASE" HEAD
-bash spec/guard.test.sh
-npm ci --prefix pm-work/project-bridge
-npm run check --prefix pm-work/project-bridge
-bash spec/workflow.test.sh
-node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash guard/scan.sh
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash guard/flags.sh "$BASE" HEAD
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash spec/guard.test.sh
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix pm-work/project-bridge
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run check --prefix pm-work/project-bridge
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash spec/workflow.test.sh
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
 
 # diff-review.mjs runs per-commit on pull_request only (skipped on merge_group and push).
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
@@ -129,5 +139,16 @@ if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   else
     jq -r '"\(.pull_request.title // "")\n\n\(.pull_request.body // "")"' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/pr-spec.md"
   fi
-  node tools/harness-v2/diff-review.mjs --base "$BASE" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node tools/harness-v2/diff-review.mjs --base "$BASE" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
+fi
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  {
+    echo "engine_changed=$eng"
+    echo "app_or_harness_changed=$app"
+    echo "sha=$sha"
+  } >> "$GITHUB_OUTPUT"
+elif [ "${CI:-}" = "true" ]; then
+  echo "run-tier0: GITHUB_OUTPUT is unset in CI" >&2
+  exit 1
 fi

@@ -177,17 +177,17 @@ jobs:
           r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
           r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
       - if: steps.bundle-hit.outputs.cache-hit != 'true'
-        uses: $/.github/actions/setup-engine-toolchain
-        with:
-          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-      - if: steps.bundle-hit.outputs.cache-hit != 'true'
         uses: $/.github/actions/setup-engine-assets
         with:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
           r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
+      - if: steps.bundle-hit.outputs.cache-hit != 'true'
+        uses: $/.github/actions/setup-engine-toolchain
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
       - id: fn
         env:
           BUNDLE_HIT: ${{ steps.bundle-hit.outputs.cache-hit }}
@@ -210,7 +210,7 @@ jobs:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   e2e-tier1:
-    name: Tier-1 E2E (${{ matrix.name }})
+    name: Tier-1 E2E (${{ contains(matrix.args, 'smoke') && 'smoke' || 'regression' }}-${{ contains(matrix.args, 'dpr1') && 'dpr1' || 'dpr2' }})
     needs:
       - resolve-dependabot
       - build-engine
@@ -221,15 +221,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: smoke-dpr1
-            args: "--scenarios smoke --displays 4k-dpr1"
-          - name: smoke-dpr2
-            args: "--scenarios smoke --displays 4k-dpr2"
-          - name: regression-dpr1
-            args: "--scenarios regression --displays 4k-dpr1"
-          - name: regression-dpr2
-            args: "--scenarios regression --displays 4k-dpr2"
+        args:
+          - "--scenarios smoke --displays 4k-dpr1"
+          - "--scenarios smoke --displays 4k-dpr2"
+          - "--scenarios regression --displays 4k-dpr1"
+          - "--scenarios regression --displays 4k-dpr2"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -241,7 +237,7 @@ jobs:
           e2e-args: ${{ matrix.args }}
           bundle-key: ${{ needs.verify-dependabot-engine.result == 'success' && format('dependabot-bundle-{0}-{1}', needs.resolve-dependabot.outputs.head_sha || github.sha, github.run_id) || needs.build-engine.outputs.engine_key }}
           app-dist-artifact: app-dist-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
-          artifact-name: e2e-tier1-${{ matrix.name }}-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
+          artifact-name: e2e-tier1-${{ contains(matrix.args, 'smoke') && 'smoke' || 'regression' }}-${{ contains(matrix.args, 'dpr1') && 'dpr1' || 'dpr2' }}-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   perf-gate:
@@ -292,6 +288,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/deploy-worker
         with:
@@ -312,6 +310,8 @@ jobs:
     concurrency: deploy-production
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/deploy-worker
         with:

@@ -16,12 +16,15 @@ main() {
   local base=${1:?usage: guard/judge.sh BASE TASKFILE [ACCEPT_LOG]}
   local task=${2:?usage: guard/judge.sh BASE TASKFILE [ACCEPT_LOG]}
   local accept_log=${3:-}
-  local here root cwd_real git_common git_cfg pre_head gating_patch cmd accept_out accept_rc s out
-  local -a changed_amd files
+  local here root cwd_real git_common git_cfg pre_head gating_mb gating_patch cmd accept_out accept_rc s out
+  local -a changed_amd files gating_files
   here=$(cd "$(dirname "$0")" && pwd)
   root=$(cd "$here/.." && pwd)
   cwd_real=$(pwd -P)
-  unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+  local safe_node_opts=""
+  if [[ "${NODE_OPTIONS:-}" =~ ^--max-old-space-size=[0-9]+$ ]]; then safe_node_opts="$NODE_OPTIONS"; fi
+  unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+  [ -n "$safe_node_opts" ] && export NODE_OPTIONS="$safe_node_opts"
   sgit() { PATH="${TRUSTED_SYS_PATH:-$PATH}" GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c core.quotePath=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"; }
   git_common=$(sgit rev-parse --git-common-dir 2>/dev/null) || { echo "judge: git リポジトリではない"; exit 1; }
   git_cfg="$git_common/config"
@@ -34,13 +37,243 @@ main() {
   mapfile -d '' changed_amd < <(sgit diff --no-ext-diff --no-textconv --no-renames -z --name-only --diff-filter=AMD "$base"...HEAD)
   mapfile -d '' files < <(sgit diff --no-ext-diff --no-textconv --no-renames -z --name-only --diff-filter=AM "$base"...HEAD)
   if [ -n "$(sgit status --porcelain)" ]; then echo "judge: commit していない変更がある"; sgit status --short | head -20; exit 1; fi
-  if sgit log --format=%B "$base..HEAD" | grep -qiE 'skip ci|ci skip|no ci|skip actions|actions skip|NO_CI'; then echo "judge: commit の題名・本文に、deploy を止めるマーカー(skip ci など)がある"; exit 1; fi
+  if sgit log --format=%B "$base..HEAD" | grep -qiE '\[(skip ci|ci skip|no[ _]ci|skip actions|actions skip)\]|^[[:space:]]*skip-checks[[:space:]]*:[[:space:]]*true([[:space:]]|$)'; then echo "judge: commit の題名・本文に、deploy を止めるマーカー([skip ci] など)がある"; exit 1; fi
 
-  # Block weakening gating smoke/regression scenarios with expectFail / expectStop
-  gating_patch=$(sgit diff --no-ext-diff --no-textconv --no-renames --unified=0 --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression)
-  if printf '%s\n' "$gating_patch" | grep -qE '^\+[^+].*\b(expectFail|expectStop)[[:space:]]*:[[:space:]]*([^[:space:]n]|n[^u])'; then
-    echo "judge: ゲートの E2E シナリオ(smoke/regression)に expectFail/expectStop を足すことは禁止"
-    exit 1
+  # Block weakening gating smoke/regression scenarios with expectFail / expectStop:
+  # 1) Hunk-level literal/multiline/quoted/escaped/concatenated check (raw added lines)
+  # 2) Full-file merge-base vs HEAD comparison (catches value-only edits inside multi-line entries & non-key expectFail)
+  # Arbitrary dynamic JS mutations are additionally enforced at runtime by locked tools/e2e/lib/{scenario,plan}.mjs, run.mjs, and judge.jq.
+  mapfile -d '' gating_files < <(sgit diff --no-ext-diff --no-textconv --no-renames -z --name-only --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression)
+  if [ "${#gating_files[@]}" -gt 0 ]; then
+    gating_mb=$(sgit merge-base "$base" HEAD 2>/dev/null || printf '%s' "$base")
+    gating_patch=$(sgit diff --no-ext-diff --no-textconv --no-renames --unified=0 --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression)
+    if ! printf '%s\n' "$gating_patch" | node -e '
+const fs = require("node:fs");
+const { execFileSync, spawnSync } = require("node:child_process");
+const patch = fs.readFileSync(0, "utf8");
+const mb = process.argv[1];
+const gatingFiles = process.argv.slice(2);
+const gitEnv = { ...process.env, PATH: process.env.TRUSTED_SYS_PATH || process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+const gitBaseArgs = ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.renames=false", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"];
+const sgitShow = (spec) => execFileSync("git", [...gitBaseArgs, "show", spec], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: gitEnv });
+const sgitExists = (spec) => spawnSync("git", [...gitBaseArgs, "cat-file", "-e", spec], { stdio: "ignore", env: gitEnv }).status === 0;
+const stripRemovedComments = (src) =>
+  String(src || "").split(/\r?\n/).filter((l) => !/^\s*(?:\/\/|\/\*|\*)/.test(l)).map((l) => l.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/, "")).join("\n");
+const stripJsCommentsSafe = (src) => {
+  const s = String(src || "");
+  let out = "", lastCode = "";
+  const ctx = ["code"];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i], top = ctx[ctx.length - 1];
+    if (top === "\x27" || top === "\"") { out += ch; if (ch === "\\" && i + 1 < s.length) { out += s[++i]; continue; } if (ch === "\n" || ch === "\r" || ch === top) { ctx.pop(); lastCode = ch; } continue; }
+    if (top === "`") { out += ch; if (ch === "\\" && i + 1 < s.length) { out += s[++i]; continue; } if (ch === "`") { ctx.pop(); lastCode = "`"; continue; } if (ch === "$" && s[i + 1] === "{") { out += "{"; ctx.push("tpl"); i++; lastCode = "{"; continue; } continue; }
+    if (ch === "/" && s[i + 1] === "*") { const end = s.indexOf("*/", i + 2); if (end < 0) break; out += " "; i = end + 1; continue; }
+    if (ch === "/" && s[i + 1] === "/") { const nl = s.indexOf("\n", i + 2); if (nl < 0) break; out += "\n"; i = nl; continue; }
+    if (ch === "/" && (lastCode === "" || "=(,[{;:?!&|+-*%^~".includes(lastCode))) {
+      let r = i + 1, inCls = false, closed = false;
+      for (; r < s.length && s[r] !== "\n" && s[r] !== "\r"; r++) {
+        if (s[r] === "\\" && r + 1 < s.length) { r++; continue; }
+        if (s[r] === "[") inCls = true;
+        else if (s[r] === "]") inCls = false;
+        else if (s[r] === "/" && !inCls) { closed = true; break; }
+      }
+      if (closed) { out += s.slice(i, r + 1); i = r; lastCode = "/"; continue; }
+    }
+    out += ch;
+    if (ch === "\x27" || ch === "\"" || ch === "`") { ctx.push(ch); continue; }
+    if (ch === "{") { ctx.push("{"); lastCode = "{"; continue; }
+    if (ch === "}" && (top === "tpl" || top === "{")) { ctx.pop(); lastCode = "}"; continue; }
+    if (!/\s/.test(ch)) lastCode = ch;
+  }
+  return out;
+};
+const decodeEscapes = (src) =>
+  String(src || "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (m, h) => { const cp = parseInt(h, 16); return cp <= 0x10ffff ? String.fromCodePoint(cp) : m; })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\(\\|[A-Za-z_$])/g, (m, ch) => (ch === "\\" || /[bfnrtv0]/.test(ch) ? m : ch));
+const collapseDynamic = (src) => {
+  let out = String(src || "");
+  for (let p = 0; p < 6; p++) {
+    const nxt = out
+      .replace(/`([^`\\]*)\$\{\s*(["\x27`])([^"\x27`\\]*)\2\s*\}([^`\\]*)`/g, "`$1$3$4`")
+      .replace(/(["\x27`])([^"\x27`\\]*)\1\s*\+\s*(["\x27`])([^"\x27`\\]*)\3/g, "$1$2$4$1")
+      .replace(/(["\x27`])([^"\x27`\\]*)\1\s*\.\s*concat\s*\(\s*(["\x27`])([^"\x27`\\]*)\3\s*\)/g, "$1$2$4$1")
+      .replace(/\[\s*((?:["\x27`][^"\x27`\\]*["\x27`]\s*(?:,\s*["\x27`][^"\x27`\\]*["\x27`]\s*)*,?\s*))\s*\]\s*\.\s*join\s*\(\s*(["\x27`])\2\s*\)/g, (_, list) => "\x27" + [...list.matchAll(/(["\x27`])([^"\x27`\\]*)\1/g)].map((x) => x[2]).join("") + "\x27");
+    if (nxt === out) break;
+    out = nxt;
+  }
+  return out;
+};
+const isInsideStr = (str, idx) => {
+  let q = "", lastCode = "";
+  for (let i = 0; i < idx; i++) {
+    const ch = str[i];
+    if (q) { if (ch === "\\" && i + 1 < idx) { i++; continue; } if ((q === "\x27" || q === "\"") && (ch === "\n" || ch === "\r")) { q = ""; continue; } if (ch === q) { q = ""; lastCode = ch; } }
+    else if (ch === "/" && str[i + 1] !== "/" && str[i + 1] !== "*" && (lastCode === "" || "=(,[{;:?!&|+-*%^~".includes(lastCode))) {
+      let r = i + 1, inCls = false, closed = false;
+      for (; r < idx && str[r] !== "\n" && str[r] !== "\r"; r++) {
+        if (str[r] === "\\" && r + 1 < idx) { r++; continue; }
+        if (str[r] === "[") inCls = true;
+        else if (str[r] === "]") inCls = false;
+        else if (str[r] === "/" && !inCls) { closed = true; break; }
+      }
+      if (closed) { i = r; lastCode = "/"; } else { lastCode = ch; }
+    } else if (ch === "\"" || ch === "\x27" || ch === "`") q = ch;
+    else if (!/\s/.test(ch)) lastCode = ch;
+  }
+  return q !== "";
+};
+const validTerm = (after) => {
+  const t = String(after || "").trimStart();
+  return t === "" || /^[,});]|^\/\/|^\/\*/.test(t);
+};
+const parseEntries = (text, removedMode = false) => {
+  const flat = removedMode
+    ? stripRemovedComments(text).replace(/\s+/g, " ")
+    : collapseDynamic(decodeEscapes(text)).replace(/\s+/g, " ");
+  const out = [];
+  const re = removedMode
+    ? /(?:(["\x27])\b(expectFail|expectStop)\b\1|\b(expectFail|expectStop)\b)\s*:/g
+    : /(?:["\x27`]|\[["\x27`])?\b(expectFail|expectStop)\b(?:["\x27`]|["\x27`]\])?\s*:/g;
+  let m, matchedSpans = [];
+  while ((m = re.exec(flat)) !== null) {
+    if (removedMode) {
+      if (isInsideStr(flat, m.index)) continue;
+      const before = flat.slice(0, m.index).trimEnd();
+      if (before.length > 0 && !/[{,]$/.test(before)) continue;
+    }
+    matchedSpans.push([m.index, m.index + m[0].length]);
+    const key = removedMode ? (m[2] || m[3]) : m[1];
+    const rest = flat.slice(m.index + m[0].length).trimStart();
+    if (rest.startsWith("null") && validTerm(rest.slice(4))) { out.push({ key, isNull: true, tokens: [] }); continue; }
+    const s = /^(["\x27])(#\d+|new)\1/.exec(rest);
+    if (s && validTerm(rest.slice(s[0].length))) { out.push({ key, isNull: false, tokens: [s[2]] }); continue; }
+    const a = /^\[([^\]]*)\]/.exec(rest);
+    if (a && validTerm(rest.slice(a[0].length))) {
+      const inner = a[1].trim();
+      if (!inner) { out.push({ key, isNull: false, tokens: null }); continue; }
+      const parts = inner.split(",").map((x) => x.trim());
+      if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+      const toks = [];
+      let ok = parts.length > 0;
+      for (const p of parts) { const pm = /^(["\x27])(#\d+|new)\1$/.exec(p); if (!pm) { ok = false; break; } toks.push(pm[2]); }
+      out.push({ key, isNull: false, tokens: ok ? toks : null }); continue;
+    }
+    out.push({ key, isNull: false, tokens: null });
+  }
+  if (!removedMode) {
+    const bareRe = /\b(expectFail|expectStop)\b/g;
+    while ((m = bareRe.exec(flat)) !== null) {
+      if (!matchedSpans.some(([a, b]) => m.index >= a && m.index < b)) out.push({ key: m[1], isNull: false, tokens: null });
+    }
+  }
+  return out;
+};
+const parseFileEntries = (src, headMode = false) => {
+  const noComments = stripJsCommentsSafe(src);
+  const flat = (headMode ? collapseDynamic(decodeEscapes(noComments)) : noComments).replace(/\s+/g, " ");
+  const out = [];
+  const matchedSpans = [];
+  const re = headMode
+    ? /(?:["\x27`]|\[["\x27`])?\b(expectFail|expectStop)\b(?:["\x27`]|["\x27`]\])?\s*:/g
+    : /(?:(["\x27])\b(expectFail|expectStop)\b\1|\b(expectFail|expectStop)\b)\s*:/g;
+  let m;
+  while ((m = re.exec(flat)) !== null) {
+    if (isInsideStr(flat, m.index)) continue;
+    const before = flat.slice(0, m.index).trimEnd();
+    if (before.length > 0 && !/[{,]$/.test(before)) continue;
+    matchedSpans.push([m.index, m.index + m[0].length]);
+    const key = headMode ? m[1] : (m[2] || m[3]);
+    const rest = flat.slice(m.index + m[0].length).trimStart();
+    if (rest.startsWith("null") && validTerm(rest.slice(4))) { out.push({ key, isNull: true, tokens: [] }); continue; }
+    const s = /^(["\x27])(#\d+|new)\1/.exec(rest);
+    if (s && validTerm(rest.slice(s[0].length))) { out.push({ key, isNull: false, tokens: [s[2]] }); continue; }
+    const a = /^\[([^\]]*)\]/.exec(rest);
+    if (a && validTerm(rest.slice(a[0].length))) {
+      const inner = a[1].trim();
+      if (!inner) { out.push({ key, isNull: false, tokens: null }); continue; }
+      const parts = inner.split(",").map((x) => x.trim());
+      if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+      const toks = [];
+      let ok = parts.length > 0;
+      for (const p of parts) { const pm = /^(["\x27])(#\d+|new)\1$/.exec(p); if (!pm) { ok = false; break; } toks.push(pm[2]); }
+      out.push({ key, isNull: false, tokens: ok ? toks : null }); continue;
+    }
+    out.push({ key, isNull: false, tokens: null });
+  }
+  if (headMode) {
+    const bareRe = /\b(expectFail|expectStop)\b/g;
+    while ((m = bareRe.exec(flat)) !== null) {
+      if (!matchedSpans.some(([a, b]) => m.index >= a && m.index < b)) out.push({ key: m[1], isNull: false, tokens: null });
+    }
+  }
+  return out;
+};
+const isSubset = (add, rem, strict = false) => {
+  if (!Array.isArray(add) || !Array.isArray(rem) || add.length === 0) return false;
+  if (strict ? add.length >= rem.length : add.length > rem.length) return false;
+  const counts = new Map();
+  for (const t of rem) counts.set(t, (counts.get(t) || 0) + 1);
+  for (const t of add) { const n = counts.get(t) || 0; if (n <= 0) return false; counts.set(t, n - 1); }
+  return true;
+};
+const files = new Map();
+let cur = null, inHunk = false, curAdd = [], curRem = [];
+const flushHunk = () => {
+  if (!cur) return;
+  if (!files.has(cur)) files.set(cur, { addHunks: [], remHunks: [] });
+  if (curAdd.length) files.get(cur).addHunks.push(curAdd.join("\n"));
+  if (curRem.length) files.get(cur).remHunks.push(curRem.join("\n"));
+  curAdd = []; curRem = [];
+};
+for (const line of patch.split(/\r?\n/)) {
+  if (line.startsWith("diff --git ")) { flushHunk(); cur = null; inHunk = false; continue; }
+  if (!inHunk) {
+    if (line.startsWith("+++ ")) { const t = line.slice(4).trim(); cur = t === "/dev/null" ? null : (t.startsWith("b/") ? t.slice(2) : t); continue; }
+    if (line.startsWith("--- ")) continue;
+  }
+  if (line.startsWith("@@ ")) { flushHunk(); inHunk = true; continue; }
+  if (inHunk && cur && line.startsWith("+")) curAdd.push(line.slice(1));
+  else if (inHunk && cur && line.startsWith("-")) curRem.push(line.slice(1));
+}
+flushHunk();
+for (const { addHunks, remHunks } of files.values()) {
+  const pool = { expectFail: [], expectStop: [] };
+  for (const h of remHunks) for (const e of parseEntries(h, true)) if (!e.isNull && Array.isArray(e.tokens) && e.tokens.length) pool[e.key].push({ tokens: e.tokens, used: false });
+  pool.expectFail.sort((a, b) => a.tokens.length - b.tokens.length);
+  pool.expectStop.sort((a, b) => a.tokens.length - b.tokens.length);
+  for (const h of addHunks) {
+    for (const e of parseEntries(h, false)) {
+      if (e.isNull) continue;
+      if (!Array.isArray(e.tokens)) process.exit(1);
+      const hit = pool[e.key].find((r) => !r.used && isSubset(e.tokens, r.tokens, false));
+      if (!hit) process.exit(1);
+      hit.used = true;
+    }
+  }
+}
+for (const f of gatingFiles) {
+  const baseText = sgitExists(`${mb}:${f}`) ? sgitShow(`${mb}:${f}`) : "";
+  const headText = sgitShow(`HEAD:${f}`);
+  const bPool = { expectFail: [], expectStop: [] };
+  for (const e of parseFileEntries(baseText, false)) if (!e.isNull && Array.isArray(e.tokens) && e.tokens.length) bPool[e.key].push({ tokens: e.tokens, used: false });
+  bPool.expectFail.sort((a, b) => a.tokens.length - b.tokens.length);
+  bPool.expectStop.sort((a, b) => a.tokens.length - b.tokens.length);
+  for (const e of parseFileEntries(headText, true)) {
+    if (e.isNull) continue;
+    if (!Array.isArray(e.tokens)) process.exit(1);
+    const hit = bPool[e.key].find((r) => !r.used && isSubset(e.tokens, r.tokens, false));
+    if (!hit) process.exit(1);
+    hit.used = true;
+  }
+}
+' -- "$gating_mb" "${gating_files[@]}"; then
+      echo "judge: ゲートの E2E シナリオ(smoke/regression)に expectFail/expectStop を足すことは禁止"
+      exit 1
+    fi
   fi
 
   # 1) Trusted static/policy/spec gates MUST run BEFORE any untrusted worker tests or accept code
@@ -49,9 +282,40 @@ main() {
   bash "$here/flags.sh" "$base" HEAD || { echo "judge: 製品に新しいフラグがある、または保護されたファイルが削除された"; exit 1; }
 
   if [ -z "${JUDGE_IN_SPEC:-}" ] && sgit diff --no-ext-diff --no-textconv -z --name-only --no-renames "$base"...HEAD | grep -zqE '^(tools|guard|spec|[.]github)/'; then
-    if [ "$root" != "$cwd_real" ] && ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard spec/guard.test.sh spec/workflow.test.sh spec/harness-v2.test.mjs tools/harness-v2 tools/place-plugin-dlls.mjs .github/workflows .github/actions; then
-      echo "judge: 信頼済み外ツリーの判定中に自己採点対象(guard/spec/harness-v2/.github)が変更されたため拒否"
-      exit 1
+    if [ "$root" != "$cwd_real" ]; then
+      if ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard spec/guard.test.sh spec/workflow.test.sh spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs 'spec/ab-*.test.mjs' spec/project-bridge.test.mjs tools/harness-v2 tools/place-plugin-dlls.mjs tools/select-targets.mjs tools/boot-check tools/smoke tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/judge-coverage.jq tools/e2e/coverage.mjs tools/e2e/scenarios/smoke tools/e2e/scenarios/delivery/conditional-etag-304.mjs tools/e2e/scenarios/delivery/method-post-405.mjs tools/e2e/scenarios/delivery/content-encoding-br.mjs tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs tools/e2e/scenarios/plugins/_generate.mjs tools/e2e/lib tools/e2e/test tools/perf-gate tools/ab/gates.mjs .github/workflows .github/actions; then
+        echo "judge: 信頼済み外ツリーの判定中に自己採点対象(guard/spec/harness-v2/gating/.github)が変更されたため拒否"
+        exit 1
+      fi
+      # C-03: lock existing regression scenarios & common.mjs while permitting brand-new unmarked regression files
+      # plus strictly additive-only registration in tools/e2e/scenarios/regression/index.mjs.
+      reg_status=$(sgit diff --no-ext-diff --no-textconv --no-renames --name-status "$base" HEAD -- tools/e2e/scenarios/regression)
+      if [ -n "$reg_status" ]; then
+        bad_reg=$(printf '%s\n' "$reg_status" | awk -F'\t' '!($1 == "A" && $2 ~ /^tools\/e2e\/scenarios\/regression\/[^\/]+\.mjs$/ && $2 != "tools/e2e/scenarios/regression/index.mjs" && $2 != "tools/e2e/scenarios/regression/common.mjs") && !($1 == "M" && $2 == "tools/e2e/scenarios/regression/index.mjs")')
+        if [ -n "$bad_reg" ]; then
+          echo "judge: C-03 により既存の regression シナリオまたは common.mjs の変更・削除は拒否"
+          exit 1
+        fi
+        if printf '%s\n' "$reg_status" | grep -q $'^M\ttools/e2e/scenarios/regression/index.mjs$'; then
+          added_regs=$(printf '%s\n' "$reg_status" | awk -F'\t' '$1 == "A" { print $2 }')
+          reg_mb=$(sgit merge-base "$base" HEAD 2>/dev/null || printf '%s' "$base")
+          if [ ! -f "$root/tools/harness-v2/constants.mjs" ] || ! node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+const [modPath, mb, addedRaw] = process.argv.slice(1);
+const { isAdditiveOnlyRegressionIndexChange } = await import(pathToFileURL(modPath).href);
+const sgitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+const show = (spec) => execFileSync("git", ["-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "show", spec], { encoding: "utf8", env: sgitEnv });
+const baseText = show(`${mb}:tools/e2e/scenarios/regression/index.mjs`);
+const headText = show("HEAD:tools/e2e/scenarios/regression/index.mjs");
+const added = new Set(String(addedRaw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+process.exit(isAdditiveOnlyRegressionIndexChange(baseText, headText, added) ? 0 : 1);
+' -- "$root/tools/harness-v2/constants.mjs" "$reg_mb" "$added_regs"; then
+            echo "judge: C-03 により tools/e2e/scenarios/regression/index.mjs は新規追加シナリオの純粋な追記登録のみ許可"
+            exit 1
+          fi
+        fi
+      fi
     fi
     for s in spec/guard.test.sh spec/workflow.test.sh; do
       sgit cat-file -e "$base:$s" 2>/dev/null || continue

@@ -17,6 +17,20 @@ ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
 ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain save-engine-caches setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra)
+# C-09: Dynamically discover ALL workflows & composite actions so newly added files can never escape linting/policy gates
+ALL_WF=()
+for p in "$WF"/*.yml "$WF"/*.yaml; do
+  [ -f "$p" ] || continue
+  ALL_WF+=("$(basename "$p")")
+done
+ALL_ACT=()
+for p in "$ACT"/*/action.yml "$ACT"/*/action.yaml; do
+  [ -f "$p" ] || continue
+  ALL_ACT+=("$(basename "$(dirname "$p")")")
+done
+ok "dynamic workflow discovery non-empty (C-09)" "$([ "${#ALL_WF[@]}" -ge "${#REQUIRED[@]}" ] && echo yes || echo no)" yes
+ok "dynamic composite action discovery non-empty (C-09)" "$([ "${#ALL_ACT[@]}" -ge "${#ACTIONS[@]}" ] && echo yes || echo no)" yes
+ok "deploy-lint default no-arg full scan passes (C-09)" "$(cd "$top" && bash guard/deploy-lint.sh >/dev/null 2>&1; echo $?)" 0
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -39,7 +53,7 @@ d = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
 if isinstance(d, dict) and True in d: d["on"] = d.pop(True)
 print(json.dumps(d, ensure_ascii=False))' "$1"; }
 
-for f in "${REQUIRED[@]}"; do
+for f in "${ALL_WF[@]}"; do
   pj "$WF/$f" > "$T/$f.json" 2>"$T/$f.err"
   ok "valid YAML: $f" "$(test -s "$T/$f.json" && echo yes || echo no)" yes
   ok "deploy-lint passes: $f" "$(bash "$top/guard/deploy-lint.sh" "$WF/$f" >/dev/null 2>&1; echo $?)" 0
@@ -51,11 +65,13 @@ for f in "${REQUIRED[@]}"; do
   fi
 done
 
-for a in "${ACTIONS[@]}"; do
-  pj "$ACT/$a/action.yml" > "$T/act-$a.json" 2>"$T/act-$a.err"
+for a in "${ALL_ACT[@]}"; do
+  act_file="$ACT/$a/action.yml"
+  [ -f "$act_file" ] || act_file="$ACT/$a/action.yaml"
+  pj "$act_file" > "$T/act-$a.json" 2>"$T/act-$a.err"
   ok "valid YAML composite action: $a" "$(test -s "$T/act-$a.json" && echo yes || echo no)" yes
   ok "composite action uses: composite: $a" "$(jq -r '.runs.using' "$T/act-$a.json")" composite
-  ok "deploy-lint passes composite action: $a" "$(bash "$top/guard/deploy-lint.sh" "$ACT/$a/action.yml" >/dev/null 2>&1; echo $?)" 0
+  ok "deploy-lint passes composite action: $a" "$(bash "$top/guard/deploy-lint.sh" "$act_file" >/dev/null 2>&1; echo $?)" 0
   ok "composite action has zero $/ references: $a" "$(jq -r '[.runs.steps[] | select((.uses // "") | startswith("$/"))] | length' "$T/act-$a.json")" 0
 done
 
@@ -369,13 +385,13 @@ ok "app-ci: auto-merge prioritizes github.event.pull_request.head.sha before nee
   "$(jq -r '[.jobs["auto-merge"].steps[] | .run // ""] | join("\n") | contains("${{ github.event.pull_request.head.sha || needs.tier0-fast.outputs.sha }}") and (test("needs\\.tier0-fast\\.outputs\\.sha\\s*\\|\\|\\s*github\\.event\\.pull_request\\.head\\.sha|github\\.sha|GITHUB_SHA") | not)' "$T/app-ci.yml.json")" true
 ok "engine-build: auto-merge uses needs.resolve-dependabot.outputs.head_sha || github.event.pull_request.head.sha (no GITHUB_SHA output)" \
   "$(jq -r '[.jobs["auto-merge"].steps[] | .run // ""] | join("\n") | contains("${{ needs.resolve-dependabot.outputs.head_sha || github.event.pull_request.head.sha }}") and (test("github\\.sha|GITHUB_SHA|needs\\.build-engine\\.outputs") | not)' "$T/engine-build.yml.json")" true
-for f in "${REQUIRED[@]}"; do
+for f in "${ALL_WF[@]}"; do
   ok "no unclosed GitHub expression (e.g. unquoted # comment truncation): $f" \
     "$(jq -r '[.. | strings | select(contains("${{")) | select(contains("}}") | not)] | length' "$T/$f.json")" 0
 done
 
-# 5c. L-109 regression checks across all 6 workflows, composite actions, auto-merge-gate, and project-bridge
-for f in "${REQUIRED[@]}"; do
+# 5c. L-109 regression checks & C-11 global persist-credentials: false across ALL discovered workflows & actions
+for f in "${ALL_WF[@]}"; do
   ok "L-109 zero GitHub API :write permissions in $f" \
     "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.key != "id-token" and .value == "write"))] | length' "$T/$f.json")" 0
   expected_oidc='[]'
@@ -386,6 +402,12 @@ for f in "${REQUIRED[@]}"; do
   esac
   ok "OIDC job-level id-token:write strictly scoped in $f" \
     "$(jq -c '[(.jobs // {}) | to_entries[] | select((.value.permissions // {})["id-token"] == "write") | .key] | sort' "$T/$f.json")" "$expected_oidc"
+  ok "C-11 every actions/checkout sets persist-credentials: false in $f" \
+    "$(jq -r '[(.jobs // {})[] | (.steps // [])[] | select((.uses // "") | startswith("actions/checkout@")) | select((.with // {})["persist-credentials"] != false)] | length' "$T/$f.json")" 0
+done
+for a in "${ALL_ACT[@]}"; do
+  ok "C-11 every actions/checkout sets persist-credentials: false in action $a" \
+    "$(jq -r '[(.runs.steps // [])[] | select((.uses // "") | startswith("actions/checkout@")) | select((.with // {})["persist-credentials"] != false)] | length' "$T/act-$a.json")" 0
 done
 # 5d. OpenCode Console OIDC migration (atomic L-103/L-108: zero OPENCODE_AUTH_JSON references, fail-closed OIDC exchange)
 ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import in workflows, actions, harness tools, AGENTS.md" \
@@ -407,7 +429,7 @@ ok "agent-v2: canonical issue+stage meta.json, strict report-worker-attempt.sh d
       ([$ag.jobs.worker.steps[] | select(.id == "agent") | (.run | contains("{\"issue\":%s,\"stage\":\"agent\"}") and contains("{\\\"issue\\\":%s,\\\"stage\\\":\\\"agent\\\"}") and contains("$RUNNER_TEMP/out/judge.txt") and contains("$RUNNER_TEMP/out/diff-review.md"))] | (length == 1) and all),
       ([$ag.jobs.worker.steps[] | select(.id == "judge") | (.run | contains("run-worker-judge.sh") and contains("$RUNNER_TEMP/out/judge.txt") and contains("$RUNNER_TEMP/out/diff-review.md"))] | (length == 1) and all),
       ([$ag.jobs.worker.steps[] | select(.id == "export") | (.run | contains("{\"issue\":%s,\"stage\":\"export\"}"))] | (length == 1) and all),
-      ([$ag.jobs.worker.steps[] | select((.run // "") | contains("--redact")) | (.env.AGENT_OUTCOME == "${{ steps.agent.outcome }}") and (.env.JUDGE_OUTCOME == "${{ steps.judge.outcome }}") and (.env.EXPORT_OUTCOME == "${{ steps.export.outcome }}") and (.run | contains("diff-review.md") and contains("-type d -exec chmod -R u+rwX {} + -exec rm -rf {} +") and contains("-type l -delete") and contains("printf '\''{\"issue\":%s,\"stage\":\"%s\"}\\n'\'' \"$ISSUE\" \"$st\""))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select((.run // "") | contains("--redact")) | (.env.AGENT_OUTCOME == "${{ steps.agent.outcome }}") and (.env.JUDGE_OUTCOME == "${{ steps.judge.outcome }}") and (.env.EXPORT_OUTCOME == "${{ steps.export.outcome }}") and (.run | contains("diff-review.md") and contains("-type d -exec chmod -R u+rwX {} + -exec rm -rf {} +") and contains("-type l -delete") and contains("printf '\''{\"issue\":%s,\"stage\":\"%s\",\"exportOk\":%s}\\n'\'' \"$ISSUE\" \"$st\" \"$export_ok\""))] | (length == 1) and all),
       (([$ag.jobs.report.steps[] | .run // ""] | join("\n")) | (contains("artifacts/agent-v2-") | not) and contains("bash tools/harness-v2/report-worker-attempt.sh")),
       (([$qr.jobs.burndown.steps[] | .run // ""] | join("\n")) | contains("find \"$RUNNER_TEMP/results\" -name")),
       ([.[].jobs[]?.steps[]?, .[].runs?.steps[]? | select(((.uses // "") | startswith("actions/download-artifact@")) and ((.with.pattern // "") != "")) | .with.pattern] | sort == ["agent-v2-*","quarantine-*"])
@@ -612,7 +634,7 @@ ok "merge_group security: verify-merge-group.mjs runs from immutable base_sha wo
       ([$eb.jobs.scope.steps[] | select(.id == "verify-mg") | ((.if // "") == "github.event_name == '\''merge_group'\''") and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains(".merge_group.base_sha") and contains("git worktree add --detach") and contains("verify-merge-group.mjs"))] | (length == 1) and all),
       ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-engine-assets") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
       ($sea.inputs["r2-art-key-id"].required == false and $sea.inputs["r2-art-secret-key"].required == false),
-      ([$sea.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all)
+      ([$sea.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID")) and (.run != null)) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all)
     ] | all
   ' "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
 ok "engine-build: restack-children runs on push:main via immutable github.sha run-restack-children.sh with concurrency, persist-credentials=false and zero github.token" \
@@ -639,8 +661,8 @@ ok "setup-engine-toolchain uses conditional emsdk bootstrap behind wasm-tc-llvm-
 ok "setup-engine-assets caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
   "$(jq -r '[([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.runs.steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/act-setup-engine-assets.json")" \
   "true|true|true|true|true"
-ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes 5th arg to run-engine-assets.sh" \
-  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
+ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes HIT_PLUGINS to setup-engine-toolchain --extract-only" \
+  "$(jq -s -r '.[0] as $sea | .[1] as $set | [([$sea.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([$sea.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID")) and (.run != null)) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1), ([$sea.runs.steps[] | .run // ""] | join("\n") | contains("HIT_PLUGINS=")), ([$set.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh --extract-only")) | ((.if // "") | contains("env.HIT_PLUGINS != '\''true'\''")) and (.run | contains("HIT_PLUGINS"))] | length == 1)] | all' "$T/act-setup-engine-assets.json" "$T/act-setup-engine-toolchain.json")" true
 ok "setup-dependabot-engine restores plugin-builtin-*, passes 5th arg to run-engine-assets.sh, and places plugin DLLs offline" \
   "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt")) and (.with["restore-keys"] == null)] | length == 1), ([.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains(" 1 \"${{ steps.plugins-cache.outputs.cache-hit || '\''false'\'' }}\""))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("node tools/place-plugin-dlls.mjs --strict")) | ((.env // {}) | length == 0) and (.run | contains("test -d lift/out-app/host-extra/plugins"))] | length == 1)] | all' "$T/act-setup-dependabot-engine.json")" true
 ok "setup-engine-toolchain invokes run-engine-pre.sh" \
@@ -688,11 +710,13 @@ def walk(n):
         return c + sum(walk(x) for x in n.value)
     return 0
 print(walk(yaml.compose(open(sys.argv[1], encoding="utf-8"))))' "$1"; }
-for f in "${REQUIRED[@]}"; do
+for f in "${ALL_WF[@]}"; do
   ok "block-style YAML (0 flow collections): $f" "$(flow_nodes "$WF/$f")" 0
 done
-for a in "${ACTIONS[@]}"; do
-  ok "block-style YAML (0 flow collections): action $a" "$(flow_nodes "$ACT/$a/action.yml")" 0
+for a in "${ALL_ACT[@]}"; do
+  act_file="$ACT/$a/action.yml"
+  [ -f "$act_file" ] || act_file="$ACT/$a/action.yaml"
+  ok "block-style YAML (0 flow collections): action $a" "$(flow_nodes "$act_file")" 0
 done
 
 # 8. Tier-1 PR gating runs BOTH smoke AND regression; engine-build enforces boot <=15s & startStalls == 0
@@ -1283,7 +1307,7 @@ ok "Wave 25/29 (L-123/L-124/L-125): setup-external-extra & restore-external-extr
     ([$ree.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, rk: (.with["restore-keys"] // null)}]) as $restored |
     [
       ($see.inputs["r2-art-key-id"].required == false and $see.inputs["r2-art-secret-key"].required == false),
-      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | contains("tools/harness-v2/extract-external-extra.sh --keys")) and ((.env // {}) | length == 0))] | length == 1),
+      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | test("tools/harness-v2/extract-external-extra\\.sh\"? --keys")) and ((.env // {}) | length == 0))] | length == 1),
       (($saved | length) == 5 and ($lookup | length) == 5 and $saved == $lookup),
       ([$saved[] | (.key | contains("steps.extra-keys.outputs.") and (contains("ci/artifacts.lock") | not) and (contains("ci/external-extra.tsv") | not))] | all),
       ([$see.runs.steps[] | ((.if // "") | contains("github.event_name != '\''merge_group'\''"))] | all),
@@ -1361,7 +1385,7 @@ ok "Wave 26a (P1-4/P1-5/P1-6/P2-7): pm-triage --slurpfile decompose.json (<=160 
 
 ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock keys + offline place-plugin-dlls (merge_group immune to plugin & external-extra merges)" "$(
   jq_ok=$(jq -s -r '
-    .[0] as $sea | .[1] as $rew | .[2] as $sde | .[3] as $e2e | .[4] as $pg |
+    .[0] as $sea | .[1] as $rew | .[2] as $sde | .[3] as $e2e | .[4] as $pg | .[5] as $set |
     def key_for($doc; $p): ([$doc.runs.steps[] | select(.with.path? == $p) | .with.key] | .[0]);
     def rk_for($doc; $p): ([$doc.runs.steps[] | select(.with.path? == $p) | (.with["restore-keys"] // null)] | .[0]);
     (key_for($sea; "lift/out-app/host")) as $k_host |
@@ -1372,7 +1396,7 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
     (key_for($sea; "lift/out-app/.br-cache")) as $k_br |
     [
       ([$sea, $rew, $sde, $e2e, $pg] | all(
-        [.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("tools/harness-v2/run-engine-assets.sh --keys")) and ((.env // {}) | length == 0))] | length == 1
+        [.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | test("tools/harness-v2/run-engine-assets\\.sh\"? --keys")) and ((.env // {}) | length == 0))] | length == 1
       )),
       ($k_host | startswith("host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-") and (contains("ci/artifacts.lock") | not)),
       ($k_res | startswith("extra-resources-${{ steps.lock-keys.outputs.fl }}-") and (contains("ci/artifacts.lock") | not)),
@@ -1387,15 +1411,15 @@ ok "Wave 26b: hyb-cache fail-closed .n.tsv persistence + scoped artifacts.lock k
         (key_for(.; "lift/out-app/.br-cache") == $k_br)
       )),
       ([$sde, $e2e, $pg] | all(key_for(.; "lift/out-app/host-extra/resources/Data/Demo projects") == $k_demo)),
-      ([$sea, $rew, $sde, $e2e, $pg] | tostring | contains("ci/artifacts.lock") | not),
-      ([$sea, $sde] | all(
+      ([$sea, $rew, $sde, $e2e, $pg] | [.[].runs.steps[] | (.with.key // ""), (.with["restore-keys"] // "")] | tostring | contains("ci/artifacts.lock") | not),
+      ([$set, $sde] | all(
         .runs.steps as $st |
         ($st | map(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | index(true)) as $ex |
-        ($st | map((.run // "") | contains("test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict")) | index(true)) as $pl |
+        ($st | map((.run // "") | test("test -d lift/out-app/host-extra/plugins && node (\"\\$tm/)?tools/place-plugin-dlls\\.mjs\"?( --root \"\\$PWD\")? --strict")) | index(true)) as $pl |
         ($ex != null and $pl != null and $ex < $pl and (($st[$pl].env // {}) | length == 0))
       ))
     ] | all
-  ' "$T/act-setup-engine-assets.json" "$T/act-restore-engine-worker.json" "$T/act-setup-dependabot-engine.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json")
+  ' "$T/act-setup-engine-assets.json" "$T/act-restore-engine-worker.json" "$T/act-setup-dependabot-engine.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/act-setup-engine-toolchain.json")
   if [ "$jq_ok" = "true" ] &&
     grep -qF 'is_nonempty_file(&cache_oz) && is_nonempty_file(&cache_report)' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
     grep -qF '.n.tsv' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
@@ -1496,7 +1520,7 @@ ok "Wave 30: prune-to-active-set (pack-assets, ss-wasmgen SHA-256 exe_sig + hyb-
       ([$set.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7") | .with.path] == ["${{ runner.temp }}/wasm-tc"]),
       ([$sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7") | .with.path] | sort == ["lift/out-app/external","lift/out-app/host","lift/out-app/host-extra/plugins","lift/out-app/host-extra/resources","lift/out-app/host-extra/resources/Data/Demo projects"]),
       ($sea.inputs | to_entries | length == 4 and all((.value.description // "") != "")),
-      ($sea.runs.steps | any(.name == "Place builtin plugin DLLs & data from host-extra/plugins")),
+      ($set.runs.steps | any(.name == "Place builtin plugin DLLs & data from host-extra/plugins")),
       (($saved_mut | length) == 6 and $saved_mut == $all_mut),
       ([$sec.runs.steps[] | select(.uses != null and .with.path != "lift/out-app/bundle") | (.uses == "runs-on/cache/save@v5.0.7") and ((.if // "") | test("^inputs\\.save-mutable == '\''true'\'' && env\\.HIT_(RUST|B2D|OBJ|HYB|VST|BR) != '\''true'\''$"))] | (length == 6) and all),
       ([$sec.runs.steps[] | select(.uses == "runs-on/cache/save@v5.0.7" and .with.path == "lift/out-app/bundle") | (.if == null) and (.with.key == "${{ inputs.bundle-key }}")] | (length == 1) and all),
@@ -1647,7 +1671,8 @@ ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, C
       (($eb.jobs["merge-gate"].needs // []) | index("verify-dependabot-engine") != null),
       (($eb.jobs["merge-gate"].steps[0].env.STATE // "") | contains("needs.scope.outputs.has_dependabot == '\''true'\''") and contains("needs.verify-dependabot-engine.result")),
       ($sde.inputs["r2-art-key-id"].required == false and $sde.inputs["r2-art-secret-key"].required == false),
-      ([$sde.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all),
+      ([$sde.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID")) and (.run != null)) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("ci/artifacts.lock") and contains("sha256sum") and contains("exit 1"))] | (length == 1) and all),
+      ([$sde.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh --extract-only"))) | (((.env // {}) | length == 0) and (.run | contains("FL_INSTALLER_FILE=") and contains("VERIFIED_EXT_DIR=") and contains("LOCK_FILE=")))] | (length == 1) and all),
       ($vde.inputs["bundle-key"] == null)
     ] | all
   ' "$T/engine-build.yml.json" "$T/act-setup-dependabot-engine.json" "$T/act-verify-dependabot-engine.json")
@@ -1680,6 +1705,94 @@ ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, C
     grep -qF 'L-128' "$top/AGENTS.md" &&
     grep -qF 'L-128' "$top/pm-work/AGENTS.md" &&
     grep -qF 'Wave 34' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stacked MQ scope, bundle telemetry+SHA256SUMS, R2/GITHUB_OUTPUT/NODE_OPTIONS isolation, C-03 locked gating, C-04 cache keys, C-07 deploy head check, C-08 per-issue artifacts, C-18 ci cleanup, C-19 lock verify" "$(
+  eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
+  ac_lines=$(wc -l < "$WF/app-ci.yml" | tr -d ' ')
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  qr_lines=$(wc -l < "$WF/quarantine.yml" | tr -d ' ')
+  emsdk_pin=$(sed -n 's/^EMSDK_VERSION=//p' "$top/ci/versions.env" | tr -d '[:space:]')
+  node_pin=$(sed -n 's/^NODE_VERSION=//p' "$top/ci/versions.env" | tr -d '[:space:]')
+  jq_ok=$(jq -s -r --arg emsdk "$emsdk_pin" --arg node "$node_pin" '
+    .[0] as $eb | .[1] as $ac | .[2] as $ag | .[3] as $dw |
+    .[4] as $sea | .[5] as $see | .[6] as $set | .[7] as $re2e | .[8] as $rpg | .[12] as $sr2 | .[13] as $sde | .[14] as $sec | .[15] as $rew |
+    [
+      # C-01: ZERO PR code before ANY R2_ARTIFACT_* step across build-engine, setup-r2, setup-external-extra, setup-engine-assets, run-e2e, run-perf-gate; explicit trusted paths on --keys; ZERO L-103/L-108 pre-merge compat shim; app-dist-engine retention-days=7 preserved
+      ([$eb.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("app-dist-engine-")) | .with["retention-days"] == 7] | (length == 1) and all),
+      ($eb.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-external-extra") | index(true)) as $ext_i | (map(.uses == "$/.github/actions/setup-engine-assets") | index(true)) as $sea_i | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $set_i | ($ext_i != null and $sea_i != null and $set_i != null and $ext_i < $set_i and $sea_i < $set_i)),
+      ([$sr2.runs.steps[] | select((.run // "") | contains("read-endpoint.mjs") and contains("git worktree add --detach") and contains("origin/main"))] | length == 1),
+      ([$sea.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("git worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$sea.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID")) and (.run != null)) | ((.run | contains("git worktree add --detach") and contains("origin/main") and contains("ci/artifacts.lock") and contains("sha256sum") and contains("cp -f")) and ((.run | test("ss-build|extract-resources\\.sh|run-engine-assets\\.sh|\\bln\\b")) | not))] | length == 1),
+      ([$sea.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | test("ss-build|extract-resources\\.sh|run-engine-assets\\.sh|place-plugin-dlls\\.mjs")))] | length == 0),
+      ($set.runs.steps | (map(.id == "trusted") | index(true)) as $tr_i | (map((.run // "") | contains("run-engine-pre.sh")) | index(true)) as $pre_i | ($tr_i != null and $pre_i != null and $tr_i < $pre_i and (($set.runs.steps[$tr_i].run // "") | contains("tools/place-plugin-dlls.mjs") and contains("place_sha=")))),
+      ([$set.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh --extract-only")) | (((.env // {}) | length == 0) and (.run | contains("steps.trusted.outputs.sha") and contains("steps.trusted.outputs.lock_sha") and contains("steps.trusted.outputs.ext_sha") and contains("worktree add --detach \"$tm\" \"$ref\"") and contains("sha256sum") and contains("LOCK_FILE=\"$tm/ci/artifacts.lock\"") and contains("EXT_LIST=\"$tm/ci/external-installers.txt\"") and contains("FL_INSTALLER_FILE=") and contains("VERIFIED_EXT_DIR=") and (contains("grep") | not) and (contains("local-aws-shim") | not)))] | length == 1),
+      ([$set.runs.steps[] | select(.name == "Place builtin plugin DLLs & data from host-extra/plugins") | (((.env // {}) | length == 0) and (.run | contains("steps.trusted.outputs.sha") and contains("steps.trusted.outputs.place_sha") and contains("worktree add --detach \"$tm\" \"$ref\"") and contains("sha256sum \"$tm/tools/place-plugin-dlls.mjs\"") and contains("node \"$tm/tools/place-plugin-dlls.mjs\" --root \"$PWD\" --strict")))] | length == 1),
+      ([$sde.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID")) and (.run != null)) | (.run | contains("ci/artifacts.lock") and contains("sha256sum") and contains("cp -f") and (test("\\bln\\b") | not))] | length == 1),
+      ([$sde.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh --extract-only"))) | ((.env // {}) | length == 0)] | length == 1),
+      (($set.inputs | keys | any(test("r2-art"))) | not),
+      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | contains("git worktree add --detach") and contains("origin/main") and contains("extract-external-extra.sh\" --keys")))] | length == 1),
+      ([$see.runs.steps[] | select((.run // "") | contains("extract-external-extra.sh") and contains("git worktree add --detach") and contains("origin/main"))] | length == 2),
+      ([$re2e.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("git worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$rpg.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("git worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$sec.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("git worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$rew.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("run-engine-assets.sh --keys ci/artifacts.lock ci/external-installers.txt ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$sde.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("run-engine-assets.sh --keys ci/artifacts.lock ci/external-installers.txt ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
+      ([$sea, $sde, $rew] | all([.runs.steps[] | select(.with.path? == "lift/out-app/host-extra/resources") | .with.key | contains("tools/harness-v2/run-engine-assets.sh")] | (length == 1) and all)),
+      ([$sea, $sde, $re2e, $rpg] | all([.runs.steps[] | select(.with.path? == "lift/out-app/host-extra/resources/Data/Demo projects") | .with.key | contains("tools/harness-v2/run-engine-assets.sh")] | (length == 1) and all)),
+      # C-03: run-e2e and run-perf-gate execute 100% from detached origin/main worktrees on BOTH pull_request and merge_group (keeping origin/main lift/plugins intact)
+      ([$re2e.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main")))] | length == 1),
+      ([$re2e.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("git worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/e2e/run.mjs\"") and contains("$tm/tools/e2e/judge.jq") and (contains("lift/plugins") | not))] | length == 1),
+      ([$rpg.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main")))] | length == 1),
+      ([$rpg.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("git worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/perf-gate/run.mjs\""))] | length == 1),
+      # Timeouts and deploy job names preserved across app-ci.yml and engine-build.yml
+      ($ac.jobs["merge-gate"]["timeout-minutes"] == 5 and $ac.jobs["deploy-preview"]["timeout-minutes"] == 15 and $ac.jobs.deploy["timeout-minutes"] == 15 and (($ac.jobs.deploy.name // "") != "")),
+      ($eb.jobs["resolve-dependabot"]["timeout-minutes"] == 5 and $eb.jobs.scope["timeout-minutes"] == 5 and $eb.jobs["merge-gate"]["timeout-minutes"] == 5 and $eb.jobs["restack-children"]["timeout-minutes"] == 5 and (($eb.jobs.deploy.name // "") != "")),
+      # C-04: wasm-tc key hashes extract-wasm-tc.sh + action.yml; zero loose restore-keys: demo- in run-e2e/run-perf-gate
+      ([$set.runs.steps[] | select((.with.key // "") | contains("tools/harness-v2/extract-wasm-tc.sh") and contains(".github/actions/setup-engine-toolchain/action.yml"))] | length == 1),
+      ([$re2e.runs.steps[], $rpg.runs.steps[]] | map(select((.with["restore-keys"] // "") | contains("demo-"))) | length == 0),
+      # C-05: agent-v2 scrubs GITHUB_* around npm ci and scrubs untrusted NODE_OPTIONS while preserving explicit 12GB heap on judge
+      ([$ag.jobs.worker.steps[] | select((.run // "") | contains("npm ci --prefix app") and contains("-u GITHUB_OUTPUT") and contains("-u GITHUB_ENV"))] | length == 1),
+      ([$ag.jobs.worker.steps[] | select(.id == "judge") | (.run | contains("-u NODE_OPTIONS NODE_OPTIONS=\"--max-old-space-size=12288\""))] | length == 1),
+      # C-07: deploy-worker verifies deploy head is not superseded on main with GH_TOKEN (contents: read) before production deploy
+      ([$dw.runs.steps[] | select(((.run // "") | contains("tools/harness-v2/verify-deploy-head.sh")) and ((.if // "") | contains("inputs.preview-name == '\'''\''")) and ((.env.GH_TOKEN // "") | contains("github.token")))] | length == 1),
+      ($ac.permissions.contents == "read" and $eb.permissions.contents == "read"),
+      # C-08: agent-v2 open-pr & diff-review run per-issue via artifacts with fail-closed artifact download in diff-review and non-skipped default open-pr.json
+      (($ag.jobs["open-pr"].if // "") | contains("needs.worker.result == '\''failure'\''")),
+      (($ag.jobs["diff-review"].if // "") | contains("needs.open-pr.result == '\''failure'\''")),
+      ([$ag.jobs["open-pr"].steps[] | select(.id == "meta") | ((.run // "") | split("\n") | (.[0] | contains("{\"issue\":%s,\"ok\":false}\\n") and (contains("skipped") | not)) and (.[1] | contains("(.exportOk == true)") and contains("{\"issue\":%s,\"ok\":false,\"skipped\":true}\\n")))] | length == 1),
+      ([$ag.jobs["open-pr"].steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == "agent-v2-pr-${{ matrix.issue }}")] | length == 1),
+      ([$ag.jobs["diff-review"].steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | select(.with.name == "agent-v2-pr-${{ matrix.issue }}" and (.["continue-on-error"] // false) == false)] | length == 1),
+      ([$ag.jobs["diff-review"].steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == "agent-v2-review-${{ matrix.issue }}")] | length == 1),
+      # C-13: agent-v2 open-pr strips real GitHub skip directives only (not bare no ci)
+      ([$ag.jobs["open-pr"].steps[] | select((.run // "") | contains("skip-checks") and contains("no[ _]ci"))] | length == 1),
+      # C-18: ci/versions.env pins match every setup-emsdk and setup-node across workflows & actions
+      ($emsdk != "" and $node != ""),
+      ([.[].jobs[]?.steps[]?, .[].runs?.steps[]? | select((.uses // "") | startswith("emscripten-core/setup-emsdk@")) | (.with.version | tostring) == $emsdk] | (length >= 2) and all),
+      ([.[].jobs[]?.steps[]?, .[].runs?.steps[]? | select((.uses // "") | startswith("actions/setup-node@")) | (.with["node-version"] | tostring) == $node] | (length >= 8) and all)
+    ] | all
+  ' "$T/engine-build.yml.json" "$T/app-ci.yml.json" "$T/agent-v2.yml.json" "$T/act-deploy-worker.json" \
+    "$T/act-setup-engine-assets.json" "$T/act-setup-external-extra.json" "$T/act-setup-engine-toolchain.json" \
+    "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T"/pr-review.yml.json "$T"/pm-triage.yml.json "$T"/quarantine.yml.json "$T"/act-setup-r2.json "$T"/act-setup-dependabot-engine.json "$T"/act-save-engine-caches.json "$T"/act-restore-engine-worker.json)
+  if [ "$eb_lines" -le 360 ] && [ "$ac_lines" -le 180 ] && [ "$ag_lines" -le 400 ] && [ "$qr_lines" -le 100 ] &&
+    [ "$jq_ok" = "true" ] &&
+    [ ! -e "$top/ci/lib/common.sh" ] && [ ! -e "$top/ci/external-inputs.sha256" ] &&
+    [ -x "$top/tools/harness-v2/verify-deploy-head.sh" ] &&
+    grep -qF 'ENG_BASE' "$top/tools/harness-v2/detect-engine-scope.sh" &&
+    grep -qF 'ENG_BASE' "$top/tools/harness-v2/run-tier0.sh" &&
+    grep -qF 'tools/place-plugin-dlls.mjs' "$top/tools/harness-v2/detect-engine-scope.sh" &&
+    grep -qF 'tools/place-plugin-dlls.mjs' "$top/tools/harness-v2/run-tier0.sh" &&
+    grep -qF 'place-plugin-dlls' "$top/tools/harness-v2/verify-deploy-head.sh" &&
+    grep -qF 'env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY' "$top/tools/harness-v2/run-tier0.sh" &&
+    grep -qF 'SHA256SUMS' "$top/tools/harness-v2/verify-engine-bundle.sh" &&
+    grep -qF 'boot telemetry:' "$top/tools/harness-v2/verify-engine-bundle.sh" &&
+    grep -qF 'artifacts.lock' "$top/tools/harness-v2/extract-resources.sh" &&
+    grep -qF 'verify_locked_file' "$top/tools/harness-v2/run-engine-assets.sh" &&
+    grep -qF 'export function isLockedGatingFile(' "$top/tools/harness-v2/diff-review.mjs"; then
     echo true
   else
     echo false

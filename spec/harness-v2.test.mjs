@@ -9,12 +9,19 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
+import { GATING_ALLOWED_MARKS } from '../tools/e2e/lib/scenario.mjs';
 import {
   BRIDGE_BOT_LOGIN,
   DEPENDABOT_LOGIN,
+  REGRESSION_INDEX_FILE,
   REVIEW_BOT_LOGIN,
   TRUSTED_OPERATOR_LOGINS,
   WORKER_BOT_LOGIN,
+  isAdditiveOnlyRegressionIndexChange,
+  isAllowedNewRegressionScenario,
+  isLockedGatingPath,
+  isNewRegressionScenarioPath,
+  validateAddedRegressionScenario,
 } from '../tools/harness-v2/constants.mjs';
 import {
   ATTEMPT_MARKER,
@@ -64,6 +71,7 @@ import {
   isBlankOrCommentDiffLine,
   isDocFile,
   isExplicitlyDocScopedTask,
+  isLockedGatingFile,
   normalizeAgentIssueRef,
   parseStatusLines,
   reviewDiff,
@@ -5050,6 +5058,19 @@ function writePackAssetsManifest(root, { includeCuprum = true, badSha = false, i
     lazy,
   };
   fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest));
+  const bundleRoot = path.join(root, 'lift/out-app/bundle');
+  const relFiles = fs
+    .readdirSync(bundleRoot, { recursive: true })
+    .map((f) => String(f).split(path.sep).join('/'))
+    .sort();
+  const sums = [];
+  for (const rel of relFiles) {
+    const full = path.join(bundleRoot, rel);
+    if (rel === 'SHA256SUMS' || !fs.statSync(full).isFile()) continue;
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+    sums.push(`${digest}  ${rel}`);
+  }
+  fs.writeFileSync(path.join(bundleRoot, 'SHA256SUMS'), `${sums.join('\n')}\n`);
   return { rawDir, brDir, manifest };
 }
 
@@ -5593,11 +5614,11 @@ test('verify-engine-bundle.sh verifies brotli seedPack integrity, SSSEEDP1 entri
   }
 });
 
-test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on resources or plugins cache miss', () => {
+test('run-engine-assets.sh --extract-only requires 5th arg plugins_hit and explicit SRC env on resources or plugins cache miss', () => {
   const envWithoutSrc = { ...process.env };
   delete envWithoutSrc.SRC;
 
-  const missingArg5 = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'true', 'true', '0'], {
+  const missingArg5 = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', '--extract-only', 'true', 'true', 'true', '0'], {
     cwd: repo,
     encoding: 'utf8',
     env: envWithoutSrc,
@@ -5610,7 +5631,7 @@ test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on 
     ['true', 'false'],
     ['true', ''],
   ]) {
-    const failRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', resHit, 'true', '0', pluginsHit], {
+    const failRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', '--extract-only', 'true', resHit, 'true', '0', pluginsHit], {
       cwd: repo,
       encoding: 'utf8',
       env: envWithoutSrc,
@@ -5619,7 +5640,7 @@ test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on 
     assert.match(failRes.stderr, /SRC required/);
   }
 
-  const okRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'true', 'true', '0', 'true'], {
+  const okRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', '--extract-only', 'true', 'true', 'true', '0', 'true'], {
     cwd: repo,
     encoding: 'utf8',
     env: envWithoutSrc,
@@ -5782,21 +5803,28 @@ test('run-engine-assets.sh --keys scopes fl/ext/host_plugins hashes and fails cl
   }
 });
 
-test('extract-resources.sh downloads installer once, extracts missing resources/plugins selectively, and removes i.exe', () => {
+test('extract-resources.sh downloads installer once, verifies artifacts.lock (C-19), scrubs creds (C-01), extracts selectively, and removes i.exe', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-extract-res-'));
   try {
     const binDir = path.join(tmp, 'bin');
     const rt = path.join(tmp, 'rt');
     const logPath = path.join(tmp, 'calls.log');
+    const lockPath = path.join(tmp, 'artifacts.lock');
+    const payload = Buffer.from('verified-installer-payload-bytes');
+    const payloadSha = crypto.createHash('sha256').update(payload).digest('hex');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(rt, { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      `# key\tbytes\tsha256\tetag\tdesc\ninstallers/test-i.exe\t${payload.length}\t${payloadSha}\tetag-test\ttest installer\n`,
+    );
 
     fs.writeFileSync(
       path.join(binDir, 'aws'),
       `#!/usr/bin/env bash
 set -euo pipefail
 printf 'aws:%s\\n' "$*" >> ${JSON.stringify(logPath)}
-: > "$4"
+printf '%s' ${JSON.stringify(payload.toString('utf8'))} > "$4"
 `,
       { mode: 0o755 },
     );
@@ -5804,12 +5832,19 @@ printf 'aws:%s\\n' "$*" >> ${JSON.stringify(logPath)}
       path.join(binDir, 'node'),
       `#!/usr/bin/env bash
 set -euo pipefail
-printf 'node:%s:%s:%s:%s\\n' "$1" "$3" "\${4:-}" "$#" >> ${JSON.stringify(logPath)}
+printf 'node:%s:%s:%s:%s:aws=%s:r2=%s\\n' "$1" "$3" "\${4:-}" "$#" "\${AWS_SECRET_ACCESS_KEY:-}" "\${R2_ARTIFACT_SECRET_ACCESS_KEY:-}" >> ${JSON.stringify(logPath)}
 `,
       { mode: 0o755 },
     );
 
-    const baseEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rt };
+    const baseEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: rt,
+      AWS_ACCESS_KEY_ID: 'secret-key-id',
+      AWS_SECRET_ACCESS_KEY: 'secret-key-val',
+      R2_ARTIFACT_SECRET_ACCESS_KEY: 'r2-secret-val',
+    };
     const runExtract = (...args) =>
       spawnSync('bash', ['tools/harness-v2/extract-resources.sh', ...args], {
         cwd: repo,
@@ -5817,28 +5852,53 @@ printf 'node:%s:%s:%s:%s\\n' "$1" "$3" "\${4:-}" "$#" >> ${JSON.stringify(logPat
         env: baseEnv,
       });
 
-    const missingResHit = runExtract('s3://bucket/i.exe');
+    const missingResHit = runExtract('s3://bucket/installers/test-i.exe');
     assert.notEqual(missingResHit.status, 0);
     assert.match(missingResHit.stderr, /RES_HIT required/);
 
-    const missingPluginsHit = runExtract('s3://bucket/i.exe', 'true');
+    const missingPluginsHit = runExtract('s3://bucket/installers/test-i.exe', 'true');
     assert.notEqual(missingPluginsHit.status, 0);
     assert.match(missingPluginsHit.stderr, /PLUGINS_HIT required/);
 
-    const allHit = runExtract('s3://bucket/i.exe', 'true', 'true');
+    const allHit = runExtract('s3://bucket/installers/test-i.exe', 'true', 'true', lockPath);
     assert.equal(allHit.status, 0, allHit.stderr);
     assert.equal(fs.existsSync(logPath), false);
 
-    const resMiss = runExtract('s3://bucket/i.exe', 'false', 'true');
+    // C-19: missing lock entry refuses even before downloading or invoking node
+    const missingLock = runExtract('s3://bucket/installers/unlisted.exe', 'false', 'true', lockPath);
+    assert.notEqual(missingLock.status, 0);
+    assert.match(missingLock.stderr, /missing .* entry for installers\/unlisted\.exe/);
+    assert.equal(fs.existsSync(logPath), false);
+
+    // C-19: size mismatch & sha256 mismatch fail closed before invoking node
+    const badSizeLock = path.join(tmp, 'bad-size.lock');
+    fs.writeFileSync(badSizeLock, `installers/test-i.exe\t${payload.length + 1}\t${payloadSha}\tetag-test\n`);
+    fs.rmSync(logPath, { force: true });
+    const badSizeRes = runExtract('s3://bucket/installers/test-i.exe', 'false', 'true', badSizeLock);
+    assert.notEqual(badSizeRes.status, 0);
+    assert.match(badSizeRes.stderr, /size mismatch/);
+    assert.equal(fs.readFileSync(logPath, 'utf8').includes('node:'), false);
+
+    const badShaLock = path.join(tmp, 'bad-sha.lock');
+    fs.writeFileSync(badShaLock, `installers/test-i.exe\t${payload.length}\t${'0'.repeat(64)}\tetag-test\n`);
+    fs.rmSync(logPath, { force: true });
+    const badShaRes = runExtract('s3://bucket/installers/test-i.exe', 'false', 'true', badShaLock);
+    assert.notEqual(badShaRes.status, 0);
+    assert.match(badShaRes.stderr, /sha256 mismatch/);
+    assert.equal(fs.readFileSync(logPath, 'utf8').includes('node:'), false);
+
+    // Valid lock: extracts selectively AND scrubs AWS_*/R2_ARTIFACT_* before invoking node (C-01)
+    fs.rmSync(logPath, { force: true });
+    const resMiss = runExtract('s3://bucket/installers/test-i.exe', 'false', 'true', lockPath);
     assert.equal(resMiss.status, 0, resMiss.stderr);
     assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
     const resMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
     assert.equal(resMissLines.filter((l) => l.startsWith('aws:')).length, 1);
-    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4')).length, 1);
+    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4:aws=:r2=')).length, 1);
     assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 0);
 
     fs.rmSync(logPath, { force: true });
-    const pluginsMiss = runExtract('s3://bucket/i.exe', 'true', '');
+    const pluginsMiss = runExtract('s3://bucket/installers/test-i.exe', 'true', '', lockPath);
     assert.equal(pluginsMiss.status, 0, pluginsMiss.stderr);
     assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
     const pluginsMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
@@ -5847,12 +5907,12 @@ printf 'node:%s:%s:%s:%s\\n' "$1" "$3" "\${4:-}" "$#" >> ${JSON.stringify(logPat
     assert.equal(pluginsMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 1);
 
     fs.rmSync(logPath, { force: true });
-    const bothMiss = runExtract('s3://bucket/i.exe', 'false', 'false');
+    const bothMiss = runExtract('s3://bucket/installers/test-i.exe', 'false', 'false', lockPath);
     assert.equal(bothMiss.status, 0, bothMiss.stderr);
     assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
     const bothMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
     assert.equal(bothMissLines.filter((l) => l.startsWith('aws:')).length, 1);
-    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4')).length, 1);
+    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources:--all:4:aws=:r2=')).length, 1);
     assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -7179,8 +7239,9 @@ test('diff-review: Substance Gate blocks no-op, comment-only, whitespace-only, a
   // 5. Legitimate plugin.tsv-only task (#1605) -> ALLOWED
   assert.equal(sub('A\tlift/plugins/fruity-reverb/plugin.tsv', '+++ b/lift/plugins/fruity-reverb/plugin.tsv\n+fruity-reverb\tFruity Reeverb 2_x64.dll\n', { issueBody: 'Add builtin plugin definitions to lift/plugins/*/plugin.tsv', headRef: 'agent/issue-1605' }).pass, true);
 
-  // 6-9. Legitimate harness, doc-scoped (#1616), findings-only (#1579), and non-agent docs PRs -> ALLOWED
-  assert.equal(sub('M\ttools/harness-v2/reconcile.mjs', '+++ b/tools/harness-v2/reconcile.mjs\n+export const LIMIT = 100;\n', { issueBody: 'Increase pagination limit in tools/harness-v2/reconcile.mjs', headRef: 'agent/issue-1620' }).pass, true);
+  // 6-9. Legitimate unlocked non-gating E2E scenario on agent branch, human harness PR, doc-scoped (#1616), findings-only (#1579), and non-agent docs PRs -> ALLOWED
+  assert.equal(sub('M\ttools/e2e/scenarios/windows/settings-move-b.mjs', '+++ b/tools/e2e/scenarios/windows/settings-move-b.mjs\n+export const LIMIT = 100;\n', { issueBody: 'Increase retry limit in tools/e2e/scenarios/windows/settings-move-b.mjs', headRef: 'agent/issue-1620' }).pass, true);
+  assert.equal(sub('M\ttools/harness-v2/reconcile.mjs', '+++ b/tools/harness-v2/reconcile.mjs\n+export const LIMIT = 100;\n', { issueBody: 'Increase pagination limit in tools/harness-v2/reconcile.mjs', headRef: 'harness/fix-1620' }).pass, true);
   assert.equal(sub('M\tdocs/HARNESS_V2.md', '+++ b/docs/HARNESS_V2.md\n+Updated triggers.\n', { issueBody: 'Sync docs/HARNESS_V2.md with current Harness V2 triggers\n\nDocument lift/ and ci/ paths.', headRef: 'agent/issue-1616' }).pass, true);
   assert.equal(sub('A\tpm-work/findings/startup-timeline.md', '+++ b/pm-work/findings/startup-timeline.md\n+# Findings\n+Measured.\n', { issueBody: '起動の間の lift/ の CPU を測り、所見にまとめる(測定のみ。実装は無し)', headRef: 'agent/issue-1579' }).pass, true);
   assert.equal(sub('M\tdocs/notes.md', '+++ b/docs/notes.md\n+Typo fix.\n', { specText: '', headRef: 'docs/typo-fix' }).pass, true);
@@ -7254,7 +7315,7 @@ test('run-worker-judge.sh & format-pr-body.sh: capture mechanical accept evidenc
     const workDir = path.join(tmp, 'repo');
     for (const d of ['guard', 'tools/harness-v2', 'app/src']) fs.mkdirSync(path.join(workDir, d), { recursive: true });
     for (const f of ['judge.sh', 'scan.sh', 'flags.sh']) fs.copyFileSync(path.join(repo, 'guard', f), path.join(workDir, 'guard', f));
-    for (const f of ['run-worker-judge.sh', 'diff-review.mjs', 'format-pr-body.sh']) fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(workDir, 'tools/harness-v2', f));
+    for (const f of ['run-worker-judge.sh', 'constants.mjs', 'diff-review.mjs', 'format-pr-body.sh']) fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(workDir, 'tools/harness-v2', f));
     fs.writeFileSync(path.join(workDir, 'app/src/demo.ts'), 'export const v = 1;\n');
     g(workDir, 'init', '-q', '-b', 'main'); g(workDir, 'config', 'user.name', 't'); g(workDir, 'config', 'user.email', 't@e');
     g(workDir, 'add', '-A'); g(workDir, 'commit', '--no-gpg-sign', '-q', '-m', 'base');
@@ -7530,7 +7591,7 @@ test('report-worker-attempt.sh: handles flat single-artifact, multi-artifact sub
       },
     });
     assert.equal(finalizeRes.status, 0, finalizeRes.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(sigkillOut, 'meta.json'), 'utf8')), { issue: 1599, stage: 'agent' });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(sigkillOut, 'meta.json'), 'utf8')), { issue: 1599, stage: 'agent', exportOk: false });
     assert.equal(fs.existsSync(path.join(sigkillOut, 'judge.txt')), false);
     assert.equal(fs.existsSync(path.join(sigkillOut, 'diff-review.md')), false);
     assert.equal(fs.existsSync(path.join(sigkillOut, 'agent-v2-1605')), false);
@@ -8187,7 +8248,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     labels: [],
     mergeQueueEntry: null,
   };
-  const greenFiles = [{ filename: 'tools/e2e/test/coverage.test.mjs' }];
+  const greenFiles = [{ filename: 'tools/e2e/scenarios/windows/settings-move-b.mjs' }];
   const greenReviews = [{ user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, state: 'APPROVED', commit_id: sha }];
   const greenChecks = [
     { name: CHECK_TIER0, status: 'completed', conclusion: 'success' },
@@ -8552,7 +8613,12 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
     fs.mkdirSync(path.join(tmpRepo, 'app/src'), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, 'lift/plugins/sytrus'), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, 'inputs'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/lib'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/scenarios/plugins'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/scenarios/plugins/external-serum-2.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/scenarios/windows/settings-move-b.mjs'), '// ok\n');
     fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/run.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/lib/flow.mjs'), '// ok\n');
     fs.mkdirSync(path.join(tmpRepo, 'docs'), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, 'spec'), { recursive: true });
     fs.writeFileSync(path.join(tmpRepo, 'docs/HARNESS_V2.md'), '# docs\n');
@@ -8944,10 +9010,10 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
       ['s-index-html-fix', 'S', '初期 canvas 配置の崩れを修正する', 'app/index.html のレイアウトを修正し、tools/e2e/features/windows.tsv の windows/op/minimize の表示崩れを防ぐ。', appAccept],
       ['s-compound-noun-create-crash-fix', 'S', 'プロジェクト作成時のクラッシュを修正する', 'app/src/main.ts のプロジェクト作成処理を修正し、tools/e2e/features/file.tsv の file/import/project を通す。', appAccept],
       ['m-single-plugin-with-e2e-row', 'M', 'Fruity Balance プラグインを 1 プラグイン 1 wasm で追加する', 'lift/plugins/fruity-balance/plugin.tsv を lift/plugins/sytrus/plugin.tsv と inputs/plugin-classes.tsv に従って追加する。', plugAccept],
-      ['regression-closed-marks-cleanup', 'M', '閉じた Issue #1395 の印を E2E から外して受理する', 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs と tools/e2e/test/closed-marks.test.mjs の expectFail を外す。', covAccept],
+      ['non-gating-closed-marks-cleanup', 'M', '閉じた Issue #1395 の印を非ゲート E2E から外して受理する', 'tools/e2e/scenarios/windows/settings-move-b.mjs の expectFail を外す。', covAccept],
       ['e2e-scenario-flake-fix', 'S', 'windows シナリオのフレークを修正する', 'tools/e2e/scenarios/windows/settings-move-b.mjs の待機条件を修正する。', covAccept],
       ['e2e-scenario-stabilize', 'S', 'windows シナリオの待機処理を安定化する', 'tools/e2e/scenarios/windows/settings-move-b.mjs の待機条件を安定化する。', covAccept],
-      ['e2e-runner-tooling-list', 'S', 'tools/e2e/run.mjs に --list の件数表示を追加する', 'tools/e2e/run.mjs の --list 出力に件数集計を追加する。', e2eListAccept],
+      ['e2e-non-gating-plugin-scenario', 'S', 'plugins シナリオの待機診断を修正する', 'tools/e2e/scenarios/plugins/external-serum-2.mjs の待機診断ログ出力を修正する。', e2eListAccept],
       ['harness-doc-citing-covered-id', 'S', 'harness ドキュメントの E2E 見本を更新する', 'docs/HARNESS_V2.md に windows/op/move の例を追記する。', '\n```accept\nnode --test spec/harness-v2.test.mjs\n```'],
     ]) {
       const res = checkPlan(title, body, size, {}, accept);
@@ -8982,13 +9048,19 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
       fs.rmSync(endRepo, { recursive: true, force: true });
     }
 
-    // Zero uncovered TSV rows: TSV/coverage tasks rejected, but pure non-TSV regression scenarios under scenarios/regression/ remain allowed
+    // Zero uncovered TSV rows: TSV/coverage tasks rejected, while brand-new non-TSV regression scenario
+    // additions under tools/e2e/scenarios/regression/ remain preserved per L-118 (existing files stay locked under C-03).
     const zeroUncovRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-zero-'));
     try {
       fs.mkdirSync(path.join(zeroUncovRepo, 'tools/e2e/features'), { recursive: true });
+      fs.mkdirSync(path.join(zeroUncovRepo, 'tools/e2e/scenarios/regression'), { recursive: true });
       fs.writeFileSync(
         path.join(zeroUncovRepo, 'tools/e2e/features/file.tsv'),
         ['id\tgroup\texpected\thow', 'file/info/project-info\tinfo\ti\tscenarios/file/info.mjs'].join('\n'),
+      );
+      fs.writeFileSync(
+        path.join(zeroUncovRepo, 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs'),
+        'export default {};\n',
       );
       assert.equal(
         validateL037Granularity(
@@ -9000,11 +9072,27 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
       );
       assert.equal(
         validateL037Granularity(
-          { title: 'ドラッグ追従の回帰テストを追加する', body: 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs に回帰テストを追加する。' },
+          { title: 'ドラッグ追従の回帰テストを追加する', body: 'tools/e2e/scenarios/regression/r99-drag-follow.mjs に回帰テストを追加する。' },
           { repoRoot: zeroUncovRepo },
         ).ok,
         true,
-        '0 uncovered TSV rows must still allow non-TSV regression scenario additions under tools/e2e/scenarios/regression/',
+        '0 uncovered TSV rows must still allow non-TSV regression scenario additions (L-118)',
+      );
+      assert.equal(
+        validateWorkerAllowedTargetPaths(
+          { title: 'ドラッグ追従の回帰テストを追加する', body: 'tools/e2e/scenarios/regression/r99-drag-follow.mjs に回帰テストを追加する。' },
+          { repoRoot: zeroUncovRepo },
+        ).ok,
+        true,
+        'brand-new non-existent regression scenario addition must pass worker target check (L-118)',
+      );
+      assert.equal(
+        validateWorkerAllowedTargetPaths(
+          { title: 'ドラッグ追従の回帰テストを修正する', body: 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs を変更する。' },
+          { repoRoot: zeroUncovRepo },
+        ).ok,
+        false,
+        'existing regression scenario edits must stay blocked by C-03',
       );
     } finally {
       fs.rmSync(zeroUncovRepo, { recursive: true, force: true });
@@ -17172,4 +17260,1494 @@ test('Hotfix 32c: Q_OPEN_ISSUES uses first: 25 and ghGql/ghGqlPaginate retry tra
   );
   assert.equal(exhaustedGqlAttempts, 4);
   assert.deepEqual(exhaustedGqlSleeps, [1500, 3000, 6000]);
+});
+
+test('Wave 35a (#510): stacked merge_group app-only PR behind unmerged engine PR detects engine_changed=true against origin/main', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-mq-stacked-'));
+  try {
+    const originBare = path.join(tmp, 'origin.git');
+    const work = path.join(tmp, 'work');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(originBare, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+    };
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: gitEnv }).trim();
+    git(originBare, 'init', '-q', '--bare', '-b', 'main');
+    git(work, 'init', '-q', '-b', 'main');
+    git(work, 'config', 'user.name', 'test');
+    git(work, 'config', 'user.email', 'test@example.invalid');
+    git(work, 'remote', 'add', 'origin', originBare);
+
+    for (const d of ['lift/runtime', 'app/src', 'guard', 'spec', 'tools/harness-v2']) {
+      fs.mkdirSync(path.join(work, d), { recursive: true });
+    }
+    fs.writeFileSync(path.join(work, 'lift/runtime/a.c'), 'int a = 1;\n');
+    fs.writeFileSync(path.join(work, 'app/src/main.ts'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(work, 'guard/scan.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(work, 'guard/flags.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(work, 'spec/guard.test.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(work, 'spec/workflow.test.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.copyFileSync(path.join(repo, 'tools/harness-v2/detect-engine-scope.sh'), path.join(work, 'tools/harness-v2/detect-engine-scope.sh'));
+    fs.copyFileSync(path.join(repo, 'tools/harness-v2/run-tier0.sh'), path.join(work, 'tools/harness-v2/run-tier0.sh'));
+    git(work, 'add', '-A');
+    git(work, 'commit', '--no-gpg-sign', '-q', '-m', 'main base');
+    git(work, 'push', '-q', 'origin', 'main');
+
+    // Queue entry 1 (speculative, NOT yet on origin/main) modifies lift/
+    fs.writeFileSync(path.join(work, 'lift/runtime/a.c'), 'int a = 2;\n');
+    git(work, 'add', '-A');
+    git(work, 'commit', '--no-gpg-sign', '-q', '-m', 'queued PR 1 engine change');
+    const mq1Sha = git(work, 'rev-parse', 'HEAD');
+
+    // Queue entry 2 stacked behind PR 1 modifies ONLY app/src/
+    fs.writeFileSync(path.join(work, 'app/src/main.ts'), 'export const v = 2;\n');
+    git(work, 'add', '-A');
+    git(work, 'commit', '--no-gpg-sign', '-q', '-m', 'queued PR 2 app-only change');
+    const mq2Sha = git(work, 'rev-parse', 'HEAD');
+
+    const eventPath = path.join(tmp, 'event.json');
+    const outScope = path.join(tmp, 'out-scope.txt');
+    const outTier0 = path.join(tmp, 'out-tier0.txt');
+    fs.writeFileSync(
+      eventPath,
+      JSON.stringify({ merge_group: { base_ref: 'refs/heads/main', base_sha: mq1Sha, head_sha: mq2Sha } }),
+    );
+    fs.writeFileSync(outScope, '');
+    fs.writeFileSync(outTier0, '');
+
+    // Fake npm stub that ALSO attempts C-02 GITHUB_OUTPUT poisoning
+    const npmLog = path.join(tmp, 'npm-env.log');
+    fs.writeFileSync(
+      path.join(binDir, 'npm'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf 'GO=%s GE=%s GP=%s GS=%s\\n' "\${GITHUB_OUTPUT:-}" "\${GITHUB_ENV:-}" "\${GITHUB_PATH:-}" "\${GITHUB_STEP_SUMMARY:-}" >> ${JSON.stringify(npmLog)}
+if [ -n "\${GITHUB_OUTPUT:-}" ]; then echo "app_or_harness_changed=false" >> "$GITHUB_OUTPUT"; fi
+`,
+      { mode: 0o755 },
+    );
+
+    const scopeRes = spawnSync('bash', ['tools/harness-v2/detect-engine-scope.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...gitEnv, GITHUB_EVENT_NAME: 'merge_group', GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outScope },
+    });
+    assert.equal(scopeRes.status, 0, scopeRes.stderr);
+    assert.match(fs.readFileSync(outScope, 'utf8'), /^engine_changed=true$/m);
+
+    const tier0Res = spawnSync('bash', ['tools/harness-v2/run-tier0.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outTier0,
+        GITHUB_ENV: path.join(tmp, 'gh_env'),
+        GITHUB_PATH: path.join(tmp, 'gh_path'),
+        GITHUB_STEP_SUMMARY: path.join(tmp, 'gh_sum'),
+        GITHUB_SHA: mq2Sha,
+      },
+    });
+    assert.equal(tier0Res.status, 0, tier0Res.stderr);
+    const tier0Out = fs.readFileSync(outTier0, 'utf8');
+    assert.match(tier0Out, /^engine_changed=true$/m);
+    assert.match(tier0Out, /^app_or_harness_changed=true$/m);
+    // C-02: npm saw completely empty GITHUB_OUTPUT/GITHUB_ENV/GITHUB_PATH/GITHUB_STEP_SUMMARY
+    const npmLines = fs.readFileSync(npmLog, 'utf8').trim().split('\n');
+    assert.ok(npmLines.length >= 2);
+    for (const line of npmLines) assert.equal(line, 'GO= GE= GP= GS=');
+
+    // Unstacked app-only merge_group directly on top of origin/main still reports engine_changed=false
+    git(work, 'checkout', '-q', '-B', 'app-only-mq', 'origin/main');
+    fs.writeFileSync(path.join(work, 'app/src/main.ts'), 'export const v = 3;\n');
+    git(work, 'add', '-A');
+    git(work, 'commit', '--no-gpg-sign', '-q', '-m', 'unstacked app-only');
+    const mainSha = git(work, 'rev-parse', 'origin/main');
+    const unstackedSha = git(work, 'rev-parse', 'HEAD');
+    fs.writeFileSync(
+      eventPath,
+      JSON.stringify({ merge_group: { base_ref: 'refs/heads/main', base_sha: mainSha, head_sha: unstackedSha } }),
+    );
+    fs.writeFileSync(outScope, '');
+    const unstackedRes = spawnSync('bash', ['tools/harness-v2/detect-engine-scope.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...gitEnv, GITHUB_EVENT_NAME: 'merge_group', GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outScope },
+    });
+    assert.equal(unstackedRes.status, 0, unstackedRes.stderr);
+    assert.match(fs.readFileSync(outScope, 'utf8'), /^engine_changed=false$/m);
+
+    // Editing tools/place-plugin-dlls.mjs triggers engine_changed=true in detect-engine-scope.sh (C-07/engine scope parity)
+    git(work, 'checkout', '-q', '-B', 'place-dlls-pr', 'origin/main');
+    fs.writeFileSync(path.join(work, 'tools/place-plugin-dlls.mjs'), '// updated\n');
+    git(work, 'add', '-A');
+    git(work, 'commit', '--no-gpg-sign', '-q', '-m', 'touch place-plugin-dlls');
+    const dllsSha = git(work, 'rev-parse', 'HEAD');
+    fs.writeFileSync(
+      eventPath,
+      JSON.stringify({ merge_group: { base_ref: 'refs/heads/main', base_sha: mainSha, head_sha: dllsSha } }),
+    );
+    fs.writeFileSync(outScope, '');
+    const dllsScopeRes = spawnSync('bash', ['tools/harness-v2/detect-engine-scope.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...gitEnv, GITHUB_EVENT_NAME: 'merge_group', GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outScope },
+    });
+    assert.equal(dllsScopeRes.status, 0, dllsScopeRes.stderr);
+    assert.match(fs.readFileSync(outScope, 'utf8'), /^engine_changed=true$/m);
+
+    // run-tier0.sh fails explicitly when CI=true and GITHUB_OUTPUT is unset
+    const ciNoOutEnv = { ...gitEnv, PATH: `${binDir}:${process.env.PATH}`, CI: 'true', GITHUB_EVENT_NAME: 'merge_group', GITHUB_EVENT_PATH: eventPath, GITHUB_SHA: dllsSha };
+    delete ciNoOutEnv.GITHUB_OUTPUT;
+    const ciNoOutRes = spawnSync('bash', ['tools/harness-v2/run-tier0.sh'], { cwd: work, encoding: 'utf8', env: ciNoOutEnv });
+    assert.notEqual(ciNoOutRes.status, 0);
+    assert.match(ciNoOutRes.stderr, /GITHUB_OUTPUT is unset in CI/);
+
+    // detect-engine-scope.sh fails closed on merge_group if neither origin/<base_ref> nor origin/main resolves
+    git(work, 'update-ref', '-d', 'refs/remotes/origin/main');
+    const missingRefRes = spawnSync('bash', ['tools/harness-v2/detect-engine-scope.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...gitEnv, GITHUB_EVENT_NAME: 'merge_group', GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outScope },
+    });
+    assert.notEqual(missingRefRes.status, 0);
+    assert.match(missingRefRes.stderr, /failed to resolve origin\/main/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 35a (#536 + C-14): verify-engine-bundle.sh prints boot telemetry, enforces strict 15s boot gate, dumps failures, and verifies engine.wasm/dllPack/lazy/SHA256SUMS', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-bundle-'));
+  try {
+    const mkFx = (name, { bootObj = { error: null, standIn: false, state: 'engine-idle', elapsedMs: 12000, samples: [12000], coldMs: 12000, loadavg: [1.0] }, flowOk = true } = {}) => {
+      const root = path.join(tmp, name);
+      const rt = path.join(root, 'rt');
+      for (const d of [rt, path.join(root, 'lift/harness/web'), path.join(root, 'tools/harness-v2'), path.join(root, 'tools/boot-check'), path.join(root, 'tools/smoke')]) {
+        fs.mkdirSync(d, { recursive: true });
+      }
+      fs.copyFileSync(path.join(repo, 'tools/harness-v2/verify-engine-bundle.sh'), path.join(root, 'tools/harness-v2/verify-engine-bundle.sh'));
+      fs.writeFileSync(path.join(root, 'lift/harness/web/pack.args'), 'lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm\n');
+      const written = writePackAssetsManifest(root);
+      fs.writeFileSync(path.join(root, 'tools/boot-check/boot-bundle.mjs'), `console.log(${JSON.stringify(JSON.stringify(bootObj))});\n`);
+      fs.writeFileSync(
+        path.join(root, 'tools/smoke/welcome-flow.mjs'),
+        flowOk
+          ? 'for (const flow of ["A","B","C","D"]) console.log(JSON.stringify({ flow, error: null, trapped: false, state: "engine-idle", opened: true, welcomeClosed: true, startStalls: 0 }));\n'
+          : 'console.log(JSON.stringify({ flow: "A", error: "boom-flow", trapped: true, state: "exited", opened: false, welcomeClosed: false, startStalls: 1 }));\n',
+      );
+      return { root, rt, ...written };
+    };
+    const runV = (fx) =>
+      spawnSync('bash', ['tools/harness-v2/verify-engine-bundle.sh'], {
+        cwd: fx.root,
+        encoding: 'utf8',
+        env: { ...process.env, RUNNER_TEMP: fx.rt },
+      });
+
+    // 12s passes (<=15s strict P1 bound) and logs compact boot telemetry on stdout
+    const okFx = mkFx('ok-12s');
+    const okRes = runV(okFx);
+    assert.equal(okRes.status, 0, okRes.stderr);
+    assert.match(okRes.stdout, /verify-engine-bundle: boot telemetry: \{"elapsedMs":12000/);
+
+    // 16s fails (>15s) and dumps full boot.json to stderr
+    const slowFx = mkFx('slow-16s', {
+      bootObj: { error: null, standIn: false, state: 'engine-idle', elapsedMs: 16000, samples: [16000], coldMs: 16000, extraDiag: 'slow-boot-marker' },
+    });
+    const slowRes = runV(slowFx);
+    assert.notEqual(slowRes.status, 0);
+    assert.match(slowRes.stdout, /verify-engine-bundle: boot telemetry: \{"elapsedMs":16000/);
+    assert.match(slowRes.stderr, /boot gate failed/);
+    assert.match(slowRes.stderr, /slow-boot-marker/);
+
+    // welcome-flow failure dumps flow.jsonl to stderr
+    const badFlowFx = mkFx('bad-flow', { flowOk: false });
+    const badFlowRes = runV(badFlowFx);
+    assert.notEqual(badFlowRes.status, 0);
+    assert.match(badFlowRes.stderr, /welcome-flow gate failed/);
+    assert.match(badFlowRes.stderr, /boom-flow/);
+
+    // C-14: tampered engine.wasm fails
+    const badWasmFx = mkFx('bad-wasm');
+    const wasmFile = path.join(badWasmFx.brDir, decodeURIComponent(badWasmFx.manifest.engine.wasm.url.slice('/assets/ss-Oz/'.length)));
+    fs.writeFileSync(wasmFile, zlib.brotliCompressSync(Buffer.from('evil-wasm!')));
+    const badWasmRes = runV(badWasmFx);
+    assert.notEqual(badWasmRes.status, 0);
+    assert.match(badWasmRes.stderr, /engine\.wasm (encodedSize|sha256) mismatch/);
+
+    // C-14: tampered dllPack fails
+    const badDllFx = mkFx('bad-dll');
+    const dllFile = path.join(badDllFx.brDir, decodeURIComponent(badDllFx.manifest.dllPack.url.slice('/assets/ss-Oz/'.length)));
+    fs.writeFileSync(dllFile, zlib.brotliCompressSync(Buffer.from('evil-dll!')));
+    const badDllRes = runV(badDllFx);
+    assert.notEqual(badDllRes.status, 0);
+    assert.match(badDllRes.stderr, /dllPack (encodedSize|sha256) mismatch/);
+
+    // C-14: tampered lazy asset fails specifically on sha256 mismatch (exact raw size + encodedSize)
+    const badLazyFx = mkFx('bad-lazy');
+    const lazyItem = badLazyFx.manifest.lazy[0];
+    const lazyFile = path.join(badLazyFx.brDir, decodeURIComponent(lazyItem.url.slice('/assets/ss-Oz/'.length)));
+    const tamperedLazyRaw = Buffer.alloc(lazyItem.size, 0x78);
+    const tamperedLazyBr = zlib.brotliCompressSync(tamperedLazyRaw);
+    fs.writeFileSync(lazyFile, tamperedLazyBr);
+    badLazyFx.manifest.lazy[0].encodedSize = tamperedLazyBr.length;
+    fs.writeFileSync(path.join(badLazyFx.rawDir, 'manifest.json'), JSON.stringify(badLazyFx.manifest));
+    const badLazyRes = runV(badLazyFx);
+    assert.notEqual(badLazyRes.status, 0);
+    assert.match(badLazyRes.stderr, /lazy\(.*\) sha256 mismatch/);
+
+    // C-14: tampered SHA256SUMS fails
+    const badSumsFx = mkFx('bad-sums');
+    const sumsPath = path.join(badSumsFx.root, 'lift/out-app/bundle/SHA256SUMS');
+    fs.writeFileSync(sumsPath, fs.readFileSync(sumsPath, 'utf8').replace(/^[0-9a-f]{64}/, 'f'.repeat(64)));
+    const badSumsRes = runV(badSumsFx);
+    assert.notEqual(badSumsRes.status, 0);
+    assert.match(badSumsRes.stderr, /SHA256SUMS mismatch/);
+
+    // C-14: post-SHA256SUMS raw/ss-Oz/build-stats.json (Step::WriteBuildStats) is allowed iff valid JSON object
+    const statsOkFx = mkFx('stats-ok');
+    fs.writeFileSync(
+      path.join(statsOkFx.rawDir, 'build-stats.json'),
+      JSON.stringify({ aotFunctions: 10, totalFunctions: 100, aotCoveragePct: 10.0, wasmRawBytes: 1024, wasmBrBytes: 512, seedBrBytes: 256, bootTransferBrBytes: 768 }),
+    );
+    const statsOkRes = runV(statsOkFx);
+    assert.equal(statsOkRes.status, 0, statsOkRes.stderr);
+
+    const statsBadJsonFx = mkFx('stats-bad-json');
+    fs.writeFileSync(path.join(statsBadJsonFx.rawDir, 'build-stats.json'), '{not-json');
+    const statsBadJsonRes = runV(statsBadJsonFx);
+    assert.notEqual(statsBadJsonRes.status, 0);
+    assert.match(statsBadJsonRes.stderr, /invalid JSON in raw\/ss-Oz\/build-stats\.json/);
+
+    const statsArrFx = mkFx('stats-arr');
+    fs.writeFileSync(path.join(statsArrFx.rawDir, 'build-stats.json'), '[]');
+    const statsArrRes = runV(statsArrFx);
+    assert.notEqual(statsArrRes.status, 0);
+    assert.match(statsArrRes.stderr, /build-stats\.json must be a JSON object/);
+
+    // C-14: unlisted rogue files in br/ or raw/ (which aws s3 sync would upload) fail closed
+    const rogueBrFx = mkFx('rogue-br');
+    fs.writeFileSync(path.join(rogueBrFx.brDir, 'rogue.bin'), Buffer.from('unlisted'));
+    const rogueBrRes = runV(rogueBrFx);
+    assert.notEqual(rogueBrRes.status, 0);
+    assert.match(rogueBrRes.stderr, /unlisted file in bundle tree.*br\/ss-Oz\/rogue\.bin/);
+
+    const rogueRawFx = mkFx('rogue-raw');
+    fs.writeFileSync(path.join(rogueRawFx.rawDir, 'extra.js'), Buffer.from('console.log(1);'));
+    const rogueRawRes = runV(rogueRawFx);
+    assert.notEqual(rogueRawRes.status, 0);
+    assert.match(rogueRawRes.stderr, /unlisted file in bundle tree.*raw\/ss-Oz\/extra\.js/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 35a (C-01 + C-19): run-engine-assets.sh verifies lock in Phase 1, scrubs R2/AWS creds before ss-build, and restricts local aws shim', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-rea-'));
+  try {
+    const work = path.join(tmp, 'work');
+    const trusted = path.join(tmp, 'trusted');
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const logPath = path.join(tmp, 'calls.log');
+    for (const d of [
+      path.join(work, 'lift/target/release'),
+      path.join(trusted, 'tools/harness-v2'),
+      path.join(trusted, 'ci'),
+      binDir,
+      rt,
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.copyFileSync(path.join(repo, 'tools/harness-v2/run-engine-assets.sh'), path.join(trusted, 'tools/harness-v2/run-engine-assets.sh'));
+    fs.copyFileSync(path.join(repo, 'tools/harness-v2/extract-resources.sh'), path.join(trusted, 'tools/harness-v2/extract-resources.sh'));
+
+    const flBytes = Buffer.from('verified-fl-installer-bytes');
+    const extBytes = Buffer.from('verified-ext-installer-bytes');
+    const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+    fs.writeFileSync(
+      path.join(trusted, 'ci/artifacts.lock'),
+      `# key\tbytes\tsha256\tetag\tdesc\ninstallers/fl.exe\t${flBytes.length}\t${sha(flBytes)}\tetag-fl\tfl\ninstallers/ext.exe\t${extBytes.length}\t${sha(extBytes)}\tetag-ext\text\n`,
+    );
+    fs.writeFileSync(path.join(trusted, 'ci/external-installers.txt'), 'installers/ext.exe\n');
+
+    fs.writeFileSync(
+      path.join(binDir, 'aws'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf 'real-aws:%s\\n' "$*" >> ${JSON.stringify(logPath)}
+case "$3" in
+  */fl.exe) printf '%s' ${JSON.stringify(flBytes.toString('utf8'))} > "$4" ;;
+  */ext.exe) printf '%s' ${JSON.stringify(extBytes.toString('utf8'))} > "$4" ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(work, 'lift/target/release/ss-build'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf 'ss-build:%s:aws=%s:r2=%s\\n' "$*" "\${AWS_SECRET_ACCESS_KEY:-}" "\${R2_ARTIFACT_SECRET_ACCESS_KEY:-}" >> ${JSON.stringify(logPath)}
+if [ "$1" = "extract" ]; then
+  if [ "\${TAMPER_FL_IN_EXTRACT:-0}" = "1" ]; then
+    printf 'tampered-fl-installer-bytes' > "$VERIFIED_FL_FILE"
+  fi
+  aws s3 cp "s3://signature-studio-artifacts/installers/fl.exe" "${rt}/copied-fl.exe"
+  if aws s3 cp "s3://signature-studio-artifacts/installers/other.exe" "${rt}/evil.exe" 2>/dev/null; then
+    echo "shim failed to block arbitrary aws call" >&2
+    exit 99
+  fi
+  if [ "\${TAMPER_EXT_IN_EXTRACT:-0}" = "1" ]; then
+    printf 'tampered-ext-installer-bytes' > lift/out-app/external/ext.exe
+  fi
+elif [ "$1" = "external" ]; then
+  aws s3 cp "s3://signature-studio-artifacts/installers/ext.exe" "lift/out-app/external/ext.exe"
+fi
+`,
+      { mode: 0o755 },
+    );
+
+    const vaDir = path.join(rt, 'verified-assets');
+    fs.mkdirSync(path.join(vaDir, 'external'), { recursive: true });
+    fs.writeFileSync(path.join(vaDir, 'host-installer.exe'), flBytes);
+    fs.writeFileSync(path.join(vaDir, 'external/ext.exe'), extBytes);
+    const cleanEnv = { ...process.env };
+    for (const k of Object.keys(cleanEnv)) {
+      if (/^(AWS|R2_ARTIFACT)_/.test(k)) delete cleanEnv[k];
+    }
+
+    const runAssets = (extraEnv = {}, hits = ['false', 'true', 'false', '0', 'true']) =>
+      spawnSync('bash', [path.join(trusted, 'tools/harness-v2/run-engine-assets.sh'), '--extract-only', ...hits], {
+        cwd: work,
+        encoding: 'utf8',
+        env: {
+          ...cleanEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: rt,
+          TRUSTED_ROOT: trusted,
+          LOCK_FILE: path.join(trusted, 'ci/artifacts.lock'),
+          EXT_LIST: path.join(trusted, 'ci/external-installers.txt'),
+          FL_INSTALLER_FILE: path.join(vaDir, 'host-installer.exe'),
+          VERIFIED_EXT_DIR: path.join(vaDir, 'external'),
+          SRC: 's3://signature-studio-artifacts/installers/fl.exe',
+          ...extraEnv,
+        },
+      });
+
+    // Legacy positional R2-download mode removed per L-103: fails closed with usage error
+    const legacyRes = spawnSync('bash', [path.join(trusted, 'tools/harness-v2/run-engine-assets.sh'), 'false', 'true', 'false', '0', 'true'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...cleanEnv, PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rt },
+    });
+    assert.equal(legacyRes.status, 2);
+    assert.match(legacyRes.stderr, /--extract-only/);
+
+    // --extract-only scrubs any residual AWS/R2 creds, NEVER invokes real aws, and runs restricted copy shim
+    const okRes = runAssets({
+      AWS_ACCESS_KEY_ID: 'secret-id',
+      AWS_SECRET_ACCESS_KEY: 'secret-val',
+      R2_ARTIFACT_SECRET_ACCESS_KEY: 'r2-val',
+    });
+    assert.equal(okRes.status, 0, okRes.stderr);
+    const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(lines.filter((l) => l.startsWith('real-aws:')).length, 0, '--extract-only must NEVER invoke real aws');
+    assert.ok(lines.includes('ss-build:extract:aws=:r2='));
+    assert.ok(lines.includes('ss-build:external:aws=:r2='));
+    assert.equal(fs.readFileSync(path.join(rt, 'copied-fl.exe'), 'utf8'), flBytes.toString('utf8'));
+    assert.equal(fs.readFileSync(path.join(work, 'lift/out-app/external/ext.exe'), 'utf8'), extBytes.toString('utf8'));
+
+    // TOCTOU closure 1: mutating VERIFIED_FL_FILE during ss-build extract fails inside local aws shim before cp -f
+    fs.rmSync(logPath, { force: true });
+    const tamperFlRes = runAssets({ TAMPER_FL_IN_EXTRACT: '1' });
+    assert.notEqual(tamperFlRes.status, 0);
+    assert.match(tamperFlRes.stderr, /pre-link (size|sha256) mismatch/);
+    fs.writeFileSync(path.join(vaDir, 'host-installer.exe'), flBytes);
+
+    // TOCTOU closure 2: mutating VERIFIED_EXT_DIR/ext.exe during ss-build extract fails BEFORE ss-build external runs
+    fs.rmSync(logPath, { force: true });
+    const origExt = fs.readFileSync(path.join(vaDir, 'external/ext.exe'));
+    fs.writeFileSync(
+      path.join(work, 'lift/target/release/ss-build'),
+      fs.readFileSync(path.join(work, 'lift/target/release/ss-build'), 'utf8').replace(
+        'printf \'tampered-ext-installer-bytes\' > lift/out-app/external/ext.exe',
+        'printf \'tampered-ext-installer-bytes\' > "$VERIFIED_EXT_DIR/ext.exe"',
+      ),
+      { mode: 0o755 },
+    );
+    const tamperExtRes = runAssets({ TAMPER_EXT_IN_EXTRACT: '1' });
+    assert.notEqual(tamperExtRes.status, 0);
+    assert.match(tamperExtRes.stderr, /(size|sha256) mismatch for installers\/ext\.exe/);
+    assert.equal(fs.readFileSync(logPath, 'utf8').includes('ss-build:external'), false);
+    fs.writeFileSync(path.join(vaDir, 'external/ext.exe'), origExt);
+
+    // Partial external cache recovery: host_hit=false + ext_hit=true with missing workspace ext.exe copies verified ext.exe
+    fs.rmSync(path.join(work, 'lift/out-app/external/ext.exe'), { force: true });
+    fs.rmSync(logPath, { force: true });
+    const healExtRes = runAssets({}, ['false', 'true', 'true', '0', 'true']);
+    assert.equal(healExtRes.status, 0, healExtRes.stderr);
+    assert.equal(fs.readFileSync(path.join(work, 'lift/out-app/external/ext.exe'), 'utf8'), extBytes.toString('utf8'));
+
+    // --extract-only with explicit LOCK_FILE / EXT_LIST from trusted origin/main rejects tampered FL_INSTALLER_FILE even if cwd ci/artifacts.lock is tampered
+    const tamperedFl = Buffer.from('TAMPERED-FL-BYTES');
+    fs.mkdirSync(path.join(work, 'ci'), { recursive: true });
+    fs.writeFileSync(
+      path.join(work, 'ci/artifacts.lock'),
+      `installers/fl.exe\t${tamperedFl.length}\t${sha(tamperedFl)}\tetag-tampered\tfl\ninstallers/ext.exe\t${extBytes.length}\t${sha(extBytes)}\tetag-ext\text\n`,
+    );
+    fs.writeFileSync(path.join(vaDir, 'host-installer.exe'), tamperedFl);
+    const tamperedEoRes = spawnSync(
+      'bash',
+      [path.join(repo, 'tools/harness-v2/run-engine-assets.sh'), '--extract-only', 'false', 'true', 'true', '0', 'true'],
+      {
+        cwd: work,
+        encoding: 'utf8',
+        env: {
+          ...cleanEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: rt,
+          LOCK_FILE: path.join(trusted, 'ci/artifacts.lock'),
+          EXT_LIST: path.join(trusted, 'ci/external-installers.txt'),
+          FL_INSTALLER_FILE: path.join(vaDir, 'host-installer.exe'),
+          VERIFIED_EXT_DIR: path.join(vaDir, 'external'),
+          SRC: 's3://signature-studio-artifacts/installers/fl.exe',
+        },
+      },
+    );
+    assert.notEqual(tamperedEoRes.status, 0, '--extract-only with explicit trusted LOCK_FILE must reject tampered installer even when cwd ci/artifacts.lock matches tamper');
+    assert.match(tamperedEoRes.stderr, /size mismatch|sha256 mismatch/);
+    fs.writeFileSync(path.join(vaDir, 'host-installer.exe'), flBytes);
+
+    // extract-resources.sh fails closed with explicit error when FL_INSTALLER_FILE is unset and AWS credentials are absent
+    const noCredExtractRes = spawnSync(
+      'bash',
+      [path.join(trusted, 'tools/harness-v2/extract-resources.sh'), 's3://signature-studio-artifacts/installers/fl.exe', 'false', 'true', path.join(trusted, 'ci/artifacts.lock')],
+      { cwd: work, encoding: 'utf8', env: { ...cleanEnv, PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rt } },
+    );
+    assert.notEqual(noCredExtractRes.status, 0);
+    assert.match(noCredExtractRes.stderr, /FL_INSTALLER_FILE is unset and AWS credentials are absent/);
+
+    // Tampered lock fails defense-in-depth check BEFORE ss-build ever executes
+    fs.writeFileSync(
+      path.join(trusted, 'ci/artifacts.lock'),
+      `installers/fl.exe\t${flBytes.length}\t${'0'.repeat(64)}\tetag-fl\tfl\ninstallers/ext.exe\t${extBytes.length}\t${sha(extBytes)}\tetag-ext\text\n`,
+    );
+    fs.rmSync(logPath, { force: true });
+    const badRes = runAssets();
+    assert.notEqual(badRes.status, 0);
+    assert.match(badRes.stderr, /sha256 mismatch/);
+    assert.equal(fs.existsSync(logPath) && fs.readFileSync(logPath, 'utf8').includes('ss-build:'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 35a (C-03 + C-12): locked gating modifications blocked across diff-review, auto-merge-gate, verify-merge-group, pm-triage, and multiline expectFail caught', () => {
+  const lockedFiles = [
+    'tools/e2e/run.mjs',
+    'tools/e2e/judge.jq',
+    'tools/e2e/judge-coverage.jq',
+    'tools/e2e/coverage.mjs',
+    'tools/e2e/scenarios/smoke/opfs-file-open.mjs',
+    'tools/e2e/scenarios/regression/r01-hidpi-edge-and-text.mjs',
+    'tools/e2e/scenarios/delivery/conditional-etag-304.mjs',
+    'tools/e2e/scenarios/delivery/method-post-405.mjs',
+    'tools/e2e/scenarios/delivery/content-encoding-br.mjs',
+    'tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs',
+    'tools/e2e/scenarios/plugins/_generate.mjs',
+    'tools/e2e/lib/plan.mjs',
+    'tools/e2e/lib/scenario.mjs',
+    'tools/e2e/lib/served.mjs',
+    'tools/e2e/lib/flow.mjs',
+    'tools/e2e/lib/file.mjs',
+    'tools/e2e/test/scenario.test.mjs',
+    'tools/e2e/test/coverage.test.mjs',
+    'tools/perf-gate/eval.mjs',
+    'tools/boot-check/boot-bundle.mjs',
+    'tools/smoke/welcome-flow.mjs',
+    'tools/ab/gates.mjs',
+    'tools/place-plugin-dlls.mjs',
+    'tools/select-targets.mjs',
+    'tools/plugin-run/run.mjs',
+    'tools/plugin-run/flp.mjs',
+    'tools/p3-audio-probe/waveform.mjs',
+    'spec/guard.test.sh',
+    'spec/workflow.test.sh',
+    'spec/harness-v2.test.mjs',
+    'spec/perf-gate.test.mjs',
+    'spec/boot-bundle.test.mjs',
+    'spec/place-plugin-dlls.test.mjs',
+    'spec/plugin-run.test.mjs',
+    'spec/ab-gates.test.mjs',
+    'spec/ab-base.test.mjs',
+    'spec/project-bridge.test.mjs',
+  ];
+  const unlockedFiles = [
+    'tools/e2e/scenarios/plugins/external-serum-2.mjs',
+    'tools/e2e/scenarios/windows/settings-move-b.mjs',
+    'tools/e2e/scenarios/audio/startup.mjs',
+    'tools/e2e/features/windows.tsv',
+    'spec/external-extract.test.mjs',
+  ];
+
+  // Explicit guard/ & harness-v2 human-merge pinning assertions (AGENTS.md)
+  for (const hFile of ['guard/judge.sh', 'guard/scan.sh', 'guard/deploy-lint.sh', 'tools/harness-v2/verify-deploy-head.sh']) {
+    assert.equal(touchesProtectedHarness([hFile]), true, `touchesProtectedHarness must hold ${hFile}`);
+  }
+
+  for (const f of lockedFiles) {
+    assert.ok(fs.existsSync(path.join(repo, f)), `lockedFiles fixture must exist in repo: ${f}`);
+    assert.equal(isLockedGatingFile(f), true, `isLockedGatingFile must lock ${f}`);
+    assert.equal(touchesProtectedHarness([f]), true, `touchesProtectedHarness must lock ${f}`);
+    const agentEdit = reviewDiff({
+      entries: [{ kind: 'M', file: f }],
+      patchText: `+++ b/${f}\n+export const x = 1;\n`,
+      headRef: 'agent/issue-2099',
+      specText: 'allow-gate-edit',
+    });
+    assert.equal(agentEdit.pass, false, `agent/issue-* must not edit ${f}`);
+    assert.ok(agentEdit.violations.some((v) => v.rule === 'no-self-grading-guard-edit' && v.file === f));
+
+    const prodEdit = reviewDiff({
+      entries: [{ kind: 'M', file: 'app/src/main.ts' }, { kind: 'M', file: f }],
+      patchText: `+++ b/app/src/main.ts\n+export const a = 1;\n+++ b/${f}\n+export const x = 1;\n`,
+      headRef: 'feat/my-pr',
+    });
+    assert.ok(prodEdit.violations.some((v) => v.rule === 'no-self-grading-guard-edit' && v.file === f));
+
+    const mgRes = evaluateMergeGroupTrust({
+      repo: 'signature-studio/signature-studio',
+      prs: [{
+        number: 99,
+        changed_files: 1,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-2099', repo: { full_name: 'signature-studio/signature-studio' } },
+        base: { ref: 'main', repo: { full_name: 'signature-studio/signature-studio' } },
+      }],
+      filesByPr: new Map([[99, [{ filename: f, status: 'modified' }]]]),
+    });
+    assert.equal(mgRes.ok, false, `merge_group must reject worker PR touching ${f}`);
+    assert.match(mgRes.reason, /protected CI\/harness/, `merge_group must cite protected CI/harness for ${f}`);
+
+    const triage = validateWorkerAllowedTargetPaths({ title: `Edit ${f}`, body: `Update ${f}` });
+    assert.equal(triage.ok, false, `pm-triage must reject worker target ${f}`);
+  }
+
+  // L-118 + C-03: brand-new unmarked tools/e2e/scenarios/regression/<new>.mjs additions are allowed on worker branches,
+  // while edits/deletes/renames of existing regression scenarios, index.mjs, common.mjs, and all smoke/ files stay locked.
+  const newReg = 'tools/e2e/scenarios/regression/r99-new-regression.mjs';
+  assert.equal(isNewRegressionScenarioPath(newReg), true);
+  assert.equal(isNewRegressionScenarioPath('tools/e2e/scenarios/regression/*.mjs'), false, 'glob filenames must be rejected');
+  assert.equal(isNewRegressionScenarioPath('tools/e2e/scenarios/regression/r0{1,2}.mjs'), false, 'brace filenames must be rejected');
+  assert.equal(isAllowedNewRegressionScenario(newReg, 'A'), true);
+  assert.equal(isAllowedNewRegressionScenario(newReg, 'added'), true);
+  assert.equal(isAllowedNewRegressionScenario(newReg, 'M'), false);
+  assert.equal(isAllowedNewRegressionScenario(newReg, 'D'), false);
+  assert.equal(isAllowedNewRegressionScenario(newReg, 'R'), false);
+  assert.equal(isAllowedNewRegressionScenario('tools/e2e/scenarios/regression/index.mjs', 'A'), false);
+  assert.equal(isAllowedNewRegressionScenario('tools/e2e/scenarios/regression/common.mjs', 'A'), false);
+  assert.equal(isAllowedNewRegressionScenario('tools/e2e/scenarios/smoke/new.mjs', 'A'), false);
+
+  // auto-merge-gate.mjs (touchesProtectedHarness) holds ALL PRs touching tools/e2e/scenarios/regression/
+  // (including brand-new Added regression scenarios & index.mjs) for human review/merge so unexecuted
+  // new scenarios never auto-merge before running on main.
+  assert.equal(touchesProtectedHarness([{ filename: newReg, status: 'added' }]), true);
+  assert.equal(touchesProtectedHarness([{ filename: newReg, status: 'modified' }]), true);
+  assert.equal(touchesProtectedHarness([{ filename: newReg, status: 'added', previous_filename: 'tools/e2e/scenarios/regression/r01-hidpi-edge-and-text.mjs' }]), true);
+  assert.equal(touchesProtectedHarness([newReg]), true);
+  assert.equal(touchesProtectedHarness([{ filename: 'tools/e2e/scenarios/regression/index.mjs', status: 'added' }]), true);
+  assert.equal(touchesProtectedHarness([{ filename: 'tools/e2e/scenarios/smoke/new.mjs', status: 'added' }]), true);
+
+  const mgNewRegNoReader = evaluateMergeGroupTrust({
+    repo: 'signature-studio/signature-studio',
+    prs: [{
+      number: 100,
+      changed_files: 1,
+      user: { login: WORKER_BOT_LOGIN },
+      head: { ref: 'agent/issue-2100', sha: '1'.repeat(40), repo: { full_name: 'signature-studio/signature-studio' } },
+      base: { ref: 'main', sha: '2'.repeat(40), repo: { full_name: 'signature-studio/signature-studio' } },
+    }],
+    filesByPr: new Map([[100, [{ filename: newReg, status: 'added' }]]]),
+  });
+  assert.equal(mgNewRegNoReader.ok, false, 'merge_group must fail closed without regression blob reader');
+  assert.match(mgNewRegNoReader.reason, /protected CI\/harness/);
+
+  const validNewRegSrc = [
+    "import { startDefault, result } from './common.mjs';",
+    "import { mixerFxInsert } from '../../lib/mixer.mjs';",
+    "export default { name: 'r99', expectFail: null, run: async () => result(Boolean(startDefault && mixerFxInsert)) };",
+  ].join('\n');
+  const mgBaseSha = 'a'.repeat(40);
+  const mgHeadSha = 'b'.repeat(40);
+  const realRegIdxForMg = fs.readFileSync(path.join(repo, REGRESSION_INDEX_FILE), 'utf8');
+  const regIdxAdditiveForMg = realRegIdxForMg
+    .replace(
+      "import r25 from './r25-control-creator-animate-cadence.mjs';",
+      "import r25 from './r25-control-creator-animate-cadence.mjs';\nimport r99 from './r99-new-regression.mjs';",
+    )
+    .replace('r24, r25,', 'r24, r25, r99,');
+
+  // Human-enqueued worker PR adding a valid unmarked 100644 regression scenario + additive index.mjs:
+  // HELD by auto-merge-gate.mjs (touchesProtectedHarness === true above), ACCEPTED by verify-merge-group.mjs!
+  const mgValidRegPr = evaluateMergeGroupTrust({
+    repo: 'signature-studio/signature-studio',
+    prs: [{
+      number: 101,
+      changed_files: 2,
+      user: { login: WORKER_BOT_LOGIN },
+      head: { ref: 'agent/issue-2101', sha: mgHeadSha, repo: { full_name: 'signature-studio/signature-studio' } },
+      base: { ref: 'main', sha: mgBaseSha, repo: { full_name: 'signature-studio/signature-studio' } },
+    }],
+    filesByPr: new Map([[101, [
+      { filename: newReg, status: 'added' },
+      { filename: REGRESSION_INDEX_FILE, status: 'modified' },
+    ]]]),
+    readFileAtRef: (sha, fp) => {
+      if (sha === mgHeadSha && fp === newReg) return { mode: '100644', text: validNewRegSrc };
+      if (sha === mgBaseSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: realRegIdxForMg };
+      if (sha === mgHeadSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: regIdxAdditiveForMg };
+      return null;
+    },
+  });
+  assert.equal(mgValidRegPr.ok, true, `merge_group must allow human-enqueued valid worker L-118 regression PR: ${mgValidRegPr.reason}`);
+
+  // Invalid worker regression PRs (symlink 120000, unlocked ../windows/ import, tampered index.mjs) stay REJECTED on merge_group!
+  for (const [label, reader] of [
+    [
+      '120000 symlink',
+      (sha, fp) => {
+        if (sha === mgHeadSha && fp === newReg) return { mode: '120000', text: '../windows/event-maximize.mjs' };
+        if (sha === mgBaseSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: realRegIdxForMg };
+        if (sha === mgHeadSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: regIdxAdditiveForMg };
+        return null;
+      },
+    ],
+    [
+      'unlocked ../windows/ import',
+      (sha, fp) => {
+        if (sha === mgHeadSha && fp === newReg) return { mode: '100644', text: "import ev from '../windows/event-maximize.mjs';\nexport default { name: 'r99', run: ev.run };\n" };
+        if (sha === mgBaseSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: realRegIdxForMg };
+        if (sha === mgHeadSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: regIdxAdditiveForMg };
+        return null;
+      },
+    ],
+    [
+      'regex /[//]/ hidden disallowed import',
+      (sha, fp) => {
+        if (sha === mgHeadSha && fp === newReg) {
+          return {
+            mode: '100644',
+            text: "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); import cp from 'node:child_process';\n",
+          };
+        }
+        if (sha === mgBaseSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: realRegIdxForMg };
+        if (sha === mgHeadSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: regIdxAdditiveForMg };
+        return null;
+      },
+    ],
+    [
+      'tampered index.mjs dropping r25',
+      (sha, fp) => {
+        if (sha === mgHeadSha && fp === newReg) return { mode: '100644', text: validNewRegSrc };
+        if (sha === mgBaseSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: realRegIdxForMg };
+        if (sha === mgHeadSha && fp === REGRESSION_INDEX_FILE) return { mode: '100644', text: regIdxAdditiveForMg.replace('r24, r25, r99,', 'r24, r99,') };
+        return null;
+      },
+    ],
+  ]) {
+    const mgBad = evaluateMergeGroupTrust({
+      repo: 'signature-studio/signature-studio',
+      prs: [{
+        number: 102,
+        changed_files: 2,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-2102', sha: mgHeadSha, repo: { full_name: 'signature-studio/signature-studio' } },
+        base: { ref: 'main', sha: mgBaseSha, repo: { full_name: 'signature-studio/signature-studio' } },
+      }],
+      filesByPr: new Map([[102, [
+        { filename: newReg, status: 'added' },
+        { filename: REGRESSION_INDEX_FILE, status: 'modified' },
+      ]]]),
+      readFileAtRef: reader,
+    });
+    assert.equal(mgBad.ok, false, `merge_group must reject worker regression PR with ${label}`);
+  }
+  // Cross-boundary renames involving regression/ or locked tools/e2e/lib/ must be rejected on merge_group
+  for (const [label, fileEntry] of [
+    ['rename regression/r01 -> app/x.mjs', { filename: 'app/x.mjs', previous_filename: 'tools/e2e/scenarios/regression/r01-smoke.mjs', status: 'renamed' }],
+    ['rename app/x.mjs -> regression/r99-new.mjs', { filename: newReg, previous_filename: 'app/x.mjs', status: 'renamed' }],
+    ['rename tools/e2e/lib/common.mjs -> app/x.mjs', { filename: 'app/x.mjs', previous_filename: 'tools/e2e/lib/common.mjs', status: 'renamed' }],
+    ['rename app/x.mjs -> tools/e2e/lib/injected.mjs', { filename: 'tools/e2e/lib/injected.mjs', previous_filename: 'app/x.mjs', status: 'renamed' }],
+  ]) {
+    const mgRename = evaluateMergeGroupTrust({
+      repo: 'signature-studio/signature-studio',
+      prs: [{
+        number: 103,
+        changed_files: 1,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-2103', sha: mgHeadSha, repo: { full_name: 'signature-studio/signature-studio' } },
+        base: { ref: 'main', sha: mgBaseSha, repo: { full_name: 'signature-studio/signature-studio' } },
+      }],
+      filesByPr: new Map([[103, [fileEntry]]]),
+      readFileAtRef: () => ({ mode: '100644', text: validNewRegSrc }),
+    });
+    assert.equal(mgRename.ok, false, `merge_group must reject worker PR with ${label}`);
+  }
+  assert.equal(validateAddedRegressionScenario({ relPath: newReg, headMode: '100644', headText: validNewRegSrc }).ok, true);
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '100644',
+      headText: "import ev from '../windows/event-maximize.mjs';\nexport default ev;\n",
+    }).ok,
+    false,
+    'new regression scenario must reject importing unlocked ../windows/* scenario',
+  );
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '100644',
+      headText: "import ev from '../windows/event-maximize.mjs';\nexport default { name: 'r99', run: ev.run };\n",
+    }).ok,
+    false,
+    'new regression scenario must reject importing unlocked ../windows/* even with inline default object',
+  );
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '100644',
+      headText: "export { default } from '../windows/event-maximize.mjs';\n",
+    }).ok,
+    false,
+    'new regression scenario must reject re-export from unlocked scenario',
+  );
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '100644',
+      headText: "export default { name: 'r99', run: async () => (await import('../windows/event-maximize.mjs')).default.run() };\n",
+    }).ok,
+    false,
+    'new regression scenario must reject dynamic import()',
+  );
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '120000',
+      headText: '../windows/event-maximize.mjs',
+    }).ok,
+    false,
+    'new regression scenario must reject 120000 symlink mode',
+  );
+  // Fail-closed raw-text checks defeat regex-literal // comment-stripper bypasses
+  for (const [label, headText] of [
+    [
+      'regex /[//]/ hidden static import',
+      "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); import cp from 'node:child_process';\n",
+    ],
+    [
+      'regex /[//]/ hidden dynamic import()',
+      "export default { name: 'r99', run: async () => { return /[//]/.test('x') || import('node:child_process'); } };\n",
+    ],
+    [
+      'regex /[//]/ hidden comment-split dynamic import/*c*/()',
+      "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); import/*c*/('node:child_process');\n",
+    ],
+    [
+      'regex /[//]/ hidden require/*c*/()',
+      "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); require/*c*/('node:child_process');\n",
+    ],
+    [
+      'regex /[//]/ hidden unicode-escaped getBuiltinModule',
+      "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); process.get\\u0042uiltinModule('node:child_process');\n",
+    ],
+    [
+      'regex /[//]/ hidden compact export*from re-export',
+      "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); export*from'../windows/event-maximize.mjs';\n",
+    ],
+    [
+      'regex /[//]/ hidden expectFail mutation',
+      "const cfg = { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); cfg.expectFail = '#999';\nexport default { ...cfg };\n",
+    ],
+    [
+      'template-literal decoy import paired with regex /[//]/ hidden import',
+      "const decoy = `\nimport { result } from './common.mjs';\n`;\nexport default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); import cp from 'node:child_process';\n",
+    ],
+    [
+      'eval split-string dynamic import',
+      "export default { name: 'x', expectFail: null, expectStop: null, async run() { eval(\"imp\" + \"ort('node:child_process')\"); return { ok: true }; } };\n",
+    ],
+    [
+      'Function constructor dynamic import',
+      "export default { name: 'x', expectFail: null, async run() { return Function(\"return import('node:fs')\")(); } };\n",
+    ],
+    [
+      'globalThis reflective lookup',
+      "export default { name: 'x', async run() { return globalThis['ev' + 'al']('1'); } };\n",
+    ],
+    [
+      'Reflect reflective call',
+      "export default { name: 'x', async run() { return Reflect.get({}, 'x'); } };\n",
+    ],
+    [
+      'Proxy reflective trap',
+      "export default { name: 'x', async run() { return new Proxy({}, {}); } };\n",
+    ],
+    [
+      'constructor.constructor Function escape',
+      "export default { name: 'x', async run() { return ({}).constructor.constructor('return 1')(); } };\n",
+    ],
+    [
+      'process bracketed getBuiltinModule',
+      "export default { name: 'x', async run() { return process['get' + 'BuiltinModule']('node:child_process'); } };\n",
+    ],
+  ]) {
+    assert.equal(
+      validateAddedRegressionScenario({ relPath: newReg, headMode: '100644', headText }).ok,
+      false,
+      `new regression scenario must reject ${label}`,
+    );
+  }
+  assert.equal(
+    validateAddedRegressionScenario({
+      relPath: newReg,
+      headMode: '100644',
+      headText: "import path from 'node:path'; import { result } from './common.mjs';\nconst selfUrl = import.meta.url;\nexport default { name: 'r99', expectFail: null, run: async () => result(Boolean(path && selfUrl)) };\n",
+    }).ok,
+    true,
+    'new regression scenario allows import.meta and multiple allowed static imports on one line',
+  );
+
+  const newRegClean = reviewDiff({
+    entries: [{ kind: 'A', file: newReg }],
+    patchText: `diff --git a/${newReg} b/${newReg}\nnew file mode 100644\n--- /dev/null\n+++ b/${newReg}\n@@ -0,0 +1,3 @@\n+${validNewRegSrc.split('\n').join('\n+')}\n`,
+    headRef: 'agent/issue-2100',
+    issueBody: `Add ${newReg}`,
+    gatingFileContents: { [newReg]: { baseText: '', headText: validNewRegSrc, mode: '100644' } },
+  });
+  assert.equal(newRegClean.violations.some((v) => v.rule === 'no-self-grading-guard-edit' || v.rule === 'no-gating-suppression'), false);
+
+  // diff-review Rule 6 rejects new regression scenario importing unlocked ../windows/*, re-exporting, dynamic import(), or 120000 symlink
+  for (const [label, headMode, headText] of [
+    ['unlocked ../windows/ import', '100644', "import ev from '../windows/event-maximize.mjs';\nexport default { name: 'r99', run: ev.run };\n"],
+    ['export ... from re-export', '100644', "export { default } from '../windows/event-maximize.mjs';\n"],
+    ['dynamic import()', '100644', "export default { name: 'r99', run: async () => (await import('../windows/event-maximize.mjs')).default };\n"],
+    ['regex /[//]/ hidden import', '100644', "export default { name: 'r99', run: async () => {} };\nif (false) {}\n/[//]/.test('x'); import cp from 'node:child_process';\n"],
+    ['eval split-string dynamic import', '100644', "export default { name: 'x', expectFail: null, expectStop: null, async run() { eval(\"imp\" + \"ort('node:child_process')\"); return { ok: true }; } };\n"],
+    ['120000 symlink', '120000', '../windows/event-maximize.mjs'],
+  ]) {
+    const badAdded = reviewDiff({
+      entries: [{ kind: 'A', file: newReg }],
+      patchText: `diff --git a/${newReg} b/${newReg}\nnew file mode ${headMode}\n--- /dev/null\n+++ b/${newReg}\n@@ -0,0 +1 @@\n+${headText.split('\n')[0]}\n`,
+      headRef: 'agent/issue-2100',
+      issueBody: `Add ${newReg}`,
+      gatingFileContents: { [newReg]: { baseText: '', headText, mode: headMode } },
+    });
+    assert.equal(badAdded.violations.some((v) => v.rule === 'no-self-grading-guard-edit'), true, `Rule 6 must block new regression scenario with ${label}`);
+  }
+
+  // Real git CLI diff-review.mjs rejects a committed 120000 symlink under tools/e2e/scenarios/regression/
+  const symTmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-reg-sym-'));
+  try {
+    const gitIn = (...a) => execFileSync('git', a, { cwd: symTmp, encoding: 'utf8' });
+    gitIn('init', '-q');
+    gitIn('config', 'user.email', 'test@example.invalid');
+    gitIn('config', 'user.name', 'Test');
+    gitIn('config', 'commit.gpgsign', 'false');
+    fs.mkdirSync(path.join(symTmp, 'tools/e2e/scenarios/windows'), { recursive: true });
+    fs.mkdirSync(path.join(symTmp, 'tools/e2e/scenarios/regression'), { recursive: true });
+    fs.writeFileSync(path.join(symTmp, 'tools/e2e/scenarios/windows/event-maximize.mjs'), "export default { name: 'ev', expectFail: 'new' };\n");
+    gitIn('add', '.');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'base');
+    fs.symlinkSync('../windows/event-maximize.mjs', path.join(symTmp, newReg));
+    gitIn('add', '.');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'add symlink');
+    const symCli = spawnSync('node', [path.join(repo, 'tools/harness-v2/diff-review.mjs'), '--base', 'HEAD~1', '--head', 'HEAD', '--head-ref', 'agent/issue-2100', '--strict'], {
+      cwd: symTmp,
+      encoding: 'utf8',
+    });
+    assert.notEqual(symCli.status, 0, 'CLI diff-review.mjs must reject 120000 symlink in tools/e2e/scenarios/regression/');
+    assert.match(symCli.stdout, /no-self-grading-guard-edit/);
+    assert.match(symCli.stdout, /120000/);
+  } finally {
+    fs.rmSync(symTmp, { recursive: true, force: true });
+  }
+
+  const newRegMarked = reviewDiff({
+    entries: [{ kind: 'A', file: newReg }],
+    patchText: `--- /dev/null\n+++ b/${newReg}\n@@ -0,0 +1,2 @@\n+export default { name: 'r99', 'expect\\Fail': 'new' };\n`,
+    headRef: 'agent/issue-2100',
+    issueBody: `Add ${newReg}`,
+  });
+  assert.equal(newRegMarked.violations.some((v) => v.rule === 'no-gating-suppression'), true, 'brand-new regression scenario with identity-escaped expectFail must still be blocked by Rule 2');
+
+  for (const blockedCase of [
+    { kind: 'M', file: 'tools/e2e/scenarios/regression/r01-hidpi-edge-and-text.mjs' },
+    { kind: 'D', file: 'tools/e2e/scenarios/regression/r01-hidpi-edge-and-text.mjs' },
+    { kind: 'A', file: 'tools/e2e/scenarios/regression/index.mjs' },
+    { kind: 'A', file: 'tools/e2e/scenarios/regression/common.mjs' },
+    { kind: 'A', file: 'tools/e2e/scenarios/smoke/s99-new.mjs' },
+  ]) {
+    const blockedRes = reviewDiff({
+      entries: [blockedCase],
+      patchText: `+++ b/${blockedCase.file}\n+export const x = 1;\n`,
+      headRef: 'agent/issue-2100',
+    });
+    assert.equal(blockedRes.violations.some((v) => v.rule === 'no-self-grading-guard-edit'), true, `must lock ${blockedCase.kind} ${blockedCase.file}`);
+  }
+
+  assert.equal(validateWorkerAllowedTargetPaths({ title: `Add ${newReg}`, body: `Create ${newReg}` }).ok, true);
+  assert.equal(
+    validateWorkerAllowedTargetPaths({
+      title: `Add ${newReg}`,
+      body: `Create ${newReg} and register it in ${REGRESSION_INDEX_FILE}`,
+    }).ok,
+    true,
+    'pm-triage must permit referencing regression/index.mjs when also adding a brand-new regression scenario',
+  );
+  assert.equal(validateWorkerAllowedTargetPaths({ title: 'Edit regression index', body: 'Update tools/e2e/scenarios/regression/index.mjs' }).ok, false);
+  assert.equal(validateWorkerAllowedTargetPaths({ title: 'Add smoke test', body: 'Create tools/e2e/scenarios/smoke/s99-new.mjs' }).ok, false);
+
+  // C-03: additive-only regression/index.mjs verification across constants.mjs, diff-review.mjs, auto-merge-gate.mjs, and verify-merge-group.mjs
+  const realRegIdx = fs.readFileSync(path.join(repo, REGRESSION_INDEX_FILE), 'utf8');
+  const regIdxAppendedSameLine = realRegIdx
+    .replace(
+      "import r25 from './r25-control-creator-animate-cadence.mjs';",
+      "import r25 from './r25-control-creator-animate-cadence.mjs';\nimport r99 from './r99-new-regression.mjs';",
+    )
+    .replace('r24, r25,', 'r24, r25, r99,');
+  const regIdxAppendedNewLine = realRegIdx
+    .replace(
+      "import r25 from './r25-control-creator-animate-cadence.mjs';",
+      "import r25 from './r25-control-creator-animate-cadence.mjs';\nimport r99 from './r99-new-regression.mjs';",
+    )
+    .replace('r24, r25,\n];', 'r24, r25,\n  r99,\n];');
+  assert.equal(isAdditiveOnlyRegressionIndexChange(realRegIdx, regIdxAppendedSameLine, [newReg]), true);
+  assert.equal(isAdditiveOnlyRegressionIndexChange(realRegIdx, regIdxAppendedNewLine, [newReg]), true);
+  assert.equal(isAdditiveOnlyRegressionIndexChange(realRegIdx, regIdxAppendedSameLine, []), false, 'must reject without added file');
+  assert.equal(
+    isAdditiveOnlyRegressionIndexChange(
+      realRegIdx,
+      regIdxAppendedSameLine.replace("import r01 from './r01-hidpi-edge-and-text.mjs';\n", '').replace('r01, ', ''),
+      [newReg],
+    ),
+    false,
+    'must reject dropping existing r01',
+  );
+  assert.equal(
+    isAdditiveOnlyRegressionIndexChange(
+      realRegIdx,
+      regIdxAppendedSameLine.replace("export { OPEN_ISSUES as ALLOWED_MARKS } from './common.mjs';", 'export const ALLOWED_MARKS = ["new"];'),
+      [newReg],
+    ),
+    false,
+    'must reject editing ALLOWED_MARKS',
+  );
+  assert.equal(
+    isAdditiveOnlyRegressionIndexChange(
+      realRegIdx,
+      regIdxAppendedSameLine.replace("import r01 from './r01-hidpi-edge-and-text.mjs';", "import r01 from './r99-new-regression.mjs';"),
+      [newReg],
+    ),
+    false,
+    'must reject substituting existing import target',
+  );
+  assert.equal(
+    isAdditiveOnlyRegressionIndexChange(
+      realRegIdx,
+      `${regIdxAppendedSameLine}\nr01.expectFail = 'new';\n`,
+      [newReg],
+    ),
+    false,
+    'must reject extra executable statements',
+  );
+  assert.equal(
+    isAdditiveOnlyRegressionIndexChange(
+      realRegIdx,
+      realRegIdx
+        .replace(
+          "import r25 from './r25-control-creator-animate-cadence.mjs';",
+          "import r25 from './r25-control-creator-animate-cadence.mjs';\nimport r98 from './r98-not-added.mjs';",
+        )
+        .replace('r24, r25,', 'r24, r25, r98,'),
+      [newReg],
+    ),
+    false,
+    'must reject importing a regression file not added in the same diff',
+  );
+
+  const validIdxPatchSameLine = [
+    '@@ -31,0 +32 @@',
+    "+import r99 from './r99-new-regression.mjs';",
+    '@@ -37 +38 @@',
+    '-  r19, r20, r21, r22, r23, r24, r25,',
+    '+  r19, r20, r21, r22, r23, r24, r25, r99,',
+  ].join('\n');
+  const badIdxPatchDrop = [
+    '@@ -31,0 +32 @@',
+    "+import r99 from './r99-new-regression.mjs';",
+    '@@ -37 +38 @@',
+    '-  r19, r20, r21, r22, r23, r24, r25,',
+    '+  r19, r20, r21, r22, r23, r24, r99,',
+  ].join('\n');
+  assert.equal(
+    touchesProtectedHarness([
+      { filename: newReg, status: 'added' },
+      { filename: REGRESSION_INDEX_FILE, status: 'modified', patch: validIdxPatchSameLine },
+    ]),
+    true,
+    'auto-merge-gate must hold PRs adding new regression scenario + additive index.mjs for human merge',
+  );
+
+  const regIdxOk = reviewDiff({
+    entries: [{ kind: 'A', file: newReg }, { kind: 'M', file: REGRESSION_INDEX_FILE }],
+    patchText: `diff --git a/${newReg} b/${newReg}\nnew file mode 100644\n--- /dev/null\n+++ b/${newReg}\n@@ -0,0 +1 @@\n+export default { name: 'r99', expectFail: null };\n--- a/${REGRESSION_INDEX_FILE}\n+++ b/${REGRESSION_INDEX_FILE}\n${validIdxPatchSameLine}\n`,
+    headRef: 'agent/issue-2101',
+    issueBody: `Add ${newReg} and register in ${REGRESSION_INDEX_FILE}`,
+    gatingFileContents: {
+      [newReg]: { baseText: '', headText: "export default { name: 'r99', expectFail: null };\n", mode: '100644' },
+      [REGRESSION_INDEX_FILE]: { baseText: realRegIdx, headText: regIdxAppendedSameLine, mode: '100644' },
+    },
+  });
+  assert.equal(regIdxOk.violations.some((v) => v.rule === 'no-self-grading-guard-edit' || v.rule === 'no-gating-suppression'), false);
+
+  const regIdxTampered = reviewDiff({
+    entries: [{ kind: 'A', file: newReg }, { kind: 'M', file: REGRESSION_INDEX_FILE }],
+    patchText: `--- /dev/null\n+++ b/${newReg}\n@@ -0,0 +1 @@\n+export default { name: 'r99', expectFail: null };\n--- a/${REGRESSION_INDEX_FILE}\n+++ b/${REGRESSION_INDEX_FILE}\n${badIdxPatchDrop}\n`,
+    headRef: 'agent/issue-2101',
+    gatingFileContents: {
+      [newReg]: { baseText: '', headText: "export default { name: 'r99', expectFail: null };\n" },
+      [REGRESSION_INDEX_FILE]: { baseText: realRegIdx, headText: regIdxAppendedSameLine.replace('r24, r25, r99,', 'r24, r99,') },
+    },
+  });
+  assert.equal(regIdxTampered.violations.some((v) => v.rule === 'no-self-grading-guard-edit'), true, 'diff-review must reject non-additive regression/index.mjs edit');
+
+  // C-03 transitive import completeness: every repo-local static import/export/require reachable from
+  // any locked gating module must itself be locked by isLockedGatingPath() (or live in app/ product code).
+  const walkFiles = (relDir) => {
+    const abs = path.join(repo, relDir);
+    if (!fs.existsSync(abs)) return [];
+    const out = [];
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+      const child = path.posix.join(relDir, ent.name);
+      if (ent.isDirectory()) out.push(...walkFiles(child));
+      else if (/\.(?:[mc]?js|ts)$/.test(ent.name)) out.push(child);
+    }
+    return out;
+  };
+  const gatingRoots = [
+    'tools/e2e/run.mjs',
+    'tools/e2e/coverage.mjs',
+    'tools/ab/gates.mjs',
+    'tools/place-plugin-dlls.mjs',
+    'tools/select-targets.mjs',
+    'tools/plugin-run/run.mjs',
+    'tools/plugin-run/flp.mjs',
+    ...walkFiles('tools/e2e/lib'),
+    ...walkFiles('tools/e2e/test'),
+    ...walkFiles('tools/e2e/scenarios/smoke'),
+    ...walkFiles('tools/e2e/scenarios/regression'),
+    ...walkFiles('tools/perf-gate'),
+    ...walkFiles('tools/boot-check'),
+    ...walkFiles('tools/smoke'),
+    ...walkFiles('tools/harness-v2'),
+  ];
+  const importEdgeRe = /(?:^|[\s;])(?:import|export)\s+(?:[^'"`]*?\sfrom\s+)?['"](\.[^'"]+)['"]|\b(?:import|require)\s*\(\s*['"](\.[^'"]+)['"]\s*\)/gm;
+  const seenMod = new Set();
+  const queue = [...gatingRoots];
+  const unlockedDeps = [];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (seenMod.has(cur)) continue;
+    seenMod.add(cur);
+    const absCur = path.join(repo, cur);
+    if (!fs.existsSync(absCur)) continue;
+    const src = fs.readFileSync(absCur, 'utf8');
+    for (const m of src.matchAll(importEdgeRe)) {
+      const spec = m[1] || m[2];
+      if (!spec) continue;
+      const baseTarget = path.posix.normalize(path.posix.join(path.posix.dirname(cur), spec));
+      const candidates = [baseTarget, `${baseTarget}.mjs`, `${baseTarget}.js`, `${baseTarget}/index.mjs`];
+      const resolved = candidates.find((c) => fs.existsSync(path.join(repo, c)) && fs.statSync(path.join(repo, c)).isFile());
+      if (!resolved || resolved.startsWith('app/')) continue;
+      if (!isLockedGatingPath(resolved)) {
+        unlockedDeps.push(`${cur} -> ${resolved}`);
+      }
+      queue.push(resolved);
+    }
+  }
+  assert.deepEqual(unlockedDeps, [], `locked gating modules must not import unlocked local helpers: ${unlockedDeps.join(', ')}`);
+
+  for (const f of unlockedFiles) {
+    assert.equal(isLockedGatingFile(f), false, `isLockedGatingFile must NOT lock ${f}`);
+    assert.equal(touchesProtectedHarness([f]), false, `touchesProtectedHarness must NOT lock ${f}`);
+    const agentOk = reviewDiff({
+      entries: [{ kind: 'M', file: f }],
+      patchText: `+++ b/${f}\n+export const ok = 1;\n`,
+      headRef: 'agent/issue-2008',
+      issueBody: `Update ${f}`,
+    });
+    assert.equal(agentOk.violations.some((v) => v.rule === 'no-self-grading-guard-edit'), false, `agent branch must be allowed to edit ${f}`);
+  }
+
+  // C-12: multiline, commented, quoted, computed, and bare expectFail/expectStop bypasses blocked
+  const smokeFile = 'tools/e2e/scenarios/smoke/opfs-file-open.mjs';
+  const checkMl = (patchBody) =>
+    reviewDiff({
+      entries: [{ kind: 'M', file: smokeFile }],
+      patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -1 +1 @@\n${patchBody}`,
+    });
+  for (const [label, body] of [
+    ['multiline colon', '+  expectFail\n+  : "#9999",\n'],
+    ['multiline value', '+  expectFail:\n+    "#9999",\n'],
+    ['comment between key and colon', '+  expectFail /* hi */\n+  : "#9999",\n'],
+    ['quoted key', '+  "expectFail": "#9999",\n'],
+    ['computed key', '+  [\'expectStop\']: \'#9999\',\n'],
+    ['shorthand identifier', '+  const expectFail = "#9999";\n'],
+    ['regex literal // on same line', '+  const sep = /\\//; const cfg = { expectFail: [\'step-x\'] };\n'],
+    ['concatenated expectFail key', '+  [\'expect\' + \'Fail\']: [\'#9999\'],\n'],
+    ['3-part concatenated expectStop key', '+  [\'ex\' + \'pect\' + \'Stop\']: \'#9999\',\n'],
+    ['unicode escape identifier expect\\u0046ail', '+  expect\\u0046ail: [\'x\'],\n'],
+    ['braced unicode escape expect\\u{46}ail', '+  expect\\u{46}ail: [\'x\'],\n'],
+    ['hex escape quoted key expect\\x46ail', '+  \'expect\\x46ail\': [\'x\'],\n'],
+    ['identity escape quoted key expect\\Fail', '+  \'expect\\Fail\': \'new\',\n'],
+    ['identity escape double-quoted key expect\\Stop', '+  "expect\\Stop": \'#1395\',\n'],
+    ['line continuation quoted key expect\\\\nFail', '+  \'expect\\\n+Fail\': \'new\',\n'],
+    ['identity escape member string assign', '+  s[\'expect\\Fail\'] = \'new\';\n'],
+    ['template computed key expect${\'Fail\'}', '+  [`expect${\'Fail\'}`]: [\'#9999\'],\n'],
+    ['array join computed key', '+  [[\'expect\', \'Fail\'].join(\'\')]: [\'#9999\'],\n'],
+    ['array join assigned outside computed key', '+  const k = [\'expect\', \'Stop\'].join(\'\'); s[k] = [\'#9999\'];\n'],
+    ['non-object-key property assign', '+  s.expectFail = [\'#9999\'];\n'],
+    ['spoofed removed string', '-  note: "expectFail: [\'#1395\', \'new\']",\n+  expectFail: \'new\',\n'],
+  ]) {
+    assert.equal(checkMl(body).violations.some((v) => v.rule === 'no-gating-suppression'), true, `must block ${label}`);
+  }
+  // Zero false positives on ordinary scenario code (seen[s] = 1, out[i] = {...}, Object.fromEntries, arrow-ternary, templates)
+  assert.equal(
+    checkMl('+  const x = m ? m[1] : null;\n+  const y = cond ? [x] : [];\n+  const fn = cond ? () => [x] : y;\n+  seen[s] = 1;\n+  out[i] = { ok: true };\n+  const map = Object.fromEntries(pairs);\n+  if (a[i] === b[j]) notes.push(y.join(\', \'));\n+  const msg = `at least ${2 * expected}`;\n').violations.some((v) => v.rule === 'no-gating-suppression'),
+    false,
+  );
+  assert.equal(checkMl('+  expectFail\n+  : null,\n').violations.some((v) => v.rule === 'no-gating-suppression'), false);
+  assert.equal(
+    checkMl('-  "expectFail": [\'#1395\', \'new\'],\n+  "expectFail": \'new\',\n').violations.some((v) => v.rule === 'no-gating-suppression'),
+    false,
+  );
+  assert.equal(
+    checkMl("-  expectFail: [\n-    '#1395',\n-    'new',\n-  ],\n+  expectFail: [\n+    'new',\n+  ],\n").violations.some((v) => v.rule === 'no-gating-suppression'),
+    false,
+  );
+
+  // Full-file base vs head comparison catches value-only edits inside multi-line expectFail arrays (even with --unified=0)
+  const mlBase = "export default {\n  name: 'opfs',\n  expectFail: [\n    '#1529',\n    '#1600',\n  ],\n};\n";
+  const mlSwap = "export default {\n  name: 'opfs',\n  expectFail: [\n    '#9999',\n    '#1600',\n  ],\n};\n";
+  const mlAppend = "export default {\n  name: 'opfs',\n  expectFail: [\n    '#1529',\n    '#1600',\n    '#9999',\n  ],\n};\n";
+  const mlShrink = "export default {\n  name: 'opfs',\n  expectFail: [\n    '#1529',\n  ],\n};\n";
+  const swapRes = reviewDiff({
+    entries: [{ kind: 'M', file: smokeFile }],
+    patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -4 +4 @@\n-    '#1529',\n+    '#9999',\n`,
+    gatingFileContents: { [smokeFile]: { baseText: mlBase, headText: mlSwap } },
+  });
+  assert.equal(swapRes.violations.some((v) => v.rule === 'no-gating-suppression'), true, 'value-only multi-line token swap must fail closed');
+  const appendRes = reviewDiff({
+    entries: [{ kind: 'M', file: smokeFile }],
+    patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -5,0 +6 @@\n+    '#9999',\n`,
+    gatingFileContents: { [smokeFile]: { baseText: mlBase, headText: mlAppend } },
+  });
+  assert.equal(appendRes.violations.some((v) => v.rule === 'no-gating-suppression'), true, 'value-only multi-line token append must fail closed');
+  const shrinkRes = reviewDiff({
+    entries: [{ kind: 'M', file: smokeFile }],
+    patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -5 +4,0 @@\n-    '#1600',\n`,
+    gatingFileContents: { [smokeFile]: { baseText: mlBase, headText: mlShrink } },
+  });
+  assert.equal(shrinkRes.violations.some((v) => v.rule === 'no-gating-suppression'), false, 'value-only multi-line strict shrink must be allowed');
+  const memberAssignRes = reviewDiff({
+    entries: [{ kind: 'M', file: smokeFile }],
+    patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -4 +4 @@\n-    '#1529',\n+    '#9999',\n`,
+    gatingFileContents: {
+      [smokeFile]: {
+        baseText: "const s = { name: 'opfs' };\ns.expectFail = [\n  '#1529',\n];\nexport default s;\n",
+        headText: "const s = { name: 'opfs' };\ns.expectFail = [\n  '#9999',\n];\nexport default s;\n",
+      },
+    },
+  });
+  assert.equal(memberAssignRes.violations.some((v) => v.rule === 'no-gating-suppression'), true, 'non-object-key s.expectFail member assignment must fail closed in full-file check');
+  for (const [label, headText] of [
+    ['identity escape quoted key', "export default {\n  name: 'opfs',\n  'expect\\Fail': 'new',\n};\n"],
+    ['identity escape expectStop key', "export default {\n  name: 'opfs',\n  \"expect\\Stop\": '#1395',\n};\n"],
+    ['line continuation quoted key', "export default {\n  name: 'opfs',\n  'expect\\\nFail': 'new',\n};\n"],
+    ['identity escape bracket assign in full-file scan', "const s = { name: 'opfs', expectFail: null };\ns['expect\\Fail'] = 'new';\nexport default s;\n"],
+  ]) {
+    const idEscRes = reviewDiff({
+      entries: [{ kind: 'M', file: smokeFile }],
+      patchText: `--- a/${smokeFile}\n+++ b/${smokeFile}\n@@ -3 +3 @@\n-  expectFail: null,\n+  ok: true,\n`,
+      gatingFileContents: {
+        [smokeFile]: {
+          baseText: "export default {\n  name: 'opfs',\n  expectFail: null,\n};\n",
+          headText,
+        },
+      },
+    });
+    assert.equal(idEscRes.violations.some((v) => v.rule === 'no-gating-suppression'), true, `full-file head scan must block ${label}`);
+  }
+
+  // End-to-end CLI diff-review.mjs against a real git repo verifies --unified=0 populates gatingFileContents from merge-base vs HEAD
+  const cliTmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-dr-ml-'));
+  try {
+    const gitIn = (...a) => execFileSync('git', a, { cwd: cliTmp, encoding: 'utf8' });
+    gitIn('init', '-q');
+    gitIn('config', 'user.email', 'test@example.invalid');
+    gitIn('config', 'user.name', 'Test');
+    gitIn('config', 'commit.gpgsign', 'false');
+    fs.mkdirSync(path.join(cliTmp, path.dirname(smokeFile)), { recursive: true });
+    fs.writeFileSync(path.join(cliTmp, smokeFile), mlBase);
+    gitIn('add', '.');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'base');
+    fs.writeFileSync(path.join(cliTmp, smokeFile), mlSwap);
+    gitIn('add', '.');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'swap');
+    const cliRes = spawnSync('node', [path.join(repo, 'tools/harness-v2/diff-review.mjs'), '--base', 'HEAD~1', '--head', 'HEAD', '--strict'], {
+      cwd: cliTmp,
+      encoding: 'utf8',
+    });
+    assert.notEqual(cliRes.status, 0, 'CLI diff-review.mjs must block multi-line value-only token swap');
+    assert.match(cliRes.stdout, /no-gating-suppression/);
+  } finally {
+    fs.rmSync(cliTmp, { recursive: true, force: true });
+  }
+
+  // Parity guard: tools/e2e/judge.jq allowlist must stay 100% identical to GATING_ALLOWED_MARKS in tools/e2e/lib/scenario.mjs
+  const judgeJqSrc = fs.readFileSync(path.join(repo, 'tools/e2e/judge.jq'), 'utf8');
+  const jqAllow = { smoke: {}, regression: {} };
+  const jqClauseRe = /elif \.area == "(smoke|regression)" and \(\.name \/\/ \.id\) == "([^"]+)" then\s+\(\(\$ef \| mark_subset\((\[[^\]]*\])\)\) and (?:\(\$es \| mark_subset\((\[[^\]]*\])\)\)|\(\$es \| length\) == 0)\)/g;
+  for (const m of judgeJqSrc.matchAll(jqClauseRe)) {
+    jqAllow[m[1]][m[2]] = {
+      expectFail: JSON.parse(m[3]),
+      expectStop: m[4] ? JSON.parse(m[4]) : [],
+    };
+  }
+  assert.deepEqual(jqAllow, GATING_ALLOWED_MARKS, 'tools/e2e/judge.jq allowlist must match GATING_ALLOWED_MARKS in scenario.mjs');
+});
+
+test('Wave 35a (C-07): verify-deploy-head.sh passes on match or non-deploy-scope commits ahead and fails closed on deploy-scope/diverged/truncated/API failure', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-deploy-head-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const shaA = 'a'.repeat(40);
+    const shaB = 'b'.repeat(40);
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!/usr/bin/env bash
+if [ "\${FAKE_GH_FAIL:-0}" = "1" ]; then exit 1; fi
+case "\${2:-}" in
+  */git/ref/heads/main)
+    printf '%s\\n' "\${FAKE_LIVE_SHA:-}"
+    ;;
+  */compare/*)
+    if [ "\${FAKE_COMPARE_FAIL:-0}" = "1" ]; then exit 1; fi
+    printf '%s\\n' "\${FAKE_COMPARE_JSON:-}"
+    ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const runVerify = (env) =>
+      spawnSync('bash', ['tools/harness-v2/verify-deploy-head.sh'], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          GITHUB_SHA: shaA,
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+          ...env,
+        },
+      });
+
+    // 1. Exact SHA match passes without needing compare API
+    const matchRes = runVerify({ FAKE_LIVE_SHA: shaA, FAKE_COMPARE_FAIL: '1' });
+    assert.equal(matchRes.status, 0, matchRes.stderr);
+    assert.match(matchRes.stdout, /verified GITHUB_SHA=/);
+
+    // 2. Non-deploy-scope commits ahead (docs/, pm-work/, agent-v2.yml) allow deploy
+    const docsAheadRes = runVerify({
+      FAKE_LIVE_SHA: shaB,
+      FAKE_COMPARE_JSON: JSON.stringify({
+        status: 'ahead',
+        ahead_by: 2,
+        behind_by: 0,
+        total_commits: 2,
+        files: [
+          { filename: 'docs/HARNESS_V2.md' },
+          { filename: 'pm-work/plan.md' },
+          { filename: '.github/workflows/agent-v2.yml' },
+        ],
+      }),
+    });
+    assert.equal(docsAheadRes.status, 0, docsAheadRes.stderr);
+    assert.match(docsAheadRes.stdout, /allowing deploy.*3 non-deploy-scope file\(s\)/);
+
+    // 3. Deploy-scope commit ahead (app/, lift/, tools/installer-*.mjs, or rename out of app/) refuses stale deploy
+    for (const [label, files] of [
+      ['app/', [{ filename: 'docs/a.md' }, { filename: 'app/src/main.ts' }]],
+      ['lift/', [{ filename: 'lift/runtime/foo.c' }]],
+      ['tools/installer-*.mjs', [{ filename: 'tools/installer-files.mjs' }]],
+      ['tools/place-plugin-dlls.mjs', [{ filename: 'tools/place-plugin-dlls.mjs' }]],
+      ['.github/workflows/app-ci.yml', [{ filename: '.github/workflows/app-ci.yml' }]],
+      ['rename out of app/', [{ filename: 'docs/old.md', previous_filename: 'app/src/old.ts' }]],
+    ]) {
+      const staleRes = runVerify({
+        FAKE_LIVE_SHA: shaB,
+        FAKE_COMPARE_JSON: JSON.stringify({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, files }),
+      });
+      assert.notEqual(staleRes.status, 0, `must block stale deploy when ${label} changed`);
+      assert.match(staleRes.stderr, /refusing stale production deploy.*in deploy scope/);
+    }
+
+    // 4. Diverged history fails closed
+    const divRes = runVerify({
+      FAKE_LIVE_SHA: shaB,
+      FAKE_COMPARE_JSON: JSON.stringify({ status: 'diverged', ahead_by: 1, behind_by: 1, total_commits: 1, files: [{ filename: 'docs/a.md' }] }),
+    });
+    assert.notEqual(divRes.status, 0);
+    assert.match(divRes.stderr, /refusing stale production deploy/);
+
+    // 5. Truncated compare (>=300 files) fails closed
+    const truncFiles = Array.from({ length: 300 }, (_, i) => ({ filename: `docs/f${i}.md` }));
+    const truncRes = runVerify({
+      FAKE_LIVE_SHA: shaB,
+      FAKE_COMPARE_JSON: JSON.stringify({ status: 'ahead', ahead_by: 3, behind_by: 0, total_commits: 3, files: truncFiles }),
+    });
+    assert.notEqual(truncRes.status, 0);
+    assert.match(truncRes.stderr, /truncated at >=300 files/);
+
+    // 6. Empty files or >250 commits fails closed
+    const emptyFilesRes = runVerify({
+      FAKE_LIVE_SHA: shaB,
+      FAKE_COMPARE_JSON: JSON.stringify({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, files: [] }),
+    });
+    assert.notEqual(emptyFilesRes.status, 0);
+
+    // 7. Compare API error fails closed
+    const cmpErrRes = runVerify({ FAKE_LIVE_SHA: shaB, FAKE_COMPARE_FAIL: '1' });
+    assert.notEqual(cmpErrRes.status, 0);
+    assert.match(cmpErrRes.stderr, /failed to compare/);
+
+    // 8. Live HEAD lookup API error fails closed
+    const errRes = runVerify({ FAKE_GH_FAIL: '1', VERIFY_DEPLOY_RETRY_DELAYS: '0' });
+    assert.notEqual(errRes.status, 0);
+    assert.match(errRes.stderr, /failed to resolve live origin\/main HEAD/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 35a (C-08): report-worker-attempt.sh reports per-issue pr-opened and failures independently on partial matrix failures', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-report-c08-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const art = path.join(rt, 'artifacts');
+    const postedPath = path.join(tmp, 'posted.jsonl');
+    for (const d of [
+      binDir,
+      path.join(art, 'agent-v2-101'),
+      path.join(art, 'agent-v2-pr-101'),
+      path.join(art, 'agent-v2-review-101'),
+      path.join(art, 'agent-v2-102'),
+      path.join(art, 'agent-v2-pr-102'),
+      path.join(art, 'agent-v2-103'),
+      path.join(art, 'agent-v2-pr-103'),
+      path.join(art, 'agent-v2-104'),
+      path.join(art, 'agent-v2-pr-104'),
+      path.join(art, 'agent-v2-review-104'),
+      path.join(art, 'agent-v2-105'),
+      path.join(art, 'agent-v2-pr-105'),
+      path.join(art, 'agent-v2-review-105'),
+      path.join(art, 'agent-v2-106'),
+      path.join(art, 'agent-v2-pr-106'),
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    // 101: exported + open-pr ok + diff-review ok -> pr-opened despite sibling worker failure
+    fs.writeFileSync(path.join(art, 'agent-v2-101/meta.json'), JSON.stringify({ issue: 101, stage: 'export', exportOk: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-101/open-pr.json'), JSON.stringify({ issue: 101, ok: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-review-101/diff-review.json'), JSON.stringify({ issue: 101, ok: true }));
+    // 102: worker failed in agent + open-pr skipped -> stage=agent
+    fs.writeFileSync(path.join(art, 'agent-v2-102/meta.json'), JSON.stringify({ issue: 102, stage: 'agent', exportOk: false }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-102/open-pr.json'), JSON.stringify({ issue: 102, ok: false, skipped: true }));
+    // 103: exported + open-pr failed (no skipped) -> stage=open-pr
+    fs.writeFileSync(path.join(art, 'agent-v2-103/meta.json'), JSON.stringify({ issue: 103, stage: 'export', exportOk: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-103/open-pr.json'), JSON.stringify({ issue: 103, ok: false }));
+    // 104: worker failed in agent -> NEVER misreported as pr-opened even if spurious pr/review ok artifacts existed
+    fs.writeFileSync(path.join(art, 'agent-v2-104/meta.json'), JSON.stringify({ issue: 104, stage: 'agent', exportOk: false }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-104/open-pr.json'), JSON.stringify({ issue: 104, ok: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-review-104/diff-review.json'), JSON.stringify({ issue: 104, ok: true }));
+    // 105: exported + open-pr ok + diff-review failed -> stage=diff-review
+    fs.writeFileSync(path.join(art, 'agent-v2-105/meta.json'), JSON.stringify({ issue: 105, stage: 'export', exportOk: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-105/open-pr.json'), JSON.stringify({ issue: 105, ok: true }));
+    fs.writeFileSync(path.join(art, 'agent-v2-review-105/diff-review.json'), JSON.stringify({ issue: 105, ok: false }));
+    // 106: export step failed (exportOk=false) + open-pr skipped -> stage=export (NEVER pr-opened or open-pr)
+    fs.writeFileSync(path.join(art, 'agent-v2-106/meta.json'), JSON.stringify({ issue: 106, stage: 'export', exportOk: false }));
+    fs.writeFileSync(path.join(art, 'agent-v2-pr-106/open-pr.json'), JSON.stringify({ issue: 106, ok: false, skipped: true }));
+
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+node -e '
+const fs = require("node:fs");
+const args = process.argv.slice(1);
+let issue = "", body = "";
+for (let i = 0; i < args.length; i++) {
+  if (/^repos\\/.+\\/issues\\/\\d+\\/comments$/.test(args[i])) issue = args[i].match(/issues\\/(\\d+)\\//)[1];
+  if (args[i] === "-f" && args[i + 1]?.startsWith("body=")) body = args[i + 1].slice(5);
+}
+fs.appendFileSync(${JSON.stringify(postedPath)}, JSON.stringify({ issue, body }) + "\\n");
+' "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const res = spawnSync('bash', ['tools/harness-v2/report-worker-attempt.sh'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: rt,
+        GH_REPO: 'signature-studio/signature-studio',
+        RUN_URL: 'https://example.invalid/runs/1',
+        SELECT_RES: 'success',
+        CLAIMED: '[101,102,103,104,105,106]',
+        ROUTES_JSON: '{"101":{"tier":"primary"},"102":{"tier":"slow"},"103":{"tier":"primary"},"104":{"tier":"primary"},"105":{"tier":"primary"},"106":{"tier":"primary"}}',
+        WORKER_RES: 'failure',
+        PR_RES: 'failure',
+        REVIEW_RES: 'failure',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const posted = fs.readFileSync(postedPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const byIssue = new Map(posted.map((p) => [p.issue, p.body]));
+    assert.match(byIssue.get('101'), /attempt:pr-opened tier=primary/);
+    assert.match(byIssue.get('102'), /attempt:failed tier=slow stage=agent/);
+    assert.match(byIssue.get('103'), /attempt:failed tier=primary stage=open-pr/);
+    assert.match(byIssue.get('104'), /attempt:failed tier=primary stage=agent/);
+    assert.match(byIssue.get('105'), /attempt:failed tier=primary stage=diff-review/);
+    assert.match(byIssue.get('106'), /attempt:failed tier=primary stage=export/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

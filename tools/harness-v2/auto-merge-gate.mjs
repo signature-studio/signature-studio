@@ -12,6 +12,7 @@ import {
   REVIEW_BOT_LOGIN,
   TRUSTED_OPERATOR_LOGINS,
   WORKER_BOT_LOGIN,
+  isLockedGatingPath,
 } from './constants.mjs';
 
 export const AUTO_MERGE_LABEL = 'auto-merge';
@@ -60,7 +61,6 @@ const FAILING_CONCLUSIONS = new Set([
   'startup_failure',
 ]);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
 const REVIEW_GATE_FILES = new Set([
   '.github/workflows/pr-review.yml',
   'tools/harness-v2/mint-app-token.sh',
@@ -148,9 +148,7 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
 }
 
 export function touchesProtectedHarness(files = []) {
-  return files.some((f) =>
-    fileNames(f).some((name) => PROTECTED_AUTOMERGE_PREFIXES.some((prefix) => name.startsWith(prefix))),
-  );
+  return files.some((f) => fileNames(f).some((name) => name.startsWith('.github/') || isLockedGatingPath(name)));
 }
 
 export function touchesReviewGateFiles(files = []) {

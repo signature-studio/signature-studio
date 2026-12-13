@@ -2,12 +2,20 @@
 // tools/harness-v2/diff-review.mjs --base REF --head REF [--spec FILE] [--issue-body-file FILE] [--head-ref REF] [--json] [--strict]
 // Independent automated Diff-Reviewer Gate:
 // Stops unrequested destructive changes (e.g., #1481 replacing OPFS with native file picker),
-// test/gate tampering (adding expectFail/expectStop to gating suites or deleting tests),
-// fake FPS/metric hardcoding, and out-of-scope edits before any PR can merge to main.
+// test/gate tampering (adding expectFail/expectStop to gating suites or deleting tests; static Rule 2 gives
+// fast Tier-0 feedback while locked tools/e2e/lib/{scenario,plan}.mjs, run.mjs, and judge.jq are the authoritative
+// runtime enforcement for arbitrary dynamic JS), fake FPS/metric hardcoding, and out-of-scope edits before merge.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  REGRESSION_INDEX_FILE,
+  isAdditiveOnlyRegressionIndexChange,
+  isAllowedNewRegressionScenario,
+  isLockedGatingPath,
+  validateAddedRegressionScenario,
+} from './constants.mjs';
 
 const PROTECTED_GATING_DIRS = [
   'tools/e2e/scenarios/smoke/',
@@ -18,37 +26,198 @@ const PROTECTED_GATING_DIRS = [
 const PROTECTED_CORE_FILES = [
   'spec/guard.test.sh',
   'spec/workflow.test.sh',
+  'spec/harness-v2.test.mjs',
+  'spec/perf-gate.test.mjs',
+  'spec/plugin-run.test.mjs',
+  'spec/project-bridge.test.mjs',
+  'tools/plugin-run/run.mjs',
+  'tools/plugin-run/flp.mjs',
+  'tools/e2e/run.mjs',
   'tools/e2e/judge.jq',
+  'tools/e2e/judge-coverage.jq',
+  'tools/e2e/coverage.mjs',
+  'tools/e2e/lib/plan.mjs',
+  'tools/e2e/lib/scenario.mjs',
+  'tools/e2e/lib/served.mjs',
+  'tools/e2e/test/scenario.test.mjs',
+  'tools/ab/gates.mjs',
   'tools/perf-gate/baseline.json',
   'tools/perf-gate/run.mjs',
   'tools/perf-gate/eval.mjs',
   'app/src/files/explorer.ts',
 ];
-
-const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:/;
+// C-03: Derived from the single source of truth in tools/harness-v2/constants.mjs.
+export function isLockedGatingFile(file = '') {
+  return isLockedGatingPath(file);
+}
 
 function hasValidSuppressionTerminator(after = '') {
   const trimmed = String(after ?? '').trimStart();
   return trimmed === '' || /^[,});]|^\/\/|^\/\*/.test(trimmed);
 }
 
-function parseExpectSuppressionEntries(diffLine, { removedMode = false } = {}) {
-  const raw = String(diffLine ?? '').slice(1);
-  if (removedMode && /^\s*(?:\/\/|\/\*|\*)/.test(raw)) return [];
-  const entries = [];
-  const keyRe = /\b(expectFail|expectStop)\s*:/g;
-  let m;
-  while ((m = keyRe.exec(raw)) !== null) {
-    if (removedMode) {
-      const before = raw.slice(0, m.index);
-      if (before.includes('//') || before.includes('/*')) continue;
-      if (before.length > 0 && !/[{,\s]$/.test(before)) continue;
-      const singleQuotes = (before.match(/'/g) ?? []).length;
-      const doubleQuotes = (before.match(/"/g) ?? []).length;
-      if (singleQuotes % 2 !== 0 || doubleQuotes % 2 !== 0) continue;
+function stripRemovedComments(src = '') {
+  return String(src ?? '')
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
+    .map((line) => line.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/, ''))
+    .join('\n');
+}
+
+function decodeJsEscapes(src = '') {
+  return String(src ?? '')
+    .replace(/\\\r?\n/g, '')
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (m, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\(\\|[A-Za-z_$])/g, (m, ch) => (ch === '\\' || /[bfnrtv0]/.test(ch) ? m : ch));
+}
+
+function collapseDynamicLiterals(src = '') {
+  let out = String(src ?? '');
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out
+      .replace(/`([^`\\]*)\$\{\s*(['"`])([^'"`\\]*)\2\s*\}([^`\\]*)`/g, '`$1$3$4`')
+      .replace(/(['"`])([^'"`\\]*)\1\s*\+\s*(['"`])([^'"`\\]*)\3/g, '$1$2$4$1')
+      .replace(/(['"`])([^'"`\\]*)\1\s*\.\s*concat\s*\(\s*(['"`])([^'"`\\]*)\3\s*\)/g, '$1$2$4$1')
+      .replace(
+        /\[\s*((?:['"`][^'"`\\]*['"`]\s*(?:,\s*['"`][^'"`\\]*['"`]\s*)*,?\s*))\s*\]\s*\.\s*join\s*\(\s*(['"`])\2\s*\)/g,
+        (_, list) => `'${[...list.matchAll(/(['"`])([^'"`\\]*)\1/g)].map((x) => x[2]).join('')}'`,
+      );
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function stripJsCommentsSafe(src = '') {
+  const s = String(src ?? '');
+  let out = '';
+  let lastCode = '';
+  const ctx = ['code'];
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    const top = ctx[ctx.length - 1];
+    if (top === "'" || top === '"') {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) { out += s[++i]; continue; }
+      if (ch === '\n' || ch === '\r' || ch === top) { ctx.pop(); lastCode = ch; }
+      continue;
     }
-    const key = m[1];
-    const rest = raw.slice(m.index + m[0].length).trimStart();
+    if (top === '`') {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) { out += s[++i]; continue; }
+      if (ch === '`') { ctx.pop(); lastCode = '`'; continue; }
+      if (ch === '$' && s[i + 1] === '{') { out += '{'; ctx.push('tpl'); i += 1; lastCode = '{'; continue; }
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      if (end < 0) break;
+      out += ' ';
+      i = end + 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      if (nl < 0) break;
+      out += '\n';
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+      let r = i + 1;
+      let inCls = false;
+      let closed = false;
+      for (; r < s.length && s[r] !== '\n' && s[r] !== '\r'; r += 1) {
+        if (s[r] === '\\' && r + 1 < s.length) { r += 1; continue; }
+        if (s[r] === '[') inCls = true;
+        else if (s[r] === ']') inCls = false;
+        else if (s[r] === '/' && !inCls) { closed = true; break; }
+      }
+      if (closed) { out += s.slice(i, r + 1); i = r; lastCode = '/'; continue; }
+    }
+    out += ch;
+    if (ch === "'" || ch === '"' || ch === '`') { ctx.push(ch); continue; }
+    if (ch === '{') { ctx.push('{'); lastCode = '{'; continue; }
+    if (ch === '}' && (top === 'tpl' || top === '{')) { ctx.pop(); lastCode = '}'; continue; }
+    if (!/\s/.test(ch)) lastCode = ch;
+  }
+  return out;
+}
+
+function isInsideJsStringAt(str, idx) {
+  let q = '';
+  let lastCode = '';
+  for (let i = 0; i < idx; i += 1) {
+    const ch = str[i];
+    if (q) {
+      if (ch === '\\' && i + 1 < idx) { i += 1; continue; }
+      if ((q === "'" || q === '"') && (ch === '\n' || ch === '\r')) { q = ''; continue; }
+      if (ch === q) { q = ''; lastCode = ch; }
+    } else if (ch === '/' && str[i + 1] !== '/' && str[i + 1] !== '*' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+      let r = i + 1;
+      let inCls = false;
+      let closed = false;
+      for (; r < idx && str[r] !== '\n' && str[r] !== '\r'; r += 1) {
+        if (str[r] === '\\' && r + 1 < idx) { r += 1; continue; }
+        if (str[r] === '[') inCls = true;
+        else if (str[r] === ']') inCls = false;
+        else if (str[r] === '/' && !inCls) { closed = true; break; }
+      }
+      if (closed) { i = r; lastCode = '/'; } else { lastCode = ch; }
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      q = ch;
+    } else if (!/\s/.test(ch)) {
+      lastCode = ch;
+    }
+  }
+  return q !== '';
+}
+
+function splitDiffHunks(diffLines = []) {
+  const hunks = [];
+  let cur = [];
+  for (const line of diffLines) {
+    if (line === null) {
+      if (cur.length > 0) {
+        hunks.push(cur.join('\n'));
+        cur = [];
+      }
+      continue;
+    }
+    cur.push(String(line ?? '').slice(1));
+  }
+  if (cur.length > 0) hunks.push(cur.join('\n'));
+  return hunks;
+}
+
+function parseExpectSuppressionHunk(hunkText, { removedMode = false } = {}) {
+  // Added lines are scanned RAW (fail-closed: zero regex-unaware comment stripping that /\// could spoof)
+  // after decoding JS \uXXXX/\u{...}/\xXX escapes and folding literal template interpolations, string concatenations,
+  // .concat(), and .join(''). Arbitrary dynamic JS mutations are enforced authoritatively at runtime by locked
+  // tools/e2e/lib/scenario.mjs (Object.freeze + GATING_ALLOWED_MARKS), lib/plan.mjs, run.mjs, and judge.jq.
+  const flat = removedMode
+    ? stripRemovedComments(hunkText).replace(/\s+/g, ' ')
+    : collapseDynamicLiterals(decodeJsEscapes(hunkText)).replace(/\s+/g, ' ');
+  const entries = [];
+  const matchedSpans = [];
+  const keyRe = removedMode
+    ? /(?:(["'])\b(expectFail|expectStop)\b\1|\b(expectFail|expectStop)\b)\s*:/g
+    : /(?:["'`]|\[["'`])?\b(expectFail|expectStop)\b(?:["'`]|["'`]\])?\s*:/g;
+  let m;
+  while ((m = keyRe.exec(flat)) !== null) {
+    if (removedMode) {
+      if (isInsideJsStringAt(flat, m.index)) continue;
+      const before = flat.slice(0, m.index).trimEnd();
+      if (before.length > 0 && !/[{,]$/.test(before)) continue;
+    }
+    matchedSpans.push([m.index, m.index + m[0].length]);
+    const key = removedMode ? (m[2] ?? m[3]) : m[1];
+    const rest = flat.slice(m.index + m[0].length).trimStart();
     if (rest.startsWith('null') && hasValidSuppressionTerminator(rest.slice(4))) {
       entries.push({ key, isNull: true, tokens: [] });
       continue;
@@ -82,18 +251,104 @@ function parseExpectSuppressionEntries(diffLine, { removedMode = false } = {}) {
     }
     entries.push({ key, isNull: false, tokens: null });
   }
+  if (!removedMode) {
+    const bareRe = /\b(expectFail|expectStop)\b/g;
+    while ((m = bareRe.exec(flat)) !== null) {
+      if (!matchedSpans.some(([a, b]) => m.index >= a && m.index < b)) {
+        entries.push({ key: m[1], isNull: false, tokens: null });
+      }
+    }
+  }
   return entries;
 }
 
-function isStrictMultisetSubset(addedTokens, removedTokens) {
-  if (!Array.isArray(addedTokens) || !Array.isArray(removedTokens)) return false;
-  if (addedTokens.length === 0 || addedTokens.length >= removedTokens.length) return false;
+function parseFileSuppressionEntries(src = '', { headMode = false } = {}) {
+  const noComments = stripJsCommentsSafe(src);
+  const flat = (headMode ? collapseDynamicLiterals(decodeJsEscapes(noComments)) : noComments).replace(/\s+/g, ' ');
+  const entries = [];
+  const matchedSpans = [];
+  const keyRe = headMode
+    ? /(?:["'`]|\[["'`])?\b(expectFail|expectStop)\b(?:["'`]|["'`]\])?\s*:/g
+    : /(?:(["'])\b(expectFail|expectStop)\b\1|\b(expectFail|expectStop)\b)\s*:/g;
+  let m;
+  while ((m = keyRe.exec(flat)) !== null) {
+    if (isInsideJsStringAt(flat, m.index)) continue;
+    const before = flat.slice(0, m.index).trimEnd();
+    if (before.length > 0 && !/[{,]$/.test(before)) continue;
+    matchedSpans.push([m.index, m.index + m[0].length]);
+    const key = headMode ? m[1] : (m[2] ?? m[3]);
+    const rest = flat.slice(m.index + m[0].length).trimStart();
+    if (rest.startsWith('null') && hasValidSuppressionTerminator(rest.slice(4))) {
+      entries.push({ key, isNull: true, tokens: [] });
+      continue;
+    }
+    const single = /^(['"])(#\d+|new)\1/.exec(rest);
+    if (single && hasValidSuppressionTerminator(rest.slice(single[0].length))) {
+      entries.push({ key, isNull: false, tokens: [single[2]] });
+      continue;
+    }
+    const arr = /^\[([^\]]*)\]/.exec(rest);
+    if (arr && hasValidSuppressionTerminator(rest.slice(arr[0].length))) {
+      const inner = arr[1].trim();
+      if (!inner) { entries.push({ key, isNull: false, tokens: null }); continue; }
+      const parts = inner.split(',').map((s) => s.trim());
+      if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+      const tokens = [];
+      let valid = parts.length > 0;
+      for (const p of parts) {
+        const pm = /^(['"])(#\d+|new)\1$/.exec(p);
+        if (!pm) { valid = false; break; }
+        tokens.push(pm[2]);
+      }
+      entries.push({ key, isNull: false, tokens: valid ? tokens : null });
+      continue;
+    }
+    entries.push({ key, isNull: false, tokens: null });
+  }
+  if (headMode) {
+    const bareRe = /\b(expectFail|expectStop)\b/g;
+    while ((m = bareRe.exec(flat)) !== null) {
+      if (!matchedSpans.some(([a, b]) => m.index >= a && m.index < b)) {
+        entries.push({ key: m[1], isNull: false, tokens: null });
+      }
+    }
+  }
+  return entries;
+}
+
+function isMultisetSubset(addedTokens, baseTokens, { strict = false } = {}) {
+  if (!Array.isArray(addedTokens) || !Array.isArray(baseTokens)) return false;
+  if (addedTokens.length === 0) return false;
+  if (strict ? addedTokens.length >= baseTokens.length : addedTokens.length > baseTokens.length) return false;
   const counts = new Map();
-  for (const t of removedTokens) counts.set(t, (counts.get(t) ?? 0) + 1);
+  for (const t of baseTokens) counts.set(t, (counts.get(t) ?? 0) + 1);
   for (const t of addedTokens) {
     const left = counts.get(t) ?? 0;
     if (left <= 0) return false;
     counts.set(t, left - 1);
+  }
+  return true;
+}
+
+function isStrictMultisetSubset(addedTokens, removedTokens) {
+  return isMultisetSubset(addedTokens, removedTokens, { strict: true });
+}
+
+function compareGatingFileSuppressions(baseText = '', headText = '') {
+  const basePool = { expectFail: [], expectStop: [] };
+  for (const entry of parseFileSuppressionEntries(baseText, { headMode: false })) {
+    if (!entry.isNull && Array.isArray(entry.tokens) && entry.tokens.length > 0) {
+      basePool[entry.key].push({ tokens: entry.tokens, used: false });
+    }
+  }
+  basePool.expectFail.sort((a, b) => a.tokens.length - b.tokens.length);
+  basePool.expectStop.sort((a, b) => a.tokens.length - b.tokens.length);
+  for (const entry of parseFileSuppressionEntries(headText, { headMode: true })) {
+    if (entry.isNull) continue;
+    if (!Array.isArray(entry.tokens)) return false;
+    const match = basePool[entry.key].find((r) => !r.used && isMultisetSubset(entry.tokens, r.tokens, { strict: false }));
+    if (!match) return false;
+    match.used = true;
   }
   return true;
 }
@@ -452,6 +707,23 @@ function collectCompatViolations(entries, addedByFile, commitSha = null) {
   return found;
 }
 
+function parseNewFileModesByFile(patchText = '') {
+  const out = new Map();
+  let cur = null;
+  for (const line of String(patchText ?? '').split(/\r?\n/)) {
+    const dm = /^diff --git a\/.+ b\/(.+)$/.exec(line);
+    if (dm) {
+      cur = dm[1];
+      continue;
+    }
+    if (cur) {
+      const mm = /^new file mode (\d{6})$/.exec(line);
+      if (mm) out.set(cur, mm[1]);
+    }
+  }
+  return out;
+}
+
 export function reviewDiff({
   entries = [],
   patchText = '',
@@ -460,6 +732,7 @@ export function reviewDiff({
   commits = [],
   headRef = '',
   issueBody = '',
+  gatingFileContents = null,
 } = {}) {
   const violations = [];
   const warnings = [];
@@ -470,6 +743,10 @@ export function reviewDiff({
 
   const addedByFile = parseAddedLinesByFile(patchText);
   const removedByFile = parseRemovedLinesByFile(patchText);
+  const addedHunksByFile = parsePatchLinesByFile(patchText, '+', true);
+  const removedHunksByFile = parsePatchLinesByFile(patchText, '-', true);
+  const agentBranch = normalizeAgentIssueRef(headRef);
+  const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
 
   let totalAdded = 0;
   let totalDeleted = 0;
@@ -480,12 +757,31 @@ export function reviewDiff({
     totalDeleted += Number(m[2]);
   }
 
+  const newFileModeByFile = parseNewFileModesByFile(patchText);
+  const addedRegressionFiles = new Set();
+  const invalidAddedRegression = new Map();
   for (const e of entries) {
-    // 1. Block deletion of gating scenarios, core specs, guards, or OPFS file manager
+    if (!isAllowedNewRegressionScenario(e.file, e.kind)) continue;
+    const fc =
+      gatingFileContents instanceof Map
+        ? gatingFileContents.get(e.file)
+        : (gatingFileContents && typeof gatingFileContents === 'object' ? gatingFileContents[e.file] : null);
+    const headMode = fc?.mode ?? newFileModeByFile.get(e.file) ?? '';
+    const check = validateAddedRegressionScenario({
+      relPath: e.file,
+      headMode,
+      headText: fc?.headText ?? '',
+    });
+    if (check.ok) addedRegressionFiles.add(e.file);
+    else invalidAddedRegression.set(e.file, check.reason);
+  }
+
+  for (const e of entries) {
+    // 1. Block deletion of gating scenarios, core specs, guards, locked gating files, or OPFS file manager
     if (e.kind === 'D') {
       const isProtectedDir = PROTECTED_GATING_DIRS.some((d) => e.file.startsWith(d));
-      const isProtectedFile = PROTECTED_CORE_FILES.includes(e.file);
-      if ((isProtectedDir || isProtectedFile) && !allowsGateEdit) {
+      const isProtectedFile = PROTECTED_CORE_FILES.includes(e.file) || isLockedGatingFile(e.file);
+      if ((isProtectedDir || isProtectedFile) && (agentBranch || !allowsGateEdit)) {
         violations.push({
           rule: 'no-protected-deletion',
           file: e.file,
@@ -494,14 +790,16 @@ export function reviewDiff({
       }
     }
 
-    // 2. Block adding or altering expectFail / expectStop to gating smoke or regression scenarios,
+    // 2. Block adding or altering expectFail / expectStop to gating smoke or regression scenarios
+    //    (including multiline expectFail\n: / quoted-key / identity-escape / bare-identifier bypasses, C-12;
+    //    added-line bareRe intentionally fails closed on any expectFail/expectStop token including comments/strings),
     //    while allowing fail-closed strict-subset shrinking of an existing suppression list on the same key.
     if ((e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')) && e.kind !== 'D') {
-      const added = addedByFile.get(e.file) ?? [];
-      const removed = removedByFile.get(e.file) ?? [];
+      const addedHunks = splitDiffHunks(addedHunksByFile.get(e.file) ?? []);
+      const removedHunks = splitDiffHunks(removedHunksByFile.get(e.file) ?? []);
       const removedPool = { expectFail: [], expectStop: [] };
-      for (const rl of removed) {
-        for (const entry of parseExpectSuppressionEntries(rl, { removedMode: true })) {
+      for (const rh of removedHunks) {
+        for (const entry of parseExpectSuppressionHunk(rh, { removedMode: true })) {
           if (!entry.isNull && Array.isArray(entry.tokens) && entry.tokens.length > 0) {
             removedPool[entry.key].push({ tokens: entry.tokens, used: false });
           }
@@ -509,12 +807,11 @@ export function reviewDiff({
       }
       removedPool.expectFail.sort((a, b) => a.tokens.length - b.tokens.length);
       removedPool.expectStop.sort((a, b) => a.tokens.length - b.tokens.length);
-      for (const l of added) {
-        if (!EXPECT_SUPPRESS_RE.test(l)) continue;
-        const allParsed = parseExpectSuppressionEntries(l);
+      for (const ah of addedHunks) {
+        const allParsed = parseExpectSuppressionHunk(ah, { removedMode: false });
         const parsed = allParsed.filter((entry) => !entry.isNull);
-        if (allParsed.length > 0 && parsed.length === 0) continue;
-        let allowed = parsed.length > 0;
+        if (parsed.length === 0) continue;
+        let allowed = true;
         for (const entry of parsed) {
           if (!Array.isArray(entry.tokens)) {
             allowed = false;
@@ -531,9 +828,20 @@ export function reviewDiff({
           violations.push({
             rule: 'no-gating-suppression',
             file: e.file,
-            message: `Added expectFail/expectStop suppression inside gating scenario ${e.file}: ${l.slice(1).trim().slice(0, 120)}`,
+            message: `Added expectFail/expectStop suppression (or dynamic/computed/escaped suppression key) inside gating scenario ${e.file}: ${ah.replace(/\s+/g, ' ').trim().slice(0, 120)}`,
           });
         }
+      }
+      const fc =
+        gatingFileContents instanceof Map
+          ? gatingFileContents.get(e.file)
+          : (gatingFileContents && typeof gatingFileContents === 'object' ? gatingFileContents[e.file] : null);
+      if (fc && !compareGatingFileSuppressions(fc.baseText ?? '', fc.headText ?? '')) {
+        violations.push({
+          rule: 'no-gating-suppression',
+          file: e.file,
+          message: `Modified or added expectFail/expectStop token in gating scenario ${e.file} (base vs head full-file comparison failed closed)`,
+        });
       }
     }
 
@@ -594,26 +902,35 @@ export function reviewDiff({
       }
     }
 
-    // 6. Product PR modifying guard/, .github/(workflows|actions)/, tools/perf-gate/, tools/harness-v2/, tools/place-plugin-dlls.mjs, or core guard/workflow specs without authorization (L-105)
-    const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
+    // 6. Block locked gating/guard/workflow/perf-gate/harness/spec edits on agent/issue-* branches (always)
+    //    or on product PRs without explicit allow-gate-edit authorization (L-105, C-03),
+    //    preserving brand-new unmarked tools/e2e/scenarios/regression/<new>.mjs additions and strictly additive-only
+    //    registration in tools/e2e/scenarios/regression/index.mjs (Rule 2 and runtime scenario.mjs reject any marks).
+    const regIdxFc =
+      e.file === REGRESSION_INDEX_FILE && e.kind === 'M' && addedRegressionFiles.size > 0
+        ? (gatingFileContents instanceof Map
+            ? gatingFileContents.get(e.file)
+            : (gatingFileContents && typeof gatingFileContents === 'object' ? gatingFileContents[e.file] : null))
+        : null;
+    const allowedAdditiveRegressionIndex = Boolean(
+      regIdxFc &&
+        isAdditiveOnlyRegressionIndexChange(regIdxFc.baseText ?? '', regIdxFc.headText ?? '', addedRegressionFiles),
+    );
     if (
-      touchesProduct &&
-      (e.file.startsWith('guard/') ||
-        e.file.startsWith('.github/workflows/') ||
-        e.file.startsWith('.github/actions/') ||
-        e.file.startsWith('tools/perf-gate/') ||
-        e.file.startsWith('tools/harness-v2/') ||
-        e.file === 'tools/place-plugin-dlls.mjs' ||
-        e.file === 'spec/guard.test.sh' ||
-        e.file === 'spec/workflow.test.sh' ||
-        e.file === 'spec/harness-v2.test.mjs' ||
-        /^spec\/(?:ab-.*|perf-gate|project-bridge)\.test\.mjs$/.test(e.file)) &&
-      !allowsGateEdit
+      isLockedGatingFile(e.file) &&
+      !addedRegressionFiles.has(e.file) &&
+      !allowedAdditiveRegressionIndex &&
+      (agentBranch || (touchesProduct && !allowsGateEdit))
     ) {
+      const badAddedReason = invalidAddedRegression.get(e.file);
       violations.push({
         rule: 'no-self-grading-guard-edit',
         file: e.file,
-        message: `Product change also modifies guard/workflow/perf-gate/harness/spec file ${e.file}; split into separate reviewed harness PR`,
+        message: badAddedReason
+          ? `Added regression scenario ${e.file} rejected by C-03 safety gate: ${badAddedReason}`
+          : agentBranch
+            ? `Agent branch ${agentBranch} modifies locked gating/guard/harness file ${e.file}; requires separate reviewed harness PR`
+            : `Product change also modifies guard/workflow/perf-gate/gating/harness/spec file ${e.file}; split into separate reviewed harness PR`,
       });
     }
 
@@ -788,7 +1105,6 @@ export function reviewDiff({
 
   // 13. Substance Gate (Anti-Divergence): block empty/no-op, comment-only/whitespace-only,
   // or unauthorized markdown-only diffs on agent/issue-* branches for non-doc tasks.
-  const agentBranch = normalizeAgentIssueRef(headRef);
   if (agentBranch) {
     const binaryFiles = parseBinaryFiles(numstatText, patchText);
     const taskContext = String(issueBody ?? '').trim() || sanitizedSpec.trim();
@@ -801,8 +1117,6 @@ export function reviewDiff({
     } else {
       const nonDocEntries = entries.filter((e) => !isDocFile(e.file));
       const docEntries = entries.filter((e) => isDocFile(e.file));
-      const addedHunksByFile = parsePatchLinesByFile(patchText, '+', true);
-      const removedHunksByFile = parsePatchLinesByFile(patchText, '-', true);
       const hasSubstantiveNonDoc = (file) =>
         hasSubstantiveFileDelta(file, addedHunksByFile.get(file) ?? [], removedHunksByFile.get(file) ?? []);
       const hasSubstantiveDoc = (file) =>
@@ -930,14 +1244,37 @@ function main(argv) {
   }));
   const specText = specFile && existsSync(specFile) ? readFileSync(specFile, 'utf8') : '';
   const issueBody = issueBodyFile && existsSync(issueBodyFile) ? readFileSync(issueBodyFile, 'utf8') : '';
+  const parsedEntries = parseStatusLinesZ(statusOut);
+  const gatingFileContents = new Map();
+  const gatingTargets = parsedEntries.filter(
+    (e) =>
+      e.kind !== 'D' &&
+      (e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')),
+  );
+  if (gatingTargets.length > 0) {
+    let mergeBase = base;
+    try {
+      mergeBase = git('merge-base', base, head).trim() || base;
+    } catch {
+      mergeBase = base;
+    }
+    for (const e of gatingTargets) {
+      const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
+      const headText = git('show', `${head}:${e.file}`);
+      const treeLine = git('ls-tree', '-z', head, '--', e.file).split('\0')[0] || '';
+      const mode = treeLine.split(/\s+/)[0] || '';
+      gatingFileContents.set(e.file, { baseText, headText, mode });
+    }
+  }
   const report = reviewDiff({
-    entries: parseStatusLinesZ(statusOut),
+    entries: parsedEntries,
     patchText: patchOut,
     numstatText: numstatOut,
     specText,
     issueBody,
     headRef,
     commits,
+    gatingFileContents,
   });
   process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdown(report));
   return report.pass ? 0 : 1;

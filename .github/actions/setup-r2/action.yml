@@ -20,6 +20,12 @@ runs:
       uses: actions/setup-node@v7.1.0
       with:
         node-version: 26
+    - name: Fetch trusted origin/main for pull_request & merge_group R2 endpoint
+      if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
     - name: Export R2 cache environment & endpoint (<20ms, no cargo build)
       shell: bash
       run: |
@@ -28,4 +34,12 @@ runs:
           echo "RUNS_ON_S3_BUCKET_CACHE=signature-studio-cache"
           echo "RUNS_ON_S3_FORCE_PATH_STYLE=true"
         } >> "$GITHUB_ENV"
-        node tools/harness-v2/read-endpoint.mjs
+        if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+          tm="$RUNNER_TEMP/trusted-main-r2"
+          trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
+          git worktree add --detach "$tm" origin/main
+          root="$tm"
+        else
+          root="$PWD"
+        fi
+        node "$root/tools/harness-v2/read-endpoint.mjs" --wrangler "$root/app/wrangler.jsonc"

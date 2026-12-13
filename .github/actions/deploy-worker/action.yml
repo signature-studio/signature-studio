@@ -31,6 +31,13 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Verify deploy head is not superseded on main (C-07)
+      if: inputs.preview-name == ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: bash tools/harness-v2/verify-deploy-head.sh
     - name: Download freshly built app/dist artifact
       if: inputs.app-dist-artifact != ''
       uses: actions/download-artifact@v7.0.0

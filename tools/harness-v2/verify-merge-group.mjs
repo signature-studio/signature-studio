@@ -12,7 +12,16 @@ import {
   isDependabotPr,
   touchesProtectedHarness,
 } from './auto-merge-gate.mjs';
-import { DEPENDABOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
+import {
+  DEPENDABOT_LOGIN,
+  REGRESSION_INDEX_FILE,
+  TRUSTED_OPERATOR_LOGINS,
+  WORKER_BOT_LOGIN,
+  isAdditiveOnlyRegressionIndexChange,
+  isAllowedNewRegressionScenario,
+  isLockedGatingPath,
+  validateAddedRegressionScenario,
+} from './constants.mjs';
 
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const HEAD_REF_PR_RE = /(?:^|\/)pr-(\d+)-/;
@@ -53,7 +62,83 @@ export function extractMergeGroupPrNumbers({
   return [...nums].sort((a, b) => a - b);
 }
 
-export function evaluateMergeGroupTrust({ repo = '', baseRef = 'main', prs = [], filesByPr = new Map() } = {}) {
+function checkWorkerMergeGroupFiles(files, pr, { readFileAtRef, groupBaseSha = '', groupHeadSha = '' } = {}) {
+  const nonRegProtected = [];
+  const regFiles = [];
+  for (const f of files) {
+    const names = [f?.filename, f?.previous_filename].filter((n) => typeof n === 'string' && n.trim());
+    const touchesReg = names.some((n) => n.startsWith('tools/e2e/scenarios/regression/'));
+    if (touchesReg) {
+      regFiles.push(f);
+      continue;
+    }
+    if (touchesProtectedHarness([f]) || names.some((n) => n.startsWith('.github/') || isLockedGatingPath(n))) {
+      nonRegProtected.push(...names);
+    }
+  }
+  if (nonRegProtected.length > 0) {
+    return { ok: false, reason: `non-regression protected files (${nonRegProtected.slice(0, 3).join(', ')})` };
+  }
+  if (regFiles.length === 0) return { ok: true, reason: '' };
+  if (typeof readFileAtRef !== 'function') {
+    return { ok: false, reason: 'regression blob reader unavailable (fail closed)' };
+  }
+  const headRef = String(pr?.head?.sha || groupHeadSha || '').trim();
+  const baseRef = String(pr?.base?.sha || groupBaseSha || '').trim();
+  const validatedAdded = new Set();
+  let indexFileEntry = null;
+  for (const f of regFiles) {
+    const name = String(f?.filename ?? '').trim();
+    if (f?.previous_filename || String(f?.status ?? '').trim().toLowerCase() === 'renamed') {
+      return { ok: false, reason: `renamed regression file ${f?.previous_filename || name}` };
+    }
+    if (name === REGRESSION_INDEX_FILE) {
+      const st = String(f?.status ?? '').trim().toLowerCase();
+      if (st !== 'm' && st !== 'modified') {
+        return { ok: false, reason: `non-modification (${st || 'unknown'}) of ${REGRESSION_INDEX_FILE}` };
+      }
+      indexFileEntry = f;
+      continue;
+    }
+    if (!isAllowedNewRegressionScenario(name, f?.status)) {
+      return { ok: false, reason: `modified or deleted locked regression file ${name}` };
+    }
+    const blob = headRef ? readFileAtRef(headRef, name) : null;
+    const v = validateAddedRegressionScenario({
+      relPath: name,
+      headMode: blob?.mode ?? '',
+      headText: blob?.text ?? '',
+    });
+    if (!v.ok) {
+      return { ok: false, reason: `added regression scenario ${name}: ${v.reason}` };
+    }
+    validatedAdded.add(name);
+  }
+  if (indexFileEntry) {
+    if (validatedAdded.size === 0) {
+      return { ok: false, reason: `${REGRESSION_INDEX_FILE} edited without a valid added regression scenario` };
+    }
+    const baseIdx = baseRef ? readFileAtRef(baseRef, REGRESSION_INDEX_FILE) : null;
+    const headIdx = headRef ? readFileAtRef(headRef, REGRESSION_INDEX_FILE) : null;
+    if (!baseIdx || !headIdx || headIdx.mode !== '100644') {
+      return { ok: false, reason: `unreadable ${REGRESSION_INDEX_FILE} base/head blobs` };
+    }
+    if (!isAdditiveOnlyRegressionIndexChange(baseIdx.text, headIdx.text, validatedAdded)) {
+      return { ok: false, reason: `non-additive edit to ${REGRESSION_INDEX_FILE}` };
+    }
+  }
+  return { ok: true, reason: '' };
+}
+
+export function evaluateMergeGroupTrust({
+  repo = '',
+  baseRef = 'main',
+  prs = [],
+  filesByPr = new Map(),
+  readFileAtRef = null,
+  groupBaseSha = '',
+  groupHeadSha = '',
+} = {}) {
   if (!repo) return { ok: false, hasDependabot: false, prNumbers: [], reason: 'missing repository' };
   const baseBranch = String(baseRef || 'main').replace(/^refs\/heads\//, '');
   if (!Array.isArray(prs) || prs.length === 0) {
@@ -122,12 +207,13 @@ export function evaluateMergeGroupTrust({ repo = '', baseRef = 'main', prs = [],
           reason: `worker PR #${num} files unavailable or truncated (fail closed)`,
         };
       }
-      if (touchesProtectedHarness(files)) {
+      const workerFileCheck = checkWorkerMergeGroupFiles(files, pr, { readFileAtRef, groupBaseSha, groupHeadSha });
+      if (!workerFileCheck.ok) {
         return {
           ok: false,
           hasDependabot: false,
           prNumbers,
-          reason: `worker PR #${num} modifies protected CI/harness files and is rejected on merge_group`,
+          reason: `worker PR #${num} modifies protected CI/harness files (${workerFileCheck.reason}) and is rejected on merge_group`,
         };
       }
       nonDependabotCount += 1;
@@ -304,7 +390,54 @@ function main(argv) {
     }
   }
 
-  const verdict = evaluateMergeGroupTrust({ repo, baseRef: baseBranch, prs, filesByPr });
+  const readFileAtRef = (sha, filePath) => {
+    if (!SHA_RE.test(String(sha ?? ''))) return null;
+    try {
+      const sgitEnv = {
+        ...process.env,
+        GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_ATTR_NOSYSTEM: '1',
+      };
+      const treeLine = execFileSync(
+        'git',
+        ['-c', 'core.quotePath=false', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'ls-tree', '-z', sha, '--', filePath],
+        { encoding: 'utf8', env: sgitEnv },
+      ).split('\0')[0] || '';
+      const mode = treeLine.split(/\s+/)[0] || '';
+      if (!mode) return null;
+      const text = execFileSync(
+        'git',
+        ['-c', 'core.quotePath=false', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'show', `${sha}:${filePath}`],
+        { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, env: sgitEnv },
+      );
+      return { mode, text };
+    } catch {
+      try {
+        const treeRes = ghApiJson(`repos/${repo}/git/trees/${encodeURIComponent(sha)}?recursive=1`);
+        if (treeRes?.truncated === true || !Array.isArray(treeRes?.tree)) return null;
+        const entry = treeRes.tree.find((t) => t?.path === filePath);
+        if (!entry || typeof entry.mode !== 'string' || !entry.sha) return null;
+        if (entry.type !== 'blob') return { mode: entry.mode, text: '' };
+        const blobRes = ghApiJson(`repos/${repo}/git/blobs/${encodeURIComponent(entry.sha)}`);
+        if (blobRes?.encoding !== 'base64') return null;
+        return { mode: entry.mode, text: Buffer.from(String(blobRes.content ?? ''), 'base64').toString('utf8') };
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  const verdict = evaluateMergeGroupTrust({
+    repo,
+    baseRef: baseBranch,
+    prs,
+    filesByPr,
+    readFileAtRef,
+    groupBaseSha: baseSha,
+    groupHeadSha: headSha,
+  });
   console.log(JSON.stringify(verdict));
   if (process.env.GITHUB_OUTPUT) {
     fs.appendFileSync(

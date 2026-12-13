@@ -11,7 +11,10 @@ main() {
   [[ "$head_ref" =~ ^agent/issue-([1-9][0-9]*)$ ]] || { echo "run-worker-judge: HEAD_REF must match agent/issue-<N>: $head_ref" >&2; exit 2; }
   issue_num="${BASH_REMATCH[1]}"
   script_dir=$(cd "$(dirname "$0")" && pwd); root_dir=$(cd "$script_dir/../.." && pwd)
-  unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+  local safe_node_opts=""
+  if [[ "${NODE_OPTIONS:-}" =~ ^--max-old-space-size=[0-9]+$ ]]; then safe_node_opts="$NODE_OPTIONS"; fi
+  unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+  [ -n "$safe_node_opts" ] && export NODE_OPTIONS="$safe_node_opts"
   export GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
   export GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'"
 
