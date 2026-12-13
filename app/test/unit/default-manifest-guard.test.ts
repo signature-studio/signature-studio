@@ -308,15 +308,20 @@ describe('middleware: /assets/manifest.json', () => {
       expect(r.headers['cache-control']).toBe('no-cache');
       expect(r.headers['content-length']).toBe(String(Buffer.byteLength(MANIFEST_REAL)));
     });
-    it('a query string, //, ./, %2e, case: 200 where the file is found (the same bytes), and the odd spellings that find no file are 404, not a stand-in', async () => {
-      for (const p of [
-        '/assets/manifest.json?x=1',
-        '/assets//manifest.json',
-        '/assets/./manifest.json',
-        '/assets/%2e/manifest.json',
-        '/assets/x/../manifest.json',
-        '/assets/%6danifest.json',
-      ]) {
+    it('a query string, percent-encoded letters: 200 where the file is found (the same bytes)', async () => {
+      for (const p of ['/assets/manifest.json?x=1', '/assets/%6danifest.json']) {
+        const r = await rawGetPath(base, p);
+        expect(r.status, p).toBe(200);
+        expect(text(r), p).toBe(MANIFEST_REAL);
+      }
+    });
+    it('// is not a key (the same rule as the Worker): 400 "bad path"; ./, %2e and x/../ are resolved by the URL parser first, as in the Worker: the manifest', async () => {
+      for (const p of ['/assets//manifest.json', '/assets///manifest.json']) {
+        const r = await rawGetPath(base, p);
+        expect(r.status, p).toBe(400);
+        expect(text(r), p).toBe('bad path');
+      }
+      for (const p of ['/assets/./manifest.json', '/assets/%2e/manifest.json', '/assets/x/../manifest.json']) {
         const r = await rawGetPath(base, p);
         expect(r.status, p).toBe(200);
         expect(text(r), p).toBe(MANIFEST_REAL);
@@ -337,21 +342,26 @@ describe('middleware: /assets/manifest.json', () => {
       );
       expect((await rawGet(`${base}/assets/manifest.json`, { range: 'bytes=99999-' })).status).toBe(416);
     });
-    it('a stored brotli / gzip variant of the real manifest is judged after decoding and is served with its Content-Encoding', async () => {
+    it('a stored gzip variant of the real manifest is judged after decoding and served with its Content-Encoding; brotli is refused (500), as the Worker refuses it', async () => {
       put('manifest.json.br', zlib.brotliCompressSync(Buffer.from(MANIFEST_REAL)));
-      const r = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'br' });
-      expect(r.status).toBe(200);
-      expect(r.headers['content-encoding']).toBe('br');
-      expect(zlib.brotliDecompressSync(r.body).toString()).toBe(MANIFEST_REAL);
+      const b = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'br' });
+      expect(b.status).toBe(500);
+      expect(text(b)).toContain('Content-Encoding br の manifest は検査できません');
       put('manifest.json.gz', zlib.gzipSync(Buffer.from(MANIFEST_REAL)));
       const g = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'gzip' });
+      expect(g.status).toBe(200);
       expect(g.headers['content-encoding']).toBe('gzip');
       expect(zlib.gunzipSync(g.body).toString()).toBe(MANIFEST_REAL);
     });
     it('a stand-in hidden in the .br or .gz variant (the plain file is real) is refused for the clients that would get it', async () => {
       put('manifest.json.br', zlib.brotliCompressSync(Buffer.from(MANIFEST_UNKNOWN_KIND)));
       put('manifest.json.gz', zlib.gzipSync(Buffer.from(MANIFEST_UNKNOWN_KIND)));
-      for (const ae of ['br', 'gzip', 'gzip, br']) {
+      for (const ae of ['br', 'gzip, br']) {
+        const r = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': ae });
+        expect(r.status, ae).toBe(500);
+        expect(text(r), ae).toContain('Content-Encoding br の manifest は検査できません');
+      }
+      for (const ae of ['gzip', 'gzip;q=1, br;q=0']) {
         const r = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': ae });
         expect(r.status, ae).toBe(409);
         expectWords(r, REFUSAL_WORDS);
@@ -363,9 +373,27 @@ describe('middleware: /assets/manifest.json', () => {
       put('manifest.json.br', Buffer.from('this is not brotli'));
       const r = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'br' });
       expect(r.status).toBe(500);
-      expect(text(r)).toContain('br として展開できません');
+      expect(text(r)).toContain('Content-Encoding br の manifest は検査できません');
+      fs.rmSync(path.join(dir, 'manifest.json.br'));
       put('manifest.json.gz', Buffer.from('this is not gzip'));
-      expect((await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'gzip' })).status).toBe(500);
+      const g = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'gzip' });
+      expect(g.status).toBe(500);
+      expect(text(g)).toContain('gzip として展開できません');
+    });
+    it('a gzip variant whose inflated size is over 2 MiB is refused (500) although its stored size is small, as in the Worker', async () => {
+      put(
+        'manifest.json.gz',
+        zlib.gzipSync(
+          Buffer.concat([
+            Buffer.from('{"engine":{"kind":"signature-studio-v1"},"pad":"'),
+            Buffer.alloc(3 * 1024 * 1024, 0x61),
+            Buffer.from('"}'),
+          ]),
+        ),
+      );
+      const r = await rawGet(`${base}/assets/manifest.json`, { 'accept-encoding': 'gzip' });
+      expect(r.status).toBe(500);
+      expect(text(r)).toContain('大きすぎて検査できません');
     });
     it('the stored bytes of an explicit NAME.br are not a manifest and are served as before', async () => {
       const br = zlib.brotliCompressSync(Buffer.from(MANIFEST_UNKNOWN_KIND));

@@ -38,7 +38,38 @@ describe('parseRange', () => {
   });
   it('huge numbers do not lose precision into a wrong answer', () => {
     expect(parseRange('bytes=99999999999999999999-', 1000)).toEqual({ kind: 'unsatisfiable' });
-    expect(parseRange('bytes=0-99999999999999999999', 1000)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseRange('bytes=99999999999999999999-99999999999999999999', 1000)).toEqual({ kind: 'unsatisfiable' });
+  });
+  it('a last byte with more than 15 digits is clamped to the object, as RFC 9110 says (not 416)', () => {
+    expect(parseRange('bytes=0-99999999999999999999', 1000)).toEqual({ kind: 'partial', start: 0, end: 999 });
+    expect(parseRange('bytes=5-99999999999999999999', 1000)).toEqual({ kind: 'partial', start: 5, end: 999 });
+    expect(parseRange('bytes=0-000000000000000000000000000000000000000000000000000000000099', 1000)).toEqual({
+      kind: 'partial',
+      start: 0,
+      end: 99,
+    });
+  });
+  it('a suffix with more than 15 digits is the whole object when it is longer than the object', () => {
+    expect(parseRange('bytes=-99999999999999999999', 1000)).toEqual({ kind: 'partial', start: 0, end: 999 });
+    expect(parseRange('bytes=-99999999999999999999', 0)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseRange('bytes=-00000000000000000000', 1000)).toEqual({ kind: 'unsatisfiable' });
+  });
+  it('leading zeros do not count as digits: the value decides', () => {
+    expect(parseRange('bytes=0000000000000000-1', 1000)).toEqual({ kind: 'partial', start: 0, end: 1 });
+    expect(parseRange('bytes=0000000000000000-0000000000000000000000000999', 1000)).toEqual({
+      kind: 'partial',
+      start: 0,
+      end: 999,
+    });
+    expect(parseRange('bytes=0000000000000000000000001000-', 1000)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseRange('bytes=000000000000000000000000000000999-', 1000)).toEqual({
+      kind: 'partial',
+      start: 999,
+      end: 999,
+    });
+  });
+  it('a reversed range with huge numbers is not satisfiable and is ignored, as any reversed range is', () => {
+    expect(parseRange('bytes=99999999999999999999-1', 1000)).toEqual({ kind: 'none' });
   });
   it('is case-insensitive in the unit and tolerant of spaces', () =>
     expect(parseRange('Bytes = 10 - 19', 1000)).toEqual({ kind: 'partial', start: 10, end: 19 }));

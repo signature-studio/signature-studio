@@ -3,7 +3,16 @@
 //   everything else   the built app (HTML / JS / CSS) from the Static Assets binding ASSETS (run_worker_first, so this code sees every request).
 // Every response carries COOP / COEP / CORP and X-Robots-Tag. Cloudflare Access is configured at the edge; checkAccess() is the second layer (see access.ts).
 import { checkAccess } from './access.ts';
-import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor, mimeFor } from '../shared/headers.ts';
+import { validAssetKey } from '../shared/asset-key.ts';
+import {
+  CSP,
+  ISOLATION_HEADERS,
+  PRIVACY_HEADERS,
+  acceptsCoding,
+  cacheControlFor,
+  isGenericBinaryType,
+  mimeFor,
+} from '../shared/headers.ts';
 import { ifNoneMatchHit, ifRangeAllows, parseRange } from '../shared/range.ts';
 import {
   PERF_MAX_BODY,
@@ -18,9 +27,11 @@ import { perfSummary } from './perf-summary.ts';
 import {
   MAX_MANIFEST_BYTES,
   brokenManifestBody,
+  inflatedTooBigDetail,
   isDefaultManifestKey,
   judgeManifestBytes,
   notDeployedBody,
+  uninspectableCodingDetail,
 } from '../shared/manifest-guard.ts';
 import {
   NET_RELAY_PATH,
@@ -44,6 +55,8 @@ export interface Env {
 }
 
 const ASSET_PREFIX = '/assets/';
+const NO_BUCKET = 'the ASSETS_BUCKET (R2) binding is missing: /assets/ cannot be served\n';
+const NO_ASSETS = 'the ASSETS (Static Assets) binding is missing: the app cannot be served\n';
 
 function baseHeaders(): Headers {
   const h = new Headers();
@@ -60,15 +73,41 @@ function text(status: number, body: string, extra: Record<string, string> = {}):
   return new Response(body, { status, headers: h });
 }
 
-function validKey(key: string): boolean {
-  return (
-    key !== '' &&
-    key.length <= 1024 &&
-    !key.includes('\\') &&
-    // oxlint-disable-next-line eslint/no-control-regex -- reject ASCII control chars in R2 asset keys
-    !/[\u0000-\u001f]/.test(key) &&
-    key.split('/').every((s) => s !== '' && s !== '.' && s !== '..')
-  );
+// R2 or the static assets binding threw: a 503 that asks for a retry, with the isolation and privacy headers (text() sets them). The error is logged, not sent.
+function unavailable(what: string, e: unknown): Response {
+  console.error(`${what} failed: ${String((e as Error)?.message ?? e)}`);
+  return text(503, `${what} が失敗しました。少し待ってから再試行してください。\n`, { 'Retry-After': '1' });
+}
+
+// Inflates a gzip or deflate body without holding more than MAX_MANIFEST_BYTES of output: the stream is cancelled at the first chunk that goes over.
+async function inflateBounded(
+  bytes: Uint8Array,
+  coding: 'gzip' | 'deflate',
+): Promise<{ kind: 'ok'; bytes: Uint8Array } | { kind: 'too-big' } | { kind: 'error'; message: string }> {
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(coding)).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_MANIFEST_BYTES) {
+        await reader.cancel();
+        return { kind: 'too-big' };
+      }
+      parts.push(value);
+    }
+  } catch (e) {
+    return { kind: 'error', message: String((e as Error)?.message ?? e) };
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.byteLength;
+  }
+  return { kind: 'ok', bytes: out };
 }
 
 // The default manifest (decision 0152, shared/manifest-guard.ts): read, decoded as its stored Content-Encoding says, judged. Returns the object that was judged, so that the bytes served afterwards
@@ -81,21 +120,40 @@ async function judgeDefaultManifest(
   const fail = (status: 404 | 409 | 500, body: string) => ({ ok: false as const, response: text(status, body) });
   const broken = (what: string) => fail(500, brokenManifestBody(what));
   if (head.size > MAX_MANIFEST_BYTES) return broken(`${head.size} バイトは大きすぎて検査できません`);
-  const obj = await bucket.get(key, { onlyIf: { etagMatches: head.etag } });
-  if (obj === null) return fail(404, notDeployedBody());
-  if (!('body' in obj) || obj.body === null) return broken('読んでいる間に変わりました');
-  let bytes = new Uint8Array(await obj.arrayBuffer());
+  let obj: R2ObjectBody | R2Object | null;
+  try {
+    obj = await bucket.get(key, { onlyIf: { etagMatches: head.etag } });
+  } catch (e) {
+    return { ok: false, response: unavailable('R2 get', e) };
+  }
+  if (obj === null || !('body' in obj) || obj.body === null) {
+    // gone, or its ETag changed while it was read (a deploy replacing it): only the first is "not deployed"
+    let now: R2Object | null;
+    try {
+      now = await bucket.head(key);
+    } catch (e) {
+      return { ok: false, response: unavailable('R2 head', e) };
+    }
+    if (now === null) return fail(404, notDeployedBody());
+    return {
+      ok: false,
+      response: text(412, 'the manifest changed while it was being read; retry', { 'Retry-After': '1' }),
+    };
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await obj.arrayBuffer());
+  } catch (e) {
+    return { ok: false, response: unavailable('R2 read', e) };
+  }
   const enc = (obj.httpMetadata?.contentEncoding ?? '').trim().toLowerCase();
   if (enc !== '' && enc !== 'identity') {
-    if (enc !== 'gzip' && enc !== 'deflate')
-      return broken(`Content-Encoding ${enc} の manifest は検査できません。manifest.json は圧縮せずに置いてください`);
-    try {
-      bytes = new Uint8Array(
-        await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream(enc))).arrayBuffer(),
-      );
-    } catch (e) {
-      return broken(`${enc} として展開できません: ${String((e as Error)?.message ?? e)}`);
-    }
+    // br has no decoder in the Workers runtime: the dev middleware refuses it in the same way (tools/assets-middleware.ts)
+    if (enc !== 'gzip' && enc !== 'deflate') return broken(uninspectableCodingDetail(enc));
+    const inflated = await inflateBounded(bytes, enc);
+    if (inflated.kind === 'error') return broken(`${enc} として展開できません: ${inflated.message}`);
+    if (inflated.kind === 'too-big') return broken(inflatedTooBigDetail());
+    bytes = inflated.bytes;
   }
   const v = judgeManifestBytes(bytes);
   if (!v.ok) return fail(v.status, v.body);
@@ -111,25 +169,40 @@ async function serveAsset(request: Request, env: Env, pathname: string): Promise
   } catch {
     return text(400, 'bad path');
   }
-  if (!validKey(key)) return text(400, 'bad path');
-  let head = await env.ASSETS_BUCKET.head(key);
+  if (!validAssetKey(key)) return text(400, 'bad path');
+  if (!env.ASSETS_BUCKET) return text(500, NO_BUCKET);
+  const bucket = env.ASSETS_BUCKET;
+  let head: R2Object | null;
+  try {
+    head = await bucket.head(key);
+  } catch (e) {
+    return unavailable('R2 head', e);
+  }
   const guarded = isDefaultManifestKey(key);
   if (!head) return text(404, guarded ? notDeployedBody() : `not found: ${pathname}`);
   if (guarded) {
-    const j = await judgeDefaultManifest(env.ASSETS_BUCKET, key, head);
+    const j = await judgeDefaultManifest(bucket, key, head);
     if (!j.ok) return j.response;
     head = j.head;
   }
 
   const h = baseHeaders();
-  const stored = head.httpMetadata?.contentType;
-  h.set('Content-Type', stored && stored !== 'application/octet-stream' ? stored : mimeFor(key));
-  const enc = head.httpMetadata?.contentEncoding;
-  if (enc) h.set('Content-Encoding', enc);
+  const storedType = head.httpMetadata?.contentType;
+  h.set('Content-Type', storedType && !isGenericBinaryType(storedType) ? storedType : mimeFor(key));
+  // the stored bytes are served as they are, so only an encoded object depends on Accept-Encoding (and only it gets Vary). brotli has no decoder in the Workers runtime: a client that does not accept the coding gets 406
+  const enc = (head.httpMetadata?.contentEncoding ?? '').trim().toLowerCase();
+  const encoded = enc !== '' && enc !== 'identity';
+  if (encoded) {
+    if (!acceptsCoding(request.headers.get('Accept-Encoding'), enc))
+      return text(406, `this object is stored ${enc}-encoded and the request does not accept ${enc}\n`, {
+        Vary: 'Accept-Encoding',
+      });
+    h.set('Content-Encoding', enc);
+    h.set('Vary', 'Accept-Encoding');
+  }
   h.set('ETag', head.httpEtag);
   h.set('Accept-Ranges', 'bytes');
   h.set('Cache-Control', `${head.httpMetadata?.cacheControl ?? cacheControlFor(pathname)}, no-transform`);
-  h.set('Vary', 'Accept-Encoding');
 
   if (ifNoneMatchHit(request.headers.get('If-None-Match'), head.httpEtag))
     return new Response(null, { status: 304, headers: h });
@@ -157,10 +230,15 @@ async function serveAsset(request: Request, env: Env, pathname: string): Promise
   // encodeBody: 'manual' - the R2 body is the STORED bytes, already encoded as Content-Encoding says. With the default ('automatic') the runtime would encode it a second time.
   if (request.method === 'HEAD' || size === 0) return new Response(null, { status, headers: h, encodeBody: 'manual' });
 
-  const obj = await env.ASSETS_BUCKET.get(key, {
-    onlyIf: { etagMatches: head.etag },
-    ...(range.kind === 'partial' ? { range: { offset: start, length: end - start + 1 } } : {}),
-  });
+  let obj: R2ObjectBody | R2Object | null;
+  try {
+    obj = await bucket.get(key, {
+      onlyIf: { etagMatches: head.etag },
+      ...(range.kind === 'partial' ? { range: { offset: start, length: end - start + 1 } } : {}),
+    });
+  } catch (e) {
+    return unavailable('R2 get', e);
+  }
   if (obj === null) return text(404, `not found: ${pathname}`);
   if (!('body' in obj) || obj.body === null)
     return text(412, 'the object changed while it was being read; retry', { 'Retry-After': '1' });
@@ -231,7 +309,13 @@ export default {
     if (wv2Redirect) return wv2Redirect;
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return text(405, 'method not allowed', { Allow: 'GET, HEAD' });
-    const res = await env.ASSETS.fetch(request);
+    if (!env.ASSETS) return text(500, NO_ASSETS);
+    let res: Response;
+    try {
+      res = await env.ASSETS.fetch(request);
+    } catch (e) {
+      return unavailable('the static assets binding', e);
+    }
     const out = new Response(res.body, res);
     for (const [k, v] of Object.entries(ISOLATION_HEADERS)) out.headers.set(k, v);
     for (const [k, v] of Object.entries(PRIVACY_HEADERS)) out.headers.set(k, v);

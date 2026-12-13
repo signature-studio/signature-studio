@@ -5,14 +5,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { cacheControlFor, mimeFor, ISOLATION_HEADERS, PRIVACY_HEADERS } from '../shared/headers.ts';
+import { validAssetKey } from '../shared/asset-key.ts';
+import { acceptsCoding, cacheControlFor, mimeFor, ISOLATION_HEADERS, PRIVACY_HEADERS } from '../shared/headers.ts';
 import { ifNoneMatchHit, ifRangeAllows, parseRange } from '../shared/range.ts';
 import {
   MAX_MANIFEST_BYTES,
   brokenManifestBody,
+  inflatedTooBigDetail,
   isDefaultManifestKey,
   judgeManifestBytes,
   notDeployedBody,
+  uninspectableCodingDetail,
   type Verdict,
 } from '../shared/manifest-guard.ts';
 
@@ -31,25 +34,9 @@ function send(res: ServerResponse, status: number, body: string, extra: Record<s
   res.end(body);
 }
 
-function accepts(header: string | undefined, coding: string): boolean {
-  if (!header) return false;
-  return header.split(',').some((t) => {
-    const [name, ...q] = t.trim().split(';');
-    if ((name ?? '').trim().toLowerCase() !== coding) return false;
-    const qv = q.map((s) => s.trim()).find((s) => s.startsWith('q='));
-    return qv === undefined || Number(qv.slice(2)) > 0;
-  });
-}
-
-function resolveInside(root: string, urlPath: string): string | null {
-  let rel: string;
-  try {
-    rel = decodeURIComponent(urlPath);
-  } catch {
-    return null;
-  }
-  if (rel.includes('\0') || rel.includes('\\')) return null;
-  const full = path.resolve(root, '.' + path.posix.normalize('/' + rel));
+// `key` has passed validAssetKey (shared/asset-key.ts), so it has no dot or empty segment; the containment check is what is left.
+function resolveInside(root: string, key: string): string | null {
+  const full = path.resolve(root, key);
   return full === root || full.startsWith(root + path.sep) ? full : null;
 }
 
@@ -75,6 +62,8 @@ function inspectDefaultManifest(
     body: brokenManifestBody(what),
   });
   if (size > MAX_MANIFEST_BYTES) return fail(`${size} バイトは大きすぎて検査できません`);
+  // br is refused, not inflated: the Worker cannot inflate it (shared/manifest-guard.ts uninspectableCodingDetail)
+  if (coding === 'br') return fail(uninspectableCodingDetail(coding));
   let stored: Buffer;
   try {
     stored = fs.readFileSync(file);
@@ -84,9 +73,9 @@ function inspectDefaultManifest(
   if (stored.length !== size) return fail('読んでいる間に変わりました');
   let plain: Buffer = stored;
   try {
-    if (coding === 'br') plain = zlib.brotliDecompressSync(stored, { maxOutputLength: MAX_MANIFEST_BYTES });
-    else if (coding === 'gzip') plain = zlib.gunzipSync(stored, { maxOutputLength: MAX_MANIFEST_BYTES });
+    if (coding === 'gzip') plain = zlib.gunzipSync(stored, { maxOutputLength: MAX_MANIFEST_BYTES });
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') return fail(inflatedTooBigDetail());
     return fail(`${coding} として展開できません: ${String((e as Error)?.message ?? e)}`);
   }
   const v = judgeManifestBytes(plain);
@@ -96,6 +85,8 @@ function inspectDefaultManifest(
 export function assetsMiddleware(rootDir: string, prefix = '/assets/') {
   const root = rootDir ? path.resolve(rootDir) : '';
   return (req: IncomingMessage, res: ServerResponse, next: Next): void => {
+    // The key is the path as the WHATWG URL parser resolves it, the same way the Worker sees it (its request URL is parsed the same way, so the raw path is not
+    // available there): `.`, `..` and `%2e` segments are resolved first, and what is left (`//`, `%2f`, a control character ...) is refused by validAssetKey.
     const url = new URL(req.url ?? '/', 'http://x');
     if (!url.pathname.startsWith(prefix)) {
       next();
@@ -105,23 +96,26 @@ export function assetsMiddleware(rootDir: string, prefix = '/assets/') {
       send(res, 405, 'method not allowed', { Allow: 'GET, HEAD' });
       return;
     }
-    const rel = url.pathname.slice(prefix.length);
-    // the default manifest, by its logical key (decoded, dot segments and `//` resolved, case folded): see shared/manifest-guard.ts
-    const decoded = safeDecode(rel);
-    const guarded = decoded !== null && isDefaultManifestKey(decoded);
+    const decoded = safeDecode(url.pathname.slice(prefix.length));
+    if (decoded === null || !validAssetKey(decoded)) {
+      send(res, 400, 'bad path');
+      return;
+    }
+    // the default manifest, by its logical key (dot segments and `//` resolved, case folded): see shared/manifest-guard.ts
+    const guarded = isDefaultManifestKey(decoded);
     if (!root) {
       send(res, 404, guarded ? notDeployedBody(NO_DIR + '\n') : NO_DIR);
       return;
     }
-    const file = resolveInside(root, rel);
+    const file = resolveInside(root, decoded);
     if (!file) {
       send(res, 400, 'bad path');
       return;
     }
     const ae = req.headers['accept-encoding'];
     const candidates: { file: string; coding: string | null }[] = [];
-    if (accepts(ae, 'br')) candidates.push({ file: file + '.br', coding: 'br' });
-    if (accepts(ae, 'gzip')) candidates.push({ file: file + '.gz', coding: 'gzip' });
+    if (acceptsCoding(ae, 'br')) candidates.push({ file: file + '.br', coding: 'br' });
+    if (acceptsCoding(ae, 'gzip')) candidates.push({ file: file + '.gz', coding: 'gzip' });
     candidates.push({ file, coding: null });
     // an explicit request for NAME.br / NAME.gz is a request for the stored bytes, without Content-Encoding
     const explicit = /\.(br|gz)$/i.test(file);
@@ -160,9 +154,12 @@ export function assetsMiddleware(rootDir: string, prefix = '/assets/') {
       'Accept-Ranges': 'bytes',
       ETag: etag,
       'Cache-Control': cacheControlFor(url.pathname),
-      Vary: 'Accept-Encoding',
     };
+    // Vary only where the representation depends on Accept-Encoding: an encoded file, or a plain file with a NAME.br / NAME.gz sibling that the client may get instead.
+    // The Worker stores one object and sets Vary for an encoded object only.
+    const siblings = !explicit && (fs.existsSync(file + '.br') || fs.existsSync(file + '.gz'));
     if (coding) h['Content-Encoding'] = coding;
+    if (coding || siblings) h.Vary = 'Accept-Encoding';
     if (ifNoneMatchHit(one(req.headers['if-none-match']), etag)) {
       res.writeHead(304, h);
       res.end();

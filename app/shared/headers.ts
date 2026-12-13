@@ -43,6 +43,29 @@ export function mimeFor(path: string): string {
   return MIME[ext] ?? 'application/octet-stream';
 }
 
+// A stored Content-Type that says nothing about the file ("application/octet-stream", or its common misspelling "binary/octet-stream", with or without parameters, in any case):
+// the type is then worked out from the name.
+export function isGenericBinaryType(contentType: string): boolean {
+  const base = (contentType.split(';')[0] ?? '').trim().toLowerCase();
+  return base === 'application/octet-stream' || base === 'binary/octet-stream';
+}
+
+// RFC 9110 section 12.5.3: a coding is acceptable when it is listed with a quality above 0, or `*` is and the coding is not listed with 0. No Accept-Encoding field: any coding is acceptable.
+// Shared by the dev middleware and the Worker, so that both pick the same representation for the same request.
+export function acceptsCoding(header: string | null | undefined, coding: string): boolean {
+  if (header === null || header === undefined || header.trim() === '') return true;
+  let star: number | undefined;
+  for (const item of header.split(',')) {
+    const [name = '', ...params] = item.split(';');
+    const q = params.map((p) => p.trim()).find((p) => /^q=/i.test(p));
+    const weight = q === undefined ? 1 : Number(q.slice(2));
+    const n = name.trim().toLowerCase();
+    if (n === coding) return weight > 0;
+    if (n === '*') star = weight;
+  }
+  return star !== undefined && star > 0;
+}
+
 // A path under /assets/ whose name carries a content hash or a version segment is immutable; the manifests (mutable names) are not.
 export function cacheControlFor(path: string): string {
   if (/\/(manifest[^/]*\.json)$/i.test(path)) return 'no-cache';
