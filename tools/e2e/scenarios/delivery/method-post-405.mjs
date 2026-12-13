@@ -7,7 +7,7 @@ export default defineScenario({
   covers: ['delivery/method/post-405'],
   displays: ['4k-dpr1'],
   async run() {
-    const ref = bundle().boot.find((b) => b.kind === 'glue').ref;
+    const ref = bundle().boot.find((b) => b.kind === 'seed').ref;
     const res = await workerFetch(ref.url, { method: 'POST', body: 'x' });
     const allow = res.headers.get('allow');
     const ok = res.status === 405 && allow === 'GET, HEAD';

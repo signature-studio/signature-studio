@@ -1,4 +1,4 @@
-// delivery/pre-boot-bytes: the bytes the page takes before the engine starts are the bundle's start-up set: the four assets (engine wasm, seed pack, DLL pack, glue) are
+// delivery/pre-boot-bytes: the bytes the page takes before the engine starts are the bundle's start-up set: the three assets (engine wasm, seed pack, DLL pack) are
 // each read once, and their decoded bytes are the manifest's sizes (the ratio is 1). The run's own report (window.__app.assetsReport) is the measure.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { bootSha8, bundle, sizeOf } from '../../lib/delivery-tests.mjs';

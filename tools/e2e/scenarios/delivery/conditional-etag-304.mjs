@@ -7,7 +7,7 @@ export default defineScenario({
   covers: ['delivery/conditional/etag-304'],
   displays: ['4k-dpr1'],
   async run() {
-    const ref = bundle().boot.find((b) => b.kind === 'glue').ref;
+    const ref = bundle().boot.find((b) => b.kind === 'seed').ref;
     const first = await workerFetch(ref.url, { method: 'HEAD' });
     const etag = first.headers.get('etag');
     const again = await workerFetch(ref.url, { method: 'HEAD', headers: { 'If-None-Match': etag ?? '' } });

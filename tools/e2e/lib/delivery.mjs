@@ -1,7 +1,7 @@
 // The production delivery for the test (method a): the Worker of app/worker/index.ts under `wrangler dev --local`, with its ASSETS (app/dist) and its R2
 // bucket (the bucket of app/wrangler.jsonc, binding ASSETS_BUCKET) filled with the bundle under the keys deploy.yml uses:
-//   br/<bundle>/<file>  -> key <bundle>/<file>, Content-Encoding br, Cache-Control "max-age=31536000, immutable"   (aws s3 sync br ... --content-encoding br --cache-control ...)
-//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Cache-Control "no-cache"          (aws s3 sync raw ... / aws s3 cp ...)
+//   br/<bundle>/<file>  -> key <bundle>/<file>, Content-Encoding br, Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<file>)   (aws s3 sync br ... --content-encoding br --cache-control ...)
+//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Content-Type application/json, Cache-Control "no-cache"          (aws s3 sync raw ... / aws s3 cp ...)
 // Access: the Worker's own check runs. ACCESS_TEAM_DOMAIN, ACCESS_AUD and ACCESS_CERTS_URL are given on the wrangler command line only (lib/access.mjs makes them for this run).
 // The bucket name and the account of the product are read from app/wrangler.jsonc at run time (the bucket's binding name, ASSETS_BUCKET, is the only name written here).
 import fs from 'node:fs';
@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { makeAccess, startJwks } from './access.mjs';
+import { mimeFor } from '../../../app/shared/headers.ts';
 
 export const BR_CACHE = 'max-age=31536000, immutable';
 export const RAW_CACHE = 'no-cache';
@@ -32,7 +33,7 @@ const cleanEnv = () => {
 /** the bucket's keys of one bundle: br files and the manifests (the same keys and metadata as deploy.yml's aws s3 commands) */
 export function bundleObjects(bundleDir, brDir, bundle) {
   const files = fs.readdirSync(brDir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort();
-  const objects = files.map((f) => ({ key: `${bundle}/${f}`, file: path.join(brDir, f), httpMetadata: { contentEncoding: 'br', cacheControl: BR_CACHE } }));
+  const objects = files.map((f) => ({ key: `${bundle}/${f}`, file: path.join(brDir, f), httpMetadata: { contentType: mimeFor(f), contentEncoding: 'br', cacheControl: BR_CACHE } }));
   const manifest = path.join(bundleDir, 'manifest.json');
   objects.push({ key: `${bundle}/manifest.json`, file: manifest, httpMetadata: { contentType: 'application/json', cacheControl: RAW_CACHE } });
   objects.push({ key: 'manifest.json', file: manifest, httpMetadata: { contentType: 'application/json', cacheControl: RAW_CACHE } });
@@ -150,6 +151,23 @@ export async function startDelivery({ appDir, workDir, objects, log }) {
 /** the delivery of this run while it runs (null before and after): the delivery area's scenarios read the test Access settings and the Worker's own address from it */
 let live = null;
 export const liveDelivery = () => live;
+
+/**
+ * test only (tools/e2e/test): the delivery of this run without wrangler. The Worker runs in this process (workerFetch), with the Access settings of lib/access.mjs
+ * (a JWKS served on 127.0.0.1). The Worker's check runs unchanged; no product setting is read.
+ */
+export async function inProcessDelivery() {
+  const access = makeAccess();
+  const jwks = await startJwks(access.jwk);
+  live = {
+    origin: null, upstream: null, delivery: 'in-process', token: access.token(),
+    accessEnv: { ACCESS_TEAM_DOMAIN: access.team, ACCESS_AUD: access.aud, ACCESS_CERTS_URL: jwks.url },
+    newToken: () => access.token(),
+    close: async () => { live = null; await jwks.close().catch(() => {}); },
+    wranglerLog: () => '',
+  };
+  return live;
+}
 
 function tail(file, n = 4000) {
   try { const s = fs.readFileSync(file, 'utf8'); return s.slice(-n); } catch { return ''; }

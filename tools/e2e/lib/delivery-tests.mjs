@@ -13,7 +13,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { bundleObjects, liveDelivery } from './delivery.mjs';
 import { grantPersistentStorage } from './storage-permission.mjs';
-import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor } from '../../../app/shared/headers.ts';
+import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor, mimeFor } from '../../../app/shared/headers.ts';
 import worker from '../../../app/worker/index.ts';
 import { validateManifest } from '../../../app/src/bundle/manifest.ts';
 import { beaconProblems, PERF_PATH, PERF_MAX_BODY } from '../../../app/shared/perf.ts';
@@ -34,25 +34,45 @@ export const BEACON_KEYS = ['v', 'seq', 'sid', 'reason', 'pageMs', 'visibility',
 const PERSONAL = ['email', 'ip', 'ipaddress', 'cookie', 'token', 'password', 'username', 'user', 'address', 'location', 'query'];
 
 let cache = null;
-/** the bundle of the run: the manifest, the bucket's objects, and the references (boot: the four start-up assets; lazy: the manifest's lazy files) */
-export function bundle() {
-  if (cache) return cache;
-  const manifest = JSON.parse(fs.readFileSync(path.join(BUNDLE_DIR, 'manifest.json'), 'utf8'));
-  const boot = [
+
+/** the start-up references of a manifest: the engine wasm, the seed pack and the DLL pack (the bundle has no other start-up file) */
+export function bootRefs(manifest) {
+  return [
     { kind: 'wasm', name: 'engine wasm', ref: manifest.engine.wasm },
     { kind: 'seed', name: 'seed pack', ref: manifest.seedPack },
     { kind: 'dll', name: 'DLL pack', ref: manifest.dllPack },
-    { kind: 'glue', name: 'engine glue', ref: manifest.engine.options.glue },
   ];
+}
+
+/** a bundle from its manifest and the bucket's objects: the references (boot: the start-up assets; lazy: the manifest's lazy files) */
+function makeBundle(manifest, objects) {
+  const boot = bootRefs(manifest);
   const lazy = (manifest.lazy ?? []).map((ref) => ({ kind: 'lazy', name: ref.path, ref }));
-  cache = { manifest, objects: bundleObjects(BUNDLE_DIR, BR_DIR, BUNDLE), boot, lazy, all: [...boot, ...lazy] };
+  return { manifest, objects, boot, lazy, all: [...boot, ...lazy] };
+}
+
+/** the bundle of the run: the manifest, the bucket's objects, and the references */
+export function bundle() {
+  if (cache) return cache;
+  const manifest = JSON.parse(fs.readFileSync(path.join(BUNDLE_DIR, 'manifest.json'), 'utf8'));
+  cache = makeBundle(manifest, bundleObjects(BUNDLE_DIR, BR_DIR, BUNDLE));
+  return cache;
+}
+
+/** test only (tools/e2e/test): the bundle of the run is this manifest and these objects, not the one on disk (the scenarios read it through bundle()) */
+export function useBundle(manifest, objects) {
+  cache = makeBundle(manifest, objects);
   return cache;
 }
 
 /** the bucket key of a reference (its URL without /assets/): `ss-Oz/<file>` */
 export const keyOf = (ref) => decodeURIComponent(ref.url.slice('/assets/'.length));
-/** the stored (brotli) file of a reference in the bundle's br directory */
-export const brFileOf = (ref) => path.join(BR_DIR, keyOf(ref).slice(BUNDLE.length + 1));
+/** the stored (brotli) file of a reference: the file of its bucket object in the bundle's objects */
+export function brFileOf(ref) {
+  const o = bundle().objects.find((x) => x.key === keyOf(ref));
+  if (!o) throw new Error(`no stored object for ${ref.url}`);
+  return o.file;
+}
 export const rawManifestPath = () => path.join(BUNDLE_DIR, 'manifest.json');
 
 /** the bucket of the Worker's R2 interface over the bundle's objects, read from disk (the same shape as lib/served.mjs) */
@@ -262,6 +282,44 @@ export async function storedBytesOf(ref) {
   const res = await workerFetch(ref.url);
   const buf = Buffer.from(await res.arrayBuffer());
   return { status: res.status, headers: Object.fromEntries([...res.headers]), buf };
+}
+
+/** the Content-Type a stored object of the bundle is served with: app/shared/headers.ts mimeFor of its file name (the stored name has no .br suffix) */
+export const contentTypeOf = (ref) => mimeFor(keyOf(ref));
+
+/**
+ * What a HEAD of a stored brotli object says (through the Worker, its headers as Object.fromEntries gives them) and the size of its file on disk, against the reference:
+ * the status, Content-Type (contentTypeOf), Content-Encoding br, Content-Length (the stored size) and the file's size. Returns the problems (an empty list: all match).
+ */
+export function storedHeadProblems(ref, { status, headers }, onDiskSize) {
+  const problems = [];
+  if (status !== 200) problems.push(`status ${status}`);
+  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
+  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
+  if (headers['content-length'] !== String(ref.encodedSize)) problems.push(`Content-Length ${headers['content-length']} (encodedSize ${ref.encodedSize})`);
+  if (onDiskSize !== ref.encodedSize) problems.push(`file ${onDiskSize} B (encodedSize ${ref.encodedSize})`);
+  return problems;
+}
+
+/**
+ * What a GET of a stored brotli object says (through the Worker) against the reference: the status; then the headers as storedHeadProblems has them (Content-Type,
+ * Content-Encoding br, and the Content-Length of the body); the body is the file on disk; and decoded it has the manifest's SHA-256 and size. Returns the problems.
+ */
+export function storedBodyProblems(ref, { status, headers, buf }, disk) {
+  if (status !== 200) return [`status ${status}`];
+  const problems = [];
+  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
+  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
+  if (headers['content-length'] !== String(buf.length)) problems.push(`Content-Length ${headers['content-length']} (body ${buf.length} B)`);
+  if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
+  try {
+    const raw = brotliDecoded(buf);
+    if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
+    if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
+  } catch (e) {
+    problems.push(`not brotli: ${String(e?.message ?? e).slice(0, 80)}`);
+  }
+  return problems;
 }
 
 /** the sha256 values of the bundle (boot and lazy), to tell a stored copy of this bundle from one of another version */
