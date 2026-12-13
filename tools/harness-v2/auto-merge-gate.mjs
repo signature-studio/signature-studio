@@ -105,11 +105,15 @@ export function matchesDependabotRunTitle(title = '', prNumber, headSha) {
   }
   const prRe = new RegExp(`(?:^|\\s)#${num}(?:\\s|$)`);
   const shaLower = String(headSha).toLowerCase();
-  const markerRe = new RegExp(`<!-- project-bridge:dependabot:(?:run|recheck) ${shaLower} -->`, 'i');
+  const markerRe = new RegExp(
+    `<!-- project-bridge:dependabot:(?:run ${shaLower}|recheck ${shaLower}(?: source=dequeued)?) -->`,
+    'i',
+  );
   return prRe.test(s) && markerRe.test(s);
 }
 
-const DEPENDABOT_RECHECK_TITLE_RE = /<!-- project-bridge:dependabot:recheck [0-9a-f]{40} -->/i;
+const DEPENDABOT_RECHECK_TITLE_RE =
+  /<!-- project-bridge:dependabot:recheck [0-9a-f]{40}(?: source=dequeued)? -->/i;
 const NOOP_RECHECK_CONCLUSIONS = new Set(['', 'skipped', 'neutral', 'success']);
 
 export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (r) => r?.jobs ?? []) {
@@ -659,6 +663,22 @@ export const DEPENDABOT_EXTERNAL_RUN_STATUSES = new Set([
   'pending',
 ]);
 
+export const DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES = [
+  'success',
+  'neutral',
+  'failure',
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'stale',
+  'startup_failure',
+  'in_progress',
+  'queued',
+  'waiting',
+  'requested',
+  'pending',
+];
+
 export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
   return runs.filter(
     (r) =>
@@ -669,7 +689,15 @@ export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
   );
 }
 
-function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execGh = gh) {
+export function fetchDependabotExternalCheckRuns(
+  repo,
+  pr,
+  files,
+  prNum,
+  headSha,
+  execGh = gh,
+  { externalRunsCache = null } = {},
+) {
   if (!isDependabotPr(pr) || !isDependabotAllowedFiles(files)) {
     return [];
   }
@@ -678,12 +706,32 @@ function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execG
   const actor = encodeURIComponent(BRIDGE_BOT_LOGIN);
   const jobs = [];
   for (const workflowFile of workflows) {
-    const runs = ghApiPaginateArray(
-      `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}`,
-      'workflow_runs',
-      execGh,
-    );
-    const matchingRuns = filterDependabotExternalRuns(runs, prNum, headSha);
+    const cacheKey = `${repo}:${workflowFile}`;
+    let workflowRuns = externalRunsCache instanceof Map ? externalRunsCache.get(cacheKey) : undefined;
+    if (!workflowRuns) {
+      const byId = new Map();
+      const withoutId = [];
+      for (const status of DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES) {
+        const pageRuns = ghApiPaginateArray(
+          `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}&status=${status}`,
+          'workflow_runs',
+          execGh,
+        );
+        for (const r of pageRuns) {
+          if (r?.id != null) {
+            const prev = byId.get(r.id);
+            if (!prev || prev.status !== 'completed' || r.status === 'completed') {
+              byId.set(r.id, r);
+            }
+          } else {
+            withoutId.push(r);
+          }
+        }
+      }
+      workflowRuns = [...byId.values(), ...withoutId];
+      if (externalRunsCache instanceof Map) externalRunsCache.set(cacheKey, workflowRuns);
+    }
+    const matchingRuns = filterDependabotExternalRuns(workflowRuns, prNum, headSha);
     if (matchingRuns.length > 0) {
       jobs.push(
         ...selectDependabotExternalRunJobs(matchingRuns, (r) =>
@@ -738,6 +786,7 @@ export function evaluateLivePrAutoMerge({
   selfCheckName = '',
   enforcedChecks = undefined,
   skipIfAutoMergeArmed = false,
+  externalRunsCache = null,
   execGh = gh,
 }) {
   const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`, execGh);
@@ -790,7 +839,9 @@ export function evaluateLivePrAutoMerge({
     files,
     reviews,
     checkRuns,
-    externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execGh),
+    externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execGh, {
+      externalRunsCache,
+    }),
     selfCheckName,
     enforcedChecks: resolvedEnforced,
     mergeQueueLookupFailed,

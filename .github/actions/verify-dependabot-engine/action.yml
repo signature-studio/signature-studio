@@ -2,10 +2,7 @@ name: Verify Dependabot Engine Bundle
 description: Downloads unverified Dependabot bundle and app dist on fresh main VM, verifies fail-closed, and saves R2 cache.
 inputs:
   head-sha:
-    description: Verified Dependabot PR head SHA
-    required: true
-  bundle-key:
-    description: R2 bundle cache key
+    description: Verified Dependabot PR or merge_group head SHA
     required: true
   r2-key-id:
     description: R2 cache access key ID
@@ -18,7 +15,7 @@ runs:
   steps:
     - uses: actions/download-artifact@v7.0.0
       with:
-        name: dependabot-bundle-unverified-${{ inputs.bundle-key }}
+        name: dependabot-bundle-unverified-dependabot-bundle-${{ inputs.head-sha }}-${{ github.run_id }}
         path: lift/out-app/bundle
     - uses: actions/download-artifact@v7.0.0
       with:
@@ -34,4 +31,4 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/bundle
-        key: ${{ inputs.bundle-key }}
+        key: dependabot-bundle-${{ inputs.head-sha }}-${{ github.run_id }}

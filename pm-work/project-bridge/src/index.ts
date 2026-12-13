@@ -31,7 +31,7 @@ type ActionSpec =
   | { kind: "unblock-ready"; body: string }
   | { kind: "sweep-unblocked"; body: string }
   | { kind: "autostart-opened-issue"; body: string }
-  | { kind: "trigger-dependabot"; mode: "run" | "recheck" }
+  | { kind: "trigger-dependabot"; mode: "run" | "recheck" | "dequeued" }
   | { kind: "recheck-agent-auto-merge" }
   | { kind: "recover-merge-conflict"; body: string }
   | { kind: "requeue-unmerged-pr-issue" }
@@ -130,6 +130,8 @@ const PR_REVIEW_RERUN_COMMENT_RE =
   /^<!-- project-bridge:pr-review:rerun pr=#([1-9]\d*) sha=([0-9a-f]{40}) -->$/i;
 const AUTO_MERGE_RECHECK_COMMENT_RE =
   /^<!-- project-bridge:auto-merge:recheck pr=#([1-9]\d*) sha=([0-9a-f]{40})(?: source=(dequeued))? -->$/i;
+const DEPENDABOT_ALLOWED_FILE_RE =
+  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 const isMatrixPlaceholderCheckName = (name: unknown): boolean => {
   if (typeof name !== "string") return false;
@@ -338,6 +340,35 @@ export const RULES: readonly Rule[] = [
       "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
     },
     run: [{ kind: "trigger-dependabot", mode: "recheck" }],
+  },
+  {
+    name: "dependabot-codeql-neutral-recheck",
+    event: "check_suite",
+    action: "completed",
+    match: {
+      "repository.full_name": REPO_FULL,
+      "check_suite.app.slug": "github-advanced-security",
+      "check_suite.conclusion": "neutral",
+      "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
+    },
+    run: [{ kind: "trigger-dependabot", mode: "recheck" }],
+  },
+  {
+    name: "dependabot-pr-dequeued",
+    event: "pull_request",
+    action: "dequeued",
+    match: {
+      "repository.full_name": REPO_FULL,
+      reason: { not: "MANUAL" },
+      "pull_request.state": "open",
+      "pull_request.merged": false,
+      "pull_request.user.login": BRIDGE_CONFIG.dependabotLogin,
+      "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
+      "pull_request.base.ref": "main",
+      "pull_request.head.repo.full_name": REPO_FULL,
+      "pull_request.base.repo.full_name": REPO_FULL,
+    },
+    run: [{ kind: "trigger-dependabot", mode: "dequeued" }],
   },
   {
     name: "issue-opened-autostart",
@@ -1124,7 +1155,7 @@ const RESUME_HYDRATE_BATCH_SIZE = 15;
 const ISSUE_BY_NUMBER_QUERY = `query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { ${ISSUE_FIELDS_SELECTION} } } }`;
 const SWEEP_ISSUES_QUERY = `query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { issues(states: OPEN, first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${ISSUE_BASE_SEL} } } } }`;
 const SWEEP_PRS_QUERY =
-  "query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { pullRequests(states: OPEN, first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { number headRefName headRepository { nameWithOwner } } } } }";
+  "query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { pullRequests(states: OPEN, first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid headRepository { nameWithOwner } autoMergeRequest { enabledAt } author { __typename login } } } } }";
 const RECONCILE_PRS_QUERY =
   "query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { pullRequests(states: OPEN, first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft headRefName headRefOid baseRefName headRepository { nameWithOwner } mergeable mergeStateStatus autoMergeRequest { enabledAt } author { __typename login } reviews(last: 50) { nodes { author { __typename login } state commit { oid } submittedAt } pageInfo { hasNextPage hasPreviousPage } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { databaseId name status conclusion completedAt checkSuite { app { slug } } } } } } } } } } } } }";
 const BLOCKED_BY_PAGE_QUERY =
@@ -1923,8 +1954,13 @@ const paginateRepoConn = async <T, R>(
 
 type SweepPrNode = {
   number?: number;
+  isDraft?: boolean;
+  baseRefName?: string | null;
   headRefName?: string | null;
+  headRefOid?: string | null;
   headRepository?: { nameWithOwner?: string | null } | null;
+  autoMergeRequest?: { enabledAt?: string | null } | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
 };
 
 type ResumePrReviewNode = {
@@ -2071,14 +2107,62 @@ const collectOpenAgentPrIssues = (
   return openPrIssues;
 };
 
-const fetchOpenAgentPrIssues = async (
+const collectOpenDependabotPrs = <T extends SweepPrNode>(
+  prs: readonly T[],
+): Array<T & { number: number; headRefOid: string }> => {
+  const out: Array<T & { number: number; headRefOid: string }> = [];
+  for (const pr of prs) {
+    if (
+      pr.headRepository?.nameWithOwner === REPO_FULL &&
+      pr.isDraft === false &&
+      typeof pr.number === "number" &&
+      pr.baseRefName === "main" &&
+      typeof pr.headRefName === "string" &&
+      pr.headRefName.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+      typeof pr.headRefOid === "string" &&
+      SHA40_RE.test(pr.headRefOid) &&
+      pr.author?.__typename === "Bot" &&
+      typeof pr.author.login === "string" &&
+      stripBotSuffix(pr.author.login) === DEPENDABOT_SHORT &&
+      pr.autoMergeRequest == null
+    ) {
+      out.push(pr as T & { number: number; headRefOid: string });
+    }
+  }
+  out.sort((a, b) => a.number - b.number);
+  return out;
+};
+
+const dependabotRecheckMarker = (lowerSha: string, source?: "dequeued"): string =>
+  source === "dequeued"
+    ? `${BRIDGE_CONFIG.dependabotRecheckPrefix}${lowerSha} source=dequeued -->`
+    : `${BRIDGE_CONFIG.dependabotRecheckPrefix}${lowerSha} -->`;
+
+const isDependabotRecheckMarkerBody = (body: string, lowerSha: string): boolean => {
+  const trimmed = body.trim().toLowerCase();
+  return (
+    trimmed === dependabotRecheckMarker(lowerSha) ||
+    trimmed === dependabotRecheckMarker(lowerSha, "dequeued")
+  );
+};
+
+const fetchOpenSweepPrs = async (
   token: string,
-): Promise<{ openPrIssues: Set<number>; truncated: boolean }> => {
+  counter?: SubrequestCounter,
+): Promise<{
+  openPrIssues: Set<number>;
+  dependabotPrs: Array<SweepPrNode & { number: number; headRefOid: string }>;
+  truncated: boolean;
+}> => {
   const page = await paginateRepoConn<
     SweepPrNode,
     { repository: { pullRequests?: ForwardPage<SweepPrNode> | null } | null }
-  >(token, SWEEP_PRS_QUERY, (d) => d.repository?.pullRequests);
-  return { openPrIssues: collectOpenAgentPrIssues(page.nodes), truncated: page.truncated };
+  >(token, SWEEP_PRS_QUERY, (d) => d.repository?.pullRequests, counter);
+  return {
+    openPrIssues: collectOpenAgentPrIssues(page.nodes),
+    dependabotPrs: collectOpenDependabotPrs(page.nodes),
+    truncated: page.truncated,
+  };
 };
 
 const mapWithConcurrency = async <T, R>(
@@ -2112,7 +2196,11 @@ export const sweepUnblocked = async (
     body?: string;
     excludeIssues?: ReadonlySet<number>;
     prefetchedIssues?: { nodes: IssueDetailsNode[]; truncated: boolean };
-    prefetchedPrs?: { openPrIssues: Set<number>; truncated: boolean };
+    prefetchedPrs?: {
+      openPrIssues: Set<number>;
+      dependabotPrs?: readonly (SweepPrNode & { number: number; headRefOid: string })[];
+      truncated: boolean;
+    };
     subrequestCounter?: SubrequestCounter;
     retryVerifySinceMs?: number;
   },
@@ -2135,13 +2223,16 @@ export const sweepUnblocked = async (
     options?.prefetchedIssues
       ? Promise.resolve(options.prefetchedIssues)
       : fetchAllOpenIssues(token, counter),
-    options?.prefetchedPrs ? Promise.resolve(options.prefetchedPrs) : fetchOpenAgentPrIssues(token),
+    options?.prefetchedPrs
+      ? Promise.resolve(options.prefetchedPrs)
+      : fetchOpenSweepPrs(token, counter),
   ]);
   if (issuesResp.truncated || prsResp.truncated) {
     return skipAct("sweep-unblocked", { reason: "truncated-snapshot" });
   }
   const rawIssues = issuesResp.nodes;
   const openPrIssues = prsResp.openPrIssues;
+  const dependabotPrs = prsResp.dependabotPrs ?? [];
   const activeIssues = new Set<number>(openPrIssues);
   if (excluded) {
     for (const num of excluded) activeIssues.add(num);
@@ -2451,6 +2542,47 @@ export const sweepUnblocked = async (
     if (outcome.error !== undefined) errors.push(outcome.error);
   }
 
+  const dependabotTriggered: number[] = [];
+  let dependabotTransient = false;
+  for (const pr of dependabotPrs) {
+    if (triggered.length + dependabotTriggered.length >= launchLimit) break;
+    if (excluded?.has(pr.number)) continue;
+    if (
+      hasSubrequestReserve &&
+      (remainingSubrequests() <= minRemainingSubrequests ||
+        remainingSubrequests() - 3 < minRemainingSubrequests)
+    ) {
+      break;
+    }
+    try {
+      const prComments = await fetchAllIssueRestComments(token, pr.number, counter, stopForReserve);
+      if (prComments.truncated) continue;
+      const lowerSha = pr.headRefOid.toLowerCase();
+      const runMarker = `${BRIDGE_CONFIG.dependabotRunPrefix}${lowerSha} -->`;
+      const hasRunForHead = prComments.items.some(
+        (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === runMarker,
+      );
+      if (hasRunForHead) continue;
+      if (hasSubrequestReserve && remainingSubrequests() - 2 < minRemainingSubrequests) break;
+      const allowStatus = await checkDependabotAllowlistedFiles(
+        token,
+        pr.number,
+        counter,
+        stopForReserve,
+      );
+      if (allowStatus !== "allowed") continue;
+      if (hasSubrequestReserve && remainingSubrequests() - 1 < minRemainingSubrequests) break;
+      if (counter) counter.used++;
+      await postComment(token, pr.number, runMarker, counter, options?.retryVerifySinceMs);
+      dependabotTriggered.push(pr.number);
+    } catch (err) {
+      const entry = { issue: pr.number, error: errorMessage(err) };
+      console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
+      errors.push(entry);
+      if (isTransientGitHubError(err)) dependabotTransient = true;
+    }
+  }
+
   inProgressIssues.sort((a, b) => a - b);
   expiredReadyRuns.sort((a, b) => a - b);
   const out: Record<string, unknown> = {
@@ -2461,11 +2593,12 @@ export const sweepUnblocked = async (
     eligibleCount: eligible.length,
     promoted,
     triggered,
+    ...(dependabotTriggered.length > 0 ? { dependabotTriggered } : {}),
     ...(inProgressIssues.length > 0 ? { inProgressIssues } : {}),
     ...(expiredReadyRuns.length > 0 ? { expiredReadyRuns } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
-  if (outcomes.some((outcome) => outcome.transient === true)) {
+  if (dependabotTransient || outcomes.some((outcome) => outcome.transient === true)) {
     markTransientErrorResult(out);
   }
   return out;
@@ -2854,7 +2987,6 @@ export const reconcileKillSwitchResume = async (
 
   const openAnyPrIssues = new Set<number>();
   const openPrByIssue = new Map<number, ResumePrNode & { number: number }>();
-  const dependabotPrs: Array<ResumePrNode & { number: number; headRefOid: string }> = [];
   for (const pr of prsResp.nodes) {
     if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
     const issueNum = parseAgentIssueNumber(pr.headRefName);
@@ -2866,25 +2998,20 @@ export const reconcileKillSwitchResume = async (
           openPrByIssue.set(issueNum, pr as ResumePrNode & { number: number });
         }
       }
-      continue;
-    }
-    if (
-      pr.isDraft === false &&
-      typeof pr.number === "number" &&
-      pr.baseRefName === "main" &&
-      typeof pr.headRefName === "string" &&
-      pr.headRefName.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
-      typeof pr.headRefOid === "string" &&
-      SHA40_RE.test(pr.headRefOid) &&
-      pr.author?.__typename === "Bot" &&
-      typeof pr.author.login === "string" &&
-      stripBotSuffix(pr.author.login) === DEPENDABOT_SHORT &&
-      pr.autoMergeRequest == null
-    ) {
-      dependabotPrs.push(pr as ResumePrNode & { number: number; headRefOid: string });
     }
   }
-  dependabotPrs.sort((a, b) => a.number - b.number);
+  const dependabotPrs = collectOpenDependabotPrs(prsResp.nodes).filter(
+    (pr) => !excluded?.has(pr.number),
+  );
+  const dependabotReservedSubrequests =
+    dependabotPrs.length > 0
+      ? Math.min(
+          Math.max(LAUNCH_HEADROOM_SUBREQUESTS + 2, dependabotPrs.length * 4),
+          Math.floor(maxSubrequests / 3),
+        )
+      : 0;
+  const issueBudgetRemaining = (): number =>
+    Math.max(0, budgetRemaining() - dependabotReservedSubrequests);
 
   const leafTrusted: Array<IssueDetailsNode & { id: string; number: number }> = [];
   for (const raw of issuesResp.nodes) {
@@ -2897,6 +3024,7 @@ export const reconcileKillSwitchResume = async (
   const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
   const deferredIssues: Array<{ issue: number; reason: string }> = [];
   let remainingResumable = 0;
+  let issueBudgetExhausted = false;
   let budgetExhausted = false;
   const resolvedProjectItems: Array<ForwardPage<IssueProjectItem> | null | undefined> = [];
   for (const raw of leafTrusted) {
@@ -2911,9 +3039,9 @@ export const reconcileKillSwitchResume = async (
       resolvedProjectItems.push(raw.projectItems);
       continue;
     }
-    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+    if (issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
       remainingResumable++;
-      budgetExhausted = true;
+      issueBudgetExhausted = true;
       resolvedProjectItems.push({
         pageInfo: { hasNextPage: false, endCursor: null },
         nodes: raw.projectItems.nodes ?? [],
@@ -2929,7 +3057,7 @@ export const reconcileKillSwitchResume = async (
           PROJECT_ITEMS_PAGE_QUERY,
           (n) => n.projectItems as ForwardPage<IssueProjectItem> | null | undefined,
           counter,
-          () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1,
+          () => issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1,
         ),
       );
     } catch (err) {
@@ -2959,8 +3087,8 @@ export const reconcileKillSwitchResume = async (
     );
     if (!projectItem) {
       if (projectItems?.pageInfo?.hasNextPage === true) {
-        if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
-          budgetExhausted = true;
+        if (issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+          issueBudgetExhausted = true;
           remainingResumable++;
         } else {
           const entry = { issue: raw.number, error: "truncated-project-items" };
@@ -2991,9 +3119,9 @@ export const reconcileKillSwitchResume = async (
 
   for (let i = 0; i < candidates.length; i += RESUME_HYDRATE_BATCH_SIZE) {
     if (triggered.length >= launchLimit && remainingResumable > 0) break;
-    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+    if (issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
       remainingResumable++;
-      budgetExhausted = true;
+      issueBudgetExhausted = true;
       break;
     }
     const batch = candidates.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
@@ -3035,9 +3163,9 @@ export const reconcileKillSwitchResume = async (
         pair.node.projectItems?.pageInfo?.hasNextPage === true ||
         pair.node.labels?.pageInfo?.hasNextPage === true ||
         needsCommentPagination(pair.node.comments, "full", nowMs);
-      if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      if (needsPagination && issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
         remainingResumable++;
-        budgetExhausted = true;
+        issueBudgetExhausted = true;
         break;
       }
       try {
@@ -3045,13 +3173,13 @@ export const reconcileKillSwitchResume = async (
           token,
           pair.node,
           counter,
-          () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
+          () => issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
           "full",
           nowMs,
         );
-        if (needsPagination && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+        if (needsPagination && issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
           remainingResumable++;
-          budgetExhausted = true;
+          issueBudgetExhausted = true;
           break;
         }
         hydratedPairs.push({ cand: pair.cand, issue: hydratedIssue });
@@ -3065,9 +3193,9 @@ export const reconcileKillSwitchResume = async (
 
     for (const { cand, issue } of hydratedPairs) {
       if (typeof issue.number !== "number") continue;
-      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      if (issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
         remainingResumable++;
-        budgetExhausted = true;
+        issueBudgetExhausted = true;
         break;
       }
       inspectedCount++;
@@ -3081,7 +3209,7 @@ export const reconcileKillSwitchResume = async (
           openAnyPrIssues.has(issue.number),
           nowMs,
           counter,
-          budgetRemaining,
+          issueBudgetRemaining,
         );
       } catch (err) {
         const entry = { issue: issue.number, error: errorMessage(err) };
@@ -3093,7 +3221,7 @@ export const reconcileKillSwitchResume = async (
       if (evaluation.kind === "none") continue;
       if (evaluation.kind === "budget-exhausted") {
         remainingResumable++;
-        budgetExhausted = true;
+        issueBudgetExhausted = true;
         break;
       }
       if (evaluation.kind === "deferred") {
@@ -3112,9 +3240,9 @@ export const reconcileKillSwitchResume = async (
         remainingResumable++;
         break;
       }
-      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      if (issueBudgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
         remainingResumable++;
-        budgetExhausted = true;
+        issueBudgetExhausted = true;
         break;
       }
       const meta: Record<string, unknown> = {
@@ -3173,24 +3301,124 @@ export const reconcileKillSwitchResume = async (
         }
       }
     }
-    if (budgetExhausted) break;
+    if (issueBudgetExhausted) break;
   }
 
-  if (!budgetExhausted) {
-    for (const pr of dependabotPrs) {
-      if (triggered.length >= launchLimit) {
+  for (const pr of dependabotPrs) {
+    if (triggered.length >= launchLimit) {
+      remainingResumable++;
+      break;
+    }
+    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      remainingResumable++;
+      budgetExhausted = true;
+      break;
+    }
+    inspectedCount++;
+    const checkAllowlistedForResume = async (): Promise<"allowed" | "skip" | "break"> => {
+      if (budgetRemaining() < 2) {
         remainingResumable++;
-        break;
+        budgetExhausted = true;
+        return "break";
       }
-      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      let allowStatus: "allowed" | "disallowed" | "truncated";
+      try {
+        allowStatus = await checkDependabotAllowlistedFiles(
+          token,
+          pr.number,
+          counter,
+          () => budgetRemaining() < 2,
+        );
+      } catch (err) {
+        const entry = { issue: pr.number, error: errorMessage(err) };
+        console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+        errors.push(entry);
+        remainingResumable++;
+        return "skip";
+      }
+      if (allowStatus === "disallowed") return "skip";
+      if (allowStatus === "truncated") {
+        if (budgetRemaining() < 2) {
+          remainingResumable++;
+          budgetExhausted = true;
+          return "break";
+        }
+        const entry = { issue: pr.number, error: "truncated-dependabot-files" };
+        console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+        errors.push(entry);
+        remainingResumable++;
+        return "skip";
+      }
+      return "allowed";
+    };
+    let prComments: { items: RestIssueComment[]; truncated: boolean };
+    try {
+      prComments = await fetchAllIssueRestComments(
+        token,
+        pr.number,
+        counter,
+        () => budgetRemaining() < 2,
+      );
+    } catch (err) {
+      const entry = { issue: pr.number, error: errorMessage(err) };
+      console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+      errors.push(entry);
+      remainingResumable++;
+      continue;
+    }
+    if (prComments.truncated) {
+      if (budgetRemaining() < 2) {
         remainingResumable++;
         budgetExhausted = true;
         break;
       }
-      inspectedCount++;
-      let prComments: { items: RestIssueComment[]; truncated: boolean };
+      const entry = { issue: pr.number, error: "truncated-dependabot-comments" };
+      console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+      errors.push(entry);
+      remainingResumable++;
+      continue;
+    }
+    const lowerSha = pr.headRefOid.toLowerCase();
+    const runMarker = `${BRIDGE_CONFIG.dependabotRunPrefix}${lowerSha} -->`;
+    const recheckMarker = dependabotRecheckMarker(lowerSha);
+    const hasRunForHead = prComments.items.some(
+      (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === runMarker,
+    );
+    if (!hasRunForHead) {
+      const allowOutcome = await checkAllowlistedForResume();
+      if (allowOutcome === "break") break;
+      if (allowOutcome === "skip") continue;
+      if (budgetRemaining() < 1) {
+        remainingResumable++;
+        budgetExhausted = true;
+        break;
+      }
       try {
-        prComments = await fetchAllIssueRestComments(
+        counter.used++;
+        await postComment(token, pr.number, runMarker, counter);
+        triggered.push(pr.number);
+        actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-run" });
+      } catch (err) {
+        const entry = { issue: pr.number, error: errorMessage(err) };
+        console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+        errors.push(entry);
+        remainingResumable++;
+      }
+      continue;
+    }
+    let latestOcPmReviewOnHead: OcPmReviewVerdict | null = null;
+    if (
+      pr.reviews?.pageInfo?.hasNextPage === true ||
+      pr.reviews?.pageInfo?.hasPreviousPage === true
+    ) {
+      if (budgetRemaining() < 2) {
+        remainingResumable++;
+        budgetExhausted = true;
+        break;
+      }
+      let restReviews: { items: PullReviewSummary[]; truncated: boolean };
+      try {
+        restReviews = await fetchAllPullReviews(
           token,
           pr.number,
           counter,
@@ -3203,170 +3431,111 @@ export const reconcileKillSwitchResume = async (
         remainingResumable++;
         continue;
       }
-      if (prComments.truncated) {
+      if (restReviews.truncated) {
         if (budgetRemaining() < 2) {
           remainingResumable++;
           budgetExhausted = true;
           break;
         }
-        const entry = { issue: pr.number, error: "truncated-dependabot-comments" };
+        const entry = { issue: pr.number, error: "truncated-dependabot-reviews" };
         console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
         errors.push(entry);
         remainingResumable++;
         continue;
       }
-      const lowerSha = pr.headRefOid.toLowerCase();
-      const runMarker = `${BRIDGE_CONFIG.dependabotRunPrefix}${lowerSha} -->`;
-      const recheckMarker = `${BRIDGE_CONFIG.dependabotRecheckPrefix}${lowerSha} -->`;
-      const hasRunForHead = prComments.items.some(
-        (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === runMarker,
+      latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
+        normalizeRestReviews(restReviews.items),
+        lowerSha,
       );
-      if (!hasRunForHead) {
-        if (budgetRemaining() < 1) {
-          remainingResumable++;
-          budgetExhausted = true;
-          break;
-        }
-        try {
-          counter.used++;
-          await postComment(token, pr.number, runMarker, counter);
-          triggered.push(pr.number);
-          actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-run" });
-        } catch (err) {
-          const entry = { issue: pr.number, error: errorMessage(err) };
-          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
-          errors.push(entry);
-          remainingResumable++;
-        }
-        continue;
-      }
-      let latestOcPmReviewOnHead: OcPmReviewVerdict | null = null;
-      if (
-        pr.reviews?.pageInfo?.hasNextPage === true ||
-        pr.reviews?.pageInfo?.hasPreviousPage === true
-      ) {
-        if (budgetRemaining() < 2) {
-          remainingResumable++;
-          budgetExhausted = true;
-          break;
-        }
-        let restReviews: { items: PullReviewSummary[]; truncated: boolean };
-        try {
-          restReviews = await fetchAllPullReviews(
-            token,
-            pr.number,
-            counter,
-            () => budgetRemaining() < 2,
-          );
-        } catch (err) {
-          const entry = { issue: pr.number, error: errorMessage(err) };
-          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
-          errors.push(entry);
-          remainingResumable++;
-          continue;
-        }
-        if (restReviews.truncated) {
-          if (budgetRemaining() < 2) {
-            remainingResumable++;
-            budgetExhausted = true;
-            break;
-          }
-          const entry = { issue: pr.number, error: "truncated-dependabot-reviews" };
-          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
-          errors.push(entry);
-          remainingResumable++;
-          continue;
-        }
-        latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
-          normalizeRestReviews(restReviews.items),
-          lowerSha,
-        );
-      } else if (Array.isArray(pr.reviews?.nodes)) {
-        latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
-          normalizeGraphqlReviews(pr.reviews.nodes),
-          lowerSha,
-        );
-      }
-      if (latestOcPmReviewOnHead?.state !== "APPROVED") continue;
-      const rollupContexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
-      let checkRuns = extractGraphqlCheckRuns(rollupContexts);
-      if (
-        !rollupContexts ||
-        rollupContexts.pageInfo?.hasNextPage === true ||
-        checkRuns.length === 0
-      ) {
-        if (budgetRemaining() < 2) {
-          remainingResumable++;
-          budgetExhausted = true;
-          break;
-        }
-        let restRuns: { runs: CheckRunSummary[]; truncated: boolean };
-        try {
-          restRuns = await fetchCommitCheckRuns(
-            token,
-            lowerSha,
-            counter,
-            () => budgetRemaining() < 2,
-          );
-        } catch (err) {
-          const entry = { issue: pr.number, error: errorMessage(err) };
-          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
-          errors.push(entry);
-          remainingResumable++;
-          continue;
-        }
-        if (restRuns.truncated) {
-          if (budgetRemaining() < 2) {
-            remainingResumable++;
-            budgetExhausted = true;
-            break;
-          }
-          const entry = { issue: pr.number, error: "truncated-dependabot-check-runs" };
-          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
-          errors.push(entry);
-          remainingResumable++;
-          continue;
-        }
-        checkRuns = restRuns.runs;
-      }
-      if (inspectCommitChecksForRecheck(checkRuns, { ocPmApprovedOnHead: false }) !== "ready") {
-        continue;
-      }
-      let latestRecheckMs: number | null = null;
-      for (const c of prComments.items) {
-        if (!isBridgeRestComment(c) || c.body.trim().toLowerCase() !== recheckMarker) continue;
-        const parsedMs = parseTimestampMs(c.created_at);
-        const effectiveMs = parsedMs ?? nowMs;
-        latestRecheckMs =
-          latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
-      }
-      if (
-        latestRecheckMs !== null &&
-        nowMs - latestRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
-      ) {
-        deferredIssues.push({ issue: pr.number, reason: "dependabot-recheck-cooldown" });
-        remainingResumable++;
-        continue;
-      }
-      if (budgetRemaining() < 1) {
+    } else if (Array.isArray(pr.reviews?.nodes)) {
+      latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
+        normalizeGraphqlReviews(pr.reviews.nodes),
+        lowerSha,
+      );
+    }
+    if (latestOcPmReviewOnHead?.state !== "APPROVED") continue;
+    const rollupContexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+    let checkRuns = extractGraphqlCheckRuns(rollupContexts);
+    if (
+      !rollupContexts ||
+      rollupContexts.pageInfo?.hasNextPage === true ||
+      checkRuns.length === 0
+    ) {
+      if (budgetRemaining() < 2) {
         remainingResumable++;
         budgetExhausted = true;
         break;
       }
+      let restRuns: { runs: CheckRunSummary[]; truncated: boolean };
       try {
-        counter.used++;
-        await postComment(token, pr.number, recheckMarker, counter);
-        triggered.push(pr.number);
-        actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-recheck" });
+        restRuns = await fetchCommitCheckRuns(
+          token,
+          lowerSha,
+          counter,
+          () => budgetRemaining() < 2,
+        );
       } catch (err) {
         const entry = { issue: pr.number, error: errorMessage(err) };
         console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
         errors.push(entry);
         remainingResumable++;
+        continue;
       }
+      if (restRuns.truncated) {
+        if (budgetRemaining() < 2) {
+          remainingResumable++;
+          budgetExhausted = true;
+          break;
+        }
+        const entry = { issue: pr.number, error: "truncated-dependabot-check-runs" };
+        console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+        errors.push(entry);
+        remainingResumable++;
+        continue;
+      }
+      checkRuns = restRuns.runs;
+    }
+    if (inspectCommitChecksForRecheck(checkRuns, { ocPmApprovedOnHead: false }) !== "ready") {
+      continue;
+    }
+    let latestRecheckMs: number | null = null;
+    for (const c of prComments.items) {
+      if (!isBridgeRestComment(c) || !isDependabotRecheckMarkerBody(c.body, lowerSha)) continue;
+      const parsedMs = parseTimestampMs(c.created_at);
+      const effectiveMs = parsedMs ?? nowMs;
+      latestRecheckMs =
+        latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
+    }
+    if (
+      latestRecheckMs !== null &&
+      nowMs - latestRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+    ) {
+      deferredIssues.push({ issue: pr.number, reason: "dependabot-recheck-cooldown" });
+      remainingResumable++;
+      continue;
+    }
+    const allowOutcome = await checkAllowlistedForResume();
+    if (allowOutcome === "break") break;
+    if (allowOutcome === "skip") continue;
+    if (budgetRemaining() < 1) {
+      remainingResumable++;
+      budgetExhausted = true;
+      break;
+    }
+    try {
+      counter.used++;
+      await postComment(token, pr.number, recheckMarker, counter);
+      triggered.push(pr.number);
+      actions.push({ pr: pr.number, sha: lowerSha, reason: "dependabot-recheck" });
+    } catch (err) {
+      const entry = { issue: pr.number, error: errorMessage(err) };
+      console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+      errors.push(entry);
+      remainingResumable++;
     }
   }
 
+  const anyBudgetExhausted = issueBudgetExhausted || budgetExhausted;
   return {
     kind: "kill-switch-resume",
     inspected: inspectedCount,
@@ -3377,7 +3546,7 @@ export const reconcileKillSwitchResume = async (
     completed: remainingResumable === 0,
     subrequestsUsed: counter.used,
     ...(deferredIssues.length > 0 ? { deferredIssues } : {}),
-    ...(budgetExhausted ? { budgetExhausted: true } : {}),
+    ...(anyBudgetExhausted ? { budgetExhausted: true } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 };
@@ -3387,6 +3556,7 @@ type PullSummary = {
   state?: string;
   draft?: boolean;
   merged?: boolean;
+  changed_files?: number;
   mergeable?: boolean | string | null;
   mergeable_state?: string | null;
   mergeStateStatus?: string | null;
@@ -3394,6 +3564,30 @@ type PullSummary = {
   user?: { login?: string };
   head?: { ref?: string; sha?: string; repo?: { id?: number; full_name?: string } };
   base?: { ref?: string; repo?: { id?: number; full_name?: string } };
+};
+
+type PullFileSummary = {
+  filename?: string | null;
+  previous_filename?: string | null;
+  status?: string | null;
+};
+
+export const isDependabotAllowedPullFiles = (files: readonly PullFileSummary[]): boolean => {
+  if (files.length === 0 || files.length >= 3000) return false;
+  return files.every((f) => {
+    if (typeof f.status === "string" && f.status.toLowerCase() === "removed") return false;
+    if (typeof f.filename !== "string" || !DEPENDABOT_ALLOWED_FILE_RE.test(f.filename)) {
+      return false;
+    }
+    if (
+      typeof f.previous_filename === "string" &&
+      f.previous_filename.length > 0 &&
+      !DEPENDABOT_ALLOWED_FILE_RE.test(f.previous_filename)
+    ) {
+      return false;
+    }
+    return true;
+  });
 };
 
 type CombinedCommitStatus = {
@@ -3663,6 +3857,34 @@ const fetchAllPullReviews = (
     shouldStop,
   );
 
+const fetchAllPullFiles = (
+  token: string,
+  prNumber: number,
+  counter?: SubrequestCounter,
+  shouldStop?: () => boolean,
+): Promise<{ items: PullFileSummary[]; truncated: boolean }> =>
+  paginateRestArray<PullFileSummary>(
+    token,
+    `/repos/${REPO_FULL}/pulls/${prNumber}/files`,
+    counter,
+    shouldStop,
+  );
+
+const checkDependabotAllowlistedFiles = async (
+  token: string,
+  prNumber: number,
+  counter?: SubrequestCounter,
+  shouldStop?: () => boolean,
+  expectedCount?: number,
+): Promise<"allowed" | "disallowed" | "truncated"> => {
+  const res = await fetchAllPullFiles(token, prNumber, counter, shouldStop);
+  if (res.truncated) return "truncated";
+  if (typeof expectedCount === "number" && res.items.length !== expectedCount) {
+    return "truncated";
+  }
+  return isDependabotAllowedPullFiles(res.items) ? "allowed" : "disallowed";
+};
+
 const findOpenAgentPr = async (
   token: string,
   issueNumber: number,
@@ -3901,23 +4123,271 @@ const runAction = async (
       const headSha = getPath(payload, "pull_request.head.sha");
       if (
         typeof prNumber !== "number" ||
+        !Number.isInteger(prNumber) ||
+        prNumber <= 0 ||
         typeof headSha !== "string" ||
-        !/^[0-9a-f]{40}$/i.test(headSha)
+        !SHA40_RE.test(headSha)
       ) {
-        return { kind: spec.kind, mode: spec.mode, skipped: true };
+        return skipAct(spec.kind, { mode: spec.mode });
       }
-      await postComment(
+      const lowerSha = headSha.toLowerCase();
+      const changedFilesRaw = getPath(payload, "pull_request.changed_files");
+      const expectedFiles =
+        typeof changedFilesRaw === "number" && Number.isInteger(changedFilesRaw)
+          ? changedFilesRaw
+          : undefined;
+      const allowStatus = await checkDependabotAllowlistedFiles(
         token,
         prNumber,
-        `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`,
         undefined,
-        retryVerifySinceMs,
+        undefined,
+        expectedFiles,
       );
-      return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: headSha };
+      if (allowStatus !== "allowed") {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          sha: lowerSha,
+          reason:
+            allowStatus === "disallowed"
+              ? "dependabot-disallowed-files"
+              : "truncated-dependabot-files",
+        });
+      }
+      const prComments = await fetchAllIssueRestComments(token, prNumber);
+      if (prComments.truncated) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          sha: lowerSha,
+          reason: "truncated-dependabot-comments",
+        });
+      }
+      const runMarker = `${BRIDGE_CONFIG.dependabotRunPrefix}${lowerSha} -->`;
+      if (
+        prComments.items.some(
+          (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === runMarker,
+        )
+      ) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          sha: lowerSha,
+          reason: "dependabot-run-deduped",
+        });
+      }
+      await postComment(token, prNumber, runMarker, undefined, retryVerifySinceMs);
+      return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: lowerSha };
+    }
+    if (spec.mode === "dequeued") {
+      const prNumber = getPath(payload, "pull_request.number");
+      const dequeueReasonRaw = getPath(payload, "reason");
+      const dequeueReason = typeof dequeueReasonRaw === "string" ? dequeueReasonRaw : "";
+      const dequeueMeta = dequeueReason ? { dequeueReason } : {};
+      if (typeof prNumber !== "number" || !Number.isInteger(prNumber) || prNumber <= 0) {
+        return skipAct(spec.kind, { mode: spec.mode, ...dequeueMeta, reason: "invalid-pr" });
+      }
+      const isValidDequeuedDependabotPr = (
+        pr: PullSummary,
+      ): pr is PullSummary & { head: { sha: string } } =>
+        pr.state === "open" &&
+        pr.merged !== true &&
+        pr.draft === false &&
+        pr.user?.login === BRIDGE_CONFIG.dependabotLogin &&
+        typeof pr.head?.ref === "string" &&
+        pr.head.ref.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+        pr.base?.ref === "main" &&
+        pr.head.repo?.full_name === REPO_FULL &&
+        pr.base?.repo?.full_name === REPO_FULL &&
+        typeof pr.head.sha === "string" &&
+        SHA40_RE.test(pr.head.sha);
+      let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+      if (!isValidDequeuedDependabotPr(livePr)) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          pr: prNumber,
+          ...dequeueMeta,
+          reason: "stale-dequeued-pr",
+        });
+      }
+      if (!isPrConflicting(livePr) && !isPrMergeable(livePr)) {
+        await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
+        livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+        if (!isValidDequeuedDependabotPr(livePr)) {
+          return skipAct(spec.kind, {
+            mode: spec.mode,
+            pr: prNumber,
+            ...dequeueMeta,
+            reason: "stale-dequeued-pr",
+          });
+        }
+      }
+      const lowerSha = livePr.head.sha.toLowerCase();
+      if (isPrConflicting(livePr)) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "dependabot-conflicting-await-rebase",
+        });
+      }
+      if (livePr.auto_merge != null) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "auto-merge-armed",
+        });
+      }
+      const allowStatus = await checkDependabotAllowlistedFiles(
+        token,
+        prNumber,
+        undefined,
+        undefined,
+        livePr.changed_files,
+      );
+      if (allowStatus !== "allowed") {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason:
+            allowStatus === "disallowed"
+              ? "dependabot-disallowed-files"
+              : "truncated-dependabot-files",
+        });
+      }
+      const sinceIso = new Date(
+        nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
+      ).toISOString();
+      const [reviews, commitRuns, commitStatus, prComments] = await Promise.all([
+        fetchAllPullReviews(token, prNumber),
+        fetchCommitCheckRuns(token, lowerSha),
+        ghRest<CombinedCommitStatus>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/commits/${lowerSha}/status`,
+        ),
+        fetchIssueRestCommentsSince(token, prNumber, sinceIso),
+      ]);
+      if (reviews.truncated || commitRuns.truncated || prComments.truncated) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "unverified-pr-state",
+        });
+      }
+      const latestReview = findLatestOcPmReviewOnHead(
+        normalizeRestReviews(reviews.items),
+        lowerSha,
+      );
+      if (latestReview?.state === "CHANGES_REQUESTED") {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "review-changes-requested",
+        });
+      }
+      if (latestReview?.state !== "APPROVED") {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "review-not-approved",
+        });
+      }
+      const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
+        ocPmApprovedOnHead: false,
+      });
+      if (checkState === "checks-pending") {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "checks-pending",
+        });
+      }
+      if (checkState !== "ready" || isCommitStatusBlocking(commitStatus)) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "checks-failing",
+        });
+      }
+      const dequeuedRecheckMarker = dependabotRecheckMarker(lowerSha, "dequeued");
+      let latestDequeuedRecheckMs: number | null = null;
+      for (const c of prComments.items) {
+        if (!isBridgeRestComment(c) || c.body.trim().toLowerCase() !== dequeuedRecheckMarker) {
+          continue;
+        }
+        const parsedMs = parseTimestampMs(c.created_at);
+        const effectiveMs = parsedMs ?? nowMs;
+        latestDequeuedRecheckMs =
+          latestDequeuedRecheckMs === null
+            ? effectiveMs
+            : Math.max(latestDequeuedRecheckMs, effectiveMs);
+      }
+      if (
+        latestDequeuedRecheckMs !== null &&
+        nowMs - latestDequeuedRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+      ) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          issue: prNumber,
+          pr: prNumber,
+          sha: lowerSha,
+          ...dequeueMeta,
+          reason: "dependabot-recheck-cooldown",
+        });
+      }
+      await postComment(token, prNumber, dequeuedRecheckMarker, undefined, retryVerifySinceMs);
+      return {
+        kind: spec.kind,
+        mode: spec.mode,
+        issue: prNumber,
+        pr: prNumber,
+        sha: lowerSha,
+        ...dequeueMeta,
+        dependabotRecheck: true,
+      };
     }
     const headSha = getPath(payload, "check_suite.head_sha");
-    if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha)) {
-      return { kind: spec.kind, mode: spec.mode, skipped: true };
+    if (typeof headSha !== "string" || !SHA40_RE.test(headSha)) {
+      return skipAct(spec.kind, { mode: spec.mode });
+    }
+    const lowerSha = headSha.toLowerCase();
+    const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
+    if (commitRuns.truncated) {
+      return skipAct(spec.kind, {
+        mode: spec.mode,
+        sha: lowerSha,
+        reason: "unverified-check-runs",
+      });
+    }
+    const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
+      ocPmApprovedOnHead: false,
+    });
+    if (checkState !== "ready") {
+      return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: checkState });
     }
     const verified = await resolveCheckSuitePulls(
       token,
@@ -3926,22 +4396,78 @@ const runAction = async (
       (ref) => ref.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix),
       isValidDependabotPull,
       true,
+      true,
     );
-    if (verified.length === 0) return { kind: spec.kind, mode: spec.mode, skipped: true };
+    if (verified.length === 0) {
+      return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: "no-matching-pr" });
+    }
     const triggered: number[] = [];
+    let lastSkipReason = "no-matching-pr";
+    const recheckMarker = dependabotRecheckMarker(lowerSha);
     for (const pr of verified) {
       if (recentlyTriggered?.has(pr.number)) continue;
-      await postComment(
+      if (pr.auto_merge != null) {
+        lastSkipReason = "auto-merge-armed";
+        continue;
+      }
+      const allowStatus = await checkDependabotAllowlistedFiles(
         token,
         pr.number,
-        `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`,
         undefined,
-        retryVerifySinceMs,
+        undefined,
+        pr.changed_files,
       );
+      if (allowStatus !== "allowed") {
+        lastSkipReason =
+          allowStatus === "disallowed"
+            ? "dependabot-disallowed-files"
+            : "truncated-dependabot-files";
+        continue;
+      }
+      const reviews = await fetchAllPullReviews(token, pr.number);
+      if (reviews.truncated) {
+        lastSkipReason = "unverified-reviews";
+        continue;
+      }
+      const latestVerdict = findLatestOcPmReviewOnHead(
+        normalizeRestReviews(reviews.items),
+        lowerSha,
+      );
+      if (latestVerdict?.state !== "APPROVED") {
+        lastSkipReason = "review-not-approved";
+        continue;
+      }
+      const sinceIso = new Date(
+        nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
+      ).toISOString();
+      const prComments = await fetchIssueRestCommentsSince(token, pr.number, sinceIso);
+      if (prComments.truncated) {
+        lastSkipReason = "truncated-dependabot-comments";
+        continue;
+      }
+      let latestRecheckMs: number | null = null;
+      for (const c of prComments.items) {
+        if (!isBridgeRestComment(c) || !isDependabotRecheckMarkerBody(c.body, lowerSha)) continue;
+        const parsedMs = parseTimestampMs(c.created_at);
+        const effectiveMs = parsedMs ?? nowMs;
+        latestRecheckMs =
+          latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
+      }
+      if (
+        latestRecheckMs !== null &&
+        nowMs - latestRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+      ) {
+        lastSkipReason = "dependabot-recheck-cooldown";
+        continue;
+      }
+      await postComment(token, pr.number, recheckMarker, undefined, retryVerifySinceMs);
       recentlyTriggered?.add(pr.number);
       triggered.push(pr.number);
     }
-    return { kind: spec.kind, mode: spec.mode, sha: headSha, triggered };
+    if (triggered.length === 0) {
+      return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: lastSkipReason });
+    }
+    return { kind: spec.kind, mode: spec.mode, sha: lowerSha, triggered };
   }
   if (spec.kind === "recheck-agent-auto-merge") {
     const headSha = getPath(payload, "check_suite.head_sha");
@@ -6109,6 +6635,7 @@ export const handleScheduled = async (
       prefetchedIssues: issuesResp,
       prefetchedPrs: {
         openPrIssues: collectOpenAgentPrIssues(prsResp.nodes),
+        dependabotPrs: collectOpenDependabotPrs(prsResp.nodes),
         truncated: prsResp.truncated,
       },
       subrequestCounter,
@@ -6121,7 +6648,13 @@ export const handleScheduled = async (
   const sweepTriggered = Array.isArray(sweep.triggered)
     ? sweep.triggered.filter((n): n is number => typeof n === "number")
     : [];
-  const remainingBudget = Math.max(0, maxLaunches - sweepTriggered.length);
+  const sweepDependabotTriggered = Array.isArray(sweep.dependabotTriggered)
+    ? sweep.dependabotTriggered.filter((n): n is number => typeof n === "number")
+    : [];
+  const remainingBudget = Math.max(
+    0,
+    maxLaunches - sweepTriggered.length - sweepDependabotTriggered.length,
+  );
   if (remainingBudget === 0) {
     return finishResumeTick(
       {
@@ -6151,7 +6684,7 @@ export const handleScheduled = async (
       maxLaunches: remainingBudget,
       maxSubrequests,
       subrequestCounter,
-      excludeIssues: new Set(sweepTriggered),
+      excludeIssues: new Set([...sweepTriggered, ...sweepDependabotTriggered]),
       prefetchedIssues: issuesResp,
       prefetchedPrs: prsResp,
     });
