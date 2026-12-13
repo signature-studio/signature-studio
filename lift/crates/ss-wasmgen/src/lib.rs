@@ -1364,6 +1364,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         text_lo: text_lo as u32,
         mulhu: 0,
         mulhs: 0,
+        divu128: 0,
+        divs128: 0,
         import_sites: &import_sites,
         import_idx: &no_names,
         mx_window: c_mode && conf.hybrid_mx.is_some(),
@@ -2126,6 +2128,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     };
     let mulhu = module.add_func(h2.clone(), mulhu_body(false));
     let mulhs = module.add_func(h2, mulhu_body(true));
+    let h3 = FuncType {
+        params: vec![Ty::I64, Ty::I64, Ty::I64],
+        results: vec![Ty::I64],
+    };
+    let divu128 = module.add_func(h3.clone(), divu128_body());
+    let divs128 = module.add_func(h3, divs128_body(divu128));
     if need_mx_helpers {
         // mx_slow_i64(op, a, _): cvttsd2si with the x86 integer indefinite (op 0: 32 bit, 1: 64 bit)
         let mut c = Code::new();
@@ -2401,6 +2409,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         text_lo: text_lo as u32,
         mulhu,
         mulhs,
+        divu128,
+        divs128,
         import_sites: &import_sites,
         import_idx: &import_idx,
         mx_window: c_mode && conf.hybrid_mx.is_some(),
@@ -3513,6 +3523,226 @@ fn mulhu_body(signed: bool) -> Body {
     }
     Body {
         locals: vec![(6, Ty::I64)],
+        code: c,
+    }
+}
+
+/// `divu128(hi, lo, d) -> q`: the quotient of the unsigned 128-bit `hi:lo` by `d` (`div r64`). Traps unless `hi < d` (d == 0 included),
+/// which is exactly when the quotient fits 64 bits. Hacker's Delight divlu2: `d` is normalized, the quotient is made of two 32-bit digits,
+/// each corrected at most twice.
+fn divu128_body() -> Body {
+    // params: 0 hi, 1 lo, 2 d; locals: 3 s, 4 vn1, 5 vn0, 6 un64, 7 un10, 8 un1, 9 un0, 10 q1, 11 rhat, 12 un21, 13 q0
+    const B: i64 = 1 << 32;
+    const M: i64 = 0xffff_ffff;
+    let mut c = Code::new();
+    c.local_get(0);
+    c.local_get(2);
+    c.i64_ge_u();
+    c.if_();
+    c.unreachable();
+    c.end();
+    c.local_get(0);
+    c.i64_eqz();
+    c.if_();
+    c.local_get(1);
+    c.local_get(2);
+    c.i64_div_u();
+    c.return_();
+    c.end();
+    c.local_get(2);
+    c.i64_clz();
+    c.local_set(3);
+    c.local_get(2);
+    c.local_get(3);
+    c.i64_shl();
+    c.local_set(2);
+    c.local_get(2);
+    c.i64_const(32);
+    c.i64_shr_u();
+    c.local_set(4);
+    c.local_get(2);
+    c.i64_const(M);
+    c.i64_and();
+    c.local_set(5);
+    // un64 = hi << s | lo >> (64 - s); (lo >> 1) >> (63 - s) is that shift for every s, including 0
+    c.local_get(0);
+    c.local_get(3);
+    c.i64_shl();
+    c.local_get(1);
+    c.i64_const(1);
+    c.i64_shr_u();
+    c.i64_const(63);
+    c.local_get(3);
+    c.i64_sub();
+    c.i64_shr_u();
+    c.i64_or();
+    c.local_set(6);
+    c.local_get(1);
+    c.local_get(3);
+    c.i64_shl();
+    c.local_tee(7);
+    c.i64_const(32);
+    c.i64_shr_u();
+    c.local_set(8);
+    c.local_get(7);
+    c.i64_const(M);
+    c.i64_and();
+    c.local_set(9);
+    c.local_get(6);
+    c.local_get(4);
+    c.i64_div_u();
+    c.local_set(10);
+    c.local_get(6);
+    c.local_get(10);
+    c.local_get(4);
+    c.i64_mul();
+    c.i64_sub();
+    c.local_set(11);
+    // while (q >= b || q * vn0 > b * rhat + un) { q--; rhat += vn1; if (rhat >= b) break; }
+    let correct = |c: &mut Code, q: u32, un: u32| {
+        c.block();
+        c.loop_();
+        c.local_get(q);
+        c.i64_const(B);
+        c.i64_ge_u();
+        c.local_get(q);
+        c.local_get(5);
+        c.i64_mul();
+        c.local_get(11);
+        c.i64_const(32);
+        c.i64_shl();
+        c.local_get(un);
+        c.i64_add();
+        c.i64_gt_u();
+        c.i32_or();
+        c.i32_eqz();
+        c.br_if(1);
+        c.local_get(q);
+        c.i64_const(1);
+        c.i64_sub();
+        c.local_set(q);
+        c.local_get(11);
+        c.local_get(4);
+        c.i64_add();
+        c.local_tee(11);
+        c.i64_const(B);
+        c.i64_ge_u();
+        c.br_if(1);
+        c.br(0);
+        c.end();
+        c.end();
+    };
+    correct(&mut c, 10, 8);
+    // un21 = un64 * b + un1 - q1 * d; q0 = un21 / vn1; rhat = un21 - q0 * vn1
+    c.local_get(6);
+    c.i64_const(32);
+    c.i64_shl();
+    c.local_get(8);
+    c.i64_add();
+    c.local_get(10);
+    c.local_get(2);
+    c.i64_mul();
+    c.i64_sub();
+    c.local_tee(12);
+    c.local_get(4);
+    c.i64_div_u();
+    c.local_set(13);
+    c.local_get(12);
+    c.local_get(13);
+    c.local_get(4);
+    c.i64_mul();
+    c.i64_sub();
+    c.local_set(11);
+    correct(&mut c, 13, 9);
+    c.local_get(10);
+    c.i64_const(32);
+    c.i64_shl();
+    c.local_get(13);
+    c.i64_add();
+    Body {
+        locals: vec![(11, Ty::I64)],
+        code: c,
+    }
+}
+
+/// `divs128(hi, lo, d) -> q`: the quotient of the signed 128-bit `hi:lo` by `d` (`idiv r64`), truncated toward zero. Traps where #DE
+/// does: `d` is 0, or the quotient is not in the i64 range. The magnitudes are divided by `divu128`.
+fn divs128_body(divu: u32) -> Body {
+    // params: 0 hi, 1 lo, 2 d; locals: 3 m (sign mask of hi), 4 dm (sign mask of d), 5 uh, 6 ul, 7 dmag, 8 qm, 9 qs (sign mask of q)
+    let mut c = Code::new();
+    // hi is the sign extension of lo: this is the 64-bit division (i64.div_s traps on d == 0 and on MIN / -1)
+    c.local_get(0);
+    c.local_get(1);
+    c.i64_const(63);
+    c.i64_shr_s();
+    c.i64_eq();
+    c.if_();
+    c.local_get(1);
+    c.local_get(2);
+    c.i64_div_s();
+    c.return_();
+    c.end();
+    c.local_get(0);
+    c.i64_const(63);
+    c.i64_shr_s();
+    c.local_set(3);
+    c.local_get(2);
+    c.i64_const(63);
+    c.i64_shr_s();
+    c.local_set(4);
+    // |hi:lo| = ((hi ^ m) : (lo ^ m)) - m; the carry out of the low half is (lo == 0) when m is -1
+    c.local_get(0);
+    c.local_get(3);
+    c.i64_xor();
+    c.local_get(1);
+    c.i64_eqz();
+    c.i64_extend_i32_u();
+    c.local_get(3);
+    c.i64_and();
+    c.i64_add();
+    c.local_set(5);
+    c.local_get(1);
+    c.local_get(3);
+    c.i64_xor();
+    c.local_get(3);
+    c.i64_sub();
+    c.local_set(6);
+    c.local_get(2);
+    c.local_get(4);
+    c.i64_xor();
+    c.local_get(4);
+    c.i64_sub();
+    c.local_set(7);
+    c.local_get(5);
+    c.local_get(6);
+    c.local_get(7);
+    c.call(divu);
+    c.local_set(8);
+    c.local_get(3);
+    c.local_get(4);
+    c.i64_xor();
+    c.local_set(9);
+    // |q| must be below 2^63, or equal to 2^63 when q is negative
+    c.local_get(8);
+    c.i64_const(i64::MIN);
+    c.i64_gt_u();
+    c.local_get(8);
+    c.i64_const(i64::MIN);
+    c.i64_eq();
+    c.local_get(9);
+    c.i64_eqz();
+    c.i32_and();
+    c.i32_or();
+    c.if_();
+    c.unreachable();
+    c.end();
+    c.local_get(8);
+    c.local_get(9);
+    c.i64_xor();
+    c.local_get(9);
+    c.i64_sub();
+    Body {
+        locals: vec![(7, Ty::I64)],
         code: c,
     }
 }
