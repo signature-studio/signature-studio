@@ -239,7 +239,7 @@ const moveTo = async (guest, p) => guest.move(await guest.pointAt(p.x, p.y));
 
 // Sample what is presented on screen. At 4k-dpr1 the screenshot and the
 // guest use the same pixel scale; clipping avoids transferring the whole desk.
-async function presented(guest, r) {
+export async function presented(guest, r) {
   const d = await guest.desk();
   const clip = { x: Math.round(d.x + r.x), y: Math.round(d.y + r.y), width: Math.round(r.w), height: Math.round(r.h), scale: 1 };
   const { data } = await guest.send('Page.captureScreenshot', { format: 'png', clip });

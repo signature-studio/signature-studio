@@ -6,8 +6,9 @@ import { diff, playStop, snap, soundOn } from './audio.mjs';
 import { openLids, POPUP, waitGone, waitTable, windowTable } from './common.mjs';
 import { openDataFile } from './file.mjs';
 import { sleep } from './flow.mjs';
-import { ensureMixer, findWin, fkeyPress, typeText, waitFor } from './input.mjs';
-import { done, MIXER, mixerInsert, presentedHash } from './windows.mjs';
+import { ensureMixer, findWin, fkeyPress, pressNamed, typeText, waitFor, windowsOf } from './input.mjs';
+import { pickerSearchWidth, pickerTileLayout } from './picker-picture.mjs';
+import { done, MIXER, mixerInsert, presented, presentedHash } from './windows.mjs';
 
 const EFFECT = 'Fruity Balance';
 const TIMEOUT = 5000;
@@ -158,7 +159,7 @@ export async function mixerFxSlot(ctx) {
 }
 
 // Issue #1847: an effect chosen for an empty Mixer FX slot is inserted by both routes. (a) Insert 1 > Slot 2 > More plugins... > Select effect plugin.
-// (b) Insert 2 selected, then the plugin list (F8, TPlugListForm): the search finds Fruity Balance, which is double-clicked on its row.
+// (b) Insert 2 selected, then the plugin list (F8, TPlugListForm): search by name and accept the highlighted effect with Enter.
 const editorOf = (insert) => (t) => findWin(t, (w) => w.vis && w.cls === 'TPluginForm' && w.label.startsWith(EFFECT) && w.label.includes(`(Insert ${insert})`));
 const waitEditorOf = (guest, insert) => waitTable(guest, async (t) => editorOf(insert)(t), TIMEOUT);
 
@@ -172,27 +173,76 @@ async function chooserRoute(guest, mx) {
   return { ok: changed && closed, notes: [`(a) Insert 1 Slot 2 > More plugins... > Select effect plugin: editor opened ${Boolean(editor)}, closed ${closed}, label changed ${changed}`] };
 }
 
+const PICKER_MS = 15000;
+
+async function waitPickerTiles(guest, area, before) {
+  let last = null, stillSince = 0;
+  return waitFor(async () => {
+    const layout = pickerTileLayout(await presented(guest, area));
+    if (layout !== last) {
+      last = layout;
+      stillSince = Date.now();
+    }
+    return layout && layout !== before && Date.now() - stillSince >= 600 ? layout : null;
+  }, PICKER_MS);
+}
+
 async function listRoute(guest, mx) {
   await mixerInsert(guest, 1); // Insert 2 is the selected insert, so the FX panel shows its slots
+  const mixerCaption = (t) => t.children.find((w) => w.vis && w.cls === MIXER)?.text;
+  const insert2 = await waitTable(guest, async (t) => mixerCaption(t) === 'Mixer - Insert 2', TIMEOUT);
+  let list = null, drawn = 'not sampled', filtered = 'not sampled', typed = '';
+  const finish = async (ok, note, table = null) => {
+    const t = table ?? await windowTable(guest);
+    const editors = windowsOf(t).filter((w) => w.cls === 'TPluginForm');
+    return { ok, notes: [
+      `(b) ${note}`,
+      `(b) picker: caption ${mixerCaption(t) ?? 'none'}; list ${list ? `${list.w}x${list.h} at ${list.x},${list.y}` : 'none'}; tiles ${drawn}; query ${JSON.stringify(typed)}; filtered tiles ${filtered}`,
+      `(b) TPluginForm list: ${editors.map((w) => `${w.label} (lid ${w.lid}, visible ${w.vis})`).join(' | ') || 'none'}`,
+    ] };
+  };
+  if (!insert2) return finish(false, 'the Mixer did not select Insert 2');
   const empty = await slotLabelHash(guest, mx, 1);
   const base = await openLids(guest);
+  await guest.focusDesktop();
   await fkeyPress(guest, 8);
-  const list = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPlugListForm' && !base.has(w.lid)), TIMEOUT);
-  if (!list) return { ok: false, notes: ['(b) F8 did not open the plugin list'] };
-  // The picker covers the desk and shows the plug-ins as tiles (Generators left, Effects right, All selected). Fruity Balance's tile (Gain) lies at
-  // (2200, 1014) from the plugin list window's origin (list.x, list.y) at 4k-dpr1, the display of this scenario. The search is not used: its typed text is not kept in order.
-  // The tiles are drawn after the window appears, and a slower run draws them later: the wait is the one of the other F8 scenarios (pluginListOpen).
-  await sleep(1500);
-  await guest.dblclick(list.x + 2200, list.y + 1014);
-  const closed = await waitGone(guest, [list.lid], TIMEOUT);
+  list = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPlugListForm' && !base.has(w.lid)), PICKER_MS);
+  if (!list) return finish(false, 'F8 did not open the plugin list');
+  // Sample the effects half of the tile band, not any particular tile's position.
+  const tiles = { x: list.x + list.w / 2, y: list.y + list.h * 0.40, w: list.w / 2, h: list.h * 0.20 };
+  const initial = await waitPickerTiles(guest, tiles);
+  drawn = initial ? 'settled' : `not settled within ${PICKER_MS} ms`;
+  if (!initial) return finish(false, 'the plugin list did not draw stable tiles');
+
+  const search = { x: list.x + list.w / 2 - 180, y: list.y, w: 360, h: 65 };
+  let width = pickerSearchWidth(await presented(guest, search));
+  if (width !== 0) return finish(false, 'the picker search was not empty on open');
+  // Picker search matches substrings. Use the distinctive word in the name,
+  // since a trailing space has no glyph to acknowledge before the next key.
+  for (const ch of EFFECT.split(' ').at(-1).toLowerCase()) {
+    await typeText(guest, ch);
+    // A CDP reply only acknowledges browser input. Wait for the lifted
+    // picker to draw each character before sending the next key.
+    const next = await waitFor(async () => {
+      const current = pickerSearchWidth(await presented(guest, search));
+      return current > width ? current : null;
+    }, PICKER_MS);
+    if (!next) return finish(false, `the picker did not draw search character ${JSON.stringify(ch)} (prior width ${width})`);
+    typed += ch;
+    width = next;
+  }
+  const match = await waitPickerTiles(guest, tiles, initial);
+  filtered = match ? 'settled and changed' : `not settled on a changed frame within ${PICKER_MS} ms`;
+  if (!match) return finish(false, 'the filtered tiles did not settle');
+
+  await pressNamed(guest, 'Enter');
+  const closed = await waitGone(guest, [list.lid], PICKER_MS);
   const editor = await waitEditorOf(guest, 2);
+  const afterPick = await windowTable(guest);
   const escaped = editor ? await escapeEditor(guest, editor) : false;
   const changed = Boolean(editor) && empty !== await slotLabelHash(guest, mx, 1);
-  const titles = (await windowTable(guest)).top.filter((w) => w.cls === 'TPluginForm').map((w) => w.title);
-  return {
-    ok: closed && changed && escaped,
-    notes: [`(b) Insert 2 Slot 1 > F8 plugin list > Fruity Balance: list closed ${closed}, editor opened ${Boolean(editor)}, closed ${escaped}, label changed ${changed}${closed ? '' : `; plugin editors after the pick: ${titles.join(' | ') || 'none'}`}`],
-  };
+  return finish(closed && changed && escaped,
+    `Insert 2 Slot 1 > F8 plugin list > Fruity Balance: list closed ${closed}, editor opened ${Boolean(editor)}, closed ${escaped}, label changed ${changed}`, afterPick);
 }
 
 export async function mixerFxInsert(ctx) {
