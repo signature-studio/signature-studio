@@ -261,21 +261,36 @@ export class FileDialogView {
   }
 }
 
-/** the files the engine wrote (Save dialog targets): kept in this page's memory (the tests read them), and handed to the browser's download as soon as the engine has written them (Issue #1481: no list is shown); not when the person chose the place in the file window (Issue #1519: the file is in the window's storage then) */
-export class SavedFilesView {
-  readonly files: { name: string; guestPath: string; size: number; data: ArrayBuffer; at: number }[] = [];
+/** a file the engine wrote (a Save dialog target): its name, guest path, size, the time, and the OPFS path it was copied to (null: it was handed to the browser's download, or its copy failed). The bytes are not kept here (Issue #1481, #1519) */
+export interface SavedFileRecord {
+  name: string;
+  guestPath: string;
+  size: number;
+  at: number;
+  opfsPath: string | null;
+}
 
-  add(f: { name: string; guestPath: string; size: number; data: ArrayBuffer }, download = true): void {
-    const i = this.files.findIndex((x) => x.guestPath.toLowerCase() === f.guestPath.toLowerCase());
-    const rec = { ...f, at: Date.now() };
-    if (i >= 0) this.files[i] = rec;
-    else this.files.push(rec);
-    if (!download) return;
+/** the files the engine wrote, as the page lists them (the tests read them). A file the person placed in the file window is listed once its copy is in the browser's storage (addPlaced); any other is handed to the browser's download as soon as the engine has written it (addDownload) */
+export class SavedFilesView {
+  readonly files: SavedFileRecord[] = [];
+
+  addPlaced(f: { name: string; guestPath: string; size: number }, opfsPath: string | null): void {
+    this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath });
+  }
+
+  addDownload(f: { name: string; guestPath: string; size: number; data: ArrayBuffer }): void {
+    this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath: null });
     const url = URL.createObjectURL(new Blob([f.data], { type: 'application/octet-stream' }));
     const a = el('a', { href: url, download: f.name });
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  private put(rec: SavedFileRecord): void {
+    const i = this.files.findIndex((x) => x.guestPath.toLowerCase() === rec.guestPath.toLowerCase());
+    if (i >= 0) this.files[i] = rec;
+    else this.files.push(rec);
   }
 }

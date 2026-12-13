@@ -698,9 +698,9 @@ async function runOp(op0) {
     case 'exportSha': {
       // opt1 (0252): the first file the engine wrote (window.__app.saved[0], the Export WAV): size and sha256 of its bytes; the file itself is saved when op.save is set
       await waitJs('window.__app.saved && window.__app.saved.length > 0', op.ms ?? 1500000);
-      const info = await B.evAsync(`(async () => { const f = window.__app.saved[0]; const d = new Uint8Array(f.data); const h = await crypto.subtle.digest('SHA-256', d); return { name: f.name, size: d.length, sha256: [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('') }; })()`);
+      const info = await B.evAsync(`(async () => { const f = window.__app.saved[0]; const d = new Uint8Array(await window.__app.readSaved(f.opfsPath)); const h = await crypto.subtle.digest('SHA-256', d); return { name: f.name, size: d.length, sha256: [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('') }; })()`);
       ctx.exportInfo = info; fs.writeFileSync(path.join(OUT, `${op.name ?? 'export'}.json`), JSON.stringify(info));
-      if (op.save) { const b64 = await B.evAsync(`(async () => { const d = new Uint8Array(window.__app.saved[0].data); let s = ''; for (let i = 0; i < d.length; i += 32768) s += String.fromCharCode.apply(null, d.subarray(i, i + 32768)); return btoa(s); })()`); fs.writeFileSync(path.join(OUT, `${op.name ?? 'export'}.wav`), Buffer.from(b64, 'base64')); }
+      if (op.save) { const b64 = await B.evAsync(`(async () => { const d = new Uint8Array(await window.__app.readSaved(window.__app.saved[0].opfsPath)); let s = ''; for (let i = 0; i < d.length; i += 32768) s += String.fromCharCode.apply(null, d.subarray(i, i + 32768)); return btoa(s); })()`); fs.writeFileSync(path.join(OUT, `${op.name ?? 'export'}.wav`), Buffer.from(b64, 'base64')); }
       break;
     }
     case 'savePic': {

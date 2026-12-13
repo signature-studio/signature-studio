@@ -221,6 +221,8 @@ interface AppApi {
     }[];
   };
   saved: SavedFilesView['files'];
+  /** the bytes of a file the engine wrote and the person placed in the file window (its `opfsPath` in `saved`); a test aid: the list keeps no bytes */
+  readSaved(opfsPath: string): Promise<ArrayBuffer>;
   /** #1389: the page's clipboard (the engine's Copy and Paste with the operating system's clipboard): the browser's permission states, the calls and the reason last shown */
   clipboard: ClipboardState;
   /** decision 0223: the desktop presenter's counters (as of its last report), and the SHA-256 of the desktop canvas read back in the Worker */
@@ -378,6 +380,7 @@ const app: AppApi = {
     requests: [],
   },
   saved: savedView.files,
+  readSaved: (opfsPath) => engineFiles.readCopy(opfsPath),
   clipboard: pageClipboard.state,
   sendRaw: (ev) => sendRaw(ev, 'test'),
   taskbar: null as unknown as TaskbarRestore,
@@ -1242,16 +1245,19 @@ const client = new EngineClient({
   },
   fileDlgProgress: (id, done, total) => fileDlgView.progress(id, done, total),
   savedFile(f) {
-    // a Save whose place the person chose in the file window is copied to that OPFS path (engine-dialog.ts onSavedFile), so it is not handed to the browser's download too
-    const chosen = engineFiles.pendingSaves.has(f.guestPath.toLowerCase());
+    // a Save whose place the person chose in the file window is copied to that OPFS path (engine-dialog.ts copyToOpfs), so it is not handed to the browser's download too
+    const target = engineFiles.takePendingSave(f.guestPath);
     addLog(
       'info',
-      chosen
+      target !== null
         ? `the engine finished writing a file (${f.size} bytes) to the place the person chose in the file window`
         : `the engine finished writing a file it was asked to save (${f.size} bytes); it is listed under "Files the engine wrote"`,
     );
-    savedView.add(f, !chosen);
-    void engineFiles.onSavedFile(f);
+    if (target === null) {
+      savedView.addDownload(f);
+      return;
+    }
+    void engineFiles.copyToOpfs(f, target).then((opfsPath) => savedView.addPlaced(f, opfsPath));
   },
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),
@@ -1264,6 +1270,7 @@ const client = new EngineClient({
       return;
     }
     fileDlgView.hide(); // decision 0193: nobody is left to answer a box the ended engine asked
+    engineFiles.forgetPendingSaves(); // nor to write a file into the place the person chose for it
     app.taskbar.clear(); // decision 0272: nor to restore a window
     app.exit = info;
     exitMessage = engineExitMessage(engineLogLines, info);

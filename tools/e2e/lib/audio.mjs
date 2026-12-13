@@ -430,7 +430,7 @@ export async function exportWav(guest, { limit = 30000 } = {}) {
     diag.afterClose = await snap().catch(() => null);
     return { valid: false, reason: `no file was saved within ${limit} ms`, leftOpen: closed.leftOpen, saveAsOpen: closed.saveAsStillOpen, closedBy: { replace: closed.replaceClosedBy, saveAs: closed.saveAsClosedBy, form: closed.formClosedBy }, diag };
   }
-  const b64 = await guest.ev(`(() => { const f = window.__app.saved[window.__app.saved.length - 1]; const u = new Uint8Array(f.data); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); })()`);
+  const b64 = await guest.ev(`(async () => { const f = window.__app.saved[window.__app.saved.length - 1]; const u = new Uint8Array(await window.__app.readSaved(f.opfsPath)); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); })()`);
   const name = await guest.ev('window.__app.saved[window.__app.saved.length - 1].name');
   await sleep(500);
   const leftOpen = (await windowTable(guest)).top.some((w) => w.cls === 'TWAVRenderForm');
