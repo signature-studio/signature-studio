@@ -25,7 +25,7 @@ export interface EngineDialogRecord {
 export class EngineFiles {
   private fsP: Promise<OpfsFs> | null = null;
   private lastDir = '/';
-  /** the guest path (lower case) of every Save target the person chose -> the OPFS path to copy the finished file to */
+  /** the guest path (lower case) of every Save target the person chose -> the OPFS path to copy the finished file to; an entry is taken out by the engine's write of that file (takePendingSave), and the rest are dropped when a dialog ends unanswered or the engine ends (forgetPendingSaves) */
   readonly pendingSaves = new Map<string, string>();
   /** for the tests: what the dialogs were answered with, and the files copied back to the OPFS */
   readonly answers: EngineDialogRecord[] = [];
@@ -50,6 +50,7 @@ export class EngineFiles {
   /** the hook FileDialogView calls instead of building its box: shows the selection window in `root` and calls `done` once with the engine's answer; returns what undoes it */
   select = (id: number, request: FileDlgRequest, root: HTMLElement, done: (a: FileDlgAnswer) => void): (() => void) => {
     let disposed = false;
+    let answered = false;
     let fs: OpfsFs;
     const cancel = (why: string): void => {
       if (!disposed) {
@@ -92,6 +93,7 @@ export class EngineFiles {
                 if (a) {
                   filesUsage.c.engine.answered++;
                   if (a.ok) filesUsage.engineAnswer(a.items);
+                  answered = true;
                   done(a);
                 } else {
                   filesUsage.fail(ex.log[ex.log.length - 1] ?? '');
@@ -110,9 +112,25 @@ export class EngineFiles {
     })();
     return () => {
       disposed = true;
+      // a dialog that ends without an answer (cancelled, replaced, or the engine ended) leaves no Save target behind: a later save of the same file must not be copied over the place chosen before
+      // (an answered one keeps its target until the engine has written the file)
+      if (!answered) this.forgetPendingSaves();
       if (this.explorer && this.explorer.root === root) this.explorer = null;
     };
   };
+
+  /** the engine has written the Save target `guestPath`: the OPFS path the person chose for it in the window, or null when none was chosen. The entry is taken out, so one write takes one copy */
+  takePendingSave(guestPath: string): string | null {
+    const key = guestPath.toLowerCase();
+    const target = this.pendingSaves.get(key) ?? null;
+    this.pendingSaves.delete(key);
+    return target;
+  }
+
+  /** the engine ended, or a dialog ended without an answer: the Save targets not written yet are not used any more */
+  forgetPendingSaves(): void {
+    this.pendingSaves.clear();
+  }
 
   /** the paths the person chose -> the answer, or null when it cannot be given (the window then says why and stays open) */
   private async answer(
@@ -248,10 +266,8 @@ export class EngineFiles {
     }
   }
 
-  /** the engine finished writing a Save target: when the person chose it in the window, copy it to that OPFS path; returns the path or null */
-  async onSavedFile(f: { guestPath: string; size: number; data: ArrayBuffer }): Promise<string | null> {
-    const target = this.pendingSaves.get(f.guestPath.toLowerCase());
-    if (target === undefined) return null;
+  /** the engine finished writing a Save target the person chose (takePendingSave): its bytes are copied to that OPFS path; returns the path, or null when the copy failed */
+  async copyToOpfs(f: { guestPath: string; size: number; data: ArrayBuffer }, target: string): Promise<string | null> {
     const rec: { guest: string; opfs: string; size: number; at: number; error?: string } = {
       guest: f.guestPath,
       opfs: target,
@@ -276,5 +292,10 @@ export class EngineFiles {
       this.log('warn', `failed to copy saved file to OPFS: ${failCode(e)}`);
       return null;
     }
+  }
+
+  /** the bytes of a copy made by copyToOpfs (a test aid: the list of the written files keeps no bytes) */
+  async readCopy(opfsPath: string): Promise<ArrayBuffer> {
+    return (await (await this.fs()).read(opfsPath)).arrayBuffer();
   }
 }

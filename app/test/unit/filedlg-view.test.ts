@@ -47,6 +47,7 @@ const fakeEl = (tag: string): FakeEl => ({
 });
 
 const fakeDocument = {
+  body: fakeEl('body'),
   createElement(tag: string): FakeEl {
     const e = fakeEl(tag);
     made.push(e);
@@ -226,12 +227,77 @@ describe('without a window the view is as before (Issue #1481)', () => {
   });
 });
 
-describe('SavedFilesView', () => {
-  it('a written file is kept, and is handed to the download only when the person did not choose its place in the window', () => {
+describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:saved');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('a file copied to its OPFS path is listed with that path, and is not handed to the download', () => {
     const saved = new SavedFilesView();
-    const data = new Uint8Array([1, 2, 3]).buffer;
-    saved.add({ name: 'a.flp', guestPath: 'C:\\Users\\user\\Downloads\\a.flp', size: 3, data }, false);
-    expect(saved.files.map((f) => f.name)).toEqual(['a.flp']);
+    saved.addPlaced(
+      { name: 'a.flp', guestPath: 'C:\\Users\\user\\Documents\\a.flp', size: 3 },
+      '/Users/user/Documents/a.flp',
+    );
+    expect(saved.files).toEqual([
+      {
+        name: 'a.flp',
+        guestPath: 'C:\\Users\\user\\Documents\\a.flp',
+        size: 3,
+        at: expect.any(Number),
+        opfsPath: '/Users/user/Documents/a.flp',
+      },
+    ]);
     expect(made.some((e) => e.tag === 'a')).toBe(false);
+  });
+
+  it('a file handed to the download is listed without its bytes, and the download is started', () => {
+    const saved = new SavedFilesView();
+    saved.addDownload({ name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, data: new Uint8Array([1, 2, 3]).buffer });
+    expect(saved.files).toEqual([
+      { name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, at: expect.any(Number), opfsPath: null },
+    ]);
+    expect('data' in (saved.files[0] ?? {})).toBe(false);
+    const link = made.find((e) => e.tag === 'a');
+    expect(link?.attrs).toMatchObject({ href: 'blob:saved', download: 'a.wav' });
+    expect(link?.clicks).toBe(1);
+  });
+
+  it('many written files keep no ArrayBuffer: the list grows by its records only', () => {
+    const saved = new SavedFilesView();
+    const size = 8 << 20;
+    for (let i = 0; i < 5; i++) {
+      saved.addDownload({ name: `take${i}.wav`, guestPath: `C:\\take${i}.wav`, size, data: new ArrayBuffer(size) });
+      saved.addPlaced({ name: `song${i}.flp`, guestPath: `C:\\song${i}.flp`, size }, `/song${i}.flp`);
+    }
+    expect(saved.files.map((f) => f.name)).toEqual([
+      'take0.wav',
+      'song0.flp',
+      'take1.wav',
+      'song1.flp',
+      'take2.wav',
+      'song2.flp',
+      'take3.wav',
+      'song3.flp',
+      'take4.wav',
+      'song4.flp',
+    ]);
+    for (const f of saved.files) {
+      expect(Object.values(f).some((v) => v instanceof ArrayBuffer)).toBe(false);
+    }
+  });
+
+  it('a file of the same guest path (any letter case) replaces its record', () => {
+    const saved = new SavedFilesView();
+    saved.addPlaced({ name: 'a.flp', guestPath: 'C:\\Users\\user\\a.flp', size: 3 }, '/a.flp');
+    saved.addPlaced({ name: 'A.flp', guestPath: 'c:\\users\\user\\A.flp', size: 4 }, '/a.flp');
+    expect(saved.files).toHaveLength(1);
+    expect(saved.files[0]).toMatchObject({ name: 'A.flp', size: 4, opfsPath: '/a.flp' });
   });
 });
