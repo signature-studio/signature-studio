@@ -29,6 +29,7 @@ export const PRIMARY_BUILD_FAILURE_THRESHOLD = 4;
 export const PRIMARY_REVIEW_FAILURE_THRESHOLD = 5;
 export const PRIMARY_TOTAL_FAILURE_THRESHOLD = 6;
 export const DECOMPOSE_RETRIGGER_INTERVAL = 3;
+export const MAX_DECOMPOSE_PER_ISSUE = 3;
 
 const ATTEMPT_PR_OPENED_RE = /<!--\s*harness-v2:attempt:pr-opened\s+tier=(primary|slow)\s*-->/;
 const ATTEMPT_FAILED_RE = /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(infra|agent|judge|export|open-pr|diff-review)\s*-->/;
@@ -89,7 +90,8 @@ export function analyzeAttemptHistory(comments = []) {
   let activeMergeConflict = false;
   let mergeConflictCycle = false;
   let decomposeRequestedSeen = false;
-  let pmDecomposedSeen = false;
+  let pmDecomposedCount = 0;
+  let pmDecomposedSinceUnblock = false;
   let substantiveFailuresSinceDecomposeRequest = 0;
   const seenReviewHeads = new Set();
 
@@ -138,6 +140,8 @@ export function analyzeAttemptHistory(comments = []) {
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
           mergeConflictCycle = false;
+          decomposeRequestedSeen = false;
+          pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
@@ -171,7 +175,8 @@ export function analyzeAttemptHistory(comments = []) {
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
-          pmDecomposedSeen = true;
+          pmDecomposedCount++;
+          pmDecomposedSinceUnblock = true;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
@@ -246,12 +251,16 @@ export function analyzeAttemptHistory(comments = []) {
     primaryBuildFailures >= PRIMARY_BUILD_FAILURE_THRESHOLD ||
     primaryReviewFailures >= PRIMARY_REVIEW_FAILURE_THRESHOLD ||
     primaryTotalFailures >= PRIMARY_TOTAL_FAILURE_THRESHOLD;
-  const hasPostSlowSubstantiveFailure = slowFailures >= 1 || postSlowPrimaryFailures >= 1;
+  const hasPostSlowSubstantiveFailure =
+    slowFailures >= 1 ||
+    postSlowPrimaryFailures >= 1 ||
+    (slowUsedBeforeUnblock && primaryTotalFailures >= 1);
   const requestDecompose =
     !activeMergeConflict &&
     slowSubstantiveAttempts >= 1 &&
     hasPostSlowSubstantiveFailure &&
-    !pmDecomposedSeen &&
+    pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE &&
+    !pmDecomposedSinceUnblock &&
     (!decomposeRequestedSeen || substantiveFailuresSinceDecomposeRequest >= DECOMPOSE_RETRIGGER_INTERVAL);
 
   return {
@@ -272,7 +281,8 @@ export function analyzeAttemptHistory(comments = []) {
     activeMergeConflict,
     mergeConflictCycle,
     decomposeRequestedSeen,
-    pmDecomposedSeen,
+    pmDecomposedCount,
+    pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest,
     confirmedPrimaryUnable,
     requestDecompose,
@@ -1066,6 +1076,8 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
+    pmDecomposedCount: history.pmDecomposedCount,
+    pmDecomposedSinceUnblock: history.pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest: history.substantiveFailuresSinceDecomposeRequest,
     requestDecompose: history.requestDecompose,
   };
@@ -1125,7 +1137,7 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     budgetNote: 'OPENCODE_MODEL primary budget (scoped diff, verify empirically on current HEAD)',
     reason: attemptNum === 1
       ? `OPENCODE_MODEL primary tier (${layer} attempt 1)`
-      : `OPENCODE_MODEL primary retry (attempt ${attemptNum} with .handoff.md; ${history.primaryBuildFailures} build, ${history.primaryReviewFailures} review failures)`,
+      : `OPENCODE_MODEL primary retry (attempt ${attemptNum} with .handoff.md; ${history.primaryBuildFailures} build, ${history.primaryReviewFailures} review failures)${history.requestDecompose ? ' (requesting PM prerequisite check)' : ''}`,
   };
 }
 

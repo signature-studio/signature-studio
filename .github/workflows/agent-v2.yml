@@ -276,7 +276,7 @@ jobs:
           fi
           git commit -m "$title (Closes #$ISSUE)"
           pr_info=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,baseRefName,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0] | if . then "\(.number)\t\(.baseRefName)" else "" end')
-          existing=${pr_info%%$'\t'*}; cur_base=${pr_info#*$'\t'}
+          existing=${pr_info%%$'\t'*}; cur_base=${pr_info#*$'\t'}; live_state=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.state // ""'); if [ "$live_state" != "open" ]; then echo "open-pr: issue #$ISSUE is ${live_state:-unknown} before push; skipping push and PR creation"; exit 0; fi
           if [ -n "$existing" ] && [ "$cur_base" = "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
           if [ -z "$existing" ]; then gh pr create --repo "$GH_REPO" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; elif [ "$cur_base" != "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --base "$BASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi

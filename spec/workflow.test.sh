@@ -1528,6 +1528,39 @@ ok "Wave 30: prune-to-active-set (pack-assets, ss-wasmgen SHA-256 exe_sig + hyb-
   fi
 )" true
 
+ok "Wave 32 (L-126): open-pr fail-closed pre-commit & pre-push state==open guard (<=400 lines), strict >=3 failed-attempt In progress splits, MAX_DECOMPOSE_PER_ISSUE=3 (zero re-export alias), zero report.md leak, L-126 ledger/docs sync" "$(
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  pmjs="$top/tools/harness-v2/pm-triage.mjs"
+  jq_ok=$(jq -r '
+    ([.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push"))][0] // "") as $op_run |
+    [
+      ($op_run | contains("if [ \"$issue_state\" != \"open\" ]; then")),
+      ($op_run | contains("live_state=$(gh api \"repos/$GH_REPO/issues/$ISSUE\" --jq '\''.state // \"\"'\'')")),
+      ($op_run | contains("if [ \"$live_state\" != \"open\" ]; then")),
+      ($op_run | (index("git commit") < index("if [ \"$live_state\" != \"open\" ]; then"))),
+      ($op_run | (index("if [ \"$live_state\" != \"open\" ]; then") < index("git push"))),
+      ($op_run | (index("if [ \"$live_state\" != \"open\" ]; then") < index("gh pr create")))
+    ] | all
+  ' "$AJ")
+  if [ "$ag_lines" -le 400 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'export const MAX_DECOMPOSE_PER_ISSUE = 3;' "$mrjs" &&
+    ! grep -qE 'extractAgentDiagnostics|extract-agent-diag|agent-diag' "$mrjs" &&
+    ! grep -qF 'export { MAX_DECOMPOSE_PER_ISSUE' "$pmjs" &&
+    grep -qF 'export const MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS = 3;' "$pmjs" &&
+    grep -qF 'export function canSplitInProgressTarget(' "$pmjs" &&
+    grep -qF 'L-126' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-126' "$top/pm-work/plan.md" &&
+    grep -qF 'L-126' "$top/AGENTS.md" &&
+    grep -qF 'L-126' "$top/pm-work/AGENTS.md" &&
+    ! grep -qF 'MAX_DECOMPOSE_PER_ISSUE=1' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'Wave 32' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
