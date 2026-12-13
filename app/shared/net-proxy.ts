@@ -114,9 +114,9 @@ export function validateUpstreamUrl(raw: string): URL | null {
   } catch {
     return null;
   }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (u.protocol !== 'https:') return null;
   if (u.username !== '' || u.password !== '') return null;
-  if (u.port !== '' && u.port !== '443' && u.port !== '80') return null;
+  if (u.port !== '' && u.port !== '443') return null;
   if (!isAllowedUpstreamHost(u.hostname)) return null;
   return u;
 }
@@ -215,6 +215,39 @@ function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
+/** Streams a body through `sink` chunk by chunk and cancels it as soon as it passes `cap` bytes (resolves to null), so an oversized body is never fully buffered. Resolves to the byte total otherwise. */
+async function readCappedBody(
+  body: ReadableStream<Uint8Array> | null,
+  cap: number,
+  sink: (chunk: Uint8Array) => void,
+): Promise<number | null> {
+  if (body === null) return 0;
+  const reader = body.getReader();
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return size;
+    size += value.byteLength;
+    if (size > cap) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    sink(value);
+  }
+}
+
+/** Replays already-read chunks as a response body, so a large download is never copied into a second contiguous buffer. */
+function chunksToStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  const it = chunks[Symbol.iterator]();
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = it.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+  });
+}
+
 /** Executes a fetch with manual redirect validation so redirects can never leave the allowlist. */
 async function fetchValidated(
   initialUrl: URL,
@@ -253,8 +286,12 @@ async function fetchValidated(
     if (!validated) {
       throw new Error(`redirect to disallowed host blocked: ${nextUrl.hostname}`);
     }
-    // Strip Authorization across cross-origin redirect
-    if (validated.origin !== curUrl.origin) curHeaders.delete('authorization');
+    // Strip caller credentials across a cross-origin redirect so they never reach a different origin
+    if (validated.origin !== curUrl.origin) {
+      curHeaders.delete('authorization');
+      curHeaders.delete('cookie');
+      curHeaders.delete('proxy-authorization');
+    }
     if (res.status === 303 || ((res.status === 301 || res.status === 302) && curMethod === 'POST')) {
       curMethod = 'GET';
       curBody = null;
@@ -278,12 +315,17 @@ export async function handleNetRelay(request: Request, fetcher: FetchLike = fetc
   const csrf = sameOriginCheck(request);
   if (csrf) return csrf;
 
-  const rawBuf = new Uint8Array(await request.arrayBuffer());
-  if (rawBuf.byteLength > NET_MAX_REQ_BYTES) return relayError(413, 'request body too large');
+  let rawText = '';
+  const decoder = new TextDecoder();
+  const rawSize = await readCappedBody(request.body, NET_MAX_REQ_BYTES, (chunk) => {
+    rawText += decoder.decode(chunk, { stream: true });
+  });
+  if (rawSize === null) return relayError(413, 'request body too large');
+  rawText += decoder.decode();
 
   let payload: NetRelayPayload;
   try {
-    payload = JSON.parse(new TextDecoder().decode(rawBuf)) as NetRelayPayload;
+    payload = JSON.parse(rawText) as NetRelayPayload;
   } catch {
     return relayError(400, 'invalid JSON payload');
   }
@@ -331,9 +373,29 @@ export async function handleNetRelay(request: Request, fetcher: FetchLike = fetc
     return relayUpstreamFailure(code, msg);
   }
 
-  const respBytes = method === 'HEAD' ? new Uint8Array(0) : new Uint8Array(await upstream.arrayBuffer());
-  if (respBytes.byteLength > NET_MAX_RESP_BYTES) {
+  const declaredLength = upstream.headers.get('content-length');
+  if (
+    method !== 'HEAD' &&
+    declaredLength !== null &&
+    /^\d+$/.test(declaredLength) &&
+    Number(declaredLength) > NET_MAX_RESP_BYTES
+  ) {
+    await upstream.body?.cancel().catch(() => undefined);
     return relayUpstreamFailure(-1, 'upstream response exceeds size cap');
+  }
+  const respChunks: Uint8Array[] = [];
+  let respLength = 0;
+  if (method !== 'HEAD') {
+    let total: number | null;
+    try {
+      total = await readCappedBody(upstream.body, NET_MAX_RESP_BYTES, (chunk) => {
+        respChunks.push(chunk);
+      });
+    } catch (e) {
+      return relayUpstreamFailure(-1, String((e as Error)?.message ?? e));
+    }
+    if (total === null) return relayUpstreamFailure(-1, 'upstream response exceeds size cap');
+    respLength = total;
   }
 
   const hdrPairs: [string, string][] = [];
@@ -342,15 +404,16 @@ export async function handleNetRelay(request: Request, fetcher: FetchLike = fetc
     if (lk === 'content-encoding' || lk === 'transfer-encoding') return;
     hdrPairs.push([key, val]);
   });
-  hdrPairs.push(['content-length', String(respBytes.byteLength)]);
+  hdrPairs.push(['content-length', String(respLength)]);
 
   const outHeaders = baseRelayHeaders();
   outHeaders.set('Content-Type', 'application/octet-stream');
+  outHeaders.set('Content-Length', String(respLength));
   outHeaders.set('X-Net-Status', String(upstream.status));
   outHeaders.set('X-Net-Status-Text', sanitizeHeaderValue(upstream.statusText || 'OK').slice(0, 64));
   outHeaders.set('X-Net-Final-Url', finalUrl.toString());
   outHeaders.set('X-Net-Headers', encodeBase64Utf8(JSON.stringify(hdrPairs)));
-  return new Response(respBytes, { status: 200, headers: outHeaders });
+  return new Response(chunksToStream(respChunks), { status: 200, headers: outHeaders });
 }
 
 function rewriteSetCookie(rawCookie: string, host: string, isHttps: boolean): string {
