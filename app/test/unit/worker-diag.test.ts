@@ -141,7 +141,8 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
         errors.push(`${p}: ${m}`);
       },
     };
-    void new EngineClient(events).init(manifest, assets);
+    // a Worker error before the engine is ready rejects init (A-03): the rejection is the start's failure, the page's boot shows it
+    new EngineClient(events).init(manifest, assets).catch(() => undefined);
     workers[0]!.onerror!(ev);
     await new Promise((r) => setTimeout(r, 20));
     return { errors, logs };

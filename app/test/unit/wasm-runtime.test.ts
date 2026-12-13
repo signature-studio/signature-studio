@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
+import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
 import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
 
@@ -99,6 +100,7 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
   const err: string[] = [];
   const logs: string[] = [];
   const exits: number[] = [];
+  const fatals: string[] = [];
   const idles: Array<[number, number, number]> = [];
   let memRef: WebAssembly.Memory | null = null;
   let exRef: Record<string, unknown> | null = null;
@@ -117,7 +119,10 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
     stdout: (l) => out.push(l),
     stderr: (l) => err.push(l),
     log: (_lvl, t) => logs.push(t),
-    onExit: (c) => exits.push(c),
+    onExit: (c, fatal) => {
+      exits.push(c);
+      if (fatal !== undefined) fatals.push(fatal);
+    },
     onRuntimeInitialized: () => undefined,
     onIdle: (n, now, next) => idles.push([n, now, next]),
     onThreadFailed: () => undefined,
@@ -130,7 +135,7 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
     exRef = res.instance.exports as Record<string, unknown>;
     return res;
   };
-  return { rt, out, err, logs, exits, idles, attachRefs };
+  return { rt, out, err, logs, exits, fatals, idles, attachRefs };
 }
 
 describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
@@ -325,6 +330,66 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('an OS pthread worker that dies without saying so releases the join of its thread (done word 2) and wakes the engine (A-03)', async () => {
+    const created: FakeOsWorker[] = [];
+    class FakeOsWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(): void {
+        /* the init message is not inspected */
+      }
+      terminate(): void {
+        /* nothing */
+      }
+    }
+    vi.stubGlobal('Worker', FakeOsWorker);
+    try {
+      let woke = 0;
+      const { rt, attachRefs } = makeRuntime({ onOsWake: () => woke++ });
+      const { memory } = await attachRefs(makeSharedMemModule());
+      const doneFutexPtr = 64;
+      (
+        rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+      ).spawnOsWorker(3, 0, 0, 0, doneFutexPtr);
+      const word = new Int32Array(memory.buffer);
+      expect(Atomics.load(word, doneFutexPtr >>> 2)).toBe(0);
+      created[0]?.onerror?.({ message: 'the worker crashed' });
+      expect(Atomics.load(word, doneFutexPtr >>> 2)).toBe(2);
+      expect(woke).toBe(1);
+      expect(rt.osThreadsAlive).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('releaseThreadJoin sets the done word to 2, wakes its waiters, and does nothing for address 0 (A-03)', () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const word = new Int32Array(memory.buffer);
+    releaseThreadJoin(memory, 0);
+    expect(word[0]).toBe(0);
+    releaseThreadJoin(memory, 128);
+    releaseThreadJoin(memory, 128);
+    expect(word[32]).toBe(2);
+  });
+
+  it('a cooperative thread that fails ends the run once, as a failure (not an exit of the guest): the exit is told with the failure, and an idle that is still pending is not resumed (A-03)', async () => {
+    const { rt, exits, fatals, attachRefs } = makeRuntime();
+    await attachRefs(makeSharedMemModule());
+    const fail = (i: number, e: unknown): void =>
+      (rt as unknown as { threadFail(i: number, e: unknown): void }).threadFail(i, e);
+    fail(2, new Error('the thread trapped'));
+    expect(exits).toEqual([1]);
+    expect(fatals).toHaveLength(1);
+    expect(fatals[0]).toContain('fle thread 2 failed');
+    expect(fatals[0]).toContain('the thread trapped');
+    fail(3, new Error('the next one'));
+    expect(exits).toEqual([1]);
+    expect(rt.deliverIdle(0)).toBe(false);
   });
 
   it('suspends and resumes a real WebAssembly __main_argc_argv frame across ss_idle_wait via JSPI with zero glue', async () => {

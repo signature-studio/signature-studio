@@ -85,7 +85,7 @@ export class SigEngine {
   private readonly host: EngineHost;
   private exitCode: number | null = null;
   private idleSince: number | null = null;
-  private onExitHook: ((code: number) => void) | null = null;
+  private onExitHook: ((code: number, fatal?: string) => void) | null = null;
   /** #1347: the window-API trace as last asked (windowApiTrace); the start applies it */
   private traceOn = false;
 
@@ -111,10 +111,10 @@ export class SigEngine {
       stdout: (line) => host.stdout(line),
       stderr: (line) => host.stderr(line),
       log: (level, text) => host.log(level, text),
-      onExit: (code) => {
+      onExit: (code, fatal) => {
         this.exitCode = code;
         host.mark('exit', { code });
-        this.onExitHook?.(code);
+        this.onExitHook?.(code, fatal);
       },
       onRuntimeInitialized: () => host.mark('main_start'),
       onIdle: (n, now, next) => {
@@ -443,8 +443,9 @@ export class SigEngine {
           resolve(x);
         }
       };
-      this.onExitHook = (code) => {
-        setTimeout(() => finish({ kind: 'exit', code }), 0);
+      this.onExitHook = (code, fatal) => {
+        // a failure that ended the run (a cooperative thread failed) is a trap, not an exit of the guest
+        setTimeout(() => finish(fatal === undefined ? { kind: 'exit', code } : { kind: 'trap', message: fatal }), 0);
       };
       void (async () => {
         const { instance, memory } = await this.runtime.instantiate(this.assets.module);

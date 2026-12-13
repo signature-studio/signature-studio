@@ -28,6 +28,8 @@ export interface ExitInfo {
 
 /** Issue #1502: the time the engine has, after the page is left, to close FL and run FL's shutdown (a frame: the engine is ended when it is longer) */
 export const EXIT_FRAME_MS = 4000;
+/** A-03: the time an idle engine has, after the page asked it to end, to end (close its files and say so) before its Workers are terminated */
+export const STOP_GRACE_MS = 3000;
 
 export interface ClientEvents {
   log(level: 'info' | 'warn' | 'error', text: string): void;
@@ -84,6 +86,12 @@ export class EngineClient {
   private render: Worker | null = null;
   private readonly readbacks = new Map<string, (m: FromWorker) => void>();
   private readyResolve: (() => void) | null = null;
+  /** A-03: the start is pending; a Worker that fails before it is ready rejects `init` */
+  private readyReject: ((e: Error) => void) | null = null;
+  /** A-03: the grace the page gives an idle engine after its stop request (stop) */
+  private stopTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A-03/A-04: a question to the Workers after the engine has ended is answered with this failure at once (the Workers are gone) */
+  private static readonly ENDED = 'the engine has ended';
   private exitInfo: ExitInfo | null = null;
   private exitAsked = false;
   private exitWaiters: ((i: ExitInfo) => void)[] = [];
@@ -102,6 +110,7 @@ export class EngineClient {
   /** decision 0223 (a test aid): the compositor's whole picture as the window table is now */
   deskDump(peek = false): Promise<{ width: number; height: number; data: ArrayBuffer; windows: string }> {
     return new Promise((res, rej) => {
+      if (!this.worker || this.exitInfo) return rej(new Error(EngineClient.ENDED));
       this.dumpWaiter = (m) => {
         if (m.t === 'desk-dump') res({ width: m.width, height: m.height, data: m.data, windows: m.windows });
         else if (m.t === 'desk-dump-error') rej(new Error(m.message));
@@ -119,6 +128,7 @@ export class EngineClient {
     radius = 0,
   ): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }> {
     return new Promise((res, rej) => {
+      if (!this.worker || this.exitInfo) return rej(new Error(EngineClient.ENDED));
       this.dumpWaiter = (m) => {
         if (m.t === 'guest-text') res({ memBytes: m.memBytes, best: m.best, near: m.near });
         else if (m.t === 'desk-dump-error') rej(new Error(m.message));
@@ -141,6 +151,7 @@ export class EngineClient {
   /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas */
   deskGlPixels(): Promise<{ width: number; height: number; data: ArrayBuffer }> {
     return new Promise((res, rej) => {
+      if (!this.render || this.exitInfo) return rej(new Error(EngineClient.ENDED));
       this.dumpWaiter = (m) => {
         if (m.t === 'desk-gl-pixels') res({ width: m.width, height: m.height, data: m.data });
         else if (m.t === 'desk-dump-error') rej(new Error(m.message));
@@ -159,7 +170,7 @@ export class EngineClient {
   }
 
   private send(m: ToWorker, transfer: Transferable[] = []): void {
-    (this.worker as Worker).postMessage(m, transfer);
+    this.worker?.postMessage(m, transfer);
   }
   private renderSend(m: ToRender): void {
     this.render?.postMessage(m);
@@ -171,27 +182,42 @@ export class EngineClient {
     // NOTE (decision 0189): keep `new Worker(new URL('./worker.ts', import.meta.url), …)` as ONE expression: Vite recognises the Worker only in this form (a `new URL(…)` kept in a variable is emitted as a plain asset `worker-*.ts`, which the server sends with the wrong MIME type and the Worker does not start)
     const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'ss-engine' });
     this.worker = w;
-    w.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data);
+    w.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data, 'engine');
     w.onerror = (ev) => {
-      this.events.error('worker', `${ev.message || 'the engine Worker raised an error'} (${ev.filename}:${ev.lineno})`);
+      const msg = `${ev.message || 'the engine Worker raised an error'} (${ev.filename}:${ev.lineno})`;
+      this.events.error('worker', msg);
       // decision 0189: a plain event (no message) = the main script was not loaded; record what the page can still learn (no retry, nothing hidden)
       if (isPlainWorkerStartEvent(ev))
         void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => {
           (globalThis as { __ssWorkerStartFailure?: unknown }).__ssWorkerStartFailure = d;
           this.events.log('warn', `worker start failure diagnostics: ${JSON.stringify(d)}`);
         });
+      this.workerDied(msg);
     };
-    w.onmessageerror = () => this.events.error('worker', 'a message from the engine Worker could not be deserialised');
+    w.onmessageerror = () => {
+      const msg = 'a message from the engine Worker could not be deserialised';
+      this.events.error('worker', msg);
+      this.workerDied(msg);
+    };
     // C-2: the desktop is drawn by a second Worker (render-worker.ts); the one canvas goes to it, and the engine composes and says when the picture changed (the link is a MessageChannel between the two)
     // NOTE: as for the engine Worker, the constructor is one expression (decision 0189)
     const r = new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module', name: 'ss-render' });
     this.render = r;
-    r.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data);
-    r.onerror = (ev) =>
-      this.events.error('render', `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`);
-    r.onmessageerror = () => this.events.error('render', 'a message from the render Worker could not be deserialised');
-    const ready = new Promise<void>((res) => {
+    r.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data, 'render');
+    // a render Worker that crashes fails the start before the engine is ready, and ends the run after it (the desktop cannot be drawn any more; A-03)
+    r.onerror = (ev) => {
+      const msg = `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`;
+      this.events.error('render', msg);
+      this.workerDied(msg);
+    };
+    r.onmessageerror = () => {
+      const msg = 'a message from the render Worker could not be deserialised';
+      this.events.error('render', msg);
+      this.workerDied(msg);
+    };
+    const ready = new Promise<void>((res, rej) => {
       this.readyResolve = res;
+      this.readyReject = rej;
     });
     const transfer: Transferable[] = [assets.seed, assets.dll].flatMap((p) =>
       p.kind === 'memory' ? [p.bytes.buffer as ArrayBuffer] : [],
@@ -217,7 +243,8 @@ export class EngineClient {
   /**
    * Issue #1385: the page is left (pagehide): the engine closes the FL main window, so FL closes the files it keeps open (the Worker's onExitRequest; once).
    * Issue #1502: the close is followed by FL's shutdown (instance->vtable[0]; a reading: the settings and the Recent list may be written there). The engine has EXIT_FRAME_MS for it;
-   * when it has not ended by then it is ended (an idle engine) or its Worker is terminated. pagehide does not wait: the frame is a timer.
+   * when it has not ended by then it is stopped (stop): an idle engine is asked to end and has STOP_GRACE_MS more, otherwise its Workers are terminated. So the Workers are gone
+   * at most EXIT_FRAME_MS + STOP_GRACE_MS after the page is left. pagehide does not wait: the frame is a timer.
    */
   exitRequest(): void {
     if (this.exitAsked || !this.worker) return;
@@ -305,11 +332,20 @@ export class EngineClient {
    * otherwise the Worker is terminated (what the engine had drawn stays on the canvas).
    */
   stop(): void {
-    if (this.isIdle) {
-      this.worker?.postMessage({ cmd: 'end-idle' } satisfies ToWorker);
+    if (this.isIdle && this.worker) {
+      this.worker.postMessage({ cmd: 'end-idle' } satisfies ToWorker);
+      // A-03: the engine may have resumed before the request arrived (its end is then kept for its next idle); when it has not ended within the grace, it is ended by force
+      this.stopTimer ??= setTimeout(() => {
+        this.stopTimer = null;
+        this.finishExit({
+          reason: 'stopped',
+          code: -1,
+          message: `the engine did not end within ${STOP_GRACE_MS / 1000} s of the page's request; its Worker was terminated`,
+          presents: 0,
+        });
+      }, STOP_GRACE_MS);
       return;
     }
-    this.terminate();
     this.finishExit({
       reason: 'stopped',
       code: -1,
@@ -323,6 +359,26 @@ export class EngineClient {
     this.render?.terminate();
     this.render = null;
     for (const w of this.interpWaiters.splice(0)) w(null);
+    // A-03: a request still waiting for its answer from the Workers is answered now (with the failure), so that no caller waits for good
+    const dump = this.dumpWaiter;
+    this.dumpWaiter = null;
+    dump?.({ t: 'desk-dump-error', message: EngineClient.ENDED });
+    for (const [key, f] of this.readbacks) {
+      this.readbacks.delete(key);
+      f({ t: 'readback-error', key, message: EngineClient.ENDED });
+    }
+  }
+  /** A-03: a Worker died. Before the engine is ready the start fails (`init` rejects); after it, the engine has ended */
+  private workerDied(message: string): void {
+    const reject = this.readyReject;
+    if (reject) {
+      this.readyResolve = null;
+      this.readyReject = null;
+      this.terminate();
+      reject(new Error(message));
+      return;
+    }
+    this.finishExit({ reason: 'trap', code: -1, message, presents: 0 });
   }
 
   whenExited(): Promise<ExitInfo> {
@@ -333,6 +389,7 @@ export class EngineClient {
   /** SHA-256 of the RGBA bytes the canvas of `key` shows (the WebGL2 presenter's readPixels). The render Worker owns the OffscreenCanvas ('desk' for the desktop canvas of display method D) and answers. */
   async readback(key: string): Promise<{ width: number; height: number; sha256: string }> {
     return new Promise((res, rej) => {
+      if (!this.render || this.exitInfo) return rej(new Error(EngineClient.ENDED));
       this.readbacks.set(key, (m) => {
         if (m.t === 'readback') res({ width: m.width, height: m.height, sha256: m.sha256 });
         else if (m.t === 'readback-error') rej(new Error(m.message));
@@ -341,20 +398,27 @@ export class EngineClient {
     });
   }
 
+  /** the engine has ended (for any reason): both Workers are terminated (the desktop's frame loop goes with the render Worker), the waiters are answered, and the page is told once */
   private finishExit(info: ExitInfo): void {
     if (this.exitInfo) return;
     this.exitInfo = info;
+    if (this.stopTimer !== null) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = null;
+    }
+    this.terminate();
     this.events.exit(info);
     for (const w of this.exitWaiters.splice(0)) w(info);
-    for (const w of this.interpWaiters.splice(0)) w(null);
   }
 
-  private onMessage(m: FromWorker): void {
+  /** `from`: the Worker the message came from. An error the engine reports before it is ready fails the start; the render Worker's errors (e.g. the desktop not shown) do not */
+  private onMessage(m: FromWorker, from: 'engine' | 'render'): void {
     switch (m.t) {
       case 'ready':
         if (this.readyResolve) {
           this.readyResolve();
           this.readyResolve = null;
+          this.readyReject = null;
         }
         break;
       case 'mark':
@@ -391,6 +455,7 @@ export class EngineClient {
         break;
       case 'error':
         this.events.error(m.phase, m.message);
+        if (from === 'engine' && this.readyReject) this.workerDied(m.message); // the engine's start failed (A-03)
         break;
       case 'readback':
       case 'readback-error': {

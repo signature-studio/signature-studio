@@ -5,6 +5,7 @@ import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
+import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
 
 export type WebView2OpKind = 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
@@ -123,7 +124,8 @@ export interface WasmRuntimeOptions {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
   log: (level: 'info' | 'warn' | 'error', text: string) => void;
-  onExit: (code: number) => void;
+  /** the run has ended with `code`; `fatal` is the failure that ended it (a cooperative thread failed), absent for an exit of the guest */
+  onExit: (code: number, fatal?: string) => void;
   onRuntimeInitialized: () => void;
   onIdle: (n: number, nowTicks: number, nextTicks: number) => void;
   onThreadFailed: (idx: number, err: unknown, msg: string) => void;
@@ -385,11 +387,11 @@ export class WasmRuntime {
     return p;
   }
 
-  private notifyExit(code: number): void {
+  private notifyExit(code: number, fatal?: string): void {
     if (this.exitNotified) return;
     this.exitNotified = true;
     this.flushStreams();
-    this.opts.onExit(code | 0);
+    this.opts.onExit(code | 0, fatal);
   }
 
   private triggerExit(code: number): never {
@@ -518,6 +520,7 @@ export class WasmRuntime {
   }
 
   deliverIdle(code: number): boolean {
+    if (this.exitNotified) return false; // the run has ended: a timer of the idle that was pending must not resume it
     const r = this.idleResolve;
     this.idleResolve = null;
     if (r) {
@@ -625,6 +628,7 @@ export class WasmRuntime {
     }
     const prev = this.osWorkers.get(tid);
     if (prev) this.releaseOsWorker(tid, prev);
+    const memory = this.memory;
     const scope = globalThis as unknown as AudioGlobalScope;
     const g = scope.ssAudioSab;
     const audioSab: PthreadAudioSab | null = g
@@ -663,7 +667,10 @@ export class WasmRuntime {
       const msg = ev.message || `OS pthread ${tid} worker error`;
       this.opts.stderr(`[os-pthread ${tid}] ${msg}`);
       this.releaseOsWorker(tid, w);
+      // the Worker died without saying so: the thread that joins it is released here (A-03), and the engine's Worker is woken to see it
+      releaseThreadJoin(memory, doneFutexPtr);
       this.opts.onThreadFailed(tid, ev.error ?? new Error(msg), msg);
+      this.opts.onOsWake?.();
     };
     this.osWorkers.set(tid, w);
     this.osWorkerSpawns++;
@@ -744,6 +751,8 @@ export class WasmRuntime {
     if (!this.thrFailed) this.thrFailed = { idx, error: e };
     const msg = `fle thread ${idx} failed: ${ex?.stack ? ex.stack.split('\n').slice(0, 3).join(' | ') : String(e)}`;
     this.opts.onThreadFailed(idx, e, msg);
+    // A-03: a cooperative thread that failed leaves the threads and the main execution that wait for its switch waiting for good: the run ends here as a failure (not as an exit of the guest), so that the page is told and nothing waits
+    this.notifyExit(1, msg);
   }
 
   // ---- Internal helper for audio SAB transport ----

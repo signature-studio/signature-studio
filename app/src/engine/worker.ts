@@ -277,10 +277,13 @@ async function packStored(which: 'seed' | 'dll', location: StoredPackLocation): 
   try {
     next = await openStoredPack(location);
   } catch (e) {
+    // A-03: the Worker stops here, so the page is told that the engine has ended (an exit ends the page's wait for it)
     post({
-      t: 'error',
-      phase: 'pack-stored',
+      t: 'exit',
+      reason: 'trap',
+      code: -1,
       message: `the stored ${which} pack could not be opened: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
+      presents: framesSent,
     });
     self.close();
     return;
@@ -911,6 +914,8 @@ async function startFruity(f: SigEngine): Promise<void> {
       ...(restartRequested ? { restart: true } : {}),
     });
   }
+  // A-04: the engine has ended: its OS threads were ended by the runtime's dispose (wasm-runtime.ts), its timers are cleared above; this Worker's event loop (the input turns, the ring wait) goes with it
+  self.close();
 }
 
 // ---- decision 0223: the desktop (the picture is drawn by the render Worker, render-worker.ts; C-2) ----

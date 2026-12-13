@@ -534,6 +534,12 @@ let lazyDocStates: Int32Array | null = null;
 let lazyByteWorker: Worker | null = null;
 let lazyFetchOne: ((path: string) => Promise<LazyResult> | null) | null = null;
 let pendingLazyStart: (() => void) | null = null;
+/** A-04: the engine has ended (or never started): the audio output (its AudioContext and timers) and the lazy byte server are let go */
+function releaseEngineResources(): void {
+  audio?.close();
+  lazyByteWorker?.terminate();
+  lazyByteWorker = null;
+}
 function startPendingLazy(): void {
   const fn = pendingLazyStart;
   pendingLazyStart = null;
@@ -1269,6 +1275,7 @@ const client = new EngineClient({
       window.location.reload();
       return;
     }
+    releaseEngineResources();
     fileDlgView.hide(); // decision 0193: nobody is left to answer a box the ended engine asked
     engineFiles.forgetPendingSaves(); // nor to write a file into the place the person chose for it
     app.taskbar.clear(); // decision 0272: nor to restore a window
@@ -1600,6 +1607,7 @@ async function boot(): Promise<void> {
     client.start();
     installHzTracking();
   } catch (e) {
+    releaseEngineResources(); // the start failed: nothing of the engine's runs on (no exit is told for a start that did not begin)
     if (e instanceof LoadError) {
       const d = e.describe();
       showError(d.what, d.where, e.stage === 'compile' ? 'compile' : 'download', 'load-failed');
