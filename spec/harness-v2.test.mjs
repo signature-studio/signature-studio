@@ -9914,7 +9914,7 @@ test('Wave 16: llm-review, pm-triage, and agent-v2 prompts guard against stale f
   for (const [label, prompt] of [['buildPmPrompt', pmPrompt], ['buildDecomposePrompt', decPrompt]]) {
     assert.match(prompt, /historical snapshots/, `${label} must warn pm-work/findings/*.md are historical snapshots`);
     assert.match(prompt, /lift\/target\/release\/ss-build/, `${label} must direct pure plugin.tsv tasks to prebuilt ss-build`);
-    assert.match(prompt, /608 MB `hyb-cache`/, `${label} must explain mtime hyb-cache preservation`);
+    assert.match(prompt, /SHA-256 content signature stable for `hyb-cache`/, `${label} must explain SHA-256 content-signature hyb-cache preservation`);
   }
 
   const agentYml = fs.readFileSync(path.join(repo, '.github/workflows/agent-v2.yml'), 'utf8');
@@ -10260,7 +10260,7 @@ test('Wave 18: extractJudgeDiagnostics preserves distinct multi-plugin engine st
   assert.match(diag, /legacy-2/);
 });
 
-test('Wave 18: run-engine-pre.sh skips cargo build --release on exact rust-ss-build-v3 hit and normalizes built binary mtimes to exact whole seconds on miss', () => {
+test('Wave 18/30: run-engine-pre.sh skips cargo build --release on exact rust-ss-build-v3 hit and rebuilds cleanly without legacy mtime normalization on miss', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave18-pre-'));
   try {
     const workDir = path.join(tmp, 'ws');
@@ -10309,19 +10309,20 @@ test('Wave 18: run-engine-pre.sh skips cargo build --release on exact rust-ss-bu
         },
       });
 
-    // Case 1: Cache miss -> runs cargo build --release and normalizes all 4 binaries' mtime to .000000000
+    // Case 1: Cache miss -> runs cargo build --release without legacy Wave 18 touch -d normalization (Wave 30 SHA-256 exe_sig)
     const miss = runPre('false');
     assert.equal(miss.status, 0, miss.stderr);
     const missLog = fs.readFileSync(logFile, 'utf8');
     assert.match(missLog, /cargo build --release --locked --manifest-path lift\/Cargo\.toml/);
     for (const b of bins) {
       const p = path.join(relDir, b);
+      assert.equal(fs.existsSync(p), true, `${b} must be built on cache miss`);
       const st = spawnSync('stat', ['-c', '%Y %y', p], { encoding: 'utf8' });
       assert.equal(st.status, 0);
-      assert.match(st.stdout, /^1765000123 .*\.000000000 /, `${b} mtime must be normalized to exact whole second: ${st.stdout}`);
+      assert.match(st.stdout, /^1765000123 .*\.456789123 /, `${b} mtime must not be rewritten by superseded Wave 18 touch loop: ${st.stdout}`);
     }
 
-    // Case 2: Exact cache hit with all 4 binaries executable -> skips cargo build --release and preserves mtime
+    // Case 2: Exact cache hit with all 4 binaries executable -> skips cargo build --release
     fs.writeFileSync(logFile, '');
     const hit = runPre('true');
     assert.equal(hit.status, 0, hit.stderr);
@@ -10330,17 +10331,14 @@ test('Wave 18: run-engine-pre.sh skips cargo build --release on exact rust-ss-bu
     assert.equal(hitLog.includes('cargo build --release'), false, 'must skip cargo build --release on exact cache hit');
     assert.match(hitLog, /cargo test --locked --manifest-path lift\/Cargo\.toml -p ss-build/);
     assert.match(hitLog, /cargo test --locked --manifest-path lift\/crates\/ss-interp\/Cargo\.toml/);
-    const stAfter = spawnSync('stat', ['-c', '%Y %y', path.join(relDir, 'ss-wasmgen')], { encoding: 'utf8' });
-    assert.match(stAfter.stdout, /^1765000123 .*\.000000000 /);
 
-    // Case 3: Cache hit flag true but a binary is missing -> falls back to cargo build --release and normalizes mtimes
+    // Case 3: Cache hit flag true but a binary is missing -> falls back to cargo build --release
     fs.unlinkSync(path.join(relDir, 'ss-decode'));
     fs.writeFileSync(logFile, '');
     const partial = runPre('true');
     assert.equal(partial.status, 0, partial.stderr);
     assert.match(fs.readFileSync(logFile, 'utf8'), /cargo build --release --locked --manifest-path lift\/Cargo\.toml/);
-    const stPartial = spawnSync('stat', ['-c', '%Y %y', path.join(relDir, 'ss-decode')], { encoding: 'utf8' });
-    assert.match(stPartial.stdout, /^1765000123 .*\.000000000 /);
+    assert.equal(fs.existsSync(path.join(relDir, 'ss-decode')), true, 'missing binary must be rebuilt');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

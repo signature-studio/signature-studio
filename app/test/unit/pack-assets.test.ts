@@ -366,3 +366,67 @@ describe('pack-assets.mjs: a lazy file whose name has a # (Issue #1373)', () => 
     ).toBe(true);
   });
 });
+
+describe('pack-assets.mjs: brotli cache pruning (Wave 30)', () => {
+  it('prunes stale .br and leftover .part entries on success while preserving active entries and non-.br files', () => {
+    const cacheDir = path.join(tmp, 'br-cache-prune');
+    const dllDir = path.join(tmp, 'dll-cache-prune');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(dllDir, { recursive: true });
+    fs.writeFileSync(path.join(dllDir, 'FLEngine_x64.dll'), Buffer.from('MZ-engine-v1'));
+
+    const staleBr = '0'.repeat(64) + '-q5.br';
+    const stalePart = '1'.repeat(64) + '-q5.br.9999.1.part';
+    const sentinel = '.keep-sentinel';
+    fs.writeFileSync(path.join(cacheDir, staleBr), Buffer.from('stale-br'));
+    fs.writeFileSync(path.join(cacheDir, stalePart), Buffer.from('stale-part'));
+    fs.writeFileSync(path.join(cacheDir, sentinel), Buffer.from('sentinel'));
+
+    const r1 = run(
+      ['--dll-dir', dllDir, '--cache-dir', cacheDir, '--args', '/data/FLEngine_x64.dll'],
+      'out-cache-prune-1',
+    );
+    expect(r1.status, r1.stderr).toBe(0);
+    const m1 = JSON.parse(fs.readFileSync(path.join(tmp, 'out-cache-prune-1', 'raw', 'fl-x', 'manifest.json'), 'utf8'));
+    const expected1 = [
+      `${m1.engine.wasm.sha256}-q5.br`,
+      `${m1.seedPack.sha256}-q5.br`,
+      `${m1.dllPack.sha256}-q5.br`,
+      sentinel,
+    ].sort();
+    expect(fs.readdirSync(cacheDir).sort()).toEqual(expected1);
+
+    // Changing a DLL supersedes only dllPack's .br entry; unchanged wasm/seed entries stay cache hits while old dllPack is pruned.
+    fs.writeFileSync(path.join(dllDir, 'FLEngine_x64.dll'), Buffer.from('MZ-engine-v2'));
+    const r2 = run(
+      ['--dll-dir', dllDir, '--cache-dir', cacheDir, '--args', '/data/FLEngine_x64.dll'],
+      'out-cache-prune-2',
+    );
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(r2.stdout).toContain('2 cache hits');
+    const m2 = JSON.parse(fs.readFileSync(path.join(tmp, 'out-cache-prune-2', 'raw', 'fl-x', 'manifest.json'), 'utf8'));
+    expect(m2.dllPack.sha256).not.toBe(m1.dllPack.sha256);
+    const expected2 = [
+      `${m2.engine.wasm.sha256}-q5.br`,
+      `${m2.seedPack.sha256}-q5.br`,
+      `${m2.dllPack.sha256}-q5.br`,
+      sentinel,
+    ].sort();
+    expect(fs.readdirSync(cacheDir).sort()).toEqual(expected2);
+    expect(fs.existsSync(path.join(cacheDir, `${m1.dllPack.sha256}-q5.br`))).toBe(false);
+  });
+
+  it('does not prune cacheDir when packing fails', () => {
+    const cacheDir = path.join(tmp, 'br-cache-fail');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const existing = '2'.repeat(64) + '-q5.br';
+    fs.writeFileSync(path.join(cacheDir, existing), Buffer.from('existing'));
+
+    const bad = run(
+      ['--cache-dir', cacheDir, '--lazy-dll', 'does-not-exist.dll', '--args', '/data/FLEngine_x64.dll'],
+      'out-cache-fail',
+    );
+    expect(bad.status).not.toBe(0);
+    expect(fs.existsSync(path.join(cacheDir, existing))).toBe(true);
+  });
+});

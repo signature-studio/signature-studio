@@ -78,7 +78,8 @@ async function runEmitTask(task) {
   const brFile = path.join(outDir, 'br', prefix, fname);
   fs.mkdirSync(path.dirname(brFile), { recursive: true });
 
-  const cacheFile = cacheDir ? path.join(cacheDir, `${sha}-q${quality}.br`) : null;
+  const cacheName = cacheDir ? `${sha}-q${quality}.br` : null;
+  const cacheFile = cacheName ? path.join(cacheDir, cacheName) : null;
   let encSize;
   let cached = false;
   if (cacheFile && fs.existsSync(cacheFile)) {
@@ -116,7 +117,7 @@ async function runEmitTask(task) {
     compression: 'br',
     encodedSize: encSize,
   };
-  return { idx, ref, relBrPath, brSha, cached };
+  return { idx, ref, relBrPath, brSha, cached, cacheName };
 }
 
 if (!isMainThread) {
@@ -183,6 +184,23 @@ if (!isMainThread) {
     if (INCOMPRESSIBLE_EXTS.has(ext.toLowerCase())) return Math.min(quality, 1);
     if (isLazy) return lazyQualityOpt !== undefined ? lazyQualityOpt : Math.min(quality, 6);
     return quality;
+  }
+
+  function pruneCacheDir(cacheDir, activeFiles) {
+    if (!cacheDir || activeFiles.size === 0 || !fs.existsSync(cacheDir)) return 0;
+    let removed = 0;
+    for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const isCacheFile = entry.name.endsWith('.br') || /\.br\.\d+\.\d+\.part$/.test(entry.name);
+      if (!isCacheFile || activeFiles.has(entry.name)) continue;
+      try {
+        fs.rmSync(path.join(cacheDir, entry.name), { force: true });
+        removed++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return removed;
   }
 
   async function runPool(tasks, maxWorkers) {
@@ -426,9 +444,15 @@ if (!isMainThread) {
     }
     fs.writeFileSync(path.join(out, 'SHA256SUMS'), sums.join('\n') + '\n');
 
+    const activeCacheFiles = new Set();
+    for (const r of emitted) {
+      if (r.cacheName) activeCacheFiles.add(r.cacheName);
+    }
+    const pruned = pruneCacheDir(cacheDir, activeCacheFiles);
+
     const hits = emitted.filter((r) => r.cached).length;
     console.log(
-      `bundle ${name} ${version} -> ${out} (${emitted.length} files, ${hits} cache hits, ${Math.min(jobs, emitted.length)} workers)`,
+      `bundle ${name} ${version} -> ${out} (${emitted.length} files, ${hits} cache hits, ${Math.min(jobs, emitted.length)} workers${pruned > 0 ? `, ${pruned} stale pruned` : ''})`,
     );
     console.log(
       `  engine wasm  ${wasm.size} B  sha256 ${wasm.sha256}  stored as ${wasm.compression}${wasm.encodedSize ? ` (${wasm.encodedSize} B)` : ''}`,
