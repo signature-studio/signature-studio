@@ -23,6 +23,7 @@ import {
   EXTERNAL_EXTRA_GROUPS,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
+  MAX_DECOMPOSE_PER_ISSUE,
   MERGE_CONFLICT_MARKER,
   PRIMARY_BUILD_FAILURE_THRESHOLD,
   PRIMARY_REVIEW_FAILURE_THRESHOLD,
@@ -184,7 +185,6 @@ import {
 import {
   CLOSED_DEDUP_WINDOW,
   HIGH_TITLE_DUP_THRESHOLD,
-  MAX_DECOMPOSE_PER_ISSUE,
   MAX_GITHUB_ISSUE_BODY_CHARS,
   MAX_INSTRUCTIONS_CHARS,
   MAX_ISSUES_PER_DECOMPOSE,
@@ -193,6 +193,7 @@ import {
   MAX_SPLITS_PER_RUN,
   MAX_UNBLOCKS_PER_RUN,
   MIN_E2E_UNCOVERED_FEATURES,
+  MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS,
   PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
   PM_SPLIT_ABORTED_MARKER_PREFIX,
@@ -209,6 +210,7 @@ import {
   buildDecomposePrompt,
   buildPmPrompt,
   buildRetryPrompt,
+  canSplitInProgressTarget,
   charNgrams,
   checkBudget,
   clipInstructionsTail,
@@ -219,6 +221,7 @@ import {
   collectOpenPrs,
   collectTransitiveDependents,
   countPmDecomposedComments,
+  countSubstantiveAttemptFailures,
   detectBacklogAlerts,
   extractAbortedSplitTarget,
   extractPluginRunTargets,
@@ -226,10 +229,12 @@ import {
   extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
+  extractTitleSubjectTokens,
   extractWaveOrdinals,
   formatDecomposeComments,
   formatRecentMainCommits,
   hasActiveDecomposeRequest,
+  hasDistinctTitleSubjects,
   inferHotFiles,
   isDecomposeRequestComment,
   isSupersededSplitMonolith,
@@ -338,7 +343,7 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   ck(unb, { m: models.primary, f: 0, ss: 1, u: 1 });
   assert.deepEqual([inf1, cf1, ci1, unb].map((comments) => shouldGenerateHandoff({ comments })), [true, true, true, true]);
   const unbMany = [...unb, ...rep(PRIMARY_BUILD_FAILURE_THRESHOLD + 2, (i) => fl(P, 'agent', i))];
-  ck(unbMany); ck([...unbMany, bb(SENDBACK_MARKER)], { u: 0, ss: 0 });
+  ck(unbMany, { m: models.primary, rd: true }); ck([...unbMany, bb(SENDBACK_MARKER)], { u: 0, ss: 0 });
   assert.throws(() => routeTask({ issue: { title: 'F' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
   assert.throws(() => routeTask({ issue: { title: 'F' }, comments: f4, models: { primary: models.primary, slow: '' } }), /OPENCODE_MODEL_SLOW/);
 
@@ -3103,7 +3108,7 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
   const nowMs = Date.parse('2026-12-04T12:00:00Z');
   assert.deepEqual(
     [MAX_DECOMPOSE_PER_ISSUE, MAX_ISSUES_PER_DECOMPOSE, MAX_ISSUES_PER_RUN],
-    [1, 1, 20],
+    [3, 1, 20],
   );
 
   const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
@@ -3366,7 +3371,9 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
   assert.deepEqual([ipR.decomposed, ipL.filter((c) => c[0] === 'b'), ipL.filter((c) => c[0] === 's' && c[2] === 'F_STATUS')], [{ target: 1605, prereq: 1701 }, [['b', 1605, 91701]], [['s', 'PVTI_I_1701', 'F_STATUS', 'O_Ready']]]);
   assert.match(ipL.find((c) => c[0] === 'c')?.[2] ?? '', /keeping current In progress attempt running/);
 
-  // Live re-check skips cleanly if #1605 was already decomposed between pm-plan and pm-apply
+  // Live re-check skips cleanly if #1605 was already decomposed between pm-plan and pm-apply.
+  // Check precedence under MAX_DECOMPOSE_PER_ISSUE=3: with 1 prior marker (< 3), hasActiveDecomposeRequest
+  // rejects first ("no active decompose-request comment"); the 3/3 cap fixtures below cover the count guard.
   const alreadyDecompApply = applyPlan('signature-studio/signature-studio', validDecomp, {
     triggerEvent: 'issue_comment',
     triggerIssueNum: '1605',
@@ -3384,7 +3391,50 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
     },
   });
   assert.equal(alreadyDecompApply.applied.length, 0);
-  assert.match(alreadyDecompApply.skipped[0].reason, /already decomposed/);
+  assert.match(alreadyDecompApply.skipped[0].reason, /no active decompose-request comment/);
+
+  // Live re-check skips cleanly with "already decomposed (3/3)" even when an active decompose-request precedes the 3rd marker
+  const raceAtCapDecompApply = applyPlan('signature-studio/signature-studio', validDecomp, {
+    triggerEvent: 'issue_comment',
+    triggerIssueNum: '1605',
+    repoRoot: repo,
+    fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchProject: mockProject,
+    fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+    fetchIssueComments: () => [decomposedMarker, decomposedMarker, decomposeReq, decomposedMarker],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    createIssue: () => {
+      throw new Error('must not create prerequisite past MAX_DECOMPOSE_PER_ISSUE on race');
+    },
+  });
+  assert.equal(raceAtCapDecompApply.applied.length, 0);
+  assert.match(raceAtCapDecompApply.skipped[0].reason, /already decomposed \(3\/3\)/);
+
+  // Live re-check skips cleanly with "already decomposed (3/3)" once MAX_DECOMPOSE_PER_ISSUE is reached
+  const cappedDecompApply = applyPlan('signature-studio/signature-studio', validDecomp, {
+    triggerEvent: 'issue_comment',
+    triggerIssueNum: '1605',
+    repoRoot: repo,
+    fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchProject: mockProject,
+    fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+    fetchIssueComments: () => [
+      ...Array.from({ length: MAX_DECOMPOSE_PER_ISSUE }, () => decomposedMarker),
+      decomposeReq,
+    ],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    createIssue: () => {
+      throw new Error('must not create prerequisite past MAX_DECOMPOSE_PER_ISSUE');
+    },
+  });
+  assert.equal(cappedDecompApply.applied.length, 0);
+  assert.match(cappedDecompApply.skipped[0].reason, /already decomposed \(3\/3\)/);
 });
 
 test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circuit-breaker halts), parallel prompt, and create-mode path check', () => {
@@ -7653,7 +7703,7 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.equal(repComments.length, 1);
   assert.match(repComments[0].body, /^<!-- harness-v2:pm-replenished issue=#1710 -->/);
   assert.equal(repComments[0].body.includes('pm-decomposed'), false);
-  // Once replenished, MAX_DECOMPOSE_PER_ISSUE blocks a second decompose/replenish on the same trigger Issue
+  // Once replenished, hasActiveDecomposeRequest suppresses a second decompose/replenish on the same trigger Issue (within MAX_DECOMPOSE_PER_ISSUE=3)
   const alreadyReplenishedTarget = { ...subTarget, comments: [substantiveBreaker, { user: workerUser, body: repComments[0].body }] };
   assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: alreadyReplenishedTarget, nowMs }).allow, false);
   assert.equal(applyPlan('signature-studio/signature-studio', validRep, { ...baseDeps, fetchOpenIssues: () => nonStarvedBoard, createIssue: () => { throw new Error('no create'); } }).applied.length, 0);
@@ -10109,7 +10159,7 @@ test('Wave 17: formatAttemptFailureExcerpt, extractFailedSummaries & formatDecom
   assert.match(decompHistory, /insufficient-substance/);
 });
 
-test('Wave 17: analyzeAttemptHistory re-triggers requestDecompose every 3 substantive post-slow failures when !pmDecomposedSeen and stays locked false once pmDecomposedSeen', () => {
+test('Wave 17: analyzeAttemptHistory re-triggers requestDecompose every 3 substantive post-slow failures when pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE && !pmDecomposedSinceUnblock', () => {
   assert.equal(DECOMPOSE_RETRIGGER_INTERVAL, 3);
   const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body });
   const bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
@@ -10122,7 +10172,7 @@ test('Wave 17: analyzeAttemptHistory re-triggers requestDecompose every 3 substa
   assert.equal(h0.requestDecompose, true);
   assert.equal(h0.substantiveFailuresSinceDecomposeRequest, 0);
 
-  // After 1st decompose-request (pm-triage returned noop, so pmDecomposedSeen === false):
+  // After 1st decompose-request (pm-triage returned noop, so pmDecomposedSinceUnblock === false):
   // 0, 1, 2 substantive failures (plus infra / open-pr / merge-conflict noise) -> false
   const withReq1 = [...afterSlowFail, wb(`${DECOMPOSE_REQUEST_MARKER} run-1`)];
   assert.equal(analyzeAttemptHistory(withReq1).requestDecompose, false);
@@ -10154,14 +10204,15 @@ test('Wave 17: analyzeAttemptHistory re-triggers requestDecompose every 3 substa
   assert.equal(analyzeAttemptHistory([...withReq2, fl('primary', 'judge', 'q1'), fl('primary', 'judge', 'q2')]).requestDecompose, false);
   assert.equal(analyzeAttemptHistory([...withReq2, fl('primary', 'judge', 'q1'), fl('primary', 'judge', 'q2'), fl('primary', 'judge', 'q3')]).requestDecompose, true);
 
-  // Once pm-decomposed lands -> requestDecompose stays permanently false regardless of failure count
+  // Once pm-decomposed lands (pmDecomposedCount=1, pmDecomposedSinceUnblock=true) -> suppressed while blocked regardless of failure count
   const withPmDecomp = [
     ...withReq2,
     wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1710 --> split`),
     ...Array.from({ length: 6 }, (_, i) => fl('primary', 'judge', `after-pm-${i}`)),
   ];
   const hPm = analyzeAttemptHistory(withPmDecomp);
-  assert.equal(hPm.pmDecomposedSeen, true);
+  assert.equal(hPm.pmDecomposedCount, 1);
+  assert.equal(hPm.pmDecomposedSinceUnblock, true);
   assert.equal(hPm.requestDecompose, false);
 });
 
@@ -15319,4 +15370,695 @@ test('Wave 31: 8-attempt Actions retry backoff (2/4/8/15/30/45/60s), select-targ
     assert.match(p, /worker-forbidden/, `${name} must warn against worker-forbidden paths`);
     assert.match(p, /restore-engine-worker|\.github\/\{?workflows/, `${name} must mention .github/{workflows,actions}`);
   }
+});
+
+test('Wave 32 (1): pm-triage unblocks splitting stalled NO_PR In progress monoliths while protecting brand-new attempts, open PRs, and split children', () => {
+  assert.equal(MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS, 3);
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+  const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+  const humanUser = { type: 'User', login: 'pycabbage' };
+  const failCmt = (stage = 'agent', tier = 'primary', n = 1) => ({
+    user: workerUser,
+    body: `${ATTEMPT_MARKER}:failed tier=${tier} stage=${stage} --> fail ${n}`,
+  });
+  const infraCmt = { user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=infra --> transient` };
+  const spoofFailCmt = { user: humanUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> spoof` };
+  const sendbackCmt = { user: bridgeUser, body: `${SENDBACK_MARKER} operator sendback` };
+  const unblockCmt = { user: bridgeUser, body: `${UNBLOCKED_RETRY_MARKER} prereq merged` };
+  const spoofSendbackCmt = { user: humanUser, body: `${SENDBACK_MARKER} spoofed` };
+
+  assert.equal(
+    countSubstantiveAttemptFailures([failCmt('agent', 'primary', 1), failCmt('judge', 'slow', 2), infraCmt, spoofFailCmt]),
+    2,
+  );
+  // Bridge SENDBACK_MARKER and UNBLOCKED_RETRY_MARKER reset failure count; spoofed human sendback does not
+  assert.equal(
+    countSubstantiveAttemptFailures([failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), sendbackCmt]),
+    0,
+  );
+  assert.equal(
+    countSubstantiveAttemptFailures([failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), unblockCmt, failCmt('agent', 'primary', 4)]),
+    1,
+  );
+  assert.equal(
+    countSubstantiveAttemptFailures([failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), spoofSendbackCmt]),
+    3,
+  );
+
+  const monolithIssue = {
+    number: 1642,
+    node_id: 'I_1642',
+    title: '内蔵インストゥルメント第 2 段 B1 残り 4 件（GMS・BassDrum・Hardcore・Gross Beat）',
+    body: '## 対象\n- `lift/crates/ss-build/src/plugins.rs`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+    state: 'open',
+    pull_request: false,
+    user: humanUser,
+    type: { name: 'Task' },
+    trustedAuthor: true,
+    issueType: 'Task',
+    commentsCount: 0,
+    openBlockers: [],
+    openBlocking: [],
+    blockedTruncated: false,
+    blockingTruncated: false,
+  };
+  const singleTaskIssue = {
+    ...monolithIssue,
+    number: 1699,
+    node_id: 'I_1699',
+    title: '音声バッファの境界チェックを修正する',
+    body: '## 対象\n- `app/package.json`\n```accept\nnpm test --prefix app\n```',
+  };
+
+  // Pure helper invariants for In progress targets (strictly >= 3 substantive failures; attempt 1-2 NEVER split)
+  const inProgressCmt = { user: workerUser, body: `${STATUS_IN_PROGRESS_MARKER} Started attempt` };
+  assert.equal(canSplitInProgressTarget(monolithIssue, [], []).ok, false, 'brand-new attempt 1 monolith must NOT split mid-flight');
+  assert.equal(canSplitInProgressTarget(monolithIssue, [infraCmt, infraCmt, infraCmt], []).ok, false, 'infra-only failures must NOT count as stalled');
+  assert.equal(canSplitInProgressTarget(monolithIssue, [failCmt('agent', 'primary', 1)], []).ok, false, 'MULTI_PLUGIN_BATCH with only 1 failure must NOT split mid-flight');
+  assert.equal(canSplitInProgressTarget(monolithIssue, [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2)], []).ok, false, 'MULTI_PLUGIN_BATCH with only 2 failures must NOT split mid-flight');
+  assert.equal(canSplitInProgressTarget(singleTaskIssue, [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2)], []).ok, false, 'non-monolith with only 2 failures must NOT split');
+  assert.equal(canSplitInProgressTarget({ ...singleTaskIssue, commentsCount: 20 }, [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2)], []).ok, false, 'high comment count with <3 substantive failures must NOT split');
+  assert.equal(
+    canSplitInProgressTarget(
+      monolithIssue,
+      [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), inProgressCmt],
+      [],
+    ).ok,
+    true,
+    'continuously-retrying monolith with >=3 substantive failures and 0 open PRs may split even while a retry is active (orphan PRs blocked by open-pr state=="open" guard)',
+  );
+  assert.equal(canSplitInProgressTarget(singleTaskIssue, [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'primary', 3)], []).ok, true, 'non-monolith with >=3 substantive failures may split');
+  assert.equal(
+    canSplitInProgressTarget(
+      monolithIssue,
+      [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), sendbackCmt, inProgressCmt],
+      [],
+    ).ok,
+    false,
+    'human sendback after 3 pre-sendback failures MUST reset counter and refuse split',
+  );
+  assert.equal(
+    canSplitInProgressTarget(
+      monolithIssue,
+      [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3), unblockCmt, failCmt('agent', 'primary', 4), failCmt('judge', 'primary', 5)],
+      [],
+    ).ok,
+    false,
+    'unblocked-retry after 3 prior failures with only 2 fresh failures MUST refuse split',
+  );
+  assert.equal(canSplitInProgressTarget(monolithIssue, [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'primary', 3)], [{ number: 1888 }]).ok, false, 'any open PR must fail-closed even with >=3 failures');
+  assert.equal(
+    canSplitInProgressTarget(
+      { ...monolithIssue, body: `${monolithIssue.body}\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1600 -->` },
+      Array.from({ length: 10 }, (_, i) => failCmt('agent', 'primary', i)),
+      [],
+    ).ok,
+    false,
+    'split child must NEVER split while In progress',
+  );
+
+  // collectOpenIssues telemetry & Backlog Health Audit surface recent_failed and HIGH_CHURN
+  const mappedPages = collectOpenIssues('signature-studio/signature-studio', {
+    fetchOpenIssuePages: () => [
+      {
+        data: {
+          repository: {
+            issues: {
+              nodes: [
+                {
+                  number: 1642,
+                  title: monolithIssue.title,
+                  body: monolithIssue.body,
+                  createdAt: '2026-12-05T00:00:00Z',
+                  author: { login: 'pycabbage', __typename: 'User' },
+                  issueType: { name: 'Task' },
+                  comments: {
+                    totalCount: 3,
+                    nodes: [
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'primary', 1).body },
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('judge', 'primary', 2).body },
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'slow', 3).body },
+                    ],
+                  },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+              ],
+            },
+          },
+        },
+      },
+    ],
+    fetchIssueComments: () => {
+      throw new Error('must not paginate REST comments when totalCount <= windowed nodes');
+    },
+  });
+  assert.equal(mappedPages[0].attemptFailedCount, 3);
+  assert.deepEqual(detectBacklogAlerts(mappedPages[0], []), ['MULTI_PLUGIN_BATCH', 'HIGH_CHURN']);
+  assert.deepEqual(detectBacklogAlerts(mappedPages[0], [1888]), ['MULTI_PLUGIN_BATCH']);
+  const promptWithFailed = buildPmPrompt({ snapshot: { openIssues: mappedPages, closedIssues: [], openPrs: [] } });
+  assert.match(promptWithFailed, /recent_failed=3/);
+  assert.match(promptWithFailed, /stalled `NO_PR` non-split-child `In progress` monoliths/);
+
+  // >20-comment thread where 4 substantive failures predate the GraphQL last:20 window MUST paginate
+  // full comments via fetchIssueComments so attemptFailedCount / [recent_failed=N] never undercount,
+  // while a >20-comment thread with a bridge SENDBACK inside the last:20 window skips REST pagination cleanly.
+  const paginatedCalls = [];
+  const longHistoryFullComments = [
+    failCmt('agent', 'primary', 1),
+    failCmt('judge', 'primary', 2),
+    sendbackCmt,
+    failCmt('agent', 'primary', 3),
+    failCmt('judge', 'primary', 4),
+    failCmt('agent', 'slow', 5),
+    failCmt('diff-review', 'primary', 6),
+    ...Array.from({ length: 20 }, (_, i) => ({ user: workerUser, body: `${STATUS_IN_PROGRESS_MARKER} run ${i + 1}` })),
+  ];
+  const longOpen = collectOpenIssues('signature-studio/signature-studio', {
+    fetchOpenIssuePages: () => [
+      {
+        data: {
+          repository: {
+            issues: {
+              nodes: [
+                {
+                  number: 1643,
+                  title: monolithIssue.title,
+                  body: monolithIssue.body,
+                  createdAt: '2026-12-05T00:00:00Z',
+                  author: { login: 'pycabbage', __typename: 'User' },
+                  issueType: { name: 'Task' },
+                  comments: {
+                    totalCount: longHistoryFullComments.length,
+                    nodes: Array.from({ length: 20 }, (_, i) => ({
+                      author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' },
+                      body: `${STATUS_IN_PROGRESS_MARKER} run ${i + 1}`,
+                    })),
+                  },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+                {
+                  number: 1644,
+                  title: monolithIssue.title,
+                  body: monolithIssue.body,
+                  createdAt: '2026-12-05T00:00:00Z',
+                  author: { login: 'pycabbage', __typename: 'User' },
+                  issueType: { name: 'Task' },
+                  comments: {
+                    totalCount: 30,
+                    nodes: [
+                      { author: { login: 'oc-bridge-for-signature-studio', __typename: 'Bot' }, body: sendbackCmt.body },
+                      { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'primary', 9).body },
+                    ],
+                  },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+              ],
+            },
+          },
+        },
+      },
+    ],
+    fetchIssueComments: (_r, n) => {
+      paginatedCalls.push(n);
+      assert.equal(n, 1643);
+      return longHistoryFullComments;
+    },
+  });
+  assert.deepEqual(paginatedCalls, [1643], 'must paginate only >20-comment issue without window reset');
+  assert.equal(longOpen[0].attemptFailedCount, 4, 'must recover exact post-sendback failure count predating last:20 window');
+  assert.equal(longOpen[1].attemptFailedCount, 1, 'must preserve post-sendback count inside window without extra REST fetch');
+  assert.match(buildPmPrompt({ snapshot: { openIssues: longOpen, closedIssues: [], openPrs: [] } }), /recent_failed=4/);
+
+  // applyPlan end-to-end: stalled NO_PR In progress monolith splits cleanly; open PR or split child or brand-new attempt 1 refuses; late PR aborts & compensates
+  const mockProject = () => ({
+    id: 'PVT_3',
+    fields: {
+      nodes: [
+        { id: 'F_STATUS', name: 'Status', options: ['Backlog', 'Ready', 'In progress', 'In review', 'Done'].map((n) => ({ id: `O_${n}`, name: n })) },
+        { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+      ],
+    },
+  });
+  const splitPlan = {
+    action: 'apply',
+    reason: 'Split stalled NO_PR In progress multi-plugin monolith #1642',
+    unblocks: [],
+    issues: [],
+    splits: [
+      {
+        target_issue: 1642,
+        rationale: 'Issue #1642 has 130+ failed attempts with zero open PRs and bundles multiple plugins.',
+        drop_target_blockers: [],
+        replacements: [
+          {
+            title: '内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける',
+            size: 'M',
+            blocked_by: [],
+            blocked_by_local: [],
+            body: '## 対象\n- `lift/crates/ss-build/src/plugins.rs`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- gms\n```\n\n<!-- harness-v2:pm-split-from #1642 -->\n\n<!-- harness-v2:pm-triage -->',
+          },
+          {
+            title: '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける',
+            size: 'M',
+            blocked_by: [],
+            blocked_by_local: [],
+            body: '## 対象\n- `lift/crates/ss-build/src/plugins.rs`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- bassdrum\n```\n\n<!-- harness-v2:pm-split-from #1642 -->\n\n<!-- harness-v2:pm-triage -->',
+          },
+        ],
+      },
+    ],
+  };
+
+  let nextNum = 2100;
+  const closedCalls = [];
+  const stalledComments = [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2), failCmt('agent', 'slow', 3)];
+  const okSplit = applyPlan('signature-studio/signature-studio', splitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProject,
+    fetchOpenIssues: () => [monolithIssue],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchIssue: () => ({ ...monolithIssue, comments: 150 }),
+    fetchIssueComments: () => stalledComments,
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'In progress',
+    createIssue: (_r, p) => { const n = ++nextNum; return { number: n, id: 90000 + n, node_id: `I_${n}`, ...p }; },
+    attachBlocker: () => {},
+    postIssueComment: () => {},
+    closeIssue: (_r, n, payload) => closedCalls.push({ n, payload }),
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: () => {},
+  });
+  assert.equal(okSplit.splits.length, 1, 'stalled NO_PR In progress monolith must split cleanly');
+  assert.equal(okSplit.splits[0].created.length, 2);
+  assert.equal(closedCalls.length, 1);
+  assert.equal(closedCalls[0].n, 1642);
+  assert.equal(closedCalls[0].payload.state_reason, 'not_planned');
+
+  // Split child while In progress MUST be rejected even with 10 failures
+  const childReject = applyPlan('signature-studio/signature-studio', splitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProject,
+    fetchOpenIssues: () => [monolithIssue],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchIssue: () => ({ ...monolithIssue, body: `${monolithIssue.body}\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1600 -->`, comments: 30 }),
+    fetchIssueComments: () => stalledComments,
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'In progress',
+    createIssue: () => { throw new Error('must not create replacements for In progress split child'); },
+    closeIssue: () => { throw new Error('must not close In progress split child'); },
+  });
+  assert.equal(childReject.splits.length, 0);
+  assert.match(childReject.skipped?.[0]?.reason ?? '', /split child/);
+
+  // Attempt 1-2 In progress monolith MUST be rejected even when MULTI_PLUGIN_BATCH + high comment count
+  const earlyAttemptReject = applyPlan('signature-studio/signature-studio', splitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProject,
+    fetchOpenIssues: () => [monolithIssue],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchIssue: () => ({ ...monolithIssue, comments: 25 }),
+    fetchIssueComments: () => [failCmt('agent', 'primary', 1), failCmt('judge', 'primary', 2)],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'In progress',
+    createIssue: () => { throw new Error('must not create replacements for attempt 2 In progress target'); },
+    closeIssue: () => { throw new Error('must not close attempt 2 In progress target'); },
+  });
+  assert.equal(earlyAttemptReject.splits.length, 0);
+  assert.match(earlyAttemptReject.skipped?.[0]?.reason ?? '', /failedAttempts=2\/3/);
+
+  // Operator sendback after 3+ pre-sendback failures MUST refuse splitting the fresh In progress attempt
+  const sendbackReject = applyPlan('signature-studio/signature-studio', splitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProject,
+    fetchOpenIssues: () => [monolithIssue],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchIssue: () => ({ ...monolithIssue, comments: 40 }),
+    fetchIssueComments: () => [...stalledComments, sendbackCmt, inProgressCmt],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'In progress',
+    createIssue: () => { throw new Error('must not split operator-sent-back In progress attempt'); },
+    closeIssue: () => { throw new Error('must not close operator-sent-back In progress attempt'); },
+  });
+  assert.equal(sendbackReject.splits.length, 0);
+  assert.match(sendbackReject.skipped?.[0]?.reason ?? '', /failedAttempts=0\/3/);
+
+  // mapOpenIssueNode also resets attemptFailedCount on bridge SENDBACK_MARKER so collect-open does not leak stale churn
+  const resetMapped = mapOpenIssueNode({
+    number: 1642,
+    title: monolithIssue.title,
+    body: monolithIssue.body,
+    createdAt: '2026-12-05T00:00:00Z',
+    author: { login: 'pycabbage', __typename: 'User' },
+    issueType: { name: 'Task' },
+    comments: {
+      totalCount: 10,
+      nodes: [
+        { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'primary', 1).body },
+        { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('judge', 'primary', 2).body },
+        { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: failCmt('agent', 'slow', 3).body },
+        { author: { login: 'oc-bridge-for-signature-studio', __typename: 'Bot' }, body: sendbackCmt.body },
+      ],
+    },
+    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+    blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+  });
+  assert.equal(resetMapped.attemptFailedCount, 0);
+
+  // Late PR race on stalled In progress target MUST abort & compensate (pm-split-aborted) leaving target open
+  let createdDuringRace = 0;
+  const raceClosed = [];
+  const lateRace = applyPlan('signature-studio/signature-studio', splitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProject,
+    fetchOpenIssues: () => [monolithIssue],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => (createdDuringRace > 0 ? [{ number: 1999, title: 'Late WIP', body: '', headRefName: 'agent/issue-1642' }] : []),
+    fetchIssue: () => ({ ...monolithIssue, comments: 150 }),
+    fetchIssueComments: () => stalledComments,
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'In progress',
+    createIssue: (_r, p) => { createdDuringRace++; const n = 2200 + createdDuringRace; return { number: n, id: 90000 + n, node_id: `I_${n}`, ...p }; },
+    attachBlocker: () => {},
+    postIssueComment: () => {},
+    closeIssue: (_r, n, payload) => raceClosed.push({ n, payload }),
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: () => {},
+  });
+  assert.equal(lateRace.splits.length, 0);
+  assert.deepEqual(raceClosed.map((c) => c.n), [2201, 2202], 'must compensate replacements and leave #1642 open');
+  assert.ok(raceClosed.every((c) => extractAbortedSplitTarget({ stateReason: 'NOT_PLANNED', trustedAuthor: true, body: c.payload.body }) === 1642));
+});
+
+test('Wave 32 (2): Japanese template title dedupe separates disjoint/brand-prefixed entities (GMS vs BassDrum, Hardcore vs Gross Beat, Pro-Q 4 vs Pro-L 2) while rejecting true duplicates', () => {
+  const sharedPathBody = (tag) =>
+    `## 対象\n- \`lift/crates/ss-build/src/plugins.rs\`\n\`\`\`accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- ${tag}\n\`\`\``;
+  const identicalBody =
+    '## 対象\n- `lift/crates/ss-build/src/plugins.rs`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
+
+  // Distinctive entity extraction checks (including word-order + split equivalence)
+  assert.deepEqual([...extractTitleSubjectTokens('内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける')], ['gms']);
+  assert.deepEqual([...extractTitleSubjectTokens('内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける')], ['bass', 'drum']);
+  assert.deepEqual([...extractTitleSubjectTokens('内蔵エフェクト Hardcore を、1 プラグイン 1 wasm で起動後に届ける')], ['hardcore']);
+  assert.deepEqual([...extractTitleSubjectTokens('内蔵エフェクト Gross Beat を、1 プラグイン 1 wasm で起動後に届ける')], ['gross', 'beat']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン Pro-Q 4 を単体で統合する')], ['pro-q:4']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン Pro-L 2 を単体で統合する')], ['pro-l:2']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン Serum 2 を単体で統合する')], ['serum:2']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン Serum 2.0 を単体で統合する')], ['serum:2']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン Serum 2.0.0 を単体で統合する')], ['serum:2']);
+  assert.deepEqual([...extractTitleSubjectTokens('Vital 2 秒のバッファ異常を修正する')], ['vital']);
+  assert.deepEqual([...extractTitleSubjectTokens('Serum 2% の出力誤差を修正する')], ['serum']);
+  assert.equal(hasDistinctTitleSubjects('内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける', '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける'), true);
+  assert.equal(hasDistinctTitleSubjects('外部プラグイン Serum 2 を単体で統合する', '外部プラグイン Serum 2.0 を単体で統合する'), false);
+  assert.equal(hasDistinctTitleSubjects('外部プラグイン Serum 2 を単体で統合する', '外部プラグイン Serum 2.1 を単体で統合する'), false);
+  assert.equal(hasDistinctTitleSubjects('内蔵インストゥルメント BassDrum を単体実装する', '内蔵インストゥルメント Bass Drum を単体実装する'), false);
+  assert.equal(hasDistinctTitleSubjects('Soundgoodizer fx を修正する', 'fx Sound Goodizer を修正する'), false);
+  assert.equal(hasDistinctTitleSubjects('Soundgoodizer beta を修正する', 'beta Sound Goodizer を修正する'), false);
+
+  // Non-duplicates (title-only OR shared-path with distinct per-entity accept MUST return isDuplicate === false)
+  const nonDuplicates = [
+    [
+      '内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '内蔵エフェクト Hardcore を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵エフェクト Gross Beat を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '外部プラグイン Pro-Q 4 を単体で統合する',
+      '外部プラグイン Pro-L 2 を単体で統合する',
+    ],
+    [
+      '外部プラグイン FabFilter Pro-Q 4 を、1 プラグイン 1 wasm で起動後に届ける',
+      '外部プラグイン FabFilter Pro-L 2 を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '外部プラグイン FabFilter Pro-Q 3 を単体で統合する',
+      '外部プラグイン FabFilter Pro-Q 4 を単体で統合する',
+    ],
+    [
+      '内蔵エフェクト Fruity Reverb 2 を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵エフェクト Fruity Delay 3 を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '内蔵エフェクト Fruity Parametric EQ を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵エフェクト Fruity Parametric EQ 2 を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '内蔵インストゥルメント 3x Osc を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵インストゥルメント Sytrus を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      'lift/plugins/gms/plugin.tsv を追加して起動確認する',
+      'lift/plugins/bassdrum/plugin.tsv を追加して起動確認する',
+    ],
+  ];
+  for (let i = 0; i < nonDuplicates.length; i++) {
+    const [titleA, titleB] = nonDuplicates[i];
+    assert.equal(issueSimilarity(titleA, titleB).isDuplicate, false, `title-only non-duplicate failed: "${titleA}" vs "${titleB}"`);
+    assert.equal(
+      issueSimilarity(
+        { title: titleA, body: sharedPathBody(`entity_a_${i}`) },
+        { title: titleB, body: sharedPathBody(`entity_b_${i}`) },
+      ).isDuplicate,
+      false,
+      `distinct-accept shared-path non-duplicate failed: "${titleA}" vs "${titleB}"`,
+    );
+  }
+
+  // Identical accept AND identical referenced path MUST NOT bypass compositeScore even with distinct entity names;
+  // near-identical bodies with distinct accept or distinct paths DO stay exempt for Japanese plugin templates.
+  const nearIdenticalBodyA = `${'## 背景\n- 1 プラグイン 1 wasm で起動後に届ける共通テンプレート手順。\n'.repeat(4)}- \`lift/crates/ss-build/src/plugins.rs\`\n\`\`\`accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- gms\n\`\`\``;
+  const nearIdenticalBodyB = `${'## 背景\n- 1 プラグイン 1 wasm で起動後に届ける共通テンプレート手順。\n'.repeat(4)}- \`lift/crates/ss-build/src/plugins.rs\`\n\`\`\`accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- bassdrum\n\`\`\``;
+  assert.equal(
+    issueSimilarity(
+      { title: '内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける', body: nearIdenticalBodyA },
+      { title: '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける', body: nearIdenticalBodyB },
+    ).isDuplicate,
+    false,
+    'near-identical boilerplate body with distinct accept and distinct entity names must stay exempt',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: '内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける', body: identicalBody },
+      { title: '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける', body: identicalBody },
+    ).isDuplicate,
+    true,
+    'identical accept + identical path must still be evaluated by compositeScore',
+  );
+
+  // Dotted version normalization & version-only stem differences: Serum 2 vs Serum 2.0 / 2.1 / Serum MUST still flag as duplicate even with different accept commands
+  assert.equal(
+    issueSimilarity(
+      { title: '外部プラグイン Serum 2 を単体で統合する', body: sharedPathBody('serum_2') },
+      { title: '外部プラグイン Serum 2.0 を単体で統合する', body: sharedPathBody('serum_20') },
+    ).isDuplicate,
+    true,
+    'Serum 2 vs Serum 2.0 must normalize to the same token and remain a duplicate even with different accept commands',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: '外部プラグイン Serum 2 を単体で統合する', body: sharedPathBody('serum_2') },
+      { title: '外部プラグイン Serum 2.1 を単体で統合する', body: sharedPathBody('serum_21') },
+    ).isDuplicate,
+    true,
+    'Serum 2 vs Serum 2.1 (same major version) must remain a duplicate even with different accept commands',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: '外部プラグイン Serum 2 を単体で統合する', body: sharedPathBody('serum_2') },
+      { title: '外部プラグイン Serum を単体で統合する', body: sharedPathBody('serum_base') },
+    ).isDuplicate,
+    true,
+    'non-Fruity unversioned vs versioned same-stem pair must not bypass compositeScore',
+  );
+  // Colon after version must still fold version so "Fruity Reverb 2: ..." vs "Fruity Reverb 2 ..." stays a duplicate even with different accept
+  assert.deepEqual([...extractTitleSubjectTokens('Fruity Reverb 2: CPU 修正')], ['fruity', 'reverb:2', 'cpu']);
+  assert.equal(
+    issueSimilarity(
+      { title: 'Fruity Reverb 2: CPU 負荷のスパイクを修正する', body: sharedPathBody('reverb_a') },
+      { title: 'Fruity Reverb 2 CPU 負荷のスパイクを修正する', body: sharedPathBody('reverb_b') },
+    ).isDuplicate,
+    true,
+    'Fruity Reverb 2: ... vs Fruity Reverb 2 ... must remain a duplicate even with different accept commands',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: 'Pro-Q 3: crash fix on preset load', body: sharedPathBody('proq_a') },
+      { title: 'Pro-Q 3 crash fix on preset load', body: sharedPathBody('proq_b') },
+    ).isDuplicate,
+    true,
+    'Pro-Q 3: ... vs Pro-Q 3 ... must remain a duplicate even with different accept commands',
+  );
+
+  // True duplicates (MUST stay strictly rejected, including word-order + spacing variants)
+  const trueDuplicates = [
+    [
+      '内蔵インストゥルメント GMS を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵インストゥルメント GMS を 1 プラグイン 1 wasm で起動後に届ける（単体）',
+    ],
+    [
+      '内蔵インストゥルメント BassDrum を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵インストゥルメント Bass Drum を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '内蔵エフェクト Soundgoodizer を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵エフェクト Sound Goodizer を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '内蔵エフェクト Soundgoodizer beta を、1 プラグイン 1 wasm で起動後に届ける',
+      '内蔵エフェクト beta Sound Goodizer を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+    [
+      '外部プラグイン FabFilter Pro-Q 4 を単体で統合する',
+      '外部プラグイン FabFilter Pro-Q 4 を単体で統合して検証する',
+    ],
+    [
+      'トップバーでコンテキストメニューを表示する',
+      'トップバーのコンテキストメニューを表示する',
+    ],
+    [
+      'Implement WebMIDI clock sync support for external synths',
+      'Add WebMIDI clock sync support for external synths',
+    ],
+    [
+      '内蔵インストゥルメント FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける（本体のみ）',
+      '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+    ],
+  ];
+  for (const [titleA, titleB] of trueDuplicates) {
+    assert.equal(issueSimilarity(titleA, titleB).isDuplicate, true, `true duplicate missed: "${titleA}" vs "${titleB}"`);
+  }
+});
+
+test('Wave 32 (3): multi-stage decomposition unlocks after unblocked-retry up to MAX_DECOMPOSE_PER_ISSUE=3 while strictly preserving L-113 single-shot OPENCODE_MODEL_SLOW', () => {
+  assert.equal(MAX_DECOMPOSE_PER_ISSUE, 3);
+  const models = { primary: 'console-test/primary-fast', slow: 'console-test/slow-deep' };
+  const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body });
+  const bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
+  const fl = (tier, stage, n = '') => wb(`${ATTEMPT_MARKER}:failed tier=${tier} stage=${stage} --> ${n}`);
+  const f4 = Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => fl('primary', 'judge', i + 1));
+
+  // Stage 1: slow fails -> requestDecompose=true -> pm-decomposed #1 suppresses while blocked
+  const stage1Decomposed = [
+    ...f4,
+    fl('slow', 'judge', 's1'),
+    wb(`${DECOMPOSE_REQUEST_MARKER} r1`),
+    wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1801 --> prereq 1`),
+  ];
+  const hBlocked1 = analyzeAttemptHistory([...stage1Decomposed, fl('primary', 'agent', 'b1'), fl('primary', 'judge', 'b2'), fl('primary', 'judge', 'b3')]);
+  assert.equal(hBlocked1.pmDecomposedCount, 1);
+  assert.equal(hBlocked1.pmDecomposedSinceUnblock, true);
+  assert.equal(hBlocked1.requestDecompose, false, 'must suppress further decompose while blocked by prereq #1');
+
+  // Human sendback MUST NOT reset pmDecomposedSinceUnblock (only UNBLOCKED_RETRY_MARKER resets it per L-126)
+  const afterSendbackWhileBlocked = [...stage1Decomposed, bb(SENDBACK_MARKER)];
+  const hSendbackBlocked = analyzeAttemptHistory(afterSendbackWhileBlocked);
+  assert.equal(hSendbackBlocked.pmDecomposedCount, 1);
+  assert.equal(hSendbackBlocked.pmDecomposedSinceUnblock, true, 'SENDBACK_MARKER must NOT reset pmDecomposedSinceUnblock');
+  assert.equal(hSendbackBlocked.requestDecompose, false);
+
+  // Stage 2: unblocked-retry resets pmDecomposedSinceUnblock=false while preserving single-shot SLOW (L-113)
+  const afterUnblock1 = [...stage1Decomposed, bb(UNBLOCKED_RETRY_MARKER)];
+  const hUnblock1 = analyzeAttemptHistory(afterUnblock1);
+  assert.equal(hUnblock1.pmDecomposedCount, 1);
+  assert.equal(hUnblock1.pmDecomposedSinceUnblock, false);
+  assert.equal(hUnblock1.requestDecompose, false, '0 failures after unblock should run worker before requesting decompose');
+  assert.equal(routeTask({ issue: { title: 'T', labels: [] }, comments: afterUnblock1, models }).tier, 'primary');
+
+  // Infra failure after unblock does NOT trigger decompose
+  assert.equal(analyzeAttemptHistory([...afterUnblock1, fl('primary', 'infra', 'i1')]).requestDecompose, false);
+
+  // 1st substantive failure after unblock triggers stage-2 decompose-request AND NEVER grants a 2nd SLOW run (L-113)
+  const afterUnblock1Fail1 = [...afterUnblock1, fl('primary', 'agent', 'u1-f1')];
+  const routeStage2 = routeTask({ issue: { title: 'T', labels: [] }, comments: afterUnblock1Fail1, models });
+  assert.equal(routeStage2.tier, 'primary');
+  assert.equal(routeStage2.requestDecompose, true);
+  assert.equal(routeStage2.pmDecomposedCount, 1);
+  assert.equal(routeStage2.pmDecomposedSinceUnblock, false);
+
+  // Even 6 failures after unblock MUST stay on OPENCODE_MODEL (L-113 single-shot OPENCODE_MODEL_SLOW preserved!)
+  const sixPostUnblockFails = [...afterUnblock1, ...Array.from({ length: 6 }, (_, i) => fl('primary', 'judge', `u1-six-${i}`))];
+  const routeStillPrimary = routeTask({ issue: { title: 'T', labels: [] }, comments: sixPostUnblockFails, models });
+  assert.equal(routeStillPrimary.tier, 'primary', 'L-113: unblocked-retry must NEVER grant a 2nd automatic OPENCODE_MODEL_SLOW');
+
+  // If stage-2 decompose-request returned noop, re-triggers every DECOMPOSE_RETRIGGER_INTERVAL=3 failures
+  const stage2Noop = [...afterUnblock1Fail1, wb(`${DECOMPOSE_REQUEST_MARKER} r2`)];
+  assert.equal(analyzeAttemptHistory([...stage2Noop, fl('primary', 'judge', 'n1'), fl('primary', 'judge', 'n2')]).requestDecompose, false);
+  assert.equal(analyzeAttemptHistory([...stage2Noop, fl('primary', 'judge', 'n1'), fl('primary', 'judge', 'n2'), fl('primary', 'judge', 'n3')]).requestDecompose, true);
+
+  // Stage 2 decomposed -> suppressed while blocked; Stage 3 unlocked on 2nd unblocked-retry; Cap 3 stops cleanly!
+  const stage2Decomposed = [...stage2Noop, wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1802 --> prereq 2`)];
+  assert.equal(analyzeAttemptHistory([...stage2Decomposed, fl('primary', 'judge', 'b2-1')]).requestDecompose, false);
+
+  const stage3Fail = [...stage2Decomposed, bb(UNBLOCKED_RETRY_MARKER), fl('primary', 'agent', 'u2-f1')];
+  const hStage3 = analyzeAttemptHistory(stage3Fail);
+  assert.equal(hStage3.pmDecomposedCount, 2);
+  assert.equal(hStage3.pmDecomposedSinceUnblock, false);
+  assert.equal(hStage3.requestDecompose, true);
+
+  const stage3Decomposed = [
+    ...stage3Fail,
+    wb(`${DECOMPOSE_REQUEST_MARKER} r3`),
+    wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1803 --> prereq 3`),
+    bb(UNBLOCKED_RETRY_MARKER),
+    ...Array.from({ length: 6 }, (_, i) => fl('primary', 'judge', `u3-f${i}`)),
+  ];
+  const hAtCap = analyzeAttemptHistory(stage3Decomposed);
+  assert.equal(hAtCap.pmDecomposedCount, 3);
+  assert.equal(hAtCap.pmDecomposedSinceUnblock, false);
+  assert.equal(hAtCap.requestDecompose, false, 'must stop requesting decompose cleanly at MAX_DECOMPOSE_PER_ISSUE=3');
+
+  // pm-triage checkBudget allows stage 2 & stage 3 and blocks at 3/3
+  const humanUser = { type: 'User', login: 'pycabbage' };
+  const reqCmt = wb(`${DECOMPOSE_REQUEST_MARKER} run-next`);
+  const mkTarget = (comments) => ({
+    number: 1751,
+    node_id: 'I_1751',
+    title: 'External plugin task',
+    body: 'lift/runtime/ss_wall_wrp1.c',
+    state: 'open',
+    pull_request: false,
+    issueType: 'Task',
+    user: humanUser,
+    decomposeComment: reqCmt,
+    comments,
+    openBlockers: [],
+    blockingDependents: [],
+  });
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: mkTarget([...stage1Decomposed, bb(UNBLOCKED_RETRY_MARKER), reqCmt]) }).allow, true);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: mkTarget([...stage2Decomposed, bb(UNBLOCKED_RETRY_MARKER), reqCmt]) }).allow, true);
+  const capped = checkBudget({ openIssues: [], decomposeTarget: mkTarget([...stage3Decomposed, reqCmt]) });
+  assert.equal(capped.allow, false);
+  assert.match(capped.reason, /already decomposed \(3\/3\)/);
+  // hasActiveDecomposeRequest resets on UNBLOCKED_RETRY_MARKER
+  assert.equal(hasActiveDecomposeRequest([reqCmt, bb(UNBLOCKED_RETRY_MARKER)]), false);
+
+  // reconcileState tracks pending stage-2 decompose-request and stops at cap 3
+  const recStage2 = reconcileState({
+    openIssues: [{ number: 1751, projectStatus: 'In progress', blocked: false, comments: stage2Noop }],
+    openPrs: [],
+    activeRuns: [],
+    mainRuns: [],
+  });
+  assert.equal(recStage2.actions.some((a) => a.kind === 'decompose-requested' && a.issue === 1751), true);
+  const recAtCap = reconcileState({
+    openIssues: [{ number: 1751, projectStatus: 'In progress', blocked: false, comments: [...stage3Decomposed, reqCmt] }],
+    openPrs: [],
+    activeRuns: [],
+    mainRuns: [],
+  });
+  assert.equal(recAtCap.actions.some((a) => a.kind === 'decompose-requested' && a.issue === 1751), false);
 });

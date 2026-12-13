@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeAttemptHistory } from './model-router.mjs';
+import { MAX_DECOMPOSE_PER_ISSUE, analyzeAttemptHistory } from './model-router.mjs';
 
 const MAIN_WORKFLOWS = ['engine-build', 'app-ci'];
 const ACTIVE_RUN_STATUSES = ['in_progress', 'queued', 'pending'];
@@ -70,7 +70,12 @@ export function reconcileState(snapshot, opts = {}) {
     if (issue.projectStatus === 'In progress' || activeIssueNumbers.has(issue.number)) {
       inProgressIssues.push(issue.number);
     }
-    if (history.requestDecompose || (history.decomposeRequestedSeen && !history.pmDecomposedSeen)) {
+    if (
+      history.requestDecompose ||
+      (history.decomposeRequestedSeen &&
+        !history.pmDecomposedSinceUnblock &&
+        history.pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE)
+    ) {
       actions.push({
         kind: 'decompose-requested',
         issue: issue.number,

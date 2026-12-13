@@ -12,7 +12,14 @@ import { fileURLToPath } from 'node:url';
 import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
-import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, formatAttemptFailureExcerpt, stripNonGoalsSections } from './model-router.mjs';
+import {
+  DECOMPOSE_REQUEST_MARKER,
+  MAX_DECOMPOSE_PER_ISSUE,
+  SENDBACK_MARKER,
+  UNBLOCKED_RETRY_MARKER,
+  formatAttemptFailureExcerpt,
+  stripNonGoalsSections,
+} from './model-router.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
@@ -26,8 +33,8 @@ export const MAX_ISSUES_PER_RUN = 20;
 export const MAX_UNBLOCKS_PER_RUN = 15;
 export const MAX_SPLITS_PER_RUN = 5;
 export const MAX_GITHUB_ISSUE_BODY_CHARS = 65536;
-export const MAX_DECOMPOSE_PER_ISSUE = 1;
 export const MAX_ISSUES_PER_DECOMPOSE = 1;
+export const MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS = 3;
 export const CLOSED_DEDUP_WINDOW = 100;
 export const TITLE_DUP_THRESHOLD = 0.65;
 export const HIGH_TITLE_DUP_THRESHOLD = 0.82;
@@ -1328,7 +1335,7 @@ export function hasActiveDecomposeRequest(comments = []) {
     if (c?.user?.type !== 'Bot') continue;
     const login = String(c.user?.login ?? '');
     const body = String(c?.body ?? '').trim();
-    if (login === BRIDGE_BOT_LOGIN && body.startsWith(SENDBACK_MARKER)) {
+    if (login === BRIDGE_BOT_LOGIN && (body.startsWith(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER))) {
       active = false;
     } else if (login === WORKER_BOT_LOGIN) {
       if (body.includes(PM_DECOMPOSED_MARKER_PREFIX) || body.includes(PM_REPLENISHED_MARKER_PREFIX)) {
@@ -1446,10 +1453,74 @@ const MULTI_PLUGIN_MONOLITH_TITLE_RE =
 const FRUITY_WRAPPER_RE = /fruity[\s_-]*wrapper/i;
 const EXTERNAL_VST3_PLUGIN_RES = [/serum\s*2/i, /\bvital\b/i, /\bott\b/i, /fresh\s*air/i, /\bgclip\b/i, /kilohearts/i];
 
+const SUBSTANTIVE_ATTEMPT_FAILED_RE =
+  /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(agent|judge|export|diff-review)\s*-->/;
+
+/**
+ * Counts worker `attempt:failed` comments on substantive stages (`agent`, `judge`, `export`,
+ * `diff-review`) after the latest bridge `SENDBACK_MARKER` or `UNBLOCKED_RETRY_MARKER` comment.
+ * Intentionally conservative vs `model-router.mjs` `analyzeAttemptHistory()` (which also counts
+ * `llm-review:changes-requested` and slow-tier `open-pr` failures) because this gate only governs
+ * splitting `NO_PR` stalled `In progress` targets.
+ */
+export function countSubstantiveAttemptFailures(comments = []) {
+  if (!Array.isArray(comments)) return 0;
+  let count = 0;
+  for (const c of comments) {
+    if (c?.user?.type !== 'Bot') continue;
+    const login = String(c?.user?.login ?? '');
+    const body = String(c?.body ?? '');
+    if (login === BRIDGE_BOT_LOGIN && (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER))) {
+      count = 0;
+      continue;
+    }
+    if (login === WORKER_BOT_LOGIN && SUBSTANTIVE_ATTEMPT_FAILED_RE.test(body)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Gate for splitting an `In progress` target monolith.
+ * Continuously-retrying monoliths receive a fresh `status:in-progress` marker within ~30s of every
+ * failure while `pm-plan` takes 2-4m, so waiting for `status:in-progress` to clear would deadlock
+ * them permanently. Instead, this gate strictly requires >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS
+ * substantive worker failures since the latest sendback/unblocked-retry, 0 open `agent/issue-<N>`
+ * PRs, and `!pm-split-from` (never a split child or attempt 1-2 run). The mid-flight orphan-PR race
+ * window is narrowed by `agent-v2.yml` `open-pr` (pre-commit and pre-push live `state === "open"`
+ * checks), with residual recovery by `diff-review`/`report` closed-issue guards and `oc-bridge`'s
+ * `close-orphan-pr-if-issue-closed` + `set-status` (`issue.state !== "OPEN"`) guards.
+ */
+export function canSplitInProgressTarget(target = {}, comments = [], linkedPrs = []) {
+  if (Array.isArray(linkedPrs) && linkedPrs.length > 0) {
+    return { ok: false, failedCount: 0, reason: 'has open PR(s)' };
+  }
+  const body = String(target?.body ?? '');
+  if (body.includes(PM_SPLIT_CHILD_MARKER_PREFIX)) {
+    return { ok: false, failedCount: 0, reason: 'is already a split child (pm-split-from)' };
+  }
+  const failedCount = countSubstantiveAttemptFailures(comments);
+  const rawCount = Number(target?.commentsCount ?? target?.comments ?? 0);
+  const commentsCount = Math.max(
+    Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : 0,
+    Array.isArray(comments) ? comments.length : 0,
+  );
+  if (failedCount >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS) {
+    return { ok: true, failedCount };
+  }
+  return {
+    ok: false,
+    failedCount,
+    reason: `not stalled enough (failedAttempts=${failedCount}/${MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS}, comments=${commentsCount})`,
+  };
+}
+
 export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
   const alerts = [];
   const openBlockers = Array.isArray(issue?.openBlockers) ? issue.openBlockers : [];
   const commentsCount = Number(issue?.commentsCount ?? 0);
+  const attemptFailedCount = Number(issue?.attemptFailedCount ?? 0);
   const title = String(issue?.title ?? '');
   const body = String(issue?.body ?? '');
   const scopedBody = stripNonGoalsSections(body);
@@ -1470,7 +1541,7 @@ export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
     alerts.push('MULTI_PLUGIN_BATCH');
   }
   const hasOpenPr = Array.isArray(linkedPrs) && linkedPrs.length > 0;
-  if (commentsCount >= 15 && !hasOpenPr) {
+  if ((commentsCount >= 15 || attemptFailedCount >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS) && !hasOpenPr) {
     alerts.push('HIGH_CHURN');
   }
   return alerts;
@@ -1607,43 +1678,119 @@ function hasDisjointWaveOrdinals(titleA, titleB) {
 }
 
 const GENERIC_TITLE_SUBJECT_TOKENS = new Set([
-  'wasm',
-  'dll',
-  'x64',
-  'ui',
-  'api',
-  'e2e',
-  'ci',
-  'pr',
-  'v2',
-  'ok',
-  'fix',
-  'add',
-  'task',
-  '0',
-  '1',
+  'wasm', 'dll', 'exe', 'x64', 'x86', 'ui', 'ux', 'api', 'e2e', 'ci', 'cd', 'pr', 'prs', 'v1', 'v2', 'ok',
+  'fix', 'add', 'implement', 'update', 'remove', 'delete', 'enable', 'disable', 'support', 'create', 'build',
+  'resolve', 'prevent', 'stabilize', 'repair', 'refactor', 'improve', 'optimize', 'integrate', 'extract',
+  'split', 'merge', 'task', 'bug', 'feature', 'issue', 'plugin', 'plugins', 'effect', 'effects',
+  'instrument', 'instruments', 'generator', 'generators', 'builtin', 'built-in', 'external', 'native',
+  'single', 'standalone', 'module', 'bundle', 'vst', 'vst2', 'vst3', 'test', 'tests', 'check', 'verify',
+  'for', 'the', 'and', 'with', 'from', 'into', 'on', 'in', 'to', 'of', 'by', 'as', 'at', 'is', 'be', 'an',
+  'or', 'not', 'no', 'new', 'all', 'only', 'stage', 'part', 'step', 'batch', 'wave', 'phase', 'round',
+  'fps', 'hz', 'ms', 'px', 'dpr', 'dpr1', 'dpr2', 'json', 'tsv', 'md', 'sh', 'js', 'mjs', 'ts', 'rs',
+  'c', 'h', 'src', 'app', 'lift', 'tools', 'spec', 'docs', 'guard', 'pm', 'r2', 'kv', 'sha', 'sha256',
+  'oidc', 'wip', 'mvp', '0', '1',
 ]);
+const SHARED_BRAND_PREFIX_TOKENS = new Set([
+  'fruity', 'fab', 'filter', 'fabfilter', 'softube', 'kilohearts', 'aom', 'a.o.m', 'u-he', 'uhe', 'fl', 'studio', 'valhalla', 'khs',
+]);
+const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
 
-function extractTitleSubjectTokens(title = '') {
-  const cleaned = String(title ?? '')
+export function extractTitleSubjectTokens(title = '') {
+  const nfkc = String(title ?? '')
     .normalize('NFKC')
-    .toLowerCase()
     .replace(WAVE_ORDINAL_RE, ' ')
-    .replace(/\b(?:c-\d+|p[123]|l-\d+)\b/g, ' ');
-  const tokens = cleaned.match(/[a-z][a-z0-9_.-]*|\b\d+(?:\.\d+)?\b/g) ?? [];
-  return new Set(tokens.filter((t) => !GENERIC_TITLE_SUBJECT_TOKENS.has(t)));
+    .replace(/\b(?:[Cc]-\d+|[Pp][123]|[Ll]-\d+)\b/g, ' ');
+  const matches = [...nfkc.matchAll(/[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*/g)];
+  const out = [];
+  for (let i = 0; i < matches.length; i++) {
+    const raw = matches[i][0];
+    if (!/[A-Za-z]/.test(raw)) continue;
+    const start = matches[i].index ?? 0;
+    const end = start + raw.length;
+    const parts = raw.includes('/')
+      ? [raw.toLowerCase()]
+      : raw
+          .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+          .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean);
+    const keptParts = parts.filter((p) => /[a-z]/.test(p) && !GENERIC_TITLE_SUBJECT_TOKENS.has(p));
+    if (keptParts.length === 0) continue;
+    const lastPart = keptParts[keptParts.length - 1];
+    const next = matches[i + 1];
+    if (next && /^\d{1,2}(?:\.\d{1,3})*$/.test(next[0]) && !SHARED_BRAND_PREFIX_TOKENS.has(lastPart)) {
+      const between = nfkc.slice(end, next.index ?? end);
+      const afterNext = nfkc.slice((next.index ?? 0) + next[0].length);
+      if (/^[ \t]+$/.test(between) && !VERSION_UNIT_AFTER_RE.test(afterNext)) {
+        const normVer = next[0].replace(/(?:\.0)+$/, '');
+        if (/^\d+(?:\.\d+)*$/.test(normVer)) {
+          keptParts[keptParts.length - 1] = `${lastPart}:${normVer}`;
+        }
+      }
+    }
+    for (const p of keptParts) out.push(p);
+  }
+  return new Set(out);
 }
 
-function hasDistinctTitleSubjects(titleA, titleB) {
+function compactEntityKey(tokens, { sorted = false } = {}) {
+  const cleaned = [...tokens].map((t) => t.replace(/[^a-z0-9]/g, '')).filter(Boolean);
+  if (sorted) cleaned.sort();
+  return cleaned.join('');
+}
+
+function analyzeTitleSubjects(titleA = '', titleB = '') {
   const sa = extractTitleSubjectTokens(titleA);
   const sb = extractTitleSubjectTokens(titleB);
-  const onlyA = [...sa].filter((t) => !sb.has(t));
-  const onlyB = [...sb].filter((t) => !sa.has(t));
-  if (onlyA.length > 0 && onlyB.length > 0) return true;
-  const isNum = (t) => /^\d+(?:\.\d+)?$/.test(t);
-  const sharedAlpha = [...sa].some((t) => sb.has(t) && /[a-z]/.test(t));
-  if (sharedAlpha && (onlyA.some(isNum) || onlyB.some(isNum))) return true;
-  return false;
+  if (sa.size === 0 || sb.size === 0) {
+    return { distinct: false, disjoint: false, brandOnlyShared: false, hasVersionMismatch: false };
+  }
+  const tokenStem = (t) => t.replace(/:\d+(?:\.\d+)*$/, '');
+  const tokenMajor = (t) => {
+    const m = /:(\d+)(?:\.\d+)*$/.exec(t);
+    return m ? m[1] : null;
+  };
+  const toMajorToken = (t) => {
+    const major = tokenMajor(t);
+    return major ? `${tokenStem(t)}:${major}` : t;
+  };
+  const ma = new Set([...sa].map(toMajorToken));
+  const mb = new Set([...sb].map(toMajorToken));
+  const onlyA = [...ma].filter((t) => !mb.has(t));
+  const onlyB = [...mb].filter((t) => !ma.has(t));
+  if (
+    onlyA.length === 0 ||
+    onlyB.length === 0 ||
+    compactEntityKey(onlyA) === compactEntityKey(onlyB) ||
+    compactEntityKey(onlyA, { sorted: true }) === compactEntityKey(onlyB, { sorted: true })
+  ) {
+    return { distinct: false, disjoint: false, brandOnlyShared: false, hasVersionMismatch: false };
+  }
+  const stemsA = new Set([...ma].map(tokenStem));
+  const stemsB = new Set([...mb].map(tokenStem));
+  const sharedStems = [...stemsA].filter((s) => stemsB.has(s));
+  const disjoint = sharedStems.length === 0;
+  const brandOnlyShared = !disjoint && sharedStems.every((s) => SHARED_BRAND_PREFIX_TOKENS.has(s));
+  const hasFruityBrand = stemsA.has('fruity') && stemsB.has('fruity');
+  const hasVersionMismatch = onlyA.some((a) => {
+    const stemA = tokenStem(a);
+    const majA = tokenMajor(a);
+    return onlyB.some((b) => {
+      if (b === a || tokenStem(b) !== stemA) return false;
+      const majB = tokenMajor(b);
+      if (majA !== null && majB !== null && majA !== majB) return true;
+      if (hasFruityBrand && ((majA === null && Number(majB) >= 2) || (majB === null && Number(majA) >= 2))) {
+        return true;
+      }
+      return false;
+    });
+  });
+  return { distinct: true, disjoint, brandOnlyShared, hasVersionMismatch };
+}
+
+export function hasDistinctTitleSubjects(titleA = '', titleB = '') {
+  return analyzeTitleSubjects(titleA, titleB).distinct;
 }
 
 export function issueSimilarity(a, b) {
@@ -1688,7 +1835,11 @@ export function issueSimilarity(a, b) {
 
   const effectiveTitleScore = waveExemption ? titleScore : Math.max(titleScore, ngramDice(strippedTitleA, strippedTitleB));
   const exactNormalizedTitle = Boolean(normalizeDedupText(ea.title)) && normalizeDedupText(ea.title) === normalizeDedupText(eb.title);
-  const distinctSubjects = hasDistinctTitleSubjects(ea.title, eb.title);
+  const subjectCmp = analyzeTitleSubjects(ea.title, eb.title);
+  const distinctSubjects = subjectCmp.distinct;
+  const distinctTitleEntityExemption =
+    !exactNormalizedTitle &&
+    (subjectCmp.disjoint || subjectCmp.brandOnlyShared || subjectCmp.hasVersionMismatch);
   const targetsA = extractPluginRunTargets(acceptA, ea.title);
   const targetsB = extractPluginRunTargets(acceptB, eb.title);
   const hasBothPluginTargets = targetsA.length > 0 && targetsB.length > 0;
@@ -1707,12 +1858,25 @@ export function issueSimilarity(a, b) {
     !exactNormalizedTitle &&
     ((isRetiredPreL104PluginBatch(eb, targetsB) && !aNotPlanned && targetsA.length === 1) ||
       (isRetiredPreL104PluginBatch(ea, targetsA) && !bNotPlanned && targetsB.length === 1));
+  const normWs = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
+  const exactSameAccept = Boolean(acceptA && acceptB && normWs(acceptA) === normWs(acceptB));
+  const exactSamePaths = Boolean(pathScore !== null && pathScore === 1);
+  const identicalAcceptAndPaths = exactSameAccept && exactSamePaths;
   let isDuplicate = false;
   if (waveExemption || disjointPluginTargets || rescopedFromNotPlannedBatch) {
+    isDuplicate = false;
+  } else if (distinctTitleEntityExemption && !identicalAcceptAndPaths) {
+    // Intentional trade-off for Japanese boilerplate plugin templates: disjoint/brand-prefixed
+    // entity names bypass compositeScore whenever accept or paths differ (shared boilerplate +
+    // shared plugins.rs would otherwise exceed COMPOSITE_DUP_THRESHOLD), while exact identical
+    // accept AND identical paths still fall through to compositeScore below.
     isDuplicate = false;
   } else if (exactNormalizedTitle || (!distinctSubjects && effectiveTitleScore >= HIGH_TITLE_DUP_THRESHOLD)) {
     isDuplicate = true;
   } else if (disjointTargets) {
+    isDuplicate = compositeScore >= COMPOSITE_DUP_THRESHOLD;
+  } else if (distinctTitleEntityExemption) {
+    // Identical accept command AND identical referenced paths: do not bypass compositeScore.
     isDuplicate = compositeScore >= COMPOSITE_DUP_THRESHOLD;
   } else {
     isDuplicate = effectiveTitleScore >= TITLE_DUP_THRESHOLD || compositeScore >= COMPOSITE_DUP_THRESHOLD;
@@ -2525,16 +2689,19 @@ function formatSnapshotSummaries(snapshot = {}) {
               : '';
         const commentsCount = Number(i.commentsCount ?? 0);
         const commentsTag = i.commentsCount !== undefined ? ` [comments=${commentsCount}]` : '';
+        const attemptFailedCount = Number(i.attemptFailedCount ?? 0);
+        const failedTag = attemptFailedCount > 0 ? ` [recent_failed=${attemptFailedCount}]` : '';
         const isEligibleForAudit = i.trustedAuthor === true && i.issueType === 'Task';
         const alerts = isEligibleForAudit ? detectBacklogAlerts(i, linkedPrs) : [];
         const alertTag = alerts.length > 0 ? ` [ALERTS: ${alerts.join(', ')}]` : '';
         if (alerts.length > 0) {
+          const fPart = attemptFailedCount > 0 ? `, recent_failed=${attemptFailedCount}` : '';
           const bPart = blockerNums.length > 0 ? `, blocked_by=[${blockerNums.map((n) => `#${n}`).join(', ')}]` : '';
           const dPart = blockingNums.length > 0 ? `, blocking=[${blockingNums.map((n) => `#${n}`).join(', ')}]` : '';
           const pPart = linkedPrs.length > 0 ? `, open_prs=[${linkedPrs.map((n) => `#${n}`).join(', ')}]` : '';
-          auditLines.push(`- #${i.number} [${alerts.join(', ')}]: ${i.title} (comments=${commentsCount}${bPart}${dPart}${pPart})`);
+          auditLines.push(`- #${i.number} [${alerts.join(', ')}]: ${i.title} (comments=${commentsCount}${fPart}${bPart}${dPart}${pPart})`);
         }
-        return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}${blockingTag}${commentsTag}${alertTag}`;
+        return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}${blockingTag}${commentsTag}${failedTag}${alertTag}`;
       })
       .join('\n') || '(none)';
   const backlogAuditSummary =
@@ -2732,7 +2899,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '### Autonomous Backlog Repair & Planning Priority (L-121)',
     'Execute repairs and filings in this strict priority order using `"action": "apply"` (or `"action": "noop"` when nothing needs repair or filing):',
     '1. **PRIORITY 1 — `unblocks` (Anti-Deadlock Repair)**: Audit EVERY `[STALE_BLOCKED]` or `[BLOCKED by ...]` trusted-author open `Task` issue in `## Backlog Health Audit (Action Required)` and `## Current Open Issues` against real `HEAD` source code. Proactively remove spurious or non-prerequisite `blocked_by` edges (such as legacy hot-file auto-blocks caused by Non-Goals mentions or unrelated monoliths blocking independent fixes). NEVER attempt to remove harness-created `pm-decomposed` prerequisite links (`<!-- harness-v2:pm-decomposed prereq=#P -->`). Removing the last open blocker automatically promotes `Backlog` -> `Ready`.',
-    '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, live Status outside `Backlog`/`Ready`/unassigned, `blockedTruncated=true`, or `blockingTruncated=true`, and protecting non-churning split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
+    '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, `blockedTruncated=true`, `blockingTruncated=true`, or live Status outside `Backlog`/`Ready`/unassigned EXCEPT genuinely stalled `NO_PR` non-split-child `In progress` monoliths with `>= 3` substantive failed attempts, and protecting split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
     '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, or `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
     '4. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-5 external VST3 plugins, C-4 built-in plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. Return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}` when no backlog anomalies remain and all ready/unblocked roadmap tracks are already covered or verified done.',
     '5. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
@@ -2879,6 +3046,7 @@ export function mapOpenIssueNode(node) {
     body: String(c?.body ?? ''),
   }));
   const decomposedPrereqs = extractPmDecomposedPrereqs(normalizedComments);
+  const attemptFailedCount = countSubstantiveAttemptFailures(normalizedComments);
   return {
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
@@ -2887,6 +3055,7 @@ export function mapOpenIssueNode(node) {
     trustedAuthor,
     issueType,
     commentsCount,
+    attemptFailedCount,
     decomposedPrereqs,
     openBlockers,
     openBlocking,
@@ -2912,7 +3081,34 @@ export function collectOpenIssues(repo, deps = {}) {
     throw new Error(`invalid repo for collect-open: ${repo}`);
   }
   const fetchPages = deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }));
-  return mapOpenIssuePages(fetchPages(owner, name));
+  const fetchIssueComments =
+    deps.fetchIssueComments ?? ((r, num) => ghApiPaginate(`repos/${r}/issues/${num}/comments?per_page=100`));
+  const pages = fetchPages(owner, name);
+  const list = Array.isArray(pages) ? pages : pages ? [pages] : [];
+  const out = [];
+  for (const page of list) {
+    for (const node of page?.data?.repository?.issues?.nodes ?? []) {
+      if (!node) continue;
+      const item = mapOpenIssueNode(node);
+      const windowedNodes = Array.isArray(node?.comments?.nodes) ? node.comments.nodes : [];
+      const hasWindowReset = windowedNodes.some((c) => {
+        const author = normalizeGraphqlIssueAuthor(c?.author);
+        const body = String(c?.body ?? '');
+        return (
+          author?.type === 'Bot' &&
+          author.login === BRIDGE_BOT_LOGIN &&
+          (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER))
+        );
+      });
+      if (item.number > 0 && item.commentsCount > windowedNodes.length && !hasWindowReset) {
+        const fullComments = fetchIssueComments(repo, item.number) ?? [];
+        item.attemptFailedCount = countSubstantiveAttemptFailures(fullComments);
+        item.decomposedPrereqs = extractPmDecomposedPrereqs(fullComments);
+      }
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export function mapOpenPrNode(node) {
@@ -3455,16 +3651,25 @@ export function applyPlan(repo, plan, deps = {}) {
       }
       const { proj, sizeOpts } = ensureProject();
       const liveStatus = fetchProjectItemStatus(proj.id, target.node_id) ?? null;
-      if (liveStatus !== 'Backlog' && liveStatus !== 'Ready' && liveStatus !== null) {
+      if (liveStatus !== 'Backlog' && liveStatus !== 'Ready' && liveStatus !== 'In progress' && liveStatus !== null) {
         rejectSplit(
-          `live split target #${targetNumSplit} Project #3 Status is "${liveStatus}" (only Backlog/Ready/unassigned may be split)`,
+          `live split target #${targetNumSplit} Project #3 Status is "${liveStatus}" (only Backlog/Ready/unassigned or stalled NO_PR In progress monoliths may be split)`,
         );
         continue;
+      }
+      const liveTargetComments = fetchIssueComments(repo, targetNumSplit) ?? [];
+      if (liveStatus === 'In progress') {
+        const ipCheck = canSplitInProgressTarget(target, liveTargetComments, targetPrs);
+        if (!ipCheck.ok) {
+          rejectSplit(
+            `live split target #${targetNumSplit} Project #3 Status is "${liveStatus}" (${ipCheck.reason}; only stalled NO_PR non-split-child In progress targets may be split)`,
+          );
+          continue;
+        }
       }
       const dropTargetBlockers = Array.isArray(s?.drop_target_blockers)
         ? [...new Set(s.drop_target_blockers.map(Number).filter((n) => Number.isInteger(n) && n > 0))]
         : [];
-      const liveTargetComments = fetchIssueComments(repo, targetNumSplit) ?? [];
       const liveTargetProtectedPrereqs = new Set(extractPmDecomposedPrereqs(liveTargetComments));
       const forbiddenDrops = dropTargetBlockers.filter((n) => liveTargetProtectedPrereqs.has(n)).sort((a, b) => a - b);
       if (forbiddenDrops.length > 0) {
@@ -3690,6 +3895,8 @@ export function applyPlan(repo, plan, deps = {}) {
     const preTarget = fetchIssue(repo, s.target_issue);
     const preStatus = preTarget?.node_id ? (fetchProjectItemStatus(proj.id, preTarget.node_id) ?? null) : null;
     const preOpenPrs = (fetchOpenPrs(repo) ?? []).filter((p) => String(p?.headRefName ?? '') === targetBranch);
+    const preStatusAllowed =
+      preStatus === 'Backlog' || preStatus === 'Ready' || preStatus === 'In progress' || preStatus === null;
     if (
       !preTarget ||
       String(preTarget.state ?? '').toLowerCase() !== 'open' ||
@@ -3697,17 +3904,27 @@ export function applyPlan(repo, plan, deps = {}) {
       !isTrustedIssueAuthor(preTarget.user) ||
       (preTarget.type?.name ?? null) !== 'Task' ||
       !preTarget.node_id ||
-      (preStatus !== 'Backlog' && preStatus !== 'Ready' && preStatus !== null) ||
+      !preStatusAllowed ||
       preOpenPrs.length > 0
     ) {
       skipSplitWithDeferred(
         preOpenPrs.length > 0
           ? `live split target #${s.target_issue} gained open PR(s) (${preOpenPrs.map((p) => `#${p.number}`).join(', ')}) before replacement creation`
-          : preStatus !== 'Backlog' && preStatus !== 'Ready' && preStatus !== null
+          : !preStatusAllowed
             ? `live split target #${s.target_issue} Project #3 Status changed to "${preStatus}" before replacement creation`
             : `live split target #${s.target_issue} is no longer eligible before replacement creation`,
       );
       continue;
+    }
+    const liveTargetCommentsPre = fetchIssueComments(repo, s.target_issue) ?? [];
+    if (preStatus === 'In progress') {
+      const preIpCheck = canSplitInProgressTarget(preTarget, liveTargetCommentsPre, preOpenPrs);
+      if (!preIpCheck.ok) {
+        skipSplitWithDeferred(
+          `live split target #${s.target_issue} Project #3 Status changed to "${preStatus}" before replacement creation (${preIpCheck.reason})`,
+        );
+        continue;
+      }
     }
     const preBlocking = fetchIssueBlocking(repo, s.target_issue) ?? [];
     const preUncoveredDeps = preBlocking
@@ -3721,7 +3938,6 @@ export function applyPlan(repo, plan, deps = {}) {
       );
       continue;
     }
-    const liveTargetCommentsPre = fetchIssueComments(repo, s.target_issue) ?? [];
     const liveTargetProtectedPre = new Set(extractPmDecomposedPrereqs(liveTargetCommentsPre));
     const dropSet = new Set(dropTargetBlockers ?? []);
     const forbiddenDropsPre = [...dropSet].filter((n) => liveTargetProtectedPre.has(n)).sort((a, b) => a - b);
@@ -3839,11 +4055,19 @@ export function applyPlan(repo, plan, deps = {}) {
       const depComments = fetchIssueComments(repo, depNum) ?? [];
       return extractPmDecomposedPrereqs(depComments).includes(s.target_issue);
     });
+    const freshStatusBasicAllowed =
+      freshStatus === 'Backlog' || freshStatus === 'Ready' || freshStatus === 'In progress' || freshStatus === null;
+    let freshIpCheck = { ok: true, reason: '' };
+    if (freshStatus === 'In progress' && freshTarget && freshOpenPrs.length === 0) {
+      const freshComments = fetchIssueComments(repo, s.target_issue) ?? [];
+      freshIpCheck = canSplitInProgressTarget(freshTarget, freshComments, freshOpenPrs);
+    }
+    const freshStatusOk = freshStatusBasicAllowed && (freshStatus !== 'In progress' || freshIpCheck.ok);
     if (
       !freshTarget ||
       String(freshTarget.state ?? '').toLowerCase() !== 'open' ||
       freshTarget.pull_request ||
-      (freshStatus !== 'Backlog' && freshStatus !== 'Ready' && freshStatus !== null) ||
+      !freshStatusOk ||
       freshOpenPrs.length > 0 ||
       freshUncoveredDeps.length > 0 ||
       freshProtectedCoupledDeps.length > 0
@@ -3851,8 +4075,8 @@ export function applyPlan(repo, plan, deps = {}) {
       const lateAbortReason =
         freshOpenPrs.length > 0
           ? `live split target #${s.target_issue} gained open PR(s) (${freshOpenPrs.map((p) => `#${p.number}`).join(', ')}) before close; target left open`
-          : freshStatus !== 'Backlog' && freshStatus !== 'Ready' && freshStatus !== null
-            ? `live split target #${s.target_issue} Project #3 Status changed to "${freshStatus}" before close; target left open`
+          : !freshStatusOk
+            ? `live split target #${s.target_issue} Project #3 Status changed to "${freshStatus}" before close${freshStatus === 'In progress' && freshIpCheck.reason ? ` (${freshIpCheck.reason})` : ''}; target left open`
             : freshProtectedCoupledDeps.length > 0
               ? `live split target #${s.target_issue} became a protected pm-decomposed prerequisite on dependent(s) (${freshProtectedCoupledDeps.map((n) => `#${n}`).join(', ')}) before close; target left open`
               : freshUncoveredDeps.length > 0
