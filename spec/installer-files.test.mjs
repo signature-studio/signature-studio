@@ -113,39 +113,62 @@ function lzmaLiterals(data) {
 const PROPS = Buffer.from([0x5d, 0, 0, 1, 0]);
 const MAGIC = Buffer.concat([Buffer.from([0xef, 0xbe, 0xad, 0xde]), Buffer.from('NullsoftInst')]);
 
-// 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir) と ExtractFile(name) を並べる。dir は '' か相対パス。name に $PLUGINSDIR を書けば、表から外れる
-function nsisInstaller(files) {
+const NSIS_TOKENS = new Map([
+  ...Array.from({ length: 10 }, (_, i) => [`$${i}`, i]),
+  ...Array.from({ length: 10 }, (_, i) => [`$R${i}`, 10 + i]),
+  ['$INSTDIR', 21],
+  ['$TEMP', 25],
+  ['$PLUGINSDIR', 26],
+]);
+const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
+
+// 合成の NSIS: files を Section 0 に並べ、任意で extraSections (Section 1..) や rawOps (Section 0 末尾の任意命令) を追加する。
+function nsisInstaller(files, { extraSections = [], extraRawOps = [], outsideOps = [] } = {}) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
-    s.split('$INSTDIR').forEach((piece, i) => {
-      if (i > 0) units.push(3, 21);
-      for (const ch of piece) units.push(ch.charCodeAt(0));
-    });
+    for (const part of s.split(NSIS_TOKEN_RE)) {
+      if (NSIS_TOKENS.has(part)) units.push(3, NSIS_TOKENS.get(part));
+      else for (const ch of part) units.push(ch.charCodeAt(0));
+    }
     units.push(0);
     return at;
   };
   const entries = [];
   const streams = [];
   let streamOff = 0;
-  for (const f of files) {
-    entries.push([11, str(f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`), 1, 0, 0, 0, 0]);
+  const pushFile = (f) => {
+    const outPath = f.outPath !== undefined ? f.outPath : f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`;
+    entries.push([11, str(outPath), 1, 0, 0, 0, 0]);
+    if (f.assignVar) entries.push([27, f.assignVar[0], str(f.assignVar[1]), 0, 0, 0, 0]);
+    if (f.betweenOps) for (const op of f.betweenOps) entries.push(op);
     entries.push([20, 1, str(f.name), streamOff, 0, 0, 0]);
     const w = Buffer.alloc(4);
     w.writeUInt32LE(f.data.length, 0);
     streams.push(Buffer.concat([w, f.data]));
     streamOff += 4 + f.data.length;
+  };
+  for (const f of files) pushFile(f);
+  for (const fn of extraRawOps) entries.push(fn(str));
+  const secDefs = [{ code: 0, size: entries.length }];
+  for (const secFiles of extraSections) {
+    const start = entries.length;
+    for (const f of secFiles) pushFile(f);
+    secDefs.push({ code: start, size: entries.length - start });
   }
-  const N = entries.length, secOff = 68, entOff = secOff + 32, strOff = entOff + 28 * N;
+  for (const fn of outsideOps) entries.push(fn(str));
+  const N = entries.length, secOff = 68, entOff = secOff + 32 * secDefs.length, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
-  const blocks = [[0, 0], [secOff, 1], [entOff, N], [strOff, units.length], [strEnd, 0], [strEnd, 0], [strEnd, 0], [strEnd, 0]];
+  const blocks = [[0, 0], [secOff, secDefs.length], [entOff, N], [strOff, units.length], [strEnd, 0], [strEnd, 0], [strEnd, 0], [strEnd, 0]];
   blocks.forEach(([o, n], i) => {
     hdr.writeUInt32LE(o, 4 + 8 * i);
     hdr.writeUInt32LE(n, 8 + 8 * i);
   });
-  hdr.writeInt32LE(0, secOff + 12);
-  hdr.writeInt32LE(N, secOff + 16);
+  secDefs.forEach((s, i) => {
+    hdr.writeInt32LE(s.code, secOff + 32 * i + 12);
+    hdr.writeInt32LE(s.size, secOff + 32 * i + 16);
+  });
   entries.forEach((e, i) => e.forEach((v, k) => hdr.writeInt32LE(v, entOff + 28 * i + 4 * k)));
   units.forEach((u, i) => hdr.writeUInt16LE(u, strOff + 2 * i));
   const comp = lzmaLiterals(hdr);
@@ -164,7 +187,12 @@ const FILES = [
   { dir: 'Plugins\\Fruity\\Effects', name: 'DUP.dll', data: fakePe(['user32.dll']) },
   { dir: 'Shared\\Artwork\\Fonts', name: 'a.ilfont', data: Buffer.from('font data') },
   { dir: 'Data\\Templates', name: 't.flp', data: Buffer.from('template') },
+  { dir: 'Data\\Patches', name: '$100 Bill.wav', data: Buffer.from('wav data') },
+  { dir: 'System\\Tools', name: 'mod.pyd', data: fakePe(['python312.dll']) },
   { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+  { dir: '', name: '$0', assignVar: [0, '$TEMP\\bootstrap.exe'], data: Buffer.from('temp bootstrap') },
+  { dir: 'Data\\Resolved', name: '$0', assignVar: [0, 'resolved.bin'], betweenOps: [[11, 0, 0, 0, 0, 0, 0]], data: Buffer.from('resolved payload') },
+  { dir: '', name: '$R0', assignVar: [10, '$INSTDIR\\Help\\guide.txt'], data: Buffer.from('help text') },
   { dir: '', name: '$PLUGINSDIR\\tmp.dll', data: fakePe(['gdi32.dll']) },
 ];
 
@@ -180,11 +208,17 @@ ok('peImports: 64 ビットの PE の import を、小文字で、順に取る',
 ok('peImports: 32 ビットの PE も取る', m.peImports(fakePe(['User32.dll'], { pe32: true })), ['user32.dll']);
 ok('peImports: PE でない物は空', m.peImports(Buffer.from('plain text, not a PE image, long enough to pass the length check')), []);
 ok('kindOf: 拡張子で dll・exe・other(大文字の拡張子も dll)', ['X.DLL', 'a.exe', 'b.flp'].map(m.kindOf), ['dll', 'exe', 'other']);
-ok('hashed: 他の場所の other は計算しない。Plugins と Data の下は計算する', [
-  m.hashed('Shared\\x.ilfont', 'other'), m.hashed('Data\\t.flp', 'other'), m.hashed('Plugins\\x.txt', 'other'), m.hashed('Shared\\y.dll', 'dll'),
-], [false, true, true, true]);
+ok('L-103/L-108: 旧 hashed / 未使用 installTreeEntries は公開しない', [m.hashed, m.installTreeEntries], [undefined, undefined]);
+{
+  const rejected = (g) => {
+    try { m.assertSafeGuest(g, 'test'); return false; } catch { return true; }
+  };
+  ok('assertSafeGuest: 危険なパスや未解決 NSIS 変数トークンを拒否し通常ファイル名を許可する', [
+    rejected(''), rejected('a\tb'), rejected('a\\..\\b'), rejected('C:x.dll'), rejected('$0'), rejected('Sub\\$R0'), rejected('foo_$0.dll'), rejected('$v42\\x'), rejected('$100 Bill.wav'),
+  ], [true, true, true, true, true, true, true, true, false]);
+}
 
-// 3. 合成の NSIS を、表のツールで読む(CLI)
+// 3. 合成の NSIS を、表のツールで読む(CLI)および --from-dir との往復
 const T = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-'));
 try {
   const inst = path.join(T, 'installer.exe');
@@ -196,27 +230,137 @@ try {
   const lines = text.split('\n').filter((l) => l !== '');
   ok('表: 1 行目は方針の注釈(# で始まる)、2 行目は見出し', [lines[0].startsWith('#'), lines[1]], [true, 'guest\tbytes\tsha256\tkind\timports']);
   const rows = lines.slice(2).map((l) => l.split('\t'));
-  ok('表: 表に出るのは、$PLUGINSDIR の物を除く 6 件', rows.length, 6);
-  const dllB = FILES[3].data, exeB = FILES[6].data;
+  ok('表: 表に出るのは、$PLUGINSDIR と $TEMP 宛 $0 を除く 10 件', rows.length, 10);
   const want = [
+    ['Data\\Patches\\$100 Bill.wav', String(FILES[6].data.length), sha256(FILES[6].data), 'other', ''],
+    ['Data\\Resolved\\resolved.bin', String(FILES[10].data.length), sha256(FILES[10].data), 'other', ''],
     ['Data\\Templates\\t.flp', String(FILES[5].data.length), sha256(FILES[5].data), 'other', ''],
-    ['Plugins\\Fruity\\Effects\\DUP.dll', String(dllB.length), sha256(dllB), 'dll', 'user32.dll'],
+    ['Help\\guide.txt', String(FILES[11].data.length), sha256(FILES[11].data), 'other', ''],
+    ['Plugins\\Fruity\\Effects\\DUP.dll', String(FILES[3].data.length), sha256(FILES[3].data), 'dll', 'user32.dll'],
     ['Plugins\\Fruity\\Effects\\Fruity Balance_x64.dll', String(FILES[0].data.length), sha256(FILES[0].data), 'dll', 'kernel32.dll;opengl32.dll'],
     ['Plugins\\Fruity\\Generators\\Foo.dll', String(FILES[1].data.length), sha256(FILES[1].data), 'dll', 'kernel32.dll'],
-    ['Program.exe', String(exeB.length), sha256(exeB), 'exe', 'msvcrt.dll'],
-    ['Shared\\Artwork\\Fonts\\a.ilfont', '', '', 'other', ''],
+    ['Program.exe', String(FILES[8].data.length), sha256(FILES[8].data), 'exe', 'msvcrt.dll'],
+    ['Shared\\Artwork\\Fonts\\a.ilfont', String(FILES[4].data.length), sha256(FILES[4].data), 'other', ''],
+    ['System\\Tools\\mod.pyd', String(FILES[7].data.length), sha256(FILES[7].data), 'other', 'python312.dll'],
   ];
-  ok('表: 行は guest の小文字の順。同じ guest は後の物。接頭辞は外れている', rows, want);
+  ok('表: 全行ハッシュ計算・.pyd インポート取得・レジスタ解決・小文字順・接頭辞除去', rows, want);
   ok('表: 会社名を含むパスも、ドライブ名も、インストール先の接頭辞も出ない', [/[A-Za-z]:\\/.test(text), /(^|\n)install\\/.test(text), /Image-Line|Program Files/.test(text)], [false, false, false]);
+
+  // 未解決の $0 は fail-closed で落ち、出力ファイルを作らない
+  const badInst = path.join(T, 'unresolved.exe');
+  const badOut = path.join(T, 'unresolved.tsv');
+  fs.writeFileSync(badInst, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('bad') }]));
+  const badUnresolved = spawnSync(process.execPath, [TOOL, badInst, badOut], { encoding: 'utf8' });
+  ok('CLI: 未解決の $0 は fail-closed で非 0 終了し出力を作らない', [badUnresolved.status !== 0, fs.existsSync(badOut)], [true, false]);
+
+  // --from-dir: tools/installer-extract.mjs --all の出力から直接モードと 1 バイト違いなく復元する
+  const extDir = path.join(T, 'extracted');
+  const extRun = spawnSync(process.execPath, [path.join(ROOT, 'tools/installer-extract.mjs'), inst, extDir, '--all'], { encoding: 'utf8' });
+  ok('CLI --from-dir 前提: installer-extract --all が終了コード 0', extRun.status, 0);
+  const fromDirOut = path.join(T, 'from-dir.tsv');
+  const fromDirRun = spawnSync(process.execPath, [TOOL, '--from-dir', extDir, fromDirOut], { encoding: 'utf8' });
+  ok('CLI --from-dir: 終了コード 0 で直接実行と完全に同一の TSV を書く', [fromDirRun.status, fs.readFileSync(fromDirOut, 'utf8') === text], [0, true]);
+
+  // --from-dir の fail-closed 検証（MANIFEST 欠落・余分ファイル・欠落ファイル・sha256 不一致・symlink）
+  const expectFromDirFail = (label, dirPath) => {
+    const target = path.join(T, `${label}.tsv`);
+    const r = spawnSync(process.execPath, [TOOL, '--from-dir', dirPath, target], { encoding: 'utf8' });
+    ok(`CLI --from-dir (${label}): 非 0 終了し出力を書かない`, [r.status !== 0, fs.existsSync(target)], [true, false]);
+  };
+  const noManifestDir = path.join(T, 'no-manifest');
+  fs.mkdirSync(noManifestDir);
+  expectFromDirFail('MANIFEST 欠落', noManifestDir);
+
+  const strayDir = path.join(T, 'stray');
+  fs.cpSync(extDir, strayDir, { recursive: true });
+  fs.writeFileSync(path.join(strayDir, 'extra.bin'), 'stray');
+  expectFromDirFail('余分ファイル', strayDir);
+
+  const missingFileDir = path.join(T, 'missing-file');
+  fs.cpSync(extDir, missingFileDir, { recursive: true });
+  fs.rmSync(path.join(missingFileDir, 'Program.exe'));
+  expectFromDirFail('欠落ファイル', missingFileDir);
+
+  const corruptDir = path.join(T, 'corrupt');
+  fs.cpSync(extDir, corruptDir, { recursive: true });
+  fs.writeFileSync(path.join(corruptDir, 'Help/guide.txt'), 'HELP TEXT');
+  expectFromDirFail('sha256 不一致', corruptDir);
+
+  const symDir = path.join(T, 'symlink');
+  fs.cpSync(extDir, symDir, { recursive: true });
+  fs.rmSync(path.join(symDir, 'Help/guide.txt'));
+  fs.symlinkSync(path.join(extDir, 'Help/guide.txt'), path.join(symDir, 'Help/guide.txt'));
+  expectFromDirFail('symlink 混入', symDir);
+
+  const symManifestDir = path.join(T, 'symlink-manifest');
+  fs.cpSync(extDir, symManifestDir, { recursive: true });
+  fs.rmSync(path.join(symManifestDir, 'MANIFEST.tsv'));
+  fs.symlinkSync(path.join(extDir, 'MANIFEST.tsv'), path.join(symManifestDir, 'MANIFEST.tsv'));
+  expectFromDirFail('MANIFEST symlink', symManifestDir);
+
+  const symResidualsDir = path.join(T, 'symlink-residuals');
+  fs.cpSync(extDir, symResidualsDir, { recursive: true });
+  fs.rmSync(path.join(symResidualsDir, 'RESIDUALS.tsv'));
+  fs.symlinkSync(path.join(extDir, 'RESIDUALS.tsv'), path.join(symResidualsDir, 'RESIDUALS.tsv'));
+  expectFromDirFail('RESIDUALS symlink', symResidualsDir);
+
+  // collectResidualExtracts & formatOpcodeHistogram: 既知 3 命令(11/20/27)のみを使い未展開 OP_EXTRACTFILE 全件を bytes/sha256 付きで機械列挙し、全命令の生 opcode ヒストグラムを返す
+  const resInstPath = path.join(T, 'residuals.exe');
+  fs.writeFileSync(
+    resInstPath,
+    nsisInstaller(
+      [
+        { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+        { dir: '', name: '$0', assignVar: [0, '$TEMP\\bootstrap.exe'], data: Buffer.from('tmp') },
+        { dir: '', name: '$PLUGINSDIR\\helper.dll', data: Buffer.from('hlp') },
+        { outPath: 'C:\\Users\\Public\\Shared', name: 'shared.dat', data: Buffer.from('sh') },
+      ],
+      {
+        extraRawOps: [() => [99, 0, 0, 0, 0, 0, 0]],
+        extraSections: [[{ outPath: 'C:\\Program Files\\Image-Line\\ASIO', name: 'C:\\Program Files\\Image-Line\\ASIO\\asio.dll', data: Buffer.from('asio') }]],
+        outsideOps: [() => [99, 0, 0, 0, 0, 0, 0]],
+      },
+    ),
+  );
+  const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+  const { Script } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const resInst = new Installer(resInstPath);
+  try {
+    const sc = new Script(resInst);
+    const { includedEntryNums, skippedTargets } = m.inspectInstallTree(sc, 'install');
+    const residuals = m.collectResidualExtracts(sc, includedEntryNums, skippedTargets, (off) => streamFile(resInst, sc.info.dataStart, off));
+    ok(
+      'collectResidualExtracts: すべての未展開 OP_EXTRACTFILE を分類・bytes・sha256 付きで機械列挙する',
+      residuals.map((r) => [r.location, r.reason, r.bytes, r.sha256]),
+      [
+        ['section:0', 'section0-temp-or-pluginsdir', '3', sha256(Buffer.from('tmp'))],
+        ['section:0', 'section0-temp-or-pluginsdir', '3', sha256(Buffer.from('hlp'))],
+        ['section:0', 'section0-non-instdir', '2', sha256(Buffer.from('sh'))],
+        ['section:1', 'non-section0-extract', '4', sha256(Buffer.from('asio'))],
+      ],
+    );
+    const rText = m.residualsTsv(residuals);
+    ok('residualsTsv: 7 列見出しで会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', false]);
+    ok('residualsTsv: 解決済み $0 -> $TEMP と非 section0 対象を記録する', [
+      rText.includes('$0 -> $TEMP\\bootstrap.exe'),
+      rText.includes('<progfiles>\\<vendor>\\ASIO\\asio.dll'),
+    ], [true, true]);
+    ok('formatOpcodeHistogram: 全スクリプト命令の生 opcode 番号ヒストグラムを返す', m.formatOpcodeHistogram(sc), '11:5,20:5,27:1,99:2');
+  } finally {
+    resInst.close();
+  }
+
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
   ok('CLI: 引数が無ければ使い方を出し、終了コード 64', cli.status, 64);
+  const badFromDirArgs = spawnSync(process.execPath, [TOOL, '--from-dir', extDir], { encoding: 'utf8' });
+  ok('CLI --from-dir: 出力パスが無ければ終了コード 64', badFromDirArgs.status, 64);
   const bad = spawnSync(process.execPath, [TOOL, path.join(T, 'missing.exe'), out], { encoding: 'utf8' });
   ok('CLI: インストーラが無ければ 0 以外で終わる', bad.status !== 0, true);
 } finally {
   fs.rmSync(T, { recursive: true, force: true });
 }
 
-// 4. buildInventory(依存の注入): 読むのは計算する行だけ。同じ guest は後の物。入力の順に依らない
+// 4. buildInventory(依存の注入): 全行を読み、同じ guest は後の物、入力の順に依らない
 {
   const bufs = new Map([[1, fakePe(['KERNEL32.dll', 'OpenGL32.dll'])], [2, Buffer.from('dup-old')], [3, Buffer.from('dup-new')], [4, Buffer.from('font')], [5, Buffer.from('template')]]);
   const calls = [];
@@ -232,19 +376,15 @@ try {
     ['Data\\Templates\\t.flp', 5],
   ];
   const rows = m.buildInventory({ files: entries, read });
-  ok('buildInventory: 読むのは計算する行だけ(Shared の other は読まない)', calls.sort(), [1, 3, 5]);
+  ok('buildInventory: 勝った全行を読む(Shared の other もハッシュ計算する)', calls.sort(), [1, 3, 4, 5]);
+  ok('buildInventory: Shared の other も bytes と sha256 を持つ', [rows[3].guest, rows[3].bytes, rows[3].sha256 === sha256(bufs.get(4))], ['Shared\\Artwork\\Fonts\\a.ilfont', String(bufs.get(4).length), true]);
   ok('buildInventory: 同じ guest は後の物(大きさと SHA-256 も)', [rows[1].guest, rows[1].bytes, rows[1].sha256 === sha256(bufs.get(3))], ['Plugins\\Fruity\\Effects\\DUP.dll', String(bufs.get(3).length), true]);
   const single = entries.filter(([, off]) => off !== 2);
   const again = m.buildInventory({ files: [...single].reverse(), read });
   ok('buildInventory: 重複の無い入力は、順を変えても同じ表になる', JSON.stringify(m.buildInventory({ files: single, read })) === JSON.stringify(again), true);
-  ok('buildInventory: タブを含む guest は受け付けない', (() => {
-    try {
-      m.buildInventory({ files: [['a\tb', 1]], read });
-      return 'accepted';
-    } catch {
-      return 'threw';
-    }
-  })(), 'threw');
+  ok('buildInventory: タブ・..・未解決変数を含む guest は受け付けない', ['a\tb', 'Data\\..\\x', '$0'].map((g) => {
+    try { m.buildInventory({ files: [[g, 1]], read }); return 'accepted'; } catch { return 'threw'; }
+  }), ['threw', 'threw', 'threw']);
   const text = m.tsv(rows);
   ok('tsv: 注釈・見出し・行。見出しは guest の列から始まる', [text.split('\n')[0].startsWith('#'), text.split('\n')[1], text.trimEnd().split('\n').length], [true, 'guest\tbytes\tsha256\tkind\timports', 2 + rows.length]);
   ok('tsv: 各行の列の数は 5(空の列も数える)', text.split('\n').slice(2, -1).map((l) => l.split('\t').length), rows.map(() => 5));
