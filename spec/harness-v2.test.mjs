@@ -171,9 +171,12 @@ import {
 } from '../tools/select-targets.mjs';
 import {
   DEFAULT_API_BASE,
+  DEFAULT_MAX_RATE_LIMIT_DELAY_MS,
   DEFAULT_RETRY_DELAYS_MS,
   TRANSIENT_HTTP_STATUSES,
+  computeRateLimitDelayMs,
   fetchJsonWithRetry,
+  isRateLimitResponse,
   mintAppTokenToDir,
   mintInstallationAuth,
   signAppJwt,
@@ -14661,6 +14664,418 @@ test('Wave 27a: direct Node.js mint-app-token (RS256 PKCS#1+PKCS#8, 5x transient
     assert.equal(rsrCalls.some((c) => c[0] === 'issue' && c[1] === 'comment'), false, 'run-select-and-route.sh must use REST POST instead of gh issue comment');
   } finally {
     await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('FT-1a: mint-app-token HTTP 429/403 rate-limit bounded backoff + zero-REST-quota --no-git-identity mode', async () => {
+  assert.equal(DEFAULT_MAX_RATE_LIMIT_DELAY_MS, 60_000);
+
+  // 1. isRateLimitResponse & computeRateLimitDelayMs unit matrix
+  assert.equal(isRateLimitResponse(429, new Headers(), ''), true);
+  assert.equal(isRateLimitResponse(403, new Headers({ 'Retry-After': '3' }), ''), true);
+  assert.equal(isRateLimitResponse(403, new Headers({ 'x-ratelimit-remaining': '0' }), ''), true);
+  assert.equal(
+    isRateLimitResponse(403, new Headers({ 'x-ratelimit-remaining': '4999' }), '{"message":"You have exceeded a secondary rate limit."}'),
+    true,
+  );
+  assert.equal(
+    isRateLimitResponse(403, new Headers({ 'x-ratelimit-remaining': '4999' }), '{"message":"API rate limit exceeded"}'),
+    true,
+  );
+  assert.equal(
+    isRateLimitResponse(403, new Headers({ 'x-ratelimit-remaining': '4999' }), '{"message":"Resource not accessible by integration"}'),
+    false,
+  );
+  assert.equal(isRateLimitResponse(403, new Headers(), ''), false);
+  assert.equal(isRateLimitResponse(401, new Headers({ 'Retry-After': '3' }), 'rate limit'), false);
+
+  const fixedNowMs = Date.parse('2026-12-13T07:00:00Z');
+  const fixedNowSec = Math.floor(fixedNowMs / 1000);
+  // Retry-After seconds: honored within [baseDelay, maxRateLimitDelayMs], clamped on both ends
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'Retry-After': '3' }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    3000,
+  );
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'Retry-After': '1' }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    2000,
+  );
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'Retry-After': '180' }),
+      baseDelayMs: 2000,
+      jitterMs: 250,
+      nowMs: fixedNowMs,
+    }),
+    60_000,
+  );
+  // Retry-After HTTP-date (future & past)
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'Retry-After': 'Sun, 13 Dec 2026 07:00:07 GMT' }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    7000,
+  );
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'Retry-After': 'Sun, 13 Dec 2026 06:59:50 GMT' }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    2000,
+  );
+  // x-ratelimit-reset (normal + clamped >60s + past)
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(fixedNowSec + 15) }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    15_000,
+  );
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(fixedNowSec + 300) }),
+      baseDelayMs: 2000,
+      jitterMs: 250,
+      nowMs: fixedNowMs,
+    }),
+    60_000,
+  );
+  assert.equal(
+    computeRateLimitDelayMs({
+      headers: new Headers({ 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(fixedNowSec - 10) }),
+      baseDelayMs: 2000,
+      jitterMs: 0,
+      nowMs: fixedNowMs,
+    }),
+    2000,
+  );
+
+  // 2. fetchJsonWithRetry: HTTP 429 with Retry-After: 3 retries with bounded delay and succeeds
+  let attempts429 = 0;
+  const sleeps429 = [];
+  const logs429 = [];
+  const res429 = await fetchJsonWithRetry(
+    'https://api.github.com/app/installations/1/access_tokens',
+    { method: 'POST' },
+    {
+      jitterMs: 0,
+      nowFn: () => fixedNowMs,
+      sleepFn: async (ms) => { sleeps429.push(ms); },
+      logFn: (m) => logs429.push(m),
+      fetchFn: async () => {
+        attempts429++;
+        if (attempts429 === 1) {
+          return new Response('slow down', { status: 429, headers: { 'Retry-After': '3' } });
+        }
+        return Response.json({ token: 'ghs_after_429' });
+      },
+    },
+  );
+  assert.deepEqual([attempts429, sleeps429, res429.token], [2, [3000], 'ghs_after_429']);
+  assert.match(logs429[0], /rate-limited HTTP 429.*retrying in 3000ms/);
+
+  // 2b. fetchJsonWithRetry: HTTP 429 exhausting all retries fails cleanly and never logs response body
+  let exhaust429Attempts = 0;
+  const exhaust429Sleeps = [];
+  const exhaust429Logs = [];
+  await assert.rejects(
+    () =>
+      fetchJsonWithRetry(
+        'https://api.github.com/app/installations/1/access_tokens',
+        { method: 'POST' },
+        {
+          jitterMs: 0,
+          nowFn: () => fixedNowMs,
+          sleepFn: async (ms) => { exhaust429Sleeps.push(ms); },
+          logFn: (m) => exhaust429Logs.push(m),
+          fetchFn: async () => {
+            exhaust429Attempts++;
+            return new Response('secret_body_marker_never_log', { status: 429, headers: { 'Retry-After': '5' } });
+          },
+        },
+      ),
+    /mint-app-token: HTTP 429/,
+  );
+  assert.deepEqual([exhaust429Attempts, exhaust429Sleeps], [5, [5000, 5000, 8000, 12000]]);
+  assert.equal(exhaust429Logs.join('\n').includes('secret_body_marker_never_log'), false);
+
+  // 3. fetchJsonWithRetry: HTTP 403 with x-ratelimit-remaining: 0 + x-ratelimit-reset (normal & >60s clamped) retries and succeeds
+  let attempts403Rl = 0;
+  const sleeps403Rl = [];
+  const res403Rl = await fetchJsonWithRetry(
+    'https://api.github.com/users/oc-worker%5Bbot%5D',
+    { method: 'GET' },
+    {
+      jitterMs: 0,
+      nowFn: () => fixedNowMs,
+      sleepFn: async (ms) => { sleeps403Rl.push(ms); },
+      logFn: () => {},
+      fetchFn: async () => {
+        attempts403Rl++;
+        if (attempts403Rl === 1) {
+          return new Response('{"message":"API rate limit exceeded"}', {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(fixedNowSec + 12) },
+          });
+        }
+        if (attempts403Rl === 2) {
+          return new Response('{"message":"API rate limit exceeded"}', {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(fixedNowSec + 600) },
+          });
+        }
+        if (attempts403Rl === 3) {
+          return new Response('{"message":"You have exceeded a secondary rate limit."}', { status: 403 });
+        }
+        return Response.json({ id: 42 });
+      },
+    },
+  );
+  assert.deepEqual([attempts403Rl, sleeps403Rl, res403Rl.id], [4, [12_000, 60_000, 8000], 42]);
+
+  // 4. fetchJsonWithRetry: genuine permission-denied HTTP 403 fails immediately on attempt 1 (0 retries, 0 sleeps)
+  let attempts403Perm = 0;
+  const sleeps403Perm = [];
+  await assert.rejects(
+    () =>
+      fetchJsonWithRetry(
+        'https://api.github.com/app/installations/1/access_tokens',
+        { method: 'POST' },
+        {
+          jitterMs: 0,
+          nowFn: () => fixedNowMs,
+          sleepFn: async (ms) => { sleeps403Perm.push(ms); },
+          logFn: () => {},
+          fetchFn: async () => {
+            attempts403Perm++;
+            return new Response('{"message":"Resource not accessible by integration"}', {
+              status: 403,
+              headers: { 'x-ratelimit-remaining': '4999' },
+            });
+          },
+        },
+      ),
+    /mint-app-token: HTTP 403/,
+  );
+  assert.deepEqual([attempts403Perm, sleeps403Perm], [1, []], 'permission-denied HTTP 403 MUST NOT retry');
+
+  // 5. mintInstallationAuth({ includeGitIdentity: false }) makes EXACTLY 1 HTTP request (POST /access_tokens only)
+  const { privateKey: pkcs8Key } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const seenRequests = [];
+  const noGitToken = 'ghs_ft1a_zero_rest_quota_token';
+  const server = http.createServer((req, res) => {
+    seenRequests.push(`${req.method} ${req.url}`);
+    if (req.method === 'POST' && req.url === '/app/installations/987654/access_tokens') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: noGitToken }));
+      return;
+    }
+    res.writeHead(500);
+    res.end('unexpected call');
+  });
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-ft1a-mint-'));
+  try {
+    await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+    const { port } = server.address();
+    const apiBase = `http://127.0.0.1:${port}`;
+
+    const authOnly = await mintInstallationAuth({
+      clientId: 'Iv23liTestClient',
+      privateKey: pkcs8Key,
+      installationId: '987654',
+      apiBase,
+      includeGitIdentity: false,
+      jitterMs: 0,
+      nowFn: () => fixedNowMs,
+      sleepFn: async () => {},
+      logFn: () => {},
+    });
+    assert.deepEqual(seenRequests, ['POST /app/installations/987654/access_tokens']);
+    assert.deepEqual(authOnly, {
+      token: noGitToken,
+      slug: null,
+      botId: null,
+      botLogin: null,
+      gitName: null,
+      gitEmail: null,
+    });
+
+    // 6. mintAppTokenToDir({ includeGitIdentity: false }) & writeAuthFiles write 0700/0600 gh/hosts.yml only (no git/ dir, no fake user:)
+    seenRequests.length = 0;
+    const baseDirNoGit = path.join(tmp, 'no-git-id');
+    const outNoGit = await mintAppTokenToDir({
+      baseDir: baseDirNoGit,
+      clientId: 'Iv23liTestClient',
+      privateKey: pkcs8Key,
+      installationId: '987654',
+      apiBase,
+      includeGitIdentity: false,
+      jitterMs: 0,
+      nowFn: () => fixedNowMs,
+      sleepFn: async () => {},
+      logFn: () => {},
+    });
+    assert.deepEqual(seenRequests, ['POST /app/installations/987654/access_tokens']);
+    assert.equal(outNoGit.ghConfigDir, path.join(baseDirNoGit, 'gh'));
+    assert.equal(outNoGit.hostsPath, path.join(baseDirNoGit, 'gh', 'hosts.yml'));
+    assert.equal(outNoGit.gitConfigGlobal, null);
+    assert.equal(outNoGit.tokenPath, null);
+    assert.equal(outNoGit.credHelperPath, null);
+    assert.equal(fs.statSync(baseDirNoGit).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(outNoGit.ghConfigDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(outNoGit.hostsPath).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(path.join(baseDirNoGit, 'git')), false, 'must skip git/ dir when includeGitIdentity=false');
+    const noGitHosts = fs.readFileSync(outNoGit.hostsPath, 'utf8');
+    assert.equal(noGitHosts, `github.com:\n  oauth_token: ${noGitToken}\n  git_protocol: https\n`);
+
+    // writeAuthFiles rejects partial/newline git identity
+    assert.throws(
+      () => writeAuthFiles({ baseDir: path.join(tmp, 'bad-id'), token: noGitToken, gitName: 'bot[bot]', gitEmail: null }),
+      /invalid git identity/,
+    );
+    assert.throws(
+      () => writeAuthFiles({ baseDir: path.join(tmp, 'bad-nl'), token: noGitToken, botLogin: 'bad\nlogin' }),
+      /invalid git identity/,
+    );
+
+    // 7. mint-app-token.mjs CLI rejects unknown flag / missing base-dir with exit 2
+    const badCli = spawnSync(process.execPath, [path.join(repo, 'tools/harness-v2/mint-app-token.mjs'), '--no-git-identity'], {
+      encoding: 'utf8',
+    });
+    assert.equal(badCli.status, 2);
+    const unknownFlagCli = spawnSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/mint-app-token.mjs'), path.join(tmp, 'unused'), '--bogus'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(unknownFlagCli.status, 2);
+
+    // 8. mint-app-token.sh --no-git-identity forwards flag, exports GH_CONFIG_DIR, unsets GIT_CONFIG_GLOBAL, preserves 0700/0600, and cleans up via EXIT trap
+    const fakeBin = path.join(tmp, 'bin');
+    const runnerTemp = path.join(tmp, 'rt');
+    const argsLog = path.join(tmp, 'node-args.txt');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(runnerTemp, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBin, 'node'),
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'script=$1; dir=$2; shift 2',
+        '[[ "$script" == */mint-app-token.mjs ]] || exit 9',
+        'printf "%s\\n" "$*" > "$ARGS_LOG"',
+        'mkdir -p "$dir/gh" && chmod 700 "$dir/gh"',
+        'printf "github.com:\\n  oauth_token: ghs_fake_sh\\n  git_protocol: https\\n" > "$dir/gh/hosts.yml" && chmod 600 "$dir/gh/hosts.yml"',
+        'if [ "${1:-}" != "--no-git-identity" ]; then',
+        '  mkdir -p "$dir/git" && chmod 700 "$dir/git"',
+        '  printf "[user]\\n\\tname = test[bot]\\n" > "$dir/git/config" && chmod 600 "$dir/git/config"',
+        'fi',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const shNoGit = spawnSync(
+      'bash',
+      [
+        '-euo',
+        'pipefail',
+        '-c',
+        [
+          'export GIT_CONFIG_GLOBAL=/stale/git/config',
+          'outer() {',
+          '  source "$MINT_SH" --no-git-identity',
+          '  mode_of() { stat -c "%a" "$1" 2>/dev/null || stat -f "%Lp" "$1"; }',
+          '  d_mode=$(mode_of "$_MINT_APP_TOKEN_DIR")',
+          '  g_mode=$(mode_of "$GH_CONFIG_DIR")',
+          '  h_mode=$(mode_of "$GH_CONFIG_DIR/hosts.yml")',
+          '  printf "%s|%s|%s|%s|%s|%s|%s\\n" "${GIT_CONFIG_GLOBAL-<unset>}" "$GH_CONFIG_DIR" "$_MINT_APP_TOKEN_DIR" "$d_mode:$g_mode:$h_mode" "$#" "$1" "$2"',
+          '}',
+          'outer 2034 deadbeef',
+        ].join('\n'),
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          MINT_SH: path.join(repo, 'tools/harness-v2/mint-app-token.sh'),
+          ARGS_LOG: argsLog,
+          RUNNER_TEMP: runnerTemp,
+          PATH: `${fakeBin}:${process.env.PATH}`,
+          APP_CLIENT_ID: 'Iv1.test',
+          APP_PRIVATE_KEY: 'dummy-pem',
+          APP_INSTALLATION_ID: '12345',
+        },
+      },
+    );
+    assert.equal(shNoGit.status, 0, shNoGit.stderr);
+    const [gitCfgUnset, ghDirSh, tokDirSh, modesSh, outerCount, outer1, outer2] = shNoGit.stdout.trim().split('|');
+    assert.equal(gitCfgUnset, '<unset>', '--no-git-identity MUST unset GIT_CONFIG_GLOBAL');
+    assert.equal(ghDirSh, path.join(tokDirSh, 'gh'));
+    assert.equal(modesSh, '700:700:600');
+    assert.deepEqual([outerCount, outer1, outer2], ['2', '2034', 'deadbeef'], 'outer positional args must remain intact');
+    assert.equal(fs.readFileSync(argsLog, 'utf8').trim(), '--no-git-identity');
+    assert.equal(fs.existsSync(tokDirSh), false, 'EXIT trap must remove minted temp dir');
+
+    // Default sourcing from a script with outer positional args (e.g. run-auto-merge.sh) must NOT pass --no-git-identity
+    const shDefaultWithOuterArgs = spawnSync(
+      'bash',
+      [
+        '-euo',
+        'pipefail',
+        '-c',
+        [
+          'outer() {',
+          '  . "$MINT_SH"',
+          '  printf "%s|%s|%s\\n" "$GIT_CONFIG_GLOBAL" "$GH_CONFIG_DIR" "$_MINT_APP_TOKEN_DIR"',
+          '}',
+          'outer 2034 deadbeef app-ci',
+        ].join('\n'),
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          MINT_SH: path.join(repo, 'tools/harness-v2/mint-app-token.sh'),
+          ARGS_LOG: argsLog,
+          RUNNER_TEMP: runnerTemp,
+          PATH: `${fakeBin}:${process.env.PATH}`,
+          APP_CLIENT_ID: 'Iv1.test',
+          APP_PRIVATE_KEY: 'dummy-pem',
+          APP_INSTALLATION_ID: '12345',
+        },
+      },
+    );
+    assert.equal(shDefaultWithOuterArgs.status, 0, shDefaultWithOuterArgs.stderr);
+    const [gitCfgDef, ghDirDef, tokDirDef] = shDefaultWithOuterArgs.stdout.trim().split('|');
+    assert.equal(gitCfgDef, path.join(tokDirDef, 'git', 'config'));
+    assert.equal(ghDirDef, path.join(tokDirDef, 'gh'));
+    assert.equal(fs.readFileSync(argsLog, 'utf8').trim(), '');
+    assert.equal(fs.existsSync(tokDirDef), false);
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
