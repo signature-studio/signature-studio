@@ -72,6 +72,9 @@ pub struct Ctx<'a> {
     /// Function indices of the helpers `mulhu64(a, b) -> hi` and `mulhs64(a, b) -> hi`.
     pub mulhu: u32,
     pub mulhs: u32,
+    /// Function indices of the helpers `divu128(hi, lo, d) -> q` and `divs128(hi, lo, d) -> q` (the quotient of DIV / IDIV r64).
+    pub divu128: u32,
+    pub divs128: u32,
     /// Call sites of imported functions (instruction VA -> name) and the function index of each import `imp_<name>`.
     pub import_sites: &'a HashMap<u64, String>,
     pub import_idx: &'a HashMap<String, u32>,
@@ -7862,40 +7865,44 @@ impl<'a> L<'a> {
                 self.c.i64_and();
                 self.c.local_set(rax);
             }
-            (Mnemonic::Div, _) => {
-                // 128/64 division only when the high half is zero; otherwise stop
-                self.c.local_get(rdx);
-                self.c.i64_eqz();
-                self.c.i32_eqz();
-                self.trap_if();
-                let q = self.tmp(Ty::I64);
-                self.c.local_get(rax);
-                self.c.local_get(src);
-                self.c.i64_div_u();
-                self.c.local_set(q);
-                self.c.local_get(rax);
-                self.c.local_get(src);
-                self.c.i64_rem_u();
-                self.c.local_set(rdx);
-                self.c.local_get(q);
-                self.c.local_set(rax);
-            }
             _ => {
-                // idiv r64: the high half must be the sign of the low half
+                // The high half is zero (DIV) or the sign of the low half (IDIV): a 64-bit division. Otherwise the helper divides the
+                // 128-bit RDX:RAX by src and traps where #DE does. The remainder is RAX - q*src (wrapping): it is exact because |r| < |src|,
+                // and it is computed before RAX takes the quotient.
+                let q = self.tmp(Ty::I64);
+                self.c.local_get(rdx);
+                if m == Mnemonic::Div {
+                    self.c.i64_eqz();
+                } else {
+                    self.c.local_get(rax);
+                    self.c.i64_const(63);
+                    self.c.i64_shr_s();
+                    self.c.i64_eq();
+                }
+                self.c.if_ty(Ty::I64);
+                self.c.local_get(rax);
+                self.c.local_get(src);
+                if m == Mnemonic::Div {
+                    self.c.i64_div_u();
+                } else {
+                    self.c.i64_div_s();
+                }
+                self.c.else_();
                 self.c.local_get(rdx);
                 self.c.local_get(rax);
-                self.c.i64_const(63);
-                self.c.i64_shr_s();
-                self.c.i64_ne();
-                self.trap_if();
-                let q = self.tmp(Ty::I64);
-                self.c.local_get(rax);
                 self.c.local_get(src);
-                self.c.i64_div_s();
+                self.c.call(if m == Mnemonic::Div {
+                    self.cx.divu128
+                } else {
+                    self.cx.divs128
+                });
+                self.c.end();
                 self.c.local_set(q);
                 self.c.local_get(rax);
+                self.c.local_get(q);
                 self.c.local_get(src);
-                self.c.i64_rem_s();
+                self.c.i64_mul();
+                self.c.i64_sub();
                 self.c.local_set(rdx);
                 self.c.local_get(q);
                 self.c.local_set(rax);
