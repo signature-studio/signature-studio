@@ -272,28 +272,27 @@ fn bad_blocks_are_errors() {
 }
 
 #[test]
-fn new_base_must_be_a_multiple_of_64k_and_fit() {
+fn new_base_must_be_a_multiple_of_64k_and_leave_room_for_every_rva() {
     let img = good();
     assert!(matches!(
         rebase(&img, 0x200_1000).unwrap_err(),
         RebaseError::BadNewBase { .. }
     ));
-    // SizeOfImage 0x4000 fits below 2^64 even at the highest 64 K multiple; with SizeOfImage 0x20000 it does not
-    assert!(rebase(&img, 0xffff_ffff_ffff_0000).is_ok());
+    // Pe::parse requires ImageBase + 0xffffffff to fit in 64 bits, so 0xffff_ffff_0000_0000 is the highest base
+    // that rebases, and its output parses again
+    let (out, _) = rebase(&img, 0xffff_ffff_0000_0000).unwrap();
+    assert!(Pe::parse(&out).is_ok());
+    assert!(matches!(
+        rebase(&img, 0xffff_ffff_ffff_0000).unwrap_err(),
+        RebaseError::BadNewBase { .. }
+    ));
     let mut big = good();
     w32(&mut big, OPT + 56, 0x2_0000);
     assert!(matches!(
-        rebase(&big, 0xffff_ffff_ffff_0000).unwrap_err(),
+        rebase(&big, 0xffff_ffff_fffd_0000).unwrap_err(),
         RebaseError::BadNewBase { .. }
     ));
-    assert!(
-        matches!(
-            rebase(&big, 0xffff_ffff_fffe_0000).unwrap_err(),
-            RebaseError::BadNewBase { .. }
-        ),
-        "base + size == 2^64"
-    );
-    assert!(rebase(&big, 0xffff_ffff_fffd_0000).is_ok());
+    assert!(rebase(&big, 0xffff_ffff_0000_0000).is_ok());
 }
 
 #[test]

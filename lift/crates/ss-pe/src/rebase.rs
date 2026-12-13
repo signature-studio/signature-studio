@@ -26,7 +26,7 @@ const SLOT_SIZE: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebaseError {
     Pe(PeError),
-    /// The new base is not usable as an ImageBase (not a multiple of 64 K, or base + SizeOfImage overflows 64 bits).
+    /// The new base is not usable as an ImageBase (not a multiple of 64 K, or base + 0xffffffff overflows 64 bits).
     BadNewBase {
         base: u64,
         why: &'static str,
@@ -176,7 +176,8 @@ fn scan(pe: &Pe) -> Result<Scan, RebaseError> {
 
 /// Returns the image with every DIR64 slot increased by `new_base - old_base` (modulo 2^64, as the loader does)
 /// and ImageBase set to `new_base`, and a report. `new_base` must be a multiple of 64 K and `new_base +
-/// SizeOfImage` must not overflow. A `new_base` equal to the current ImageBase returns a byte-identical copy
+/// 0xffffffff` must not overflow 64 bits, the bound `Pe::parse` applies to every ImageBase (any RVA may be added to
+/// it). A `new_base` equal to the current ImageBase returns a byte-identical copy
 /// (the directory is still checked). When the base changes, a file with no base relocation directory or with
 /// IMAGE_FILE_RELOCS_STRIPPED is an error, since its absolute addresses cannot be found.
 pub fn rebase(data: &[u8], new_base: u64) -> Result<(Vec<u8>, RebaseReport), RebaseError> {
@@ -188,10 +189,10 @@ pub fn rebase(data: &[u8], new_base: u64) -> Result<(Vec<u8>, RebaseReport), Reb
             why: "not a multiple of 64 K",
         });
     }
-    if new_base.checked_add(pe.optional.size_of_image as u64).is_none() {
+    if new_base.checked_add(u32::MAX as u64).is_none() {
         return Err(RebaseError::BadNewBase {
             base: new_base,
-            why: "base + SizeOfImage overflows 64 bits",
+            why: "base + 0xffffffff overflows 64 bits",
         });
     }
     let scan = scan(&pe)?;

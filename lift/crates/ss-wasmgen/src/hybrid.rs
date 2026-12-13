@@ -166,16 +166,19 @@ fn check_listed(name: &str, list: &[u64], report: &Path) -> Result<(), String> {
 
 fn leb(b: &[u8], i: &mut usize) -> Result<u64, String> {
     let mut r = 0u64;
-    let mut s: u32 = 0;
-    loop {
+    for n in 0..10u32 {
         let x = *b.get(*i).ok_or("truncated wasm")?;
         *i += 1;
-        r |= ((x & 0x7f) as u64) << s;
-        s += 7;
+        let payload = (x & 0x7f) as u64;
+        if n == 9 && payload > 1 {
+            return Err("wasm LEB128 value exceeds 64 bits".into());
+        }
+        r |= payload << (7 * n);
         if x & 0x80 == 0 {
             return Ok(r);
         }
     }
+    Err("wasm LEB128 longer than 10 bytes".into())
 }
 
 #[derive(PartialEq, Eq)]
@@ -1110,6 +1113,30 @@ fn hybrid(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leb128_reads_at_most_64_bits_and_rejects_longer_or_wider_values() {
+        let mut i = 0;
+        let max = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(leb(&max, &mut i), Ok(u64::MAX));
+        assert_eq!(i, 10);
+
+        let mut i = 0;
+        assert!(leb(&[0x80; 11], &mut i).is_err());
+        let mut i = 0;
+        assert!(leb(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02], &mut i).is_err());
+        let mut i = 0;
+        assert!(leb(
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x00],
+            &mut i
+        )
+        .is_err());
+        let mut i = 0;
+        assert!(leb(&[0x80, 0x80], &mut i).is_err());
+        let mut i = 0;
+        assert_eq!(leb(&[0xe5, 0x8e, 0x26], &mut i), Ok(624485));
+        assert_eq!(i, 3);
+    }
 
     #[test]
     fn link_map_addresses_follow_the_shapes_of_the_shell() {
