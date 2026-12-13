@@ -15,6 +15,8 @@
 /* Library-loader answers (docs/decisions/0029-apis-a6-a12.md) over the virtual module table of ss_modules.c
  * (decision 0015). Pages: Microsoft Learn LoadLibraryW, LoadLibraryExW, FreeLibrary, SetDllDirectoryW (URLs in
  * the decision). A page that does not define a case leaves it to ss_stop: the run ends with "fle: <api>: <why>".
+ * One exception: the error codes that FreeLibrary gives for a value that is no module handle are not on its page; they are
+ * CHOICES with sources (free_not_a_module, below). FALSE itself is the page's answer for a failed call.
  *
  * What a module name resolves to (the same name rules as GetModuleHandleW, decision 0015):
  *  1. a name in the virtual module table (the PE import DLLs, ntdll.dll and msctf.dll, decision 0055): the handle that GetModuleHandleW
@@ -608,12 +610,29 @@ void ss_imp_LoadLibraryExW(void)
     load_by_name(api, buf, n);
 }
 
+/* FALSE for a value that is no module handle (NULL included). The FreeLibrary page names no error code for it, so both codes
+ * are CHOICES with sources: NULL gives ERROR_INVALID_HANDLE (6), which System Error Codes describes as "The handle is invalid"
+ * (the code this build gives for an invalid handle elsewhere, SS_W32_ERR_INVALID_HANDLE); any other value gives
+ * ERROR_MOD_NOT_FOUND (126), which System Error Codes describes as "The specified module could not be found". The nearest Wine
+ * test is testGetProcAddress_Wrong (dlls/kernel32/tests/module.c): GetProcAddress of the unknown handle 0xdeadbeef gives 126.
+ * That test is about GetProcAddress, so using it here is by analogy. The value goes to stderr as a "fle: warn:" line, so that
+ * the log shows which handle it was. Each call prints its own line: ss_warn prints only the first call of an API, and its line
+ * has the returned value where the handle would go. */
+static void free_not_a_module(uint64_t h)
+{
+    uint32_t err = h == 0 ? SS_W32_ERR_INVALID_HANDLE : SS_ERROR_MOD_NOT_FOUND;
+
+    fprintf(stderr, "fle: warn: FreeLibrary: hLibModule %#llx is not a module handle, returned 0 with error %u (caller 0x%llx)\n",
+            (unsigned long long)h, (unsigned)err, (unsigned long long)ss_ld(R[4], 8));
+    ss_set_last_error(err);
+    R[0] = 0;
+}
+
 /* kernel32!FreeLibrary: hLibModule in rcx. A virtual module handle with a count above one: the count goes down and
  * the result is nonzero, last error untouched. The page says the module is unloaded when the count reaches zero;
  * unloading a module that the virtual process itself imports is not modelled, so a count of one stops (that is
- * also the case of a handle taken from GetModuleHandleW, which the page warns about). NULL, the lifted DLL's own
- * handle (decision 0015: 0x400000) and a value that is not a module handle are not defined by the page (it names no
- * error code) and stop. */
+ * also the case of a handle taken from GetModuleHandleW, which the page warns about). The lifted DLL's own handle
+ * (decision 0015: 0x400000) stops. A value that is no module handle is answered by free_not_a_module. */
 void ss_imp_FreeLibrary(void)
 {
     static const char api[] = "FreeLibrary";
@@ -629,8 +648,10 @@ void ss_imp_FreeLibrary(void)
         }
     }
     if (h < SS_MODULE_HANDLE_BASE + SS_MODULE_HANDLE_STEP || (h - SS_MODULE_HANDLE_BASE) % SS_MODULE_HANDLE_STEP != 0 ||
-        (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP > ss_module_count())
-        ss_stop(api, "hLibModule is not a virtual module handle (the page names no error code for it)");
+        (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP > ss_module_count()) {
+        free_not_a_module(h);
+        return;
+    }
     idx = (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP - 1;
     if (refs[idx] <= 1) ss_stop(api, "the reference count would reach zero, which would unload a module the process imports (not modelled)");
     refs[idx]--;
