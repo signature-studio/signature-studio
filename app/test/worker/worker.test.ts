@@ -5,7 +5,13 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterAll, describe, expect, it } from 'vitest';
 import { assetSuite, rawGet, rawGetPath, type Raw } from '../helpers/asset-suite.ts';
-import { MANIFEST_REAL, MANIFEST_UNKNOWN_KIND, NOT_DEPLOYED_WORDS, REFUSAL_WORDS } from '../helpers/fixtures.ts';
+import {
+  FIXTURE,
+  MANIFEST_REAL,
+  MANIFEST_UNKNOWN_KIND,
+  NOT_DEPLOYED_WORDS,
+  REFUSAL_WORDS,
+} from '../helpers/fixtures.ts';
 import { deleteObject, getPerfObject, listLocalKeys, putObject } from '../helpers/wrangler.mjs';
 
 const need = (n: string): string => {
@@ -172,10 +178,13 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
       expect((await get(`/assets/manifest.json${q}`)).status, q).toBe(409);
   });
 
-  it('(f) the ways around it do not work: //, ./, %2e, %2e%2e, percent-encoded letters, a path from another prefix: never 200 and never the stand-in', async () => {
+  it('(f) the ways around it: // is refused (400); ./, %2e, x/.., %2e%2e and percent-encoded letters are resolved by the URL parser before the key is read, so they reach the stand-in (409), as they do in the dev middleware', async () => {
+    for (const p of ['/assets//manifest.json', '/assets///manifest.json']) {
+      const r = await get(p);
+      expect(r.status, p).toBe(400);
+      expect(text(r), p).toBe('bad path');
+    }
     for (const p of [
-      '/assets//manifest.json',
-      '/assets///manifest.json',
       '/assets/./manifest.json',
       '/assets/%2e/manifest.json',
       '/assets/%2E/manifest.json',
@@ -188,10 +197,9 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
       '/assets/a/b/../../manifest.json',
     ]) {
       const r = await get(p);
-      expect(r.status, p).not.toBe(200);
-      expect([409, 400, 404], p).toContain(r.status);
+      expect(r.status, p).toBe(409);
+      words(r, REFUSAL_WORDS);
       expect(text(r), p).not.toContain('"schema"');
-      if (r.status === 409) words(r, REFUSAL_WORDS);
     }
   });
 
@@ -240,12 +248,10 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     expect(s.status).toBe(409);
     words(s, REFUSAL_WORDS);
     await put('manifest.json', zlib.gzipSync(Buffer.from(MANIFEST_REAL)), { contentEncoding: 'gzip' });
-    const ok = await get('/assets/manifest.json');
+    const ok = await get('/assets/manifest.json', { 'accept-encoding': 'gzip' });
     expect(ok.status).toBe(200);
-    // the local workerd may hand the client the decoded body when it did not ask for gzip; either way the bytes are the real manifest
-    expect((ok.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(ok.body) : ok.body).toString()).toBe(
-      MANIFEST_REAL,
-    );
+    expect(ok.headers['content-encoding']).toBe('gzip');
+    expect(zlib.gunzipSync(ok.body).toString()).toBe(MANIFEST_REAL);
     await put('manifest.json', Buffer.from('not gzip at all'), { contentEncoding: 'gzip' });
     const bad = await get('/assets/manifest.json');
     expect(bad.status).toBe(500);
@@ -544,5 +550,59 @@ describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
     expect(bridge.headers['cross-origin-embedder-policy']).toBe('require-corp');
     expect(bridge.headers['cross-origin-resource-policy']).toBe('same-origin');
     expect(bridge.body.toString()).toContain('window.chrome.webview');
+  });
+});
+
+// ---- D-08 / D-09: a generic stored type is worked out from the name; Accept-Encoding and Vary follow the stored encoding; a manifest is bounded after inflating ----
+describe('Worker + local R2: /assets/ Content-Type of a generic object, Accept-Encoding and Vary, and the inflated size of a manifest', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'web1-wenc-'));
+  afterAll(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  let n = 0;
+  const file = (body: string | Buffer): string => {
+    const f = path.join(tmp, `o${n++}`);
+    fs.writeFileSync(f, body);
+    return f;
+  };
+
+  it('a stored application/octet-stream or binary/octet-stream says nothing about the file: the type comes from its name', async () => {
+    await putObject(DEV_WORK, 'typed/engine.wasm', file(FIXTURE.wasm), { contentType: 'binary/octet-stream' });
+    await putObject(DEV_WORK, 'typed/state.json', file('{}'), {
+      contentType: 'Application/Octet-Stream; charset=binary',
+    });
+    const w = await rawGet(`${DEV}/assets/typed/engine.wasm`);
+    expect(w.status).toBe(200);
+    expect(w.headers['content-type']).toBe('application/wasm');
+    expect(w.body.equals(FIXTURE.wasm)).toBe(true);
+    expect((await rawGet(`${DEV}/assets/typed/state.json`)).headers['content-type']).toBe('application/json');
+    await deleteObject(DEV_WORK, 'typed/engine.wasm');
+    await deleteObject(DEV_WORK, 'typed/state.json');
+  });
+
+  it('an identity object has no Content-Encoding and no Vary (the Accept-Encoding rules for a stored encoding are in test/unit/worker-storage.test.ts: the local runtime negotiates on its own)', async () => {
+    const plain = await rawGet(`${DEV}/assets/blob.bin`, { 'accept-encoding': 'br, gzip' });
+    expect(plain.status).toBe(200);
+    expect(plain.headers['content-encoding']).toBeUndefined();
+    expect(plain.headers.vary).toBeUndefined();
+  });
+
+  it('a manifest whose inflated size is over 2 MiB is refused (500) although its stored size is small', async () => {
+    const bomb = zlib.gzipSync(
+      Buffer.concat([
+        Buffer.from('{"engine":{"kind":"signature-studio-v1"},"pad":"'),
+        Buffer.alloc(3 * 1024 * 1024, 0x61),
+        Buffer.from('"}'),
+      ]),
+    );
+    expect(bomb.length).toBeLessThan(64 * 1024);
+    await putObject(GUARD_WORK, 'manifest.json', file(bomb), {
+      contentType: 'application/json',
+      contentEncoding: 'gzip',
+    });
+    const r = await rawGetPath(GUARD, '/assets/manifest.json');
+    expect(r.status).toBe(500);
+    expect(r.body.toString('utf8')).toContain('大きすぎて検査できません');
+    await deleteObject(GUARD_WORK, 'manifest.json');
   });
 });

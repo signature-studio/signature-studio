@@ -52,6 +52,16 @@ export function brokenManifestBody(detail: string): string {
   return `/assets/manifest.json が壊れています(${short(detail, 160)})。\n実エンジンのバンドルの manifest.json を置き直してください。中身を検査できないため、配信しません。\n理由: ${POLICY_DOC}\n`;
 }
 
+/** the detail for a stored Content-Encoding the judge cannot decode. The Workers runtime inflates gzip and deflate only, so br is refused by both the Worker and the dev middleware */
+export function uninspectableCodingDetail(coding: string): string {
+  return `Content-Encoding ${coding} の manifest は検査できません。manifest.json は圧縮せずに置いてください`;
+}
+
+/** the detail for a manifest whose inflated size is over MAX_MANIFEST_BYTES */
+export function inflatedTooBigDetail(): string {
+  return `展開後のサイズが ${MAX_MANIFEST_BYTES} バイトを超えて大きすぎて検査できません`;
+}
+
 /** the 404 for a missing default manifest: says what is missing, not just "not found" */
 export function notDeployedBody(extra = ''): string {
   return `実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。実エンジン(signature-studio-v1)のバンドルの manifest.json をここ(SS_ASSETS_DIR の直下、R2 ならキー manifest.json)に置いてください。\nダミー実装で代用してはいけません。\n理由: ${POLICY_DOC}\n${extra}`;

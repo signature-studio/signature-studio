@@ -6,8 +6,7 @@ export type RangeResult =
   | { kind: 'partial'; start: number; end: number }
   | { kind: 'unsatisfiable' };
 
-const MAX_DIGITS = 15;
-
+// The numbers are BigInt: a digit string of any length is compared exactly (leading zeros are fine, a number past the size is clamped).
 export function parseRange(header: string | null | undefined, size: number): RangeResult {
   if (!header) return { kind: 'none' };
   const trimmed = header.trim();
@@ -21,18 +20,17 @@ export function parseRange(header: string | null | undefined, size: number): Ran
   const b = spec.slice(dash + 1).trim();
   if ((a !== '' && !/^\d+$/.test(a)) || (b !== '' && !/^\d+$/.test(b))) return { kind: 'none' };
   if (a === '' && b === '') return { kind: 'none' };
-  if (a.length > MAX_DIGITS || b.length > MAX_DIGITS)
-    return a === '' ? { kind: 'partial', start: 0, end: size - 1 } : { kind: 'unsatisfiable' };
+  const n = BigInt(size);
   if (a === '') {
-    const n = Number(b);
-    if (n === 0 || size === 0) return { kind: 'unsatisfiable' };
-    return { kind: 'partial', start: Math.max(0, size - n), end: size - 1 };
+    const suffix = BigInt(b);
+    if (suffix === 0n || n === 0n) return { kind: 'unsatisfiable' };
+    return { kind: 'partial', start: suffix >= n ? 0 : Number(n - suffix), end: size - 1 };
   }
-  const start = Number(a);
-  if (b !== '' && Number(b) < start) return { kind: 'none' };
-  if (start >= size) return { kind: 'unsatisfiable' };
-  const end = b === '' ? size - 1 : Math.min(Number(b), size - 1);
-  return { kind: 'partial', start, end };
+  const first = BigInt(a);
+  if (b !== '' && BigInt(b) < first) return { kind: 'none' };
+  if (first >= n) return { kind: 'unsatisfiable' };
+  const last = b === '' || BigInt(b) > n - 1n ? n - 1n : BigInt(b);
+  return { kind: 'partial', start: Number(first), end: Number(last) };
 }
 
 const stripWeak = (t: string): string => t.trim().replace(/^W\//, '');
