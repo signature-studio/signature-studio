@@ -354,7 +354,8 @@ class Session {
     const lines = await this.ev(LOG_FROM(item.logFrom));
     const full = await this.ev(LOG_ALL);
     const stopFacts = result === 'ok' ? null : engineStopFacts(full);
-    const { newWins, pops } = this.newOf(await this.windows());
+    // A-04: an ended engine's Workers are gone with its picture (client.ts): nothing is read from it then
+    const { newWins, pops } = st.state === 'exited' ? { newWins: [], pops: [] } : this.newOf(await this.windows());
     const dlg = await this.pageDialog();
     item.result = result;
     item.state = st.state;

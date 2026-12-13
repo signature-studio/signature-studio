@@ -7,6 +7,7 @@ import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
+import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, XmodLoader, type XmodSyncDescriptor } from './xmod.ts';
 
 interface PthreadWorkerScope {
@@ -89,6 +90,7 @@ function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
 self.onmessage = (ev: MessageEvent<PthreadWorkerInit>) => {
   // a failure before the guest runs is reported to the page as the guest's own errors are (runPthread's try), so the page is never left waiting for this thread
   runPthread(ev.data).catch((err: unknown) => {
+    releaseThreadJoin(ev.data.memory, ev.data.doneFutexPtr);
     self.postMessage({ t: 'error', tid: ev.data.tid, message: String((err as Error)?.stack ?? err) });
     self.postMessage({ t: 'done', tid: ev.data.tid });
     self.close();
@@ -722,11 +724,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     self.postMessage({ t: 'error', tid, message: String((err as Error)?.stack ?? err) });
   } finally {
     flushStreams();
-    if (doneFutexPtr) {
-      const ia = new Int32Array(memory.buffer);
-      Atomics.store(ia, (doneFutexPtr >>> 0) >>> 2, 2);
-      Atomics.notify(ia, (doneFutexPtr >>> 0) >>> 2, 0x7fffffff);
-    }
+    releaseThreadJoin(memory, doneFutexPtr);
     self.postMessage({ t: 'done', tid });
     self.close();
   }

@@ -174,4 +174,15 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     handler({ data: { t: 'idle', n: 2 } } as MessageEvent); // only the first idle makes the mark
     expect(a.marks['first-idle']?.c.urQuanta).toBe(700);
   });
+
+  it('close() (A-04: the engine has ended) closes the AudioContext and clears the output timers', () => {
+    const a = new PageAudio({ capFrames: 8192, workletUrl: '/w.js', workerReportMs: 500 });
+    const closed = vi.fn(() => Promise.resolve());
+    a.ctx = { close: closed, state: 'running' } as unknown as AudioContext;
+    const internals = a as unknown as { sinkTimer: ReturnType<typeof setInterval> | null };
+    internals.sinkTimer = setInterval(() => undefined, 1000);
+    a.close();
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(internals.sinkTimer).toBeNull();
+  });
 });

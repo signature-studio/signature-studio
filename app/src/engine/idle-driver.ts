@@ -120,6 +120,8 @@ export class IdleDriver {
   /** Issue #1402: a rate the page has measured and not yet put into the engine (given at the engine's next idle, while it waits) */
   private pendingHz: number | null = null;
   private readonly queue: { ev: RawInput; seq: number; tPage: number }[] = [];
+  /** an end() that came while the engine was running: given at its next idle */
+  private pendingEnd = false;
   private awaiting: Injected[] = [];
   private readonly engine: EngineInput;
   private readonly host: DriverHost;
@@ -228,6 +230,11 @@ export class IdleDriver {
       this.awaiting = [];
     }
     this.hooks.idle?.(n, nowTicks, nextTicks, this.lastResumeAt === null ? null : at - this.lastResumeAt, at);
+    if (this.pendingEnd) {
+      this.pendingEnd = false;
+      this.resume(-1, 'end');
+      return;
+    }
     if (this.pendingHz !== null) {
       const hz = this.pendingHz;
       this.pendingHz = null;
@@ -245,9 +252,13 @@ export class IdleDriver {
     this.pendingHz = hz;
   }
 
-  /** ends the session (the engine's ss_idle_wait returns < 0) */
+  /** ends the session (the engine's ss_idle_wait returns < 0). The engine is running (its deadline fired before the page's request arrived): the end is kept and given at its next idle (A-03), so the request is not lost; true then */
   end(): boolean {
     this.turnStart = this.host.now();
+    if (this.idle === null) {
+      this.pendingEnd = true;
+      return true;
+    }
     return this.resume(-1, 'end');
   }
 

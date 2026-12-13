@@ -359,3 +359,29 @@ describe("IdleDriver: the page's rate of requestAnimationFrame (Issue #1402)", (
     expect(r.calls).toEqual(['hz 60', 'hz 120']);
   });
 });
+
+describe('IdleDriver: an end asked while the engine runs (A-03)', () => {
+  it('end() while the engine runs is kept (true) and given at its next idle; nothing is resumed before that', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    expect(r.d.submit(move(1, 2), 1, 0)).toBe('applied');
+    expect(r.delivered).toEqual([0]);
+    expect(r.d.isIdle).toBe(false);
+    expect(r.d.end()).toBe(true);
+    expect(r.delivered).toEqual([0]);
+    r.idle(2, 10, 0);
+    expect(r.delivered).toEqual([0, -1]);
+    expect(r.d.isIdle).toBe(false);
+  });
+
+  it('the kept end is given once: the next idle waits for input as before', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    r.d.submit(move(1, 2), 1, 0);
+    r.d.end();
+    r.idle(2, 10, 0);
+    r.idle(3, 20, 0);
+    expect(r.delivered).toEqual([0, -1]);
+    expect(r.d.isIdle).toBe(true);
+  });
+});
