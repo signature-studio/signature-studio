@@ -1,0 +1,3 @@
+# Wave Candy（Effects、本体 1・補助 0）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x19190・0x33d70・0x33d90、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+key	guest	role	sha256	size	hook	args	omit
+effects.wave-candy.wave_candy_x64.dll	Plugins\Fruity\Effects\Wave Candy\Wave Candy_x64.dll	本体	871e6c5065b87af04467d0a1fd8b378004826531515868fce58869e3a1363ebf	4348928	rva:0x19190,0x33d70,0x33d90	--pdata	-
