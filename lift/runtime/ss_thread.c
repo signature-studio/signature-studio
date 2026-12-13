@@ -54,6 +54,7 @@ void ss_win_cleanup_thread(unsigned idx) __attribute__((weak));
  * wake-up is a timer is not idle (the virtual clock is moved to the timer's deadline). Weak: a link without ss_win.c has none. */
 uint64_t ss_win_next_timer_tick(unsigned idx) __attribute__((weak));
 int ss_win_has_paint(unsigned idx) __attribute__((weak));
+int ss_win_paint_active(void) __attribute__((weak));
 /* Decision 0139 (PROVISIONAL): the audio device of the virtual machine (runtime/ss_dsound.c, ss_audio_ring.c) is a source of events on the virtual clock: a play cursor that reaches a notification offset signals the event, and the
  * time of the next such offset is a due time like a timer's. ss_audio_poll() signals what the clock has reached (called before the waits are tested); ss_audio_next_tick() gives, in ticks of the virtual clock, the next time at which
  * a playing buffer reaches a notification offset (0 when none: nothing is due). Weak: a link without the audio files has no device. */
@@ -466,10 +467,18 @@ static uint32_t eval_objects(const twait *w, unsigned who, int consume)
     }
     if (w->msg) {
         int hit;
+        uint64_t due;
         ss_spin_lock(&q_lock);
         hit = q->exists && (q->changebits & w->mask) != 0;
         ss_spin_unlock(&q_lock);
         if (hit) return w->n;
+        /* #1881: the messages that msg_ready() tests for a message wait, under the mask of this wait: a WM_PAINT, an input event and a due WM_TIMER */
+        if ((w->mask & SS_QS_PAINT) && ss_win_has_paint && ss_win_has_paint(who)) return w->n;
+        if ((w->mask & (SS_QS_KEY | SS_QS_MOUSEMOVE | SS_QS_MOUSEBUTTON)) && ss_input_has_event && ss_input_has_event(who)) return w->n;
+        if ((w->mask & SS_QS_TIMER) && ss_win_next_timer_tick) {
+            due = ss_win_next_timer_tick(who);
+            if (due != 0 && due <= now_ticks()) return w->n;
+        }
     }
     return PENDING;
 }
@@ -488,7 +497,7 @@ static int msg_ready(const thr *t)
     /* decision 0123: a WM_PAINT of a window with an update region, or a WM_TIMER that is due, is a message in the queue (Learn GetMessage/WaitMessage); the retrieval call makes it. The filter of a GetMessage
      * (window, ids) is applied by that call; a wake that finds nothing for its filter waits again. */
     if (ss_input_has_event && ss_input_has_event(t->idx)) return 1;               /* decision 0136: a mouse or key event of the host is waiting for this thread */
-    if (t->w.kind == W_MSG_GET && ss_win_has_paint && ss_win_has_paint(t->idx)) return 1;
+    if ((t->w.kind == W_MSG_GET || t->w.kind == W_MSG_WAIT) && ss_win_has_paint && ss_win_has_paint(t->idx)) return 1;
     if (ss_win_next_timer_tick) {
         uint64_t due = ss_win_next_timer_tick(t->idx);
 
@@ -726,7 +735,10 @@ static int32_t prio_of(unsigned i)
     return T[i].ps.prio;
 }
 
-static int is_ui_thread(unsigned i) { return i == 0 || T[i].is_dwm; }
+/* #1881: a thread of a sub-program (ControlCreator.exe, prog_slot >= 0) that has a message queue is a GUI thread like T[0]: it gets the UI turns and the DWM catch-up */
+static int is_ui_thread(unsigned i) { return i == 0 || T[i].is_dwm || (i > 0 && !T[i].is_os && T[i].prog_slot >= 0 && T[i].q.exists); }
+/* the threads that a DWM catch-up may switch away from: T[0] as before, and the other GUI threads that are not DWM threads themselves (a DWM thread is never preempted by one) */
+static int may_dwm_preempt(unsigned i) { return i == 0 || (is_ui_thread(i) && !T[i].is_dwm); }
 static int is_ui_turn_eligible(unsigned i) { return is_ui_thread(i); }
 
 /* The runnable thread (never `cur` itself) that the scheduler takes next, or -1: the one with the highest priority, and among those with the same priority the first after `cur` in creation order (the round-robin). When all runnable
@@ -1455,7 +1467,9 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
         /* At depth == 2 (DispatchMessageW WndProc / LoadLibraryW DllMain, never nested depth >= 3 SetWindowPos->SendMessageW),
          * allow browser-mode preemption for DwmFlush timer catch-up (TTimerThread), higher-priority threads, and UI threads over non-UI background threads. */
         if (depth == 2u) {
-            int dwm = (cur == 0 && !(ss_win_table_writing && ss_win_table_writing())) ? pick_other_dwm() : -1;
+            /* #1881: a sub-program GUI thread makes no switch inside BeginPaint..EndPaint (the global paint count would stay raised while it is away, and the present would wait for it) */
+            int painting = cur != 0 && ss_win_paint_active && ss_win_paint_active();
+            int dwm = (may_dwm_preempt(cur) && !painting && !(ss_win_table_writing && ss_win_table_writing())) ? pick_other_dwm() : -1;
 
             if (dwm >= 0) {
                 t->state = T_READY;
@@ -1464,6 +1478,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
                 return 1;
             }
             {
+                /* #1881: a higher-priority thread (the audio of P3) still preempts a painting UI thread on purpose: the paint count that it leaves raised is bounded by MID_PAINT_DEFER_MS in the worker */
                 int o = pick_other();
                 int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
                 int uo = (boot_idle_seen && !low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
@@ -1486,10 +1501,11 @@ void ss_thread_dwm_catchup(void)
     double now_ms, min_dt;
     int dwm;
 
-    if (ss_is_os_worker || !preempt_armed || nthr < 2 || cur != 0) return;
-    if (T[0].state != T_RUNNING) return;
+    if (ss_is_os_worker || !preempt_armed || nthr < 2 || !may_dwm_preempt(cur)) return;
+    if (T[cur].state != T_RUNNING) return;
     if (ss_callback_depth() != 2u) return;
     if (ss_win_table_writing && ss_win_table_writing()) return;
+    if (cur != 0 && ss_win_paint_active && ss_win_paint_active()) return;
     if (!ss_audio_now_ms || !ss_thread_wall_paced()) return;
     now_ms = ss_audio_now_ms();
     if (now_ms < 0.0) return;
@@ -1501,7 +1517,7 @@ void ss_thread_dwm_catchup(void)
     poll_waiters();
     dwm = pick_other_dwm();
     if (dwm >= 0) {
-        T[0].state = T_READY;
+        T[cur].state = T_READY;
         switch_to((unsigned)dwm);
     }
 }

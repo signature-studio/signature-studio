@@ -6382,11 +6382,13 @@ void ss_imp_InvalidateRect(void)
         if (covered) {
             tab[i].scroll_unc_set = 0;
             ss_win_redraw_tree(h);
+            ss_thread_wake_check();   /* #1881: the whole window is a WM_PAINT now (this early return skips the wake below) */
             R[0] = 1;
             return;
         }
     }
     if (r > l && b > t2) upd_invalidate(i, l, t2, r, b, erase != 0);   /* decision 0214 (GAP-U1): a window without WS_CLIPCHILDREN passes it on to the children it covers */
+    ss_thread_wake_check();   /* #1881: a WaitMessage or MsgWait of the window's thread sees the WM_PAINT now */
     R[0] = 1;
 }
 
@@ -7959,6 +7961,7 @@ void ss_imp_RedrawWindow(void)
                 if ((fl & RDW_INVALIDATE_) && !(fl & (RDW_ALLCHILDREN_ | RDW_NOCHILDREN_)))
                     for (k = 0; k < np; k++) upd_children(i, pc[k][0], pc[k][1], pc[k][2], pc[k][3], (fl & RDW_ERASE_) != 0);
                 if (fl & (RDW_UPDATENOW_ | RDW_ERASENOW_)) paint_now_tree(api, i, fl, children);
+                ss_thread_wake_check();   /* #1881: the invalidated pieces are WM_PAINT of the window's thread (this early return skips the wake below) */
                 R[0] = 1;
                 return;
             }
@@ -7981,6 +7984,7 @@ void ss_imp_RedrawWindow(void)
         upd_children(i, have_rect ? l : 0, have_rect ? t : 0, have_rect ? r : tab[i].pcx, have_rect ? b : tab[i].pcy, (fl & RDW_ERASE_) != 0);
     }
     if (fl & (RDW_UPDATENOW_ | RDW_ERASENOW_)) paint_now_tree(api, i, fl, children);
+    ss_thread_wake_check();   /* #1881: the invalidated area is a WM_PAINT of the window's thread (a waiting WaitMessage or MsgWait sees it) */
     R[0] = 1;
 }
 
