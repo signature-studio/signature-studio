@@ -198,6 +198,8 @@ async function main() {
     const d10 = await ev(READ);
     out.last60sUnderrunsAtIdle10s = d10.audio.underrunQuantaLast60s;
     log('+10 s', { last60s: d10.audio.underrunQuantaLast60s, ctxState: d10.audio.ctxState });
+    // before the window (+70 s): the "Problems loading" box opens after the start-up and would take the Space key and the metronome click, so the transport never starts; no key is sent inside the window
+    if (soundOn) await dismissProblemsBox(S, ev);
 
     await sleepUntil(at(READ_MS.windowStart));
     const d70 = await ev(READ);
@@ -388,6 +390,10 @@ async function closeStartBoxes(S, ev) {
     await clickGuest(S, ev, wiz.x + wiz.w - 18, wiz.y + 18);
     await until(async () => !(await windowsOf(ev)).some((w) => w.cls === WELCOME_CLASS), 30000, 'the Welcome window closed');
   }
+  await dismissProblemsBox(S, ev);
+}
+// Enter is the box's default button (Ok); a key is sent only while the box is open
+async function dismissProblemsBox(S, ev) {
   for (let i = 0; i < 4 && (await problemsOpen(ev)); i++) {
     const key = { code: 'Enter', key: 'Enter', windowsVirtualKeyCode: 0x0d, nativeVirtualKeyCode: 0x0d };
     await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
