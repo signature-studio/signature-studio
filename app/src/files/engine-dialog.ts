@@ -8,8 +8,16 @@ import { OpfsFs, describeError } from './opfs.ts';
 import { baseName, joinPath, normalizePath, parentOf, uniqueName } from './paths.ts';
 import { Explorer } from './explorer.ts';
 import { failCode, filesUsage } from './usage.ts';
-import { configOf, guestPathOfOpfs, isZipName, pickProject, planFolder, planOpen, type SiblingFile } from './select.ts';
-import { extractZip, planZip } from './ops.ts';
+import {
+  configOf,
+  folderAnswer,
+  guestPathOfOpfs,
+  isZipName,
+  pickProject,
+  planOpen,
+  type SiblingFile,
+} from './select.ts';
+import { extractZip, planZip, scanFolder } from './ops.ts';
 import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from '../engine/filedlg.ts';
 
 export interface EngineDialogRecord {
@@ -156,15 +164,7 @@ export class EngineFiles {
       }
       if (mode === 'folder') {
         const dir = paths[0]!;
-        const all: SiblingFile[] = [];
-        const walk = async (p: string): Promise<void> => {
-          for (const e of await fs.list(p, true)) {
-            if (e.kind === 'directory') await walk(e.path);
-            else all.push({ name: e.name, path: e.path, size: e.size });
-          }
-        };
-        await walk(dir);
-        const pf = planFolder(dir, all);
+        const pf = folderAnswer(dir, await scanFolder(fs, dir));
         if (!pf.ok) {
           ex.say(pf.reason, true);
           return null;
@@ -197,7 +197,9 @@ export class EngineFiles {
         const dest = joinPath(dir, uniqueName(stem, await fs.names(dir)));
         const plan = await planZip(blob);
         const res = await ex.withProgress((ctx) => extractZip(ctx, dest, blob, plan), 'unpack zip');
-        if (!res || res.cancelled) {
+        // undefined: the unpack failed and the window's status line already says why (a refused zip is not a cancel)
+        if (res === undefined) return null;
+        if (res.cancelled) {
           ex.say('Unpacking was cancelled.', true);
           return null;
         }

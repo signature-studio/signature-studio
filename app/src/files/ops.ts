@@ -1,9 +1,19 @@
 // The file manager's operations (decision 0216, opfs1): put things from outside into the OPFS (files, folders, a zip extracted), take things out (a file, a folder as a zip), with progress,
 // cancel, and one question per operation when a name is already taken. The browser APIs are only used through OpfsFs and the Blob / stream types, so a test in Chrome drives these functions directly.
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate';
-import { baseName, extOf, joinPath, normalizePath, safeRelative, uniqueName } from './paths.ts';
-import { type FsEntry, OpfsFs } from './opfs.ts';
-import { crc32Update, entryStream, readZipDirectory, type ZipEntry, ZipError } from './zip-read.ts';
+import { baseName, extOf, formatBytes, joinPath, normalizePath, safeRelative, uniqueName } from './paths.ts';
+import { freeRoom, type FsEntry, OpfsFs } from './opfs.ts';
+import { FolderFit } from './select.ts';
+import {
+  crc32Update,
+  entryStream,
+  readZipDirectory,
+  ZIP_LIMITS,
+  type ZipEntry,
+  ZipError,
+  ZipLimitError,
+  type ZipLimits,
+} from './zip-read.ts';
 
 export type Conflict = 'replace' | 'keep-both' | 'skip';
 
@@ -54,10 +64,14 @@ class Resolver {
     this.ctx = ctx;
   }
 
+  /** the names taken in dir; a folder that does not exist yet has none. Any other failure is raised: an empty list would let a taken name be written over (the conflict question would be skipped) */
   private async names(dir: string): Promise<Set<string>> {
     let s = this.cache.get(dir);
     if (!s) {
-      s = await this.ctx.fs.names(dir).catch(() => new Set<string>());
+      s = await this.ctx.fs.names(dir).catch((e: unknown) => {
+        if ((e as { name?: string })?.name === 'NotFoundError') return new Set<string>();
+        throw e;
+      });
       this.cache.set(dir, s);
     }
     return s;
@@ -183,8 +197,17 @@ export interface ZipPlan {
   nameSources: Record<string, number>;
 }
 
-export async function planZip(blob: Blob): Promise<ZipPlan> {
-  const entries = await readZipDirectory(blob);
+/** the room an unpack keeps free on top of the bytes it writes (the browser's own bookkeeping, and what it writes meanwhile) */
+export const ROOM_MARGIN = 64 * 1024 * 1024;
+
+/** why `needed` bytes do not fit into the browser's `free` room, or null when they fit (or the browser did not say) */
+export const roomProblem = (needed: number, free: number | null): string | null =>
+  free !== null && needed + ROOM_MARGIN > free
+    ? `Not enough room (${formatBytes(needed)} needed, ${formatBytes(free)} free, ${formatBytes(ROOM_MARGIN)} kept back).`
+    : null;
+
+export async function planZip(blob: Blob, limits: ZipLimits = ZIP_LIMITS): Promise<ZipPlan> {
+  const entries = await readZipDirectory(blob, limits);
   const files = entries.filter((e) => !e.isDir);
   const nameSources: Record<string, number> = {};
   for (const e of entries) nameSources[e.nameSource] = (nameSources[e.nameSource] ?? 0) + 1;
@@ -194,14 +217,33 @@ export async function planZip(blob: Blob): Promise<ZipPlan> {
   return { entries, files, totalBytes: files.reduce((n, e) => n + e.size, 0), topFolder, nameSources };
 }
 
-/** extract every entry of the zip under destDir (the caller picks the folder); entry by entry, straight from the zip's byte stream into the OPFS file; each file's CRC-32 is checked and a mismatch removes the file */
-export async function extractZip(ctx: OpContext, destDir: string, blob: Blob, plan?: ZipPlan): Promise<OpResult> {
+/** extract every entry of the zip under destDir (the caller picks the folder); entry by entry, straight from the zip's byte stream into the OPFS file; each file's CRC-32 is checked and a mismatch removes the file.
+ * Bounded: refused up front when the browser's room cannot hold the zip (with ROOM_MARGIN); an entry that inflates past its declared size, or more bytes than limits.unpackedBytes in all, refuses the whole unpack (ZipLimitError) and removes the folder it created, so no part of it stays */
+export async function extractZip(
+  ctx: OpContext,
+  destDir: string,
+  blob: Blob,
+  plan?: ZipPlan,
+  limits: ZipLimits = ZIP_LIMITS,
+): Promise<OpResult> {
   const result = newResult();
-  const p = plan ?? (await planZip(blob));
+  const p = plan ?? (await planZip(blob, limits));
+  const short = roomProblem(p.totalBytes, await freeRoom());
+  if (short) throw new ZipError(short);
   const res = new Resolver(ctx);
   const total = p.files.length;
   let done = 0,
     bytes = 0;
+  const created = (await ctx.fs.stat(destDir)) === null;
+  const written: string[] = [];
+  const made: string[] = [];
+  const ensured = new Set<string>();
+  const ensure = async (dir: string): Promise<void> => {
+    if (ensured.has(dir)) return;
+    if ((await ctx.fs.stat(dir)) === null) made.push(dir);
+    await ctx.fs.mkdir(dir);
+    ensured.add(dir);
+  };
   await ctx.fs.mkdir(destDir);
   try {
     for (const e of p.entries) {
@@ -220,7 +262,7 @@ export async function extractZip(ctx: OpContext, destDir: string, blob: Blob, pl
           const n = await res.dirName(dir, part, result);
           if (n === '') throw new Error('a file is in the way of a folder');
           dir = joinPath(dir, n);
-          await ctx.fs.mkdir(dir);
+          await ensure(dir);
         }
         if (e.isDir) continue;
         const name = await res.fileName(dir, rel.parts[rel.parts.length - 1]!, result);
@@ -235,10 +277,15 @@ export async function extractZip(ctx: OpContext, destDir: string, blob: Blob, pl
         const src = (await entryStream(blob, e)).pipeThrough(
           new TransformStream<Uint8Array, Uint8Array>({
             transform(chunk, c) {
+              if (ctx.signal.aborted) throw new Cancelled();
+              // the header's size is what the entry may inflate to: one byte more is a lie (a zip bomb), and the file is cut off there
+              if (got + chunk.length > e.size)
+                throw new ZipLimitError(`${e.name} inflates to more than its header says (${e.size} bytes).`);
+              if (bytes + chunk.length > limits.unpackedBytes)
+                throw new ZipLimitError(`The zip unpacks to more than ${limits.unpackedBytes} bytes (limit).`);
               crc = crc32Update(crc, chunk);
               got += chunk.length;
               bytes += chunk.length;
-              if (ctx.signal.aborted) throw new Cancelled();
               c.enqueue(chunk);
             },
           }),
@@ -249,19 +296,29 @@ export async function extractZip(ctx: OpContext, destDir: string, blob: Blob, pl
           if (crc !== e.crc32) throw new ZipError(`CRC-32 mismatch (the zip is damaged)`);
         } catch (err) {
           await ctx.fs.remove(path).catch(() => {});
+          bytes -= got;
           throw err;
         }
+        written.push(path);
         result.written++;
       } catch (err) {
-        if (err instanceof Cancelled) throw err;
+        if (err instanceof Cancelled || err instanceof ZipLimitError) throw err;
         result.failed.push({ path: e.name, reason: describe(err) });
       }
       done++;
       ctx.progress({ label: e.name, done, total, bytes, totalBytes: p.totalBytes });
     }
   } catch (e) {
-    if (!(e instanceof Cancelled)) throw e;
-    result.cancelled = true;
+    if (e instanceof Cancelled) {
+      result.cancelled = true;
+    } else {
+      if (created) await ctx.fs.remove(destDir).catch(() => {});
+      else {
+        for (const f of written) await ctx.fs.remove(f).catch(() => {});
+        for (const d of made.reverse()) await ctx.fs.remove(d).catch(() => {});
+      }
+      throw e;
+    }
   }
   result.bytes = bytes;
   return result;
@@ -287,25 +344,74 @@ const STORED_EXT = new Set([
   'mp4',
 ]);
 
-/** every file under `path` as a zip Blob (fflate's streaming Zip: names are UTF-8 with the language-encoding flag; files already compressed by their format are stored, the rest deflated at level 3) */
-export async function folderToZip(ctx: OpContext, path: string, includeTop = true): Promise<Blob> {
+/** how big a folder may be zipped for a download: the zip is built in the browser's memory (in Blob pieces), and entries/bytes past these are refused */
+export const FOLDER_ZIP_LIMITS = { entries: ZIP_LIMITS.entries, bytes: 1.5 * 1024 ** 3 };
+
+const statFile = async (fs: OpfsFs, e: FsEntry): Promise<FsEntry> => {
+  try {
+    const f = await (e.handle ?? (await fs.fileHandle(e.path))).getFile();
+    return { ...e, size: f.size, modified: f.lastModified };
+  } catch {
+    return e;
+  }
+};
+
+/** the tree under `path`, depth first, one folder at a time as the browser lists it (OpfsFs.each): nothing beyond the point where `visit` returns false is listed or read.
+ * A file is handed over with its size and date, read 32 at a time as OpfsFs.list reads them (a file that cannot be read counts 0). Returns false when `visit` stopped the walk. */
+async function walkTree(fs: OpfsFs, path: string, visit: (e: FsEntry) => boolean): Promise<boolean> {
+  const BATCH = 32;
+  let batch: FsEntry[] = [];
+  const flush = async (): Promise<boolean> => {
+    const files = await Promise.all(batch.map((e) => statFile(fs, e)));
+    batch = [];
+    for (const e of files) if (!visit(e)) return false;
+    return true;
+  };
+  for await (const e of fs.each(path)) {
+    if (e.kind === 'directory') {
+      if (!(await flush())) return false;
+      if (!visit(e)) return false;
+      if (!(await walkTree(fs, e.path, visit))) return false;
+    } else {
+      batch.push(e);
+      if (batch.length >= BATCH && !(await flush())) return false;
+    }
+  }
+  return flush();
+}
+
+/** every file under `path` as a zip Blob (fflate's streaming Zip: names are UTF-8 with the language-encoding flag; files already compressed by their format are stored, the rest deflated at level 3).
+ * Refused with a ZipLimitError past limits.entries (folders and files) or limits.bytes (the files' sizes, and the zip's own size). The output is kept in Blob pieces of about 8 MiB, not in one array. */
+export async function folderToZip(
+  ctx: OpContext,
+  path: string,
+  includeTop = true,
+  limits: { entries: number; bytes: number } = FOLDER_ZIP_LIMITS,
+): Promise<Blob> {
   const base = normalizePath(path);
   const topName = baseName(base);
   const files: FsEntry[] = [];
   const dirs: string[] = [];
-  const walk = async (p: string): Promise<void> => {
-    for (const e of await ctx.fs.list(p)) {
-      if (e.kind === 'directory') {
-        dirs.push(e.path);
-        await walk(e.path);
-      } else files.push(e);
+  let listed = 0;
+  await walkTree(ctx.fs, base, (e) => {
+    if (dirs.length + files.length >= limits.entries)
+      throw new ZipLimitError(`The folder holds more than ${limits.entries} folders and files.`);
+    if (e.kind === 'directory') {
+      dirs.push(e.path);
+    } else {
+      files.push(e);
+      listed += e.size;
+      if (listed > limits.bytes)
+        throw new ZipLimitError(`The folder is more than ${formatBytes(limits.bytes)} (limit for a zip).`);
     }
-  };
-  await walk(base);
-  const totalBytes = files.reduce((n, f) => n + f.size, 0);
-  const chunks: Uint8Array[] = [];
+    return true;
+  });
+  const totalBytes = listed;
+  let chunks: Uint8Array[] = [];
+  const parts: Blob[] = [];
   let failure: unknown = null;
-  let pending = 0;
+  let pending = 0,
+    out = 0;
   let finished: () => void = () => {};
   const finishedP = new Promise<void>((r) => {
     finished = r;
@@ -318,6 +424,7 @@ export async function folderToZip(ctx: OpContext, path: string, includeTop = tru
     }
     chunks.push(data);
     pending += data.length;
+    out += data.length;
     if (final) finished();
   });
   const rel = (p: string): string =>
@@ -344,7 +451,10 @@ export async function folderToZip(ctx: OpContext, path: string, includeTop = tru
       if (end) break;
       zf.push(value, false);
       bytes += value.length;
+      if (out > limits.bytes) throw new ZipLimitError(`The zip would be more than ${formatBytes(limits.bytes)}.`);
       if (pending > 8 << 20) {
+        parts.push(new Blob(chunks as BlobPart[]));
+        chunks = [];
         pending = 0;
         await new Promise((res) => setTimeout(res, 0));
         check(ctx);
@@ -357,7 +467,22 @@ export async function folderToZip(ctx: OpContext, path: string, includeTop = tru
   await finishedP;
   if (failure) throw failure;
   ctx.progress({ label: '', done, total: files.length, bytes, totalBytes });
-  return new Blob(chunks as BlobPart[], { type: 'application/zip' });
+  parts.push(new Blob(chunks as BlobPart[]));
+  return new Blob(parts, { type: 'application/zip' });
+}
+
+/** the folder's files as the folder dialog takes them (select.ts FolderFit): the walk stops as soon as no further file can be taken, so a huge tree is not listed in full */
+export async function scanFolder(fs: OpfsFs, dir: string): Promise<FolderFit> {
+  const fit = new FolderFit();
+  await walkTree(fs, dir, (e) => {
+    if (fit.full) {
+      fit.stopped = true;
+      return false;
+    }
+    if (e.kind === 'file') fit.add({ name: e.name, path: e.path, size: e.size });
+    return true;
+  });
+  return fit;
 }
 
 /** hand a Blob to the browser's download (the person's own click is the gesture; nothing is uploaded) */

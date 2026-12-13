@@ -2,7 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { crc32, decodeEntryName, entryStream, readZipDirectory, ZipError } from '../../src/files/zip-read.ts';
+import {
+  checkZipLimits,
+  crc32,
+  decodeEntryName,
+  entryStream,
+  readZipDirectory,
+  type ZipEntry,
+  ZIP_LIMITS,
+  ZipError,
+  ZipLimitError,
+} from '../../src/files/zip-read.ts';
 import { makeZip, unicodePathExtra } from '../helpers/zipmake.ts';
 
 const blobOf = (b: Buffer): Blob => new Blob([new Uint8Array(b)]);
@@ -88,6 +98,51 @@ describe('readZipDirectory / entryStream', () => {
     const zip = makeZip([{ name: Buffer.from('c.txt'), data: Buffer.from('c'), method: 0 }]);
     const withComment = Buffer.concat([zip.subarray(0, zip.length - 2), Buffer.from([4, 0]), Buffer.from('note')]);
     expect((await readZipDirectory(blobOf(withComment))).map((e) => e.name)).toEqual(['c.txt']);
+  });
+});
+
+/** a copy of the zip with the central directory's sizes of the n-th entry replaced (a header that lies) */
+function lieAbout(zip: Buffer, n: number, sizes: { csize?: number; usize?: number }): Buffer {
+  const out = Buffer.from(zip);
+  let at = -1;
+  for (let k = 0; k <= n; k++) at = out.indexOf(Buffer.from([0x50, 0x4b, 1, 2]), at + 1);
+  if (sizes.csize !== undefined) out.writeUInt32LE(sizes.csize, at + 20);
+  if (sizes.usize !== undefined) out.writeUInt32LE(sizes.usize, at + 24);
+  return out;
+}
+
+describe('zip limits (zip bombs, sizes that cannot be real, entries)', () => {
+  const big = Buffer.from('x'.repeat(1000));
+  it('refuses a deflated entry that claims more than DEFLATE can make of its compressed bytes', async () => {
+    const zip = lieAbout(makeZip([{ name: Buffer.from('bomb.bin'), data: big, method: 8 }]), 0, { usize: 4_000_000 });
+    await expect(readZipDirectory(blobOf(zip))).rejects.toThrow(/zip bomb/);
+  });
+  it('refuses more entries than the limit', async () => {
+    const zip = makeZip([
+      { name: Buffer.from('a'), data: Buffer.from('a'), method: 0 },
+      { name: Buffer.from('b'), data: Buffer.from('b'), method: 0 },
+    ]);
+    await expect(readZipDirectory(blobOf(zip), { ...ZIP_LIMITS, entries: 1 })).rejects.toThrow(/limit 1/);
+    expect((await readZipDirectory(blobOf(zip), { ...ZIP_LIMITS, entries: 2 })).length).toBe(2);
+  });
+  it('checkZipLimits refuses a zip whose sizes add up to more than the limit (ZipLimitError)', () => {
+    const entry = (size: number): ZipEntry => ({
+      index: 0,
+      name: 'f',
+      nameSource: 'ascii',
+      isDir: false,
+      flags: 0,
+      method: 0,
+      crc32: 0,
+      compressedSize: size,
+      size,
+      localOffset: 0,
+      mtime: null,
+      encrypted: false,
+    });
+    const limits = { ...ZIP_LIMITS, unpackedBytes: 100 };
+    expect(() => checkZipLimits([entry(60), entry(40)], limits)).not.toThrow();
+    expect(() => checkZipLimits([entry(60), entry(41)], limits)).toThrow(ZipLimitError);
   });
 });
 

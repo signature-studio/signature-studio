@@ -105,6 +105,16 @@ export function roomLeft(s: { usage: number | null; quota: number | null }): num
   return Math.max(0, s.quota - s.usage);
 }
 
+/** the room the browser allows for OPFS now, or null when it does not say (no estimate in this browser) */
+export async function freeRoom(): Promise<number | null> {
+  try {
+    const e = await navigator.storage.estimate();
+    return roomLeft({ usage: e.usage ?? null, quota: e.quota ?? null });
+  } catch {
+    return null;
+  }
+}
+
 export class OpfsFs {
   readonly root: Dir;
   readonly persistent = true as const;
@@ -205,6 +215,22 @@ export class OpfsFs {
           ? -1
           : 1,
     );
+  }
+
+  /** the entries of a directory one at a time, as the browser lists them (unsorted, sizes not read): a walk that stops early never lists the rest of the folder */
+  async *each(path: string): AsyncGenerator<FsEntry> {
+    const p = normalizePath(path);
+    for await (const [name, h] of iter(await this.dir(p))) {
+      const e: FsEntry = {
+        name,
+        path: joinPath(p, name),
+        kind: h.kind === 'file' ? 'file' : 'directory',
+        size: 0,
+        modified: 0,
+      };
+      if (h.kind === 'file') e.handle = h as FileSystemFileHandle;
+      yield e;
+    }
   }
 
   /** size and date of the given file entries, 32 at a time; calls `each` as batches finish; stops when `alive()` says no */

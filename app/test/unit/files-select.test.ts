@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   configOf,
+  FolderFit,
   filtersOf,
+  folderAnswer,
   guestPathOfOpfs,
   matchesFilter,
   opfsPathOfGuestFolder,
@@ -10,7 +12,9 @@ import {
   saveExtension,
   type SiblingFile,
 } from '../../src/files/select.ts';
-import type { FileDlgRequest } from '../../src/engine/filedlg.ts';
+import { MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, type FileDlgRequest } from '../../src/engine/filedlg.ts';
+
+const MiB = 1048576;
 
 // the two requests the real engine made (docs/investigations/fpick1/tables/engine-requests.json: File > Open, and Ctrl+R Export)
 const OPEN: FileDlgRequest = {
@@ -177,5 +181,55 @@ describe('pickProject', () => {
     expect(pickProject(['/z/a/deep.flp', '/z/top.flp', '/z/b.flp', '/z/s.wav'])).toBe('/z/b.flp');
     expect(pickProject(['/z/s.wav'])).toBeNull();
     expect(pickProject([])).toBeNull();
+  });
+});
+
+describe('folder dialog: the files taken (FolderFit)', () => {
+  const fileAt = (path: string, size: number): SiblingFile => ({ name: path.split('/').pop()!, path, size });
+  const fitOf = (files: SiblingFile[]): FolderFit => {
+    const fit = new FolderFit();
+    for (const f of files) fit.add(f);
+    return fit;
+  };
+  it('takes the files that fit, in the order given, and leaves out one that is over the file limit', () => {
+    const fit = fitOf([
+      fileAt('/P/a.wav', MiB),
+      fileAt('/P/huge.wav', MAX_FILE_BYTES + 1),
+      fileAt('/P/b.wav', 2 * MiB),
+    ]);
+    expect(fit.items.map((i) => i.opfs)).toEqual(['/P/a.wav', '/P/b.wav']);
+    expect(fit.total).toBe(3 * MiB);
+    expect(fit.left).toBe(1);
+    expect(fit.seen).toBe(3);
+  });
+  it('leaves out a file that would take the total over the volume limit, and a later one that still fits is taken', () => {
+    const fit = fitOf([fileAt('/P/a.wav', 200 * MiB), fileAt('/P/b.wav', 200 * MiB), fileAt('/P/c.wav', 100 * MiB)]);
+    expect(fit.items.map((i) => i.opfs)).toEqual(['/P/a.wav', '/P/c.wav']);
+    expect(fit.left).toBe(1);
+  });
+  it('is full once the volume has its files, so a walk stops there', () => {
+    const fit = new FolderFit();
+    expect(fit.full).toBe(false);
+    for (let i = 0; i < MAX_FILES - 1; i++) fit.add(fileAt(`/P/${i}.wav`, 0));
+    expect(fit.items.length).toBe(MAX_FILES - 1);
+    expect(fit.full).toBe(true);
+    fit.add(fileAt('/P/last.wav', 0));
+    expect(fit.left).toBe(1);
+    expect(fit.items.length).toBe(MAX_FILES - 1);
+  });
+  it('is full once the bytes taken reach the total limit', () => {
+    const fit = fitOf([fileAt('/P/a.wav', 192 * MiB), fileAt('/P/b.wav', 192 * MiB)]);
+    expect(fit.total).toBe(MAX_TOTAL_BYTES);
+    expect(fit.full).toBe(true);
+  });
+  it('the answer says how many were left out, and that the walk did not list the rest of the folder when it stopped', () => {
+    const plain = folderAnswer('/P', fitOf([fileAt('/P/a.wav', MAX_FILE_BYTES + 1)]));
+    expect(plain.ok && plain.value.note).toMatch(/^1 of the 1 files in the folder were left out/);
+    const stopped = new FolderFit();
+    for (let i = 0; i < MAX_FILES - 1; i++) stopped.add(fileAt(`/P/${i}.wav`, 0));
+    stopped.stopped = true;
+    const ans = folderAnswer('/P', stopped);
+    expect(ans.ok && ans.value.note).toMatch(/the rest of the folder was not listed/);
+    expect(ans.ok && ans.value.items.length).toBe(MAX_FILES - 1);
   });
 });
