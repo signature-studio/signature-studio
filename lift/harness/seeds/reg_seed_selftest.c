@@ -1,13 +1,14 @@
 /* Self-test of lift/harness/reg_seed.h (decision 0116). Links the virtual registry of the runtime and nothing of the lifted code, so it builds and
- * runs in seconds. Writes only into the directory that is its first argument (which must exist). The registry is a process-wide singleton, so the
+ * runs in seconds. The registry itself is the Rust library lift/crates/ss-rt-rust (src/reg.rs), linked as a static library. Writes only into the
+ * directory that is its first argument (which must exist, and the path must be absolute). The registry is a process-wide singleton, so the
  * checks run in one order: what an earlier check wrote is part of the state of the later ones (the comments say where it matters).
  *
- *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
- *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
- *       harness/seeds/reg_seed_selftest.c -o $OUT/reg_seed_selftest && $OUT/reg_seed_selftest <existing empty dir>
+ *   cd lift && cargo build --locked --release -p ss-rt-rust && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
+ *       runtime/ss_vfs.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c runtime/ss_glob.c runtime/ss_rust_bridge.c \
+ *       harness/seeds/reg_seed_selftest.c target/release/libss_rt_rust.a -lpthread -ldl -lm -o $OUT/reg_seed_selftest && $OUT/reg_seed_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check; the exit code is the number of failures (0 = all passed). Expected values are written from the format
- * description in reg_seed.h and from the Microsoft pages cited in runtime/ss_reg.c (REG_SZ data are UTF-16 with the terminating NUL), not read back from
+ * description in reg_seed.h and from the Microsoft pages cited in lift/crates/ss-rt-rust/src/reg.rs (REG_SZ data are UTF-16 with the terminating NUL), not read back from
  * the code under test. */
 #define _GNU_SOURCE
 #include <stdio.h>

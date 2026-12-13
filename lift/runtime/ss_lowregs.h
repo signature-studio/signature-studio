@@ -1,8 +1,8 @@
 /* The guest register file R and the flags FL (and the XMM file X, ss_sse.h) of the wasm build (decisions 0155, 0234; decision 0243: this is the only layout, there is no -D for it).
  * R, FL and X are the first 0x300 bytes of ONE thread-local block `ss_ctx` (runtime/ss_ctx_tls.c), R +0x000, FL +0x100, X +0x200, so that another WebAssembly instance (a second Worker on
  * the same shared memory) has its own guest register file. In wasm every access to a data symbol is `i32.const <index>; i64.load offset=<address>` and the address of a symbol (GLOBAL_BASE =
- * 2^28) takes 5 bytes of LEB128; the block is addressed from __tls_base. The generated C must not define the names: tools lowregs.py (lift/harness/two/lowregs.py) puts their definitions and
- * extern declarations in `#ifndef SS_LOWREGS` / `#ifndef SS_LOWREGS_X`, which ss_runtime.h defines for the wasm build. The generated C is the same text (it uses the names R, FL, X); the
+ * 2^28) takes 5 bytes of LEB128; the block is addressed from __tls_base. This header is checked in and maintained by hand: the former generator lift/harness/two/lowregs.py is not in this tree (L-008).
+ * ss_runtime.h includes it only when SS_LOWREGS (and SS_LOWREGS_X) is defined, which it does for the wasm build (__EMSCRIPTEN__); in that build the generated C must not define the names R and FL itself, because they are macros here. The generated C is the same text (it uses the names R, FL, X); the
  * direct wasm of ss-wasmgen (--tls-ctx) addresses the block as `global.get __tls_base` + the offset of `ss_ctx`. */
 #ifndef SS_LOWREGS_H
 #define SS_LOWREGS_H

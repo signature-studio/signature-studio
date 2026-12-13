@@ -1,9 +1,10 @@
 /* Self-test of lift/harness/vfs_seed.h (decision 0110). Links the virtual file system of the runtime and nothing of the lifted code, so it
- * builds and runs in seconds, apart from the 6-module build. Writes only into the directory that is its first argument (which must exist).
+ * builds and runs in seconds, apart from the 6-module build. The registry it links is the Rust library lift/crates/ss-rt-rust (src/reg.rs). Writes only into the directory that is its first argument
+ * (which must exist, and the path must be absolute).
  *
- *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
- *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
- *       harness/seeds/vfs_seed_selftest.c -o $OUT/vfs_seed_selftest && $OUT/vfs_seed_selftest <existing empty dir>
+ *   cd lift && cargo build --locked --release -p ss-rt-rust && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
+ *       runtime/ss_vfs.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c runtime/ss_glob.c runtime/ss_rust_bridge.c \
+ *       harness/seeds/vfs_seed_selftest.c target/release/libss_rt_rust.a -lpthread -ldl -lm -o $OUT/vfs_seed_selftest && $OUT/vfs_seed_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check; the exit code is the number of failures (0 = all passed). Expected SHA-256 values are
  * standard test vectors (FIPS 180-4 examples) or were computed with Python's hashlib from the same byte formula, not by this code. */
