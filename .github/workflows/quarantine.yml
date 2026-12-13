@@ -40,8 +40,19 @@ jobs:
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
+      - name: Probe PR engine bundle (exact-key, lookup-only)
+        id: pr-bundle
+        uses: runs-on/cache/restore@v5.0.7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: lift/out-app/bundle
+          key: engine-bundle-pr-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
+          lookup-only: true
       - uses: $/.github/actions/run-e2e
         with:
+          bundle-key: ${{ steps.pr-bundle.outputs.cache-hit == 'true' && steps.pr-bundle.outputs.cache-matched-key || '' }}
           e2e-args: --area ${{ matrix.area }} --budget 35m --displays 4k-dpr1 --report-only
           artifact-name: quarantine-${{ matrix.area }}
           retention-days: "14"

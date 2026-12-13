@@ -160,7 +160,7 @@ jobs:
         with:
           cache-dependency-path: app/package-lock.json
       - id: keys
-        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "engine_key=${{ github.event_name == 'pull_request' && 'engine-bundle-pr-' || 'engine-bundle-' }}${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}" >> "$GITHUB_OUTPUT"
       - id: bundle-hit # Safe fast-path: cache/save runs strictly AFTER setup-engine-toolchain (run-engine-pre.sh) & run-engine-gates.sh (verify-engine-bundle.sh)
         if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: runs-on/cache/restore@v5.0.7
@@ -203,13 +203,12 @@ jobs:
           retention-days: 7
           path: app/dist
       - if: steps.bundle-hit.outputs.cache-hit != 'true'
-        uses: runs-on/cache/save@v5.0.7
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        uses: $/.github/actions/save-engine-caches
         with:
-          path: lift/out-app/bundle
-          key: ${{ steps.keys.outputs.engine_key }}
+          bundle-key: ${{ steps.keys.outputs.engine_key }}
+          save-mutable: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   e2e-tier1:
     name: Tier-1 E2E (${{ matrix.name }})
     needs:

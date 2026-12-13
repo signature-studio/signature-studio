@@ -1,5 +1,5 @@
 name: Setup Engine Assets & Caches
-description: Restores host, resources, plugin-builtin, external, and demo R2 caches and extracts missing engine assets.
+description: Restores immutable asset caches (warmable on PR miss) and read-only mutable build caches (saved on merge_group/main via save-engine-caches).
 inputs:
   r2-key-id:
     description: R2 cache access key ID
@@ -10,11 +10,9 @@ inputs:
   r2-art-key-id:
     description: R2 artifacts access key ID (omitted on merge_group)
     required: false
-    default: ""
   r2-art-secret-key:
     description: R2 artifacts secret access key (omitted on merge_group)
     required: false
-    default: ""
 runs:
   using: composite
   steps:
@@ -65,14 +63,13 @@ runs:
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-        SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
       run: |
-        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }
-        bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 0 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }; SRC=s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 0 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
       run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict
-    - uses: runs-on/cache@v5.0.7
+    - id: b2d-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -80,7 +77,8 @@ runs:
         path: lift/out-app/blend2d-*.tar.gz
         key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
         restore-keys: blend2d-src-
-    - uses: runs-on/cache@v5.0.7
+    - id: obj-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -88,15 +86,17 @@ runs:
         path: lift/out-app/obj-cache
         key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
         restore-keys: obj-cache-llvm23-
-    - uses: runs-on/cache@v5.0.7
+    - id: hyb-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/hyb/cache
-        key: hyb-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
-        restore-keys: hyb-cache-v2-
-    - uses: runs-on/cache@v5.0.7
+        key: hyb-cache-v3-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+        restore-keys: hyb-cache-v3-
+    - id: vst-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -107,11 +107,14 @@ runs:
           lift/out-app/plugins/vital
         key: vst-ext-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
         restore-keys: vst-ext-
-    - uses: runs-on/cache@v5.0.7
+    - id: br-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/.br-cache
-        key: br-cache-v1-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
-        restore-keys: br-cache-v1-
+        key: br-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
+        restore-keys: br-cache-v2-
+    - shell: bash
+      run: printf 'HIT_B2D=%s\nHIT_OBJ=%s\nHIT_HYB=%s\nHIT_VST=%s\nHIT_BR=%s\n' "${{ steps.b2d-cache.outputs.cache-hit }}" "${{ steps.obj-cache.outputs.cache-hit }}" "${{ steps.hyb-cache.outputs.cache-hit }}" "${{ steps.vst-cache.outputs.cache-hit }}" "${{ steps.br-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"

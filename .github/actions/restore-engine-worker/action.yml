@@ -88,8 +88,8 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/hyb/cache
-        key: hyb-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
-        restore-keys: hyb-cache-v2-
+        key: hyb-cache-v3-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+        restore-keys: hyb-cache-v3-
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -107,8 +107,8 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/.br-cache
-        key: br-cache-v1-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
-        restore-keys: br-cache-v1-
+        key: br-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
+        restore-keys: br-cache-v2-
     - name: Verify restored wasm-tc (fail-closed) & register toolchain PATH
       shell: bash
       run: |
@@ -116,5 +116,5 @@ runs:
         test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" && test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
         for d in lift/out-app/host lift/out-app/host-extra/resources lift/out-app/host-extra/plugins lift/out-app/external; do [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"; done
         rustup target add wasm32-unknown-unknown && rustup component add rustfmt clippy
-        if [ "${{ steps.rust-cache.outputs.cache-hit }}" != "true" ] || [ ! -x lift/target/release/ss-build ] || [ ! -x lift/target/release/ss-wasmgen ] || [ ! -x lift/target/release/ss-pe ] || [ ! -x lift/target/release/ss-decode ]; then env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --release --locked --manifest-path lift/Cargo.toml; for b in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode; do [ -e "$b" ] && touch -d "@$(stat -c %Y "$b")" "$b"; done; fi
+        if [ "${{ steps.rust-cache.outputs.cache-hit }}" != "true" ] || [ ! -x lift/target/release/ss-build ] || [ ! -x lift/target/release/ss-wasmgen ] || [ ! -x lift/target/release/ss-pe ] || [ ! -x lift/target/release/ss-decode ]; then env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --release --locked --manifest-path lift/Cargo.toml; fi
         echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"

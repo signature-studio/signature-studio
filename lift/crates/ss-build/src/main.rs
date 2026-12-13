@@ -695,9 +695,49 @@ fn dep_headers(text: &str, obj: &str) -> Option<Vec<String>> {
     Some(rest.split_whitespace().map(String::from).collect())
 }
 
+fn is_obj_cache_artifact(name: &str) -> bool {
+    name.ends_with(".o") || name.ends_with(".headers") || name.ends_with(".o.part") || name.ends_with(".d")
+}
+
+/// Removes unreferenced `.o`, `.headers`, `.o.part`, and `.d` files from `cache_dir` after all compile stages succeed.
+fn prune_obj_cache(cache_dir: &Path, active: &BTreeSet<String>) -> usize {
+    if active.is_empty() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_obj_cache_artifact(name) && !active.contains(name) && fs::remove_file(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
 /// A compile step with its object kept under the key of its inputs. A hit copies the object and compiles nothing. A miss compiles (with -MMD -MF,
 /// so that the headers it read are known), then keeps the object under the key of those headers. A compile whose headers cannot be read is not kept.
-fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
+fn compile_cached(
+    argv: &[String],
+    src: &str,
+    obj: &str,
+    active: Option<&Mutex<BTreeSet<String>>>,
+) -> Result<(), String> {
+    let record_active = |prekey: &str, key: &str| {
+        if let Some(set) = active {
+            let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(format!("{prekey}.headers"));
+            guard.insert(format!("{key}.o"));
+        }
+    };
     let full_argv = with_sysroot(argv)?;
     let prekey = compile_prekey(&full_argv, src)?;
     let headers_file = format!("{OBJ_CACHE_DIR}/{prekey}.headers");
@@ -707,6 +747,7 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
             let entry = format!("{OBJ_CACHE_DIR}/{key}.o");
             if Path::new(&entry).is_file() {
                 fs::copy(&entry, obj).map_err(|e| format!("{entry} to {obj}: {e}"))?;
+                record_active(&prekey, &key);
                 println!("cache hit: {obj}");
                 return Ok(());
             }
@@ -729,7 +770,9 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
     let part = format!("{entry}.part");
     fs::copy(obj, &part).map_err(|e| format!("{obj} to {part}: {e}"))?;
     fs::rename(&part, &entry).map_err(|e| format!("{part} to {entry}: {e}"))?;
-    fs::write(&headers_file, headers.join("\n") + "\n").map_err(|e| format!("{headers_file}: {e}"))
+    fs::write(&headers_file, headers.join("\n") + "\n").map_err(|e| format!("{headers_file}: {e}"))?;
+    record_active(&prekey, &key);
+    Ok(())
 }
 
 /// Builds the compact Rust x86-64 interpreter fallback `libss_interp.a` for wasm32-unknown-unknown.
@@ -828,6 +871,10 @@ fn copy_dlls() -> Result<(), String> {
 }
 
 fn run(step: &Step) -> Result<(), String> {
+    run_with_cache(step, None)
+}
+
+fn run_with_cache(step: &Step, active_obj: Option<&Mutex<BTreeSet<String>>>) -> Result<(), String> {
     match step {
         Step::Mkdir(dirs) => {
             for dir in dirs {
@@ -836,7 +883,7 @@ fn run(step: &Step) -> Result<(), String> {
             Ok(())
         }
         Step::Run(argv) => exec(Command::new(&argv[0]).args(&argv[1..]), &argv[0]),
-        Step::Compile(argv, src, obj) => compile_cached(argv, src, obj),
+        Step::Compile(argv, src, obj) => compile_cached(argv, src, obj, active_obj),
         Step::Link(argv, exports_rsp) => link_wasm(argv, exports_rsp),
         Step::BuildInterp => build_interp(),
         Step::RunLines(argv, file) => {
@@ -886,6 +933,10 @@ fn run(step: &Step) -> Result<(), String> {
 }
 
 fn run_parallel(steps: &[Step]) -> Result<(), String> {
+    run_parallel_with_cache(steps, None)
+}
+
+fn run_parallel_with_cache(steps: &[Step], active_obj: Option<&Mutex<BTreeSet<String>>>) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -894,7 +945,7 @@ fn run_parallel(steps: &[Step]) -> Result<(), String> {
             s.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::SeqCst);
                 let Some(step) = steps.get(index) else { break };
-                if let Err(message) = run(step) {
+                if let Err(message) = run_with_cache(step, active_obj) {
                     *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
                     next.store(steps.len(), Ordering::SeqCst);
                     break;
@@ -1000,22 +1051,28 @@ fn engine() -> Result<(), String> {
     let ticks = clock_ticks_per_second()?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     let mut table: Vec<(String, f64, f64)> = Vec::new();
+    let active_obj_cache: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     for stage in plan(&bin)? {
         let par = if stage.parallel { ", parallel" } else { "" };
         println!("stage {}: {} step(s){par}", stage.name, stage.steps.len());
         let started = std::time::Instant::now();
         let cpu_before = cpu_ticks()?;
         if stage.parallel {
-            run_parallel(&stage.steps)?;
+            run_parallel_with_cache(&stage.steps, Some(&active_obj_cache))?;
         } else {
             for step in &stage.steps {
-                run(step)?;
+                run_with_cache(step, Some(&active_obj_cache))?;
             }
         }
         let secs = started.elapsed().as_secs_f64();
         let cpu_pct = (cpu_ticks()? - cpu_before) as f64 / ticks / (secs * cpus) * 100.0;
         println!("stage {} took {secs:.1} s, cpu {cpu_pct:.1} %", stage.name);
         table.push((stage.name, secs, cpu_pct));
+    }
+    let active_obj = active_obj_cache.into_inner().unwrap_or_else(|p| p.into_inner());
+    let pruned = prune_obj_cache(Path::new(OBJ_CACHE_DIR), &active_obj);
+    if pruned > 0 {
+        println!("obj-cache: pruned {pruned} stale file(s) (kept {})", active_obj.len());
     }
     eprintln!("stage table (cpu % = CPU time / (wall time x {cpus} cpus)):");
     for (name, secs, cpu_pct) in &table {
@@ -1753,10 +1810,11 @@ mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
         external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
-        manifest_r2_allowlist, percent_decode, plan, plugins, seed_step, stage_lines, stale_r2_keys, upload_steps,
-        Step, EXTRA_GROUPS,
+        manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step, stage_lines, stale_r2_keys,
+        upload_steps, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -2137,5 +2195,43 @@ mod tests {
             err_zero.contains("0 functions"),
             "unexpected error for header-only report: {err_zero}"
         );
+    }
+
+    #[test]
+    fn prune_obj_cache_removes_stale_entries_and_preserves_active_and_sentinel_files() {
+        let dir = Scratch::new("obj-cache-prune");
+        let cache = Path::new(dir.dir().as_str()).to_path_buf();
+        let active_o = "aaaa.o";
+        let active_headers = "bbbb.headers";
+        let stale_o = "cccc.o";
+        let stale_headers = "dddd.headers";
+        let stale_part = "eeee.o.part";
+        let stale_dep = "ffff.d";
+        let sentinel = ".keep";
+        for name in [
+            active_o,
+            active_headers,
+            stale_o,
+            stale_headers,
+            stale_part,
+            stale_dep,
+            sentinel,
+        ] {
+            fs::write(cache.join(name), name.as_bytes()).expect(name);
+        }
+
+        // Empty active set must never wipe cache_dir.
+        assert_eq!(prune_obj_cache(&cache, &BTreeSet::new()), 0);
+        assert!(cache.join(stale_o).is_file());
+
+        let active: BTreeSet<String> = [active_o.to_string(), active_headers.to_string()].into();
+        assert_eq!(prune_obj_cache(&cache, &active), 4);
+        assert!(cache.join(active_o).is_file());
+        assert!(cache.join(active_headers).is_file());
+        assert!(cache.join(sentinel).is_file());
+        assert!(!cache.join(stale_o).exists());
+        assert!(!cache.join(stale_headers).exists());
+        assert!(!cache.join(stale_part).exists());
+        assert!(!cache.join(stale_dep).exists());
     }
 }

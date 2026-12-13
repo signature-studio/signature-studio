@@ -16,7 +16,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain save-engine-caches setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -117,7 +117,7 @@ ok "restore-engine-worker: strictly read-only runs-on/cache/restore@v5.0.7 (11 c
 ok "restore-engine-worker: all 11 (path, key, restore-keys) tuples match engine-build.yml, setup-engine-toolchain & setup-engine-assets (exact-key only on install trees)" \
   "$(jq -s -r '
     .[0] as $rew | .[1] as $eb | .[2] as $sea | .[3] as $set |
-    ([($eb.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($set.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7"))] | map({path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)})) as $prod |
+    ([($eb.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7" or .uses == "runs-on/cache/restore@v5.0.7")), ($set.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7" or .uses == "runs-on/cache/restore@v5.0.7"))] | map({path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)})) as $prod |
     (
       ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)} as $p | ($prod | index($p) != null)] | (length == 11) and all) and
       ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | select((.with.path | IN("lift/out-app/host","lift/out-app/host-extra/resources","lift/out-app/host-extra/plugins","lift/out-app/external","${{ runner.temp }}/wasm-tc"))) | (.with["restore-keys"] // null) == null] | (length == 5) and all)
@@ -261,7 +261,7 @@ ok "setup-dependabot-engine omits hyb-cache and vst-ext restores so Dependabot C
   "$(jq -r '(.runs.steps | tostring | test("hyb-cache|hyb/cache|vst-ext|plugins/ott|plugins/serum2|plugins/vital") | not)' "$T/act-setup-dependabot-engine.json")" true
 ok "verify-dependabot-engine strips ACTIONS_*, GH/GITHUB_TOKEN, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* around npm ci & run-dependabot-bundle-verify.sh" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("tools/harness-v2/run-dependabot-bundle-verify.sh")) | ((.env.GH_TOKEN // "") == "") and (["npm ci --prefix app", "bash tools/harness-v2/run-dependabot-bundle-verify.sh"] as $cmds | .run | split("\n") as $lines | [ $cmds[] as $cmd | [$lines[] | select(contains($cmd)) | (contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_RUNTIME_URL") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_CACHE_SERVICE_V2") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN") and contains("-u AWS_ACCESS_KEY_ID") and contains("-u AWS_SECRET_ACCESS_KEY") and contains("-u AWS_SESSION_TOKEN") and contains("-u AWS_REGION") and contains("-u AWS_DEFAULT_REGION") and contains("-u AWS_ENDPOINT_URL") and contains("-u RUNS_ON_S3_BUCKET_CACHE") and contains("-u RUNS_ON_S3_BUCKET_ENDPOINT") and contains("-u RUNS_ON_S3_FORCE_PATH_STYLE") and contains("-u R2_CACHE_ASSETS_ACCESS_KEY_ID") and contains("-u R2_CACHE_ASSETS_SECRET_ACCESS_KEY") and contains("-u R2_ARTIFACT_ACCESS_KEY_ID") and contains("-u R2_ARTIFACT_SECRET_ACCESS_KEY") and contains("-u CLOUDFLARE_API_TOKEN") and contains("-u CLOUDFLARE_ACCOUNT_ID"))] | (length == 1) and all ] | all)] | (length == 1) and all' "$T/act-verify-dependabot-engine.json")" true
-for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker restore-external-extra setup-engine-toolchain; do
+for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker restore-external-extra setup-engine-toolchain save-engine-caches; do
   ok "$act_r2 scopes r2-key-id/r2-secret-key & AWS_ACCESS_KEY_ID strictly to runs-on/cache steps" \
     "$(jq -r '[([.runs.steps[] | select(.run != null) | select(((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_")) or (.run | test("inputs\\.r2-|secrets\\.R2_")))] | length == 0), ([.runs.steps[] | select((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY")) | ((.uses // "") | startswith("runs-on/cache"))] | all)] | all' "$T/act-$act_r2.json")" true
 done
@@ -567,25 +567,26 @@ ok "engine-build: scope job + complete exact-hash bundle-hit fast-path + deploy/
       ((.jobs["build-engine"].if // "") | contains("needs.scope.outputs.engine_changed == '\''true'\''") and contains("merge_group")),
       ([.jobs["build-engine"].steps[] | select(.id == "keys") | (.run // "") | contains("inputs/**") and contains("app/scripts/**") and contains("app/src/bundle/**") and contains("tools/installer-*.mjs") and contains("tools/external-inputs/**") and contains("tools/plugin-layout/**") and contains(".github/workflows/engine-build.yml") and contains(".github/actions/setup-engine-*/action.yml") and contains("tools/harness-v2/run-engine-*.sh") and contains("tools/harness-v2/extract-*.sh")] | (length == 1) and all),
       ([.jobs["build-engine"].steps[] | select(.id == "bundle-hit") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with["restore-keys"] == null) and (.with.path == "lift/out-app/bundle") and ((.if // "") | contains("merge_group") and contains("refs/heads/main"))] | (length == 1) and all),
-      ([.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache/save@v5.0.7") | (.with.path == "lift/out-app/bundle")] | (length == 1) and all),
+      ([.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/save-engine-caches") | (.with["bundle-key"] == "${{ steps.keys.outputs.engine_key }}")] | (length == 1) and all),
       ([.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("func-names-")) | (.if == null) and (.with.path == "lift/out-app/bundle/wasm-func-names.tsv.gz")] | (length == 1) and all),
-      (.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $tc | (map(.id == "fn") | index(true)) as $fn | (map(.uses == "runs-on/cache/save@v5.0.7") | index(true)) as $sv | ($tc != null and $fn != null and $sv != null and $tc < $fn and $fn < $sv)),
+      (.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $tc | (map(.id == "fn") | index(true)) as $fn | (map(.uses == "$/.github/actions/save-engine-caches") | index(true)) as $sv | ($tc != null and $fn != null and $sv != null and $tc < $fn and $fn < $sv)),
       ([.jobs["build-engine"].steps[] | select(.id == "fn") | (.env.BUNDLE_HIT == "${{ steps.bundle-hit.outputs.cache-hit }}") and ((.run // "") | contains("tools/harness-v2/run-engine-gates.sh"))] | (length == 1) and all),
       ((.jobs.deploy.if // "") | contains("!cancelled()") and contains("needs.build-engine.result == '\''success'\''") and contains("needs.e2e-tier1.result == '\''success'\''") and contains("needs.perf-gate.result == '\''success'\''")),
       ((.jobs["deploy-preview"].if // "") | contains("!cancelled()") and contains("needs.build-engine.result == '\''success'\''") and contains("needs.e2e-tier1.result == '\''success'\''") and contains("needs.perf-gate.result == '\''success'\''"))
     ] | all
   ' "$T/engine-build.yml.json")" true
-ok "runs-on/cache path parity: bundle-hit, cache/save, run-e2e, run-perf-gate, agent-v2, and deploy-worker all use identical lift/out-app/bundle path" \
+ok "runs-on/cache path parity: bundle-hit, save-engine-caches, run-e2e, run-perf-gate, agent-v2, and deploy-worker all use identical lift/out-app/bundle path" \
   "$(jq -s -r '
-    .[0] as $eb | .[1] as $e2e | .[2] as $pg | .[3] as $dw | .[4] as $ag |
+    .[0] as $eb | .[1] as $sec | .[2] as $e2e | .[3] as $pg | .[4] as $dw | .[5] as $ag |
     [
-      ([$eb.jobs["build-engine"].steps[] | select(.id == "bundle-hit" or .uses == "runs-on/cache/save@v5.0.7") | .with.path == "lift/out-app/bundle"] | (length == 2) and all),
+      ([$eb.jobs["build-engine"].steps[] | select(.id == "bundle-hit") | .with.path == "lift/out-app/bundle"] | (length == 1) and all),
+      ([$sec.runs.steps[] | select(.uses == "runs-on/cache/save@v5.0.7" and .with.path == "lift/out-app/bundle" and .with.key == "${{ inputs.bundle-key }}")] | length == 1),
       ($e2e.inputs["bundle-paths"].default == "lift/out-app/bundle"),
       ([$pg.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle")] | length == 1),
       ([$dw.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle")] | length == 1),
       ([$ag.jobs.worker.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle") | ((.with.key // "") | contains("inputs/**") and contains("app/src/bundle/**") and contains("tools/plugin-layout/**")) and (.with["restore-keys"] == null)] | (length == 1) and all)
     ] | all
-  ' "$T/engine-build.yml.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/act-deploy-worker.json" "$T/agent-v2.yml.json")" true
+  ' "$T/engine-build.yml.json" "$T/act-save-engine-caches.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/act-deploy-worker.json" "$T/agent-v2.yml.json")" true
 ok "run-e2e, run-perf-gate, quarantine, and agent-v2 use complete exact engine-bundle key with ZERO legacy prefix fallback (L-103/L-108)" \
   "$(jq -s -r '
     .[0] as $e2e | .[1] as $pg | .[2] as $qr |
@@ -596,7 +597,8 @@ ok "run-e2e, run-perf-gate, quarantine, and agent-v2 use complete exact engine-b
         (.inputs["bundle-restore-keys"] == null) and
         ([.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | select(.with.path == "${{ inputs.bundle-paths }}" or .with.path == "lift/out-app/bundle") | ((.with.key // "") | contains("inputs/**") and contains("app/scripts/**") and contains("app/src/bundle/**") and contains("tools/installer-*.mjs") and contains("tools/external-inputs/**") and contains("tools/plugin-layout/**") and contains(".github/workflows/engine-build.yml") and contains(".github/actions/setup-engine-*/action.yml") and contains("tools/harness-v2/run-engine-*.sh") and contains("tools/harness-v2/extract-*.sh")) and (.with["restore-keys"] == null)] | (length == 1) and all)
       )),
-      ([$qr.jobs.quarantine.steps[] | select(.uses == "$/.github/actions/run-e2e") | (.with["bundle-key"] == null) and (.with["bundle-restore-keys"] == null)] | (length == 1) and all)
+      ([$qr.jobs.quarantine.steps[] | select(.id == "pr-bundle") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/bundle") and (.with["lookup-only"] == true) and (.with["restore-keys"] == null) and ((.with.key // "") | startswith("engine-bundle-pr-") and contains("inputs/**") and contains("app/scripts/**") and contains("app/src/bundle/**") and contains("tools/installer-*.mjs") and contains("tools/external-inputs/**") and contains("tools/plugin-layout/**") and contains(".github/workflows/engine-build.yml") and contains(".github/actions/setup-engine-*/action.yml") and contains("tools/harness-v2/run-engine-*.sh") and contains("tools/harness-v2/extract-*.sh"))] | (length == 1) and all),
+      ([$qr.jobs.quarantine.steps[] | select(.uses == "$/.github/actions/run-e2e") | (.with["bundle-key"] == "${{ steps.pr-bundle.outputs.cache-hit == '\''true'\'' && steps.pr-bundle.outputs.cache-matched-key || '\'''\'' }}") and (.with["bundle-restore-keys"] == null)] | (length == 1) and all)
     ] | all
   ' "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/quarantine.yml.json")" true
 ok "zero legacy engine-bundle- prefix fallback or bundle-restore-keys anywhere in .github/" \
@@ -1023,9 +1025,9 @@ ok "Wave 16: extractFailureLogExcerpt metadata filter & tail guard, judge.sh rus
     grep -qF 'cargo fmt --manifest-path lift/Cargo.toml --all -- --check' "$jdg" &&
     grep -qF 'cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check' "$jdg" &&
     grep -qF 'Base-Branch Code Verification Against Stale Findings' "$lrjs" &&
-    grep -qF '608 MB `hyb-cache`' "$pmjs" &&
+    grep -qF 'SHA-256 content signature stable for `hyb-cache`' "$pmjs" &&
     grep -qF 'NEVER background with & + PID-polling loops' "$WF/agent-v2.yml" &&
-    grep -qF '608 MB hyb-cache' "$WF/agent-v2.yml" &&
+    grep -qF 'SHA-256 content signature for hyb-cache' "$WF/agent-v2.yml" &&
     grep -qF 'lastKind:' "$flowjs" &&
     grep -qF 'lastFiles:' "$flowjs" &&
     grep -qF 'lastBytes:' "$flowjs" &&
@@ -1071,7 +1073,7 @@ ok "Wave 17: shared extractJudgeDiagnostics/formatAttemptFailureExcerpt, report 
   fi
 )" true
 
-ok "Wave 18: rust-ss-build-v3 + hyb-cache-v2 whole-second mtime normalization & exact-hit cargo skip, plugin-run stop-address stderr + probe filtering, model-router composite stop dedupe" "$(
+ok "Wave 18: rust-ss-build-v3 + hyb-cache-v3 exact-hit cargo skip (superseded mtime normalization deleted in Wave 30), plugin-run stop-address stderr + probe filtering, model-router composite stop dedupe" "$(
   pre="$top/tools/harness-v2/run-engine-pre.sh"
   runjs="$top/tools/plugin-run/run.mjs"
   mrjs="$top/tools/harness-v2/model-router.mjs"
@@ -1082,23 +1084,23 @@ ok "Wave 18: rust-ss-build-v3 + hyb-cache-v2 whole-second mtime normalization & 
     ([$rew.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $rew_rc |
     ([$dw.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $dw_rc |
     ([$set.runs.steps[] | select((.env.RUST_CACHE_HIT // "") == "${{ steps.rust-cache.outputs.cache-hit }}" and ((.run // "") | contains("bash tools/harness-v2/run-engine-pre.sh")))] | length == 1) as $set_env_ok |
-    ([$sea.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v2-"))] | .[0]) as $sea_hyb |
-    ([$rew.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v2-"))] | .[0]) as $rew_hyb |
+    ([$sea.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v3-"))] | .[0]) as $sea_hyb |
+    ([$rew.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v3-"))] | .[0]) as $rew_hyb |
     [
       ($set_rc != null and $rew_rc != null and $dw_rc != null),
       ($set_rc.with.key == $rew_rc.with.key and $rew_rc.with.key == $dw_rc.with.key),
       ($set_rc.with.key | contains("'\''ci/external-installers.txt'\''")),
       $set_env_ok,
       ($sea_hyb != null and $rew_hyb != null),
-      ($sea_hyb.with["restore-keys"] == "hyb-cache-v2-" and $rew_hyb.with["restore-keys"] == "hyb-cache-v2-"),
+      ($sea_hyb.with["restore-keys"] == "hyb-cache-v3-" and $rew_hyb.with["restore-keys"] == "hyb-cache-v3-"),
       ($sea_hyb.with.key == $rew_hyb.with.key),
-      ([ $sea, $rew ] | tostring | test("hyb-cache-(?!v2)") | not),
-      ([$rew.runs.steps[] | .run // ""] | join("\n") | contains("touch -d \"@$(stat -c %Y \"$b\")\" \"$b\""))
+      ([ $sea, $rew ] | tostring | test("hyb-cache-(?!v3)") | not),
+      ([$rew.runs.steps[] | .run // ""] | join("\n") | contains("touch -d") | not)
     ] | all
   ' "$T/act-setup-engine-toolchain.json" "$T/act-setup-engine-assets.json" "$T/act-restore-engine-worker.json" "$T/act-deploy-worker.json")
   if [ "$rew_lines" -le 120 ] && [ "$jq_ok" = "true" ] &&
     grep -qF 'if [ "${RUST_CACHE_HIT:-}" = "true" ] && [ -x lift/target/release/ss-build ] && [ -x lift/target/release/ss-wasmgen ] && [ -x lift/target/release/ss-pe ] && [ -x lift/target/release/ss-decode ]; then' "$pre" &&
-    grep -qF 'touch -d "@$(stat -c %Y "$bin")" "$bin"' "$pre" &&
+    ! grep -qF 'touch -d' "$pre" &&
     grep -qF 'export function formatEngineStopStderr' "$runjs" &&
     grep -qF 'export function selectFailEngineLogLines' "$runjs" &&
     grep -qF 'function engineStopDedupeKey' "$mrjs" &&
@@ -1463,6 +1465,63 @@ ok "Wave 28a: oc-bridge pull_request.dequeued same-SHA escalation (MAX_MQ_RECHEC
     grep -qF 'gh run list --event merge_group' "$pwb" &&
     grep -qF 'Wave 28a' "$top/docs/HARNESS_V2.md" &&
     grep -qF 'Wave 28a' "$top/pm-work/AGENTS.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 30: prune-to-active-set (pack-assets, ss-wasmgen SHA-256 exe_sig + hyb-cache-v3, ss-build obj-cache), merge_group/main-only save-engine-caches, br-cache-v2, and engine-bundle-pr- key split + quarantine exact lookup" "$(
+  eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
+  qr_lines=$(wc -l < "$WF/quarantine.yml" | tr -d ' ')
+  sea_lines=$(wc -l < "$ACT/setup-engine-assets/action.yml" | tr -d ' ')
+  sec_lines=$(wc -l < "$ACT/save-engine-caches/action.yml" | tr -d ' ')
+  rew_lines=$(wc -l < "$ACT/restore-engine-worker/action.yml" | tr -d ' ')
+  legacy_hits=$(grep -rnE 'br-cache-v1|hyb-cache-v2' "$WF"/*.yml "$ACT"/*/action.yml | wc -l | tr -d ' ')
+  jq_ok=$(jq -s -r '
+    .[0] as $eb | .[1] as $set | .[2] as $sea | .[3] as $sec | .[4] as $rew | .[5] as $sde | .[6] as $qr | .[7] as $e2e |
+    ([$set.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key}]) as $set_mut |
+    ([$sea.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key}]) as $sea_mut |
+    ([$set_mut[], $sea_mut[]]) as $all_mut |
+    ([$sec.runs.steps[] | select(.uses == "runs-on/cache/save@v5.0.7" and .with.path != "lift/out-app/bundle") | {path: .with.path, key: .with.key}]) as $saved_mut |
+    ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key}]) as $rew_all |
+    $eb.jobs["build-engine"].steps as $bs |
+    ($bs | map(.id == "fn") | index(true)) as $fn_i |
+    ($bs | map(.uses == "$/.github/actions/save-engine-caches") | index(true)) as $sv_i |
+    ([$qr.jobs.quarantine.steps[] | select(.id == "pr-bundle") | .with.key][0] // "") as $qr_pr_key |
+    ([$e2e.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "${{ inputs.bundle-paths }}") | .with.key][0] // "") as $e2e_key |
+    [
+      (($set_mut | length) == 1),
+      (($sea_mut | length) == 5),
+      ([$set.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7") | .with.path] == ["${{ runner.temp }}/wasm-tc"]),
+      ([$sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7") | .with.path] | sort == ["lift/out-app/external","lift/out-app/host","lift/out-app/host-extra/plugins","lift/out-app/host-extra/resources","lift/out-app/host-extra/resources/Data/Demo projects"]),
+      ($sea.inputs | to_entries | length == 4 and all((.value.description // "") != "")),
+      ($sea.runs.steps | any(.name == "Place builtin plugin DLLs & data from host-extra/plugins")),
+      (($saved_mut | length) == 6 and $saved_mut == $all_mut),
+      ([$sec.runs.steps[] | select(.uses != null and .with.path != "lift/out-app/bundle") | (.uses == "runs-on/cache/save@v5.0.7") and ((.if // "") | test("^inputs\\.save-mutable == '\''true'\'' && env\\.HIT_(RUST|B2D|OBJ|HYB|VST|BR) != '\''true'\''$"))] | (length == 6) and all),
+      ([$sec.runs.steps[] | select(.uses == "runs-on/cache/save@v5.0.7" and .with.path == "lift/out-app/bundle") | (.if == null) and (.with.key == "${{ inputs.bundle-key }}")] | (length == 1) and all),
+      ([$saved_mut[] | select(. as $m | ($rew_all | index($m)) != null)] | length == 6),
+      ([$sea, $sec, $rew] | all(.runs.steps | map(.with.key // "") | any(startswith("hyb-cache-v3-")))),
+      ([$sea, $sec, $rew, $sde] | all(.runs.steps | map(.with.key // "") | any(startswith("br-cache-v2-")))),
+      ([$set.runs.steps[] | .run // ""] | join("\n") | contains("HIT_RUST=")),
+      ([$sea.runs.steps[] | .run // ""] | join("\n") | contains("HIT_B2D=") and contains("HIT_OBJ=") and contains("HIT_HYB=") and contains("HIT_VST=") and contains("HIT_BR=")),
+      ($fn_i != null and $sv_i != null and $fn_i < $sv_i),
+      (($bs[$sv_i].if // "") == "steps.bundle-hit.outputs.cache-hit != '\''true'\''"),
+      (($bs[$sv_i].with["save-mutable"] // "") | contains("github.event_name == '\''merge_group'\''") and contains("github.event_name == '\''push'\'' && github.ref == '\''refs/heads/main'\''") and (contains("pull_request") | not)),
+      ([$bs[] | select(.id == "keys") | (.run // "") | contains("github.event_name == '\''pull_request'\'' && '\''engine-bundle-pr-'\'' || '\''engine-bundle-'\''")] | (length == 1) and all),
+      ([$bs[] | select(.id == "bundle-hit") | (.with.key == "${{ steps.keys.outputs.engine_key }}") and ((.if // "") | contains("merge_group") and contains("refs/heads/main") and (contains("pull_request") | not))] | (length == 1) and all),
+      (($qr_pr_key | sub("^engine-bundle-pr-\\$\\{\\{ "; "") | sub(" \\}\\}$"; "")) == ($e2e_key | capture("(?<h>hashFiles\\([^)]+\\))").h))
+    ] | all
+  ' "$T/engine-build.yml.json" "$T/act-setup-engine-toolchain.json" "$T/act-setup-engine-assets.json" "$T/act-save-engine-caches.json" "$T/act-restore-engine-worker.json" "$T/act-setup-dependabot-engine.json" "$T/quarantine.yml.json" "$T/act-run-e2e.json")
+  if [ "$eb_lines" -le 360 ] && [ "$qr_lines" -le 100 ] && [ "$sea_lines" -le 120 ] && [ "$sec_lines" -le 120 ] && [ "$rew_lines" -le 120 ] && [ "$legacy_hits" -eq 0 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'function pruneCacheDir(' "$top/app/scripts/pack-assets.mjs" &&
+    grep -qF 'fn exe_sig_for_path(' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
+    grep -qF 'fn prune_hyb_cache(' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
+    grep -qF 'fn prune_obj_cache(' "$top/lift/crates/ss-build/src/main.rs" &&
+    grep -qF 'hyb-cache-v3' "$top/AGENTS.md" &&
+    grep -qF 'br-cache-v2' "$top/AGENTS.md" &&
+    grep -qF 'Wave 30' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'Wave 30' "$top/pm-work/AGENTS.md"; then
     echo true
   else
     echo false

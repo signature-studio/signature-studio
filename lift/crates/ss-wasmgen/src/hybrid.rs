@@ -23,10 +23,12 @@ struct Module {
     args: Vec<String>,
 }
 
-/// A module of hybrid after its own steps: its wasm-opt -Oz output, and the file of a separate module (--separate).
+/// A module of hybrid after its own steps: its wasm-opt -Oz output, the file of a separate module (--separate),
+/// and its cache stem when built in full mode (`lists.is_none()`).
 struct Built {
     oz: PathBuf,
     separated: Option<PathBuf>,
+    cache_stem: Option<String>,
 }
 
 fn opts(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -542,6 +544,165 @@ fn store_cache_atomic(src: &Path, dst: &Path, tmp: &Path) {
     }
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (slot, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k_i, &w_i) in SHA256_K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k_i).wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Content-addressed signature of the `ss-wasmgen` executable (SHA-256 of its bytes, immune to `mtime` churn).
+fn exe_sig_for_path(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+fn is_hyb_cache_artifact(name: &str) -> bool {
+    name.ends_with(".oz.wasm")
+        || name.ends_with(".n.tsv")
+        || name.rsplit('.').next().is_some_and(|ext| ext.starts_with("tmp"))
+}
+
+/// Removes unreferenced `.oz.wasm`, `.n.tsv`, and leftover `.tmp*` files from `cache_dir` after a full build succeeds.
+fn prune_hyb_cache(cache_dir: &Path, active_stems: &BTreeSet<String>) -> usize {
+    if active_stems.is_empty() {
+        return 0;
+    }
+    let mut keep = BTreeSet::new();
+    for stem in active_stems {
+        keep.insert(format!("{stem}.oz.wasm"));
+        keep.insert(format!("{stem}.n.tsv"));
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_hyb_cache_artifact(name) && !keep.contains(name) && std::fs::remove_file(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
 fn run_tool(name: &str, prog: &str, args: &[String]) -> Result<(), String> {
     let st = Command::new(prog)
         .args(args)
@@ -712,21 +873,11 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         .map(|s| s.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect())
         .unwrap_or_default();
     let sep_dir = PathBuf::from(o.get("separate-dir").map(String::as_str).unwrap_or("."));
-    // Content-addressed per-module cache (keyed by ss-wasmgen exe + DLL + args + referenced sidecar files + wasm-opt args).
+    // Content-addressed per-module cache (keyed by ss-wasmgen exe SHA-256 + DLL + args + referenced sidecar files + wasm-opt args).
     let cache_dir = work.join("cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-    let exe_sig = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|md| {
-            let mt = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{}:{}", md.len(), mt)
-        })
-        .unwrap_or_default();
+    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe_sig = exe_sig_for_path(&exe_path)?;
     let hash_file = |h1: &mut u64, h2: &mut u64, path: &Path| {
         use std::io::{Read, Seek, SeekFrom};
         let mut feed = |b: &[u8]| {
@@ -780,7 +931,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if let Some(lists_dir) = &lists {
+        let cache_stem = if let Some(lists_dir) = &lists {
             let Some(want) = list_of(lists_dir, &m.name)? else {
                 return Ok(None);
             };
@@ -795,6 +946,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
             unlink_if_exists(&oz)?;
             run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
+            None
         } else {
             if is_sep {
                 mod_extra.push("--xmod-dispatch".into());
@@ -835,9 +987,14 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 store_cache_atomic(&oz, &cache_oz, &tmp_oz);
                 store_cache_atomic(&report, &cache_report, &tmp_report);
             }
-        }
+            Some(cache_stem)
+        };
         if !is_sep {
-            return Ok(Some(Built { oz, separated: None }));
+            return Ok(Some(Built {
+                oz,
+                separated: None,
+                cache_stem,
+            }));
         }
         let stem = Path::new(&m.pe)
             .file_stem()
@@ -856,13 +1013,18 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         Ok(Some(Built {
             oz,
             separated: Some(dst),
+            cache_stem,
         }))
     })?;
     let mut ins: Vec<(PathBuf, String)> = Vec::new();
     let mut separated: Vec<PathBuf> = Vec::new();
     let mut built: BTreeSet<String> = BTreeSet::new();
+    let mut active_stems: BTreeSet<String> = BTreeSet::new();
     for (m, module) in modules.iter().zip(built_modules) {
         let Some(module) = module else { continue };
+        if let Some(stem) = module.cache_stem {
+            active_stems.insert(stem);
+        }
         match module.separated {
             Some(dst) => {
                 separated.push(dst);
@@ -926,6 +1088,15 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
     let shipped = without_names(&bytes)?;
     std::fs::write(&out, &shipped).map_err(|e| format!("{}: {e}", out.display()))?;
+    if lists.is_none() {
+        let pruned = prune_hyb_cache(&cache_dir, &active_stems);
+        if pruned > 0 {
+            println!(
+                "hybrid: pruned {pruned} stale cache file(s) from {}",
+                cache_dir.display()
+            );
+        }
+    }
     println!(
         "hybrid: {} bytes, {} direct modules, {} separate modules, the function names in {}",
         shipped.len(),
@@ -1371,9 +1542,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cached_tsv).unwrap(), report1);
 
         // 4) Subsequent cold miss in the same workspace (work/dir STILL contains hard-linked n-m1.oz.wasm
-        //    and n-m1.tsv): wasm-opt -o must NOT overwrite the previous cache entry's inode in place.
+        //    and n-m1.tsv): wasm-opt -o must NOT overwrite the previous cache entry's inode in place,
+        //    and full build must prune stale .oz.wasm / .n.tsv / .tmp* entries from work/cache while
+        //    preserving the active entry and non-cache sentinel files.
         let orig_oz_bytes = std::fs::read(&cached_oz).unwrap();
         let orig_tsv_bytes = std::fs::read(&cached_tsv).unwrap();
+        let prev_oz_link = root.join("prev-oz.wasm");
+        let prev_tsv_link = root.join("prev-n.tsv");
+        std::fs::hard_link(&cached_oz, &prev_oz_link).unwrap();
+        std::fs::hard_link(&cached_tsv, &prev_tsv_link).unwrap();
+        let stale_oz = work.join("cache/stale-deadbeef.oz.wasm");
+        let stale_tsv = work.join("cache/stale-deadbeef.n.tsv");
+        let stale_tmp1 = work.join("cache/stale-deadbeef.999.oz.tmp");
+        let stale_tmp2 = work.join("cache/stale-deadbeef.tmp0");
+        let sentinel = work.join("cache/.keep");
+        std::fs::write(&stale_oz, b"stale-oz").unwrap();
+        std::fs::write(&stale_tsv, b"stale-tsv").unwrap();
+        std::fs::write(&stale_tmp1, b"stale-tmp1").unwrap();
+        std::fs::write(&stale_tmp2, b"stale-tmp2").unwrap();
+        std::fs::write(&sentinel, b"sentinel").unwrap();
         let oz_path = work.join("dir/n-m1.oz.wasm");
         assert!(oz_path.is_file(), "n-m1.oz.wasm should still be present in work/dir");
         // Different function body: mov eax, 7; add eax, 3; ret
@@ -1391,15 +1578,22 @@ mod tests {
             "modified DLL must produce distinct optimized wasm bytes"
         );
         assert_eq!(
-            std::fs::read(&cached_oz).unwrap(),
+            std::fs::read(&prev_oz_link).unwrap(),
             orig_oz_bytes,
             "previous cached .oz.wasm inode must not be overwritten in place"
         );
         assert_eq!(
-            std::fs::read(&cached_tsv).unwrap(),
+            std::fs::read(&prev_tsv_link).unwrap(),
             orig_tsv_bytes,
             "previous cached .n.tsv inode must not be overwritten in place"
         );
+        assert!(!cached_oz.exists(), "superseded .oz.wasm must be pruned from cache");
+        assert!(!cached_tsv.exists(), "superseded .n.tsv must be pruned from cache");
+        assert!(!stale_oz.exists(), "stale .oz.wasm must be pruned from cache");
+        assert!(!stale_tsv.exists(), "stale .n.tsv must be pruned from cache");
+        assert!(!stale_tmp1.exists(), "stale .oz.tmp must be pruned from cache");
+        assert!(!stale_tmp2.exists(), "stale .tmp* must be pruned from cache");
+        assert!(sentinel.is_file(), "non-cache sentinel file must be preserved");
         let cache_entries2: Vec<PathBuf> = std::fs::read_dir(work.join("cache"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -1409,25 +1603,107 @@ mod tests {
                 .iter()
                 .filter(|p| p.to_string_lossy().ends_with(".oz.wasm"))
                 .count(),
-            2
+            1
         );
         assert_eq!(
             cache_entries2
                 .iter()
                 .filter(|p| p.to_string_lossy().ends_with(".n.tsv"))
                 .count(),
-            2
+            1
         );
 
-        // Switching back to original PE hits the uncorrupted first cache entry without re-running wasm-opt.
-        std::fs::write(dll_dir.join("m1.dll"), &pe).unwrap();
-        hybrid(&cli_args).expect("warm hit back to first cache entry");
+        // Re-running with the current PE hits the preserved active cache entry without re-running wasm-opt.
+        let new_tsv_bytes = std::fs::read(&report_path).unwrap();
+        std::fs::remove_dir_all(work.join("dir")).unwrap();
+        hybrid(&cli_args).expect("warm hit on active cache entry after prune");
         assert_eq!(
             std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
             3,
-            "original cache entry must still be a warm cache hit"
+            "active cache entry must remain a warm cache hit after prune"
         );
-        assert_eq!(std::fs::read(&oz_path).unwrap(), orig_oz_bytes);
-        assert_eq!(std::fs::read(&report_path).unwrap(), orig_tsv_bytes);
+        assert_eq!(std::fs::read(&oz_path).unwrap(), new_oz_bytes);
+        assert_eq!(std::fs::read(&report_path).unwrap(), new_tsv_bytes);
+
+        // 5) Partial build (--lists present) must NOT prune existing cache entries.
+        let lists_dir = root.join("lists");
+        std::fs::create_dir_all(&lists_dir).unwrap();
+        std::fs::write(lists_dir.join("lowered-m1.txt"), "0x401000\n").unwrap();
+        let mut partial_args = cli_args.clone();
+        partial_args.extend(["--lists".into(), lists_dir.display().to_string()]);
+        hybrid(&partial_args).expect("partial hybrid run with --lists");
+        let cache_after_partial: Vec<PathBuf> = std::fs::read_dir(work.join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            cache_after_partial
+                .iter()
+                .filter(|p| p.to_string_lossy().ends_with(".oz.wasm"))
+                .count(),
+            1,
+            "partial build with --lists must not prune cache_dir"
+        );
+        assert_eq!(
+            cache_after_partial
+                .iter()
+                .filter(|p| p.to_string_lossy().ends_with(".n.tsv"))
+                .count(),
+            1,
+            "partial build with --lists must not prune cache_dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_sig_uses_sha256_of_bytes_and_is_stable_across_mtime_changes() {
+        let mut h_empty = Sha256::new();
+        h_empty.update(b"");
+        assert_eq!(
+            h_empty.finish_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finish_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h_multi = Sha256::new();
+        h_multi.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h_multi.finish_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(format!(".tmp-ss-wasmgen-exe-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("fake-exe");
+        std::fs::write(&file, b"ss-wasmgen-binary-v1").unwrap();
+        let sig1 = exe_sig_for_path(&file).unwrap();
+        assert_eq!(sig1.len(), 64);
+
+        let st1 = Command::new("touch")
+            .args(["-d", "@1700000000", &file.display().to_string()])
+            .status()
+            .unwrap();
+        assert!(st1.success());
+        let sig_mtime1 = exe_sig_for_path(&file).unwrap();
+        let st2 = Command::new("touch")
+            .args(["-d", "@1765000999", &file.display().to_string()])
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        let sig_mtime2 = exe_sig_for_path(&file).unwrap();
+        assert_eq!(sig1, sig_mtime1, "exe_sig must be immune to mtime changes");
+        assert_eq!(sig_mtime1, sig_mtime2, "exe_sig must be immune to mtime changes");
+
+        std::fs::write(&file, b"ss-wasmgen-binary-v2").unwrap();
+        let sig_changed = exe_sig_for_path(&file).unwrap();
+        assert_ne!(sig1, sig_changed, "exe_sig must change when executable bytes change");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

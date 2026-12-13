@@ -1,5 +1,5 @@
 name: Setup Engine Rust & Bare WASI-LLVM Toolchain
-description: Restores rust-ss-build-v3 (all lift release binaries) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
+description: Restores rust-ss-build-v3 (read-only; saved on merge_group/main via save-engine-caches) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
 inputs:
   r2-key-id:
     description: R2 cache access key ID
@@ -11,7 +11,7 @@ runs:
   using: composite
   steps:
     - id: rust-cache
-      uses: runs-on/cache@v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -45,4 +45,5 @@ runs:
       run: |
         [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
         test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+        echo "HIT_RUST=${RUST_CACHE_HIT:-}" >> "$GITHUB_ENV"
         bash tools/harness-v2/run-engine-pre.sh
