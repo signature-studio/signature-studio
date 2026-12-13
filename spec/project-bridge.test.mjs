@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   app,
   BRIDGE_CONFIG,
+  bridgeRuntime,
+  GH_RETRY_DELAYS_MS,
   handleScheduled,
   inspectCommitChecksForRecheck,
   inspectIssueComments,
@@ -15,6 +17,7 @@ import {
   isIssueUnblocked,
   isKillSwitchEnabled,
   isLeafTask,
+  isTransientGitHubError,
   isTrustedIssueAuthor,
   MAX_MQ_RECHECK_PER_SHA,
   matchRules,
@@ -26,6 +29,7 @@ import {
   signAppJwt,
   sweepUnblocked,
   verifySignature,
+  WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
 } from '../pm-work/project-bridge/src/index.ts';
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import { LLM_REVIEW_CHECK_NAMES } from '../tools/harness-v2/auto-merge-gate.mjs';
@@ -56,6 +60,14 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
 const bridgeDir = path.join(repo, 'pm-work', 'project-bridge');
+
+const defaultBridgeSleep = bridgeRuntime.sleep;
+before(() => {
+  bridgeRuntime.sleep = async () => {};
+});
+after(() => {
+  bridgeRuntime.sleep = defaultBridgeSleep;
+});
 
 function signBody(secret, body) {
   return `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
@@ -858,6 +870,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         rollbackFails
           ? [
               BRIDGE_CONFIG.statusOptions.Ready,
+              BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
               BRIDGE_CONFIG.statusOptions.Backlog,
@@ -4008,7 +4021,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       [500, false, 1, false, 'In review'],
     );
 
-    // mintInstallationToken permanent 503 returns clean structured JSON HTTP 500 after 3 attempts
+    // mintInstallationToken permanent 503 returns clean structured JSON HTTP 500 after 4 attempts
     let mintFailTries = 0;
     globalThis.fetch = async (url) => {
       if (String(url).endsWith('/access_tokens')) {
@@ -4021,7 +4034,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       'issue_comment',
       mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }),
     );
-    assert.deepEqual([mintFailRes.status, mintFailRes.json.ok, mintFailTries], [500, false, 3]);
+    assert.deepEqual([mintFailRes.status, mintFailRes.json.ok, mintFailTries], [500, false, 4]);
 
     // Non-transient HTTP 422 fails fast in 1 attempt (0 retries), and sendback-if-in-review rolls back cleanly via launchWithStatus
     let nonTransientTries = 0;
@@ -4890,6 +4903,834 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       assert.equal(calls.filter((c) => c.method === 'GET' && c.url.includes('/issues/1838/comments?since=')).length, 1);
     }
   } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retries, existingItemId/same-delivery skip, and bounded event-driven waitUntil webhook retry', async () => {
+  assert.deepEqual([...GH_RETRY_DELAYS_MS], [250, 750, 1500]);
+  assert.equal(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS, 15_000);
+  await defaultBridgeSleep(1);
+
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  const sleeps = [];
+  let waitUntilGate = null;
+  bridgeRuntime.sleep = async (ms) => {
+    sleeps.push(ms);
+    if (ms === WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS && waitUntilGate) {
+      await waitUntilGate;
+    }
+  };
+  const armWaitUntilGate = () => {
+    let release;
+    waitUntilGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    return () => {
+      waitUntilGate = null;
+      release();
+    };
+  };
+
+  const mkCtx = () => {
+    const pending = [];
+    return {
+      pending,
+      ctx: {
+        waitUntil: (p) => pending.push(p),
+        passThroughOnException: () => {},
+      },
+    };
+  };
+  const sendWithCtx = async (env, event, payload, ctx) => {
+    const body = JSON.stringify(payload);
+    const res = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body,
+        headers: {
+          'x-github-event': event,
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, body),
+        },
+      },
+      env,
+      ctx,
+    );
+    return { status: res.status, json: await res.json() };
+  };
+
+  const nowIso = new Date().toISOString();
+  const agoIso = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  const failM = `${BC.attemptFailedPrefix} tier=primary stage=judge --> fail`;
+  const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+  const sha = 'd'.repeat(40);
+  const mkNodeWithItemId = (opts = {}) => {
+    const node = mkBridgeNode(opts);
+    if (node.projectItems.nodes.length > 0) {
+      node.projectItems.nodes[0].id = opts.itemId ?? `PVTI_I_${node.number}`;
+    }
+    return node;
+  };
+
+  try {
+    const env = mkTestEnv('wave31-secret');
+
+    // 1. ghGraphql retries HTTP 200 transient GraphQL errors ("Something went wrong...", partial data) and truncated JSON (SyntaxError) with [250, 750, 1500]ms delays
+    {
+      sleeps.length = 0;
+      let gqlReadTries = 0;
+      let gqlMutTries = 0;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            gqlReadTries++;
+            if (gqlReadTries === 1) {
+              return Response.json({
+                errors: [{ message: 'Something went wrong while executing your query on 2026-12-11T21:56:00Z. Please include `326B`.' }],
+              });
+            }
+            if (gqlReadTries === 2) {
+              return new Response('{"data":{"node":', { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            gqlMutTries++;
+            if (gqlMutTries === 1) {
+              return Response.json({
+                data: { updateProjectV2ItemFieldValue: null },
+                errors: [{ message: 'Internal server error; Please try again' }],
+              });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.json.ok, true);
+      assert.equal(gqlReadTries, 4, 'set-status retried twice (3 calls) + auto-retry-failed succeeded (1 call)');
+      assert.equal(gqlMutTries, 3, 'set-status retried once (2 calls, never skipped on cross-delivery read) + auto-retry-failed (1 call)');
+      assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker);
+      assert.equal(sleeps.length, 3);
+      assert.ok(sleeps[0] >= 250 && sleeps[0] < 350, `1st retry delay should be ~250ms, got ${sleeps[0]}`);
+      assert.ok(sleeps[1] >= 750 && sleeps[1] < 850, `2nd retry delay should be ~750ms, got ${sleeps[1]}`);
+      assert.ok(sleeps[2] >= 250 && sleeps[2] < 350, `mutation 1st retry delay should be ~250ms, got ${sleeps[2]}`);
+      assert.equal(
+        calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')),
+        false,
+        'existingItemId from fetchIssueDetails must eliminate redundant addProjectV2ItemById mutations',
+      );
+    }
+
+    // 2. ghGraphql fails fast (1 attempt, 0 retries) on permanent GraphQL errors and mixed transient+permanent errors; permanent errors NEVER schedule waitUntil
+    for (const [label, errorsPayload] of [
+      ['permanent-not-found', { errors: [{ message: "Could not resolve to a node with the global id of 'I_999'." }] }],
+      ['mixed-transient-and-permanent', { errors: [{ message: 'Internal server error' }, { message: "Field 'bogus' doesn't exist" }] }],
+    ]) {
+      sleeps.length = 0;
+      let tries = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            tries++;
+            return Response.json(errorsPayload);
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, tries, sleeps.length, pending.length, res.json.retryScheduled], [500, false, 1, 0, 0, undefined], label);
+    }
+
+    // 3. ghRest retries truncated JSON (SyntaxError) on allowRetry=true (access_tokens & GET); postComment deduplicates truncated JSON POST via GET ?since=
+    {
+      sleeps.length = 0;
+      let tokenTries = 0;
+      let postTries = 0;
+      let getVerifyTries = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) {
+          tokenTries++;
+          if (tokenTries === 1) return new Response('{"token":', { status: 200 });
+          return Response.json({ token: 'ghs_trunc_ok' });
+        }
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+        }
+        if (u.endsWith('/issues/1807/comments') && init?.method === 'POST') {
+          postTries++;
+          return new Response('{"id":7636', { status: 200 });
+        }
+        if (u.includes('/issues/1807/comments?since=')) {
+          getVerifyTries++;
+          if (getVerifyTries === 1) return new Response('[{"id":', { status: 200 });
+          return Response.json([{ id: 7636131103, created_at: new Date().toISOString(), user: { type: 'Bot', login: BC.botLogin }, body: BC.retryMarker }]);
+        }
+        return Response.json({});
+      };
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, tokenTries, postTries, getVerifyTries, acts(res, 1)[0].triggered], [200, true, 2, 1, 2, true]);
+    }
+
+    // 4a. Cross-delivery read-replica lag safety: a fresh webhook reading stale "In review" from GraphQL MUST NOT skip updateProjectV2ItemFieldValue (only same-delivery writtenStatuses skips)
+    {
+      const calls = [];
+      const writtenOptions = [];
+      let addItems = 0;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, prM)],
+              }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            addItems++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_I_1829' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(addItems, 0, 'existingItemId still skips redundant addProjectV2ItemById');
+      assert.deepEqual(writtenOptions, [BC.statusOptions['In review']], 'cross-delivery stale GraphQL read MUST still write updateProjectV2ItemFieldValue unconditionally');
+    }
+
+    // 4b. Same-delivery authoritative skip & rollback: when THIS delivery already wrote "In progress" and postComment fails with 422, rollback In progress -> In progress skips redundant mutation; and Rule 1 -> Rule 2 still writes both statuses despite stale replica
+    {
+      const calls = [];
+      const writtenOptions = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('unprocessable', { status: 422 }) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({ node: mkNodeWithItemId({ status: 'In progress' }) });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 500);
+      assert.deepEqual(
+        writtenOptions,
+        [BC.statusOptions['In progress']],
+        'same-delivery rollback In progress -> In progress skips redundant second updateProjectV2ItemFieldValue',
+      );
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+    }
+    {
+      const calls = [];
+      const writtenOptions = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            writtenOptions.push(v.option);
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        mkCtx().ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.deepEqual(writtenOptions, [BC.statusOptions['In review'], BC.statusOptions['In progress']]);
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker);
+    }
+
+    // 4c. Exact #1807/#1829 transient outage on updateProjectV2ItemFieldValue: existingItemId eliminates addProjectV2ItemById, sync retries use [250, 750, 1500]ms, and waitUntil recovers auto-retry-failed at +15s
+    {
+      sleeps.length = 0;
+      const calls = [];
+      let outageActive = true;
+      let statusUpdates = 0;
+      let addItems = 0;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.includes('/comments?since=') && b === undefined ? Response.json([]) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1829,
+                status: 'In progress',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            addItems++;
+            return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusUpdates++;
+            if (outageActive) {
+              return Response.json({ errors: [{ message: 'Something went wrong while executing your query' }] });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseRetry = armWaitUntilGate();
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1829, node_id: 'I_1829', state: 'open' } },
+        ctx,
+      );
+      assert.equal(addItems, 0, 'existingItemId must avoid addProjectV2ItemById on both set-status and auto-retry-failed');
+      assert.equal(statusUpdates, 8, 'set-status (4x) + auto-retry-failed (4x) both attempted updateProjectV2ItemFieldValue unconditionally');
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+      outageActive = false;
+      releaseRetry();
+      await Promise.all(pending);
+      assert.equal(postedCmt(calls, 1829)?.body?.body, BC.retryMarker, 'waitUntil recovered auto-retry-failed cleanly after outage');
+    }
+
+    // 5. ExistingItemId + no-op skip across flush-pending-llm-sendback & recover-ci-failure
+    {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.includes(`/commits/${sha}/pulls`)) {
+            return Response.json([
+              {
+                number: 1868,
+                state: 'open',
+                merged: false,
+                draft: false,
+                head: { ref: 'agent/issue-1807', sha, repo: { full_name: REPO } },
+                base: { ref: 'main', repo: { full_name: REPO } },
+              },
+            ]);
+          }
+          if (u.includes('/check-suites/991/check-runs')) {
+            return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } }] });
+          }
+        },
+        graphql: (q) =>
+          q.includes('issue(number: $number)')
+            ? gJson({
+                repository: {
+                  issue: mkNodeWithItemId({ number: 1807, status: 'In review', comments: [botCmt(agoIso(15), W_BOT, prM)] }),
+                },
+              })
+            : undefined,
+      });
+      const ciRes = await sendWithCtx(
+        env,
+        'check_suite',
+        {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 991, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1807', head_sha: sha, pull_requests: [] },
+        },
+        mkCtx().ctx,
+      );
+      assert.equal(ciRes.status, 200);
+      assert.equal(postedCmt(calls, 1807)?.body?.body, `${BC.ciFailurePrefix}sha=${sha} -->`);
+      assert.equal(calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('addProjectV2ItemById')), false);
+      assert.equal(calls.filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')).length, 1);
+    }
+
+    // 6. Bounded single waitUntil retry on transient non-passive webhook failure (#1807/#1829 recovery at +15s, re-runs ONLY failed non-passive action)
+    {
+      sleeps.length = 0;
+      const calls = [];
+      let outageActive = true;
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.includes('/comments?since=') && b === undefined ? Response.json([]) : undefined),
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            if (outageActive) {
+              return Response.json({ errors: [{ message: 'Something went wrong while executing your query on 2026-12-11T21:56:02Z.' }] });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_I_1807' } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseRetry = armWaitUntilGate();
+      const initialRes = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        ctx,
+      );
+      assert.deepEqual([initialRes.status, initialRes.json.ok, initialRes.json.retryScheduled, pending.length], [500, false, true, 1]);
+      assert.equal(postedCmt(calls, 1807), undefined, 'initial attempt failed before posting retry comment');
+
+      outageActive = false;
+      releaseRetry();
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'waitUntil must schedule strictly ONE bounded retry');
+      assert.ok(sleeps.includes(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS), 'waitUntil retry must sleep 15s');
+      assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker, 'waitUntil retry recovered and posted retry comment');
+    }
+
+    // 7. Bounded waitUntil retry NEVER loops when outage persists past +15s
+    {
+      sleeps.length = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1807,
+                status: 'In review',
+                comments: [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`), botCmt(nowIso, W_BOT, failM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return new Response('still down', { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        { ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: nowIso }), issue: { number: 1807, node_id: 'I_1807', state: 'open' } },
+        ctx,
+      );
+      assert.equal(pending.length, 1);
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'persistent failure inside waitUntil must NOT schedule a 2nd waitUntil');
+      assert.equal(res.status, 500);
+    }
+
+    // 8. Permanent 4xx (HTTP 422 on postComment or HTTP 401 on mintInstallationToken) NEVER schedules waitUntil; transient 503 on mintInstallationToken DOES schedule ONE waitUntil retry
+    {
+      const { pending: p422, ctx: ctx422 } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('unprocessable', { status: 422 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const r422 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx422,
+      );
+      assert.deepEqual([r422.status, r422.json.retryScheduled, p422.length], [500, undefined, 0], 'permanent 422 must NEVER schedule waitUntil');
+
+      const { pending: p401, ctx: ctx401 } = mkCtx();
+      globalThis.fetch = async (url) => (String(url).endsWith('/access_tokens') ? new Response('bad jwt', { status: 401 }) : Response.json({}));
+      const r401 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx401,
+      );
+      assert.deepEqual([r401.status, r401.json.retryScheduled, p401.length], [500, undefined, 0], 'permanent 401 on token mint must NEVER schedule waitUntil');
+
+      let mintDown = true;
+      const mintRetryCalls = [];
+      const { pending: p503, ctx: ctx503 } = mkCtx();
+      const releaseMintRetry = armWaitUntilGate();
+      globalThis.fetch = mkBridgeFetch(mintRetryCalls, {
+        rest: (u) => (u.endsWith('/access_tokens') && mintDown ? new Response('unavailable', { status: 503 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const r503 = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx503,
+      );
+      assert.deepEqual([r503.status, r503.json.retryScheduled, p503.length], [500, true, 1]);
+      mintDown = false;
+      releaseMintRetry();
+      await Promise.all(p503);
+      assert.equal(postedCmt(mintRetryCalls, 1597)?.body?.body, BC.sendbackMarker, 'transient mint 503 recovered inside waitUntil');
+    }
+
+    // 9. Kill-switch flipped ON before waitUntil retry fires aborts retry cleanly and marks BRIDGE_STATE_KV resumePending
+    {
+      let ks = 'off';
+      const kvStore = new Map();
+      const ksEnv = {
+        ...mkTestEnv('wave31-ks-secret', async () => ks),
+        BRIDGE_STATE_KV: {
+          get: async (k) => kvStore.get(k) ?? null,
+          put: async (k, v) => {
+            kvStore.set(k, v);
+          },
+        },
+      };
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.endsWith('/issues/1597/comments') && b !== undefined ? new Response('boom', { status: 503 }) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkNodeWithItemId({ status: 'In review' }) }) : undefined),
+      });
+      const { pending, ctx } = mkCtx();
+      const releaseKsRetry = armWaitUntilGate();
+      const r = await sendWithCtx(
+        ksEnv,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.equal(pending.length, 1);
+      assert.equal(r.status, 500);
+      const callsBefore = calls.length;
+      ks = 'on';
+      releaseKsRetry();
+      await Promise.all(pending);
+      assert.equal(calls.length, callsBefore, 'kill-switch ON must prevent any GitHub API calls during waitUntil retry');
+      const resumeRaw = kvStore.get(BC.killSwitchResumeStateKey);
+      assert.ok(resumeRaw && JSON.parse(resumeRaw).resumePending === true, 'kill-switch ON during waitUntil must mark resumePending=true');
+    }
+
+    // 10. Passive-only webhook transient failure does NOT schedule waitUntil
+    {
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => (q.includes('node(id: $id)') ? new Response('boom', { status: 503 }) : undefined),
+      });
+      const r = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} started`, { created_at: nowIso }),
+        ctx,
+      );
+      assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, undefined, 0]);
+    }
+
+    // 11. isTransientGitHubError matches concrete network/transport errors only, rejecting programming TypeErrors and broad deterministic non-network Errors
+    {
+      assert.equal(isTransientGitHubError(new TypeError("Cannot read properties of undefined (reading 'foo')")), false);
+      assert.equal(isTransientGitHubError(new TypeError('x is not a function')), false);
+      assert.equal(isTransientGitHubError(new Error('timeout config invalid')), false);
+      assert.equal(isTransientGitHubError(new Error('abort controller missing')), false);
+      assert.equal(isTransientGitHubError(new Error('invalid tls certificate path')), false);
+      assert.equal(isTransientGitHubError(new Error('dns label syntax error')), false);
+      assert.equal(isTransientGitHubError(new TypeError('fetch failed')), true);
+      assert.equal(isTransientGitHubError(new TypeError('Failed to fetch')), true);
+      assert.equal(isTransientGitHubError(new TypeError('NetworkError when attempting to fetch resource')), true);
+      assert.equal(isTransientGitHubError(new Error('Network connection lost.')), true);
+      assert.equal(isTransientGitHubError(new TypeError('network connection reset')), true);
+      assert.equal(isTransientGitHubError(new TypeError('TLS handshake failed')), true);
+      assert.equal(isTransientGitHubError(new Error('DNS lookup failed')), true);
+      assert.equal(isTransientGitHubError(new Error('getaddrinfo EAI_AGAIN api.github.com')), true);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unexpected end of JSON input')), true);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unterminated string in JSON at position 12')), true);
+      assert.equal(
+        isTransientGitHubError(new SyntaxError("Expected ',' or '}' after property value in JSON at position 10")),
+        true,
+      );
+      assert.equal(isTransientGitHubError(new SyntaxError("Unexpected token 'x'")), false);
+      assert.equal(isTransientGitHubError(new SyntaxError('Unexpected identifier')), false);
+      assert.equal(isTransientGitHubError(new SyntaxError('Invalid regular expression: /[/')), false);
+
+      sleeps.length = 0;
+      let tries = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = async (url) => {
+        if (String(url).endsWith('/access_tokens')) return Response.json({ token: 'ghs_tok' });
+        tries++;
+        throw new TypeError("Cannot read properties of undefined (reading 'foo')");
+      };
+      const r = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: 'pycabbage', type: 'User' }, 'please fix', { user: { login: 'pycabbage', type: 'User' } }),
+        ctx,
+      );
+      assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, tries, sleeps.length, pending.length], [500, false, undefined, 1, 0, 0]);
+    }
+
+    // 12. unblock-ready partial transient failure + waitUntil retry deduplicates already-triggered downstream issues via recentlyTriggered (exact 1 comment on downstream A, recovery on downstream B)
+    {
+      sleeps.length = 0;
+      let failB = true;
+      let statusA = 'Backlog';
+      let statusB = 'Backlog';
+      const postedA = [];
+      const postedB = [];
+      const fetchedIdsPass = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_retry_tok' });
+        if (u.includes('/dependencies/blocking')) {
+          return Response.json([
+            { number: 1605, node_id: 'I_1605', state: 'open' },
+            { number: 1615, node_id: 'I_1615', state: 'open' },
+          ]);
+        }
+        if (u.endsWith('/issues/1605/comments') && init?.method === 'POST') {
+          postedA.push(reqBody?.body);
+          return Response.json({ id: 7701 });
+        }
+        if (u.endsWith('/issues/1615/comments') && init?.method === 'POST') {
+          if (failB) return new Response('service unavailable', { status: 503 });
+          postedB.push(reqBody?.body);
+          return Response.json({ id: 7702 });
+        }
+        if (u.includes('/issues/1615/comments?since=')) {
+          return Response.json([]);
+        }
+        if (u.includes('/pulls?state=open')) {
+          return Response.json([]);
+        }
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('node(id: $id)')) {
+            const id = reqBody?.variables?.id;
+            fetchedIdsPass.push(id);
+            if (id === 'I_1605') {
+              return gJson({
+                node: mkNodeWithItemId({ number: 1605, status: statusA, blockedBy: [{ state: 'CLOSED' }] }),
+              });
+            }
+            if (id === 'I_1615') {
+              return gJson({
+                node: mkNodeWithItemId({ number: 1615, status: statusB, blockedBy: [{ state: 'CLOSED' }] }),
+              });
+            }
+            return gJson({ node: null });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return gJson({ addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const item = reqBody?.variables?.item;
+            const opt = reqBody?.variables?.option;
+            const name = opt === BC.statusOptions.Ready ? 'Ready' : opt === BC.statusOptions.Backlog ? 'Backlog' : 'Done';
+            if (item === 'PVTI_I_1605') statusA = name;
+            if (item === 'PVTI_I_1615') statusB = name;
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: item } } });
+          }
+        }
+        return Response.json({});
+      };
+      const { pending, ctx } = mkCtx();
+      const releaseUnblockRetry = armWaitUntilGate();
+      const initRes = await sendWithCtx(
+        env,
+        'issues',
+        {
+          action: 'closed',
+          repository: { full_name: REPO },
+          issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+        },
+        ctx,
+      );
+      assert.deepEqual([initRes.status, initRes.json.ok, initRes.json.retryScheduled, pending.length], [500, false, true, 1]);
+      assert.deepEqual(postedA, [BC.runMarker], 'downstream A (#1605) succeeded on pass 1');
+      assert.deepEqual(postedB, [], 'downstream B (#1615) failed transiently on pass 1');
+      assert.equal(statusA, 'Ready', 'downstream A (#1605) is now Ready (which unblock-ready normally accepts without recentlyTriggered dedupe)');
+      assert.equal(statusB, 'Backlog', 'downstream B (#1615) rolled back to Backlog on pass 1');
+
+      fetchedIdsPass.length = 0;
+      failB = false;
+      releaseUnblockRetry();
+      await Promise.all(pending);
+      assert.equal(pending.length, 1, 'waitUntil must remain strictly ONE bounded retry');
+      assert.deepEqual(fetchedIdsPass, ['I_1615'], 'waitUntil rerun must skip already-triggered #1605 and inspect only #1615');
+      assert.deepEqual(postedA, [BC.runMarker], 'downstream A (#1605) must receive EXACTLY ONE comment across pass 1 + waitUntil retry');
+      assert.deepEqual(postedB, [BC.runMarker], 'downstream B (#1615) recovered and received EXACTLY ONE comment on waitUntil retry');
+      assert.equal(statusB, 'Ready', 'downstream B (#1615) promoted to Ready on waitUntil retry');
+    }
+
+    // 13. postComment pre-POST dedupe GET on waitUntil retry:
+    //     (a) Pass 1 POST lands (truncated JSON) + all 4 sync GET dedupes fail -> Pass 2 pre-POST GET finds landed comment -> EXACT 1 POST total (0 duplicates)
+    //     (b) Pass 1 POST returns 503 without landing + all 4 sync GET dedupes fail -> Pass 2 pre-POST GET returns missing -> Pass 2 POST lands cleanly (exact 1 comment)
+    //     (c) Pass 1 POST lands + Pass 2 pre-POST GET STILL fails 4x (unverified) -> fails closed with ZERO 2nd POST
+    for (const mode of ['landed-then-found', 'failed-503-then-missing', 'landed-still-unverified']) {
+      sleeps.length = 0;
+      let getFails = true;
+      let postCalls = 0;
+      let getCalls = 0;
+      let statusC = 'Backlog';
+      const landed = [];
+      const capturedSince = [];
+      const deliveryBeforeMs = Date.now();
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_dedupe_wu_tok' });
+        if (u.includes('/dependencies/blocking')) {
+          return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
+        }
+        if (u.endsWith('/issues/1605/comments') && init?.method === 'POST') {
+          postCalls++;
+          if (postCalls === 1 && mode !== 'failed-503-then-missing') {
+            landed.push({
+              id: 7801,
+              created_at: new Date().toISOString(),
+              user: { type: 'Bot', login: BC.botLogin },
+              body: reqBody?.body,
+            });
+            return new Response('{"id":7801', { status: 200 });
+          }
+          if (postCalls === 1 && mode === 'failed-503-then-missing') {
+            return new Response('service unavailable', { status: 503 });
+          }
+          landed.push({
+            id: 7802,
+            created_at: new Date().toISOString(),
+            user: { type: 'Bot', login: BC.botLogin },
+            body: reqBody?.body,
+          });
+          return Response.json({ id: 7802 });
+        }
+        if (u.includes('/issues/1605/comments?since=')) {
+          getCalls++;
+          const m = /since=([^&]+)/.exec(u);
+          if (m) capturedSince.push(Date.parse(decodeURIComponent(m[1])));
+          if (getFails) return new Response('get unavailable', { status: 503 });
+          return Response.json(landed);
+        }
+        if (u.includes('/pulls?state=open')) return Response.json([]);
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({ number: 1605, status: statusC, blockedBy: [{ state: 'CLOSED' }] }),
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return gJson({ addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const opt = reqBody?.variables?.option;
+            if (reqBody?.variables?.item === 'PVTI_I_1605') {
+              statusC = opt === BC.statusOptions.Ready ? 'Ready' : 'Backlog';
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } });
+          }
+        }
+        return Response.json({});
+      };
+      const { pending, ctx } = mkCtx();
+      const release = armWaitUntilGate();
+      const res = await sendWithCtx(
+        env,
+        'issues',
+        {
+          action: 'closed',
+          repository: { full_name: REPO },
+          issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+        },
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1], `${mode}: pass 1`);
+      assert.deepEqual([postCalls, getCalls, statusC], [1, 4, 'Backlog'], `${mode}: pass 1 ran 1 POST + 4 failed GET dedupes + rolled back`);
+
+      if (mode !== 'landed-still-unverified') getFails = false;
+      release();
+      await Promise.all(pending);
+
+      assert.ok(
+        capturedSince.length >= 5 && capturedSince[4] <= deliveryBeforeMs - 9_000,
+        `${mode}: pass 2 pre-POST dedupe GET must use original deliveryStartedAtMs - skew`,
+      );
+      if (mode === 'landed-then-found') {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [1, 5, 1, 'Ready'], 'landed-then-found: exact 1 POST (0 duplicates) and status restored to Ready');
+      } else if (mode === 'failed-503-then-missing') {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [2, 5, 1, 'Ready'], 'failed-503-then-missing: precheck saw missing and pass 2 POST landed cleanly');
+      } else {
+        assert.deepEqual([postCalls, getCalls, landed.length, statusC], [1, 8, 1, 'Backlog'], 'landed-still-unverified: fails closed with ZERO 2nd POST');
+      }
+    }
+  } finally {
+    bridgeRuntime.sleep = origSleep;
     globalThis.fetch = origFetch;
   }
 });

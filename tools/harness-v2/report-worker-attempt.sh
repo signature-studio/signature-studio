@@ -72,7 +72,8 @@ sanitize_diag_tail() {
 
 gh_api_retry() {
   local attempt=1 tmp delay
-  local delays=(2 4 8 12)
+  local delays=(2 4 8 15 30 45 60)
+  local max_attempts=$((${#delays[@]} + 1))
   tmp=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-retry.XXXXXX")
   while true; do
     if gh "$@" > "$tmp"; then
@@ -80,7 +81,7 @@ gh_api_retry() {
       rm -f "$tmp"
       return 0
     fi
-    if [ "$attempt" -ge 5 ]; then
+    if [ "$attempt" -ge "$max_attempts" ]; then
       rm -f "$tmp"
       return 1
     fi
@@ -92,13 +93,14 @@ gh_api_retry() {
 
 post_comment_idempotent() {
   local issue_num=$1 body=$2 attempt=1 since_ts raw_existing existing delay
-  local delays=(2 4 8 12)
+  local delays=(2 4 8 15 30 45 60)
+  local max_attempts=$((${#delays[@]} + 1))
   since_ts=$(date -u -d '60 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
   while true; do
     if [ "$attempt" -gt 1 ]; then
       if ! raw_existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100") \
         || ! existing=$(jq -s '[.[][]]' <<<"$raw_existing"); then
-        if [ "$attempt" -ge 5 ]; then return 1; fi
+        if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
         delay=${delays[$((attempt - 1))]}
         sleep "$delay"
         attempt=$((attempt + 1))
@@ -109,7 +111,7 @@ post_comment_idempotent() {
       fi
     fi
     if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null; then return 0; fi
-    if [ "$attempt" -ge 5 ]; then return 1; fi
+    if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
     delay=${delays[$((attempt - 1))]}
     sleep "$delay"
     attempt=$((attempt + 1))
