@@ -15,11 +15,12 @@ import {
   splitPath,
   uniqueName,
 } from './paths.ts';
-import { type FsEntry, OpfsFs, describeError, roomLeft } from './opfs.ts';
+import { freeRoom, type FsEntry, OpfsFs, describeError, roomLeft } from './opfs.ts';
 import { filesUsage } from './usage.ts';
 import { matchesFilter, saveExtension, type SelectConfig, type SelectResult } from './select.ts';
 import {
   type Conflict,
+  FOLDER_ZIP_LIMITS,
   type Incoming,
   type OpContext,
   type OpProgress,
@@ -29,6 +30,7 @@ import {
   newResult,
   planZip,
   putFiles,
+  roomProblem,
   saveBlob,
   type ZipPlan,
 } from './ops.ts';
@@ -97,6 +99,7 @@ export class Explorer {
   private readonly dom: Record<string, HTMLElement> = {};
   private modalOpen = false;
   private navToken = 0;
+  private treeToken = 0;
   /** the navigation whose sizes and dates are all shown (for the tests) */
   statsDone = 0;
   /** the number of navigations so far (the next one gets navSeq + 1) */
@@ -316,15 +319,20 @@ export class Explorer {
   async navigate(path: string): Promise<void> {
     const p = normalizePath(path);
     const token = ++this.navToken;
+    let listed: FsEntry[];
     try {
-      this.entries = (await this.fs.list(p, false)).filter((e) => this.visible(e));
+      listed = await this.fs.list(p, false);
     } catch (e) {
+      // a reply to a navigation that a newer one has overtaken is dropped, failure included: the newer one says what happens
+      if (token !== this.navToken) return;
       if (p !== '/') {
         this.say(`${p}: ${describeError(e)}`, true);
         return this.navigate(parentOf(p));
       }
       throw e;
     }
+    if (token !== this.navToken) return;
+    this.entries = listed.filter((e) => this.visible(e));
     this.cwd = p;
     for (let a = p; ; a = parentOf(a)) {
       this.expanded.add(a);
@@ -358,7 +366,10 @@ export class Explorer {
 
   async refresh(): Promise<void> {
     const keep = new Set(this.selected);
+    const before = this.navToken;
     await this.navigate(this.cwd);
+    // a newer navigation took over while this listing was on its way: the names kept belong to the folder before it
+    if (this.navToken !== before + 1) return;
     for (const n of keep) if (this.entries.some((e) => e.name === n)) this.selected.add(n);
     this.render();
   }
@@ -457,6 +468,9 @@ export class Explorer {
 
   private async renderTree(): Promise<void> {
     const tree = this.dom.tree!;
+    // a tree drawn while a newer one is being drawn is dropped: its awaits may finish last
+    const token = ++this.treeToken;
+    const stale = (): boolean => token !== this.treeToken;
     const quickTargets: readonly { label: string; icon: string; path: string }[] = [
       { label: 'Desktop', icon: '\u{1F5A5}', path: '/Users/user/Desktop' },
       { label: 'Downloads', icon: '\u2B07', path: '/Users/user/Downloads' },
@@ -467,9 +481,11 @@ export class Explorer {
     const quickItems: { label: string; icon: string; path: string }[] = [];
     for (const q of quickTargets) {
       if (await this.fs.stat(q.path)) quickItems.push(q);
+      if (stale()) return;
     }
 
     const build = async (path: string, depth: number, into: DocumentFragment): Promise<void> => {
+      if (stale()) return;
       const isOpen = this.expanded.has(path);
       const row = el('div', {
         class: 'fx-node' + (path === this.cwd ? ' cur' : ''),
@@ -504,6 +520,7 @@ export class Explorer {
         } catch {
           /* the folder is gone */
         }
+        if (stale()) return;
         for (const s of subs) {
           const child = joinPath(path, s);
           if (child === '/ss' || child.startsWith('/ss/')) continue;
@@ -534,6 +551,7 @@ export class Explorer {
       frag.append(el('div', { class: 'fx-section-hd', role: 'presentation' }, 'This PC'));
     }
     await build('/', 0, frag);
+    if (stale()) return;
     tree.replaceChildren(frag);
   }
 
@@ -1115,6 +1133,8 @@ export class Explorer {
   private paste(): Promise<void> {
     const cb = this.clipboard;
     if (!cb) return Promise.resolve();
+    // the folder the paste goes to is the one shown when it was asked for: a navigation during the operation does not send the rest elsewhere
+    const dest = this.cwd;
     return this.guard(async (ctx) => {
       const res = newResult();
       const hit = cb.mode === 'cut' ? cb.paths.map((p) => protectedHit(p)).find((x) => x !== null) : null;
@@ -1133,21 +1153,21 @@ export class Explorer {
         const name = baseName(src);
         ctx.progress({ label: name, done, total: cb.paths.length, bytes: 0, totalBytes: 0 });
         try {
-          if (isInside(this.cwd, src) && (await this.fs.stat(src))?.kind === 'directory')
+          if (isInside(dest, src) && (await this.fs.stat(src))?.kind === 'directory')
             throw new Error('a folder cannot be put inside itself');
           let target = name;
-          const taken = await this.fs.findCI(this.cwd, name);
-          const samePlace = parentOf(src) === this.cwd;
+          const taken = await this.fs.findCI(dest, name);
+          const samePlace = parentOf(src) === dest;
           if (taken !== null) {
             if (cb.mode === 'cut' && samePlace) {
               done++;
               continue;
             }
             if (cb.mode === 'copy' && samePlace) {
-              target = await this.fs.freeName(this.cwd, name);
+              target = await this.fs.freeName(dest, name);
             } else {
               if (answer === null)
-                answer = await this.askConflict(taken, (await this.fs.stat(joinPath(this.cwd, taken)))?.kind ?? 'file');
+                answer = await this.askConflict(taken, (await this.fs.stat(joinPath(dest, taken)))?.kind ?? 'file');
               if (answer === 'cancel') {
                 res.cancelled = true;
                 break;
@@ -1158,16 +1178,16 @@ export class Explorer {
                 continue;
               }
               if (answer === 'keep-both') {
-                target = await this.fs.freeName(this.cwd, name);
+                target = await this.fs.freeName(dest, name);
                 res.renamed.push([name, target]);
-              } else await this.fs.remove(joinPath(this.cwd, taken));
+              } else await this.fs.remove(joinPath(dest, taken));
             }
           }
           if (cb.mode === 'copy')
-            await this.fs.copy(src, this.cwd, target, (n) => {
+            await this.fs.copy(src, dest, target, (n) => {
               res.bytes += n;
             });
-          else await this.fs.move(src, this.cwd, target);
+          else await this.fs.move(src, dest, target);
           filesUsage.c.ops[cb.mode === 'copy' ? 'copy' : 'move']++;
           res.written++;
         } catch (e) {
@@ -1249,12 +1269,9 @@ export class Explorer {
     );
     if (folder === null) return;
     await this.guard(async (ctx) => {
-      const free = roomLeft(await storageInfo());
-      if (free !== null && plan.totalBytes > free) {
-        this.say(
-          `Not enough room to extract ${zname} (${formatBytes(plan.totalBytes)} needed, ${formatBytes(free)} free).`,
-          true,
-        );
+      const short = roomProblem(plan.totalBytes, await freeRoom());
+      if (short) {
+        this.say(`${zname}: ${short}`, true);
         return;
       }
       const xr = await extractZip(ctx, joinPath(this.cwd, folder), file, plan);
@@ -1320,7 +1337,7 @@ export class Explorer {
     }
     await this.guard(async (ctx) => {
       const [files, bytes] = await this.fs.du(e.path);
-      if (bytes > 1.5 * 1024 ** 3) {
+      if (bytes > FOLDER_ZIP_LIMITS.bytes) {
         this.say(
           `"${e.name}" is ${formatBytes(bytes)}: too large to build a zip in memory. Download its files one by one.`,
           true,

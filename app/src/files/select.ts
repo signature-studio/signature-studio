@@ -212,38 +212,51 @@ export function pickProject(paths: string[]): string | null {
 export const isZipName = (name: string): boolean => extOf(name) === 'zip';
 
 /**
- * A folder dialog (FOS_PICKFOLDERS): the answer is the folder (role D) and the files in it and below it (role E) that fit the volume's limits (512 files, 384 MiB, 256 MiB a file), in the order given;
+ * A folder dialog (FOS_PICKFOLDERS) takes the files in it and below it that fit the volume's limits (512 files, 384 MiB, 256 MiB a file), one at a time in the order given (FolderFit);
  * the rest is left out and the note says how many. The engine sees the folder and these files only (stage 3 maps the OPFS itself and needs no copy).
  */
-export function planFolder(
+export class FolderFit {
+  readonly items: { opfs: string; guest: string; size: number }[] = [];
+  total = 0;
+  /** the files looked at, and those of them that were left out */
+  seen = 0;
+  left = 0;
+  /** the walk stopped before the end of the folder (see full) */
+  stopped = false;
+  /** no further file can be taken: a walk stops here. (A zero-byte file would still fit after the byte limit; it is not looked at.) */
+  get full(): boolean {
+    return this.items.length >= MAX_FILES - 1 || this.total >= MAX_TOTAL_BYTES;
+  }
+  add(f: SiblingFile): void {
+    this.seen++;
+    const g = guestPathOfOpfs(f.path);
+    if (
+      g === null ||
+      f.size > MAX_FILE_BYTES ||
+      this.items.length >= MAX_FILES - 1 ||
+      this.total + f.size > MAX_TOTAL_BYTES
+    ) {
+      this.left++;
+      return;
+    }
+    this.items.push({ opfs: f.path, guest: g, size: f.size });
+    this.total += f.size;
+  }
+}
+
+/** the folder answer of a FolderFit that has looked at the folder (or as far as it stopped) */
+export function folderAnswer(
   dir: string,
-  files: SiblingFile[],
+  fit: FolderFit,
 ):
   | { ok: true; value: { folder: string; items: { opfs: string; guest: string; size: number }[]; note: string } }
   | { ok: false; reason: string } {
   const folder = guestPathOfOpfs(dir);
   if (folder === null) return { ok: false, reason: `${dir}: the name cannot be given to the engine's volume` };
-  const items: { opfs: string; guest: string; size: number }[] = [];
-  let total = 0,
-    left = 0;
-  for (const f of files) {
-    const g = guestPathOfOpfs(f.path);
-    if (g === null || f.size > MAX_FILE_BYTES || items.length >= MAX_FILES - 1 || total + f.size > MAX_TOTAL_BYTES) {
-      left++;
-      continue;
-    }
-    items.push({ opfs: f.path, guest: g, size: f.size });
-    total += f.size;
-  }
-  return {
-    ok: true,
-    value: {
-      folder,
-      items,
-      note:
-        left > 0
-          ? `${left} of the ${files.length} files in the folder were left out (the engine's volume takes ${MAX_FILES} files, ${MAX_TOTAL_BYTES / 1048576} MiB in all, ${MAX_FILE_BYTES / 1048576} MiB a file).`
-          : '',
-    },
-  };
+  const limits = `the engine's volume takes ${MAX_FILES} files, ${MAX_TOTAL_BYTES / 1048576} MiB in all, ${MAX_FILE_BYTES / 1048576} MiB a file`;
+  let note = '';
+  if (fit.stopped)
+    note = `${fit.left} of the ${fit.seen} files looked at were left out, and the rest of the folder was not listed (${limits}).`;
+  else if (fit.left > 0) note = `${fit.left} of the ${fit.seen} files in the folder were left out (${limits}).`;
+  return { ok: true, value: { folder, items: fit.items, note } };
 }

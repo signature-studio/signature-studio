@@ -29,6 +29,16 @@ export interface ZipEntry {
 }
 
 export class ZipError extends Error {}
+/** a limit of the zip (the total of the sizes, the entries) was reached: the unpack stops as a whole, not entry by entry */
+export class ZipLimitError extends ZipError {}
+
+/** the limits a zip is read and unpacked under; ratio is DEFLATE's own maximum (258 bytes from a 2-bit match code: 1032:1), so a deflated entry that claims more than that lies about its size */
+export interface ZipLimits {
+  entries: number;
+  unpackedBytes: number;
+  ratio: number;
+}
+export const ZIP_LIMITS: ZipLimits = { entries: 200_000, unpackedBytes: 4 * 1024 ** 3, ratio: 1032 };
 
 const u16 = (v: DataView, o: number): number => v.getUint16(o, true);
 const u32 = (v: DataView, o: number): number => v.getUint32(o, true);
@@ -97,10 +107,22 @@ async function bytesAt(blob: Blob, start: number, end: number): Promise<Uint8Arr
   return new Uint8Array(await blob.slice(start, end).arrayBuffer());
 }
 
-export const MAX_ZIP_ENTRIES = 200_000;
+/** refuses a directory whose sizes cannot be real: more bytes in all than the limit, or a deflated entry that claims more than DEFLATE can make of its compressed bytes (a zip bomb, or a damaged header) */
+export function checkZipLimits(entries: ZipEntry[], limits: ZipLimits = ZIP_LIMITS): void {
+  let total = 0;
+  for (const e of entries) {
+    if (e.method === 8 && e.size > e.compressedSize * limits.ratio + 1024)
+      throw new ZipError(
+        `${e.name}: ${e.size} bytes from ${e.compressedSize} compressed, more than DEFLATE can make (zip bomb or damaged header).`,
+      );
+    total += e.size;
+    if (total > limits.unpackedBytes)
+      throw new ZipLimitError(`The zip unpacks to more than ${limits.unpackedBytes} bytes (limit).`);
+  }
+}
 
 /** the entries of the central directory (Zip64 included) */
-export async function readZipDirectory(blob: Blob): Promise<ZipEntry[]> {
+export async function readZipDirectory(blob: Blob, limits: ZipLimits = ZIP_LIMITS): Promise<ZipEntry[]> {
   if (blob.size < 22) throw new ZipError('The file is too small to be a zip.');
   const tailStart = Math.max(0, blob.size - (22 + 65535));
   const tail = await bytesAt(blob, tailStart, blob.size);
@@ -127,7 +149,7 @@ export async function readZipDirectory(blob: Blob): Promise<ZipEntry[]> {
     cdSize = u64(zv, 40);
     cdOffset = u64(zv, 48);
   }
-  if (count > MAX_ZIP_ENTRIES) throw new ZipError(`The zip lists ${count} entries (limit ${MAX_ZIP_ENTRIES}).`);
+  if (count > limits.entries) throw new ZipError(`The zip lists ${count} entries (limit ${limits.entries}).`);
   if (cdOffset + cdSize > blob.size) throw new ZipError('The central directory is outside the file.');
   const cd = await bytesAt(blob, cdOffset, cdOffset + cdSize);
   const v = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
@@ -186,6 +208,7 @@ export async function readZipDirectory(blob: Blob): Promise<ZipEntry[]> {
     });
     p += 46 + fnl + exl + cml;
   }
+  checkZipLimits(out, limits);
   return out;
 }
 
