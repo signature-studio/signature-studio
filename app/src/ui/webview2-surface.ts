@@ -538,9 +538,11 @@ export class WebView2Face {
     if (d === inst.clipValue) return;
     inst.clipValue = d;
     const occluded = d === FULLY_OCCLUDED_CLIP;
+    const restoreFocus = occluded && document.activeElement === inst.frame;
     inst.frame.style.clipPath = d;
     inst.frame.style.visibility = occluded ? 'hidden' : '';
     inst.frame.style.pointerEvents = occluded ? 'none' : 'auto';
+    if (restoreFocus) this.root.focus({ preventScroll: true });
   }
 
   private ensure(inst: FaceInstance): void {

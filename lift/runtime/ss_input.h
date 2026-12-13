@@ -93,6 +93,7 @@ unsigned ss_win_input_remaximize(int32_t dw, int32_t dh);        /* decision 021
 uint64_t ss_win_input_capture_any(unsigned *thread);             /* the window that holds the mouse capture of some thread, 0 = none */
 uint64_t ss_win_input_active(void);                              /* the active window of the foreground thread, 0 = none */
 uint64_t ss_win_input_key_target(unsigned *thread);              /* the focus window of the foreground thread (else its active window), 0 = none */
+int ss_win_input_is_modal(uint64_t hwnd);                        /* a popup with a disabled owner */
 void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how);   /* activate the top-level window of hwnd (WM_NCACTIVATE, WM_ACTIVATE how) */
 unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max);   /* decision 0141: the live top-level windows in z-order, top first (read-only) */
 void ss_win_input_text(uint64_t hwnd, char *out, unsigned cap, uint32_t *owner_lid);   /* decision 0141: the window text (UTF-8) and the lid of its owner window (0 = none) */

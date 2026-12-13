@@ -8346,6 +8346,23 @@ uint64_t ss_win_input_active(void)
     return (t < MAXT && inp[t].active >= 0 && tab[inp[t].active].live) ? handle_of(inp[t].active) : 0;
 }
 
+/* Issue #1849: the focus and the active window take the keys only when they are visible and enabled. A minimised top-level window is not visible: the same test as the
+ * paint target (paint_pending_window) and the window's visible flag (ss_win_input_view) is is_visible(i) && !tab[root_of(i)].iconic. */
+static int accepts_keys(int64_t i)
+{
+    return i >= 0 && tab[i].live && is_visible(i) && is_enabled_chain(i) && !tab[root_of(i)].iconic;
+}
+
+int ss_win_input_is_modal(uint64_t hwnd)
+{
+    int64_t i = live_index(hwnd);
+    int64_t owner;
+
+    if (i < 0) return 0;
+    owner = tab[root_of(i)].owner_win;
+    return owner >= 0 && tab[owner].live && !is_enabled_chain(owner);
+}
+
 /* Learn About Keyboard Input: the keyboard input goes to the foreground window's thread, and there to the window with the keyboard focus; "If no window has the keyboard focus, the active window receives" the key
  * messages (WM_SYSKEYDOWN page). The foreground window is ss_win.c's fg_window (the first window activated, or the one SetForegroundWindow gave it). */
 uint64_t ss_win_input_key_target(unsigned *thread)
@@ -8355,25 +8372,25 @@ uint64_t ss_win_input_key_target(unsigned *thread)
     inp_ensure();
     if (fg_window >= 0 && tab[fg_window].live && tab[fg_window].owner < MAXT) {
         t = tab[fg_window].owner;
-        if (inp[t].focus >= 0 && tab[inp[t].focus].live) {
+        if (accepts_keys(inp[t].focus)) {
             *thread = t;
             return handle_of(inp[t].focus);
         }
-        if (inp[t].active >= 0 && tab[inp[t].active].live && is_enabled_chain(inp[t].active)) {
+        if (accepts_keys(inp[t].active)) {
             *thread = t;
             return handle_of(inp[t].active);
         }
     }
     /* S-key-target-fallback: no window was made the foreground window (SetFocus and SetActiveWindow do not set it in this model): the first thread that has a focus window takes the keys */
     for (t = 0; t < MAXT; t++)
-        if (inp[t].focus >= 0 && tab[inp[t].focus].live) {
+        if (accepts_keys(inp[t].focus)) {
             *thread = t;
             return handle_of(inp[t].focus);
         }
     /* Issue #1550: the foreground window is gone (input_window_destroyed) or its thread has neither a focus nor an active window that receives keys: "If no window has the keyboard focus, the
      * active window receives" (Learn WM_KEYDOWN). A disabled window receives no keys (the owner of a modal dialog is disabled while the dialog is shown): the active window must be enabled */
     for (t = 0; t < MAXT; t++)
-        if (inp[t].active >= 0 && tab[inp[t].active].live && is_enabled_chain(inp[t].active)) {
+        if (accepts_keys(inp[t].active)) {
             *thread = t;
             return handle_of(inp[t].active);
         }
