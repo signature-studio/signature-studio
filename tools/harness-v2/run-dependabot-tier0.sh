@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tools/harness-v2/run-dependabot-tier0.sh
 # Step 1 of app-ci.yml tier0-fast (runs without GH_TOKEN; paired with Step 2 run-tier0.sh).
-# Runs trusted main-branch guards, unit tests, and strict diff-review against a resolved Dependabot PR head.
+# Runs trusted main-branch guards, unit tests, and strict diff-review against origin/$base_ref...FETCH_HEAD,
+# and stages a fail-closed 3-way merge (git merge-tree --write-tree onto origin/$base_ref) in $RUNNER_TEMP/dep-app when app/harness changed.
 # Fails closed (exit 1) when resolve.json ok != true or allowedFiles != true so unvalidated Dependabot PRs never receive a green Tier-0 check run.
 set -euo pipefail
 unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_API_KEY OPENCODE_OIDC_CLIENT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
@@ -60,5 +61,20 @@ if [ "$app_changed" = "true" ]; then
   dep_app="$RUNNER_TEMP/dep-app"
   git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
   git worktree prune
-  git worktree add --detach "$dep_app" FETCH_HEAD
+  merged_tree=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git merge-tree --write-tree "origin/$base_ref" FETCH_HEAD) || {
+    echo "run-dependabot-tier0: 3-way merge of PR #$pr ($head_sha) onto origin/$base_ref conflicted (fail closed)" >&2
+    exit 1
+  }
+  merged_tree=${merged_tree%%$'\n'*}
+  [[ "$merged_tree" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "run-dependabot-tier0: unexpected merge-tree output: $merged_tree" >&2
+    exit 1
+  }
+  merged_commit=$(
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_AUTHOR_NAME=dependabot-merge GIT_AUTHOR_EMAIL=dependabot-merge@invalid \
+    GIT_COMMITTER_NAME=dependabot-merge GIT_COMMITTER_EMAIL=dependabot-merge@invalid \
+    git commit-tree "$merged_tree" -p "$(git rev-parse "origin/$base_ref")" -p FETCH_HEAD -m "merge PR #$pr onto origin/$base_ref"
+  )
+  git worktree add --detach "$dep_app" "$merged_commit"
 fi

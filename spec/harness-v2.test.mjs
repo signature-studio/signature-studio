@@ -105,6 +105,7 @@ import {
   CHECK_RESOLVE_DEPENDABOT_ENGINE,
   CHECK_TIER0,
   CHECK_VERIFY_DEPENDABOT_ENGINE,
+  DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES,
   ENGINE_E2E_CHECKS,
   FAST_SETTLING_CHECKS,
   HOLD_MERGE_LABEL,
@@ -119,6 +120,7 @@ import {
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
   extractWorkerIssueNumber,
+  fetchDependabotExternalCheckRuns,
   filterDependabotExternalRuns,
   isCancelledMatrixPlaceholderCheck,
   isCodeQlCheck,
@@ -4823,7 +4825,9 @@ test('dependabot-pr resolve & run-dependabot-tier0.sh preserve caller RUNNER_TEM
     );
     assert.equal(fs.readFileSync(outerResolvePath, 'utf8'), outerResolveJson);
     assert.equal(fs.existsSync(path.join(outerRt, 'pr-head')), false);
-    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD'), depSha);
+    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD^1'), runGit(workRepo, 'rev-parse', 'origin/main'));
+    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD^2'), depSha);
+    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD^{tree}'), runGit(workRepo, 'merge-tree', '--write-tree', 'origin/main', depSha));
     assert.deepEqual(fs.readdirSync(isolatedTmp), []);
     assert.doesNotMatch(fs.readFileSync(path.join(workRepo, '.git/config'), 'utf8'), /extraheader|credential/i);
 
@@ -4873,7 +4877,8 @@ printf '{"ok":false,"clobbered":"guard"}\\n' > "\${RUNNER_TEMP:?}/resolve.json"
       `run-dependabot-tier0.sh combined failed: stdout=${combinedDepTier0Run.stdout}\nstderr=${combinedDepTier0Run.stderr}`,
     );
     assert.equal(fs.existsSync(path.join(outerRt, 'pr-head')), false);
-    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD'), depSha);
+    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD^2'), depSha);
+    assert.equal(runGit(path.join(outerRt, 'dep-app'), 'rev-parse', 'HEAD^{tree}'), runGit(workRepo, 'merge-tree', '--write-tree', 'origin/main', depSha));
     assert.deepEqual(fs.readdirSync(isolatedTmp), []);
     assert.doesNotMatch(fs.readFileSync(path.join(workRepo, '.git/config'), 'utf8'), /extraheader|credential/i);
     assert.equal(
@@ -6970,7 +6975,7 @@ test('verify-merge-group.mjs: extracts PR numbers and fail-closed rejects fork P
   assert.equal(forkVerdict.ok, false);
   assert.match(forkVerdict.reason, /fork or cross-repo PR #1701/i);
 
-  // 5. Same-repo Dependabot PR passes ONLY for non-engine app/package*.json (flags hasDependabot=true); Cargo/engine & disallowed/truncated files rejected fail-closed
+  // 5. Same-repo Dependabot PR passes for allowlisted app/package*.json AND lift/**/Cargo.{toml,lock} (Wave 34 B3); non-allowlisted Cargo/Rust/.github/ & truncated files still rejected fail-closed
   const depPr = mkPr({
     number: 1702,
     changed_files: 2,
@@ -6985,13 +6990,41 @@ test('verify-merge-group.mjs: extracts PR numbers and fail-closed rejects fork P
   assert.equal(depOk.ok, true);
   assert.equal(depOk.hasDependabot, true);
 
+  const depCargoPr = { ...depPr, number: 1704, changed_files: 2, head: { ref: 'dependabot/cargo/lift/serde-1.0', repo: { full_name: repoName } } };
   const depCargo = evaluateMergeGroupTrust({
     repo: repoName,
-    prs: [{ ...depPr, number: 1704, changed_files: 2, head: { ref: 'dependabot/cargo/lift/serde-1.0', repo: { full_name: repoName } } }],
+    prs: [depCargoPr],
     filesByPr: new Map([[1704, [{ filename: 'lift/Cargo.toml' }, { filename: 'lift/Cargo.lock' }]]]),
   });
-  assert.equal(depCargo.ok, false);
-  assert.match(depCargo.reason, /engine\/Cargo/i);
+  assert.equal(depCargo.ok, true);
+  assert.equal(depCargo.hasDependabot, true);
+
+  const depCargoSub = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [{ ...depCargoPr, number: 1705 }],
+    filesByPr: new Map([[1705, [{ filename: 'lift/crates/ss-interp/Cargo.toml' }, { filename: 'lift/crates/ss-interp/Cargo.lock' }]]]),
+  });
+  assert.equal(depCargoSub.ok, true);
+  assert.equal(depCargoSub.hasDependabot, true);
+
+  const depCargoRustSrc = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [{ ...depCargoPr, number: 1706 }],
+    filesByPr: new Map([[1706, [{ filename: 'lift/Cargo.toml' }, { filename: 'lift/crates/ss-build/src/main.rs' }]]]),
+  });
+  assert.equal(depCargoRustSrc.ok, false);
+  assert.match(depCargoRustSrc.reason, /outside dependency allowlist/i);
+
+  const mixedCargo = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [workerPr, depCargoPr],
+    filesByPr: new Map([
+      [1700, [{ filename: 'app/src/main.ts' }]],
+      [1704, [{ filename: 'lift/Cargo.toml' }, { filename: 'lift/Cargo.lock' }]],
+    ]),
+  });
+  assert.equal(mixedCargo.ok, false);
+  assert.match(mixedCargo.reason, /mixed dependabot/i);
 
   const depBad = evaluateMergeGroupTrust({
     repo: repoName,
@@ -16086,4 +16119,616 @@ test('Wave 32 (3): multi-stage decomposition unlocks after unblocked-retry up to
     mainRuns: [],
   });
   assert.equal(recAtCap.actions.some((a) => a.kind === 'decompose-requested' && a.issue === 1751), false);
+});
+
+test('Wave 34 (L-128) B2: run-dependabot-tier0.sh & run-dependabot-engine-pre.sh stage 3-way merge onto current origin/main and fail closed on conflict', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave34-b2-'));
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+    };
+    const runGit = (cwd, ...args) =>
+      execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+
+    const originRepo = path.join(tmp, 'origin.git');
+    const workRepo = path.join(tmp, 'work');
+    const rt = path.join(tmp, 'rt');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(rt, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    runGit(tmp, 'init', '-q', '--bare', '-b', 'main', originRepo);
+    runGit(tmp, 'init', '-q', '-b', 'main', workRepo);
+    runGit(workRepo, 'config', 'user.name', 'test');
+    runGit(workRepo, 'config', 'user.email', 'test@example.invalid');
+    runGit(workRepo, 'remote', 'add', 'origin', originRepo);
+
+    fs.mkdirSync(path.join(workRepo, 'app/src'), { recursive: true });
+    fs.mkdirSync(path.join(workRepo, 'lift/crates/ss-build/src'), { recursive: true });
+    fs.writeFileSync(path.join(workRepo, 'app/package.json'), '{"name":"app","version":"1.0.0"}\n');
+    fs.writeFileSync(path.join(workRepo, 'app/src/abi.ts'), 'export const ABI = 1;\n');
+    fs.writeFileSync(path.join(workRepo, 'lift/Cargo.toml'), '[workspace]\n# v1\n');
+    fs.writeFileSync(path.join(workRepo, 'lift/crates/ss-build/src/main.rs'), 'fn main() {}\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'base');
+    runGit(workRepo, 'push', '-q', '-u', 'origin', 'main');
+
+    // Old Dec 7 Dependabot PR branches off base (app/package.json + lift/Cargo.toml)
+    runGit(workRepo, 'checkout', '-q', '-b', 'dep-app-pr');
+    fs.writeFileSync(path.join(workRepo, 'app/package.json'), '{"name":"app","version":"1.0.1"}\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'bump vite');
+    const appPrSha = runGit(workRepo, 'rev-parse', 'HEAD');
+    runGit(workRepo, 'push', '-q', 'origin', 'HEAD:refs/pull/1715/head');
+
+    runGit(workRepo, 'checkout', '-q', 'main');
+    runGit(workRepo, 'checkout', '-q', '-b', 'dep-cargo-pr');
+    fs.writeFileSync(path.join(workRepo, 'lift/Cargo.toml'), '[workspace]\n# v2\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'bump serde');
+    const cargoPrSha = runGit(workRepo, 'rev-parse', 'HEAD');
+    runGit(workRepo, 'push', '-q', 'origin', 'HEAD:refs/pull/1790/head');
+
+    // Advance main with Dec 13 WASM ABI + Rust changes (non-conflicting with both PRs)
+    runGit(workRepo, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(workRepo, 'app/src/abi.ts'), 'export const ABI = 2;\n');
+    fs.writeFileSync(path.join(workRepo, 'lift/crates/ss-build/src/main.rs'), 'fn main() { /* abi2 */ }\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'main abi v2');
+    runGit(workRepo, 'push', '-q', 'origin', 'main');
+    const mainSha = runGit(workRepo, 'rev-parse', 'HEAD');
+    runGit(workRepo, 'branch', '-q', '-D', 'dep-app-pr', 'dep-cargo-pr');
+
+    // Stage trusted scripts + stubs for run-dependabot-tier0.sh
+    for (const rel of ['tools/harness-v2/run-dependabot-tier0.sh', 'guard/scan.sh', 'guard/flags.sh']) {
+      const dst = path.join(workRepo, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(repo, rel), dst);
+    }
+    fs.mkdirSync(path.join(workRepo, 'spec'), { recursive: true });
+    fs.mkdirSync(path.join(workRepo, 'tools/e2e/test'), { recursive: true });
+    for (const shStub of ['spec/guard.test.sh', 'spec/workflow.test.sh']) {
+      fs.writeFileSync(path.join(workRepo, shStub), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    }
+    for (const jsStub of [
+      'tools/e2e/test/s.test.mjs',
+      'spec/ab-s.test.mjs',
+      'spec/harness-v2.test.mjs',
+      'spec/perf-gate.test.mjs',
+      'spec/project-bridge.test.mjs',
+    ]) {
+      fs.writeFileSync(path.join(workRepo, jsStub), "import test from 'node:test';\ntest('ok', () => {});\n");
+    }
+    const diffReviewArgsLog = path.join(tmp, 'diff-review-args.txt');
+    fs.writeFileSync(
+      path.join(workRepo, 'tools/harness-v2/diff-review.mjs'),
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(diffReviewArgsLog)}, process.argv.slice(2).join(' '));\n`,
+    );
+    fs.writeFileSync(path.join(binDir, 'npm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+
+    // 1. Clean 3-way merge: dep-app has BOTH main's ABI=2 AND PR's package.json 1.0.1; diff-review still inspects origin/main..FETCH_HEAD
+    fs.writeFileSync(
+      path.join(rt, 'resolve.json'),
+      JSON.stringify({
+        ok: true,
+        allowedFiles: true,
+        prNumber: 1715,
+        headSha: appPrSha,
+        baseRef: 'main',
+        engineChanged: false,
+        appOrHarnessChanged: true,
+      }),
+    );
+    const t0Clean = spawnSync('bash', [path.join(workRepo, 'tools/harness-v2/run-dependabot-tier0.sh')], {
+      cwd: workRepo,
+      encoding: 'utf8',
+      env: { ...gitEnv, RUNNER_TEMP: rt, GITHUB_WORKSPACE: workRepo, PATH: `${binDir}:${process.env.PATH}` },
+    });
+    assert.equal(t0Clean.status, 0, t0Clean.stderr);
+    assert.equal(fs.readFileSync(path.join(rt, 'dep-app/app/package.json'), 'utf8'), '{"name":"app","version":"1.0.1"}\n');
+    assert.equal(fs.readFileSync(path.join(rt, 'dep-app/app/src/abi.ts'), 'utf8'), 'export const ABI = 2;\n');
+    assert.equal(runGit(path.join(rt, 'dep-app'), 'rev-parse', 'HEAD^1'), mainSha);
+    assert.equal(runGit(path.join(rt, 'dep-app'), 'rev-parse', 'HEAD^2'), appPrSha);
+    assert.equal(fs.readFileSync(diffReviewArgsLog, 'utf8'), '--base origin/main --head FETCH_HEAD --strict');
+
+    // 2. Conflicting main edit on app/package.json -> run-dependabot-tier0.sh fails closed
+    fs.writeFileSync(path.join(workRepo, 'app/package.json'), '{"name":"app","version":"2.0.0"}\n');
+    runGit(workRepo, 'add', 'app/package.json');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'main conflicting pkg');
+    runGit(workRepo, 'push', '-q', 'origin', 'main');
+    const t0Conflict = spawnSync('bash', [path.join(workRepo, 'tools/harness-v2/run-dependabot-tier0.sh')], {
+      cwd: workRepo,
+      encoding: 'utf8',
+      env: { ...gitEnv, RUNNER_TEMP: rt, GITHUB_WORKSPACE: workRepo, PATH: `${binDir}:${process.env.PATH}` },
+    });
+    assert.equal(t0Conflict.status, 1);
+    assert.match(t0Conflict.stderr, /conflicted/i);
+
+    // 3. run-dependabot-engine-pre.sh on shallow checkout (issue_comment) unshallows, 3-way merges Cargo PR onto current main, and preserves _main/
+    const shallowRepo = path.join(tmp, 'shallow-eng');
+    runGit(tmp, 'clone', '-q', '--depth=1', `file://${originRepo}`, shallowRepo);
+    assert.equal(fs.existsSync(path.join(shallowRepo, '.git/shallow')), true);
+    fs.mkdirSync(path.join(shallowRepo, '_main/tools/harness-v2'), { recursive: true });
+    fs.copyFileSync(
+      path.join(repo, 'tools/harness-v2/run-dependabot-engine-pre.sh'),
+      path.join(shallowRepo, '_main/tools/harness-v2/run-dependabot-engine-pre.sh'),
+    );
+    const engBin = path.join(tmp, 'eng-bin');
+    fs.mkdirSync(engBin, { recursive: true });
+    fs.writeFileSync(path.join(engBin, 'rustup'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(engBin, 'npm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(engBin, 'cargo'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p lift/target/release lift/target/wasm32-unknown-unknown/release lift/crates/ss-interp/target/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release
+for f in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a lift/crates/ss-interp/target/wasm32-unknown-unknown/release/libss_interp.a .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release/libss_rt_rust.a .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release/libss_interp.a; do
+  printf 'stub' > "$f"
+done
+`,
+      { mode: 0o755 },
+    );
+    const engRt = path.join(tmp, 'eng-rt');
+    fs.mkdirSync(engRt, { recursive: true });
+    const engClean = spawnSync(
+      'bash',
+      [path.join(shallowRepo, '_main/tools/harness-v2/run-dependabot-engine-pre.sh'), '1790', cargoPrSha],
+      {
+        cwd: shallowRepo,
+        encoding: 'utf8',
+        env: {
+          ...gitEnv,
+          GITHUB_EVENT_NAME: 'issue_comment',
+          RUNNER_TEMP: engRt,
+          PATH: `${engBin}:${process.env.PATH}`,
+        },
+      },
+    );
+    assert.equal(engClean.status, 0, engClean.stderr);
+    assert.equal(runGit(shallowRepo, 'rev-parse', '--is-shallow-repository'), 'false');
+    assert.equal(fs.readFileSync(path.join(shallowRepo, 'lift/Cargo.toml'), 'utf8'), '[workspace]\n# v2\n');
+    assert.equal(
+      fs.readFileSync(path.join(shallowRepo, 'lift/crates/ss-build/src/main.rs'), 'utf8'),
+      'fn main() { /* abi2 */ }\n',
+    );
+    assert.equal(fs.existsSync(path.join(shallowRepo, '_main/tools/harness-v2/run-dependabot-engine-pre.sh')), true);
+
+    // 3b. Real behavioral depth-1 shallow PR-head checkout (HEAD starts as shallow graft of PR head itself!)
+    //     MUST unshallow BOTH origin/$dep_base AND refs/pull/$dep_pr/head so merge-tree finds the merge base cleanly
+    const shallowPrHead = path.join(tmp, 'shallow-pr-head');
+    fs.mkdirSync(shallowPrHead, { recursive: true });
+    runGit(shallowPrHead, 'init', '-q');
+    runGit(shallowPrHead, 'remote', 'add', 'origin', `file://${originRepo}`);
+    runGit(shallowPrHead, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', 'refs/pull/1790/head');
+    runGit(shallowPrHead, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+    assert.equal(runGit(shallowPrHead, 'rev-parse', '--is-shallow-repository'), 'true');
+    assert.equal(runGit(shallowPrHead, 'rev-parse', 'HEAD'), cargoPrSha);
+    fs.mkdirSync(path.join(shallowPrHead, '_main/tools/harness-v2'), { recursive: true });
+    fs.copyFileSync(
+      path.join(repo, 'tools/harness-v2/run-dependabot-engine-pre.sh'),
+      path.join(shallowPrHead, '_main/tools/harness-v2/run-dependabot-engine-pre.sh'),
+    );
+    const engPrHeadClean = spawnSync(
+      'bash',
+      [path.join(shallowPrHead, '_main/tools/harness-v2/run-dependabot-engine-pre.sh'), '1790', cargoPrSha, 'main'],
+      {
+        cwd: shallowPrHead,
+        encoding: 'utf8',
+        env: {
+          ...gitEnv,
+          GITHUB_EVENT_NAME: 'issue_comment',
+          RUNNER_TEMP: engRt,
+          PATH: `${engBin}:${process.env.PATH}`,
+        },
+      },
+    );
+    assert.equal(engPrHeadClean.status, 0, engPrHeadClean.stderr);
+    assert.equal(runGit(shallowPrHead, 'rev-parse', '--is-shallow-repository'), 'false');
+    assert.equal(runGit(shallowPrHead, 'rev-parse', 'HEAD^2'), cargoPrSha);
+    assert.equal(runGit(shallowPrHead, 'rev-parse', 'HEAD^1'), runGit(shallowPrHead, 'rev-parse', 'origin/main'));
+    assert.equal(fs.readFileSync(path.join(shallowPrHead, 'lift/Cargo.toml'), 'utf8'), '[workspace]\n# v2\n');
+    assert.equal(
+      fs.readFileSync(path.join(shallowPrHead, 'lift/crates/ss-build/src/main.rs'), 'utf8'),
+      'fn main() { /* abi2 */ }\n',
+    );
+    assert.equal(fs.existsSync(path.join(shallowPrHead, '_main/tools/harness-v2/run-dependabot-engine-pre.sh')), true);
+
+    // 4. run-dependabot-engine-pre.sh fails closed on conflict
+    fs.writeFileSync(path.join(workRepo, 'lift/Cargo.toml'), '[workspace]\n# v3-main\n');
+    runGit(workRepo, 'add', 'lift/Cargo.toml');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'main conflicting cargo');
+    runGit(workRepo, 'push', '-q', 'origin', 'main');
+    const conflictShallow = path.join(tmp, 'shallow-conflict');
+    runGit(tmp, 'clone', '-q', '--depth=1', `file://${originRepo}`, conflictShallow);
+    const engConflict = spawnSync(
+      'bash',
+      [path.join(repo, 'tools/harness-v2/run-dependabot-engine-pre.sh'), '1790', cargoPrSha],
+      {
+        cwd: conflictShallow,
+        encoding: 'utf8',
+        env: {
+          ...gitEnv,
+          GITHUB_EVENT_NAME: 'issue_comment',
+          RUNNER_TEMP: engRt,
+          PATH: `${engBin}:${process.env.PATH}`,
+        },
+      },
+    );
+    assert.equal(engConflict.status, 1);
+    assert.match(engConflict.stderr, /conflicted/i);
+
+    // 5. run-dependabot-engine-pre.sh on merge_group tolerates empty $1/$2 args (matching engine-build.yml build-dependabot-engine)
+    const mgClean = spawnSync(
+      'bash',
+      [path.join(shallowRepo, '_main/tools/harness-v2/run-dependabot-engine-pre.sh'), '', '', 'main'],
+      {
+        cwd: shallowRepo,
+        encoding: 'utf8',
+        env: { ...gitEnv, GITHUB_EVENT_NAME: 'merge_group', RUNNER_TEMP: engRt, PATH: `${engBin}:${process.env.PATH}` },
+      },
+    );
+    assert.equal(mgClean.status, 0, mgClean.stderr);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 34 (L-128) B4: fetchDependabotExternalCheckRuns queries 13 non-skipped server-side statuses (including neutral) and deduplicates status transitions', () => {
+  const repoName = 'signature-studio/signature-studio';
+  const headSha = 'a'.repeat(40);
+  const depPr = {
+    number: 1715,
+    state: 'open',
+    draft: false,
+    user: { login: DEPENDABOT_LOGIN },
+    head: { ref: 'dependabot/npm_and_yarn/app/wrangler-4.171.0', sha: headSha, repo: { full_name: repoName } },
+    base: { ref: 'main', repo: { full_name: repoName } },
+  };
+  assert.deepEqual(DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES, [
+    'success',
+    'neutral',
+    'failure',
+    'cancelled',
+    'timed_out',
+    'action_required',
+    'stale',
+    'startup_failure',
+    'in_progress',
+    'queued',
+    'waiting',
+    'requested',
+    'pending',
+  ]);
+  assert.equal(DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES.includes('skipped'), false);
+
+  const queriedUrls = [];
+  const runTitle = `app-ci PR #1715 <!-- project-bridge:dependabot:run ${headSha} -->`;
+  const externalRunsCache = new Map();
+  const mockExecGh = (args) => {
+    const url = args[args.length - 1];
+    queriedUrls.push(url);
+    if (url.includes('/runs?')) {
+      assert.match(url, /[?&]status=[a-z_]+/);
+      assert.doesNotMatch(url, /[?&]status=skipped\b/);
+      // Simulate eventual consistency: run 9001 appears as completed/success first, then stale in_progress later -> completed wins
+      if (url.includes('status=success')) {
+        return JSON.stringify([
+          {
+            workflow_runs: [
+              { id: 9001, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'completed', conclusion: 'success', display_title: runTitle },
+            ],
+          },
+        ]);
+      }
+      if (url.includes('status=in_progress')) {
+        return JSON.stringify([
+          {
+            workflow_runs: [
+              { id: 9001, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'in_progress', display_title: runTitle },
+            ],
+          },
+        ]);
+      }
+      if (url.includes('status=neutral')) {
+        return JSON.stringify([
+          {
+            workflow_runs: [
+              { id: 9002, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'completed', conclusion: 'neutral', display_title: `app-ci PR #1715 <!-- project-bridge:dependabot:recheck ${headSha} source=dequeued -->` },
+            ],
+          },
+        ]);
+      }
+      return JSON.stringify([{ workflow_runs: [] }]);
+    }
+    if (url.includes('/runs/9002/jobs')) {
+      return JSON.stringify([{ jobs: [{ id: 2, name: CHECK_TIER0, status: 'completed', conclusion: 'skipped' }] }]);
+    }
+    if (url.includes('/runs/9001/jobs')) {
+      return JSON.stringify([
+        { jobs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }] },
+      ]);
+    }
+    throw new Error(`unexpected gh args: ${args.join(' ')}`);
+  };
+  const jobs = fetchDependabotExternalCheckRuns(
+    repoName,
+    depPr,
+    [{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }],
+    1715,
+    headSha,
+    mockExecGh,
+    { externalRunsCache },
+  );
+  const runQueries = queriedUrls.filter((u) => u.includes('/actions/workflows/app-ci.yml/runs?'));
+  assert.equal(runQueries.length, 13);
+  for (const st of DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES) {
+    assert.ok(runQueries.some((u) => u.includes(`&status=${st}&`)), `missing status=${st} query`);
+  }
+  assert.equal(queriedUrls.filter((u) => u.includes('/runs/9001/jobs')).length, 1, 'deduped run ID must fetch jobs once');
+  assert.deepEqual(jobs, [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }]);
+  // Second call sharing externalRunsCache must issue 0 additional /runs? queries
+  const jobsCached = fetchDependabotExternalCheckRuns(
+    repoName,
+    depPr,
+    [{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }],
+    1715,
+    headSha,
+    mockExecGh,
+    { externalRunsCache },
+  );
+  assert.equal(
+    queriedUrls.filter((u) => u.includes('/actions/workflows/app-ci.yml/runs?')).length,
+    13,
+    'externalRunsCache must reuse workflow run snapshot across calls in the same sweep',
+  );
+  assert.deepEqual(jobsCached, [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }]);
+
+  // dependabot-pr.mjs & auto-merge-gate.mjs accept source=dequeued strictly on dependabot:recheck (fail-closed on run or unknown suffix)
+  const deqRecheckBody = `<!-- project-bridge:dependabot:recheck ${headSha} source=dequeued -->`;
+  assert.match(deqRecheckBody, DEPENDABOT_RUN_RE);
+  assert.deepEqual(parseDependabotTriggerComment({ user: { login: BRIDGE_BOT_LOGIN }, body: deqRecheckBody }), {
+    ok: true,
+    mode: 'recheck',
+    headSha,
+  });
+  assert.equal(
+    extractPrReviewEventTrigger('issue_comment', {
+      action: 'created',
+      issue: { number: 1715, pull_request: {} },
+      comment: { user: { login: BRIDGE_BOT_LOGIN }, body: deqRecheckBody },
+    }).mode,
+    'recheck',
+  );
+  assert.equal(matchesDependabotRunTitle(`app-ci PR #1715 ${deqRecheckBody}`, 1715, headSha), true);
+  assert.equal(parseDependabotTriggerComment({ user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:run ${headSha} source=dequeued -->` }).ok, false);
+  assert.equal(parseDependabotTriggerComment({ user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:recheck ${headSha} source=other -->` }).ok, false);
+});
+
+test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* Bot PRs and serializes at most 1 when mergeQueue is empty', () => {
+  const repoName = 'signature-studio/signature-studio';
+  const sha1 = '1'.repeat(40);
+  const sha2 = '2'.repeat(40);
+  const sha3 = '3'.repeat(40);
+  const shaW = '4'.repeat(40);
+  const mkDepNode = (overrides = {}) => ({
+    number: 1715,
+    isDraft: false,
+    baseRefName: 'main',
+    headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.171.0',
+    headRefOid: sha1,
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    author: { __typename: 'Bot', login: 'dependabot' },
+    headRepository: { nameWithOwner: repoName },
+    baseRepository: { nameWithOwner: repoName },
+    mergeQueueEntry: null,
+    autoMergeRequest: null,
+    ...overrides,
+  });
+
+  // 1. selectMergeReadyCandidates filters properly and sorts worker PRs before ascending Dependabot PRs
+  const cands = selectMergeReadyCandidates({
+    repo: repoName,
+    openPrs: [
+      mkDepNode({ number: 1718, headRefOid: sha3 }),
+      mkDepNode({ number: 1715, headRefOid: sha1, author: { __typename: 'Bot', login: 'dependabot[bot]' } }),
+      mkDepNode({ number: 1716, headRefOid: sha2 }),
+      // Must be rejected:
+      mkDepNode({ number: 1720, author: { __typename: 'User', login: 'dependabot' } }),
+      mkDepNode({ number: 1721, mergeStateStatus: 'DIRTY', mergeable: 'CONFLICTING' }),
+      mkDepNode({ number: 1722, autoMergeRequest: { enabledAt: '2026-12-13T00:00:00Z' } }),
+      mkDepNode({ number: 1723, mergeQueueEntry: { id: 'MQE_1' } }),
+      mkDepNode({ number: 1724, isDraft: true }),
+      mkDepNode({ number: 1725, baseRefName: 'release' }),
+      mkDepNode({ number: 1726, headRepository: { nameWithOwner: 'fork/signature-studio' } }),
+      {
+        number: 1800,
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'agent/issue-1799',
+        headRefOid: shaW,
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+        headRepository: { nameWithOwner: repoName },
+        baseRepository: { nameWithOwner: repoName },
+        mergeQueueEntry: null,
+        autoMergeRequest: null,
+      },
+    ],
+  });
+  assert.deepEqual(
+    cands.map((c) => ({ number: c.number, isDependabot: Boolean(c.isDependabot) })),
+    [
+      { number: 1800, isDependabot: false },
+      { number: 1715, isDependabot: true },
+      { number: 1716, isDependabot: true },
+      { number: 1718, isDependabot: true },
+    ],
+  );
+
+  const okRun = (name, id) => ({ id, name, status: 'completed', conclusion: 'success' });
+  const enforced = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    { type: 'merge_queue', parameters: { merge_method: 'MERGE' } },
+    {
+      type: 'required_status_checks',
+      parameters: { required_status_checks: [{ context: 'Merge Gate (app-ci)' }, { context: 'Merge Gate (engine-build)' }] },
+    },
+  ]);
+
+  const mkMockGh = (mergeCalls, { wait1715 = false } = {}) => (args) => {
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      mergeCalls.push(args);
+      return '';
+    }
+    if (args[0] === 'api' && args[1] === 'graphql') {
+      return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+    }
+    const url = args[args.length - 1];
+    if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(url)) return JSON.stringify({ state: 'open' });
+    const prM = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/(files|reviews))?/.exec(url);
+    if (prM) {
+      const n = Number(prM[1]);
+      const sha = n === 1715 ? sha1 : n === 1716 ? sha2 : n === 1718 ? sha3 : shaW;
+      const isDep = n !== 1800;
+      if (!prM[2]) {
+        return JSON.stringify({
+          number: n,
+          state: 'open',
+          draft: false,
+          auto_merge: null,
+          mergeable: true,
+          mergeable_state: 'clean',
+          user: { login: isDep ? DEPENDABOT_LOGIN : WORKER_BOT_LOGIN },
+          head: { ref: isDep ? `dependabot/npm_and_yarn/app/p-${n}` : 'agent/issue-1799', sha, repo: { full_name: repoName } },
+          base: { ref: 'main', repo: { full_name: repoName } },
+          labels: [],
+        });
+      }
+      if (prM[2] === 'files') {
+        return JSON.stringify([[{ filename: isDep ? 'app/package.json' : 'app/src/main.ts' }]]);
+      }
+      if (prM[2] === 'reviews') {
+        if (n === 1715 && wait1715) return JSON.stringify([[]]);
+        return JSON.stringify([[{ id: 1, state: 'APPROVED', commit_id: sha, user: { login: REVIEW_BOT_LOGIN } }]]);
+      }
+    }
+    if (/^repos\/[^/]+\/[^/]+\/commits\/[0-9a-f]{40}\/check-runs/.test(url)) {
+      return JSON.stringify([
+        {
+          check_runs: [
+            okRun(CHECK_TIER0, 1),
+            okRun(CHECK_LLM_REVIEW, 2),
+            ...APP_E2E_CHECKS.map((name, idx) => okRun(name, 10 + idx)),
+            okRun('Merge Gate (app-ci)', 30),
+            okRun('Merge Gate (engine-build)', 31),
+            { id: 32, name: 'CodeQL', status: 'completed', conclusion: 'neutral' },
+          ],
+        },
+      ]);
+    }
+    if (url.includes('/actions/workflows/app-ci.yml/runs?')) {
+      if (!url.includes('status=success')) return JSON.stringify([{ workflow_runs: [] }]);
+      return JSON.stringify([
+        {
+          workflow_runs: [
+            { id: 5001, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'completed', conclusion: 'success', display_title: `app-ci PR #1715 <!-- project-bridge:dependabot:run ${sha1} -->` },
+            { id: 5002, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'completed', conclusion: 'success', display_title: `app-ci PR #1716 <!-- project-bridge:dependabot:run ${sha2} -->` },
+            { id: 5003, head_branch: 'main', actor: { login: BRIDGE_BOT_LOGIN }, status: 'completed', conclusion: 'success', display_title: `app-ci PR #1718 <!-- project-bridge:dependabot:run ${sha3} -->` },
+          ],
+        },
+      ]);
+    }
+    if (url.includes('/actions/runs/') && url.includes('/jobs')) {
+      return JSON.stringify([
+        { jobs: [okRun(CHECK_TIER0, 100), ...APP_E2E_CHECKS.map((name, idx) => okRun(name, 110 + idx))] },
+      ]);
+    }
+    throw new Error(`unexpected gh args: ${args.join(' ')}`);
+  };
+
+  // 2. Empty mergeQueue: skips unready #1715 (wait), enqueues ONLY #1716 (1-at-a-time), serializes #1718 as mq-busy-skipped,
+  //    AND shares a single externalRunsCache snapshot across both evaluated Dependabot PRs (#1715 + #1716 -> only 13 /runs? queries total, not 26!)
+  const merges1 = [];
+  let appCiRunListCalls = 0;
+  const baseMock1 = mkMockGh(merges1, { wait1715: true });
+  const res1 = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs: [mkDepNode({ number: 1715, headRefOid: sha1 }), mkDepNode({ number: 1716, headRefOid: sha2 }), mkDepNode({ number: 1718, headRefOid: sha3 })],
+    mergeQueueCount: 0,
+    enforcedChecks: enforced,
+    execGh: (args) => {
+      if (String(args[args.length - 1] ?? '').includes('/actions/workflows/app-ci.yml/runs?')) {
+        appCiRunListCalls++;
+      }
+      return baseMock1(args);
+    },
+  });
+  assert.deepEqual(
+    res1.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 1715, status: 'wait' },
+      { number: 1716, status: 'enqueued' },
+      { number: 1718, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(merges1.length, 1);
+  assert.equal(merges1[0][2], '1716');
+  assert.equal(appCiRunListCalls, 13, 'per-sweep externalRunsCache must share 13 status queries across multiple Dependabot PRs');
+
+  // 3. Non-empty mergeQueue (mergeQueueCount=1): skips ALL Dependabot PRs with zero merge calls
+  const merges2 = [];
+  const res2 = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs: [mkDepNode({ number: 1715, headRefOid: sha1 }), mkDepNode({ number: 1716, headRefOid: sha2 })],
+    mergeQueueCount: 1,
+    enforcedChecks: enforced,
+    execGh: mkMockGh(merges2),
+  });
+  assert.deepEqual(
+    res2.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 1715, status: 'mq-busy-skipped' },
+      { number: 1716, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(merges2.length, 0);
+
+  // 4. Worker PR enqueued in the same sweep marks queue occupied -> Dependabot PR deferred (prevents mixed batch)
+  const merges3 = [];
+  const res3 = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs: [
+      mkDepNode({ number: 1715, headRefOid: sha1 }),
+      {
+        number: 1800,
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'agent/issue-1799',
+        headRefOid: shaW,
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+        headRepository: { nameWithOwner: repoName },
+        baseRepository: { nameWithOwner: repoName },
+        mergeQueueEntry: null,
+        autoMergeRequest: null,
+      },
+    ],
+    mergeQueueCount: 0,
+    enforcedChecks: enforced,
+    execGh: mkMockGh(merges3),
+  });
+  assert.deepEqual(
+    res3.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 1800, status: 'enqueued' },
+      { number: 1715, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(merges3.length, 1);
+  assert.equal(merges3[0][2], '1800');
 });

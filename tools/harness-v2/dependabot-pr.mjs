@@ -12,7 +12,8 @@ import {
 } from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN } from './constants.mjs';
 
-export const DEPENDABOT_RUN_RE = /^<!-- project-bridge:dependabot:(run|recheck) ([0-9a-f]{40}) -->$/i;
+export const DEPENDABOT_RUN_RE =
+  /^<!-- project-bridge:dependabot:(?:(run) ([0-9a-f]{40})|(recheck) ([0-9a-f]{40})(?: source=dequeued)?) -->$/i;
 export const PR_AUTO_MERGE_RECHECK_RE =
   /^<!-- project-bridge:auto-merge:recheck pr=#([1-9][0-9]*) sha=([0-9a-f]{40})(?: source=dequeued)? -->$/i;
 export const PR_REVIEW_RERUN_RE =
@@ -28,7 +29,7 @@ export function parseDependabotTriggerComment(comment = {}) {
   if (!m) {
     return { ok: false, reason: 'comment body does not match dependabot trigger marker' };
   }
-  return { ok: true, mode: m[1].toLowerCase(), headSha: m[2].toLowerCase() };
+  return { ok: true, mode: (m[1] ?? m[3]).toLowerCase(), headSha: (m[2] ?? m[4]).toLowerCase() };
 }
 
 export function extractDependabotEventTrigger(eventName, event = {}) {

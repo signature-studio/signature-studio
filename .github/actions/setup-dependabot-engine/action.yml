@@ -8,11 +8,11 @@ inputs:
     description: R2 cache secret access key
     required: true
   r2-art-key-id:
-    description: R2 artifacts access key ID
-    required: true
+    description: R2 artifacts access key ID (omitted on merge_group)
+    required: false
   r2-art-secret-key:
-    description: R2 artifacts secret access key
-    required: true
+    description: R2 artifacts secret access key (omitted on merge_group)
+    required: false
 runs:
   using: composite
   steps:
@@ -80,7 +80,9 @@ runs:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
         SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
-      run: bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+      run: |
+        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-dependabot-engine: R2_ARTIFACT credentials unavailable (warm caches required on merge_group)" >&2; exit 1; }
+        bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
       run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict

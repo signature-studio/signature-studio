@@ -8,7 +8,6 @@ import fs from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  detectPrScope,
   isDependabotAllowedFiles,
   isDependabotPr,
   touchesProtectedHarness,
@@ -149,14 +148,6 @@ export function evaluateMergeGroupTrust({ repo = '', baseRef = 'main', prs = [],
           hasDependabot: false,
           prNumbers,
           reason: `dependabot PR #${num} modifies files outside dependency allowlist or file list is truncated`,
-        };
-      }
-      if (detectPrScope(files).engineChanged) {
-        return {
-          ok: false,
-          hasDependabot: false,
-          prNumbers,
-          reason: `dependabot PR #${num} modifies engine/Cargo files and is rejected on merge_group (L-110 isolation)`,
         };
       }
       dependabotCount += 1;

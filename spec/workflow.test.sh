@@ -1585,6 +1585,74 @@ ok "Wave 32b (hotfix): GraphQL-only collectOpenIssues (comments(last: 50), zero 
   fi
 )" true
 
+ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, Cargo merge_group isolation <=360 lines, 13 non-skipped statuses + externalRunsCache, 1-at-a-time sweep MQ drain, oc-bridge allowlist/unstarted handleScheduled sweep/neutral/non-halting source=dequeued, L-128 docs)" "$(
+  eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
+  sde_lines=$(wc -l < "$ACT/setup-dependabot-engine/action.yml" | tr -d ' ')
+  vde_lines=$(wc -l < "$ACT/verify-dependabot-engine/action.yml" | tr -d ' ')
+  dep_t0="$top/tools/harness-v2/run-dependabot-tier0.sh"
+  dep_pre="$top/tools/harness-v2/run-dependabot-engine-pre.sh"
+  vmg="$top/tools/harness-v2/verify-merge-group.mjs"
+  amg="$top/tools/harness-v2/auto-merge-gate.mjs"
+  dpjs="$top/tools/harness-v2/dependabot-pr.mjs"
+  rop="$top/tools/harness-v2/restack-open-prs.mjs"
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  jq_ok=$(jq -s -r '
+    .[0] as $eb | .[1] as $sde | .[2] as $vde |
+    [
+      ($eb.jobs.scope.outputs.has_dependabot == "${{ steps.verify-mg.outputs.has_dependabot }}"),
+      (($eb.jobs["build-engine"].if // "") | contains("needs.scope.outputs.has_dependabot != '\''true'\''")),
+      ([$eb.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("func-names-")) | .with["retention-days"] == 90] | (length == 1) and all),
+      ([$eb.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/setup-r2")] | length == 1),
+      (($eb.jobs["build-dependabot-engine"].needs // []) | index("resolve-dependabot") != null and index("scope") != null),
+      (($eb.jobs["build-dependabot-engine"].if // "") | contains("merge_group") and contains("needs.scope.outputs.has_dependabot == '\''true'\''")),
+      (($eb.jobs["bundle-dependabot-engine"].if // "") | contains("merge_group")),
+      ([$eb.jobs["bundle-dependabot-engine"].steps[] | select(.uses == "$/.github/actions/setup-dependabot-engine") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
+      (($eb.jobs["verify-dependabot-engine"].if // "") | contains("merge_group")),
+      (($eb.jobs["e2e-tier1"].if // "") | contains("merge_group") and contains("needs.verify-dependabot-engine.result == '\''success'\''")),
+      (($eb.jobs["perf-gate"].if // "") | contains("merge_group") and contains("needs.verify-dependabot-engine.result == '\''success'\''")),
+      ([$eb.jobs["e2e-tier1"].steps[0].with.ref, $eb.jobs["perf-gate"].steps[0].with.ref] | all(contains("needs.verify-dependabot-engine.result == '\''success'\''") and contains("'\''main'\''"))),
+      (($eb.jobs["merge-gate"].needs // []) | index("verify-dependabot-engine") != null),
+      (($eb.jobs["merge-gate"].steps[0].env.STATE // "") | contains("needs.scope.outputs.has_dependabot == '\''true'\''") and contains("needs.verify-dependabot-engine.result")),
+      ($sde.inputs["r2-art-key-id"].required == false and $sde.inputs["r2-art-secret-key"].required == false),
+      ([$sde.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("run-engine-assets.sh"))) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all),
+      ($vde.inputs["bundle-key"] == null)
+    ] | all
+  ' "$T/engine-build.yml.json" "$T/act-setup-dependabot-engine.json" "$T/act-verify-dependabot-engine.json")
+  dep_pre_gitc=$(grep -vE '^[[:space:]]*#' "$dep_pre" | grep -cE '\bgit[[:space:]]+-c\b' || true)
+  if [ "$eb_lines" -le 360 ] && [ "$sde_lines" -le 120 ] && [ "$vde_lines" -le 120 ] && [ "$jq_ok" = "true" ] &&
+    [ "$dep_pre_gitc" -eq 0 ] &&
+    grep -qF 'git merge-tree --write-tree "origin/$base_ref" FETCH_HEAD' "$dep_t0" &&
+    grep -qF 'git rev-parse --is-shallow-repository' "$dep_pre" &&
+    grep -qF 'git fetch --no-tags --unshallow origin "+refs/heads/$dep_base:refs/remotes/origin/$dep_base" "+refs/pull/$dep_pr/head:refs/remotes/origin/pr-$dep_pr"' "$dep_pre" &&
+    grep -qF 'git merge-tree --write-tree "origin/$dep_base" "refs/remotes/origin/pr-$dep_pr"' "$dep_pre" &&
+    ! grep -qF 'engine/Cargo files and is rejected on merge_group' "$vmg" &&
+    grep -qF 'export const DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES =' "$amg" &&
+    grep -qF "'neutral'" "$amg" &&
+    grep -qF 'externalRunsCache' "$amg" &&
+    grep -qF 'export function fetchDependabotExternalCheckRuns(' "$amg" &&
+    grep -qF '(recheck) ([0-9a-f]{40})(?: source=dequeued)?' "$dpjs" &&
+    grep -qF 'author { __typename login }' "$rop" &&
+    grep -qF 'mergeQueue(branch: "main")' "$rop" &&
+    grep -qF 'externalRunsCache' "$rop" &&
+    grep -qF 'mq-busy-skipped' "$rop" &&
+    grep -qF 'export const isDependabotAllowedPullFiles =' "$pbts" &&
+    grep -qF 'DEPENDABOT_ALLOWED_FILE_RE' "$pbts" &&
+    grep -qF '"dependabot-pr-dequeued"' "$pbts" &&
+    ! grep -qF 'mq-recheck-limit' "$pbts" &&
+    grep -qF 'dependabotPrs: collectOpenDependabotPrs(prsResp.nodes)' "$pbts" &&
+    grep -qF 'dependabotTriggered' "$pbts" &&
+    grep -qF 'dependabotReservedSubrequests' "$pbts" &&
+    grep -qF '"neutral"' "$pbts" &&
+    grep -qE $'^L-128\t2026-12-13\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-128' "$top/AGENTS.md" &&
+    grep -qF 'L-128' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'Wave 34' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
