@@ -397,3 +397,74 @@ fn no_directories_means_empty_not_error() {
     assert!(pe.exports().unwrap().is_empty());
     assert!(pe.imports().unwrap().is_empty());
 }
+
+#[test]
+fn image_base_must_leave_room_for_every_rva() {
+    let mut img = build();
+    w64(&mut img, LFANEW + 24 + 24, u64::MAX - 0x1000);
+    assert!(matches!(Pe::parse(&img).err(), Some(PeError::Malformed(_))));
+
+    let mut img = build();
+    w64(&mut img, LFANEW + 24 + 24, u64::MAX - 0xffff_ffff);
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.rva_to_va(u32::MAX), u64::MAX);
+}
+
+/// One .idata section; two import descriptors name the same thunk array of `thunks` ordinal imports.
+fn shared_thunk_pe(thunks: usize) -> Vec<u8> {
+    let raw = (0x100 + 8 * (thunks + 1) + 0x1ff) & !0x1ff;
+    let mut b = vec![0u8; DATA_RAW + raw];
+    w16(&mut b, 0, 0x5a4d);
+    w32(&mut b, 0x3c, LFANEW as u32);
+    w32(&mut b, LFANEW, 0x4550);
+    let f = LFANEW + 4;
+    w16(&mut b, f, 0x8664);
+    w16(&mut b, f + 2, 1);
+    w16(&mut b, f + 16, OPT_SIZE as u16);
+    w16(&mut b, f + 18, 0x2022);
+    let o = LFANEW + 24;
+    w16(&mut b, o, 0x20b);
+    w32(&mut b, o + 16, DATA_RVA);
+    w64(&mut b, o + 24, IMAGE_BASE);
+    w32(&mut b, o + 32, 0x1000);
+    w32(&mut b, o + 36, 0x200);
+    w32(&mut b, o + 56, 0x1000 + raw as u32);
+    w32(&mut b, o + 60, DATA_RAW as u32);
+    w16(&mut b, o + 68, 3);
+    w32(&mut b, o + 108, 16);
+    w32(&mut b, o + 112 + 8, DATA_RVA);
+    w32(&mut b, o + 112 + 12, 60);
+    let s = o + OPT_SIZE;
+    b[s..s + 6].copy_from_slice(b".idata");
+    w32(&mut b, s + 8, raw as u32);
+    w32(&mut b, s + 12, DATA_RVA);
+    w32(&mut b, s + 16, raw as u32);
+    w32(&mut b, s + 20, DATA_RAW as u32);
+    w32(&mut b, s + 36, 0xc000_0040);
+    for d in 0..2 {
+        let desc = at(0x1000) + 20 * d;
+        w32(&mut b, desc, 0x1100);
+        w32(&mut b, desc + 12, 0x1040);
+        w32(&mut b, desc + 16, 0x1100);
+    }
+    put_str(&mut b, 0x1040, "a.dll");
+    for i in 0..thunks {
+        w64(&mut b, at(0x1100) + 8 * i, 0x8000_0000_0000_0001);
+    }
+    b
+}
+
+#[test]
+fn total_import_entries_are_capped_across_descriptors() {
+    let small = shared_thunk_pe(10);
+    let im = Pe::parse(&small).unwrap().imports().unwrap();
+    assert_eq!(im.len(), 2);
+    assert_eq!(im[1].entries.len(), 10);
+
+    let big = shared_thunk_pe(600_000);
+    let pe = Pe::parse(&big).unwrap();
+    assert_eq!(
+        pe.imports().err(),
+        Some(PeError::LimitExceeded("total import entry count"))
+    );
+}

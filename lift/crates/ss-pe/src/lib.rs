@@ -19,6 +19,7 @@ const MAX_SECTIONS: u16 = 96;
 const MAX_STRING: usize = 4096;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS: usize = 1 << 20;
+const MAX_TOTAL_IMPORTS: usize = 1 << 20;
 const MAX_EXPORT_ENTRIES: u32 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +332,9 @@ impl<'a> Pe<'a> {
         if optional.size_of_headers > optional.size_of_image {
             return Err(PeError::Malformed("SizeOfHeaders exceeds SizeOfImage"));
         }
+        if optional.image_base.checked_add(u32::MAX as u64).is_none() {
+            return Err(PeError::Malformed("ImageBase + 0xffffffff overflows 64 bits"));
+        }
         for s in &sections {
             if (s.virtual_address as u64) < optional.size_of_headers as u64 {
                 return Err(PeError::Malformed("section virtual address overlaps headers"));
@@ -396,8 +400,9 @@ impl<'a> Pe<'a> {
         self.rva_to_offset(self.va_to_rva(va)?)
     }
 
+    /// `ImageBase + rva`. `Pe::parse` rejects an ImageBase whose sum with the largest RVA overflows, so the sum is exact.
     pub fn rva_to_va(&self, rva: u32) -> u64 {
-        self.optional.image_base + rva as u64
+        self.optional.image_base.saturating_add(rva as u64)
     }
 
     /// `len` bytes at `rva`; the whole range must lie in one file-backed region.
@@ -485,6 +490,7 @@ impl<'a> Pe<'a> {
         };
         let mut out = Vec::new();
         let mut terminated = false;
+        let mut total_entries = 0usize;
         for i in 0..MAX_IMPORT_DESCRIPTORS {
             let at = (d.rva as u64)
                 .checked_add(20 * i as u64)
@@ -529,6 +535,10 @@ impl<'a> Pe<'a> {
                         self.cstring_at_rva(hn.checked_add(2).ok_or(PeError::Malformed("hint/name RVA overflow"))?)?;
                     ImportSymbol::Name { hint, name }
                 };
+                if total_entries == MAX_TOTAL_IMPORTS {
+                    return Err(PeError::LimitExceeded("total import entry count"));
+                }
+                total_entries += 1;
                 entries.push(ImportEntry {
                     symbol,
                     iat_rva,

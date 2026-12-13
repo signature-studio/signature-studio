@@ -2930,8 +2930,18 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         module.exports.push((n, 0, i));
     }
     if conf.export_funcs {
+        let named: HashSet<String> = module.exports.iter().map(|e| e.0.clone()).collect();
         for &k in &closed {
-            module.exports.push((format!("f_{k:x}"), 0, fidx[&k]));
+            let name = format!("f_{k:x}");
+            if !named.contains(&name) {
+                module.exports.push((name, 0, fidx[&k]));
+            }
+        }
+    }
+    let mut export_names = HashSet::new();
+    for (n, _, _) in &module.exports {
+        if !export_names.insert(n.as_str()) {
+            return Err(format!("export name {n} is emitted twice"));
         }
     }
     let wasm = module.encode();

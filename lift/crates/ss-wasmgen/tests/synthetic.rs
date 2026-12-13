@@ -151,3 +151,72 @@ fn k3_compiles_validates_and_computes_the_reference_result() {
         .collect();
     assert_eq!(got, want);
 }
+
+/// The export names of a wasm module (its export section, id 7), read without a wasm library.
+fn export_names(b: &[u8]) -> Vec<String> {
+    fn leb(b: &[u8], i: &mut usize) -> usize {
+        let (mut r, mut s) = (0usize, 0);
+        loop {
+            let x = b[*i];
+            *i += 1;
+            r |= ((x & 0x7f) as usize) << s;
+            s += 7;
+            if x & 0x80 == 0 {
+                return r;
+            }
+        }
+    }
+    let mut i = 8;
+    while i < b.len() {
+        let id = b[i];
+        i += 1;
+        let size = leb(b, &mut i);
+        if id == 7 {
+            let mut j = i;
+            let n = leb(b, &mut j);
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let len = leb(b, &mut j);
+                out.push(String::from_utf8(b[j..j + len].to_vec()).unwrap());
+                j += len + 1;
+                leb(b, &mut j);
+            }
+            return out;
+        }
+        i += size;
+    }
+    Vec::new()
+}
+
+#[test]
+fn hybrid_export_funcs_do_not_repeat_an_export_name() {
+    let data = pe(K3);
+    let conf = Config {
+        hybrid_r: Some(0x2000),
+        export_funcs: true,
+        ..Config::default()
+    };
+    let c = compile(&data, &[], &[], &conf).expect("compile");
+    let names = export_names(&c.wasm);
+    assert!(names.iter().any(|n| n == "f_401000"), "{names:?}");
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "export names repeat: {names:?}");
+
+    let dir = std::env::temp_dir().join(format!("ss-wasmgen-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wasm = dir.join("hybrid.wasm");
+    std::fs::write(&wasm, &c.wasm).unwrap();
+    if have("wasm-validate") {
+        let o = Command::new("wasm-validate").arg(&wasm).output().unwrap();
+        assert!(
+            o.status.success(),
+            "wasm-validate: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    } else {
+        eprintln!("SKIPPED wasm-validate: not installed");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
