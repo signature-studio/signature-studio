@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/external-inputs/extract.mjs DIR OUT [--lock FILE] [--tsv FILE] : takes the VST3 binaries out of the external plugin installers in DIR, and writes each one to OUT/<plugin>/.
-// DIR's installers are first checked against the lock (as check.mjs does); nothing is taken out when a check fails. NSIS installers are read by 7-Zip (sevenzip.mjs),
+// DIR's installers are first checked against the lock (as check.mjs does); nothing is taken out when a check fails. NSIS installers are read by 7-Zip (sevenzip.mjs) or nsis.mjs,
 // Inno Setup installers by inno.mjs. No installer is run. --tsv FILE writes the list (plugin, path, bytes, sha256, imports; TAB separated).
 // Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
 // tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads: 5.5.7 (u), 6.1.0,
@@ -12,7 +12,7 @@
 // least one binary is extracted, 1 otherwise, 64 for a usage error.
 // tools/external-inputs/extract.mjs --extra GROUP OUT : takes the VST3 modules out of the additional installers of GROUP (ci/external-extra.tsv, read from
 // lift/out-app/external-extra/GROUP/), and writes each one to OUT/<plugin>/. The rows are the VST3 rows (format VST3, VST3(...)) of inputs/external-plugins.tsv for each
-// installer. An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
+// installer, plus VST2 and shared cores for the block-compressed NSIS variant. An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
 // refused, not read by 7-Zip), and its rows name its files by innoName ({code:GetDir|VST3x64}\X.vst3 is code$GetDir$VST3x64/X.vst3). Any other (zip, NSIS, and
 // InstallAware: Massive XL 2.0.1, whose archive inside has the item data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3) is read by its 7-Zip items. A row names an item when
 // the two paths agree segment by segment from their ends, and differ by at most one leading segment (the archive's root folder may be left out on either side:
@@ -25,6 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDir, externalEntries, LIST_FILE, lockEntry } from './check.mjs';
 import { innoFiles, isInnoSetupFile } from './inno.mjs';
+import { nsisBlockFiles } from './nsis.mjs';
 import { isPe, peImports } from './pe.mjs';
 import { sevenZipList, sevenZipRead } from './sevenzip.mjs';
 
@@ -36,6 +37,7 @@ const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
 const PLUGIN_TSV_COLUMNS = 10;
 const INNO_FORMATS = ['VST3', 'VST2'];
 const VST3_FORMAT = /^VST3(\(|$)/;
+const NSIS_FORMAT = /^(?:VST[23]|共有コア)(\(|（|$)/;
 
 /** the plugin name of a lock description: "Serum 2 2.1.5 (VST3)" -> "Serum 2" */
 export function pluginName(used) {
@@ -49,6 +51,8 @@ export function binariesOf(file) {
       .filter((f) => isPe(f.data))
       .map((f) => ({ path: f.dest.replace(/^\{[^}]*\}[\\/]/, '').replace(/\\/g, '/'), data: f.data }));
   }
+  const nsis = nsisBlockFiles(file);
+  if (nsis !== null) return nsis.filter((f) => VST3.test(f.path));
   const list = sevenZipList(file);
   return list.paths.filter((p) => VST3.test(p)).flatMap((p) => {
     const data = sevenZipRead(file, p);
@@ -126,8 +130,8 @@ export function namesItem(row, item) {
 }
 
 /** the index of the one item of `names` (item paths) that the row names: throws unless exactly one item matches, so that nothing is taken out */
-function rowIndex(r, names) {
-  const hits = names.flatMap((name, i) => (namesItem(r.path, name) ? [i] : []));
+function rowIndex(r, names, exactDepth = false) {
+  const hits = names.flatMap((name, i) => ((!exactDepth || r.path.split('/').length === name.split('/').length) && namesItem(r.path, name) ? [i] : []));
   if (hits.length !== 1) throw new Error(`${r.plugin}: ${r.path} に当たる項目が ${hits.length} 件ある（1 件でなければ取り出さない）`);
   return hits[0];
 }
@@ -193,17 +197,26 @@ export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifact
 }
 
 /**
- * the VST3 binaries of the rows of one installer: an Inno Setup loader (isInnoSetupFile) is read as Inno Setup, where a version inno.mjs does not read throws (it is
- * not handed to 7-Zip); any other installer is read by its 7-Zip items.
+ * the checked binaries of one installer. Inno and block NSIS are parsed directly;
+ * other installers are read by their 7-Zip items.
  */
-export function installerBinaries(file, rows) {
-  if (rows.length === 0) return [];
-  if (isInnoSetupFile(file)) return innoPlugins(fs.readFileSync(file), rows);
-  return matchPathRows(rows, sevenZipList(file).paths, (item) => sevenZipRead(file, item));
+export function installerBinaries(file, rows, blockRows = () => rows) {
+  if (isInnoSetupFile(file)) return rows.length ? innoPlugins(fs.readFileSync(file), rows) : [];
+  const nsis = nsisBlockFiles(file);
+  if (nsis !== null) return nsisPlugins(nsis, blockRows());
+  return rows.length ? matchPathRows(rows, sevenZipList(file).paths, (item) => sevenZipRead(file, item)) : [];
+}
+
+function nsisPlugins(files, rows) {
+  const paths = files.map((f) => f.path);
+  return rows.map((row) => {
+    const f = files[rowIndex(row, paths, true)];
+    return checkedBinary(row, f.path, f.data);
+  });
 }
 
 /**
- * the VST3 modules of the additional installers of `group` (ci/external-extra.tsv), written to out/<plugin>/ only when every row matches: each installer is
+ * the VST3 modules (also VST2 and shared cores for block NSIS) of the additional installers of `group`, written to out/<plugin>/ only when every row matches: each installer is
  * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass)
  */
 export function extractExtra(group, out, {
@@ -222,8 +235,9 @@ export function extractExtra(group, out, {
     return 1;
   }
   const tsv = fs.readFileSync(pluginTsvPath, 'utf8');
-  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name)));
-  if (binaries.length === 0) throw new Error(`${group} の installer に VST3 の行が無い`);
+  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name),
+    () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format))));
+  if (binaries.length === 0) throw new Error(`${group} の installer に抽出対象の行が無い`);
   writeBinaries(binaries, out);
   return 0;
 }

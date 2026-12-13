@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目)を確かめる。
 // 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra の small の Sylenth1(zip)・
-// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)の VST3 の行と、massive-xl の Massive XL のインストーラ(InstallAware の PE。7z の項目に VST3 が在る)。
+// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)の VST3 の行と、massive-xl の Massive XL (InstallAware) および softube のブロック圧縮 NSIS 7 件。
 // 実物は、そのグループのフォルダが復元されているときだけ確かめ、無いときは skip する(small だけの作業者は Massive XL を skip する)。
-// GITHUB_ACTIONS が true のときは空振りの合格にしない: massive-xl も small も無いときは失敗し、復元したフォルダに installer が無いときも失敗する。
+// GITHUB_ACTIONS が true のときは空振りの合格にしない: 対象グループが一つも無いときや、復元したフォルダに installer が無いときは失敗する。
 // SublabXL は spec/external-inno-small.test.mjs で確かめる。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -15,6 +15,7 @@ import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
 import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
+import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
 import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
 import { spawnSync } from 'node:child_process';
 
@@ -205,9 +206,10 @@ const CI = process.env.GITHUB_ACTIONS === 'true';
 const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
 const massiveDir = path.join(EXTRA_DIR, 'massive-xl');
 const smallDir = path.join(EXTRA_DIR, 'small');
-if (CI && !fs.existsSync(massiveDir) && !fs.existsSync(smallDir)) {
+const softubeDir = path.join(EXTRA_DIR, 'softube');
+if (CI && !fs.existsSync(massiveDir) && !fs.existsSync(smallDir) && !fs.existsSync(softubeDir)) {
   failed++;
-  console.log('FAIL external-extra の massive-xl も small も復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
+  console.log('FAIL external-extra の massive-xl も small も softube も復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
 }
 /**
  * whether the installer `name` of the group folder `dir` is here to check. A group folder that is not restored is skipped (a small-only worker does not check
@@ -231,6 +233,128 @@ if (checkable(massiveDir, MASSIVE, 'Massive XL の取り出し')) {
   ok('Massive XL の VST3 は PE で、TSV の大きさと sha256 のとおりに 7-Zip で取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Massive XL.vst3', true, 92751856, MASSIVE_SHA],
   ]);
+}
+function lzmaBlock(data) {
+  const result = spawnSync('xz', ['--format=lzma', '-c'], { input: data });
+  if (result.status !== 0) throw new Error(`xz failed: ${result.stderr}`);
+  const block = Buffer.concat([Buffer.alloc(3), result.stdout.subarray(0, 5), result.stdout.subarray(13)]);
+  block.writeUIntLE(block.length - 3, 0, 3);
+  return block;
+}
+
+function nsisRecord(data) {
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64LE(BigInt(data.length));
+  return Buffer.concat([length, data]);
+}
+
+const nsisTmp = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-nsis-'));
+try {
+  const file = path.join(nsisTmp, 'sample.exe');
+  const stub = Buffer.alloc(512);
+  stub.write('MZ');
+  const first = Buffer.alloc(36);
+  first.writeUInt32LE(0x70);
+  first.writeUInt32LE(0xdeadbeef, 4);
+  first.write('NullsoftInst', 8);
+  const dir = '\x03\u809f\\Example.vst3\\Contents\\x86_64-win';
+  const name = 'Example.vst3';
+  const auxiliary = '\x03\u809a\\Helper.dll';
+  const strings = Buffer.from(`${dir}\0${name}\0${auxiliary}\0Other.dll\0`, 'utf16le');
+  const entry = (...words) => {
+    const b = Buffer.alloc(36);
+    words.forEach((w, i) => b.writeUInt32LE(w, i * 4));
+    return b;
+  };
+  const nonPe = nsisRecord(Buffer.concat([Buffer.from('MZ text'), Buffer.alloc(2 ** 21 - 23)]));
+  const pe = Buffer.concat([synthPe('x.dll'), Buffer.from('overlay')]);
+  const pe32 = synthPe('x.dll');
+  pe32.writeUInt16LE(0x14c, 0x84);
+  pe32.writeUInt16LE(0x10b, 0x98);
+  const peRecord = nsisRecord(pe);
+  const nameIndex = dir.length + 1;
+  const auxIndex = nameIndex + name.length + 1;
+  const entries = [entry(11, 0, 1), entry(20, 0, nameIndex, nonPe.length), entry(20, 0, nameIndex, nonPe.length),
+    entry(20, 0, auxIndex, nonPe.length + peRecord.length), entry(20, 0, auxIndex + auxiliary.length + 1, 0)];
+  const table = Buffer.alloc(68);
+  const stringsOff = table.length + entries.length * 36;
+  [table.length, entries.length, stringsOff, 0, stringsOff + strings.length].forEach((w, i) => table.writeUInt32LE(w, 20 + i * 4));
+  const header = Buffer.concat([table, ...entries, strings]);
+  const stream = Buffer.concat([nonPe, peRecord, nsisRecord(pe32)]);
+  first.writeUInt32LE(header.length, 20);
+  first.writeBigUInt64LE(BigInt(stream.length), 28);
+  const payload = [lzmaBlock(nsisRecord(header)), lzmaBlock(stream.subarray(0, 2 ** 21)), lzmaBlock(stream.subarray(2 ** 21)), Buffer.alloc(11)];
+  const fileBytes = (parts = payload) => {
+    first.writeUInt32LE(first.length + parts.reduce((size, b) => size + b.length, 0), 24);
+    return Buffer.concat([stub, first, ...parts]);
+  };
+  const good = fileBytes();
+  fs.writeFileSync(file, good);
+  const relative = 'Example.vst3/Contents/x86_64-win/Example.vst3';
+  ok('NSIS: ブロック境界をまたぐ PE を実パスで読み、オーバーレイを保持し、同じ抽出命令を重複登録しない',
+    nsisBlockFiles(file).map(({ path, data }) => [path, sha256(data)]), [[relative, sha256(pe)], ['Helper.dll', sha256(pe32)]]);
+  const row = { plugin: 'Example', path: relative, bytes: pe.length, sha256: sha256(pe) };
+  ok('NSIS: 通常の照合経路でパス・サイズ・SHA-256 が一致する PE を返す', installerBinaries(file, [row]).map((b) => b.sha256), [row.sha256]);
+  ok('NSIS: パス不一致、末尾セグメントだけの照合、サイズ不一致、ハッシュ不一致を拒否する',
+    [{ path: 'Missing.vst3' }, { path: 'Contents/x86_64-win/Example.vst3' }, { bytes: 1 }, { sha256: sha256(pe32) }]
+      .every((change) => threw(() => installerBinaries(file, [{ ...row, ...change }]))), true);
+  const corrupt = Buffer.from(good);
+  corrupt.writeUIntLE(0xffffff, stub.length + first.length + payload[0].length, 3);
+  fs.writeFileSync(file, corrupt);
+  ok('NSIS: 圧縮長が宣言された領域を越えるブロックを拒否する', threw(() => nsisBlockFiles(file)), true);
+  fs.writeFileSync(file, good.subarray(0, good.length - 4));
+  ok('NSIS: 宣言長に届かないファイルを拒否する', threw(() => nsisBlockFiles(file)), true);
+  fs.writeFileSync(file, fileBytes([payload[0], lzmaBlock(Buffer.alloc(10)), ...payload.slice(2)]));
+  ok('NSIS: 展開長が不足する非末尾ブロックを拒否する', threw(() => nsisBlockFiles(file)), true);
+  const badStream = Buffer.from(stream);
+  badStream.writeBigUInt64LE(BigInt(badStream.length), nonPe.length);
+  fs.writeFileSync(file, fileBytes([payload[0], lzmaBlock(badStream.subarray(0, 2 ** 21)), payload[2], payload[3]]));
+  ok('NSIS: ストリーム外を指すデータレコードを拒否する', threw(() => nsisBlockFiles(file)), true);
+  fs.writeFileSync(file, stub);
+  ok('NSIS: 署名が無ければ他形式に委譲する', nsisBlockFiles(file), null);
+} finally {
+  fs.rmSync(nsisTmp, { recursive: true, force: true });
+}
+
+if (fs.existsSync(softubeDir)) {
+  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
+  const installers = extraInstallers(extraText, 'softube');
+  ok('softube の 7 件のインストーラは ci/artifacts.lock の大きさと sha256 のとおりに復元されている', checkDir(installers.map((x) => lockEntry(lock, x.key)), softubeDir).ok, true);
+  const rows = pluginText.split(/\r?\n/).slice(1).map((ln) => ln.split('\t'));
+  const expected = [1, 4, 4, 1, 4, 0, 1];
+  ok('softube: 各インストーラの対象 PE 件数（スキャナは対象外）', installers.map(({ name }) => rows.filter((r) => r[1] === name).length), expected);
+  for (const { name, slug } of installers) {
+    ok(`${slug}: メタ情報が lock-verified`, /^lock-verified: true\r?$/m.test(fs.readFileSync(path.join(softubeDir, `${slug}.meta.txt`), 'utf8')), true);
+    const catalog = nsisBlockFiles(path.join(softubeDir, name));
+    const want = rows.filter((r) => r[1] === name).map((r) => [r[3], r[2], Number(r[4]), r[9]]).sort();
+    const got = catalog.flatMap(({ path, data }) => {
+      const coff = data.readUInt32LE(0x3c) + 4;
+      if (data.readUInt16LE(coff) !== 0x8664 || data.readUInt16LE(coff + 20) !== 0x20b) return [];
+      const format = path.endsWith('.vst3') ? 'VST3(ローダー)' : path.endsWith('.dll') ? 'VST2' : path.endsWith('.ssx') ? '共有コア(SSX)' : null;
+      return format ? [[path.replace(/Softube(?=[ /])/g, '<提供元>'), format, data.length, sha256(data)]] : [];
+    }).sort();
+    ok(`${slug}: 対象 PE 全件のパス・形式・サイズ・SHA-256 が TSV と一致`, got, want);
+  }
+  const out = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-softube-'));
+  try {
+    const args = [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--extra', 'softube', out];
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    ok('softube: --extra はロックと全行の照合を通過する', [result.status, result.stderr], [0, '']);
+    if (result.status === 0) {
+      const extracted = result.stdout.trim().split('\n').map((line) => JSON.parse(line));
+      const inventory = rows.filter((r) => installers.some(({ name }) => name === r[1]));
+      ok('softube: --extra が書いたファイルは VST3・VST2・SSX の全行の大きさと SHA-256 に一致する',
+        [extracted.length, inventory.every(([plugin, , , relative, bytes, , , , , digest]) => {
+          // the TSV masks the vendor name as <提供元>; the extracted file keeps the installer's own name
+          const dest = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(relative.replace(/<提供元>/g, 'Softube')));
+          if (!fs.existsSync(dest)) return false;
+          const data = fs.readFileSync(dest);
+          return data.length === Number(bytes) && sha256(data) === digest;
+        })], [15, true]);
+    }
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
 }
 
 const SYLENTH = 'Sylenth1 v3.075.zip';
