@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { Hono } from "hono";
 
 type StatusName = "Backlog" | "Ready" | "In progress" | "In review" | "Done";
@@ -116,6 +117,14 @@ export const BRIDGE_CONFIG = {
   dependabotBranchPrefix: "dependabot/",
   dependabotRunPrefix: "<!-- project-bridge:dependabot:run ",
   dependabotRecheckPrefix: "<!-- project-bridge:dependabot:recheck ",
+  clientErrorKvPrefix: "client_error_fp_v1:",
+  clientErrorWindowPrefix: "client_error_window_v1:",
+  clientErrorMarkerPrefix: "<!-- project-bridge:client-error ",
+  clientErrorTriageMarker: "<!-- harness-v2:client-error-triage -->",
+  clientErrorStatsStart: "<!-- project-bridge:client-error-stats:start -->",
+  clientErrorStatsEnd: "<!-- project-bridge:client-error-stats:end -->",
+  clientErrorMergedPrefix: "<!-- project-bridge:client-error-merged ",
+  clientErrorDuplicatePrefix: "<!-- project-bridge:client-error-duplicate ",
 } as const;
 
 const REPO_FULL = `${BRIDGE_CONFIG.owner}/${BRIDGE_CONFIG.repo}`;
@@ -783,6 +792,9 @@ export const isTransientGitHubError = (err: unknown): boolean => {
   if (err instanceof SyntaxError) return TRANSIENT_JSON_SYNTAX_ERROR_RE.test(err.message);
   return err instanceof Error && TRANSIENT_NETWORK_ERROR_RE.test(err.message);
 };
+
+const isMissingIssueHttpError = (err: unknown): boolean =>
+  err instanceof GhHttpError && (err.status === 404 || err.status === 410);
 
 const TRANSIENT_ERROR_RESULTS = new WeakSet<Record<string, unknown>>();
 
@@ -4116,6 +4128,7 @@ const runAction = async (
   counter?: SubrequestCounter,
   writtenStatuses?: Map<string, StatusName>,
   retryVerifySinceMs?: number,
+  env?: Pick<Bindings, "BRIDGE_STATE_KV">,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -4622,6 +4635,49 @@ const runAction = async (
     if (!target || (!target.open && spec.status !== "Done")) {
       return { kind: spec.kind, skipped: true };
     }
+    let clientErrorSynced: Record<string, unknown> | undefined;
+    if (spec.status === "Done") {
+      const issueBody = getPath(payload, "issue.body");
+      const issueUserLogin = getPath(payload, "issue.user.login");
+      const issueTypeName = getPath(payload, "issue.type.name");
+      const issueStateReason = getPath(payload, "issue.state_reason");
+      const closedFp =
+        typeof issueBody === "string" ? extractClientErrorFingerprint(issueBody) : null;
+      if (closedFp && env?.BRIDGE_STATE_KV && issueUserLogin === BRIDGE_CONFIG.botLogin) {
+        clientErrorSynced = await syncClosedClientErrorToKv(
+          token,
+          env,
+          closedFp,
+          target.number,
+          typeof issueBody === "string" ? issueBody : "",
+          typeof issueStateReason === "string" ? issueStateReason : null,
+          nowMs,
+          counter,
+        );
+      }
+      if (issueUserLogin === BRIDGE_CONFIG.botLogin && issueTypeName !== "Task") {
+        if (clientErrorSynced && typeof clientErrorSynced.error === "string") {
+          const errRes: Record<string, unknown> = {
+            kind: spec.kind,
+            issue: target.number,
+            status: spec.status,
+            reason: "non-task-bridge-issue",
+            error: clientErrorSynced.error,
+            clientErrorSynced,
+          };
+          if (isTransientErrorResult(clientErrorSynced)) {
+            return markTransientErrorResult(errRes);
+          }
+          return errRes;
+        }
+        return skipAct(spec.kind, {
+          issue: target.number,
+          status: spec.status,
+          reason: "non-task-bridge-issue",
+          ...(clientErrorSynced ? { clientErrorSynced } : {}),
+        });
+      }
+    }
     let fetchedIssue: IssueDetailsNode | null = null;
     if (spec.onlyIfLatestStart) {
       const issue = await fetchIssueDetails(
@@ -4704,7 +4760,20 @@ const runAction = async (
       itemRef.authoritativeOptionId,
     );
     writtenStatuses?.set(target.nodeId, targetStatus);
-    return { kind: spec.kind, issue: target.number, status: targetStatus, itemId };
+    const doneRes: Record<string, unknown> = {
+      kind: spec.kind,
+      issue: target.number,
+      status: targetStatus,
+      itemId,
+      ...(clientErrorSynced ? { clientErrorSynced } : {}),
+    };
+    if (clientErrorSynced && typeof clientErrorSynced.error === "string") {
+      doneRes.error = clientErrorSynced.error;
+      if (isTransientErrorResult(clientErrorSynced)) {
+        return markTransientErrorResult(doneRes);
+      }
+    }
+    return doneRes;
   }
   if (spec.kind === "flush-pending-llm-sendback") {
     const commentBody = getPath(payload, "comment.body");
@@ -5106,6 +5175,9 @@ const runAction = async (
     );
   }
   if (spec.kind === "unblock-ready") {
+    if (isClosedNonTaskBridgeIssuePayload(payload)) {
+      return skipAct(spec.kind, { reason: "non-task-bridge-issue" });
+    }
     const closedNumber = getPath(payload, "issue.number");
     if (typeof closedNumber !== "number") return { kind: spec.kind, skipped: true };
     const blocking = await fetchAllBlockingDependents(token, closedNumber);
@@ -5279,6 +5351,9 @@ const runAction = async (
     return unblockOut;
   }
   if (spec.kind === "sweep-unblocked") {
+    if (isClosedNonTaskBridgeIssuePayload(payload)) {
+      return skipAct(spec.kind, { reason: "non-task-bridge-issue" });
+    }
     return sweepUnblocked(token, {
       nowMs,
       body: spec.body,
@@ -6250,6 +6325,7 @@ const executeWebhookSpecs = async (
   recentlyTriggered: Set<number>,
   webhookCounter: SubrequestCounter,
   retryVerifySinceMs?: number,
+  env?: Pick<Bindings, "BRIDGE_STATE_KV">,
 ): Promise<{
   results: Array<{ rule: string; actions: Array<Record<string, unknown>> }>;
   retryTargets: Array<{ rule: Rule; spec: ActionSpec }>;
@@ -6280,6 +6356,7 @@ const executeWebhookSpecs = async (
         webhookCounter,
         writtenStatuses,
         retryVerifySinceMs,
+        env,
       );
       if (typeof res.issue === "number" && res.triggered === true) {
         recentlyTriggered.add(res.issue);
@@ -6289,7 +6366,11 @@ const executeWebhookSpecs = async (
           if (typeof item === "number") recentlyTriggered.add(item);
         }
       }
-      if (!killSwitch && !isPassiveAction(spec) && isTransientErrorResult(res)) {
+      if (
+        !killSwitch &&
+        (!isPassiveAction(spec) || res.clientErrorSynced !== undefined) &&
+        isTransientErrorResult(res)
+      ) {
         retryTargets.push({ rule, spec });
       }
       actions.push(res);
@@ -6408,6 +6489,8 @@ app.post("/webhook", async (c) => {
               event,
               new Set<number>(),
               retryCounter,
+              undefined,
+              c.env,
             );
             console.log(
               JSON.stringify({
@@ -6445,6 +6528,8 @@ app.post("/webhook", async (c) => {
     event,
     recentlyTriggered,
     webhookCounter,
+    undefined,
+    c.env,
   );
   const retryScheduled = !killSwitch && retryTargets.length > 0 && execCtx !== null;
   if (retryScheduled) {
@@ -6486,6 +6571,7 @@ app.post("/webhook", async (c) => {
             retrySeedTriggered,
             webhookCounter,
             deliveryStartedAtMs,
+            c.env,
           );
           console.log(
             JSON.stringify({
@@ -6704,6 +6790,2426 @@ export const handleScheduled = async (
     );
   }
 };
+
+export const CLIENT_ERROR_KINDS = [
+  "feature-missing",
+  "no-shared-memory",
+  "load-failed",
+  "boot-exception",
+  "engine-error",
+  "engine-trap",
+  "page-error",
+  "unhandled-rejection",
+  "no-first-idle",
+  "left-before-first-idle",
+] as const;
+
+export type ClientErrorKind = (typeof CLIENT_ERROR_KINDS)[number];
+
+export type ClientErrorEngineStop = {
+  lastEngine: string | null;
+  stopLine: string;
+  abortKind: string | null;
+  memoryBytes: number | null;
+};
+
+export type ClientErrorBundle = {
+  version: string | null;
+  sha: string | null;
+};
+
+export type ClientErrorBrowser = {
+  name: string | null;
+  version: string | null;
+  os: string | null;
+  arch: string | null;
+  mobile: boolean | null;
+};
+
+export type ClientErrorCapabilities = {
+  crossOriginIsolated: boolean | null;
+  secureContext: boolean | null;
+  sharedArrayBuffer: boolean | null;
+  webgl2: boolean | null;
+  offscreenWebgl2: boolean | null;
+  opfs: boolean | null;
+  jspi: boolean | null;
+  wasmStreaming: boolean | null;
+  wasmExceptions: boolean | null;
+  worker: boolean | null;
+  offscreenCanvas: boolean | null;
+};
+
+export type SanitizedClientErrorPayload = {
+  v: 1;
+  kind: ClientErrorKind;
+  message: string;
+  where: string | null;
+  stage: string | null;
+  stack: string[];
+  engineStop: ClientErrorEngineStop | null;
+  plugin: string | null;
+  bundle: ClientErrorBundle | null;
+  browser: ClientErrorBrowser | null;
+  capabilities: ClientErrorCapabilities | null;
+  pagePath: string | null;
+  pageMs: number | null;
+};
+
+export type ClientErrorVerdictKind =
+  | "not_planned"
+  | "will_fix_at_other_issues"
+  | "ready_for_fix"
+  | null;
+
+export type ClientErrorKvState = {
+  fingerprint: string;
+  issueNumber: number;
+  issueState: "open" | "closed";
+  stateReason: "completed" | "not_planned" | null;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  lastGitHubSyncAt: string | null;
+  lastBuildVersion: string | null;
+  seenBuildVersions: string[];
+  verdict: ClientErrorVerdictKind;
+  targetIssue: number | null;
+  suppressedUntil: string | null;
+  newBuildVersion: string | null;
+  newBuildHits: number;
+};
+
+export type ClientErrorBridgeResult = {
+  ok: boolean;
+  action:
+    | "invalid-payload"
+    | "kill-switch"
+    | "rate-limited"
+    | "kv-unavailable"
+    | "kv-sync-failed"
+    | "dedup-search-failed"
+    | "error"
+    | "created"
+    | "refiled-regression"
+    | "updated-stats"
+    | "deduped-kv"
+    | "deduped-race"
+    | "merged-target-updated"
+    | "merged-target-throttled"
+    | "suppressed-not-planned"
+    | "suppressed-stale-build";
+  fingerprint?: string;
+  issueNumber?: number;
+  closedDuplicate?: number;
+  closedDuplicates?: number[];
+  targetIssue?: number;
+  priorIssue?: number;
+  priorTargetIssue?: number;
+  count?: number;
+  retryable?: boolean;
+  reason?: string;
+  error?: string;
+};
+
+type RestIssueSummary = {
+  number?: number;
+  state?: string;
+  state_reason?: string | null;
+  title?: string;
+  body?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  closed_at?: string | null;
+  pull_request?: unknown;
+  user?: { login?: string; type?: string } | null;
+  type?: { name?: string | null } | null;
+};
+
+const CLIENT_ERROR_KIND_SET = new Set<string>(CLIENT_ERROR_KINDS);
+const CLIENT_ERROR_KV_TTL_SECONDS = 2_592_000;
+const CLIENT_ERROR_WINDOW_MS = 10 * 60 * 1000;
+const CLIENT_ERROR_WINDOW_TTL_SECONDS = 900;
+const CLIENT_ERROR_MAX_NEW_PER_WINDOW = 10;
+const CLIENT_ERROR_OPEN_STATS_SYNC_MS = 30 * 60 * 1000;
+const CLIENT_ERROR_MERGED_SYNC_MS = 60 * 60 * 1000;
+const CLIENT_ERROR_NOT_PLANNED_SUPPRESS_MS = 14 * 24 * 60 * 60 * 1000;
+const CLIENT_ERROR_NEW_BUILD_REFILE_HITS = 3;
+const CLIENT_ERROR_MAX_SEEN_VERSIONS = 10;
+const SCHEME_SEP = `:${String.fromCharCode(47, 47)}`;
+
+const CLIENT_ERROR_MAX_RAW_PAYLOAD_BYTES = 24_576;
+const CLIENT_ERROR_RAW_TEXT_CAP = 1024;
+const CLIENT_ERROR_RAW_FRAME_CAP = 512;
+const CLIENT_ERROR_USER_FILE_EXTS = new Set([
+  "flp",
+  "zip",
+  "rar",
+  "7z",
+  "wav",
+  "wave",
+  "mp3",
+  "ogg",
+  "flac",
+  "aif",
+  "aiff",
+  "mid",
+  "midi",
+  "fsc",
+  "fst",
+  "nfp",
+  "fpc",
+  "wv",
+  "m4a",
+  "fxp",
+  "vst3",
+  "als",
+  "logicx",
+  "cpr",
+  "aup3",
+]);
+
+const CLIENT_ERROR_BOT_SLUG = BRIDGE_CONFIG.botLogin.replace(/\[bot\]$/, "");
+
+const CLIENT_ERROR_FP_RE = /<!--\s*project-bridge:client-error\s+fingerprint=([0-9a-f]{24})\s*-->/i;
+const CLIENT_ERROR_VERDICT_NOT_PLANNED_RE =
+  /^\s*<!--\s*harness-v2:client-error:verdict=not-planned(?:\s+category=[a-z_]+)?\s*-->/i;
+const CLIENT_ERROR_VERDICT_WILL_FIX_RE =
+  /^\s*<!--\s*harness-v2:client-error:verdict=will-fix-at-other\s+target=#([1-9]\d*)\s*-->/i;
+const CLIENT_ERROR_VERDICT_READY_RE =
+  /^\s*<!--\s*harness-v2:client-error:verdict=ready-for-fix(?:\s+target=#([1-9]\d*))?\s*-->/i;
+const CLIENT_ERROR_BRIDGE_DUPLICATE_MARKER_RE =
+  /^\s*<!--\s*project-bridge:client-error-duplicate\s+target=#([1-9]\d*)\s*-->/i;
+const CLIENT_ERROR_BRIDGE_DUPLICATE_TEXT_RE =
+  /^\s*Duplicate of #([1-9]\d*) \(reconciled concurrent creation\)\./;
+const CLIENT_ERROR_KEEP_WIN_ROOTS =
+  /^[A-Za-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)(?:[\\/]|$)/i;
+const CLIENT_ERROR_WIN_USERS = /^[A-Za-z]:[\\/]Users(?:[\\/]|$)/i;
+const CLIENT_ERROR_KEEP_POSIX_ROOTS = /^\/(?:proc|dev|sys)(?:\/|$)/;
+const CLIENT_ERROR_KEEP_APP_STACK_ROOTS = /^\/(?:assets|app|src|worker|engine|wasm)(?:\/|$)/i;
+const CLIENT_ERROR_PAGE_FORBIDDEN_ROOTS =
+  /^\/(?:home|users|tmp|var|etc|private|proc|dev|sys|root|mnt|media|opt|usr)(?:\/|$)/i;
+const CLIENT_ERROR_WIN_PATH_RE =
+  /(?:(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\s\\/:]{1,64}\\)(?:[^\\/"'<>|*?;,:]{1,80}\\){0,12}|(?<![A-Za-z0-9_])[A-Za-z]:\/(?!\/)(?:[^\s\\/"'<>|*?;,:]{1,80}(?: [^\s\\/"'<>|*?;,:]{1,40}){0,3}\/){0,12})[^\s\\/"'<>|*?;,:]{0,80}/g;
+const CLIENT_ERROR_PATH_EXT_RE = /\.[A-Za-z][A-Za-z0-9]{0,4}$/;
+const CLIENT_ERROR_FILENAME_BOUNDARY_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "at",
+  "by",
+  "for",
+  "from",
+  "in",
+  "into",
+  "of",
+  "on",
+  "to",
+  "with",
+  "without",
+  "while",
+  "when",
+  "during",
+  "after",
+  "before",
+  "cannot",
+  "could",
+  "failed",
+  "fail",
+  "error",
+  "err",
+  "exception",
+  "crash",
+  "crashed",
+  "abort",
+  "aborted",
+  "open",
+  "opened",
+  "opening",
+  "load",
+  "loaded",
+  "loading",
+  "read",
+  "reading",
+  "write",
+  "writing",
+  "save",
+  "saved",
+  "saving",
+  "parse",
+  "parsing",
+  "decode",
+  "decoding",
+  "play",
+  "playing",
+  "render",
+  "rendering",
+  "import",
+  "importing",
+  "export",
+  "exporting",
+  "extract",
+  "extracting",
+  "fetch",
+  "fetching",
+  "download",
+  "downloading",
+  "find",
+  "found",
+  "missing",
+  "invalid",
+  "corrupt",
+  "corrupted",
+  "stat",
+  "unlink",
+  "rename",
+  "copy",
+  "move",
+  "delete",
+  "remove",
+  "access",
+  "resolve",
+  "locate",
+  "enoent",
+  "eio",
+  "eacces",
+  "not",
+  "is",
+  "was",
+  "are",
+  "were",
+  "no",
+  "such",
+  "and",
+  "or",
+  "but",
+  "as",
+  "than",
+  "that",
+  "this",
+  "it",
+  "file",
+  "path",
+]);
+const CLIENT_ERROR_EMAIL_RE =
+  /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,6}/g;
+const CLIENT_ERROR_MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g;
+const CLIENT_ERROR_URL_RE = /\b[a-z][a-z0-9+.-]{0,24}:[/]{2}[^\s"'<>]{1,512}/gi;
+const CLIENT_ERROR_PROTO_REL_URL_RE = /(^|[^A-Za-z0-9:/\\])[/]{2}[^\s"'<>)\]]{1,512}/g;
+const CLIENT_ERROR_EXT_URL_RE =
+  /\b(chrome-extension|moz-extension|safari-extension|safari-web-extension|ms-browser-extension):[/]{2}[^\s"'<>)]{1,512}/gi;
+const CLIENT_ERROR_HTTP_URL_RE = /\bhttps?:[/]{2}[^\s"'<>)]{1,512}/gi;
+const CLIENT_ERROR_BEARER_RE = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,512}/gi;
+const CLIENT_ERROR_JWT_RE =
+  /\beyJ[A-Za-z0-9_-]{8,256}\.[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,256}\b/g;
+const CLIENT_ERROR_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const CLIENT_ERROR_IPV6_RE = /\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b/gi;
+const CLIENT_ERROR_ISO_TS_RE =
+  /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
+const CLIENT_ERROR_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const CLIENT_ERROR_HEX_ADDR_RE = /\b0x[0-9a-f]+\b/gi;
+const CLIENT_ERROR_VITE_HASH_RE =
+  /([A-Za-z0-9_]+)-(?=[A-Za-z0-9_]*\d)[A-Za-z0-9_]{6,16}\.(js|mjs|ts|css|wasm)\b/g;
+const CLIENT_ERROR_DOT_HASH_RE = /([A-Za-z0-9_]+)\.[0-9a-f]{6,16}\.(js|mjs|ts|css|wasm)\b/gi;
+const CLIENT_ERROR_QUERY_HASH_RE = /[?#][^\s)\]]+/g;
+const CLIENT_ERROR_LINE_COL_RE = /:(?:\d+)(?::\d+)?\b/g;
+const CLIENT_ERROR_BIG_NUM_RE = /\b\d{4,}\b/g;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isClosedNonTaskBridgeIssuePayload = (payload: Payload): boolean =>
+  getPath(payload, "action") === "closed" &&
+  getPath(payload, "issue.user.login") === BRIDGE_CONFIG.botLogin &&
+  getPath(payload, "issue.type.name") !== "Task";
+
+const stripControlChars = (input: string): string => {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      out += " ";
+    } else {
+      out += input[i] ?? "";
+    }
+  }
+  return out;
+};
+
+const redactClientPath = (rawPath: string, keep: boolean): string => {
+  if (keep) return rawPath;
+  const m = /^(.*?)([.,;:)\]]*)$/.exec(rawPath);
+  const body = m?.[1] ?? rawPath;
+  const tail = m?.[2] ?? "";
+  const ext = /\.([A-Za-z][A-Za-z0-9]{0,4})$/.exec(body)?.[1];
+  return `<path>${ext ? `.${ext}` : ""}${tail}`;
+};
+
+const neutralizeHtmlAndMarkdownFences = (text: string): string => {
+  let out = text;
+  for (let i = 0; i < 6; i++) {
+    const next = out
+      .replaceAll("<!--", "< !--")
+      .replaceAll("--!>", "-- !>")
+      .replaceAll("-->", "-- >")
+      .replaceAll("```", "` ` `")
+      .replaceAll("~~~", "~ ~ ~");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
+
+const escapeMarkdownPlainText = (text: string): string =>
+  neutralizeHtmlAndMarkdownFences(text)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .replaceAll("!", "\\!")
+    .replaceAll("`", "'");
+
+const isPosixPathStopChar = (ch: string): boolean =>
+  ch === " " ||
+  ch === "\t" ||
+  ch === "\n" ||
+  ch === "\r" ||
+  ch === '"' ||
+  ch === "'" ||
+  ch === "<" ||
+  ch === ">" ||
+  ch === "|" ||
+  ch === "*" ||
+  ch === "?" ||
+  ch === ";" ||
+  ch === "," ||
+  ch === ")" ||
+  ch === "]";
+
+const isPosixPreBoundary = (prev: string): boolean => !prev || !/[\w.:\\<]/.test(prev);
+
+const countSlashes = (s: string): number => {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "/") n++;
+  }
+  return n;
+};
+
+const redactPosixPathsLinear = (text: string, keepAppPaths: boolean): string => {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "/" || !isPosixPreBoundary(i > 0 ? (text[i - 1] ?? "") : "")) {
+      out += text[i] ?? "";
+      i++;
+      continue;
+    }
+    const prevQuote = i > 0 && (text[i - 1] === '"' || text[i - 1] === "'") ? text[i - 1] : null;
+    if (prevQuote) {
+      const closeIdx = text.indexOf(prevQuote, i + 1);
+      if (closeIdx > i + 1 && closeIdx - i <= 260) {
+        const candidate = text.slice(i, closeIdx);
+        if (countSlashes(candidate) >= 2 && !candidate.includes("<") && !candidate.includes(">")) {
+          const keep =
+            CLIENT_ERROR_KEEP_POSIX_ROOTS.test(candidate) ||
+            (keepAppPaths && CLIENT_ERROR_KEEP_APP_STACK_ROOTS.test(candidate));
+          out += redactClientPath(candidate, keep);
+          i = closeIdx;
+          continue;
+        }
+      }
+    }
+    let end = i + 1;
+    while (end < text.length && !isPosixPathStopChar(text[end] ?? "")) end++;
+    const firstWord = text.slice(i, end);
+    if (countSlashes(firstWord) < 2) {
+      out += text[i] ?? "";
+      i++;
+      continue;
+    }
+    let pathEnd = end;
+    let cur = end;
+    while (cur < text.length && text[cur] === " ") {
+      const prevChar = text[pathEnd - 1] ?? "";
+      if (".,;:?!)]}\"'".includes(prevChar)) break;
+      let scan = cur;
+      let bestExt = -1;
+      for (let w = 0; w < 4 && scan < text.length && text[scan] === " "; w++) {
+        const wordStart = scan + 1;
+        if (wordStart >= text.length) break;
+        const firstCh = text[wordStart] ?? "";
+        if (firstCh === "/" || firstCh === "<" || isPosixPathStopChar(firstCh)) break;
+        let wordEnd = wordStart;
+        while (wordEnd < text.length && !isPosixPathStopChar(text[wordEnd] ?? "")) wordEnd++;
+        const word = text.slice(wordStart, wordEnd);
+        const trimmedWord = word.replace(/[.,;:?!]+$/, "");
+        const alreadyHasExt = CLIENT_ERROR_PATH_EXT_RE.test(
+          text.slice(i, pathEnd).replace(/[.,;:?!]+$/, ""),
+        );
+        if (word.includes("/") || (!alreadyHasExt && CLIENT_ERROR_PATH_EXT_RE.test(trimmedWord))) {
+          bestExt = wordEnd;
+          break;
+        }
+        if (".,;:?!)]}\"'".includes(word[word.length - 1] ?? "")) break;
+        scan = wordEnd;
+      }
+      if (bestExt < 0) break;
+      pathEnd = bestExt;
+      cur = bestExt;
+    }
+    const matched = text.slice(i, pathEnd);
+    const keep =
+      CLIENT_ERROR_KEEP_POSIX_ROOTS.test(matched) ||
+      (keepAppPaths && CLIENT_ERROR_KEEP_APP_STACK_ROOTS.test(matched));
+    out += redactClientPath(matched, keep);
+    i = pathEnd;
+  }
+  return out;
+};
+
+const scrubUserFilenamesLinear = (text: string): string => {
+  const parts = text.split(" ");
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const token = parts[i] ?? "";
+    if (!token || token.startsWith("<path>")) {
+      out.push(token);
+      continue;
+    }
+    let leadLen = 0;
+    while (leadLen < token.length && "(\"'[".includes(token[leadLen] ?? "")) leadLen++;
+    let trailStart = token.length;
+    while (trailStart > leadLen && ".,;:)\"'?!]".includes(token[trailStart - 1] ?? "")) {
+      trailStart--;
+    }
+    const core = token.slice(leadLen, trailStart);
+    const dotIdx = core.lastIndexOf(".");
+    if (dotIdx <= 0 || dotIdx >= core.length - 1) {
+      out.push(token);
+      continue;
+    }
+    const ext = core.slice(dotIdx + 1).toLowerCase();
+    if (!CLIENT_ERROR_USER_FILE_EXTS.has(ext)) {
+      out.push(token);
+      continue;
+    }
+    const stem = core.slice(0, dotIdx);
+    if (stem === "<file>" || stem === "<path>" || /[:*?"<>|]/.test(stem)) {
+      out.push(token);
+      continue;
+    }
+    const extRaw = core.slice(dotIdx + 1);
+    const lead = token.slice(0, leadLen);
+    const trail = token.slice(trailStart);
+    const closingQuote = trail.includes('"') ? '"' : trail.includes("'") ? "'" : null;
+    if (closingQuote && !lead.includes(closingQuote)) {
+      let quoteBack = -1;
+      for (let j = out.length - 1; j >= Math.max(0, out.length - 12); j--) {
+        const prev = out[j] ?? "";
+        if (prev.startsWith(closingQuote)) {
+          quoteBack = j;
+          break;
+        }
+        if (prev.includes(closingQuote)) break;
+      }
+      if (quoteBack >= 0) {
+        out.length = quoteBack;
+        out.push(`${closingQuote}<file>.${extRaw}${trail}`);
+        continue;
+      }
+    }
+    if (!lead) {
+      let back = 0;
+      while (back < 8 && out.length > 0) {
+        const prev = out[out.length - 1] ?? "";
+        if (!prev) break;
+        if (prev === "<path>") {
+          out.pop();
+          out.push(`<path>.${extRaw}${trail}`);
+          back = -1;
+          break;
+        }
+        if (prev.startsWith("<") && prev.endsWith(">")) break;
+        const lastCh = prev[prev.length - 1] ?? "";
+        if (",;:.!?)}\"'=<>]".includes(lastCh)) break;
+        const normPrev = prev.replace(/^[(['"]+/, "").toLowerCase();
+        if (!normPrev || CLIENT_ERROR_FILENAME_BOUNDARY_WORDS.has(normPrev)) break;
+        out.pop();
+        back++;
+        if (
+          prev.startsWith("(") ||
+          prev.startsWith("[") ||
+          prev.startsWith('"') ||
+          prev.startsWith("'")
+        ) {
+          const openLead = prev[0] ?? "";
+          out.push(`${openLead}<file>.${extRaw}${trail}`);
+          back = -1;
+          break;
+        }
+      }
+      if (back === -1) continue;
+    }
+    out.push(`${lead}<file>.${extRaw}${trail}`);
+  }
+  return out.join(" ");
+};
+
+const sanitizeClientText = (raw: string, maxLen: number): string => {
+  let s = stripControlChars(raw.slice(0, CLIENT_ERROR_RAW_TEXT_CAP));
+  s = neutralizeHtmlAndMarkdownFences(s);
+  s = s.replace(CLIENT_ERROR_BEARER_RE, "Bearer <token>");
+  s = s.replace(CLIENT_ERROR_JWT_RE, "<jwt>");
+  s = s.replace(CLIENT_ERROR_URL_RE, "<url>");
+  s = s.replace(CLIENT_ERROR_PROTO_REL_URL_RE, "$1<url>");
+  s = s.replace(CLIENT_ERROR_EMAIL_RE, "<email>");
+  s = s.replace(CLIENT_ERROR_MENTION_RE, "at $1");
+  s = s.replace(CLIENT_ERROR_WIN_PATH_RE, (p) =>
+    redactClientPath(p, CLIENT_ERROR_KEEP_WIN_ROOTS.test(p) && !CLIENT_ERROR_WIN_USERS.test(p)),
+  );
+  s = redactPosixPathsLinear(s, false);
+  s = s.replace(/\s+/g, " ").trim();
+  s = scrubUserFilenamesLinear(s);
+  s = s.replace(CLIENT_ERROR_IPV4_RE, "<ip>");
+  s = s.replace(CLIENT_ERROR_IPV6_RE, "<ip>");
+  s = neutralizeHtmlAndMarkdownFences(s);
+  s = s.replace(/\s+/g, " ").trim();
+  return s.length > maxLen ? `${s.slice(0, Math.max(1, maxLen - 1))}…` : s;
+};
+
+const sanitizeClientStackFrame = (raw: string): string => {
+  let s = stripControlChars(raw.slice(0, CLIENT_ERROR_RAW_FRAME_CAP));
+  s = neutralizeHtmlAndMarkdownFences(s);
+  s = s.replace(CLIENT_ERROR_BEARER_RE, "Bearer <token>");
+  s = s.replace(CLIENT_ERROR_JWT_RE, "<jwt>");
+  s = s.replace(CLIENT_ERROR_EXT_URL_RE, (full, scheme: string) => {
+    const lineColMatch = /(:(?:\d+)(?::\d+)?)$/.exec(full);
+    const base = lineColMatch?.[1] ? full.slice(0, -lineColMatch[1].length) : full;
+    const cleanNoQuery = base.split(/[?#]/)[0] ?? "";
+    const parts = cleanNoQuery.split("/");
+    const tail = parts[parts.length - 1] ?? "script.js";
+    const safeTail = tail.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 80) || "script.js";
+    return `${scheme.toLowerCase()}${SCHEME_SEP}<ext>/${safeTail}${lineColMatch?.[1] ?? ""}`;
+  });
+  s = s.replace(CLIENT_ERROR_HTTP_URL_RE, (full) => {
+    const lineColMatch = /(:(?:\d+)(?::\d+)?)$/.exec(full);
+    const base = lineColMatch?.[1] ? full.slice(0, -lineColMatch[1].length) : full;
+    const cleanNoQuery = base.split(/[?#]/)[0] ?? "";
+    const sepIdx = cleanNoQuery.indexOf(SCHEME_SEP);
+    const afterHost = sepIdx >= 0 ? cleanNoQuery.slice(sepIdx + 3) : cleanNoQuery;
+    const slashIdx = afterHost.indexOf("/");
+    const rawPath = slashIdx >= 0 ? afterHost.slice(slashIdx) : "/";
+    const segments = rawPath
+      .split("/")
+      .filter(Boolean)
+      .slice(-3)
+      .map((seg) => seg.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64))
+      .filter(Boolean);
+    return `${segments.length > 0 ? `/${segments.join("/")}` : "/"}${lineColMatch?.[1] ?? ""}`;
+  });
+  s = s.replace(CLIENT_ERROR_URL_RE, "<url>");
+  s = s.replace(CLIENT_ERROR_PROTO_REL_URL_RE, "$1<url>");
+  s = s.replace(CLIENT_ERROR_EMAIL_RE, "<email>");
+  s = s.replace(CLIENT_ERROR_WIN_PATH_RE, (p) =>
+    redactClientPath(p, CLIENT_ERROR_KEEP_WIN_ROOTS.test(p) && !CLIENT_ERROR_WIN_USERS.test(p)),
+  );
+  s = redactPosixPathsLinear(s, true);
+  s = s.replace(/\s+/g, " ").trim();
+  s = scrubUserFilenamesLinear(s);
+  s = s.replace(CLIENT_ERROR_IPV4_RE, "<ip>");
+  s = s.replace(CLIENT_ERROR_IPV6_RE, "<ip>");
+  s = neutralizeHtmlAndMarkdownFences(s);
+  s = s.replace(/\s+/g, " ").trim();
+  return s.length > 220 ? `${s.slice(0, 219)}…` : s;
+};
+
+const optSanitizedString = (value: unknown, maxLen: number): string | null => {
+  if (typeof value !== "string") return null;
+  const cleaned = sanitizeClientText(value, maxLen);
+  return cleaned.length > 0 ? cleaned : null;
+};
+
+const optSanitizedInlineCode = (value: unknown, maxLen: number): string | null => {
+  const cleaned = optSanitizedString(value, maxLen);
+  if (!cleaned) return null;
+  const safe = cleaned.replaceAll("`", "'").replaceAll("|", "/").trim();
+  return safe.length > 0 ? safe : null;
+};
+
+const optBool = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
+
+const sanitizePagePath = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const stripped =
+    stripControlChars(value.slice(0, CLIENT_ERROR_RAW_FRAME_CAP)).trim().split(/[?#]/)[0] ?? "";
+  if (!stripped.startsWith("/") || stripped.includes("\\")) return null;
+  if (CLIENT_ERROR_PAGE_FORBIDDEN_ROOTS.test(stripped)) return null;
+  const rawSegments = stripped.split("/").filter(Boolean);
+  if (rawSegments.length === 0) return "/";
+  const safeSegments: string[] = [];
+  for (const rawSeg of rawSegments.slice(0, 4)) {
+    const cleaned = rawSeg.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 40);
+    if (!cleaned || cleaned === "." || cleaned === "..") continue;
+    const dotIdx = cleaned.lastIndexOf(".");
+    const ext = dotIdx > 0 ? cleaned.slice(dotIdx + 1).toLowerCase() : "";
+    if (ext && CLIENT_ERROR_USER_FILE_EXTS.has(ext)) {
+      safeSegments.push("<file>");
+    } else if (
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleaned) ||
+      /^[0-9a-f]{16,}$/i.test(cleaned) ||
+      /^\d{6,}$/.test(cleaned)
+    ) {
+      safeSegments.push(":id");
+    } else {
+      safeSegments.push(cleaned);
+    }
+  }
+  const joined = safeSegments.length > 0 ? `/${safeSegments.join("/")}` : "/";
+  const safe = neutralizeHtmlAndMarkdownFences(joined);
+  return safe.length > 160 ? safe.slice(0, 160) : safe;
+};
+
+export const sanitizeClientErrorPayload = (
+  raw: unknown,
+): { ok: true; payload: SanitizedClientErrorPayload } | { ok: false; error: string } => {
+  if (!isRecord(raw)) return { ok: false, error: "payload must be an object" };
+  let serializedSize = 0;
+  try {
+    serializedSize = new TextEncoder().encode(JSON.stringify(raw)).byteLength;
+  } catch {
+    return { ok: false, error: "payload is not serializable" };
+  }
+  if (serializedSize > CLIENT_ERROR_MAX_RAW_PAYLOAD_BYTES) {
+    return { ok: false, error: "payload exceeds maximum size" };
+  }
+  if (raw.v !== 1) return { ok: false, error: "payload.v must be 1" };
+  if (typeof raw.kind !== "string" || !CLIENT_ERROR_KIND_SET.has(raw.kind)) {
+    return { ok: false, error: "payload.kind is not allowed" };
+  }
+  const kind = raw.kind as ClientErrorKind;
+  if (typeof raw.message !== "string") {
+    return { ok: false, error: "payload.message must be a string" };
+  }
+  const message = sanitizeClientText(raw.message, 500);
+  if (!message) return { ok: false, error: "payload.message must be non-empty" };
+  const where = optSanitizedInlineCode(raw.where, 160);
+  const stage = optSanitizedInlineCode(raw.stage, 40);
+  const stack: string[] = [];
+  if (Array.isArray(raw.stack)) {
+    for (const item of raw.stack) {
+      if (stack.length >= 12) break;
+      if (typeof item !== "string") continue;
+      const cleaned = sanitizeClientStackFrame(item);
+      if (cleaned) stack.push(cleaned);
+    }
+  }
+  let engineStop: ClientErrorEngineStop | null = null;
+  if (isRecord(raw.engineStop)) {
+    const stopLine = optSanitizedInlineCode(raw.engineStop.stopLine, 260);
+    const lastEngine = optSanitizedInlineCode(raw.engineStop.lastEngine, 260);
+    const abortKind = optSanitizedInlineCode(raw.engineStop.abortKind, 80);
+    if (stopLine || lastEngine || abortKind) {
+      const memRaw = raw.engineStop.memoryBytes;
+      const memoryBytes =
+        typeof memRaw === "number" && Number.isFinite(memRaw) && memRaw >= 0
+          ? Math.floor(memRaw)
+          : null;
+      engineStop = {
+        lastEngine,
+        stopLine: stopLine ?? "",
+        abortKind,
+        memoryBytes,
+      };
+    }
+  }
+  const plugin = optSanitizedInlineCode(raw.plugin, 120);
+  let bundle: ClientErrorBundle | null = null;
+  if (isRecord(raw.bundle)) {
+    const version = optSanitizedInlineCode(raw.bundle.version, 64);
+    const shaRaw = typeof raw.bundle.sha === "string" ? raw.bundle.sha.slice(0, 64).trim() : "";
+    const sha = /^[0-9a-f]{7,40}$/i.test(shaRaw) ? shaRaw.toLowerCase() : null;
+    if (version !== null || sha !== null) bundle = { version, sha };
+  }
+  let browser: ClientErrorBrowser | null = null;
+  if (isRecord(raw.browser)) {
+    const b: ClientErrorBrowser = {
+      name: optSanitizedInlineCode(raw.browser.name, 48),
+      version: optSanitizedInlineCode(raw.browser.version, 32),
+      os: optSanitizedInlineCode(raw.browser.os, 48),
+      arch: optSanitizedInlineCode(raw.browser.arch, 32),
+      mobile: optBool(raw.browser.mobile),
+    };
+    if (b.name || b.version || b.os || b.arch || b.mobile !== null) browser = b;
+  }
+  let capabilities: ClientErrorCapabilities | null = null;
+  if (isRecord(raw.capabilities)) {
+    const cap: ClientErrorCapabilities = {
+      crossOriginIsolated: optBool(raw.capabilities.crossOriginIsolated),
+      secureContext: optBool(raw.capabilities.secureContext),
+      sharedArrayBuffer: optBool(raw.capabilities.sharedArrayBuffer),
+      webgl2: optBool(raw.capabilities.webgl2),
+      offscreenWebgl2: optBool(raw.capabilities.offscreenWebgl2),
+      opfs: optBool(raw.capabilities.opfs),
+      jspi: optBool(raw.capabilities.jspi),
+      wasmStreaming: optBool(raw.capabilities.wasmStreaming),
+      wasmExceptions: optBool(raw.capabilities.wasmExceptions),
+      worker: optBool(raw.capabilities.worker),
+      offscreenCanvas: optBool(raw.capabilities.offscreenCanvas),
+    };
+    if (Object.values(cap).some((v) => v !== null)) capabilities = cap;
+  }
+  const pagePath = sanitizePagePath(raw.pagePath);
+  const pageMs =
+    typeof raw.pageMs === "number" &&
+    Number.isFinite(raw.pageMs) &&
+    raw.pageMs >= 0 &&
+    raw.pageMs <= 86_400_000
+      ? Math.floor(raw.pageMs)
+      : null;
+
+  return {
+    ok: true,
+    payload: {
+      v: 1,
+      kind,
+      message,
+      where,
+      stage,
+      stack,
+      engineStop,
+      plugin,
+      bundle,
+      browser,
+      capabilities,
+      pagePath,
+      pageMs,
+    },
+  };
+};
+
+const clientErrorCategory = (kind: ClientErrorKind): string => {
+  if (kind === "engine-trap" || kind === "engine-error") return "engine";
+  if (kind === "load-failed") return "asset";
+  if (kind === "boot-exception" || kind === "no-first-idle" || kind === "left-before-first-idle") {
+    return "boot";
+  }
+  if (kind === "feature-missing" || kind === "no-shared-memory") return "capability";
+  return "page";
+};
+
+const normalizeFingerprintText = (text: string, stripLineCol = false): string => {
+  let out = text
+    .replace(CLIENT_ERROR_ISO_TS_RE, "<ts>")
+    .replace(CLIENT_ERROR_UUID_RE, "<uuid>")
+    .replace(CLIENT_ERROR_HEX_ADDR_RE, "0x<hex>")
+    .replace(CLIENT_ERROR_QUERY_HASH_RE, "")
+    .replace(CLIENT_ERROR_VITE_HASH_RE, "$1.$2")
+    .replace(CLIENT_ERROR_DOT_HASH_RE, "$1.$2");
+  if (stripLineCol) {
+    out = out.replace(CLIENT_ERROR_LINE_COL_RE, "");
+  }
+  return out.replace(CLIENT_ERROR_BIG_NUM_RE, "<n>").replace(/\s+/g, " ").trim().toLowerCase();
+};
+
+const normalizeFingerprintFrame = (frame: string): string => {
+  const withoutExtPrefix = frame.replace(
+    /\b(chrome-extension|moz-extension|safari-extension|safari-web-extension|ms-browser-extension):[/]{2}<ext>[/]/gi,
+    "$1:",
+  );
+  const collapsedPath = withoutExtPrefix.replace(
+    /(?:\/[A-Za-z0-9._-]+)+\/([A-Za-z0-9._-]+)/g,
+    "$1",
+  );
+  return normalizeFingerprintText(collapsedPath, true);
+};
+
+export const computeClientErrorFingerprint = async (
+  payload: SanitizedClientErrorPayload,
+): Promise<string> => {
+  const canonical = {
+    v: 1,
+    kind: payload.kind,
+    category: clientErrorCategory(payload.kind),
+    normalizedMessage: normalizeFingerprintText(payload.message),
+    topFrames: payload.stack.slice(0, 3).map(normalizeFingerprintFrame),
+    engineStopKey: payload.engineStop
+      ? normalizeFingerprintText(
+          `${payload.engineStop.abortKind ?? ""}|${payload.engineStop.stopLine}|${payload.engineStop.lastEngine ?? ""}`,
+        )
+      : null,
+    plugin: payload.plugin ? normalizeFingerprintText(payload.plugin) : null,
+  };
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(JSON.stringify(canonical)),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 24);
+};
+
+export const extractClientErrorFingerprint = (body: string): string | null => {
+  const match = CLIENT_ERROR_FP_RE.exec(body.slice(0, 256));
+  return match?.[1]?.toLowerCase() ?? null;
+};
+
+const normalizeSeenBuildList = (
+  versions: readonly string[] | undefined,
+  latestBuild: string | null,
+): string[] => {
+  const out: string[] = [];
+  for (const raw of versions ?? []) {
+    const clean = raw.trim();
+    if (!clean || clean === "unknown") continue;
+    const idx = out.indexOf(clean);
+    if (idx >= 0) out.splice(idx, 1);
+    out.push(clean);
+  }
+  if (latestBuild) {
+    const cleanLatest = latestBuild.trim();
+    if (cleanLatest && cleanLatest !== "unknown") {
+      const idx = out.indexOf(cleanLatest);
+      if (idx >= 0) out.splice(idx, 1);
+      out.push(cleanLatest);
+    }
+  }
+  return out.slice(-CLIENT_ERROR_MAX_SEEN_VERSIONS);
+};
+
+const renderClientErrorStatsBlock = (stats: {
+  fingerprint: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  latestBuild: string | null;
+  seenBuilds?: readonly string[];
+}): string => {
+  const seenList = normalizeSeenBuildList(stats.seenBuilds, stats.latestBuild);
+  return [
+    BRIDGE_CONFIG.clientErrorStatsStart,
+    "| Field | Value |",
+    "|---|---|",
+    `| Fingerprint | \`${stats.fingerprint}\` |`,
+    `| Occurrences | ${stats.count} |`,
+    `| First seen | \`${stats.firstSeen}\` |`,
+    `| Last seen | \`${stats.lastSeen}\` |`,
+    `| Latest build | \`${stats.latestBuild ?? "unknown"}\` |`,
+    `| Seen builds | \`${seenList.length > 0 ? seenList.join(", ") : "unknown"}\` |`,
+    BRIDGE_CONFIG.clientErrorStatsEnd,
+  ].join("\n");
+};
+
+export const updateClientErrorStatsBlock = (
+  body: string,
+  stats: {
+    fingerprint: string;
+    count: number;
+    firstSeen: string;
+    lastSeen: string;
+    latestBuild: string | null;
+    seenBuilds?: readonly string[];
+  },
+): string => {
+  const rendered = renderClientErrorStatsBlock(stats);
+  const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
+  const endIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const afterEnd = endIdx + BRIDGE_CONFIG.clientErrorStatsEnd.length;
+    return `${body.slice(0, startIdx)}${rendered}${body.slice(afterEnd)}`;
+  }
+  const base = body.trimEnd();
+  return base ? `${base}\n\n${rendered}` : rendered;
+};
+
+const parseStatsFromIssueBody = (
+  body: string,
+  fallbackIso: string,
+): {
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  lastBuildVersion: string | null;
+  seenBuildVersions: string[];
+} => {
+  const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
+  const endIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd);
+  const statsRegion =
+    startIdx >= 0 && endIdx > startIdx
+      ? body.slice(startIdx + BRIDGE_CONFIG.clientErrorStatsStart.length, endIdx)
+      : "";
+  const countMatch = /\|\s*Occurrences\s*\|\s*(\d+)\s*\|/.exec(statsRegion);
+  const firstMatch = /\|\s*First seen\s*\|\s*`([^`]+)`\s*\|/.exec(statsRegion);
+  const lastMatch = /\|\s*Last seen\s*\|\s*`([^`]+)`\s*\|/.exec(statsRegion);
+  const buildMatch = /\|\s*Latest build\s*\|\s*`([^`]+)`\s*\|/.exec(statsRegion);
+  const seenMatch = /\|\s*Seen builds\s*\|\s*`([^`]+)`\s*\|/.exec(statsRegion);
+  const parsedCount = countMatch?.[1] ? Number(countMatch[1]) : 1;
+  const rawBuild = buildMatch?.[1]?.trim() ?? "";
+  const lastBuildVersion = rawBuild && rawBuild !== "unknown" ? rawBuild : null;
+  const rawSeenTokens = seenMatch?.[1]
+    ? seenMatch[1]
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => Boolean(s) && s !== "unknown")
+    : [];
+  const seenBuildVersions = normalizeSeenBuildList(rawSeenTokens, lastBuildVersion);
+  return {
+    count: Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 1,
+    firstSeen: firstMatch?.[1]?.trim() || fallbackIso,
+    lastSeen: lastMatch?.[1]?.trim() || fallbackIso,
+    lastBuildVersion,
+    seenBuildVersions,
+  };
+};
+
+const isTrustedVerdictCommentAuthor = (comment: RestIssueComment): boolean => {
+  const login = comment.user?.login;
+  const type = comment.user?.type;
+  if (typeof login !== "string") return false;
+  if (type === "Bot") return login === BRIDGE_CONFIG.workerBotLogin;
+  return (
+    type === "User" && (BRIDGE_CONFIG.trustedOperatorLogins as readonly string[]).includes(login)
+  );
+};
+
+export const parseClientErrorVerdict = (
+  comments: readonly RestIssueComment[],
+): { verdict: ClientErrorVerdictKind; targetIssue: number | null } => {
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const comment = comments[i];
+    if (!comment || !isTrustedVerdictCommentAuthor(comment)) continue;
+    const body = typeof comment.body === "string" ? comment.body : "";
+    const willFix = CLIENT_ERROR_VERDICT_WILL_FIX_RE.exec(body);
+    if (willFix?.[1]) {
+      return { verdict: "will_fix_at_other_issues", targetIssue: Number(willFix[1]) };
+    }
+    if (CLIENT_ERROR_VERDICT_NOT_PLANNED_RE.test(body)) {
+      return { verdict: "not_planned", targetIssue: null };
+    }
+    const ready = CLIENT_ERROR_VERDICT_READY_RE.exec(body);
+    if (ready) {
+      return {
+        verdict: "ready_for_fix",
+        targetIssue: ready[1] ? Number(ready[1]) : null,
+      };
+    }
+  }
+  return { verdict: null, targetIssue: null };
+};
+
+const isBridgeAuthorComment = (comment: RestIssueComment): boolean =>
+  comment.user?.type === "Bot" && comment.user?.login === BRIDGE_CONFIG.botLogin;
+
+const findBridgeDuplicateTarget = (comments: readonly RestIssueComment[]): number | null => {
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const comment = comments[i];
+    if (!comment || !isBridgeAuthorComment(comment)) continue;
+    const body = typeof comment.body === "string" ? comment.body : "";
+    const markerMatch = CLIENT_ERROR_BRIDGE_DUPLICATE_MARKER_RE.exec(body);
+    if (markerMatch?.[1]) return Number(markerMatch[1]);
+    const textMatch = CLIENT_ERROR_BRIDGE_DUPLICATE_TEXT_RE.exec(body);
+    if (textMatch?.[1]) return Number(textMatch[1]);
+  }
+  return null;
+};
+
+const formatBridgeDuplicateComment = (winnerNum: number): string =>
+  `${BRIDGE_CONFIG.clientErrorDuplicatePrefix}target=#${winnerNum} -->\nDuplicate of #${winnerNum} (reconciled concurrent creation).`;
+
+const clientErrorKvKey = (fingerprint: string): string =>
+  `${BRIDGE_CONFIG.clientErrorKvPrefix}${fingerprint}`;
+
+type ClientErrorKvReadResult =
+  | { ok: true; state: ClientErrorKvState | null }
+  | { ok: false; error: string };
+
+const readClientErrorKvState = async (
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  fingerprint: string,
+): Promise<ClientErrorKvReadResult> => {
+  if (!env.BRIDGE_STATE_KV) return { ok: false, error: "kv-binding-missing" };
+  let raw: string | null;
+  try {
+    raw = await env.BRIDGE_STATE_KV.get(clientErrorKvKey(fingerprint));
+  } catch (err) {
+    const msg = errorMessage(err);
+    console.warn(
+      JSON.stringify({
+        kind: "client-error-kv-read-failed",
+        fingerprint,
+        error: msg,
+      }),
+    );
+    return { ok: false, error: msg };
+  }
+  if (!raw) return { ok: true, state: null };
+  try {
+    const parsed = JSON.parse(raw) as Partial<ClientErrorKvState>;
+    if (
+      parsed.fingerprint !== fingerprint ||
+      typeof parsed.issueNumber !== "number" ||
+      !Number.isInteger(parsed.issueNumber) ||
+      parsed.issueNumber <= 0 ||
+      (parsed.issueState !== "open" && parsed.issueState !== "closed")
+    ) {
+      return { ok: true, state: null };
+    }
+    const seen = Array.isArray(parsed.seenBuildVersions)
+      ? parsed.seenBuildVersions.filter((v): v is string => typeof v === "string" && v.length > 0)
+      : [];
+    return {
+      ok: true,
+      state: {
+        fingerprint,
+        issueNumber: parsed.issueNumber,
+        issueState: parsed.issueState,
+        stateReason:
+          parsed.stateReason === "completed" || parsed.stateReason === "not_planned"
+            ? parsed.stateReason
+            : null,
+        count: typeof parsed.count === "number" && parsed.count > 0 ? parsed.count : 1,
+        firstSeen:
+          typeof parsed.firstSeen === "string" ? parsed.firstSeen : new Date().toISOString(),
+        lastSeen: typeof parsed.lastSeen === "string" ? parsed.lastSeen : new Date().toISOString(),
+        lastGitHubSyncAt:
+          typeof parsed.lastGitHubSyncAt === "string" ? parsed.lastGitHubSyncAt : null,
+        lastBuildVersion:
+          typeof parsed.lastBuildVersion === "string" ? parsed.lastBuildVersion : null,
+        seenBuildVersions: seen.slice(-CLIENT_ERROR_MAX_SEEN_VERSIONS),
+        verdict:
+          parsed.verdict === "not_planned" ||
+          parsed.verdict === "will_fix_at_other_issues" ||
+          parsed.verdict === "ready_for_fix"
+            ? parsed.verdict
+            : null,
+        targetIssue:
+          typeof parsed.targetIssue === "number" &&
+          Number.isInteger(parsed.targetIssue) &&
+          parsed.targetIssue > 0
+            ? parsed.targetIssue
+            : null,
+        suppressedUntil: typeof parsed.suppressedUntil === "string" ? parsed.suppressedUntil : null,
+        newBuildVersion: typeof parsed.newBuildVersion === "string" ? parsed.newBuildVersion : null,
+        newBuildHits:
+          typeof parsed.newBuildHits === "number" && parsed.newBuildHits >= 0
+            ? parsed.newBuildHits
+            : 0,
+      },
+    };
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        kind: "client-error-kv-corrupt-json",
+        fingerprint,
+        error: errorMessage(err),
+      }),
+    );
+    return { ok: true, state: null };
+  }
+};
+
+const writeClientErrorKvState = async (
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  state: ClientErrorKvState,
+): Promise<boolean> => {
+  if (!env.BRIDGE_STATE_KV) return false;
+  try {
+    await env.BRIDGE_STATE_KV.put(clientErrorKvKey(state.fingerprint), JSON.stringify(state), {
+      expirationTtl: CLIENT_ERROR_KV_TTL_SECONDS,
+    });
+    return true;
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        kind: "client-error-kv-write-failed",
+        fingerprint: state.fingerprint,
+        error: errorMessage(err),
+      }),
+    );
+    return false;
+  }
+};
+
+const appendSeenBuildVersion = (existing: readonly string[], version: string | null): string[] => {
+  if (!version) return [...existing].slice(-CLIENT_ERROR_MAX_SEEN_VERSIONS);
+  const filtered = existing.filter((v) => v !== version);
+  filtered.push(version);
+  return filtered.slice(-CLIENT_ERROR_MAX_SEEN_VERSIONS);
+};
+
+const isUnseenBuildVersion = (
+  incoming: string | null,
+  state: Pick<ClientErrorKvState, "seenBuildVersions">,
+): boolean => {
+  if (!incoming || state.seenBuildVersions.length === 0) return false;
+  return !state.seenBuildVersions.includes(incoming);
+};
+
+const syncClosedClientErrorToKv = async (
+  token: string,
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  fingerprint: string,
+  issueNumber: number,
+  issueBody: string,
+  stateReasonRaw: string | null,
+  nowMs: number,
+  counter?: SubrequestCounter,
+): Promise<Record<string, unknown>> => {
+  try {
+    const existingRes = await readClientErrorKvState(env, fingerprint);
+    if (!existingRes.ok) {
+      return markTransientErrorResult({
+        fingerprint,
+        error: "kv-read-failed",
+        detail: existingRes.error,
+        retryable: true,
+      });
+    }
+    const existing = existingRes.state;
+    if (existing && existing.issueNumber !== issueNumber) {
+      return {
+        fingerprint,
+        skipped: true,
+        reason: "stale-issue-number",
+        trackedIssue: existing.issueNumber,
+      };
+    }
+    const liveIssue = await ghRest<RestIssueSummary>(
+      token,
+      "GET",
+      `/repos/${REPO_FULL}/issues/${issueNumber}`,
+      undefined,
+      counter,
+    );
+    if (liveIssue.state !== "closed") {
+      return {
+        fingerprint,
+        skipped: true,
+        reason: "issue-reopened",
+      };
+    }
+    const effectiveBody = typeof liveIssue.body === "string" ? liveIssue.body : issueBody;
+    const effectiveStateReason =
+      typeof liveIssue.state_reason === "string" ? liveIssue.state_reason : stateReasonRaw;
+    const commentsResp = await fetchAllIssueRestComments(token, issueNumber, counter);
+    if (commentsResp.truncated) {
+      console.warn(
+        JSON.stringify({
+          kind: "client-error-comments-truncated",
+          fingerprint,
+          issue: issueNumber,
+        }),
+      );
+    }
+    const parsedVerdict = parseClientErrorVerdict(commentsResp.items);
+    const duplicateOf =
+      parsedVerdict.verdict === null ? findBridgeDuplicateTarget(commentsResp.items) : null;
+    if (duplicateOf !== null) {
+      return {
+        fingerprint,
+        synced: false,
+        skipped: true,
+        reason: "duplicate-closure",
+        duplicateOf,
+      };
+    }
+    const stateReason =
+      effectiveStateReason === "completed" || effectiveStateReason === "not_planned"
+        ? effectiveStateReason
+        : null;
+    const verdict: ClientErrorVerdictKind =
+      parsedVerdict.verdict ??
+      (commentsResp.truncated
+        ? (existing?.verdict ?? null)
+        : stateReason === "completed"
+          ? "ready_for_fix"
+          : stateReason === "not_planned"
+            ? "not_planned"
+            : (existing?.verdict ?? null));
+    const targetIssue = parsedVerdict.targetIssue ?? existing?.targetIssue ?? null;
+    const nowIso = new Date(nowMs).toISOString();
+    const bodyStats = parseStatsFromIssueBody(effectiveBody, nowIso);
+    const lastBuildVersion = existing?.lastBuildVersion ?? bodyStats.lastBuildVersion;
+    const seenBuildVersions = normalizeSeenBuildList(
+      [...bodyStats.seenBuildVersions, ...(existing?.seenBuildVersions ?? [])],
+      lastBuildVersion,
+    );
+    const tracksLinkedTarget =
+      (verdict === "will_fix_at_other_issues" || verdict === "ready_for_fix") &&
+      targetIssue !== null;
+    const next: ClientErrorKvState = {
+      fingerprint,
+      issueNumber,
+      issueState: "closed",
+      stateReason,
+      count: Math.max(existing?.count ?? 0, bodyStats.count),
+      firstSeen: existing?.firstSeen ?? bodyStats.firstSeen,
+      lastSeen: existing?.lastSeen ?? bodyStats.lastSeen,
+      lastGitHubSyncAt: tracksLinkedTarget ? null : nowIso,
+      lastBuildVersion,
+      seenBuildVersions,
+      verdict,
+      targetIssue,
+      suppressedUntil:
+        verdict === "not_planned"
+          ? new Date(nowMs + CLIENT_ERROR_NOT_PLANNED_SUPPRESS_MS).toISOString()
+          : null,
+      newBuildVersion: null,
+      newBuildHits: 0,
+    };
+    const latestKvRes = await readClientErrorKvState(env, fingerprint);
+    if (!latestKvRes.ok) {
+      return markTransientErrorResult({
+        fingerprint,
+        error: "kv-read-failed",
+        detail: latestKvRes.error,
+        retryable: true,
+      });
+    }
+    const latestKv = latestKvRes.state;
+    if (latestKv && latestKv.issueNumber !== issueNumber) {
+      return {
+        fingerprint,
+        skipped: true,
+        reason: "stale-issue-number",
+        trackedIssue: latestKv.issueNumber,
+      };
+    }
+    const wrote = await writeClientErrorKvState(env, next);
+    if (!wrote) {
+      return markTransientErrorResult({
+        fingerprint,
+        error: "client-error-kv-write-failed",
+        retryable: true,
+      });
+    }
+    return {
+      fingerprint,
+      verdict: next.verdict,
+      ...(next.targetIssue ? { targetIssue: next.targetIssue } : {}),
+    };
+  } catch (err) {
+    if (isMissingIssueHttpError(err)) {
+      return { fingerprint, skipped: true, reason: "issue-deleted" };
+    }
+    const reason = errorMessage(err);
+    const transient = isTransientGitHubError(err);
+    console.warn(
+      JSON.stringify({
+        kind: "client-error-close-kv-sync-failed",
+        fingerprint,
+        issue: issueNumber,
+        error: reason,
+      }),
+    );
+    const out: Record<string, unknown> = {
+      fingerprint,
+      error: reason,
+      ...(transient ? { retryable: true } : {}),
+    };
+    return transient ? markTransientErrorResult(out) : out;
+  }
+};
+
+type RestIssueSearchResponse = {
+  total_count?: number;
+  incomplete_results?: boolean;
+  items?: RestIssueSummary[];
+};
+
+type ClientErrorSearchResult =
+  | { ok: true; items: RestIssueSummary[] }
+  | { ok: false; reason: string };
+
+const searchClientErrorIssuesByFingerprint = async (
+  token: string,
+  fingerprint: string,
+  stateFilter: "all" | "open" = "all",
+): Promise<ClientErrorSearchResult> => {
+  const stateTerm = stateFilter === "open" ? " is:open" : "";
+  const q = `repo:${REPO_FULL} is:issue${stateTerm} author:app/${CLIENT_ERROR_BOT_SLUG} "fingerprint=${fingerprint}"`;
+  const path = `/search/issues?q=${encodeURIComponent(q)}&sort=created&order=asc&per_page=100`;
+  let resp: RestIssueSearchResponse;
+  try {
+    resp = await ghRest<RestIssueSearchResponse>(token, "GET", path);
+  } catch (err) {
+    return { ok: false, reason: errorMessage(err) };
+  }
+  const rawItems = Array.isArray(resp?.items) ? resp.items : null;
+  const totalCount = typeof resp?.total_count === "number" ? resp.total_count : null;
+  if (
+    !rawItems ||
+    resp.incomplete_results === true ||
+    totalCount === null ||
+    totalCount > rawItems.length
+  ) {
+    return { ok: false, reason: "search-results-incomplete-or-truncated" };
+  }
+  const marker = `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fingerprint} -->`;
+  const items = rawItems.filter(
+    (item) =>
+      !item.pull_request &&
+      typeof item.number === "number" &&
+      item.user?.login === BRIDGE_CONFIG.botLogin &&
+      typeof item.body === "string" &&
+      item.body.slice(0, 256).includes(marker),
+  );
+  return { ok: true, items };
+};
+
+type HydrateClientErrorResult =
+  | { ok: true; state: ClientErrorKvState | null }
+  | { ok: false; reason: string };
+
+const hydrateClientErrorStateFromRest = async (
+  token: string,
+  fingerprint: string,
+  nowMs: number,
+): Promise<HydrateClientErrorResult> => {
+  const search = await searchClientErrorIssuesByFingerprint(token, fingerprint, "all");
+  if (!search.ok) return { ok: false, reason: search.reason };
+  const matching = search.items;
+  const byNumberAsc = (a: RestIssueSummary, b: RestIssueSummary): number =>
+    (a.number ?? 0) - (b.number ?? 0);
+  const byNumberDesc = (a: RestIssueSummary, b: RestIssueSummary): number =>
+    (b.number ?? 0) - (a.number ?? 0);
+  const openMatched = matching.filter((item) => item.state === "open").sort(byNumberAsc)[0];
+  let matched: RestIssueSummary | undefined = openMatched;
+  let verdict: ClientErrorVerdictKind = null;
+  let targetIssue: number | null = null;
+  let stateReason: "completed" | "not_planned" | null = null;
+  if (!matched) {
+    const closedCandidates = matching.filter((item) => item.state !== "open").sort(byNumberDesc);
+    for (const candidate of closedCandidates) {
+      if (typeof candidate.number !== "number") continue;
+      const commentsResp = await fetchAllIssueRestComments(token, candidate.number);
+      if (commentsResp.truncated) {
+        console.warn(
+          JSON.stringify({
+            kind: "client-error-comments-truncated",
+            fingerprint,
+            issue: candidate.number,
+          }),
+        );
+      }
+      const parsed = parseClientErrorVerdict(commentsResp.items);
+      if (parsed.verdict === null && findBridgeDuplicateTarget(commentsResp.items) !== null) {
+        continue;
+      }
+      matched = candidate;
+      stateReason =
+        candidate.state_reason === "completed" || candidate.state_reason === "not_planned"
+          ? candidate.state_reason
+          : null;
+      verdict =
+        parsed.verdict ??
+        (commentsResp.truncated
+          ? null
+          : stateReason === "completed"
+            ? "ready_for_fix"
+            : stateReason === "not_planned"
+              ? "not_planned"
+              : null);
+      targetIssue = parsed.targetIssue;
+      break;
+    }
+  }
+  if (!matched || typeof matched.number !== "number") return { ok: true, state: null };
+  const nowIso = new Date(nowMs).toISOString();
+  const body = typeof matched.body === "string" ? matched.body : "";
+  const stats = parseStatsFromIssueBody(body, matched.created_at ?? nowIso);
+  const isOpen = matched.state === "open";
+  const closedAtMs =
+    typeof matched.closed_at === "string" && !Number.isNaN(Date.parse(matched.closed_at))
+      ? Date.parse(matched.closed_at)
+      : nowMs;
+  const tracksLinkedTarget =
+    !isOpen &&
+    (verdict === "will_fix_at_other_issues" || verdict === "ready_for_fix") &&
+    targetIssue !== null;
+  return {
+    ok: true,
+    state: {
+      fingerprint,
+      issueNumber: matched.number,
+      issueState: isOpen ? "open" : "closed",
+      stateReason,
+      count: stats.count,
+      firstSeen: stats.firstSeen,
+      lastSeen: stats.lastSeen,
+      lastGitHubSyncAt: tracksLinkedTarget ? null : (matched.updated_at ?? nowIso),
+      lastBuildVersion: stats.lastBuildVersion,
+      seenBuildVersions: stats.seenBuildVersions,
+      verdict,
+      targetIssue,
+      suppressedUntil:
+        !isOpen && verdict === "not_planned"
+          ? new Date(closedAtMs + CLIENT_ERROR_NOT_PLANNED_SUPPRESS_MS).toISOString()
+          : null,
+      newBuildVersion: null,
+      newBuildHits: 0,
+    },
+  };
+};
+
+const formatClientErrorIssueTitle = (payload: SanitizedClientErrorPayload): string => {
+  const pluginPart = payload.plugin ? ` (${payload.plugin})` : "";
+  const base = `[client-error] ${payload.kind}${pluginPart}: ${payload.message}`;
+  return base.length > 140 ? `${base.slice(0, 139)}…` : base;
+};
+
+const buildClientErrorIssueBody = (
+  payload: SanitizedClientErrorPayload,
+  fingerprint: string,
+  nowIso: string,
+  regressionRef?: { priorIssue: number; priorTargetIssue?: number | null },
+): string => {
+  const lines: string[] = [
+    `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fingerprint} -->`,
+    BRIDGE_CONFIG.clientErrorTriageMarker,
+    "",
+    "## Client Error Summary",
+    `- Kind: \`${payload.kind}\` (category: \`${clientErrorCategory(payload.kind)}\`)`,
+    `- Message: ${escapeMarkdownPlainText(payload.message)}`,
+  ];
+  if (payload.where) lines.push(`- Where: \`${payload.where}\``);
+  if (payload.stage) lines.push(`- Stage: \`${payload.stage}\``);
+  if (payload.plugin) lines.push(`- Plugin: \`${payload.plugin}\``);
+  if (payload.pagePath) lines.push(`- Page path: \`${payload.pagePath}\``);
+  if (payload.pageMs !== null) lines.push(`- Page elapsed: \`${payload.pageMs}ms\``);
+  if (payload.bundle) {
+    lines.push(
+      `- Bundle: version=\`${payload.bundle.version ?? "unknown"}\` sha=\`${payload.bundle.sha ?? "unknown"}\``,
+    );
+  }
+  if (payload.browser) {
+    lines.push(
+      `- Browser: ${escapeMarkdownPlainText(
+        `${payload.browser.name ?? "unknown"} ${payload.browser.version ?? ""} (${payload.browser.os ?? "unknown"} ${payload.browser.arch ?? ""})`.trim(),
+      )}`,
+    );
+  }
+  if (regressionRef) {
+    const targetNote = regressionRef.priorTargetIssue
+      ? ` (previously tracked in #${regressionRef.priorTargetIssue})`
+      : "";
+    lines.push(`- Regression of: #${regressionRef.priorIssue}${targetNote}`);
+  }
+  if (payload.engineStop) {
+    lines.push("", "### Engine Stop", `- stopLine: \`${payload.engineStop.stopLine}\``);
+    if (payload.engineStop.abortKind) {
+      lines.push(`- abortKind: \`${payload.engineStop.abortKind}\``);
+    }
+    if (payload.engineStop.lastEngine) {
+      lines.push(`- lastEngine: \`${payload.engineStop.lastEngine}\``);
+    }
+    if (payload.engineStop.memoryBytes !== null) {
+      lines.push(`- memoryBytes: \`${payload.engineStop.memoryBytes}\``);
+    }
+  }
+  if (payload.stack.length > 0) {
+    lines.push("", "### Stack Trace", "```text", ...payload.stack, "```");
+  }
+  lines.push(
+    "",
+    "## Occurrence Stats",
+    renderClientErrorStatsBlock({
+      fingerprint,
+      count: 1,
+      firstSeen: nowIso,
+      lastSeen: nowIso,
+      latestBuild: payload.bundle?.version ?? null,
+      seenBuilds: payload.bundle?.version ? [payload.bundle.version] : [],
+    }),
+    "",
+    "## Sanitized Error Payload",
+    "```json",
+    neutralizeHtmlAndMarkdownFences(JSON.stringify(payload, null, 2))
+      .replaceAll("<", "\\u003c")
+      .replaceAll(">", "\\u003e"),
+    "```",
+  );
+  return lines.join("\n");
+};
+
+const checkAndIncrementNewIssueBurstCap = async (
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  nowMs: number,
+): Promise<{ allowed: true } | { allowed: false; reason: "burst-cap" | "kv-unavailable" }> => {
+  if (!env.BRIDGE_STATE_KV) {
+    console.warn(JSON.stringify({ kind: "client-error-window-kv-unbound" }));
+    return { allowed: false, reason: "kv-unavailable" };
+  }
+  const bucket = Math.floor(nowMs / CLIENT_ERROR_WINDOW_MS);
+  const key = `${BRIDGE_CONFIG.clientErrorWindowPrefix}${bucket}`;
+  try {
+    const raw = await env.BRIDGE_STATE_KV.get(key);
+    const current = raw ? Number.parseInt(raw, 10) : 0;
+    const safeCurrent = Number.isFinite(current) && current >= 0 ? current : 0;
+    if (safeCurrent >= CLIENT_ERROR_MAX_NEW_PER_WINDOW) {
+      return { allowed: false, reason: "burst-cap" };
+    }
+    await env.BRIDGE_STATE_KV.put(key, String(safeCurrent + 1), {
+      expirationTtl: CLIENT_ERROR_WINDOW_TTL_SECONDS,
+    });
+    return { allowed: true };
+  } catch (err) {
+    console.warn(
+      JSON.stringify({ kind: "client-error-window-kv-failed", error: errorMessage(err) }),
+    );
+    return { allowed: false, reason: "kv-unavailable" };
+  }
+};
+
+const writeClientErrorKvStateWithRetry = async (
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  state: ClientErrorKvState,
+): Promise<boolean> => {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) await sleepMs(100 * (attempt - 1));
+    if (await writeClientErrorKvState(env, state)) return true;
+  }
+  return false;
+};
+
+const createClientErrorIssue = async (
+  token: string,
+  env: Pick<Bindings, "BRIDGE_STATE_KV">,
+  payload: SanitizedClientErrorPayload,
+  fingerprint: string,
+  nowMs: number,
+  regressionRef?: { priorIssue: number; priorTargetIssue?: number | null },
+): Promise<ClientErrorBridgeResult> => {
+  const nowIso = new Date(nowMs).toISOString();
+  const version = payload.bundle?.version ?? null;
+  if (regressionRef) {
+    const existingRes = await hydrateClientErrorStateFromRest(token, fingerprint, nowMs);
+    if (!existingRes.ok) {
+      return {
+        ok: false,
+        action: "dedup-search-failed",
+        retryable: true,
+        fingerprint,
+        reason: existingRes.reason,
+      };
+    }
+    const existingLive = existingRes.state;
+    if (existingLive && existingLive.issueState === "open") {
+      let liveExisting: RestIssueSummary | null = null;
+      try {
+        liveExisting = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${existingLive.issueNumber}`,
+        );
+      } catch (err) {
+        if (!isMissingIssueHttpError(err)) throw err;
+      }
+      if (liveExisting && liveExisting.state === "open") {
+        const adoptedCount = existingLive.count + 1;
+        const adoptedState: ClientErrorKvState = {
+          ...existingLive,
+          count: adoptedCount,
+          lastSeen: nowIso,
+          lastGitHubSyncAt: nowIso,
+          lastBuildVersion: version ?? existingLive.lastBuildVersion,
+          seenBuildVersions: appendSeenBuildVersion(existingLive.seenBuildVersions, version),
+        };
+        if (!(await writeClientErrorKvStateWithRetry(env, adoptedState))) {
+          return {
+            ok: false,
+            action: "kv-sync-failed",
+            retryable: true,
+            fingerprint,
+            issueNumber: existingLive.issueNumber,
+            reason: "kv-put-failed",
+          };
+        }
+        return {
+          ok: true,
+          action: "deduped-kv",
+          fingerprint,
+          issueNumber: existingLive.issueNumber,
+          count: adoptedCount,
+        };
+      }
+    }
+  }
+  const cap = await checkAndIncrementNewIssueBurstCap(env, nowMs);
+  if (!cap.allowed) {
+    return {
+      ok: false,
+      action: cap.reason === "kv-unavailable" ? "kv-unavailable" : "rate-limited",
+      retryable: true,
+      fingerprint,
+      reason: cap.reason,
+    };
+  }
+  const title = formatClientErrorIssueTitle(payload);
+  const body = buildClientErrorIssueBody(payload, fingerprint, nowIso, regressionRef);
+  const created = await ghRest<{ number: number }>(
+    token,
+    "POST",
+    `/repos/${REPO_FULL}/issues`,
+    { title, body },
+    undefined,
+    false,
+  );
+  const closedHigherDuplicates: number[] = [];
+  const postCreateSearch = await searchClientErrorIssuesByFingerprint(token, fingerprint, "open");
+  if (postCreateSearch.ok) {
+    const otherOpenCandidates = postCreateSearch.items
+      .filter(
+        (item) =>
+          item.state === "open" &&
+          typeof item.number === "number" &&
+          item.number !== created.number,
+      )
+      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+    const lowerCandidates = otherOpenCandidates.filter(
+      (item) => (item.number ?? 0) < created.number,
+    );
+    let lowerWinner: RestIssueSummary | undefined;
+    for (const candidate of lowerCandidates) {
+      if (typeof candidate.number !== "number") continue;
+      let liveCandidate: RestIssueSummary | null = null;
+      try {
+        liveCandidate = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${candidate.number}`,
+        );
+      } catch (err) {
+        if (!isMissingIssueHttpError(err)) throw err;
+      }
+      if (liveCandidate && liveCandidate.state === "open") {
+        lowerWinner = liveCandidate;
+        break;
+      }
+    }
+    if (lowerWinner && typeof lowerWinner.number === "number") {
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${REPO_FULL}/issues/${created.number}/comments`,
+        {
+          body: formatBridgeDuplicateComment(lowerWinner.number),
+        },
+        undefined,
+        false,
+      );
+      await ghRest(token, "PATCH", `/repos/${REPO_FULL}/issues/${created.number}`, {
+        state: "closed",
+        state_reason: "not_planned",
+      });
+      const winnerStats = parseStatsFromIssueBody(
+        typeof lowerWinner.body === "string" ? lowerWinner.body : "",
+        lowerWinner.created_at ?? nowIso,
+      );
+      const winnerCount = Math.max(winnerStats.count, 1) + 1;
+      const winnerState: ClientErrorKvState = {
+        fingerprint,
+        issueNumber: lowerWinner.number,
+        issueState: "open",
+        stateReason: null,
+        count: winnerCount,
+        firstSeen: winnerStats.firstSeen,
+        lastSeen: nowIso,
+        lastGitHubSyncAt: lowerWinner.updated_at ?? nowIso,
+        lastBuildVersion: version ?? winnerStats.lastBuildVersion,
+        seenBuildVersions: appendSeenBuildVersion(winnerStats.seenBuildVersions, version),
+        verdict: null,
+        targetIssue: null,
+        suppressedUntil: null,
+        newBuildVersion: null,
+        newBuildHits: 0,
+      };
+      if (!(await writeClientErrorKvStateWithRetry(env, winnerState))) {
+        return {
+          ok: false,
+          action: "kv-sync-failed",
+          retryable: true,
+          fingerprint,
+          issueNumber: lowerWinner.number,
+          closedDuplicate: created.number,
+          reason: "kv-put-failed",
+        };
+      }
+      return {
+        ok: true,
+        action: "deduped-race",
+        fingerprint,
+        issueNumber: lowerWinner.number,
+        closedDuplicate: created.number,
+        count: winnerCount,
+      };
+    }
+    const higherCandidates = otherOpenCandidates.filter(
+      (item) => (item.number ?? 0) > created.number,
+    );
+    for (const candidate of higherCandidates) {
+      if (typeof candidate.number !== "number") continue;
+      let liveCandidate: RestIssueSummary | null = null;
+      try {
+        liveCandidate = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${candidate.number}`,
+        );
+      } catch (err) {
+        if (!isMissingIssueHttpError(err)) throw err;
+      }
+      if (!liveCandidate || liveCandidate.state !== "open") continue;
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${REPO_FULL}/issues/${candidate.number}/comments`,
+        {
+          body: formatBridgeDuplicateComment(created.number),
+        },
+        undefined,
+        false,
+      );
+      await ghRest(token, "PATCH", `/repos/${REPO_FULL}/issues/${candidate.number}`, {
+        state: "closed",
+        state_reason: "not_planned",
+      });
+      closedHigherDuplicates.push(candidate.number);
+    }
+  } else {
+    console.warn(
+      JSON.stringify({
+        kind: "client-error-post-create-race-check-failed",
+        fingerprint,
+        issue: created.number,
+        reason: postCreateSearch.reason,
+      }),
+    );
+  }
+  const initialCount = 1 + closedHigherDuplicates.length;
+  const nextState: ClientErrorKvState = {
+    fingerprint,
+    issueNumber: created.number,
+    issueState: "open",
+    stateReason: null,
+    count: initialCount,
+    firstSeen: nowIso,
+    lastSeen: nowIso,
+    lastGitHubSyncAt: nowIso,
+    lastBuildVersion: version,
+    seenBuildVersions: version ? [version] : [],
+    verdict: null,
+    targetIssue: null,
+    suppressedUntil: null,
+    newBuildVersion: null,
+    newBuildHits: 0,
+  };
+  if (!(await writeClientErrorKvStateWithRetry(env, nextState))) {
+    return {
+      ok: false,
+      action: "kv-sync-failed",
+      retryable: true,
+      fingerprint,
+      issueNumber: created.number,
+      ...(closedHigherDuplicates.length > 0 ? { closedDuplicates: closedHigherDuplicates } : {}),
+      reason: "kv-put-failed",
+    };
+  }
+  return {
+    ok: true,
+    action: regressionRef ? "refiled-regression" : "created",
+    fingerprint,
+    issueNumber: created.number,
+    count: initialCount,
+    ...(closedHigherDuplicates.length > 0 ? { closedDuplicates: closedHigherDuplicates } : {}),
+    ...(regressionRef ? { priorIssue: regressionRef.priorIssue } : {}),
+    ...(regressionRef?.priorTargetIssue
+      ? { priorTargetIssue: regressionRef.priorTargetIssue }
+      : {}),
+  };
+};
+
+const upsertMergedTargetOccurrenceNote = async (
+  token: string,
+  targetIssue: number,
+  fromIssue: number,
+  fingerprint: string,
+  count: number,
+  nowIso: string,
+  latestBuild: string | null,
+): Promise<void> => {
+  const marker = `${BRIDGE_CONFIG.clientErrorMergedPrefix}fingerprint=${fingerprint} from=#${fromIssue} -->`;
+  const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${count}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
+  const commentsResp = await fetchAllIssueRestComments(token, targetIssue);
+  const existing = commentsResp.items.find(
+    (c) =>
+      c.user?.type === "Bot" &&
+      c.user?.login === BRIDGE_CONFIG.botLogin &&
+      typeof c.body === "string" &&
+      c.body.includes(marker) &&
+      typeof c.id === "number",
+  );
+  if (existing && typeof existing.id === "number") {
+    await ghRest(token, "PATCH", `/repos/${REPO_FULL}/issues/comments/${existing.id}`, {
+      body: noteBody,
+    });
+    return;
+  }
+  await ghRest(
+    token,
+    "POST",
+    `/repos/${REPO_FULL}/issues/${targetIssue}/comments`,
+    { body: noteBody },
+    undefined,
+    false,
+  );
+};
+
+export const handleClientErrorReport = async (
+  rawPayload: unknown,
+  env: Bindings,
+  options?: { nowMs?: number },
+): Promise<ClientErrorBridgeResult> => {
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let fingerprint: string | undefined;
+  try {
+    const validated = sanitizeClientErrorPayload(rawPayload);
+    if (!validated.ok) {
+      return { ok: false, action: "invalid-payload", error: validated.error };
+    }
+    const payload = validated.payload;
+    fingerprint = await computeClientErrorFingerprint(payload);
+    if (await isKillSwitchEnabled(env)) {
+      return {
+        ok: false,
+        action: "kill-switch",
+        retryable: true,
+        fingerprint,
+        reason: "kill-switch-enabled",
+      };
+    }
+
+    let cachedToken: string | null = null;
+    const getToken = async (): Promise<string> => {
+      if (cachedToken) return cachedToken;
+      cachedToken = await mintInstallationToken(env);
+      return cachedToken;
+    };
+
+    const kvRead = await readClientErrorKvState(env, fingerprint);
+    let state = kvRead.ok ? kvRead.state : null;
+    if (!state) {
+      const token = await getToken();
+      const hydrated = await hydrateClientErrorStateFromRest(token, fingerprint, nowMs);
+      if (!hydrated.ok) {
+        return {
+          ok: false,
+          action: "dedup-search-failed",
+          retryable: true,
+          fingerprint,
+          reason: hydrated.reason,
+        };
+      }
+      state = hydrated.state;
+    }
+    if (!state) {
+      const token = await getToken();
+      return await createClientErrorIssue(token, env, payload, fingerprint, nowMs);
+    }
+
+    const incomingVersion = payload.bundle?.version ?? null;
+    const lastSyncMs =
+      state.lastGitHubSyncAt && !Number.isNaN(Date.parse(state.lastGitHubSyncAt))
+        ? Date.parse(state.lastGitHubSyncAt)
+        : null;
+
+    if (state.issueState === "open") {
+      const nextCount = state.count + 1;
+      const isUnseenOnOpen = isUnseenBuildVersion(incomingVersion, state);
+      const statsCooldownElapsed =
+        lastSyncMs === null || nowMs - lastSyncMs >= CLIENT_ERROR_OPEN_STATS_SYNC_MS;
+      if (!isUnseenOnOpen && !statsCooldownElapsed) {
+        if (
+          !(await writeClientErrorKvState(env, {
+            ...state,
+            count: nextCount,
+            lastSeen: nowIso,
+          }))
+        ) {
+          return {
+            ok: false,
+            action: "kv-sync-failed",
+            retryable: true,
+            fingerprint,
+            issueNumber: state.issueNumber,
+            reason: "kv-put-failed",
+          };
+        }
+        return {
+          ok: true,
+          action: "deduped-kv",
+          fingerprint,
+          issueNumber: state.issueNumber,
+          count: nextCount,
+        };
+      }
+      const token = await getToken();
+      let liveIssue: RestIssueSummary | null = null;
+      try {
+        liveIssue = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${state.issueNumber}`,
+        );
+      } catch (err) {
+        if (!isMissingIssueHttpError(err)) throw err;
+      }
+      if (!liveIssue) {
+        const rehydratedRes = await hydrateClientErrorStateFromRest(token, fingerprint, nowMs);
+        if (!rehydratedRes.ok) {
+          return {
+            ok: false,
+            action: "dedup-search-failed",
+            retryable: true,
+            fingerprint,
+            reason: rehydratedRes.reason,
+          };
+        }
+        const rehydrated = rehydratedRes.state;
+        if (!rehydrated || rehydrated.issueNumber === state.issueNumber) {
+          return await createClientErrorIssue(token, env, payload, fingerprint, nowMs);
+        }
+        if (rehydrated.issueState === "open") {
+          const rehydratedCount = rehydrated.count + 1;
+          const nextLatestBuild = incomingVersion ?? rehydrated.lastBuildVersion;
+          const nextSeenVersions = appendSeenBuildVersion(
+            rehydrated.seenBuildVersions,
+            incomingVersion,
+          );
+          if (
+            !(await writeClientErrorKvState(env, {
+              ...rehydrated,
+              count: rehydratedCount,
+              lastSeen: nowIso,
+              lastGitHubSyncAt: nowIso,
+              lastBuildVersion: nextLatestBuild,
+              seenBuildVersions: nextSeenVersions,
+            }))
+          ) {
+            return {
+              ok: false,
+              action: "kv-sync-failed",
+              retryable: true,
+              fingerprint,
+              issueNumber: rehydrated.issueNumber,
+              reason: "kv-put-failed",
+            };
+          }
+          return {
+            ok: true,
+            action: "deduped-kv",
+            fingerprint,
+            issueNumber: rehydrated.issueNumber,
+            count: rehydratedCount,
+          };
+        }
+        state = rehydrated;
+      } else if (liveIssue.state === "open") {
+        const nextLatestBuild = incomingVersion ?? state.lastBuildVersion;
+        const liveBodyStats = parseStatsFromIssueBody(liveIssue.body ?? "", state.firstSeen);
+        const nextSeenVersions = appendSeenBuildVersion(
+          normalizeSeenBuildList(
+            [...liveBodyStats.seenBuildVersions, ...state.seenBuildVersions],
+            state.lastBuildVersion,
+          ),
+          incomingVersion,
+        );
+        const updatedBody = updateClientErrorStatsBlock(liveIssue.body ?? "", {
+          fingerprint,
+          count: nextCount,
+          firstSeen: state.firstSeen,
+          lastSeen: nowIso,
+          latestBuild: nextLatestBuild,
+          seenBuilds: nextSeenVersions,
+        });
+        await ghRest(token, "PATCH", `/repos/${REPO_FULL}/issues/${state.issueNumber}`, {
+          body: updatedBody,
+        });
+        if (
+          !(await writeClientErrorKvState(env, {
+            ...state,
+            count: nextCount,
+            lastSeen: nowIso,
+            lastGitHubSyncAt: nowIso,
+            lastBuildVersion: nextLatestBuild,
+            seenBuildVersions: nextSeenVersions,
+          }))
+        ) {
+          return {
+            ok: false,
+            action: "kv-sync-failed",
+            retryable: true,
+            fingerprint,
+            issueNumber: state.issueNumber,
+            reason: "kv-put-failed",
+          };
+        }
+        return {
+          ok: true,
+          action: "updated-stats",
+          fingerprint,
+          issueNumber: state.issueNumber,
+          count: nextCount,
+        };
+      } else {
+        const commentsResp = await fetchAllIssueRestComments(token, state.issueNumber);
+        if (commentsResp.truncated) {
+          console.warn(
+            JSON.stringify({
+              kind: "client-error-comments-truncated",
+              fingerprint,
+              issue: state.issueNumber,
+            }),
+          );
+        }
+        const parsedVerdict = parseClientErrorVerdict(commentsResp.items);
+        const duplicateOf =
+          parsedVerdict.verdict === null ? findBridgeDuplicateTarget(commentsResp.items) : null;
+        if (duplicateOf !== null) {
+          const rehydratedRes = await hydrateClientErrorStateFromRest(token, fingerprint, nowMs);
+          if (!rehydratedRes.ok) {
+            return {
+              ok: false,
+              action: "dedup-search-failed",
+              retryable: true,
+              fingerprint,
+              reason: rehydratedRes.reason,
+            };
+          }
+          const rehydrated = rehydratedRes.state;
+          if (!rehydrated || rehydrated.issueNumber === state.issueNumber) {
+            return await createClientErrorIssue(token, env, payload, fingerprint, nowMs);
+          }
+          if (rehydrated.issueState === "open") {
+            const rehydratedCount = rehydrated.count + 1;
+            const nextLatestBuild = incomingVersion ?? rehydrated.lastBuildVersion;
+            const nextSeenVersions = appendSeenBuildVersion(
+              rehydrated.seenBuildVersions,
+              incomingVersion,
+            );
+            if (
+              !(await writeClientErrorKvState(env, {
+                ...rehydrated,
+                count: rehydratedCount,
+                lastSeen: nowIso,
+                lastGitHubSyncAt: nowIso,
+                lastBuildVersion: nextLatestBuild,
+                seenBuildVersions: nextSeenVersions,
+              }))
+            ) {
+              return {
+                ok: false,
+                action: "kv-sync-failed",
+                retryable: true,
+                fingerprint,
+                issueNumber: rehydrated.issueNumber,
+                reason: "kv-put-failed",
+              };
+            }
+            return {
+              ok: true,
+              action: "deduped-kv",
+              fingerprint,
+              issueNumber: rehydrated.issueNumber,
+              count: rehydratedCount,
+            };
+          }
+          state = rehydrated;
+        } else {
+          const closedReason =
+            liveIssue.state_reason === "completed" || liveIssue.state_reason === "not_planned"
+              ? liveIssue.state_reason
+              : null;
+          const closedVerdict: ClientErrorVerdictKind =
+            parsedVerdict.verdict ??
+            (commentsResp.truncated
+              ? state.verdict
+              : closedReason === "completed"
+                ? "ready_for_fix"
+                : closedReason === "not_planned"
+                  ? "not_planned"
+                  : state.verdict);
+          const closedTarget = parsedVerdict.targetIssue ?? state.targetIssue;
+          const liveClosedAtMs =
+            typeof liveIssue.closed_at === "string" &&
+            !Number.isNaN(Date.parse(liveIssue.closed_at))
+              ? Date.parse(liveIssue.closed_at)
+              : nowMs;
+          const tracksLinkedTarget =
+            (closedVerdict === "will_fix_at_other_issues" || closedVerdict === "ready_for_fix") &&
+            closedTarget !== null;
+          state = {
+            ...state,
+            issueState: "closed",
+            stateReason: closedReason,
+            verdict: closedVerdict,
+            targetIssue: closedTarget,
+            lastGitHubSyncAt: tracksLinkedTarget ? null : state.lastGitHubSyncAt,
+            suppressedUntil:
+              closedVerdict === "not_planned"
+                ? new Date(liveClosedAtMs + CLIENT_ERROR_NOT_PLANNED_SUPPRESS_MS).toISOString()
+                : null,
+          };
+        }
+      }
+    }
+
+    const closedLastSyncMs =
+      state.lastGitHubSyncAt && !Number.isNaN(Date.parse(state.lastGitHubSyncAt))
+        ? Date.parse(state.lastGitHubSyncAt)
+        : null;
+    const nextCount = state.count + 1;
+    const isNewBuild = isUnseenBuildVersion(incomingVersion, state);
+
+    if (
+      (state.verdict === "will_fix_at_other_issues" || state.verdict === "ready_for_fix") &&
+      state.targetIssue !== null
+    ) {
+      const targetNum = state.targetIssue;
+      const shouldCheckTarget =
+        isNewBuild ||
+        closedLastSyncMs === null ||
+        nowMs - closedLastSyncMs >= CLIENT_ERROR_MERGED_SYNC_MS;
+      if (!shouldCheckTarget) {
+        if (
+          !(await writeClientErrorKvState(env, {
+            ...state,
+            count: nextCount,
+            lastSeen: nowIso,
+          }))
+        ) {
+          return {
+            ok: false,
+            action: "kv-sync-failed",
+            retryable: true,
+            fingerprint,
+            issueNumber: state.issueNumber,
+            targetIssue: targetNum,
+            reason: "kv-put-failed",
+          };
+        }
+        return {
+          ok: true,
+          action: "merged-target-throttled",
+          fingerprint,
+          issueNumber: state.issueNumber,
+          targetIssue: targetNum,
+          count: nextCount,
+        };
+      }
+      const token = await getToken();
+      let targetIssue: RestIssueSummary | null = null;
+      try {
+        targetIssue = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${targetNum}`,
+        );
+      } catch (err) {
+        if (!isMissingIssueHttpError(err)) throw err;
+      }
+      if (!targetIssue) {
+        return await createClientErrorIssue(token, env, payload, fingerprint, nowMs, {
+          priorIssue: state.issueNumber,
+          priorTargetIssue: targetNum,
+        });
+      }
+      if (targetIssue.state === "open" && !targetIssue.pull_request) {
+        const shouldSyncNote =
+          closedLastSyncMs === null || nowMs - closedLastSyncMs >= CLIENT_ERROR_MERGED_SYNC_MS;
+        const nextLatestBuild = incomingVersion ?? state.lastBuildVersion;
+        const nextSeenVersions = appendSeenBuildVersion(state.seenBuildVersions, incomingVersion);
+        if (shouldSyncNote) {
+          await upsertMergedTargetOccurrenceNote(
+            token,
+            targetNum,
+            state.issueNumber,
+            fingerprint,
+            nextCount,
+            nowIso,
+            nextLatestBuild,
+          );
+        }
+        if (
+          !(await writeClientErrorKvState(env, {
+            ...state,
+            count: nextCount,
+            lastSeen: nowIso,
+            lastGitHubSyncAt: shouldSyncNote ? nowIso : state.lastGitHubSyncAt,
+            lastBuildVersion: nextLatestBuild,
+            seenBuildVersions: nextSeenVersions,
+          }))
+        ) {
+          return {
+            ok: false,
+            action: "kv-sync-failed",
+            retryable: true,
+            fingerprint,
+            issueNumber: state.issueNumber,
+            targetIssue: targetNum,
+            reason: "kv-put-failed",
+          };
+        }
+        return {
+          ok: true,
+          action: shouldSyncNote ? "merged-target-updated" : "merged-target-throttled",
+          fingerprint,
+          issueNumber: state.issueNumber,
+          targetIssue: targetNum,
+          count: nextCount,
+        };
+      }
+      if (isNewBuild) {
+        return await createClientErrorIssue(token, env, payload, fingerprint, nowMs, {
+          priorIssue: state.issueNumber,
+          priorTargetIssue: targetNum,
+        });
+      }
+      if (
+        !(await writeClientErrorKvState(env, {
+          ...state,
+          count: nextCount,
+          lastSeen: nowIso,
+        }))
+      ) {
+        return {
+          ok: false,
+          action: "kv-sync-failed",
+          retryable: true,
+          fingerprint,
+          issueNumber: state.issueNumber,
+          targetIssue: targetNum,
+          reason: "kv-put-failed",
+        };
+      }
+      return {
+        ok: true,
+        action: "suppressed-stale-build",
+        fingerprint,
+        issueNumber: state.issueNumber,
+        targetIssue: targetNum,
+        count: nextCount,
+      };
+    }
+
+    if (
+      state.verdict === "not_planned" ||
+      (state.verdict === null && state.stateReason === "not_planned")
+    ) {
+      const suppressedUntilMs =
+        state.suppressedUntil && !Number.isNaN(Date.parse(state.suppressedUntil))
+          ? Date.parse(state.suppressedUntil)
+          : null;
+      const suppressionExpired = suppressedUntilMs === null || nowMs >= suppressedUntilMs;
+      const nextNewBuildHits = isNewBuild
+        ? state.newBuildVersion === incomingVersion
+          ? state.newBuildHits + 1
+          : 1
+        : state.newBuildHits;
+      const shouldRefile =
+        isNewBuild &&
+        (suppressionExpired || nextNewBuildHits >= CLIENT_ERROR_NEW_BUILD_REFILE_HITS);
+      if (shouldRefile) {
+        const token = await getToken();
+        return await createClientErrorIssue(token, env, payload, fingerprint, nowMs, {
+          priorIssue: state.issueNumber,
+        });
+      }
+      if (
+        !(await writeClientErrorKvState(env, {
+          ...state,
+          count: nextCount,
+          lastSeen: nowIso,
+          newBuildVersion: isNewBuild ? incomingVersion : state.newBuildVersion,
+          newBuildHits: nextNewBuildHits,
+        }))
+      ) {
+        return {
+          ok: false,
+          action: "kv-sync-failed",
+          retryable: true,
+          fingerprint,
+          issueNumber: state.issueNumber,
+          reason: "kv-put-failed",
+        };
+      }
+      return {
+        ok: true,
+        action: "suppressed-not-planned",
+        fingerprint,
+        issueNumber: state.issueNumber,
+        count: nextCount,
+      };
+    }
+
+    if (isNewBuild) {
+      const token = await getToken();
+      return await createClientErrorIssue(token, env, payload, fingerprint, nowMs, {
+        priorIssue: state.issueNumber,
+      });
+    }
+    if (
+      !(await writeClientErrorKvState(env, {
+        ...state,
+        count: nextCount,
+        lastSeen: nowIso,
+      }))
+    ) {
+      return {
+        ok: false,
+        action: "kv-sync-failed",
+        retryable: true,
+        fingerprint,
+        issueNumber: state.issueNumber,
+        reason: "kv-put-failed",
+      };
+    }
+    return {
+      ok: true,
+      action: "suppressed-stale-build",
+      fingerprint,
+      issueNumber: state.issueNumber,
+      count: nextCount,
+    };
+  } catch (err) {
+    const reason = errorMessage(err);
+    const retryable = isTransientGitHubError(err);
+    console.error(
+      JSON.stringify({
+        kind: "client-error-bridge-failed",
+        ...(fingerprint ? { fingerprint } : {}),
+        ...(retryable ? { retryable: true } : {}),
+        error: reason,
+      }),
+    );
+    return {
+      ok: false,
+      action: "error",
+      ...(retryable ? { retryable: true } : {}),
+      ...(fingerprint ? { fingerprint } : {}),
+      reason,
+    };
+  }
+};
+
+export class ClientErrorBridge extends WorkerEntrypoint<Bindings> {
+  async reportClientError(payload: unknown): Promise<ClientErrorBridgeResult> {
+    return handleClientErrorReport(payload, this.env);
+  }
+}
 
 export default {
   fetch: app.fetch,

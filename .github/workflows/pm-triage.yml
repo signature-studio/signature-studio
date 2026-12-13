@@ -1,11 +1,9 @@
-# Event-Driven PM Backlog Repair, Issue-Filing & Prerequisite Decomposition Workflow (zero schedule/dispatch/call/workflow_run)
-# - Triggered on issues:closed, unlinked merged pull_request:closed, or non-halting decompose-request issue_comment (L-115/L-117/L-121).
-# - Privilege-separated: untrusted `pm-plan` job runs sandboxed read-only OpenCode with ZERO GH_TOKEN / GH_APP_* secrets;
-#   isolated `pm-apply` job re-validates caps/schema/paths and applies unblocks, sequential, pre-checked splits, and new Task issues into Project #3 via App token.
+# Event-Driven PM Backlog Repair, Prerequisite Decomposition & Client-Error Triage/Drain (issues:opened/closed, PR:closed, issue_comment; L-115/L-117/L-121/L-129).
 name: pm-triage
 on:
   issues:
     types:
+      - opened
       - closed
   pull_request:
     branches:
@@ -15,17 +13,16 @@ on:
   issue_comment:
     types:
       - created
-
 permissions:
   contents: read
 concurrency:
-  group: "${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->') && format('pm-triage-decompose-{0}', github.event.issue.number)) || ((github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))) && 'pm-triage-singleton') || format('pm-triage-noop-{0}', github.run_id) }}"
+  group: "${{ (((github.event_name == 'issues' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:client-error-drain'))) && github.event.issue.state == 'open' && github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.issue.body, '<!-- harness-v2:client-error-triage -->') && 'pm-triage-client-error') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->') && format('pm-triage-decompose-{0}', github.event.issue.number)) || (((github.event_name == 'issues' && github.event.action == 'closed' && !(github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.issue.type.name != 'Task')) || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))) && 'pm-triage-singleton') || format('pm-triage-noop-{0}', github.run_id) }}"
   cancel-in-progress: false
 jobs:
   pm-plan:
     name: Event-Driven PM Plan (Isolated, Read-Only)
     if: >-
-      github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #')) || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->'))
+      (((github.event_name == 'issues' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:client-error-drain'))) && github.event.issue.state == 'open' && github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.issue.body, '<!-- harness-v2:client-error-triage -->')) || (github.event_name == 'issues' && github.event.action == 'closed' && !(github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.issue.type.name != 'Task')) || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #')) || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -35,6 +32,9 @@ jobs:
       id-token: write
     outputs:
       has_actions: ${{ steps.validate.outputs.has_actions }}
+      no_untriaged: ${{ steps.precheck.outputs.no_untriaged }}
+      upload_ok: ${{ steps.upload.outcome == 'success' }}
+      client_error_redrive: ${{ steps.validate.outputs.client_error_redrive }}
     env:
       GH_REPO: ${{ github.repository }}
       OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
@@ -52,33 +52,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
           ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           PR_NUM: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/pm-out"
-          printf 'null\n' > "$RUNNER_TEMP/trigger-pr.json"; printf 'null\n' > "$RUNNER_TEMP/decompose.json"
-          if [ "$EVENT_NAME" = "issues" ]; then trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE"
-          elif [ "$EVENT_NAME" = "issue_comment" ]; then
-            trigger="decompose-request on issue #$ISSUE_NUM: $ISSUE_TITLE"
-            node tools/harness-v2/pm-triage.mjs collect-decompose "$GH_REPO" "$ISSUE_NUM" "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/decompose.json"
-          else
-            trigger="PR #$PR_NUM merged: $PR_TITLE"
-            closing=$(gh api graphql -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){closingIssuesReferences(first:1){totalCount}}}}' -F o="${GH_REPO%%/*}" -F n="${GH_REPO#*/}" -F p="$PR_NUM" --jq '.data.repository.pullRequest.closingIssuesReferences.totalCount // 0')
-            jq -c --argjson c "$closing" '{number:.pull_request.number,headRef:(.pull_request.head.ref//""),body:(.pull_request.body//""),closingIssuesCount:$c}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/trigger-pr.json"
-          fi
-          node tools/harness-v2/pm-triage.mjs collect-open "$GH_REPO" > "$RUNNER_TEMP/open-issues.json"
-          node tools/harness-v2/pm-triage.mjs collect-closed "$GH_REPO" > "$RUNNER_TEMP/closed-issues.json"
-          node tools/harness-v2/pm-triage.mjs collect-open-prs "$GH_REPO" > "$RUNNER_TEMP/open-prs.json"
+          mkdir -p "$RUNNER_TEMP/pm-out"; ce_mode=false; printf 'null\n' > "$RUNNER_TEMP/trigger-pr.json"; printf 'null\n' > "$RUNNER_TEMP/decompose.json"; printf 'null\n' > "$RUNNER_TEMP/client-error.json"
+          if [ "$EVENT_NAME" = "issues" ] && [ "$EVENT_ACTION" = "opened" ]; then ce_mode=true; trigger="client-error issue #$ISSUE_NUM opened"
+          elif [ "$EVENT_NAME" = "issue_comment" ] && jq -e '(.comment.body // "") | contains("<!-- harness-v2:client-error-drain")' "$GITHUB_EVENT_PATH" >/dev/null; then ce_mode=true; trigger="client-error drain continuation #$ISSUE_NUM"; fi
+          if [ "$ce_mode" = "true" ]; then node tools/harness-v2/pm-triage.mjs collect-client-errors "$GH_REPO" "$ISSUE_NUM" > "$RUNNER_TEMP/client-error.json"
+          elif [ "$EVENT_NAME" = "issues" ]; then [ "$ISSUE_AUTHOR" = "oc-bridge-for-signature-studio[bot]" ] && trigger="client-error issue #$ISSUE_NUM $EVENT_ACTION" || trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE"
+          elif [ "$EVENT_NAME" = "issue_comment" ]; then trigger="decompose-request on issue #$ISSUE_NUM: $ISSUE_TITLE"; node tools/harness-v2/pm-triage.mjs collect-decompose "$GH_REPO" "$ISSUE_NUM" "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/decompose.json"
+          else trigger="PR #$PR_NUM merged: $PR_TITLE"; closing=$(gh api graphql -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){closingIssuesReferences(first:1){totalCount}}}}' -F o="${GH_REPO%%/*}" -F n="${GH_REPO#*/}" -F p="$PR_NUM" --jq '.data.repository.pullRequest.closingIssuesReferences.totalCount // 0'); jq -c --argjson c "$closing" '{number:.pull_request.number,headRef:(.pull_request.head.ref//""),body:(.pull_request.body//""),closingIssuesCount:$c}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/trigger-pr.json"; fi
+          node tools/harness-v2/pm-triage.mjs collect-open "$GH_REPO" > "$RUNNER_TEMP/open-issues.json"; node tools/harness-v2/pm-triage.mjs collect-closed "$GH_REPO" > "$RUNNER_TEMP/closed-issues.json"; node tools/harness-v2/pm-triage.mjs collect-open-prs "$GH_REPO" > "$RUNNER_TEMP/open-prs.json"
           git log --first-parent -n 40 --pretty=format:'%h %cs %s' > "$RUNNER_TEMP/recent-commits.txt" || : > "$RUNNER_TEMP/recent-commits.txt"
-          jq -n --arg trigger "$trigger" --slurpfile triggerPr "$RUNNER_TEMP/trigger-pr.json" --slurpfile decomposeTarget "$RUNNER_TEMP/decompose.json" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" --rawfile recentCommits "$RUNNER_TEMP/recent-commits.txt" \
-            '{trigger: $trigger, triggerPr: $triggerPr[0], decomposeTarget: $decomposeTarget[0], openIssues: $open[0], closedIssues: $closed[0], openPrs: $prs[0], recentMainCommits: $recentCommits}' > "$RUNNER_TEMP/pm-out/snapshot.json"
-          budget=$(node tools/harness-v2/pm-triage.mjs precheck "$RUNNER_TEMP/pm-out/snapshot.json")
-          echo "$budget"
-          allow=$(jq -r .allow <<<"$budget")
-          echo "allow=$allow" >> "$GITHUB_OUTPUT"
+          jq -n --arg trigger "$trigger" --argjson clientErrorMode "$ce_mode" --slurpfile triggerPr "$RUNNER_TEMP/trigger-pr.json" --slurpfile decomposeTarget "$RUNNER_TEMP/decompose.json" --slurpfile clientErrorTargets "$RUNNER_TEMP/client-error.json" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" --rawfile recentCommits "$RUNNER_TEMP/recent-commits.txt" '{trigger: $trigger, clientErrorMode: $clientErrorMode, triggerPr: $triggerPr[0], decomposeTarget: $decomposeTarget[0], clientErrorTargets: (if $clientErrorMode then $clientErrorTargets[0] else null end), openIssues: $open[0], closedIssues: $closed[0], openPrs: $prs[0], recentMainCommits: $recentCommits}' > "$RUNNER_TEMP/pm-out/snapshot.json"
+          budget=$(node tools/harness-v2/pm-triage.mjs precheck "$RUNNER_TEMP/pm-out/snapshot.json"); echo "$budget"; allow=$(jq -r .allow <<<"$budget"); no_untriaged=false; if [ "$ce_mode" = "true" ] && jq -e '.allow == false and ((.targetIssues // []) | length == 0)' <<<"$budget" >/dev/null; then no_untriaged=true; fi; printf 'allow=%s\nno_untriaged=%s\n' "$allow" "$no_untriaged" >> "$GITHUB_OUTPUT"
           [ "$allow" != "true" ] || node tools/harness-v2/pm-triage.mjs build-prompt AGENTS.md pm-work/plan.md pm-work/ledger/instructions.tsv "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-prompt.md"
       - name: Install pinned OpenCode CLI & sign in via OIDC (only when budget allows)
         if: steps.precheck.outputs.allow == 'true'
@@ -86,6 +78,7 @@ jobs:
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
       - name: Run sandboxed read-only PM planner (zero GitHub token)
+        id: planner
         if: steps.precheck.outputs.allow == 'true'
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
@@ -100,27 +93,32 @@ jobs:
           done
       - name: Validate plan JSON & guard scan
         id: validate
+        if: "!cancelled()"
         env:
           ALLOW: ${{ steps.precheck.outputs.allow }}
+          CE_MODE: ${{ (((github.event_name == 'issues' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:client-error-drain'))) && github.event.issue.state == 'open' && github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.issue.body, '<!-- harness-v2:client-error-triage -->')) }}
+          NO_UNTRIAGED: ${{ steps.precheck.outputs.no_untriaged }}
+          PLANNER_OUTCOME: ${{ steps.planner.outcome }}
         run: |
           [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
-          [ "$ALLOW" = "true" ] || { echo "has_actions=false" >> "$GITHUB_OUTPUT"; exit 0; }
-          node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json"
-          bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json"
-          jq -c '{action,reason,issues:((.issues//[])|length),unblocks:((.unblocks//[])|length),splits:((.splits//[])|length),titles:[(.issues//[])[].title,((.splits//[])[].replacements//[])[].title],skipped:(.skipped//[])}' "$RUNNER_TEMP/pm-out/plan.json"
-          has_act=$(jq -r '(.action == "apply") and (((.issues|length) + (.unblocks|length) + (.splits|length)) > 0)' "$RUNNER_TEMP/pm-out/plan.json")
-          echo "has_actions=$has_act" >> "$GITHUB_OUTPUT"
-      - if: steps.validate.outputs.has_actions == 'true'
+          if [ "$ALLOW" != "true" ]; then if [ "$CE_MODE" = "true" ] && [ "$NO_UNTRIAGED" != "true" ]; then mkdir -p "$RUNNER_TEMP/pm-out"; printf 'pm-plan precheck failed before budget check\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; exit 1; fi; printf 'has_actions=false\nclient_error_redrive=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$CE_MODE" = "true" ] && [ "$PLANNER_OUTCOME" != "success" ]; then printf 'pm-plan failed (outcome=%s)\n' "$PLANNER_OUTCOME" > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; exit 1; fi
+          if ! { node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json" && bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json"; }; then [ "$CE_MODE" = "true" ] && { printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; } || true; exit 1; fi
+          jq -c '{action,reason,issues:((.issues//[])|length),unblocks:((.unblocks//[])|length),splits:((.splits//[])|length),clientErrorVerdicts:((.clientErrorVerdicts//[])|length),clientErrorHandoffs:((.clientErrorHandoffs//[])|length),titles:[(.issues//[])[].title,((.splits//[])[].replacements//[])[].title],skipped:(.skipped//[])}' "$RUNNER_TEMP/pm-out/plan.json"
+          has_act=$(jq -r '((.action == "apply") and (((.issues|length) + (.unblocks|length) + (.splits|length)) > 0)) or ((.action == "apply") and ((((.clientErrorVerdicts//[])|length) + ((.clientErrorHandoffs//[])|length)) > 0))' "$RUNNER_TEMP/pm-out/plan.json")
+          redrive=false; if [ "$CE_MODE" = "true" ] && [ "$has_act" != "true" ]; then redrive=true; jq -r '.reason // "client-error noop"' "$RUNNER_TEMP/pm-out/plan.json" > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; fi
+          printf 'has_actions=%s\nclient_error_redrive=%s\n' "$has_act" "$redrive" >> "$GITHUB_OUTPUT"
+      - id: upload
+        if: "!cancelled() && (steps.validate.outputs.has_actions == 'true' || steps.validate.outputs.client_error_redrive == 'true')"
         uses: actions/upload-artifact@v7.0.2
         with:
           name: pm-triage-plan-${{ github.run_id }}
           path: ${{ runner.temp }}/pm-out
           retention-days: 7
-
   pm-apply:
     name: File Validated Backlog Issues (Isolated App Token)
     needs: pm-plan
-    if: success() && needs.pm-plan.outputs.has_actions == 'true'
+    if: "!cancelled() && ((needs.pm-plan.result == 'success' && needs.pm-plan.outputs.has_actions == 'true') || needs.pm-plan.outputs.client_error_redrive == 'true' || (needs.pm-plan.result != 'success' && needs.pm-plan.outputs.no_untriaged != 'true' && (((github.event_name == 'issues' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:client-error-drain'))) && github.event.issue.state == 'open' && github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.issue.body, '<!-- harness-v2:client-error-triage -->'))))"
     concurrency:
       group: pm-apply-singleton
       cancel-in-progress: false
@@ -138,20 +136,24 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - uses: actions/download-artifact@v8.0.2
+      - if: needs.pm-plan.outputs.upload_ok == 'true'
+        uses: actions/download-artifact@v8.0.2
         with:
           name: pm-triage-plan-${{ github.run_id }}
           path: ${{ runner.temp }}/pm-in
-      - name: Re-validate plan & file Backlog Task issues into Project #3
+      - name: Re-validate, apply, or redrive/re-arm client errors (3x retry; failed run is outage escalation)
         env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
           TRIGGER_EVENT: ${{ github.event_name }}
+          TRIGGER_ACTION: ${{ github.event.action }}
           TRIGGER_ISSUE_NUM: ${{ github.event.issue.number }}
+          PM_PLAN_RESULT: ${{ needs.pm-plan.result }}
+          CLIENT_ERROR_MODE: ${{ (((github.event_name == 'issues' && github.event.action == 'opened') || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:client-error-drain'))) && github.event.issue.state == 'open' && github.event.issue.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.issue.body, '<!-- harness-v2:client-error-triage -->')) }}
+          CLIENT_ERROR_REDRIVE: ${{ needs.pm-plan.outputs.client_error_redrive }}
         run: |
-          set -euo pipefail
-          node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-in/raw-plan.txt" "$RUNNER_TEMP/pm-in/snapshot.json" > "$RUNNER_TEMP/verified-plan.json"
-          bash guard/scan.sh "$RUNNER_TEMP/verified-plan.json"
-          . tools/harness-v2/mint-app-token.sh
-          node tools/harness-v2/pm-triage.mjs apply "$RUNNER_TEMP/verified-plan.json"
+          set -euo pipefail; run_redrive() { local f="$1" flag="${2:-}" _i r=1; for _i in 1 2 3; do if { [ -n "${GH_CONFIG_DIR:-}" ] || . tools/harness-v2/mint-app-token.sh; } && node tools/harness-v2/pm-triage.mjs redrive-client-errors "$f" ${flag:+"$flag"}; then return 0; else r=$?; if [ "$_i" -lt 3 ]; then sleep $((_i * 2)); fi; fi; done; echo "::error::client-error redrive failed after 3 attempts (exit=$r); failed Actions run is the sole escalation during API/auth outage" >&2; return "$r"; }
+          if [ "$CLIENT_ERROR_REDRIVE" = "true" ] || { [ "$CLIENT_ERROR_MODE" = "true" ] && [ "$PM_PLAN_RESULT" != "success" ]; }; then rf="$RUNNER_TEMP/pm-in/redrive-reason.txt"; [ -s "$rf" ] || { mkdir -p "$RUNNER_TEMP/pm-in"; printf 'pm-plan failed before artifact upload (result=%s)\n' "$PM_PLAN_RESULT" > "$rf"; }; run_redrive "$rf"; exit 0; fi
+          # rc=0 ordinary pm-triage.mjs apply already runs driveNextClientErrorTarget(mode=rearm) internally (tested in spec/harness-v2.test.mjs); rc!=0 falls back here.
+          rc=0; { node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-in/raw-plan.txt" "$RUNNER_TEMP/pm-in/snapshot.json" > "$RUNNER_TEMP/verified-plan.json" && bash guard/scan.sh "$RUNNER_TEMP/verified-plan.json" && . tools/harness-v2/mint-app-token.sh && node tools/harness-v2/pm-triage.mjs apply "$RUNNER_TEMP/verified-plan.json"; } || rc=$?; if [ "$rc" -ne 0 ]; then if [ "$CLIENT_ERROR_MODE" = "true" ]; then printf 'pm-apply validate/scan/apply failed (exit=%s)\n' "$rc" > "$RUNNER_TEMP/redrive-reason.txt"; rrc=0; run_redrive "$RUNNER_TEMP/redrive-reason.txt" || rrc=$?; else rrc=0; run_redrive /dev/null --rearm || rrc=$?; fi; if [ "$rrc" -ne 0 ]; then echo "::error::client-error redrive failed (exit=$rrc); failed Actions run is the sole escalation" >&2; fi; exit "$rc"; fi

@@ -2,13 +2,37 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return { url: 'cloudflare:workers', shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'cloudflare:workers') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: 'export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const {
   app,
   BRIDGE_CONFIG,
   bridgeRuntime,
+  CLIENT_ERROR_KINDS,
+  ClientErrorBridge,
+  computeClientErrorFingerprint,
+  extractClientErrorFingerprint,
   GH_RETRY_DELAYS_MS,
+  handleClientErrorReport,
   handleScheduled,
   inspectCommitChecksForRecheck,
   inspectIssueComments,
@@ -23,15 +47,18 @@ import {
   MAX_MQ_RECHECK_PER_SHA,
   matchRules,
   parseAgentIssueNumber,
+  parseClientErrorVerdict,
   pemToPkcs8,
   readKillSwitchResumeState,
   reconcileKillSwitchResume,
   RULES,
+  sanitizeClientErrorPayload,
   signAppJwt,
   sweepUnblocked,
+  updateClientErrorStatsBlock,
   verifySignature,
   WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
-} from '../pm-work/project-bridge/src/index.ts';
+} = await import('../pm-work/project-bridge/src/index.ts');
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import { LLM_REVIEW_CHECK_NAMES } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
@@ -6173,6 +6200,1515 @@ test('project-bridge Wave 34 (L-128): allowlist pre-filter, L-115 unstarted Depe
     }
   } finally {
     bridgeRuntime.sleep = origSleep;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('project-bridge L-129 ClientErrorBridge: RPC-only entrypoint, strict sanitization, 24-hex fingerprint, kill-switch, burst cap, KV dedup/merge matrix, Rule 8 non-Task skip + KV sync, and fail-closed trusted author', async () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const makeKv = () => {
+    const store = new Map();
+    const meta = new Map();
+    return {
+      store,
+      meta,
+      async get(key) {
+        return store.has(key) ? store.get(key) : null;
+      },
+      async put(key, value, opts) {
+        store.set(key, String(value));
+        meta.set(key, opts ?? null);
+      },
+      async delete(key) {
+        store.delete(key);
+        meta.delete(key);
+      },
+    };
+  };
+  const makeEnv = ({ killSwitch = 'off', stateKv = makeKv() } = {}) => ({
+    GITHUB_APP_ID: '12345',
+    GITHUB_APP_INSTALLATION_ID: '67890',
+    GITHUB_APP_PRIVATE_KEY: pem,
+    GITHUB_WEBHOOK_SECRET: 'hook-secret',
+    KILL_SWITCH_KV: { async get(k) { return k === BRIDGE_CONFIG.killSwitchKey ? killSwitch : null; } },
+    BRIDGE_STATE_KV: stateKv,
+  });
+
+  // 1. Zero public HTTPS client-error route on default Hono app & exact 1-for-1 FailureKind parity with app/src/perf/failure-beacon.ts
+  const pubResp = await app.request('https://bridge.example/api/client-error', { method: 'POST', body: '{}' }, makeEnv());
+  assert.equal(pubResp.status, 404, 'ClientErrorBridge must not expose a public HTTP route');
+  const failureBeaconSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../app/src/perf/failure-beacon.ts'),
+    'utf8',
+  );
+  const fkBlock = /export type FailureKind\s*=([\s\S]*?);/.exec(failureBeaconSrc)?.[1] ?? '';
+  const failureBeaconKinds = [...fkBlock.matchAll(/\|\s*'([a-z0-9-]+)'/g)].map((m) => m[1]);
+  assert.equal(failureBeaconKinds.length, 10, 'expected all 10 production FailureKind entries from failure-beacon.ts');
+  assert.deepEqual(
+    [...CLIENT_ERROR_KINDS].sort(),
+    [...failureBeaconKinds].sort(),
+    'CLIENT_ERROR_KINDS must match app/src/perf/failure-beacon.ts FailureKind 1-for-1',
+  );
+  assert.equal(sanitizeClientErrorPayload({ v: 1, kind: 'page-error', message: 'Script error.' }).ok, true);
+  assert.equal(sanitizeClientErrorPayload({ v: 1, kind: 'left-before-first-idle', message: 'pagehide before first idle' }).ok, true);
+  assert.equal(sanitizeClientErrorPayload({ v: 1, kind: 'window-error', message: 'non-production kind' }).ok, false);
+
+  // 2. Trust boundary strictly preserved: oc-bridge[bot] stays UNTRUSTED for worker execution in both bridge & select-targets
+  assert.equal(isTrustedIssueAuthor(mkBridgeNode({ number: 1, author: { __typename: 'Bot', login: B_BOT } })), false);
+  assert.equal(isTrustedIssueAuthor(mkBridgeNode({ number: 1, author: { __typename: 'Bot', login: W_BOT } })), true);
+  assert.equal(isTrustedIssueAuthor(mkBridgeNode({ number: 1, author: { __typename: 'User', login: B_BOT } })), false);
+  assert.equal(isTrustedIssueUser({ type: 'Bot', login: BRIDGE_BOT_LOGIN }), false);
+  assert.equal(isTrustedIssueUser({ type: 'Bot', login: BC.workerBotLogin }), true);
+  assert.match(
+    reason({ state: 'open', type: { name: 'Task' }, user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, labels: [] }, { openBlockers: 0, subIssues: 0 }),
+    /信頼済み作成者でない/,
+  );
+
+  // 3. Strict payload size cap, linear sanitization, and HTML/Markdown fence neutralization (CodeQL-clean)
+  assert.equal(sanitizeClientErrorPayload(null).ok, false);
+  assert.equal(sanitizeClientErrorPayload({ v: 2, kind: 'engine-trap', message: 'x' }).ok, false);
+  assert.equal(sanitizeClientErrorPayload({ v: 1, kind: 'unknown-kind', message: 'x' }).ok, false);
+  assert.equal(sanitizeClientErrorPayload({ v: 1, kind: 'engine-trap', message: '   ' }).ok, false);
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-trap', message: 'A'.repeat(30_000) }).ok,
+    false,
+    'payload > 24KB must be rejected before running sanitizer regexes',
+  );
+  const redosSan = sanitizeClientErrorPayload({
+    v: 1,
+    kind: 'page-error',
+    message: `${'a'.repeat(900)}.txt`,
+    stack: [`at fn (${'x'.repeat(800)}.js:1:1)`],
+  });
+  assert.equal(redosSan.ok, true, 'linear sanitizer must handle long adversarial filename/stack input without backtracking');
+  assert.ok(redosSan.payload.message.length <= 500, 'sanitized message must stay strictly bounded');
+  assert.ok(redosSan.payload.stack[0].length <= 300, 'sanitized stack frame must stay strictly bounded');
+  const dirty = sanitizeClientErrorPayload({
+    v: 1,
+    kind: 'engine-trap',
+    message:
+      'Trap at https://secret.example/path?tok=1 Bearer abcdefghijkl eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl user@example.com C:\\Users\\Alice\\Desktop\\my-song.flp /home/alice/secret.wav 192.168.1.42 <!-- spoof --!> --> ```markdown ~~~ [import kernel32.dll!CreateFileW]',
+    where: 'https://signature-studio.example/app?jwt=secret',
+    stage: 'boot',
+    stack: [
+      'at loadPlugin (https://signature-studio.example/assets/main-Ab12Cd34.js?v=99:120:45)',
+      'at inject (chrome-extension://abcdefghijklmnop/content.js?foo=1:12:3)',
+      'at break ```js ~~~ <!-- --!> -->',
+    ],
+    engineStop: {
+      lastEngine: 'C:\\Program Files\\Image-Line\\FL Studio 21\\FLEngine_x64.dll load /Users/alice/test.flp',
+      stopLine: '== stop: unsupported instruction at 0x1400ab12 [import kernel32.dll!CreateFileW]',
+      abortKind: 'unmapped-read',
+      memoryBytes: 67108864,
+    },
+    plugin: 'Fruity NoteBook',
+    bundle: { version: '2026.12.13-a', sha: 'abcdef1234567890' },
+    browser: { name: 'Chrome', version: '132', os: 'Linux', arch: 'x86_64', mobile: false },
+    capabilities: { jspi: true, wasmExceptions: true, sharedArrayBuffer: true },
+    pagePath: '/studio?token=secret#frag',
+    pageMs: 1234.5,
+  });
+  assert.equal(dirty.ok, true);
+  assert.doesNotMatch(dirty.payload.message, /secret\.example|abcdefghijkl|user@example|Alice|my-song|192\.168|<!--|--!?>|```|~~~/);
+  assert.match(dirty.payload.message, /\[import kernel32\.dll!CreateFileW\]/);
+  assert.match(dirty.payload.message, /<url>.*Bearer <token>.*<jwt>.*<email>.*<path>\.flp.*<path>\.wav.*<ip>/);
+  assert.match(dirty.payload.engineStop.lastEngine, /C:\\Program Files\\Image-Line/);
+  assert.doesNotMatch(dirty.payload.engineStop.lastEngine, /\/Users\/alice/);
+  assert.equal(dirty.payload.stack[0], 'at loadPlugin (/assets/main-Ab12Cd34.js:120:45)');
+  assert.equal(dirty.payload.stack[1], 'at inject (chrome-extension://<ext>/content.js:12:3)');
+  assert.doesNotMatch(dirty.payload.stack[2], /```|~~~|<!--|--!?>/);
+  assert.equal(dirty.payload.pagePath, '/studio');
+  assert.equal(dirty.payload.pageMs, 1234);
+
+  // 3b. Space-containing POSIX/Windows paths, drive-letter forward-slash paths, extensionless dirs, inline-code/table neutralization, multi-word user filenames, and multi-segment pagePath preservation
+  const spacePathSan = sanitizeClientErrorPayload({
+    v: 1,
+    kind: 'engine-error',
+    message:
+      'Failed to open /home/alice/My Songs/x.flp and /home/alice/My Documents/Notes and C:/Users/Alice/Song.flp and C:\\Users\\Alice\\My Cool Beat.flp while loading Summer Vibes Final.flp or "My Secret Remix.wav" or My Folder/demo.flp or MyPreset.fxp or MyTrack.als',
+    where: 'boot`stage|x',
+    stage: 'load`|1',
+    plugin: 'Fruity`NoteBook|2',
+    bundle: { version: 'v1`|spoof', sha: 'abcdef123' },
+    engineStop: { stopLine: 'stop `bad|pipe`', abortKind: 'trap`x', lastEngine: 'C:/Program Files/Image-Line/FL Studio 21/FLEngine_x64.dll' },
+    stack: ['at open (C:/Users/Alice/Song.flp:1:1)'],
+    pagePath: '/studio/project?tok=secret#frag',
+  });
+  assert.equal(spacePathSan.ok, true);
+  assert.doesNotMatch(
+    spacePathSan.payload.message,
+    /alice|My Songs|My Documents|Notes|Song\.flp|x\.flp|My Cool Beat|Summer|Vibes|Final\.flp|Secret|Remix|My Folder|demo\.flp|MyPreset|MyTrack/i,
+  );
+  assert.match(spacePathSan.payload.message, /<path>\.flp/);
+  assert.match(spacePathSan.payload.message, /<file>\.flp/);
+  assert.match(spacePathSan.payload.message, /"<file>\.wav"/);
+  assert.doesNotMatch(spacePathSan.payload.stack[0], /Alice|Song\.flp/);
+  assert.match(spacePathSan.payload.stack[0], /<path>\.flp/);
+  assert.match(spacePathSan.payload.engineStop.lastEngine, /Program Files\/Image-Line/);
+  assert.doesNotMatch(spacePathSan.payload.where, /[`|]/);
+  assert.doesNotMatch(spacePathSan.payload.stage, /[`|]/);
+  assert.doesNotMatch(spacePathSan.payload.plugin, /[`|]/);
+  assert.doesNotMatch(spacePathSan.payload.bundle.version, /[`|]/);
+  assert.doesNotMatch(spacePathSan.payload.engineStop.stopLine, /[`|]/);
+  assert.equal(spacePathSan.payload.pagePath, '/studio/project');
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'C:/Users/Alice/Song.flp' }).payload.message,
+    '<path>.flp',
+  );
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: '/home/alice/My Documents/Notes' }).payload.message,
+    '<path>',
+  );
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'Ping @pycabbage and (@team-ops) from user@example.com' }).payload.message,
+    'Ping at pycabbage and (at team-ops) from <email>',
+  );
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'Summer Vibes Final.flp' }).payload.message,
+    '<file>.flp',
+  );
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'err', pagePath: '/studio/550e8400-e29b-41d4-a716-446655440000' }).payload.pagePath,
+    '/studio/:id',
+  );
+  assert.equal(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'err', pagePath: '/home/alice/secret' }).payload.pagePath,
+    null,
+  );
+
+  // 4. Deterministic 24-hex SHA-256 fingerprint (NEVER 32-hex)
+  const pA = sanitizeClientErrorPayload({
+    v: 1,
+    kind: 'engine-trap',
+    message: 'Trap at 0x1400ab12 2026-12-13T10:11:12Z 123e4567-e89b-12d3-a456-426614174000 count=98765 [import kernel32.dll!CreateFileW]',
+    stack: ['at loadPlugin (/assets/main-Ab12Cd34.js?x=1:120:45)'],
+    engineStop: { lastEngine: 'mem 123456', stopLine: '== stop: 0xdeadbeef [import kernel32.dll!CreateFileW]', abortKind: 'trap', memoryBytes: 100000 },
+    plugin: 'Fruity NoteBook',
+  }).payload;
+  const pB = sanitizeClientErrorPayload({
+    v: 1,
+    kind: 'engine-trap',
+    message: 'Trap at 0x9988ccdd 2026-12-14T22:33:44Z 987e6543-e21b-12d3-a456-426614174999 count=43210 [import kernel32.dll!CreateFileW]',
+    stack: ['at loadPlugin (/assets/main-Zz99Yy88.js?x=2:999:11)'],
+    engineStop: { lastEngine: 'mem 999999', stopLine: '== stop: 0x00112233 [import kernel32.dll!CreateFileW]', abortKind: 'trap', memoryBytes: 200000 },
+    plugin: 'Fruity NoteBook',
+  }).payload;
+  const pDiffApi = sanitizeClientErrorPayload({
+    ...pA,
+    message: 'Trap at 0x1400ab12 [import user32.dll!CreateWindowExW]',
+  }).payload;
+  const pDiffPlugin = sanitizeClientErrorPayload({ ...pA, plugin: 'Fruity HTML NoteBook' }).payload;
+  const fpA = await computeClientErrorFingerprint(pA);
+  const fpB = await computeClientErrorFingerprint(pB);
+  const fpDiffApi = await computeClientErrorFingerprint(pDiffApi);
+  const fpDiffPlugin = await computeClientErrorFingerprint(pDiffPlugin);
+  assert.match(fpA, /^[0-9a-f]{24}$/, 'fingerprint must be strictly 24 lowercase hex chars');
+  assert.equal(fpA, fpB, 'volatile addresses/timestamps/UUIDs/chunk hashes/line:col/big counts must hash identically');
+  assert.notEqual(fpA, fpDiffApi, '[import dll!Api] change must produce a different fingerprint');
+  assert.notEqual(fpA, fpDiffPlugin, 'plugin change must produce a different fingerprint');
+  const fpCode404 = await computeClientErrorFingerprint(
+    sanitizeClientErrorPayload({ v: 1, kind: 'load-failed', message: 'HTTP failure code:404' }).payload,
+  );
+  const fpCode500 = await computeClientErrorFingerprint(
+    sanitizeClientErrorPayload({ v: 1, kind: 'load-failed', message: 'HTTP failure code:500' }).payload,
+  );
+  assert.notEqual(fpCode404, fpCode500, 'line:col stripping must be restricted to stack frames so distinct message codes do not collide');
+  const fpPlugin100 = await computeClientErrorFingerprint(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'init fail', plugin: 'Synth:100' }).payload,
+  );
+  const fpPlugin200 = await computeClientErrorFingerprint(
+    sanitizeClientErrorPayload({ v: 1, kind: 'engine-error', message: 'init fail', plugin: 'Synth:200' }).payload,
+  );
+  assert.notEqual(fpPlugin100, fpPlugin200, 'line:col stripping must not collapse distinct numeric suffixes in plugin names');
+
+  // 5. updateClientErrorStatsBlock updates ONLY delimited stats block in place
+  const origBody = `Intro text\n\n${BRIDGE_CONFIG.clientErrorStatsStart}\nold\n${BRIDGE_CONFIG.clientErrorStatsEnd}\n\n## L-037 Spec\nKeep intact.`;
+  const patchedBody = updateClientErrorStatsBlock(origBody, {
+    fingerprint: fpA,
+    count: 7,
+    firstSeen: '2026-12-13T00:00:00.000Z',
+    lastSeen: '2026-12-13T01:00:00.000Z',
+    latestBuild: 'build-2',
+  });
+  assert.match(patchedBody, /^Intro text\n\n<!-- project-bridge:client-error-stats:start -->/);
+  assert.match(patchedBody, /\| Occurrences \| 7 \|/);
+  assert.match(patchedBody, /## L-037 Spec\nKeep intact\.$/);
+  assert.equal(extractClientErrorFingerprint(`<!-- project-bridge:client-error fingerprint=${fpA} -->`), fpA);
+  assert.equal(
+    extractClientErrorFingerprint(`${'x'.repeat(300)}<!-- project-bridge:client-error fingerprint=${fpA} -->`),
+    null,
+    'fingerprint marker outside header must be ignored',
+  );
+  assert.deepEqual(
+    parseClientErrorVerdict([]),
+    { verdict: null, targetIssue: null },
+    'empty trusted comments must return null verdict',
+  );
+  assert.deepEqual(
+    parseClientErrorVerdict([
+      { user: { type: 'User', login: 'untrusted' }, body: '<!-- harness-v2:client-error:verdict=not-planned -->' },
+      { user: { type: 'Bot', login: BC.workerBotLogin }, body: '<!-- harness-v2:client-error:verdict=will-fix-at-other target=#777 -->' },
+    ]),
+    { verdict: 'will_fix_at_other_issues', targetIssue: 777 },
+  );
+  assert.deepEqual(
+    parseClientErrorVerdict([
+      { user: { type: 'Bot', login: BC.workerBotLogin }, body: '<!-- harness-v2:client-error:verdict=ready-for-fix target=#888 -->' },
+    ]),
+    { verdict: 'ready_for_fix', targetIssue: 888 },
+  );
+  assert.deepEqual(
+    parseClientErrorVerdict([
+      { user: { type: 'Bot', login: BC.workerBotLogin }, body: 'Reason: <!-- harness-v2:client-error:verdict=ready-for-fix target=#888 -->' },
+    ]),
+    { verdict: null, targetIssue: null },
+    'mid-comment verdict markers must be ignored (start-anchored only)',
+  );
+
+  // 6. End-to-end RPC, kill-switch, KV dedup, 30m stats merge, REST fallback, will_fix_at_other_issues, not_planned, completed regression, burst cap, and Rule 8
+  const origFetch = globalThis.fetch;
+  try {
+    const basePayload = {
+      v: 1,
+      kind: 'engine-trap',
+      message: 'Plugin load trap in Fruity NoteBook',
+      stack: ['at loadPlugin (/assets/main-Ab12Cd34.js:10:5)'],
+      engineStop: { lastEngine: 'ss_vfs', stopLine: '== stop: trap 0x1000', abortKind: 'trap', memoryBytes: 1024 },
+      plugin: 'Fruity NoteBook',
+      bundle: { version: 'v1', sha: '1111111' },
+    };
+
+    // 6a. Kill switch ON skips all GitHub calls via ClientErrorBridge entrypoint
+    let fetchHits = 0;
+    globalThis.fetch = async () => {
+      fetchHits++;
+      throw new Error('must not call GitHub when kill switch is on');
+    };
+    const ksBridge = new ClientErrorBridge({}, makeEnv({ killSwitch: 'on' }));
+    const ksRes = await ksBridge.reportClientError(basePayload);
+    assert.equal(ksRes.ok, false, 'kill-switch must return non-ok retryable result so reports are never silently dropped (L-119)');
+    assert.equal(ksRes.action, 'kill-switch');
+    assert.equal(ksRes.retryable, true);
+    assert.equal(ksRes.reason, 'kill-switch-enabled');
+    assert.equal(fetchHits, 0);
+    const unboundKsRes = await handleClientErrorReport(basePayload, { ...makeEnv(), KILL_SWITCH_KV: undefined });
+    assert.equal(unboundKsRes.ok, false);
+    assert.equal(unboundKsRes.action, 'kill-switch');
+    assert.equal(unboundKsRes.retryable, true);
+    assert.equal(fetchHits, 0);
+
+    // 6b. Brand-new issue creation -> KV dedup within 30m -> in-place stats PATCH after 30m
+    const stateKv = makeKv();
+    const env = makeEnv({ stateKv });
+    const restCalls = [];
+    const liveIssues = new Map();
+    const liveComments = new Map();
+    let nextIssueNum = 2000;
+    let nextCommentId = 9100;
+    let searchOverride = null;
+    let postIssueHook = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      restCalls.push({ method, u, body });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_test' });
+      if (method === 'GET' && u.includes('/search/issues?q=')) {
+        const parsedUrl = new URL(u);
+        const q = decodeURIComponent(parsedUrl.searchParams.get('q') ?? '');
+        if (searchOverride) return searchOverride(q, u);
+        const fpMatch = /"fingerprint=([0-9a-f]{24})"/.exec(q);
+        const openOnly = q.includes('is:open');
+        const perPage = Math.min(100, Math.max(1, Number(parsedUrl.searchParams.get('per_page') ?? 100) || 100));
+        const order = parsedUrl.searchParams.get('order') === 'desc' ? 'desc' : 'asc';
+        const filtered = [...liveIssues.values()].filter((it) => {
+          if (it.pull_request) return false;
+          if (it.user?.login !== BC.botLogin) return false;
+          if (openOnly && it.state !== 'open') return false;
+          if (fpMatch && !String(it.body ?? '').includes(`fingerprint=${fpMatch[1]}`)) return false;
+          return true;
+        });
+        filtered.sort((a, b) => (order === 'desc' ? b.number - a.number : a.number - b.number));
+        return Response.json({
+          total_count: filtered.length,
+          incomplete_results: false,
+          items: filtered.slice(0, perPage),
+        });
+      }
+      if (method === 'POST' && u.endsWith(`/repos/${REPO}/issues`)) {
+        const num = ++nextIssueNum;
+        const issue = {
+          number: num,
+          state: 'open',
+          state_reason: null,
+          title: body.title,
+          body: body.body,
+          type: body.type ? { name: body.type } : null,
+          created_at: '2026-12-13T10:00:00.000Z',
+          updated_at: '2026-12-13T10:00:00.000Z',
+          user: { login: BC.botLogin, type: 'Bot' },
+        };
+        liveIssues.set(num, issue);
+        liveComments.set(num, []);
+        if (postIssueHook) postIssueHook(issue);
+        return Response.json(issue, { status: 201 });
+      }
+      const patchCommentM = /\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/.exec(u);
+      if (method === 'PATCH' && patchCommentM) {
+        const cid = Number(patchCommentM[1]);
+        for (const list of liveComments.values()) {
+          const hit = list.find((c) => c.id === cid);
+          if (hit) {
+            hit.body = body.body;
+            return Response.json(hit);
+          }
+        }
+        return new Response('not found', { status: 404 });
+      }
+      const commentsM = /\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments/.exec(u);
+      if (commentsM) {
+        const num = Number(commentsM[1]);
+        const list = liveComments.get(num) ?? [];
+        if (method === 'GET') return Response.json(list);
+        if (method === 'POST') {
+          const item = { id: ++nextCommentId, user: { login: BC.botLogin, type: 'Bot' }, body: body.body, created_at: '2026-12-13T11:00:00.000Z' };
+          list.push(item);
+          liveComments.set(num, list);
+          return Response.json(item, { status: 201 });
+        }
+      }
+      const issueM = /\/repos\/[^/]+\/[^/]+\/issues\/(\d+)$/.exec(u);
+      if (issueM) {
+        const num = Number(issueM[1]);
+        const issue = liveIssues.get(num);
+        if (!issue) return new Response('not found', { status: 404 });
+        if (method === 'GET') return Response.json(issue);
+        if (method === 'PATCH') {
+          if (body.body !== undefined) issue.body = body.body;
+          if (body.state !== undefined) issue.state = body.state;
+          if (body.state_reason !== undefined) issue.state_reason = body.state_reason;
+          return Response.json(issue);
+        }
+      }
+      if (method === 'GET' && u.includes('/dependencies/blocking')) {
+        return Response.json([]);
+      }
+      if (u.endsWith('/graphql')) {
+        return Response.json({
+          data: {
+            addProjectV2ItemById: { item: { id: 'PVTI_1' } },
+            updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } },
+            repository: {
+              issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            },
+          },
+        });
+      }
+      throw new Error(`unexpected fetch ${method} ${u}`);
+    };
+
+    const t0 = Date.parse('2026-12-13T10:00:00.000Z');
+    const createdRes = await handleClientErrorReport(basePayload, env, { nowMs: t0 });
+    assert.equal(createdRes.action, 'created');
+    assert.equal(createdRes.issueNumber, 2001);
+    const postCreate = restCalls.find((c) => c.method === 'POST' && c.u.endsWith('/issues'));
+    assert.equal(postCreate.body.type, undefined, 'brand-new client-error issue MUST NOT set type: Task');
+    assert.match(postCreate.body.body, new RegExp(`<!-- project-bridge:client-error fingerprint=${createdRes.fingerprint} -->`));
+    assert.match(postCreate.body.body, /<!-- harness-v2:client-error-triage -->/);
+    assert.equal(stateKv.meta.get(`client_error_fp_v1:${createdRes.fingerprint}`)?.expirationTtl, 2_592_000);
+    assert.equal(restCalls.some((c) => c.u.endsWith('/graphql')), false, 'must NOT add brand-new client-error issue to Project #3');
+
+    // Raw HTML & protocol-relative Markdown neutralization in created Issue body (- Message:, - Browser:, stack, and JSON fence)
+    const xssRes = await handleClientErrorReport(
+      {
+        v: 1,
+        kind: 'page-error',
+        message: 'Crash <img src=//evil.example/p.png> ![x](//evil.example/p.png) ![](//evil.example/q.png) `tick`',
+        stack: ['at render (//evil.example/bad.js:12:3)', 'at ext (chrome-extension://abcdef/content.js:4:1)'],
+        browser: {
+          name: 'Chrome <img src=//evil.example/b.png> ![b](//evil.example/b.png)',
+          version: '132',
+          os: 'Linux ![os](//evil.example/os.png)',
+          arch: 'x86_64',
+        },
+        bundle: { version: 'v1', sha: '1111111' },
+      },
+      env,
+      { nowMs: t0 + 1000 },
+    );
+    assert.equal(xssRes.ok, true);
+    assert.equal(xssRes.action, 'created');
+    const xssBody = String(liveIssues.get(xssRes.issueNumber)?.body ?? '');
+    const xssSummary = xssBody.split('## Sanitized Error Payload')[0] ?? '';
+    assert.equal(xssBody.includes('//evil.example'), false, 'protocol-relative //evil.example must be neutralized everywhere in Issue body');
+    assert.equal(xssBody.includes('](//'), false, 'protocol-relative Markdown link/image must be neutralized everywhere in Issue body');
+    assert.equal(xssBody.includes('<img'), false, 'raw <img HTML tag must be neutralized everywhere in Issue body');
+    assert.equal(xssSummary.includes('!['), false, 'Markdown image syntax ![ must be escaped in unfenced summary');
+    assert.match(xssSummary, /- Message: Crash &lt;img src=&lt;url&gt;&gt; \\!\\\[x\\\]\(&lt;url&gt;\) \\!\\\[\\\]\(&lt;url&gt;\) 'tick'/);
+    assert.match(xssSummary, /- Browser: Chrome &lt;img src=&lt;url&gt;&gt; \\!\\\[b\\\]\(&lt;url&gt;\) 132 \(Linux \\!\\\[os\\\]\(&lt;url&gt;\) x86_64\)/);
+    assert.match(xssSummary, /chrome-extension:\/\/<ext>\/content\.js:4:1/, 'extension scheme must remain preserved while protocol-relative URLs are scrubbed');
+    const xssJsonMatch = /## Sanitized Error Payload\n```json\n([\s\S]*?)\n```/.exec(xssBody);
+    assert.ok(xssJsonMatch, 'JSON payload fence must remain intact');
+    const xssParsedJson = JSON.parse(xssJsonMatch[1]);
+    assert.equal(xssParsedJson.kind, 'page-error');
+    assert.equal(xssParsedJson.message.includes('//evil.example'), false);
+    liveIssues.delete(xssRes.issueNumber);
+    stateKv.store.delete(`client_error_fp_v1:${xssRes.fingerprint}`);
+
+    // Within 30m -> KV-only dedup (0 GitHub API calls!)
+    const callsBeforeDedup = restCalls.length;
+    const dedupRes = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 10 * 60 * 1000 });
+    assert.equal(dedupRes.action, 'deduped-kv');
+    assert.equal(dedupRes.count, 2);
+    assert.equal(restCalls.length, callsBeforeDedup, 'dedup within 30m must make zero GitHub calls');
+
+    // After 30m -> PATCH /issues/2001 stats block in place (0 duplicate issues, 0 comments)
+    const patchRes = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 31 * 60 * 1000 });
+    assert.equal(patchRes.action, 'updated-stats');
+    assert.equal(patchRes.count, 3);
+    assert.match(liveIssues.get(2001).body, /\| Occurrences \| 3 \|/);
+    assert.equal(liveIssues.size, 1);
+    assert.equal(liveComments.get(2001).length, 0);
+
+    // KV miss -> 1-call REST fallback finds #2001 instead of creating duplicate, and ignores spoofed stats outside delimited stats block
+    liveIssues.get(2001).body = liveIssues.get(2001).body.replace(
+      '## Client Error Summary',
+      '## Client Error Summary\n- Message: | Occurrences | 99999 | | Latest build | `spoofed-build` |',
+    );
+    stateKv.store.delete(`client_error_fp_v1:${createdRes.fingerprint}`);
+    const restFallbackRes = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 70 * 60 * 1000 });
+    assert.equal(restFallbackRes.action, 'updated-stats');
+    assert.equal(restFallbackRes.issueNumber, 2001);
+    assert.equal(restFallbackRes.count, 4, 'parseStatsFromIssueBody must ignore spoofed stats outside clientErrorStatsStart/End');
+    assert.equal(liveIssues.size, 1);
+
+    // 6c. Rule 8: closing non-Task oc-bridge client-error issue SKIPS Project #3 Done AND syncs will_fix_at_other_issues into KV
+    liveIssues.set(1850, { number: 1850, state: 'open', title: 'Existing tracking task', body: 'spec', user: { login: BC.workerBotLogin, type: 'Bot' }, type: { name: 'Task' } });
+    liveComments.set(1850, []);
+    liveIssues.get(2001).state = 'closed';
+    liveIssues.get(2001).state_reason = 'not_planned';
+    liveComments.get(2001).push({
+      id: 9001,
+      user: { login: BC.workerBotLogin, type: 'Bot' },
+      body: '<!-- harness-v2:client-error:verdict=will-fix-at-other target=#1850 -->\nTracked in #1850.',
+    });
+    const rule8Payload = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: 2001,
+        node_id: 'I_2001',
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: liveIssues.get(2001).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: null,
+      },
+    });
+    const gqlBeforeRule8 = restCalls.filter((c) => c.u.endsWith('/graphql')).length;
+    const rule8Resp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-nontask',
+          'x-hub-signature-256': signBody('hook-secret', rule8Payload),
+        },
+        body: rule8Payload,
+      },
+      env,
+    );
+    assert.equal(rule8Resp.status, 200);
+    const rule8Json = await rule8Resp.json();
+    assert.equal(rule8Json.results[0].actions[0].skipped, true);
+    assert.equal(rule8Json.results[0].actions[0].reason, 'non-task-bridge-issue');
+    assert.equal(rule8Json.results[0].actions[0].clientErrorSynced.verdict, 'will_fix_at_other_issues');
+    assert.equal(rule8Json.results[0].actions[0].clientErrorSynced.targetIssue, 1850);
+    assert.equal(restCalls.filter((c) => c.u.endsWith('/graphql')).length, gqlBeforeRule8, 'Rule 8 MUST NOT pollute Project #3 for non-Task oc-bridge issue');
+
+    // 6d. will_fix_at_other_issues: open #1850 -> posts 1 merged note -> throttles within 60m -> patches same note after 60m -> closes #1850 -> stale suppressed -> new build refiles regression!
+    const m1 = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 80 * 60 * 1000 });
+    assert.equal(m1.action, 'merged-target-updated');
+    assert.equal(m1.targetIssue, 1850);
+    assert.equal(liveComments.get(1850).length, 1);
+    assert.match(liveComments.get(1850)[0].body, new RegExp(`<!-- project-bridge:client-error-merged fingerprint=${createdRes.fingerprint} from=#2001 -->`));
+    const m2 = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 95 * 60 * 1000 });
+    assert.equal(m2.action, 'merged-target-throttled');
+    assert.equal(liveComments.get(1850).length, 1);
+    const m3 = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 150 * 60 * 1000 });
+    assert.equal(m3.action, 'merged-target-updated');
+    assert.equal(liveComments.get(1850).length, 1, 'must PATCH existing occurrence note in place rather than spamming comments');
+    assert.match(liveComments.get(1850)[0].body, /count=7/);
+    liveIssues.get(1850).state = 'closed';
+    const mStale = await handleClientErrorReport(basePayload, env, { nowMs: t0 + 220 * 60 * 1000 });
+    assert.equal(mStale.action, 'suppressed-stale-build');
+    const mReg = await handleClientErrorReport(
+      { ...basePayload, bundle: { version: 'v2', sha: '2222222' } },
+      env,
+      { nowMs: t0 + 225 * 60 * 1000 },
+    );
+    assert.equal(mReg.action, 'refiled-regression');
+    assert.equal(mReg.priorIssue, 2001);
+    assert.equal(mReg.priorTargetIssue, 1850);
+    assert.match(liveIssues.get(mReg.issueNumber).body, /Regression of: #2001 \(previously tracked in #1850\)/);
+
+    // 6e. not_planned suppression: within 14d same build suppressed, after 14d same build suppressed, within 14d new build needs 3 hits, after 14d new build refiles on hit 1
+    const npPayload = { ...basePayload, kind: 'page-error', message: 'Extension noise sample', plugin: null, engineStop: null, bundle: { version: 'v10', sha: 'aaaaaaa' } };
+    const npCreated = await handleClientErrorReport(npPayload, env, { nowMs: t0 });
+    assert.equal(npCreated.action, 'created');
+    liveIssues.get(npCreated.issueNumber).state = 'closed';
+    liveIssues.get(npCreated.issueNumber).state_reason = 'not_planned';
+    liveComments.get(npCreated.issueNumber).push({
+      id: 9500,
+      user: { login: BC.workerBotLogin, type: 'Bot' },
+      body: '<!-- harness-v2:client-error:verdict=not-planned category=browser_extension -->\nExtension only.',
+    });
+    const npClosePayload = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: npCreated.issueNumber,
+        node_id: `I_${npCreated.issueNumber}`,
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: liveIssues.get(npCreated.issueNumber).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: null,
+      },
+    });
+    const npCloseResp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-np',
+          'x-hub-signature-256': signBody('hook-secret', npClosePayload),
+        },
+        body: npClosePayload,
+      },
+      env,
+    );
+    assert.equal(npCloseResp.status, 200);
+    // Sync happened at Date.now(); pin suppressedUntil deterministically in KV for time-travel test
+    const npKvKey = `client_error_fp_v1:${npCreated.fingerprint}`;
+    const npKvObj = JSON.parse(stateKv.store.get(npKvKey));
+    assert.equal(npKvObj.verdict, 'not_planned');
+    npKvObj.suppressedUntil = new Date(t0 + 14 * 24 * 60 * 60 * 1000).toISOString();
+    stateKv.store.set(npKvKey, JSON.stringify(npKvObj));
+
+    assert.equal((await handleClientErrorReport(npPayload, env, { nowMs: t0 + 1000 })).action, 'suppressed-not-planned');
+    assert.equal((await handleClientErrorReport(npPayload, env, { nowMs: t0 + 20 * 24 * 60 * 60 * 1000 })).action, 'suppressed-not-planned', 'same build stays suppressed even after 14d');
+    const npNewBuild = { ...npPayload, bundle: { version: 'v11', sha: 'bbbbbbb' } };
+    assert.equal((await handleClientErrorReport(npNewBuild, env, { nowMs: t0 + 2000 })).action, 'suppressed-not-planned', 'hit 1 on newer build within 14d suppressed');
+    assert.equal((await handleClientErrorReport(npNewBuild, env, { nowMs: t0 + 3000 })).action, 'suppressed-not-planned', 'hit 2 on newer build within 14d suppressed');
+    const npHit3 = await handleClientErrorReport(npNewBuild, env, { nowMs: t0 + 4000 });
+    assert.equal(npHit3.action, 'refiled-regression', 'hit 3 on newer build refiles cleanly');
+
+    // Reopened prior issue adoption (Round 17 Blocker #2): if prior closed/not_planned issue was manually reopened
+    // while KV still records closed/not_planned (expired), newer-build report MUST adopt live open #prior instead of creating a duplicate!
+    const reopenAdoptPayload = { ...basePayload, message: 'Reopened prior not_planned adoption test', bundle: { version: 'v12', sha: 'ccccccc' } };
+    const reopenAdoptCreated = await handleClientErrorReport(reopenAdoptPayload, env, { nowMs: t0 + 21 * 24 * 60 * 60 * 1000 });
+    assert.equal(reopenAdoptCreated.action, 'created');
+    const reopenAdoptKvKey = `client_error_fp_v1:${reopenAdoptCreated.fingerprint}`;
+    const reopenAdoptKvObj = JSON.parse(stateKv.store.get(reopenAdoptKvKey));
+    reopenAdoptKvObj.issueState = 'closed';
+    reopenAdoptKvObj.stateReason = 'not_planned';
+    reopenAdoptKvObj.verdict = 'not_planned';
+    reopenAdoptKvObj.suppressedUntil = new Date(t0 + 20 * 24 * 60 * 60 * 1000).toISOString();
+    stateKv.store.set(reopenAdoptKvKey, JSON.stringify(reopenAdoptKvObj));
+    // Live issue on GitHub is OPEN (manually reopened!)
+    liveIssues.get(reopenAdoptCreated.issueNumber).state = 'open';
+    const issuesBeforeReopenAdopt = liveIssues.size;
+    const reopenAdoptRes = await handleClientErrorReport(
+      { ...reopenAdoptPayload, bundle: { version: 'v13', sha: 'ddddddd' } },
+      env,
+      { nowMs: t0 + 22 * 24 * 60 * 60 * 1000 },
+    );
+    assert.equal(reopenAdoptRes.action, 'deduped-kv', 'reopened prior issue must be adopted instead of creating duplicate');
+    assert.equal(reopenAdoptRes.issueNumber, reopenAdoptCreated.issueNumber);
+    assert.equal(liveIssues.size, issuesBeforeReopenAdopt, 'zero duplicate issues may be created when prior issue is live-open');
+    assert.equal(JSON.parse(stateKv.store.get(reopenAdoptKvKey)).issueState, 'open', 'KV state must be restored to open on adoption');
+    // Post-14d expiry: hit 1 on a newer build refiles immediately (no 3-hit wait)
+    const npExpiredPayload = { ...npPayload, message: 'Extension noise post-14d expiry check', bundle: { version: 'v20', sha: 'ddddddd' } };
+    const npExpCreated = await handleClientErrorReport(npExpiredPayload, env, { nowMs: t0 });
+    assert.equal(npExpCreated.action, 'created');
+    liveIssues.get(npExpCreated.issueNumber).state = 'closed';
+    liveIssues.get(npExpCreated.issueNumber).state_reason = 'not_planned';
+    liveComments.get(npExpCreated.issueNumber).push({
+      id: 9550,
+      user: { login: BC.workerBotLogin, type: 'Bot' },
+      body: '<!-- harness-v2:client-error:verdict=not-planned category=browser_extension -->\nExtension only.',
+    });
+    const npExpKvKey = `client_error_fp_v1:${npExpCreated.fingerprint}`;
+    const npExpKv = JSON.parse(stateKv.store.get(npExpKvKey));
+    npExpKv.issueState = 'closed';
+    npExpKv.stateReason = 'not_planned';
+    npExpKv.verdict = 'not_planned';
+    npExpKv.suppressedUntil = new Date(t0 + 14 * 24 * 60 * 60 * 1000).toISOString();
+    stateKv.store.set(npExpKvKey, JSON.stringify(npExpKv));
+    const npExpRefile = await handleClientErrorReport(
+      { ...npExpiredPayload, bundle: { version: 'v21', sha: 'eeeeeee' } },
+      env,
+      { nowMs: t0 + 15 * 24 * 60 * 60 * 1000 },
+    );
+    assert.equal(npExpRefile.action, 'refiled-regression', 'after 14d expiry, hit 1 on a newer build must refile immediately');
+
+    // 6f. Promoted ready_for_fix -> separate oc-worker Task #2200: closing #E syncs ready_for_fix+targetIssue=#2200 without Project #3 pollution; open #2200 gets merged note, closed #2200 ignores stale build and refiles regression on new build
+    liveIssues.set(2200, { number: 2200, state: 'open', title: 'Worker-authored fix Task', body: 'spec', user: { login: BC.workerBotLogin, type: 'Bot' }, type: { name: 'Task' } });
+    liveComments.set(2200, []);
+    liveIssues.get(npHit3.issueNumber).state = 'closed';
+    liveIssues.get(npHit3.issueNumber).state_reason = 'not_planned';
+    liveComments.get(npHit3.issueNumber).push({
+      id: 9600,
+      user: { login: BC.workerBotLogin, type: 'Bot' },
+      body: '<!-- harness-v2:client-error:verdict=ready-for-fix target=#2200 -->\nPromoted to tracked Task #2200.',
+    });
+    const rfClosePayload = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: npHit3.issueNumber,
+        node_id: `I_${npHit3.issueNumber}`,
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: liveIssues.get(npHit3.issueNumber).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: null,
+      },
+    });
+    const gqlBeforeRfClose = restCalls.filter((c) => c.u.endsWith('/graphql')).length;
+    const rfCloseResp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-rf',
+          'x-hub-signature-256': signBody('hook-secret', rfClosePayload),
+        },
+        body: rfClosePayload,
+      },
+      env,
+    );
+    assert.equal(rfCloseResp.status, 200);
+    const rfCloseJson = await rfCloseResp.json();
+    assert.equal(rfCloseJson.results[0].actions[0].skipped, true);
+    assert.equal(rfCloseJson.results[0].actions[0].clientErrorSynced.verdict, 'ready_for_fix');
+    assert.equal(rfCloseJson.results[0].actions[0].clientErrorSynced.targetIssue, 2200);
+    assert.equal(restCalls.filter((c) => c.u.endsWith('/graphql')).length, gqlBeforeRfClose, 'closing oc-bridge #E must never pollute Project #3');
+    const rfOpenRecurrence = await handleClientErrorReport(npNewBuild, env, { nowMs: t0 + 5000 });
+    assert.equal(rfOpenRecurrence.action, 'merged-target-updated');
+    assert.equal(rfOpenRecurrence.targetIssue, 2200);
+    liveIssues.get(2200).state = 'closed';
+    liveIssues.get(2200).state_reason = 'completed';
+    assert.equal((await handleClientErrorReport(npNewBuild, env, { nowMs: t0 + 70 * 60 * 1000 })).action, 'suppressed-stale-build');
+    const rfReg = await handleClientErrorReport(
+      { ...npPayload, bundle: { version: 'v12', sha: 'ccccccc' } },
+      env,
+      { nowMs: t0 + 75 * 60 * 1000 },
+    );
+    assert.equal(rfReg.action, 'refiled-regression');
+    assert.equal(rfReg.priorTargetIssue, 2200);
+
+    // 6f-2. L-119 404 recovery (isolated bucket timestamps so earlier 10:00 bucket stays unsaturated)
+    const delBucketT = t0 + 2 * 60 * 60 * 1000;
+    const delOpenPayload = { ...basePayload, message: 'Deleted open report issue recovery test', bundle: { version: 'v30', sha: '3030303' } };
+    const delOpenCreated = await handleClientErrorReport(delOpenPayload, env, { nowMs: delBucketT });
+    assert.equal(delOpenCreated.action, 'created');
+    liveIssues.delete(delOpenCreated.issueNumber);
+    const delOpenRecovered = await handleClientErrorReport(delOpenPayload, env, { nowMs: delBucketT + 40 * 60 * 1000 });
+    assert.equal(delOpenRecovered.ok, true, '404 on deleted open report issue must recover cleanly');
+    assert.equal(delOpenRecovered.action, 'created');
+    assert.notEqual(delOpenRecovered.issueNumber, delOpenCreated.issueNumber);
+
+    const delTargetPayload = { ...basePayload, message: 'Deleted tracked target recovery test', bundle: { version: 'v31', sha: '3131313' } };
+    const delTargetCreated = await handleClientErrorReport(delTargetPayload, env, { nowMs: delBucketT + 50 * 60 * 1000 });
+    const delTargetKvKey = `client_error_fp_v1:${delTargetCreated.fingerprint}`;
+    const delTargetState = JSON.parse(stateKv.store.get(delTargetKvKey));
+    delTargetState.issueState = 'closed';
+    delTargetState.verdict = 'will_fix_at_other_issues';
+    delTargetState.targetIssue = 9999;
+    delTargetState.lastGitHubSyncAt = null;
+    stateKv.store.set(delTargetKvKey, JSON.stringify(delTargetState));
+    liveIssues.get(delTargetCreated.issueNumber).state = 'closed';
+    const delTargetRecovered = await handleClientErrorReport(delTargetPayload, env, { nowMs: delBucketT + 50 * 60 * 1000 + 5000 });
+    assert.equal(delTargetRecovered.ok, true, '404 on deleted tracked target #9999 must clear stale target and refile cleanly');
+    assert.equal(delTargetRecovered.action, 'refiled-regression');
+    assert.equal(delTargetRecovered.priorTargetIssue, 9999);
+    assert.equal(JSON.parse(stateKv.store.get(delTargetKvKey)).targetIssue, null, 'stale deleted targetIssue must be cleared in KV');
+
+    // 6f-2b. Deleted target 404 rejected by burst cap must NOT pre-clear targetIssue in KV: retry in next bucket STILL recreates!
+    const delCapPayload = { ...basePayload, message: 'Deleted target burst-capped retry test', bundle: { version: 'v32', sha: '3232323' } };
+    const delCapCreated = await handleClientErrorReport(delCapPayload, env, { nowMs: delBucketT + 60 * 60 * 1000 });
+    const delCapKvKey = `client_error_fp_v1:${delCapCreated.fingerprint}`;
+    const delCapState = JSON.parse(stateKv.store.get(delCapKvKey));
+    delCapState.issueState = 'closed';
+    delCapState.verdict = 'will_fix_at_other_issues';
+    delCapState.targetIssue = 9998;
+    delCapState.lastGitHubSyncAt = null;
+    stateKv.store.set(delCapKvKey, JSON.stringify(delCapState));
+    liveIssues.get(delCapCreated.issueNumber).state = 'closed';
+    const capT = Date.parse('2026-12-13T15:00:00.000Z');
+    const capBucketKey = `client_error_window_v1:${Math.floor(capT / (10 * 60 * 1000))}`;
+    stateKv.store.set(capBucketKey, '10');
+    const delCapRejected = await handleClientErrorReport(delCapPayload, env, { nowMs: capT + 1000 });
+    assert.equal(delCapRejected.ok, false);
+    assert.equal(delCapRejected.action, 'rate-limited');
+    assert.equal(delCapRejected.retryable, true);
+    assert.equal(JSON.parse(stateKv.store.get(delCapKvKey)).targetIssue, 9998, 'rate-limited 404 recovery must keep targetIssue intact so retry does not wedge into suppressed-stale-build');
+    const delCapRetried = await handleClientErrorReport(delCapPayload, env, { nowMs: capT + 10 * 60 * 1000 + 1000 });
+    assert.equal(delCapRetried.ok, true, 'retry after burst cap reset must still recreate report for deleted target');
+    assert.equal(delCapRetried.action, 'refiled-regression');
+    assert.equal(delCapRetried.priorTargetIssue, 9998);
+    assert.equal(JSON.parse(stateKv.store.get(delCapKvKey)).targetIssue, null);
+
+    // 6f-2c. createClientErrorIssue KV put failure after POST /issues: retries 3x, returns non-ok retryable kv-sync-failed with issueNumber, and subsequent retry adopts created issue via REST without duplicate!
+    const kvSyncPayload = { ...basePayload, message: 'Post-create KV put failure adoption test', bundle: { version: 'v33', sha: '3333333' } };
+    const kvSyncFailKv = makeKv();
+    let fpPutAttempts = 0;
+    const origFpPut = kvSyncFailKv.put.bind(kvSyncFailKv);
+    kvSyncFailKv.put = async (k, v, opts) => {
+      if (k.startsWith('client_error_fp_v1:')) {
+        fpPutAttempts++;
+        throw new Error('transient KV put outage');
+      }
+      return origFpPut(k, v, opts);
+    };
+    const origSleepSync = bridgeRuntime.sleep;
+    bridgeRuntime.sleep = async () => {};
+    let kvSyncFailRes;
+    try {
+      kvSyncFailRes = await handleClientErrorReport(kvSyncPayload, makeEnv({ stateKv: kvSyncFailKv }), { nowMs: t0 });
+    } finally {
+      bridgeRuntime.sleep = origSleepSync;
+    }
+    assert.equal(fpPutAttempts, 3, 'createClientErrorIssue must retry KV put up to 3 bounded attempts');
+    assert.equal(kvSyncFailRes.ok, false, 'post-create KV failure must NEVER return ok:true');
+    assert.equal(kvSyncFailRes.action, 'kv-sync-failed');
+    assert.equal(kvSyncFailRes.retryable, true);
+    assert.equal(kvSyncFailRes.reason, 'kv-put-failed');
+    assert.equal(typeof kvSyncFailRes.issueNumber, 'number');
+    // Once KV recovers, retry adopts already-created issue via REST (zero duplicate issue created!)
+    kvSyncFailKv.put = origFpPut;
+    const issuesBeforeAdopt = liveIssues.size;
+    const adoptedRes = await handleClientErrorReport(kvSyncPayload, makeEnv({ stateKv: kvSyncFailKv }), { nowMs: t0 + 2000 });
+    assert.equal(adoptedRes.ok, true);
+    assert.equal(adoptedRes.issueNumber, kvSyncFailRes.issueNumber, 'retry after kv-sync-failed must adopt existing issue without creating duplicate');
+    assert.equal(liveIssues.size, issuesBeforeAdopt, 'zero duplicate issue created on retry after kv-sync-failed');
+    // Same check for regression refile when KV still holds old closed issue #prior -> retry adopts newly created issue instead of duplicating!
+    const regAdoptPayload = { ...basePayload, message: 'Regression post-create KV failure adoption test', bundle: { version: 'v34', sha: '3434343' } };
+    const regAdoptKv = makeKv();
+    const regAdoptEnv = makeEnv({ stateKv: regAdoptKv });
+    const regInitial = await handleClientErrorReport(regAdoptPayload, regAdoptEnv, { nowMs: t0 });
+    const regKvKey = `client_error_fp_v1:${regInitial.fingerprint}`;
+    const regKvState = JSON.parse(regAdoptKv.store.get(regKvKey));
+    regKvState.issueState = 'closed';
+    regKvState.stateReason = 'completed';
+    regKvState.verdict = 'ready_for_fix';
+    regAdoptKv.store.set(regKvKey, JSON.stringify(regKvState));
+    liveIssues.get(regInitial.issueNumber).state = 'closed';
+    const origRegPut = regAdoptKv.put.bind(regAdoptKv);
+    regAdoptKv.put = async (k, v, opts) => {
+      if (k.startsWith('client_error_fp_v1:')) throw new Error('kv write failed on regression');
+      return origRegPut(k, v, opts);
+    };
+    const origSleepReg = bridgeRuntime.sleep;
+    bridgeRuntime.sleep = async () => {};
+    let regFailRes;
+    try {
+      regFailRes = await handleClientErrorReport(
+        { ...regAdoptPayload, bundle: { version: 'v35', sha: '3535353' } },
+        regAdoptEnv,
+        { nowMs: t0 + 1000 },
+      );
+    } finally {
+      bridgeRuntime.sleep = origSleepReg;
+    }
+    assert.equal(regFailRes.ok, false);
+    assert.equal(regFailRes.action, 'kv-sync-failed');
+    assert.equal(regFailRes.retryable, true);
+    assert.notEqual(regFailRes.issueNumber, regInitial.issueNumber);
+    regAdoptKv.put = origRegPut;
+    const issuesBeforeRegAdopt = liveIssues.size;
+    const regAdopted = await handleClientErrorReport(
+      { ...regAdoptPayload, bundle: { version: 'v35', sha: '3535353' } },
+      regAdoptEnv,
+      { nowMs: t0 + 2000 },
+    );
+    assert.equal(regAdopted.ok, true);
+    assert.equal(regAdopted.issueNumber, regFailRes.issueNumber, 'regression retry after kv-sync-failed must adopt newly created open issue');
+    assert.equal(liveIssues.size, issuesBeforeRegAdopt, 'zero duplicate regression issue created on retry');
+
+    // 6f-2d. Unlimited-age Search API fallback (>100 other OPEN bridge issues), incomplete_results & total_count > items.length fail-closed, AND bidirectional post-POST reconciliation!
+    for (let k = 0; k < 120; k++) {
+      const fillerNum = 5000 + k;
+      liveIssues.set(fillerNum, {
+        number: fillerNum,
+        state: 'open',
+        title: `Filler open bridge report #${k}`,
+        body: `<!-- project-bridge:client-error fingerprint=${String(k).padStart(24, '0')} -->`,
+        user: { login: BC.botLogin, type: 'Bot' },
+      });
+    }
+    const oldOpenPayload = { ...basePayload, message: 'Old open issue beyond 100-item open window', bundle: { version: 'v50', sha: '5050505' } };
+    const oldOpenCreated = await handleClientErrorReport(oldOpenPayload, env, { nowMs: t0 + 4 * 60 * 60 * 1000 });
+    assert.equal(oldOpenCreated.action, 'created');
+    stateKv.store.delete(`client_error_fp_v1:${oldOpenCreated.fingerprint}`);
+    const oldOpenFound = await handleClientErrorReport(oldOpenPayload, env, { nowMs: t0 + 5 * 60 * 60 * 1000 });
+    assert.equal(oldOpenFound.ok, true, 'Search API fallback must find matching open issue even with >100 other open bridge issues');
+    assert.equal(oldOpenFound.issueNumber, oldOpenCreated.issueNumber);
+
+    // incomplete_results: true AND total_count > items.length (with incomplete_results: false) MUST both fail closed (dedup-search-failed, retryable: true) and NEVER create duplicates!
+    const incPayload = { ...basePayload, message: 'Incomplete search fail-closed check', bundle: { version: 'v51', sha: '5151515' } };
+    const issuesBeforeInc = liveIssues.size;
+    searchOverride = () => Response.json({ total_count: 1, incomplete_results: true, items: [] });
+    let incRes;
+    try {
+      incRes = await handleClientErrorReport(incPayload, env, { nowMs: t0 + 5 * 60 * 60 * 1000 });
+    } finally {
+      searchOverride = null;
+    }
+    assert.equal(incRes.ok, false);
+    assert.equal(incRes.action, 'dedup-search-failed');
+    assert.equal(incRes.retryable, true);
+    assert.equal(liveIssues.size, issuesBeforeInc, 'incomplete search results must NEVER create a duplicate issue');
+
+    const truncPayload = { ...basePayload, message: 'Truncated total_count > items.length fail-closed check', bundle: { version: 'v51b', sha: '5151516' } };
+    const issuesBeforeTrunc = liveIssues.size;
+    searchOverride = () =>
+      Response.json({
+        total_count: 101,
+        incomplete_results: false,
+        items: [{ number: 6001, state: 'open', body: 'unrelated', user: { login: BC.botLogin, type: 'Bot' } }],
+      });
+    let truncRes;
+    try {
+      truncRes = await handleClientErrorReport(truncPayload, env, { nowMs: t0 + 5 * 60 * 60 * 1000 });
+    } finally {
+      searchOverride = null;
+    }
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.action, 'dedup-search-failed');
+    assert.equal(truncRes.retryable, true);
+    assert.equal(liveIssues.size, issuesBeforeTrunc, 'total_count > items.length ceiling breach must fail closed without creating duplicate');
+
+    // Bidirectional best-effort post-create reconciliation (sequential mock; concurrent atomicity is documented as best-effort under Search eventual consistency):
+    // (a) Higher creator #N sees lower open #W < #N -> closes #N as not_planned, updates KV to #W, returns deduped-race!
+    const racePayload = { ...basePayload, message: 'Post-create reconciliation (sequential mock) lower winner test', bundle: { version: 'v52', sha: '5252525' } };
+    const raceFp = (await handleClientErrorReport(racePayload, makeEnv(), { nowMs: t0 + 6 * 60 * 60 * 1000 })).fingerprint;
+    for (const [k, v] of [...liveIssues.entries()]) {
+      if (String(v.body ?? '').includes(raceFp)) liveIssues.delete(k);
+    }
+    const raceKv = makeKv();
+    const raceEnv = makeEnv({ stateKv: raceKv });
+    postIssueHook = (createdIssue) => {
+      const lowerNum = createdIssue.number - 1;
+      liveIssues.set(lowerNum, {
+        ...createdIssue,
+        number: lowerNum,
+        state: 'open',
+      });
+      liveComments.set(lowerNum, []);
+    };
+    let raceRes;
+    try {
+      raceRes = await handleClientErrorReport(racePayload, raceEnv, { nowMs: t0 + 6 * 60 * 60 * 1000 });
+    } finally {
+      postIssueHook = null;
+    }
+    assert.equal(raceRes.ok, true);
+    assert.equal(raceRes.action, 'deduped-race', 'higher-numbered concurrent bridge issue must reconcile into lower winner');
+    assert.equal(raceRes.issueNumber, raceRes.closedDuplicate - 1);
+    assert.equal(liveIssues.get(raceRes.closedDuplicate).state, 'closed', 'higher-numbered duplicate must be closed');
+    assert.equal(liveIssues.get(raceRes.closedDuplicate).state_reason, 'not_planned');
+    assert.equal(liveIssues.get(raceRes.issueNumber).state, 'open');
+    assert.equal(JSON.parse(raceKv.store.get(`client_error_fp_v1:${raceFp}`)).issueNumber, raceRes.issueNumber);
+
+    // (b) Lower creator #N sees higher-numbered open duplicate #H > #N -> keeps #N open & in KV, closes #H as not_planned!
+    const highRacePayload = { ...basePayload, message: 'Bidirectional lower creator closes higher duplicate test', bundle: { version: 'v53', sha: '5353535' } };
+    const highRaceKv = makeKv();
+    const highRaceEnv = makeEnv({ stateKv: highRaceKv });
+    let injectedHigherNum = null;
+    postIssueHook = (createdIssue) => {
+      injectedHigherNum = createdIssue.number + 1;
+      nextIssueNum = Math.max(nextIssueNum, injectedHigherNum);
+      liveIssues.set(injectedHigherNum, {
+        ...createdIssue,
+        number: injectedHigherNum,
+        state: 'open',
+      });
+      liveComments.set(injectedHigherNum, []);
+    };
+    let highRaceRes;
+    try {
+      highRaceRes = await handleClientErrorReport(highRacePayload, highRaceEnv, { nowMs: t0 + 6 * 60 * 60 * 1000 + 5000 });
+    } finally {
+      postIssueHook = null;
+    }
+    assert.equal(highRaceRes.ok, true);
+    assert.equal(highRaceRes.action, 'created');
+    assert.deepEqual(highRaceRes.closedDuplicates, [injectedHigherNum], 'lower creator must close higher-numbered open duplicate');
+    assert.equal(highRaceRes.count, 2);
+    assert.equal(liveIssues.get(highRaceRes.issueNumber).state, 'open', 'lower winner must stay open');
+    assert.equal(liveIssues.get(injectedHigherNum).state, 'closed', 'higher duplicate must be closed');
+    assert.equal(liveIssues.get(injectedHigherNum).state_reason, 'not_planned');
+    assert.ok(
+      liveComments.get(injectedHigherNum).some((c) => c.body.includes(`Duplicate of #${highRaceRes.issueNumber}`)),
+      'higher duplicate must record Duplicate of #<winner> comment',
+    );
+    assert.equal(JSON.parse(highRaceKv.store.get(`client_error_fp_v1:${highRaceRes.fingerprint}`)).issueNumber, highRaceRes.issueNumber);
+
+    // 6f-3. seenBuildVersions isolation + fail-closed/reopen-safe syncClosedClientErrorToKv (isolated bucket timestamp):
+    const staleKvBucketT = t0 + 7 * 60 * 60 * 1000;
+    const staleKvPayload = { ...basePayload, message: 'Stale open KV new build regression test', bundle: { version: 'v40', sha: '4040404' } };
+    const staleKvCreated = await handleClientErrorReport(staleKvPayload, env, { nowMs: staleKvBucketT });
+    assert.equal(staleKvCreated.action, 'created');
+    liveIssues.get(staleKvCreated.issueNumber).state = 'closed';
+    liveIssues.get(staleKvCreated.issueNumber).state_reason = 'completed';
+    const staleKvNewBuild = await handleClientErrorReport(
+      { ...staleKvPayload, bundle: { version: 'v41', sha: '4141414' } },
+      env,
+      { nowMs: staleKvBucketT + 5 * 60 * 1000 },
+    );
+    assert.equal(staleKvNewBuild.action, 'refiled-regression', 'unseen build within 30m cooldown on stale-open KV must confirm live state and refile instead of poisoning seenBuildVersions');
+
+    // (b) Reopened issue: Rule 8 close webhook must confirm live state === closed before writing issueState=closed to KV
+    const reopenPayload = { ...basePayload, message: 'Reopened before close webhook test', bundle: { version: 'v42', sha: '4242424' } };
+    const reopenCreated = await handleClientErrorReport(reopenPayload, env, { nowMs: t0 + 8 * 60 * 60 * 1000 });
+    assert.equal(reopenCreated.action, 'created');
+    const reopenWebhookBody = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: reopenCreated.issueNumber,
+        node_id: `I_${reopenCreated.issueNumber}`,
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: liveIssues.get(reopenCreated.issueNumber).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: null,
+      },
+    });
+    const reopenResp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-reopen',
+          'x-hub-signature-256': signBody('hook-secret', reopenWebhookBody),
+        },
+        body: reopenWebhookBody,
+      },
+      env,
+    );
+    assert.equal(reopenResp.status, 200);
+    const reopenJson = await reopenResp.json();
+    assert.equal(reopenJson.results[0].actions[0].clientErrorSynced.reason, 'issue-reopened');
+    assert.equal(JSON.parse(stateKv.store.get(`client_error_fp_v1:${reopenCreated.fingerprint}`)).issueState, 'open', 'reopened issue must stay open in KV');
+
+    // (b2) Duplicate-close race: if KV switches to a newer winner issueNumber mid-flight, re-read before put skips with stale-issue-number!
+    liveIssues.get(reopenCreated.issueNumber).state = 'closed';
+    liveIssues.get(reopenCreated.issueNumber).state_reason = 'not_planned';
+    let raceReadCount = 0;
+    let racePutCount = 0;
+    const raceSwapKv = {
+      async get(k) {
+        if (k === `client_error_fp_v1:${reopenCreated.fingerprint}`) {
+          raceReadCount++;
+          const base = JSON.parse(stateKv.store.get(k));
+          return JSON.stringify(raceReadCount === 1 ? base : { ...base, issueNumber: 9999, issueState: 'open' });
+        }
+        return stateKv.store.get(k) ?? null;
+      },
+      async put() {
+        racePutCount++;
+      },
+      async delete() {},
+    };
+    const raceCloseResp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-race-swap',
+          'x-hub-signature-256': signBody('hook-secret', reopenWebhookBody),
+        },
+        body: reopenWebhookBody,
+      },
+      makeEnv({ stateKv: raceSwapKv }),
+    );
+    assert.equal(raceCloseResp.status, 200);
+    const raceCloseJson = await raceCloseResp.json();
+    assert.equal(raceCloseJson.results[0].actions[0].clientErrorSynced.skipped, true);
+    assert.equal(raceCloseJson.results[0].actions[0].clientErrorSynced.reason, 'stale-issue-number');
+    assert.equal(raceCloseJson.results[0].actions[0].clientErrorSynced.trackedIssue, 9999);
+    assert.equal(racePutCount, 0, 'duplicate close webhook must never overwrite a newer winner in KV');
+
+    // (c) Failed KV write in syncClosedClientErrorToKv must return HTTP 500 + schedule waitUntil retry (never silent 200!)
+    liveIssues.get(reopenCreated.issueNumber).state = 'closed';
+    liveIssues.get(reopenCreated.issueNumber).state_reason = 'not_planned';
+    const failPutKv = {
+      async get(k) { return stateKv.store.get(k) ?? null; },
+      async put() { throw new Error('kv write failed during close sync'); },
+      async delete() {},
+    };
+    const origSleep = bridgeRuntime.sleep;
+    bridgeRuntime.sleep = async () => {};
+    const waitUntilPromises = [];
+    try {
+      const failCloseResp = await app.request(
+        'https://bridge.example/webhook',
+        {
+          method: 'POST',
+          headers: {
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-r8-kvfail',
+            'x-hub-signature-256': signBody('hook-secret', reopenWebhookBody),
+          },
+          body: reopenWebhookBody,
+        },
+        makeEnv({ stateKv: failPutKv }),
+        { waitUntil: (p) => waitUntilPromises.push(p) },
+      );
+      assert.equal(failCloseResp.status, 500, 'failed KV write in syncClosedClientErrorToKv must return HTTP 500');
+      const failCloseJson = await failCloseResp.json();
+      assert.equal(failCloseJson.ok, false);
+      assert.equal(failCloseJson.retryScheduled, true, 'transient KV write failure in close-sync must schedule waitUntil retry');
+      assert.equal(waitUntilPromises.length, 1);
+      await Promise.all(waitUntilPromises);
+    } finally {
+      bridgeRuntime.sleep = origSleep;
+    }
+
+    // (d) Seen builds persistence across KV miss / 30d TTL expiry: issue opened on v1, hit on v2 while open -> Seen builds
+    // persisted in delimited stats block -> after close + KV expiry, older seen build v1 is suppressed (NO false regression), while genuinely new v3 refiles!
+    const seenHistT = t0 + 9 * 60 * 60 * 1000;
+    const seenHistBase = { ...basePayload, message: 'Seen builds history persistence across KV TTL expiry', bundle: { version: 'v1', sha: '1111111' } };
+    const seenHistCreated = await handleClientErrorReport(seenHistBase, env, { nowMs: seenHistT });
+    assert.equal(seenHistCreated.action, 'created');
+    assert.match(liveIssues.get(seenHistCreated.issueNumber).body, /\| Seen builds \| `v1` \|/);
+    const seenHistV2 = await handleClientErrorReport(
+      { ...seenHistBase, bundle: { version: 'v2', sha: '2222222' } },
+      env,
+      { nowMs: seenHistT + 5 * 60 * 1000 },
+    );
+    assert.equal(seenHistV2.ok, true);
+    assert.equal(seenHistV2.action, 'updated-stats', 'new build on open issue must persist Seen builds into stats block immediately');
+    assert.match(liveIssues.get(seenHistCreated.issueNumber).body, /\| Seen builds \| `v1, v2` \|/);
+    liveIssues.get(seenHistCreated.issueNumber).state = 'closed';
+    liveIssues.get(seenHistCreated.issueNumber).state_reason = 'completed';
+    stateKv.store.delete(`client_error_fp_v1:${seenHistCreated.fingerprint}`);
+    const seenHistOldV1AfterExpiry = await handleClientErrorReport(seenHistBase, env, { nowMs: seenHistT + 60 * 60 * 1000 });
+    assert.equal(seenHistOldV1AfterExpiry.ok, true);
+    assert.equal(seenHistOldV1AfterExpiry.action, 'suppressed-stale-build', 'older already-seen build v1 must NOT falsely refile after KV TTL expiry');
+    const seenHistNewV3AfterExpiry = await handleClientErrorReport(
+      { ...seenHistBase, bundle: { version: 'v3', sha: '3333333' } },
+      env,
+      { nowMs: seenHistT + 65 * 60 * 1000 },
+    );
+    assert.equal(seenHistNewV3AfterExpiry.ok, true);
+    assert.equal(seenHistNewV3AfterExpiry.action, 'refiled-regression', 'genuinely unseen build v3 must still refile regression after KV TTL expiry');
+
+    // (e) Dedup KV write failure on open-issue hit must return retryable kv-sync-failed (never silently lose counter/build updates!)
+    const dedupKvFailRes = await handleClientErrorReport(
+      { ...seenHistBase, bundle: { version: 'v3', sha: '3333333' } },
+      makeEnv({ stateKv: failPutKv }),
+      { nowMs: seenHistT + 66 * 60 * 1000 },
+    );
+    assert.equal(dedupKvFailRes.ok, false);
+    assert.equal(dedupKvFailRes.action, 'kv-sync-failed');
+    assert.equal(dedupKvFailRes.retryable, true);
+
+    // (f) Bridge-authored Task issue close MUST also propagate transient syncClosedClientErrorToKv failure as HTTP 500 + waitUntil retry!
+    const taskBridgeWebhookBody = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: reopenCreated.issueNumber,
+        node_id: `I_${reopenCreated.issueNumber}`,
+        state: 'closed',
+        state_reason: 'completed',
+        body: liveIssues.get(reopenCreated.issueNumber).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: { name: 'Task' },
+      },
+    });
+    const origFetchBeforeTaskClose = globalThis.fetch;
+    const taskWaitUntil = [];
+    bridgeRuntime.sleep = async () => {};
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith('/graphql')) {
+        const parsed = JSON.parse(String(init.body ?? '{}'));
+        if (String(parsed.query ?? '').includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_TASK_BRIDGE' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_TASK_BRIDGE' } } } });
+      }
+      return origFetchBeforeTaskClose(url, init);
+    };
+    try {
+      const taskCloseFailResp = await app.request(
+        'https://bridge.example/webhook',
+        {
+          method: 'POST',
+          headers: {
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-r8-task-kvfail',
+            'x-hub-signature-256': signBody('hook-secret', taskBridgeWebhookBody),
+          },
+          body: taskBridgeWebhookBody,
+        },
+        makeEnv({ stateKv: failPutKv }),
+        { waitUntil: (p) => taskWaitUntil.push(p) },
+      );
+      assert.equal(taskCloseFailResp.status, 500, 'bridge-authored Task close must also propagate transient KV-sync failure as HTTP 500');
+      const taskCloseJson = await taskCloseFailResp.json();
+      assert.equal(taskCloseJson.retryScheduled, true);
+      assert.equal(taskWaitUntil.length, 1);
+      await Promise.all(taskWaitUntil);
+    } finally {
+      globalThis.fetch = origFetchBeforeTaskClose;
+      bridgeRuntime.sleep = origSleep;
+    }
+
+    // 6g. Best-effort per-10m-bucket KV burst cap (sequential mock; concurrent KV get-then-put is best-effort); unbound/throwing KV returns distinct action "kv-unavailable" (retryable:true); REST error returns structured { ok: false, action: "error" }
+    const unboundRes = await handleClientErrorReport(
+      { v: 1, kind: 'engine-error', message: 'Unbound KV must fail closed' },
+      { ...makeEnv(), BRIDGE_STATE_KV: undefined },
+      { nowMs: t0 },
+    );
+    assert.equal(unboundRes.ok, false, 'missing BRIDGE_STATE_KV must return ok:false (never silently drop)');
+    assert.equal(unboundRes.action, 'kv-unavailable');
+    assert.equal(unboundRes.retryable, true);
+    assert.equal(unboundRes.reason, 'kv-unavailable');
+    const failingKvRes = await handleClientErrorReport(
+      { v: 1, kind: 'engine-error', message: 'Failing KV must fail closed' },
+      makeEnv({
+        stateKv: {
+          async get() { throw new Error('kv read outage'); },
+          async put() { throw new Error('kv write outage'); },
+          async delete() {},
+        },
+      }),
+      { nowMs: t0 },
+    );
+    assert.equal(failingKvRes.ok, false, 'failing BRIDGE_STATE_KV must return ok:false (never silently drop)');
+    assert.equal(failingKvRes.action, 'kv-unavailable');
+    assert.equal(failingKvRes.retryable, true);
+    assert.equal(failingKvRes.reason, 'kv-unavailable');
+
+    const burstKv = makeKv();
+    const burstEnv = makeEnv({ stateKv: burstKv });
+    const burstT = Date.parse('2026-12-13T12:00:00.000Z');
+    for (let i = 0; i < 10; i++) {
+      const r = await handleClientErrorReport(
+        { v: 1, kind: 'load-failed', message: `Unique asset failure #${i}`, stack: [`at fn${i} (/assets/w.js:1:1)`] },
+        burstEnv,
+        { nowMs: burstT + i * 1000 },
+      );
+      assert.equal(r.ok, true);
+      assert.equal(r.action, 'created', `burst item ${i} should be created`);
+    }
+    const capped = await handleClientErrorReport(
+      { v: 1, kind: 'load-failed', message: 'Unique asset failure #10', stack: ['at fn10 (/assets/w.js:1:1)'] },
+      burstEnv,
+      { nowMs: burstT + 11_000 },
+    );
+    assert.equal(capped.ok, false, 'burst-capped report must return ok:false retryable:true (never silently drop)');
+    assert.equal(capped.action, 'rate-limited');
+    assert.equal(capped.retryable, true);
+    assert.equal(capped.reason, 'burst-cap');
+    const nextBucket = await handleClientErrorReport(
+      { v: 1, kind: 'load-failed', message: 'Unique asset failure #11', stack: ['at fn11 (/assets/w.js:1:1)'] },
+      burstEnv,
+      { nowMs: burstT + 10 * 60 * 1000 + 1000 },
+    );
+    assert.equal(nextBucket.action, 'created', 'next 10-minute window resets burst cap');
+
+    // 6h. Bridge-closed concurrent duplicates must NEVER become authoritative not_planned verdicts (KV miss, close-sync, and open->closed transition),
+    //     and spoofed non-bot duplicate comments must NEVER override a real not_planned closure.
+    const dupBucketT = t0 + 11 * 60 * 60 * 1000;
+    const dupPayload = { ...basePayload, message: 'Canonical completed winner vs higher bridge-closed duplicate', bundle: { version: 'v50', sha: '5050505' } };
+    const dupWinner = await handleClientErrorReport(dupPayload, env, { nowMs: dupBucketT });
+    assert.equal(dupWinner.action, 'created');
+    const winnerNum = dupWinner.issueNumber;
+    liveIssues.get(winnerNum).state = 'closed';
+    liveIssues.get(winnerNum).state_reason = 'completed';
+    liveIssues.get(winnerNum).closed_at = new Date(dupBucketT + 60_000).toISOString();
+    const higherDupNum = ++nextIssueNum;
+    liveIssues.set(higherDupNum, {
+      number: higherDupNum,
+      state: 'closed',
+      state_reason: 'not_planned',
+      title: liveIssues.get(winnerNum).title,
+      body: liveIssues.get(winnerNum).body,
+      user: { login: BC.botLogin, type: 'Bot' },
+      created_at: new Date(dupBucketT + 1000).toISOString(),
+      updated_at: new Date(dupBucketT + 120_000).toISOString(),
+      closed_at: new Date(dupBucketT + 120_000).toISOString(),
+    });
+    liveComments.set(higherDupNum, [
+      {
+        id: nextCommentId++,
+        user: { login: BC.botLogin, type: 'Bot' },
+        body: `${BC.clientErrorDuplicatePrefix}target=#${winnerNum} -->\nDuplicate of #${winnerNum} (reconciled concurrent creation).`,
+      },
+    ]);
+    // Also add an even higher legacy plain-text bridge duplicate without the hidden marker
+    const legacyDupNum = ++nextIssueNum;
+    liveIssues.set(legacyDupNum, {
+      ...liveIssues.get(higherDupNum),
+      number: legacyDupNum,
+    });
+    liveComments.set(legacyDupNum, [
+      {
+        id: nextCommentId++,
+        user: { login: BC.botLogin, type: 'Bot' },
+        body: `Duplicate of #${winnerNum} (reconciled concurrent creation).`,
+      },
+    ]);
+    // (a) Under KV miss, hydrateClientErrorStateFromRest skips both bridge-closed duplicates and hydrates canonical completed winner -> new build refiles immediately!
+    stateKv.store.delete(`client_error_fp_v1:${dupWinner.fingerprint}`);
+    const dupNewBuildRes = await handleClientErrorReport(
+      { ...dupPayload, bundle: { version: 'v51', sha: '5151515' } },
+      env,
+      { nowMs: dupBucketT + 10 * 60 * 1000 },
+    );
+    assert.equal(dupNewBuildRes.ok, true);
+    assert.equal(dupNewBuildRes.action, 'refiled-regression', 'KV miss with completed winner + higher bridge-closed not_planned duplicates must refile regression instead of 14d suppression');
+    assert.equal(dupNewBuildRes.priorIssue, winnerNum, 'hydrated priorIssue must be canonical completed winner, not higher duplicate');
+
+    // (b) syncClosedClientErrorToKv skips bridge-authored duplicate closure with 0 KV writes (even when KV is empty!)
+    let dupSyncPuts = 0;
+    const emptyDupKv = {
+      async get() { return null; },
+      async put() { dupSyncPuts++; },
+      async delete() {},
+    };
+    const dupCloseWebhookBody = JSON.stringify({
+      action: 'closed',
+      repository: { full_name: REPO },
+      issue: {
+        number: higherDupNum,
+        node_id: `I_${higherDupNum}`,
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: liveIssues.get(higherDupNum).body,
+        user: { login: BC.botLogin, type: 'Bot' },
+        type: null,
+      },
+    });
+    const dupCloseResp = await app.request(
+      'https://bridge.example/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'issues',
+          'x-github-delivery': 'del-r8-dup-closure',
+          'x-hub-signature-256': signBody('hook-secret', dupCloseWebhookBody),
+        },
+        body: dupCloseWebhookBody,
+      },
+      makeEnv({ stateKv: emptyDupKv }),
+    );
+    assert.equal(dupCloseResp.status, 200);
+    const dupCloseJson = await dupCloseResp.json();
+    assert.equal(dupCloseJson.results[0].actions[0].clientErrorSynced.skipped, true);
+    assert.equal(dupCloseJson.results[0].actions[0].clientErrorSynced.synced, false);
+    assert.equal(dupCloseJson.results[0].actions[0].clientErrorSynced.reason, 'duplicate-closure');
+    assert.equal(dupCloseJson.results[0].actions[0].clientErrorSynced.duplicateOf, winnerNum);
+    assert.equal(dupSyncPuts, 0, 'bridge-closed duplicate webhook must NEVER write to KV');
+
+    // (c) Open->closed KV transition pointing at a bridge-closed duplicate rehydrates canonical winner instead of synthesizing not_planned
+    const openDupPayload = { ...basePayload, message: 'Open KV pointing at bridge-closed duplicate adopts canonical winner', bundle: { version: 'v52', sha: '5252525' } };
+    const openDupCanon = await handleClientErrorReport(openDupPayload, env, { nowMs: dupBucketT + 20 * 60 * 1000 });
+    assert.equal(openDupCanon.action, 'created');
+    liveIssues.get(openDupCanon.issueNumber).state = 'closed';
+    liveIssues.get(openDupCanon.issueNumber).state_reason = 'completed';
+    const staleOpenDupNum = ++nextIssueNum;
+    liveIssues.set(staleOpenDupNum, {
+      number: staleOpenDupNum,
+      state: 'closed',
+      state_reason: 'not_planned',
+      title: liveIssues.get(openDupCanon.issueNumber).title,
+      body: liveIssues.get(openDupCanon.issueNumber).body,
+      user: { login: BC.botLogin, type: 'Bot' },
+      created_at: new Date(dupBucketT + 20 * 60 * 1000).toISOString(),
+      updated_at: new Date(dupBucketT + 21 * 60 * 1000).toISOString(),
+      closed_at: new Date(dupBucketT + 21 * 60 * 1000).toISOString(),
+    });
+    liveComments.set(staleOpenDupNum, [
+      {
+        id: nextCommentId++,
+        user: { login: BC.botLogin, type: 'Bot' },
+        body: `${BC.clientErrorDuplicatePrefix}target=#${openDupCanon.issueNumber} -->\nDuplicate of #${openDupCanon.issueNumber} (reconciled concurrent creation).`,
+      },
+    ]);
+    stateKv.store.set(
+      `client_error_fp_v1:${openDupCanon.fingerprint}`,
+      JSON.stringify({
+        ...JSON.parse(stateKv.store.get(`client_error_fp_v1:${openDupCanon.fingerprint}`)),
+        issueNumber: staleOpenDupNum,
+        issueState: 'open',
+      }),
+    );
+    const adoptCanonRes = await handleClientErrorReport(
+      { ...openDupPayload, bundle: { version: 'v53', sha: '5353535' } },
+      env,
+      { nowMs: dupBucketT + 25 * 60 * 1000 },
+    );
+    assert.equal(adoptCanonRes.ok, true);
+    assert.equal(adoptCanonRes.action, 'refiled-regression', 'closed bridge duplicate in open->closed branch must rehydrate canonical completed winner rather than suppressing as not_planned');
+    assert.equal(adoptCanonRes.priorIssue, openDupCanon.issueNumber);
+
+    // (d) When ONLY bridge-closed duplicates exist under KV miss (canonical deleted), hydrate returns null and files fresh issue
+    const onlyDupPayload = { ...basePayload, message: 'Only bridge-closed duplicate remains after canonical deletion', bundle: { version: 'v54', sha: '5454545' } };
+    const onlyDupFirst = await handleClientErrorReport(onlyDupPayload, env, { nowMs: dupBucketT + 30 * 60 * 1000 });
+    liveIssues.get(onlyDupFirst.issueNumber).state = 'closed';
+    liveIssues.get(onlyDupFirst.issueNumber).state_reason = 'not_planned';
+    liveComments.set(onlyDupFirst.issueNumber, [
+      {
+        id: nextCommentId++,
+        user: { login: BC.botLogin, type: 'Bot' },
+        body: `${BC.clientErrorDuplicatePrefix}target=#1 -->\nDuplicate of #1 (reconciled concurrent creation).`,
+      },
+    ]);
+    stateKv.store.delete(`client_error_fp_v1:${onlyDupFirst.fingerprint}`);
+    const onlyDupFresh = await handleClientErrorReport(onlyDupPayload, env, { nowMs: dupBucketT + 31 * 60 * 1000 });
+    assert.equal(onlyDupFresh.ok, true);
+    assert.equal(onlyDupFresh.action, 'created', 'only bridge-closed duplicate on KV miss must never synthesize not_planned');
+
+    // (e) Spoofed duplicate comment from an external non-bot user MUST be rejected (real not_planned closure stays suppressed!)
+    const spoofPayload = { ...basePayload, message: 'Spoofed duplicate comment must not undo real not_planned', bundle: { version: 'v55', sha: '5555555' } };
+    const spoofIssue = await handleClientErrorReport(spoofPayload, env, { nowMs: dupBucketT + 40 * 60 * 1000 });
+    liveIssues.get(spoofIssue.issueNumber).state = 'closed';
+    liveIssues.get(spoofIssue.issueNumber).state_reason = 'not_planned';
+    liveIssues.get(spoofIssue.issueNumber).closed_at = new Date(dupBucketT + 41 * 60 * 1000).toISOString();
+    liveComments.set(spoofIssue.issueNumber, [
+      {
+        id: nextCommentId++,
+        user: { login: 'external-attacker', type: 'User' },
+        body: `${BC.clientErrorDuplicatePrefix}target=#1 -->\nDuplicate of #1 (reconciled concurrent creation).`,
+      },
+      {
+        id: nextCommentId++,
+        user: { login: BC.botLogin, type: 'User' },
+        body: `${BC.clientErrorDuplicatePrefix}target=#1 -->\nDuplicate of #1 (reconciled concurrent creation).`,
+      },
+    ]);
+    stateKv.store.delete(`client_error_fp_v1:${spoofIssue.fingerprint}`);
+    const spoofHydrateRes = await handleClientErrorReport(
+      { ...spoofPayload, bundle: { version: 'v56', sha: '5656565' } },
+      env,
+      { nowMs: dupBucketT + 45 * 60 * 1000 },
+    );
+    assert.equal(spoofHydrateRes.ok, true);
+    assert.equal(spoofHydrateRes.action, 'suppressed-not-planned', 'spoofed non-Bot duplicate comments must NOT undo a real not_planned closure');
+
+    // 6i. Fail-closed syncClosedClientErrorToKv on KV read fault (both initial pre-check AND pre-write re-check):
+    //     0 KV puts occur and webhook returns HTTP 500 + retryScheduled: true with error 'kv-read-failed'!
+    const origSleepForKvRead = bridgeRuntime.sleep;
+    bridgeRuntime.sleep = async () => {};
+    try {
+      let preCheckReadPuts = 0;
+      const failPreReadKv = {
+        async get() { throw new Error('kv pre-check read outage'); },
+        async put() { preCheckReadPuts++; },
+        async delete() {},
+      };
+      const preReadWaitUntil = [];
+      const preReadResp = await app.request(
+        'https://bridge.example/webhook',
+        {
+          method: 'POST',
+          headers: {
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-r8-kv-preread-fail',
+            'x-hub-signature-256': signBody('hook-secret', reopenWebhookBody),
+          },
+          body: reopenWebhookBody,
+        },
+        makeEnv({ stateKv: failPreReadKv }),
+        { waitUntil: (p) => preReadWaitUntil.push(p) },
+      );
+      assert.equal(preReadResp.status, 500, 'KV read fault on syncClosedClientErrorToKv pre-check must return HTTP 500');
+      const preReadJson = await preReadResp.json();
+      assert.equal(preReadJson.ok, false);
+      assert.equal(preReadJson.retryScheduled, true);
+      assert.equal(preReadJson.results[0].actions[0].clientErrorSynced.error, 'kv-read-failed');
+      assert.equal(preReadJson.results[0].actions[0].clientErrorSynced.retryable, true);
+      assert.equal(preCheckReadPuts, 0, 'KV read fault on pre-check must perform 0 KV puts');
+      await Promise.all(preReadWaitUntil);
+
+      let recheckReadCount = 0;
+      let recheckReadPuts = 0;
+      const failRecheckReadKv = {
+        async get(k) {
+          if (k === `client_error_fp_v1:${reopenCreated.fingerprint}`) {
+            recheckReadCount++;
+            if (recheckReadCount === 1) return stateKv.store.get(k) ?? null;
+            throw new Error('kv pre-write re-check read outage');
+          }
+          return stateKv.store.get(k) ?? null;
+        },
+        async put() { recheckReadPuts++; },
+        async delete() {},
+      };
+      const recheckWaitUntil = [];
+      const recheckResp = await app.request(
+        'https://bridge.example/webhook',
+        {
+          method: 'POST',
+          headers: {
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-r8-kv-recheck-fail',
+            'x-hub-signature-256': signBody('hook-secret', reopenWebhookBody),
+          },
+          body: reopenWebhookBody,
+        },
+        makeEnv({ stateKv: failRecheckReadKv }),
+        { waitUntil: (p) => recheckWaitUntil.push(p) },
+      );
+      assert.equal(recheckResp.status, 500, 'KV read fault on syncClosedClientErrorToKv pre-write re-check must return HTTP 500');
+      const recheckJson = await recheckResp.json();
+      assert.equal(recheckJson.ok, false);
+      assert.equal(recheckJson.retryScheduled, true);
+      assert.equal(recheckJson.results[0].actions[0].clientErrorSynced.error, 'kv-read-failed');
+      assert.equal(recheckJson.results[0].actions[0].clientErrorSynced.retryable, true);
+      assert.equal(recheckReadPuts, 0, 'KV read fault on pre-write re-check must perform 0 KV puts');
+      assert.ok(recheckReadCount >= 2, 'must exercise the second pre-write KV re-check read');
+      await Promise.all(recheckWaitUntil);
+    } finally {
+      bridgeRuntime.sleep = origSleepForKvRead;
+    }
+
+    // Structured error boundary on GitHub failure (never rejects ClientErrorBridge RPC; transient 500 marks retryable: true, permanent 403 does not)
+    const origSleepForErrBoundary = bridgeRuntime.sleep;
+    bridgeRuntime.sleep = async () => {};
+    try {
+      globalThis.fetch = async () => new Response('boom', { status: 500 });
+      const errBridge = new ClientErrorBridge({}, makeEnv());
+      const errRes = await errBridge.reportClientError({ v: 1, kind: 'boot-exception', message: 'Upstream 500 test' });
+      assert.equal(errRes.ok, false);
+      assert.equal(errRes.action, 'error');
+      assert.equal(errRes.retryable, true, 'transient GitHub 500 must be marked retryable: true');
+      assert.equal(typeof errRes.reason, 'string');
+      globalThis.fetch = async () => new Response('forbidden', { status: 403 });
+      const permErrRes = await errBridge.reportClientError({ v: 1, kind: 'boot-exception', message: 'Upstream 403 test' });
+      assert.equal(permErrRes.ok, false);
+      assert.equal(permErrRes.action, 'error');
+      assert.equal(permErrRes.retryable, undefined, 'permanent GitHub 403 must not be marked retryable');
+    } finally {
+      bridgeRuntime.sleep = origSleepForErrBoundary;
+    }
+  } finally {
     globalThis.fetch = origFetch;
   }
 });
