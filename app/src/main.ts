@@ -1569,7 +1569,7 @@ async function boot(): Promise<void> {
     for (const [label, r] of refs) recorder.expect(label, r, base);
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];
-    const opts = { onProgress, store, onTrace: recorder.trace };
+    const opts = { onProgress, store, onTrace: recorder.trace, hashStored: hashLazyStoredCopy };
     const [module, seed, dll]: [WebAssembly.Module, LoadedPack, LoadedPack] = await Promise.all([
       loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => {
         stamp('compile_done');

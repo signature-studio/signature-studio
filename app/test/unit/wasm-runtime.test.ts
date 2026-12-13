@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
+import type { SavedRecords } from '../../src/engine/regstore.ts';
 import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
 import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
+
+const savedOf = (b: Uint8Array): SavedRecords => ({ length: b.length, copyTo: (dst, at) => dst.set(b, at) });
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -201,9 +204,22 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
   });
 
   it('tells the page that the saved records were copied only by the call that copies them (the size query copies nothing)', async () => {
-    const saved = new Uint8Array([1, 2, 3, 4]);
+    let saved = new Uint8Array([1, 2, 3, 4]);
+    const image: SavedRecords = {
+      get length() {
+        return saved.length;
+      },
+      copyTo: (dst, at) => dst.set(saved, at),
+    };
     const copied: number[] = [];
-    const { rt, attachRefs } = makeRuntime({ regSaved: () => saved, regSavedCopied: () => copied.push(1) });
+    const { rt, attachRefs } = makeRuntime({
+      regSaved: () => image,
+      regSavedCopied: () => {
+        copied.push(1);
+        // RegState.releaseSaved() clears the image immediately after the copy.
+        saved = new Uint8Array(0);
+      },
+    });
     const { memory } = await attachRefs(makeSharedMemModule());
     const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
     expect(env.ss_js_reg_saved!(0, 0)).toBe(4);
@@ -213,13 +229,14 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(env.ss_js_reg_saved!(64, 4)).toBe(4);
     expect(copied).toEqual([1]);
     expect([...new Uint8Array(memory.buffer, 64, 4)]).toEqual([1, 2, 3, 4]);
+    expect(env.ss_js_reg_saved!(0, 0)).toBe(0);
   });
 
   it('implements ss_js_collate, ss_js_normalize, ss_js_reg_*, and refreshes views after emscripten_resize_heap', async () => {
     const saved = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
     const written: Uint8Array[] = [];
     const { rt, attachRefs } = makeRuntime({
-      regSaved: () => saved,
+      regSaved: () => savedOf(saved),
       regPut: (r) => written.push(r),
     });
     const { memory } = await attachRefs(makeSharedMemModule());

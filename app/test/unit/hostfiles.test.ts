@@ -780,7 +780,7 @@ describe('SigEngine.replacePackSource (Issue #1816)', () => {
       afterCopy = -1;
     let eng!: SigEngine;
     const h = quietHost({
-      regSaved: () => new Uint8Array([1, 2, 3, 4]),
+      regSaved: () => ({ length: 4, copyTo: (dst, at) => dst.set([1, 2, 3, 4], at) }),
       regSavedDone: () => done++,
       mark: (n) => {
         if (n !== 'main_start') return;

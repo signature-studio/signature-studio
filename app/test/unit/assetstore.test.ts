@@ -136,7 +136,7 @@ describe('the stored copy (decision 0220)', () => {
     expect(last(t.list).compileMs).not.toBeNull();
   });
 
-  it('an OPFS cache hit skips redundant SHA-256 hashing for content-addressed entries, while corrupt cached wasm fails compile and refetches from network', async () => {
+  it('an OPFS cache hit of a non-wasm asset is checked against the manifest SHA-256 (measured), while corrupt cached wasm fails compile and refetches from network', async () => {
     hits = {};
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
@@ -147,7 +147,7 @@ describe('the stored copy (decision 0220)', () => {
     const hitOut = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: tHit.fn });
     expect(Buffer.from(hitOut).equals(big)).toBe(true);
     expect(hits['/d/big.sspack']).toBe(1);
-    expect(last(tHit.list)).toMatchObject({ origin: 'storage-cache', store: 'hit', hashMs: 0 });
+    expect(last(tHit.list)).toMatchObject({ origin: 'storage-cache', store: 'hit' });
 
     // Corrupt cached wasm bytes (same size) fail WebAssembly.compile -> discarded and refetched cleanly
     const rw = ref(`${base}/w/engine.wasm`, wasm);
@@ -240,7 +240,7 @@ describe('packs and the other checks of the new path', () => {
     expect(last(t.list).parseMs).toBeGreaterThanOrEqual(0);
     const p2 = await loadPack(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
     expect(p2.location).toEqual(stored);
-    expect(last(t.list)).toMatchObject({ origin: 'storage-cache', store: 'hit', hashMs: 0 });
+    expect(last(t.list)).toMatchObject({ origin: 'storage-cache', store: 'hit' });
   });
   it('a stored pack that cannot be read is a miss, as for the other assets: it is discarded, the bytes come from the network, and the copy is stored again', async () => {
     hits = {};

@@ -236,8 +236,8 @@ describe('regstore: the registration values of an offline unlock', () => {
     first.close();
 
     const again = await openWith(root, logs);
-    expect(registryRecords(again.saved)).toEqual(records);
-    expect(valuesOf(again.saved)).toEqual(expectedValues(entries));
+    expect(registryRecords(again.registry)).toEqual(records);
+    expect(valuesOf(again.registry)).toEqual(expectedValues(entries));
     expect(again.bytes).toBe(first.bytes);
     again.close();
     expect(logs.some(([, text]) => text.includes(SECRET))).toBe(false);
@@ -256,7 +256,7 @@ describe('regstore: the registration values of an offline unlock', () => {
     first.close();
 
     const again = await openWith(root, logs);
-    const values = valuesOf(again.saved);
+    const values = valuesOf(again.registry);
     expect(values.get(`${KEY}\\Blob`.toLowerCase())).toEqual({ type: 3, data: shorter });
     expect(values.has(`${SUB}\\Empty`.toLowerCase())).toBe(false);
     expect(values.get(`${KEY}\\Owner`.toLowerCase())).toEqual(
@@ -277,7 +277,7 @@ describe('regstore: the registration values of an offline unlock', () => {
     first.close();
 
     const again = await openWith(root, logs);
-    expect(valuesOf(again.saved).get(`${KEY}\\Blob64k`.toLowerCase())).toEqual({ type: 3, data: blob });
+    expect(valuesOf(again.registry).get(`${KEY}\\Blob64k`.toLowerCase())).toEqual({ type: 3, data: blob });
     again.close();
   });
 });
