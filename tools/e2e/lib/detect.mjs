@@ -21,9 +21,73 @@ export function shouldCountRequestFailed({ url = '', errorText = '', duringReloa
   return true;
 }
 
+const WV2_PREFIX = '/_wv2/';
+const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+const WV2_HOST_SEGMENT_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
+const WV2_TRANSIENT_HTTP_CONSOLE_RE =
+  /^Failed to load resource:[^0-9\r\n]*\bstatus of (502|503|504)(?: \([^)\r\n]*\))?$/;
+const WV2_TRANSIENT_TIMEOUT_CONSOLE_RE = /\bTimeoutError:\s*signal timed out\b/;
+const JS_RUNTIME_OR_CSP_CONSOLE_RE =
+  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|EvalError|URIError)\b|Content Security Policy/i;
+
+function isWv2ProxyUrl(url) {
+  const raw = String(url ?? '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = raw.startsWith('/') && !raw.startsWith('//')
+      ? new URL(raw, 'http://localhost')
+      : new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (!parsed.pathname.startsWith(WV2_PREFIX)) return false;
+    const rest = parsed.pathname.slice(WV2_PREFIX.length);
+    const slash = rest.indexOf('/');
+    const host = slash < 0 ? rest : rest.slice(0, slash);
+    return WV2_HOST_SEGMENT_RE.test(host) && !host.includes('..');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true if an HTTP response should count toward `failedRequests`.
+ * Counts all `status >= 400` responses except transient external upstream gateway errors
+ * (HTTP 502/503/504) strictly on `/_wv2/<host>/...` reverse-proxy paths.
+ * All non-`/_wv2/` 4xx/5xx responses and all `/_wv2/` 4xx/500/other-5xx responses always fail closed.
+ */
+export function shouldCountFailedResponse({ url = '', status = 0 } = {}) {
+  const code = Number(status);
+  if (!Number.isFinite(code) || code < 400) return false;
+  if (TRANSIENT_UPSTREAM_STATUSES.has(code) && isWv2ProxyUrl(url)) return false;
+  return true;
+}
+
+/**
+ * Returns true if a page `console.error` event should count toward `consoleErrors`.
+ * Excludes ONLY transient external `/_wv2/<host>/...` upstream failures:
+ *   - Chromium `Failed to load resource: ... status of (502|503|504)` messages
+ *   - Third-party `/_wv2/` chunk `TimeoutError: signal timed out` logs
+ * All non-`/_wv2/` URLs, empty URLs, `/_wv2-bridge.js`, query/fragment spoofs, `/_wv2/` 4xx/500,
+ * CSP violations, and JS runtime exceptions always fail closed.
+ */
+export function shouldCountConsoleError({ text = '', url = '' } = {}) {
+  if (!isWv2ProxyUrl(url)) return true;
+  const msg = String(text ?? '').trim();
+  if (JS_RUNTIME_OR_CSP_CONSOLE_RE.test(msg)) return true;
+  if (WV2_TRANSIENT_HTTP_CONSOLE_RE.test(msg)) return false;
+  if (WV2_TRANSIENT_TIMEOUT_CONSOLE_RE.test(msg)) return false;
+  return true;
+}
+
 /** page events: attached when the page is made, read at the end */
 export function attachDetectors(page) {
-  const d = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, details: [] };
+  const d = {
+    pageErrors: 0,
+    consoleErrors: 0,
+    failedRequests: 0,
+    details: [],
+    ignoredUpstreamErrors: 0,
+    ignoredUpstreamDetails: [],
+  };
   const activeNet = new Set();
   const reloadExpectedAborts = new Set();
   let awaitingCommit = 0;
@@ -64,8 +128,23 @@ export function attachDetectors(page) {
     };
   }
   const note = (s) => { if (d.details.length < MAX_DETAILS) d.details.push(s.slice(0, 300)); };
+  const noteIgnoredUpstream = (s) => {
+    d.ignoredUpstreamErrors++;
+    if (d.ignoredUpstreamDetails.length < MAX_DETAILS) d.ignoredUpstreamDetails.push(s.slice(0, 300));
+  };
   page.on('pageerror', (e) => { d.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
-  page.on('console', (m) => { if (m.type() === 'error') { d.consoleErrors++; note(`console.error: ${m.text()} (at ${m.location().url || '-'})`); } });
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const text = String(m.text?.() ?? '');
+    const url = String(m.location?.()?.url ?? '');
+    const entry = `console.error: ${text} (at ${url || '-'})`;
+    if (!shouldCountConsoleError({ text, url })) {
+      noteIgnoredUpstream(entry);
+      return;
+    }
+    d.consoleErrors++;
+    note(entry);
+  });
   page.on('requestfailed', (r) => {
     activeNet.delete(r);
     const duringReload = reloadExpectedAborts.delete(r);
@@ -74,7 +153,18 @@ export function attachDetectors(page) {
     d.failedRequests++;
     note(`requestfailed: ${r.method()} ${r.url()} ${errorText}`);
   });
-  page.on('response', (r) => { if (r.status() >= 400) { d.failedRequests++; note(`HTTP ${r.status()}: ${r.url()}`); } });
+  page.on('response', (r) => {
+    const status = r.status();
+    if (!(status >= 400)) return;
+    const url = String(r.url?.() ?? '');
+    const entry = `HTTP ${status}: ${url}`;
+    if (!shouldCountFailedResponse({ url, status })) {
+      noteIgnoredUpstream(entry);
+      return;
+    }
+    d.failedRequests++;
+    note(entry);
+  });
   return d;
 }
 
