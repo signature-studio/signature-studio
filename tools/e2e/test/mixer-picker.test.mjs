@@ -7,6 +7,7 @@ import {
   DBLCLICK_VALID_MS,
   dblclickPhaseWaitMs,
   decideDblclickAction,
+  decideTypingAction,
   evaluateDblclickRecords,
 } from '../lib/mixer.mjs';
 
@@ -128,19 +129,19 @@ test('evaluateDblclickRecords detects CI slow (>450 ms), trapped pending, reorde
   assert.equal(evaluateDblclickRecords(null).reason, 'error');
 });
 
-test('classifyKeyDelivery separates clean delivery, desktop focus loss, and Worker queue trapping', () => {
+test('classifyKeyDelivery separates clean delivery, desktop focus loss (with skipped keyUp), and Worker queue trapping', () => {
   const ok = classifyKeyDelivery(
     { ok: true, count: 1, pending: 0, dropped: 0 },
     { ok: true, count: 1, pending: 0, dropped: 0 },
   );
   assert.deepEqual(ok, { ok: true, focusLost: false, trapped: false, diag: 'd:ok/u:ok' });
 
-  // Focus drifted off #desktop before keydown: 0 records emitted (safe to refocus & re-send).
+  // Focus drifted off #desktop before keydown: 0 records emitted and keyUp skipped.
   const lost = classifyKeyDelivery(
     { ok: false, count: 0, pending: 0, dropped: 0 },
-    { ok: false, count: 0, pending: 0, dropped: 0 },
+    { ok: false, count: 0, pending: 0, dropped: 0, skipped: true },
   );
-  assert.deepEqual(lost, { ok: false, focusLost: true, trapped: false, diag: 'd:to(0)/u:to(0)' });
+  assert.deepEqual(lost, { ok: false, focusLost: true, trapped: false, diag: 'd:to(0)/u:skip' });
 
   // Replay main 49309405848 (key "l" d:to/u:ok, pending 1).
   const trappedDown = classifyKeyDelivery(
@@ -157,19 +158,34 @@ test('classifyKeyDelivery separates clean delivery, desktop focus loss, and Work
   assert.deepEqual(trappedBoth, { ok: false, focusLost: false, trapped: true, diag: 'd:to(p1)/u:to(p1)' });
 });
 
-test('decideDblclickAction preserves zero-masking invariant and recovers cleanly on host stalls', () => {
+test('decideTypingAction fails immediately on focus loss or clean undrawn key, and reopens once only on queue trap', () => {
+  // Character drew -> advance.
+  assert.equal(decideTypingAction({ drew: true, keyRes: { ok: true, focusLost: false, trapped: false }, session: 0, maxSessions: 2 }), 'next');
+
+  // CRITICAL (decision 0260): focus loss MUST fail immediately without silent refocus or reopen.
+  assert.equal(decideTypingAction({ drew: false, keyRes: { ok: false, focusLost: true, trapped: false }, session: 0, maxSessions: 2 }), 'fail');
+
+  // Cleanly delivered key that did not draw -> product failure, never reopen.
+  assert.equal(decideTypingAction({ drew: false, keyRes: { ok: true, focusLost: false, trapped: false }, session: 0, maxSessions: 2 }), 'fail');
+
+  // Trapped in Worker driver.queue (main 49309405848 / PR #2081 49337275864) -> reopen once, then fail on final session.
+  assert.equal(decideTypingAction({ drew: false, keyRes: { ok: false, focusLost: false, trapped: true }, session: 0, maxSessions: 2 }), 'reopen');
+  assert.equal(decideTypingAction({ drew: false, keyRes: { ok: false, focusLost: false, trapped: true }, session: 1, maxSessions: 2 }), 'fail');
+});
+
+test('decideDblclickAction preserves zero-masking invariant, bounds total deliveries to 3, and recovers cleanly on host stalls', () => {
   // Picker closed -> done regardless of stall metadata.
-  assert.equal(decideDblclickAction({ closed: true, meta: { stalled: true, pendingCount: 1 }, attempt: 0, session: 0 }), 'done');
+  assert.equal(decideDblclickAction({ closed: true, meta: { stalled: true, pendingCount: 1 }, attempt: 0, session: 0, totalDeliveries: 1 }), 'done');
 
   // CRITICAL: valid ordered <=450 ms double-click that did not close the picker MUST fail immediately (never retry/reopen).
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: false, valid: true, pendingCount: 0 }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 3 }), 'fail');
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: false, valid: true, pendingCount: 0 }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 2, totalDeliveries: 1, maxTotalDeliveries: 3 }), 'fail');
 
   // Trapped pending button event (pre-#2041) -> reopen F8 immediately to flush driver.queue on onEngineIdle.
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 1, reason: 'pending' }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 3 }), 'reopen');
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 1, reason: 'pending' }, attempt: 0, maxAttempts: 2, session: 2, maxSessions: 3 }), 'fail');
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 1, reason: 'pending' }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 2, totalDeliveries: 1, maxTotalDeliveries: 3 }), 'reopen');
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 1, reason: 'pending' }, attempt: 0, maxAttempts: 2, session: 1, maxSessions: 2, totalDeliveries: 2, maxTotalDeliveries: 3 }), 'fail');
 
-  // Clean slow spike (no trapped event) -> retry in place first, then reopen F8, then fail at session cap.
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 3 }), 'retry');
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 1, maxAttempts: 2, session: 0, maxSessions: 3 }), 'reopen');
-  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 1, maxAttempts: 2, session: 2, maxSessions: 3 }), 'fail');
+  // Clean slow spike (no trapped event) -> retry in place, then reopen F8, capped at 3 total deliveries.
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 0, maxAttempts: 2, session: 0, maxSessions: 2, totalDeliveries: 1, maxTotalDeliveries: 3 }), 'retry');
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 1, maxAttempts: 2, session: 0, maxSessions: 2, totalDeliveries: 2, maxTotalDeliveries: 3 }), 'reopen');
+  assert.equal(decideDblclickAction({ closed: false, meta: { stalled: true, pendingCount: 0, reason: 'slow' }, attempt: 0, maxAttempts: 2, session: 1, maxSessions: 2, totalDeliveries: 3, maxTotalDeliveries: 3 }), 'fail');
 });

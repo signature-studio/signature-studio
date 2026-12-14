@@ -14,8 +14,9 @@ const EFFECT = 'Fruity Balance';
 const TIMEOUT = 5000;
 const PICKER_MS = 15000;
 const KEY_SETTLE_MS = 4000;
-const MAX_PICKER_SESSIONS = 3;
+const MAX_PICKER_SESSIONS = 2;
 const MAX_DBLCLICK_ATTEMPTS = 2;
+const MAX_TOTAL_DBLCLICKS = 3;
 
 // ss_input.c enforces DOUBLE_CLICK_MS = 500 ms between down1 and down2.
 // Cap inter-event waits before down2 well inside 500 ms so Worker INLINE_GIVEUP_MS
@@ -34,6 +35,7 @@ export function dblclickPhaseWaitMs(phaseIndex, elapsedMs) {
 export function classifyKeyDelivery(downState, upState) {
   const fmt = (p, s) => {
     if (!s) return `${p}:err`;
+    if (s.skipped) return `${p}:skip`;
     if (s.ok && s.dropped === 0) return `${p}:ok`;
     if (s.dropped > 0) return `${p}:drop(${s.dropped})`;
     return `${p}:to(${s.pending > 0 ? `p${s.pending}` : s.count})`;
@@ -42,6 +44,17 @@ export function classifyKeyDelivery(downState, upState) {
   const focusLost = Boolean(downState && !downState.ok && downState.count === 0 && downState.dropped === 0);
   const trapped = Boolean((downState?.pending ?? 0) > 0 || (upState?.pending ?? 0) > 0);
   return { ok, focusLost, trapped, diag: `${fmt('d', downState)}/${fmt('u', upState)}` };
+}
+
+// Pure typing recovery decision: focus loss is ALWAYS a hard failure so any
+// regression in product focus restoration (app/src/input/pointer.ts decision 0260)
+// fails the gate immediately. Only a confirmed Worker driver.queue trap
+// (pending > 0) may trigger a single clean F8 Escape + drain + reopen recovery.
+export function decideTypingAction({ drew, keyRes, session, maxSessions = MAX_PICKER_SESSIONS }) {
+  if (drew) return 'next';
+  if (!keyRes || keyRes.focusLost || keyRes.ok) return 'fail';
+  if (keyRes.trapped && session + 1 < maxSessions) return 'reopen';
+  return 'fail';
 }
 
 export function evaluateDblclickRecords(records, maxValidMs = DBLCLICK_VALID_MS) {
@@ -77,11 +90,20 @@ export function evaluateDblclickRecords(records, maxValidMs = DBLCLICK_VALID_MS)
   return { text, ordered: true, injDt, valid, stalled: !valid, pendingCount: 0, droppedCount: 0, reason: valid ? 'ok' : 'slow' };
 }
 
-export function decideDblclickAction({ closed, meta, attempt, maxAttempts = MAX_DBLCLICK_ATTEMPTS, session, maxSessions = MAX_PICKER_SESSIONS }) {
+export function decideDblclickAction({
+  closed,
+  meta,
+  attempt,
+  maxAttempts = MAX_DBLCLICK_ATTEMPTS,
+  session,
+  maxSessions = MAX_PICKER_SESSIONS,
+  totalDeliveries = attempt + 1,
+  maxTotalDeliveries = MAX_TOTAL_DBLCLICKS,
+}) {
   if (closed) return 'done';
   // Never retry or reopen after a genuinely valid ordered double-click inside
   // DOUBLE_CLICK_MS so real product regressions cannot be masked.
-  if (!meta?.stalled) return 'fail';
+  if (!meta?.stalled || totalDeliveries >= maxTotalDeliveries) return 'fail';
   if ((meta.pendingCount ?? 0) > 0) return session + 1 < maxSessions ? 'reopen' : 'fail';
   if (attempt + 1 < maxAttempts) return 'retry';
   return session + 1 < maxSessions ? 'reopen' : 'fail';
@@ -285,22 +307,30 @@ async function waitRecordsState(page, mark, minCount = 1, ms = TIMEOUT, descPref
 
 // Send one lowercase search character with per-event settle gating so keyUp
 // never overtakes rawKeyDown during TPlugListForm's 4K filter repaints.
+// If rawKeyDown records 0 entries (focus left #desktop), skip keyUp so no stray
+// release is dispatched; the caller treats focusLost as a hard failure.
 async function pickerTypeChar(guest, ch) {
   const k = charKey(ch);
   const downMark = await markSeq(guest.page);
   await guest.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: k.code, key: k.key, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, modifiers: 0 });
   const downState = await waitRecordsState(guest.page, downMark, 1, KEY_SETTLE_MS);
+  if (downState.count === 0) {
+    return classifyKeyDelivery(downState, { ok: false, count: 0, pending: 0, dropped: 0, skipped: true });
+  }
   const upMark = await markSeq(guest.page);
   await guest.send('Input.dispatchKeyEvent', { type: 'keyUp', code: k.code, key: k.key, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, modifiers: 0 });
-  const upState = await waitRecordsState(guest.page, upMark, 1, downState.count === 0 ? 200 : KEY_SETTLE_MS);
+  const upState = await waitRecordsState(guest.page, upMark, 1, KEY_SETTLE_MS);
   return classifyKeyDelivery(downState, upState);
 }
 
-// Send the two left clicks with bounded per-phase settle gating so fast ticks
-// drain in order while slow INLINE_GIVEUP_MS (150 ms) waits never push down2
-// past ss_input.c's 500 ms DOUBLE_CLICK_MS window. Both dispatch delta (disp)
-// and engine injection delta (injDt) are measured so the caller retries or
-// reopens F8 only when a host/queue stall prevented a valid <= 450 ms click pair.
+// Send the two left clicks with bounded per-phase settle gating (<= 90 ms per
+// phase, <= 180 ms before down2) so fast ticks settle in order while Worker
+// INLINE_GIVEUP_MS (150 ms) x 2 never pushes down2 past ss_input.c's 500 ms
+// DOUBLE_CLICK_MS. Within the 90 ms cap, monotonic down/up order relies on the
+// IdleDriver / input ring FIFO invariant (app/src/engine/idle-driver.ts submit/
+// apply, lines 165-192 & 243-244); if pre-#2041 drainRing() vs ss_input_ring_poll()
+// traps or reorders an event, evaluateDblclickRecords flags `pending`/`reordered`
+// so the caller recovers cleanly without masking valid <= 450 ms clicks.
 async function pickerDblclick(guest, gx, gy) {
   const c = await guest.pointAt(gx, gy);
   const moveMark = await markSeq(guest.page);
@@ -350,7 +380,7 @@ async function pickerDblclick(guest, gx, gy) {
 
 // Close TPlugListForm with Escape so its 4K pulse loop stops, allowing the
 // engine to reach onEngineIdle() and flush any trapped Worker queue events
-// before opening a clean replacement F8 session.
+// within TIMEOUT before opening a clean replacement F8 session.
 async function closePickerForRetry(guest, listLid, sessionMark) {
   let gone = false;
   for (let i = 0; i < 4 && !gone; i++) {
@@ -360,8 +390,8 @@ async function closePickerForRetry(guest, listLid, sessionMark) {
     if (!gone && !(await windowTable(guest)).top.some((w) => w.lid === listLid)) gone = true;
   }
   if (!gone) return false;
-  await waitRecordsState(guest.page, sessionMark, 0, PICKER_MS);
-  return true;
+  const drained = await waitRecordsState(guest.page, sessionMark, 0, TIMEOUT);
+  return drained.ok;
 }
 
 async function listRoute(guest, mx) {
@@ -369,6 +399,7 @@ async function listRoute(guest, mx) {
   const mixerCaption = (t) => t.children.find((w) => w.vis && w.cls === MIXER)?.text;
   const insert2 = await waitTable(guest, async (t) => t.children.some((w) => w.vis && w.cls === MIXER && w.text === 'Mixer - Insert 2'), TIMEOUT);
   let list = null, drawn = 'not sampled', filtered = 'not sampled', typed = '', target = null, targetKind = 'none', pulse = null, undimmed = null;
+  let totalDeliveries = 0;
   const widths = [], picks = [], sessionLogs = [];
   const desc = (hit) => (hit ? `${hit.top.join(' | ')} (comps=${hit.components})` : 'none');
   const finish = async (ok, note, table = null) => {
@@ -376,7 +407,7 @@ async function listRoute(guest, mx) {
     const editors = windowsOf(t).filter((w) => w.cls === 'TPluginForm');
     const targetDesc = target ? `${target.x},${target.y} (${targetKind})` : 'none';
     const wDesc = widths.length ? ` [w=${widths.join(',')}]` : '';
-    const recDesc = sessionLogs.length ? `; recovery ${sessionLogs.join(' | ')}` : '';
+    const recDesc = sessionLogs.length ? `; recovery(${sessionLogs.length}) ${sessionLogs.join(' | ')}` : '';
     return { ok, notes: [
       `(b) ${note}`,
       `(b) picker: caption ${mixerCaption(t) ?? 'none'}; list ${list ? `${list.w}x${list.h} at ${list.x},${list.y}` : 'none'}; tiles ${drawn}; query ${JSON.stringify(typed)}${wDesc}; filtered tiles ${filtered}; target ${targetDesc}; pulse ${desc(pulse)}; undimmed ${desc(undimmed)}; pick ${picks.join(' ; ') || 'not run'}${recDesc}`,
@@ -396,7 +427,6 @@ async function listRoute(guest, mx) {
     pulse = null;
     undimmed = null;
     widths.length = 0;
-    picks.length = 0;
 
     if (session > 0) {
       await mixerInsert(guest, 1);
@@ -409,16 +439,9 @@ async function listRoute(guest, mx) {
     await guest.focusDesktop();
     const f8Mark = await markSeq(guest.page);
     await fkeyPress(guest, 8);
-    const f8State = await waitRecordsState(guest.page, f8Mark, 2, TIMEOUT);
+    await waitRecordsState(guest.page, f8Mark, 2, TIMEOUT);
     list = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TPlugListForm' && !base.has(w.lid)), PICKER_MS);
-    if (!list) {
-      if (!f8State.ok && session + 1 < MAX_PICKER_SESSIONS) {
-        sessionLogs.push(`s${session + 1}:f8-stalled->retry`);
-        await waitRecordsState(guest.page, sessionMark, 0, TIMEOUT);
-        continue;
-      }
-      return finish(false, 'F8 did not open the plugin list');
-    }
+    if (!list) return finish(false, 'F8 did not open the plugin list');
 
     // Sample the Effects tile field (right half, excluding the far-right category sidebar
     // and top/bottom chrome), independent of any particular plugin's grid position.
@@ -444,31 +467,25 @@ async function listRoute(guest, mx) {
     // Picker search matches substrings. Type the distinctive word one character at a
     // time, settling each keyDown/keyUp pair and waiting for the lifted picker to paint
     // each glyph before sending the next so characters are never reordered or dropped.
+    // Never refocus #desktop mid-typing so product focus restoration (decision 0260) remains gated.
     let reopenForTyping = false;
     for (const ch of EFFECT.split(' ').at(-1).toLowerCase()) {
-      if ((await activeId(guest.page).catch(() => null)) !== 'desktop') await guest.focusDesktop();
       let lastWidth = width;
-      let keyRes = await pickerTypeChar(guest, ch);
-      // If #desktop lost focus before keydown, 0 records entered the engine ring,
-      // so refocusing and re-sending the character cannot produce a duplicate glyph.
-      if (keyRes.focusLost) {
-        sessionLogs.push(`s${session + 1}:refocus(${JSON.stringify(ch)})`);
-        await guest.focusDesktop();
-        keyRes = await pickerTypeChar(guest, ch);
-      }
-      const next = await waitFor(async () => {
+      const keyRes = await pickerTypeChar(guest, ch);
+      const next = keyRes.focusLost ? null : await waitFor(async () => {
         lastWidth = pickerSearchWidth(await presented(guest, search));
         return lastWidth > width ? lastWidth : null;
       }, keyRes.ok ? PICKER_MS : 2500);
-      if (!next) {
-        if ((keyRes.trapped || keyRes.focusLost) && session + 1 < MAX_PICKER_SESSIONS) {
-          const closedForRetry = await closePickerForRetry(guest, list.lid, sessionMark);
-          sessionLogs.push(`s${session + 1}:char(${JSON.stringify(ch)},${keyRes.diag})->${closedForRetry ? 'reopen' : 'close-failed'}`);
-          if (closedForRetry) {
-            reopenForTyping = true;
-            break;
-          }
+      const typingAction = decideTypingAction({ drew: Boolean(next), keyRes, session, maxSessions: MAX_PICKER_SESSIONS });
+      if (typingAction === 'reopen') {
+        const closedForRetry = await closePickerForRetry(guest, list.lid, sessionMark);
+        sessionLogs.push(`s${session + 1}:char(${JSON.stringify(ch)},${keyRes.diag})->${closedForRetry ? 'reopen' : 'close-failed'}`);
+        if (closedForRetry) {
+          reopenForTyping = true;
+          break;
         }
+      }
+      if (typingAction !== 'next') {
         const act = await activeId(guest.page).catch(() => 'err');
         const pend = await guest.page.evaluate(() => window.__app?.latency?.pending ?? null).catch(() => null);
         return finish(false, `the picker did not draw search character ${JSON.stringify(ch)} (prior width ${width}, last ${lastWidth}, key ${keyRes.diag}, active ${act}, pending ${pend})`);
@@ -489,11 +506,6 @@ async function listRoute(guest, mx) {
       pulseFrames.push(await presented(guest, tiles));
     }
     pulse = pickerPulseTarget(tiles, pulseFrames);
-    if (!pulse) {
-      await sleep(450);
-      pulseFrames.push(await presented(guest, tiles));
-      pulse = pickerPulseTarget(tiles, pulseFrames);
-    }
     undimmed = pickerUndimmedTarget(tiles, initial.pic, match.pic);
     target = pulse ?? undimmed;
     targetKind = pulse ? 'pulse' : undimmed ? 'undimmed' : 'none';
@@ -501,11 +513,12 @@ async function listRoute(guest, mx) {
 
     let closed = false;
     let reopenForPick = false;
-    for (let attempt = 0; attempt < MAX_DBLCLICK_ATTEMPTS && !closed; attempt++) {
+    for (let attempt = 0; attempt < MAX_DBLCLICK_ATTEMPTS && totalDeliveries < MAX_TOTAL_DBLCLICKS && !closed; attempt++) {
       if (attempt > 0) await sleep(300);
       const pick = await pickerDblclick(guest, target.x, target.y);
-      picks.push(pick.diag);
-      const canRecover = pick.stalled && (attempt + 1 < MAX_DBLCLICK_ATTEMPTS || session + 1 < MAX_PICKER_SESSIONS);
+      totalDeliveries++;
+      picks.push(session > 0 ? `s${session + 1}:${pick.diag}` : pick.diag);
+      const canRecover = pick.stalled && totalDeliveries < MAX_TOTAL_DBLCLICKS && (attempt + 1 < MAX_DBLCLICK_ATTEMPTS || session + 1 < MAX_PICKER_SESSIONS);
       closed = await waitGone(guest, [list.lid], canRecover ? 1500 : PICKER_MS);
       if (!closed && !(await windowTable(guest)).top.some((w) => w.lid === list.lid)) closed = true;
       const action = decideDblclickAction({
@@ -515,6 +528,8 @@ async function listRoute(guest, mx) {
         maxAttempts: MAX_DBLCLICK_ATTEMPTS,
         session,
         maxSessions: MAX_PICKER_SESSIONS,
+        totalDeliveries,
+        maxTotalDeliveries: MAX_TOTAL_DBLCLICKS,
       });
       if (action === 'done' || action === 'fail') break;
       if (action === 'reopen') {
