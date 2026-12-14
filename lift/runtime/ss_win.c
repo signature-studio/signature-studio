@@ -1294,14 +1294,17 @@ void ss_imp_IsDialogMessageW(void)
  * offset" on success; "If the function fails, the return value is zero. To get extended error information, call GetLastError". An hWnd
  * that is not a live window of this table (NULL included): 0 and last error 1400 (a choice without a source, see invalid_window). A live
  * window of this table: nIndex GCLP_HICON (-14, the low 32 bits of rdx) replaces the hIcon of the window's class in the class table (ss_class.c)
- * and returns the previous one (0 when the class was registered without an icon); every other index stops by name (decision 0119, wall 15). */
+ * and returns the previous one (0 when the class was registered without an icon); nIndex GCL_STYLE (-26, Issue #2069) replaces the style
+ * of that class (the low 32 bits of r8, ss_class_set_style) and returns the previous style, zero-extended; every other index stops by name
+ * (decision 0119, wall 15). */
 void ss_imp_SetClassLongPtrW(void)
 {
     static const char api[] = "SetClassLongPtrW";
     uint64_t h = R[1], np = R[8], prev = 0;
+    uint32_t style_prev = 0;
     int32_t index = (int32_t)(uint32_t)R[2];
     int64_t i;
-    char why[160];
+    char why[256];
 
     ss_win_check_thread(api);
     i = live_index(h);
@@ -1309,8 +1312,13 @@ void ss_imp_SetClassLongPtrW(void)
         invalid_window();
         return;
     }
+    if (index == SS_GCL_STYLE) {
+        ss_class_set_style(api, tab[i].atom, (uint32_t)np, &style_prev);
+        R[0] = style_prev;
+        return;
+    }
     if (index != SS_GCLP_HICON) {
-        snprintf(why, sizeof why, "nIndex %d is not GCLP_HICON (-14): the other class values (cursor, brush, menu, style, module, procedure, extra memory) are not modelled (decision 0119)", (int)index);
+        snprintf(why, sizeof why, "nIndex %d is not GCLP_HICON (-14) nor GCL_STYLE (-26): the other class values (cursor, brush, menu, module, procedure, extra memory) are not modelled (decision 0119)", (int)index);
         ss_stop(api, why);
     }
     ss_class_set_hicon(api, tab[i].atom, np, &prev);

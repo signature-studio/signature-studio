@@ -1103,6 +1103,41 @@ static void test_getclasslongptrw(void)
     CHECK(v == 0);
 }
 
+/* ---- SetClassLongPtrW with GCL_STYLE replaces the style of the WNDCLASSW that RegisterClassW kept (Issue #2069) ---- */
+static uint16_t class_name_c[] = { 'S', 'S', 'C', 0 };
+static uint16_t class_name_d[] = { 'S', 'S', 'D', 0 };
+
+static void test_setclasslongptrw_style(void)
+{
+    uint16_t c = register_class(class_name_c, 0x0003u, 0x405000u, 4, 8, 0x7FDA0030u, 0x7FCA0040u, 0x6u, 0x406000u);
+    uint16_t d = register_class(class_name_d, 0x0005u, 0x407000u, 0, 0, 0x7FDA0050u, 0x7FCA0060u, 0x7u, 0x408000u);
+    uint32_t style = 0;
+
+    CHECK(c != d);
+    ss_class_set_style("SetClassLongPtrW", c, 0x0020u, &style);
+    CHECK(style == 0x0003u);
+    check_getlong(c, SS_GCL_STYLE, 0x0020u);
+    CHECK(ss_class_style_of(c, &style) == 1);
+    CHECK(style == 0x0020u);
+
+    ss_class_set_style("SetClassLongPtrW", c, 0x0000u, &style);
+    CHECK(style == 0x0020u);
+    check_getlong(c, SS_GCL_STYLE, 0x0000u);
+
+    check_getlong(c, SS_GCLP_WNDPROC, 0x405000u);
+    check_getlong(c, SS_GCL_CBCLSEXTRA, 4u);
+    check_getlong(c, SS_GCL_CBWNDEXTRA, 8u);
+    check_getlong(c, SS_GCLP_HMODULE, SS_EXE_HANDLE);
+    check_getlong(c, SS_GCLP_HICON, 0x7FDA0030u);
+    check_getlong(c, SS_GCLP_HCURSOR, 0x7FCA0040u);
+    check_getlong(c, SS_GCLP_HBRBACKGROUND, 0x6u);
+    check_getlong(c, SS_GCLP_MENUNAME, 0x406000u);
+
+    check_getlong(d, SS_GCL_STYLE, 0x0005u);
+    CHECK(ss_class_style_of(d, &style) == 1);
+    CHECK(style == 0x0005u);
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "all";
@@ -1117,6 +1152,7 @@ int main(int argc, char **argv)
     }
     if (strcmp(suite, "class") == 0 || strcmp(suite, "all") == 0) {
         test_getclasslongptrw();
+        test_setclasslongptrw_style();
     }
     return 0;
 }
@@ -1716,6 +1752,11 @@ fn webview2_host_object_dispatch_and_isolation() {
 
 #[test]
 fn getclasslongptrw_reads_the_registered_wndclassw() {
+    run_c_runtime_suite("class");
+}
+
+#[test]
+fn setclasslongptrw_gcl_style_replaces_the_class_style() {
     run_c_runtime_suite("class");
 }
 

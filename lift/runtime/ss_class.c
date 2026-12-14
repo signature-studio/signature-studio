@@ -264,6 +264,23 @@ void ss_class_set_hicon(const char *api, uint16_t atom, uint64_t value, uint64_t
     ss_stop(api, "the class of the window is not in the class table");
 }
 
+/* Issue #2069 (SetClassLongPtrW with GCL_STYLE -26, decision 0119): the `style` member of the WNDCLASSW (offset 0, UINT, 4 bytes) is
+ * replaced by `value`, and *prev gets the previous style. Learn SetClassLongPtrW: "the return value is the previous value of the specified
+ * offset". ss_class_style_of reads the new value from now on (decision 0125: the DC flags CS_OWNDC, CS_CLASSDC, CS_PARENTDC). */
+void ss_class_set_style(const char *api, uint16_t atom, uint32_t value, uint32_t *prev)
+{
+    uint64_t i;
+
+    ss_class_check_thread(api);
+    for (i = 0; i < tab_n; i++) {
+        if (tab[i].atom != atom) continue;
+        memcpy(prev, tab[i].wc + 0, 4);
+        memcpy(tab[i].wc + 0, &value, 4);
+        return;
+    }
+    ss_stop(api, "the class of the window is not in the class table");
+}
+
 /* Issue #1791: the members that GetClassLongPtrW reads from the WNDCLASSW kept by RegisterClassW (Learn GetClassLongPtr: the nIndex values;
  * the offsets are the layout of ss_class.h). cbClsExtra and cbWndExtra are int (Learn WNDCLASSW); the style is a UINT. */
 static const struct { int32_t index; uint32_t off; uint32_t size; int is_int; } getlong_member[] = {
