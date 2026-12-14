@@ -1193,6 +1193,7 @@ type CommentInspection = {
   llmReviewChangesRequestedShas: ReadonlySet<string>;
   pendingLlmReview: PendingLlmReview | null;
   latestWorkerLifecycleKind: "started" | "finished" | null;
+  latestFinishedOutcomeKind: "failed" | "pr-opened" | null;
   latestFinishedAtMs: number | null;
   latestAttemptFailedAtMs: number | null;
   latestRetryAtMs: number | null;
@@ -1331,6 +1332,7 @@ export const inspectIssueComments = (
   let pendingRestackConflictPr: number | null = null;
   let pendingLlmReview: PendingLlmReview | null = null;
   let latestWorkerLifecycleKind: "started" | "finished" | null = null;
+  let latestFinishedOutcomeKind: "failed" | "pr-opened" | null = null;
   let latestFinishedAtMs: number | null = null;
   const retriedCiFailureShas = new Set<string>();
   const latestPrReviewRerunMs = new Map<string, number>();
@@ -1369,6 +1371,7 @@ export const inspectIssueComments = (
         leaseActive = false;
         attemptLifecycleResolved = true;
         pendingLlmReview = null;
+        latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
         hasPendingRestackConflict = false;
         pendingRestackConflictPr = null;
@@ -1408,6 +1411,7 @@ export const inspectIssueComments = (
         attemptLifecycleResolved = true;
         pendingLlmReview = null;
         latestWorkerLifecycleKind = null;
+        latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
         hasPendingRestackConflict = false;
         pendingRestackConflictPr = null;
@@ -1467,6 +1471,7 @@ export const inspectIssueComments = (
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
         pendingLlmReview = null;
         latestWorkerLifecycleKind = "started";
+        latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
         hasPendingRestackConflict = false;
         pendingRestackConflictPr = null;
@@ -1479,10 +1484,15 @@ export const inspectIssueComments = (
         latestFinishedAtMs =
           latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
         if (body.startsWith(BRIDGE_CONFIG.attemptFailedPrefix)) {
+          latestFinishedOutcomeKind = "failed";
           latestAttemptFailedAtMs = effectiveMs;
           hasRetryAfterLatestFailed = false;
           hasUnhandledAttemptFailed = true;
+        } else if (body.startsWith(BRIDGE_CONFIG.attemptPrOpenedPrefix)) {
+          latestFinishedOutcomeKind = "pr-opened";
+          hasUnhandledAttemptFailed = false;
         } else {
+          latestFinishedOutcomeKind = null;
           hasUnhandledAttemptFailed = false;
         }
       } else {
@@ -1552,6 +1562,7 @@ export const inspectIssueComments = (
     llmReviewChangesRequestedShas,
     pendingLlmReview,
     latestWorkerLifecycleKind,
+    latestFinishedOutcomeKind,
     latestFinishedAtMs,
     latestAttemptFailedAtMs,
     latestRetryAtMs,
@@ -3010,18 +3021,20 @@ const evaluateOpenAgentPrRecovery = async (
     };
   }
 
+  const retryEvaluation = (): ResumeEvaluation => ({
+    kind: "launch",
+    issueId: issue.id,
+    issueNumber: issue.number,
+    existingItemId,
+    previousStatus: latestStatus,
+    targetStatus: mode === "resume" ? "In progress" : "In review",
+    body: BRIDGE_CONFIG.retryMarker,
+    reason: "retry",
+    prNumber,
+  });
+
   if (mode === "resume" && comments.hasUnhandledAttemptFailed) {
-    return {
-      kind: "launch",
-      issueId: issue.id,
-      issueNumber: issue.number,
-      existingItemId,
-      previousStatus: latestStatus,
-      targetStatus: "In progress",
-      body: BRIDGE_CONFIG.retryMarker,
-      reason: "retry",
-      prNumber,
-    };
+    return retryEvaluation();
   }
 
   const rollupContexts = openPr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
@@ -3046,6 +3059,9 @@ const evaluateOpenAgentPrRecovery = async (
     (r) => !isNonBlockingCheckRun(r.name) && !isCancelledMatrixPlaceholder(r),
   );
   if (relevant.length === 0 || relevant.some((r) => isCheckRunPending(r))) {
+    if (mode === "dead-worker" && comments.hasUnhandledAttemptFailed) {
+      return retryEvaluation();
+    }
     return mergeableStillUnknown
       ? { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" }
       : { kind: "none" };
@@ -3129,6 +3145,9 @@ const evaluateOpenAgentPrRecovery = async (
       prNumber,
       sha: headSha,
     };
+  }
+  if (mode === "dead-worker" && comments.hasUnhandledAttemptFailed) {
+    return retryEvaluation();
   }
   if (mergeableStillUnknown) {
     return { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" };
@@ -3817,6 +3836,16 @@ const countOpenBlocking = (node: IssueDetailsNode): number =>
     ? node.blocking.nodes.filter((b) => b?.state === "OPEN").length
     : 0;
 
+const isStaleDeadWorkerComments = (comments: CommentInspection, nowMs: number): boolean =>
+  (comments.leaseActive &&
+    comments.latestLeaseStartMs !== null &&
+    nowMs - comments.latestLeaseStartMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs) ||
+  (!comments.leaseActive &&
+    comments.latestWorkerLifecycleKind === "finished" &&
+    comments.latestFinishedOutcomeKind !== null &&
+    comments.latestFinishedAtMs !== null &&
+    nowMs - comments.latestFinishedAtMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs);
+
 const canSkipDeadWorkerBeforeHydration = (
   rawNode: IssueDetailsNode,
   nowMs: number,
@@ -3864,8 +3893,17 @@ const canSkipDeadWorkerBeforeHydration = (
   ) {
     return true;
   }
-  if (!tail.leaseActive && (tail.latestFinishedAtMs !== null || tail.verified)) {
-    return true;
+  if (!tail.leaseActive) {
+    if (tail.latestWorkerLifecycleKind === "finished" && tail.latestFinishedOutcomeKind !== null) {
+      if (
+        tail.latestFinishedAtMs === null ||
+        nowMs - tail.latestFinishedAtMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+      ) {
+        return true;
+      }
+    } else if (tail.latestFinishedAtMs !== null || tail.verified) {
+      return true;
+    }
   }
   return false;
 };
@@ -4158,11 +4196,7 @@ export const recoverDeadInProgressWorkers = async (
         continue;
       }
       if (comments.hasPmDecomposed) continue;
-      if (
-        !comments.leaseActive ||
-        comments.latestLeaseStartMs === null ||
-        nowMs - comments.latestLeaseStartMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
-      ) {
+      if (!isStaleDeadWorkerComments(comments, nowMs)) {
         continue;
       }
       if (
