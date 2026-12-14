@@ -5461,25 +5461,32 @@ fi
 `,
       { mode: 0o755 },
     );
+    const preEnv = {
+      ...process.env,
+      RUNNER_TEMP: rt,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+      ACTIONS_RUNTIME_TOKEN: 'leak-rt',
+      GH_TOKEN: 'leak-gh',
+      GITHUB_TOKEN: 'leak-ght',
+      GITHUB_ENV: '/tmp/leak-gh-env',
+      GITHUB_PATH: '/tmp/leak-gh-path',
+      AWS_REGION: 'auto',
+      AWS_EXTRA_KEY: 'leak-aws-extra',
+      RUNS_ON_S3_BUCKET_CACHE: 'leak-bucket',
+      R2_CACHE_ASSETS_ACCESS_KEY_ID: 'leak-r2-id',
+      R2_EXTRA_KEY: 'leak-r2-extra',
+      CLOUDFLARE_API_TOKEN: 'leak-cf-tok',
+    };
+    // Isolate from ambient GITHUB_EVENT_NAME (e.g. issue_comment inside agent-v2 judge or Dependabot Tier-0)
+    delete preEnv.GITHUB_EVENT_NAME;
     const res = spawnSync('bash', ['tools/harness-v2/run-dependabot-engine-pre.sh'], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        RUNNER_TEMP: rt,
-        PATH: `${fakeBin}:${process.env.PATH}`,
-        ACTIONS_RUNTIME_TOKEN: 'leak-rt',
-        GH_TOKEN: 'leak-gh',
-        GITHUB_TOKEN: 'leak-ght',
-        GITHUB_ENV: '/tmp/leak-gh-env',
-        GITHUB_PATH: '/tmp/leak-gh-path',
-        AWS_REGION: 'auto',
-        AWS_EXTRA_KEY: 'leak-aws-extra',
-        RUNS_ON_S3_BUCKET_CACHE: 'leak-bucket',
-        R2_CACHE_ASSETS_ACCESS_KEY_ID: 'leak-r2-id',
-        R2_EXTRA_KEY: 'leak-r2-extra',
-        CLOUDFLARE_API_TOKEN: 'leak-cf-tok',
-      },
+      env: preEnv,
     });
     assert.equal(res.status, 0, `run-dependabot-engine-pre failed: stdout=${res.stdout}\nstderr=${res.stderr}`);
     const lines = fs.readFileSync(envLog, 'utf8').trim().split('\n');
@@ -5490,6 +5497,14 @@ fi
         /^(rustup|cargo|npm):ACTIONS_RUNTIME_TOKEN=\|GH_TOKEN=\|GITHUB_TOKEN=\|GITHUB_ENV=\|GITHUB_PATH=\|AWS_REGION=\|AWS_EXTRA_KEY=\|RUNS_ON_S3_BUCKET_CACHE=\|R2_CACHE_ASSETS_ACCESS_KEY_ID=\|R2_EXTRA_KEY=\|CLOUDFLARE_API_TOKEN=$/,
       );
     }
+    // Fail-closed guard: explicit issue_comment without PR args must still fail closed
+    const missingPrRes = spawnSync('bash', ['tools/harness-v2/run-dependabot-engine-pre.sh'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...preEnv, GITHUB_EVENT_NAME: 'issue_comment' },
+    });
+    assert.equal(missingPrRes.status, 1);
+    assert.match(missingPrRes.stderr, /invalid PR number/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
