@@ -2041,11 +2041,14 @@ mod tests {
         }
     }
 
+    const PLUGIN_HEADER: &str = "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n";
+
     /// The second wave's folders as pm-work/tools/gen-wave-plugins.mjs writes them: the folder without its kind prefix (with the prefix when
     /// another folder has the same name), and the keys `<kind>.<folder>.<file>`. The table's folders are `<kind>-<folder>` with their keys
-    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder whose DLLs' guest paths are all in the copy
-    /// already (lift/plugins has 12 of the wave's folders since Issue #1440) is not written: it is the same DLLs. The check is by guest path, not by
-    /// folder name, since Patcher's two folders share the name `patcher` in a copy that has them (Issue #1659).
+    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder's main DLLs are all in the copy or all out of
+    /// it: a folder of the copy with a main DLL missing stops the test, and a registered folder gets only its missing helper rows. The capacity test
+    /// models the whole wave even when a plugin registers only its main DLL. Check by guest path rather than folder name because Patcher's two
+    /// folders can share the name `patcher` in the copy (Issue #1659).
     fn write_wave_folders(table: &str, state: &str) {
         let copied: BTreeSet<String> = read_rows_from(state)
             .unwrap()
@@ -2066,12 +2069,39 @@ mod tests {
             }
             let shared = folders.iter().filter(|f| name_of(f) == name_of(folder)).count() > 1;
             let dir = if shared { folder.clone() } else { name_of(folder) };
+            let dest = format!("{state}/{dir}/plugin.tsv");
+            let mains: Vec<_> = rows.iter().filter(|d| d.main).collect();
+            let copied_mains = mains
+                .iter()
+                .filter(|d| copied.contains(&d.guest.to_lowercase()))
+                .count();
             assert!(
-                !Path::new(&format!("{state}/{dir}")).exists(),
-                "{state}/{dir}: some of the folder's DLLs are in the copy, but not all"
+                copied_mains == 0 || copied_mains == mains.len(),
+                "{state}/{dir}: some of the folder's main DLLs are in the copy, but not all"
             );
-            fs::create_dir(format!("{state}/{dir}")).unwrap();
-            fs::write(format!("{state}/{dir}/plugin.tsv"), gen_form(kind, &dir, &text)).unwrap();
+            let missing = gen_rows(kind, &dir, &text, |guest| !copied.contains(&guest.to_lowercase()));
+            if Path::new(&format!("{state}/{dir}")).exists() {
+                assert!(
+                    copied_mains == mains.len(),
+                    "{state}/{dir}: the folder is in the copy, but its main DLL is not"
+                );
+                let mut existing = fs::read_to_string(&dest).unwrap();
+                let existing_rows = parse_plugin(&dir, &existing).unwrap();
+                assert!(
+                    existing_rows
+                        .iter()
+                        .any(|d| rows.iter().any(|row| row.guest.eq_ignore_ascii_case(&d.guest))),
+                    "{dest}: folder name collides with an unrelated plugin"
+                );
+                if !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str(&missing);
+                fs::write(dest, existing).unwrap();
+            } else {
+                fs::create_dir(format!("{state}/{dir}")).unwrap();
+                fs::write(dest, format!("{PLUGIN_HEADER}{missing}")).unwrap();
+            }
         }
     }
 
@@ -2079,45 +2109,40 @@ mod tests {
     /// `generators.patcher.*`), from the table's two folders `effects-patcher` and `generators-patcher`. A copy that has the folder already
     /// (lift/plugins/patcher, once #1659 lands) gets the same rows in its plugin.tsv.
     fn write_patcher_folder(table: &str, state: &str) {
-        let header = "key\tguest\trole\tsha256\tsize\thook\targs\tomit";
-        let mut lines = vec![header.to_string()];
+        let mut tsv = PLUGIN_HEADER.to_string();
         for kind in ["effects", "generators"] {
             let text = fs::read_to_string(format!("{table}/{kind}-patcher/plugin.tsv")).unwrap();
-            lines.extend(
-                gen_form(kind, "patcher", &text)
-                    .lines()
-                    .filter(|l| *l != header)
-                    .map(String::from),
-            );
+            tsv.push_str(&gen_rows(kind, "patcher", &text, |_| true));
         }
         fs::create_dir_all(format!("{state}/patcher")).unwrap();
-        fs::write(format!("{state}/patcher/plugin.tsv"), lines.join("\n") + "\n").unwrap();
+        fs::write(format!("{state}/patcher/plugin.tsv"), tsv).unwrap();
     }
 
-    fn gen_form(kind: &str, dir: &str, text: &str) -> String {
+    fn gen_rows(kind: &str, dir: &str, text: &str, include: impl Fn(&str) -> bool) -> String {
         let mut out = String::new();
-        for line in text.lines() {
-            match line.split_once('\t') {
-                Some((key, rest)) if key != "key" => {
-                    let guest = rest.split('\t').next().unwrap_or_default();
-                    let file: String = guest
-                        .rsplit('\\')
-                        .next()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .chars()
-                        .map(|c| {
-                            if matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-') {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    out.push_str(&format!("{kind}.{dir}.{file}\t{rest}\n"));
-                }
-                _ => out.push_str(&format!("{line}\n")),
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let Some((key, rest)) = line.split_once('\t') else {
+                continue;
+            };
+            let guest = rest.split('\t').next().unwrap_or_default();
+            if key == "key" || !include(guest) {
+                continue;
             }
+            let file: String = guest
+                .rsplit('\\')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase()
+                .chars()
+                .map(|c| {
+                    if matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            out.push_str(&format!("{kind}.{dir}.{file}\t{rest}\n"));
         }
         out
     }
