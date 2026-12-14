@@ -5,6 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import r22, {
+  captionBlockerRows,
   clearStuckPopups,
   clipRectCss,
   coveringRows,
@@ -138,13 +139,13 @@ test('riff-notes-added: safeCaptionPoint picks an uncovered point on the caption
   assert.equal(safeCaptionPoint(pr, fullCover, cap, 2), null);
 });
 
-test('riff-notes-added: riffDrawn waits for rect stability + idle advance + non-black clipped screenshot and re-verifies live window', async () => {
+test('riff-notes-added: riffDrawn waits for rect stability + idle advance + consecutive non-black clipped hashes, and rejects changing pictures', async () => {
   const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
   const riff0 = row(70, 'TPRScoreCreatorForm', 1586, 574, 668, 1012, { text: 'Piano roll - riff machine' });
   const litPng = solidPng(8, 8, 90, 100, 110).toString('base64');
   const darkPng = solidPng(8, 8, 0, 0, 0).toString('base64');
 
-  // 1. Waits until idleN advances past idleMark and screenshot becomes non-black, using clipped capture (no full 4K dump)
+  // 1. Waits until idleN advances past idleMark and consecutive clipped hashes converge (1 dark + 3 identical lit = 4 captures, 0 full 4K dumps)
   let poll = 0, clipCalls = 0, fullDumps = 0;
   const guest1 = {
     async state() { return { state: 'engine-idle' }; },
@@ -165,12 +166,34 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + non-
   };
   const d1 = await riffDrawn(guest1, riff0, { ms: 2000, pollMs: 0, idleMark: 10 });
   assert.equal(d1.drawn, true);
-  assert.equal(d1.why, 'settled (clip)');
-  assert.equal(clipCalls, 2);
+  assert.match(d1.why, /^settled \(clip, 4 captures\)$/);
+  assert.equal(clipCalls, 4);
   assert.equal(fullDumps, 0);
   assert.deepEqual(d1.rect, { x: 1586, y: 574, w: 668, h: 1012 });
 
-  // 2. Rejects when riff window disappears during the screenshot check (prevents clicking empty grid)
+  // 2. Fixed rectangle + idle advanced + non-black picture that keeps changing every capture -> drawn=false
+  let frameIdx = 0;
+  const guestChanging = {
+    async state() { return { state: 'engine-idle' }; },
+    async send() {
+      frameIdx++;
+      const c = 40 + (frameIdx * 17) % 180;
+      return { data: solidPng(8, 8, c, 100, 120).toString('base64') };
+    },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return [tableLine(main), tableLine(riff0)].join('\n');
+      if (expr.includes('__app?.idles')) return 20;
+      if (expr.includes('getBoundingClientRect')) return { x: 0, y: 0, w: 1920, h: 1080, gw: 3840, gh: 2160, dpr: 2 };
+      return null;
+    },
+  };
+  const dChanging = await riffDrawn(guestChanging, riff0, { ms: 40, pollMs: 5, idleMark: 10 });
+  assert.equal(dChanging.drawn, false);
+  assert.equal(dChanging.openLid, 70);
+  assert.match(dChanging.why, /picture did not settle/);
+  assert.ok(frameIdx >= 2, 'must sample multiple clipped captures before rejecting changing picture');
+
+  // 3. Rejects when riff window disappears during the screenshot check (prevents clicking empty grid)
   let tableReads = 0;
   const guest2 = {
     async state() { return { state: 'engine-idle' }; },
@@ -189,7 +212,7 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + non-
   assert.equal(d2.drawn, false);
   assert.match(d2.why, /closed during draw check/);
 
-  // 3. Rejects mostly black window on timeout and reports openLid so caller can close it
+  // 4. Rejects mostly black window on timeout and reports openLid so caller can close it
   const guest3 = {
     async state() { return { state: 'engine-idle' }; },
     async send() { return { data: darkPng }; },
@@ -200,7 +223,7 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + non-
       return null;
     },
   };
-  const d3 = await riffDrawn(guest3, riff0, { ms: 10, pollMs: 5, idleMark: 10 });
+  const d3 = await riffDrawn(guest3, riff0, { ms: 15, pollMs: 5, idleMark: 10 });
   assert.equal(d3.drawn, false);
   assert.equal(d3.openLid, 70);
   assert.match(d3.why, /mostly black|not settled/);
@@ -267,6 +290,34 @@ test('riff-notes-added: frontPianoRoll is a no-op when uncovered, clicks safe ca
   assert.equal(r4.raised, false);
   assert.deepEqual(r4.afterCovering, ['TPluginForm("Sytrus")']);
   assert.deepEqual(clicks4, [{ x: 450, y: 120 }]);
+
+  // 5. Occluder covering ONLY the caption band (not overlapping grid y=200..850) must never receive a stray click
+  const clicks5 = [];
+  const gridOnlyCover = row(91, 'TPluginForm', 200, 300, 300, 300, { text: 'Sytrus' });
+  const captionOnlyCover = row(92, 'TQuickPopupMenuWindow', 50, 90, 1200, 60, { text: '' });
+  const g5 = {
+    async click(x, y) { clicks5.push({ x, y }); },
+    async ev() { return [tableLine(main), tableLine(pr), tableLine(cap), tableLine(gridOnlyCover), tableLine(captionOnlyCover)].join('\n'); },
+  };
+  const r5 = await frontPianoRoll(g5, ctx, 70, new Set([1, 5, 6]), { settleMs: 0 });
+  assert.equal(r5.clicked, false);
+  assert.equal(r5.raised, false);
+  assert.equal(clicks5.length, 0);
+
+  // 6. Still-open Riff machine window (lid 70) over the caption band must never receive a stray click even when passed as riffLid
+  const clicks6 = [];
+  const openRiffOverCaption = row(70, 'TPRScoreCreatorForm', 50, 90, 1200, 60, { text: 'Piano roll - riff machine' });
+  const g6 = {
+    async click(x, y) { clicks6.push({ x, y }); },
+    async ev() { return [tableLine(main), tableLine(pr), tableLine(cap), tableLine(gridOnlyCover), tableLine(openRiffOverCaption)].join('\n'); },
+  };
+  const r6 = await frontPianoRoll(g6, ctx, 70, new Set([1, 5, 6]), { settleMs: 0 });
+  assert.equal(r6.clicked, false);
+  assert.equal(r6.raised, false);
+  assert.equal(clicks6.length, 0);
+  // Also verify captionBlockerRows retains both caption-only and riff windows while excluding pr, pr children, and MAIN
+  const blockerLids = captionBlockerRows([main, pr, cap, gridOnlyCover, captionOnlyCover, openRiffOverCaption], pr).map((w) => w.lid);
+  assert.deepEqual(blockerLids, [91, 92, 70]);
 });
 
 test('riff-notes-added: clearStuckPopups is strictly Escape-only (zero stray clicks) and recovers via settle-gated Escape or reports full failure diagnostics', async () => {

@@ -3,6 +3,7 @@
 // it by none. The thin vertical lines that move in the grid (the playback and the velocity lane's bars) and the grid's cursor column (notesChanged) are left out of the count.
 // The engine is engine-idle 3 s after.
 import { decodePngRgba } from '../../lib/perceptual.mjs';
+import { regionHash } from '../../lib/picture.mjs';
 import { blankShare, changedIn, geometry, lidsOf, MAIN, MENU_BAR, openMenuLabel, PIANO_ROLL, picture, POPUP, rect, result, sleep, startDefault, table, tops, under, waitRow } from './common.mjs';
 import { dismissPopups, formatRiffFailureDetail } from './r15-riff-machine-open.mjs';
 
@@ -15,7 +16,7 @@ const SCENARIO = {
 };
 const TOOLS_LABEL = { fx: 0.819, fy: 0.45 };
 const RIFF_DOWNS = 4;
-const MENU_OPEN_ATTEMPTS = 4;
+const MENU_OPEN_ATTEMPTS = 3;
 // the riff window's places, as fractions of its rectangle (the window table): Accept (lower right) and the close box (Cancel). Pressed on HEAD at 4k-dpr1 and 4k-dpr2:
 // Accept closes the window with the notes, Cancel closes it with none.
 const RIFF_PLACE = { accept: { fx: 0.958, fy: 0.953 }, cancel: { fx: 0.955, fy: 0.03 } };
@@ -32,15 +33,16 @@ const CURSOR_SHARE = 0.8;
 // 4k-dpr1: Accept 50,865 px, Cancel 0 px; 4k-dpr2: Accept 101,774 px, Cancel 0 px
 const RIFF_MIN_CHANGED = 5000;
 // Riff window draw/initialization convergence before pressing Cancel or Accept:
-// wait until the window's rectangle is identical across RIFF_STILL_READS consecutive table reads (300 ms apart) AND the engine has completed an idle cycle
-// after the menu Enter (so OnShow + preset enumeration finished), then check non-black draw via a fast DPR-scaled clipped screenshot (avoiding a 6-9 s full-4K dump)
-// and re-verify the window is still visible at the same rectangle before clicking.
+// wait until the window's rectangle matches across RIFF_STILL_READS consecutive table reads (300 ms apart), an engine idle turn completes
+// after Enter, and RIFF_STILL_READS consecutive matching DPR-scaled clipped pixel hashes (non-black) confirm
+// OnShow, preset combo population, and painting have settled without a 6-9 s full-4K dump, then re-verify the window is still live before clicking.
 const RIFF_STILL_READS = 2;
 const RIFF_DRAW_MS = 20000;
 const BLANK_LIMIT = 0.5;
 const CAPTION_DY = 8;
 const KEY_SETTLE_MS = 1500;
 const STUCK_POPUP_MS = 6000;
+const MENU_LOOP_BUDGET_MS = 35000;
 
 const gridOf = (r) => ({ x: r.x + GRID.left * r.w, y: r.y + GRID.top * r.h, w: r.w * (1 - GRID.left - GRID.right), h: r.h * (1 - GRID.top - GRID.bottom) });
 const insideRect = (q, p) => p.x >= q.x && p.x < q.x + q.w && p.y >= q.y && p.y < q.y + q.h;
@@ -101,15 +103,30 @@ export function coveringRows(rows, pr, grid, riffLid = null, baseLids = null) {
 }
 
 /**
- * Finds an uncovered point on the Piano roll's caption bar (guest px) to raise it without landing a stray click on a covering window.
+ * Every visible window in `rows` that could intercept a click on Piano roll's caption bar:
+ * excludes only Piano roll itself, its descendants, its ancestor chain (parent containers such as MAIN),
+ * while keeping caption-only occluders, popups, menu bars, and a still-open Riff machine window.
+ */
+export function captionBlockerRows(rows, pr) {
+  const own = new Set([pr.lid, ...under(rows, pr.lid).map((w) => w.lid)]);
+  const byLid = new Map(rows.map((w) => [w.lid, w]));
+  const ancestors = new Set();
+  for (let p = pr.parent, guard = 0; p !== null && byLid.has(p) && guard++ < 64; p = byLid.get(p).parent) {
+    ancestors.add(p);
+  }
+  return rows.filter((w) => w.vis && !own.has(w.lid) && !ancestors.has(w.lid) && w.cls !== MAIN);
+}
+
+/**
+ * Finds an uncovered point on the Piano roll's caption bar (guest px) to raise it without landing a stray click on any other visible window.
  * Prefers the visible TNewCaption child when present; returns null if every candidate point is occluded.
  */
-export function safeCaptionPoint(pr, covering = [], capChild = null, k = 1) {
+export function safeCaptionPoint(pr, blockers = [], capChild = null, k = 1) {
   const bar = capChild && capChild.w > 10 && capChild.h > 4
     ? { x: capChild.ax, y: capChild.ay, w: capChild.w, h: capChild.h }
     : { x: pr.ax, y: pr.ay, w: pr.w, h: Math.max(4, Math.round(CAPTION_DY * 2 * k)) };
   const y = Math.min(pr.ay + Math.max(1, pr.h - 2), Math.round(bar.y + bar.h / 2));
-  const coverRects = covering.map((w) => rect(w));
+  const coverRects = blockers.map((w) => rect(w));
   for (const fx of [0.5, 0.35, 0.65, 0.25, 0.75]) {
     const pt = { x: Math.round(bar.x + bar.w * fx), y };
     if (!coverRects.some((c) => insideRect(c, pt))) return pt;
@@ -217,21 +234,23 @@ export async function clearStuckPopups(guest, { forceEscape = false, settleMs = 
   return { cleared: false, method: 'settled-escape', detail: `${initialDetail}; after settled-escape: ${finalDetail}${noteSuffix}`, keyNotes };
 }
 
-/** Fast non-black check of a guest rectangle via DPR-scaled clipped PNG capture, falling back to deskDumpBase64(true) when capture is unavailable. */
-async function clippedBlankShare(guest, r) {
+/** Fast non-black + pixel-hash sample of a guest rectangle via DPR-scaled clipped PNG capture, falling back to deskDumpBase64(true) when capture is unavailable. */
+async function clippedSample(guest, r) {
   if (typeof guest.send === 'function') {
     try {
       const g = await geometry(guest);
       const clip = clipRectCss(g, r);
       const { data } = await guest.send('Page.captureScreenshot', { format: 'png', clip });
       const { width, height, rgba } = decodePngRgba(Buffer.from(data, 'base64'));
-      return { black: blankShare({ w: width, h: height, bytes: rgba, stride: width * 4 }, { x: 0, y: 0, w: width, h: height }), via: 'clip' };
+      const pic = { w: width, h: height, bytes: rgba, stride: width * 4 };
+      const full = { x: 0, y: 0, w: width, h: height };
+      return { black: blankShare(pic, full), hash: regionHash(pic, full), via: 'clip' };
     } catch {
       // fall back to full compositor dump below
     }
   }
   const pic = await picture(guest);
-  return { black: blankShare(pic, r), via: 'dump', windows: pic.windows };
+  return { black: blankShare(pic, r), hash: regionHash(pic, r), via: 'dump', windows: pic.windows };
 }
 
 /** the settled picture: the rectangle's pixels are the same in two reads 300 ms apart, or the limit passes (`still` is false then; the picture is read either way) */
@@ -300,14 +319,16 @@ async function waitGone(guest, lid, ms) {
 /**
  * Waits until the Riff machine window has settled and drawn before clicking Cancel or Accept:
  * 1) its rectangle is non-zero and identical across RIFF_STILL_READS consecutive table reads (300 ms apart);
- * 2) the engine completed at least one idle turn after `idleMark` (so OnShow + preset listing finished) and is not stopped;
- * 3) a fast DPR-scaled clipped screenshot (or dump fallback) is not mostly black (blankShare < BLANK_LIMIT);
+ * 2) the engine completed at least one idle turn after `idleMark` and is not stopped;
+ * 3) RIFF_STILL_READS consecutive matching DPR-scaled clipped captures are non-black (blankShare < BLANK_LIMIT) with identical pixel hashes
+ *    (confirming OnShow, preset combo population, and initial paint have converged);
  * 4) a post-capture window check confirms `riff.lid` is still visible at the same rectangle before clicking.
  */
 export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, idleMark = null } = {}) {
   const t0 = Date.now();
-  const same = [];
-  let r = rect(riff), prevKey = keyOf(r), reads = 0, idleN = null;
+  const sameRect = [];
+  const sameHash = [];
+  let r = rect(riff), prevKey = keyOf(r), prevHash = null, reads = 0, idleN = null, lastBlack = null, captures = 0;
   for (;;) {
     const rows = await table(guest);
     const w = rows.find((x) => !x.child && x.lid === riff.lid);
@@ -315,7 +336,12 @@ export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, 
     if (!w || !w.vis) return { drawn: false, rect: null, openLid: null, reads, waitedMs: Date.now() - t0, why: 'the riff window is not visible' };
     r = rect(w);
     const key = keyOf(r);
-    same.push(r.w > 0 && r.h > 0 && key === prevKey);
+    const rectMatch = r.w > 0 && r.h > 0 && key === prevKey;
+    sameRect.push(rectMatch);
+    if (!rectMatch) {
+      sameHash.length = 0;
+      prevHash = null;
+    }
     prevKey = key;
     const st = (await guest.state())?.state ?? null;
     if (st === 'error' || st === 'exited') {
@@ -323,8 +349,10 @@ export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, 
     }
     idleN = await readIdleN(guest);
     const idleAdvanced = idleMark === null || idleN === null || idleN > idleMark;
-    if (settledRun(same) && st === 'engine-idle' && idleAdvanced) {
-      const sample = await clippedBlankShare(guest, r);
+    if (settledRun(sameRect) && st === 'engine-idle' && idleAdvanced) {
+      const sample = await clippedSample(guest, r);
+      captures++;
+      lastBlack = sample.black;
       const confirmRows = sample.windows ?? (await table(guest));
       const live = confirmRows.find((x) => !x.child && x.lid === riff.lid && x.vis);
       if (!live) {
@@ -333,16 +361,28 @@ export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, 
       const liveRect = rect(live);
       if (keyOf(liveRect) !== key) {
         prevKey = keyOf(liveRect);
-        same.push(false);
-      } else if (sample.black < BLANK_LIMIT) {
-        const idleNote = idleMark !== null && idleN === null ? ', idle-hook-unavailable' : '';
-        return { drawn: true, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `settled (${sample.via}${idleNote})` };
-      } else if (Date.now() - t0 >= ms) {
-        return { drawn: false, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `mostly black (black share ${sample.black.toFixed(2)})` };
+        sameRect.push(false);
+        sameHash.length = 0;
+        prevHash = null;
+      } else if (sample.black >= BLANK_LIMIT) {
+        sameHash.push(false);
+        prevHash = null;
+      } else {
+        if (prevHash !== null) sameHash.push(sample.hash === prevHash);
+        prevHash = sample.hash;
+        if (settledRun(sameHash)) {
+          const idleNote = idleMark !== null && idleN === null ? ', idle-hook-unavailable' : '';
+          return { drawn: true, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `settled (${sample.via}, ${captures} captures${idleNote})` };
+        }
       }
     }
     if (Date.now() - t0 >= ms) {
-      return { drawn: false, rect: r, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `not settled in ${ms} ms (idle ${idleN}, rectangle ${key}, ${reads} table reads)` };
+      const detail = lastBlack !== null && lastBlack >= BLANK_LIMIT
+        ? `mostly black (black share ${lastBlack.toFixed(2)})`
+        : captures > 0
+          ? `picture did not settle in ${ms} ms (${captures} captures, rectangle ${key})`
+          : `not settled in ${ms} ms (idle ${idleN}, rectangle ${key}, ${reads} table reads)`;
+      return { drawn: false, rect: r, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: detail };
     }
     if (pollMs > 0) await sleep(pollMs);
   }
@@ -350,8 +390,8 @@ export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, 
 
 /**
  * Ensures the Piano roll is unobstructed before reading the post-close grid picture:
- * only clicks an uncovered caption point when `coveringRows` detects an occluding window (never clicks unconditionally),
- * and re-reads the window table afterwards to verify the post-raise state.
+ * only clicks a caption point verified free of EVERY other visible window (including caption-only occluders and a still-open riff window),
+ * never clicks unconditionally, and re-reads the window table with `baseLids` afterwards to verify post-raise state.
  */
 export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { settleMs = 300 } = {}) {
   const rows = await table(guest);
@@ -366,7 +406,8 @@ export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { set
     const g = await geometry(guest).catch(() => null);
     if (g && g.w > 0) k = g.gw / g.w;
   }
-  const pt = safeCaptionPoint(pr, covering, capChild, k);
+  const blockers = captionBlockerRows(rows, pr);
+  const pt = safeCaptionPoint(pr, blockers, capChild, k);
   if (!pt) {
     return { visible: true, raised: false, clicked: false, covering: covering.map(labelOf), afterCovering: covering.map(labelOf) };
   }
@@ -426,7 +467,12 @@ async function riffOnce(guest, ctx, accept, before = null) {
   const diag = [];
   let riff = null;
   let enterIdleMark = null;
+  const menuT0 = Date.now();
   for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS && riff === null; attempt++) {
+    if (attempt > 1 && Date.now() - menuT0 >= MENU_LOOP_BUDGET_MS) {
+      diag.push(`attempt ${attempt}: skipped (menu retry budget ${MENU_LOOP_BUDGET_MS} ms exhausted)`);
+      break;
+    }
     const clear = await clearStuckPopups(guest, { forceEscape: attempt > 1, base });
     if (!clear.cleared) {
       diag.push(`attempt ${attempt}: popups not dismissed (${clear.detail})`);
@@ -497,7 +543,7 @@ async function riffOnce(guest, ctx, accept, before = null) {
   const gone = await waitGone(guest, riff.lid, 10000);
   await sleep(3000);
   await parkAt(guest, away);
-  const front = await frontPianoRoll(guest, ctx, riff.lid, baseSet);
+  const front = await frontPianoRoll(guest, ctx, gone ? riff.lid : null, baseSet);
   await parkAt(guest, away);
   const after = await settledPicture(guest, area);
   return { opened: true, pressed: true, gone, still: pre.still, changed: notesChanged(pre.pic, after.pic, area), label: riff.text, drawn, front, after, diag: diag.join('; ') };
