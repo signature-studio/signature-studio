@@ -22,6 +22,14 @@ import {
   checkPerfRequest,
   parsePerfBody,
 } from '../shared/perf.ts';
+import {
+  CLIENT_ERROR_FORWARDED_HEADER,
+  CLIENT_ERROR_MAX_BODY,
+  CLIENT_ERROR_PATH,
+  checkClientErrorRequest,
+  parseClientErrorBody,
+  type ClientErrorBridgeBinding,
+} from '../shared/client-error.ts';
 import { storeBeacon } from './perf-store.ts';
 import { perfSummary } from './perf-summary.ts';
 import {
@@ -52,6 +60,8 @@ export interface Env {
   ACCESS_AUD?: string;
   /** tests only: where the Access signing keys come from instead of https://<team>/cdn-cgi/access/certs */
   ACCESS_CERTS_URL?: string;
+  /** L-129: the bridge's error report entry point, over a Service Binding (wrangler.jsonc, top level only: a preview has none, and answers 204) */
+  PROJECT_BRIDGE?: ClientErrorBridgeBinding;
 }
 
 const ASSET_PREFIX = '/assets/';
@@ -285,6 +295,64 @@ async function handlePerf(request: Request, env: Env): Promise<Response> {
   return new Response(null, { status: 204, headers: h });
 }
 
+// POST /api/client-error (L-129): a browser error report. Checked and sanitized here, then forwarded over the Service Binding PROJECT_BRIDGE (no public HTTPS endpoint; no Access token, cookie, address or raw user agent in the payload).
+// The page does not depend on the answer: a report the bridge did not take is logged and still answered 202 (X-Client-Error-Forwarded: error), so that the page does not retry it in a loop.
+async function readReportBody(request: Request): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > CLIENT_ERROR_MAX_BODY) {
+      await reader.cancel();
+      return { ok: false };
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const ch of chunks) {
+    all.set(ch, at);
+    at += ch.byteLength;
+  }
+  return { ok: true, bytes: all };
+}
+
+function reportAnswer(status: 202 | 204, forwarded: 'yes' | 'no' | 'error'): Response {
+  const h = baseHeaders();
+  h.set('Cache-Control', 'no-store');
+  h.set(CLIENT_ERROR_FORWARDED_HEADER, forwarded);
+  return new Response(null, { status, headers: h });
+}
+
+async function handleClientError(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store', [CLIENT_ERROR_FORWARDED_HEADER]: 'no' };
+  const c = checkClientErrorRequest({
+    method: request.method,
+    contentType: request.headers.get('Content-Type') ?? undefined,
+    contentLength: request.headers.get('Content-Length') ?? undefined,
+    origin: request.headers.get('Origin') ?? undefined,
+    host: new URL(request.url).host,
+    secFetchSite: request.headers.get('Sec-Fetch-Site') ?? undefined,
+  });
+  if (!c.ok) return text(c.status, c.body, { ...noStore, ...(c.allow ? { Allow: c.allow } : {}) });
+  const read = await readReportBody(request);
+  if (!read.ok) return text(413, `the error report is at most ${CLIENT_ERROR_MAX_BODY} bytes\n`, noStore);
+  const parsed = parseClientErrorBody(read.bytes);
+  if (!parsed.ok) return text(parsed.status, parsed.body, noStore);
+  if (!env.PROJECT_BRIDGE) return reportAnswer(204, 'no');
+  try {
+    const result = await env.PROJECT_BRIDGE.reportClientError(parsed.value);
+    if (result?.ok === true) return reportAnswer(202, 'yes');
+    console.error(`client error report not taken by the bridge: ${result?.action ?? 'no action'}`);
+  } catch (e) {
+    console.error(`client error report: the bridge call failed: ${String((e as Error)?.message ?? e)}`);
+  }
+  return reportAnswer(202, 'error');
+}
+
 // GET /__perf/summary (decision 0224): the stored beacons, summarised as text (worker/perf-summary.ts). Behind the same Access check as every route.
 async function handlePerfSummary(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD')
@@ -304,6 +372,7 @@ export default {
     if (url.pathname.startsWith(WV2_PREFIX)) return handleWv2Proxy(request);
     if (url.pathname === PERF_PATH) return handlePerf(request, env);
     if (url.pathname === PERF_SUMMARY_PATH) return handlePerfSummary(request, env, url);
+    if (url.pathname === CLIENT_ERROR_PATH) return handleClientError(request, env);
     if (url.pathname.startsWith(ASSET_PREFIX)) return serveAsset(request, env, url.pathname);
     const wv2Redirect = maybeRedirectEscapedWv2Iframe(request, url);
     if (wv2Redirect) return wv2Redirect;

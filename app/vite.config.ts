@@ -4,6 +4,13 @@ import { assetsMiddleware } from './tools/assets-middleware.ts';
 import { perfLogPath, perfMiddleware } from './tools/perf-middleware.ts';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS } from './shared/headers.ts';
 import {
+  CLIENT_ERROR_FORWARDED_HEADER,
+  CLIENT_ERROR_MAX_BODY,
+  CLIENT_ERROR_PATH,
+  checkClientErrorRequest,
+  parseClientErrorBody,
+} from './shared/client-error.ts';
+import {
   NET_MAX_REQ_BYTES,
   NET_RELAY_PATH,
   WV2_BRIDGE_PATH,
@@ -30,6 +37,65 @@ function readIncomingBody(req: IncomingMessage): Promise<Uint8Array> {
     req.on('end', () => resolve(new Uint8Array(Buffer.concat(chunks))));
     req.on('error', reject);
   });
+}
+
+// POST /api/client-error (L-129) here: the checks, the size limit and the body parse of the Worker, then 204 with no body. No bridge is bound in development, so nothing is forwarded (the Worker's answer for an unbound preview).
+function clientErrorMiddleware() {
+  return (req: IncomingMessage, res: ServerResponse, next: () => void): void => {
+    const rawUrl = req.url ?? '/';
+    const qIdx = rawUrl.indexOf('?');
+    const pathname = qIdx < 0 ? rawUrl : rawUrl.slice(0, qIdx);
+    if (pathname !== CLIENT_ERROR_PATH) {
+      next();
+      return;
+    }
+    const reply = (status: number, body: string | null, extra: Record<string, string> = {}): void => {
+      const h: Record<string, string> = {
+        ...ISOLATION_HEADERS,
+        ...PRIVACY_HEADERS,
+        'Cache-Control': 'no-store',
+        [CLIENT_ERROR_FORWARDED_HEADER]: 'no',
+        ...extra,
+      };
+      if (body !== null) h['Content-Type'] = 'text/plain; charset=utf-8';
+      res.writeHead(status, h);
+      res.end(body ?? undefined);
+    };
+    const c = checkClientErrorRequest({
+      method: req.method ?? 'GET',
+      contentType: req.headers['content-type'],
+      contentLength: req.headers['content-length'],
+      origin: req.headers.origin,
+      host: req.headers.host,
+      secFetchSite: req.headers['sec-fetch-site'],
+    });
+    if (!c.ok) {
+      reply(c.status, c.body, c.allow ? { Allow: c.allow } : {});
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let refused = false;
+    req.on('data', (chunk: Buffer) => {
+      if (refused) return;
+      size += chunk.length;
+      if (size > CLIENT_ERROR_MAX_BODY) {
+        refused = true;
+        reply(413, `the error report is at most ${CLIENT_ERROR_MAX_BODY} bytes\n`);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (refused) return;
+      const parsed = parseClientErrorBody(new Uint8Array(Buffer.concat(chunks)));
+      if (parsed.ok) reply(204, null);
+      else reply(parsed.status, parsed.body);
+    });
+    req.on('error', () => {
+      /* the page went away: nothing to answer */
+    });
+  };
 }
 
 function netProxyMiddleware() {
@@ -114,11 +180,13 @@ function flAssets(): Plugin {
   return {
     name: 'ss-assets',
     configureServer(server) {
+      server.middlewares.use(clientErrorMiddleware());
       server.middlewares.use(netProxyMiddleware());
       server.middlewares.use(perfMiddleware(perfLog));
       server.middlewares.use(assetsMiddleware(assetsDir));
     },
     configurePreviewServer(server) {
+      server.middlewares.use(clientErrorMiddleware());
       server.middlewares.use(netProxyMiddleware());
       server.middlewares.use(perfMiddleware(perfLog));
       server.middlewares.use(assetsMiddleware(assetsDir));

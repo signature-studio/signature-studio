@@ -28,6 +28,38 @@ const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 
 const mark = (name: string, detail?: Record<string, unknown>): void =>
   post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
 
+/** L-129: a lost WebGL context of the desktop is reported when it is lost a second time, or when it is not back after CONTEXT_RESTORE_MS (the page is then told; nothing is drawn in its place).
+ * The count is for the whole session and is not reset when the context comes back: a repeated loss is reported even when each one was restored in time. */
+const CONTEXT_RESTORE_MS = 5000;
+let contextLosses = 0;
+let contextTimer: ReturnType<typeof setTimeout> | null = null;
+function contextLost(): void {
+  contextLosses++;
+  if (contextLosses >= 2) {
+    if (contextTimer !== null) clearTimeout(contextTimer);
+    contextTimer = null;
+    post({
+      t: 'render-error',
+      where: 'webgl-context-lost',
+      message: `the desktop's WebGL context was lost ${contextLosses} times`,
+    });
+    return;
+  }
+  if (contextTimer === null)
+    contextTimer = setTimeout(() => {
+      contextTimer = null;
+      post({
+        t: 'render-error',
+        where: 'webgl-context-lost',
+        message: `the desktop's WebGL context was not restored within ${CONTEXT_RESTORE_MS / 1000} s`,
+      });
+    }, CONTEXT_RESTORE_MS);
+}
+function contextRestored(): void {
+  if (contextTimer !== null) clearTimeout(contextTimer);
+  contextTimer = null;
+}
+
 /** decision 0223 / desk2: keep the rAF loop alive across boot/idle pauses before sleeping */
 const DESK_SLEEP_AFTER_MS = 2000;
 /** C-2: while the picture does not move, wake at 30 Hz (zero compose cost when sceneDirty === 0) */
@@ -373,9 +405,11 @@ function makeDeskPresenter(scene: boolean): GlDeskPresenter {
     ev.preventDefault();
     pendingCommit = false;
     gl.setLost(true);
+    contextLost();
   });
   target.addEventListener('webglcontextrestored', () => {
     gl.setLost(false);
+    contextRestored();
     wakeDesk();
   });
   softwareRender = probe.software;

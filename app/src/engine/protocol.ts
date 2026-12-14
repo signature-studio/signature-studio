@@ -187,6 +187,10 @@ export type FromWorker =
       restart?: boolean;
     }
   | { t: 'error'; phase: string; message: string }
+  /** L-129: a guest thread (an operating system pthread Worker) failed; the engine goes on without it */
+  | { t: 'thread-error'; tid: number; message: string }
+  /** L-129: the desktop's WebGL context was lost again, or was not restored within 5 s (render Worker) */
+  | { t: 'render-error'; where: 'webgl-context-lost'; message: string }
   | { t: 'readback'; key: string; width: number; height: number; sha256: string }
   | { t: 'readback-error'; key: string; message: string }
   /** decision 0193: the engine is suspended in IFileOpenDialog::Show / IFileSaveDialog::Show and asks the person at the page */

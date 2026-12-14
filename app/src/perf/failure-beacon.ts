@@ -259,7 +259,7 @@ const text = (v: unknown): string => {
  */
 export function installFailureWatch(
   host: FailureHost,
-  reporter: FailureReporter,
+  reporter: Pick<FailureReporter, 'report'>,
   state: FailureWatchState,
   stallMs = FAILURE_STALL_MS,
 ): () => void {

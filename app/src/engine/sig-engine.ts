@@ -39,6 +39,8 @@ export interface EngineHost {
   log(level: 'info' | 'warn' | 'error', text: string): void;
   idle(n: number, nowTicks: number, nextTicks: number): void;
   progress?(entries: number): void;
+  /** L-129: a guest thread failed (the engine goes on without it); absent = nobody to tell */
+  threadFailed?(tid: number, message: string): void;
   /** decision 0193: absent = the engine's file dialogs are cancelled at once (nobody to ask) */
   fileDlg?(id: number, request: unknown): void;
   fileDlgProgress?(id: number, done: number, total: number): void;
@@ -128,7 +130,10 @@ export class SigEngine {
         }
         host.idle(n, now, next);
       },
-      onThreadFailed: (idx, _e, msg) => host.stderr(`[js] ${msg} (guest thread ${idx})`),
+      onThreadFailed: (idx, _e, msg) => {
+        host.stderr(`[js] ${msg} (guest thread ${idx})`);
+        host.threadFailed?.(idx, msg);
+      },
       ...(host.onOsWake ? { onOsWake: () => host.onOsWake?.() } : {}),
       ...(host.progress ? { onProgress: (n: number) => host.progress?.(n) } : {}),
       ...(host.deskPoll ? { onDeskPoll: () => host.deskPoll?.() } : {}),

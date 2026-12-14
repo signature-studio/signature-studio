@@ -25,7 +25,8 @@ const DEV = need('WORKER_DEV_URL'),
 const GUARD = need('WORKER_GUARD_URL'),
   GUARD_WORK = need('WORKER_GUARD_WORK');
 const DEV_WORK = need('WORKER_DEV_WORK'),
-  NOPERF = need('WORKER_NOPERF_URL');
+  NOPERF = need('WORKER_NOPERF_URL'),
+  UNBOUND = need('WORKER_UNBOUND_URL');
 const tokens = JSON.parse(fs.readFileSync(need('WORKER_TOKENS'), 'utf8')) as Record<string, string>;
 
 assetSuite('Worker + local R2 (behind the test Access proxy)', () => DEV, { brVariantIsSibling: false });
@@ -323,6 +324,35 @@ let sidCounter = 0;
 const newSid = (): string =>
   (Date.now().toString(16) + (sidCounter++).toString(16).padStart(4, '0') + 'abcdef').slice(0, 12);
 
+// Send enough bytes to exceed the limit without ever ending the request body.
+function oversizedChunkedPost(base: string, path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      req.destroy();
+      reject(new Error('no answer within 8 s: the Worker kept reading'));
+    }, 8000);
+    const req = http.request(
+      new URL(path, base),
+      {
+        method: 'POST',
+        agent: false,
+        headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+      },
+      (res) => {
+        clearTimeout(timer);
+        res.resume();
+        resolve(res.statusCode ?? 0);
+        req.destroy();
+      },
+    );
+    req.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    req.write('{"p":"' + 'x'.repeat(17000));
+  });
+}
+
 describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes is stored as one object (decision 0224)', () => {
   it('a beacon: 204, no body, X-Perf-Stored: yes, isolation headers, no-store; one object perf/<UTC date>/<sid>-<seq>.json, one JSONL line {t, remote: "workers", perf}', async () => {
     const sid = newSid();
@@ -407,33 +437,7 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
   });
   it('a chunked body that goes over 16 KB is answered 413 while the client is still sending (the Worker stops reading at the limit), and nothing is stored', async () => {
     const before = perfKeys().length;
-    const u = new URL(DEV);
-    const status = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        req.destroy();
-        reject(new Error('no answer within 8 s: the Worker kept reading'));
-      }, 8000);
-      const req = http.request(
-        {
-          host: u.hostname,
-          port: u.port,
-          path: '/__perf',
-          method: 'POST',
-          agent: false,
-          headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
-        },
-        (res) => {
-          clearTimeout(timer);
-          res.resume();
-          resolve(res.statusCode ?? 0);
-          req.destroy();
-        },
-      );
-      req.on('error', () => {
-        /* destroyed after the answer */
-      });
-      req.write('{"p":"' + 'x'.repeat(17000)); // never ended
-    });
+    const status = await oversizedChunkedPost(DEV, '/__perf');
     expect(status).toBe(413);
     expect(perfKeys().length).toBe(before);
   });
@@ -610,5 +614,88 @@ describe('Worker + local R2: /assets/ Content-Type of a generic object, Accept-E
     expect(r.status).toBe(500);
     expect(r.body.toString('utf8')).toContain('大きすぎて検査できません');
     await deleteObject(GUARD_WORK, 'manifest.json');
+  });
+});
+
+// L-129 (Phase 2): the direct Access Worker runs alongside a local mock of the named RPC entrypoint.
+const report = (kind = 'engine-error', extra: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    v: 1,
+    kind,
+    message: 'lazy file x.dll failed: 404 at https://app.example/a/b.wasm?t=1',
+    stack: ['at f (https://app.example/assets/app/x.js:1:2)'],
+    ...extra,
+  });
+describe('Worker: POST /api/client-error (L-129)', () => {
+  it('forwards only the sanitized report over RPC after Access validation', async () => {
+    const r = await post(
+      ACCESS,
+      report('engine-error', { message: String.raw`open C:\Users\John\Desktop\Private Project.custom` }),
+      {
+        'cf-access-jwt-assertion': tokens.valid ?? '',
+        'cf-access-authenticated-user-email': 'someone.private@example.invalid',
+        'cf-connecting-ip': '203.0.113.77',
+        cookie: 'CF_Authorization=SECRETCOOKIEVALUE',
+        authorization: 'Bearer SECRETBEARER',
+        'user-agent': 'RAW-USER-AGENT',
+      },
+      'POST',
+      '/api/client-error',
+    );
+    expect(r.status).toBe(202);
+    expect(r.body.length).toBe(0);
+    expect(r.headers['x-client-error-forwarded']).toBe('yes');
+    expect(r.headers['cache-control']).toContain('no-store');
+    expect(r.headers['cross-origin-embedder-policy']).toBe('require-corp');
+  });
+  it.each(['mock throws', 'mock rejects'])('answers 202 without retry when %s', async (message) => {
+    const r = await post(
+      ACCESS,
+      report('engine-error', { message }),
+      { 'cf-access-jwt-assertion': tokens.valid ?? '' },
+      'POST',
+      '/api/client-error',
+    );
+    expect(r.status).toBe(202);
+    expect(r.body.length).toBe(0);
+    expect(r.headers['x-client-error-forwarded']).toBe('error');
+    expect(r.headers['cache-control']).toContain('no-store');
+  });
+  it('GET is 405 with Allow: POST; another origin is 403; text/plain is 415', async () => {
+    const get = await rawGetPath(DEV, '/api/client-error');
+    expect(get.status).toBe(405);
+    expect(get.headers.allow).toBe('POST');
+    const cross = await post(DEV, report(), { 'sec-fetch-site': 'cross-site' }, 'POST', '/api/client-error');
+    expect(cross.status).toBe(403);
+    const otherOrigin = await post(DEV, report(), { origin: 'https://other.example' }, 'POST', '/api/client-error');
+    expect(otherOrigin.status).toBe(403);
+    const text = await post(DEV, report(), { 'content-type': 'text/plain' }, 'POST', '/api/client-error');
+    expect(text.status).toBe(415);
+    expect(text.headers['x-client-error-forwarded']).toBe('no');
+  });
+  it('not JSON, a version other than 1, and an unknown kind are 400; a body over 16 KB is 413', async () => {
+    expect((await post(DEV, '{nope', {}, 'POST', '/api/client-error')).status).toBe(400);
+    expect((await post(DEV, report('engine-error', { v: 2 }), {}, 'POST', '/api/client-error')).status).toBe(400);
+    expect((await post(DEV, report('made-up'), {}, 'POST', '/api/client-error')).status).toBe(400);
+    const big = report('page-error', { message: 'x'.repeat(17 * 1024) });
+    const r = await post(DEV, big, {}, 'POST', '/api/client-error');
+    expect(r.status).toBe(413);
+    expect(r.headers['x-client-error-forwarded']).toBe('no');
+  });
+  it('answers 413 to an oversized chunked body before the sender finishes', async () => {
+    expect(await oversizedChunkedPost(DEV, '/api/client-error')).toBe(413);
+  });
+  it('without a valid Access token nothing reaches the handler: 403 on the Worker itself and on the closed Worker', async () => {
+    expect((await post(ACCESS, report(), {}, 'POST', '/api/client-error')).status).toBe(403);
+    const invalid = { 'cf-access-jwt-assertion': tokens.forged ?? '' };
+    expect((await post(ACCESS, report(), invalid, 'POST', '/api/client-error')).status).toBe(403);
+    expect((await post(CLOSED, report(), {}, 'POST', '/api/client-error')).status).toBe(403);
+  });
+  it('a Worker with no PROJECT_BRIDGE binding (as a preview has): a valid report is 204, no body, X-Client-Error-Forwarded: no', async () => {
+    const r = await post(UNBOUND, report(), {}, 'POST', '/api/client-error');
+    expect(r.status).toBe(204);
+    expect(r.body.length).toBe(0);
+    expect(r.headers['x-client-error-forwarded']).toBe('no');
+    expect(r.headers['cache-control']).toContain('no-store');
   });
 });
