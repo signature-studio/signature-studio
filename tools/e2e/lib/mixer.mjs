@@ -374,17 +374,16 @@ async function pickerDblclick(guest, gx, gy) {
   return {
     diag: `${moved ? '' : 'move-timeout '}${steps.join(',')}${dispatchPart} (inj ${meta.text})`,
     ...meta,
-    dispatchDt: down2At,
   };
 }
 
 // Close TPlugListForm with Escape so its 4K pulse loop stops, allowing the
 // engine to reach onEngineIdle() and flush any trapped Worker queue events
-// within TIMEOUT before opening a clean replacement F8 session.
+// within TIMEOUT before opening a clean replacement F8 session. Does not call
+// focusDesktop() so any decision 0260 focus-restoration failure remains gated.
 async function closePickerForRetry(guest, listLid, sessionMark) {
   let gone = false;
   for (let i = 0; i < 4 && !gone; i++) {
-    await guest.focusDesktop();
     await guest.escape();
     gone = await waitGone(guest, [listLid], 2000);
     if (!gone && !(await windowTable(guest)).top.some((w) => w.lid === listLid)) gone = true;
