@@ -1847,21 +1847,47 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
 )" true
 
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
+ok_node() {
+  local label="$1" rc=0 log="$T/node-test.log"
+  shift
+  (cd "$top" && "$@" >"$log" 2>&1) || rc=$?
+  ok "$label" "$rc" 0
+  if [ "$rc" -ne 0 ] && [ -s "$log" ]; then
+    if grep -qF '✖ failing tests:' "$log"; then
+      awk '/✖ failing tests:/{p=1} p && NF { print "  | " $0; if (++n >= 16) exit }' "$log"
+    elif grep -qE '^(not ok |✖ )' "$log"; then
+      grep -E -A 6 '^(not ok |✖ )' "$log" | awk 'NF { print "  | " $0; if (++n >= 16) exit }'
+    else
+      awk 'NF' "$log" | tail -n 16 | sed 's/^/  | /'
+    fi
+  fi
+}
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
 done
-ok "node --test spec/harness-v2.test.mjs" "$(cd "$top" && node --test spec/harness-v2.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node spec/installer-files.test.mjs" "$(cd "$top" && node spec/installer-files.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node spec/installer-extract.test.mjs" "$(cd "$top" && node spec/installer-extract.test.mjs >/dev/null 2>&1; echo $?)" 0
+# Run spec/harness-v2.test.mjs under the scrubbed agent-v2 judge env (issue_comment + GIT_CONFIG_GLOBAL=/dev/null + no GH tokens)
+# so ambient CI/git env regressions fail fast in Tier-0 instead of only inside agent-v2 guard/judge.sh.
+ok_node "node --test spec/harness-v2.test.mjs" \
+  env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+  GITHUB_EVENT_NAME=issue_comment \
+  JUDGE_IN_SPEC=1 \
+  GIT_NO_REPLACE_OBJECTS=1 \
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_ATTR_NOSYSTEM=1 \
+  GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
+  node --test spec/harness-v2.test.mjs
+ok_node "node spec/installer-files.test.mjs" node spec/installer-files.test.mjs
+ok_node "node spec/installer-extract.test.mjs" node spec/installer-extract.test.mjs
 if [ -d "$top/pm-work/project-bridge/node_modules" ]; then
-  ok "node --test spec/project-bridge.test.mjs" "$(cd "$top" && node --test spec/project-bridge.test.mjs >/dev/null 2>&1; echo $?)" 0
+  ok_node "node --test spec/project-bridge.test.mjs" node --test spec/project-bridge.test.mjs
 fi
-ok "node --test spec/perf-gate.test.mjs" "$(cd "$top" && node --test spec/perf-gate.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node --test spec/ab-gates.test.mjs" "$(cd "$top" && node --test spec/ab-gates.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node spec/place-plugin-dlls.test.mjs" "$(cd "$top" && node spec/place-plugin-dlls.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node spec/plugin-run.test.mjs" "$(cd "$top" && node spec/plugin-run.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node spec/boot-bundle.test.mjs" "$(cd "$top" && node spec/boot-bundle.test.mjs >/dev/null 2>&1; echo $?)" 0
-ok "node --test tools/e2e/test/*.test.mjs" "$(cd "$top" && node --test tools/e2e/test/*.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok_node "node --test spec/perf-gate.test.mjs" node --test spec/perf-gate.test.mjs
+ok_node "node --test spec/ab-gates.test.mjs" node --test spec/ab-gates.test.mjs
+ok_node "node spec/place-plugin-dlls.test.mjs" node spec/place-plugin-dlls.test.mjs
+ok_node "node spec/plugin-run.test.mjs" node spec/plugin-run.test.mjs
+ok_node "node spec/boot-bundle.test.mjs" node spec/boot-bundle.test.mjs
+ok_node "node --test tools/e2e/test/*.test.mjs" bash -c 'node --test tools/e2e/test/*.test.mjs'
 
 [ -e "$T/failed" ] && fail=1
 exit $fail
