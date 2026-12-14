@@ -157,17 +157,87 @@ const RUNTIME_TELEMETRY = `(() => {
 /** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */
 const countsOf = (det, watch, guest) => ({ pageErrors: det.pageErrors, consoleErrors: det.consoleErrors, failedRequests: det.failedRequests, stops: watch.w.stops, dumpRetries: guest.dumpRetries });
 const NO_BASE = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, stops: 0, dumpRetries: 0 };
+const RENDERER_CRASH_RE = /Target crashed|Page crashed/i;
+
+/** Tracks Chromium renderer `crash` events on a fresh scenario page with first-crash timestamp and elapsed ms. */
+export function createCrashTracker(startedAt = Date.now(), now = () => Date.now()) {
+  const state = { crashed: false, at: null, elapsedMs: null, message: null };
+  return {
+    get crashed() { return state.crashed; },
+    get at() { return state.at; },
+    get elapsedMs() { return state.elapsedMs; },
+    get message() { return state.message; },
+    record(detail = null) {
+      if (state.crashed) return state;
+      const ts = now();
+      state.crashed = true;
+      state.at = new Date(ts).toISOString();
+      state.elapsedMs = Math.max(0, ts - startedAt);
+      const suffix = detail ? `: ${String(detail).slice(0, 200)}` : '';
+      state.message = `renderer crashed at ${state.at} (${state.elapsedMs} ms after scenario start)${suffix}`;
+      return state;
+    },
+    snapshot() {
+      return { ...state };
+    },
+  };
+}
+
+/**
+ * Surfaces a Chromium renderer crash on a `runFreshPage` scenario result so `finally` catch blocks
+ * (`RUNTIME_TELEMETRY`, `toastState`, `engineLog()`) never mask it as `errors=0/0/0` + `engineState=unreadable`.
+ * Sets `out.crashed = true`, forces `out.ok = false`, ensures an explicit `out.error`, and records diagnostics
+ * into `out.notes` and `out.details`.
+ */
+export function applyFreshPageCrash(out, crash, { watchError = null } = {}) {
+  const crashedByEvent = Boolean(crash?.crashed);
+  const crashedByError =
+    (out.error !== null && RENDERER_CRASH_RE.test(String(out.error))) ||
+    (watchError !== null && RENDERER_CRASH_RE.test(String(watchError)));
+  if (!crashedByEvent && !crashedByError) return out;
+
+  const msg =
+    crash?.message ||
+    (watchError && RENDERER_CRASH_RE.test(String(watchError))
+      ? `renderer crashed (${String(watchError).slice(0, 200)})`
+      : 'renderer crashed (Target crashed)');
+
+  out.crashed = true;
+  if (crash?.at) out.crashedAt = crash.at;
+  if (typeof crash?.elapsedMs === 'number') out.crashedElapsedMs = crash.elapsedMs;
+  out.ok = false;
+  if (out.error === null) {
+    out.error = msg;
+  } else if (!/renderer crashed|Target crashed|Page crashed/i.test(String(out.error))) {
+    out.error = `${msg}; prior error: ${String(out.error)}`.slice(0, 800);
+  }
+  if (!Array.isArray(out.notes)) out.notes = [];
+  if (!out.notes.some((n) => /renderer crashed/i.test(String(n)))) {
+    out.notes.push(msg);
+  }
+  if (!Array.isArray(out.details)) out.details = [];
+  if (!out.details.some((d) => /renderer crashed/i.test(String(d)))) {
+    out.details.push(msg.slice(0, 300));
+  }
+  return out;
+}
 
 /** one startup, legacy or ownPage scenario: a page of its own, without opening a project first (an ownPage scenario opens it, as the shared page does) */
 async function runFreshPage(sc, d, env, budget) {
   const { browser, browserCdp, delivery, shotsDir } = env;
   const out = scenarioResult(sc, 1, d);
   const t0 = Date.now();
+  const crash = createCrashTracker(t0);
+  const onCrash = () => {
+    const snap = crash.record();
+    log(`${sc.name} (${d.name}, DPR ${d.dpr}): the page's renderer stopped (${snap.message})`);
+  };
   let pg = null, clock = null, sampler = null, watch = null, det = null, guest = null;
   let base = NO_BASE;
   const frames = { n: 0, s: 0, presents: 0 };
   try {
     pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
+    pg.page.on('crash', onCrash);
     det = attachDetectors(pg.page);
     guest = new Guest(pg.page, pg.cdp, delivery.origin);
     guest.shots = shotsDir ? path.join(shotsDir, fileTag(d), sc.name) : null;
@@ -191,10 +261,10 @@ async function runFreshPage(sc, d, env, budget) {
     const r = await sc.run({ guest, page: pg.page, cdp: pg.cdp, browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin, repo, budget, log: (m) => log(`  ${sc.name}: ${m}`) });
     out.ok = r.ok === true;
     out.engineState = r.engineState ?? null;
-    out.notes = r.notes ?? [];
+    out.notes = Array.isArray(r.notes) ? [...r.notes] : [];
     if (typeof r.startStalls === 'number') out.startStalls = r.startStalls;
     if (r.results) out.results = r.results;
-    if (guest.shots) await guest.shot(path.join(guest.shots, 'end.png')).catch(() => {});
+    if (guest.shots && !crash.crashed) await guest.shot(path.join(guest.shots, 'end.png')).catch(() => {});
   } catch (e) {
     out.error = String(e?.stack ?? e).slice(0, 800);
   } finally {
@@ -203,7 +273,9 @@ async function runFreshPage(sc, d, env, budget) {
     out.clock = env.clock;
     const eng = watch ? await watch.stop() : null;
     out.dumpRetries = guest ? guest.dumpRetries - base.dumpRetries : 0;
-    const tel = pg ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 })) : { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
+    const tel = pg && !crash.crashed
+      ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 }))
+      : { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
     if (typeof tel.presents === 'number') {
       out.canvasPresentedFrames = tel.presents;
       frames.presents = tel.presents;
@@ -220,7 +292,7 @@ async function runFreshPage(sc, d, env, budget) {
     }
     const stops = eng ? eng.stops - base.stops : 0;
     const stopped = eng !== null && (stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
-    const t = pg ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
+    const t = pg && !crash.crashed ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
     out.stuckToasts = t.stuck;
     out.stuckIds = t.ids;
     if (t.info && t.info.length > 0) out.stuckInfo = t.info;
@@ -236,20 +308,30 @@ async function runFreshPage(sc, d, env, budget) {
       if (out.engineState === null && eng.last) out.engineState = eng.last.state;
     }
     out.ok = out.ok && out.error === null && out.engineLateWriteLost === 0 && out.startStalls === 0 && (eng ? !eng.stuckRunning && stops === 0 : false);
+    applyFreshPageCrash(out, crash.snapshot(), { watchError: eng?.error ?? null });
     out.achievedFps = frames.s > 0 ? round2(frames.n / frames.s) : 0;
     out.rafFrames = frames.n;
     out.rafSeconds = round2(frames.s);
-    const lines = pg && (env.logsDir || needsFailLog(out)) ? await new Guest(pg.page, pg.cdp, delivery.origin).ev('window.__app ? window.__app.engineLog() : []').catch(() => []) : null;
+    const lines = pg && (env.logsDir || needsFailLog(out))
+      ? (crash.crashed ? [] : await new Guest(pg.page, pg.cdp, delivery.origin).ev('window.__app ? window.__app.engineLog() : []').catch(() => []))
+      : null;
     if (env.logsDir && lines) {
       fs.mkdirSync(env.logsDir, { recursive: true });
       fs.writeFileSync(path.join(env.logsDir, `${fileTag(d)}-${sc.name}.log`), `${lines.join('\n')}\n`);
     }
     attachFailLog(out, lines);
-    if (stopped && pg) out.engineStop = await engineStopOf(pg.page, pg.cdp, delivery.origin, eng?.exit ?? null).catch((e) => ({ error: String(e?.message ?? e).slice(0, 300), report: [] }));
-    if (pg) await pg.context.close().catch(() => {});
+    if (stopped && pg) {
+      out.engineStop = crash.crashed
+        ? { error: crash.message, report: [] }
+        : await engineStopOf(pg.page, pg.cdp, delivery.origin, eng?.exit ?? null).catch((e) => ({ error: String(e?.message ?? e).slice(0, 300), report: [] }));
+    }
+    if (pg) {
+      pg.page.off('crash', onCrash);
+      await pg.context.close().catch(() => {});
+    }
     out.ms = Date.now() - t0;
   }
-  log(`${sc.name} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, fps ${out.achievedFps}, ${out.ms} ms`);
+  log(`${sc.name} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}${out.crashed ? ', crashed true' : ''}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, fps ${out.achievedFps}, ${out.ms} ms`);
   logFailureDiagnostics(sc.name, out);
   warnIfPassed(out);
   return { result: out, frames };

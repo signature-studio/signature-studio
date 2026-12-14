@@ -1,15 +1,17 @@
 // (b) knob-right-click-permissions: a right click on the Volume knob of the first channel in the Channel rack, under each clipboard permission state
 // (prompt, denied, granted). FL's context menu must open; the page must not read the clipboard (navigator.clipboard.read / readText: 0 calls); the
 // page must show no notice (no visible role=status / role=alert / aria-live region: Issue #1482 removed the notice); no clipboard permission may change.
-import { clearProblems, closeWelcome, dismissProblems, noThanks, sleep, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
+import { windowTable } from '../../lib/common.mjs';
+import { absoluteRect, childrenOfClass } from '../../lib/dump.mjs';
+import { clearBlockingModals, clearProblems, closeWelcome, dismissProblems, isEngineStopped, noThanks, readEngineState, sleep, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
 import { clipboardReads, countClipboardReads, permissionStates, toastState } from '../../lib/detect.mjs';
+import { RACK } from '../../lib/windows.mjs';
 
 // The Channel rack is part of the main form (the window table lists the main form, TFruityLoopsMainForm, over the whole guest); the first channel's
 // Volume knob is the large dial right of its LED: guest pixel (406, 145) from the main form's top-left corner (read from the picture of the default project
 // at the room of 3840 x 2160; the pan dial is the smaller one right of it).
 const MAIN_FORM = 'TFruityLoopsMainForm';
 const MENU = 'TQuickPopupMenuWindow';
-const REMIX = 'TDemucsForm';
 export const VOLUME_KNOB = { dx: 406, dy: 145 };
 // the place was measured at these DPRs only: the menu must open there (in each state). At another DPR the place is not verified (a run at 2.73 missed the
 // knob twice, in every state), so the menu is not required there; the clipboard counters are judged at every DPR.
@@ -28,24 +30,91 @@ async function setPermission(browserCdp, browserContextId, origin, state) {
   }
 }
 
-/** what takes the clicks of the rack: the "Problems loading the project" box (answered with Enter by clearProblems, which finds it by its class) and the
- *  "Remix a song" dialog (closed with Escape). `settleMs` keeps watching for a box that comes after the last one. Returns the answers and the dialog's closing */
-async function clearBlockers(guest, settleMs = 0) {
-  const problems = await clearProblems(guest, { settleMs, limitMs: 20000 });
-  const remix = !!(await guest.findWindow((w) => w.cls === REMIX));
-  if (remix) {
-    await guest.escape();
-    await guest.waitFor(async () => ((await guest.findWindow((w) => w.cls === REMIX)) ? null : true), 5000, 'the Remix dialog closes');
+/**
+ * Clears startup/runtime modals blocking the Channel rack: "Problems loading the project" (TMissingPluginsForm),
+ * visible usage-data prompt (TGDPRModule), "Remix a song" (TDemucsForm), confirmation/message boxes (TMsgForm),
+ * and trial/shop overlays (TInAppShopForm). Aborts immediately if the engine is already exited or in error.
+ */
+export async function clearBlockers(
+  guest,
+  settleMs = 0,
+  { clearProblemsFn = clearProblems, noThanksFn = noThanks, waitGoneMs = 2000, remixWaitMs = 5000 } = {},
+) {
+  const st0 = await readEngineState(guest);
+  if (isEngineStopped(st0)) {
+    return { problems: 0, remix: false, gdpr: false, msgForms: 0, shopForms: 0, stopped: st0.state };
   }
-  return { problems, remix };
+  const problems = await clearProblemsFn(guest, { settleMs, limitMs: 20000 });
+  const modals = await clearBlockingModals(guest, { noThanksFn, waitGoneMs, remixWaitMs });
+  return { problems, ...modals };
 }
 
-/** a right click on the Volume knob, at the main form as the window table has it now; returns the menu, or null */
-async function rightClickKnob(guest, main, k) {
+/** Reads Channel rack (TStepSeqForm) visibility and absolute rectangle from the window table. */
+async function readRackState(guest, windowTableFn) {
+  const t = await windowTableFn(guest);
+  const racks = childrenOfClass(t, [RACK]);
+  const vis = racks.find((c) => c.vis);
+  if (vis) return { visible: true, rect: absoluteRect(t, vis.lid) };
+  const hidden = racks[0] ?? null;
+  return { visible: false, rect: hidden ? absoluteRect(t, hidden.lid) : null };
+}
+
+/** Ensures TStepSeqForm (Channel rack) is visible before right-clicking its knob, restoring a hidden rack via F6 (like lib/windows.mjs rackBack). */
+export async function ensureRackVisible(
+  guest,
+  { windowTableFn = windowTable, sleepFn = sleep, waitMs = 3000, pollMs = 200 } = {},
+) {
+  const st0 = await readEngineState(guest);
+  if (isEngineStopped(st0)) return { visible: false, restored: false, rect: null, stopped: st0.state };
+  const cur = await readRackState(guest, windowTableFn);
+  if (cur.visible) return { visible: true, restored: false, rect: cur.rect, stopped: null };
+  await guest.focusDesktop();
+  await guest.key('F6', 'F6', 0x75);
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const poll = Math.max(1, Number(pollMs) || 200);
+  for (;;) {
+    const st = await readEngineState(guest);
+    if (isEngineStopped(st)) return { visible: false, restored: false, rect: null, stopped: st.state };
+    const next = await readRackState(guest, windowTableFn);
+    if (next.visible) return { visible: true, restored: true, rect: next.rect, stopped: null };
+    if (Date.now() >= deadline) return { visible: false, restored: false, rect: next.rect, stopped: null };
+    await sleepFn(poll);
+  }
+}
+
+/** Collects bounded window-table diagnostics (engineState, TStepSeqForm visibility/rect, visible top-level windows) for failure notes. */
+export async function collectWindowDiagnostics(guest, { windowTableFn = windowTable } = {}) {
+  const st = await readEngineState(guest);
+  const engineState = st?.state ?? 'unreadable';
+  const t = await windowTableFn(guest).catch(() => null);
+  const topWindows = t && Array.isArray(t.top)
+    ? t.top.map((w) => `${w.cls || '?'}(${JSON.stringify(w.title ?? '')} ${w.w}x${w.h})`)
+    : [];
+  const rackChild = t
+    ? (childrenOfClass(t, [RACK]).find((c) => c.vis) ?? childrenOfClass(t, [RACK])[0] ?? null)
+    : null;
+  const rackRect = t && rackChild ? absoluteRect(t, rackChild.lid) : null;
+  const rack = rackChild ? { visible: Boolean(rackChild.vis), rect: rackRect } : { visible: false, rect: null };
+  const rectText = rack.rect ? `${rack.rect.x},${rack.rect.y},${rack.rect.w}x${rack.rect.h}` : 'null';
+  const summary = `diag: engineState=${engineState}, TStepSeqForm={visible:${rack.visible},rect:${rectText}}, topWindows=[${topWindows.slice(0, 12).join(', ') || 'none'}]`;
+  return { engineState, topWindows, rack, summary };
+}
+
+/** Focuses #desktop, right-clicks the Volume knob on TFruityLoopsMainForm, and polls for TQuickPopupMenuWindow appearance. */
+async function rightClickKnob(guest, main, k, { waitMs = 2500, pollMs = 150, sleepFn = sleep } = {}) {
+  await guest.focusDesktop();
   const at = (await guest.findWindow((w) => w.cls === MAIN_FORM)) ?? main;
   await guest.rightClick(at.x + VOLUME_KNOB.dx * k, at.y + VOLUME_KNOB.dy * k);
-  await sleep(1500);
-  return guest.findWindow((w) => w.cls === MENU);
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const poll = Math.max(1, Number(pollMs) || 150);
+  for (;;) {
+    const menu = await guest.findWindow((w) => w.cls === MENU);
+    if (menu) return menu;
+    const st = await readEngineState(guest);
+    if (isEngineStopped(st)) return null;
+    if (Date.now() >= deadline) return null;
+    await sleepFn(poll);
+  }
 }
 
 /** the judge: no clipboard read, no visible notice and no permission change happens in any of the three states (and there are the three). The menu must open
@@ -80,28 +149,97 @@ export default {
       await closeWelcome(guest);
     }
     const end = await waitProjectOpen(guest, first.title, 120000);
-    if (!end.opened) return { ok: false, engineState: end.state, notes: [...notes, 'the default project did not open'] };
+    if (!end.opened) {
+      const diag = await collectWindowDiagnostics(guest);
+      return { ok: false, engineState: end.state, notes: [...notes, 'the default project did not open', diag.summary] };
+    }
     const byOk = await dismissProblems(guest);
     const start = await clearBlockers(guest, 2000);
-    notes.push(`start blockers: the Problems box closed by its OK: ${byOk}; Problems answered after it: ${start.problems}; the "Remix a song" dialog of the default project found and closed with Escape: ${start.remix}`);
+    notes.push(`start blockers: the Problems box closed by its OK: ${byOk}; Problems answered after it: ${start.problems}; gdpr: ${start.gdpr}; msg: ${start.msgForms}; shop: ${start.shopForms}; the "Remix a song" dialog of the default project found and closed with Escape: ${start.remix}`);
+    if (start.stopped) {
+      const diag = await collectWindowDiagnostics(guest);
+      notes.push(`early exit after start blockers (${start.stopped}): ${diag.summary}`);
+      return { ok: false, engineState: start.stopped, notes };
+    }
     const main = await guest.findWindow((w) => w.cls === MAIN_FORM);
-    if (!main) return { ok: false, engineState: end.state, notes: [...notes, 'no main form window in the window table'] };
+    if (!main) {
+      const diag = await collectWindowDiagnostics(guest);
+      return { ok: false, engineState: end.state, notes: [...notes, 'no main form window in the window table', diag.summary] };
+    }
+    const initRack = await ensureRackVisible(guest);
+    if (initRack.stopped) {
+      const diag = await collectWindowDiagnostics(guest);
+      notes.push(`early exit restoring TStepSeqForm (${initRack.stopped}): ${diag.summary}`);
+      return { ok: false, engineState: initRack.stopped, notes };
+    }
+    if (initRack.restored) notes.push('restored hidden TStepSeqForm via F6 after project start');
+    else if (!initRack.visible) notes.push('TStepSeqForm still hidden after F6 restore attempt at project start');
     notes.push(`the window in front after the start: title "${(await guest.state())?.title}" (the Welcome closed with Escape; its project is the one the Welcome had selected)`);
     await countClipboardReads(page);
     const results = [];
     const k = await guest.guestPerCss();
+    let abortedState = null;
     for (const st of STATES) {
+      const preState = await readEngineState(guest);
+      if (isEngineStopped(preState)) {
+        abortedState = preState.state;
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`early exit before ${st} (${abortedState}): ${diag.summary}`);
+        break;
+      }
       await setPermission(browserCdp, browserContextId, origin, st);
       await sleep(300);
       const before = await permissionStates(page);
       const reads0 = await clipboardReads(page);
       const blockers = await clearBlockers(guest);
+      if (blockers.stopped) {
+        abortedState = blockers.stopped;
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`early exit during ${st} clearBlockers (${abortedState}): ${diag.summary}`);
+        break;
+      }
+      const rack = await ensureRackVisible(guest);
+      if (rack.stopped) {
+        abortedState = rack.stopped;
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`early exit during ${st} ensureRackVisible (${abortedState}): ${diag.summary}`);
+        break;
+      }
+      if (rack.restored) notes.push(`${st}: restored hidden TStepSeqForm via F6`);
+      else if (!rack.visible) notes.push(`${st}: TStepSeqForm still hidden after F6 restore attempt`);
       let menu = await rightClickKnob(guest, main, k);
-      // no menu: the blockers are cleared again and the same place is clicked once more (a box that has just closed can take the first press)
+      const midState = await readEngineState(guest);
+      if (isEngineStopped(midState)) {
+        abortedState = midState.state;
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`early exit after ${st} rightClick (${abortedState}): ${diag.summary}`);
+        break;
+      }
+      // no menu: the blockers are cleared again, Channel rack visibility verified, and the same place is clicked once more
       const retried = !menu;
       if (retried) {
-        await clearBlockers(guest);
+        const retryBlockers = await clearBlockers(guest);
+        if (retryBlockers.stopped) {
+          abortedState = retryBlockers.stopped;
+          const diag = await collectWindowDiagnostics(guest);
+          notes.push(`early exit during ${st} retry clearBlockers (${abortedState}): ${diag.summary}`);
+          break;
+        }
+        const retryRack = await ensureRackVisible(guest);
+        if (retryRack.stopped) {
+          abortedState = retryRack.stopped;
+          const diag = await collectWindowDiagnostics(guest);
+          notes.push(`early exit during ${st} retry ensureRackVisible (${abortedState}): ${diag.summary}`);
+          break;
+        }
+        if (retryRack.restored) notes.push(`${st}: restored hidden TStepSeqForm via F6 (retry)`);
+        else if (!retryRack.visible) notes.push(`${st}: TStepSeqForm still hidden after F6 restore attempt (retry)`);
         menu = await rightClickKnob(guest, main, k);
+      }
+      const postState = await readEngineState(guest);
+      if (!menu) {
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`${st} menu missing: ${diag.summary}`);
       }
       const reads1 = await clipboardReads(page);
       const toast = await toastState(page);
@@ -120,13 +258,24 @@ export default {
       };
       results.push(r);
       log(`knob ${st}: menu ${r.menuShown}${retried ? ' (second right click)' : ''}, reads ${r.clipboardReads}, visible status ${r.visibleStatusRegions}, permission changes ${r.permissionChanges}`);
+      if (isEngineStopped(postState)) {
+        abortedState = postState.state;
+        const diag = await collectWindowDiagnostics(guest);
+        notes.push(`early exit after ${st} (${abortedState}): ${diag.summary}`);
+        break;
+      }
       if (menu) await guest.escape();
       await sleep(800);
     }
-    const ok = judgeKnob(results, dpr);
+    const finalState = abortedState ?? (await readEngineState(guest))?.state ?? null;
+    const ok = !abortedState && judgeKnob(results, dpr);
     if (ok) notes.push(...positionNotes(dpr, results));
+    else if (!notes.some((n) => n.includes('diag: engineState='))) {
+      const diag = await collectWindowDiagnostics(guest);
+      notes.push(diag.summary);
+    }
     notes.push(`visible status regions: ${JSON.stringify(results.map((r) => r.visibleIds))}`);
     notes.push(...results.map((r) => `${r.permission}: menu ${r.menuShown}${r.retried ? ' (second right click)' : ''}, clipboard reads ${r.clipboardReads}, visible status regions ${r.visibleStatusRegions}, permission changes ${r.permissionChanges}; blockers before the click ${JSON.stringify(r.blockers)}`));
-    return { ok, engineState: (await guest.state().catch(() => null))?.state ?? null, notes, results };
+    return { ok, engineState: finalState, notes, results };
   },
 };
