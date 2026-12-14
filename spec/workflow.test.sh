@@ -526,6 +526,17 @@ ok "engine-build.yml deploy job targets production on main push & sync-r2=true" 
   "production|true|true"
 ok "quarantine.yml gated strictly on run-quarantine PR label" \
   "$(jq -r '.jobs.quarantine.if' "$T/quarantine.yml.json")" "github.event.label.name == 'run-quarantine'"
+ok "D-06: run-tier0.sh runs scrubbed npm run test:worker in both modes & quarantine.yml includes delivery area" "$(
+  qr_has_delivery=$(jq -r '(.jobs.quarantine.strategy.matrix.area // []) | index("delivery") != null' "$T/quarantine.yml.json")
+  t0="$top/tools/harness-v2/run-tier0.sh"
+  if [ "$qr_has_delivery" = "true" ] &&
+    grep -qF 'env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run test:worker --prefix "$dep_app/app"' "$t0" &&
+    grep -qF 'env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run test:worker --prefix app' "$t0"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
 
 # 7b. Workers Preview Deploy (same-repo PRs only, no production env, no R2 writes) & Wrangler fail-closed previews
 for f in app-ci.yml engine-build.yml; do

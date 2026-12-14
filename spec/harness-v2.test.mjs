@@ -4562,7 +4562,7 @@ esac
     assert.equal(missingAppRes.status, 1);
     assert.match(missingAppRes.stderr, /missing staged worktree/);
 
-    // Combined engine + app Dependabot PR: missing dep-app fails closed, and staged dep-app runs all 5 npm checks + strips runtime tokens
+    // Combined engine + app Dependabot PR: missing dep-app fails closed, and staged dep-app runs all 6 npm checks + strips runtime tokens
     fs.writeFileSync(
       path.join(depGatesTmp, 'resolve.json'),
       JSON.stringify({ ok: true, allowedFiles: true, engineChanged: true, appOrHarnessChanged: true, headSha }),
@@ -4626,6 +4626,7 @@ exit 0
         `run lint --prefix ${stagedDepAppDir}`,
         `run build --prefix ${stagedDepAppDir}`,
         `test --prefix ${stagedDepAppDir}`,
+        `run test:worker --prefix ${stagedDepAppDir}`,
       ],
     );
     for (const line of fs.readFileSync(npmEnvLog, 'utf8').trim().split('\n')) {
