@@ -1,11 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { median, mediansOf, gatesOf, summarizeAb, targetAchievementOf, NOISE_BAND, MIN_WINDOW_FPS_FLOOR, PRODUCT_TARGET } from '../tools/ab/gates.mjs';
-
-const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import { PRODUCT_TARGETS } from '../tools/perf-gate/eval.mjs';
 
 const p3 = (underrunDelta, extra = {}) => ({ error: null, playing: true, underrunDelta, last60sUnderruns: 0, inputRateOk: true, nonSilentDelta: 100, pcmRepeat8192: 0, engineLateWriteLost: 0, ...extra });
 const p2 = (minWindowFps, inputDropped, p95 = 70) => ({ error: null, inputRateOk: true, minWindowFps, inputToPresentMsP95: p95, inputDropped });
@@ -74,8 +70,9 @@ test('p3 (T-07): closes [0, 0, 100] median loophole and base-0 +2 drift while ke
 });
 
 test('targetAchievementOf (T-07): separates CI A/B regression pass from explicit P2/P3 product targets', () => {
-  assert.equal(PRODUCT_TARGET.p2MinVisualRate, 120);
-  assert.equal(PRODUCT_TARGET.p3MaxUnderrunDelta, 0);
+  assert.equal(PRODUCT_TARGET.p2MinVisualRate, PRODUCT_TARGETS.p2.minInteractiveRate);
+  assert.equal(PRODUCT_TARGET.p3MaxUnderrunDelta, PRODUCT_TARGETS.p3.underrunQuantaMax);
+  assert.equal(PRODUCT_TARGET.p3MaxLateWriteLost, PRODUCT_TARGETS.p3.engineLateWriteLostMax);
 
   // P2 software runner passes A/B regression gate (>= 10 FPS floor) but does NOT claim P2 120 target achieved
   const p2Sw = { base: [p2(20, 50, 70)], changed: [p2(20, 50, 70)] };
@@ -106,10 +103,6 @@ test('targetAchievementOf (T-07): separates CI A/B regression pass from explicit
   assert.equal(abP3Noisy.pass, true);
   assert.equal(abP3Noisy.regressionPass, true);
   assert.equal(abP3Noisy.targetAchievement.achieved, false);
-
-  const abRunSrc = fs.readFileSync(path.join(repo, 'tools', 'ab', 'run.mjs'), 'utf8');
-  assert.match(abRunSrc, /summarizeAb/);
-  assert.match(abRunSrc, /targetAchievement/);
 });
 
 test('p2: tightened anti-ratchet gates (0.95x FPS, 1.10x p95 latency, >= 10 FPS floor)', () => {

@@ -3,14 +3,16 @@
 // - P2: minWindowFps >= 0.95 x base AND >= 10 FPS CI regression floor; inputToPresentMsP95 <= 1.10 x base.
 // - P3: NOISE_BAND = 2 when base max > 0 (0 when base max === 0), enforced on BOTH changed median AND changed max
 //   (closes [0, 0, 100] median loophole and base-0 +2 drift), plus engineLateWriteLost === 0 on every changed run.
+import { PRODUCT_TARGETS } from '../perf-gate/eval.mjs';
+
 export const MEDIAN_KEYS = { p2: ['minWindowFps', 'inputToPresentMsP95', 'inputDropped'], p3: ['pcmRepeat8192', 'underrunDelta', 'last60sUnderruns', 'nonSilentDelta'] };
 export const NOISE_BAND = 2;
 export const MIN_WINDOW_FPS_FLOOR = 10;
 export const PRODUCT_TARGET = Object.freeze({
-  p2MinVisualRate: 120,
-  p3MaxUnderrunDelta: 0,
-  p3MaxLast60sUnderruns: 0,
-  p3MaxLateWriteLost: 0,
+  p2MinVisualRate: PRODUCT_TARGETS.p2.minInteractiveRate,
+  p3MaxUnderrunDelta: PRODUCT_TARGETS.p3.underrunQuantaMax,
+  p3MaxLast60sUnderruns: PRODUCT_TARGETS.p3.underrunQuantaMax,
+  p3MaxLateWriteLost: PRODUCT_TARGETS.p3.engineLateWriteLostMax,
 });
 
 const finiteAll = (values) => values.length > 0 && values.every((x) => typeof x === 'number' && Number.isFinite(x));

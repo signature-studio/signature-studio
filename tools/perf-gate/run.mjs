@@ -21,7 +21,7 @@ import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer,
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
 import { descendants } from '../boot-check/cdp.mjs';
-import { BOOT_STALL_LIMIT_MS, BOOT_START_TRIES, calibrateCpu, classifyBootAttempt, countOsPthreadWorkers, counterDelta, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, round2, sumRssMb } from './eval.mjs';
+import { BOOT_FINAL_LIMIT_MS, BOOT_STALL_LIMIT_MS, BOOT_START_TRIES, calibrateCpu, classifyBootAttempt, countOsPthreadWorkers, counterDelta, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, READ_TELEMETRY, round2, runBootAttempts, sumRssMb } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -43,43 +43,6 @@ function parseArgs(argv) {
   }
   return out;
 }
-
-const READ_TELEMETRY = `(async () => {
-  const a = window.__app;
-  if (!a) return null;
-  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-  const ds = a.deskStats && typeof a.deskStats === 'object' ? a.deskStats : null;
-  const presents = num(a.canvasPresentedFrames) ?? num(ds?.presents);
-  const interp = typeof a.interpStats === 'function' ? await Promise.resolve(a.interpStats()).catch(() => null) : null;
-  const audio = a.audio && typeof a.audio.detail === 'function' ? a.audio.detail() : null;
-  const lat = (a.latency && Array.isArray(a.latency.records)) ? a.latency.records.map((r) => {
-    let at = -1;
-    for (const f of Object.values(r.answers || {})) if (at < 0 || f.at < at) at = f.at;
-    return [r.seq, r.tEvent ?? r.tPage, r.dropped !== null, at];
-  }) : null;
-  const uploads = num(ds?.uploads);
-  const draws = num(ds?.draws);
-  return {
-    state: a.state ?? null,
-    timeline: a.timeline ?? {},
-    presents,
-    engineMemoryBytes: num(a.engineMemoryBytes),
-    desk: ds ? {
-      presents,
-      composeMs: num(ds.composeMs),
-      putMs: num(ds.putMs),
-      drawMs: num(ds.drawMs),
-      draws,
-      uploads,
-      uploadBytes: num(ds.uploadBytes),
-      glCalls: num(ds.glCalls),
-      whole: num(ds.whole),
-    } : null,
-    interp,
-    audio,
-    latency: lat,
-  };
-})()`;
 
 function readBuildStats() {
   const statsPath = path.join(bundleDir, 'build-stats.json');
@@ -204,27 +167,25 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
     });
     mem.setContext(pg.browserContextId);
     try {
-      let tel = null;
-      let elapsed = 0;
-      let stalledAttempts = 0;
-      for (let attempt = 1; attempt <= BOOT_START_TRIES; attempt++) {
-        const limitMs = attempt < BOOT_START_TRIES ? BOOT_STALL_LIMIT_MS : 120000;
-        const t0 = Date.now();
-        await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
-        tel = null;
-        while (Date.now() - t0 < limitMs) {
-          tel = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
-          if (tel && (tel.state === 'engine-idle' || tel.state === 'error' || tel.state === 'exited')) break;
-          await sleep(100);
-        }
-        elapsed = Date.now() - t0;
-        if (tel && tel.state === 'engine-idle') break;
-        if (tel && (tel.state === 'error' || tel.state === 'exited')) break;
-        if (attempt < BOOT_START_TRIES) {
-          stalledAttempts++;
-          log(`P1 boot ${i + 1}/${runs} attempt ${attempt}/${BOOT_START_TRIES} stalled (state=${tel?.state ?? 'null'}, elapsed=${elapsed}ms > ${limitMs}ms); reloading`);
-        }
-      }
+      const { tel, elapsedMs: elapsed, stalledAttempts } = await runBootAttempts({
+        maxTries: BOOT_START_TRIES,
+        stallLimitMs: BOOT_STALL_LIMIT_MS,
+        finalLimitMs: BOOT_FINAL_LIMIT_MS,
+        attemptFn: async ({ limitMs }) => {
+          const t0 = Date.now();
+          await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
+          let cur = null;
+          while (Date.now() - t0 < limitMs) {
+            cur = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
+            if (cur && (cur.state === 'engine-idle' || cur.state === 'error' || cur.state === 'exited')) break;
+            await sleep(100);
+          }
+          return { tel: cur, elapsedMs: Date.now() - t0 };
+        },
+        onStall: ({ attempt, maxTries, limitMs, elapsedMs: stallMs, tel: stallTel }) => {
+          log(`P1 boot ${i + 1}/${runs} attempt ${attempt}/${maxTries} stalled (state=${stallTel?.state ?? 'null'}, elapsed=${stallMs}ms > ${limitMs}ms); reloading`);
+        },
+      });
       if (!tel || tel.state !== 'engine-idle') {
         const rawDiag = await pg.page.evaluate(() => {
           const a = window.__app;
@@ -257,7 +218,7 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
       if (finiteNum(tel.interp?.insns) !== null && Array.isArray(tel.interp?.top)) {
         topInterp = tel.interp.top;
       }
-      const sample = classifyBootAttempt({ tel, elapsedMs: elapsed, stalledAttempts, stallLimitMs: BOOT_STALL_LIMIT_MS });
+      const sample = classifyBootAttempt({ tel, stalledAttempts });
       bootSamples.push(sample);
       log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(sample.firstPixelMs) ?? 'null'}ms engine_idle=${round2(sample.engineIdleMs) ?? 'null'}ms stalls=${sample.startStalls ?? 'null'} interpInsns=${sample.interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
     } finally {

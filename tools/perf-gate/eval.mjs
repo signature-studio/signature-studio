@@ -35,16 +35,54 @@ export function strictMedian(values) {
   return median(values);
 }
 
-/** Monotonic counter delta: returns null whenever either endpoint is missing or non-finite. */
+/** Monotonic counter delta: returns null whenever either endpoint is missing, non-finite, or decreased mid-window (counter reset). */
 export function counterDelta(before, after) {
   const b = finiteNum(before);
   const a = finiteNum(after);
-  if (b === null || a === null) return null;
-  return Math.max(0, a - b);
+  if (b === null || a === null || a < b) return null;
+  return a - b;
 }
 
+/** Browser evaluation expression for reading window.__app telemetry; emits null (never silent 0 or substituted counters) on missing fields. */
+export const READ_TELEMETRY = `(async () => {
+  const a = window.__app;
+  if (!a) return null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const ds = a.deskStats && typeof a.deskStats === 'object' ? a.deskStats : null;
+  const presents = num(a.canvasPresentedFrames) ?? num(ds?.presents);
+  const interp = typeof a.interpStats === 'function' ? await Promise.resolve(a.interpStats()).catch(() => null) : null;
+  const audio = a.audio && typeof a.audio.detail === 'function' ? a.audio.detail() : null;
+  const lat = (a.latency && Array.isArray(a.latency.records)) ? a.latency.records.map((r) => {
+    let at = -1;
+    for (const f of Object.values(r.answers || {})) if (at < 0 || f.at < at) at = f.at;
+    return [r.seq, r.tEvent ?? r.tPage, r.dropped !== null, at];
+  }) : null;
+  return {
+    state: a.state ?? null,
+    timeline: a.timeline ?? {},
+    presents,
+    engineMemoryBytes: num(a.engineMemoryBytes),
+    desk: ds ? {
+      presents,
+      composeMs: num(ds.composeMs),
+      putMs: num(ds.putMs),
+      drawMs: num(ds.drawMs),
+      draws: num(ds.draws),
+      uploads: num(ds.uploads),
+      uploadBytes: num(ds.uploadBytes),
+      glCalls: num(ds.glCalls),
+      whole: num(ds.whole),
+    } : null,
+    interp,
+    audio,
+    latency: lat,
+  };
+})()`;
+
 /**
- * Computes effective unique visual FPS during a drag window from real presents and screenshot hashes.
+ * Screenshot-gated visual stall detector for drag windows: gates real presentFps on observed PNG hash diversity.
+ * Screenshot sampling runs every 3 drag steps (not an independent 120 Hz sampler), so distinct hashes verify
+ * the canvas actually moved rather than re-presenting a frozen frame:
  * - Missing telemetry (no presents or zero screenshots captured) -> null (fails closed).
  * - Frozen frame or single captured screenshot (< 2 distinct hashes) -> 0 (fails FPS floors).
  * - Multiple distinct hashes -> presentFps scaled by observed distinct-transition fraction
@@ -67,30 +105,55 @@ export function computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples,
   return round2(fps * distinctFraction);
 }
 
-/** Issue #1376 / welcome-flow.mjs parity: cold boot stall threshold and retry limit for P1 boot probes. */
-export const BOOT_STALL_LIMIT_MS = 45_000;
-export const BOOT_START_TRIES = 2;
+/** Issue #1376 / tools/smoke/welcome-flow.mjs exact parity (START_LIMIT_MS = 40000, START_TRIES = 4): counts non-final stalled starts. */
+export const BOOT_STALL_LIMIT_MS = 40_000;
+export const BOOT_START_TRIES = 4;
+export const BOOT_FINAL_LIMIT_MS = 120_000;
 
 /**
- * Classifies one completed P1 cold-boot probe run from telemetry and observed stall retries.
- * - Emits null for any missing timeline mark, missing interpStats, missing engineMemoryBytes, or missing stall count.
- * - Counts real startup stalls: reloaded stalled attempts plus any single attempt whose idle latency exceeded stallLimitMs.
+ * Runs up to maxTries cold-boot attempts matching tools/smoke/welcome-flow.mjs (lines 40-41, 238-249):
+ * non-final attempts that do not reach engine-idle within stallLimitMs (without error/exited) increment stalledAttempts and reload.
  */
-export function classifyBootAttempt({ tel, elapsedMs, stalledAttempts, stallLimitMs = BOOT_STALL_LIMIT_MS } = {}) {
+export async function runBootAttempts({
+  attemptFn,
+  maxTries = BOOT_START_TRIES,
+  stallLimitMs = BOOT_STALL_LIMIT_MS,
+  finalLimitMs = BOOT_FINAL_LIMIT_MS,
+  onStall = null,
+} = {}) {
+  let tel = null;
+  let elapsedMs = 0;
+  let stalledAttempts = 0;
+  for (let attempt = 1; attempt <= maxTries; attempt++) {
+    const limitMs = attempt < maxTries ? stallLimitMs : finalLimitMs;
+    const res = await attemptFn({ attempt, maxTries, limitMs });
+    tel = res?.tel ?? null;
+    elapsedMs = finiteNum(res?.elapsedMs) ?? 0;
+    if (tel && tel.state === 'engine-idle') break;
+    if (tel && (tel.state === 'error' || tel.state === 'exited')) break;
+    if (attempt < maxTries) {
+      stalledAttempts++;
+      if (typeof onStall === 'function') onStall({ attempt, maxTries, limitMs, elapsedMs, tel });
+    }
+  }
+  return { tel, elapsedMs, stalledAttempts };
+}
+
+/**
+ * Classifies one completed P1 cold-boot probe run from telemetry and observed non-final stall retries
+ * (exact welcome-flow.mjs semantics: startStalls === stalledAttempts, never fabricated as 0 when telemetry is absent).
+ */
+export function classifyBootAttempt({ tel, stalledAttempts } = {}) {
   const firstPixelMs = finiteNum(tel?.timeline?.first_pixel);
   const engineIdleMs = finiteNum(tel?.timeline?.idle);
   const interpInsns = finiteNum(tel?.interp?.insns);
   const engineMemoryBytes = finiteNum(tel?.engineMemoryBytes);
   const retries = finiteNum(stalledAttempts);
-  const elapsed = finiteNum(elapsedMs);
-  const limit = finiteNum(stallLimitMs);
-  const idleReached = tel?.state === 'engine-idle' && engineIdleMs !== null && retries !== null && retries >= 0 && limit !== null && limit > 0;
-  const slowStall = idleReached && (engineIdleMs > limit || (elapsed !== null && elapsed > limit)) ? 1 : 0;
-  const startStalls = idleReached ? retries + slowStall : null;
+  const idleReached = tel?.state === 'engine-idle' && engineIdleMs !== null && retries !== null && retries >= 0;
   return {
     firstPixelMs,
     engineIdleMs,
-    startStalls,
+    startStalls: idleReached ? retries : null,
     interpInsns,
     engineMemoryBytes,
   };
@@ -243,15 +306,17 @@ export function calibrateCpu(cfg = { refMs: 50, minScale: 0.85, maxScale: 1.8 },
   return { calibMs: round2(calibMs), cpuScale: round2(cpuScale), checksum: (acc ^ Math.floor(flt)) >>> 0 };
 }
 
-/** Computes delta between two window.__app.interpStats() snapshots; fails closed (available=false) if either snapshot is missing. */
+/** Computes delta between two window.__app.interpStats() snapshots; fails closed (available=false) if either snapshot is missing or counters decreased (reset). */
 export function deltaInterpStats(before, after) {
-  const bInsns = finiteNum(before?.insns);
-  const aInsns = finiteNum(after?.insns);
-  if (bInsns === null || aInsns === null) {
+  const dInsns = counterDelta(before?.insns, after?.insns);
+  if (dInsns === null) {
     return { available: false, calls: null, insns: null, top: [] };
   }
   const bCalls = finiteNum(before?.calls);
   const aCalls = finiteNum(after?.calls);
+  if (bCalls !== null && aCalls !== null && aCalls < bCalls) {
+    return { available: false, calls: null, insns: null, top: [] };
+  }
   const beforeMap = new Map();
   for (const row of before?.top ?? []) {
     if (row && row.va != null) beforeMap.set(String(row.va), row);
@@ -261,14 +326,14 @@ export function deltaInterpStats(before, after) {
     if (!row || row.va == null) continue;
     const prev = beforeMap.get(String(row.va));
     const dCalls = Math.max(0, (row.calls ?? 0) - (prev?.calls ?? 0));
-    const dInsns = Math.max(0, (row.insns ?? 0) - (prev?.insns ?? 0));
-    if (dInsns > 0 || dCalls > 0) top.push({ va: String(row.va), calls: dCalls, insns: dInsns });
+    const rowInsns = Math.max(0, (row.insns ?? 0) - (prev?.insns ?? 0));
+    if (rowInsns > 0 || dCalls > 0) top.push({ va: String(row.va), calls: dCalls, insns: rowInsns });
   }
   top.sort((a, b) => b.insns - a.insns || b.calls - a.calls);
   return {
     available: true,
-    calls: bCalls !== null && aCalls !== null ? Math.max(0, aCalls - bCalls) : null,
-    insns: Math.max(0, aInsns - bInsns),
+    calls: bCalls !== null && aCalls !== null ? aCalls - bCalls : null,
+    insns: dInsns,
     top: top.slice(0, 10),
   };
 }

@@ -3,14 +3,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import {
+  BOOT_FINAL_LIMIT_MS,
   BOOT_STALL_LIMIT_MS,
   BOOT_START_TRIES,
   calibrateCpu,
   classifyBootAttempt,
   computeUniqueVisualFps,
   countOsPthreadWorkers,
+  counterDelta,
   deltaInterpStats,
   evaluatePerfReport,
   evaluateProductTargets,
@@ -22,6 +25,8 @@ import {
   formatSummaryMarkdown,
   parseVmRssKiB,
   PRODUCT_TARGETS,
+  READ_TELEMETRY,
+  runBootAttempts,
   sumRssMb,
 } from '../tools/perf-gate/eval.mjs';
 import { ABS_LIMIT, Judge, LIMIT, PRODUCT_TARGET, sameRunBase } from '../tools/e2e/lib/perf.mjs';
@@ -363,26 +368,43 @@ test('perf-gate: formatBootTimeoutDiagnostic preserves timeline, error/exit, pag
   assert.deepEqual(missing.diagnostics.pageLog, []);
 });
 
-test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats emit null and fail eval.mjs closed', () => {
-  // 1. deltaInterpStats fails closed if either endpoint is missing
+test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats emit null and fail eval.mjs closed', async () => {
+  // 1. counterDelta and deltaInterpStats fail closed on missing endpoints OR mid-window counter resets (after < before)
+  assert.equal(counterDelta(10, 5), null);
+  assert.equal(counterDelta(null, 5), null);
+  assert.equal(counterDelta(5, null), null);
+  assert.equal(counterDelta(5, 5), 0);
   assert.deepEqual(deltaInterpStats(null, { calls: 5, insns: 100, top: [] }), { available: false, calls: null, insns: null, top: [] });
   assert.deepEqual(deltaInterpStats({ calls: 5, insns: 100, top: [] }, null), { available: false, calls: null, insns: null, top: [] });
+  assert.deepEqual(deltaInterpStats({ calls: 5, insns: 100, top: [] }, { calls: 6, insns: 50, top: [] }), { available: false, calls: null, insns: null, top: [] });
+  assert.deepEqual(deltaInterpStats({ calls: 5, insns: 100, top: [] }, { calls: 4, insns: 120, top: [] }), { available: false, calls: null, insns: null, top: [] });
 
-  // 2. Boot probe classifies real startup stalls and emits null (never 0) when telemetry is missing
-  assert.equal(BOOT_STALL_LIMIT_MS, 45_000);
-  assert.equal(BOOT_START_TRIES, 2);
-  const cleanBoot = classifyBootAttempt({
-    tel: { state: 'engine-idle', timeline: { first_pixel: 5000, idle: 14500 }, interp: { insns: 84000 }, engineMemoryBytes: MEASURED_ENGINE_BYTES },
-    elapsedMs: 14600,
-    stalledAttempts: 0,
+  // 2. Boot probe mirrors tools/smoke/welcome-flow.mjs (40s limit, 4 tries) and counts real non-final stalled attempts
+  assert.equal(BOOT_STALL_LIMIT_MS, 40_000);
+  assert.equal(BOOT_START_TRIES, 4);
+  assert.equal(BOOT_FINAL_LIMIT_MS, 120_000);
+
+  const okTel = { state: 'engine-idle', timeline: { first_pixel: 5000, idle: 14500 }, interp: { insns: 84000 }, engineMemoryBytes: MEASURED_ENGINE_BYTES };
+  const stallEvents = [];
+  const seenLimits = [];
+  let seq = 0;
+  const retried = await runBootAttempts({
+    attemptFn: async ({ limitMs }) => {
+      seenLimits.push(limitMs);
+      seq++;
+      if (seq === 1) return { tel: { state: 'running', timeline: {} }, elapsedMs: 40_050 };
+      return { tel: okTel, elapsedMs: 14_600 };
+    },
+    onStall: (ev) => stallEvents.push(ev),
   });
+  assert.deepEqual(seenLimits, [40_000, 40_000]);
+  assert.equal(stallEvents.length, 1);
+  assert.equal(retried.stalledAttempts, 1);
+
+  const cleanBoot = classifyBootAttempt({ tel: okTel, stalledAttempts: 0 });
   assert.equal(cleanBoot.startStalls, 0);
 
-  const reloadedStallBoot = classifyBootAttempt({
-    tel: { state: 'engine-idle', timeline: { first_pixel: 5000, idle: 14500 }, interp: { insns: 84000 }, engineMemoryBytes: MEASURED_ENGINE_BYTES },
-    elapsedMs: 14600,
-    stalledAttempts: 1,
-  });
+  const reloadedStallBoot = classifyBootAttempt({ tel: retried.tel, stalledAttempts: retried.stalledAttempts });
   assert.equal(reloadedStallBoot.startStalls, 1);
   const stallAgg = extractBootMetrics([cleanBoot, reloadedStallBoot]);
   assert.equal(stallAgg.startStalls, 1);
@@ -392,14 +414,25 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   assert.equal(stallRes.pass, false);
   assert.ok(stallRes.failures.some((f) => f.name === 'startStalls' && /exceeded hard ceiling/.test(f.reason)));
 
-  const slowStallBoot = classifyBootAttempt({
-    tel: { state: 'engine-idle', timeline: { first_pixel: 5000, idle: 48000 }, interp: { insns: 84000 }, engineMemoryBytes: MEASURED_ENGINE_BYTES },
-    elapsedMs: 48100,
-    stalledAttempts: 0,
+  // Error/exited attempt stops immediately without retrying; 4th attempt uses finalLimitMs (120s) and does not count as a non-final stall
+  const errorRun = await runBootAttempts({
+    attemptFn: async () => ({ tel: { state: 'error', timeline: {} }, elapsedMs: 500 }),
   });
-  assert.equal(slowStallBoot.startStalls, 1);
+  assert.equal(errorRun.stalledAttempts, 0);
+  assert.equal(errorRun.tel.state, 'error');
 
-  const missingTelBoot = classifyBootAttempt({ tel: { state: 'engine-idle', timeline: {}, interp: null, engineMemoryBytes: null }, elapsedMs: 14000, stalledAttempts: 0 });
+  const fourthLimits = [];
+  const fourthSuccess = await runBootAttempts({
+    attemptFn: async ({ attempt, limitMs }) => {
+      fourthLimits.push(limitMs);
+      return attempt < 4 ? { tel: { state: 'running', timeline: {} }, elapsedMs: limitMs } : { tel: okTel, elapsedMs: 50_000 };
+    },
+  });
+  assert.deepEqual(fourthLimits, [40_000, 40_000, 40_000, 120_000]);
+  assert.equal(fourthSuccess.stalledAttempts, 3);
+  assert.equal(classifyBootAttempt({ tel: fourthSuccess.tel, stalledAttempts: fourthSuccess.stalledAttempts }).startStalls, 3);
+
+  const missingTelBoot = classifyBootAttempt({ tel: { state: 'engine-idle', timeline: {}, interp: null, engineMemoryBytes: null }, stalledAttempts: 0 });
   assert.equal(missingTelBoot.firstPixelMs, null);
   assert.equal(missingTelBoot.engineIdleMs, null);
   assert.equal(missingTelBoot.startStalls, null);
@@ -413,13 +446,29 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   assert.equal(bootMissingInterp.bootInterpInsns, null);
   assert.equal(extractBootMetrics([]).startStalls, null);
 
-  // 3. Build stats emits null (never 95.0 or 0) when missing
+  // 3. READ_TELEMETRY behavioral verification: missing glCalls/deskStats/latency emit null (never substituted uploads + draws or 0)
+  const evalReadTelemetry = (appObj) => vm.runInNewContext(READ_TELEMETRY, { window: { __app: appObj } });
+  assert.equal(await evalReadTelemetry(null), null);
+  const partialTel = await evalReadTelemetry({
+    state: 'engine-idle',
+    deskStats: { presents: 12, uploads: 4, draws: 8, composeMs: 1.5, putMs: 0.5, drawMs: 0.2, uploadBytes: 4096, whole: 0 },
+  });
+  assert.equal(partialTel.presents, 12);
+  assert.equal(partialTel.desk.glCalls, null, 'missing ds.glCalls must emit null, not uploads + draws');
+  assert.equal(partialTel.latency, null, 'missing a.latency must emit null, not []');
+  assert.equal(partialTel.interp, null);
+  assert.equal(partialTel.audio, null);
+  const noDeskTel = await evalReadTelemetry({ state: 'engine-idle' });
+  assert.equal(noDeskTel.desk, null);
+  assert.equal(noDeskTel.presents, null);
+
+  // 4. Build stats emits null (never 95.0 or 0) when missing
   const missingBuild = extractBuildStatsMetrics(null, { wasmBrBytes: null, seedBrBytes: null, dllBrBytes: null });
   assert.equal(missingBuild.aotCoveragePct, null);
   assert.equal(missingBuild.wasmBrBytes, null);
   assert.equal(missingBuild.bootTransferBrBytes, null);
 
-  // 4. Drag metrics emit null (never 0) when latency records, interpStats, or desk counters are missing
+  // 5. Drag metrics emit null (never 0) when latency records, interpStats, or desk counters are missing
   const tel0 = {
     presents: 100,
     desk: { composeMs: 10, putMs: 5, drawMs: 5, uploads: 10, uploadBytes: 1_000_000, glCalls: 50 },
@@ -471,12 +520,7 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   assert.equal(dragNoDesk.edgeDiffShare, null);
   assert.equal(dragNoDesk.exposedBlank, null);
 
-  // Verify run.mjs READ_TELEMETRY reads ds.glCalls directly without substituting uploads + draws
-  const runSrc = fs.readFileSync(path.join(repo, 'tools', 'perf-gate', 'run.mjs'), 'utf8');
-  assert.match(runSrc, /glCalls:\s*num\(ds\.glCalls\)/);
-  assert.doesNotMatch(runSrc, /uploads\s*\+\s*draws/);
-
-  // 5. Audio metrics emit null (never 0) on missing counters, ASIO CPU, UI busy, or interpStats; reads engineGapFrames directly
+  // 6. Audio metrics emit null (never 0) on missing counters, counter resets, ASIO CPU, UI busy, or interpStats; reads engineGapFrames directly
   const audioHealthy = extractAudioMetrics({
     tel0: {
       audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioOver100: 0 },
@@ -493,6 +537,23 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   assert.equal(audioHealthy.p3.asioCpuPctAvg, 7.2);
   assert.equal(audioHealthy.p3.uiBusyPct, 1.11);
   assert.equal(audioHealthy.p3.audioInterpInsns, 0);
+
+  const audioReset = extractAudioMetrics({
+    tel0: {
+      audio: { underrunQuanta: 5, engineGapFrames: 10, engineLateWriteLost: 2, nonSilentQuanta: 500, asioOver100: 3 },
+      interp: { calls: 10, insns: 500, top: [] },
+    },
+    tel1: {
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 0 },
+      interp: { calls: 1, insns: 10, top: [] },
+    },
+    busy: { pct: 1.11, idles: 120 },
+  });
+  assert.equal(audioReset.p3.underrunQuanta, null);
+  assert.equal(audioReset.p3.gapFrames, null);
+  assert.equal(audioReset.p3.engineLateWriteLost, null);
+  assert.equal(audioReset.p3.asioOver100, null);
+  assert.equal(audioReset.p3.audioInterpInsns, null);
 
   const audioMissing = extractAudioMetrics({
     tel0: { audio: { gapFrames: 0 }, interp: null },
@@ -614,10 +675,10 @@ test('perf-gate (T-07): splits software-runner regression pass from explicit P1/
   assert.equal(ta.p3.achieved, true);
 });
 
-test('e2e/lib/perf.mjs (T-07): removes silent sameRunBase self-comparison fallback and separates PRODUCT_TARGET from ABS_LIMIT', (t) => {
-  assert.equal(PRODUCT_TARGET.startupEngineIdleMs, 10000);
-  assert.equal(PRODUCT_TARGET.interactiveVisualRate, 120);
-  assert.equal(PRODUCT_TARGET.maxUnderrunQuanta, 0);
+test('e2e/lib/perf.mjs (T-07): removes silent sameRunBase self-comparison fallback and shares PRODUCT_TARGETS from eval.mjs', (t) => {
+  assert.equal(PRODUCT_TARGET.startupEngineIdleMs, PRODUCT_TARGETS.p1.engineIdleMsMax);
+  assert.equal(PRODUCT_TARGET.interactiveVisualRate, PRODUCT_TARGETS.p2.minInteractiveRate);
+  assert.equal(PRODUCT_TARGET.maxUnderrunQuanta, PRODUCT_TARGETS.p3.underrunQuantaMax);
   assert.ok(ABS_LIMIT.startupEngineIdleMs >= PRODUCT_TARGET.startupEngineIdleMs);
 
   // Known pinned item returns baseline.tsv entry (never the passed self-value)
