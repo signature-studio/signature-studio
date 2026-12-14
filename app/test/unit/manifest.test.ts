@@ -145,6 +145,19 @@ describe('manifest schema 1', () => {
     },
     '/engine/args/0',
   );
+  it('accepts an engine argument of 16384 characters (Issue #1905: the list of the plugins)', () => {
+    const m = good();
+    m.engine.args[1] = `/data/${'a'.repeat(16384 - 6)}`;
+    expect(validateManifest(m).ok).toBe(true);
+  });
+  bad(
+    'an engine argument one character over 16384',
+    (m) => {
+      m.engine.args[1] = `/data/${'a'.repeat(16384 - 5)}`;
+    },
+    '/engine/args/1',
+    'length must be <= 16384',
+  );
   bad(
     'a kind that is not the engine',
     (m) => {

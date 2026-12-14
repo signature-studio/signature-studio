@@ -37,6 +37,11 @@ const LIMITS: [(&str, &str); 3] = [
     ("lift/runtime/ss_cursor.c", "#define SHARED_MODULE_REALMODS "),
     ("lift/harness/two/main_two.c", "MAIN_REAL_MAX = "),
 ];
+/// The longest argument of engine.args (Issue #1905): the --args value is split at its spaces into them, and the DLL list of the plugins is the last one.
+const ENGINE_ARGS_LIMIT: (&str, &str) = (
+    "app/src/bundle/manifest.ts",
+    "args: { type: 'array', items: { type: 'string', maxLength: ",
+);
 const FIXED_EXTRACT: &str = "ci/extract-dlls.tsv";
 const FIXED_SEED: &str = "lift/harness/seeds/vfs-seed-idle1.tsv";
 /// The Plugin database of the user's data (Issue #1484): the Browser lists the entries of its Installed folder. One `<name>.nfo` per built-in plugin
@@ -1305,8 +1310,9 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
 }
 
 /// pack.args: the value of --args gets the DLLs at their bases; the DLL lazy files, their seed files and their separate modules are appended,
-/// then the Data files of the plugins (one --lazy-file each: the host file, and its path under seed/).
-pub fn pack_args(fixed: &str, dlls: &[(&Dll, u64)], data: &[Data]) -> Result<String, String> {
+/// then the Data files of the plugins (one --lazy-file each: the host file, and its path under seed/). Each argument of the value is at most
+/// `args_max` characters, the longest engine.args of the manifest (ENGINE_ARGS_LIMIT): the value is split at its spaces into them.
+pub fn pack_args(fixed: &str, dlls: &[(&Dll, u64)], data: &[Data], args_max: usize) -> Result<String, String> {
     let mut lines: Vec<String> = fixed.lines().map(String::from).collect();
     let at = lines
         .iter()
@@ -1315,6 +1321,17 @@ pub fn pack_args(fixed: &str, dlls: &[(&Dll, u64)], data: &[Data]) -> Result<Str
     let value = lines.get_mut(at + 1).ok_or("pack.args: --args has no value")?;
     for (d, base) in dlls {
         value.push_str(&format!(":/data/{}", d.rebased(*base)));
+    }
+    if let Some((i, long)) = value
+        .split_whitespace()
+        .enumerate()
+        .find(|(_, a)| a.chars().count() > args_max)
+    {
+        return Err(format!(
+            "pack.args: engine argument {i} is {} characters, over the {args_max} that {} allows",
+            long.chars().count(),
+            ENGINE_ARGS_LIMIT.0
+        ));
     }
     for (d, base) in dlls {
         lines.push("--lazy-dll".into());
@@ -1523,7 +1540,8 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     hybrid_cmd.push_str(&format!("--separate-dir\n{XMOD_DIR}\n"));
     write(&format!("{OUT_DIR}/hybrid.cmd"), &hybrid_cmd)?;
-    let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &data)?;
+    let args_max = limit_of(ENGINE_ARGS_LIMIT.0, ENGINE_ARGS_LIMIT.1)?;
+    let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &data, args_max)?;
     if Path::new(super::OFFLINE_PAGE_SRC).is_file() {
         pack.push_str(&format!(
             "--lazy-file\n{}={}\n",
@@ -1565,6 +1583,11 @@ mod tests {
 
     fn balance() -> Dll {
         parse_plugin("fruity-balance", BALANCE).unwrap().remove(0)
+    }
+
+    fn engine_args_max() -> usize {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        limit_of(&format!("{root}/{}", ENGINE_ARGS_LIMIT.0), ENGINE_ARGS_LIMIT.1).unwrap()
     }
 
     /// The key is 255 characters at most (Issue #1523): main_two.c holds the real module's name with its NUL in a 256 byte buffer, and a 100
@@ -1795,7 +1818,13 @@ mod tests {
         assert_eq!(module_row(d, 0x6a00000, None), "plugin-manager.pluginmanager.dll\tlift/out-plugins/plugin-manager.pluginmanager.dll\t0x6a00000\t--pdata --extra-imports lift/harness/seeds/ship6-imports.txt\tsystem/tools/plugin manager/pluginmanager.exe");
         assert!(plugin_db_names(&dlls).unwrap().is_empty());
         assert_eq!(seed_table("", &dlls, &[]), "");
-        let pack = pack_args("--args\n/data/FLEngine_x64.dll\n", &[(d, 0x6a00000)], &[]).unwrap();
+        let pack = pack_args(
+            "--args\n/data/FLEngine_x64.dll\n",
+            &[(d, 0x6a00000)],
+            &[],
+            engine_args_max(),
+        )
+        .unwrap();
         assert!(pack.contains("--lazy-dll\nplugin-manager.pluginmanager.6a00000.dll\n"));
         assert!(!pack.contains("seed/"));
         let wrong = text.replace("PluginManager.exe\t", "PluginManager.txt\t");
@@ -1994,6 +2023,31 @@ mod tests {
         assert_eq!(
             limit_of(&format!("{root}/lift/runtime/ss_seh.c"), "#define IMG_MAX ").unwrap(),
             513
+        );
+    }
+
+    /// Issue #1905: the --args value is split at its spaces into engine.args, and each argument is at most the manifest's maxLength. The DLL list of
+    /// the plugins is the last argument: a list that ends at the limit is packed, one character over it is refused.
+    #[test]
+    fn an_engine_argument_up_to_the_manifest_limit_is_packed_and_one_character_over_is_refused() {
+        let limit = engine_args_max();
+        assert_eq!(limit, 16384);
+        let d = balance();
+        let base = 0x6a00000;
+        let dll = format!(":/data/{}", d.rebased(base));
+        let fixed = |len: usize| format!("--args\n/data/FLEngine_x64.dll {}\n", "x".repeat(len));
+        let at_limit = limit - dll.len();
+        let pack = pack_args(&fixed(at_limit), &[(&d, base)], &[], limit).unwrap();
+        let value = pack.lines().nth(1).unwrap();
+        assert!(value.ends_with(&dll));
+        assert_eq!(value.split_whitespace().last().unwrap().len(), limit);
+        let err = pack_args(&fixed(at_limit + 1), &[(&d, base)], &[], limit).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "engine argument 1 is {} characters, over the {limit}",
+                limit + 1
+            )),
+            "{err}"
         );
     }
 
@@ -2301,7 +2355,7 @@ mod tests {
         let data = parse_data("edison", &good).unwrap();
         validate_data(&data, &[], &installer()).unwrap();
         assert_eq!(data[0].seed_row(), format!("{GUEST_ROOT}{guest}\t@lazy-file:plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv\t{BLUR_SHA}"));
-        let pack = pack_args("--args\nx\n", &[], &data).unwrap();
+        let pack = pack_args("--args\nx\n", &[], &data, engine_args_max()).unwrap();
         assert!(pack.ends_with("--lazy-file\nlift/out-app/host/plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv=seed/plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv\n"));
         let refused = |text: String| validate_data(&parse_data("edison", &text).unwrap(), &[], &installer()).is_err();
         assert!(
@@ -2453,7 +2507,7 @@ mod tests {
             + plugin_rows;
         let pairs: Vec<(&Dll, u64)> = dlls.iter().map(|d| (d, 0u64)).collect();
         let fixed_pack = read_text(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/web/pack.args")).unwrap();
-        let pack = pack_args(&fixed_pack, &pairs, &data).unwrap();
+        let pack = pack_args(&fixed_pack, &pairs, &data, engine_args_max()).unwrap();
         let lazy_items = pack
             .lines()
             .filter(|l| *l == "--lazy-dll" || *l == "--lazy-file")
