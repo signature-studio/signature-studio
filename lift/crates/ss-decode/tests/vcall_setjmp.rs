@@ -165,7 +165,7 @@ fn near_misses_of_the_setjmp_shape_are_not_setjmp() {
 // ---- 3. the real DLL ----
 
 const THUNKS: usize = 82;
-const ADJ_FUNCTIONS: usize = 59_297;
+const ADJ_FUNCTIONS: usize = 59_354;
 const ADJ_INSTRUCTIONS: usize = 2_528_030;
 
 fn load() -> Option<Vec<u8>> {

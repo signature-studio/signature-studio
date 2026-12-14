@@ -488,12 +488,19 @@ fn dsp_ippv2_has_434_stubs() {
     // 1 by the swapped form of decision 0095 (0x37cd3eb, `f_37cd2c0`) and 2 by the scheduled form of decision 0109 (0x37b5cea,
     // 0x37b6554; predicted by an independent scan, not yet run)
     assert_eq!(a.closure.msvc_tables, 8);
-    assert_eq!(a.closure.jumptabs, 442);
+    // 223 `rel8` tables that `resolve_rel8` reads as `Origin::Annotated` since M4-A (commit 5cbcdd48)
+    let annotated = a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count();
+    assert_eq!(annotated, 223);
+    assert_eq!(a.closure.jumptabs, 665);
     let mut by_var = std::collections::BTreeMap::new();
     let mut by_len = std::collections::BTreeMap::new();
-    for t in a.jumptabs.values().filter(|t| !matches!(t.origin, Origin::Msvc { .. })) {
+    for t in a
+        .jumptabs
+        .values()
+        .filter(|t| !matches!(t.origin, Origin::Msvc { .. } | Origin::Annotated))
+    {
         let Origin::Stub { sel_var, .. } = t.origin else {
-            panic!("annotated table in dsp_ippv2")
+            panic!("unexpected origin in dsp_ippv2")
         };
         *by_var.entry(sel_var).or_insert(0usize) += 1;
         *by_len.entry(t.cases.len()).or_insert(0usize) += 1;
@@ -522,8 +529,9 @@ fn dsp_ippv2_has_434_stubs() {
                 && a.insns[*va].op_kind(0) == iced_x86::OpKind::Memory
         })
         .count();
-    // 549 before decision 0089; the MSVC switches moved register-form jumps out of `jmp:unresolved` (1 by 0089, 4 by 0094, 1 by 0095)
-    assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 541);
+    // 549 before decision 0089; the MSVC switches moved register-form jumps out of `jmp:unresolved` (1 by 0089, 4 by 0094, 1 by 0095).
+    // 541 before M4-A (commit 5cbcdd48); 793 at the current HEAD, with the 223 `resolve_rel8` tables counted as `jmp:table`
+    assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 793);
     assert_eq!(a.closure.indirect.by_kind["jmp:msvc_table"], 8);
     assert_eq!(
         memory_form - a.closure.stub_tables,

@@ -211,8 +211,9 @@ fn real_dll_four_tables_pass_all_checks() {
     assert_eq!(all.closure.functions, all0.closure.functions);
     assert_eq!(all.closure.decode_failures, 0);
     assert_eq!(all.closure.out_of_text_flow, 0);
-    // 3,632 before decision 0102 W3; the 10 instructions of f_40d210's table are in `all0` too now (see the first closure above).
-    assert_eq!(all.closure.instructions - all0.closure.instructions, 3_622);
+    // 3,622 before M4-A (commit 5cbcdd48) and decision 0102 W3; 0 now, since the `resolve_rel8` tables of the other three functions are
+    // found without specs too (the 10 instructions of f_40d210's table are in `all0` as well, see the first closure above).
+    assert_eq!(all.closure.instructions - all0.closure.instructions, 0);
     // every new instruction lies inside one of the four functions
     let spans = [
         (0x40d210u64, 0x40d31bu64),

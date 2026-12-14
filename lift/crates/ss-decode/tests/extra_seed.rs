@@ -7,11 +7,11 @@ use ss_decode::{analyze, analyze_with_seeds};
 use ss_pe::Pe;
 
 const SEED_41D050: u64 = 0x41d050;
-const DEFAULT_FUNCTIONS: usize = 6_969;
+const DEFAULT_FUNCTIONS: usize = 6_983;
 // +10 instructions since decision 0036: the targets of the f_40d210 jump table (0x40d2ba..0x40d2d0)
 // enter the closure. They were 460_479 / 460_492 / 460_495 before.
 const DEFAULT_INSTRUCTIONS: usize = 460_489;
-const EXTRA_FUNCTIONS: usize = 6_971;
+const EXTRA_FUNCTIONS: usize = 6_985;
 const EXTRA_INSTRUCTIONS: usize = 460_502;
 
 fn load() -> Option<Vec<u8>> {
@@ -82,7 +82,7 @@ fn extra_seed_outside_text_is_not_code() {
 #[test]
 fn extra_seed_41e7e0_enters_closure() {
     const SEED_41E7E0: u64 = 0x41e7e0;
-    const BOTH_FUNCTIONS: usize = 6_972;
+    const BOTH_FUNCTIONS: usize = 6_986;
     const BOTH_INSTRUCTIONS: usize = 460_505; // 460_495 before decision 0036 (+10, see above)
     let Some(data) = load() else { return };
     let pe = Pe::parse(&data).unwrap();

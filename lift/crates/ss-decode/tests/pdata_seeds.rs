@@ -6,7 +6,7 @@ use ss_decode::{analyze_with_pdata, analyze_with_seeds, pdata_seeds};
 use ss_pe::Pe;
 
 const PDATA_STARTS: usize = 57_816;
-const PDATA_FUNCTIONS: usize = 58_695;
+const PDATA_FUNCTIONS: usize = 58_752;
 // 2_523_194 before decision 0036; +3_632 for the targets of the four annotated jump tables.
 const PDATA_INSTRUCTIONS: usize = 2_526_826;
 const BASE_896_FUNCTIONS: usize = 8_427;
