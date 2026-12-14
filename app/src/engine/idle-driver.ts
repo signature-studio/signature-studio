@@ -122,7 +122,10 @@ export class IdleDriver {
   private readonly queue: { ev: RawInput; seq: number; tPage: number }[] = [];
   /** an end() that came while the engine was running: given at its next idle */
   private pendingEnd = false;
+  /** the inputs the runtime took inline (injectedInline) and that await their answer (see awaitingCount) */
   private awaiting: Injected[] = [];
+  /** the inputs the driver gave the engine at an idle: the engine processes them before its next idle, which answers them (processed); they are not inline and not answered by a present */
+  private applied: Injected[] = [];
   private readonly engine: EngineInput;
   private readonly host: DriverHost;
   private readonly hooks: DriverHooks;
@@ -156,7 +159,7 @@ export class IdleDriver {
   get queued(): number {
     return this.queue.length;
   }
-  /** input events the engine has been given and has not yet finished with (decision 0182: the idle that ends them is the one at which the window list must be read) */
+  /** input events the runtime took inline and that await their answer (decision 0280). The inputs applied at an idle are not counted: the idle that ends them answers them (decision 0182: the window list is read there) */
   get awaitingCount(): number {
     return this.awaiting.length;
   }
@@ -164,9 +167,7 @@ export class IdleDriver {
   /** a raw event from the page */
   submit(ev: RawInput, seq: number, tPage: number): 'dropped' | 'applied' | 'queued' {
     if (!this.started) {
-      this.stats.dropped++;
-      this.stats.droppedBeforeIdle++;
-      this.hooks.dropped?.(seq, 'the engine has not reached its first idle: input is dropped');
+      this.dropBeforeIdle(seq);
       return 'dropped';
     }
     if (this.idle) {
@@ -174,6 +175,34 @@ export class IdleDriver {
       this.apply([{ ev, seq, tPage }]);
       return 'applied';
     }
+    return this.enqueue(ev, seq, tPage);
+  }
+
+  /**
+   * The raw events the Worker took from the ring, in the order the page wrote them. They join the queue behind what is queued already; when the engine is waiting they are given to it together
+   * (one clock move and one resume for the batch). The queue is older than the ring at every point: the Worker takes the ring's records into it before it queues an input of its own (input-order.ts).
+   */
+  submitBatch(list: readonly { ev: RawInput; seq: number; tPage: number }[]): void {
+    if (list.length === 0) return;
+    if (!this.started) {
+      for (const it of list) this.dropBeforeIdle(it.seq);
+      return;
+    }
+    for (const it of list) this.enqueue(it.ev, it.seq, it.tPage);
+    if (this.idle) {
+      this.turnStart = this.host.now();
+      this.apply(this.queue.splice(0));
+    }
+  }
+
+  private dropBeforeIdle(seq: number): void {
+    this.stats.dropped++;
+    this.stats.droppedBeforeIdle++;
+    this.hooks.dropped?.(seq, 'the engine has not reached its first idle: input is dropped');
+  }
+
+  /** input that the engine is busy with waits here (its own order; a move of the same target as the last one replaces it) */
+  private enqueue(ev: RawInput, seq: number, tPage: number): 'queued' | 'dropped' {
     const last = this.queue[this.queue.length - 1];
     if (last && sameMoveTarget(last.ev, ev)) {
       this.hooks.dropped?.(last.seq, 'merged into a later move');
@@ -225,8 +254,9 @@ export class IdleDriver {
     this.stats.idleCount++;
     this.idle = { n, now: nowTicks, next: nextTicks, wall: at };
     if (!this.anchor) this.anchor = { wall: at, ticks: nowTicks };
-    if (this.awaiting.length) {
-      this.hooks.processed?.(this.awaiting, at);
+    if (this.applied.length || this.awaiting.length) {
+      this.hooks.processed?.([...this.applied, ...this.awaiting], at);
+      this.applied = [];
       this.awaiting = [];
     }
     this.hooks.idle?.(n, nowTicks, nextTicks, this.lastResumeAt === null ? null : at - this.lastResumeAt, at);
@@ -380,7 +410,7 @@ export class IdleDriver {
       if (this.timer === null) this.arm();
       return;
     }
-    this.awaiting.push(...done);
+    this.applied.push(...done);
     this.hooks.injected?.(done);
     this.resume(0, 'input');
   }

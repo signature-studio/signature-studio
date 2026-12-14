@@ -89,6 +89,28 @@ describe('the input ring', () => {
     r.drain((x) => seen2.push(x.seq));
     expect(seen2).toEqual(Array.from({ length: 10 }, (_, i) => RING_CAPACITY + i));
   });
+  it('takes no record while an input sent by message is not handled: the page keeps its order (#2040)', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    for (let i = 0; i < RING_CAPACITY; i++) expect(w.push(i, i, mouse(IN.MOVE, i, i))).toBe(true);
+    expect(w.push(RING_CAPACITY, 0, mouse(IN.MOVE, 1, 2))).toBe(false);
+    w.noteMessage();
+    expect(r.drain(() => undefined)).toBe(RING_CAPACITY);
+    // the ring has room again, but input 1024 is not handled yet: 1025 must go by message, or the Worker would take it first
+    expect(w.push(RING_CAPACITY + 1, 0, mouse(IN.MOVE, 3, 4))).toBe(false);
+    w.noteMessage();
+    r.messageHandled();
+    expect(w.push(RING_CAPACITY + 2, 0, mouse(IN.MOVE, 5, 6))).toBe(false);
+    w.noteMessage();
+    r.messageHandled();
+    r.messageHandled();
+    expect(w.push(RING_CAPACITY + 3, 0, mouse(IN.MOVE, 7, 8))).toBe(true);
+    const seen: number[] = [];
+    r.drain((x) => seen.push(x.seq));
+    expect(seen).toEqual([RING_CAPACITY + 3]);
+    expect(w.fullCount).toBe(1);
+  });
   it("decision 0280 (L1c, alpha11): the scheduler point takes mouse, key and display only; a syscmd (the task bar's restore) is not taken and stays first in the ring, with what follows it, for the IdleDriver", () => {
     const sab = newRingBuffer(),
       w = new RingWriter(sab),

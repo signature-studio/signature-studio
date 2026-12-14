@@ -15,7 +15,8 @@ import {
 export const RING_CAPACITY = 1024;
 const HEAD = 0,
   TAIL = 1,
-  FULL = 3; // word 2 is not used
+  MSG_DONE = 2, // the inputs the page sent by message that the Worker has handled (RingWriter.push)
+  FULL = 3;
 const HEADER_WORDS = 16; // 64 bytes: the records start 8-byte aligned
 const REC_WORDS = 8; // seq, type, kind, a, b, c (word 5), tPage as a Float64 (words 6 and 7)
 export const RING_BYTES = (HEADER_WORDS + RING_CAPACITY * REC_WORDS) * 4;
@@ -44,13 +45,19 @@ export interface RingRecord {
 export class RingWriter {
   private readonly i32: Int32Array;
   private readonly f64: Float64Array;
+  /** the inputs the page sent by message because push refused them (noteMessage) */
+  private messagesSent = 0;
   constructor(sab: SharedArrayBuffer) {
     this.i32 = new Int32Array(sab);
     this.f64 = new Float64Array(sab);
   }
 
-  /** false: the ring is full (the caller sends the event another way) */
+  /**
+   * false: the ring does not take the event now (the caller sends it by message, then calls noteMessage). That is when the ring is full, and also while an input sent by message is not
+   * handled yet: a record written then would overtake that message in the Worker (#2040), so the page's order is kept by sending the events by message until the Worker has handled them all.
+   */
   push(seq: number, tPage: number, ev: RawInput): boolean {
+    if (Atomics.load(this.i32, MSG_DONE) !== this.messagesSent) return false;
     const head = Atomics.load(this.i32, HEAD),
       tail = Atomics.load(this.i32, TAIL);
     if (head - tail >= RING_CAPACITY) {
@@ -89,6 +96,11 @@ export class RingWriter {
     return true;
   }
 
+  /** an event push refused was sent by message: the ring takes no record until the Worker has handled it */
+  noteMessage(): void {
+    this.messagesSent++;
+  }
+
   /** wakes the Worker if it waits for a record (waitForWrite); the number of waiters woken */
   notify(): number {
     return Atomics.notify(this.i32, HEAD);
@@ -108,6 +120,11 @@ export class RingReader {
 
   get pending(): number {
     return Atomics.load(this.i32, HEAD) - Atomics.load(this.i32, TAIL);
+  }
+
+  /** an input the page sent by message has been handled: the page takes records into the ring again once all of them are (RingWriter.push) */
+  messageHandled(): void {
+    Atomics.add(this.i32, MSG_DONE, 1);
   }
 
   /** resolves 'ok' when a record is waiting or the page writes one (RingWriter.notify); 'not-equal' when the head moved before the wait began (the caller reads the ring again) */
