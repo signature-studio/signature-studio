@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-bass-boost.fruity_bass_boost_x64.dll	Plugins\Fruity\Effects\Fruity Bass Boost\Fruity Bass Boost_x64.dll	本体	ef45512abb4c4154eb9b2ce1e0744305954509e4460d12b4921e01a262f570b4	3752448	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
