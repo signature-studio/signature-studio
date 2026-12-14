@@ -82,17 +82,20 @@ export function clipRectCss(g, r) {
 
 /**
  * Visible windows overlapping the Piano roll grid that can occlude it:
- * any non-chrome top-level window (excluding the Piano roll, its descendants, and `riffLid`),
- * plus when `baseLids` is provided, any newly opened visible sibling child window (e.g. a Sytrus plugin editor opened by Riff machine).
+ * - Any non-chrome top-level window (when Piano roll is a child of MAIN, every visible top-level window stacks above it;
+ *   when Piano roll is itself top-level, only top-level windows appearing earlier in z-order `rows` stack above it);
+ * - Plus, when `baseLids` is provided, any newly opened visible sibling child window not in `baseLids`
+ *   (e.g. a Sytrus `TPluginForm` opened by Riff machine; `ss_win_child_lines` lists children in creation order, so pre-existing siblings are excluded).
  */
 export function coveringRows(rows, pr, grid, riffLid = null, baseLids = null) {
   const own = new Set([pr.lid, ...under(rows, pr.lid).map((w) => w.lid)]);
   const baseSet = baseLids ? (baseLids instanceof Set ? baseLids : new Set(baseLids)) : null;
-  return rows.filter((w) => {
+  const prIdx = pr.child ? -1 : rows.findIndex((w) => w.lid === pr.lid);
+  return rows.filter((w, idx) => {
     if (!w.vis || own.has(w.lid) || w.lid === riffLid) return false;
     if (w.cls === MAIN || w.cls === MENU_BAR || w.cls === POPUP) return false;
     if (!overlaps(w, grid)) return false;
-    if (!w.child) return true;
+    if (!w.child) return prIdx < 0 || idx < prIdx;
     return baseSet !== null && pr.child && w.parent === pr.parent && !baseSet.has(w.lid);
   });
 }
@@ -183,14 +186,15 @@ export async function sendKeySettled(guest, code, key, vk, settleMs = KEY_SETTLE
 }
 
 /**
- * Dismisses any open TQuickPopupMenuWindow before opening TOOLS:
- * runs r15's Escape-only dismissPopups first; if a popup stays visible under slow 4K frames or key focus drift,
- * retries with settle-gated Escapes (up to `settleMs` wait each) and only as a last resort clicks the safe neutral park corner outside all popups and the grid.
+ * Escape-only dismissal of open TQuickPopupMenuWindow popups before opening TOOLS (zero stray desktop clicks):
+ * runs r15's dismissPopups first; if a popup stays visible under slow 4K frames or key-ring contention,
+ * retries up to 3 rounds of settle-gated Escape (each polling up to `settleMs` for the popup to close).
  */
-export async function clearStuckPopups(guest, { forceEscape = false, park = null, settleMs = 1500, base = [], pollMs = 150 } = {}) {
+export async function clearStuckPopups(guest, { forceEscape = false, settleMs = 2000, base = [], pollMs = 150, extraEscapes = 3 } = {}) {
   const clear = await dismissPopups(guest, { forceEscape });
-  if (clear.cleared) return { cleared: true, method: 'dismissPopups', detail: '' };
+  if (clear.cleared) return { cleared: true, method: 'dismissPopups', detail: '', keyNotes: [] };
   const initialDetail = formatRiffFailureDetail(await table(guest), base);
+  const keyNotes = [];
   const waitCleared = async () => {
     const t0 = Date.now();
     for (;;) {
@@ -200,23 +204,17 @@ export async function clearStuckPopups(guest, { forceEscape = false, park = null
       await sleep(pollMs);
     }
   };
-  for (let i = 0; i < 2; i++) {
+  for (let i = 1; i <= extraEscapes; i++) {
     await guest.focusDesktop();
-    await sendKeySettled(guest, 'Escape', 'Escape', 27);
+    const k = await sendKeySettled(guest, 'Escape', 'Escape', 27);
+    if (!k.gated) keyNotes.push(`esc#${i}:ungated`);
+    else if (!k.downOk || !k.upOk) keyNotes.push(`esc#${i}:d=${k.downOk}/u=${k.upOk}`);
     const res = await waitCleared();
-    if (res.cleared) return { cleared: true, method: 'settled-escape', detail: initialDetail };
+    if (res.cleared) return { cleared: true, method: 'settled-escape', detail: initialDetail, keyNotes };
   }
-  if (park) {
-    const rows = await table(guest);
-    const popups = visiblePopupsOf(rows);
-    if (popups.length > 0 && !popups.some((p) => insideRect(rect(p), park))) {
-      await guest.click(park.x, park.y);
-      const res = await waitCleared();
-      if (res.cleared) return { cleared: true, method: 'park-click', detail: initialDetail };
-      return { cleared: false, method: 'park-click', detail: `${initialDetail}; after park-click: ${formatRiffFailureDetail(res.rows, base)}` };
-    }
-  }
-  return { cleared: false, method: 'settled-escape', detail: `${initialDetail}; after settled-escape: ${formatRiffFailureDetail(await table(guest), base)}` };
+  const finalDetail = formatRiffFailureDetail(await table(guest), base);
+  const noteSuffix = keyNotes.length ? `; keys=${keyNotes.join(',')}` : '';
+  return { cleared: false, method: 'settled-escape', detail: `${initialDetail}; after settled-escape: ${finalDetail}${noteSuffix}`, keyNotes };
 }
 
 /** Fast non-black check of a guest rectangle via DPR-scaled clipped PNG capture, falling back to deskDumpBase64(true) when capture is unavailable. */
@@ -337,7 +335,8 @@ export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, 
         prevKey = keyOf(liveRect);
         same.push(false);
       } else if (sample.black < BLANK_LIMIT) {
-        return { drawn: true, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `settled (${sample.via})` };
+        const idleNote = idleMark !== null && idleN === null ? ', idle-hook-unavailable' : '';
+        return { drawn: true, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `settled (${sample.via}${idleNote})` };
       } else if (Date.now() - t0 >= ms) {
         return { drawn: false, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `mostly black (black share ${sample.black.toFixed(2)})` };
       }
@@ -375,13 +374,13 @@ export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { set
   if (settleMs > 0) await sleep(settleMs);
   const afterRows = await table(guest);
   const afterPr = afterRows.find((w) => w.lid === ctx.prLid);
-  const afterTopCovering = afterPr && afterPr.vis ? coveringRows(afterRows, afterPr, ctx.area, riffLid, null) : covering;
+  const afterCovering = afterPr && afterPr.vis ? coveringRows(afterRows, afterPr, ctx.area, riffLid, baseLids) : covering;
   return {
     visible: Boolean(afterPr?.vis),
-    raised: Boolean(afterPr?.vis) && afterTopCovering.length === 0,
+    raised: Boolean(afterPr?.vis) && afterCovering.length === 0,
     clicked: true,
     covering: covering.map(labelOf),
-    afterCovering: afterTopCovering.map(labelOf),
+    afterCovering: afterCovering.map(labelOf),
   };
 }
 
@@ -428,13 +427,14 @@ async function riffOnce(guest, ctx, accept, before = null) {
   let riff = null;
   let enterIdleMark = null;
   for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS && riff === null; attempt++) {
-    const clear = await clearStuckPopups(guest, { forceEscape: attempt > 1, park: away, base });
+    const clear = await clearStuckPopups(guest, { forceEscape: attempt > 1, base });
     if (!clear.cleared) {
       diag.push(`attempt ${attempt}: popups not dismissed (${clear.detail})`);
       break;
     }
     if (clear.method !== 'dismissPopups') {
-      diag.push(`attempt ${attempt}: popup cleared via ${clear.method} (${clear.detail})`);
+      const kSuffix = clear.keyNotes.length ? `; keys=${clear.keyNotes.join(',')}` : '';
+      diag.push(`attempt ${attempt}: popup cleared via ${clear.method} (${clear.detail}${kSuffix})`);
     }
     // If retry Escape closed Piano roll (TEventEditForm), reopen it with F7 before opening TOOLS.
     const prNow = (await table(guest)).find((w) => w.lid === ctx.prLid);
@@ -458,17 +458,28 @@ async function riffOnce(guest, ctx, accept, before = null) {
       diag.push(`attempt ${attempt}: TOOLS drop-down dismissed before ArrowDown (${formatRiffFailureDetail(await table(guest), base)})`);
       continue;
     }
-    await waitRecordsDone(guest, openMark, 0, KEY_SETTLE_MS);
+    const openDrained = await waitRecordsDone(guest, openMark, 0, KEY_SETTLE_MS);
+    const keyAnomalies = [];
+    if (!openDrained) keyAnomalies.push('openMenu:timeout');
     await guest.focusDesktop();
     for (let i = 0; i < RIFF_DOWNS; i++) {
-      await sendKeySettled(guest, 'ArrowDown', 'ArrowDown', 40);
+      const kd = await sendKeySettled(guest, 'ArrowDown', 'ArrowDown', 40);
+      if (!kd.gated) keyAnomalies.push(`down#${i + 1}:ungated`);
+      else if (!kd.downOk || !kd.upOk) keyAnomalies.push(`down#${i + 1}:d=${kd.downOk}/u=${kd.upOk}`);
       await sleep(250);
     }
     enterIdleMark = await readIdleN(guest);
-    await sendKeySettled(guest, 'Enter', 'Enter', 13);
+    const ke = await sendKeySettled(guest, 'Enter', 'Enter', 13);
+    if (!ke.gated) keyAnomalies.push('enter:ungated');
+    else if (!ke.downOk || !ke.upOk) keyAnomalies.push(`enter:d=${ke.downOk}/u=${ke.upOk}`);
     const hit = await waitRiffWindow(guest, base, pop.lid, 15000, STUCK_POPUP_MS);
-    if (hit.row) riff = hit.row;
-    else diag.push(`attempt ${attempt}: ${hit.stuckPopup ? 'TOOLS drop-down kept keys' : 'no Riff machine window'} (${formatRiffFailureDetail(hit.t, base)})`);
+    if (hit.row) {
+      riff = hit.row;
+      if (keyAnomalies.length) diag.push(`attempt ${attempt}: key settle notes [${keyAnomalies.join(',')}]`);
+    } else {
+      const kSuffix = keyAnomalies.length ? `; keys=[${keyAnomalies.join(',')}]` : '';
+      diag.push(`attempt ${attempt}: ${hit.stuckPopup ? 'TOOLS drop-down kept keys' : 'no Riff machine window'} (${formatRiffFailureDetail(hit.t, base)}${kSuffix})`);
+    }
   }
   if (riff === null) return idle(diag.join('; '), pre.still);
   const drawn = await riffDrawn(guest, riff, { idleMark: enterIdleMark });

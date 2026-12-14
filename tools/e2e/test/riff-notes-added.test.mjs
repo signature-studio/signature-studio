@@ -119,6 +119,11 @@ test('riff-notes-added: coveringRows detects top-level occluders and newly opene
   assert.deepEqual(coveringRows(rows, pr, grid, 7, baseLids).map((w) => w.lid), [88, 9]);
   assert.deepEqual(coveringRows(rows, pr, grid, 7, null).map((w) => w.lid), [9]);
   assert.deepEqual(coveringRows([main, pr, existingRack], pr, grid, 7, baseLids), []);
+  // When Piano roll is itself top-level, only top-level windows earlier in z-order rows stack above it
+  const prTop = row(5, 'TEventEditForm', 100, 100, 974, 779, { text: 'Piano roll' });
+  const aboveTop = row(20, 'TPluginForm', 150, 150, 200, 200);
+  const belowTop = row(21, 'TMixerForm', 150, 150, 200, 200);
+  assert.deepEqual(coveringRows([aboveTop, prTop, belowTop], prTop, grid).map((w) => w.lid), [20]);
 });
 
 test('riff-notes-added: safeCaptionPoint picks an uncovered point on the caption bar and returns null when fully occluded', () => {
@@ -249,34 +254,72 @@ test('riff-notes-added: frontPianoRoll is a no-op when uncovered, clicks safe ca
   assert.equal(r3.clicked, false);
   assert.equal(r3.raised, false);
   assert.equal(clicks3.length, 0);
+
+  // 4. Newly opened child sibling (e.g. Sytrus TPluginForm) stays over grid after caption click -> raised=false and afterCovering preserves it
+  const clicks4 = [];
+  const childSytrus = { ...row(88, 'TPluginForm', 500, 80, 200, 400, { text: 'Sytrus' }), child: true, parent: 1 };
+  const g4 = {
+    async click(x, y) { clicks4.push({ x, y }); },
+    async ev() { return [tableLine(main), tableLine(pr), tableLine(cap), tableLine(childSytrus)].join('\n'); },
+  };
+  const r4 = await frontPianoRoll(g4, ctx, 70, new Set([1, 5, 6]), { settleMs: 0 });
+  assert.equal(r4.clicked, true);
+  assert.equal(r4.raised, false);
+  assert.deepEqual(r4.afterCovering, ['TPluginForm("Sytrus")']);
+  assert.deepEqual(clicks4, [{ x: 450, y: 120 }]);
 });
 
-test('riff-notes-added: clearStuckPopups prefers Escape and only clicks safe neutral park when Escape cannot clear a stuck popup', async () => {
+test('riff-notes-added: clearStuckPopups is strictly Escape-only (zero stray clicks) and recovers via settle-gated Escape or reports full failure diagnostics', async () => {
   const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
   const popup = row(234, 'TQuickPopupMenuWindow', 226, 36, 437, 464);
+  const cornerPanel = { ...row(55, 'TQuickEditToolbarPanel', 3800, 2100, 40, 60), child: true, parent: 1 };
 
-  // 1. Stuck after r15 dismissPopups (3 Escapes), then cleared by safe neutral park click (outside popup)
+  // 1. Stuck after r15 dismissPopups (3 short Escapes), then cleared on 1st settle-gated Escape with zero mouse clicks
   let popupOpen = true;
-  const events = [];
-  const guest = {
-    async focusDesktop() { events.push('focus'); },
-    async escape() { events.push('escape'); },
-    async key(code) { events.push(`key:${code}`); },
-    async click(x, y) { events.push(`click:${x},${y}`); popupOpen = false; },
+  let seq = 1;
+  const events1 = [];
+  const g1 = {
+    async focusDesktop() { events1.push('focus'); },
+    async escape() { events1.push('escape'); },
+    async send(method, params) {
+      events1.push(`send:${params.type}:${params.code}`);
+      seq++;
+      if (params.type === 'keyUp' && params.code === 'Escape') popupOpen = false;
+    },
+    async click() { events1.push('CLICK'); throw new Error('must never click desktop to dismiss popup'); },
     async ev(expr) {
-      if (expr.includes('deskDumpBase64(false)')) return popupOpen ? `${tableLine(main)}\n${tableLine(popup)}` : tableLine(main);
+      if (expr.includes('deskDumpBase64(false)')) return popupOpen ? `${tableLine(main)}\n${tableLine(cornerPanel)}\n${tableLine(popup)}` : `${tableLine(main)}\n${tableLine(cornerPanel)}`;
+      if (expr.includes('latency?.records')) return expr.includes('new Promise') ? true : seq;
       return null;
     },
   };
-  const res = await clearStuckPopups(guest, { forceEscape: true, park: { x: 3838, y: 2158 }, settleMs: 10, pollMs: 5, base: [1] });
-  assert.equal(res.cleared, true);
-  assert.equal(res.method, 'park-click');
-  assert.ok(events.includes('escape'), 'runs Escape dismissal first');
-  assert.ok(events.includes('click:3838,2158'), 'falls back to safe neutral park click only when Escape fails');
-  assert.match(res.detail, /lid=234@\(226,36\) 437x464 vis=true/);
+  const res1 = await clearStuckPopups(g1, { forceEscape: true, settleMs: 20, pollMs: 5, base: [1, 55], extraEscapes: 2 });
+  assert.equal(res1.cleared, true);
+  assert.equal(res1.method, 'settled-escape');
+  assert.ok(events1.includes('send:rawKeyDown:Escape'));
+  assert.ok(!events1.includes('CLICK'));
+  assert.match(res1.detail, /lid=234@\(226,36\) 437x464 vis=true/);
+
+  // 2. Permanently stuck popup with a non-popup panel at the corner -> returns cleared=false with zero clicks
+  let clicks2 = 0;
+  const g2 = {
+    async focusDesktop() {},
+    async escape() {},
+    async key() {},
+    async click() { clicks2++; },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return `${tableLine(main)}\n${tableLine(cornerPanel)}\n${tableLine(popup)}`;
+      return null;
+    },
+  };
+  const res2 = await clearStuckPopups(g2, { forceEscape: true, settleMs: 10, pollMs: 5, base: [1, 55], extraEscapes: 2 });
+  assert.equal(res2.cleared, false);
+  assert.equal(clicks2, 0);
+  assert.match(res2.detail, /after settled-escape:/);
+  assert.match(res2.detail, /keys=esc#1:ungated,esc#2:ungated/);
 });
 
-test('riff-notes-added: sendKeySettled gates rawKeyDown and keyUp sequentially when latency records are available', async () => {
+test('riff-notes-added: sendKeySettled gates rawKeyDown and keyUp sequentially and surfaces settle timeouts', async () => {
   const trace = [];
   let seq = 10;
   const guest = {
@@ -287,7 +330,7 @@ test('riff-notes-added: sendKeySettled gates rawKeyDown and keyUp sequentially w
     },
     async ev(expr) {
       if (expr.includes('latency?.records')) {
-        if (expr.includes('new Promise')) { trace.push(`wait:${seq}`); return true; }
+        if (expr.includes('new Promise')) { trace.push(`wait:${seq}`); return seq !== 12; }
         return seq;
       }
       return null;
@@ -295,7 +338,7 @@ test('riff-notes-added: sendKeySettled gates rawKeyDown and keyUp sequentially w
     async key() { throw new Error('should use gated send when latency records exist'); },
   };
   const out = await sendKeySettled(guest, 'ArrowDown', 'ArrowDown', 40, 200);
-  assert.deepEqual(out, { gated: true, downOk: true, upOk: true });
+  assert.deepEqual(out, { gated: true, downOk: true, upOk: false });
   assert.deepEqual(trace, ['rawKeyDown:ArrowDown:seq11', 'wait:11', 'keyUp:ArrowDown:seq12', 'wait:12']);
 });
 
