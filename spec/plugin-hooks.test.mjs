@@ -9,7 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/plugin-hooks/detect.mjs');
 const TABLE = path.join(ROOT, 'inputs/plugin-hooks.tsv');
 const HEADER = ['パス', 'hook 1 RVA', 'hook 2 RVA', 'hook 3 RVA', 'hook 1 先頭 5 バイト', 'hook 2 先頭 5 バイト', 'hook 3 先頭 5 バイト', '検出の根拠', '確信', '備考'];
-const ROWS = 132;
+const ROWS = 133;
 let failed = 0;
 const ok = (name, got, want) => {
   if (JSON.stringify(got) === JSON.stringify(want)) console.log(`ok   ${name}`);
@@ -100,6 +100,61 @@ ok('lea r9 の無い lea r8 は数えない', new Asm().lea8(T1).nop(20).call(C)
 ok('ImageBase が違っても RVA は同じ(0x400000)', new Asm().triple(T1, R1, C).nop(40).triple(T2, R2, C).nop(40).triple(T3, R3, C).candidates(0x400000), [[C, [T1, T2, T3]]]);
 ok('ImageBase が違っても RVA は同じ(0x10000000)', new Asm().triple(T1, R1, C).nop(40).triple(T2, R2, C).nop(40).triple(T3, R3, C).candidates(0x10000000), [[C, [T1, T2, T3]]]);
 
+// SG と同じ検出規則を小さな PE で再現する。RVA は実 DLL とは無関係。
+const hooks = [0x1080, 0x1090, 0x10a0];
+const prologues = ['55 56 53 c6 44', '53 48 83 ec 20', '55 48 83 ec 50'];
+function sgFixture({ pdata = true, prologue = true, vp = true } = {}) {
+  const raw = 0x200;
+  const pe = Buffer.alloc(0x600);
+  const at = (rva) => raw + rva - SEC_VA;
+  const nt = 0x80, opt = nt + 24, optSize = 0xf0, sec = opt + optSize;
+  pe.write('MZ');
+  pe.writeUInt32LE(nt, 0x3c);
+  pe.writeUInt32LE(0x4550, nt);
+  pe.writeUInt16LE(1, nt + 6);
+  pe.writeUInt16LE(optSize, nt + 20);
+  pe.writeUInt16LE(0x20b, opt);
+  pe.writeBigUInt64LE(0x180000000n, opt + 24);
+  pe.writeUInt32LE(raw, opt + 60);
+  pe.writeUInt32LE(SEC_VA, sec + 12);
+  pe.writeUInt32LE(pe.length - raw, sec + 16);
+  pe.writeUInt32LE(raw, sec + 20);
+  pe.writeUInt32LE(SEC.chars, sec + 36);
+
+  const ctor = 0x10b0, helper = 0x10c0, stub = 0x10d0;
+  const imports = 0x1200, name = 0x1240, iat = 0x1260, hint = 0x1280;
+  const code = new Asm().triple(hooks[2], 0x10e0, ctor).triple(hooks[0], 0x10e0, ctor).triple(hooks[1], 0x10e0, ctor);
+  Buffer.from(code.b).copy(pe, raw);
+  hooks.forEach((rva, i) => pe.write(prologues[i].replaceAll(' ', ''), at(rva), 'hex'));
+  if (!prologue) pe[at(hooks[0])] = 0x90;
+  pe[at(ctor)] = pe[at(helper)] = 0xe8;
+  pe.writeInt32LE(helper - (ctor + 5), at(ctor) + 1);
+  pe.writeInt32LE(stub - (helper + 5), at(helper) + 1);
+  pe.write('ff25', at(stub), 'hex');
+  pe.writeInt32LE(iat - (stub + 6), at(stub) + 2);
+
+  const bodies = [...(pdata ? hooks : hooks.slice(1)), ctor, helper];
+  pe.writeUInt32LE(0x1100, opt + 112 + 3 * 8);
+  pe.writeUInt32LE(bodies.length * 12, opt + 116 + 3 * 8);
+  bodies.forEach((rva, i) => {
+    pe.writeUInt32LE(rva, at(0x1100) + i * 12);
+    pe.writeUInt32LE(rva + 8, at(0x1100) + i * 12 + 4);
+  });
+  pe.writeUInt32LE(imports, opt + 112 + 8);
+  pe.writeUInt32LE(name, at(imports) + 12);
+  pe.writeUInt32LE(iat, at(imports) + 16);
+  pe.write('kernel32.dll', at(name));
+  pe.writeBigUInt64LE(BigInt(hint), at(iat));
+  pe.write(vp ? 'VirtualProtect' : 'VirtualAlloc', at(hint) + 2);
+  return m.detect(m.image(pe));
+}
+const sg = sgFixture();
+ok('SG: 3 組が (i)(ii)(iii) を満たす', [sg.conf, sg.hooks, sg.bytes, sg.basis.includes('2 段階')], ['高', hooks, prologues, true]);
+for (const [option, rule] of [['pdata', 'i'], ['prologue', 'ii'], ['vp', 'iii']]) {
+  const result = sgFixture({ [option]: false });
+  ok(`SG: (${rule}) を満たさない候補は確信が高にならない`, [result.conf, result.note.includes(`(${rule})`)], ['中', true]);
+}
+
 // (表) inputs/plugin-hooks.tsv: the header, the rows (one per DLL), the columns, and the confidence values
 const text = fs.existsSync(TABLE) ? fs.readFileSync(TABLE, 'utf8') : '';
 const lines = text.split('\n');
@@ -111,6 +166,9 @@ ok('表の列数', body.every((r) => r.length === HEADER.length), true);
 ok('確信は 高・中・低 のどれか', body.every((r) => ['高', '中', '低'].includes(r[8])), true);
 ok('確信が 高・中 の行は hook 点の 3 つを持つ', body.filter((r) => r[8] !== '低').every((r) => r.slice(1, 4).every((v) => /^0x[0-9a-f]+$/.test(v)) && r.slice(4, 7).every((v) => /^[0-9a-f]{2}( [0-9a-f]{2}){4}$/.test(v))), true);
 ok('確信が 低 の行は hook 点を空にする', body.filter((r) => r[8] === '低').every((r) => r.slice(1, 7).every((v) => v === '')), true);
+const sgRow = body.find((r) => r[0] === 'Shared\\SG_x64.dll');
+const sgPlugin = fs.readFileSync(path.join(ROOT, 'lift/plugins/sg/plugin.tsv'), 'utf8').split('\n').find((line) => line.startsWith('sg_x64.dll\t'))?.split('\t');
+ok('SG: 検出表の確信が高で、同じ 3 点を plugin.tsv に登録する', [sgRow?.[8], sgPlugin?.[5]], ['高', `rva:${sgRow?.slice(1, 4).join(',')}`]);
 
 if (failed) console.log(`plugin-hooks test: ${failed} 件が失敗`);
 else console.log('plugin-hooks test: 全部通った');
