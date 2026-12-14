@@ -37,6 +37,7 @@ export const PM_SPLIT_MARKER_PREFIX = '<!-- harness-v2:pm-split';
 export const PM_SPLIT_CHILD_MARKER_PREFIX = '<!-- harness-v2:pm-split-from';
 export const PM_SPLIT_ABORTED_MARKER_PREFIX = '<!-- harness-v2:pm-split-aborted';
 export const PM_SPLIT_ABORTED_RE = /<!-- harness-v2:pm-split-aborted\s+target=#(\d+)\s*-->/;
+export const PM_CREATE_ABORTED_MARKER = '<!-- harness-v2:pm-create-aborted -->';
 export const CLIENT_ERROR_TRIAGE_MARKER = '<!-- harness-v2:client-error-triage -->';
 export const CLIENT_ERROR_VERDICT_MARKER_PREFIX = '<!-- harness-v2:client-error:verdict=';
 export const CLIENT_ERROR_LINKED_MARKER_PREFIX = '<!-- harness-v2:client-error:linked';
@@ -2138,6 +2139,16 @@ export function extractAbortedSplitTarget(entry) {
   return Number.isInteger(num) && num > 0 ? num : null;
 }
 
+const PM_CREATE_ABORTED_LINE_RE = /^\s*<!-- harness-v2:pm-create-aborted -->\s*$/m;
+
+export function isAbortedCreateIssue(entry) {
+  return (
+    entry?.stateReason === 'NOT_PLANNED' &&
+    entry?.trustedAuthor === true &&
+    PM_CREATE_ABORTED_LINE_RE.test(String(entry?.body ?? ''))
+  );
+}
+
 export function appendSplitMarkerToBody(body = '', splitMarker = '') {
   const base = String(body ?? '').trimEnd();
   const marker = String(splitMarker ?? '').trim();
@@ -3588,7 +3599,7 @@ export function validatePmPlan(
       ),
     ].sort((a, b) => a - b);
     const splitClosedDedupEntries = closedDedupEntries.filter(
-      (c) => extractAbortedSplitTarget(c) !== spec.targetIssue,
+      (c) => extractAbortedSplitTarget(c) !== spec.targetIssue && !isAbortedCreateIssue(c),
     );
     const splitExistingEntries = [
       ...openNonPrIssues
@@ -3720,7 +3731,7 @@ export function validatePmPlan(
       .filter((i) => !isUntrustedClientErrorIssue(i))
       .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
     ...openPrEntries,
-    ...closedDedupEntries,
+    ...closedDedupEntries.filter((c) => !isAbortedCreateIssue(c)),
   ];
   const validatedIssues = [];
   const rejected = [];
@@ -3948,11 +3959,13 @@ function formatSnapshotSummaries(snapshot = {}, { excludeOpenNumbers = null } = 
         const tag =
           abortedTarget != null
             ? ` [ABORTED_SPLIT_RETRYABLE target=#${abortedTarget}]`
-            : isSupersededSplitMonolith(entry)
-              ? ' [NOT_PLANNED/SUPERSEDED]'
-              : reason === 'COMPLETED' || reason === 'NOT_PLANNED'
-                ? ` [${reason}]`
-                : '';
+            : isAbortedCreateIssue(entry)
+              ? ' [ABORTED_CREATE_RETRYABLE]'
+              : isSupersededSplitMonolith(entry)
+                ? ' [NOT_PLANNED/SUPERSEDED]'
+                : reason === 'COMPLETED' || reason === 'NOT_PLANNED'
+                  ? ` [${reason}]`
+                  : '';
         if (isUntrustedClientErrorIssue(i)) {
           return `- #${i.number}${tag}: [untrusted client-error report]`;
         }
@@ -4261,7 +4274,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     'Execute repairs and filings in this strict priority order using `"action": "apply"` (or `"action": "noop"` when nothing needs repair or filing):',
     '1. **PRIORITY 1 — `unblocks` (Anti-Deadlock Repair)**: Audit EVERY `[STALE_BLOCKED]` or `[BLOCKED by ...]` trusted-author open `Task` issue in `## Backlog Health Audit (Action Required)` and `## Current Open Issues` against real `HEAD` source code. Proactively remove spurious or non-prerequisite `blocked_by` edges (such as legacy hot-file auto-blocks caused by Non-Goals mentions or unrelated monoliths blocking independent fixes). NEVER attempt to remove harness-created `pm-decomposed` prerequisite links (`<!-- harness-v2:pm-decomposed prereq=#P -->`). Removing the last open blocker automatically promotes `Backlog` -> `Ready`.',
     '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, `blockedTruncated=true`, `blockingTruncated=true`, or live Status outside `Backlog`/`Ready`/unassigned EXCEPT genuinely stalled `NO_PR` non-split-child `In progress` monoliths with `>= 3` substantive failed attempts — snapshot `recent_failed_window` reflects the GraphQL `comments(last: 50)` window with `+` when older comments predate the window without an in-window reset, while `pm-apply` verifies the exact full comment history strictly on proposed split targets — and protecting split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
-    '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, or `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
+    '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations), or `[ABORTED_CREATE_RETRYABLE]` (half-created Tasks compensated on setup failure are retryable) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
     '4. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-5 external VST3 plugins, C-4 built-in plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. Return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}` when no backlog anomalies remain and all ready/unblocked roadmap tracks are already covered or verified done.',
     '5. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
     '6. Every Task body (both `issues` and `splits[*].replacements`) MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml`, because `restore-engine-worker` already restores all 4 `ss-*` binaries and avoiding redundant rebuilds saves build minutes while keeping the `ss-wasmgen` SHA-256 content signature stable for `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); split replacements MUST include at least one existing repo path; hallucinated paths are deterministically rejected. NEVER file a Task instructing a worker to modify worker-forbidden harness/CI paths (`guard/`, `spec/guard.test.sh`, `spec/workflow.test.sh`, `spec/harness-v2.test.mjs`, `tools/harness-v2/`, `tools/place-plugin-dlls.mjs`, `.github/workflows/`, `.github/actions/`) — `guard/judge.sh` and `agent-v2.yml` hard-reject worker PRs touching those paths (read-only background references and running `bash guard/scan.sh` or `node tools/place-plugin-dlls.mjs` in `accept` remain permitted; return `noop` for harness-only work).',
@@ -5187,6 +5200,81 @@ function compensateCreatedReplacements(
       } catch {
         // Best-effort Project #3 Done sync
       }
+    }
+  }
+  return { compensated, uncompensated };
+}
+
+function buildCreateCompensationError(issueNum, err, { compensated = [], uncompensated = [] } = {}) {
+  const origMsg = err?.message ? String(err.message) : String(err ?? 'unknown error');
+  const num = Number(issueNum);
+  const label = Number.isInteger(num) && num > 0 ? `#${num}` : String(issueNum ?? 'unknown');
+  const compStr = compensated.map((n) => `#${n}`).join(', ');
+  const uncompStr = uncompensated
+    .map((u) => `${Number.isInteger(u.number) ? `#${u.number}` : String(u.number)}(${u.error})`)
+    .join(', ');
+  return new Error(
+    `top-level issue ${label} setup failed: ${origMsg} (compensated=[${compStr}], uncompensated=[${uncompStr}])`,
+    { cause: err },
+  );
+}
+
+function compensateCreatedIssue(
+  repo,
+  entry,
+  reason,
+  { postIssueComment, closeIssue, setProjectField, projectMeta, onCompensateRetry },
+) {
+  const compensated = [];
+  const uncompensated = [];
+  const issueNum = Number(entry?.number);
+  if (!Number.isInteger(issueNum) || issueNum <= 0) {
+    uncompensated.push({ number: entry?.number ?? null, error: 'invalid issue number' });
+    return { compensated, uncompensated };
+  }
+  const closedBody = appendSplitMarkerToBody(entry?.body ?? '', PM_CREATE_ABORTED_MARKER);
+  let closed = false;
+  let lastErrMsg = 'unknown closeIssue error';
+  for (let attempt = 1; attempt <= COMPENSATE_CLOSE_MAX_ATTEMPTS; attempt++) {
+    try {
+      closeIssue(repo, issueNum, {
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: closedBody,
+      });
+      closed = true;
+      break;
+    } catch (closeErr) {
+      lastErrMsg = closeErr?.message ? String(closeErr.message) : String(closeErr ?? 'unknown closeIssue error');
+      if (attempt < COMPENSATE_CLOSE_MAX_ATTEMPTS && typeof onCompensateRetry === 'function') {
+        try {
+          onCompensateRetry({ repo, issueNum, attempt, error: closeErr });
+        } catch {
+          // Best-effort retry hook
+        }
+      }
+    }
+  }
+  if (!closed) {
+    uncompensated.push({ number: issueNum, error: lastErrMsg });
+    return { compensated, uncompensated };
+  }
+  compensated.push(issueNum);
+  try {
+    postIssueComment(
+      repo,
+      issueNum,
+      `${PM_CREATE_ABORTED_MARKER}\nTop-level Task setup aborted (${reason}); closing half-created issue #${issueNum}.`,
+    );
+  } catch {
+    // Best-effort abort audit comment
+  }
+  const doneOpt = projectMeta?.statusOpts?.get('Done');
+  if (doneOpt && entry?.itemId && projectMeta?.proj?.id && projectMeta?.statusField?.id) {
+    try {
+      setProjectField(projectMeta.proj.id, entry.itemId, projectMeta.statusField.id, doneOpt);
+    } catch {
+      // Best-effort Project #3 Done sync
     }
   }
   return { compensated, uncompensated };
@@ -6154,9 +6242,10 @@ export function applyPlan(repo, plan, deps = {}) {
       const effectiveOpenMinusTarget = preflightOpenIssues.filter(
         (i) => !i?.pull_request && !isUntrustedClientErrorIssue(i) && Number(i.number) !== targetNumSplit,
       );
-      const splitClosedWindow = preflightClosedWindow.filter(
-        (c) => extractAbortedSplitTarget(toIssueEntry(c)) !== targetNumSplit,
-      );
+      const splitClosedWindow = preflightClosedWindow.filter((c) => {
+        const entry = toIssueEntry(c);
+        return extractAbortedSplitTarget(entry) !== targetNumSplit && !isAbortedCreateIssue(entry);
+      });
       const livePool = [
         ...mergeByNumber(effectiveOpenMinusTarget, splitClosedWindow),
         ...preflightPrEntries,
@@ -6726,7 +6815,8 @@ export function applyPlan(repo, plan, deps = {}) {
     }
     const liveClosedWindow = liveClosedIssues
       .filter((i) => !i?.pull_request && !isUntrustedClientErrorIssue(i))
-      .slice(0, CLOSED_DEDUP_WINDOW);
+      .slice(0, CLOSED_DEDUP_WINDOW)
+      .filter((i) => !isAbortedCreateIssue(toIssueEntry(i)));
     const livePool = [
       ...mergeByNumber(effectiveOpen, liveClosedWindow),
       ...liveOpenPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
@@ -6771,57 +6861,76 @@ export function applyPlan(repo, plan, deps = {}) {
       body: item.body,
       type: item.type ?? 'Task',
     });
-    const openBlockers =
-      isDecompose && isReplenish
-        ? []
-        : attachLiveOpenBlockers(
-            requestedBlockers,
-            fetchOneBlocker,
-            (blockerId) => attachBlocker(repo, issue.number, blockerId),
-          );
-    if (isDecompose && !isReplenish && liveDecomposeTarget) {
-      const targetInProgress = liveTargetStatus === 'In progress';
-      postIssueComment(
-        repo,
-        liveDecomposeTarget.number,
-        targetInProgress
-          ? `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed and linked as blocked_by while keeping current In progress attempt running.`
-          : `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed; moved to Backlog until #${issue.number} closes.`,
-      );
-      try {
-        attachBlocker(repo, liveDecomposeTarget.number, issue.id);
-        if (!targetInProgress && fetchProjectItemStatus(proj.id, liveDecomposeTarget.node_id) !== 'In progress') {
-          const targetItemId = addProjectItem(proj.id, liveDecomposeTarget.node_id);
-          setProjectField(proj.id, targetItemId, statusField.id, statusOpts.get('Backlog'));
-        }
-      } catch (err) {
+    let itemId = null;
+    let openBlockers;
+    let targetStatus;
+    try {
+      openBlockers =
+        isDecompose && isReplenish
+          ? []
+          : attachLiveOpenBlockers(
+              requestedBlockers,
+              fetchOneBlocker,
+              (blockerId) => attachBlocker(repo, issue.number, blockerId),
+            );
+      if (isDecompose && !isReplenish && liveDecomposeTarget) {
+        const targetInProgress = liveTargetStatus === 'In progress';
+        postIssueComment(
+          repo,
+          liveDecomposeTarget.number,
+          targetInProgress
+            ? `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed and linked as blocked_by while keeping current In progress attempt running.`
+            : `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed; moved to Backlog until #${issue.number} closes.`,
+        );
         try {
-          postIssueComment(
-            repo,
-            liveDecomposeTarget.number,
-            `Warning: prerequisite Task #${issue.number} was created, but linking blocked_by or moving #${liveDecomposeTarget.number} to Backlog failed (${err?.message ?? err}); manual link/status check required.`,
-          );
-        } catch {
-          // Best-effort operator visibility note; preserve original error
+          attachBlocker(repo, liveDecomposeTarget.number, issue.id);
+          if (!targetInProgress && fetchProjectItemStatus(proj.id, liveDecomposeTarget.node_id) !== 'In progress') {
+            const targetItemId = addProjectItem(proj.id, liveDecomposeTarget.node_id);
+            setProjectField(proj.id, targetItemId, statusField.id, statusOpts.get('Backlog'));
+          }
+        } catch (err) {
+          try {
+            postIssueComment(
+              repo,
+              liveDecomposeTarget.number,
+              `Warning: prerequisite Task #${issue.number} was created, but linking blocked_by or moving #${liveDecomposeTarget.number} to Backlog failed (${err?.message ?? err}); attempting compensation close of #${issue.number} as not_planned; manual link/status check required.`,
+            );
+          } catch {
+            // Best-effort operator visibility note; preserve original error
+          }
+          throw err;
         }
-        throw err;
+        decomposed = { target: liveDecomposeTarget.number, prereq: issue.number };
+      } else if (isDecompose && isReplenish && liveDecomposeTarget) {
+        postIssueComment(
+          repo,
+          liveDecomposeTarget.number,
+          `${PM_REPLENISHED_MARKER_PREFIX} issue=#${issue.number} --> Filed independent unblocked Task #${issue.number} while queue was starved (0 runnable tasks).`,
+        );
+        replenished = { triggerIssue: liveDecomposeTarget.number, created: issue.number };
       }
-      decomposed = { target: liveDecomposeTarget.number, prereq: issue.number };
-    } else if (isDecompose && isReplenish && liveDecomposeTarget) {
-      postIssueComment(
+      itemId = addProjectItem(proj.id, issue.node_id);
+      setProjectField(proj.id, itemId, sizeField.id, sizeOpts.get(item.size));
+      targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
+      setProjectField(proj.id, itemId, statusField.id, statusOpts.get(targetStatus));
+      if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchOneBlocker)) {
+        targetStatus = 'Ready';
+        setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
+      }
+    } catch (err) {
+      const reason = err?.message ? String(err.message) : String(err ?? 'issue setup error');
+      const compensation = compensateCreatedIssue(
         repo,
-        liveDecomposeTarget.number,
-        `${PM_REPLENISHED_MARKER_PREFIX} issue=#${issue.number} --> Filed independent unblocked Task #${issue.number} while queue was starved (0 runnable tasks).`,
+        {
+          number: issue?.number,
+          node_id: issue?.node_id,
+          body: issue?.body ?? item.body ?? '',
+          itemId,
+        },
+        reason,
+        { postIssueComment, closeIssue, setProjectField, projectMeta, onCompensateRetry },
       );
-      replenished = { triggerIssue: liveDecomposeTarget.number, created: issue.number };
-    }
-    const itemId = addProjectItem(proj.id, issue.node_id);
-    setProjectField(proj.id, itemId, sizeField.id, sizeOpts.get(item.size));
-    let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
-    setProjectField(proj.id, itemId, statusField.id, statusOpts.get(targetStatus));
-    if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchOneBlocker)) {
-      targetStatus = 'Ready';
-      setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
+      throw buildCreateCompensationError(issue?.number, err, compensation);
     }
     const entry = {
       number: issue.number,
