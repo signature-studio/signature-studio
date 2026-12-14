@@ -10,19 +10,19 @@
 //         コンストラクタが呼ぶ関数の中で呼ぶ(2 段階)。Balance: コンストラクタ 0x5c2d70 → 0x5c2ef0 → thunk 0x41d5b0。
 //         同じ規則で 3 組を持つ呼び出し先が複数あるときは、(i)(ii)(iii) を全部満たす物を採る(残りは対象が .pdata の先頭でなく、データのアドレスを指す)。
 // 確信: 高 = 候補が 1 件あり、(i)(ii)(iii) を満たす。中 = 候補はあるが (i)(ii)(iii) のどれかが外れる、または満たす候補が複数。低 = 3 組の呼び出し先が無い(RVA と先頭 5 バイトは空)。
-// 読む物: ツリーの中の DLL(lift/out-app/host-extra/plugins。MANIFEST.tsv の大きさと SHA-256 で照合する)と inputs/plugin-classes.tsv(本体 で hook の要否 が 要 か 既存 の行)。
-// 出力: inputs/plugin-hooks.tsv(TAB 区切り。見出しは HEADER、行は plugin-classes.tsv の順)。--check は、表の形と行(a)、コメントの 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
+// 対象: inputs/plugin-classes.tsv の本体(hook の要否が 要 または 既存)と補助の Shared\SG_x64.dll。DLL は lift/out-app/host-extra/plugins の MANIFEST.tsv の大きさと SHA-256 で照合する。
+// 出力: inputs/plugin-hooks.tsv(TAB 区切り。plugin-classes.tsv の順、続いて SG)。--check は、表の形と行(a)、コメントの 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { peLayout } from '../plugin-classes/pe.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLASSES = path.join(REPO, 'inputs/plugin-classes.tsv');
 const TABLE = path.join(REPO, 'inputs/plugin-hooks.tsv');
 const TREE = path.join(REPO, 'lift/out-app/host-extra/plugins');
 const ANNOTATION = path.join(REPO, 'lift/harness/hooks/sigengine-delphi-effect-hook-points.txt');
+const SG = 'Shared\\SG_x64.dll';
 const HEADER = ['パス', 'hook 1 RVA', 'hook 2 RVA', 'hook 3 RVA', 'hook 1 先頭 5 バイト', 'hook 2 先頭 5 バイト', 'hook 3 先頭 5 バイト', '検出の根拠', '確信', '備考'];
 const REFERENCE = ['Fruity Balance', 'Fruity Filter', 'Fruity Delay 2'];
 // The other Delphi plugins of the annotation (other three points): reported, not checked.
@@ -50,12 +50,14 @@ const firstAt = (d, pat, from, to) => {
   return -1;
 };
 
-// The PE image that the scan reads: the bytes, the ImageBase of its header, the sections, the data directories, and the RVA-to-offset map of pe.mjs.
+// The PE image that the scan reads: bytes, ImageBase, sections, directories, and the RVA-to-file-offset map.
 export function image(d) {
-  const L = peLayout(d);
-  if (!L) throw new Error('PE ではない');
+  if (d.length < 0x40 || d.readUInt16LE(0) !== 0x5a4d) throw new Error('PE ではない');
   const nt = d.readUInt32LE(0x3c), opt = nt + 24;
-  const is64 = d.readUInt16LE(opt) === 0x20b;
+  if (opt + 2 > d.length || d.readUInt32LE(nt) !== 0x4550) throw new Error('PE ではない');
+  const magic = d.readUInt16LE(opt);
+  if (magic !== 0x10b && magic !== 0x20b) throw new Error('PE ではない');
+  const is64 = magic === 0x20b;
   const imageBase = is64 ? Number(d.readBigUInt64LE(opt + 24)) : d.readUInt32LE(opt + 28);
   const nSec = d.readUInt16LE(nt + 6), optSize = d.readUInt16LE(nt + 20);
   const sections = [];
@@ -65,7 +67,14 @@ export function image(d) {
   }
   const dirs = opt + (is64 ? 112 : 96);
   const dir = (k) => ({ rva: d.readUInt32LE(dirs + 8 * k), size: d.readUInt32LE(dirs + 8 * k + 4) });
-  return { d, off: L.off, imageBase, sections, dir };
+  const hdrSize = d.readUInt32LE(opt + 60);
+  const off = (rva) => {
+    if (rva < 0) return -1;
+    if (rva < hdrSize) return rva;
+    const s = sections.find(({ va, raw }) => rva >= va && rva - va < raw);
+    return s ? s.ptr + rva - s.va : -1;
+  };
+  return { d, off, imageBase, sections, dir };
 }
 
 export function codeSections(img) {
@@ -224,13 +233,14 @@ function annotation(text) {
   return out;
 }
 
-// The rows of the 本体 DLLs that need a hook point check (要 or 既存), in the order of inputs/plugin-classes.tsv.
+// Keep Shared helpers out of the Plugins\Fruity inventory. Only SG is opted in here.
 function targets() {
   const [head, ...rows] = fs.readFileSync(CLASSES, 'utf8').split('\n').filter(Boolean).map((l) => l.split('\t'));
   const col = (name) => head.indexOf(name);
   const [guestCol, roleCol, hookCol] = ['パス', '本体か補助か', 'hook の要否'].map(col);
   if ([guestCol, roleCol, hookCol].some((c) => c < 0)) throw new Error('plugin-classes.tsv: 見出しが違う');
-  return rows.filter((r) => r[roleCol] === '本体' && (r[hookCol] === '要' || r[hookCol] === '既存')).map((r) => ({ guest: r[guestCol], cls: r[hookCol] }));
+  const main = rows.filter((r) => r[roleCol] === '本体' && (r[hookCol] === '要' || r[hookCol] === '既存')).map((r) => ({ guest: r[guestCol], cls: r[hookCol] }));
+  return [...main, { guest: SG, cls: '要' }];
 }
 
 function manifest() {
@@ -248,10 +258,14 @@ function readDll(guest, man) {
   return data;
 }
 
-// The detections of the targets, in the order of inputs/plugin-classes.tsv.
+// SG must have exactly one candidate passing all three checks before a row can be written.
 function run() {
   const man = manifest();
-  return targets().map(({ guest, cls }) => ({ guest, cls, det: detect(image(readDll(guest, man))) }));
+  return targets().map(({ guest, cls }) => {
+    const det = detect(image(readDll(guest, man)));
+    if (guest === SG && det.conf !== '高') throw new Error(`${guest}: 確信 ${det.conf} | ${det.basis} | ${det.note}`);
+    return { guest, cls, det };
+  });
 }
 
 const clean = (cell) => {
@@ -281,7 +295,7 @@ function check() {
   const wanted = new Set(want.map((t) => t.guest));
   const shape = head?.join('\t') === HEADER.join('\t') && body.every((r) => r.length === HEADER.length);
   const rows = paths.length === want.length && new Set(paths).size === paths.length && paths.every((p) => wanted.has(p));
-  report('(a) 表の形と行', shape && rows, `見出し・列数 ${shape ? '合う' : '合わない'}、行 ${body.length} 件(本体 で 要 か 既存 の ${want.length} 件と ${rows ? '一致' : '一致しない'})`);
+  report('(a) 表の形と行', shape && rows, `見出し・列数 ${shape ? '合う' : '合わない'}、行 ${body.length} 件(検出対象 ${want.length} 件と ${rows ? '一致' : '一致しない'})`);
 
   const ann = annotation(fs.readFileSync(ANNOTATION, 'utf8'));
   for (const name of REFERENCE) {
