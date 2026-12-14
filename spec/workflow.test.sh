@@ -536,9 +536,9 @@ done
 ok "deploy-worker action supports preview-name & guards R2 upload on preview-name == ''" \
   "$(jq -r '[(.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("ss-build upload")) | .if | contains("preview-name == '\'''\''")][0])] | join("|")' "$T/act-deploy-worker.json")" \
   "true|true|true"
-ok "app/wrangler.jsonc enables preview_urls with workers_dev=false and fail-closed previews Access vars" \
-  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET")].join("|"))' "$top/app/wrangler.jsonc")" \
-  "true|true|true|true|true"
+ok "app/wrangler.jsonc enables preview_urls with workers_dev=false, fail-closed previews Access vars, and zero preview service bindings (L-129)" \
+  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET"),!c.previews?.services?.length].join("|"))' "$top/app/wrangler.jsonc")" \
+  "true|true|true|true|true|true"
 ok "app/wrangler.jsonc uses signature-studio worker & signature-studio-* R2 buckets (L-104)" \
   "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); const bs=[...(c.r2_buckets??[]),...(c.previews?.r2_buckets??[])]; console.log([c.name==="signature-studio",bs.length>=4,bs.every(b=>String(b.bucket_name||"").startsWith("signature-studio-"))].join("|"))' "$top/app/wrangler.jsonc")" \
   "true|true|true"
@@ -1705,6 +1705,53 @@ ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, C
     grep -qF 'L-128' "$top/AGENTS.md" &&
     grep -qF 'L-128' "$top/pm-work/AGENTS.md" &&
     grep -qF 'Wave 34' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "L-129 Phase 1: ClientErrorBridge RPC-only WorkerEntrypoint, Search dedup/Rule 8 guard, pm-triage.yml batch drain + continuation + pm-apply-singleton (<=160 lines), 3-way verdict + strict not_planned/slow-disk policy, single-plugin Japanese title entity-dedup, and L-129 docs" "$(
+  pm_lines=$(wc -l < "$WF/pm-triage.yml" | tr -d ' ')
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  seljs="$top/tools/select-targets.mjs"
+  jq_ok=$(jq -r '
+    ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n")) as $runs |
+    ([.jobs["pm-plan"].steps[] | select(.id == "precheck") | .run // ""][0] // "") as $pre_run |
+    ([.jobs["pm-plan"].steps[] | select(.id == "validate") | .run // ""][0] // "") as $val_run |
+    [
+      ((.on | keys | sort) == ["issue_comment","issues","pull_request"]),
+      ((.on.issues.types | sort) == ["closed","opened"]),
+      ((.concurrency.group // "") | contains("pm-triage-client-error") and contains("<!-- harness-v2:client-error-triage -->") and contains("<!-- harness-v2:client-error-drain")),
+      ((.concurrency.group // "") | [scan("github\\.event_name == '\''issues'\''[^)|]*")] | (length == 2) and all(contains("github.event.action == "))),
+      (.concurrency["cancel-in-progress"] == false),
+      (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton"),
+      (.jobs["pm-apply"].concurrency["cancel-in-progress"] == false),
+      ((.jobs["pm-plan"].if // "") | contains("github.event.action == '\''opened'\''") and contains("oc-bridge-for-signature-studio[bot]") and contains("<!-- harness-v2:client-error-triage -->") and contains("<!-- harness-v2:client-error-drain") and contains("github.event.issue.type.name != '\''Task'\''")),
+      ((.jobs["pm-plan"].if // "") | [scan("github\\.event_name == '\''issues'\''[^)|]*")] | (length == 2) and all(contains("github.event.action == "))),
+      ([.jobs["pm-plan"].steps[] | select(.id == "precheck") | (.env.ISSUE_AUTHOR == "${{ github.event.issue.user.login }}")] | (length == 1) and all),
+      ($pre_run | contains("no_untriaged=") and contains("(.targetIssues // []) | length == 0")),
+      ([.jobs["pm-plan"].steps[] | select(.id == "validate") | (.env.NO_UNTRIAGED == "${{ steps.precheck.outputs.no_untriaged }}") and ((.env.CE_MODE // "") | contains("github.event_name == '\''issues'\''") and contains("<!-- harness-v2:client-error-drain"))] | (length == 1) and all),
+      ($val_run | contains("NO_UNTRIAGED") and contains("pm-plan precheck failed before budget check")),
+      ($runs | contains("collect-client-errors \"$GH_REPO\" \"$ISSUE_NUM\" > \"$RUNNER_TEMP/client-error.json\"") and contains("<!-- harness-v2:client-error-drain") and (contains("client-error issue #$ISSUE_NUM opened: $ISSUE_TITLE") | not) and contains("elif [ \"$EVENT_NAME\" = \"issues\" ]; then [ \"$ISSUE_AUTHOR\" = \"oc-bridge-for-signature-studio[bot]\" ] && trigger=\"client-error issue #$ISSUE_NUM $EVENT_ACTION\" || trigger=\"issue #$ISSUE_NUM closed: $ISSUE_TITLE\"") and contains("--slurpfile clientErrorTargets \"$RUNNER_TEMP/client-error.json\"") and contains("clientErrorMode: $clientErrorMode") and contains("client_error_redrive=") and contains(".clientErrorVerdicts//[]") and contains(".clientErrorHandoffs//[]")),
+      (.jobs["pm-plan"].outputs.client_error_redrive == "${{ steps.validate.outputs.client_error_redrive }}"),
+      (.jobs["pm-plan"].outputs.no_untriaged == "${{ steps.precheck.outputs.no_untriaged }}"),
+      (.jobs["pm-plan"].outputs.upload_ok == "${{ steps.upload.outcome == '\''success'\'' }}"),
+      ((.jobs["pm-apply"].if // "") | contains("needs.pm-plan.outputs.client_error_redrive == '\''true'\''") and contains("needs.pm-plan.result != '\''success'\''") and contains("needs.pm-plan.outputs.no_untriaged != '\''true'\''") and contains("github.event.action == '\''opened'\''") and contains("<!-- harness-v2:client-error-drain")),
+      ([.jobs["pm-apply"].steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | (.if == "needs.pm-plan.outputs.upload_ok == '\''true'\''")] | (length == 1) and all),
+      ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_ACTION == "${{ github.event.action }}") and (.env.PM_PLAN_RESULT == "${{ needs.pm-plan.result }}") and ((.env.CLIENT_ERROR_MODE // "") | contains("github.event_name == '\''issues'\''") and contains("<!-- harness-v2:client-error-drain")) and (.env.CLIENT_ERROR_REDRIVE == "${{ needs.pm-plan.outputs.client_error_redrive }}") and ((.run // "") | contains("run_redrive") and contains("for _i in 1 2 3") and contains("redrive-client-errors") and contains("--rearm") and contains("pm-plan failed before artifact upload") and contains("pm-apply validate/scan/apply failed") and contains("CLIENT_ERROR_MODE") and contains("exit \"$rc\"") and (contains("|| true") | not))] | (length == 1) and all)
+    ] | all
+  ' "$PMJ")
+  if [ "$pm_lines" -le 160 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'export class ClientErrorBridge extends WorkerEntrypoint<Bindings>' "$pbts" &&
+    grep -qF 'async reportClientError(' "$pbts" &&
+    ! grep -qE 'app\.(post|get|all)\(["'\'']/.*client-error' "$pbts" &&
+    ! grep -qF 'user.login === BRIDGE_BOT_LOGIN' "$seljs" &&
+    grep -qE $'^L-129\t2026-12-13\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-129' "$top/AGENTS.md" &&
+    grep -qF 'L-129' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-129' "$top/pm-work/README.md" &&
+    grep -qF 'L-129' "$top/docs/HARNESS_V2.md"; then
     echo true
   else
     echo false
