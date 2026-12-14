@@ -80,10 +80,12 @@ export const BRIDGE_CONFIG = {
   killSwitchKey: "agent_kill_switch",
   killSwitchResumeStateKey: "kill_switch_resume_v1",
   leaseWindowMs: 130 * 60 * 1000,
+  deadWorkerStaleWindowMs: 180 * 60 * 1000,
   mergeConflictCooldownMs: 5 * 60 * 1000,
   prReviewRerunCooldownMs: 120 * 1000,
   autoMergeRecheckCooldownMs: 120 * 1000,
   maxLaunchesPerSweep: 20,
+  maxDeadWorkerRecoveriesPerTick: 8,
   agentBranchPrefix: "agent/issue-",
   needsOwnerLabel: "needs-owner",
   projectId: "PVT_kwDOFElKxM4Bsk_I",
@@ -96,6 +98,7 @@ export const BRIDGE_CONFIG = {
     Done: "98236657",
   } satisfies Record<StatusName, string>,
   runMarker: "<!-- project-bridge:run -->",
+  deadWorkerRecoveryMarker: "<!-- project-bridge:run:dead-worker-recovery -->",
   sendbackMarker: "<!-- project-bridge:run:sendback -->",
   llmSendbackMarker: "<!-- project-bridge:run:llm-sendback -->",
   retryMarker: "<!-- project-bridge:run:retry -->",
@@ -1136,10 +1139,12 @@ type IssueDetailsNode = {
   id?: string;
   number?: number;
   state?: string;
+  updatedAt?: string | null;
   author?: { __typename?: string; login?: string } | null;
   repository?: { nameWithOwner?: string } | null;
   issueType?: { name?: string } | null;
   subIssues?: { totalCount?: number } | null;
+  blocking?: { nodes?: Array<{ state?: string } | null> | null } | null;
   labels?: ForwardPage<IssueLabelNode> | null;
   blockedBy?: ForwardPage<{ state?: string }> | null;
   projectItems?: ForwardPage<IssueProjectItem> | null;
@@ -1158,11 +1163,18 @@ type PendingLlmReview = {
   shaPrefix: string | null;
 };
 
-type CommentHydrationMode = "none" | "tail" | "pm-decomposed" | "run-signal" | "full";
+type CommentHydrationMode =
+  | "none"
+  | "tail"
+  | "pm-decomposed"
+  | "dead-worker"
+  | "run-signal"
+  | "full";
 
 type CommentInspection = {
   verified: boolean;
   tailVerified: boolean;
+  deadWorkerWindowVerified: boolean;
   pmDecomposedVerified: boolean;
   hasNullNode: boolean;
   earliestCommentMs: number | null;
@@ -1170,6 +1182,7 @@ type CommentInspection = {
   hasPmDecomposed: boolean;
   leaseActive: boolean;
   latestLeaseStartMs: number | null;
+  latestDeadWorkerRecoveryMs: number | null;
   inFlightLease: boolean;
   latestMergeConflictMs: number | null;
   retriedCiFailureShas: ReadonlySet<string>;
@@ -1194,7 +1207,7 @@ const PROJECT_ITEMS_NODE_SEL =
   'pageInfo { hasNextPage endCursor } nodes { id isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } }';
 const COMMENTS_NODE_SEL =
   "pageInfo { hasPreviousPage startCursor } nodes { createdAt author { __typename login } body }";
-const ISSUE_BASE_SEL = `id number state author { __typename login } repository { nameWithOwner } issueType { name } subIssues(first: 1) { totalCount } projectItems(first: 20) { ${PROJECT_ITEMS_NODE_SEL} }`;
+const ISSUE_BASE_SEL = `id number state updatedAt author { __typename login } repository { nameWithOwner } issueType { name } subIssues(first: 1) { totalCount } blocking(first: 10) { nodes { state } } projectItems(first: 20) { ${PROJECT_ITEMS_NODE_SEL} }`;
 const ISSUE_FIELDS_SELECTION = `${ISSUE_BASE_SEL} labels(first: 50) { pageInfo { hasNextPage endCursor } nodes { name } } blockedBy(first: 50) { pageInfo { hasNextPage endCursor } nodes { state } } comments(last: 100) { ${COMMENTS_NODE_SEL} }`;
 const ISSUE_DETAILS_QUERY = `query($id: ID!) { node(id: $id) { ... on Issue { ${ISSUE_FIELDS_SELECTION} } } }`;
 const ISSUE_BATCH_DETAILS_QUERY = `query($ids: [ID!]!) { nodes(ids: $ids) { ... on Issue { ${ISSUE_FIELDS_SELECTION} } } }`;
@@ -1307,6 +1320,7 @@ export const inspectIssueComments = (
   let attemptLifecycleResolved = false;
   let leaseActive = false;
   let latestLeaseStartMs: number | null = null;
+  let latestDeadWorkerRecoveryMs: number | null = null;
   let latestMergeConflictMs: number | null = null;
   let latestAttemptFailedAtMs: number | null = null;
   let latestRetryAtMs: number | null = null;
@@ -1401,6 +1415,12 @@ export const inspectIssueComments = (
           latestBridgeRunAt === null ? effectiveMs : Math.max(latestBridgeRunAt, effectiveMs);
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
+        if (trimmed === BRIDGE_CONFIG.deadWorkerRecoveryMarker) {
+          latestDeadWorkerRecoveryMs =
+            latestDeadWorkerRecoveryMs === null
+              ? effectiveMs
+              : Math.max(latestDeadWorkerRecoveryMs, effectiveMs);
+        }
         if (
           trimmed === BRIDGE_CONFIG.sendbackMarker ||
           trimmed === BRIDGE_CONFIG.unblockedRetryMarker
@@ -1498,6 +1518,11 @@ export const inspectIssueComments = (
       !hasInvalidTimestamp &&
       earliestCommentMs !== null &&
       nowMs - earliestCommentMs >= BRIDGE_CONFIG.leaseWindowMs);
+  const deadWorkerWindowVerified =
+    verified ||
+    (tailVerified &&
+      earliestCommentMs !== null &&
+      nowMs - earliestCommentMs >= BRIDGE_CONFIG.deadWorkerStaleWindowMs);
   const pmDecomposedVerified =
     verified || (tailVerified && pmDecomposedResolved && attemptLifecycleResolved);
   const inFlightLease =
@@ -1508,6 +1533,7 @@ export const inspectIssueComments = (
   return {
     verified,
     tailVerified,
+    deadWorkerWindowVerified,
     pmDecomposedVerified,
     hasNullNode,
     earliestCommentMs,
@@ -1515,6 +1541,7 @@ export const inspectIssueComments = (
     hasPmDecomposed,
     leaseActive,
     latestLeaseStartMs,
+    latestDeadWorkerRecoveryMs,
     inFlightLease,
     latestMergeConflictMs,
     retriedCiFailureShas,
@@ -1593,6 +1620,9 @@ const needsCommentPagination = (
   if (inspected.hasNullNode) return false;
   if (mode === "tail") return !inspected.tailVerified;
   if (mode === "pm-decomposed") return !inspected.pmDecomposedVerified;
+  if (mode === "dead-worker") {
+    return !(inspected.deadWorkerWindowVerified && inspected.pmDecomposedVerified);
+  }
   if (mode === "run-signal") return !inspected.hasAnyRunSignal;
   return true;
 };
@@ -2242,6 +2272,15 @@ const isDependabotRecheckMarkerBody = (body: string, lowerSha: string): boolean 
   );
 };
 
+const fetchOpenSweepPrsPage = (
+  token: string,
+  counter?: SubrequestCounter,
+): Promise<{ nodes: SweepPrNode[]; truncated: boolean }> =>
+  paginateRepoConn<
+    SweepPrNode,
+    { repository: { pullRequests?: ForwardPage<SweepPrNode> | null } | null }
+  >(token, SWEEP_PRS_QUERY, (d) => d.repository?.pullRequests, counter);
+
 const fetchOpenSweepPrs = async (
   token: string,
   counter?: SubrequestCounter,
@@ -2250,10 +2289,7 @@ const fetchOpenSweepPrs = async (
   dependabotPrs: Array<SweepPrNode & { number: number; headRefOid: string }>;
   truncated: boolean;
 }> => {
-  const page = await paginateRepoConn<
-    SweepPrNode,
-    { repository: { pullRequests?: ForwardPage<SweepPrNode> | null } | null }
-  >(token, SWEEP_PRS_QUERY, (d) => d.repository?.pullRequests, counter);
+  const page = await fetchOpenSweepPrsPage(token, counter);
   return {
     openPrIssues: collectOpenAgentPrIssues(page.nodes),
     dependabotPrs: collectOpenDependabotPrs(page.nodes),
@@ -2789,6 +2825,7 @@ export const sweepUnblocked = async (
 
 type ResumeEvaluation =
   | { kind: "none" }
+  | { kind: "skip" }
   | {
       kind: "deferred";
       issue: number;
@@ -2838,6 +2875,267 @@ const extractGraphqlCheckRuns = (
   return runs;
 };
 
+const evaluateOpenAgentPrRecovery = async (
+  token: string,
+  issue: IssueDetailsNode & { id: string; number: number },
+  latestStatus: StatusName,
+  existingItemId: string | undefined,
+  comments: CommentInspection,
+  openPr: ResumePrNode & { number: number },
+  nowMs: number,
+  options: {
+    mode: "resume" | "dead-worker";
+    counter?: SubrequestCounter;
+    budgetRemaining?: () => number;
+  },
+): Promise<ResumeEvaluation> => {
+  const { mode, counter, budgetRemaining } = options;
+  const prNumber = openPr.number;
+  const origHeadSha = typeof openPr.headRefOid === "string" ? openPr.headRefOid.toLowerCase() : "";
+  let headSha = origHeadSha;
+  let baseRefName = openPr.baseRefName ?? null;
+  let autoMergeArmed = openPr.autoMergeRequest != null;
+  let isConflicting = openPr.mergeable === "CONFLICTING" || openPr.mergeStateStatus === "DIRTY";
+  let mergeableStillUnknown = false;
+  const stopForBudget = budgetRemaining
+    ? () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS
+    : undefined;
+  if (!isConflicting && (openPr.mergeable === "UNKNOWN" || openPr.mergeable == null)) {
+    if (stopForBudget?.()) return { kind: "budget-exhausted" };
+    if (counter) counter.used++;
+    const restPr = await ghRest<PullSummary>(
+      token,
+      "GET",
+      `/repos/${REPO_FULL}/pulls/${prNumber}`,
+      undefined,
+      counter,
+    );
+    if (
+      restPr.state !== "open" ||
+      restPr.draft === true ||
+      restPr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issue.number}` ||
+      restPr.head?.repo?.full_name !== REPO_FULL ||
+      restPr.base?.repo?.full_name !== REPO_FULL
+    ) {
+      return { kind: "skip" };
+    }
+    if (typeof restPr.head?.sha === "string" && SHA40_RE.test(restPr.head.sha)) {
+      headSha = restPr.head.sha.toLowerCase();
+    }
+    if (typeof restPr.base?.ref === "string") {
+      baseRefName = restPr.base.ref;
+    }
+    if (restPr.auto_merge !== undefined) {
+      autoMergeArmed = restPr.auto_merge != null;
+    }
+    isConflicting =
+      restPr.mergeable === false ||
+      restPr.mergeable_state === "dirty" ||
+      (restPr.mergeable === null && comments.hasPendingRestackConflict);
+    if (!isConflicting && restPr.mergeable === null) {
+      mergeableStillUnknown = true;
+    }
+  }
+  if (!SHA40_RE.test(headSha)) return { kind: "skip" };
+
+  if (isConflicting) {
+    if (
+      comments.latestMergeConflictMs !== null &&
+      nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
+    ) {
+      return { kind: "deferred", issue: issue.number, reason: "merge-conflict-cooldown" };
+    }
+    return {
+      kind: "launch",
+      issueId: issue.id,
+      issueNumber: issue.number,
+      existingItemId,
+      previousStatus: latestStatus,
+      targetStatus: mode === "resume" ? "In progress" : "In review",
+      body: BRIDGE_CONFIG.mergeConflictMarker,
+      reason: "merge-conflict",
+      prNumber,
+    };
+  }
+
+  let latestOcPmReviewOnHead: OcPmReviewVerdict | null;
+  if (
+    openPr.reviews?.pageInfo?.hasNextPage === true ||
+    openPr.reviews?.pageInfo?.hasPreviousPage === true ||
+    !Array.isArray(openPr.reviews?.nodes) ||
+    headSha !== origHeadSha
+  ) {
+    if (stopForBudget?.()) return { kind: "budget-exhausted" };
+    const restReviews = await fetchAllPullReviews(token, prNumber, counter, stopForBudget);
+    if (restReviews.truncated) {
+      if (stopForBudget?.()) return { kind: "budget-exhausted" };
+      return { kind: "transient-error", issue: issue.number, error: "truncated-reviews" };
+    }
+    latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
+      normalizeRestReviews(restReviews.items),
+      headSha,
+    );
+  } else {
+    latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
+      normalizeGraphqlReviews(openPr.reviews.nodes),
+      headSha,
+    );
+  }
+
+  const pendingLlmMatchesHead =
+    comments.pendingLlmReview !== null &&
+    latestOcPmReviewOnHead?.state !== "APPROVED" &&
+    (comments.pendingLlmReview.prNumber === null ||
+      comments.pendingLlmReview.prNumber === prNumber) &&
+    (comments.pendingLlmReview.shaPrefix === null ||
+      headSha.startsWith(comments.pendingLlmReview.shaPrefix));
+  const reviewChangesUnhandled =
+    latestOcPmReviewOnHead?.state === "CHANGES_REQUESTED" &&
+    (mode === "dead-worker" ||
+      comments.latestBridgeRunAt === null ||
+      (latestOcPmReviewOnHead.submittedAtMs !== null &&
+        latestOcPmReviewOnHead.submittedAtMs > comments.latestBridgeRunAt));
+  if (pendingLlmMatchesHead || reviewChangesUnhandled) {
+    return {
+      kind: "launch",
+      issueId: issue.id,
+      issueNumber: issue.number,
+      existingItemId,
+      previousStatus: latestStatus,
+      targetStatus: mode === "resume" ? "In progress" : "In review",
+      body: BRIDGE_CONFIG.llmSendbackMarker,
+      reason: "llm-sendback",
+      prNumber,
+      sha: headSha,
+    };
+  }
+
+  if (mode === "resume" && comments.hasUnhandledAttemptFailed) {
+    return {
+      kind: "launch",
+      issueId: issue.id,
+      issueNumber: issue.number,
+      existingItemId,
+      previousStatus: latestStatus,
+      targetStatus: "In progress",
+      body: BRIDGE_CONFIG.retryMarker,
+      reason: "retry",
+      prNumber,
+    };
+  }
+
+  const rollupContexts = openPr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+  const gqlCheckRuns = extractGraphqlCheckRuns(rollupContexts);
+  let commitRuns: CheckRunSummary[] = gqlCheckRuns;
+  if (
+    headSha !== origHeadSha ||
+    !rollupContexts ||
+    rollupContexts.pageInfo?.hasNextPage === true ||
+    gqlCheckRuns.length === 0
+  ) {
+    if (stopForBudget?.()) return { kind: "budget-exhausted" };
+    const restRuns = await fetchCommitCheckRuns(token, headSha, counter, stopForBudget);
+    if (restRuns.truncated) {
+      if (stopForBudget?.()) return { kind: "budget-exhausted" };
+      return { kind: "transient-error", issue: issue.number, error: "truncated-check-runs" };
+    }
+    commitRuns = restRuns.runs;
+  }
+
+  const relevant = latestCheckRuns(commitRuns).filter(
+    (r) => !isNonBlockingCheckRun(r.name) && !isCancelledMatrixPlaceholder(r),
+  );
+  if (relevant.length === 0 || relevant.some((r) => isCheckRunPending(r))) {
+    return mergeableStillUnknown
+      ? { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" }
+      : { kind: "none" };
+  }
+  const failed = relevant.filter(
+    (r) =>
+      typeof r.conclusion === "string" && FATAL_CHECK_CONCLUSIONS.has(r.conclusion.toLowerCase()),
+  );
+  const nonReviewFailed = failed.filter((r) => !isLlmReviewCheckRun(r.name, checkRunAppSlug(r)));
+  const reviewFailed = failed.filter((r) => isLlmReviewCheckRun(r.name, checkRunAppSlug(r)));
+  if (nonReviewFailed.length === 0 && reviewFailed.length > 0 && !latestOcPmReviewOnHead) {
+    const lastRerunMs = comments.latestPrReviewRerunMs.get(`${prNumber}:${headSha}`);
+    if (lastRerunMs !== undefined && nowMs - lastRerunMs < BRIDGE_CONFIG.prReviewRerunCooldownMs) {
+      return { kind: "deferred", issue: issue.number, reason: "pr-review-rerun-cooldown" };
+    }
+    return {
+      kind: "launch",
+      issueId: issue.id,
+      issueNumber: issue.number,
+      existingItemId,
+      previousStatus: latestStatus,
+      targetStatus: mode === "resume" ? null : "In review",
+      body: `${BRIDGE_CONFIG.prReviewRerunPrefix}pr=#${prNumber} sha=${headSha} -->`,
+      reason: "pr-review-rerun",
+      prNumber,
+      sha: headSha,
+    };
+  }
+  if (nonReviewFailed.length > 0) {
+    if (!comments.retriedCiFailureShas.has(headSha)) {
+      return {
+        kind: "launch",
+        issueId: issue.id,
+        issueNumber: issue.number,
+        existingItemId,
+        previousStatus: latestStatus,
+        targetStatus: mode === "resume" ? "In progress" : "In review",
+        body: `${BRIDGE_CONFIG.ciFailurePrefix}sha=${headSha} -->`,
+        reason: "ci-failure",
+        prNumber,
+        sha: headSha,
+      };
+    }
+    if (mode === "dead-worker") {
+      return {
+        kind: "launch",
+        issueId: issue.id,
+        issueNumber: issue.number,
+        existingItemId,
+        previousStatus: latestStatus,
+        targetStatus: "In review",
+        body: BRIDGE_CONFIG.retryMarker,
+        reason: "ci-failure-retry",
+        prNumber,
+        sha: headSha,
+      };
+    }
+  }
+  if (
+    latestOcPmReviewOnHead?.state === "APPROVED" &&
+    inspectCommitChecksForRecheck(commitRuns, { ocPmApprovedOnHead: true }) === "ready" &&
+    baseRefName === "main" &&
+    !autoMergeArmed
+  ) {
+    const lastRecheckMs = comments.latestAutoMergeRecheckMs.get(`${prNumber}:${headSha}`);
+    if (
+      lastRecheckMs !== undefined &&
+      nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+    ) {
+      return { kind: "deferred", issue: issue.number, reason: "auto-merge-recheck-cooldown" };
+    }
+    return {
+      kind: "launch",
+      issueId: issue.id,
+      issueNumber: issue.number,
+      existingItemId,
+      previousStatus: latestStatus,
+      targetStatus: mode === "resume" ? null : "In review",
+      body: `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${headSha} -->`,
+      reason: "auto-merge-recheck",
+      prNumber,
+      sha: headSha,
+    };
+  }
+  if (mergeableStillUnknown) {
+    return { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" };
+  }
+  return { kind: "none" };
+};
+
 const evaluateResumeCandidate = async (
   token: string,
   issue: IssueDetailsNode,
@@ -2847,7 +3145,7 @@ const evaluateResumeCandidate = async (
   nowMs: number,
   counter?: SubrequestCounter,
   budgetRemaining?: () => number,
-): Promise<ResumeEvaluation> => {
+): Promise<Exclude<ResumeEvaluation, { kind: "skip" }>> => {
   if (!issue.id || typeof issue.number !== "number") return { kind: "none" };
   if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) {
     return { kind: "none" };
@@ -2866,237 +3164,17 @@ const evaluateResumeCandidate = async (
   const existingItemId = projectItem?.id ?? knownProject.existingItemId;
 
   if (openPr !== undefined) {
-    const prNumber = openPr.number;
-    const origHeadSha =
-      typeof openPr.headRefOid === "string" ? openPr.headRefOid.toLowerCase() : "";
-    let headSha = origHeadSha;
-    let baseRefName = openPr.baseRefName ?? null;
-    let autoMergeArmed = openPr.autoMergeRequest != null;
-    let isConflicting = openPr.mergeable === "CONFLICTING" || openPr.mergeStateStatus === "DIRTY";
-    let mergeableStillUnknown = false;
-    const stopForBudget = budgetRemaining
-      ? () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS
-      : undefined;
-    if (!isConflicting && (openPr.mergeable === "UNKNOWN" || openPr.mergeable == null)) {
-      if (stopForBudget?.()) return { kind: "budget-exhausted" };
-      if (counter) counter.used++;
-      const restPr = await ghRest<PullSummary>(
-        token,
-        "GET",
-        `/repos/${REPO_FULL}/pulls/${prNumber}`,
-        undefined,
-        counter,
-      );
-      if (
-        restPr.state !== "open" ||
-        restPr.draft === true ||
-        restPr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issue.number}` ||
-        restPr.head?.repo?.full_name !== REPO_FULL ||
-        restPr.base?.repo?.full_name !== REPO_FULL
-      ) {
-        return { kind: "none" };
-      }
-      if (typeof restPr.head?.sha === "string" && SHA40_RE.test(restPr.head.sha)) {
-        headSha = restPr.head.sha.toLowerCase();
-      }
-      if (typeof restPr.base?.ref === "string") {
-        baseRefName = restPr.base.ref;
-      }
-      if (restPr.auto_merge !== undefined) {
-        autoMergeArmed = restPr.auto_merge != null;
-      }
-      isConflicting =
-        restPr.mergeable === false ||
-        restPr.mergeable_state === "dirty" ||
-        (restPr.mergeable === null && comments.hasPendingRestackConflict);
-      if (!isConflicting && restPr.mergeable === null) {
-        mergeableStillUnknown = true;
-      }
-    }
-    if (!SHA40_RE.test(headSha)) return { kind: "none" };
-
-    if (isConflicting) {
-      if (
-        comments.latestMergeConflictMs !== null &&
-        nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
-      ) {
-        return { kind: "deferred", issue: issue.number, reason: "merge-conflict-cooldown" };
-      }
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: "In progress",
-        body: BRIDGE_CONFIG.mergeConflictMarker,
-        reason: "merge-conflict",
-        prNumber,
-      };
-    }
-
-    let latestOcPmReviewOnHead: OcPmReviewVerdict | null;
-    if (
-      openPr.reviews?.pageInfo?.hasNextPage === true ||
-      openPr.reviews?.pageInfo?.hasPreviousPage === true ||
-      !Array.isArray(openPr.reviews?.nodes) ||
-      headSha !== origHeadSha
-    ) {
-      if (stopForBudget?.()) return { kind: "budget-exhausted" };
-      const restReviews = await fetchAllPullReviews(token, prNumber, counter, stopForBudget);
-      if (restReviews.truncated) {
-        if (stopForBudget?.()) return { kind: "budget-exhausted" };
-        return { kind: "transient-error", issue: issue.number, error: "truncated-reviews" };
-      }
-      latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
-        normalizeRestReviews(restReviews.items),
-        headSha,
-      );
-    } else {
-      latestOcPmReviewOnHead = findLatestOcPmReviewOnHead(
-        normalizeGraphqlReviews(openPr.reviews.nodes),
-        headSha,
-      );
-    }
-
-    const pendingLlmMatchesHead =
-      comments.pendingLlmReview !== null &&
-      latestOcPmReviewOnHead?.state !== "APPROVED" &&
-      (comments.pendingLlmReview.prNumber === null ||
-        comments.pendingLlmReview.prNumber === prNumber) &&
-      (comments.pendingLlmReview.shaPrefix === null ||
-        headSha.startsWith(comments.pendingLlmReview.shaPrefix));
-    const reviewChangesUnhandled =
-      latestOcPmReviewOnHead?.state === "CHANGES_REQUESTED" &&
-      (comments.latestBridgeRunAt === null ||
-        (latestOcPmReviewOnHead.submittedAtMs !== null &&
-          latestOcPmReviewOnHead.submittedAtMs > comments.latestBridgeRunAt));
-    if (pendingLlmMatchesHead || reviewChangesUnhandled) {
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: "In progress",
-        body: BRIDGE_CONFIG.llmSendbackMarker,
-        reason: "llm-sendback",
-        prNumber,
-        sha: headSha,
-      };
-    }
-
-    if (comments.hasUnhandledAttemptFailed) {
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: "In progress",
-        body: BRIDGE_CONFIG.retryMarker,
-        reason: "retry",
-        prNumber,
-      };
-    }
-
-    const rollupContexts = openPr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
-    const gqlCheckRuns = extractGraphqlCheckRuns(rollupContexts);
-    let commitRuns: CheckRunSummary[] = gqlCheckRuns;
-    if (
-      headSha !== origHeadSha ||
-      !rollupContexts ||
-      rollupContexts.pageInfo?.hasNextPage === true ||
-      gqlCheckRuns.length === 0
-    ) {
-      if (stopForBudget?.()) return { kind: "budget-exhausted" };
-      const restRuns = await fetchCommitCheckRuns(token, headSha, counter, stopForBudget);
-      if (restRuns.truncated) {
-        if (stopForBudget?.()) return { kind: "budget-exhausted" };
-        return { kind: "transient-error", issue: issue.number, error: "truncated-check-runs" };
-      }
-      commitRuns = restRuns.runs;
-    }
-
-    const relevant = latestCheckRuns(commitRuns).filter(
-      (r) => !isNonBlockingCheckRun(r.name) && !isCancelledMatrixPlaceholder(r),
+    const prEval = await evaluateOpenAgentPrRecovery(
+      token,
+      issue as IssueDetailsNode & { id: string; number: number },
+      latestStatus,
+      existingItemId,
+      comments,
+      openPr,
+      nowMs,
+      { mode: "resume", counter, budgetRemaining },
     );
-    if (relevant.length === 0 || relevant.some((r) => isCheckRunPending(r))) {
-      return mergeableStillUnknown
-        ? { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" }
-        : { kind: "none" };
-    }
-    const failed = relevant.filter(
-      (r) =>
-        typeof r.conclusion === "string" && FATAL_CHECK_CONCLUSIONS.has(r.conclusion.toLowerCase()),
-    );
-    const nonReviewFailed = failed.filter((r) => !isLlmReviewCheckRun(r.name, checkRunAppSlug(r)));
-    const reviewFailed = failed.filter((r) => isLlmReviewCheckRun(r.name, checkRunAppSlug(r)));
-    if (nonReviewFailed.length === 0 && reviewFailed.length > 0 && !latestOcPmReviewOnHead) {
-      const lastRerunMs = comments.latestPrReviewRerunMs.get(`${prNumber}:${headSha}`);
-      if (
-        lastRerunMs !== undefined &&
-        nowMs - lastRerunMs < BRIDGE_CONFIG.prReviewRerunCooldownMs
-      ) {
-        return { kind: "deferred", issue: issue.number, reason: "pr-review-rerun-cooldown" };
-      }
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: null,
-        body: `${BRIDGE_CONFIG.prReviewRerunPrefix}pr=#${prNumber} sha=${headSha} -->`,
-        reason: "pr-review-rerun",
-        prNumber,
-        sha: headSha,
-      };
-    }
-    if (nonReviewFailed.length > 0 && !comments.retriedCiFailureShas.has(headSha)) {
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: "In progress",
-        body: `${BRIDGE_CONFIG.ciFailurePrefix}sha=${headSha} -->`,
-        reason: "ci-failure",
-        prNumber,
-        sha: headSha,
-      };
-    }
-    if (
-      latestOcPmReviewOnHead?.state === "APPROVED" &&
-      inspectCommitChecksForRecheck(commitRuns, { ocPmApprovedOnHead: true }) === "ready" &&
-      baseRefName === "main" &&
-      !autoMergeArmed
-    ) {
-      const lastRecheckMs = comments.latestAutoMergeRecheckMs.get(`${prNumber}:${headSha}`);
-      if (
-        lastRecheckMs !== undefined &&
-        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
-      ) {
-        return { kind: "deferred", issue: issue.number, reason: "auto-merge-recheck-cooldown" };
-      }
-      return {
-        kind: "launch",
-        issueId: issue.id,
-        issueNumber: issue.number,
-        existingItemId,
-        previousStatus: latestStatus,
-        targetStatus: null,
-        body: `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${headSha} -->`,
-        reason: "auto-merge-recheck",
-        prNumber,
-        sha: headSha,
-      };
-    }
-    if (mergeableStillUnknown) {
-      return { kind: "transient-error", issue: issue.number, error: "mergeable-unknown" };
-    }
-    return { kind: "none" };
+    return prEval.kind === "skip" ? { kind: "none" } : prEval;
   }
 
   if (hasAnyOpenPr) return { kind: "none" };
@@ -3730,6 +3808,532 @@ export const reconcileKillSwitchResume = async (
     subrequestsUsed: counter.used,
     ...(deferredIssues.length > 0 ? { deferredIssues } : {}),
     ...(anyBudgetExhausted ? { budgetExhausted: true } : {}),
+    ...(errors.length > 0 ? { errors } : {}),
+  };
+};
+
+const countOpenBlocking = (node: IssueDetailsNode): number =>
+  Array.isArray(node.blocking?.nodes)
+    ? node.blocking.nodes.filter((b) => b?.state === "OPEN").length
+    : 0;
+
+const canSkipDeadWorkerBeforeHydration = (
+  rawNode: IssueDetailsNode,
+  nowMs: number,
+  openAnyPrIssues: ReadonlySet<number>,
+  openPrByIssue: ReadonlyMap<number, ResumePrNode & { number: number }>,
+): boolean => {
+  if (!rawNode.id || typeof rawNode.number !== "number") return true;
+  if (!isLeafTask(rawNode) || !isTrustedIssueAuthor(rawNode)) return true;
+  if (
+    Array.isArray(rawNode.blockedBy?.nodes) &&
+    rawNode.blockedBy.nodes.some((b) => b?.state !== "CLOSED")
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(rawNode.labels?.nodes) &&
+    rawNode.labels.nodes.some(
+      (l) => typeof l?.name === "string" && l.name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel,
+    )
+  ) {
+    return true;
+  }
+  const projectItem = getProjectItem(rawNode);
+  if (
+    projectItem !== undefined &&
+    (projectItem.isArchived === true ||
+      optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress")
+  ) {
+    return true;
+  }
+  if (openAnyPrIssues.has(rawNode.number) && !openPrByIssue.has(rawNode.number)) {
+    return true;
+  }
+  const tail = inspectIssueComments(rawNode, nowMs);
+  if (tail.hasNullNode || tail.hasPmDecomposed) return true;
+  if (
+    tail.latestDeadWorkerRecoveryMs !== null &&
+    nowMs - tail.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+  ) {
+    return true;
+  }
+  if (
+    tail.latestLeaseStartMs !== null &&
+    nowMs - tail.latestLeaseStartMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+  ) {
+    return true;
+  }
+  if (!tail.leaseActive && (tail.latestFinishedAtMs !== null || tail.verified)) {
+    return true;
+  }
+  return false;
+};
+
+export const recoverDeadInProgressWorkers = async (
+  token: string,
+  nowMs = Date.now(),
+  options?: {
+    maxRecoveries?: number;
+    maxSubrequests?: number;
+    subrequestCounter?: SubrequestCounter;
+    excludeIssues?: ReadonlySet<number>;
+    prefetchedIssues?: { nodes: IssueDetailsNode[]; truncated: boolean };
+    prefetchedPrs?: { nodes: readonly (SweepPrNode | ResumePrNode)[]; truncated: boolean };
+  },
+): Promise<Record<string, unknown>> => {
+  const recoveryLimit = Math.max(
+    0,
+    options?.maxRecoveries ?? BRIDGE_CONFIG.maxDeadWorkerRecoveriesPerTick,
+  );
+  const maxSubrequests = options?.maxSubrequests ?? MAX_SCHEDULED_SUBREQUESTS;
+  const counter: SubrequestCounter = options?.subrequestCounter ?? {
+    used: 0,
+    limit: maxSubrequests,
+  };
+  if (counter.limit === undefined) counter.limit = maxSubrequests;
+  const budgetRemaining = (): number => maxSubrequests - counter.used;
+  const excluded = options?.excludeIssues;
+  if (recoveryLimit === 0) {
+    return {
+      kind: "dead-worker-recovery",
+      inspected: 0,
+      maxRecoveries: 0,
+      recovered: [],
+      actions: [],
+      subrequestsUsed: counter.used,
+    };
+  }
+  const [issuesResp, prsResp] = await Promise.all([
+    options?.prefetchedIssues
+      ? Promise.resolve(options.prefetchedIssues)
+      : fetchAllOpenIssues(token, counter),
+    options?.prefetchedPrs
+      ? Promise.resolve(options.prefetchedPrs)
+      : fetchOpenSweepPrsPage(token, counter),
+  ]);
+  if (issuesResp.truncated || prsResp.truncated) {
+    return skipAct("dead-worker-recovery", {
+      reason: "truncated-snapshot",
+      subrequestsUsed: counter.used,
+    });
+  }
+
+  const openAnyPrIssues = new Set<number>();
+  const openPrByIssue = new Map<number, ResumePrNode & { number: number }>();
+  for (const pr of prsResp.nodes) {
+    if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
+    const issueNum = parseAgentIssueNumber(pr.headRefName);
+    if (issueNum !== null) {
+      openAnyPrIssues.add(issueNum);
+      if (pr.isDraft === false && typeof pr.number === "number") {
+        const existing = openPrByIssue.get(issueNum);
+        if (!existing || pr.number > existing.number) {
+          openPrByIssue.set(issueNum, pr as ResumePrNode & { number: number });
+        }
+      }
+    }
+  }
+
+  const leafTrusted: Array<IssueDetailsNode & { id: string; number: number }> = [];
+  for (const raw of issuesResp.nodes) {
+    if (!raw.id || typeof raw.number !== "number") continue;
+    if (excluded?.has(raw.number)) continue;
+    if (!isLeafTask(raw) || !isTrustedIssueAuthor(raw)) continue;
+    leafTrusted.push(raw as IssueDetailsNode & { id: string; number: number });
+  }
+
+  const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
+  const deferredIssues: Array<{ issue: number; reason: string }> = [];
+  let budgetExhausted = false;
+  const resolvedProjectItems: Array<ForwardPage<IssueProjectItem> | null | undefined> = [];
+  for (const raw of leafTrusted) {
+    if (raw.projectItems?.pageInfo?.hasNextPage !== true) {
+      resolvedProjectItems.push(raw.projectItems);
+      continue;
+    }
+    const hasProject3 = raw.projectItems.nodes?.some(
+      (item) => item?.project?.id === BRIDGE_CONFIG.projectId,
+    );
+    if (hasProject3) {
+      resolvedProjectItems.push(raw.projectItems);
+      continue;
+    }
+    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+      budgetExhausted = true;
+      resolvedProjectItems.push({
+        pageInfo: { hasNextPage: true, endCursor: null },
+        nodes: raw.projectItems.nodes ?? [],
+      });
+      continue;
+    }
+    try {
+      resolvedProjectItems.push(
+        await paginateForwardConnection(
+          token,
+          raw.id,
+          raw.projectItems,
+          PROJECT_ITEMS_PAGE_QUERY,
+          (n) => n.projectItems as ForwardPage<IssueProjectItem> | null | undefined,
+          counter,
+          () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1,
+        ),
+      );
+    } catch (err) {
+      const entry = { issue: raw.number, error: errorMessage(err) };
+      console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+      errors.push(entry);
+      resolvedProjectItems.push({
+        pageInfo: { hasNextPage: true, endCursor: null },
+        nodes: raw.projectItems.nodes ?? [],
+      });
+    }
+  }
+
+  type DeadWorkerCandidate = {
+    id: string;
+    number: number;
+    existingItemId?: string;
+    openBlocking: number;
+    updatedAtMs: number | null;
+    isStaleUpdatedAt: boolean;
+  };
+  const candidates: DeadWorkerCandidate[] = [];
+  for (let i = 0; i < leafTrusted.length; i++) {
+    const raw = leafTrusted[i];
+    const projectItems = resolvedProjectItems[i];
+    if (!raw || !projectItems) continue;
+    const projectItem = projectItems.nodes?.find(
+      (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
+    );
+    if (!projectItem || projectItem.isArchived === true) continue;
+    if (optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress") continue;
+    const updatedAtMs = parseTimestampMs(raw.updatedAt);
+    candidates.push({
+      id: raw.id,
+      number: raw.number,
+      ...(typeof projectItem.id === "string" && projectItem.id.length > 0
+        ? { existingItemId: projectItem.id }
+        : {}),
+      openBlocking: countOpenBlocking(raw),
+      updatedAtMs,
+      isStaleUpdatedAt:
+        updatedAtMs === null || nowMs - updatedAtMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return {
+      kind: "dead-worker-recovery",
+      inspected: 0,
+      maxRecoveries: recoveryLimit,
+      recovered: [],
+      actions: [],
+      subrequestsUsed: counter.used,
+      ...(budgetExhausted ? { budgetExhausted: true } : {}),
+      ...(errors.length > 0 ? { errors } : {}),
+    };
+  }
+
+  candidates.sort((a, b) => {
+    if (a.isStaleUpdatedAt !== b.isStaleUpdatedAt) return a.isStaleUpdatedAt ? -1 : 1;
+    if (a.openBlocking !== b.openBlocking) return b.openBlocking - a.openBlocking;
+    const aMs = a.updatedAtMs ?? 0;
+    const bMs = b.updatedAtMs ?? 0;
+    if (aMs !== bMs) return aMs - bMs;
+    return a.number - b.number;
+  });
+
+  let inspectedCount = 0;
+  const recovered: number[] = [];
+  const actions: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < candidates.length; i += RESUME_HYDRATE_BATCH_SIZE) {
+    if (recovered.length >= recoveryLimit) break;
+    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+      budgetExhausted = true;
+      break;
+    }
+    const batch = candidates.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
+    let batchData: { nodes?: Array<IssueDetailsNode | null> | null };
+    try {
+      counter.used++;
+      batchData = await ghGraphql<{ nodes?: Array<IssueDetailsNode | null> | null }>(
+        token,
+        ISSUE_BATCH_DETAILS_QUERY,
+        { ids: batch.map((c) => c.id) },
+        counter,
+      );
+    } catch (err) {
+      const errText = errorMessage(err);
+      for (const cand of batch) {
+        const entry = { issue: cand.number, error: errText };
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+        errors.push(entry);
+      }
+      continue;
+    }
+
+    const byId = new Map<string, IssueDetailsNode>();
+    for (const rawNode of batchData.nodes ?? []) {
+      if (rawNode?.id) byId.set(rawNode.id, rawNode);
+    }
+    const fastPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
+    const paginatedPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
+    for (const cand of batch) {
+      const node = byId.get(cand.id);
+      if (!node) continue;
+      if (canSkipDeadWorkerBeforeHydration(node, nowMs, openAnyPrIssues, openPrByIssue)) {
+        inspectedCount++;
+        continue;
+      }
+      const needsExtraHydration =
+        node.blockedBy?.pageInfo?.hasNextPage === true ||
+        node.projectItems?.pageInfo?.hasNextPage === true ||
+        node.labels?.pageInfo?.hasNextPage === true ||
+        needsCommentPagination(node.comments, "dead-worker", nowMs);
+      if (needsExtraHydration) {
+        paginatedPairs.push({ cand, node });
+      } else {
+        fastPairs.push({ cand, node });
+      }
+    }
+
+    for (const pair of [...fastPairs, ...paginatedPairs]) {
+      if (recovered.length >= recoveryLimit) break;
+      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+        budgetExhausted = true;
+        break;
+      }
+      const needsExtraHydration =
+        pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
+        pair.node.projectItems?.pageInfo?.hasNextPage === true ||
+        pair.node.labels?.pageInfo?.hasNextPage === true ||
+        needsCommentPagination(pair.node.comments, "dead-worker", nowMs);
+      let issue: IssueDetailsNode;
+      try {
+        issue = needsExtraHydration
+          ? await hydrateIssueConnections(
+              token,
+              pair.node,
+              counter,
+              () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
+              "dead-worker",
+              nowMs,
+            )
+          : pair.node;
+      } catch (err) {
+        const entry = { issue: pair.cand.number, error: errorMessage(err) };
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+        errors.push(entry);
+        continue;
+      }
+      inspectedCount++;
+      if (!issue.id || typeof issue.number !== "number") continue;
+      if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) {
+        continue;
+      }
+      if (inspectNeedsOwner(issue) !== "none") continue;
+      if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
+        if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+          budgetExhausted = true;
+          break;
+        }
+        continue;
+      }
+      const latestItem = getProjectItem(issue);
+      if (
+        !latestItem ||
+        latestItem.isArchived === true ||
+        optionIdToStatusName(latestItem.fieldValueByName?.optionId) !== "In progress"
+      ) {
+        continue;
+      }
+      const comments = inspectIssueComments(issue, nowMs);
+      if (!comments.deadWorkerWindowVerified || !comments.pmDecomposedVerified) {
+        if (needsExtraHydration && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+          budgetExhausted = true;
+          break;
+        }
+        continue;
+      }
+      if (comments.hasPmDecomposed) continue;
+      if (
+        !comments.leaseActive ||
+        comments.latestLeaseStartMs === null ||
+        nowMs - comments.latestLeaseStartMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+      ) {
+        continue;
+      }
+      if (
+        comments.latestDeadWorkerRecoveryMs !== null &&
+        nowMs - comments.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+      ) {
+        continue;
+      }
+
+      const existingItemId =
+        typeof latestItem.id === "string" && latestItem.id.length > 0
+          ? latestItem.id
+          : pair.cand.existingItemId;
+      const openPr = openPrByIssue.get(issue.number);
+      const hasAnyOpenPr = openAnyPrIssues.has(issue.number);
+
+      if (!hasAnyOpenPr) {
+        const statusCalls = existingItemId ? 1 : 2;
+        if (budgetRemaining() < statusCalls + 1) {
+          budgetExhausted = true;
+          break;
+        }
+        counter.used += statusCalls + 1;
+        try {
+          const launchRes = await launchWithStatus(
+            token,
+            "dead-worker-recovery",
+            issue.id,
+            issue.number,
+            BRIDGE_CONFIG.deadWorkerRecoveryMarker,
+            "Ready",
+            "In progress",
+            { reason: "dead-worker-no-pr" },
+            existingItemId,
+            counter,
+          );
+          if (launchRes.triggered === true) {
+            recovered.push(issue.number);
+            actions.push({ issue: issue.number, status: "Ready", reason: "dead-worker-no-pr" });
+          } else {
+            counter.used++;
+            errors.push({
+              issue: issue.number,
+              error: typeof launchRes.error === "string" ? launchRes.error : "launch-failed",
+              ...(typeof launchRes.rollbackError === "string"
+                ? { rollbackError: launchRes.rollbackError }
+                : {}),
+            });
+          }
+        } catch (err) {
+          const entry = { issue: issue.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+        }
+        continue;
+      }
+
+      if (!openPr) continue;
+
+      let evaluation: ResumeEvaluation;
+      try {
+        evaluation = await evaluateOpenAgentPrRecovery(
+          token,
+          issue as IssueDetailsNode & { id: string; number: number },
+          "In progress",
+          existingItemId,
+          comments,
+          openPr,
+          nowMs,
+          { mode: "dead-worker", counter, budgetRemaining },
+        );
+      } catch (err) {
+        const entry = { issue: issue.number, error: errorMessage(err) };
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+        errors.push(entry);
+        continue;
+      }
+      if (evaluation.kind === "budget-exhausted") {
+        budgetExhausted = true;
+        break;
+      }
+      if (evaluation.kind === "skip") continue;
+      if (evaluation.kind === "deferred") {
+        deferredIssues.push({ issue: evaluation.issue, reason: evaluation.reason });
+        continue;
+      }
+      if (evaluation.kind === "transient-error") {
+        const entry = { issue: evaluation.issue, error: evaluation.error };
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+        errors.push(entry);
+        continue;
+      }
+      if (evaluation.kind === "none") {
+        const statusCalls = existingItemId ? 1 : 2;
+        if (budgetRemaining() < statusCalls) {
+          budgetExhausted = true;
+          break;
+        }
+        counter.used += statusCalls;
+        try {
+          await setProjectStatus(token, issue.id, "In review", existingItemId, counter);
+          recovered.push(issue.number);
+          actions.push({
+            issue: issue.number,
+            status: "In review",
+            pr: openPr.number,
+            reason: "dead-worker-open-pr-in-review",
+          });
+        } catch (err) {
+          const entry = { issue: issue.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+        }
+        continue;
+      }
+
+      const statusCalls = evaluation.existingItemId ? 1 : 2;
+      if (budgetRemaining() < statusCalls + 1) {
+        budgetExhausted = true;
+        break;
+      }
+      const meta: Record<string, unknown> = {
+        reason: evaluation.reason,
+        ...(evaluation.prNumber !== undefined ? { pr: evaluation.prNumber } : {}),
+        ...(evaluation.sha !== undefined ? { sha: evaluation.sha } : {}),
+      };
+      counter.used += statusCalls + 1;
+      try {
+        const launchRes = await launchWithStatus(
+          token,
+          "dead-worker-recovery",
+          evaluation.issueId,
+          evaluation.issueNumber,
+          evaluation.body,
+          "In review",
+          "In progress",
+          meta,
+          evaluation.existingItemId,
+          counter,
+        );
+        if (launchRes.triggered === true) {
+          recovered.push(evaluation.issueNumber);
+          actions.push({ issue: evaluation.issueNumber, status: "In review", ...meta });
+        } else {
+          counter.used++;
+          errors.push({
+            issue: evaluation.issueNumber,
+            error: typeof launchRes.error === "string" ? launchRes.error : "launch-failed",
+            ...(typeof launchRes.rollbackError === "string"
+              ? { rollbackError: launchRes.rollbackError }
+              : {}),
+          });
+        }
+      } catch (err) {
+        const entry = { issue: evaluation.issueNumber, error: errorMessage(err) };
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+        errors.push(entry);
+      }
+    }
+    if (budgetExhausted) break;
+  }
+
+  return {
+    kind: "dead-worker-recovery",
+    inspected: inspectedCount,
+    maxRecoveries: recoveryLimit,
+    recovered,
+    actions,
+    subrequestsUsed: counter.used,
+    ...(deferredIssues.length > 0 ? { deferredIssues } : {}),
+    ...(budgetExhausted ? { budgetExhausted: true } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 };
@@ -6933,7 +7537,12 @@ app.post("/webhook", async (c) => {
 export const handleScheduled = async (
   controller: { cron?: string; scheduledTime?: number },
   env: Bindings,
-  options?: { nowMs?: number; maxLaunchesPerSweep?: number; maxSubrequests?: number },
+  options?: {
+    nowMs?: number;
+    maxLaunchesPerSweep?: number;
+    maxSubrequests?: number;
+    maxDeadWorkerRecoveriesPerTick?: number;
+  },
 ): Promise<Record<string, unknown>> => {
   const nowMs = options?.nowMs ?? Date.now();
   if (await isKillSwitchEnabled(env)) {
@@ -6955,8 +7564,47 @@ export const handleScheduled = async (
   const subrequestCounter: SubrequestCounter = { used: 1, limit: maxSubrequests };
   const token = await mintInstallationToken(env, subrequestCounter);
   if (resumeState?.resumePending !== true) {
-    const sweep = await sweepUnblocked(token, options);
-    const out = { scheduled: true, cron: controller.cron ?? "", sweep };
+    const [issuesResp, prsPage] = await Promise.all([
+      fetchAllOpenIssues(token, subrequestCounter),
+      fetchOpenSweepPrsPage(token, subrequestCounter),
+    ]);
+    const sweep = await sweepUnblocked(token, {
+      ...options,
+      nowMs,
+      prefetchedIssues: issuesResp,
+      prefetchedPrs: {
+        openPrIssues: collectOpenAgentPrIssues(prsPage.nodes),
+        dependabotPrs: collectOpenDependabotPrs(prsPage.nodes),
+        truncated: prsPage.truncated,
+      },
+      subrequestCounter,
+    });
+    const sweepTriggered = Array.isArray(sweep.triggered)
+      ? sweep.triggered.filter((n): n is number => typeof n === "number")
+      : [];
+    const sweepDependabotTriggered = Array.isArray(sweep.dependabotTriggered)
+      ? sweep.dependabotTriggered.filter((n): n is number => typeof n === "number")
+      : [];
+    let deadWorkerRecovery: Record<string, unknown>;
+    try {
+      deadWorkerRecovery = await recoverDeadInProgressWorkers(token, nowMs, {
+        maxRecoveries: options?.maxDeadWorkerRecoveriesPerTick,
+        maxSubrequests,
+        subrequestCounter,
+        excludeIssues: new Set([...sweepTriggered, ...sweepDependabotTriggered]),
+        prefetchedIssues: issuesResp,
+        prefetchedPrs: prsPage,
+      });
+    } catch (err) {
+      const errText = errorMessage(err);
+      console.error(JSON.stringify({ kind: "dead-worker-recovery", error: errText }));
+      deadWorkerRecovery = {
+        kind: "dead-worker-recovery",
+        error: errText,
+        subrequestsUsed: subrequestCounter.used,
+      };
+    }
+    const out = { scheduled: true, cron: controller.cron ?? "", sweep, deadWorkerRecovery };
     console.log(JSON.stringify(out));
     return out;
   }
@@ -6966,6 +7614,7 @@ export const handleScheduled = async (
   const finishResumeTick = async (
     resumePayload: Record<string, unknown>,
     completed: boolean,
+    deadWorkerRecovery?: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
     const reachedTickCap = !completed && nextResumeTicks >= MAX_RESUME_TICKS;
     const cleared = completed || reachedTickCap;
@@ -6988,6 +7637,7 @@ export const handleScheduled = async (
         ...(reachedTickCap ? { maxResumeTicksReached: true, unprocessedCount } : {}),
         resumePending: !cleared,
       },
+      ...(deadWorkerRecovery ? { deadWorkerRecovery } : {}),
     };
     console.log(JSON.stringify(out));
     return out;
@@ -7084,7 +7734,39 @@ export const handleScheduled = async (
       prefetchedIssues: issuesResp,
       prefetchedPrs: prsResp,
     });
-    return finishResumeTick(resume, resume.completed === true && resume.remainingResumable === 0);
+    const resumeTriggered = Array.isArray(resume.triggered)
+      ? resume.triggered.filter((n): n is number => typeof n === "number")
+      : [];
+    let deadWorkerRecovery: Record<string, unknown> | undefined;
+    if (maxSubrequests - subrequestCounter.used >= LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+      try {
+        deadWorkerRecovery = await recoverDeadInProgressWorkers(token, nowMs, {
+          maxRecoveries: options?.maxDeadWorkerRecoveriesPerTick,
+          maxSubrequests,
+          subrequestCounter,
+          excludeIssues: new Set([
+            ...sweepTriggered,
+            ...sweepDependabotTriggered,
+            ...resumeTriggered,
+          ]),
+          prefetchedIssues: issuesResp,
+          prefetchedPrs: prsResp,
+        });
+      } catch (err) {
+        const errText = errorMessage(err);
+        console.error(JSON.stringify({ kind: "dead-worker-recovery", error: errText }));
+        deadWorkerRecovery = {
+          kind: "dead-worker-recovery",
+          error: errText,
+          subrequestsUsed: subrequestCounter.used,
+        };
+      }
+    }
+    return finishResumeTick(
+      resume,
+      resume.completed === true && resume.remainingResumable === 0,
+      deadWorkerRecovery,
+    );
   } catch (err) {
     const errText = errorMessage(err);
     console.error(JSON.stringify({ kind: "kill-switch-resume", error: errText }));

@@ -159,16 +159,19 @@ import {
   selectRestackTargets,
 } from '../tools/harness-v2/restack-open-prs.mjs';
 import {
+  BRIDGE_DEAD_WORKER_RECOVERY_MARKER,
   BRIDGE_LLM_SENDBACK_MARKER,
   BRIDGE_MERGE_CONFLICT_MARKER,
   BRIDGE_RUN_MARKER,
   BRIDGE_SENDBACK_MARKER,
   DEFAULT_GH_RETRY_DELAYS_MS,
+  candidates as selectTargetCandidates,
   computeTriggerSinceIso,
   execGhWithRetry,
   isTransientGhError,
   isTriggerSuperseded,
   isTrustedIssueUser,
+  parseTriggerComment,
   reason as selectTargetReason,
 } from '../tools/select-targets.mjs';
 import {
@@ -11125,6 +11128,72 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       { sendback: false },
     ),
     true,
+  );
+
+  // 6b. L-130 (select-targets.mjs + model-router.mjs): dead-worker-recovery trigger accepted cleanly without resetting L-113 counters or inflating failures
+  assert.equal(BRIDGE_DEAD_WORKER_RECOVERY_MARKER, '<!-- project-bridge:run:dead-worker-recovery -->');
+  assert.deepEqual(
+    parseTriggerComment({ user: bridgeBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER }),
+    { ok: true, sendback: false },
+  );
+  assert.deepEqual(
+    parseTriggerComment({ user: workerBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER }),
+    { ok: false, sendback: false },
+  );
+  assert.deepEqual(
+    parseTriggerComment({ user: { type: 'User', login: 'pycabbage' }, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER }),
+    { ok: false, sendback: false },
+  );
+  assert.deepEqual(
+    selectTargetCandidates('issue_comment', {
+      issue: { number: 1905 },
+      comment: { user: bridgeBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER },
+    }),
+    { numbers: [1905], sendback: false },
+  );
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 300, user: bridgeBot, body: BRIDGE_LLM_SENDBACK_MARKER },
+        { id: 301, user: bridgeBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER },
+      ],
+      300,
+      { sendback: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 300, user: bridgeBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER },
+        { id: 301, user: bridgeBot, body: BRIDGE_SENDBACK_MARKER },
+      ],
+      300,
+      { sendback: false },
+    ),
+    true,
+  );
+  assert.equal(
+    selectTargetReason(
+      { state: 'open', type: { name: 'Task' }, user: workerBot },
+      { openBlockers: 0, subIssues: 0, openAgentPrs: 1, superseded: false, sendback: false },
+    ),
+    '既に open な agent PR がある',
+  );
+  const recoveryHistory = analyzeAttemptHistory([
+    { user: bridgeBot, body: BRIDGE_RUN_MARKER },
+    { user: workerBot, body: '<!-- harness-v2:attempt:failed tier=primary stage=judge --> fail 1' },
+    { user: bridgeBot, body: BRIDGE_DEAD_WORKER_RECOVERY_MARKER },
+  ]);
+  assert.deepEqual(
+    [
+      recoveryHistory.primaryBuildFailures,
+      recoveryHistory.failedAttempts,
+      recoveryHistory.infraFailures,
+      recoveryHistory.activeMergeConflict,
+      recoveryHistory.mergeConflictCycle,
+    ],
+    [1, 1, 0, false, false],
   );
 
   // 7. N1-A (mint-app-token.sh): delegates to direct Node.js mint-app-token.mjs (zero external binary download), exports GH_CONFIG_DIR & GIT_CONFIG_GLOBAL, and cleans up temp dir via EXIT trap on both success and failure

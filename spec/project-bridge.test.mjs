@@ -53,6 +53,7 @@ const {
   ProjectStatusUpdateError,
   readKillSwitchResumeState,
   reconcileKillSwitchResume,
+  recoverDeadInProgressWorkers,
   RULES,
   sanitizeClientErrorPayload,
   setProjectStatus,
@@ -8445,18 +8446,18 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       );
     }
 
-    // 8. H-12a (strict L-115): steady-state handleScheduled() surfaces expired Ready runs in expiredReadyRuns as observation-only without timer-driven re-dispatch, leaving In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
+    // 8. H-12a (strict L-115 / L-130): steady-state handleScheduled() surfaces expired Ready runs in expiredReadyRuns as observation-only without timer-driven re-dispatch, leaving live (<=180m) In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
     {
       const nowMs = Date.parse('2026-12-14T12:00:00Z');
       const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
       const expiredReady = mkNodeWithItemId({ number: 2301, status: 'Ready', comments: [botCmt(minsAgo(135), B_BOT, BC.runMarker)] });
       const freshReady = mkNodeWithItemId({ number: 2302, status: 'Ready', comments: [botCmt(minsAgo(120), B_BOT, BC.runMarker)] });
-      const inProgressExpired = mkNodeWithItemId({ number: 2303, status: 'In progress', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker), botCmt(minsAgo(195), W_BOT, `${BC.startedMarker} s`)] });
+      const inProgressLive = mkNodeWithItemId({ number: 2303, status: 'In progress', comments: [botCmt(minsAgo(175), B_BOT, BC.runMarker), botCmt(minsAgo(170), W_BOT, `${BC.startedMarker} s`)] });
       const inReviewExpired = mkNodeWithItemId({ number: 2304, status: 'In review', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
       const decomposedReady = mkNodeWithItemId({ number: 2305, status: 'Ready', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker), botCmt(minsAgo(190), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#2399 --> split')] });
       const openPrReady = mkNodeWithItemId({ number: 2306, status: 'Ready', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
       const backlogExpired = mkNodeWithItemId({ number: 2308, status: 'Backlog', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
-      const allNodes = [expiredReady, freshReady, inProgressExpired, inReviewExpired, decomposedReady, openPrReady, backlogExpired];
+      const allNodes = [expiredReady, freshReady, inProgressLive, inReviewExpired, decomposedReady, openPrReady, backlogExpired];
       const byId = new Map(allNodes.map((n) => [n.id, n]));
       const lean = (a) => a.map(({ id, number, state, author, repository, issueType, subIssues, projectItems }) => ({ id, number, state, author, repository, issueType, subIssues, projectItems }));
       const calls = [];
@@ -8543,6 +8544,327 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       const clearedState = await readKillSwitchResumeState({ BRIDGE_STATE_KV: stateKv });
       assert.equal(clearedState?.unprocessedCount, undefined);
       assert.equal(clearedState?.resumePending, false);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    bridgeRuntime.sleep = origSleep;
+  }
+});
+
+test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + dead-worker-recovery), Case 2 (open PR -> In review + PR recovery), strict L-115 guards, prioritization, and per-tick cap', async () => {
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  bridgeRuntime.sleep = async () => {};
+  const nowMs = Date.parse('2026-12-14T12:30:00Z');
+  const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+  const R_BOT = BC.reviewBotLogin.replace(/\[bot\]$/, '');
+  const prSha = (n) => String(n % 10).repeat(40);
+  const mkNode = ({ updatedAt, blocking = [], itemId, ...opts }) => {
+    const node = mkBridgeNode(opts);
+    if (node.projectItems.nodes.length > 0) {
+      node.projectItems.nodes[0].id = itemId ?? `PVTI_I_${node.number}`;
+    }
+    return { ...node, updatedAt, blocking: { nodes: blocking } };
+  };
+  const lean = (arr) =>
+    arr.map(({ id, number, state, updatedAt, author, repository, issueType, subIssues, blocking, projectItems }) => ({
+      id,
+      number,
+      state,
+      updatedAt,
+      author,
+      repository,
+      issueType,
+      subIssues,
+      blocking,
+      projectItems,
+    }));
+  const mkPr = ({ number, issue, shaVal, isDraft = false, baseRefName = 'main', mergeable = 'MERGEABLE', mergeStateStatus = 'BLOCKED', autoMergeRequest = null, reviews = [], checks = [] }) => ({
+    number,
+    isDraft,
+    headRefName: `agent/issue-${issue}`,
+    headRefOid: shaVal,
+    baseRefName,
+    headRepository: { nameWithOwner: REPO },
+    mergeable,
+    mergeStateStatus,
+    autoMergeRequest,
+    reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: reviews },
+    commits: {
+      nodes: [
+        {
+          commit: {
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false },
+                nodes: checks.map((c) => ({ __typename: 'CheckRun', ...c })),
+              },
+            },
+          },
+        },
+      ],
+    },
+  });
+  const statusMutationsFor = (calls, itemId) =>
+    calls
+      .filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') && c.body?.variables?.item === itemId)
+      .map((c) => c.body.variables.option);
+
+  try {
+    assert.equal(BC.deadWorkerStaleWindowMs, 180 * 60 * 1000);
+    assert.equal(BC.maxDeadWorkerRecoveriesPerTick, 8);
+    assert.equal(BC.deadWorkerRecoveryMarker, '<!-- project-bridge:run:dead-worker-recovery -->');
+
+    // 1. Case 1 (no PR): real #1905 pattern (status:in-progress >180m) & #1895 pattern (run:retry >180m), blocking priority over older non-blocking, and rollback on POST failure
+    {
+      const n1905 = mkNode({
+        number: 1905,
+        status: 'In progress',
+        updatedAt: minsAgo(1769),
+        blocking: [{ state: 'OPEN' }],
+        comments: [
+          botCmt(minsAgo(1770), B_BOT, BC.retryMarker),
+          botCmt(minsAgo(1769), W_BOT, `${BC.startedMarker} Worker started (attempt 1, tier primary).`),
+        ],
+      });
+      const n1895 = mkNode({
+        number: 1895,
+        status: 'In progress',
+        updatedAt: minsAgo(1768),
+        comments: [
+          botCmt(minsAgo(1769), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=infra --> fail`),
+          botCmt(minsAgo(1768), B_BOT, BC.retryMarker),
+        ],
+      });
+      const n1894 = mkNode({
+        number: 1894,
+        status: 'In progress',
+        updatedAt: minsAgo(1900),
+        comments: [botCmt(minsAgo(1900), W_BOT, `${BC.startedMarker} stale older non-blocking`)],
+      });
+      const all = [n1894, n1895, n1905];
+      const byId = new Map(all.map((n) => [n.id, n]));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(all)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, { maxRecoveries: 2 });
+      assert.deepEqual(res.recovered, [1905, 1894], 'blocking #1905 must recover first, followed by oldest-stale #1894 under maxRecoveries=2');
+      assert.equal(postedCmt(calls, 1905)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 1894)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 1895), undefined, '#1895 deferred by per-tick cap');
+      assert.deepEqual(statusMutationsFor(calls, 'PVTI_I_1905'), [BC.statusOptions.Ready]);
+      assert.deepEqual(statusMutationsFor(calls, 'PVTI_I_1894'), [BC.statusOptions.Ready]);
+
+      // Verify #1895 (latest marker = project-bridge:run:retry >180m) recovers cleanly too, and rollback restores In progress if comment POST fails
+      const rbCalls = [];
+      const nRollback = mkNode({
+        number: 1893,
+        status: 'In progress',
+        updatedAt: minsAgo(2000),
+        blocking: [{ state: 'OPEN' }],
+        comments: [botCmt(minsAgo(2000), W_BOT, `${BC.startedMarker} s`)],
+      });
+      const rbAll = [nRollback, n1895];
+      const rbById = new Map(rbAll.map((n) => [n.id, n]));
+      globalThis.fetch = mkBridgeFetch(rbCalls, {
+        rest: (u, b) => (u.endsWith('/issues/1893/comments') && b !== undefined ? new Response('boom', { status: 422 }) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(rbAll)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => rbById.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const rbRes = await recoverDeadInProgressWorkers('ghs_tok', nowMs);
+      assert.deepEqual(rbRes.recovered, [1895]);
+      assert.equal(postedCmt(rbCalls, 1895)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.deepEqual(statusMutationsFor(rbCalls, 'PVTI_I_1893'), [BC.statusOptions.Ready, BC.statusOptions['In progress']]);
+      assert.equal(rbRes.errors?.length, 1);
+    }
+
+    // 2. Case 2 (open agent/issue-<N> PR): transitions In progress -> In review and dispatches matching PR recovery across all 6 sub-cases (plus healthy PR -> In review only)
+    {
+      const mkStale = (num, extraComments = []) =>
+        mkNode({
+          number: num,
+          status: 'In progress',
+          updatedAt: minsAgo(300),
+          comments: [...extraComments, botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} stale`)],
+        });
+      const issues = [
+        mkStale(2501), // merge conflict -> run:merge-conflict
+        mkStale(2502, [botCmt(minsAgo(320), B_BOT, BC.llmSendbackMarker)]), // oc-pm CHANGES_REQUESTED before dead worker -> run:llm-sendback
+        mkStale(2503), // pr-review crash (resolve failed, no oc-pm review) -> pr-review:rerun
+        mkStale(2504), // CI failure on fresh headSha -> run:ci-failure sha=<head>
+        mkStale(2505, [botCmt(minsAgo(350), B_BOT, `${BC.ciFailurePrefix}sha=${prSha(2505)} -->`), botCmt(minsAgo(310), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=judge --> fail`), botCmt(minsAgo(305), B_BOT, BC.retryMarker)]), // #1889 pattern: ci-failure already posted on same SHA before retry worker died -> run:retry
+        mkStale(2506), // oc-pm APPROVED + checks passing + main + !autoMerge -> auto-merge:recheck
+        mkStale(2507), // healthy PR with checks IN_PROGRESS -> In review only (0 comments)
+        mkStale(2508, [botCmt(minsAgo(1), B_BOT, `${BC.prReviewRerunPrefix}pr=#3508 sha=${prSha(2508)} -->`)]), // within 120s pr-review:rerun cooldown -> deferred (stays In progress)
+      ];
+      const prs = [
+        mkPr({ number: 3501, issue: 2501, shaVal: prSha(2501), mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+        mkPr({ number: 3502, issue: 2502, shaVal: prSha(2502), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2502) }, submittedAt: minsAgo(325) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3503, issue: 2503, shaVal: prSha(2503), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+        mkPr({ number: 3504, issue: 2504, shaVal: prSha(2504), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2504) }, submittedAt: minsAgo(340) }], checks: [{ databaseId: 1, name: 'Tier-1 E2E', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+        mkPr({ number: 3505, issue: 2505, shaVal: prSha(2505), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2505) }, submittedAt: minsAgo(360) }], checks: [{ databaseId: 1, name: 'Tier-1 E2E', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+        mkPr({ number: 3506, issue: 2506, shaVal: prSha(2506), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2506) }, submittedAt: minsAgo(340) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3507, issue: 2507, shaVal: prSha(2507), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }] }),
+        mkPr({ number: 3508, issue: 2508, shaVal: prSha(2508), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+      ];
+      const byId = new Map(issues.map((n) => [n.id, n]));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(issues)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage(prs) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, { prefetchedIssues: { nodes: lean(issues), truncated: false }, prefetchedPrs: { nodes: prs, truncated: false } });
+      assert.deepEqual(res.recovered, [2501, 2502, 2503, 2504, 2505, 2506, 2507]);
+      assert.deepEqual(res.deferredIssues, [{ issue: 2508, reason: 'pr-review-rerun-cooldown' }]);
+      assert.equal(postedCmt(calls, 2501)?.body?.body, BC.mergeConflictMarker);
+      assert.equal(postedCmt(calls, 2502)?.body?.body, BC.llmSendbackMarker);
+      assert.equal(postedCmt(calls, 2503)?.body?.body, `${BC.prReviewRerunPrefix}pr=#3503 sha=${prSha(2503)} -->`);
+      assert.equal(postedCmt(calls, 2504)?.body?.body, `${BC.ciFailurePrefix}sha=${prSha(2504)} -->`);
+      assert.equal(postedCmt(calls, 2505)?.body?.body, BC.retryMarker);
+      assert.equal(postedCmt(calls, 2506)?.body?.body, `${BC.autoMergeRecheckPrefix}pr=#3506 sha=${prSha(2506)} -->`);
+      assert.equal(postedCmt(calls, 2507), undefined, 'healthy open PR moves to In review without posting a comment');
+      assert.equal(postedCmt(calls, 2508), undefined, 'cooldown-deferred open PR posts nothing and stays In progress');
+      for (const n of [2501, 2502, 2503, 2504, 2505, 2506, 2507]) {
+        assert.deepEqual(statusMutationsFor(calls, `PVTI_I_${n}`), [BC.statusOptions['In review']], `#${n} must transition In progress -> In review`);
+      }
+      assert.deepEqual(statusMutationsFor(calls, 'PVTI_I_2508'), [], 'cooldown-deferred #2508 must not mutate Status');
+    }
+
+    // 3. Strict L-115 / L-130 fail-closed guards: NONE of these may ever be touched
+    {
+      const unverifiedTail140 = mkNode({
+        number: 2610,
+        status: 'In progress',
+        updatedAt: minsAgo(200),
+        comments: [botCmt(minsAgo(140), 'user', 'discussion')],
+        commentsHasPrev: true,
+        commentsCursor: 'cur_2610',
+      });
+      const nullNodeCmt = mkNode({
+        number: 2611,
+        status: 'In progress',
+        updatedAt: minsAgo(200),
+        comments: [null, botCmt(minsAgo(200), W_BOT, `${BC.startedMarker} s`)],
+      });
+      const guarded = [
+        mkNode({ number: 2601, status: 'In progress', updatedAt: minsAgo(180), comments: [botCmt(minsAgo(180), W_BOT, `${BC.startedMarker} exact 180m`)] }),
+        mkNode({ number: 2602, status: 'In progress', updatedAt: minsAgo(179), comments: [botCmt(minsAgo(179), W_BOT, `${BC.startedMarker} live`)] }),
+        mkNode({ number: 2603, status: 'In review', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2604, status: 'Backlog', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 2605, status: 'Done', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2606, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split'), botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2607, status: 'In progress', updatedAt: minsAgo(300), labels: [{ name: 'needs-owner' }], comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2608, status: 'In progress', updatedAt: minsAgo(300), blockedBy: [{ state: 'OPEN' }], comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2609, status: 'In progress', updatedAt: minsAgo(300), subIssues: 1, comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        unverifiedTail140,
+        nullNodeCmt,
+        mkNode({ number: 2612, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), W_BOT, `${BC.startedMarker} s`), botCmt(minsAgo(300), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=judge --> f`)] }),
+        mkNode({ number: 2613, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), W_BOT, `${BC.startedMarker} s`), botCmt(minsAgo(300), W_BOT, `${BC.attemptPrOpenedPrefix} tier=primary --> pr`)] }),
+        mkNode({ number: 2614, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), W_BOT, `${BC.startedMarker} s`), botCmt(minsAgo(300), W_BOT, '<!-- harness-v2:attempt:merged --> merged')] }),
+        mkNode({ number: 2615, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker), botCmt(minsAgo(180), B_BOT, BC.deadWorkerRecoveryMarker)] }),
+        mkNode({ number: 2616, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), 'human-note', 'no bot marker')] }),
+        mkNode({ number: 2617, status: 'In progress', updatedAt: minsAgo(300), author: { __typename: 'Bot', login: B_BOT }, comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2618, status: 'In progress', updatedAt: minsAgo(300), type: 'Bug', comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2619, status: 'In progress', updatedAt: minsAgo(300), isArchived: true, comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 2620, status: 'In progress', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} draft pr`)] }),
+      ];
+      const byId = new Map(guarded.map((n) => [n.id, n]));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(guarded)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 3620, isDraft: true, headRefName: 'agent/issue-2620', headRefOid: prSha(2620), baseRefName: 'main', headRepository: { nameWithOwner: REPO } }]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('comments(last: 100, before: $before)')) return gJson({ node: { comments: { pageInfo: { hasPreviousPage: true, startCursor: null }, nodes: [botCmt(minsAgo(150), W_BOT, `${BC.startedMarker} truncated`)] } } });
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs);
+      assert.deepEqual(res.recovered, []);
+      assert.equal(calls.some((c) => c.url.includes('/comments')), false, 'guarded issues must never receive comments');
+      assert.equal(calls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')), false, 'guarded issues must never mutate Project status');
+    }
+
+    // 4. End-to-end handleScheduled(): killSwitch=on skips dead-worker recovery; killSwitch=off runs sweepUnblocked + dead-worker recovery (both no-PR and REST-fallback open-PR) and enforces default per-tick cap = 8
+    {
+      const ksCalls = [];
+      const kvStore = new Map();
+      const stateKv = { get: async (k) => kvStore.get(k) ?? null, put: async (k, v) => { kvStore.set(k, v); } };
+      globalThis.fetch = mkBridgeFetch(ksCalls, {});
+      const ksOn = await handleScheduled({ cron: '*/2 * * * *' }, { ...mkTestEnv('l130-ks-on', async () => 'on'), BRIDGE_STATE_KV: stateKv }, { nowMs });
+      assert.deepEqual([ksOn.killSwitch, ksOn.skipped, ksOn.deadWorkerRecovery, ksCalls.length], [true, true, undefined, 0]);
+
+      kvStore.clear();
+      const manyDead = Array.from({ length: 10 }, (_, idx) =>
+        mkNode({
+          number: 2701 + idx,
+          status: 'In progress',
+          updatedAt: minsAgo(400 - idx),
+          comments: [botCmt(minsAgo(400 - idx), W_BOT, `${BC.startedMarker} stale`)],
+        }),
+      );
+      const openPrDead = mkNode({
+        number: 2701,
+        status: 'In progress',
+        updatedAt: minsAgo(500),
+        blocking: [{ state: 'OPEN' }],
+        comments: [botCmt(minsAgo(500), W_BOT, `${BC.startedMarker} stale open pr`)],
+      });
+      manyDead[0] = openPrDead;
+      const byId = new Map(manyDead.map((n) => [n.id, n]));
+      const schedCalls = [];
+      globalThis.fetch = mkBridgeFetch(schedCalls, {
+        rest: (u) => {
+          if (u.endsWith('/pulls/3701')) {
+            return Response.json({ number: 3701, state: 'open', draft: false, mergeable: true, mergeable_state: 'blocked', auto_merge: null, head: { ref: 'agent/issue-2701', sha: prSha(2701), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
+          }
+          if (u.includes('/pulls/3701/reviews')) {
+            return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: prSha(2701), submitted_at: minsAgo(520) }]);
+          }
+          if (u.includes(`/commits/${prSha(2701)}/check-runs`)) {
+            return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' }] });
+          }
+          return undefined;
+        },
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(manyDead)) } });
+          if (q.includes('pullRequests(states: OPEN')) {
+            return gJson({ repository: { pullRequests: gPage([{ number: 3701, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-2701', headRefOid: prSha(2701), headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: { __typename: 'Bot', login: W_BOT } }]) } });
+          }
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const schedOff = await handleScheduled({ cron: '*/2 * * * *' }, { ...mkTestEnv('l130-ks-off', async () => 'off'), BRIDGE_STATE_KV: stateKv }, { nowMs });
+      assert.equal(schedOff.deadWorkerRecovery.maxRecoveries, 8);
+      assert.deepEqual(schedOff.deadWorkerRecovery.recovered, [2701, 2702, 2703, 2704, 2705, 2706, 2707, 2708]);
+      assert.equal(postedCmt(schedCalls, 2701)?.body?.body, BC.llmSendbackMarker);
+      assert.deepEqual(statusMutationsFor(schedCalls, 'PVTI_I_2701'), [BC.statusOptions['In review']]);
+      for (let n = 2702; n <= 2708; n++) {
+        assert.equal(postedCmt(schedCalls, n)?.body?.body, BC.deadWorkerRecoveryMarker);
+        assert.deepEqual(statusMutationsFor(schedCalls, `PVTI_I_${n}`), [BC.statusOptions.Ready]);
+      }
+      assert.equal(postedCmt(schedCalls, 2709), undefined, '9th stale issue capped by maxDeadWorkerRecoveriesPerTick=8');
+      assert.equal(postedCmt(schedCalls, 2710), undefined, '10th stale issue capped by maxDeadWorkerRecoveriesPerTick=8');
+      assert.ok(schedCalls.length <= 40, `steady-state tick with 8 recoveries must stay <=40 subrequests, got ${schedCalls.length}`);
     }
   } finally {
     globalThis.fetch = origFetch;
