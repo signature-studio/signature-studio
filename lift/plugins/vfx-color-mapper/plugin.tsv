@@ -1,0 +1,3 @@
+# VFX Color Mapper（Effects、本体 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x19170・0x33690・0x336b0、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+key	guest	role	sha256	size	hook	args	omit
+effects.vfx-color-mapper.vfx_color_mapper_x64.dll	Plugins\Fruity\Effects\VFX Color Mapper\VFX Color Mapper_x64.dll	本体	2a6d3d6fc3d2f60da09e86ebe2750400f216bfd2f6406e0f924c85bb97a66c07	3918848	rva:0x19170,0x33690,0x336b0	--pdata	-
