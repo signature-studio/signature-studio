@@ -13,7 +13,7 @@ import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
-import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { extraInstallers, extractExtra, extractInno, innoName, innoPlugins, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
 import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
@@ -152,6 +152,15 @@ ok('matchRows は行どおりの file なら、その binary を返す', matchRo
 ok('matchRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ sha256: '0'.repeat(64) })], synthFiles)), true);
 ok('matchRows は大きさが違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ bytes: synthData.length + 1 })], synthFiles)), true);
 ok('matchRows は行の file が installer に無ければ例外', threw(() => matchRows([synthRow({ path: 'code$GetVST3_64Dir/Other.vst3' })], synthFiles)), true);
+const alternate = Buffer.from(synthData).fill(0, 0, 1);
+const sameDest = { dest: synthFiles[0].dest, data: alternate };
+ok('matchRows は同じ宛先の別ビルドを SHA-256 で区別する',
+  matchRows([synthRow({}), synthRow({ sha256: sha256(alternate) })], [sameDest, ...synthFiles]).map((b) => b.sha256),
+  [sha256(synthData), sha256(alternate)]);
+ok('matchRows は同じ宛先・同じハッシュの複数エントリを拒否する',
+  threw(() => matchRows([synthRow({})], [...synthFiles, ...synthFiles])), true);
+ok('matchRows は異なる宛先の曖昧な一致をハッシュだけでは解決しない',
+  threw(() => matchRows([synthRow({})], [...synthFiles, { ...sameDest, dest: `Top\\${sameDest.dest}` }])), true);
 
 const vendorData = Buffer.from('synthetic vendor-placed bytes');
 const vendorRow = { plugin: 'Synth', path: 'C__Program Files__Common Files__<提供元>__Synth/Synth.vst3', bytes: vendorData.length, sha256: sha256(vendorData) };
@@ -207,9 +216,10 @@ const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
 const massiveDir = path.join(EXTRA_DIR, 'massive-xl');
 const smallDir = path.join(EXTRA_DIR, 'small');
 const softubeDir = path.join(EXTRA_DIR, 'softube');
-if (CI && !fs.existsSync(massiveDir) && !fs.existsSync(smallDir) && !fs.existsSync(softubeDir)) {
+const bundlesDir = path.join(EXTRA_DIR, 'bundles');
+if (CI && ![massiveDir, smallDir, softubeDir, bundlesDir].some((dir) => fs.existsSync(dir))) {
   failed++;
-  console.log('FAIL external-extra の massive-xl も small も softube も復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
+  console.log('FAIL external-extra の検証対象（massive-xl・small・softube・bundles）が復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
 }
 /**
  * whether the installer `name` of the group folder `dir` is here to check. A group folder that is not restored is skipped (a small-only worker does not check
@@ -369,6 +379,48 @@ const errorOf = (fn) => {
     return e.message;
   }
 };
+
+if (fs.existsSync(bundlesDir)) {
+  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
+  for (const { key, name, slug } of extraInstallers(extraText, 'bundles')) {
+    if (!checkable(bundlesDir, name, 'bundles の取り出し')) continue;
+    const verified = checkDir([lockEntry(lock, key)], bundlesDir).ok;
+    ok(`${slug}: インストーラはロックと一致する`, verified, true);
+    if (!verified) continue;
+    const file = path.join(bundlesDir, name);
+    if (slug === 'u-he') {
+      ok(`${slug}: 暗号化アーカイブはパスワードなしでは開かない（行の照合はこの変更では行わない）`, /a password is required/.test(errorOf(() => innoFiles(fs.readFileSync(file)))), true);
+    } else {
+      const rows = inventoryRows(pluginText, name);
+      const count = { fabfilter: 68, 'kickstart-2': 2, aom: 68 }[slug];
+      const bins = innoPlugins(fs.readFileSync(file), rows);
+      ok(`${slug}: 登録した VST3・VST2 はすべて TSV のサイズ・SHA-256 と一致する PE`,
+        [bins.length, bins.every((b) => isPe(b.data))], [count, true]);
+    }
+  }
+  const bundleNames = ['FabFilter Total Bundle_1797102848.exe', 'Kickstart 2.0.6 Setup.exe', 'A.O.M. Total Bundle v1.18.10.exe', 'u-he All Effects 2019.3 CE.exe'];
+  if (bundleNames.every((name) => checkable(bundlesDir, name, 'bundles の取り出し'))) {
+    const verifiedRows = bundleNames.slice(0, 3).flatMap((name) => vst3Rows(pluginText, name));
+    const tmpOut = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-bundles-'));
+    const lines = [];
+    const write = process.stdout.write;
+    let rc;
+    try {
+      process.stdout.write = (s) => {
+        lines.push(...String(s).split('\n').filter((ln) => ln !== ''));
+        return true;
+      };
+      rc = extractExtra('bundles', path.join(tmpOut, 'out'));
+    } finally {
+      process.stdout.write = write;
+      fs.rmSync(tmpOut, { recursive: true, force: true });
+    }
+    const written = lines.map((ln) => JSON.parse(ln));
+    ok('bundles の取り出しは未照合の u-he（パスワードが要る）を飛ばし、終了コード 1 を返す', rc, 1);
+    ok('bundles の取り出しは照合済みの 3 件の VST3 だけを書き出し、各 sha256 は TSV の行と一致する',
+      [written.length, written.every((w) => verifiedRows.some((r) => r.sha256 === w.sha256))], [verifiedRows.length, true]);
+  }
+}
 const notInstaller = path.join(ROOT, 'inputs/external-plugins.tsv');
 ok('installerBinaries は Inno Setup の loader でも 7-Zip で開ける installer でもないファイルを拒否する', threw(() => installerBinaries(notInstaller, vst3Rows(pluginText, SYLENTH))), true);
 /** a file with the offset table of an Inno Setup loader (version 1) whose setup data is named `id` */
@@ -383,6 +435,66 @@ function synthInno(id) {
   b.write(`${id}\0`, 0x100, 'latin1');
   return b;
 }
+
+// One unsolid, stored entry. The metadata blocks have independent CRC-32 checks.
+function synthLegacyInno(encrypted) {
+  const version = encrypted ? '5.5.7' : '6.0.0';
+  const payload = Buffer.from('fixture bytes!');
+  const dest = Buffer.from('{app}\\Fixture.vst3', 'utf16le');
+  const salt = Buffer.from('12345678');
+  const wrap = (raw) => {
+    const head = Buffer.alloc(13);
+    head.writeUInt32LE(4 + raw.length, 4);
+    head.writeUInt32LE(crc32(head.subarray(4, 9)), 0);
+    head.writeUInt32LE(crc32(raw), 9);
+    return Buffer.concat([head, raw]);
+  };
+  const counts = Buffer.alloc(64);
+  counts.writeInt32LE(1, 28);
+  counts.writeInt32LE(1, 32);
+  const header = Buffer.alloc(encrypted ? 93 : 103);
+  if (encrypted) {
+    const verifier = crypto.createHash('sha1').update('PasswordCheckHash').update(salt).update('pass', 'utf16le').digest();
+    verifier.copy(header, 29);
+    salt.copy(header, 49);
+    header[91] = 0x20;
+  } else {
+    header[84] = 3; // LZMA1 globally, but the file location is flagged as stored.
+  }
+  const destSize = Buffer.alloc(4);
+  destSize.writeUInt32LE(dest.length);
+  const entries = wrap(Buffer.concat([Buffer.alloc((encrypted ? 32 : 34) * 4), counts, header,
+    Buffer.alloc(4), destSize, dest, Buffer.alloc(8 * 4 + 43)]));
+  const loc = Buffer.alloc(74);
+  loc.writeBigInt64LE(BigInt(payload.length), 20);
+  loc.writeBigInt64LE(BigInt(payload.length), 28);
+  crypto.createHash('sha1').update(payload).digest().copy(loc, 36);
+  if (encrypted) loc[72] = 0x40;
+  // Known ciphertext generated with an independent RC4 implementation (1000-byte discard).
+  const body = encrypted ? Buffer.concat([salt, Buffer.from('550fce7f942d27703fe73b2438cd', 'hex')]) : payload;
+  const stub = synthInno(`Inno Setup Setup Data (${version}) (u)`);
+  const sliceAt = 0x140 + entries.length + wrap(loc).length;
+  stub.writeUInt32LE(sliceAt, 0x40 + 36);
+  stub.writeUInt32LE(crc32(stub.subarray(0x40, 0x40 + 40)), 0x40 + 40);
+  return Buffer.concat([stub.subarray(0, 0x140), entries, wrap(loc), Buffer.from('zlb\x1a', 'latin1'), body]);
+}
+
+const inno600 = synthLegacyInno(false);
+ok('Inno 6.0.0 のヘッダーとオフセットテーブルからファイルを非実行で展開する',
+  [innoVersion(inno600), ...innoFiles(inno600).map(({ dest, data }) => [dest, data.toString()])],
+  ['6.0.0', ['{app}\\Fixture.vst3', 'fixture bytes!']]);
+const encrypted557 = synthLegacyInno(true);
+const openLegacy = (buf, password) => innoFiles(buf, undefined, { password });
+ok('Inno 5.5.7 の暗号化チャンクはパスワードとファイルの SHA-1 を検証して展開する',
+  openLegacy(encrypted557, 'pass').map(({ data }) => data.toString()), ['fixture bytes!']);
+ok('Inno 5.5.7 はパスワードなしと誤ったパスワードを拒否する',
+  [errorOf(() => innoFiles(encrypted557)), errorOf(() => openLegacy(encrypted557, 'wrong'))],
+  ['Inno: a password is required', 'Inno: incorrect password']);
+const corrupt557 = Buffer.from(encrypted557);
+corrupt557[corrupt557.length - 1] ^= 1;
+ok('Inno 5.5.7 は正しいパスワードでも改変されたチャンクを拒否する',
+  /fails its SHA1/.test(errorOf(() => openLegacy(corrupt557, 'pass'))), true);
+
 const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-'));
 try {
   const unknownFile = path.join(tmpDir, 'unknown.exe');

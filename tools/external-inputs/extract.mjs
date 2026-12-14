@@ -3,8 +3,8 @@
 // DIR's installers are first checked against the lock (as check.mjs does); nothing is taken out when a check fails. NSIS installers are read by 7-Zip (sevenzip.mjs) or nsis.mjs,
 // Inno Setup installers by inno.mjs. No installer is run. --tsv FILE writes the list (plugin, path, bytes, sha256, imports; TAB separated).
 // Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
-// tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads: 5.5.7 (u), 6.1.0,
-// 6.4.0.1, 6.4.2, 6.4.2-xxhash or 6.7.0) out of FILE, and writes each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of
+// tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one unencrypted Inno Setup installer supported by inno.mjs,
+// and writes each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of
 // its row in inputs/external-plugins.tsv before anything is written (fail closed). Exit: 0 when every row gives a binary, 1 when a check fails, 64 for a usage error.
 // tools/external-inputs/extract.mjs --file FILE OUT [--tsv FILE] : inspection aid only (outputs MUST NOT be wired into lift/ without ci/artifacts.lock and
 // inputs/external-plugins.tsv verification per L-009): takes all VST3 PE binaries out of one standalone installer FILE (Inno Setup, NSIS or 7-Zip archive)
@@ -17,8 +17,10 @@
 // InstallAware: Massive XL 2.0.1, whose archive inside has the item data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3) is read by its 7-Zip items. A row names an item when
 // the two paths agree segment by segment from their ends, and differ by at most one leading segment (the archive's root folder may be left out on either side:
 // Sylenth1's item has "Sylenth1 v3.075/", Fresh Air's row has "Fresh Air.Win/"). Each <...> in a row is the text of one segment (a vendor folder). Exactly one item
-// must match a row (fail closed). Each installer is checked against ci/artifacts.lock first, and nothing is written unless every row matches. Exit: 0 when every
-// row gives a binary, 1 when a check fails, 64 for a usage error.
+// must match a row (fail closed); Inno entries at one destination are distinguished by pinned size and SHA-256. Each installer is checked against
+// ci/artifacts.lock first, and nothing is written unless every row matches. An installer that needs a password (Inno Setup 5.5.7 with encryption, such as
+// u-he All Effects) is skipped with a stderr line, the others are written, and the exit is 1. Exit: 0 when every
+// row gives a binary, 1 when a check fails or an installer is skipped, 64 for a usage error.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,6 +40,7 @@ const PLUGIN_TSV_COLUMNS = 10;
 const INNO_FORMATS = ['VST3', 'VST2'];
 const VST3_FORMAT = /^VST3(\(|$)/;
 const NSIS_FORMAT = /^(?:VST[23]|共有コア)(\(|（|$)/;
+const PASSWORD_REQUIRED = 'Inno: a password is required';
 
 /** the plugin name of a lock description: "Serum 2 2.1.5 (VST3)" -> "Serum 2" */
 export function pluginName(used) {
@@ -129,12 +132,13 @@ export function namesItem(row, item) {
   return r.slice(r.length - n).every((seg, i) => segmentPattern(seg).test(t[t.length - n + i]));
 }
 
-/** the index of the one item of `names` (item paths) that the row names: throws unless exactly one item matches, so that nothing is taken out */
-function rowIndex(r, names, exactDepth = false) {
-  const hits = names.flatMap((name, i) => ((!exactDepth || r.path.split('/').length === name.split('/').length) && namesItem(r.path, name) ? [i] : []));
+/** the index of the only matching item: throws unless exactly one item matches, so that nothing is taken out */
+function rowIndex(r, hits) {
   if (hits.length !== 1) throw new Error(`${r.plugin}: ${r.path} に当たる項目が ${hits.length} 件ある（1 件でなければ取り出さない）`);
   return hits[0];
 }
+
+const pathHits = (r, names, exactDepth = false) => names.flatMap((name, i) => ((!exactDepth || r.path.split('/').length === name.split('/').length) && namesItem(r.path, name) ? [i] : []));
 
 /** the binary of the row `r` from the item `item`, throws when its size or sha256 is not the row's */
 function checkedBinary(r, item, data) {
@@ -149,26 +153,31 @@ function checkedBinary(r, item, data) {
  */
 export function matchPathRows(rows, paths, read) {
   return rows.map((r) => {
-    const item = paths[rowIndex(r, paths)];
+    const item = paths[rowIndex(r, pathHits(r, paths))];
     return checkedBinary(r, item, read(item));
   });
 }
 
 /**
- * the binary of each row, from `files` ([{ dest, data }] as innoFiles gives them): throws when a row names no file or more than one, or when its size or sha256
- * is not the row's, so that nothing is taken out
+ * Match Inno files against the inventory. Conditional variants can share an exact destination. Only for that case, use
+ * the pinned size and SHA-256 to require one winning entry. Multiple different destinations are still ambiguous.
  */
 export function matchRows(rows, files) {
   const names = files.map((f) => innoName(f.dest));
   return rows.map((r) => {
-    const i = rowIndex(r, names);
+    let hits = pathHits(r, names);
+    if (hits.length > 1 && hits.every((i) => names[i] === names[hits[0]])) {
+      hits = hits.filter((i) => files[i].data.length === r.bytes &&
+        crypto.createHash('sha256').update(files[i].data).digest('hex') === r.sha256);
+    }
+    const i = rowIndex(r, hits);
     return checkedBinary(r, names[i], files[i].data);
   });
 }
 
 /** the binaries of the rows, read from the Inno Setup installer `buf` (only the files of the rows are decoded) */
-export function innoPlugins(buf, rows) {
-  return matchRows(rows, innoFiles(buf, (dest) => rows.some((r) => namesItem(r.path, innoName(dest)))));
+export function innoPlugins(buf, rows, options) {
+  return matchRows(rows, innoFiles(buf, (dest) => rows.some((r) => namesItem(r.path, innoName(dest))), options));
 }
 
 /** each binary written to out/<plugin>/<base> (the plugin's name in lower case, its other characters as "-"), and its line printed */
@@ -182,7 +191,7 @@ function writeBinaries(binaries, out) {
 }
 
 /** the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads), written to out/<plugin>/ only when each matches its row of the inventory */
-export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifacts.lock'), pluginTsvPath = PLUGIN_TSV } = {}) {
+export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifacts.lock'), pluginTsvPath = PLUGIN_TSV, password } = {}) {
   const name = path.basename(file);
   const lock = fs.readFileSync(lockPath, 'utf8');
   const checked = checkDir([lockEntry(lock, lockKeyForName(lock, name))], path.dirname(file));
@@ -192,7 +201,7 @@ export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifact
   }
   const rows = inventoryRows(fs.readFileSync(pluginTsvPath, 'utf8'), name);
   if (rows.length === 0) throw new Error(`${name} は inputs/external-plugins.tsv に無い`);
-  writeBinaries(innoPlugins(fs.readFileSync(file), rows), out);
+  writeBinaries(innoPlugins(fs.readFileSync(file), rows, { password }), out);
   return 0;
 }
 
@@ -210,14 +219,15 @@ export function installerBinaries(file, rows, blockRows = () => rows) {
 function nsisPlugins(files, rows) {
   const paths = files.map((f) => f.path);
   return rows.map((row) => {
-    const f = files[rowIndex(row, paths, true)];
+    const f = files[rowIndex(row, pathHits(row, paths, true))];
     return checkedBinary(row, f.path, f.data);
   });
 }
 
 /**
  * the VST3 modules (also VST2 and shared cores for block NSIS) of the additional installers of `group`, written to out/<plugin>/ only when every row matches: each installer is
- * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass)
+ * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass).
+ * An installer that needs a password is not taken out: its name goes to stderr, the others are still written, and the result is 1 (its rows are not verified).
  */
 export function extractExtra(group, out, {
   extraTsvPath = EXTRA_TSV,
@@ -235,11 +245,20 @@ export function extractExtra(group, out, {
     return 1;
   }
   const tsv = fs.readFileSync(pluginTsvPath, 'utf8');
-  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name),
-    () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format))));
+  let skipped = 0;
+  const binaries = installers.flatMap(({ name }) => {
+    try {
+      return installerBinaries(path.join(dir, name), vst3Rows(tsv, name), () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format)));
+    } catch (e) {
+      if (e.message !== PASSWORD_REQUIRED) throw e;
+      skipped += 1;
+      process.stderr.write(`${name}: パスワードが要るので取り出さない（この installer の行は照合できない）\n`);
+      return [];
+    }
+  });
   if (binaries.length === 0) throw new Error(`${group} の installer に抽出対象の行が無い`);
   writeBinaries(binaries, out);
-  return 0;
+  return skipped === 0 ? 0 : 1;
 }
 
 /** writes each extracted binary to out/<plugin>/<base>, prints its JSON line, and appends its TSV row */

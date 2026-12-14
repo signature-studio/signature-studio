@@ -1,12 +1,13 @@
 // Reads the files of an Inno Setup installer in place (no program is run): the offset table in the loader, the setup data (the header and the file entries in the first
 // compressed block, the file locations in the second), and the file data in the embedded slice, decoded and checked by the hash of each file.
-// Six layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
+// Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
 // Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.4.2: 32-bit offsets, 33 header strings, SHA-256 per file (tag is-6_4_2).
 // Inno Setup 6.4.2-xxhash: 64-bit offset table (56 bytes, Version = 1) and 4096-byte block chunks checked by XXH32, 33 header strings with a 64-byte KDF salt
 // (161-byte fixed header), reordered CompressMethod (cmFastLZMA2=0, cmLZMA=1, cmLZMA2=2, cmZip=3, cmBzip=4, cmStored=5), and 71-byte file locations checked by
 // little-endian XXH3-128. Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas at tag is-6_4_0). Inno Setup 6.1.0: 32-bit offsets,
-// SHA-1 per file (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1
-// per file, stored, LZMA1 or LZMA2 file data (Projects/Struct.pas at tag is-5_5_7). All keep the CALL/JMP transform of Compression.Base.pas.
+// SHA-1 per file, as in 6.0.0 (u) (Projects/Struct.pas at tags is-6_1_0 and is-6_0_0). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1
+// per file, stored, LZMA1 or LZMA2 file data, and optional password-based archive encryption (Projects/Struct.pas at tag is-5_5_7).
+// All keep the CALL/JMP transform of Compression.Base.pas.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { lzmaDecode } from '../../app/scripts/lib/lzma1.mjs';
@@ -22,6 +23,7 @@ const SETUP_DATA = [
   { id: 'Inno Setup Setup Data (6.4.2)', table: '1-xxh', version: '6.4.2-xxhash' },
   { id: 'Inno Setup Setup Data (6.4.0.1)', table: 1, version: '6.4.0.1' },
   { id: 'Inno Setup Setup Data (6.1.0) (u)', table: 1, version: '6.1.0' },
+  { id: 'Inno Setup Setup Data (6.0.0) (u)', table: 1, version: '6.0.0' },
   { id: 'Inno Setup Setup Data (5.5.7) (u)', table: 1, version: '5.5.7' },
 ];
 const ZLIB_ID = Buffer.from('zlb\x1a', 'latin1');
@@ -35,18 +37,20 @@ const FLAG_CHUNK_COMPRESSED_PRE67 = 128;
 const FLAG_CHUNK_ENCRYPTED_PRE67 = 64;
 
 /**
- * The layouts before 6.7.0: 6.1.0 (Projects/Struct.pas at is-6_1_0), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0), 6.4.2 (is-6_4_2), 6.4.2-xxhash (the
+ * The layouts before 6.7.0: 6.0.0/6.1.0 (Projects/Struct.pas at the respective tags), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0), 6.4.2 (is-6_4_2), 6.4.2-xxhash (the
  * XXH32/XXH3-128 variant), and 5.5.7 (Projects/Struct.pas at is-5_5_7). All have no encryption header and 4-byte block sizes, and their file entries are the same;
  * they differ in the header, the file locations, the block checksum (crc32 or xxh32), and the CompressMethod numbering (methods maps the byte to 'stored', 'lzma1'
  * or 'lzma2').
  */
+const INNO_60_61 = {
+  checksum: 'crc32',
+  methods: { 3: 'lzma1', 4: 'lzma2' },
+  header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
+  location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
+};
 const PRE_67 = {
-  '6.1.0': {
-    checksum: 'crc32',
-    methods: { 3: 'lzma1', 4: 'lzma2' },
-    header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
-    location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
-  },
+  '6.0.0': INNO_60_61,
+  '6.1.0': INNO_60_61,
   '6.4.0.1': {
     checksum: 'crc32',
     methods: { 3: 'lzma1', 4: 'lzma2' },
@@ -68,7 +72,7 @@ const PRE_67 = {
   '5.5.7': {
     checksum: 'crc32',
     methods: { 0: 'stored', 3: 'lzma1', 4: 'lzma2' },
-    header: { strings: 28, compressMethod: 74, fixed: 93, options: 87, encryption: 37 },
+    header: { strings: 28, compressMethod: 74, fixed: 93, options: 87, encryption: 37, passwordHash: 29 },
     location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 2 },
   },
 };
@@ -204,7 +208,7 @@ function readEntries67(h) {
 }
 
 /**
- * The entries that the file extraction needs (5.5.7, 6.1.0 and 6.4.0.1, the header as in PRE_67): the header's strings and 4 AnsiStrings, then 16 counts, then the fixed
+ * The entries that the file extraction needs (header as in PRE_67): the header's strings and 4 AnsiStrings, then 16 counts, then the fixed
  * part of the header, and the entries of the same kinds as in 6.7.0 (the file entries are 10 UTF-16 strings, 20 bytes, the location, and 19 bytes).
  */
 function readEntriesPre67(h, header) {
@@ -217,6 +221,8 @@ function readEntriesPre67(h, header) {
   const fixed = c.p;
   const compressMethod = h[fixed + header.compressMethod];
   const encryptionUsed = (h[fixed + header.options + (header.encryption >> 3)] >> (header.encryption & 7)) & 1;
+  const passwordCheck = encryptionUsed && header.passwordHash !== undefined
+    ? h.subarray(fixed + header.passwordHash, fixed + header.passwordHash + 28) : null;
   c.skip(header.fixed);
   for (let i = 0; i < numLang; i++) {
     for (let k = 0; k < 6; k++) c.text('utf16le');
@@ -254,7 +260,7 @@ function readEntriesPre67(h, header) {
     c.skip(4 + 8 + 2 + 4 + 1);
     files.push({ source: dest[0], dest: dest[1], loc });
   }
-  return { compressMethod, numLoc, files, encryptionUsed };
+  return { compressMethod, numLoc, files, encryptionUsed, passwordCheck };
 }
 
 /** undoes the CALL/JMP transform of Compression.Base.pas (TransformCallInstructions), in pieces of 65536 bytes as Setup.FileExtractor.pas does */
@@ -314,7 +320,7 @@ function setupVersion(buf, table) {
   return known.version;
 }
 
-/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.2', '6.4.2-xxhash', '6.4.0.1', '6.1.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
+/** the version of the Inno Setup installer `buf`, by its offset table and its setup data ID. Throws for unsupported versions. */
 export function innoVersion(buf) {
   return setupVersion(buf, findOffsetTable(buf));
 }
@@ -363,12 +369,19 @@ function setupData67(buf, offset0) {
 }
 
 /** the setup data of pre-6.7 layouts (PRE_67[version]): the same shape as setupData67. The block sizes are 4 bytes; the location fields are at the layout's offsets. */
-function setupDataPre67(buf, offset0, version) {
+function setupDataPre67(buf, offset0, version, password) {
   const { checksum, methods, header, location } = PRE_67[version];
   const check = checksum === 'xxh32' ? xxh32 : crc32;
   const b1 = readBlock(buf, offset0 + 64, 4, check);
-  const { compressMethod, numLoc, files, encryptionUsed } = readEntriesPre67(b1.data, header);
-  if (encryptionUsed) throw new Error('Inno: the installer is encrypted (not supported)');
+  const { compressMethod, numLoc, files, encryptionUsed, passwordCheck } = readEntriesPre67(b1.data, header);
+  let passwordBytes;
+  if (encryptionUsed) {
+    if (!passwordCheck) throw new Error('Inno: this encryption format is not supported');
+    if (password === undefined) throw new Error('Inno: a password is required');
+    passwordBytes = Buffer.from(password, 'utf16le');
+    const hash = crypto.createHash('sha1').update('PasswordCheckHash').update(passwordCheck.subarray(20)).update(passwordBytes).digest();
+    if (!hash.equals(passwordCheck.subarray(0, 20))) throw new Error('Inno: incorrect password');
+  }
   const codec = methods[compressMethod];
   if (!codec) throw new Error(`Inno: compression ${compressMethod} is not supported`);
   const b2 = readBlock(buf, b1.next, 4, check);
@@ -377,29 +390,56 @@ function setupDataPre67(buf, offset0, version) {
   for (let i = 0; i < numLoc; i++) {
     const q = i * location.size, d = b2.data;
     const flags = location.flagBytes === 2 ? d.readUInt16LE(q + location.flagsAt) : d[q + location.flagsAt];
-    if (flags & FLAG_CHUNK_ENCRYPTED_PRE67) throw new Error('Inno: a file chunk is encrypted (not supported)');
+    const encrypted = (flags & FLAG_CHUNK_ENCRYPTED_PRE67) !== 0;
+    if (encrypted && !passwordBytes) throw new Error('Inno: a file chunk is encrypted without a supported encryption header');
     locs.push({
       firstSlice: d.readInt32LE(q), lastSlice: d.readInt32LE(q + 4),
       startOffset: d.readInt32LE(q + 8), chunkSuboffset: Number(d.readBigInt64LE(q + 12)),
       originalSize: Number(d.readBigInt64LE(q + 20)), chunkCompressedSize: Number(d.readBigInt64LE(q + 28)),
       hash: { algorithm: location.hash, hex: d.subarray(q + 36, q + 36 + location.hashBytes).toString('hex') },
-      flags: { callOptimized: (flags & FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67) !== 0, chunkCompressed: (flags & FLAG_CHUNK_COMPRESSED_PRE67) !== 0 },
+      flags: { encrypted, callOptimized: (flags & FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67) !== 0, chunkCompressed: (flags & FLAG_CHUNK_COMPRESSED_PRE67) !== 0 },
     });
   }
-  return { codec, files, locs };
+  return { codec, files, locs, passwordBytes };
+}
+
+/**
+ * Inno Setup 5.5.7 uses RC4 with SHA-1(chunk salt || UTF-16LE password), discarding the first 1000 keystream bytes.
+ * Not yet checked against a real encrypted installer: only the synthetic fixture in spec/external-extract.test.mjs covers it.
+ */
+function decryptLegacyChunk(data, salt, password) {
+  const key = crypto.createHash('sha1').update(salt).update(password).digest();
+  const state = Uint8Array.from({ length: 256 }, (_, i) => i);
+  let j = 0;
+  for (let i = 0; i < 256; i++) {
+    j = (j + state[i] + key[i % key.length]) & 255;
+    [state[i], state[j]] = [state[j], state[i]];
+  }
+  const out = Buffer.allocUnsafe(data.length);
+  let i = 0;
+  j = 0;
+  for (let n = -1000; n < data.length; n++) {
+    i = (i + 1) & 255;
+    j = (j + state[i]) & 255;
+    const v = state[i];
+    state[i] = state[j];
+    state[j] = v;
+    if (n >= 0) out[n] = data[n] ^ state[(state[i] + v) & 255];
+  }
+  return out;
 }
 
 /**
  * The files of the Inno Setup installer `buf`: [{ dest, data }], dest as the installer names it (with its {constant} prefix), data checked by the hash of
- * the file entry (SHA-256 in 6.7.0, 6.4.2 and 6.4.0.1, XXH3-128 LE in 6.4.2-xxhash, SHA-1 in 6.1.0 and 5.5.7). `want(dest)` picks the files to decode (all by
- * default); the others are not decoded. Throws when the installer is none of the layouts, is encrypted, uses a slice file, or fails a check.
+ * the file entry (SHA-256 in 6.7.0, 6.4.2 and 6.4.0.1, XXH3-128 LE in 6.4.2-xxhash, SHA-1 in 6.1.0, 6.0.0 and 5.5.7). `want(dest)` picks the files to decode (all by
+ * default); the others are not decoded. Encrypted 5.5.7 installers require the correct password; other encryption formats and external slices are unsupported.
  */
-export function innoFiles(buf, want = () => true) {
+export function innoFiles(buf, want = () => true, { password } = {}) {
   const table = findOffsetTable(buf);
   if (table.offset1 === 0) throw new Error('Inno: the file data is in separate slice files (not supported)');
   const version = setupVersion(buf, table);
-  const setup = version === '6.7.0' ? setupData67(buf, table.offset0) : setupDataPre67(buf, table.offset0, version);
-  const { codec, locs } = setup;
+  const setup = version === '6.7.0' ? setupData67(buf, table.offset0) : setupDataPre67(buf, table.offset0, version, password);
+  const { codec, locs, passwordBytes } = setup;
   const offset1 = table.offset1;
 
   const chunks = new Map();
@@ -409,7 +449,10 @@ export function innoFiles(buf, want = () => true) {
     if (loc.firstSlice !== 0 || loc.lastSlice !== 0) throw new Error('Inno: a file across slices (not supported)');
     const p = offset1 + loc.startOffset;
     if (!buf.subarray(p, p + 4).equals(ZLIB_ID)) throw new Error('Inno: a chunk does not start with its CompID');
-    const body = buf.subarray(p + 4, p + 4 + loc.chunkCompressedSize);
+    const start = p + 4 + (loc.flags.encrypted ? 8 : 0);
+    if (start + loc.chunkCompressedSize > buf.length) throw new Error('Inno: a file chunk is cut short');
+    let body = buf.subarray(start, start + loc.chunkCompressedSize);
+    if (loc.flags.encrypted) body = decryptLegacyChunk(body, buf.subarray(p + 4, start), passwordBytes);
     let data = body;
     if (loc.flags.chunkCompressed) {
       data = codec === 'lzma2' ? lzma2Decode(body) : codec === 'lzma1' ? lzmaDecode(body.subarray(0, 5), body.subarray(5)) : body;
