@@ -53,8 +53,32 @@ bash guard/flags.sh "origin/$base_ref" FETCH_HEAD
 RUNNER_TEMP="$test_rt" bash spec/guard.test.sh
 npm ci --prefix pm-work/project-bridge
 npm run check --prefix pm-work/project-bridge
-RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh
-RUNNER_TEMP="$test_rt" node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh --workflow-only
+[ -f spec/harness-v2.test.mjs ] || { echo "run-dependabot-tier0: missing spec/harness-v2.test.mjs" >&2; exit 1; }
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+  -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+  RUNNER_TEMP="$test_rt" \
+  GITHUB_EVENT_NAME=issue_comment \
+  JUDGE_IN_SPEC=1 \
+  GIT_NO_REPLACE_OBJECTS=1 \
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_ATTR_NOSYSTEM=1 \
+  GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
+  node --test spec/harness-v2.test.mjs
+dep_tier0_specs=()
+for _spec in spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do
+  [ -f "$_spec" ] || continue
+  case "$_spec" in
+    spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
+      continue
+      ;;
+  esac
+  dep_tier0_specs+=("$_spec")
+done
+unset _spec
+[ "${#dep_tier0_specs[@]}" -gt 0 ] || { echo "run-dependabot-tier0: no pure-repo specs discovered" >&2; exit 1; }
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID RUNNER_TEMP="$test_rt" node --test "${dep_tier0_specs[@]}"
 node tools/harness-v2/diff-review.mjs --base "origin/$base_ref" --head FETCH_HEAD --strict
 
 if [ "$app_changed" = "true" ]; then

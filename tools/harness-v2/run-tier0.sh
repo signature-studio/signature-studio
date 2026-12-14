@@ -131,8 +131,41 @@ env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash gu
 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash spec/guard.test.sh
 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix pm-work/project-bridge
 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run check --prefix pm-work/project-bridge
-env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash spec/workflow.test.sh
-env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash spec/workflow.test.sh --workflow-only
+# Pure-repo spec/*.test.mjs wiring (CODEBASE_AUDIT.md T-02):
+# - spec/harness-v2.test.mjs runs once under the scrubbed agent-v2 judge env so ambient CI/git regressions fail fast in Tier-0.
+# - Every remaining pure-repo spec/*.test.mjs (plus tools/e2e/test/*.test.mjs and pm-work/tools/gen-wave-plugins.test.mjs) is
+#   discovered dynamically and runs once (zero double-running with spec/workflow.test.sh).
+# - Commercial-installer specs requiring R2-restored lift/out-app/external-extra/ are explicitly excluded:
+#     spec/external-extract.test.mjs, spec/external-inno-legacy.test.mjs, spec/external-inno-small.test.mjs
+[ -f spec/harness-v2.test.mjs ] || { echo "run-tier0: missing spec/harness-v2.test.mjs" >&2; exit 1; }
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+  -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+  -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+  GITHUB_EVENT_NAME=issue_comment \
+  JUDGE_IN_SPEC=1 \
+  GIT_NO_REPLACE_OBJECTS=1 \
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_ATTR_NOSYSTEM=1 \
+  GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
+  node --test spec/harness-v2.test.mjs
+tier0_specs=()
+for _spec in spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do
+  [ -f "$_spec" ] || continue
+  case "$_spec" in
+    spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
+      continue
+      ;;
+  esac
+  tier0_specs+=("$_spec")
+done
+unset _spec
+[ "${#tier0_specs[@]}" -gt 0 ] || { echo "run-tier0: no pure-repo specs discovered" >&2; exit 1; }
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+  -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+  -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+  node --test "${tier0_specs[@]}"
 
 # diff-review.mjs runs per-commit on pull_request only (skipped on merge_group and push).
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then

@@ -16,7 +16,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { peLayout } from '../plugin-classes/pe.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLASSES = path.join(REPO, 'inputs/plugin-classes.tsv');
@@ -50,12 +49,14 @@ const firstAt = (d, pat, from, to) => {
   return -1;
 };
 
-// The PE image that the scan reads: the bytes, the ImageBase of its header, the sections, the data directories, and the RVA-to-offset map of pe.mjs.
+// The PE image that the scan reads: bytes, ImageBase, sections, directories, and the RVA-to-file-offset map.
 export function image(d) {
-  const L = peLayout(d);
-  if (!L) throw new Error('PE ではない');
+  if (d.length < 0x40 || d.readUInt16LE(0) !== 0x5a4d) throw new Error('PE ではない');
   const nt = d.readUInt32LE(0x3c), opt = nt + 24;
-  const is64 = d.readUInt16LE(opt) === 0x20b;
+  if (opt + 2 > d.length || d.readUInt32LE(nt) !== 0x4550) throw new Error('PE ではない');
+  const magic = d.readUInt16LE(opt);
+  if (magic !== 0x10b && magic !== 0x20b) throw new Error('PE ではない');
+  const is64 = magic === 0x20b;
   const imageBase = is64 ? Number(d.readBigUInt64LE(opt + 24)) : d.readUInt32LE(opt + 28);
   const nSec = d.readUInt16LE(nt + 6), optSize = d.readUInt16LE(nt + 20);
   const sections = [];
@@ -65,7 +66,14 @@ export function image(d) {
   }
   const dirs = opt + (is64 ? 112 : 96);
   const dir = (k) => ({ rva: d.readUInt32LE(dirs + 8 * k), size: d.readUInt32LE(dirs + 8 * k + 4) });
-  return { d, off: L.off, imageBase, sections, dir };
+  const hdrSize = d.readUInt32LE(opt + 60);
+  const off = (rva) => {
+    if (rva < 0) return -1;
+    if (rva < hdrSize) return rva;
+    const s = sections.find(({ va, raw }) => rva >= va && rva - va < raw);
+    return s ? s.ptr + rva - s.va : -1;
+  };
+  return { d, off, imageBase, sections, dir };
 }
 
 export function codeSections(img) {
