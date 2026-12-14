@@ -1,0 +1,5 @@
+# VFX Sequencer（Effects、本体 1・補助 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x19170・0x33690・0x336b0、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+# 補助の engine_x64.dll は本体が名前で読み込む依存で、hook を持たない（インストゥルメントの 2 件目ではない）。
+key	guest	role	sha256	size	hook	args	omit
+effects.vfx-sequencer.vfx_sequencer_x64.dll	Plugins\Fruity\Effects\VFX Sequencer\VFX Sequencer_x64.dll	本体	53cb2f101ea9ae6483e788344a65e0df89e91ef34ce5e3b711fe3cf06f546c9a	4172288	rva:0x19170,0x33690,0x336b0	--pdata	-
+effects.vfx-sequencer.engine_x64.dll	Plugins\Fruity\Effects\VFX Sequencer\engine_x64.dll	補助	baee755850a1df1820e9fb4d6a358ff02e67b80992bd6bda8199a587fa39d672	394752	none	--pdata	-
