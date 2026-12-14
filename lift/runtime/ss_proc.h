@@ -46,6 +46,11 @@ void ss_imp_GetCurrentProcess(void);
 void ss_imp_GetCurrentProcessId(void);
 void ss_imp_GetCurrentThread(void);
 
+/* UCRT (api-ms-win-crt-runtime): _initialize_onexit_table, _initterm, _initterm_e (Issue #1802: the embedded Python's process attach). */
+void ss_imp_ucrt_initialize_onexit_table(void);
+void ss_imp_ucrt_initterm(void);
+void ss_imp_ucrt_initterm_e(void);
+
 /* kernel32!SetLastError: VOID SetLastError(DWORD). ecx. Sets the value that GetLastError returns. */
 void ss_imp_SetLastError(void);
 

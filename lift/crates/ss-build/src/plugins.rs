@@ -2155,8 +2155,8 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.plugin == "ilsvg");
-        let want_dlls = 167 + usize::from(has_ilsvg);
-        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
+        let want_dlls = 168 + usize::from(has_ilsvg);
+        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, Python312, optional ILSvg) and the wave's 158 rows");
         let patched = format!("{root}/patched");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -2197,6 +2197,7 @@ mod tests {
                         && d.plugin != "fruity-filter"
                         && d.plugin != "fruity-delay-3"
                         && d.plugin != "ilsvg"
+                        && d.plugin != "python312"
                         && !d.is_exe()
                 })
                 .map(|d| align_up(image_of(d), ALIGN))
@@ -2248,7 +2249,7 @@ mod tests {
     /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 11] = [
+        const FIRST_WAVE: [&str; 12] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -2260,6 +2261,7 @@ mod tests {
             r"Shared\LAMEenc_x64.dll",
             r"Shared\ILSvg_x64.dll",
             r"Shared\SG_x64.dll",
+            r"Shared\Python\python312.dll",
         ];
         let folder = guest.split('\\').take(4).collect::<Vec<&str>>().join("\\");
         FIRST_WAVE.iter().any(|f| f.eq_ignore_ascii_case(&folder))

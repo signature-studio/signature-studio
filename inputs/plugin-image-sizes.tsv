@@ -1,4 +1,5 @@
 sha256	size	SizeOfImage	guest
+0cc4e557972488eb99ea4aeb3d29f3ade974ef3bcd47c211911489a189a0b6f2	7003928	7057408	Shared\Python\python312.dll
 2b577cc05ae081ef56821748684e19d9cd5561d2c07e6b7a4c507d0ff6fd7e6c	5689344	5783552	Plugins\Fruity\Effects\Control Surface\Control Surface_x64.dll
 ac37b64397f9d0a899d19109bbd78f42dc93cfb490088364189cd42e2f8e10c8	3656704	4075520	Plugins\Fruity\Effects\Distructor\Distructor_x64.dll
 669d3f5a5ccbc7b30c9950bd355e87850768a3faefaddb99d68398de563817ae	4427776	4845568	Plugins\Fruity\Effects\Distructor\module\Module_x64.dll

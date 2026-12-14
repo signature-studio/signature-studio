@@ -40,6 +40,7 @@
 
 /* The virtual paths (decision 0018). SS_VIRTUAL_DLL_PATH is the PM's value and is not a Windows rule. */
 #define SS_VIRTUAL_DLL_PATH    "C:\\Program Files\\Image-Line\\FL Studio 21\\FLEngine_x64.dll"
+#define SS_VIRTUAL_SHARED_DIR  "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared"
 /* Decision 0118 (PROVISIONAL): the path of the process's executable file, which GetModuleFileNameW/A(NULL) answers (Learn: "If this parameter is NULL,
  * GetModuleFileName retrieves the path of the executable file of the current process"). The host is FL64.exe (docs/investigations/host-engine-boundary.md);
  * the value is the PM's: the directory of SS_VIRTUAL_DLL_PATH (decision 0018) and the name of the host exe, the same string as the FL64.exe row of

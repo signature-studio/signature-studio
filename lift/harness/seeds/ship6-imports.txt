@@ -381,3 +381,7 @@ ole32.dll StgCreateDocfileOnILockBytes ss_imp_StgCreateDocfileOnILockBytes
 gdi32.dll TextOutW ss_imp_TextOutW
 kernel32.dll CreateJobObjectW ss_imp_CreateJobObjectW
 kernel32.dll SetInformationJobObject ss_imp_SetInformationJobObject
+# Embedded Python DLL process attach (#1802); separate from the VST3 harness's CRT.
+api-ms-win-crt-runtime-l1-1-0.dll _initialize_onexit_table ss_imp_ucrt_initialize_onexit_table
+api-ms-win-crt-runtime-l1-1-0.dll _initterm ss_imp_ucrt_initterm
+api-ms-win-crt-runtime-l1-1-0.dll _initterm_e ss_imp_ucrt_initterm_e

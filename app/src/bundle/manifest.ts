@@ -150,7 +150,7 @@ export const MANIFEST_SCHEMA: Schema = {
       properties: {
         kind: { type: 'string', enum: ['signature-studio-v1'] },
         wasm: assetSchema,
-        args: { type: 'array', items: { type: 'string', maxLength: 4096 }, maxItems: 256 },
+        args: { type: 'array', items: { type: 'string', maxLength: 8192 }, maxItems: 256 },
         env: { type: 'object', additionalProperties: { type: 'string', maxLength: 8192 } },
         options: { type: 'object' },
       },
