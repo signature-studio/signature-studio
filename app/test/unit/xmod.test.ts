@@ -270,13 +270,17 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   installXmod(imp2, descriptors, loader2);
   inst2 = new WebAssembly.Instance(mod, imp2);
 
-  // Nothing loaded yet: syncFromShared is a 0-work no-op
+  // Nothing loaded yet: nothing is pending and syncFromShared is a 0-work no-op
+  expect(loader2.hasPendingSync()).toBe(0);
   expect(loader2.syncFromShared()).toBe(0);
   expect((imp2.env!.ss_xmod_table as WebAssembly.Table).get(0)).toBeNull();
 
-  // Worker #1 loads p1.dll -> Worker #2 syncs and dispatches into its OWN instance exports
+  // Worker #1 loads p1.dll -> Worker #2 sees it as pending (the check does not synchronize), then syncs and dispatches into its OWN instance exports
   expect(loader1.loadAt(16)).toBe(1);
+  expect(loader1.hasPendingSync()).toBe(0);
+  expect(loader2.hasPendingSync()).toBe(1);
   expect(loader2.syncFromShared()).toBe(1);
+  expect(loader2.hasPendingSync()).toBe(0);
   expect(loader2.syncFromShared()).toBe(0);
   expect((inst2.exports.call_xmod as (a: number, b: number, slot: number) => number)(0x3000, 1, 0)).toBe(1);
   expect(w1Hits).toBe(0);

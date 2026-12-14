@@ -110,6 +110,11 @@ export class XmodLoader {
     return added;
   }
 
+  /** 1 when a plugin loaded on another worker is not synchronized here yet (the non-suspending check before syncFromShared) */
+  hasPendingSync(): number {
+    return Atomics.load(this.syncView, 0) > this.localSynced ? 1 : 0;
+  }
+
   /** Each worker imports its own initially empty plugin table (minimum declared in xmod.wat). */
   bindTable(): WebAssembly.Table {
     if (this.dispatchTable) throw new Error('xmod: engine dispatch is already bound');

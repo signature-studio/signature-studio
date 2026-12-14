@@ -27,6 +27,9 @@ void ss_wasm_thread_slot_new(unsigned idx);
 int ss_wasm_os_thread_spawn(unsigned idx, uint32_t cstack_top, uint32_t tls_ptr, uint32_t pthread_ptr, uint32_t done_futex_ptr);
 void ss_wasm_os_wake_main(void);
 int ss_js_xmod_sync(void);
+/* Non-suspending check: 1 while a plugin loaded on another worker has not been synchronized here yet. ss_js_xmod_wait is called only in that case. */
+int ss_js_xmod_pending(void);
+int ss_js_xmod_wait(void);
 
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
 {
@@ -45,6 +48,7 @@ void ss_os_wake_main(void)
 
 int ss_xmod_sync(void)
 {
+    if (ss_js_xmod_pending()) ss_js_xmod_wait();
     return ss_js_xmod_sync();
 }
 

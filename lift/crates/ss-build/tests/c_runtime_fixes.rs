@@ -3596,6 +3596,29 @@ fn shadow_stack_switch_refusal_names_both_threads_and_the_finished_state() {
     );
 }
 
+#[test]
+fn xmod_sync_checks_pending_before_wait() {
+    // ss_thread_wasm.c is compiled only for emscripten, so the order of the xmod sync imports is checked on the source text.
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let source = fs::read_to_string(runtime_dir.join("ss_thread_wasm.c")).expect("read ss_thread_wasm.c");
+
+    let body = c_function_body(&source, "int ss_xmod_sync(void)");
+    let pending = body
+        .find("ss_js_xmod_pending()")
+        .expect("ss_xmod_sync must check ss_js_xmod_pending");
+    let wait = body
+        .find("ss_js_xmod_wait()")
+        .expect("ss_xmod_sync must call ss_js_xmod_wait when a load is pending");
+    assert!(
+        pending < wait,
+        "ss_xmod_sync must check ss_js_xmod_pending before it calls ss_js_xmod_wait:\n{body}",
+    );
+    assert!(
+        body.trim_end().ends_with("return ss_js_xmod_sync();"),
+        "ss_xmod_sync must end by returning ss_js_xmod_sync():\n{body}",
+    );
+}
+
 /// Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) and msimg32!AlphaBlend (ss_gdi.c). The harness links the loader and the module table, the GDI
 /// and raster units, and answers the window table for a visible and a hidden window. ss_desk_wrote is defined here: it records what the compositor is told.
 const C_ALPHABLEND_HARNESS: &str = r#"
