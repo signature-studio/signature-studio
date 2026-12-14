@@ -22,7 +22,7 @@ test('parseMin needs the two lines', () => {
 
 test('a feature is covered by a passing scenario that is not marked; a marked or failed or skipped one does not count', () => {
   const features = [{ id: 'page/module/a', area: 'page' }, { id: 'page/module/b', area: 'page' }, { id: 'menus/menu/file', area: 'menus' }];
-  const rows = [{ scenarios: [
+  const rows = [{ servedHeadersMatch: true, accessGate: true, scenarios: [
     { id: 'page/x', area: 'page', ok: true, expectFail: null, covers: ['page/module/a'] },
     { id: 'page/y', area: 'page', ok: true, expectFail: '#1', covers: ['page/module/b'] },
     { id: 'menus/z', area: 'menus', ok: false, expectFail: null, covers: ['menus/menu/file'] },
@@ -41,7 +41,7 @@ test('a feature is covered by a passing scenario that is not marked; a marked or
 });
 
 test('a cover that is not a known feature is counted apart', () => {
-  const c = computeCoverage({ features: [{ id: 'page/module/a', area: 'page' }], rows: [{ scenarios: [{ id: 'p', area: 'page', ok: true, expectFail: null, covers: ['page/module/zzz'] }] }] });
+  const c = computeCoverage({ features: [{ id: 'page/module/a', area: 'page' }], rows: [{ servedHeadersMatch: true, accessGate: true, scenarios: [{ id: 'p', area: 'page', ok: true, expectFail: null, covers: ['page/module/zzz'] }] }] });
   assert.equal(c.unknownCovers, 1);
   assert.equal(c.covered, 0);
 });
@@ -75,7 +75,7 @@ test('the Event editor value, close and minimize and the plugin picker value are
     const mod = await import(pathToFileURL(file).href);
     scenarios.push({ ...mod.default, ok: true, skipped: false });
   }
-  const c = computeCoverage({ features, rows: [{ scenarios }] });
+  const c = computeCoverage({ features, rows: [{ servedHeadersMatch: true, accessGate: true, scenarios }] });
   assert.equal(c.unknownCovers, 0);
   assert.equal(c.covered, 4);
 });
@@ -87,7 +87,7 @@ test('the Event editor maximize scenario lists its feature; its known failure (e
   assert.deepEqual(sc.covers, ['windows/op/maximize']);
   assert.equal(sc.expectFail, 'new');
   assert.ok(features.some((f) => f.id === 'windows/op/maximize' && f.file === 'windows.tsv'));
-  const row = (expectFail) => [{ scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
+  const row = (expectFail) => [{ servedHeadersMatch: true, accessGate: true, scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
   const marked = computeCoverage({ features, rows: row(sc.expectFail) });
   assert.equal(marked.unknownCovers, 0);
   assert.equal(marked.perArea.windows.covered, 0);
@@ -107,7 +107,7 @@ test('the riff notes scenario is registered in the regression set and covers win
   assert.deepEqual(sc.covers, ['windows/piano/riff']);
   assert.equal(sc.expectFail, null);
   assert.equal(sc.expectStop, null);
-  const c = computeCoverage({ features, rows: [{ scenarios: [{ ...sc, ok: true, skipped: false }] }] });
+  const c = computeCoverage({ features, rows: [{ servedHeadersMatch: true, accessGate: true, scenarios: [{ ...sc, ok: true, skipped: false }] }] });
   assert.equal(c.unknownCovers, 0);
   assert.equal(c.covered, 1);
 });
@@ -144,7 +144,7 @@ test('the scenario of the window size after a restart lists its feature (a row o
   assert.deepEqual(sc.covers, ['settings/value/ui-scale-window-size']);
   assert.equal(sc.expectFail, 'new');
   assert.ok(features.some((f) => f.id === 'settings/value/ui-scale-window-size' && f.file === 'settings.tsv'));
-  const row = (expectFail) => [{ scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
+  const row = (expectFail) => [{ servedHeadersMatch: true, accessGate: true, scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
   const marked = computeCoverage({ features, rows: row(sc.expectFail) });
   assert.equal(marked.unknownCovers, 0);
   assert.equal(marked.perArea.settings.covered, 0);

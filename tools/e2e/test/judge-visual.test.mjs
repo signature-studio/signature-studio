@@ -21,6 +21,7 @@ import {
   EDGE_MIN_CONTRAST,
   GOLDEN_OK,
   analyzeBlackTiles,
+  cellsOf,
   edgeReadings,
   goldenPasses,
   judgeGolden,
@@ -296,11 +297,15 @@ test('T-05 coverage.mjs passing(): rejects errors, browser/request errors, stops
     }
   }
 
-  // Row-level delivery or execution failure must not grant coverage
+  // Row-level delivery or execution failure (including null or omitted servedHeadersMatch / accessGate) must fail closed
   for (const badRow of [
     { error: 'row 4k-dpr1: boom', servedHeadersMatch: true, accessGate: true, scenarios: [clean] },
     { error: null, servedHeadersMatch: false, accessGate: true, scenarios: [clean] },
+    { error: null, servedHeadersMatch: null, accessGate: true, scenarios: [clean] },
+    { error: null, accessGate: true, scenarios: [clean] },
     { error: null, servedHeadersMatch: true, accessGate: false, scenarios: [clean] },
+    { error: null, servedHeadersMatch: true, accessGate: null, scenarios: [clean] },
+    { error: null, servedHeadersMatch: true, scenarios: [clean] },
   ]) {
     const cov = computeCoverage({ features, rows: [badRow] });
     assert.equal(cov.covered, 0);
@@ -428,11 +433,20 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     assert.equal(recorded.status, 'recorded');
     assert.equal(goldenPasses(recorded), false, 'recorded baseline must fail closed until committed and re-verified');
 
-    // 7. Missing/corrupt tolerance column fails closed instead of coercing null to 0
-    fs.writeFileSync(hashFile, `# key\tsha256\ttolerance\nsample@dpr1\t${'0'.repeat(64)}\n`);
-    const corruptTol = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
-    assert.equal(corruptTol.status, 'differs');
-    assert.equal(goldenPasses(corruptTol), false);
+    // 7. Missing/corrupt/negative tolerance column fails closed even when cells match (diffShare === 0)
+    const picACells = cellsOf(picA, rect);
+    fs.writeFileSync(cellsFile, `# key\tcells\nsample@dpr1\t${picACells}\n`);
+    for (const badRow of [
+      `sample@dpr1\t${'0'.repeat(64)}`,
+      `sample@dpr1\t${'0'.repeat(64)}\tNaN`,
+      `sample@dpr1\t${'0'.repeat(64)}\t-0.01`,
+    ]) {
+      fs.writeFileSync(hashFile, `# key\tsha256\ttolerance\n${badRow}\n`);
+      const corruptTol = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
+      assert.equal(corruptTol.diffShare, 0, 'cells must match so this test isolates tolValid');
+      assert.equal(corruptTol.status, 'differs');
+      assert.equal(goldenPasses(corruptTol), false);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -459,6 +473,24 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
     return [v, v, v];
   });
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
+});
+
+test('T-08 visual edge inventory: all Default-theme tmidiform edge scenarios are already marked expectFail: new', async () => {
+  const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
+  const edgeFiles = fs.readdirSync(dir)
+    .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
+    .sort();
+  const unmarked = [];
+  for (const file of edgeFiles) {
+    const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
+    if (sc.expectFail == null) unmarked.push(file);
+  }
+  assert.deepEqual(unmarked, [
+    'theme-veela-edge.mjs',
+    'window-right-click-channel-rack-edge.mjs',
+    'window-right-click-mixer-edge.mjs',
+    'window-tedgebrowser-edge.mjs',
+  ]);
 });
 
 test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser, preserves outside bbox, and reports full-picture totals', () => {

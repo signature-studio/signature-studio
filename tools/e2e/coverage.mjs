@@ -56,7 +56,7 @@ export function computeCoverage({ features, rows, mins = {} }) {
   const passCount = new Map(AREAS.map((a) => [a, new Set()]));
   let unknownCovers = 0;
   for (const row of rows) {
-    if (!row || row.error != null || row.servedHeadersMatch === false || row.accessGate === false) continue;
+    if (!row || row.error != null || row.servedHeadersMatch !== true || row.accessGate !== true) continue;
     for (const s of row.scenarios ?? []) {
       if (!passing(s)) continue;
       if (s.area && passCount.has(s.area)) passCount.get(s.area).add(s.id ?? s.name);
