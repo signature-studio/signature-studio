@@ -145,6 +145,25 @@ const AUTO_MERGE_RECHECK_COMMENT_RE =
   /^<!-- project-bridge:auto-merge:recheck pr=#([1-9]\d*) sha=([0-9a-f]{40})(?: source=(dequeued))? -->$/i;
 const DEPENDABOT_ALLOWED_FILE_RE =
   /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
+const CHECK_TIER0 = "Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)";
+const CHECK_LLM_REVIEW = "LLM Code Review";
+const CHECK_BUILD_ENGINE = "Build Engine & Bundle (Zero-emsdk Cached)";
+const ENGINE_E2E_CHECKS = [
+  "Tier-1 E2E (smoke-dpr1)",
+  "Tier-1 E2E (smoke-dpr2)",
+  "Tier-1 E2E (regression-dpr1)",
+  "Tier-1 E2E (regression-dpr2)",
+  "Tier-1 Perf Gate (L-105)",
+] as const;
+const APP_E2E_CHECKS = [
+  "Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)",
+  "Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)",
+  "Tier-1 E2E (regression-dpr1, Reusing Cached WASM)",
+  "Tier-1 E2E (regression-dpr2, Reusing Cached WASM)",
+  "Tier-1 Perf Gate (L-105, Cached WASM)",
+] as const;
+const INSTALLER_TOOL_FILE_RE = /^tools\/installer-[^/]+\.mjs$/;
+const HARNESS_ENGINE_SCRIPT_RE = /^tools\/harness-v2\/(?:run-engine-|extract-).*\.sh$/;
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 const isMatrixPlaceholderCheckName = (name: unknown): boolean => {
   if (typeof name !== "string") return false;
@@ -1151,6 +1170,7 @@ type IssueDetailsNode = {
   comments?: {
     pageInfo?: { hasPreviousPage?: boolean; startCursor?: string | null } | null;
     nodes?: Array<IssueCommentNode | null> | null;
+    windowVerified?: boolean;
   } | null;
 };
 
@@ -1173,10 +1193,12 @@ type CommentHydrationMode =
 
 type CommentInspection = {
   verified: boolean;
+  windowVerified: boolean;
   tailVerified: boolean;
   deadWorkerWindowVerified: boolean;
   pmDecomposedVerified: boolean;
   hasNullNode: boolean;
+  hasInvalidTimestamp: boolean;
   earliestCommentMs: number | null;
   hasAnyRunSignal: boolean;
   hasPmDecomposed: boolean;
@@ -1199,6 +1221,8 @@ type CommentInspection = {
   latestRetryAtMs: number | null;
   hasRetryAfterLatestFailed: boolean;
   latestBridgeRunAt: number | null;
+  latestReviewSendbackAt: number | null;
+  latestRequeueAtMs: number | null;
   hasUnhandledAttemptFailed: boolean;
   hasPendingRestackConflict: boolean;
   pendingRestackConflictPr: number | null;
@@ -1327,10 +1351,13 @@ export const inspectIssueComments = (
   let latestRetryAtMs: number | null = null;
   let hasRetryAfterLatestFailed = false;
   let latestBridgeRunAt: number | null = null;
+  let latestReviewSendbackAt: number | null = null;
+  let latestRequeueAtMs: number | null = null;
   let hasUnhandledAttemptFailed = false;
   let hasPendingRestackConflict = false;
   let pendingRestackConflictPr: number | null = null;
   let pendingLlmReview: PendingLlmReview | null = null;
+  let pendingLlmUnrelatedRun = false;
   let latestWorkerLifecycleKind: "started" | "finished" | null = null;
   let latestFinishedOutcomeKind: "failed" | "pr-opened" | null = null;
   let latestFinishedAtMs: number | null = null;
@@ -1372,6 +1399,9 @@ export const inspectIssueComments = (
         attemptLifecycleResolved = true;
         pendingLlmReview = null;
         latestFinishedOutcomeKind = null;
+        pendingLlmUnrelatedRun = false;
+        latestRequeueAtMs =
+          latestRequeueAtMs === null ? effectiveMs : Math.max(latestRequeueAtMs, effectiveMs);
         hasUnhandledAttemptFailed = false;
         hasPendingRestackConflict = false;
         pendingRestackConflictPr = null;
@@ -1409,7 +1439,6 @@ export const inspectIssueComments = (
         hasAnyRunSignal = true;
         leaseActive = true;
         attemptLifecycleResolved = true;
-        pendingLlmReview = null;
         latestWorkerLifecycleKind = null;
         latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
@@ -1424,6 +1453,28 @@ export const inspectIssueComments = (
             latestDeadWorkerRecoveryMs === null
               ? effectiveMs
               : Math.max(latestDeadWorkerRecoveryMs, effectiveMs);
+        }
+        const ciMatch = CI_FAILURE_COMMENT_RE.exec(trimmed);
+        const ciSha = ciMatch?.[1] ? ciMatch[1].toLowerCase() : null;
+        const isReviewAddressingRun =
+          trimmed === BRIDGE_CONFIG.llmSendbackMarker || trimmed === BRIDGE_CONFIG.sendbackMarker;
+        if (isReviewAddressingRun) {
+          pendingLlmReview = null;
+          pendingLlmUnrelatedRun = false;
+          latestReviewSendbackAt =
+            latestReviewSendbackAt === null
+              ? effectiveMs
+              : Math.max(latestReviewSendbackAt, effectiveMs);
+        } else if (
+          ciSha !== null &&
+          pendingLlmReview?.shaPrefix !== null &&
+          pendingLlmReview?.shaPrefix !== undefined &&
+          !ciSha.startsWith(pendingLlmReview.shaPrefix)
+        ) {
+          pendingLlmReview = null;
+          pendingLlmUnrelatedRun = false;
+        } else if (pendingLlmReview !== null) {
+          pendingLlmUnrelatedRun = true;
         }
         if (
           trimmed === BRIDGE_CONFIG.sendbackMarker ||
@@ -1452,9 +1503,8 @@ export const inspectIssueComments = (
               ? effectiveMs
               : Math.max(latestMergeConflictMs, effectiveMs);
         }
-        const ciMatch = CI_FAILURE_COMMENT_RE.exec(trimmed);
-        if (ciMatch?.[1]) {
-          retriedCiFailureShas.add(ciMatch[1].toLowerCase());
+        if (ciSha !== null) {
+          retriedCiFailureShas.add(ciSha);
         }
       }
       continue;
@@ -1469,7 +1519,9 @@ export const inspectIssueComments = (
         attemptLifecycleResolved = true;
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
-        pendingLlmReview = null;
+        if (!pendingLlmUnrelatedRun) {
+          pendingLlmReview = null;
+        }
         latestWorkerLifecycleKind = "started";
         latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
@@ -1515,11 +1567,18 @@ export const inspectIssueComments = (
           prNumber: shaMatch?.[1] ? Number.parseInt(shaMatch[1], 10) : null,
           shaPrefix: shaMatch?.[2] ? shaMatch[2].toLowerCase() : null,
         };
+        pendingLlmUnrelatedRun = false;
       }
     }
   }
 
   const verified = hasPage && !hasNullNode;
+  const windowVerified =
+    verified ||
+    (node.comments?.windowVerified === true &&
+      Array.isArray(node.comments.nodes) &&
+      !hasNullNode &&
+      !hasInvalidTimestamp);
   const tailVerified =
     verified ||
     (Array.isArray(node.comments?.nodes) &&
@@ -1542,10 +1601,12 @@ export const inspectIssueComments = (
 
   return {
     verified,
+    windowVerified,
     tailVerified,
     deadWorkerWindowVerified,
     pmDecomposedVerified,
     hasNullNode,
+    hasInvalidTimestamp,
     earliestCommentMs,
     hasAnyRunSignal,
     hasPmDecomposed,
@@ -1568,6 +1629,8 @@ export const inspectIssueComments = (
     latestRetryAtMs,
     hasRetryAfterLatestFailed,
     latestBridgeRunAt,
+    latestReviewSendbackAt,
+    latestRequeueAtMs,
     hasUnhandledAttemptFailed,
     hasPendingRestackConflict,
     pendingRestackConflictPr,
@@ -1711,8 +1774,13 @@ const hydrateIssueConnections = async (
     let nodes = [...(comments?.nodes ?? [])];
     let before: string | null = comments?.pageInfo?.startCursor ?? null;
     let hasPrev = true;
+    let pagesFetched = 0;
+    let stoppedEarly = false;
     for (let page = 0; page < MAX_GRAPHQL_PAGES && hasPrev && before; page++) {
-      if (shouldStop?.()) break;
+      if (shouldStop?.()) {
+        stoppedEarly = true;
+        break;
+      }
       if (counter) counter.used++;
       const data: CommentsPageResp = await ghGraphql<CommentsPageResp>(
         token,
@@ -1724,14 +1792,53 @@ const hydrateIssueConnections = async (
         counter,
       );
       const conn = data.node?.comments;
-      if (!conn || !Array.isArray(conn.nodes)) break;
+      if (!conn || !Array.isArray(conn.nodes)) {
+        stoppedEarly = true;
+        break;
+      }
+      pagesFetched++;
       nodes = [...conn.nodes, ...nodes];
       hasPrev = conn.pageInfo?.hasPreviousPage === true;
       before = conn.pageInfo?.startCursor ?? null;
       comments = { pageInfo: { hasPreviousPage: hasPrev, startCursor: before }, nodes };
       if (!needsCommentPagination(comments, commentMode, nowMs)) break;
     }
-    comments = { pageInfo: { hasPreviousPage: hasPrev, startCursor: before }, nodes };
+    let windowVerified = false;
+    if (commentMode === "full" && hasPrev && !stoppedEarly && pagesFetched === MAX_GRAPHQL_PAGES) {
+      const inspectedTail = inspectIssueComments({ comments }, nowMs);
+      if (!inspectedTail.hasNullNode && !inspectedTail.hasInvalidTimestamp) {
+        if (
+          inspectedTail.earliestCommentMs !== null &&
+          nowMs - inspectedTail.earliestCommentMs >= MQ_RECHECK_LOOKBACK_MS
+        ) {
+          windowVerified = true;
+        } else if (typeof issue.number === "number" && !shouldStop?.()) {
+          const sinceIso = new Date(nowMs - MQ_RECHECK_LOOKBACK_MS).toISOString();
+          const recentComments = await fetchIssueRestCommentsSince(
+            token,
+            issue.number,
+            sinceIso,
+            counter,
+            shouldStop,
+          );
+          if (!recentComments.truncated) {
+            if (recentComments.items.length > 0) {
+              nodes = restCommentsToIssueNode(recentComments.items).comments?.nodes ?? [];
+            }
+            windowVerified = true;
+          } else if (inspectedTail.tailVerified) {
+            windowVerified = true;
+          }
+        } else if (inspectedTail.tailVerified) {
+          windowVerified = true;
+        }
+      }
+    }
+    comments = {
+      pageInfo: { hasPreviousPage: hasPrev, startCursor: before },
+      nodes,
+      ...(windowVerified ? { windowVerified: true } : {}),
+    };
   }
   return { ...issue, blockedBy, projectItems, labels, comments };
 };
@@ -2051,7 +2158,7 @@ const checkRecoveryTarget = (
     return skip(issue.number);
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (requireFullCommentHistory ? !comments.verified : !comments.tailVerified) {
+  if (requireFullCommentHistory ? !comments.windowVerified : !comments.tailVerified) {
     return skip(issue.number, "unverified-comments");
   }
   return { ok: true, issue: issue as IssueDetailsNode & { id: string; number: number }, comments };
@@ -3003,9 +3110,9 @@ const evaluateOpenAgentPrRecovery = async (
   const reviewChangesUnhandled =
     latestOcPmReviewOnHead?.state === "CHANGES_REQUESTED" &&
     (mode === "dead-worker" ||
-      comments.latestBridgeRunAt === null ||
+      comments.latestReviewSendbackAt === null ||
       (latestOcPmReviewOnHead.submittedAtMs !== null &&
-        latestOcPmReviewOnHead.submittedAtMs > comments.latestBridgeRunAt));
+        latestOcPmReviewOnHead.submittedAtMs > comments.latestReviewSendbackAt));
   if (pendingLlmMatchesHead || reviewChangesUnhandled) {
     return {
       kind: "launch",
@@ -3133,18 +3240,37 @@ const evaluateOpenAgentPrRecovery = async (
     ) {
       return { kind: "deferred", issue: issue.number, reason: "auto-merge-recheck-cooldown" };
     }
-    return {
-      kind: "launch",
-      issueId: issue.id,
-      issueNumber: issue.number,
-      existingItemId,
-      previousStatus: latestStatus,
-      targetStatus: mode === "resume" ? null : "In review",
-      body: `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${headSha} -->`,
-      reason: "auto-merge-recheck",
+    if (stopForBudget?.()) return { kind: "budget-exhausted" };
+    const prScope = await fetchVerifiedPullScope(
+      token,
       prNumber,
-      sha: headSha,
-    };
+      undefined,
+      counter,
+      stopForBudget,
+    );
+    if (prScope === null) {
+      if (stopForBudget?.()) return { kind: "budget-exhausted" };
+      return { kind: "transient-error", issue: issue.number, error: "truncated-pr-files" };
+    }
+    if (
+      inspectCommitChecksForRecheck(commitRuns, {
+        ocPmApprovedOnHead: true,
+        scope: prScope,
+      }) === "ready"
+    ) {
+      return {
+        kind: "launch",
+        issueId: issue.id,
+        issueNumber: issue.number,
+        existingItemId,
+        previousStatus: latestStatus,
+        targetStatus: mode === "resume" ? null : "In review",
+        body: `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${prNumber} sha=${headSha} -->`,
+        reason: "auto-merge-recheck",
+        prNumber,
+        sha: headSha,
+      };
+    }
   }
   if (mode === "dead-worker" && comments.hasUnhandledAttemptFailed) {
     return retryEvaluation();
@@ -3179,7 +3305,7 @@ const evaluateResumeCandidate = async (
     return { kind: "none" };
   }
   const comments = inspectIssueComments(issue, nowMs);
-  if (!comments.verified || comments.inFlightLease) return { kind: "none" };
+  if (!comments.windowVerified || comments.inFlightLease) return { kind: "none" };
   const existingItemId = projectItem?.id ?? knownProject.existingItemId;
 
   if (openPr !== undefined) {
@@ -3197,6 +3323,7 @@ const evaluateResumeCandidate = async (
   }
 
   if (hasAnyOpenPr) return { kind: "none" };
+  if (!comments.pmDecomposedVerified) return { kind: "none" };
 
   if (comments.hasPmDecomposed) {
     return {
@@ -3775,7 +3902,12 @@ export const reconcileKillSwitchResume = async (
       }
       checkRuns = restRuns.runs;
     }
-    if (inspectCommitChecksForRecheck(checkRuns, { ocPmApprovedOnHead: false }) !== "ready") {
+    if (
+      inspectCommitChecksForRecheck(checkRuns, {
+        ocPmApprovedOnHead: false,
+        requiredChecks: [CHECK_TIER0],
+      }) !== "ready"
+    ) {
       continue;
     }
     let latestRecheckMs: number | null = null;
@@ -4393,6 +4525,64 @@ type PullFileSummary = {
   status?: string | null;
 };
 
+const pullFileNames = (f: PullFileSummary): string[] => {
+  const names: string[] = [];
+  if (typeof f.filename === "string" && f.filename.length > 0) names.push(f.filename);
+  if (typeof f.previous_filename === "string" && f.previous_filename.length > 0) {
+    names.push(f.previous_filename);
+  }
+  return names;
+};
+
+export const detectPrScope = (
+  files: readonly PullFileSummary[],
+): { engineChanged: boolean; appOrHarnessChanged: boolean } => {
+  const names = files.flatMap(pullFileNames);
+  const engineChanged = names.some(
+    (p) =>
+      p.startsWith("lift/") ||
+      p.startsWith("ci/") ||
+      p.startsWith("inputs/") ||
+      p.startsWith("app/scripts/") ||
+      p.startsWith("app/src/bundle/") ||
+      INSTALLER_TOOL_FILE_RE.test(p) ||
+      p.startsWith("tools/external-inputs/") ||
+      p.startsWith("tools/plugin-layout/") ||
+      p === ".github/workflows/engine-build.yml" ||
+      p.startsWith(".github/actions/") ||
+      HARNESS_ENGINE_SCRIPT_RE.test(p),
+  );
+  const appOrHarnessChanged = names.some(
+    (p) =>
+      p.startsWith("app/") ||
+      p.startsWith("guard/") ||
+      p.startsWith("tools/e2e/") ||
+      p.startsWith("tools/ab/") ||
+      p.startsWith("tools/harness-v2/") ||
+      p.startsWith("tools/perf-gate/") ||
+      p.startsWith("spec/") ||
+      p === ".github/workflows/app-ci.yml" ||
+      p.startsWith(".github/actions/"),
+  );
+  return { engineChanged, appOrHarnessChanged };
+};
+
+export const requiredChecksForScope = ({
+  engineChanged,
+  appOrHarnessChanged,
+}: {
+  engineChanged: boolean;
+  appOrHarnessChanged: boolean;
+}): readonly string[] => {
+  const req: string[] = [CHECK_TIER0, CHECK_LLM_REVIEW];
+  if (engineChanged) {
+    req.push(CHECK_BUILD_ENGINE, ...ENGINE_E2E_CHECKS);
+  } else if (appOrHarnessChanged) {
+    req.push(...APP_E2E_CHECKS);
+  }
+  return req;
+};
+
 export const isDependabotAllowedPullFiles = (files: readonly PullFileSummary[]): boolean => {
   if (files.length === 0 || files.length >= 3000) return false;
   return files.every((f) => {
@@ -4691,6 +4881,24 @@ const fetchAllPullFiles = (
     shouldStop,
   );
 
+const fetchVerifiedPullScope = async (
+  token: string,
+  prNumber: number,
+  expectedChangedFiles?: number,
+  counter?: SubrequestCounter,
+  shouldStop?: () => boolean,
+): Promise<{ engineChanged: boolean; appOrHarnessChanged: boolean } | null> => {
+  const prFiles = await fetchAllPullFiles(token, prNumber, counter, shouldStop);
+  if (
+    prFiles.truncated ||
+    prFiles.items.length === 0 ||
+    (typeof expectedChangedFiles === "number" && prFiles.items.length !== expectedChangedFiles)
+  ) {
+    return null;
+  }
+  return detectPrScope(prFiles.items);
+};
+
 const checkDependabotAllowlistedFiles = async (
   token: string,
   prNumber: number,
@@ -4739,8 +4947,17 @@ const openAgentPrNeedsRecovery = async (
   pr: PullSummary,
   comments: CommentInspection,
 ): Promise<boolean> => {
+  const prHeadSha = typeof pr.head?.sha === "string" ? pr.head.sha.toLowerCase() : "";
+  const pendingLlmMatchesPr =
+    comments.pendingLlmReview !== null &&
+    (comments.pendingLlmReview.prNumber === null ||
+      typeof pr.number !== "number" ||
+      comments.pendingLlmReview.prNumber === pr.number) &&
+    (comments.pendingLlmReview.shaPrefix === null ||
+      prHeadSha.length === 0 ||
+      prHeadSha.startsWith(comments.pendingLlmReview.shaPrefix));
   if (
-    comments.pendingLlmReview !== null ||
+    pendingLlmMatchesPr ||
     comments.hasUnhandledAttemptFailed ||
     comments.hasPendingRestackConflict ||
     (comments.latestAttemptFailedAtMs !== null &&
@@ -4804,9 +5021,16 @@ const latestCheckRuns = (runs: readonly CheckRunSummary[]): CheckRunSummary[] =>
 
 export const inspectCommitChecksForRecheck = (
   runs: readonly CheckRunSummary[],
-  options?: { ocPmApprovedOnHead?: boolean },
+  options?: {
+    ocPmApprovedOnHead?: boolean;
+    requiredChecks?: readonly string[];
+    scope?: { engineChanged: boolean; appOrHarnessChanged: boolean };
+  },
 ): "ready" | "checks-pending" | "checks-failing" => {
   const ocPmApprovedOnHead = options?.ocPmApprovedOnHead === true;
+  const requiredChecks =
+    options?.requiredChecks ??
+    (options?.scope !== undefined ? requiredChecksForScope(options.scope) : undefined);
   const deduped = latestCheckRuns(runs);
   if (deduped.some((r) => isAutoMergeGateCheckRun(r.name) && isCheckRunPending(r))) {
     return "checks-pending";
@@ -4829,6 +5053,27 @@ export const inspectCommitChecksForRecheck = (
         continue;
       }
       return "checks-failing";
+    }
+  }
+  if (requiredChecks !== undefined) {
+    const byName = new Map<string, CheckRunSummary>();
+    for (const r of relevant) {
+      if (typeof r.name === "string" && r.name.length > 0) {
+        byName.set(r.name, r);
+      }
+    }
+    for (const reqName of requiredChecks) {
+      if (reqName === CHECK_LLM_REVIEW && ocPmApprovedOnHead) {
+        continue;
+      }
+      const run = byName.get(reqName);
+      if (
+        !run ||
+        run.status?.toLowerCase() !== "completed" ||
+        run.conclusion?.toLowerCase() !== "success"
+      ) {
+        return "checks-pending";
+      }
     }
   }
   return "ready";
@@ -4921,6 +5166,25 @@ const fetchCheckSuiteRunsSettled = async (
   }
   return { runs, dedupedRuns, truncated };
 };
+
+const isStaleFinishEvent = (
+  comments: CommentInspection,
+  webhookCommentMs: number,
+  recentlyTriggered?: ReadonlySet<number>,
+  issueNumber?: number,
+): boolean =>
+  (issueNumber !== undefined && recentlyTriggered?.has(issueNumber) === true) ||
+  (Number.isNaN(webhookCommentMs)
+    ? comments.inFlightLease
+    : (comments.latestLeaseStartMs !== null && comments.latestLeaseStartMs > webhookCommentMs) ||
+      (comments.latestBridgeRunAt !== null && comments.latestBridgeRunAt > webhookCommentMs) ||
+      (comments.latestFinishedAtMs !== null && comments.latestFinishedAtMs > webhookCommentMs) ||
+      (comments.latestRequeueAtMs !== null && comments.latestRequeueAtMs >= webhookCommentMs) ||
+      (comments.inFlightLease &&
+        ((comments.latestLeaseStartMs !== null &&
+          comments.latestLeaseStartMs >= webhookCommentMs) ||
+          (comments.latestBridgeRunAt !== null &&
+            comments.latestBridgeRunAt >= webhookCommentMs))));
 
 const isPassiveAction = (spec: ActionSpec): boolean =>
   spec.kind === "set-status" ||
@@ -5135,6 +5399,7 @@ const runAction = async (
       }
       const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
         ocPmApprovedOnHead: false,
+        requiredChecks: [CHECK_TIER0],
       });
       if (checkState === "checks-pending") {
         return skipAct(spec.kind, {
@@ -5208,6 +5473,7 @@ const runAction = async (
     }
     const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
       ocPmApprovedOnHead: false,
+      requiredChecks: [CHECK_TIER0],
     });
     if (checkState !== "ready") {
       return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: checkState });
@@ -5311,13 +5577,19 @@ const runAction = async (
       });
     const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
     if (commitRuns.truncated) return skipRecheck("unverified-check-runs");
-    const initialCheckState = inspectCommitChecksForRecheck(commitRuns.runs);
+    const initialCheckState = inspectCommitChecksForRecheck(commitRuns.runs, {
+      requiredChecks: [CHECK_TIER0],
+    });
     if (initialCheckState === "checks-pending") return skipRecheck("checks-pending");
-    if (
-      initialCheckState === "checks-failing" &&
-      inspectCommitChecksForRecheck(commitRuns.runs, { ocPmApprovedOnHead: true }) !== "ready"
-    ) {
-      return skipRecheck("checks-failing");
+    const approvedPreCheckState =
+      initialCheckState === "checks-failing"
+        ? inspectCommitChecksForRecheck(commitRuns.runs, {
+            ocPmApprovedOnHead: true,
+            requiredChecks: [CHECK_TIER0],
+          })
+        : initialCheckState;
+    if (approvedPreCheckState !== "ready") {
+      return skipRecheck(approvedPreCheckState);
     }
     const appSlug = getPath(payload, "check_suite.app.slug");
     if (appSlug === "github-actions") {
@@ -5372,6 +5644,13 @@ const runAction = async (
           issueNumber,
         );
       }
+      const prScope = await fetchVerifiedPullScope(token, pr.number, pr.changed_files, counter);
+      if (prScope === null) return skipRecheck("unverified-pr-files", issueNumber);
+      const scopedCheckState = inspectCommitChecksForRecheck(commitRuns.runs, {
+        ocPmApprovedOnHead: true,
+        scope: prScope,
+      });
+      if (scopedCheckState !== "ready") return skipRecheck(scopedCheckState, issueNumber);
       const sinceIso = new Date(
         nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
       ).toISOString();
@@ -5487,6 +5766,40 @@ const runAction = async (
           ...(clientErrorSynced ? { clientErrorSynced } : {}),
         });
       }
+      const alreadyVerifiedClosed =
+        clientErrorSynced !== undefined &&
+        clientErrorSynced.skipped !== true &&
+        typeof clientErrorSynced.error !== "string";
+      if (!alreadyVerifiedClosed) {
+        if (counter) counter.used++;
+        const liveIssue = await ghRest<RestIssueSummary>(
+          token,
+          "GET",
+          `/repos/${REPO_FULL}/issues/${target.number}`,
+          undefined,
+          counter,
+        );
+        if (liveIssue.state !== "closed") {
+          const rawClosedAt = getPath(payload, "issue.closed_at");
+          const rawUpdatedAt = getPath(payload, "issue.updated_at");
+          const webhookEventMs =
+            parseTimestampMs(typeof rawClosedAt === "string" ? rawClosedAt : null) ??
+            parseTimestampMs(typeof rawUpdatedAt === "string" ? rawUpdatedAt : null);
+          const liveUpdatedMs = parseTimestampMs(liveIssue.updated_at);
+          const confirmedReopen =
+            liveIssue.state === "open" &&
+            liveUpdatedMs !== null &&
+            webhookEventMs !== null &&
+            liveUpdatedMs > webhookEventMs;
+          const skipRes = skipAct(spec.kind, {
+            issue: target.number,
+            status: spec.status,
+            reason: "issue-reopened",
+            ...(clientErrorSynced ? { clientErrorSynced } : {}),
+          });
+          return confirmedReopen ? skipRes : markTransientErrorResult(skipRes);
+        }
+      }
     }
     let fetchedIssue: IssueDetailsNode | null = null;
     if (spec.onlyIfLatestStart) {
@@ -5555,20 +5868,7 @@ const runAction = async (
         const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
         const webhookCommentMs =
           typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
-        const isStaleFinish =
-          recentlyTriggered?.has(target.number) === true ||
-          (Number.isNaN(webhookCommentMs)
-            ? comments.inFlightLease
-            : (comments.latestLeaseStartMs !== null &&
-                comments.latestLeaseStartMs > webhookCommentMs) ||
-              (comments.latestBridgeRunAt !== null &&
-                comments.latestBridgeRunAt > webhookCommentMs) ||
-              (comments.inFlightLease &&
-                ((comments.latestLeaseStartMs !== null &&
-                  comments.latestLeaseStartMs >= webhookCommentMs) ||
-                  (comments.latestBridgeRunAt !== null &&
-                    comments.latestBridgeRunAt >= webhookCommentMs))));
-        if (isStaleFinish) {
+        if (isStaleFinishEvent(comments, webhookCommentMs, recentlyTriggered, target.number)) {
           return skipAct(spec.kind, {
             issue: target.number,
             status: spec.status,
@@ -5647,6 +5947,9 @@ const runAction = async (
         (comments.latestLeaseStartMs ?? -Infinity) > webhookCommentMs);
     if (hasNewerLease) {
       return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
+    }
+    if (isStaleFinishEvent(comments, webhookCommentMs, recentlyTriggered, issue.number)) {
+      return skipAct(spec.kind, { issue: issue.number, reason: "stale-in-review" });
     }
     const pending = comments.pendingLlmReview;
     if (pending) {
@@ -5799,9 +6102,9 @@ const runAction = async (
                 }
               } else if (
                 latestReview.state === "CHANGES_REQUESTED" &&
-                (comments.latestBridgeRunAt === null ||
+                (comments.latestReviewSendbackAt === null ||
                   (latestReview.submittedAtMs !== null &&
-                    latestReview.submittedAtMs > comments.latestBridgeRunAt))
+                    latestReview.submittedAtMs > comments.latestReviewSendbackAt))
               ) {
                 return launchWithStatus(
                   token,
@@ -6090,7 +6393,7 @@ const runAction = async (
           if (openPr !== null) {
             if (!isDecomposedUnblock) return { kind: "skip" };
             let recoveryComments = comments;
-            if (!recoveryComments.verified) {
+            if (!recoveryComments.windowVerified) {
               const fullIssue = await hydrateIssueConnections(
                 token,
                 issue,
@@ -6100,7 +6403,7 @@ const runAction = async (
                 nowMs,
               );
               recoveryComments = inspectIssueComments(fullIssue, nowMs);
-              if (!recoveryComments.verified) return { kind: "skip" };
+              if (!recoveryComments.windowVerified) return { kind: "skip" };
             }
             if (!(await openAgentPrNeedsRecovery(token, openPr, recoveryComments))) {
               return { kind: "skip" };
@@ -6511,8 +6814,18 @@ const runAction = async (
           reason: "review-not-approved",
         });
       }
+      const prScope = await fetchVerifiedPullScope(token, prNumber, livePr.changed_files, counter);
+      if (prScope === null) {
+        return skipAct(spec.kind, {
+          issue: issue.number,
+          pr: prNumber,
+          sha: lowerSha,
+          reason: "unverified-pr-files",
+        });
+      }
       const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
         ocPmApprovedOnHead: true,
+        scope: prScope,
       });
       if (checkState === "checks-pending") {
         return skipAct(spec.kind, {
@@ -6976,6 +7289,21 @@ const runAction = async (
       ) {
         return skipCi("non-blocking-or-llm-review");
       }
+      const prScope = await fetchVerifiedPullScope(
+        token,
+        targetPr.number,
+        targetPr.changed_files,
+        counter,
+      );
+      if (prScope === null) return skipCi("unverified-pr-files");
+      if (
+        inspectCommitChecksForRecheck(commitRuns.runs, {
+          ocPmApprovedOnHead: true,
+          scope: prScope,
+        }) !== "ready"
+      ) {
+        return skipCi("non-blocking-or-llm-review");
+      }
       const fullPr =
         targetPr.auto_merge === undefined
           ? await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${targetPr.number}`)
@@ -7063,9 +7391,9 @@ const runAction = async (
       );
       if (latestReview?.state === "CHANGES_REQUESTED") {
         const handledByLaterRun =
-          comments.latestBridgeRunAt !== null &&
+          comments.latestReviewSendbackAt !== null &&
           (latestReview.submittedAtMs === null ||
-            comments.latestBridgeRunAt >= latestReview.submittedAtMs);
+            comments.latestReviewSendbackAt >= latestReview.submittedAtMs);
         if (handledByLaterRun) return skipCi("llm-review-handled");
         if (comments.inFlightLease) return skipCi("in-flight-lease");
         return launchWithStatus(
@@ -7099,34 +7427,48 @@ const runAction = async (
             !commitRuns.truncated &&
             inspectCommitChecksForRecheck(commitRuns.runs, { ocPmApprovedOnHead: true }) === "ready"
           ) {
-            const fullPr =
-              targetPr.auto_merge === undefined
-                ? await ghRest<PullSummary>(
-                    token,
-                    "GET",
-                    `/repos/${REPO_FULL}/pulls/${targetPr.number}`,
-                  )
-                : targetPr;
+            const prScope = await fetchVerifiedPullScope(
+              token,
+              targetPr.number,
+              targetPr.changed_files,
+              counter,
+            );
             if (
-              fullPr.state === "open" &&
-              fullPr.draft !== true &&
-              fullPr.base?.ref === "main" &&
-              fullPr.auto_merge == null
+              prScope !== null &&
+              inspectCommitChecksForRecheck(commitRuns.runs, {
+                ocPmApprovedOnHead: true,
+                scope: prScope,
+              }) === "ready"
             ) {
-              await postComment(
-                token,
-                issue.number,
-                `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`,
-                undefined,
-                retryVerifySinceMs,
-              );
-              return {
-                kind: spec.kind,
-                issue: issue.number,
-                pr: targetPr.number,
-                sha: lowerSha,
-                autoMergeRecheck: true,
-              };
+              const fullPr =
+                targetPr.auto_merge === undefined
+                  ? await ghRest<PullSummary>(
+                      token,
+                      "GET",
+                      `/repos/${REPO_FULL}/pulls/${targetPr.number}`,
+                    )
+                  : targetPr;
+              if (
+                fullPr.state === "open" &&
+                fullPr.draft !== true &&
+                fullPr.base?.ref === "main" &&
+                fullPr.auto_merge == null
+              ) {
+                await postComment(
+                  token,
+                  issue.number,
+                  `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`,
+                  undefined,
+                  retryVerifySinceMs,
+                );
+                return {
+                  kind: spec.kind,
+                  issue: issue.number,
+                  pr: targetPr.number,
+                  sha: lowerSha,
+                  autoMergeRecheck: true,
+                };
+              }
             }
           }
         }
