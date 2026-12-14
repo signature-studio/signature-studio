@@ -64,6 +64,7 @@ type KillSwitchResumeState = {
   lastSeen: "on" | "off";
   resumePending: boolean;
   resumeTicks?: number;
+  unprocessedCount?: number;
   updatedAt: string;
 };
 
@@ -197,7 +198,7 @@ const isCheckRunPending = (r: CheckRunSummary): boolean =>
 const MAX_SCHEDULED_SUBREQUESTS = 40;
 const LAUNCH_HEADROOM_SUBREQUESTS = 4;
 const RESUME_RESERVED_SUBREQUESTS = 18;
-const MAX_RESUME_TICKS = 10;
+export const MAX_RESUME_TICKS = 10;
 
 export const RULES: readonly Rule[] = [
   {
@@ -580,10 +581,17 @@ const parseKillSwitchResumeState = (raw: string | null): KillSwitchResumeState |
         parsed.resumeTicks >= 0
           ? Math.floor(parsed.resumeTicks)
           : undefined;
+      const unprocessedCount =
+        typeof parsed.unprocessedCount === "number" &&
+        Number.isFinite(parsed.unprocessedCount) &&
+        parsed.unprocessedCount >= 0
+          ? Math.floor(parsed.unprocessedCount)
+          : undefined;
       return {
         lastSeen: parsed.lastSeen,
         resumePending: parsed.resumePending,
         ...(resumeTicks !== undefined ? { resumeTicks } : {}),
+        ...(unprocessedCount !== undefined ? { unprocessedCount } : {}),
         updatedAt: parsed.updatedAt,
       };
     }
@@ -753,7 +761,7 @@ const ghHeaders = (token: string): Record<string, string> => ({
 const TRANSIENT_HTTP_STATUSES = new Set([499, 500, 502, 503, 504]);
 const IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "PUT", "PATCH", "DELETE"]);
 export const GH_RETRY_DELAYS_MS = [250, 750, 1500] as const;
-export const WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS = 15_000;
+export const WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS = [15_000, 30_000, 60_000] as const;
 const POST_COMMENT_DEDUPE_SKEW_MS = 10_000;
 const MERGEABLE_SETTLE_DELAY_MS = 400;
 const CHECK_SUITE_SETTLE_DELAYS_MS = [1500, 3000] as const;
@@ -786,7 +794,22 @@ class GhGraphqlError extends Error {
   }
 }
 
+export class ProjectStatusUpdateError extends Error {
+  readonly itemId: string;
+  readonly itemCreated: boolean;
+  readonly cause: unknown;
+
+  constructor(itemId: string, itemCreated: boolean, cause: unknown) {
+    super(errorMessage(cause));
+    this.name = "ProjectStatusUpdateError";
+    this.itemId = itemId;
+    this.itemCreated = itemCreated;
+    this.cause = cause;
+  }
+}
+
 export const isTransientGitHubError = (err: unknown): boolean => {
+  if (err instanceof ProjectStatusUpdateError) return isTransientGitHubError(err.cause);
   if (err instanceof GhHttpError) return TRANSIENT_HTTP_STATUSES.has(err.status);
   if (err instanceof GhGraphqlError) return err.transient;
   if (err instanceof SyntaxError) return TRANSIENT_JSON_SYNTAX_ERROR_RE.test(err.message);
@@ -1042,21 +1065,29 @@ const resolveIssueTarget = async (
   return null;
 };
 
-const setProjectStatus = async (
+export const setProjectStatus = async (
   token: string,
   contentNodeId: string,
   status: StatusName,
   existingItemId?: string,
   counter?: SubrequestCounter,
   authoritativeOptionId?: string | null,
+  knownItemIds?: Map<string, string>,
 ): Promise<string> => {
-  const hasExistingItemId = typeof existingItemId === "string" && existingItemId.length > 0;
+  const cachedItemId = knownItemIds?.get(contentNodeId);
+  const resolvedExistingItemId =
+    typeof existingItemId === "string" && existingItemId.length > 0
+      ? existingItemId
+      : typeof cachedItemId === "string" && cachedItemId.length > 0
+        ? cachedItemId
+        : undefined;
+  const hasExistingItemId = resolvedExistingItemId !== undefined;
   const targetOptionId = BRIDGE_CONFIG.statusOptions[status];
   if (hasExistingItemId && authoritativeOptionId === targetOptionId) {
-    return existingItemId;
+    return resolvedExistingItemId;
   }
   const itemId = hasExistingItemId
-    ? existingItemId
+    ? resolvedExistingItemId
     : (
         await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
           token,
@@ -1065,17 +1096,22 @@ const setProjectStatus = async (
           counter,
         )
       ).addProjectV2ItemById.item.id;
-  await ghGraphql<unknown>(
-    token,
-    "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
-    {
-      project: BRIDGE_CONFIG.projectId,
-      item: itemId,
-      field: BRIDGE_CONFIG.statusFieldId,
-      option: targetOptionId,
-    },
-    counter,
-  );
+  knownItemIds?.set(contentNodeId, itemId);
+  try {
+    await ghGraphql<unknown>(
+      token,
+      "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
+      {
+        project: BRIDGE_CONFIG.projectId,
+        item: itemId,
+        field: BRIDGE_CONFIG.statusFieldId,
+        option: targetOptionId,
+      },
+      counter,
+    );
+  } catch (err) {
+    throw new ProjectStatusUpdateError(itemId, !hasExistingItemId, err);
+  }
   return itemId;
 };
 
@@ -1190,12 +1226,17 @@ type ProjectItemRef = {
 const extractProjectItemRef = (
   issue: IssueDetailsNode | null | undefined,
   writtenStatuses?: ReadonlyMap<string, StatusName>,
+  knownItemIds?: ReadonlyMap<string, string>,
 ): ProjectItemRef => {
   if (!issue) return {};
   const projectItem = getProjectItem(issue);
-  if (!projectItem || projectItem.isArchived === true) return {};
+  if (projectItem?.isArchived === true) return {};
+  const fromIssue =
+    typeof projectItem?.id === "string" && projectItem.id.length > 0 ? projectItem.id : undefined;
+  const fromKnown = issue.id ? knownItemIds?.get(issue.id) : undefined;
   const itemId =
-    typeof projectItem.id === "string" && projectItem.id.length > 0 ? projectItem.id : undefined;
+    fromIssue ?? (typeof fromKnown === "string" && fromKnown.length > 0 ? fromKnown : undefined);
+  if (!itemId) return {};
   const writtenStatus = issue.id ? writtenStatuses?.get(issue.id) : undefined;
   const authoritativeOptionId =
     writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : null;
@@ -1702,9 +1743,18 @@ const revertStatus = async (
   existingItemId?: string,
   counter?: SubrequestCounter,
   authoritativeOptionId?: string | null,
+  knownItemIds?: Map<string, string>,
 ): Promise<string | null> => {
   try {
-    await setProjectStatus(token, issueId, status, existingItemId, counter, authoritativeOptionId);
+    await setProjectStatus(
+      token,
+      issueId,
+      status,
+      existingItemId,
+      counter,
+      authoritativeOptionId,
+      knownItemIds,
+    );
     return null;
   } catch (rollbackErr) {
     return errorMessage(rollbackErr);
@@ -1832,15 +1882,48 @@ const launchWithStatus = async (
   authoritativeOptionId?: string | null,
   writtenStatuses?: Map<string, StatusName>,
   retryVerifySinceMs?: number,
+  knownItemIds?: Map<string, string>,
 ): Promise<Record<string, unknown>> => {
-  const itemId = await setProjectStatus(
-    token,
-    issueId,
-    targetStatus,
-    existingItemId,
-    counter,
-    authoritativeOptionId,
-  );
+  let itemId: string;
+  try {
+    itemId = await setProjectStatus(
+      token,
+      issueId,
+      targetStatus,
+      existingItemId,
+      counter,
+      authoritativeOptionId,
+      knownItemIds,
+    );
+  } catch (err) {
+    if (err instanceof ProjectStatusUpdateError && err.itemCreated) {
+      const error = errorMessage(err);
+      const rollbackError = await revertStatus(
+        token,
+        issueId,
+        rollbackStatus,
+        err.itemId,
+        counter,
+        null,
+        knownItemIds,
+      );
+      if (rollbackError === null) writtenStatuses?.set(issueId, rollbackStatus);
+      const entry: Record<string, unknown> = {
+        kind,
+        issue: issueNumber,
+        status: rollbackError === null ? rollbackStatus : null,
+        itemId: err.itemId,
+        triggered: false,
+        error,
+        ...(rollbackError !== null ? { rollbackError } : {}),
+        ...extra,
+      };
+      if (isTransientGitHubError(err)) markTransientErrorResult(entry);
+      console.error(JSON.stringify(entry));
+      return entry;
+    }
+    throw err;
+  }
   writtenStatuses?.set(issueId, targetStatus);
   try {
     await postComment(token, issueNumber, body, counter, retryVerifySinceMs);
@@ -1861,6 +1944,7 @@ const launchWithStatus = async (
       itemId,
       counter,
       BRIDGE_CONFIG.statusOptions[targetStatus],
+      knownItemIds,
     );
     if (rollbackError === null) writtenStatuses?.set(issueId, rollbackStatus);
     const entry: Record<string, unknown> = {
@@ -2289,6 +2373,7 @@ export const sweepUnblocked = async (
   const inProgressIssues: number[] = [];
   const expiredReadyRuns: number[] = [];
   const candidates: Array<{ id: string; number: number; status: string }> = [];
+  const unsetToBacklog: Array<{ id: string; number: number; existingItemId: string }> = [];
   for (let i = 0; i < leafTrusted.length; i++) {
     const raw = leafTrusted[i];
     const projectItems = resolvedProjectItems[i];
@@ -2296,11 +2381,22 @@ export const sweepUnblocked = async (
     const projectItem = projectItems.nodes?.find(
       (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
     );
-    if (projectItem?.isArchived === true) continue;
-    const status = projectItem?.fieldValueByName?.optionId ?? null;
+    if (!projectItem || projectItem.isArchived === true) continue;
+    const status = projectItem.fieldValueByName?.optionId ?? null;
     if (status === BRIDGE_CONFIG.statusOptions["In progress"]) {
       activeIssues.add(raw.number);
       inProgressIssues.push(raw.number);
+      continue;
+    }
+    if (status === null) {
+      if (
+        !openPrIssues.has(raw.number) &&
+        !excluded?.has(raw.number) &&
+        typeof projectItem.id === "string" &&
+        projectItem.id.length > 0
+      ) {
+        unsetToBacklog.push({ id: raw.id, number: raw.number, existingItemId: projectItem.id });
+      }
       continue;
     }
     const isSweepableStatus =
@@ -2313,9 +2409,14 @@ export const sweepUnblocked = async (
   }
   candidates.sort((a, b) => a.number - b.number);
 
-  const eligible: Array<{ id: string; number: number; status: string; existingItemId?: string }> =
+  const eligible: Array<{
+    id: string;
+    number: number;
+    status: string;
+    existingItemId?: string;
+  }> = [];
+  const errors: Array<{ issue: number; itemId?: string; error: string; rollbackError?: string }> =
     [];
-  const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
 
   const batches: Array<Array<{ id: string; number: number; status: string }>> = [];
   for (let i = 0; i < candidates.length; i += SWEEP_HYDRATE_BATCH_SIZE) {
@@ -2411,8 +2512,9 @@ export const sweepUnblocked = async (
     const latestItem = getProjectItem(issue);
     if (
       issue.projectItems?.pageInfo?.hasNextPage !== false ||
-      latestItem?.isArchived === true ||
-      (latestItem?.fieldValueByName?.optionId ?? null) !== cand.status
+      !latestItem ||
+      latestItem.isArchived === true ||
+      (latestItem.fieldValueByName?.optionId ?? null) !== cand.status
     ) {
       continue;
     }
@@ -2433,20 +2535,21 @@ export const sweepUnblocked = async (
       id: issue.id,
       number: issue.number,
       status: cand.status,
-      ...(typeof latestItem?.id === "string" && latestItem.id.length > 0
+      ...(typeof latestItem.id === "string" && latestItem.id.length > 0
         ? { existingItemId: latestItem.id }
         : {}),
     });
   }
 
   eligible.sort((a, b) => a.number - b.number);
+  unsetToBacklog.sort((a, b) => a.number - b.number);
   const launchLimit = Math.max(0, maxLaunchesPerSweep);
   const selected = eligible.slice(0, launchLimit);
 
   type SweepOutcome = {
     promoted?: number;
     triggered?: number;
-    error?: { issue: number; error: string; rollbackError?: string };
+    error?: { issue: number; itemId?: string; error: string; rollbackError?: string };
     transient?: boolean;
   };
   const launchSelected = async ({
@@ -2501,7 +2604,12 @@ export const sweepUnblocked = async (
           const rollbackError = await revertStatus(token, id, "Backlog", itemId, counter);
           if (rollbackError !== null) {
             return {
-              error: { issue: number, error: "post-write-recheck-failed", rollbackError },
+              error: {
+                issue: number,
+                ...(itemId ? { itemId } : {}),
+                error: "post-write-recheck-failed",
+                rollbackError,
+              },
             };
           }
         }
@@ -2514,8 +2622,13 @@ export const sweepUnblocked = async (
         triggered: number,
       };
     } catch (err) {
-      const entry: { issue: number; error: string; rollbackError?: string } = {
+      if (err instanceof ProjectStatusUpdateError) {
+        itemId = err.itemId;
+        if (err.itemCreated) statusMutated = true;
+      }
+      const entry: { issue: number; itemId?: string; error: string; rollbackError?: string } = {
         issue: number,
+        ...(itemId ? { itemId } : {}),
         error: errorMessage(err),
       };
       if (statusMutated) {
@@ -2548,10 +2661,62 @@ export const sweepUnblocked = async (
 
   const promoted: number[] = [];
   const triggered: number[] = [];
+  const repairedUnsetStatus: number[] = [];
   for (const outcome of outcomes) {
     if (outcome.promoted !== undefined) promoted.push(outcome.promoted);
     if (outcome.triggered !== undefined) triggered.push(outcome.triggered);
     if (outcome.error !== undefined) errors.push(outcome.error);
+  }
+
+  let unsetRepairTransient = false;
+  for (const item of unsetToBacklog.slice(0, launchLimit)) {
+    if (
+      hasSubrequestReserve &&
+      (remainingSubrequests() <= minRemainingSubrequests ||
+        remainingSubrequests() - 3 < minRemainingSubrequests)
+    ) {
+      break;
+    }
+    try {
+      const [fresh, openPr] = await Promise.all([
+        fetchIssueDetails(token, item.id, counter, stopForReserve, "tail", nowMs),
+        hasOpenAgentPr(token, item.number, counter),
+      ]);
+      const freshItem = fresh ? getProjectItem(fresh) : undefined;
+      const freshComments = fresh ? inspectIssueComments(fresh, nowMs) : null;
+      const stillUnset =
+        fresh !== null &&
+        isLeafTask(fresh) &&
+        isTrustedIssueAuthor(fresh) &&
+        fresh.projectItems?.pageInfo?.hasNextPage === false &&
+        freshItem !== undefined &&
+        freshItem.isArchived !== true &&
+        (freshItem.fieldValueByName?.optionId ?? null) === null &&
+        freshComments !== null &&
+        freshComments.tailVerified &&
+        !freshComments.inFlightLease &&
+        !openPr;
+      if (!stillUnset) continue;
+      if (hasSubrequestReserve && remainingSubrequests() - 1 < minRemainingSubrequests) {
+        break;
+      }
+      const freshItemId =
+        typeof freshItem.id === "string" && freshItem.id.length > 0
+          ? freshItem.id
+          : item.existingItemId;
+      if (counter) counter.used++;
+      await setProjectStatus(token, item.id, "Backlog", freshItemId, counter);
+      repairedUnsetStatus.push(item.number);
+    } catch (err) {
+      const entry = {
+        issue: item.number,
+        itemId: item.existingItemId,
+        error: errorMessage(err),
+      };
+      console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
+      errors.push(entry);
+      if (isTransientGitHubError(err)) unsetRepairTransient = true;
+    }
   }
 
   const dependabotTriggered: number[] = [];
@@ -2597,6 +2762,7 @@ export const sweepUnblocked = async (
 
   inProgressIssues.sort((a, b) => a - b);
   expiredReadyRuns.sort((a, b) => a - b);
+  repairedUnsetStatus.sort((a, b) => a - b);
   const out: Record<string, unknown> = {
     kind: "sweep-unblocked",
     openTasks,
@@ -2608,9 +2774,14 @@ export const sweepUnblocked = async (
     ...(dependabotTriggered.length > 0 ? { dependabotTriggered } : {}),
     ...(inProgressIssues.length > 0 ? { inProgressIssues } : {}),
     ...(expiredReadyRuns.length > 0 ? { expiredReadyRuns } : {}),
+    ...(repairedUnsetStatus.length > 0 ? { repairedUnsetStatus } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
-  if (dependabotTransient || outcomes.some((outcome) => outcome.transient === true)) {
+  if (
+    dependabotTransient ||
+    unsetRepairTransient ||
+    outcomes.some((outcome) => outcome.transient === true)
+  ) {
     markTransientErrorResult(out);
   }
   return out;
@@ -4129,6 +4300,7 @@ const runAction = async (
   writtenStatuses?: Map<string, StatusName>,
   retryVerifySinceMs?: number,
   env?: Pick<Bindings, "BRIDGE_STATE_KV">,
+  knownItemIds?: Map<string, string>,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -4724,7 +4896,14 @@ const runAction = async (
     if (spec.preserveBlockedBacklog || isKillSwitchFailure) {
       const issue =
         fetchedIssue ??
-        (await fetchIssueDetails(token, target.nodeId, counter, undefined, "none", nowMs));
+        (await fetchIssueDetails(
+          token,
+          target.nodeId,
+          counter,
+          undefined,
+          spec.status === "In review" ? "tail" : "none",
+          nowMs,
+        ));
       fetchedIssue = issue;
       if (issue !== null && issue.state !== "OPEN" && spec.status !== "Done") {
         return skipAct(spec.kind, {
@@ -4732,6 +4911,32 @@ const runAction = async (
           status: spec.status,
           reason: "issue-closed",
         });
+      }
+      if (issue !== null && spec.status === "In review") {
+        const comments = inspectIssueComments(issue, nowMs);
+        const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
+        const webhookCommentMs =
+          typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
+        const isStaleFinish =
+          recentlyTriggered?.has(target.number) === true ||
+          (Number.isNaN(webhookCommentMs)
+            ? comments.inFlightLease
+            : (comments.latestLeaseStartMs !== null &&
+                comments.latestLeaseStartMs > webhookCommentMs) ||
+              (comments.latestBridgeRunAt !== null &&
+                comments.latestBridgeRunAt > webhookCommentMs) ||
+              (comments.inFlightLease &&
+                ((comments.latestLeaseStartMs !== null &&
+                  comments.latestLeaseStartMs >= webhookCommentMs) ||
+                  (comments.latestBridgeRunAt !== null &&
+                    comments.latestBridgeRunAt >= webhookCommentMs))));
+        if (isStaleFinish) {
+          return skipAct(spec.kind, {
+            issue: target.number,
+            status: spec.status,
+            reason: "stale-in-review",
+          });
+        }
       }
       if (
         spec.preserveBlockedBacklog &&
@@ -4750,7 +4955,7 @@ const runAction = async (
         targetStatus = isIssueUnblocked(issue) ? "Ready" : "Backlog";
       }
     }
-    const itemRef = extractProjectItemRef(fetchedIssue, writtenStatuses);
+    const itemRef = extractProjectItemRef(fetchedIssue, writtenStatuses, knownItemIds);
     const itemId = await setProjectStatus(
       token,
       target.nodeId,
@@ -4758,6 +4963,7 @@ const runAction = async (
       itemRef.itemId,
       counter,
       itemRef.authoritativeOptionId,
+      knownItemIds,
     );
     writtenStatuses?.set(target.nodeId, targetStatus);
     const doneRes: Record<string, unknown> = {
@@ -4793,7 +4999,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
-    const itemRef = extractProjectItemRef(issue, writtenStatuses);
+    const itemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
     const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
     const webhookCommentMs =
       typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
@@ -4840,6 +5046,7 @@ const runAction = async (
         itemRef.authoritativeOptionId,
         writtenStatuses,
         retryVerifySinceMs,
+        knownItemIds,
       );
     }
     const launchMergeConflict = (): Promise<Record<string, unknown>> => {
@@ -4865,6 +5072,7 @@ const runAction = async (
         itemRef.authoritativeOptionId,
         writtenStatuses,
         retryVerifySinceMs,
+        knownItemIds,
       );
     };
     if (comments.hasPendingRestackConflict) {
@@ -4971,6 +5179,7 @@ const runAction = async (
                   itemRef.authoritativeOptionId,
                   writtenStatuses,
                   retryVerifySinceMs,
+                  knownItemIds,
                 );
               }
             }
@@ -4989,6 +5198,7 @@ const runAction = async (
               itemRef.authoritativeOptionId,
               writtenStatuses,
               retryVerifySinceMs,
+              knownItemIds,
             );
           }
         }
@@ -5117,6 +5327,7 @@ const runAction = async (
       authoritativeOptionId,
       writtenStatuses,
       retryVerifySinceMs,
+      knownItemIds,
     );
   }
   if (spec.kind === "auto-retry-failed") {
@@ -5144,7 +5355,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
-    const itemRef = extractProjectItemRef(issue, writtenStatuses);
+    const itemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
     const alreadyRetried = Number.isNaN(webhookCommentMs)
       ? comments.hasRetryAfterLatestFailed
       : comments.latestRetryAtMs !== null &&
@@ -5172,6 +5383,7 @@ const runAction = async (
       itemRef.authoritativeOptionId,
       writtenStatuses,
       retryVerifySinceMs,
+      knownItemIds,
     );
   }
   if (spec.kind === "unblock-ready") {
@@ -5279,7 +5491,8 @@ const runAction = async (
     );
     const triggered: number[] = [];
     const promoted: number[] = [];
-    const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
+    const errors: Array<{ issue: number; itemId?: string; error: string; rollbackError?: string }> =
+      [];
     let hasTransientError = false;
     for (const item of inspected) {
       if (item.kind === "skip") continue;
@@ -5303,6 +5516,7 @@ const runAction = async (
             item.existingItemId,
             counter,
             writtenStatus !== undefined ? BRIDGE_CONFIG.statusOptions[writtenStatus] : null,
+            knownItemIds,
           );
           writtenStatuses?.set(item.id, "Ready");
           promotedCurrent = true;
@@ -5318,9 +5532,14 @@ const runAction = async (
         if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
+        if (err instanceof ProjectStatusUpdateError) {
+          promotedItemId = err.itemId;
+          if (err.itemCreated) promotedCurrent = true;
+        }
         if (isTransientGitHubError(err)) hasTransientError = true;
-        const entry: { issue: number; error: string; rollbackError?: string } = {
+        const entry: { issue: number; itemId?: string; error: string; rollbackError?: string } = {
           issue: item.number,
+          ...(promotedItemId ? { itemId: promotedItemId } : {}),
           error: errorMessage(err),
         };
         if (promotedCurrent) {
@@ -5330,7 +5549,8 @@ const runAction = async (
             item.previousStatus,
             promotedItemId,
             counter,
-            BRIDGE_CONFIG.statusOptions.Ready,
+            err instanceof ProjectStatusUpdateError ? null : BRIDGE_CONFIG.statusOptions.Ready,
+            knownItemIds,
           );
           if (rollbackError === null) writtenStatuses?.set(item.id, item.previousStatus);
           if (rollbackError !== null) entry.rollbackError = rollbackError;
@@ -5442,7 +5662,7 @@ const runAction = async (
         }
       }
     }
-    const itemRef = extractProjectItemRef(issue, writtenStatuses);
+    const itemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
     if (isIssueUnblocked(issue)) {
       return launchWithStatus(
         token,
@@ -5458,6 +5678,7 @@ const runAction = async (
         itemRef.authoritativeOptionId,
         writtenStatuses,
         retryVerifySinceMs,
+        knownItemIds,
       );
     }
     const itemId = await setProjectStatus(
@@ -5467,6 +5688,7 @@ const runAction = async (
       itemRef.itemId,
       counter,
       itemRef.authoritativeOptionId,
+      knownItemIds,
     );
     writtenStatuses?.set(issue.id, "Backlog");
     const rechecked = await fetchIssueDetails(
@@ -5488,7 +5710,7 @@ const runAction = async (
           ? recheckedComments.tailVerified && !recheckedComments.inFlightLease
           : recheckedComments.verified && !recheckedComments.hasAnyRunSignal);
       if (recheckedReady) {
-        const recheckedRef = extractProjectItemRef(rechecked, writtenStatuses);
+        const recheckedRef = extractProjectItemRef(rechecked, writtenStatuses, knownItemIds);
         return launchWithStatus(
           token,
           spec.kind,
@@ -5503,6 +5725,7 @@ const runAction = async (
           recheckedRef.authoritativeOptionId,
           writtenStatuses,
           retryVerifySinceMs,
+          knownItemIds,
         );
       }
     }
@@ -5573,7 +5796,7 @@ const runAction = async (
             reason: "merge-conflict-cooldown",
           });
         }
-        const itemRef = extractProjectItemRef(issue, writtenStatuses);
+        const itemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
         return launchWithStatus(
           token,
           spec.kind,
@@ -5588,6 +5811,7 @@ const runAction = async (
           itemRef.authoritativeOptionId,
           writtenStatuses,
           retryVerifySinceMs,
+          knownItemIds,
         );
       };
       if (isPrConflicting(livePr)) {
@@ -5771,7 +5995,7 @@ const runAction = async (
     ) {
       return skipAct(spec.kind, { issue: issue.number, reason: "merge-conflict-cooldown" });
     }
-    const restackItemRef = extractProjectItemRef(issue, writtenStatuses);
+    const restackItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
     return launchWithStatus(
       token,
       spec.kind,
@@ -5786,6 +6010,7 @@ const runAction = async (
       restackItemRef.authoritativeOptionId,
       writtenStatuses,
       retryVerifySinceMs,
+      knownItemIds,
     );
   }
   if (spec.kind === "close-orphan-pr-if-issue-closed") {
@@ -5836,7 +6061,15 @@ const runAction = async (
     let statusSkippedReason: string | undefined;
     if (projectItem && projectItem.isArchived !== true) {
       if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
-        itemId = await setProjectStatus(token, issue.id, "Done", itemId);
+        itemId = await setProjectStatus(
+          token,
+          issue.id,
+          "Done",
+          itemId,
+          counter,
+          null,
+          knownItemIds,
+        );
       }
     } else if (!projectItem && issue.projectItems?.pageInfo?.hasNextPage === true) {
       statusSkippedReason = "truncated-project-items";
@@ -5874,7 +6107,15 @@ const runAction = async (
       const projectItem = getProjectItem(issueNode);
       if (projectItem && projectItem.isArchived !== true) {
         if (projectItem.fieldValueByName?.optionId !== BRIDGE_CONFIG.statusOptions.Done) {
-          const itemId = await setProjectStatus(token, issueNode.id, "Done", projectItem.id);
+          const itemId = await setProjectStatus(
+            token,
+            issueNode.id,
+            "Done",
+            projectItem.id,
+            counter,
+            null,
+            knownItemIds,
+          );
           return {
             kind: spec.kind,
             issue: issueNode.number,
@@ -5917,18 +6158,25 @@ const runAction = async (
     if (currentStatus === BRIDGE_CONFIG.statusOptions.Done) {
       return skipAct(spec.kind, { issue: issue.number, status: currentStatus });
     }
-    if (currentStatus === BRIDGE_CONFIG.statusOptions.Backlog) {
+    if (
+      currentStatus === BRIDGE_CONFIG.statusOptions.Backlog &&
+      (killSwitch || !comments.leaseActive)
+    ) {
       return skipAct(spec.kind, { issue: issue.number, reason: "already-backlog" });
     }
-    const requeueItemRef = extractProjectItemRef(issue, writtenStatuses);
-    const itemId = await setProjectStatus(
-      token,
-      issue.id,
-      "Backlog",
-      requeueItemRef.itemId,
-      counter,
-      requeueItemRef.authoritativeOptionId,
-    );
+    const requeueItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+    const itemId =
+      currentStatus === BRIDGE_CONFIG.statusOptions.Backlog && requeueItemRef.itemId
+        ? requeueItemRef.itemId
+        : await setProjectStatus(
+            token,
+            issue.id,
+            "Backlog",
+            requeueItemRef.itemId,
+            counter,
+            requeueItemRef.authoritativeOptionId,
+            knownItemIds,
+          );
     writtenStatuses?.set(issue.id, "Backlog");
     if (!killSwitch) {
       await postComment(
@@ -6145,7 +6393,7 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
-    const ciItemRef = extractProjectItemRef(issue, writtenStatuses);
+    const ciItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
     if (llmReviewOnlyFailure) {
       if ([...comments.llmReviewChangesRequestedShas].some((s) => lowerSha.startsWith(s))) {
         if (comments.pendingLlmReview === null) {
@@ -6166,6 +6414,7 @@ const runAction = async (
           ciItemRef.authoritativeOptionId,
           writtenStatuses,
           retryVerifySinceMs,
+          knownItemIds,
         );
       }
       const reviews = await fetchAllPullReviews(token, targetPr.number);
@@ -6195,6 +6444,7 @@ const runAction = async (
           ciItemRef.authoritativeOptionId,
           writtenStatuses,
           retryVerifySinceMs,
+          knownItemIds,
         );
       }
       if (latestReview?.state === "APPROVED") {
@@ -6281,6 +6531,7 @@ const runAction = async (
         ciItemRef.authoritativeOptionId,
         writtenStatuses,
         retryVerifySinceMs,
+        knownItemIds,
       );
     }
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
@@ -6298,6 +6549,7 @@ const runAction = async (
       ciItemRef.authoritativeOptionId,
       writtenStatuses,
       retryVerifySinceMs,
+      knownItemIds,
     );
   }
   return { kind: (spec as ActionSpec).kind, skipped: true };
@@ -6326,6 +6578,7 @@ const executeWebhookSpecs = async (
   webhookCounter: SubrequestCounter,
   retryVerifySinceMs?: number,
   env?: Pick<Bindings, "BRIDGE_STATE_KV">,
+  knownItemIds?: Map<string, string>,
 ): Promise<{
   results: Array<{ rule: string; actions: Array<Record<string, unknown>> }>;
   retryTargets: Array<{ rule: Rule; spec: ActionSpec }>;
@@ -6357,6 +6610,7 @@ const executeWebhookSpecs = async (
         writtenStatuses,
         retryVerifySinceMs,
         env,
+        knownItemIds,
       );
       if (typeof res.issue === "number" && res.triggered === true) {
         recentlyTriggered.add(res.issue);
@@ -6366,18 +6620,18 @@ const executeWebhookSpecs = async (
           if (typeof item === "number") recentlyTriggered.add(item);
         }
       }
-      if (
-        !killSwitch &&
-        (!isPassiveAction(spec) || res.clientErrorSynced !== undefined) &&
-        isTransientErrorResult(res)
-      ) {
+      if ((!killSwitch || isPassiveAction(spec)) && isTransientErrorResult(res)) {
         retryTargets.push({ rule, spec });
       }
       actions.push(res);
     } catch (err) {
-      const entry = { kind: spec.kind, error: errorMessage(err) };
+      const entry: Record<string, unknown> = {
+        kind: spec.kind,
+        error: errorMessage(err),
+        ...(err instanceof ProjectStatusUpdateError ? { itemId: err.itemId } : {}),
+      };
       console.error(JSON.stringify({ delivery, event, rule: rule.name, ...entry }));
-      if (!killSwitch && !isPassiveAction(spec) && isTransientGitHubError(err)) {
+      if ((!killSwitch || isPassiveAction(spec)) && isTransientGitHubError(err)) {
         retryTargets.push({ rule, spec });
       }
       actions.push(entry);
@@ -6387,6 +6641,129 @@ const executeWebhookSpecs = async (
     results: orderedRules.map((rule) => ({ rule, actions: byRule.get(rule) ?? [] })),
     retryTargets,
   };
+};
+
+const scheduleWebhookWaitUntilRetry = (
+  execCtx: WaitUntilContext,
+  env: Bindings,
+  delivery: string,
+  event: string,
+  payload: Payload,
+  initialToken: string | null,
+  initialTargets: ReadonlyArray<{ rule: Rule; spec: ActionSpec }>,
+  recentlyTriggered: Set<number>,
+  counter: SubrequestCounter,
+  initialRetryVerifySinceMs: number | undefined,
+  knownItemIds: Map<string, string>,
+): void => {
+  execCtx.waitUntil(
+    (async () => {
+      try {
+        let pendingTargets = [...initialTargets];
+        let retryToken = initialToken;
+        let verifySinceMs = initialRetryVerifySinceMs;
+        for (let attempt = 0; attempt < WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS.length; attempt++) {
+          if (pendingTargets.length === 0) break;
+          if (counter.limit !== undefined && counter.used >= counter.limit) break;
+          const delayMs = WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS[attempt]!;
+          await sleepMs(delayMs);
+          const retryKillSwitch = await isKillSwitchEnabled(env);
+          if (retryKillSwitch && pendingTargets.some(({ spec }) => !isPassiveAction(spec))) {
+            await markKillSwitchResumePending(env);
+          }
+          const attemptTargets = retryKillSwitch
+            ? pendingTargets.filter(({ spec }) => isPassiveAction(spec))
+            : pendingTargets;
+          if (attemptTargets.length === 0) {
+            console.log(
+              JSON.stringify({
+                kind: "webhook-wait-until-retry",
+                delivery,
+                event,
+                attempt: attempt + 1,
+                skipped: true,
+                reason: "kill-switch",
+              }),
+            );
+            return;
+          }
+          if (retryToken === null) {
+            try {
+              counter.used++;
+              retryToken = await mintInstallationToken(env, counter);
+            } catch (mintErr) {
+              const transient = isTransientGitHubError(mintErr);
+              console.error(
+                JSON.stringify({
+                  kind: "webhook-wait-until-retry-error",
+                  delivery,
+                  event,
+                  attempt: attempt + 1,
+                  stage: "mint-installation-token",
+                  transient,
+                  error: errorMessage(mintErr),
+                }),
+              );
+              if (!transient) return;
+              continue;
+            }
+          }
+          const attemptStartMs = Date.now();
+          const retried = await executeWebhookSpecs(
+            retryToken,
+            attemptTargets,
+            payload,
+            retryKillSwitch,
+            delivery,
+            event,
+            recentlyTriggered,
+            counter,
+            verifySinceMs,
+            env,
+            knownItemIds,
+          );
+          if (verifySinceMs === undefined) verifySinceMs = attemptStartMs;
+          console.log(
+            JSON.stringify({
+              kind: "webhook-wait-until-retry",
+              delivery,
+              event,
+              action: getPath(payload, "action"),
+              attempt: attempt + 1,
+              delayMs,
+              ...(retryKillSwitch ? { killSwitch: true } : {}),
+              results: retried.results,
+            }),
+          );
+          pendingTargets = retried.retryTargets;
+        }
+        if (pendingTargets.length > 0) {
+          console.error(
+            JSON.stringify({
+              kind: "webhook-wait-until-retry-exhausted",
+              delivery,
+              event,
+              action: getPath(payload, "action"),
+              attempts: WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS.length,
+              remainingTargets: pendingTargets.map((t) => ({
+                rule: t.rule.name,
+                kind: t.spec.kind,
+              })),
+            }),
+          );
+        }
+      } catch (retryErr) {
+        console.error(
+          JSON.stringify({
+            kind: "webhook-wait-until-retry-error",
+            delivery,
+            event,
+            error: errorMessage(retryErr),
+          }),
+        );
+      }
+    })(),
+  );
 };
 
 export const app = new Hono<{ Bindings: Bindings }>();
@@ -6442,14 +6819,17 @@ app.post("/webhook", async (c) => {
   }
   const execCtx = getExecutionCtx(c);
   const initialSpecs = matched.flatMap((rule) => rule.run.map((spec) => ({ rule, spec })));
-  const hasNonPassiveMatched =
-    !killSwitch && initialSpecs.some(({ spec }) => !isPassiveAction(spec));
+  const runnableInitialSpecs = killSwitch
+    ? initialSpecs.filter(({ spec }) => isPassiveAction(spec))
+    : initialSpecs;
+  const knownItemIds = new Map<string, string>();
   let token: string;
   try {
     token = await mintInstallationToken(c.env);
   } catch (err) {
     const error = errorMessage(err);
-    const retryScheduled = hasNonPassiveMatched && isTransientGitHubError(err) && execCtx !== null;
+    const retryScheduled =
+      runnableInitialSpecs.length > 0 && isTransientGitHubError(err) && execCtx !== null;
     console.error(
       JSON.stringify({
         delivery,
@@ -6457,61 +6837,24 @@ app.post("/webhook", async (c) => {
         action: getPath(payload, "action"),
         kind: "mint-installation-token",
         error,
-        ...(retryScheduled ? { retryScheduled: true } : {}),
+        ...(retryScheduled
+          ? { retryScheduled: true, delaysMs: [...WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS] }
+          : {}),
       }),
     );
     if (retryScheduled) {
-      execCtx.waitUntil(
-        (async () => {
-          try {
-            await sleepMs(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS);
-            if (await isKillSwitchEnabled(c.env)) {
-              await markKillSwitchResumePending(c.env);
-              console.log(
-                JSON.stringify({
-                  kind: "webhook-wait-until-retry",
-                  delivery,
-                  event,
-                  skipped: true,
-                  reason: "kill-switch",
-                }),
-              );
-              return;
-            }
-            const retryCounter: SubrequestCounter = { used: 1, limit: 900 };
-            const retryToken = await mintInstallationToken(c.env, retryCounter);
-            const retried = await executeWebhookSpecs(
-              retryToken,
-              initialSpecs,
-              payload,
-              false,
-              delivery,
-              event,
-              new Set<number>(),
-              retryCounter,
-              undefined,
-              c.env,
-            );
-            console.log(
-              JSON.stringify({
-                kind: "webhook-wait-until-retry",
-                delivery,
-                event,
-                action: getPath(payload, "action"),
-                results: retried.results,
-              }),
-            );
-          } catch (retryErr) {
-            console.error(
-              JSON.stringify({
-                kind: "webhook-wait-until-retry-error",
-                delivery,
-                event,
-                error: errorMessage(retryErr),
-              }),
-            );
-          }
-        })(),
+      scheduleWebhookWaitUntilRetry(
+        execCtx,
+        c.env,
+        delivery,
+        event,
+        payload,
+        null,
+        runnableInitialSpecs,
+        new Set<number>(),
+        { used: 0, limit: 900 },
+        undefined,
+        knownItemIds,
       );
     }
     return c.json({ ok: false, error, ...(retryScheduled ? { retryScheduled: true } : {}) }, 500);
@@ -6530,8 +6873,9 @@ app.post("/webhook", async (c) => {
     webhookCounter,
     undefined,
     c.env,
+    knownItemIds,
   );
-  const retryScheduled = !killSwitch && retryTargets.length > 0 && execCtx !== null;
+  const retryScheduled = retryTargets.length > 0 && execCtx !== null;
   if (retryScheduled) {
     const retrySeedTriggered = new Set(recentlyTriggered);
     console.warn(
@@ -6540,66 +6884,31 @@ app.post("/webhook", async (c) => {
         delivery,
         event,
         action: getPath(payload, "action"),
-        delayMs: WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
+        delaysMs: [...WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS],
         targets: retryTargets.map((t) => ({ rule: t.rule.name, kind: t.spec.kind })),
       }),
     );
-    execCtx.waitUntil(
-      (async () => {
-        try {
-          await sleepMs(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS);
-          if (await isKillSwitchEnabled(c.env)) {
-            await markKillSwitchResumePending(c.env);
-            console.log(
-              JSON.stringify({
-                kind: "webhook-wait-until-retry",
-                delivery,
-                event,
-                skipped: true,
-                reason: "kill-switch",
-              }),
-            );
-            return;
-          }
-          const retried = await executeWebhookSpecs(
-            token,
-            retryTargets,
-            payload,
-            false,
-            delivery,
-            event,
-            retrySeedTriggered,
-            webhookCounter,
-            deliveryStartedAtMs,
-            c.env,
-          );
-          console.log(
-            JSON.stringify({
-              kind: "webhook-wait-until-retry",
-              delivery,
-              event,
-              action: getPath(payload, "action"),
-              results: retried.results,
-            }),
-          );
-        } catch (retryErr) {
-          console.error(
-            JSON.stringify({
-              kind: "webhook-wait-until-retry-error",
-              delivery,
-              event,
-              error: errorMessage(retryErr),
-            }),
-          );
-        }
-      })(),
+    scheduleWebhookWaitUntilRetry(
+      execCtx,
+      c.env,
+      delivery,
+      event,
+      payload,
+      token,
+      retryTargets,
+      retrySeedTriggered,
+      webhookCounter,
+      deliveryStartedAtMs,
+      knownItemIds,
     );
   }
-  const hasActionErrors = results.some((r) =>
-    r.actions.some(
-      (a) => typeof a.error === "string" || (Array.isArray(a.errors) && a.errors.length > 0),
-    ),
-  );
+  const hasActionErrors =
+    retryTargets.length > 0 ||
+    results.some((r) =>
+      r.actions.some(
+        (a) => typeof a.error === "string" || (Array.isArray(a.errors) && a.errors.length > 0),
+      ),
+    );
   console.log(
     JSON.stringify({
       delivery,
@@ -6666,6 +6975,7 @@ export const handleScheduled = async (
       lastSeen: "off",
       resumePending: !cleared,
       resumeTicks: cleared ? 0 : nextResumeTicks,
+      ...(reachedTickCap ? { unprocessedCount } : {}),
       updatedAt: new Date(nowMs).toISOString(),
     });
     const out = {

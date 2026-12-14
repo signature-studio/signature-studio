@@ -45,19 +45,22 @@ const {
   isTransientGitHubError,
   isTrustedIssueAuthor,
   MAX_MQ_RECHECK_PER_SHA,
+  MAX_RESUME_TICKS,
   matchRules,
   parseAgentIssueNumber,
   parseClientErrorVerdict,
   pemToPkcs8,
+  ProjectStatusUpdateError,
   readKillSwitchResumeState,
   reconcileKillSwitchResume,
   RULES,
   sanitizeClientErrorPayload,
+  setProjectStatus,
   signAppJwt,
   sweepUnblocked,
   updateClientErrorStatsBlock,
   verifySignature,
-  WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS,
+  WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS,
 } = await import('../pm-work/project-bridge/src/index.ts');
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import { LLM_REVIEW_CHECK_NAMES } from '../tools/harness-v2/auto-merge-gate.mjs';
@@ -4992,7 +4995,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
 
 test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retries, existingItemId/same-delivery skip, and bounded event-driven waitUntil webhook retry', async () => {
   assert.deepEqual([...GH_RETRY_DELAYS_MS], [250, 750, 1500]);
-  assert.equal(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS, 15_000);
+  assert.deepEqual([...WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS], [15_000, 30_000, 60_000]);
   await defaultBridgeSleep(1);
 
   const origFetch = globalThis.fetch;
@@ -5001,7 +5004,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
   let waitUntilGate = null;
   bridgeRuntime.sleep = async (ms) => {
     sleeps.push(ms);
-    if (ms === WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS && waitUntilGate) {
+    if (ms === WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS[0] && waitUntilGate) {
       await waitUntilGate;
     }
   };
@@ -5435,7 +5438,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       releaseRetry();
       await Promise.all(pending);
       assert.equal(pending.length, 1, 'waitUntil must schedule strictly ONE bounded retry');
-      assert.ok(sleeps.includes(WEBHOOK_WAIT_UNTIL_RETRY_DELAY_MS), 'waitUntil retry must sleep 15s');
+      assert.ok(sleeps.includes(WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS[0]), 'waitUntil retry must sleep 15s');
       assert.equal(postedCmt(calls, 1807)?.body?.body, BC.retryMarker, 'waitUntil retry recovered and posted retry comment');
     }
 
@@ -5555,11 +5558,30 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
       assert.ok(resumeRaw && JSON.parse(resumeRaw).resumePending === true, 'kill-switch ON during waitUntil must mark resumePending=true');
     }
 
-    // 10. Passive-only webhook transient failure does NOT schedule waitUntil
+    // 10. H-03: Passive-only webhook transient failure DOES schedule bounded waitUntil retry and returns HTTP 500
     {
+      sleeps.length = 0;
+      const calls = [];
+      let outage = true;
       const { pending, ctx } = mkCtx();
-      globalThis.fetch = mkBridgeFetch([], {
-        graphql: (q) => (q.includes('node(id: $id)') ? new Response('boom', { status: 503 }) : undefined),
+      const releasePassiveRetry = armWaitUntilGate();
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            if (outage) return new Response('boom', { status: 503 });
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 1597,
+                status: 'Ready',
+                comments: [botCmt(nowIso, W_BOT, `${BC.startedMarker} started`)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
       });
       const r = await sendWithCtx(
         env,
@@ -5567,7 +5589,20 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
         mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} started`, { created_at: nowIso }),
         ctx,
       );
-      assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, undefined, 0]);
+      assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, pending.length], [500, false, true, 1]);
+      outage = false;
+      releasePassiveRetry();
+      await Promise.all(pending);
+      assert.equal(
+        calls.some(
+          (c) =>
+            c.url.endsWith('/graphql') &&
+            String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+            c.body?.variables?.option === BC.statusOptions['In progress'],
+        ),
+        true,
+        'H-03: passive set-status must recover inside waitUntil',
+      );
     }
 
     // 11. isTransientGitHubError matches concrete network/transport errors only, rejecting programming TypeErrors and broad deterministic non-network Errors
@@ -7710,5 +7745,807 @@ test('project-bridge L-129 ClientErrorBridge: RPC-only entrypoint, strict saniti
     }
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backoff, setProjectStatus itemId preservation & unset-status repair, L-115 observation-only expiredReadyRuns, and KV unprocessedCount persistence', async () => {
+  assert.deepEqual([...WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS], [15_000, 30_000, 60_000]);
+  assert.equal(MAX_RESUME_TICKS, 10);
+
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  const sleeps = [];
+  bridgeRuntime.sleep = async (ms) => {
+    sleeps.push(ms);
+  };
+
+  const mkCtx = () => {
+    const pending = [];
+    return {
+      pending,
+      ctx: {
+        waitUntil: (p) => pending.push(p),
+        passThroughOnException: () => {},
+      },
+    };
+  };
+  const sendWithCtx = async (env, event, payload, ctx) => {
+    const body = JSON.stringify(payload);
+    const res = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body,
+        headers: {
+          'x-github-event': event,
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, body),
+        },
+      },
+      env,
+      ctx,
+    );
+    return { status: res.status, json: await res.json() };
+  };
+  const mkNodeWithItemId = (opts = {}) => {
+    const node = mkBridgeNode(opts);
+    if (node.projectItems.nodes.length > 0) {
+      node.projectItems.nodes[0].id = opts.itemId ?? `PVTI_I_${node.number}`;
+    }
+    return node;
+  };
+  const mkUnsetStatusNode = (opts = {}) => {
+    const node = mkBridgeNode({ ...opts, status: null });
+    node.projectItems = {
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: [
+        {
+          id: opts.itemId ?? `PVTI_UNSET_${node.number}`,
+          isArchived: opts.isArchived ?? false,
+          project: { id: BC.projectId },
+          fieldValueByName: null,
+        },
+      ],
+    };
+    return node;
+  };
+  const waitUntilSleeps = () => sleeps.filter((ms) => WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS.includes(ms));
+  const nowIso = new Date().toISOString();
+  const env = mkTestEnv('ft2-secret');
+
+  try {
+    // 1. H-03a: Multi-step waitUntil backoff on passive set-status (fails initial + attempt 1 at +15s, recovers on attempt 2 at +30s, never sleeps +60s)
+    {
+      sleeps.length = 0;
+      let statusMutations = 0;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 2101,
+                status: 'Ready',
+                comments: [botCmt(nowIso, W_BOT, `${BC.startedMarker} run`)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusMutations++;
+            if (statusMutations <= 8) return new Response('service unavailable', { status: 503 });
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        {
+          ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} run`, { created_at: nowIso }),
+          issue: { number: 2101, node_id: 'I_2101', state: 'open' },
+        },
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+      await Promise.all(pending);
+      assert.deepEqual(waitUntilSleeps(), [15_000, 30_000], 'must retry at +15s, recover at +30s, and skip +60s');
+      assert.equal(statusMutations, 9, 'initial (4) + attempt 1 (4) + attempt 2 success (1)');
+    }
+
+    // 2. H-03b: Persistent transient failure runs all 3 bounded waitUntil delays [15s, 30s, 60s] and stops without looping; permanent 422 on attempt 1 aborts immediately
+    {
+      sleeps.length = 0;
+      const { pending, ctx } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => (q.includes('node(id: $id)') ? new Response('down', { status: 503 }) : undefined),
+      });
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} run`, { created_at: nowIso }),
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+      await Promise.all(pending);
+      assert.equal(pending.length, 1);
+      assert.deepEqual(waitUntilSleeps(), [15_000, 30_000, 60_000]);
+
+      sleeps.length = 0;
+      let callsCount = 0;
+      const { pending: pPerm, ctx: ctxPerm } = mkCtx();
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('node(id: $id)')) {
+            callsCount++;
+            return callsCount <= 4 ? new Response('temp', { status: 503 }) : new Response('bad request', { status: 422 });
+          }
+          return undefined;
+        },
+      });
+      const rPerm = await sendWithCtx(
+        env,
+        'issue_comment',
+        mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} run`, { created_at: nowIso }),
+        ctxPerm,
+      );
+      assert.deepEqual([rPerm.status, rPerm.json.retryScheduled, pPerm.length], [500, true, 1]);
+      await Promise.all(pPerm);
+      assert.deepEqual(waitUntilSleeps(), [15_000], 'permanent 422 on attempt 1 must stop further backoff steps');
+    }
+
+    // 3. H-03c: Passive actions requeue-unmerged-pr-issue & close-orphan-pr-if-issue-closed recover via waitUntil (including kill-switch ON passive retry & partial Backlog->postComment recovery)
+    {
+      sleeps.length = 0;
+      let statusDone = false;
+      let commentFailOnce = true;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => {
+          if (u.endsWith('/issues/2102/comments') && b !== undefined) {
+            if (commentFailOnce) return new Response('unavailable', { status: 503 });
+            return Response.json({ id: 9102 });
+          }
+          if (u.includes('/issues/2102/comments?since=') && b === undefined) return Response.json([]);
+          return undefined;
+        },
+        graphql: (q, v) => {
+          if (q.includes('issue(number: $number)')) {
+            return gJson({
+              repository: {
+                issue: mkNodeWithItemId({
+                  number: 2102,
+                  status: statusDone ? 'Backlog' : 'In review',
+                  comments: [botCmt(new Date(Date.now() - 200 * 60_000).toISOString(), B_BOT, BC.runMarker)],
+                }),
+              },
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusDone = true;
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const origSleepInner = bridgeRuntime.sleep;
+      bridgeRuntime.sleep = async (ms) => {
+        sleeps.push(ms);
+        if (ms === 15_000) commentFailOnce = false;
+      };
+      try {
+        const res = await sendWithCtx(env, 'pull_request', mkPrEv('closed', 'agent/issue-2102', 'closed'), ctx);
+        assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+        await Promise.all(pending);
+        assert.deepEqual(waitUntilSleeps(), [15_000]);
+        assert.equal(postedCmt(calls, 2102)?.body?.body, BC.requeueMarker, 'requeue-unmerged-pr-issue must post requeueMarker on retry even after Backlog status was already written');
+      } finally {
+        bridgeRuntime.sleep = origSleepInner;
+      }
+
+      // close-orphan-pr-if-issue-closed under kill-switch ON: transient PATCH 503 schedules waitUntil and recovers passively (no PR comment)
+      sleeps.length = 0;
+      let patchAttempts = 0;
+      let prClosed = false;
+      const orphanCalls = [];
+      const ksOnEnv = mkTestEnv('ft2-ks-on', async () => 'on');
+      globalThis.fetch = mkBridgeFetch(orphanCalls, {
+        rest: (u, b) => {
+          if (u.endsWith('/pulls/7103') && b === undefined) {
+            return Response.json({
+              number: 7103,
+              state: prClosed ? 'closed' : 'open',
+              merged: false,
+              head: { ref: 'agent/issue-2103', repo: { full_name: REPO } },
+              base: { ref: 'main', repo: { full_name: REPO } },
+            });
+          }
+          if (u.endsWith('/pulls/7103') && b?.state === 'closed') {
+            patchAttempts++;
+            if (patchAttempts <= 4) return new Response('gateway timeout', { status: 504 });
+            prClosed = true;
+            return Response.json({ number: 7103, state: 'closed' });
+          }
+          return undefined;
+        },
+        graphql: (q, v) => {
+          if (q.includes('issue(number: $number)')) {
+            return gJson({ repository: { issue: mkNodeWithItemId({ number: 2103, state: 'CLOSED', status: 'In review' }) } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending: pOrphan, ctx: ctxOrphan } = mkCtx();
+      const rOrphan = await sendWithCtx(
+        ksOnEnv,
+        'pull_request',
+        { ...mkPrEv('opened', 'agent/issue-2103', 'open'), pull_request: { ...mkPrEv('opened', 'agent/issue-2103', 'open').pull_request, number: 7103 } },
+        ctxOrphan,
+      );
+      assert.deepEqual([rOrphan.status, rOrphan.json.ok, rOrphan.json.killSwitch, rOrphan.json.retryScheduled, pOrphan.length], [500, false, true, true, 1]);
+      await Promise.all(pOrphan);
+      assert.equal(prClosed, true, 'passive close-orphan-pr-if-issue-closed must recover under kill-switch ON');
+      assert.equal(orphanCalls.some((c) => c.url.includes('/comments')), false, 'kill-switch ON passive retry must not post PR comments');
+      assert.deepEqual(waitUntilSleeps(), [15_000]);
+    }
+
+    // 4. H-03d: mintInstallationToken transient 503 on passive-only webhook schedules multi-step waitUntil backoff and recovers at +30s
+    {
+      sleeps.length = 0;
+      let mintAttempts = 0;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.endsWith('/access_tokens')) {
+            mintAttempts++;
+            if (mintAttempts <= 8) return new Response('unavailable', { status: 503 });
+            return Response.json({ token: 'ghs_passive_mint_ok' });
+          }
+          return undefined;
+        },
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 2104,
+                status: 'Ready',
+                comments: [botCmt(nowIso, W_BOT, `${BC.startedMarker} run`)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const { pending, ctx } = mkCtx();
+      const res = await sendWithCtx(
+        env,
+        'issue_comment',
+        {
+          ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} run`, { created_at: nowIso }),
+          issue: { number: 2104, node_id: 'I_2104', state: 'open' },
+        },
+        ctx,
+      );
+      assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+      await Promise.all(pending);
+      assert.deepEqual(waitUntilSleeps(), [15_000, 30_000]);
+      assert.equal(
+        calls.some(
+          (c) =>
+            c.url.endsWith('/graphql') &&
+            String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+            c.body?.variables?.option === BC.statusOptions['In progress'],
+        ),
+        true,
+      );
+    }
+
+    // 4b. H-03e: Retried passive set-status "In review" skips stale writes when auto-retry-failed (same delivery) or a newer run/started lease already advanced the issue to "In progress"
+    {
+      for (const [label, retryOffsetMs, includeRetryComment] of [
+        ['same-delivery-plus-1s-comment', 1000, true],
+        ['same-delivery-same-second-comment', 0, true],
+        ['same-delivery-replica-lag-no-comment-yet', 0, false],
+      ]) {
+        sleeps.length = 0;
+        const baseMs = Date.parse('2026-12-14T09:00:00Z');
+        const failAtIso = new Date(baseMs).toISOString();
+        const startedAtIso = new Date(baseMs - 10 * 60_000).toISOString();
+        const retryAtIso = new Date(baseMs + retryOffsetMs).toISOString();
+        const failM = `${BC.attemptFailedPrefix} tier=primary stage=agent --> boom`;
+        let liveStatus = 'In progress';
+        let inReviewAttempts = 0;
+        let retryInReviewWritesAfterInitial = 0;
+        let retryPosted = false;
+        let inWaitUntil = false;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u, b) => {
+            if (u.endsWith('/issues/2105/comments') && b?.body === BC.retryMarker) {
+              retryPosted = true;
+              return Response.json({ id: 9105 });
+            }
+            if (u.includes('/issues/2105/comments?since=') && b === undefined) return Response.json([]);
+            return undefined;
+          },
+          graphql: (q, v) => {
+            if (q.includes('node(id: $id)')) {
+              const comments = [
+                botCmt(startedAtIso, W_BOT, `${BC.startedMarker} s`),
+                botCmt(failAtIso, W_BOT, failM),
+                ...(retryPosted && includeRetryComment ? [botCmt(retryAtIso, B_BOT, BC.retryMarker)] : []),
+              ];
+              return gJson({
+                node: mkNodeWithItemId({ number: 2105, status: liveStatus, comments }),
+              });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              if (v.option === BC.statusOptions['In review']) {
+                inReviewAttempts++;
+                if (inWaitUntil) retryInReviewWritesAfterInitial++;
+                if (!inWaitUntil) return new Response('transient in-review 503', { status: 503 });
+                liveStatus = 'In review';
+                return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+              }
+              if (v.option === BC.statusOptions['In progress']) {
+                liveStatus = 'In progress';
+                return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+              }
+            }
+            return undefined;
+          },
+        });
+        const origSleepInner = bridgeRuntime.sleep;
+        bridgeRuntime.sleep = async (ms) => {
+          sleeps.push(ms);
+          if (ms === 15_000) inWaitUntil = true;
+        };
+        try {
+          const { pending, ctx } = mkCtx();
+          const res = await sendWithCtx(
+            env,
+            'issue_comment',
+            {
+              ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, failM, { created_at: failAtIso }),
+              issue: { number: 2105, node_id: 'I_2105', state: 'open' },
+            },
+            ctx,
+          );
+          assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1], label);
+          assert.equal(retryPosted, true, `${label}: auto-retry-failed must launch during initial delivery`);
+          assert.equal(liveStatus, 'In progress', label);
+          assert.equal(inReviewAttempts, 4, `${label}: initial set-status In review tried 4x`);
+          await Promise.all(pending);
+          assert.equal(retryInReviewWritesAfterInitial, 0, `${label}: waitUntil retry must skip stale In review write and never regress In progress`);
+          assert.equal(liveStatus, 'In progress', `${label}: status must remain In progress after waitUntil retry`);
+          assert.deepEqual(waitUntilSleeps(), [15_000], label);
+        } finally {
+          bridgeRuntime.sleep = origSleepInner;
+        }
+      }
+
+      // Cross-delivery newer started marker (> comment.created_at) on attempt:pr-opened also blocks delayed set-status In review
+      sleeps.length = 0;
+      const baseMs = Date.parse('2026-12-14T09:30:00Z');
+      const prAtIso = new Date(baseMs).toISOString();
+      const newerStartedIso = new Date(baseMs + 5000).toISOString();
+      const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+      let inWaitUntilPr = false;
+      let prInReviewRetryWrites = 0;
+      globalThis.fetch = mkBridgeFetch([], {
+        rest: (u) => (u.includes('/pulls?state=open') ? Response.json([]) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({
+              node: mkNodeWithItemId({
+                number: 2106,
+                status: 'In progress',
+                comments: inWaitUntilPr
+                  ? [botCmt(prAtIso, W_BOT, prM), botCmt(newerStartedIso, W_BOT, `${BC.startedMarker} next`)]
+                  : [botCmt(prAtIso, W_BOT, prM)],
+              }),
+            });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            if (!inWaitUntilPr) return new Response('transient 503', { status: 503 });
+            prInReviewRetryWrites++;
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const origSleepPr = bridgeRuntime.sleep;
+      bridgeRuntime.sleep = async (ms) => {
+        sleeps.push(ms);
+        if (ms === 15_000) inWaitUntilPr = true;
+      };
+      try {
+        const { pending, ctx } = mkCtx();
+        const res = await sendWithCtx(
+          env,
+          'issue_comment',
+          {
+            ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: prAtIso }),
+            issue: { number: 2106, node_id: 'I_2106', state: 'open' },
+          },
+          ctx,
+        );
+        assert.deepEqual([res.status, res.json.retryScheduled, pending.length], [500, true, 1]);
+        await Promise.all(pending);
+        assert.equal(prInReviewRetryWrites, 0, 'cross-delivery newer started marker must prevent stale In review overwrite');
+        assert.deepEqual(waitUntilSleeps(), [15_000]);
+      } finally {
+        bridgeRuntime.sleep = origSleepPr;
+      }
+    }
+
+    // 5. H-05a: setProjectStatus partial failure preserves newly created itemId (ProjectStatusUpdateError + knownItemIds + transient unwrapping)
+    {
+      const knownItemIds = new Map();
+      let addCount = 0;
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q) => {
+          if (q.includes('addProjectV2ItemById')) {
+            addCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_NEW_2201' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return new Response('transient status error', { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      let caught = null;
+      try {
+        await setProjectStatus('ghs_tok', 'I_2201', 'Ready', undefined, undefined, null, knownItemIds);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ProjectStatusUpdateError);
+      assert.equal(caught.itemId, 'PVTI_NEW_2201');
+      assert.equal(caught.itemCreated, true);
+      assert.equal(isTransientGitHubError(caught), true);
+      assert.equal(knownItemIds.get('I_2201'), 'PVTI_NEW_2201');
+      assert.equal(addCount, 1);
+
+      // Recovery reuses knownItemIds without calling addProjectV2ItemById a second time
+      const updatedItems = [];
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q, v) => {
+          if (q.includes('addProjectV2ItemById')) {
+            addCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_DUP' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            updatedItems.push({ item: v.item, option: v.option });
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const recoveredId = await setProjectStatus('ghs_tok', 'I_2201', 'Ready', undefined, undefined, null, knownItemIds);
+      assert.equal(recoveredId, 'PVTI_NEW_2201');
+      assert.equal(addCount, 1, 'recovery must reuse knownItemIds and never call addProjectV2ItemById again');
+      assert.deepEqual(updatedItems, [{ item: 'PVTI_NEW_2201', option: BC.statusOptions.Ready }]);
+    }
+
+    // 6. H-05b: autostart-opened-issue partial failure rolls back newly created itemId to Backlog and waitUntil retry reuses itemId even with lagging GraphQL replica
+    {
+      sleeps.length = 0;
+      let addCount = 0;
+      let readyFailOnce = true;
+      const statusMutations = [];
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => (u.includes('/issues/2202/comments?since=') && b === undefined ? Response.json([]) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('node(id: $id)')) {
+            return gJson({ node: mkBridgeNode({ number: 2202, status: null }) });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            addCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_NEW_2202' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusMutations.push({ item: v.item, option: v.option });
+            if (v.option === BC.statusOptions.Ready && readyFailOnce) {
+              return new Response('ready write failed', { status: 503 });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const origSleepInner = bridgeRuntime.sleep;
+      bridgeRuntime.sleep = async (ms) => {
+        sleeps.push(ms);
+        if (ms === 15_000) readyFailOnce = false;
+      };
+      try {
+        const { pending, ctx } = mkCtx();
+        const res = await sendWithCtx(
+          env,
+          'issues',
+          {
+            action: 'opened',
+            repository: { full_name: REPO },
+            sender: { login: 'pycabbage', type: 'User' },
+            issue: { number: 2202, node_id: 'I_2202', state: 'open', type: { name: 'Task' }, user: { login: 'pycabbage', type: 'User' } },
+          },
+          ctx,
+        );
+        assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+        assert.equal(res.json.results[0].actions[0].itemId, 'PVTI_NEW_2202');
+        assert.equal(res.json.results[0].actions[0].status, 'Backlog', 'rollback must assign Backlog using newly created itemId');
+        await Promise.all(pending);
+        assert.equal(addCount, 1, 'addProjectV2ItemById must run strictly once across initial + rollback + waitUntil retry');
+        assert.equal(postedCmt(calls, 2202)?.body?.body, BC.runMarker);
+        assert.equal(
+          statusMutations.every((m) => m.item === 'PVTI_NEW_2202'),
+          true,
+          'rollback and retry mutations must target PVTI_NEW_2202',
+        );
+      } finally {
+        bridgeRuntime.sleep = origSleepInner;
+      }
+
+      // 6b. Passive set-status partial failure preserves itemId on error response AND waitUntil retry reuses knownItemIds without calling addProjectV2ItemById again
+      sleeps.length = 0;
+      let passiveAddCount = 0;
+      let passiveStatusFails = true;
+      const passiveUpdatedItems = [];
+      globalThis.fetch = mkBridgeFetch([], {
+        graphql: (q, v) => {
+          if (q.includes('addProjectV2ItemById')) {
+            passiveAddCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_NEW_2203' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            passiveUpdatedItems.push({ item: v.item, option: v.option });
+            if (passiveStatusFails) return new Response('status 503', { status: 503 });
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          return undefined;
+        },
+      });
+      const origSleepInner2 = bridgeRuntime.sleep;
+      bridgeRuntime.sleep = async (ms) => {
+        sleeps.push(ms);
+        if (ms === 15_000) passiveStatusFails = false;
+      };
+      try {
+        const { pending, ctx } = mkCtx();
+        const res = await sendWithCtx(
+          env,
+          'issues',
+          { action: 'closed', repository: { full_name: REPO }, issue: { number: 2203, node_id: 'I_2203', state: 'closed' } },
+          ctx,
+        );
+        assert.deepEqual([res.status, res.json.ok, res.json.retryScheduled, pending.length], [500, false, true, 1]);
+        assert.equal(res.json.results[0].actions[0].itemId, 'PVTI_NEW_2203', 'set-status error entry must preserve created itemId');
+        await Promise.all(pending);
+        assert.equal(passiveAddCount, 1, 'waitUntil retry of set-status must reuse knownItemIds and never duplicate addProjectV2ItemById');
+        assert.equal(passiveUpdatedItems.every((m) => m.item === 'PVTI_NEW_2203'), true);
+      } finally {
+        bridgeRuntime.sleep = origSleepInner2;
+      }
+    }
+
+    // 7. H-05c: sweepUnblocked repairs Status-unset Project #3 items strictly to Backlog (never directly launching Status-null per L-115, zero addProjectV2ItemById, live re-read skips items whose Status concurrently moved away from null), then normal Backlog sweep launches unblocked repaired items on the next tick; unblock-ready preserves newly created itemId on partial setProjectStatus failure
+    {
+      const nowMs = Date.parse('2026-12-14T10:00:00Z');
+      const unsetUnblocked = mkUnsetStatusNode({ number: 2210, itemId: 'PVTI_UNSET_2210' });
+      const unsetBlocked = mkUnsetStatusNode({ number: 2211, itemId: 'PVTI_UNSET_2211', blockedBy: [{ state: 'OPEN' }] });
+      const notInProject = mkBridgeNode({ number: 2212, status: null });
+      const unsetRacedToReady = mkUnsetStatusNode({ number: 2213, itemId: 'PVTI_UNSET_2213', blockedBy: [{ state: 'OPEN' }] });
+      const lean = (a) => a.map(({ id, number, state, author, repository, issueType, subIssues, projectItems }) => ({ id, number, state, author, repository, issueType, subIssues, projectItems }));
+      const byId = new Map([unsetUnblocked, unsetBlocked, notInProject, unsetRacedToReady].map((n) => [n.id, n]));
+      let addCount = 0;
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([unsetUnblocked, unsetBlocked, notInProject, unsetRacedToReady])) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('addProjectV2ItemById')) {
+            addCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: 'PVTI_SHOULD_NOT_CALL' } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const nd = [...byId.values()].find((x) => x.projectItems?.nodes?.[0]?.id === v.item);
+            if (nd?.projectItems?.nodes?.[0]) nd.projectItems.nodes[0].fieldValueByName = { optionId: v.option };
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          if (q.includes('node(id: $id)')) {
+            if (v.id === 'I_2213') {
+              return gJson({ node: mkNodeWithItemId({ number: 2213, status: 'Ready', itemId: 'PVTI_UNSET_2213' }) });
+            }
+            return gJson({ node: byId.get(v.id) ?? null });
+          }
+          return undefined;
+        },
+      });
+      const sweepRes = await sweepUnblocked('ghs_tok', { nowMs });
+      assert.equal(addCount, 0, 'repairing Status-unset items must reuse existingItemId with 0 addProjectV2ItemById calls');
+      assert.deepEqual(sweepRes.promoted, []);
+      assert.deepEqual(sweepRes.triggered, []);
+      assert.deepEqual(sweepRes.repairedUnsetStatus, [2210, 2211]);
+      assert.equal(postedCmt(calls, 2210), undefined, 'Status-null repair must set Backlog only and never launch directly on the repair tick');
+      assert.equal(postedCmt(calls, 2211), undefined, 'blocked Status-unset item must be repaired to Backlog without launching');
+      assert.equal(postedCmt(calls, 2212), undefined, 'issue not in Project #3 must stay skipped');
+      assert.equal(unsetUnblocked.projectItems.nodes[0].fieldValueByName?.optionId, BC.statusOptions.Backlog);
+      assert.equal(unsetBlocked.projectItems.nodes[0].fieldValueByName?.optionId, BC.statusOptions.Backlog);
+      assert.equal(
+        calls.some(
+          (c) =>
+            c.url.endsWith('/graphql') &&
+            String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+            c.body?.variables?.item === 'PVTI_UNSET_2213',
+        ),
+        false,
+        'live re-read must skip unsetToBacklog write when Status concurrently moved away from null',
+      );
+
+      // Next normal sweep tick promotes the now-Backlog unblocked #2210 to Ready and launches it while #2211 remains blocked in Backlog
+      calls.length = 0;
+      const sweepRes2 = await sweepUnblocked('ghs_tok', { nowMs: nowMs + 120_000 });
+      assert.equal(addCount, 0);
+      assert.deepEqual(sweepRes2.promoted, [2210]);
+      assert.deepEqual(sweepRes2.triggered, [2210]);
+      assert.equal(postedCmt(calls, 2210)?.body?.body, BC.runMarker);
+      assert.equal(postedCmt(calls, 2211), undefined);
+
+      // unblock-ready preserves newly created itemId on partial setProjectStatus failure and uses it for rollback
+      let unblockAddCount = 0;
+      const unblockMutations = [];
+      const backlogNoItemId = mkBridgeNode({ number: 2215, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] });
+      globalThis.fetch = mkBridgeFetch([], {
+        rest: (u) => (u.includes('/dependencies/blocking') ? Response.json([{ number: 2215, node_id: 'I_2215', state: 'open' }]) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('node(id: $id)')) return gJson({ node: backlogNoItemId });
+          if (q.includes('addProjectV2ItemById')) {
+            if (v.content === 'I_2215') unblockAddCount++;
+            return gJson({ addProjectV2ItemById: { item: { id: `PVTI_NEW_${v.content}` } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            unblockMutations.push({ item: v.item, option: v.option });
+            if (v.item === 'PVTI_NEW_I_2215' && v.option === BC.statusOptions.Ready) {
+              return new Response('ready write failed', { status: 422 });
+            }
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const unblockRes = await sendWithCtx(
+        env,
+        'issues',
+        { action: 'closed', repository: { full_name: REPO }, issue: { number: 2214, node_id: 'I_2214', state: 'closed' } },
+        mkCtx().ctx,
+      );
+      assert.equal(unblockRes.status, 500);
+      assert.equal(unblockAddCount, 1, 'rollback must reuse newly created itemId without calling addProjectV2ItemById again');
+      assert.equal(unblockRes.json.results[0].actions[1].errors[0].itemId, 'PVTI_NEW_I_2215');
+      assert.deepEqual(
+        unblockMutations.filter((m) => m.item === 'PVTI_NEW_I_2215').map((m) => m.option),
+        [BC.statusOptions.Ready, BC.statusOptions.Backlog],
+      );
+    }
+
+    // 8. H-12a (strict L-115): steady-state handleScheduled() surfaces expired Ready runs in expiredReadyRuns as observation-only without timer-driven re-dispatch, leaving In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
+    {
+      const nowMs = Date.parse('2026-12-14T12:00:00Z');
+      const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const expiredReady = mkNodeWithItemId({ number: 2301, status: 'Ready', comments: [botCmt(minsAgo(135), B_BOT, BC.runMarker)] });
+      const freshReady = mkNodeWithItemId({ number: 2302, status: 'Ready', comments: [botCmt(minsAgo(120), B_BOT, BC.runMarker)] });
+      const inProgressExpired = mkNodeWithItemId({ number: 2303, status: 'In progress', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker), botCmt(minsAgo(195), W_BOT, `${BC.startedMarker} s`)] });
+      const inReviewExpired = mkNodeWithItemId({ number: 2304, status: 'In review', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
+      const decomposedReady = mkNodeWithItemId({ number: 2305, status: 'Ready', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker), botCmt(minsAgo(190), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#2399 --> split')] });
+      const openPrReady = mkNodeWithItemId({ number: 2306, status: 'Ready', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
+      const backlogExpired = mkNodeWithItemId({ number: 2308, status: 'Backlog', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
+      const allNodes = [expiredReady, freshReady, inProgressExpired, inReviewExpired, decomposedReady, openPrReady, backlogExpired];
+      const byId = new Map(allNodes.map((n) => [n.id, n]));
+      const lean = (a) => a.map(({ id, number, state, author, repository, issueType, subIssues, projectItems }) => ({ id, number, state, author, repository, issueType, subIssues, projectItems }));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(allNodes)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 8306, headRefName: 'agent/issue-2306', headRepository: { nameWithOwner: REPO } }]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
+          return undefined;
+        },
+      });
+      const kvStore = new Map();
+      const schedEnv = {
+        ...mkTestEnv('ft2-h12', async () => 'off'),
+        BRIDGE_STATE_KV: {
+          get: async (k) => kvStore.get(k) ?? null,
+          put: async (k, v) => {
+            kvStore.set(k, v);
+          },
+        },
+      };
+      const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, schedEnv, { nowMs });
+      assert.deepEqual(tick1.sweep.expiredReadyRuns, [2301, 2308]);
+      assert.deepEqual(tick1.sweep.triggered, []);
+      for (const untouched of [2301, 2302, 2303, 2304, 2305, 2306, 2308]) {
+        assert.equal(calls.some((c) => c.url.endsWith(`/issues/${untouched}/comments`)), false, `L-115: #${untouched} must NOT be re-dispatched by steady-state timer`);
+      }
+    }
+
+    // 9. H-12b: MAX_RESUME_TICKS cap persists unprocessedCount in BRIDGE_STATE_KV, preserves it across steady-state off ticks, and clears it on clean resume completion
+    {
+      const nowMs = Date.parse('2026-12-14T13:00:00Z');
+      const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const kvStore = new Map([
+        [BC.killSwitchResumeStateKey, JSON.stringify({ lastSeen: 'off', resumePending: true, resumeTicks: MAX_RESUME_TICKS - 1, updatedAt: minsAgo(2) })],
+      ]);
+      const stateKv = {
+        get: async (k) => kvStore.get(k) ?? null,
+        put: async (k, v) => {
+          kvStore.set(k, v);
+        },
+      };
+      const failNode1 = mkNodeWithItemId({ number: 2401, status: 'In review', comments: [botCmt(minsAgo(30), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> f1`)] });
+      const failNode2 = mkNodeWithItemId({ number: 2402, status: 'In review', comments: [botCmt(minsAgo(30), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> f2`)] });
+      const failById = new Map([failNode1, failNode2].map((n) => [n.id, n]));
+      const lean = (a) => a.map(({ id, number, state, author, repository, issueType, subIssues, projectItems }) => ({ id, number, state, author, repository, issueType, subIssues, projectItems }));
+      let postFails = true;
+      globalThis.fetch = mkBridgeFetch([], {
+        rest: (u, b) => (u.includes('/comments') && b !== undefined && postFails ? new Response('boom', { status: 502 }) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([failNode1, failNode2])) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => failById.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const capEnv = { ...mkTestEnv('ft2-h12-cap', async () => 'off'), BRIDGE_STATE_KV: stateKv };
+      const capOut = await handleScheduled({ cron: '*/2 * * * *' }, capEnv, { nowMs });
+      assert.deepEqual(
+        [capOut.resume.maxResumeTicksReached, capOut.resume.unprocessedCount, capOut.resume.resumePending, capOut.resume.resumeTicks],
+        [true, 2, false, MAX_RESUME_TICKS],
+      );
+      const persisted = await readKillSwitchResumeState({ BRIDGE_STATE_KV: stateKv });
+      assert.deepEqual(persisted, {
+        lastSeen: 'off',
+        resumePending: false,
+        resumeTicks: 0,
+        unprocessedCount: 2,
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+
+      // Steady-state off tick does NOT run reconcileKillSwitchResume and preserves persisted unprocessedCount for observability
+      const steadyOut = await handleScheduled({ cron: '*/2 * * * *' }, capEnv, { nowMs: nowMs + 120_000 });
+      assert.equal(steadyOut.resume, undefined);
+      assert.equal((await readKillSwitchResumeState({ BRIDGE_STATE_KV: stateKv }))?.unprocessedCount, 2);
+
+      // Clean resume completion on a later on->off cycle clears unprocessedCount from BRIDGE_STATE_KV
+      postFails = false;
+      kvStore.set(BC.killSwitchResumeStateKey, JSON.stringify({ lastSeen: 'on', resumePending: true, resumeTicks: 0, updatedAt: minsAgo(1) }));
+      const cleanOut = await handleScheduled({ cron: '*/2 * * * *' }, capEnv, { nowMs: nowMs + 240_000 });
+      assert.deepEqual([cleanOut.resume.completed, cleanOut.resume.remainingResumable, cleanOut.resume.triggered], [true, 0, [2401, 2402]]);
+      const clearedState = await readKillSwitchResumeState({ BRIDGE_STATE_KV: stateKv });
+      assert.equal(clearedState?.unprocessedCount, undefined);
+      assert.equal(clearedState?.resumePending, false);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    bridgeRuntime.sleep = origSleep;
   }
 });
