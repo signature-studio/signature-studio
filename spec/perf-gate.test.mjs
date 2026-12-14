@@ -4,7 +4,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, sumRssMb } from '../tools/perf-gate/eval.mjs';
+import {
+  calibrateCpu,
+  computeUniqueVisualFps,
+  countOsPthreadWorkers,
+  deltaInterpStats,
+  evaluatePerfReport,
+  evaluateProductTargets,
+  extractAudioMetrics,
+  extractBootMetrics,
+  extractBuildStatsMetrics,
+  extractDragMetrics,
+  formatBootTimeoutDiagnostic,
+  formatSummaryMarkdown,
+  parseVmRssKiB,
+  PRODUCT_TARGETS,
+  sumRssMb,
+} from '../tools/perf-gate/eval.mjs';
+import { ABS_LIMIT, Judge, LIMIT, PRODUCT_TARGET, sameRunBase } from '../tools/e2e/lib/perf.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -341,4 +358,246 @@ test('perf-gate: formatBootTimeoutDiagnostic preserves timeline, error/exit, pag
   assert.match(missing.message, /state=null.*appMissing=true readyState=loading/);
   assert.equal(missing.diagnostics.appMissing, true);
   assert.deepEqual(missing.diagnostics.pageLog, []);
+});
+
+test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats emit null and fail eval.mjs closed', () => {
+  // 1. deltaInterpStats fails closed if either endpoint is missing
+  assert.deepEqual(deltaInterpStats(null, { calls: 5, insns: 100, top: [] }), { available: false, calls: null, insns: null, top: [] });
+  assert.deepEqual(deltaInterpStats({ calls: 5, insns: 100, top: [] }, null), { available: false, calls: null, insns: null, top: [] });
+
+  // 2. Boot probe emits null (never 0) when interpStats, timeline, or startStalls is missing
+  const bootMissingInterp = extractBootMetrics([
+    { firstPixelMs: 5000, engineIdleMs: 14000, startStalls: 0, interpInsns: 84000, engineMemoryBytes: MEASURED_ENGINE_BYTES },
+    { firstPixelMs: 5100, engineIdleMs: 14200, startStalls: 0, interpInsns: null, engineMemoryBytes: MEASURED_ENGINE_BYTES },
+  ]);
+  assert.equal(bootMissingInterp.bootInterpInsns, null);
+  assert.equal(extractBootMetrics([]).startStalls, null);
+  assert.equal(extractBootMetrics([{ firstPixelMs: 5000, engineIdleMs: 14000, startStalls: null, interpInsns: 0, engineMemoryBytes: MEASURED_ENGINE_BYTES }]).startStalls, null);
+
+  // 3. Build stats emits null (never 95.0 or 0) when missing
+  const missingBuild = extractBuildStatsMetrics(null, { wasmBrBytes: null, seedBrBytes: null, dllBrBytes: null });
+  assert.equal(missingBuild.aotCoveragePct, null);
+  assert.equal(missingBuild.wasmBrBytes, null);
+  assert.equal(missingBuild.bootTransferBrBytes, null);
+
+  // 4. Drag metrics emit null (never 0) when latency records, interpStats, or desk counters are missing
+  const tel0 = {
+    presents: 100,
+    desk: { composeMs: 10, putMs: 5, drawMs: 5, uploads: 10, uploadBytes: 1_000_000, glCalls: 50 },
+    interp: { calls: 10, insns: 500, top: [] },
+    latency: [[1, 100, false, 120]],
+  };
+  const tel1Missing = {
+    presents: 120,
+    desk: { composeMs: 20, putMs: 10, drawMs: 10, uploads: 30, uploadBytes: 21_000_000, glCalls: 150 },
+    interp: null,
+    latency: [[1, 100, false, 120]], // no new answered drag inputs
+  };
+  const dragMissing = extractDragMetrics({
+    tel0,
+    tel1: tel1Missing,
+    seenSeqs: new Set([1]),
+    activeSecs: 1.5,
+    uniqueHashes: 10,
+    totalSamples: 10,
+    dragEval: { lastMotionMs: 0 },
+    topDiffShare: 0,
+    leftDiffShare: 0,
+    exposedTopBlank: 0,
+    exposedLeftBlank: 0,
+  });
+  assert.equal(dragMissing.latencyP95Ms, null);
+  assert.equal(dragMissing.interpInsns, null);
+  assert.equal(dragMissing.presentFps, 13.33);
+  assert.equal(dragMissing.uniqueVisualFps, 13.33);
+
+  const dragNoDesk = extractDragMetrics({
+    tel0: { ...tel0, desk: null },
+    tel1: { ...tel1Missing, desk: null, latency: null },
+    seenSeqs: new Set(),
+    activeSecs: 1.5,
+    uniqueHashes: 10,
+    totalSamples: 10,
+    dragEval: null,
+    topDiffShare: null,
+    leftDiffShare: null,
+    exposedTopBlank: null,
+    exposedLeftBlank: null,
+  });
+  assert.equal(dragNoDesk.frameCpuMs, null);
+  assert.equal(dragNoDesk.uploadsPerPresent, null);
+  assert.equal(dragNoDesk.uploadBytesPerPresent, null);
+  assert.equal(dragNoDesk.glCallsPerPresent, null);
+  assert.equal(dragNoDesk.tailMotionMs, null);
+  assert.equal(dragNoDesk.edgeDiffShare, null);
+  assert.equal(dragNoDesk.exposedBlank, null);
+
+  // 5. Audio metrics emit null (never 0) on missing counters, ASIO CPU, UI busy, or interpStats; preserves engineGapFrames via ??
+  const audioHealthy = extractAudioMetrics({
+    tel0: {
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioOver100: 0 },
+      interp: { calls: 1, insns: 100, top: [] },
+    },
+    tel1: {
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 4300, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 1 },
+      interp: { calls: 1, insns: 100, top: [] },
+    },
+    busy: { pct: 1.11, idles: 120 },
+  });
+  assert.equal(audioHealthy.p3.gapFrames, 0);
+  assert.equal(audioHealthy.p3.underrunQuanta, 0);
+  assert.equal(audioHealthy.p3.asioCpuPctAvg, 7.2);
+  assert.equal(audioHealthy.p3.uiBusyPct, 1.11);
+  assert.equal(audioHealthy.p3.audioInterpInsns, 0);
+
+  const audioMissing = extractAudioMetrics({
+    tel0: { audio: null, interp: null },
+    tel1: { audio: { underrunQuanta: 0 }, interp: null },
+    busy: { pct: 0, idles: 0 },
+  });
+  for (const key of [
+    'underrunQuanta',
+    'gapFrames',
+    'engineLateWriteLost',
+    'nonSilentQuanta',
+    'asioCpuPctAvg',
+    'asioCpuPctP95',
+    'asioOver100',
+    'uiBusyPct',
+    'audioInterpInsns',
+  ]) {
+    assert.equal(audioMissing.p3[key], null, `missing P3 ${key} must emit null, never 0`);
+  }
+
+  // 6. Feeding these nulls into evaluatePerfReport fails closed with missing/NaN metric
+  const broken = healthyMeasured(true);
+  broken.p1.bootInterpInsns = bootMissingInterp.bootInterpInsns;
+  broken.p1.startStalls = null;
+  broken.p1.aotCoveragePct = missingBuild.aotCoveragePct;
+  broken.p2.playlistLatencyP95Ms = dragMissing.latencyP95Ms;
+  broken.p2.playlistInterpInsns = dragMissing.interpInsns;
+  broken.p2.ledInterpInsns = null;
+  broken.p2.menuInterpInsns = null;
+  broken.p3 = audioMissing.p3;
+
+  const res = evaluatePerfReport(broken, baseline, { softwareRenderer: true, cpuScale: 1.0 });
+  assert.equal(res.pass, false);
+  const byName = new Map(res.failures.map((f) => [f.name, f]));
+  for (const k of [
+    'bootInterpInsns',
+    'startStalls',
+    'aotCoveragePct',
+    'playlistLatencyP95Ms',
+    'playlistInterpInsns',
+    'ledInterpInsns',
+    'menuInterpInsns',
+    'underrunQuanta',
+    'gapFrames',
+    'engineLateWriteLost',
+    'asioCpuPctAvg',
+    'asioCpuPctP95',
+    'asioOver100',
+    'uiBusyPct',
+    'audioInterpInsns',
+  ]) {
+    assert.ok(byName.has(k), `expected missing-metric failure for ${k}`);
+    assert.match(byName.get(k).reason, /missing\/NaN metric/);
+  }
+});
+
+test('perf-gate (T-06): frozen single-hash frames yield 0 uniqueVisualFps while real software-CI motion passes', () => {
+  // Single frozen frame across 10 screenshots -> 0 FPS (must never inherit presentFps)
+  assert.equal(computeUniqueVisualFps({ presentFps: 55, uniqueHashes: 1, totalSamples: 10, activeSecs: 1.2 }), 0);
+  // Single captured screenshot -> 0 FPS (cannot prove visual motion from 1 frame)
+  assert.equal(computeUniqueVisualFps({ presentFps: 55, uniqueHashes: 1, totalSamples: 1, activeSecs: 1.2 }), 0);
+  // Zero captured screenshots -> null (missing telemetry)
+  assert.equal(computeUniqueVisualFps({ presentFps: 55, uniqueHashes: 0, totalSamples: 0, activeSecs: 1.2 }), null);
+  // Mostly frozen (only 2 distinct hashes across 10 samples) -> 1.33 FPS -> fails software floor
+  const mostlyFrozen = computeUniqueVisualFps({ presentFps: 12, uniqueHashes: 2, totalSamples: 10, activeSecs: 2.0 });
+  assert.equal(mostlyFrozen, 1.33);
+  // Genuine CI software-runner motion (presentFps ~10.62, 8-10 distinct hashes out of 10) -> passes software gate
+  const sw8 = computeUniqueVisualFps({ presentFps: 10.62, uniqueHashes: 8, totalSamples: 10, activeSecs: 1.5 });
+  const sw10 = computeUniqueVisualFps({ presentFps: 10.62, uniqueHashes: 10, totalSamples: 10, activeSecs: 1.5 });
+  assert.equal(sw8, 8.26);
+  assert.equal(sw10, 10.62);
+
+  const frozenMeasured = healthyMeasured(true);
+  frozenMeasured.p2.playlistUniqueVisualFps = computeUniqueVisualFps({ presentFps: 12, uniqueHashes: 1, totalSamples: 10, activeSecs: 1.5 });
+  const frozenRes = evaluatePerfReport(frozenMeasured, baseline, { softwareRenderer: true, cpuScale: 1.0 });
+  assert.equal(frozenRes.pass, false);
+  assert.ok(frozenRes.failures.some((f) => f.name === 'playlistUniqueVisualFps'));
+
+  const swMoving = healthyMeasured(true);
+  swMoving.p2.playlistPresentFps = 10.62;
+  swMoving.p2.playlistUniqueVisualFps = sw8;
+  const swRes = evaluatePerfReport(swMoving, baseline, { softwareRenderer: true, cpuScale: 0.85 });
+  assert.equal(swRes.pass, true, JSON.stringify(swRes.failures));
+});
+
+test('perf-gate (T-07): splits software-runner regression pass from explicit P1/P2/P3 product target achievement', () => {
+  assert.equal(PRODUCT_TARGETS.p1.engineIdleMsMax, 10_000);
+  assert.equal(PRODUCT_TARGETS.p2.minInteractiveRate, 120);
+  assert.equal(PRODUCT_TARGETS.p3.underrunQuantaMax, 0);
+
+  // Typical live software-runner CI pass: regression gate passes, but P1/P2 product targets are honestly NOT_MET
+  const sw = healthyMeasured(true);
+  sw.p1.engineIdleMs = 14524;
+  sw.p2.playlistUniqueVisualFps = 10.62;
+  sw.p2.pianoRollUniqueVisualFps = 11.92;
+  const swRes = evaluatePerfReport(sw, baseline, { softwareRenderer: true, cpuScale: 0.85 });
+  assert.equal(swRes.pass, true);
+  assert.equal(swRes.regressionPass, true);
+  assert.equal(swRes.gateScope, 'software-runner-regression');
+  assert.equal(swRes.targetAchievement.allAchieved, false);
+  assert.equal(swRes.targetAchievement.p1.achieved, false);
+  assert.equal(swRes.targetAchievement.p2.achieved, false);
+  assert.equal(swRes.targetAchievement.p3.achieved, true);
+  const md = formatSummaryMarkdown(swRes);
+  assert.match(md, /Gate Scope.*software-runner-regression/);
+  assert.match(md, /Product Targets.*P1 <=10s=NOT_MET.*P2 >=120=NOT_MET.*P3 0-loss=MET/);
+
+  // Build actually meeting all P1/P2/P3 product targets reports allAchieved: true
+  const fullTarget = healthyMeasured(false);
+  fullTarget.p1.engineIdleMs = 7400;
+  fullTarget.p2.playlistUniqueVisualFps = 120;
+  fullTarget.p2.pianoRollUniqueVisualFps = 120;
+  const ta = evaluateProductTargets(fullTarget);
+  assert.equal(ta.allAchieved, true);
+  assert.equal(ta.p1.achieved, true);
+  assert.equal(ta.p2.achieved, true);
+  assert.equal(ta.p3.achieved, true);
+});
+
+test('e2e/lib/perf.mjs (T-07): removes silent sameRunBase self-comparison fallback and separates PRODUCT_TARGET from ABS_LIMIT', (t) => {
+  assert.equal(PRODUCT_TARGET.startupEngineIdleMs, 10000);
+  assert.equal(PRODUCT_TARGET.interactiveVisualRate, 120);
+  assert.equal(PRODUCT_TARGET.maxUnderrunQuanta, 0);
+  assert.ok(ABS_LIMIT.startupEngineIdleMs >= PRODUCT_TARGET.startupEngineIdleMs);
+
+  // Known pinned item returns baseline.tsv entry (never the passed self-value)
+  const pinned = sameRunBase('latency.click.ms', 99999);
+  assert.ok(pinned.has('latency.click.ms'));
+  assert.ok(pinned.get('latency.click.ms').value < 99999);
+
+  // Unknown item MUST NOT fall back to self-comparison; Judge.ratio fails closed
+  const unknown = sameRunBase('renamed.unknown.metric', 42);
+  assert.equal(unknown.size, 0);
+  const jUnknown = new Judge(unknown);
+  assert.equal(jUnknown.ratio('renamed.unknown.metric', 42, { kind: 'upper', limit: LIMIT.latency, unit: 'ms' }), false);
+  assert.equal(jUnknown.items['renamed.unknown.metric'].base, null);
+  assert.equal(jUnknown.items['renamed.unknown.metric'].ratio, null);
+
+  // Missing baseline file MUST NOT fall back to self-comparison
+  const missingFile = sameRunBase('latency.click.ms', 12, path.join(repo, '.nonexistent-perf-baseline.tsv'));
+  assert.equal(missingFile.size, 0);
+  const jMissing = new Judge(missingFile);
+  assert.equal(jMissing.ratio('latency.click.ms', 12, { kind: 'upper', limit: LIMIT.latency, unit: 'ms' }), false);
+
+  // Corrupted non-positive baseline entry also fails closed
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-perf-base-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const corruptFile = path.join(tmpDir, 'baseline.tsv');
+  fs.writeFileSync(corruptFile, 'item\tvalue\tunit\tnproc\tloadavg_before\tloadavg_after\tscenario\nlatency.click.ms\t0\tms\t4\t1\t1\ttest\n');
+  const corrupt = sameRunBase('latency.click.ms', 12, corruptFile);
+  assert.equal(corrupt.size, 0);
 });

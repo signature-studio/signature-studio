@@ -18,7 +18,16 @@ export const GOLDEN_DIR = path.resolve(here, '..', 'golden', 'perf');
 export const BASELINE = path.join(GOLDEN_DIR, 'baseline.tsv');
 // the coarse limits (the runner's own spread is not known to be smaller): a time or a busy share may be 1.5 x the baseline, a memory growth 1.3 x, a fall of the present rate 1/1.5
 export const LIMIT = { time: 1.5, fps: 1.5, busy: 1.5, memory: 1.3, latency: 1.5 };
-// Hard absolute floors/ceilings (Harness V2): prevents silent regression drift even if baseline drifts
+// Product performance targets (P1 <= 10s boot, P2 120 Hz visual cadence, P3 0 underruns / 0 lateWriteLost).
+// Distinct from CI software-runner regression guardrails in ABS_LIMIT (CODEBASE_AUDIT T-07).
+export const PRODUCT_TARGET = Object.freeze({
+  startupEngineIdleMs: 10000,
+  startupFirstIdleMs: 10000,
+  interactiveVisualRate: 120,
+  maxUnderrunQuanta: 0,
+  maxLateWriteLost: 0,
+});
+// Hard absolute regression floors/ceilings for CI runners (Harness V2): prevents silent regression drift even if baseline drifts
 export const ABS_LIMIT = {
   startupEngineIdleMs: 15000,
   startupFirstIdleMs: 14000,
@@ -339,14 +348,16 @@ export async function receivedHz(guest, before, ms) {
 }
 
 /**
- * Harness V2 pinned baseline lookup (replaces broken Issue #1509 self-comparison `sameRunBase`):
- * Always prefers the pinned golden baseline (tools/e2e/golden/perf/baseline.tsv) so a build can never
- * pass by comparing a regressed build against itself; only falls back to `value` when unrecorded.
+ * Harness V2 pinned baseline lookup (fails closed when the item or baseline file is missing;
+ * never falls back to self-comparison against `value`, closing CODEBASE_AUDIT T-07).
  */
 export function sameRunBase(item, value, baselineFile = BASELINE) {
   const pinned = readTable(baselineFile);
-  if (pinned.has(item)) return new Map([[item, pinned.get(item)]]);
-  return new Map([[item, { value }]]);
+  const entry = pinned.get(item);
+  if (entry && typeof entry.value === 'number' && Number.isFinite(entry.value) && entry.value > 0) {
+    return new Map([[item, entry]]);
+  }
+  return new Map();
 }
 const dprOf = (page) => page.evaluate(() => window.devicePixelRatio);
 

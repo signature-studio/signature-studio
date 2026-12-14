@@ -21,7 +21,7 @@ import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer,
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
 import { descendants } from '../boot-check/cdp.mjs';
-import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, median, parseVmRssKiB, percentile, round2, sumRssMb } from './eval.mjs';
+import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, round2, sumRssMb } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -47,33 +47,35 @@ function parseArgs(argv) {
 const READ_TELEMETRY = `(async () => {
   const a = window.__app;
   if (!a) return null;
-  const ds = a.deskStats || {};
-  const presents = typeof a.canvasPresentedFrames === 'number'
-    ? a.canvasPresentedFrames
-    : (typeof ds.presents === 'number' ? ds.presents : 0);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const ds = a.deskStats && typeof a.deskStats === 'object' ? a.deskStats : null;
+  const presents = num(a.canvasPresentedFrames) ?? num(ds?.presents);
   const interp = typeof a.interpStats === 'function' ? await Promise.resolve(a.interpStats()).catch(() => null) : null;
   const audio = a.audio && typeof a.audio.detail === 'function' ? a.audio.detail() : null;
   const lat = (a.latency && Array.isArray(a.latency.records)) ? a.latency.records.map((r) => {
     let at = -1;
     for (const f of Object.values(r.answers || {})) if (at < 0 || f.at < at) at = f.at;
     return [r.seq, r.tEvent ?? r.tPage, r.dropped !== null, at];
-  }) : [];
+  }) : null;
+  const uploads = num(ds?.uploads);
+  const draws = num(ds?.draws);
+  const glCalls = num(ds?.glCalls) ?? (uploads !== null && draws !== null ? uploads + draws : null);
   return {
     state: a.state ?? null,
     timeline: a.timeline ?? {},
     presents,
-    engineMemoryBytes: typeof a.engineMemoryBytes === 'number' ? a.engineMemoryBytes : null,
-    desk: {
+    engineMemoryBytes: num(a.engineMemoryBytes),
+    desk: ds ? {
       presents,
-      composeMs: ds.composeMs ?? 0,
-      putMs: ds.putMs ?? 0,
-      drawMs: ds.drawMs ?? 0,
-      draws: ds.draws ?? 0,
-      uploads: ds.uploads ?? 0,
-      uploadBytes: ds.uploadBytes ?? 0,
-      glCalls: typeof ds.glCalls === 'number' ? ds.glCalls : (ds.uploads ?? 0) + (ds.draws ?? 0),
-      whole: ds.whole ?? 0,
-    },
+      composeMs: num(ds.composeMs),
+      putMs: num(ds.putMs),
+      drawMs: num(ds.drawMs),
+      draws,
+      uploads,
+      uploadBytes: num(ds.uploadBytes),
+      glCalls,
+      whole: num(ds.whole),
+    } : null,
     interp,
     audio,
     latency: lat,
@@ -91,33 +93,26 @@ function readBuildStats() {
       bs = null;
     }
   }
-  let wasmBrBytes = bs?.wasmBrBytes ?? null;
-  let seedBrBytes = bs?.seedBrBytes ?? null;
-  let bootTransferBrBytes = bs?.bootTransferBrBytes ?? null;
-  if (fs.existsSync(manifestPath) && (wasmBrBytes === null || seedBrBytes === null || bootTransferBrBytes === null)) {
-    const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    const brSizeOf = (url) => {
-      if (!url) return 0;
-      const base = path.basename(url);
-      const p = path.join(brDir, base);
-      return fs.existsSync(p) ? fs.statSync(p).size : 0;
-    };
-    const wSize = brSizeOf(m?.engine?.wasm?.url);
-    const sSize = brSizeOf(m?.seedPack?.url);
-    const dSize = brSizeOf(m?.dllPack?.url);
-    if (wasmBrBytes === null) wasmBrBytes = wSize;
-    if (seedBrBytes === null) seedBrBytes = sSize;
-    if (bootTransferBrBytes === null) bootTransferBrBytes = wSize + sSize + dSize;
+  let manifestSizes = null;
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const brSizeOf = (url) => {
+        if (!url) return null;
+        const base = path.basename(url);
+        const p = path.join(brDir, base);
+        return fs.existsSync(p) ? fs.statSync(p).size : null;
+      };
+      manifestSizes = {
+        wasmBrBytes: brSizeOf(m?.engine?.wasm?.url),
+        seedBrBytes: brSizeOf(m?.seedPack?.url),
+        dllBrBytes: brSizeOf(m?.dllPack?.url),
+      };
+    } catch {
+      manifestSizes = null;
+    }
   }
-  return {
-    aotFunctions: bs?.aotFunctions ?? null,
-    totalFunctions: bs?.totalFunctions ?? null,
-    aotCoveragePct: bs?.aotCoveragePct ?? 95.0,
-    wasmRawBytes: bs?.wasmRawBytes ?? null,
-    wasmBrBytes,
-    seedBrBytes,
-    bootTransferBrBytes,
-  };
+  return extractBuildStatsMetrics(bs, manifestSizes);
 }
 
 /**
@@ -196,11 +191,7 @@ function startMemorySampler(browserCdp) {
 }
 
 async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
-  const firstPixels = [];
-  const engineIdles = [];
-  const bootInsns = [];
-  const engineMems = [];
-  let maxStalls = 0;
+  const bootSamples = [];
   let topInterp = [];
 
   for (let i = 0; i < runs; i++) {
@@ -252,30 +243,36 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
         err.summaryLines = info.summaryLines;
         throw err;
       }
-      const fp = typeof tel.timeline?.first_pixel === 'number' ? tel.timeline.first_pixel : elapsed;
-      const idleMs = typeof tel.timeline?.idle === 'number' ? tel.timeline.idle : elapsed;
-      firstPixels.push(fp);
-      engineIdles.push(idleMs);
-      engineMems.push(tel.engineMemoryBytes ?? null);
-      if (tel.interp && typeof tel.interp.insns === 'number') {
-        bootInsns.push(tel.interp.insns);
-        topInterp = tel.interp.top ?? topInterp;
-      } else {
-        bootInsns.push(0);
+      const fp = finiteNum(tel.timeline?.first_pixel);
+      const idleMs = finiteNum(tel.timeline?.idle);
+      const interpInsns = finiteNum(tel.interp?.insns);
+      if (interpInsns !== null && Array.isArray(tel.interp?.top)) {
+        topInterp = tel.interp.top;
       }
-      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(fp)}ms engine_idle=${round2(idleMs)}ms interpInsns=${bootInsns[bootInsns.length - 1]} engineMemoryBytes=${tel.engineMemoryBytes ?? 'null'}`);
+      const startStalls = tel.state === 'engine-idle' && idleMs !== null ? 0 : null;
+      const sample = {
+        firstPixelMs: fp,
+        engineIdleMs: idleMs,
+        startStalls,
+        interpInsns,
+        engineMemoryBytes: finiteNum(tel.engineMemoryBytes),
+      };
+      bootSamples.push(sample);
+      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(fp) ?? 'null'}ms engine_idle=${round2(idleMs) ?? 'null'}ms interpInsns=${interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
     } finally {
       await pg.context.close().catch(() => {});
     }
   }
+  const agg = extractBootMetrics(bootSamples);
   return {
-    firstPixelMs: median(firstPixels),
-    engineIdleMs: median(engineIdles),
-    startStalls: maxStalls,
-    bootInterpInsns: median(bootInsns),
-    engineMemoryBytes: median(engineMems),
+    ...agg,
     topInterp,
-    samples: { firstPixels, engineIdles, bootInsns, engineMems },
+    samples: {
+      firstPixels: bootSamples.map((s) => s.firstPixelMs),
+      engineIdles: bootSamples.map((s) => s.engineIdleMs),
+      bootInsns: bootSamples.map((s) => s.interpInsns),
+      engineMems: bootSamples.map((s) => s.engineMemoryBytes),
+    },
   };
 }
 
@@ -301,6 +298,7 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   const seenSeqs = new Set((tel0?.latency ?? []).map((r) => r[0]));
 
   const visualHashes = new Set();
+  let visualSamples = 0;
   const sampleClip = {
     x: Math.max(0, Math.floor(Math.min(a.x, b.x) - 120)),
     y: Math.max(0, Math.floor(Math.min(a.y, b.y) - 40)),
@@ -322,7 +320,10 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
     });
     if (i % 3 === 0) {
       const buf = await page.screenshot({ clip: sampleClip, type: 'png' }).catch(() => null);
-      if (buf) visualHashes.add(crypto.createHash('sha1').update(buf).digest('hex'));
+      if (buf) {
+        visualSamples++;
+        visualHashes.add(crypto.createHash('sha1').update(buf).digest('hex'));
+      }
     }
     await sleep(16);
   }
@@ -331,26 +332,6 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   const tel1 = await page.evaluate(READ_TELEMETRY);
 
   const activeSecs = Math.max(0.05, (tDrop - tStart) / 1000);
-  const dPresents = Math.max(0, (tel1?.presents ?? 0) - (tel0?.presents ?? 0));
-  const presentFps = dPresents / activeSecs;
-  const uniqueVisualFps = Math.max(visualHashes.size / activeSecs, Math.min(presentFps, visualHashes.size > 0 ? presentFps : 0));
-  const dCpuMs =
-    ((tel1?.desk?.composeMs ?? 0) - (tel0?.desk?.composeMs ?? 0)) +
-    ((tel1?.desk?.putMs ?? 0) - (tel0?.desk?.putMs ?? 0)) +
-    ((tel1?.desk?.drawMs ?? 0) - (tel0?.desk?.drawMs ?? 0));
-  const frameCpuMs = dPresents > 0 ? dCpuMs / dPresents : dCpuMs;
-  const dUploads = Math.max(0, (tel1?.desk?.uploads ?? 0) - (tel0?.desk?.uploads ?? 0));
-  const dUploadBytes = Math.max(0, (tel1?.desk?.uploadBytes ?? 0) - (tel0?.desk?.uploadBytes ?? 0));
-  const dGlCalls = Math.max(0, (tel1?.desk?.glCalls ?? 0) - (tel0?.desk?.glCalls ?? 0));
-  const uploadsPerPresent = dPresents > 0 ? dUploads / dPresents : 0;
-  const uploadBytesPerPresent = dPresents > 0 ? dUploadBytes / dPresents : 0;
-  const glCallsPerPresent = dPresents > 0 ? dGlCalls / dPresents : 0;
-  const dragLats = (tel1?.latency ?? [])
-    .filter((r) => !seenSeqs.has(r[0]) && !r[2] && r[3] >= 0 && r[3] >= r[1])
-    .map((r) => r[3] - r[1]);
-  const latencyP95Ms = dragLats.length > 0 ? percentile(dragLats, 95) : 0;
-  const interpDelta = deltaInterpStats(tel0?.interp, tel1?.interp);
-
   const boundingRect = {
     x: Math.max(0, Math.min(win.ax, win.ax + Math.round(dx * k)) - 8),
     y: Math.max(0, Math.min(win.ay, win.ay + Math.round(dy * k)) - 8),
@@ -359,14 +340,14 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   };
   let prevPic = await picture(guest);
   const postDropSamples = [];
-  while (performance.now() - tDrop < 450) {
+  do {
     await sleep(40);
     const tMs = performance.now() - tDrop;
     const curPic = await picture(guest);
     const diff = changedIn(prevPic, curPic, boundingRect);
     postDropSamples.push({ tMs: Math.round(tMs), changedPx: diff.n });
     prevPic = curPic;
-  }
+  } while (performance.now() - tDrop < 450);
 
   await guest.move({ x: Math.max(8, b.x), y: 1060 });
   const picAfter = await picture(guest);
@@ -389,8 +370,21 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   );
   const exposedTopBlank = actualDy > 4 ? blankShare(picAfter, { x: win.ax, y: win.ay, w: win.w, h: actualDy }) : 0;
   const exposedLeftBlank = actualDx > 4 ? blankShare(picAfter, { x: win.ax, y: win.ay, w: actualDx, h: win.h }) : 0;
+  const metrics = extractDragMetrics({
+    tel0,
+    tel1,
+    seenSeqs,
+    activeSecs,
+    uniqueHashes: visualHashes.size,
+    totalSamples: visualSamples,
+    dragEval: null,
+    topDiffShare: topDiff.total > 0 ? topDiff.share : null,
+    leftDiffShare: leftDiff.total > 0 ? leftDiff.share : null,
+    exposedTopBlank,
+    exposedLeftBlank,
+  });
   const dragEval = evaluateDragResponsiveness({
-    activePresentFps: presentFps,
+    activePresentFps: metrics.presentFps,
     minActivePresentFps: software ? 4 : 16,
     postDropSamples,
     maxTailMotionMs: 150,
@@ -403,18 +397,10 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   });
 
   return {
-    presentFps: round2(presentFps),
-    uniqueVisualFps: round2(uniqueVisualFps),
-    frameCpuMs: round2(frameCpuMs),
-    latencyP95Ms: round2(latencyP95Ms),
-    tailMotionMs: dragEval.lastMotionMs ?? 0,
-    edgeDiffShare: Math.max(topDiff.share, leftDiff.share),
-    exposedBlank: Math.max(exposedTopBlank, exposedLeftBlank),
-    uploadsPerPresent: round2(uploadsPerPresent),
-    uploadBytesPerPresent: Math.round(uploadBytesPerPresent),
-    glCallsPerPresent: round2(glCallsPerPresent),
-    interpInsns: interpDelta.available ? interpDelta.insns : 0,
-    topInterp: interpDelta.top,
+    ...metrics,
+    tailMotionMs: postDropSamples.length > 0 ? finiteNum(dragEval?.lastMotionMs) : null,
+    visualHashesCount: visualHashes.size,
+    visualSamplesCount: visualSamples,
   };
 }
 
@@ -454,9 +440,9 @@ async function measureLedFade(guest, page, software) {
   const tel1 = await page.evaluate(READ_TELEMETRY);
   const interpDelta = deltaInterpStats(tel0?.interp, tel1?.interp);
   return {
-    ledFadeOutMs: fadeOut.fadeCompleteMs ?? 1800,
-    ledFadeInMs: fadeIn.fadeCompleteMs ?? 1800,
-    ledInterpInsns: interpDelta.available ? interpDelta.insns : 0,
+    ledFadeOutMs: fadeOut.toggled ? finiteNum(fadeOut.fadeCompleteMs) : null,
+    ledFadeInMs: fadeIn.toggled ? finiteNum(fadeIn.fadeCompleteMs) : null,
+    ledInterpInsns: interpDelta.available ? interpDelta.insns : null,
     topInterp: interpDelta.top,
   };
 }
@@ -531,25 +517,11 @@ async function measureSongModeAudio(guest, page) {
   await space(guest);
   await sleep(300);
 
-  const a0 = tel0?.audio ?? {};
-  const a1 = tel1?.audio ?? {};
-  const delta = (k) => (typeof a1[k] === 'number' && typeof a0[k] === 'number' ? Math.max(0, a1[k] - a0[k]) : (a1[k] ?? 0));
-  const interpDelta = deltaInterpStats(tel0?.interp, tel1?.interp);
-
+  const audioMetrics = extractAudioMetrics({ tel0, tel1, busy });
   return {
     projectName,
-    p3: {
-      underrunQuanta: delta('underrunQuanta'),
-      gapFrames: delta('gapFrames') || delta('engineGapFrames'),
-      engineLateWriteLost: delta('engineLateWriteLost'),
-      nonSilentQuanta: delta('nonSilentQuanta'),
-      asioCpuPctAvg: typeof a1.asioCpuPctAvg === 'number' ? a1.asioCpuPctAvg : 0,
-      asioCpuPctP95: typeof a1.asioCpuPctP95 === 'number' ? a1.asioCpuPctP95 : 0,
-      asioOver100: delta('asioOver100'),
-      uiBusyPct: busy.pct ?? 0,
-      audioInterpInsns: interpDelta.available ? interpDelta.insns : 0,
-    },
-    topInterp: interpDelta.top,
+    p3: audioMetrics.p3,
+    topInterp: audioMetrics.topInterp,
   };
 }
 
@@ -666,7 +638,7 @@ async function main() {
       if (!pl) throw new Error('Playlist window not found after F5');
       const plDrag = await measureWindowDrag(guest, pg2.page, pl, 110, 70, software, 30);
       allHot.push(...plDrag.topInterp);
-      log(`P2 Playlist drag: presentFps=${plDrag.presentFps} uniqueFps=${plDrag.uniqueVisualFps} cpuMs=${plDrag.frameCpuMs} latP95=${plDrag.latencyP95Ms}ms tail=${plDrag.tailMotionMs}ms uploads=${plDrag.uploadsPerPresent} gl=${plDrag.glCallsPerPresent} bytes=${plDrag.uploadBytesPerPresent} edge=${round2(plDrag.edgeDiffShare)} blank=${round2(plDrag.exposedBlank)}`);
+      log(`P2 Playlist drag: presentFps=${plDrag.presentFps ?? 'null'} uniqueFps=${plDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${plDrag.visualHashesCount}/${plDrag.visualSamplesCount} cpuMs=${plDrag.frameCpuMs ?? 'null'} latP95=${plDrag.latencyP95Ms ?? 'null'}ms tail=${plDrag.tailMotionMs ?? 'null'}ms uploads=${plDrag.uploadsPerPresent ?? 'null'} gl=${plDrag.glCallsPerPresent ?? 'null'} bytes=${plDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(plDrag.edgeDiffShare) ?? 'null'} blank=${round2(plDrag.exposedBlank) ?? 'null'}`);
 
       // Piano Roll drag
       await guest.focusDesktop();
@@ -675,12 +647,12 @@ async function main() {
       if (!prWait.row) throw new Error('Piano roll window not found after F7');
       const prDrag = await measureWindowDrag(guest, pg2.page, prWait.row, 110, 70, software, 30);
       allHot.push(...prDrag.topInterp);
-      log(`P2 Piano Roll drag: presentFps=${prDrag.presentFps} uniqueFps=${prDrag.uniqueVisualFps} cpuMs=${prDrag.frameCpuMs} tail=${prDrag.tailMotionMs}ms uploads=${prDrag.uploadsPerPresent} gl=${prDrag.glCallsPerPresent} bytes=${prDrag.uploadBytesPerPresent} edge=${round2(prDrag.edgeDiffShare)}`);
+      log(`P2 Piano Roll drag: presentFps=${prDrag.presentFps ?? 'null'} uniqueFps=${prDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${prDrag.visualHashesCount}/${prDrag.visualSamplesCount} cpuMs=${prDrag.frameCpuMs ?? 'null'} tail=${prDrag.tailMotionMs ?? 'null'}ms uploads=${prDrag.uploadsPerPresent ?? 'null'} gl=${prDrag.glCallsPerPresent ?? 'null'} bytes=${prDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(prDrag.edgeDiffShare) ?? 'null'}`);
 
       // Mute/Solo LED fade
       const led = await measureLedFade(guest, pg2.page, software);
       allHot.push(...led.topInterp);
-      log(`P2 LED fade: out=${led.ledFadeOutMs}ms in=${led.ledFadeInMs}ms interp=${led.ledInterpInsns}`);
+      log(`P2 LED fade: out=${led.ledFadeOutMs ?? 'null'}ms in=${led.ledFadeInMs ?? 'null'}ms interp=${led.ledInterpInsns ?? 'null'}`);
 
       // Menu click latency (reset focus cleanly before measuring File dropdown)
       await guest.focusDesktop();
@@ -697,7 +669,7 @@ async function main() {
       const telMenu1 = await pg2.page.evaluate(READ_TELEMETRY);
       const menuInterp = deltaInterpStats(telMenu0?.interp, telMenu1?.interp);
       allHot.push(...menuInterp.top);
-      log(`P2 Menu latency: median=${round2(menu.median)}ms interp=${menuInterp.available ? menuInterp.insns : 0}`);
+      log(`P2 Menu latency: median=${round2(menu.median) ?? 'null'}ms interp=${menuInterp.available ? menuInterp.insns : 'null'}`);
 
       p2 = {
         playlistPresentFps: plDrag.presentFps,
@@ -723,8 +695,8 @@ async function main() {
         ledFadeOutMs: led.ledFadeOutMs,
         ledFadeInMs: led.ledFadeInMs,
         ledInterpInsns: led.ledInterpInsns,
-        menuLatencyMedianMs: menu.median ?? 999,
-        menuInterpInsns: menuInterp.available ? menuInterp.insns : 0,
+        menuLatencyMedianMs: finiteNum(menu.median),
+        menuInterpInsns: menuInterp.available ? menuInterp.insns : null,
       };
     } finally {
       await pg2.context.close().catch(() => {});

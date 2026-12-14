@@ -23,6 +23,174 @@ export function median(values) {
   return arr.length % 2 === 1 ? arr[m] : (arr[m - 1] + arr[m]) / 2;
 }
 
+/** Returns v when it is a finite number, otherwise null (never coerces missing metrics to 0). */
+export function finiteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+/** Strict median: returns null if the array is empty or contains any non-finite/missing sample. */
+export function strictMedian(values) {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  if (values.some((v) => typeof v !== 'number' || !Number.isFinite(v))) return null;
+  return median(values);
+}
+
+/** Monotonic counter delta: returns null whenever either endpoint is missing or non-finite. */
+export function counterDelta(before, after) {
+  const b = finiteNum(before);
+  const a = finiteNum(after);
+  if (b === null || a === null) return null;
+  return Math.max(0, a - b);
+}
+
+/**
+ * Computes effective unique visual FPS during a drag window from real presents and screenshot hashes.
+ * - Missing telemetry (no presents or zero screenshots captured) -> null (fails closed).
+ * - Frozen frame or single captured screenshot (< 2 distinct hashes) -> 0 (fails FPS floors).
+ * - Multiple distinct hashes -> presentFps scaled by observed distinct-transition fraction (unique - 1) / (samples - 1).
+ */
+export function computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs } = {}) {
+  const fps = finiteNum(presentFps);
+  const secs = finiteNum(activeSecs);
+  const samples = finiteNum(totalSamples);
+  const unique = finiteNum(uniqueHashes);
+  if (fps === null || fps < 0 || secs === null || secs <= 0 || samples === null || samples <= 0 || unique === null || unique < 0) {
+    return null;
+  }
+  if (unique < 2 || samples < 2) return 0;
+  const clamped = Math.min(unique, samples);
+  const distinctFraction = (clamped - 1) / (samples - 1);
+  return round2(fps * distinctFraction);
+}
+
+/** Extracts build-stats P1 metrics without fabricating default percentages or zero byte sizes on missing data. */
+export function extractBuildStatsMetrics(bs, manifestSizes = null) {
+  const wasmBrBytes = finiteNum(bs?.wasmBrBytes) ?? finiteNum(manifestSizes?.wasmBrBytes);
+  const seedBrBytes = finiteNum(bs?.seedBrBytes) ?? finiteNum(manifestSizes?.seedBrBytes);
+  const dllBrBytes = finiteNum(manifestSizes?.dllBrBytes);
+  const fallbackTotal =
+    wasmBrBytes !== null && seedBrBytes !== null && dllBrBytes !== null ? wasmBrBytes + seedBrBytes + dllBrBytes : null;
+  return {
+    aotFunctions: finiteNum(bs?.aotFunctions),
+    totalFunctions: finiteNum(bs?.totalFunctions),
+    aotCoveragePct: finiteNum(bs?.aotCoveragePct),
+    wasmRawBytes: finiteNum(bs?.wasmRawBytes),
+    wasmBrBytes,
+    seedBrBytes,
+    bootTransferBrBytes: finiteNum(bs?.bootTransferBrBytes) ?? fallbackTotal,
+  };
+}
+
+/** Aggregates cold-boot probe runs strictly: any missing metric across runs emits null (never silent 0). */
+export function extractBootMetrics(samples) {
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return {
+      firstPixelMs: null,
+      engineIdleMs: null,
+      startStalls: null,
+      bootInterpInsns: null,
+      engineMemoryBytes: null,
+    };
+  }
+  const stalls = samples.map((s) => finiteNum(s?.startStalls));
+  const startStalls = stalls.every((v) => v !== null && v >= 0) ? Math.max(...stalls) : null;
+  return {
+    firstPixelMs: strictMedian(samples.map((s) => s?.firstPixelMs)),
+    engineIdleMs: strictMedian(samples.map((s) => s?.engineIdleMs)),
+    startStalls,
+    bootInterpInsns: strictMedian(samples.map((s) => s?.interpInsns)),
+    engineMemoryBytes: strictMedian(samples.map((s) => s?.engineMemoryBytes)),
+  };
+}
+
+/** Extracts P2 drag metrics from before/after telemetry snapshots; missing counters or latency records emit null. */
+export function extractDragMetrics({
+  tel0,
+  tel1,
+  seenSeqs = new Set(),
+  activeSecs,
+  uniqueHashes,
+  totalSamples,
+  dragEval,
+  topDiffShare,
+  leftDiffShare,
+  exposedTopBlank,
+  exposedLeftBlank,
+} = {}) {
+  const secs = finiteNum(activeSecs);
+  const validSecs = secs !== null && secs > 0 ? secs : null;
+  const dPresents = counterDelta(tel0?.presents, tel1?.presents);
+  const presentFps = dPresents !== null && validSecs !== null ? dPresents / validSecs : null;
+  const uniqueVisualFps = computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs: validSecs });
+
+  const dCompose = counterDelta(tel0?.desk?.composeMs, tel1?.desk?.composeMs);
+  const dPut = counterDelta(tel0?.desk?.putMs, tel1?.desk?.putMs);
+  const dDraw = counterDelta(tel0?.desk?.drawMs, tel1?.desk?.drawMs);
+  const dCpuMs = dCompose !== null && dPut !== null && dDraw !== null ? dCompose + dPut + dDraw : null;
+  const frameCpuMs = dCpuMs !== null && dPresents !== null && dPresents > 0 ? dCpuMs / dPresents : null;
+
+  const dUploads = counterDelta(tel0?.desk?.uploads, tel1?.desk?.uploads);
+  const dUploadBytes = counterDelta(tel0?.desk?.uploadBytes, tel1?.desk?.uploadBytes);
+  const dGlCalls = counterDelta(tel0?.desk?.glCalls, tel1?.desk?.glCalls);
+  const uploadsPerPresent = dUploads !== null && dPresents !== null && dPresents > 0 ? dUploads / dPresents : null;
+  const uploadBytesPerPresent = dUploadBytes !== null && dPresents !== null && dPresents > 0 ? Math.round(dUploadBytes / dPresents) : null;
+  const glCallsPerPresent = dGlCalls !== null && dPresents !== null && dPresents > 0 ? dGlCalls / dPresents : null;
+
+  const dragLats =
+    Array.isArray(tel0?.latency) && Array.isArray(tel1?.latency)
+      ? tel1.latency
+          .filter((r) => Array.isArray(r) && !seenSeqs.has(r[0]) && !r[2] && r[3] >= 0 && r[3] >= r[1])
+          .map((r) => r[3] - r[1])
+      : [];
+  const latencyP95Ms = dragLats.length > 0 ? percentile(dragLats, 95) : null;
+
+  const topShare = finiteNum(topDiffShare);
+  const leftShare = finiteNum(leftDiffShare);
+  const topBlank = finiteNum(exposedTopBlank);
+  const leftBlank = finiteNum(exposedLeftBlank);
+  const interpDelta = deltaInterpStats(tel0?.interp, tel1?.interp);
+
+  return {
+    presentFps: round2(presentFps),
+    uniqueVisualFps,
+    frameCpuMs: round2(frameCpuMs),
+    latencyP95Ms: round2(latencyP95Ms),
+    tailMotionMs: finiteNum(dragEval?.lastMotionMs),
+    edgeDiffShare: topShare !== null && leftShare !== null ? Math.max(topShare, leftShare) : null,
+    exposedBlank: topBlank !== null && leftBlank !== null ? Math.max(topBlank, leftBlank) : null,
+    uploadsPerPresent: round2(uploadsPerPresent),
+    uploadBytesPerPresent,
+    glCallsPerPresent: round2(glCallsPerPresent),
+    interpInsns: interpDelta.available ? interpDelta.insns : null,
+    topInterp: interpDelta.top,
+  };
+}
+
+/** Extracts P3 audio metrics from before/after telemetry snapshots; missing counters or idle telemetry emit null. */
+export function extractAudioMetrics({ tel0, tel1, busy } = {}) {
+  const a0 = tel0?.audio && typeof tel0.audio === 'object' ? tel0.audio : null;
+  const a1 = tel1?.audio && typeof tel1.audio === 'object' ? tel1.audio : null;
+  const delta = (k) => counterDelta(a0?.[k], a1?.[k]);
+  const interpDelta = deltaInterpStats(tel0?.interp, tel1?.interp);
+  const busyPct = finiteNum(busy?.pct);
+  const busyHasIdles = busy?.idles === undefined || (typeof busy.idles === 'number' && Number.isFinite(busy.idles) && busy.idles > 0);
+
+  return {
+    p3: {
+      underrunQuanta: delta('underrunQuanta'),
+      gapFrames: delta('gapFrames') ?? delta('engineGapFrames'),
+      engineLateWriteLost: delta('engineLateWriteLost'),
+      nonSilentQuanta: delta('nonSilentQuanta'),
+      asioCpuPctAvg: finiteNum(a1?.asioCpuPctAvg),
+      asioCpuPctP95: finiteNum(a1?.asioCpuPctP95),
+      asioOver100: delta('asioOver100'),
+      uiBusyPct: busyPct !== null && busyHasIdles ? busyPct : null,
+      audioInterpInsns: interpDelta.available ? interpDelta.insns : null,
+    },
+    topInterp: interpDelta.top,
+  };
+}
+
 /**
  * Deterministic ~50ms JS integer+float micro-calibration kernel.
  * Returns runner cpuScale = clamp(calibMs / refMs, minScale, maxScale) so noisy-neighbor
@@ -42,13 +210,15 @@ export function calibrateCpu(cfg = { refMs: 50, minScale: 0.85, maxScale: 1.8 },
   return { calibMs: round2(calibMs), cpuScale: round2(cpuScale), checksum: (acc ^ Math.floor(flt)) >>> 0 };
 }
 
-/** Computes delta between two window.__app.interpStats() snapshots. */
+/** Computes delta between two window.__app.interpStats() snapshots; fails closed (available=false) if either snapshot is missing. */
 export function deltaInterpStats(before, after) {
-  if (!after || typeof after.insns !== 'number') {
+  const bInsns = finiteNum(before?.insns);
+  const aInsns = finiteNum(after?.insns);
+  if (bInsns === null || aInsns === null) {
     return { available: false, calls: null, insns: null, top: [] };
   }
-  const bCalls = typeof before?.calls === 'number' ? before.calls : 0;
-  const bInsns = typeof before?.insns === 'number' ? before.insns : 0;
+  const bCalls = finiteNum(before?.calls);
+  const aCalls = finiteNum(after?.calls);
   const beforeMap = new Map();
   for (const row of before?.top ?? []) {
     if (row && row.va != null) beforeMap.set(String(row.va), row);
@@ -64,8 +234,8 @@ export function deltaInterpStats(before, after) {
   top.sort((a, b) => b.insns - a.insns || b.calls - a.calls);
   return {
     available: true,
-    calls: Math.max(0, (after.calls ?? 0) - bCalls),
-    insns: Math.max(0, after.insns - bInsns),
+    calls: bCalls !== null && aCalls !== null ? Math.max(0, aCalls - bCalls) : null,
+    insns: Math.max(0, aInsns - bInsns),
     top: top.slice(0, 10),
   };
 }
@@ -168,6 +338,63 @@ function hasCeiling(spec) {
 }
 
 /**
+ * Explicit P1/P2/P3 product performance targets (distinct from CI software-runner regression guardrails in baseline.json).
+ * Reported separately in evaluatePerfReport().targetAchievement so a passing CI software-runner regression gate
+ * is never conflated with achieving end-user P1/P2/P3 product targets (CODEBASE_AUDIT T-07).
+ */
+export const PRODUCT_TARGETS = Object.freeze({
+  p1: Object.freeze({ engineIdleMsMax: 10_000 }),
+  p2: Object.freeze({ minInteractiveRate: 120 }),
+  p3: Object.freeze({ underrunQuantaMax: 0, gapFramesMax: 0, engineLateWriteLostMax: 0 }),
+});
+
+/** Evaluates explicit P1/P2/P3 product target achievement independently from CI runner regression budgets. */
+export function evaluateProductTargets(measured = {}) {
+  const p1Idle = finiteNum(measured.p1?.engineIdleMs);
+  const p1Achieved = p1Idle !== null && p1Idle <= PRODUCT_TARGETS.p1.engineIdleMsMax;
+
+  const plVisual = finiteNum(measured.p2?.playlistUniqueVisualFps);
+  const prVisual = finiteNum(measured.p2?.pianoRollUniqueVisualFps);
+  const p2Achieved =
+    plVisual !== null &&
+    prVisual !== null &&
+    plVisual >= PRODUCT_TARGETS.p2.minInteractiveRate &&
+    prVisual >= PRODUCT_TARGETS.p2.minInteractiveRate;
+
+  const ur = finiteNum(measured.p3?.underrunQuanta);
+  const gap = finiteNum(measured.p3?.gapFrames);
+  const late = finiteNum(measured.p3?.engineLateWriteLost);
+  const p3Achieved =
+    ur !== null &&
+    ur <= PRODUCT_TARGETS.p3.underrunQuantaMax &&
+    gap !== null &&
+    gap <= PRODUCT_TARGETS.p3.gapFramesMax &&
+    late !== null &&
+    late <= PRODUCT_TARGETS.p3.engineLateWriteLostMax;
+
+  return {
+    allAchieved: p1Achieved && p2Achieved && p3Achieved,
+    p1: {
+      achieved: p1Achieved,
+      engineIdleMs: round2(p1Idle),
+      targetMaxMs: PRODUCT_TARGETS.p1.engineIdleMsMax,
+    },
+    p2: {
+      achieved: p2Achieved,
+      playlistUniqueVisualFps: round2(plVisual),
+      pianoRollUniqueVisualFps: round2(prVisual),
+      targetMinRate: PRODUCT_TARGETS.p2.minInteractiveRate,
+    },
+    p3: {
+      achieved: p3Achieved,
+      underrunQuanta: round2(ur),
+      gapFrames: round2(gap),
+      engineLateWriteLost: round2(late),
+    },
+  };
+}
+
+/**
  * Evaluates a complete L-105 perf-gate measurement payload against pinned baseline.json.
  * `measured` shape: { p1: {...}, p2: {...}, p3: {...}, hotInterpTop?: [...] }
  */
@@ -195,9 +422,14 @@ export function evaluatePerfReport(measured, baseline, { softwareRenderer = fals
     .filter((x) => x && x.va != null && (x.insns > 0 || x.calls > 0))
     .sort((a, b) => (b.insns ?? 0) - (a.insns ?? 0))
     .slice(0, 10);
+  const regressionPass = failures.length === 0;
+  const targetAchievement = evaluateProductTargets(measured);
 
   return {
-    pass: failures.length === 0,
+    pass: regressionPass,
+    regressionPass,
+    gateScope: softwareRenderer ? 'software-runner-regression' : 'gpu-regression',
+    targetAchievement,
     softwareRenderer,
     cpuScale: round2(cpuScale),
     totalChecks: checks.length,
@@ -215,10 +447,18 @@ export function formatSummaryMarkdown(report, meta = {}) {
     `## Tier-1 Performance Regression Gate (L-105): ${report.pass ? 'PASS' : 'FAIL'}`,
     '',
     `- **Renderer**: ${report.softwareRenderer ? 'software-2d (CI headless)' : 'webgl2-gpu'} | **CPU Scale**: \`${report.cpuScale}x\`${meta.calibMs != null ? ` (\`calibMs=${meta.calibMs}ms\`)` : ''} | **Checks**: **${report.passedChecks}/${report.totalChecks}** passed${meta.project ? ` | **P3 Project**: \`${meta.project}\`` : ''}`,
+  ];
+  if (report.targetAchievement) {
+    const ta = report.targetAchievement;
+    lines.push(
+      `- **Gate Scope**: \`${report.gateScope ?? (report.softwareRenderer ? 'software-runner-regression' : 'gpu-regression')}\` (\`${report.pass ? 'PASS' : 'FAIL'}\`) | **Product Targets**: P1 <=10s=${ta.p1.achieved ? 'MET' : 'NOT_MET'}, P2 >=120=${ta.p2.achieved ? 'MET' : 'NOT_MET'}, P3 0-loss=${ta.p3.achieved ? 'MET' : 'NOT_MET'}`,
+    );
+  }
+  lines.push(
     '',
     '| Group | Metric | Measured | Baseline | Budget | Status |',
     '|---|---|---:|---:|---|---|',
-  ];
+  );
   for (const c of report.checks) {
     const valStr = c.value === null ? 'missing' : `${c.value}${c.unit ? ` ${c.unit}` : ''}`;
     const baseStr = c.baseline === null ? '-' : `${c.baseline}${c.unit ? ` ${c.unit}` : ''}`;
