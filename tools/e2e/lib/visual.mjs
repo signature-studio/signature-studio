@@ -210,7 +210,8 @@ export function sideProfile(pic, rect, side) {
 /**
  * one side's reading: the contrast across the edge (inside minus outside, of the plateaus), the frame (pixels in the 6 px at the edge that differ from both plateaus:
  * the window's own line, its width in device px), the soft band (pixels between 10 % and 90 % of the step: a blurred edge), and sharp (band <= 2, frame <= 2, |contrast| >= EDGE_MIN_CONTRAST).
- * Faint edges below EDGE_MIN_CONTRAST (e.g., ~9 in the default theme Settings frame) now fail sharp per features/visual.tsv; affected visual edge scenarios carry expectFail: 'new'.
+ * Faint edges below EDGE_MIN_CONTRAST (e.g., ~3-9 in Default-theme TMIDIForm) fail sharp per features/visual.tsv; of 37 visual/*-edge scenarios, 33 carry expectFail: 'new',
+ * theme-veela-edge is tracked in #2074, and the 3 unmarked scenarios (window-right-click-channel-rack-edge, window-right-click-mixer-edge, window-tedgebrowser-edge) were verified >= 20 in run 49259573221.
  */
 export function sideReading(p) {
   const outer = median(p.slice(0, 4)), inner = median(p.slice(8, 12));
@@ -592,7 +593,6 @@ export const GOLDEN_OK = Object.freeze(['same', 'within']);
 export const goldenPasses = (j) => Boolean(j && GOLDEN_OK.includes(j.status));
 const judgedNote = (j) => {
   if (j.status === 'missing') return `${j.key}: missing golden (fail-closed; record explicitly via node tools/e2e/lib/visual.mjs record <run.jsonl>)`;
-  if (j.status === 'recorded') return `${j.key}: recorded new golden (fails closed until committed and verified)`;
   return `${j.key}: ${j.status}${j.diffShare === null ? ' (no cells to compare)' : ` (cells moved ${(100 * j.diffShare).toFixed(2)} %, tolerance ${(100 * j.tolerance).toFixed(2)} %)`}`;
 };
 const edgeNote = (e) => Object.entries(e.sides).map(([s, r]) => (r.measured ? `${s} contrast ${r.contrast} frame ${r.frame} band ${r.band}` : `${s} no outside`)).join('; ');

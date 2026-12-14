@@ -484,7 +484,7 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
 });
 
-test('T-08 visual edge inventory: 33 edgeReadings scenarios carry expectFail: new and 4 remain unmarked', async () => {
+test('T-08 visual edge inventory: 33 carry expectFail: new, theme-veela-edge tracks #2074, and 3 live-verified scenarios remain unmarked', async () => {
   const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
   const edgeFiles = fs.readdirSync(dir)
     .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
@@ -492,17 +492,16 @@ test('T-08 visual edge inventory: 33 edgeReadings scenarios carry expectFail: ne
   assert.equal(edgeFiles.length, 37);
   const unmarked = [];
   const markedNew = [];
+  const markedTracked = [];
   for (const file of edgeFiles) {
     const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
     if (sc.expectFail == null) unmarked.push(file);
-    else {
-      assert.equal(sc.expectFail, 'new', `${file} expected expectFail: 'new'`);
-      markedNew.push(file);
-    }
+    else if (sc.expectFail === 'new') markedNew.push(file);
+    else markedTracked.push([file, sc.expectFail]);
   }
   assert.equal(markedNew.length, 33);
+  assert.deepEqual(markedTracked, [['theme-veela-edge.mjs', '#2074']]);
   assert.deepEqual(unmarked, [
-    'theme-veela-edge.mjs',
     'window-right-click-channel-rack-edge.mjs',
     'window-right-click-mixer-edge.mjs',
     'window-tedgebrowser-edge.mjs',

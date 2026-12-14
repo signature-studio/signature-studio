@@ -115,7 +115,7 @@ export default defineScenario({
 
 - 画素の期待値は `golden/visual/<kind>.tsv`(`キー<TAB>ハッシュ<TAB>許容誤差`)。kind は `window`・`theme`・`language`・`dpr`・`start`。ハッシュは矩形の RGB バイト列の SHA-256(`lib/picture.mjs` の `regionHash`)。
 - 同じ場所の `<kind>.cells.tsv` は、矩形を 16 x 16 の区画に分けた、区画ごとの平均の R・G・B(16 進)。ハッシュが違うときは、区画の判定で差を見る: 平均のどれかのチャンネルが 8(255 中)を超えて動いた区画の割合が、行の許容誤差以内なら `within`、超えたら `differs`(`lib/visual.mjs` の `judgeGolden`)。許容誤差の既定は 0.02(256 区画のうち 5 区画まで)。
-- キーの無い行はファイルへ自動追記せず、不合格(`missing`)にする。明示的な更新で記録された `recorded` も合格にしない(`GOLDEN_OK` は `same` と `within` のみ)。キーには DPR を含める(`@dpr1.25` など)。
+- キーの無い行はファイルへ自動追記せず、不合格(`missing`)にする(`GOLDEN_OK` は `same` と `within` のみで、`missing` や `recorded` は合格にしない)。キーには DPR を含める(`@dpr1.25` など)。
 - 更新: 値を変える理由を報告に書いた時だけ。実行結果の JSONL から `node tools/e2e/lib/visual.mjs record <run.jsonl>...` (既存キーの上書きは `--overwrite` を併用)で `<kind>.tsv` と `<kind>.cells.tsv` を更新し、コミット後に再実行して `same` で通す。変わった時は、報告に区画の割合を書く。
 - 判定の式(`lib/visual.mjs`): 縁は、ウィンドウ矩形の 4 辺それぞれで、外側と内側の対比が 20 以上、縁の線の幅(外側にも内側にも似ない画素)が 2 以下、柔らかい帯(10〜90 %)が 2 以下。黒い領域は全体の 64 x 64 の区画で、全画素が 0 の数が 0。文字は上部バー(TNewMenu)の色の数が 8 以上、輝度の幅が 40 以上。カーソルは `image-set` で、宣言された倍率が DPR に一致(0.01 以内)。
 - DPR のシナリオは、CDP の Emulation で DPR を設定し(物理の大きさを保つ)、測って、最後に戻す。乱数の 2 点は、シード 1496 で引いた固定の値(キーに値が入る)。
@@ -200,7 +200,7 @@ export default defineScenario({
 
 ## 判定の基準(`judge.jq`・`rowPasses`)
 
-- `servedHeadersMatch` が true。`error` が無い。
+- `servedHeadersMatch` と `accessGate` がともに true。`error` が無い。
 - 全てのシナリオ: `skipped` が無い。`dprOk` が falseでない(ページの DPR が行の表示の DPR と同じ。`4k-random` の行は確かめない)。
 - マーク無しのシナリオ: `ok`・`pageErrors` 0・`consoleErrors` 0・`stuckToasts` 0・`failedRequests` 0。
 - マーク付きのシナリオ: `pageErrors`・`consoleErrors`・`failedRequests` が 0。エンジンの停止が無い(`engineStops` 0・`engineStuckRunning` が false)。ただし `expectStop` が在るシナリオは停止を問わない。
