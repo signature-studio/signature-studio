@@ -147,7 +147,12 @@ void ss_thread_wasm_transfer(unsigned from, unsigned to, int from_done)
         js_ready = 1;
     }
     check_region(from, from_done ? 0 : sp_now, "at a switch away from the thread");
-    if (to && !region[to]) ss_stop("scheduler", "a switch to a thread that has no shadow stack region");
+    if (to && !region[to]) {
+        char why[200];
+
+        snprintf(why, sizeof why, "a switch to a thread that has no shadow stack region (from thread %u to thread %u, from_done %d)", from, to, from_done);
+        ss_stop("scheduler", why);
+    }
     if (from_done) ss_wasm_thread_exit(to, to ? top_of(to) : 0);
     ss_wasm_thread_switch(from, to, sp_now, to ? top_of(to) : 0);
     /* The JS scheduler set __stack_pointer to the value saved above before it resumed this thread: a different value means a lost restore (the frames of the code that runs next would be
