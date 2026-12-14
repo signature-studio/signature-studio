@@ -1471,6 +1471,49 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   assert.equal(truncatedApprove.ok, true);
   assert.equal(truncatedApprove.verdict, 'REQUEST_CHANGES');
 
+  // (d2) H-01: missing or non-array findings and non-string required fields fail closed (never coerce to [] and APPROVE)
+  for (const [label, payload] of [
+    ['missing findings', { verdict: 'APPROVE', summary: 'Clean scoped change.' }],
+    ['findings: undefined', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: undefined }],
+    ['findings: null', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: null }],
+    ['findings: "none"', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: 'none' }],
+    ['findings: {}', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: {} }],
+    ['findings: 0', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: 0 }],
+    ['findings: false', { verdict: 'APPROVE', summary: 'Clean scoped change.', findings: false }],
+    ['REQUEST_CHANGES with non-array findings', { verdict: 'REQUEST_CHANGES', summary: 'Found bug', findings: 'Null deref' }],
+  ]) {
+    const res = validateReviewVerdict(payload);
+    assert.equal(res.ok, false, `${label}: must fail closed`);
+    assert.equal(res.error, 'findings must be an array', `${label}: expected findings schema error`);
+  }
+  for (const [label, payload, expectedErr] of [
+    ['non-string verdict array', { verdict: ['APPROVE'], summary: 'Clean.', findings: [] }, /invalid verdict/],
+    ['non-string summary object', { verdict: 'APPROVE', summary: {}, findings: [] }, /summary must be a non-empty string/],
+    ['non-string summary number', { verdict: 'APPROVE', summary: 123, findings: [] }, /summary must be a non-empty string/],
+    ['blank summary string', { verdict: 'APPROVE', summary: '   ', findings: [] }, /summary must be a non-empty string/],
+  ]) {
+    const res = validateReviewVerdict(payload);
+    assert.equal(res.ok, false, `${label}: must fail closed`);
+    assert.match(res.error, expectedErr, `${label}: expected schema error`);
+  }
+  const blankStrFinding = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Clean.', findings: ['   '] });
+  assert.equal(blankStrFinding.ok, true);
+  assert.equal(blankStrFinding.verdict, 'REQUEST_CHANGES');
+  assert.equal(blankStrFinding.blockingCount, 1);
+  const arraySevFinding = validateReviewVerdict({
+    verdict: 'APPROVE',
+    summary: 'Clean.',
+    findings: [{ severity: ['nit'], file: 'app/src/a.ts', message: 'Not really a nit' }],
+  });
+  assert.equal(arraySevFinding.ok, true);
+  assert.equal(arraySevFinding.verdict, 'REQUEST_CHANGES');
+  assert.equal(arraySevFinding.findings[0].severity, 'blocking');
+  const validEmptyApprove = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Clean scoped change.', findings: [] });
+  assert.equal(validEmptyApprove.ok, true);
+  assert.equal(validEmptyApprove.verdict, 'APPROVE');
+  assert.deepEqual(validEmptyApprove.findings, []);
+  assert.equal(validEmptyApprove.blockingCount, 0);
+
   // (e) read-only OpenCode config denies bash, webfetch, websearch, edit, question, external_directory & validates model refs (incl. 2-slash OpenRouter IDs)
   const roCfg = buildReadOnlyOpenCodeConfig('reviewer', 'test/model');
   const roOpenRouterCfg = buildReadOnlyOpenCodeConfig('reviewer', 'console-openrouter/openai/gpt-6.2-sol');
@@ -1614,6 +1657,29 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   );
   assert.equal(mergedTruncated.ok, true);
   assert.equal(mergedTruncated.verdict, 'REQUEST_CHANGES');
+
+  // H-01 sibling guard: mergeChunkVerdicts also rejects missing/non-array findings or non-string summary per chunk
+  for (const badChunk of [
+    { ok: true, verdict: 'APPROVE', summary: 'ok' },
+    { ok: true, verdict: 'APPROVE', summary: 'ok', findings: null },
+    { ok: true, verdict: 'APPROVE', summary: 'ok', findings: 'none' },
+    { ok: true, verdict: 'APPROVE', summary: 'ok', findings: {} },
+    { ok: true, verdict: 'APPROVE', summary: '', findings: [] },
+    { ok: true, verdict: 'APPROVE', summary: {}, findings: [] },
+  ]) {
+    const res = mergeChunkVerdicts(
+      [{ ok: true, verdict: 'APPROVE', summary: 'Chunk 1 ok', findings: [] }, badChunk],
+      { expectedCount: 2 },
+    );
+    assert.equal(res.ok, false, `mergeChunkVerdicts must reject malformed chunk: ${JSON.stringify(badChunk)}`);
+  }
+  const mergedMalformedFinding = mergeChunkVerdicts(
+    [{ ok: true, verdict: 'APPROVE', summary: 'Chunk 1 ok', findings: ['unexpected-string'] }],
+    { expectedCount: 1 },
+  );
+  assert.equal(mergedMalformedFinding.ok, true);
+  assert.equal(mergedMalformedFinding.verdict, 'REQUEST_CHANGES');
+  assert.equal(mergedMalformedFinding.blockingCount, 1);
 });
 
 test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays and parse emits fail-closed diagnostics', () => {
@@ -1737,6 +1803,25 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
       assert.equal(ambigCli.status, 1, `${label}: llm-review.mjs parse must exit 1`);
       assert.equal(ambigCli.stdout, '', `${label}: llm-review.mjs parse must emit no stdout`);
       assert.match(ambigCli.stderr, /llm-review: fail-closed \(review output must be a JSON object\)/);
+    }
+
+    // 9. H-01 CLI `llm-review.mjs parse` fails closed on missing or non-array findings (never coerces to APPROVE)
+    for (const [idx, rawPayload] of [
+      '{"verdict":"APPROVE","summary":"Looks good"}',
+      '{"verdict":"APPROVE","summary":"Looks good","findings":null}',
+      '{"verdict":"APPROVE","summary":"Looks good","findings":"none"}',
+      '{"verdict":"APPROVE","summary":"Looks good","findings":{}}',
+    ].entries()) {
+      const badFindingsPath = path.join(tmpDir, `bad-findings-${idx}.txt`);
+      fs.writeFileSync(badFindingsPath, `\`\`\`json\n${rawPayload}\n\`\`\`\n`, 'utf8');
+      const badFindingsCli = spawnSync(
+        process.execPath,
+        [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', badFindingsPath, 'abcdef123456', 'console-test/primary-model'],
+        { cwd: repo, encoding: 'utf8' },
+      );
+      assert.equal(badFindingsCli.status, 1, `bad-findings-${idx}: llm-review.mjs parse must exit 1`);
+      assert.equal(badFindingsCli.stdout, '', `bad-findings-${idx}: llm-review.mjs parse must emit no stdout`);
+      assert.match(badFindingsCli.stderr, /llm-review: fail-closed \(findings must be an array\)/);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
