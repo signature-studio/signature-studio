@@ -290,13 +290,15 @@ export class EngineClient {
   }
   /** a raw input event for the engine (decision 0141); `tPage` is the instant the DOM event was handled */
   sendInput(seq: number, tPage: number, ev: RawInput): void {
-    // decision 0223: with display method D the event goes into the shared ring; the Worker waits on the ring while it is idle, and is woken once per frame (wakeOnFrame)
+    // decision 0223: with display method D the event goes into the shared ring; the Worker waits on the ring while it is idle, and is woken once per frame (wakeOnFrame).
+    // An event the ring refuses goes by message, and so does each event after it until the Worker has handled that message (RingWriter.push): the order of the page's input is kept (#2040)
     if (this.ring) {
       if (this.ring.push(seq, tPage, ev)) {
         if (ev.k !== 'mouse' || ev.kind !== IN.MOVE) this.ringStats.wakes += this.ring.notify();
         else this.wakeOnFrame();
         return;
       }
+      this.ring.noteMessage();
       this.ringStats.viaMessage++;
     }
     this.worker?.postMessage({ cmd: 'input', seq, tPage, ev } satisfies ToWorker);

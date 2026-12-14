@@ -8,7 +8,7 @@ import { parseOpenUrl } from './open-url.ts';
 import { parseDwmLatch } from './hz.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
-import { IdleDriver, newDriverStats } from './idle-driver.ts';
+import { IdleDriver, newDriverStats, type Injected } from './idle-driver.ts';
 import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
 import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
@@ -30,8 +30,19 @@ import { osStateKey, osStateOf } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
-import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
-import { IN, SC, isPointerMove, sameMoveTarget, type DetachedRaw, type MouseRaw } from '../input/events.ts';
+import { RingReader } from '../input/ring.ts';
+import { IN, SC, isPointerMove, type RawInput } from '../input/events.ts';
+import {
+  giveToDriver,
+  injectionsOf,
+  InlineAnswers,
+  MergedMoves,
+  MoveMerger,
+  mayTakeAtPoll,
+  submitAfterRing,
+  takeAtPoll,
+  type Taken,
+} from './input-order.ts';
 import { openRegState, type RegState } from './regstore.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
 import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
@@ -374,18 +385,14 @@ function ensureDriver(): IdleDriver | null {
     },
     {
       processed: (list, tIdle) => {
-        inlineSettledCount = 0;
-        inlineSince = 0;
+        inlineAnswers.reset();
         flushLogs();
-        const expanded: { seq: number; tPage: number; tInject: number; tIdle: number }[] = [];
-        for (const x of list) {
-          const extra = mergedMoveSeqs.get(x.seq);
-          if (extra) {
-            mergedMoveSeqs.delete(x.seq);
-            for (const m of extra) expanded.push({ seq: m.seq, tPage: m.tPage, tInject: x.tInject, tIdle });
-          }
-          expanded.push({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle });
-        }
+        const expanded = mergedMoves.expand(list, (s, x) => ({
+          seq: s.seq,
+          tPage: s.tPage,
+          tInject: x.tInject,
+          tIdle,
+        }));
         post({ t: 'input-done', items: expanded });
         // decision 0223: what the engine drew in answer to the input is shown now only when the render Worker wants a frame (at most once per display rAF vsync); otherwise attach seqs to the next rAF present to avoid mid-vsync duplicate draws
         if (deskReady) {
@@ -400,11 +407,7 @@ function ensureDriver(): IdleDriver | null {
         }
       },
       dropped: (seq, reason) => {
-        const extra = mergedMoveSeqs.get(seq);
-        if (extra) {
-          mergedMoveSeqs.delete(seq);
-          for (const m of extra) post({ t: 'input-dropped', seq: m.seq, reason });
-        }
+        for (const m of mergedMoves.take(seq)) post({ t: 'input-dropped', seq: m.seq, reason });
         post({ t: 'input-dropped', seq, reason });
       },
       resumed: (_code, abs, why) => {
@@ -434,6 +437,8 @@ function ensureDriver(): IdleDriver | null {
 }
 
 function onInput(seq: number, tPage: number, ev: import('../input/events.ts').RawInput): void {
+  // counted first: the page takes the ring again once this is handled (RingWriter.push). A record it writes meanwhile is newer and stays behind in the ring (giveToDriver stops at it)
+  ring?.messageHandled();
   ensureDriver();
   if (!driver) {
     post({
@@ -443,7 +448,13 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
     });
     return;
   }
-  driver.submit(ev, seq, tPage);
+  submitInOrder(driver, ev, seq, tPage, seq);
+}
+// an input the Worker queues itself (a message: the ring refused the event when the page sent it; the exit request): the ring's records the page wrote before it are given to the driver first, those
+// below `below`. The page writes no record after a message until the Worker has handled it (RingWriter.push), so the ring holds none newer than it: no scheduler point or idle takes one ahead of it (#2040)
+function submitInOrder(d: IdleDriver, ev: RawInput, seq: number, tPage: number, below: number): void {
+  if (ring) submitAfterRing(ring, moves, mergedMoves, d, ev, seq, tPage, below);
+  else d.submit(ev, seq, tPage);
 }
 
 // ---- decision 0280 (PROVISIONAL): the engine's scheduler reads the input ring itself (lift/harness/sigengine_idle.c ss_input_ring_poll; the import is called at every scheduler point, about 2,000 times a second while the engine runs) ----
@@ -470,19 +481,13 @@ function sceneReadyToPresent(api: DeskApi | null): boolean {
   midPaintSince = 0;
   return true;
 }
-type StagedSeq = { seq: number; tPage: number };
-type SchedulableInput =
-  | import('../input/events.ts').MouseRaw
-  | import('../input/events.ts').KeyRaw
-  | import('../input/events.ts').DisplayRaw
-  | import('../input/events.ts').DetachedRaw;
-let pendingMove: { ev: MouseRaw | DetachedRaw; seqs: StagedSeq[] } | null = null;
+// the order of the page's records (input-order.ts): the moves of one target wait in `moves`, the numbers merged into a move the driver has are in `mergedMoves`
+const moves = new MoveMerger();
+const mergedMoves = new MergedMoves();
 let lastMoveInjectAt = 0;
-let moveFlushTimer: DeadlineWait | null = null;
-const mergedMoveSeqs = new Map<number, StagedSeq[]>();
-const inlineStaged: { ev: SchedulableInput; seqs: StagedSeq[] }[] = [];
+const inlineStaged: Taken[] = [];
 let inlineTryAt = 0;
-let inlineSince = 0;
+const inlineAnswers = new InlineAnswers();
 let lastWantAt = 0;
 let deferredSince = 0;
 const deferredAnswerSeqs: number[] = [];
@@ -504,8 +509,7 @@ function takeDeferredAnswers(now: number): number[] | undefined {
 // decision 0280, L1c (PROVISIONAL): which present may answer an inline input. The runtime writes ss_input_settled() into the word after the records (sigengine_idle.c): 1 = the guest has taken every event the page sent out of its queue, has retrieved every message made of
 // them, and the thread that did waits in its message loop again. An input is answered only by a present that was started after a scheduler point that reported 1 (the picture then holds what the guest drew for it); a present before that, which shows
 // only another change (the playhead), does not answer. No class name, no window kind.
-let inlineSettledCount = 0,
-  memI32Buf: ArrayBuffer | null = null,
+let memI32Buf: ArrayBuffer | null = null,
   memI32View: Int32Array | null = null;
 function ensureMemI32(mem: WebAssembly.Memory): Int32Array {
   if (memI32Buf !== mem.buffer) {
@@ -532,12 +536,6 @@ function serviceRenderWant(): void {
     log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
   }
 }
-function clearMoveTimer(): void {
-  if (moveFlushTimer !== null) {
-    cancelDeadlineWait(moveFlushTimer);
-    moveFlushTimer = null;
-  }
-}
 function inputPoll(ptr: number, max: number): number {
   noteSwitch(true);
   sendDeskReady();
@@ -547,18 +545,19 @@ function inputPoll(ptr: number, max: number): number {
     mem = fruity?.memory;
   if (!ring || !d || !d.ready || !mem) return 0;
   const settled = readSettled(ptr, max) === 1;
-  if (d.awaitingCount > inlineSettledCount && inlineSince !== 0 && settled) {
-    inlineSettledCount = d.awaitingCount;
-  }
-  if (ring.pending === 0 && pendingMove === null) {
+  inlineAnswers.noteSettled(d, settled);
+  // an input the driver has queued (onInput's overflow, the exit request) is older than the ring's records: the engine gets it first, at its idle, so the ring waits for it
+  if (!mayTakeAtPoll(d.queued, ring.pending, moves)) {
     if (d.awaitingCount > 0) answerInline();
     return 0;
   }
   const i32 = ensureMemI32(mem),
     base = ptr >>> 2;
   inlineStaged.length = 0;
-  const stage = (ev: SchedulableInput, seqs: StagedSeq[]): void => {
-    const o = base + inlineStaged.length * RING_REC;
+  const stage = (t: Taken): void => {
+    const o = base + inlineStaged.length * RING_REC,
+      ev = t.ev;
+    d.noteMerged(t.seqs.length - 1);
     i32[o + 6] = 0;
     if (ev.k === 'detached') {
       i32[o] = 4;
@@ -579,62 +578,31 @@ function inputPoll(ptr: number, max: number): number {
       i32[o + 2] = ev.vk;
       i32[o + 3] = ev.scan;
       i32[o + 4] = ev.ext;
-    } else {
+    } else if (ev.k === 'display') {
       i32[o] = 3;
       i32[o + 1] = ev.kind;
       i32[o + 2] = ev.width;
       i32[o + 3] = ev.height;
       i32[o + 4] = 0;
+    } else {
+      // a kind the runtime does not take (takeAtPoll takes no syscmd): type 0 is refused by the runtime (sigengine_idle.c), so the input is reported dropped, not written as a stale word
+      i32[o] = 0;
     }
-    i32[o + 5] = seqs[seqs.length - 1]!.seq;
+    i32[o + 5] = t.seqs[t.seqs.length - 1]!.seq;
     i32[o + 7] = 0;
-    inlineStaged.push({ ev, seqs });
+    if (isPointerMove(ev)) lastMoveInjectAt = performance.now();
+    inlineStaged.push(t);
   };
-  let drained = false;
-  ring.drainN(Infinity, (r) => {
-    const e = r.ev;
-    if (!takenAtSchedulerPoint(e)) return false; // syscmd and any later kind stay in the ring (with what follows them) for the IdleDriver at the next idle
-    drained = true;
-    if (isPointerMove(e)) {
-      if (pendingMove !== null && !sameMoveTarget(pendingMove.ev, e)) {
-        if (inlineStaged.length + 1 > max) return false;
-        clearMoveTimer();
-        stage(pendingMove.ev, pendingMove.seqs);
-        pendingMove = null;
-        lastMoveInjectAt = performance.now();
-      }
-      if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else {
-        pendingMove.ev = e;
-        pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage });
-        d.noteMerged(1);
-      }
-      return true;
-    }
-    const needSlots = pendingMove !== null ? 2 : 1;
-    if (inlineStaged.length + needSlots > max) return false;
-    if (pendingMove !== null) {
-      clearMoveTimer();
-      stage(pendingMove.ev, pendingMove.seqs);
-      pendingMove = null;
-      lastMoveInjectAt = performance.now();
-    }
-    stage(e, [{ seq: r.seq, tPage: r.tPage }]);
-    return true;
-  });
-  if (pendingMove !== null && inlineStaged.length < max) {
+  // syscmd and any later kind stay in the ring (with what follows them) for the idle: takeAtPoll stops there
+  const taken = takeAtPoll(ring, moves, max, () => inlineStaged.length, stage);
+  if (moves.waiting && inlineStaged.length < max) {
     const now = performance.now();
     const api = compositor();
     const paintingUnc = deskScene && api?.sceneDirty ? api.sceneDirty() === 2 : false;
     const elapsed = now - lastMoveInjectAt;
-    if ((!paintingUnc && (settled || elapsed >= movePaceMs())) || elapsed >= MID_PAINT_DEFER_MS) {
-      clearMoveTimer();
-      stage(pendingMove.ev, pendingMove.seqs);
-      pendingMove = null;
-      lastMoveInjectAt = now;
-    }
+    if ((!paintingUnc && (settled || elapsed >= movePaceMs())) || elapsed >= MID_PAINT_DEFER_MS) moves.flush(stage);
   }
-  if (drained) deskCounters.ringReads++;
+  if (taken) deskCounters.ringReads++;
   if (inlineStaged.length === 0 && d.awaitingCount > 0) answerInline(); // a record that stays in the ring (a syscmd waiting for the idle) must not stop the answers of the inputs taken before it
   return inlineStaged.length;
 }
@@ -648,42 +616,37 @@ function inputDone(ptr: number, n: number): void {
   const i32 = ensureMemI32(mem),
     base = ptr >>> 2,
     at = nowAbs();
-  const done: { seq: number; tPage: number; tInject: number; ev: import('../input/events.ts').RawInput }[] = [];
+  const done: Injected[] = [];
   for (let i = 0; i < n; i++) {
     const st = inlineStaged[i];
     if (!st) continue;
-    const accepted = i32[base + i * RING_REC + 6] === 1;
-    for (const s of st.seqs) {
-      if (accepted) done.push({ seq: s.seq, tPage: s.tPage, tInject: at, ev: st.ev });
-      else post({ t: 'input-dropped', seq: s.seq, reason: 'the engine refused the event (its input queue is full)' });
-    }
+    if (i32[base + i * RING_REC + 6] === 1) done.push(...injectionsOf(st, at));
+    else
+      for (const s of st.seqs)
+        post({ t: 'input-dropped', seq: s.seq, reason: 'the engine refused the event (its input queue is full)' });
   }
   inlineStaged.length = 0;
-  if (done.length > 0) {
-    if (d.awaitingCount === 0) inlineSince = performance.now();
-    d.injectedInline(done);
-  }
+  if (done.length > 0) inlineAnswers.inject(d, done, performance.now());
 }
 // the answer to the inputs the runtime took inline: the first compose that changed a pixel after the injection, by whichever path made it (this function, the render Worker's question: deskTick calls completeInline when it changes
 // something and inputs await); this function tries a compose every INLINE_TRY_MS, and after INLINE_GIVEUP_MS without a change the inputs are finished without an answer (an input that changes no pixel)
 /** the inputs the runtime took inline are done; `shown`: the present that answers them showed a change (their sequence numbers are returned, for the render Worker's latency report) */
 function completeInline(shown: boolean, count?: number): number[] | undefined {
   const d = driver;
-  if (!d || d.awaitingCount === 0 || inlineSince === 0) return undefined;
-  const list = count !== undefined ? d.takeAwaiting(count) : d.takeAwaiting();
+  if (!d) return undefined;
+  const list = inlineAnswers.take(d, performance.now(), count);
   if (list.length === 0) return undefined;
   const at = nowAbs();
-  inlineSettledCount = Math.max(0, inlineSettledCount - list.length);
-  inlineSince = d.awaitingCount > 0 ? performance.now() : 0;
-  post({ t: 'input-done', items: list.map((x) => ({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle: at })) });
-  return shown ? list.map((x) => x.seq) : undefined;
+  const items = list.map((x) => ({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle: at }));
+  post({ t: 'input-done', items });
+  return shown ? items.map((x) => x.seq) : undefined;
 }
 function answerInline(): void {
   const d = driver;
-  if (!d || d.awaitingCount === 0 || !deskReady || inlineSince === 0) return;
+  if (!d || d.awaitingCount === 0 || !deskReady || inlineAnswers.since === 0) return;
   const t = performance.now();
-  if (inlineSettledCount === 0) {
-    if (t - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
+  if (inlineAnswers.settledCount === 0) {
+    if (t - inlineAnswers.since >= INLINE_GIVEUP_MS) completeInline(false);
     return;
   }
   if (!gate?.busy && sceneReadyToPresent(compositor())) {
@@ -703,7 +666,7 @@ function answerInline(): void {
       }
     }
   }
-  if (d.awaitingCount > 0 && performance.now() - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
+  if (d.awaitingCount > 0 && performance.now() - inlineAnswers.since >= INLINE_GIVEUP_MS) completeInline(false);
 }
 
 // what the page is told about an idle (ReportThrottle: the first, then one per 40 ms; decision 0170)
@@ -746,22 +709,22 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   serviceRenderWant();
   if (saveArmed) pollSavedFiles();
   ensureDriver();
-  drainRing(); // the page's input waits in the ring: it is queued now and given to the engine by onIdle below
+  drainRing(); // the page's input waits in the ring: it is queued now, in order, and given to the engine by onIdle below
   if (driver) driver.onIdle(n, nowTicks, nextTicks);
   else reportIdle(n, nowTicks, nextTicks, null, nowAbs());
-  drainRing(); // an input that was written after the first look but before this idle was announced
   armInputWait();
 }
 
-// the page writes a record and wakes this Worker with Atomics.notify on the ring (RingWriter.notify), not with a message: one wait on the ring is pending at a time, and it is armed again
-// when it returns, so a record written while the engine runs is taken at the next idle, as before
+// the page writes a record and wakes this Worker with Atomics.notify on the ring (RingWriter.notify), not with a message. The wait is for the engine's idle only: while the engine runs, its scheduler
+// points take the records (inputPoll), in order; a wait armed then would return at once for the records it sees. Armed again when the engine idles, so a record written while it runs is taken at the next idle.
 let inputWaiting = false;
 function armInputWait(): void {
-  if (inputWaiting || !ring || !driver) return; // without a driver nothing takes the records: a wait for them would return at once, again and again
+  if (inputWaiting || !ring || !driver?.isIdle) return;
   inputWaiting = true;
   void ring.waitForWrite().then(() => {
     inputWaiting = false;
     deskCounters.wakes++;
+    if (!driver?.isIdle) return;
     drainRing();
     armInputWait();
   });
@@ -868,7 +831,8 @@ function onExitRequest(): void {
     return;
   }
   exitSent = true;
-  d.submit({ k: 'syscmd', kind: IN.SYSCMD, lid, cmd: SC.CLOSE }, EXIT_SEQ, nowAbs());
+  // the exit request is the page's last event: every record in the ring was written before it
+  submitInOrder(d, { k: 'syscmd', kind: IN.SYSCMD, lid, cmd: SC.CLOSE }, EXIT_SEQ, nowAbs(), Infinity);
   mark('exit_request', { lid });
 }
 
@@ -876,8 +840,6 @@ async function startFruity(f: SigEngine): Promise<void> {
   mark('engine_start');
   const result = await f.run();
   runEnded = true;
-  clearMoveTimer();
-  pendingMove = null;
   await closeRegState();
   stopAudioReport();
   flushLogs();
@@ -920,49 +882,14 @@ async function startFruity(f: SigEngine): Promise<void> {
 }
 
 // ---- decision 0223: the desktop (the picture is drawn by the render Worker, render-worker.ts; C-2) ----
-// The input: the page writes raw events into the ring (input/ring.ts); they are read here at every idle of the engine and when the page wakes the Worker. Nothing else changed in how the engine is given input.
-function flushPendingMoveToDriver(): void {
-  if (!pendingMove || !driver) return;
-  clearMoveTimer();
-  const pm = pendingMove;
-  pendingMove = null;
-  lastMoveInjectAt = performance.now();
-  const last = pm.seqs[pm.seqs.length - 1]!;
-  if (pm.seqs.length > 1) mergedMoveSeqs.set(last.seq, pm.seqs.slice(0, -1));
-  driver.submit(pm.ev, last.seq, last.tPage);
-}
+// The input: the page writes raw events into the ring (input/ring.ts). While the engine runs, its scheduler points take them (inputPoll); at its idle the rest is taken here, in order, and given to the
+// engine as one batch (the IdleDriver). The ring is the only queue, so no input of the page can overtake another one.
 function drainRing(): void {
   if (!ring) return;
   ensureDriver();
-  if (!driver) return;
-  const n = ring.drain((r) => {
-    const e = r.ev;
-    if (isPointerMove(e)) {
-      if (pendingMove !== null && !sameMoveTarget(pendingMove.ev, e)) flushPendingMoveToDriver();
-      if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else {
-        pendingMove.ev = e;
-        pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage });
-        driver?.noteMerged(1);
-      }
-      return;
-    }
-    flushPendingMoveToDriver();
-    driver?.submit(e, r.seq, r.tPage);
-  });
-  if (pendingMove !== null) {
-    const elapsed = performance.now() - lastMoveInjectAt;
-    const pace = movePaceMs();
-    if (driver.isIdle || !driver.ready || elapsed >= pace) flushPendingMoveToDriver();
-    else if (moveFlushTimer === null)
-      moveFlushTimer = deadlineWait(
-        () => {
-          moveFlushTimer = null;
-          flushPendingMoveToDriver();
-        },
-        Math.max(0.5, pace - elapsed),
-      );
-  }
+  const d = driver;
+  if (!d) return;
+  const n = giveToDriver(ring, moves, mergedMoves, d);
   if (n) deskCounters.ringReads++;
 }
 
@@ -1068,7 +995,7 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     if (reply) renderNoChange();
     return false;
   }
-  const settledN = inlineSettledCount; // decision 0280, L1c: read before the compose: the picture of this compose is composed after it
+  const settledN = inlineAnswers.settledCount; // decision 0280, L1c: read before the compose: the picture of this compose is composed after it
   const t0 = performance.now();
   const ptr = deskScene && api.scene ? api.scene() : api.compose();
   pendingComposeMs += performance.now() - t0;

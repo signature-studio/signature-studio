@@ -94,6 +94,9 @@ const SEEN_KEEP = 512;
 export class LatencyTracker {
   readonly records: LatencyRecord[] = [];
   private readonly bySeq = new Map<number, LatencyRecord>();
+  /** seqs whose records left `records` (the window of `keep`) before they were processed or dropped: they stay in bySeq, so the done() / dropped() that comes later still settles the count (pending).
+   * Such a record is no longer in `records`, so frame() does not look at it for the window; done() credits it from the frames seen and it waits for its outcome in `waiting`, as any other input does. An input that never settles keeps its one entry for the session */
+  private readonly evictedInFlight = new Set<number>();
   private sentCount = 0;
   private doneCount = 0;
   private droppedCount = 0;
@@ -167,17 +170,17 @@ export class LatencyTracker {
     this.sentCount++;
     if (this.records.length > this.keep) {
       const old = this.records.shift();
-      if (old) {
+      if (old && (old.tIdle !== null || old.dropped !== null)) {
         this.bySeq.delete(old.seq);
         this.decide(old, 'none');
-      }
+      } else if (old) this.evictedInFlight.add(old.seq);
     }
   }
 
   done(items: readonly { seq: number; tPage: number; tInject: number; tIdle: number }[]): void {
     for (const it of items) {
       const r = this.bySeq.get(it.seq);
-      if (!r || r.tIdle !== null) continue;
+      if (!r || r.tIdle !== null || r.dropped !== null) continue;
       r.tInject = it.tInject;
       r.tIdle = it.tIdle;
       this.creditSeen(r);
@@ -188,6 +191,7 @@ export class LatencyTracker {
         this.waiting.push(r);
         for (const f of this.seen) if (this.lateFrame(r, f) !== null) break;
       }
+      this.settledEvicted(it.seq);
     }
   }
 
@@ -196,6 +200,12 @@ export class LatencyTracker {
     if (!r || r.dropped !== null || r.tIdle !== null) return;
     r.dropped = reason;
     this.droppedCount++;
+    this.settledEvicted(seq);
+  }
+
+  /** an input whose record had left the window is settled: its seq is no longer needed */
+  private settledEvicted(seq: number): void {
+    if (this.evictedInFlight.delete(seq)) this.bySeq.delete(seq);
   }
 
   /**

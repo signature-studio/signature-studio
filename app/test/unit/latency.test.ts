@@ -630,3 +630,50 @@ describe('LatencyTracker.answer (decision 0223: display method D makes the pictu
     expect(t.records[1]!.frames[0]).toBe(1060);
   });
 });
+
+describe('LatencyTracker: inputs in flight when their record leaves the window of `keep`', () => {
+  it('the count settles when the engine answers them later: pending goes back to 0 and no answer is lost', () => {
+    const t = new LatencyTracker(2, { raf: null, now: () => 1000 });
+    for (let i = 1; i <= 4; i++) t.sent(i, 1000 + i, mv); // records 1 and 2 left the window, unprocessed
+    expect(t.records.map((r) => r.seq)).toEqual([3, 4]);
+    expect(t.pending).toBe(4);
+    t.done([
+      { seq: 1, tPage: 1001, tInject: 1002, tIdle: 1003 },
+      { seq: 2, tPage: 1002, tInject: 1004, tIdle: 1005 },
+    ]);
+    t.dropped(3, 'refused');
+    t.done([{ seq: 4, tPage: 1004, tInject: 1006, tIdle: 1007 }]);
+    expect(t.pending).toBe(0);
+    expect(t.totals()).toMatchObject({ sent: 4, processed: 3, dropped: 1, pending: 0 });
+    const o = t.outcomes;
+    expect(o.answered + o.late + o.noAnswer + o.awaiting).toBe(t.processedTotal);
+  });
+
+  it('an input in flight that was dropped after it left the window settles once: a second done or dropped for it is not counted again (pending never goes negative)', () => {
+    const t = new LatencyTracker(1, { raf: null });
+    t.sent(1, 1000, mv);
+    t.sent(2, 1001, mv);
+    t.sent(3, 1002, mv);
+    t.dropped(1, 'refused');
+    t.dropped(1, 'again');
+    t.done([{ seq: 1, tPage: 1000, tInject: 1003, tIdle: 1004 }]);
+    expect(t.pending).toBe(2);
+    expect(t.totals()).toMatchObject({ sent: 3, processed: 0, dropped: 1, pending: 2 });
+    t.done([
+      { seq: 2, tPage: 1001, tInject: 1005, tIdle: 1006 },
+      { seq: 3, tPage: 1002, tInject: 1007, tIdle: 1008 },
+    ]);
+    expect(t.pending).toBe(0);
+  });
+
+  it('a settled input that left the window is forgotten: a late duplicate answer for it changes nothing', () => {
+    const t = new LatencyTracker(1, { raf: null });
+    t.sent(1, 1000, mv);
+    t.done([{ seq: 1, tPage: 1000, tInject: 1001, tIdle: 1002 }]);
+    t.sent(2, 1003, mv);
+    expect(t.records.map((r) => r.seq)).toEqual([2]);
+    t.done([{ seq: 1, tPage: 1000, tInject: 1001, tIdle: 1002 }]);
+    expect(t.processedTotal).toBe(1);
+    expect(t.pending).toBe(1);
+  });
+});
