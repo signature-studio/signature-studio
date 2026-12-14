@@ -1,0 +1,3 @@
+# VFX Key Mapper（Effects、本体 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x19190・0x336b0・0x336d0、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+key	guest	role	sha256	size	hook	args	omit
+effects.vfx-key-mapper.vfx_key_mapper_x64.dll	Plugins\Fruity\Effects\VFX Key Mapper\VFX Key Mapper_x64.dll	本体	3de0f352df772c8cb719e8affac78c71dbdf3701918e874d59fe377e10be37c4	4001280	rva:0x19190,0x336b0,0x336d0	--pdata	-
