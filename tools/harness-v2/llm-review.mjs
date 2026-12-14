@@ -377,31 +377,40 @@ export function validateReviewVerdict(raw, { truncated = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'review output must be a JSON object' };
   }
-  const rawVerdict = String(raw.verdict ?? '').trim().toUpperCase();
+  if (typeof raw.verdict !== 'string') {
+    return { ok: false, error: `invalid verdict: ${JSON.stringify(raw.verdict)}` };
+  }
+  const rawVerdict = raw.verdict.trim().toUpperCase();
   if (rawVerdict !== 'APPROVE' && rawVerdict !== 'REQUEST_CHANGES') {
     return { ok: false, error: `invalid verdict: ${JSON.stringify(raw.verdict)}` };
   }
-  const summary = String(raw.summary ?? '').trim();
-  if (!summary) {
+  if (typeof raw.summary !== 'string' || !raw.summary.trim()) {
     return { ok: false, error: 'summary must be a non-empty string' };
   }
-  const rawFindings = Array.isArray(raw.findings) ? raw.findings : [];
+  const summary = raw.summary.trim();
+  if (!Array.isArray(raw.findings)) {
+    return { ok: false, error: 'findings must be an array' };
+  }
   const blocking = [];
   const nits = [];
-  for (const item of rawFindings) {
+  for (const item of raw.findings) {
     if (typeof item === 'string') {
       const msg = item.trim();
-      if (msg) blocking.push({ severity: 'blocking', file: '(general)', message: trimMessageSafe(msg, MAX_FINDING_MESSAGE_CHARS) });
+      blocking.push({
+        severity: 'blocking',
+        file: '(general)',
+        message: msg ? trimMessageSafe(msg, MAX_FINDING_MESSAGE_CHARS) : '(malformed finding entry)',
+      });
       continue;
     }
-    if (!item || typeof item !== 'object') {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
       blocking.push({ severity: 'blocking', file: '(general)', message: '(malformed finding entry)' });
       continue;
     }
-    const sev = String(item.severity ?? '').trim().toLowerCase();
+    const sev = typeof item.severity === 'string' ? item.severity.trim().toLowerCase() : '';
     const severity = sev === 'nit' ? 'nit' : 'blocking';
-    const file = String(item.file ?? '(general)').trim() || '(general)';
-    const message = String(item.message ?? '').trim();
+    const file = typeof item.file === 'string' ? item.file.trim() || '(general)' : '(general)';
+    const message = typeof item.message === 'string' ? item.message.trim() : '';
     if (!message) {
       if (severity === 'blocking') {
         blocking.push({ severity: 'blocking', file, message: '(blocking finding without detail)' });
@@ -605,8 +614,20 @@ export function mergeChunkVerdicts(chunkVerdicts = [], { expectedCount = chunkVe
 
   for (let i = 0; i < chunkVerdicts.length; i++) {
     const cv = chunkVerdicts[i];
-    if (!cv || cv.ok !== true || (cv.verdict !== 'APPROVE' && cv.verdict !== 'REQUEST_CHANGES')) {
+    if (
+      !cv ||
+      typeof cv !== 'object' ||
+      Array.isArray(cv) ||
+      cv.ok !== true ||
+      (cv.verdict !== 'APPROVE' && cv.verdict !== 'REQUEST_CHANGES')
+    ) {
       return { ok: false, error: `chunk ${i + 1}/${expectedCount} verdict is invalid or failed validation` };
+    }
+    if (typeof cv.summary !== 'string' || !cv.summary.trim()) {
+      return { ok: false, error: `chunk ${i + 1}/${expectedCount} summary must be a non-empty string` };
+    }
+    if (!Array.isArray(cv.findings)) {
+      return { ok: false, error: `chunk ${i + 1}/${expectedCount} findings must be an array` };
     }
     if (cv.truncated === true) {
       anyRejected = true;
@@ -616,18 +637,27 @@ export function mergeChunkVerdicts(chunkVerdicts = [], { expectedCount = chunkVe
         message: `Chunk ${i + 1}/${expectedCount} exceeded ${MAX_DIFF_CHARS} characters and was truncated.`,
       });
     }
-    const findings = Array.isArray(cv.findings) ? cv.findings : [];
-    for (const f of findings) {
-      const msg = trimMessageSafe(f?.message ?? '(blocking finding)', MAX_FINDING_MESSAGE_CHARS);
-      if (f?.severity === 'nit') nits.push({ severity: 'nit', file: f?.file ?? '(general)', message: msg });
-      else blocking.push({ severity: 'blocking', file: f?.file ?? '(general)', message: msg });
+    for (const f of cv.findings) {
+      if (!f || typeof f !== 'object' || Array.isArray(f)) {
+        blocking.push({ severity: 'blocking', file: '(general)', message: '(malformed finding entry)' });
+        continue;
+      }
+      const hasMsg = typeof f.message === 'string' && f.message.trim().length > 0;
+      const file = typeof f.file === 'string' ? f.file.trim() || '(general)' : '(general)';
+      if (f.severity === 'nit') {
+        if (hasMsg) nits.push({ severity: 'nit', file, message: trimMessageSafe(f.message, MAX_FINDING_MESSAGE_CHARS) });
+      } else {
+        blocking.push({
+          severity: 'blocking',
+          file,
+          message: trimMessageSafe(hasMsg ? f.message : '(blocking finding)', MAX_FINDING_MESSAGE_CHARS),
+        });
+      }
     }
     if (cv.verdict !== 'APPROVE') anyRejected = true;
-    const sum = String(cv.summary ?? '').trim();
-    if (sum) {
-      allSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
-      if (cv.verdict !== 'APPROVE') rejectedSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
-    }
+    const sum = cv.summary.trim();
+    allSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
+    if (cv.verdict !== 'APPROVE') rejectedSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
   }
 
   const verdict = !anyRejected && blocking.length === 0 ? 'APPROVE' : 'REQUEST_CHANGES';
