@@ -121,7 +121,10 @@ function upsertGolden(goldenDir, { kind, key, hash, cells, tolerance = TOLERANCE
   if (typeof key !== 'string' || key.length === 0 || /[\t\r\n\0]/.test(key)) throw new Error(`invalid golden key ${JSON.stringify(key)}`);
   if (typeof hash !== 'string' || !HEX64.test(hash)) throw new Error(`invalid golden hash for ${kind}/${key}`);
   if (typeof cells !== 'string' || !CELLS_HEX.test(cells)) throw new Error(`invalid golden cells signature for ${kind}/${key}`);
-  const tol = Number.isFinite(tolerance) && tolerance >= 0 && tolerance <= 1 ? tolerance : TOLERANCE;
+  const tol = tolerance === undefined ? TOLERANCE : tolerance;
+  if (typeof tol !== 'number' || !Number.isFinite(tol) || tol < 0 || tol > 1) {
+    throw new Error(`invalid golden tolerance for ${kind}/${key}: ${JSON.stringify(tolerance)}`);
+  }
   const hashFile = path.join(goldenDir, `${kind}.tsv`);
   const cellsFile = path.join(goldenDir, `${kind}.cells.tsv`);
   const hashes = readRows(hashFile);
@@ -971,8 +974,12 @@ if (isMain) {
   }
   const lines = files.flatMap((f) => fs.readFileSync(f, 'utf8').split('\n'));
   const stats = recordGoldensFromRuns(lines, { goldenDir, overwrite });
-  if (stats.recorded + stats.updated + stats.skipped === 0) {
-    process.stderr.write('record: no missing or differing golden results found in input JSONL\n');
+  if (stats.recorded + stats.updated === 0) {
+    if (stats.skipped > 0) {
+      process.stderr.write(`record: 0 baselines written (${stats.skipped} existing key(s) skipped; pass --overwrite to replace)\n`);
+    } else {
+      process.stderr.write('record: no missing or differing golden results found in input JSONL\n');
+    }
     process.exit(1);
   }
   process.stdout.write(`${goldenDir}: recorded ${stats.recorded}, updated ${stats.updated}, skipped ${stats.skipped}\n`);

@@ -428,8 +428,19 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     const diffLine = JSON.stringify({ scenarios: [{ id: 'visual/sample', results: differs }, { id: 'visual/bad', results: { ...differs, kind: '../escape' } }] });
     assert.deepEqual(recordGoldensFromRuns([diffLine], { goldenDir: dir, overwrite: false }), { recorded: 0, updated: 0, skipped: 1 });
     assert.equal(judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir }).status, 'differs');
+    // CLI exits non-zero when 0 baselines are written (existing key skipped without --overwrite)
+    const diffJsonl = path.join(dir, 'diff.jsonl');
+    fs.writeFileSync(diffJsonl, `${diffLine}\n`);
+    const cliSkip = spawnSync(process.execPath, [path.join(here, '..', 'lib', 'visual.mjs'), 'record', diffJsonl, '--golden-dir', dir], { encoding: 'utf8' });
+    assert.notEqual(cliSkip.status, 0);
+    assert.match(cliSkip.stderr, /0 baselines written.*skipped/);
     assert.deepEqual(recordGoldensFromRuns([diffLine], { goldenDir: dir, overwrite: true }), { recorded: 0, updated: 1, skipped: 0 });
     assert.equal(judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir }).status, 'same');
+    // Invalid tolerances fail closed in recordGoldensFromRuns instead of silently defaulting to TOLERANCE
+    for (const badTol of [null, -0.01, 1.5, '0.02']) {
+      const badTolLine = JSON.stringify({ scenarios: [{ id: 'visual/badtol', results: { ...differs, tolerance: badTol } }] });
+      assert.throws(() => recordGoldensFromRuns([badTolLine], { goldenDir: dir, overwrite: true }), /invalid golden tolerance/);
+    }
 
     // 6. Missing/corrupt/negative tolerance column fails closed even when cells match (diffShare === 0)
     const picACells = cellsOf(picA, rect);
@@ -473,18 +484,29 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
 });
 
-test('T-08 visual edge inventory: all 37 edgeReadings scenarios carry expectFail: new pending live |contrast| >= 20 verification', async () => {
+test('T-08 visual edge inventory: 33 edgeReadings scenarios carry expectFail: new and 4 remain unmarked', async () => {
   const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
   const edgeFiles = fs.readdirSync(dir)
     .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
     .sort();
   assert.equal(edgeFiles.length, 37);
   const unmarked = [];
+  const markedNew = [];
   for (const file of edgeFiles) {
     const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
     if (sc.expectFail == null) unmarked.push(file);
+    else {
+      assert.equal(sc.expectFail, 'new', `${file} expected expectFail: 'new'`);
+      markedNew.push(file);
+    }
   }
-  assert.deepEqual(unmarked, []);
+  assert.equal(markedNew.length, 33);
+  assert.deepEqual(unmarked, [
+    'theme-veela-edge.mjs',
+    'window-right-click-channel-rack-edge.mjs',
+    'window-right-click-mixer-edge.mjs',
+    'window-tedgebrowser-edge.mjs',
+  ]);
 });
 
 test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser and reports canonical non-aliased fields', () => {
