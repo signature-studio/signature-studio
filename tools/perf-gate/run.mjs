@@ -21,7 +21,7 @@ import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer,
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
 import { descendants } from '../boot-check/cdp.mjs';
-import { calibrateCpu, countOsPthreadWorkers, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, round2, sumRssMb } from './eval.mjs';
+import { BOOT_STALL_LIMIT_MS, BOOT_START_TRIES, calibrateCpu, classifyBootAttempt, countOsPthreadWorkers, counterDelta, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, round2, sumRssMb } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -59,7 +59,6 @@ const READ_TELEMETRY = `(async () => {
   }) : null;
   const uploads = num(ds?.uploads);
   const draws = num(ds?.draws);
-  const glCalls = num(ds?.glCalls) ?? (uploads !== null && draws !== null ? uploads + draws : null);
   return {
     state: a.state ?? null,
     timeline: a.timeline ?? {},
@@ -73,7 +72,7 @@ const READ_TELEMETRY = `(async () => {
       draws,
       uploads,
       uploadBytes: num(ds.uploadBytes),
-      glCalls,
+      glCalls: num(ds.glCalls),
       whole: num(ds.whole),
     } : null,
     interp,
@@ -205,15 +204,27 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
     });
     mem.setContext(pg.browserContextId);
     try {
-      const t0 = Date.now();
-      await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
       let tel = null;
-      while (Date.now() - t0 < 120000) {
-        tel = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
-        if (tel && (tel.state === 'engine-idle' || tel.state === 'error' || tel.state === 'exited')) break;
-        await sleep(100);
+      let elapsed = 0;
+      let stalledAttempts = 0;
+      for (let attempt = 1; attempt <= BOOT_START_TRIES; attempt++) {
+        const limitMs = attempt < BOOT_START_TRIES ? BOOT_STALL_LIMIT_MS : 120000;
+        const t0 = Date.now();
+        await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
+        tel = null;
+        while (Date.now() - t0 < limitMs) {
+          tel = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
+          if (tel && (tel.state === 'engine-idle' || tel.state === 'error' || tel.state === 'exited')) break;
+          await sleep(100);
+        }
+        elapsed = Date.now() - t0;
+        if (tel && tel.state === 'engine-idle') break;
+        if (tel && (tel.state === 'error' || tel.state === 'exited')) break;
+        if (attempt < BOOT_START_TRIES) {
+          stalledAttempts++;
+          log(`P1 boot ${i + 1}/${runs} attempt ${attempt}/${BOOT_START_TRIES} stalled (state=${tel?.state ?? 'null'}, elapsed=${elapsed}ms > ${limitMs}ms); reloading`);
+        }
       }
-      const elapsed = Date.now() - t0;
       if (!tel || tel.state !== 'engine-idle') {
         const rawDiag = await pg.page.evaluate(() => {
           const a = window.__app;
@@ -243,22 +254,12 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
         err.summaryLines = info.summaryLines;
         throw err;
       }
-      const fp = finiteNum(tel.timeline?.first_pixel);
-      const idleMs = finiteNum(tel.timeline?.idle);
-      const interpInsns = finiteNum(tel.interp?.insns);
-      if (interpInsns !== null && Array.isArray(tel.interp?.top)) {
+      if (finiteNum(tel.interp?.insns) !== null && Array.isArray(tel.interp?.top)) {
         topInterp = tel.interp.top;
       }
-      const startStalls = tel.state === 'engine-idle' && idleMs !== null ? 0 : null;
-      const sample = {
-        firstPixelMs: fp,
-        engineIdleMs: idleMs,
-        startStalls,
-        interpInsns,
-        engineMemoryBytes: finiteNum(tel.engineMemoryBytes),
-      };
+      const sample = classifyBootAttempt({ tel, elapsedMs: elapsed, stalledAttempts, stallLimitMs: BOOT_STALL_LIMIT_MS });
       bootSamples.push(sample);
-      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(fp) ?? 'null'}ms engine_idle=${round2(idleMs) ?? 'null'}ms interpInsns=${interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
+      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(sample.firstPixelMs) ?? 'null'}ms engine_idle=${round2(sample.engineIdleMs) ?? 'null'}ms stalls=${sample.startStalls ?? 'null'} interpInsns=${sample.interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
     } finally {
       await pg.context.close().catch(() => {});
     }
@@ -370,21 +371,9 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   );
   const exposedTopBlank = actualDy > 4 ? blankShare(picAfter, { x: win.ax, y: win.ay, w: win.w, h: actualDy }) : 0;
   const exposedLeftBlank = actualDx > 4 ? blankShare(picAfter, { x: win.ax, y: win.ay, w: actualDx, h: win.h }) : 0;
-  const metrics = extractDragMetrics({
-    tel0,
-    tel1,
-    seenSeqs,
-    activeSecs,
-    uniqueHashes: visualHashes.size,
-    totalSamples: visualSamples,
-    dragEval: null,
-    topDiffShare: topDiff.total > 0 ? topDiff.share : null,
-    leftDiffShare: leftDiff.total > 0 ? leftDiff.share : null,
-    exposedTopBlank,
-    exposedLeftBlank,
-  });
+  const dPresents = counterDelta(tel0?.presents, tel1?.presents);
   const dragEval = evaluateDragResponsiveness({
-    activePresentFps: metrics.presentFps,
+    activePresentFps: dPresents !== null ? dPresents / activeSecs : null,
     minActivePresentFps: software ? 4 : 16,
     postDropSamples,
     maxTailMotionMs: 150,
@@ -397,8 +386,19 @@ async function measureWindowDrag(guest, page, win, dx, dy, software, steps = 30)
   });
 
   return {
-    ...metrics,
-    tailMotionMs: postDropSamples.length > 0 ? finiteNum(dragEval?.lastMotionMs) : null,
+    ...extractDragMetrics({
+      tel0,
+      tel1,
+      seenSeqs,
+      activeSecs,
+      uniqueHashes: visualHashes.size,
+      totalSamples: visualSamples,
+      tailMotionMs: postDropSamples.length > 0 ? dragEval.lastMotionMs : null,
+      topDiffShare: topDiff.total > 0 ? topDiff.share : null,
+      leftDiffShare: leftDiff.total > 0 ? leftDiff.share : null,
+      exposedTopBlank,
+      exposedLeftBlank,
+    }),
     visualHashesCount: visualHashes.size,
     visualSamplesCount: visualSamples,
   };

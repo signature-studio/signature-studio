@@ -86,6 +86,7 @@ export class Judge {
   constructor(base, { nproc = nprocNow(), loadavgBefore = loadNow() } = {}) {
     this.base = base;
     this.items = {};
+    this.targets = {};
     this.notes = [];
     this.nproc = nproc;
     this.loadavg = { before: loadavgBefore, after: null };
@@ -112,9 +113,27 @@ export class Judge {
     this.notes.push(`${item}: ${round(value)} ${unit} (${pass === true ? 'as expected' : 'not as expected'})`);
     return pass === true;
   }
+  /** records explicit end-user product target achievement separately from regression pass/items (CODEBASE_AUDIT T-07) */
+  target(item, value, { kind, limit, unit }) {
+    const finiteVal = typeof value === 'number' && Number.isFinite(value);
+    const achieved = finiteVal && (kind === 'upper' ? value <= limit : value >= limit);
+    this.targets[item] = { value: round(value), unit, limit, kind, achieved };
+    const cmp = kind === 'upper' ? '<=' : '>=';
+    this.notes.push(`product target ${item}: ${round(value) ?? 'null'} ${unit} (${cmp} ${limit} ${unit}: ${achieved ? 'MET' : 'NOT_MET'})`);
+    return achieved;
+  }
   results() {
     this.loadavg.after = loadNow();
-    return { items: this.items, nproc: this.nproc, loadavg: this.loadavg };
+    const entries = Object.values(this.targets);
+    const out = { items: this.items, nproc: this.nproc, loadavg: this.loadavg };
+    if (entries.length > 0) {
+      out.targetAchievement = {
+        gateScope: 'e2e-regression',
+        allAchieved: entries.every((t) => t.achieved),
+        targets: this.targets,
+      };
+    }
+    return out;
   }
 }
 
@@ -383,6 +402,8 @@ export async function measureStartup(ctx, baselineFile = BASELINE) {
   const ok2 = s.error === null && first !== null
     && j.ratio('startup.firstIdle.ms', first, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.firstIdle })
     && j.flag('startup.firstIdle.absCeiling', first, first <= ABS_LIMIT.startupFirstIdleMs, 'ms');
+  j.target('startup.engineIdle.ms', eng, { kind: 'upper', limit: PRODUCT_TARGET.startupEngineIdleMs, unit: 'ms' });
+  j.target('startup.firstIdle.ms', first, { kind: 'upper', limit: PRODUCT_TARGET.startupFirstIdleMs, unit: 'ms' });
   j.notes.push(`pinned baseline: engine-idle ${baseMap.get('startup.engineIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupEngineIdleMs} ms); first-idle ${baseMap.get('startup.firstIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupFirstIdleMs} ms)`);
   j.notes.push(`runs ${s.runs.length} at ${viewport.width}x${viewport.height} DPR ${dpr}: engine-idle ${s.engineIdle.join(', ')} ms; first idle ${s.firstIdle.join(', ')} ms${s.error ? `; error ${s.error}` : ''}`);
   return { ok: ok1 && ok2, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };
@@ -401,6 +422,7 @@ export async function measureFps(ctx, item, ms, during, baselineFile = BASELINE)
   const { least, mean, samples, rafLeast, rafMean } = span;
   const ratioOk = least !== null && j.ratio(item, least, { kind: 'lower', limit: LIMIT.fps, unit: 'presents/s (least 1 s window)', samples: [least] });
   const floorOk = j.flag(`${item}.absFloor`, least ?? 0, least !== null && least >= ABS_LIMIT.minPresentFps, 'presents/s');
+  j.target(item, least, { kind: 'lower', limit: PRODUCT_TARGET.interactiveVisualRate, unit: 'presents/s' });
   const ok = ratioOk && floorOk;
   j.notes.push(`real canvas presents/s: least ${round(least, 2)}, mean ${round(mean, 2)} (floor >= ${ABS_LIMIT.minPresentFps}); page rAF/s (diagnostic only): least ${round(rafLeast, 2)}, mean ${round(rafMean, 2)}; ${samples.length} samples`);
   return { ok, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };

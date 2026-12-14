@@ -111,3 +111,12 @@ export function targetAchievementOf(kind, runs, medians) {
     },
   };
 }
+
+/** Computes the complete A/B summary; `pass` reflects regression gates only while `targetAchievement` reports P2/P3 goals separately. */
+export function summarizeAb(kind, runs) {
+  const medians = mediansOf(kind, runs.base, runs.changed);
+  const gates = gatesOf(kind, runs, medians);
+  const pass = gates.every((g) => g.pass);
+  const targetAchievement = targetAchievementOf(kind, runs, medians);
+  return { medians, gates, pass, regressionPass: pass, targetAchievement };
+}

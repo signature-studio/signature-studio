@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { median, mediansOf, gatesOf, targetAchievementOf, NOISE_BAND, MIN_WINDOW_FPS_FLOOR, PRODUCT_TARGET } from '../tools/ab/gates.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { median, mediansOf, gatesOf, summarizeAb, targetAchievementOf, NOISE_BAND, MIN_WINDOW_FPS_FLOOR, PRODUCT_TARGET } from '../tools/ab/gates.mjs';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const p3 = (underrunDelta, extra = {}) => ({ error: null, playing: true, underrunDelta, last60sUnderruns: 0, inputRateOk: true, nonSilentDelta: 100, pcmRepeat8192: 0, engineLateWriteLost: 0, ...extra });
 const p2 = (minWindowFps, inputDropped, p95 = 70) => ({ error: null, inputRateOk: true, minWindowFps, inputToPresentMsP95: p95, inputDropped });
@@ -90,6 +95,21 @@ test('targetAchievementOf (T-07): separates CI A/B regression pass from explicit
   // P3 clean zero-underrun run achieves P3 product target
   const p3Clean = { base: [p3(0), p3(0), p3(0)], changed: [p3(0), p3(0), p3(0)] };
   assert.equal(targetAchievementOf('p3', p3Clean, mediansOf('p3', p3Clean.base, p3Clean.changed)).achieved, true);
+
+  // summarizeAb (wired directly into tools/ab/run.mjs) keeps regression pass independent from targetAchievement
+  const abSummary = summarizeAb('p2', p2Sw);
+  assert.equal(abSummary.pass, true);
+  assert.equal(abSummary.regressionPass, true);
+  assert.equal(abSummary.targetAchievement.achieved, false);
+
+  const abP3Noisy = summarizeAb('p3', p3Noisy);
+  assert.equal(abP3Noisy.pass, true);
+  assert.equal(abP3Noisy.regressionPass, true);
+  assert.equal(abP3Noisy.targetAchievement.achieved, false);
+
+  const abRunSrc = fs.readFileSync(path.join(repo, 'tools', 'ab', 'run.mjs'), 'utf8');
+  assert.match(abRunSrc, /summarizeAb/);
+  assert.match(abRunSrc, /targetAchievement/);
 });
 
 test('p2: tightened anti-ratchet gates (0.95x FPS, 1.10x p95 latency, >= 10 FPS floor)', () => {

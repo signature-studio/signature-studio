@@ -1,14 +1,14 @@
 // A/B measurement (#1422): the base build and the changed build are measured in turns (base, changed = one pair; n pairs), each run by the tool of its kind: p2 is tools/p2-frames/measure.mjs, p3 is tools/p3-audio-probe/measure-live.mjs. The medians are compared and the gates decide the pass.
 // The base tree is prepared by tools/ab/base.mjs (the acceptance does it before the builds; its inputs are checked with --verify after them).
 // Usage: node tools/ab/run.mjs <p2|p3> <base bundle raw/<name>> <base app dir> <changed bundle raw/<name>> <changed app dir> [n=3] > ab.json
-// stdout: ONE JSON line {kind,n,base,changed,runs,medians,gates,pass}. medians: {base, changed} (each key's median per side), baseMax (each key's largest base run) and, per key, {base, after}. Each run's output is kept in lift/out-app/ab/ (git-ignored). Exit 0 when pass is true, 1 when it is not, 2 when the arguments are wrong.
-// p2 gates: every run has error null and inputRateOk true; the changed median minWindowFps is at least 0.90 x the base median; the changed median inputToPresentMsP95 is at most 1.20 x the base median.
-// p3 gates (every changed run): error null, playing true, inputRateOk true, nonSilentDelta above 0, pcmRepeat8192 null or below 0.01; and the changed medians underrunDelta and last60sUnderruns at most the largest base run + 4 (not 0, and not the base median: the same build gives 4 to 14 underruns across runs on a loaded runner, #1426).
+// stdout: ONE JSON line {kind,n,base,changed,runs,medians,gates,pass,regressionPass,targetAchievement}. medians: {base, changed} (each key's median per side), baseMax / changedMax (each key's largest run per side) and, per key, {base, after}. Each run's output is kept in lift/out-app/ab/ (git-ignored). Exit 0 when pass is true, 1 when it is not, 2 when the arguments are wrong.
+// p2 gates: every run has error null and inputRateOk true; the changed median minWindowFps is at least 0.95 x the base median and >= 10 FPS floor; the changed median inputToPresentMsP95 is at most 1.10 x the base median.
+// p3 gates (every changed run): error null, playing true, inputRateOk true, nonSilentDelta above 0, pcmRepeat8192 null or below 0.01, engineLateWriteLost null or 0; and both changed median & changed max of underrunDelta and last60sUnderruns <= base max + (base max === 0 ? 0 : 2).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mediansOf, gatesOf } from './gates.mjs';
+import { summarizeAb } from './gates.mjs';
 
 const USAGE = 'usage: node tools/ab/run.mjs <p2|p3> <base bundle raw/<name>> <base app dir> <changed bundle raw/<name>> <changed app dir> [n=3]\n';
 const argv = process.argv.slice(2);
@@ -54,9 +54,7 @@ for (let i = 1; i <= n; i++) {
   runs.base.push(runOnce('base', i));
   runs.changed.push(runOnce('changed', i));
 }
-const medians = mediansOf(kind, runs.base, runs.changed);
-const gates = gatesOf(kind, runs, medians);
-const pass = gates.every((g) => g.pass);
-const result = { kind, n, base: sides.base, changed: sides.changed, runs, medians, gates, pass };
+const { medians, gates, pass, regressionPass, targetAchievement } = summarizeAb(kind, runs);
+const result = { kind, n, base: sides.base, changed: sides.changed, runs, medians, gates, pass, regressionPass, targetAchievement };
 process.stdout.write(JSON.stringify(result) + '\n');
 process.exitCode = pass ? 0 : 1;

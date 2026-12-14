@@ -47,9 +47,11 @@ export function counterDelta(before, after) {
  * Computes effective unique visual FPS during a drag window from real presents and screenshot hashes.
  * - Missing telemetry (no presents or zero screenshots captured) -> null (fails closed).
  * - Frozen frame or single captured screenshot (< 2 distinct hashes) -> 0 (fails FPS floors).
- * - Multiple distinct hashes -> presentFps scaled by observed distinct-transition fraction (unique - 1) / (samples - 1).
+ * - Multiple distinct hashes -> presentFps scaled by observed distinct-transition fraction
+ *   (unique - 1) / (denom - 1), where denom = min(samples, max(2, dPresents)) when dPresents is known
+ *   so oversampling a slow software runner (samples > dPresents) never penalizes 100%-distinct presents.
  */
-export function computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs } = {}) {
+export function computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs, dPresents = null } = {}) {
   const fps = finiteNum(presentFps);
   const secs = finiteNum(activeSecs);
   const samples = finiteNum(totalSamples);
@@ -58,9 +60,40 @@ export function computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples,
     return null;
   }
   if (unique < 2 || samples < 2) return 0;
-  const clamped = Math.min(unique, samples);
-  const distinctFraction = (clamped - 1) / (samples - 1);
+  const presents = finiteNum(dPresents);
+  const denom = presents !== null ? Math.min(samples, Math.max(2, Math.floor(presents))) : samples;
+  const clamped = Math.min(unique, denom);
+  const distinctFraction = denom > 1 ? (clamped - 1) / (denom - 1) : 0;
   return round2(fps * distinctFraction);
+}
+
+/** Issue #1376 / welcome-flow.mjs parity: cold boot stall threshold and retry limit for P1 boot probes. */
+export const BOOT_STALL_LIMIT_MS = 45_000;
+export const BOOT_START_TRIES = 2;
+
+/**
+ * Classifies one completed P1 cold-boot probe run from telemetry and observed stall retries.
+ * - Emits null for any missing timeline mark, missing interpStats, missing engineMemoryBytes, or missing stall count.
+ * - Counts real startup stalls: reloaded stalled attempts plus any single attempt whose idle latency exceeded stallLimitMs.
+ */
+export function classifyBootAttempt({ tel, elapsedMs, stalledAttempts, stallLimitMs = BOOT_STALL_LIMIT_MS } = {}) {
+  const firstPixelMs = finiteNum(tel?.timeline?.first_pixel);
+  const engineIdleMs = finiteNum(tel?.timeline?.idle);
+  const interpInsns = finiteNum(tel?.interp?.insns);
+  const engineMemoryBytes = finiteNum(tel?.engineMemoryBytes);
+  const retries = finiteNum(stalledAttempts);
+  const elapsed = finiteNum(elapsedMs);
+  const limit = finiteNum(stallLimitMs);
+  const idleReached = tel?.state === 'engine-idle' && engineIdleMs !== null && retries !== null && retries >= 0 && limit !== null && limit > 0;
+  const slowStall = idleReached && (engineIdleMs > limit || (elapsed !== null && elapsed > limit)) ? 1 : 0;
+  const startStalls = idleReached ? retries + slowStall : null;
+  return {
+    firstPixelMs,
+    engineIdleMs,
+    startStalls,
+    interpInsns,
+    engineMemoryBytes,
+  };
 }
 
 /** Extracts build-stats P1 metrics without fabricating default percentages or zero byte sizes on missing data. */
@@ -111,7 +144,7 @@ export function extractDragMetrics({
   activeSecs,
   uniqueHashes,
   totalSamples,
-  dragEval,
+  tailMotionMs = null,
   topDiffShare,
   leftDiffShare,
   exposedTopBlank,
@@ -121,7 +154,7 @@ export function extractDragMetrics({
   const validSecs = secs !== null && secs > 0 ? secs : null;
   const dPresents = counterDelta(tel0?.presents, tel1?.presents);
   const presentFps = dPresents !== null && validSecs !== null ? dPresents / validSecs : null;
-  const uniqueVisualFps = computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs: validSecs });
+  const uniqueVisualFps = computeUniqueVisualFps({ presentFps, uniqueHashes, totalSamples, activeSecs: validSecs, dPresents });
 
   const dCompose = counterDelta(tel0?.desk?.composeMs, tel1?.desk?.composeMs);
   const dPut = counterDelta(tel0?.desk?.putMs, tel1?.desk?.putMs);
@@ -155,7 +188,7 @@ export function extractDragMetrics({
     uniqueVisualFps,
     frameCpuMs: round2(frameCpuMs),
     latencyP95Ms: round2(latencyP95Ms),
-    tailMotionMs: finiteNum(dragEval?.lastMotionMs),
+    tailMotionMs: finiteNum(tailMotionMs),
     edgeDiffShare: topShare !== null && leftShare !== null ? Math.max(topShare, leftShare) : null,
     exposedBlank: topBlank !== null && leftBlank !== null ? Math.max(topBlank, leftBlank) : null,
     uploadsPerPresent: round2(uploadsPerPresent),
@@ -178,7 +211,7 @@ export function extractAudioMetrics({ tel0, tel1, busy } = {}) {
   return {
     p3: {
       underrunQuanta: delta('underrunQuanta'),
-      gapFrames: delta('gapFrames') ?? delta('engineGapFrames'),
+      gapFrames: delta('engineGapFrames'),
       engineLateWriteLost: delta('engineLateWriteLost'),
       nonSilentQuanta: delta('nonSilentQuanta'),
       asioCpuPctAvg: finiteNum(a1?.asioCpuPctAvg),
