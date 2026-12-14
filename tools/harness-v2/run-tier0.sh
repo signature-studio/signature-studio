@@ -55,6 +55,7 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run lint --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run build --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm test --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run test:worker --prefix "$dep_app/app"
     if [ "$out_eng" != "true" ]; then
       [ -d "$dep_app/app/dist" ] && [ ! -L "$dep_app/app/dist" ] || {
         echo "run-tier0: invalid $dep_app/app/dist" >&2
@@ -122,6 +123,7 @@ if [ "$app" = "true" ]; then
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run lint --prefix app
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run build --prefix app
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm test --prefix app
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run test:worker --prefix app
 fi
 
 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY bash guard/scan.sh
