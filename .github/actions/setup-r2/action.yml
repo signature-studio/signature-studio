@@ -37,7 +37,7 @@ runs:
         if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
           tm="$RUNNER_TEMP/trusted-main-r2"
           trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
-          git worktree add --detach "$tm" origin/main
+          GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" origin/main
           root="$tm"
         else
           root="$PWD"
