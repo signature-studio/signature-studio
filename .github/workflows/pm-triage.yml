@@ -44,7 +44,7 @@ jobs:
           ref: main
           fetch-depth: 50
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 26
       - name: Collect live backlog snapshot & check triage eligibility
@@ -133,7 +133,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 26
       - if: needs.pm-plan.outputs.upload_ok == 'true'
