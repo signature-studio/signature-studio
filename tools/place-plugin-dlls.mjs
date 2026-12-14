@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/place-plugin-dlls.mjs [--root DIR] [--strict] : 作業の抽出ツリー(lift/out-app/host)に無い、lift/plugins/<名前>/plugin.tsv・data.tsv の行の実物を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する。
-// 置き先と綴りは app/scripts/extract-installer.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。通常は在る置き先を触らず sha256 が違えば警告だけ。--strict は sha256 不一致の置き先を検証済みソースで上書きし、源の欠落/不一致・接頭辞外の欠落/不一致・host-extra/plugins 不在で exit 1。
+// 置き先と綴りは app/scripts/extract-installer.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。接頭辞内または .exe の sha256 不一致の置き先は検証済みソースで上書きし、源が無い行は missing、源の sha256 が行と違う行は mismatch として exit 1(C-04; 通常モードで host-extra/plugins 不在時のみ missing でも exit 0)。接頭辞外(Shared\...)の不一致は通常モードでは警告・skipped とし、--strict では mismatch(および接頭辞外の欠落や host-extra/plugins 不在)で exit 1。
 // .exe の行(PluginManager.exe, ControlCreator.exe 等)は、lift/out-app/host-extra/resources(無ければ lift/out-app/host/resources)から SHA-256 検証済みソースを読み、lift/out-plugins/<key> と resources/<guest> の両方へ複写する(接頭辞の外でも置く)。
 // 源が無い行は missing、源の sha256 が行と違う行は mismatch。接頭辞(ci/plugin-builtin-prefixes.txt)の外の DLL の行は skipped(ci/extract-dlls.tsv が扱う)。
 // 標準出力に JSON の 1 行(placed・present・missing・mismatch は行の数)。標準エラーに、missing・mismatch・warning の行を 1 件ずつ。
@@ -68,24 +68,22 @@ export function placeRows(root, rows, log = (m) => console.error(m), { strict = 
         absent.push(t);
       } else if (sha256(fs.readFileSync(dst)) !== sha) {
         stale.push(t);
-        if (!strict) log(`place-plugin-dlls: warning: ${t} は在るが sha256 が違う(触らない)`);
       }
     }
-    const need = strict ? [...absent, ...stale] : absent;
+    const need = [...absent, ...stale];
     if (need.length === 0) {
       count.present++;
       continue;
     }
     if (where !== 'resources' && !builtin(guest)) {
-      if (strict) {
-        if (stale.length > 0) {
-          count.mismatch++;
-          log(`place-plugin-dlls: mismatch ${guest}(置き先の sha256 が行と違う)`);
-        } else {
-          count.missing++;
-          log(`place-plugin-dlls: missing ${guest}(接頭辞の外で置き先が無い)`);
-        }
+      if (strict && stale.length > 0) {
+        count.mismatch++;
+        log(`place-plugin-dlls: mismatch ${guest}(置き先の sha256 が行と違う)`);
+      } else if (strict) {
+        count.missing++;
+        log(`place-plugin-dlls: missing ${guest}(接頭辞の外で置き先が無い)`);
       } else {
+        if (stale.length > 0) log(`place-plugin-dlls: warning ${guest}(接頭辞の外で置き先の sha256 が行と違う)`);
         count.skipped++;
       }
       continue;
@@ -113,9 +111,7 @@ export function placeRows(root, rows, log = (m) => console.error(m), { strict = 
       fs.mkdirSync(path.dirname(path.join(host, t)), { recursive: true });
       fs.writeFileSync(path.join(host, t), data);
     }
-    if (strict) {
-      for (const t of stale) log(`place-plugin-dlls: replaced stale ${t}(検証済み源で上書き)`);
-    }
+    for (const t of stale) log(`place-plugin-dlls: replaced stale ${t}(検証済み源で上書き)`);
     count.placed++;
   }
   return count;

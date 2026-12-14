@@ -44,7 +44,7 @@ import { attachDetectors, installToastWatch, toastState, watchEngine } from './l
 import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
-import { AREAS, checkMarks, legacyScenario, marksOf } from './lib/scenario.mjs';
+import { AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { resetProject, startProject } from './lib/common.mjs';
 import { readFeatures } from './coverage.mjs';
@@ -85,9 +85,14 @@ export async function loadArea(area) {
 export async function loadLegacySet(set) {
   const file = path.join(scenariosDir, set, 'index.mjs');
   if (!/^[a-z][a-z0-9-]*$/.test(set) || !fs.existsSync(file)) throw new Error(`--scenarios ${set}: no set at scenarios/${set}/index.mjs (smoke, browser-face, regression; or --area <領域>)`);
+  await freezeGatingRequiredExports(repo, set);
   const mod = await import(pathToFileURL(file).href);
-  checkMarks(mod.default, mod.ALLOWED_MARKS ?? null);
-  return mod.default.map((s) => legacyScenario(s, set));
+  const raw = Array.from(mod.default);
+  const built = raw.map((s) => legacyScenario(s, set));
+  checkMarks(built, mod.ALLOWED_MARKS ?? null);
+  checkGatingMarks(set, built);
+  await verifyGatingScenarioFiles(repo, set, raw, built);
+  return built;
 }
 
 /** the engine's stop of the page (its log and state), through lib/stop.mjs */

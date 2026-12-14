@@ -84,25 +84,47 @@ try {
     [ra.code, ra.out, same(host(a, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), same(host(a, ALPHA_SEED), ALPHA)],
     [0, OUT(1, 0, 0, 0), true, true]);
 
-  // (b) 在る置き先は触らない。中身が違えば警告だけ。両方在れば present 1 で通る
+  // (b) C-04: 既定モードでも sha256 不一致の置き先は検証済みソースで上書き修復して placed 1 / exit 0
   const b = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: ALPHA } });
   fs.mkdirSync(path.dirname(host(b, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
   fs.writeFileSync(host(b, `lift/out-plugins/${ALPHA_KEY}`), 'keep');
   fs.mkdirSync(path.dirname(host(b, ALPHA_SEED)), { recursive: true });
   fs.writeFileSync(host(b, ALPHA_SEED), ALPHA);
   const rb = run(b);
-  ok('在る置き先: 両方在れば触らず present 1。中身が違えば警告だけで、exit 0',
-    [rb.code, rb.out, fs.readFileSync(host(b, `lift/out-plugins/${ALPHA_KEY}`), 'utf8'), /warning/.test(rb.err)],
-    [0, OUT(0, 1, 0, 0), 'keep', true]);
+  ok('在る置き先 (C-04): sha256 不一致の置き先を検証済みソースで修復し placed 1 / exit 0',
+    [rb.code, rb.out, same(host(b, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), /replaced stale/.test(rb.err)],
+    [0, OUT(1, 0, 0, 0), true, true]);
 
-  // (b2) 一方だけ在るときは、無い方だけを置き、在る方は中身のまま
+  // (b2) 一方だけ在る置き先が stale でも検証済みソースで両方修復・配置し placed 1 / exit 0
   const b2 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: ALPHA } });
   fs.mkdirSync(path.dirname(host(b2, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
   fs.writeFileSync(host(b2, `lift/out-plugins/${ALPHA_KEY}`), 'keep');
   const rb2 = run(b2);
-  ok('一方だけ在る置き先: 無い方(seed の先)だけを置き、在る方は中身のまま',
-    [rb2.code, rb2.out, fs.readFileSync(host(b2, `lift/out-plugins/${ALPHA_KEY}`), 'utf8'), same(host(b2, ALPHA_SEED), ALPHA)],
-    [0, OUT(1, 0, 0, 0), 'keep', true]);
+  ok('一方だけ在る置き先 (C-04): 欠落先を配置し既存 stale 先も検証済みソースで修復する',
+    [rb2.code, rb2.out, same(host(b2, `lift/out-plugins/${ALPHA_KEY}`), ALPHA), same(host(b2, ALPHA_SEED), ALPHA)],
+    [0, OUT(1, 0, 0, 0), true, true]);
+
+  // (b3) C-04: 既定モードでも host-extra/plugins ありで stale 置き先を修復できる源が無ければ --strict と同一分類で fail-closed (missing 1 / exit 1)
+  const b3 = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: {} });
+  fs.mkdirSync(path.dirname(host(b3, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
+  fs.writeFileSync(host(b3, `lift/out-plugins/${ALPHA_KEY}`), 'stale-unrepairable');
+  fs.mkdirSync(path.dirname(host(b3, ALPHA_SEED)), { recursive: true });
+  fs.writeFileSync(host(b3, ALPHA_SEED), ALPHA);
+  const rb3 = run(b3);
+  ok('在る置き先 (C-04): 修復ソース不在の stale は既定モードでも missing 1 / exit 1 (fail-closed)',
+    [rb3.code, rb3.out, /missing/.test(rb3.err)],
+    [1, OUT(0, 0, 1, 0), true]);
+
+  // (b4) host-extra/plugins 不在の既定モードはヘッダ契約通り missing 1 / exit 0
+  const b4 = repo({ plugins: { 'alpha-box': alphaTsv() } });
+  fs.mkdirSync(path.dirname(host(b4, `lift/out-plugins/${ALPHA_KEY}`)), { recursive: true });
+  fs.writeFileSync(host(b4, `lift/out-plugins/${ALPHA_KEY}`), 'stale-no-extra');
+  fs.mkdirSync(path.dirname(host(b4, ALPHA_SEED)), { recursive: true });
+  fs.writeFileSync(host(b4, ALPHA_SEED), ALPHA);
+  const rb4 = run(b4);
+  ok('host-extra/plugins 不在 (既定モード): 置き先 stale でも missing 1 / exit 0',
+    [rb4.code, rb4.out],
+    [0, OUT(0, 0, 1, 0)]);
 
   // (c) 源の sha256 が行と違えば、複写せず mismatch に数えて exit 1
   const c = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: Buffer.from('tampered\n') } });
@@ -213,14 +235,25 @@ try {
     [rj2Again.code, rj2Again.out],
     [0, OUT(0, 1, 0, 0)]);
 
-  // (j3) 既定モードで host/resources が古い・lift/out-plugins が欠落のとき、host-extra/resources から欠落先のみ置き既存は触らない
+  // (j3) C-04: 既定モードでも host/resources が古い・lift/out-plugins が欠落のとき、検証済み host-extra/resources から両方修復・配置する
   const j3 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: CC } });
   fs.mkdirSync(path.dirname(host(j3, CC_RES)), { recursive: true });
   fs.writeFileSync(host(j3, CC_RES), 'keep-stale-res');
   const rj3 = run(j3);
-  ok('exe (host-extra/resources): 既定モードは欠落先のみ複写し既存不一致は警告して触らない',
-    [rj3.code, rj3.out, same(host(j3, CC_OUT), CC), fs.readFileSync(host(j3, CC_RES), 'utf8'), /warning/.test(rj3.err)],
-    [0, OUT(1, 0, 0, 0), true, 'keep-stale-res', true]);
+  ok('exe (host-extra/resources, C-04): 既定モードでも欠落先配置と既存不一致修復を両方行う',
+    [rj3.code, rj3.out, same(host(j3, CC_OUT), CC), same(host(j3, CC_RES), CC), /replaced stale/.test(rj3.err)],
+    [0, OUT(1, 0, 0, 0), true, true, true]);
+
+  // (j3b) C-04: 既定モードで host/resources が stale かつ host-extra/resources 不在なら fail-closed (host/resources を源として検証し mismatch 1 / exit 1)
+  const j3b = repo({ plugins: { 'control-creator': ccTsv() }, extra: {} });
+  fs.mkdirSync(path.dirname(host(j3b, CC_RES)), { recursive: true });
+  fs.writeFileSync(host(j3b, CC_RES), 'stale-res\n');
+  fs.mkdirSync(path.dirname(host(j3b, CC_OUT)), { recursive: true });
+  fs.writeFileSync(host(j3b, CC_OUT), CC);
+  const rj3b = run(j3b);
+  ok('exe (host/resources, C-04): 修復不能な stale exe は既定モードでも mismatch 1 / exit 1',
+    [rj3b.code, rj3b.out, /mismatch/.test(rj3b.err)],
+    [1, OUT(0, 0, 0, 1), true]);
 
   // (j4) host-extra/resources の sha256 不一致は既定モードでも fail-closed(host/resources が正しくても隠蔽せず mismatch 1 / exit 1)
   const j4 = repo({ plugins: { 'control-creator': ccTsv() }, extra: {}, extraResources: { [CC_REL]: Buffer.from('tampered-extra\n') } });
@@ -372,6 +405,9 @@ try {
   }
   const rl4Stale = run(l4Stale, ['--strict']);
   ok('--strict: 接頭辞外の置き先が sha256 不一致なら mismatch 1 / exit 1', [rl4Stale.code, rl4Stale.out], [1, OUT(0, 0, 0, 1)]);
+
+  const rl4StaleDefault = run(l4Stale);
+  ok('既定モード: 接頭辞外の置き先が sha256 不一致なら warning + exit 0(gen-wave-plugins accept 互換)', [rl4StaleDefault.code, rl4StaleDefault.out, /warning/.test(rl4StaleDefault.err)], [0, OUT(0, 0, 0, 0), true]);
 
   const l4Miss = repo({ plugins: { reverb: revTsv }, extra: {} });
   const rl4Miss = run(l4Miss, ['--strict']);

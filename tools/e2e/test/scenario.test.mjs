@@ -1,8 +1,13 @@
 // The registry of scenarios (lib/scenario.mjs) and the run's plan (lib/plan.mjs): what a scenario must declare, the shards, the budget, the displays and the acceptance.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AREAS, areaOf, checkMark, checkMarks, defineScenario, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf } from '../lib/scenario.mjs';
-import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses } from '../lib/plan.mjs';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { AREAS, GATING_ALLOWED_MARKS, GATING_MARKED_FILES, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
+import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses, scenarioPasses } from '../lib/plan.mjs';
 
 const ok = { kind: 'scenario', run: () => ({ ok: true }) };
 const sc = (id, extra = {}) => defineScenario({ id, run: ok.run, ...extra });
@@ -176,4 +181,216 @@ test('--only with area IDs takes the areas of the IDs (no --area, no --scenarios
   assert.equal(areasOfOnly(['file-open-demo', 'file/open-box-shows']), null);
   assert.equal(areasOfOnly(['nope/x']), null);
   assert.equal(areasOfOnly([]), null);
+});
+
+test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce smoke/regression suppressions across loadLegacySet, planScenarios, scenarioPasses, and judge.jq', async () => {
+  // 1. defineScenario and legacyScenario return frozen objects & frozen mark arrays (post-creation writes throw TypeError)
+  const def = defineScenario({ id: 'page/frozen-check', expectFail: ['#1395', 'new'], expectStop: ['#1395'], run: ok.run });
+  assert.equal(Object.isFrozen(def), true);
+  assert.equal(Object.isFrozen(def.expectFail), true);
+  assert.equal(Object.isFrozen(def.expectStop), true);
+  assert.throws(() => { def.expectFail = null; }, TypeError);
+  assert.throws(() => { def.expectFail.push('#9999'); }, TypeError);
+
+  const leg = legacyScenario({ name: 'opfs-file-open', expectFail: null, run: ok.run }, 'smoke');
+  assert.equal(Object.isFrozen(leg), true);
+  assert.throws(() => { leg.expectFail = 'new'; }, TypeError);
+
+  // 2. Real loadLegacySet('smoke') and loadLegacySet('regression') pass on main (even without playwright installed) and every scenario is frozen
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'playwright') {
+        try {
+          return nextResolve(specifier, context);
+        } catch {
+          return { shortCircuit: true, url: 'data:text/javascript,export const chromium = {};' };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  const { loadLegacySet } = await import('../run.mjs');
+  const smoke = await loadLegacySet('smoke');
+  const regression = await loadLegacySet('regression');
+  assert.ok(smoke.length >= 17);
+  assert.ok(regression.length >= 25);
+  for (const s of [...smoke, ...regression]) {
+    assert.equal(Object.isFrozen(s), true, `${s.area}/${s.name} must be frozen`);
+    assert.throws(() => { s.expectFail = '#9999'; }, TypeError);
+  }
+  assert.equal(Object.keys(GATING_ALLOWED_MARKS.smoke).length, 0);
+  assert.doesNotThrow(() => planScenarios(smoke));
+  assert.doesNotThrow(() => planScenarios(regression));
+
+  // 3. Every dynamic/obfuscated JS mutation (bracket write, destructuring, for-of, getter, Object.fromEntries, 'new', duplicate name) is caught at runtime
+  const p = 'expect';
+  const dynBracket = { name: 'opfs-file-open', expectFail: null, run: ok.run };
+  dynBracket[p + 'Fail'] = 'new';
+  assert.throws(() => checkGatingMarks('smoke', [legacyScenario(dynBracket, 'smoke')]), /unauthorized suppression/);
+
+  const dynDestruct = { name: 'opfs-file-open', expectFail: null, run: ok.run };
+  [dynDestruct[p + 'Fail']] = [['#9999']];
+  assert.throws(() => checkGatingMarks('smoke', [legacyScenario(dynDestruct, 'smoke')]), /unauthorized suppression/);
+
+  const dynForOf = { name: 'opfs-file-open', expectFail: null, run: ok.run };
+  for (dynForOf[p + 'Fail'] of [['#9999']]) { /* assign via for-of */ }
+  assert.throws(() => checkGatingMarks('smoke', [legacyScenario(dynForOf, 'smoke')]), /unauthorized suppression/);
+
+  const dynFromEntries = Object.fromEntries([['name', 'opfs-file-open'], [p + 'Fail', '#9999'], ['run', ok.run]]);
+  assert.throws(() => checkGatingMarks('smoke', [legacyScenario(dynFromEntries, 'smoke')]), /unauthorized suppression/);
+
+  const dynGetter = { name: 'hidpi-edge-and-text', run: ok.run };
+  Object.defineProperty(dynGetter, 'expectFail', { enumerable: true, get: () => '#9999' });
+  assert.throws(() => checkGatingMarks('regression', [legacyScenario(dynGetter, 'regression')]), /unauthorized suppression/);
+
+  // One-shot getter returning null on first read and '#9999' on second read is evaluated ONCE and frozen into plain data property
+  let reads = 0;
+  const flipGetter = { name: 'opfs-file-open', run: ok.run };
+  Object.defineProperty(flipGetter, 'expectFail', { enumerable: true, get: () => (reads++ === 0 ? null : '#9999') });
+  const frozenFlip = legacyScenario(flipGetter, 'smoke');
+  assert.equal(frozenFlip.expectFail, null);
+  assert.equal(frozenFlip.expectFail, null);
+
+  // 'new' is rejected on smoke and on non-allowlisted regression scenarios (including chord-progression-start)
+  assert.throws(() => checkGatingMarks('smoke', [legacyScenario({ name: 'opfs-file-open', expectFail: 'new', run: ok.run }, 'smoke')]), /unauthorized suppression/);
+  assert.throws(() => checkGatingMarks('regression', [legacyScenario({ name: 'hidpi-edge-and-text', expectFail: 'new', run: ok.run }, 'regression')]), /unauthorized suppression/);
+  assert.throws(() => checkGatingMarks('regression', [legacyScenario({ name: 'chord-progression-start', expectFail: 'new', run: ok.run }, 'regression')]), /unauthorized suppression/);
+
+  // Duplicate scenario name spoofing an allowlisted regression scenario is rejected
+  assert.throws(
+    () => checkGatingMarks('regression', [
+      legacyScenario({ name: 'language-switch-all-7', expectFail: ['#1395', 'new'], expectStop: '#1395', run: ok.run }, 'regression'),
+      legacyScenario({ name: 'language-switch-all-7', expectFail: '#1395', run: ok.run }, 'regression'),
+    ]),
+    /duplicate scenario name/,
+  );
+
+  // Shrinking allowlisted regression marks stays allowed (without touching locked files)
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', ['new'], null), true);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', '#1395', '#1395'), true);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', null, null), true);
+  assert.equal(isAllowedGatingSuppression('regression', 'chord-progression-start', null, null), true);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', ['#1395', '#1395'], null), false);
+
+  // 4. scenarioPasses, rowPasses, planScenarios, and judge.jq independently reject unauthorized gating suppressions
+  const mkGatingRes = (area, name, extra = {}) => ({
+    id: name, name, area, ok: false, expectFail: null, expectStop: null,
+    pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0,
+    dprOk: true, error: null, startStalls: 0, engineLateWriteLost: 0, engineStops: 0, engineStuckRunning: false,
+    ...extra,
+  });
+  const unauthSmoke = mkGatingRes('smoke', 'opfs-file-open', { expectFail: 'new' });
+  const unauthReg = mkGatingRes('regression', 'hidpi-edge-and-text', { expectFail: '#9999' });
+  const okRegShrink = mkGatingRes('regression', 'language-switch-all-7', { expectFail: 'new' });
+  assert.equal(scenarioPasses(unauthSmoke), false);
+  assert.equal(scenarioPasses(unauthReg), false);
+  assert.equal(scenarioPasses(okRegShrink), true);
+  assert.throws(() => planScenarios([legacyScenario({ name: 'opfs-file-open', expectFail: 'new', run: ok.run }, 'smoke')]), /unauthorized suppression/);
+
+  const judgeJq = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'judge.jq');
+  const runJq = (scenarios) =>
+    spawnSync('jq', ['-e', '-s', '-f', judgeJq], {
+      input: JSON.stringify({ servedHeadersMatch: true, error: null, display: { achievedFps: 60, presentFps: 60 }, scenarios }) + '\n',
+      encoding: 'utf8',
+    });
+  const jqVer = spawnSync('jq', ['--version'], { stdio: 'ignore' });
+  assert.equal(jqVer.status, 0, 'jq is required for judge.jq gating verification');
+  assert.notEqual(runJq([unauthSmoke]).status, 0, 'judge.jq must reject smoke expectFail');
+  assert.notEqual(runJq([unauthReg]).status, 0, 'judge.jq must reject unauthorized regression expectFail');
+  assert.equal(runJq([okRegShrink]).status, 0, 'judge.jq must allow shrunk allowlisted regression mark');
+  assert.notEqual(runJq([okRegShrink, { ...okRegShrink }]).status, 0, 'judge.jq must reject duplicate gating scenario name');
+
+  // 5. Required set exact file-path pinning (REQUIRED_GATING_SCENARIOS) & marked-file identity/body SHA-256 (GATING_MARKED_FILES)
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.smoke).length, 17);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.regression).length, 25);
+  assert.throws(
+    () => checkGatingMarks('regression', regression.filter((s) => s.name !== 'hidpi-edge-and-text')),
+    /missing required gating scenario "hidpi-edge-and-text"/,
+  );
+  assert.throws(
+    () => checkGatingMarks('smoke', smoke.filter((s) => s.name !== 'opfs-file-open')),
+    /missing required gating scenario "opfs-file-open"/,
+  );
+  // Adding a brand-new unmarked r26 scenario alongside all 25 required regression scenarios stays allowed
+  assert.doesNotThrow(() => checkGatingMarks('regression', [...regression, legacyScenario({ name: 'r26-new-check', expectFail: null, run: ok.run }, 'regression')]));
+
+  // Pre-freezing freezes EVERY required gating scenario export (both unmarked r01 and marked r11) before index.mjs runs,
+  // and substituting ANY different object/file under a required name (marked or unmarked!) fails pinned module identity (===).
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const r01RealMod = await import(pathToFileURL(path.resolve(repoRoot, REQUIRED_GATING_SCENARIOS.regression['hidpi-edge-and-text'])).href);
+  const r11RealMod = await import(pathToFileURL(path.resolve(repoRoot, GATING_MARKED_FILES.regression['language-switch-all-7'].file)).href);
+  assert.ok(Object.isFrozen(r01RealMod.default), 'loadLegacySet must freeze unmarked required scenario exports before index.mjs runs');
+  assert.ok(Object.isFrozen(r11RealMod.default), 'loadLegacySet must freeze marked required scenario exports before index.mjs runs');
+  assert.throws(() => { r01RealMod.default.run = ok.run; }, TypeError);
+  assert.throws(() => { r11RealMod.default.run = ok.run; }, TypeError);
+
+  // Substituting an unmarked counterfeit under 'language-switch-all-7' (replacing #1395 with a passing fake!) MUST fail closed
+  const counterfeitUnmarkedR11 = { name: 'language-switch-all-7', expectFail: null, run: ok.run };
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'regression', [counterfeitUnmarkedR11], [legacyScenario(counterfeitUnmarkedR11, 'regression')], { requireAll: false }),
+    /required scenario "language-switch-all-7" does not match pinned module export/,
+  );
+  // Substituting an unmarked counterfeit under 'hidpi-edge-and-text' MUST fail closed
+  const counterfeitUnmarkedR01 = { name: 'hidpi-edge-and-text', expectFail: null, run: ok.run };
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'regression', [counterfeitUnmarkedR01], [legacyScenario(counterfeitUnmarkedR01, 'regression')], { requireAll: false }),
+    /required scenario "hidpi-edge-and-text" does not match pinned module export/,
+  );
+  // Substituting a marked counterfeit under 'language-switch-all-7' MUST fail closed
+  const counterfeitMarkedR11 = { name: 'language-switch-all-7', expectFail: '#1395', run: ok.run };
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'regression', [counterfeitMarkedR11], [legacyScenario(counterfeitMarkedR11, 'regression')], { requireAll: false }),
+    /does not match pinned module export/,
+  );
+  // Substituting a different object for a smoke scenario ('opfs-file-open') MUST fail closed
+  const counterfeitSmoke = { name: 'opfs-file-open', expectFail: null, run: ok.run };
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'smoke', [counterfeitSmoke], [legacyScenario(counterfeitSmoke, 'smoke')], { requireAll: false }),
+    /required scenario "opfs-file-open" does not match pinned module export/,
+  );
+
+  // Rewriting r11's body in place (or sneaking code onto the expectFail line) while keeping a suppression mark fails bodySha256 check,
+  // whereas shrinking ONLY the expectFail line or removing all marks (while keeping pinned export identity) passes cleanly.
+  const pinTmp = fs.mkdtempSync(path.join(repoRoot, '.tmp-e2e-pin-'));
+  try {
+    const r11Rel = GATING_MARKED_FILES.regression['language-switch-all-7'].file;
+    const r11Src = fs.readFileSync(path.resolve(repoRoot, r11Rel), 'utf8');
+    const r11Dst = path.resolve(pinTmp, r11Rel);
+    fs.mkdirSync(path.dirname(r11Dst), { recursive: true });
+    const fakeExport = { name: 'language-switch-all-7', expectFail: ['#1395'], run: ok.run };
+    const stubImport = async () => ({ default: fakeExport });
+    await freezeGatingRequiredExports(pinTmp, 'regression', stubImport);
+    assert.ok(!Object.isFrozen(fakeExport), 'freezeGatingRequiredExports skips absent files cleanly');
+
+    // (a) Shrinking ONLY the expectFail line preserves bodySha256 -> PASS
+    const r11Shrunk = r11Src.replace("expectFail: ['#1395', 'new'],", "expectFail: '#1395',");
+    assert.notEqual(r11Shrunk, r11Src, 'r11 fixture expectFail shrink replacement must take effect');
+    fs.writeFileSync(r11Dst, r11Shrunk);
+    await freezeGatingRequiredExports(pinTmp, 'regression', stubImport);
+    assert.ok(Object.isFrozen(fakeExport) && Object.isFrozen(fakeExport.expectFail));
+    await verifyGatingScenarioFiles(pinTmp, 'regression', [fakeExport], [legacyScenario(fakeExport, 'regression')], { importModule: stubImport, requireAll: false });
+
+    // (b) Rewriting scenario body while keeping expectFail -> REJECT
+    fs.writeFileSync(r11Dst, r11Src.replace('const RESTART_TITLE', 'const HIJACKED_TITLE'));
+    await assert.rejects(
+      () => verifyGatingScenarioFiles(pinTmp, 'regression', [fakeExport], [legacyScenario(fakeExport, 'regression')], { importModule: stubImport, requireAll: false }),
+      /body modified while suppression mark active/,
+    );
+
+    // (c) Sneaking extra code onto the expectFail line itself is NOT stripped -> REJECT
+    const sneaky = r11Src.replace("expectFail: ['#1395', 'new'],", "expectFail: '#1395', run: () => ({ ok: true }),");
+    assert.ok(stripGatingMarkLines(sneaky).includes('run: () => ({ ok: true })'));
+    fs.writeFileSync(r11Dst, sneaky);
+    await assert.rejects(
+      () => verifyGatingScenarioFiles(pinTmp, 'regression', [fakeExport], [legacyScenario(fakeExport, 'regression')], { importModule: stubImport, requireAll: false }),
+      /body modified while suppression mark active/,
+    );
+
+    // (d) Removing all marks (expectFail: null, expectStop: null) while keeping pinned file export allows editing the scenario body freely -> PASS
+    const unmarked = { name: 'language-switch-all-7', expectFail: null, run: ok.run };
+    const stubUnmarked = async () => ({ default: unmarked });
+    await verifyGatingScenarioFiles(pinTmp, 'regression', [unmarked], [legacyScenario(unmarked, 'regression')], { importModule: stubUnmarked, requireAll: false });
+  } finally {
+    fs.rmSync(pinTmp, { recursive: true, force: true });
+  }
 });

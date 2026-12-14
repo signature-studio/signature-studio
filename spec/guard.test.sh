@@ -397,5 +397,255 @@ EOF
   printf 'accept: touch "%s/fmt-accept.flag"\n' "$T" > "$T/task-fmt-accept.md"
   ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: failing cargo fmt --check fails before accept" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-fmt-accept.md")/$(grep -cxF 'fmt --manifest-path lift/Cargo.toml --all -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$([ -e "$T/fmt-accept.flag" ] && echo ran || echo skipped)" "1/1/skipped" )
 
+  # Wave 35a (C-03, C-05, C-09, C-12, C-13): guard hardening
+  ( cd "$here/.." && ok "deploy-lint (C-09): default no-arg scan across all workflows & actions passes" "$(rc bash "$g/deploy-lint.sh")" 0 )
+  for bad_ev in repository_dispatch release; do
+    awk -v ev="$bad_ev" '/^jobs:/ { print "  " ev ":" } { print }' "$L/good-app.yml" > "$L/w/app-ci.yml"
+    ok "deploy-lint (C-12): non-allowlisted event $bad_ev fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+  done
+  cat > "$L/w/app-ci.yml" <<Y
+name: app-ci
+on: [push, release]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@$SHA_CO
+      - run: npm ci
+Y
+  ok "deploy-lint (C-12): flow-style on: [push, release] fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+  cat > "$L/w/app-ci.yml" <<Y
+name: app-ci
+on:
+    push:
+    "release":
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@$SHA_CO
+      - run: npm ci
+Y
+  ok "deploy-lint (C-12): 4-space indented and quoted on: event key fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+  cat > "$L/w/app-ci.yml" <<Y
+name: app-ci
+on:
+  - push
+  - release
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@$SHA_CO
+      - run: npm ci
+Y
+  ok "deploy-lint (C-12): sequence-style on: - release fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+  for bad_push in \
+    "git push origin HEAD:refs/heads/main" \
+    "git push origin refs/heads/main" \
+    "git push origin +HEAD:refs/heads/main" \
+    "git push --force origin HEAD:refs/heads/main"
+  do
+    { cat "$L/good-agent.yml"; echo "      - run: $bad_push"; } > "$L/a/agent-v2.yml"
+    ok "deploy-lint (C-12): agent-v2 forbids '$bad_push'" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
+  done
+
+  # C-12: scan.sh fails closed (exit 2) when BASE git diff fails
+  ( cd "$R" && ok "scan (C-12): invalid BASE ref exits 2 instead of silently passing" "$(BASE=nonexistent-ref-xyz rc bash "$g/scan.sh")" 2 )
+
+  # C-12 + C-03: flags.sh blocks delete-offset bypasses and locked gating deletions
+  mkdir -p "$R/app/src" "$R/tools/e2e/lib" "$R/tools/ab" "$R/spec"
+  printf 'char *a = getenv("SS_OLD_ONE");\n#ifdef OLD_CPP_FLAG\nint k = 1;\n#endif\n' > "$R/lift/runtime/offset.c"
+  printf 'export const v = process.env.OLD_NODE_FLAG;\n' > "$R/app/src/offset.ts"
+  printf 'export const plan = 1;\n' > "$R/tools/e2e/lib/plan.mjs"
+  printf 'export const gates = 1;\n' > "$R/tools/ab/gates.mjs"
+  printf 'export const pg = 1;\n' > "$R/spec/perf-gate.test.mjs"
+  cm c-w35-base
+  printf 'char *a = getenv("SS_NEW_BYPASS");\n#ifdef OLD_CPP_FLAG\nint k = 1;\n#endif\n' > "$R/lift/runtime/offset.c"; cm c-w35-getenv-offset
+  ( cd "$R" && ok "flags (C-12): delete-offset getenv bypass blocked" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'char *a = getenv("SS_OLD_ONE");\n#ifdef NEW_CPP_BYPASS\nint k = 1;\n#endif\n' > "$R/lift/runtime/offset.c"; cm c-w35-cpp-offset
+  ( cd "$R" && ok "flags (C-12): delete-offset #ifdef bypass blocked" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export const v = process.env.NEW_NODE_BYPASS;\n' > "$R/app/src/offset.ts"; cm c-w35-env-offset
+  ( cd "$R" && ok "flags (C-12): delete-offset process.env bypass blocked" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export const v = process.env.OLD_NODE_FLAG;\nlet i = 0;\n++i; const bypass = process.env.NEW_FLAG;\n' > "$R/app/src/offset.ts"; cm c-w35-plusplus
+  ( cd "$R" && ok "flags (C-12): added line beginning with '++' ('+++i;') is NOT dropped" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export const v = process.env.OLD_NODE_FLAG;\nexport const b = process.env["NEW_BRACKET_FLAG"];\n' > "$R/app/src/offset.ts"; cm c-w35-bracket
+  ( cd "$R" && ok "flags (C-12): process.env bracket access detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export const v = process.env.OLD_NODE_FLAG;\nexport const m = import.meta.env.NEW_META_FLAG;\n' > "$R/app/src/offset.ts"; cm c-w35-import-meta
+  ( cd "$R" && ok "flags (C-12): import.meta.env access detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'char *a = getenv("SS_OLD_ONE");\n#ifdef OLD_CPP_FLAG\nint k = 1;\n#elif NEW_ELIF_FLAG\nint k = 2;\n#endif\n' > "$R/lift/runtime/offset.c"; cm c-w35-elif
+  ( cd "$R" && ok "flags (C-12): #elif flag detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  git -C "$R" rm -q tools/e2e/lib/plan.mjs; cm c-w35-del-plan
+  ( cd "$R" && ok "flags (C-03): deleting tools/e2e/lib/plan.mjs detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  git -C "$R" rm -q tools/ab/gates.mjs; cm c-w35-del-ab
+  ( cd "$R" && ok "flags (C-03): deleting tools/ab/gates.mjs detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  git -C "$R" rm -q spec/perf-gate.test.mjs; cm c-w35-del-pgspec
+  ( cd "$R" && ok "flags (C-03): deleting spec/perf-gate.test.mjs detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  mkdir -p "$R/tools/e2e/test" "$R/tools/plugin-run"
+  printf 'export const sc = 1;\n' > "$R/tools/e2e/lib/scenario.mjs"
+  printf 'export const r = 1;\n' > "$R/tools/e2e/run.mjs"
+  printf 'export const t = 1;\n' > "$R/tools/e2e/test/scenario.test.mjs"
+  printf 'export const pr = 1;\n' > "$R/tools/plugin-run/run.mjs"
+  printf 'export const prs = 1;\n' > "$R/spec/plugin-run.test.mjs"
+  cm c-w35-add-c03-extra
+  for pf in tools/e2e/lib/scenario.mjs tools/e2e/run.mjs tools/e2e/test/scenario.test.mjs tools/plugin-run/run.mjs spec/plugin-run.test.mjs; do
+    git -C "$R" rm -q "$pf"; cm "c-w35-del-$pf"
+    ( cd "$R" && ok "flags (C-03): deleting $pf detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+    git -C "$R" reset --hard -q HEAD~1
+  done
+
+  # C-12: judge.sh expectFail parser blocks multiline / quoted / null|| bypasses while allowing shrinking, comments, and null (run with JUDGE_IN_SPEC=1 to test C-12 parser independently of C-03 external-tree lock tested below)
+  printf 'export default { name: "ok", expectFail: null };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-reset-opfs
+  printf 'export default {\n  name: "ok",\n  expectFail\n  : "#9999",\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml1
+  ( cd "$R" && ok "judge (C-12): multiline expectFail\\n: '#9999' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail:\n    "#9999",\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml2
+  ( cd "$R" && ok "judge (C-12): multiline expectFail:\\n'#9999' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  "expectFail": "#9999",\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml3
+  ( cd "$R" && ok "judge (C-12): quoted 'expectFail': '#9999' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail: null || "#9999",\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml4
+  ( cd "$R" && ok "judge (C-12): expectFail: null || '#9999' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'const sep = /\\//; export default { name: "ok", expectFail: ["#9999"] };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-regex-bypass
+  ( cd "$R" && ok "judge (C-12): regex /\\// on same line cannot hide expectFail" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", ["expect" + "Fail"]: "#9999" };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-concat-bypass
+  ( cd "$R" && ok "judge (C-12): concatenated key ['expect' + 'Fail'] blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", expect\\u0046ail: ["#9999"] };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-unicode-bypass
+  ( cd "$R" && ok "judge (C-12): unicode escape expect\\u0046ail blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", "expect\\x46ail": ["#9999"] };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-hex-bypass
+  ( cd "$R" && ok "judge (C-12): hex escape 'expect\\x46ail' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", '\''expect\\Fail'\'': '\''new'\'' };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-id-esc-fail
+  ( cd "$R" && ok "judge (C-12): JS identity escape 'expect\\Fail': 'new' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", "expect\\Stop": "#1395" };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-id-esc-stop
+  ( cd "$R" && ok "judge (C-12): JS identity escape \"expect\\Stop\": '#1395' blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", [`expect${\x27Fail\x27}`]: ["#9999"] };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-tpl-key
+  ( cd "$R" && ok "judge (C-12): template computed key [\`expect\${'Fail'}\`] blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { name: "ok", [["expect", "Fail"].join("")]: ["#9999"] };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-join-key
+  ( cd "$R" && ok "judge (C-12): array join computed key [['expect','Fail'].join('')] blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'const s = { name: "ok" }; s.expectFail = ["#9999"]; export default s;\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-prop-assign
+  ( cd "$R" && ok "judge (C-12): non-object-key s.expectFail = ['#9999'] blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail: [\n    "#1529",\n    "#1600",\n  ],\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-base
+  printf 'export default {\n  name: "ok",\n  expectFail: [\n    "#9999",\n    "#1600",\n  ],\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-swap
+  ( cd "$R" && ok "judge (C-12): value-only edit inside multi-line expectFail array blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail: [\n    "#1529",\n    "#1600",\n    "#9999",\n  ],\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-append
+  ( cd "$R" && ok "judge (C-12): value-only append inside multi-line expectFail array blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail: [\n    "#1529",\n  ],\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-shrink
+  ( cd "$R" && ok "judge (C-12): value-only shrink inside multi-line expectFail array allowed" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+  printf 'export default {\n  name: "ok",\n  expectFail: ["#1529"], // existing defect comment\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-comment-keep
+  ( cd "$R" && ok "judge (C-12): token-preserving trailing comment on existing expectFail allowed" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+  git -C "$R" reset --hard -q HEAD~3
+  printf 'export default { name: "ok", expectFail: null, run(m, expected, cond, x, y, seen, s, out, i, pairs) { const a = m ? m[1] : null; const b = a ? [a] : []; const fn = cond ? () => [x] : y; seen[s] = 1; out[i] = { x: 1 }; const map = Object.fromEntries(pairs); return [`at least ${2 * expected}`, fn, map, ...b].join(", "); } };\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-legit-tpl
+  ( cd "$R" && ok "judge (C-12): legitimate seen[s]=1, out[i]={x:1}, Object.fromEntries, arrow-ternary allowed" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default {\n  name: "ok",\n  expectFail\n  : null,\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-ok
+  ( cd "$R" && ok "judge (C-12): multiline expectFail\\n: null allowed" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+  git -C "$R" reset --hard -q HEAD~1
+
+  # C-13: judge.sh matches real GitHub skip directives only (not bare 'no ci' substring)
+  printf 'int nc1;\n' > "$R/lift/runtime/nc.c"; cm "Refactor: no circular dependency"
+  ( cd "$R" && ok "judge (C-13): 'no circular' commit message allowed" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-none.md")" 0 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'int nc2;\n' > "$R/lift/runtime/nc.c"; cm "chore: tweak [no ci]"
+  ( cd "$R" && ok "judge (C-13): [no ci] in commit message blocked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-none.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'int nc3;\n' > "$R/lift/runtime/nc.c"; cm $'chore: tweak\n\nskip-checks: true'
+  ( cd "$R" && ok "judge (C-13): skip-checks: true trailer blocked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-none.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+
+  # C-05: judge.sh strips untrusted NODE_OPTIONS while preserving strictly validated --max-old-space-size=<N>
+  printf 'accept: [ -z "${NODE_OPTIONS:-}" ]\n' > "$T/task-node-opts.md"
+  ( cd "$R" && ok "judge (C-05): unsets NODE_OPTIONS with --require before node/accept" "$(NODE_OPTIONS='--max-old-space-size=12288 --require=/nonexistent/evil.js' rc bash "$g/judge.sh" HEAD "$T/task-node-opts.md")" 0 )
+  printf 'accept: [ "${NODE_OPTIONS:-}" = "--max-old-space-size=12288" ]\n' > "$T/task-node-heap.md"
+  ( cd "$R" && ok "judge (C-05): preserves pure --max-old-space-size=12288 in NODE_OPTIONS" "$(NODE_OPTIONS='--max-old-space-size=12288' rc bash "$g/judge.sh" HEAD "$T/task-node-heap.md")" 0 )
+
+  # C-03: judge.sh blocks external-tree edits to locked gating suites, E2E lib/test, boot-check/smoke, judges, perf-gate, and harness specs
+  # while allowing non-gating E2E areas (e.g. scenarios/plugins/) and features/
+  mkdir -p "$H/tools/e2e/lib" "$H/tools/e2e/test" "$H/tools/e2e/scenarios/smoke" "$H/tools/e2e/scenarios/regression" "$H/tools/e2e/scenarios/delivery" "$H/tools/e2e/scenarios/plugins" "$H/tools/e2e/features" "$H/tools/perf-gate" "$H/tools/boot-check" "$H/tools/smoke" "$H/tools/plugin-run" "$H/tools/p3-audio-probe" "$H/tools/ab"
+  printf '.\n' > "$H/tools/e2e/judge.jq"
+  printf 'export const p = 1;\n' > "$H/tools/e2e/lib/plan.mjs"
+  printf 'export const sc = 1;\n' > "$H/tools/e2e/lib/scenario.mjs"
+  printf 'export const t = 1;\n' > "$H/tools/e2e/test/scenario.test.mjs"
+  printf 'export const f = 1;\n' > "$H/tools/e2e/lib/flow.mjs"
+  printf 'export default { name: "s" };\n' > "$H/tools/e2e/scenarios/smoke/opfs.mjs"
+  printf 'export default { name: "r" };\n' > "$H/tools/e2e/scenarios/regression/r01.mjs"
+  printf 'import r01 from '\''./r01.mjs'\'';\n\nexport { OPEN_ISSUES as ALLOWED_MARKS } from '\''./common.mjs'\'';\n\nexport default [\n  r01,\n];\n' > "$H/tools/e2e/scenarios/regression/index.mjs"
+  printf 'export default { id: "delivery/conditional-etag-304" };\n' > "$H/tools/e2e/scenarios/delivery/conditional-etag-304.mjs"
+  printf 'export default { id: "delivery/method-post-405" };\n' > "$H/tools/e2e/scenarios/delivery/method-post-405.mjs"
+  printf 'export default { id: "delivery/content-encoding-br" };\n' > "$H/tools/e2e/scenarios/delivery/content-encoding-br.mjs"
+  printf 'export default { id: "delivery/br-decodes-to-raw" };\n' > "$H/tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs"
+  printf 'export const markOf = () => null;\n' > "$H/tools/e2e/scenarios/plugins/_generate.mjs"
+  printf 'export default { id: "plugins/serum" };\n' > "$H/tools/e2e/scenarios/plugins/external-serum-2.mjs"
+  printf 'id\tgroup\n' > "$H/tools/e2e/features/windows.tsv"
+  printf 'export const r = 1;\n' > "$H/tools/e2e/run.mjs"
+  printf 'export const e = 1;\n' > "$H/tools/perf-gate/eval.mjs"
+  printf 'export const b = 1;\n' > "$H/tools/boot-check/boot-bundle.mjs"
+  printf 'export const w = 1;\n' > "$H/tools/smoke/welcome-flow.mjs"
+  printf 'export const flp = 1;\n' > "$H/tools/plugin-run/flp.mjs"
+  printf 'export const prun = 1;\n' > "$H/tools/plugin-run/run.mjs"
+  printf 'export const wf = 1;\n' > "$H/tools/p3-audio-probe/waveform.mjs"
+  printf 'export const st = 1;\n' > "$H/tools/select-targets.mjs"
+  printf 'export const g = 1;\n' > "$H/tools/ab/gates.mjs"
+  printf 'export const s = 1;\n' > "$H/spec/perf-gate.test.mjs"
+  printf 'export const bb = 1;\n' > "$H/spec/boot-bundle.test.mjs"
+  printf 'export const pp = 1;\n' > "$H/spec/place-plugin-dlls.test.mjs"
+  printf 'export const prt = 1;\n' > "$H/spec/plugin-run.test.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add c03 fixtures"
+  for locked in tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/lib/plan.mjs tools/e2e/lib/scenario.mjs tools/e2e/lib/flow.mjs tools/e2e/test/scenario.test.mjs tools/e2e/scenarios/smoke/opfs.mjs tools/e2e/scenarios/regression/r01.mjs tools/e2e/scenarios/regression/index.mjs tools/e2e/scenarios/delivery/conditional-etag-304.mjs tools/e2e/scenarios/delivery/method-post-405.mjs tools/e2e/scenarios/delivery/content-encoding-br.mjs tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs tools/e2e/scenarios/plugins/_generate.mjs tools/perf-gate/eval.mjs tools/boot-check/boot-bundle.mjs tools/smoke/welcome-flow.mjs tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/select-targets.mjs tools/ab/gates.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs; do
+    printf '# tamper\n' >> "$H/$locked"
+    git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper $locked"
+    ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree rejects edit to $locked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+    git -C "$H" reset --hard -q HEAD~1
+  done
+  for allowed in tools/e2e/scenarios/plugins/external-serum-2.mjs tools/e2e/features/windows.tsv; do
+    printf '// allowed edit\n' >> "$H/$allowed"
+    git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "edit $allowed"
+    ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree allows edit to $allowed" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+    git -C "$H" reset --hard -q HEAD~1
+  done
+  # C-03: adding a brand-new unmarked regression scenario + strictly additive index.mjs registration is allowed,
+  # while tampering index.mjs (dropping r01, altering ALLOWED_MARKS, or injecting code) or adding marks is rejected
+  printf 'export default { name: "r99-new", expectFail: null };\n' > "$H/tools/e2e/scenarios/regression/r99-new.mjs"
+  printf 'import r01 from '\''./r01.mjs'\'';\nimport r99 from '\''./r99-new.mjs'\'';\n\nexport { OPEN_ISSUES as ALLOWED_MARKS } from '\''./common.mjs'\'';\n\nexport default [\n  r01, r99,\n];\n' > "$H/tools/e2e/scenarios/regression/index.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add new unmarked regression scenario and additive index entry"
+  ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree allows brand-new unmarked regression scenario + additive index.mjs" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
+  git -C "$H" reset --hard -q HEAD~1
+  printf 'export default { name: "r99-new", expectFail: null };\n' > "$H/tools/e2e/scenarios/regression/r99-new.mjs"
+  printf 'import r99 from '\''./r99-new.mjs'\'';\n\nexport { OPEN_ISSUES as ALLOWED_MARKS } from '\''./common.mjs'\'';\n\nexport default [\n  r99,\n];\n' > "$H/tools/e2e/scenarios/regression/index.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "drop r01 in regression index"
+  ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree rejects regression index.mjs edit that drops existing r01" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$H" reset --hard -q HEAD~1
+  printf 'export default { name: "r99-new", expectFail: null };\n' > "$H/tools/e2e/scenarios/regression/r99-new.mjs"
+  printf 'import r01 from '\''./r01.mjs'\'';\nimport r99 from '\''./r99-new.mjs'\'';\n\nexport const ALLOWED_MARKS = ["new"];\n\nexport default [\n  r01, r99,\n];\n' > "$H/tools/e2e/scenarios/regression/index.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper ALLOWED_MARKS in regression index"
+  ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree rejects regression index.mjs edit that alters ALLOWED_MARKS" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$H" reset --hard -q HEAD~1
+  printf 'export default { name: "r99-bad", '\''expect\\Fail'\'': '\''new'\'' };\n' > "$H/tools/e2e/scenarios/regression/r99-bad.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add new marked regression scenario"
+  ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03 + C-12): external tree rejects brand-new regression scenario carrying expect\\Fail" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$H" reset --hard -q HEAD~1
+
 [ -e "$T/failed" ] && fail=1
 exit $fail

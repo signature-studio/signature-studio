@@ -1,7 +1,7 @@
 // The plan of a run (Issue #1485, #1506): the arguments, the displays and their rows, the budget of a row, the shard, the result of a scenario and the acceptance
 // of a scenario and of a row. Pure (no browser), so the tests can use it.
 // The display names: 4k-dpr1, 4k-dpr2, 4k-random (as before) and dpr:<number> (e.g. dpr:1.25): the CSS size is 3840 / DPR by 2160 / DPR.
-import { areaOf, runOrder, shardOf, sortById } from './scenario.mjs';
+import { areaOf, checkGatingMarks, isAllowedGatingSuppression, runOrder, shardOf, sortById } from './scenario.mjs';
 
 export const DISPLAY = { width: 3840, height: 2160, refreshHzTarget: 120 };
 export const FAIL_LOG_LINES = 200;
@@ -124,6 +124,7 @@ export const errored = (s) => (s.error ?? null) !== null;
  * and failedRequests (its ok and its stuckToasts are not judged), and no engine stop unless it declares the stop (expectStop: '#<Issue>' or 'new').
  */
 export function scenarioPasses(s) {
+  if (!isAllowedGatingSuppression(s.area, s.name ?? s.id, s.expectFail ?? null, s.expectStop ?? null)) return false;
   if (s.skipped === true || s.dprOk === false || errored(s)) return false;
   if ((s.startStalls ?? 0) > 0 || (s.engineLateWriteLost ?? 0) > 0) return false;
   if (s.presentFps != null && !(typeof s.presentFps === 'number' && s.presentFps > 0)) return false;
@@ -190,6 +191,10 @@ export function runPasses(rows, expected, { reportOnly = false } = {}) {
  * cut to the shard, and repeated `repeat` times. Returns [{ sc, repeat }]. Throws when `only` names no scenario of the set.
  */
 export function planScenarios(all, { only = null, shard = null, repeat = 1 } = {}) {
+  for (const set of ['smoke', 'regression']) {
+    const gating = all.filter((s) => s?.area === set);
+    if (gating.length > 0) checkGatingMarks(set, gating, { requireAll: false });
+  }
   let list = all;
   if (only !== null) {
     if (only.length === 0 || only.some((n) => !all.some((s) => s.id === n || s.name === n))) {

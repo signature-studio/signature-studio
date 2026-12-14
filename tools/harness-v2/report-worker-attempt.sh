@@ -35,6 +35,18 @@ resolve_artifact_dir() {
   fi
 }
 
+read_stage_ok() {
+  local n=$1 root=$2 prefix=$3 file=$4
+  [ -d "$root" ] && [ ! -L "$root" ] || return 0
+  # Never read subdirectories when root flat meta.json exists (blocks worker-planted subtrees).
+  if [ -e "$root/meta.json" ] || [ -L "$root/meta.json" ]; then
+    return 0
+  fi
+  local p="$root/${prefix}-${n}/${file}"
+  [ -f "$p" ] && [ ! -L "$p" ] || return 0
+  jq -r --argjson n "$n" 'if (.issue == $n) and (.skipped != true) and ((.ok | type) == "boolean") then (.ok | tostring) else "" end' "$p" 2>/dev/null || true
+}
+
 sanitize_diag_tail() {
   local file=$1 max_lines=${2:-20} max_bytes=${3:-1500}
   [ -f "$file" ] && [ ! -L "$file" ] && [ -s "$file" ] || return 0
@@ -165,7 +177,7 @@ main() {
   local artifacts_root="$RUNNER_TEMP/artifacts"
   local script_dir
   script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  local n tier art_dir stage diag snippet
+  local n tier art_dir worker_stage export_ok stage diag snippet pr_ok rev_ok
   jq -e 'type == "array"' >/dev/null <<<"$CLAIMED" || { echo "report-worker-attempt: invalid CLAIMED JSON" >&2; exit 2; }
 
   for n in $(jq -r '.[]' <<<"$CLAIMED"); do
@@ -176,17 +188,29 @@ main() {
       *) tier=primary ;;
     esac
 
-    if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
+    art_dir=$(resolve_artifact_dir "$n" "$artifacts_root")
+    worker_stage="infra"
+    export_ok="true"
+    if [ -n "$art_dir" ]; then
+      worker_stage=$(jq -r 'if (.stage | type) == "string" and (.stage | length) > 0 then .stage else "infra" end' "$art_dir/meta.json" 2>/dev/null || echo infra)
+      export_ok=$(jq -r 'if .exportOk == false then "false" else "true" end' "$art_dir/meta.json" 2>/dev/null || echo true)
+    fi
+    pr_ok=$(read_stage_ok "$n" "$artifacts_root" "agent-v2-pr" "open-pr.json")
+    rev_ok=$(read_stage_ok "$n" "$artifacts_root" "agent-v2-review" "diff-review.json")
+    # C-08: Per-issue pr-opened requires THIS issue's worker leg to have completed export (meta.stage == "export" and exportOk != false),
+    # open-pr.json ok == true, and diff-review.json ok == true so a sibling matrix leg's worker failure (WORKER_RES=failure)
+    # never blocks a passing issue while a failed worker leg for THIS issue can never be misreported as pr-opened.
+    if { [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ] && [ "$rev_ok" = "true" ]; } || { [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" != "false" ] && [ "$rev_ok" != "false" ]; }; then
       post_comment_idempotent "$n" "<!-- harness-v2:attempt:pr-opened tier=$tier --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
       continue
     fi
 
-    art_dir=$(resolve_artifact_dir "$n" "$artifacts_root")
-    stage="infra"
-    if [ -n "$art_dir" ]; then
-      stage=$(jq -r 'if (.stage | type) == "string" and (.stage | length) > 0 then .stage else "infra" end' "$art_dir/meta.json" 2>/dev/null || echo infra)
-    fi
-    if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" != "success" ]; then
+    stage="$worker_stage"
+    if [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ]; then
+      stage="diff-review"
+    elif [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "false" ]; then
+      stage="open-pr"
+    elif [ "$WORKER_RES" = "success" ] && [ "$PR_RES" != "success" ]; then
       stage="open-pr"
     elif [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" != "success" ]; then
       stage="diff-review"

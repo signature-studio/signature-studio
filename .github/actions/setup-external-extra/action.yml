@@ -17,7 +17,7 @@ runs:
     - id: extra-keys
       if: github.event_name != 'merge_group'
       shell: bash
-      run: bash tools/harness-v2/extract-external-extra.sh --keys >> "$GITHUB_OUTPUT"
+      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-ext-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; git worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/extract-external-extra.sh" --keys "$tm/ci/external-extra.tsv" "$tm/ci/artifacts.lock" "$tm/tools/harness-v2/extract-external-extra.sh" >> "$GITHUB_OUTPUT"
     - id: ext-small
       if: github.event_name != 'merge_group'
       uses: runs-on/cache/restore@v5.0.7
@@ -73,7 +73,7 @@ runs:
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: for p in "small:${{ steps.ext-small.outputs.cache-hit }}" "massive-xl:${{ steps.ext-massive.outputs.cache-hit }}" "kilohearts:${{ steps.ext-kilohearts.outputs.cache-hit }}" "bundles:${{ steps.ext-bundles.outputs.cache-hit }}" "softube:${{ steps.ext-softube.outputs.cache-hit }}"; do [ "${p#*:}" = "true" ] || bash tools/harness-v2/extract-external-extra.sh "${p%%:*}"; done
+      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-ext"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; git worktree add --detach "$tm" "$ref"; for p in "small:${{ steps.ext-small.outputs.cache-hit }}" "massive-xl:${{ steps.ext-massive.outputs.cache-hit }}" "kilohearts:${{ steps.ext-kilohearts.outputs.cache-hit }}" "bundles:${{ steps.ext-bundles.outputs.cache-hit }}" "softube:${{ steps.ext-softube.outputs.cache-hit }}"; do [ "${p#*:}" = "true" ] || bash "$tm/tools/harness-v2/extract-external-extra.sh" "${p%%:*}" lift/out-app/external-extra "$tm/ci/external-extra.tsv" "$tm/ci/artifacts.lock"; done
     - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:

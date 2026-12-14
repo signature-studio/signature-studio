@@ -18,7 +18,7 @@ runs:
   steps:
     - id: lock-keys
       shell: bash
-      run: bash tools/harness-v2/run-engine-assets.sh --keys >> "$GITHUB_OUTPUT"
+      run: bash tools/harness-v2/run-engine-assets.sh --keys ci/artifacts.lock ci/external-installers.txt ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - id: host-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -26,7 +26,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv') }}
+        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'tools/harness-v2/run-engine-assets.sh') }}
     - id: resources-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -34,7 +34,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources
-        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'app/scripts/lib/*.mjs') }}
+        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
     - id: plugins-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -42,7 +42,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/plugins
-        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
+        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
     - id: ext-cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -50,14 +50,14 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external
-        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs', 'tools/harness-v2/run-engine-assets.sh') }}
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'app/scripts/lib/*.mjs') }}
+        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
     - id: wasm-tc
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -65,7 +65,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: ${{ runner.temp }}/wasm-tc
-        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh', '.github/actions/setup-engine-toolchain/action.yml') }}
     - if: steps.wasm-tc.outputs.cache-hit != 'true'
       uses: emscripten-core/setup-emsdk@v16
       with:
@@ -74,15 +74,21 @@ runs:
       run: |
         [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
         test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
-    - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+    - name: Fetch locked installers from R2 (verified against ci/artifacts.lock)
+      if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-        SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
       run: |
         [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-dependabot-engine: R2_ARTIFACT credentials unavailable (warm caches required on merge_group)" >&2; exit 1; }
-        bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+        vf(){ local k=$1 f=$2 r sz sh _ ls cs; [ -f "$f" ] && [ ! -L "$f" ] || return 1; r=$(awk -F'\t' -v k="$k" '{sub(/\r$/,"")} !/^#/&&NF>=4&&$1==k{print $2"\t"$3"\t"$4;exit}' ci/artifacts.lock); [ -n "$r" ] || return 1; IFS=$'\t' read -r sz sh _ <<<"$r"; [[ "$sz" =~ ^[1-9][0-9]*$ ]] && [[ "$sh" =~ ^[0-9a-f]{64}$ ]] || return 1; ls=$(stat -c %s "$f"); cs=$(sha256sum "$f"|awk '{print $1}'); [ "$ls" = "$sz" ] && [ "$cs" = "$sh" ]; }; va="$RUNNER_TEMP/verified-assets"; rm -rf "$va"; mkdir -p "$va/external"; H="${{ steps.host-cache.outputs.cache-hit }}"; R="${{ steps.resources-cache.outputs.cache-hit }}"; P="${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"; E="${{ steps.ext-cache.outputs.cache-hit }}"; fk=installers/flstudio_win64_26.1.7.5653.exe; if [ "$H" != true ] || [ "$R" != true ] || [ "$P" != true ]; then aws s3 cp "s3://signature-studio-artifacts/$fk" "$va/host-installer.exe" && vf "$fk" "$va/host-installer.exe" || { rm -f "$va/host-installer.exe"; echo "setup-dependabot-engine: failed lock verify $fk" >&2; exit 1; }; fi; if [ "$E" != true ] || [ "$H" != true ]; then mkdir -p lift/out-app/external; while IFS= read -r k; do k=${k%$'\r'}; [ -n "$k" ] || continue; case "$k" in \#*) continue ;; esac; [[ "$k" == installers/* && "$k" != *".."* && "$k" != */ ]] || exit 1; d="$va/external/${k##*/}"; e="lift/out-app/external/${k##*/}"; if [ -f "$e" ] && vf "$k" "$e"; then [ "$e" -ef "$d" ] || cp -f "$e" "$d"; else aws s3 cp "s3://signature-studio-artifacts/$k" "$d" && vf "$k" "$d" || { rm -f "$d"; echo "setup-dependabot-engine: failed lock verify $k" >&2; exit 1; }; [ "$d" -ef "$e" ] || cp -f "$d" "$e"; fi; done < ci/external-installers.txt; fi
+    - name: Extract verified engine assets (zero R2 credentials)
+      if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        va="$RUNNER_TEMP/verified-assets"; trap 'rm -rf "$va"' EXIT
+        LOCK_FILE="$PWD/ci/artifacts.lock" EXT_LIST="$PWD/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" VERIFIED_EXT_DIR="$va/external" SRC=s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe bash tools/harness-v2/run-engine-assets.sh --extract-only "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
       run: test -d lift/out-app/host-extra/plugins && node tools/place-plugin-dlls.mjs --strict
