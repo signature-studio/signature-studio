@@ -3258,6 +3258,344 @@ fn os_worker_shadow_stack_canary_is_checked_when_the_worker_is_reaped() {
     );
 }
 
+/// Issue #2007: the scheduler and CreateThread, natively. The harness links ss_thread.c itself and stubs only what the scheduler reaches outside it (the clock, the guest stack, the
+/// guest context). `main` runs the scenario that argv[1] names.
+const C_THREAD_PLACE_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <string.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+
+static uint32_t g_last_err;
+static uint64_t g_vclock = SS_CLOCK_START_MS * SS_TICKS_PER_MS;
+static unsigned g_cb_depth = 1u;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { g_last_err = code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
+uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
+void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
+int ss_sys_cs_try_take(uint64_t addr, unsigned thread) { (void)addr; (void)thread; return 1; }
+void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
+int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
+int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
+uint32_t *ss_event_multi_futex(uint32_t **waiters_out) { if (waiters_out) *waiters_out = NULL; return NULL; }
+double ss_audio_now_ms(void) { return -1.0; }
+int ss_audio_paced(void) { return 0; }
+
+/* The guest stack of a CreateThread is allocated here; the scenario "two-creators" makes the first creator yield in it, with its place taken and not yet filled. fail_alloc makes the
+ * next allocation fail. */
+static int yield_in_alloc, fail_alloc;
+void *__real_calloc(size_t n, size_t sz);
+void ss_imp_VirtualAlloc(void)
+{
+    size_t sz = (size_t)R[2];
+
+    if (fail_alloc) {
+        fail_alloc = 0;
+        R[0] = 0;
+        return;
+    }
+    if (yield_in_alloc && cur != 0) {
+        yield_in_alloc = 0;
+        ss_thread_sleep("VirtualAlloc", 1);
+    }
+    R[0] = (uint64_t)(uintptr_t)__real_calloc(1, sz ? sz : 4096u);
+}
+void ss_imp_VirtualFree(void) { R[0] = 1u; }
+
+/* The libc allocations that create_thread_core makes for a place (teb, tls, fls: calloc calls 1 to 3 of the create) go through this hook. The first creator yields at the call that
+ * calloc_yield_at names (1-based; 0 for none), with its place taken and not yet filled. */
+static unsigned calloc_yield_at, calloc_seen;
+void *__wrap_calloc(size_t n, size_t sz)
+{
+    if (calloc_yield_at && cur != 0 && ++calloc_seen == calloc_yield_at) {
+        calloc_yield_at = 0;
+        ss_thread_sleep("calloc", 1);
+    }
+    return __real_calloc(n, sz);
+}
+
+/* The switch hook runs in switch_to before the switch: the target is ready and holds no place under creation, a finished thread is never the target again, and the first switch away from the
+ * finished thread takes a libc lock that the main thread holds, so the finished thread waits for it inside the scheduler. */
+static pthread_mutex_t M = PTHREAD_MUTEX_INITIALIZER;
+static int lock_in_switch;
+static int fin_seen;
+static unsigned fidx;
+
+void ss_audio_switch_note(unsigned from, unsigned to)
+{
+    if (fin_seen && to == fidx) {
+        fprintf(stderr, "a finished thread (%u) was scheduled again\n", fidx);
+        abort();
+    }
+    CHECK(T[to].state == T_READY);
+    if (to) CHECK(!T[to].reserved && T[to].teb != NULL);
+    if (fidx && from == fidx && T[from].state == T_DONE) {
+        fin_seen = 1;
+        if (lock_in_switch) {
+            lock_in_switch = 0;
+            (void)pthread_mutex_lock(&M);
+        }
+    }
+}
+
+static void finisher(uint64_t arg) { (void)arg; }
+
+static void scenario_finish_with_lock_held(void)
+{
+    uint64_t h;
+    int f;
+
+    CHECK(pthread_mutex_lock(&M) == 0);
+    h = ss_thread_spawn(finisher, 0);
+    CHECK(h != 0);
+    f = handle_index(h);
+    CHECK(f >= 1);
+    fidx = (unsigned)f;
+    lock_in_switch = 1;
+    ss_thread_sleep("hold", 2);
+    CHECK(T[f].state == T_DONE);
+    CHECK(pending_free == NULL);
+    CHECK(T[f].teb == NULL);
+    CHECK(pthread_mutex_unlock(&M) == 0);
+    CHECK((int)reusable_slot() == f);
+}
+
+static int made[3];
+static int alloc_yield_for_1;
+static unsigned calloc_at_for_1;
+
+static void child(uint64_t arg) { (void)arg; }
+
+static void creator(uint64_t k)
+{
+    uint64_t h;
+
+    if (k == 1) {
+        yield_in_alloc = alloc_yield_for_1;
+        calloc_yield_at = calloc_at_for_1;
+        calloc_seen = 0;
+    }
+    h = ss_thread_spawn(child, k);
+    CHECK(h != 0);
+    made[k] = handle_index(h);
+}
+
+/* Two creators run at once; the first one yields in the allocation that the arguments name (the guest stack, or the calloc call of its place), with its place taken and not yet filled. Each creator
+ * makes one child, and the creators and the children have all ended when the function returns. The table is not full here, so every place is fresh (scenario_two_creators_in_a_full_table reuses them). */
+static void two_creators(int alloc_yield, unsigned calloc_at)
+{
+    uint64_t h1, h2;
+    int c1, c2;
+
+    alloc_yield_for_1 = alloc_yield;
+    calloc_at_for_1 = calloc_at;
+    h1 = ss_thread_spawn(creator, 1);
+    h2 = ss_thread_spawn(creator, 2);
+    CHECK(h1 != 0 && h2 != 0);
+    c1 = handle_index(h1);
+    c2 = handle_index(h2);
+    while (!ss_thread_is_done((unsigned)c1) || !ss_thread_is_done((unsigned)c2)) ss_thread_sleep("wait", 1);
+    CHECK(made[1] >= 1 && made[2] >= 1);
+    CHECK(made[1] != made[2]);
+    CHECK(calloc_at == 0 || calloc_seen == calloc_at);   /* the yield happened, at the calloc that was named */
+    while (!ss_thread_is_done((unsigned)made[1]) || !ss_thread_is_done((unsigned)made[2])) ss_thread_sleep("wait", 1);
+}
+
+static void scenario_two_creators_yield(void)
+{
+    two_creators(1, 0);
+}
+
+/* The teb, tls and fls allocations of the first creator's place (calloc calls 1 to 3) each yield in turn, one round for each. The table is not full, so the rounds take fresh places. */
+static void scenario_two_creators_calloc_yield(void)
+{
+    unsigned k;
+
+    for (k = 1; k <= 3; k++) two_creators(0, k);
+}
+
+/* Spawns threads until the table is full (SS_THREAD_MAX), then waits until they have all ended and given their places back (free_pending). From here on CreateThread takes the place of a
+ * finished thread (reusable_slot), and never a fresh one. */
+static void fill_table_with_finished_threads(void)
+{
+    unsigned i;
+
+    while (nthr < SS_THREAD_MAX) CHECK(ss_thread_spawn(child, 0) != 0);
+    for (i = 1; i < SS_THREAD_MAX; i++) {
+        while (!ss_thread_is_done(i)) ss_thread_sleep("wait", 1);
+    }
+    CHECK(nthr == SS_THREAD_MAX);
+    CHECK(reusable_slot() != 0);
+}
+
+/* The table is full: the two creators and their children take the places of finished threads. The first creator yields in its guest stack allocation, or in one of the libc allocations of
+ * its place (calloc calls 1 to 3), while its place is taken. The table stays full, so every index is a reused place. */
+static void scenario_two_creators_in_a_full_table(void)
+{
+    unsigned k;
+
+    fill_table_with_finished_threads();
+    two_creators(1, 0);
+    CHECK(nthr == SS_THREAD_MAX);
+    for (k = 1; k <= 3; k++) {
+        two_creators(0, k);
+        CHECK(nthr == SS_THREAD_MAX);
+    }
+}
+
+/* A CreateThread whose guest stack fails gives its place back: the next CreateThread takes the index that the failed one would have taken. */
+static void scenario_failed_create_keeps_the_index(void)
+{
+    uint64_t h1, h2;
+
+    fail_alloc = 1;
+    h1 = ss_thread_spawn(child, 1);
+    CHECK(h1 == 0);
+    h2 = ss_thread_spawn(child, 2);
+    CHECK(h2 != 0);
+    CHECK(handle_index(h2) == 1);
+    while (!ss_thread_is_done(1)) ss_thread_sleep("wait", 1);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "finish-with-lock-held") == 0) scenario_finish_with_lock_held();
+    else if (argc == 2 && strcmp(argv[1], "two-creators") == 0) scenario_two_creators_yield();
+    else if (argc == 2 && strcmp(argv[1], "two-creators-calloc") == 0) scenario_two_creators_calloc_yield();
+    else if (argc == 2 && strcmp(argv[1], "two-creators-full-table") == 0) scenario_two_creators_in_a_full_table();
+    else if (argc == 2 && strcmp(argv[1], "create-fails-keeps-index") == 0) scenario_failed_create_keeps_the_index();
+    else return 2;
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+fn run_native_thread_harness(tag: &str, scenario: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_THREAD_PLACE_HARNESS).expect("write native thread harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-Wno-clobbered",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .args([
+            "-no-pie",
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-Wl,--wrap=calloc",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the native thread harness");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(scenario)
+        .output()
+        .expect("run the native thread harness");
+
+    assert!(
+        run.status.success(),
+        "native thread harness ({scenario}) failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// Issue #2007: a thread that is ending is never switched to, and its place is given back once, even while the first switch away from it waits for a libc lock that another thread holds.
+#[test]
+fn finishing_thread_is_never_rescheduled_and_its_place_is_given_back_while_a_libc_lock_is_held() {
+    run_native_thread_harness("finishing_thread", "finish-with-lock-held");
+}
+
+/// Issue #2007: two CreateThread calls never take the same place, also when the first one yields while its guest stack is allocated.
+#[test]
+fn two_create_thread_calls_never_share_a_place_while_one_yields() {
+    run_native_thread_harness("create_race", "two-creators");
+}
+
+/// Issue #2007: the same when the first CreateThread yields in a libc allocation of its place (teb, tls or fls), one round for each. A place that is half made is never scheduled.
+#[test]
+fn two_create_thread_calls_never_share_a_place_while_one_yields_in_a_libc_allocation() {
+    run_native_thread_harness("create_race_calloc", "two-creators-calloc");
+}
+
+/// Issue #2007: when the table is full, two CreateThread calls never take the same finished place, also when the first one yields while its place is taken (the guest stack, or a libc
+/// allocation of its place). The table stays full, so every index is a reused place.
+#[test]
+fn two_create_thread_calls_never_share_a_reused_place_when_the_table_is_full() {
+    run_native_thread_harness("create_race_full", "two-creators-full-table");
+}
+
+/// Issue #2007: a CreateThread that fails gives its place back, and the next one takes the index (and so the id and the handle) it would have taken without the failure.
+#[test]
+fn failed_create_thread_gives_its_place_back_and_the_next_one_takes_the_same_index() {
+    run_native_thread_harness("create_failed", "create-fails-keeps-index");
+}
+
+#[test]
+fn shadow_stack_switch_refusal_names_both_threads_and_the_finished_state() {
+    // ss_thread_wasm.c is compiled only for emscripten, so the diagnostic is checked on the source text.
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let source = fs::read_to_string(runtime_dir.join("ss_thread_wasm.c")).expect("read ss_thread_wasm.c");
+
+    let transfer = c_function_body(
+        &source,
+        "void ss_thread_wasm_transfer(unsigned from, unsigned to, int from_done)",
+    );
+    assert!(
+        transfer.contains("a switch to a thread that has no shadow stack region"),
+        "the refusal keeps its message:\n{transfer}",
+    );
+    assert!(
+        transfer.contains("(from thread %u to thread %u, from_done %d)\", from, to, from_done);"),
+        "the refusal names from, to and from_done:\n{transfer}",
+    );
+}
+
 /// Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) and msimg32!AlphaBlend (ss_gdi.c). The harness links the loader and the module table, the GDI
 /// and raster units, and answers the window table for a visible and a hidden window. ss_desk_wrote is defined here: it records what the compositor is told.
 const C_ALPHABLEND_HARNESS: &str = r#"

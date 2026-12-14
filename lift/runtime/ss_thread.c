@@ -150,6 +150,7 @@ typedef struct {
     int state;
     uint32_t suspend;
     int started, closed;
+    uint8_t reserved;       /* 1 while create_thread_core takes this place: another CreateThread does not take it and the scheduler does not run it */
     int is_os;
     uint8_t os_pool;        /* 1 when the dedicated OS worker was given to a Pro Audio pool thread (SS_OS_POOL_WORKERS) */
     uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
@@ -382,7 +383,7 @@ static unsigned reusable_slot(void)
     for (i = 1; i < nthr; i++) {
         const thr *t = &T[i];
 
-        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != T_DONE || t == pending_free || t->teb != NULL) continue;
+        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != T_DONE || t == pending_free || t->reserved || t->teb != NULL) continue;
         if (t->is_os && __atomic_load_n(&t->os_done_futex, __ATOMIC_ACQUIRE) < 3u) continue;
         if (!t->closed && !t->nbody) continue;
         if (best == 0 || t->done_seq < T[best].done_seq) best = i;
@@ -536,12 +537,19 @@ static void wait_count_sub(const twait *w)
     }
 }
 
+/* A thread that is ending: its state is T_DONE, or it is the place that free_pending gives back. Such a thread never waits and is never made ready again. */
+static int is_finishing(const thr *t)
+{
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == T_DONE || t == pending_free;
+}
+
 /* Tests the wait of thread t; when satisfied the thread becomes READY. */
 static int try_wake(thr *t)
 {
     uint32_t r;
     int ok = 0;
 
+    if (is_finishing(t)) return 0;
     switch (t->w.kind) {
     case W_SLEEP:
         if (now_ticks() >= t->w.deadline) {
@@ -676,9 +684,11 @@ static void free_pending(void)
 {
     thr *p = pending_free;
 
+    /* The place is claimed before the reap, which may wait for a libc lock: a thread that waits there does not free the place a second time, nor clears the place of a thread that finishes meanwhile. */
+    pending_free = NULL;
     reap_os_threads();
     if (!p) return;
-    pending_free = NULL;
+    if (p->state != T_DONE) ss_stop("scheduler", "a thread whose place is given back is not done");
 #ifndef __EMSCRIPTEN__
     if (p->cstack) munmap(p->cstack, p->cstack_len + 4096u);
     p->cstack = NULL;
@@ -1124,7 +1134,8 @@ static int schedule_ex(int slice)
         double now_ms, headroom;
         uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_SEQ_CST);
 
-        reap_os_threads();
+        /* A thread that is ending makes no libc call here: reap frees the place of an OS worker, and that free may wait for a lock held by a parked thread. The next thread reaps in free_pending. */
+        if (!is_finishing(&T[cur])) reap_os_threads();
 
 #if defined(__EMSCRIPTEN__) || defined(SS_RING_POLL_HOOK)
         if (ss_input_ring_poll) ss_input_ring_poll();
@@ -1298,6 +1309,11 @@ static int schedule(void) { return schedule_ex(0); }
 /* cur gives up the processor for the wait that begin_wait filled in. Returns when the wait is over. */
 static void park(void)
 {
+    if (is_finishing(&T[cur])) {
+        /* A thread that is ending never waits: its state stays T_DONE, and the processor goes on as in thread_finish. */
+        schedule();
+        ss_stop("scheduler", "a finished thread was resumed");
+    }
     T[cur].state = T_WAITING;
     wait_count_add(&T[cur].w);
     T[cur].w.seq = ++wait_seq;
@@ -1420,8 +1436,9 @@ void ss_thread_sleep(const char *api, uint32_t ms)
         return;
     }
     if (ms == 0) {
-        T[cur].state = T_READY;
+        if (!is_finishing(&T[cur])) T[cur].state = T_READY;
         schedule();
+        if (is_finishing(&T[cur])) ss_stop("scheduler", "a finished thread was resumed");
         return;
     }
     begin_wait(W_SLEEP, api, ms);
@@ -1430,10 +1447,14 @@ void ss_thread_sleep(const char *api, uint32_t ms)
 
 int ss_thread_switch(void)
 {
+    int r;
+
     if (ss_is_os_worker) return 0;
     if (nthr < 2) return 0;
-    T[cur].state = T_READY;
-    return schedule();
+    if (!is_finishing(&T[cur])) T[cur].state = T_READY;
+    r = schedule();
+    if (is_finishing(&T[cur])) ss_stop("scheduler", "a finished thread was resumed");
+    return r;
 }
 
 /* Issue #1578: the slice end inside a callback offers the desk's compose only while no window table is being written (ss_win_table_begin / ss_win_table_end, ss_win.c). */
@@ -2240,6 +2261,20 @@ static int resume_asio_kind(const thr *t)
     return kind;
 }
 
+/* A place that create_thread_core took and could not fill: it is a finished thread's place again, so the next CreateThread may take it. A new place (fresh) is uncounted in nthr again, unless
+ * another creator has taken a later place meanwhile: the indexes, ids and handles of the CreateThread calls after a failure are then the same as without it. */
+static void unfill_place(unsigned i, int fresh)
+{
+    unsigned counted = i + 1u;
+
+    memset(&T[i], 0, sizeof T[i]);
+    T[i].idx = i;
+    T[i].state = T_DONE;
+    T[i].closed = 1;
+    T[i].done_seq = ++done_clock;
+    if (fresh) __atomic_compare_exchange_n(&nthr, &counted, i, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 /* The body of CreateThread (R[0] = the handle, or 0 with the last error set). `nbody` is NULL for a CreateThread of the guest; ss_thread_spawn passes a C function (decision 0171). */
 static void create_thread_core(const char *api, uint64_t stk, uint64_t start, uint64_t param, uint32_t flags, uint64_t ptid, void (*nbody)(uint64_t), uint64_t narg)
 {
@@ -2247,6 +2282,7 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
     {
         uint64_t reserve, gbase, top;
         unsigned i, slot;
+        int fresh;
         thr *t;
 
         ensure_init();
@@ -2257,6 +2293,16 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
             fail(8, 0); /* ERROR_NOT_ENOUGH_MEMORY (8): the page names no code for a limit */
             return;
         }
+        /* The place is taken here, before anything that may wait (a libc lock of free or malloc, the guest stack): another CreateThread does not take it, and the scheduler does not run it
+         * while it is half made (state 0 is T_READY). A new place counts in nthr at once, and a failure uncounts it again (unfill_place). */
+        i = slot;
+        fresh = i == nthr;
+        t = &T[i];
+        t->reserved = 1;
+        __atomic_store_n(&t->state, T_DONE, __ATOMIC_RELEASE);
+        if (fresh) __atomic_store_n(&nthr, i + 1u, __ATOMIC_RELEASE);
+        free(t->q.q);   /* a place used before: the queue of the finished thread (its sent messages are gone with it) */
+        memset(&t->q, 0, sizeof t->q);   /* cleared at once: a call that reaches the place while it is taken finds no freed messages */
         if (next_hser + 2u >= SS_THREAD_REGION_SIZE / 4u) ss_stop(api, "the thread handle region is exhausted");
         /* The guest stack: with STACK_SIZE_PARAM_IS_A_RESERVATION dwStackSize is the reserve size, else the reserve is the default (1 MiB) and dwStackSize is the commit size (Learn). Here everything is committed (a choice),
          * and at least 64 KiB so that the first frames fit (a choice). */
@@ -2265,13 +2311,13 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
         if (reserve < 0x10000) reserve = 0x10000;
         gbase = va_alloc(reserve);
         if (!gbase) {
+            unfill_place(i, fresh);
             R[0] = 0;
             return; /* the last error was set by VirtualAlloc */
         }
-        i = slot;
-        t = &T[i];
-        if (i < nthr) free(t->q.q);   /* a place used before: the queue of the finished thread (its sent messages are gone with it) */
         memset(t, 0, sizeof *t);
+        t->reserved = 1;
+        t->state = T_DONE;
         t->idx = i;
         t->vid = SS_EMULATED_TID + i;
         t->hser = next_hser++;
@@ -2292,13 +2338,7 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
             free(t->tls);
             free(t->fls);
             va_free(gbase);
-            memset(t, 0, sizeof *t);
-            if (i < nthr) {   /* a place used before stays a free place */
-                t->idx = i;
-                t->state = T_DONE;
-                t->closed = 1;
-                t->done_seq = ++done_clock;
-            }
+            unfill_place(i, fresh);
             fail(8, 0);
             return;
         }
@@ -2311,13 +2351,7 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
             free(t->tls);
             free(t->fls);
             va_free(gbase);
-            memset(t, 0, sizeof *t);
-            if (i < nthr) {   /* a place used before stays a free place */
-                t->idx = i;
-                t->state = T_DONE;
-                t->closed = 1;
-                t->done_seq = ++done_clock;
-            }
+            unfill_place(i, fresh);
             fail(8, 0);
             return;
         }
@@ -2342,9 +2376,9 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
         makecontext(&t->uc, (void (*)(void))thread_main, 0);
 #endif
         t->ps.prio = 0;
-        t->state = T_READY;
         t->suspend = (flags & SS_CREATE_SUSPENDED) ? 1u : 0u;
-        if (i == nthr) __atomic_store_n(&nthr, i + 1u, __ATOMIC_RELEASE);
+        t->reserved = 0;
+        t->state = T_READY;
         preempt_arm();
         if (!hook_registered) {
             ss_vfs_add_close_hook(thread_close_hook);
