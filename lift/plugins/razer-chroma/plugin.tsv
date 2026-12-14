@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.razer-chroma.razer_chroma_x64.dll	Plugins\Fruity\Effects\Razer Chroma\Razer Chroma_x64.dll	本体	55c61dd5818350300e412c67a68ce1e0234c70c2e0f1897c92b986fcb7515ecc	4046848	rva:0x1b3c0,0x36370,0x36390	--pdata	-
