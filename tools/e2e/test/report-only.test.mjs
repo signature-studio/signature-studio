@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { parseArgs, rowPasses, runPasses } from '../lib/plan.mjs';
 
 const scenario = (extra = {}) => ({ id: 'input/x', ok: true, expectFail: null, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0, ...extra });
-const row = (scenarios, extra = {}) => ({ servedHeadersMatch: true, error: null, scenarios, ...extra });
+const row = (scenarios, extra = {}) => ({ servedHeadersMatch: true, accessGate: true, error: null, scenarios, ...extra });
 
 test('--report-only is a flag: it takes no value, so the next argument is read on its own', () => {
   assert.deepEqual(parseArgs(['--area', 'input', '--shard', '1/8', '--report-only']), { area: 'input', shard: '1/8', 'report-only': true });

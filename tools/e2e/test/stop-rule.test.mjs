@@ -8,7 +8,7 @@ const base = {
   id: 'settings/language-ja', ok: true, expectFail: null, expectStop: null, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0,
   engineStops: 0, engineStuckRunning: false, dprOk: null, skipped: false, error: null,
 };
-const row = (s) => ({ servedHeadersMatch: true, error: null, scenarios: [s] });
+const row = (s) => ({ servedHeadersMatch: true, accessGate: true, error: null, scenarios: [s] });
 const marked = { ...base, ok: false, expectFail: 'new' };
 
 test('stopped: the engine stopped (a stop report) or stayed in running', () => {

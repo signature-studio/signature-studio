@@ -1,7 +1,7 @@
 // The visual area's steps (Issue #1496). The pictures are read from the page (common.picture: the guest's RGBA bytes); the actions are a person's (lib/guest.mjs:
 // clicks, keys, drags). The golden hashes are the SHA-256 of a rectangle's RGB bytes (golden/visual/<kind>.tsv: key, hash, tolerance). Each golden also keeps a
 // 16 x 16 cell signature (golden/visual/<kind>.cells.tsv: the mean R, G, B of each cell), so that a change of the hash is judged by the share of cells that moved
-// (the tolerance of its row) and not only as "different". A key that has no row is recorded (the first run). Pure functions are exported for the tests.
+// (the tolerance of its row) and not only as "different". A key that has no row fails closed ('missing') unless explicit update mode is passed, and 'recorded' never passes. Pure functions are exported for the tests.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,8 @@ export const CELLS = 16;
 export const CELL_LIMIT = 8;
 /** the share of cells that may move before a golden is a difference (0.02 = 5 of the 256 cells) */
 export const TOLERANCE = 0.02;
+/** minimum plateau luminance contrast across a measured window edge (features/visual.tsv) */
+export const EDGE_MIN_CONTRAST = 20;
 export const DEFAULT_THEME = '(Default)';
 /** the 13 themes (the file's name in Artwork\Themes\ is the name the Theme page shows) */
 export const THEMES = [
@@ -106,24 +108,30 @@ function appendRow(file, header, row) {
 }
 
 /**
- * judges a rectangle against the golden of its kind (golden/visual/<kind>.tsv) and key: status 'recorded' (no row yet: the picture is written as the golden, the first run),
- * 'same' (the hash is the golden's), 'within' (the hash differs, the cells that moved are within the row's tolerance) or 'differs'.
- * diffShare is the share of cells that moved (0 for 'same' and 'recorded'); the golden's hash and tolerance are in the result.
+ * judges a rectangle against the golden of its kind (golden/visual/<kind>.tsv) and key:
+ * 'missing' (no row yet and update is false: does not write to disk, fails closed),
+ * 'recorded' (no row yet and explicit update mode wrote the baseline: still fails closed in GOLDEN_OK / goldenPasses),
+ * 'same' (the hash is the golden's), 'within' (the hash differs, the cells that moved are within the row's finite tolerance) or 'differs'.
+ * diffShare is the share of cells that moved (0 for 'same' and 'recorded', null for 'missing'); the golden's hash and tolerance are in the result.
  */
-export function judgeGolden(kind, key, pic, rect, tolerance = TOLERANCE) {
+export function judgeGolden(kind, key, pic, rect, tolerance = TOLERANCE, { goldenDir = GOLDEN_DIR, update = false } = {}) {
   const hash = regionHash(pic, rect);
   const cells = cellsOf(pic, rect);
-  const hashFile = path.join(GOLDEN_DIR, `${kind}.tsv`), cellsFile = path.join(GOLDEN_DIR, `${kind}.cells.tsv`);
+  const hashFile = path.join(goldenDir, `${kind}.tsv`), cellsFile = path.join(goldenDir, `${kind}.cells.tsv`);
   const ref = readRows(hashFile).get(key);
-  if (!ref) {
-    appendRow(hashFile, '# key\tsha256 (RGB of the rectangle)\ttolerance (share of cells)', `${key}\t${hash}\t${tolerance}`);
-    appendRow(cellsFile, '# key\tcells (16 x 16 mean R G B, hex)', `${key}\t${cells}`);
-    return { key, status: 'recorded', hash, golden: null, diffShare: 0, tolerance, rect: roundRect(rect) };
+  if (!ref || !ref.value) {
+    if (update === true) {
+      appendRow(hashFile, '# key\tsha256 (RGB of the rectangle)\ttolerance (share of cells)', `${key}\t${hash}\t${tolerance}`);
+      appendRow(cellsFile, '# key\tcells (16 x 16 mean R G B, hex)', `${key}\t${cells}`);
+      return { key, status: 'recorded', hash, golden: null, diffShare: 0, tolerance, rect: roundRect(rect) };
+    }
+    return { key, status: 'missing', hash, golden: null, diffShare: null, tolerance, rect: roundRect(rect) };
   }
   if (ref.value === hash) return { key, status: 'same', hash, golden: ref.value, diffShare: 0, tolerance: ref.tol, rect: roundRect(rect) };
   const refCells = readRows(cellsFile).get(key)?.value ?? null;
   const diffShare = refCells ? cellsShare(refCells, cells) : null;
-  const status = diffShare !== null && diffShare <= ref.tol ? 'within' : 'differs';
+  const tolValid = Number.isFinite(ref.tol) && ref.tol >= 0;
+  const status = diffShare !== null && tolValid && diffShare <= ref.tol ? 'within' : 'differs';
   return { key, status, hash, golden: ref.value, diffShare, tolerance: ref.tol, rect: roundRect(rect) };
 }
 
@@ -150,7 +158,7 @@ export function sideProfile(pic, rect, side) {
 
 /**
  * one side's reading: the contrast across the edge (inside minus outside, of the plateaus), the frame (pixels in the 6 px at the edge that differ from both plateaus:
- * the window's own line, its width in device px), the soft band (pixels between 10 % and 90 % of the step: a blurred edge), and sharp (band <= 2 and frame <= 2).
+ * the window's own line, its width in device px), the soft band (pixels between 10 % and 90 % of the step: a blurred edge), and sharp (band <= 2, frame <= 2, |contrast| >= EDGE_MIN_CONTRAST).
  */
 export function sideReading(p) {
   const outer = median(p.slice(0, 4)), inner = median(p.slice(8, 12));
@@ -162,8 +170,7 @@ export function sideReading(p) {
     const t = c === 0 ? 0 : (v - outer) / c;
     if (t > 0.1 && t < 0.9) band++;
   }
-  // the step's size (contrast) is recorded, not judged: the settings window's frame is a faint step in the default theme (about 9 of 255)
-  return { contrast: Math.round(c), frame, band, sharp: band <= 2 && frame <= 2 && Math.abs(c) >= 1 };
+  return { contrast: Math.round(c), frame, band, sharp: band <= 2 && frame <= 2 && Math.abs(c) >= EDGE_MIN_CONTRAST };
 }
 
 /** the four sides of a rectangle read: { sides: { left, right, top, bottom }, measured (the sides with an outside), width (the median frame), sharp (2 or more sides measured, all sharp) } */
@@ -529,8 +536,13 @@ const themeName = (slug) => {
   if (!t) throw new Error(`no theme ${slug} in the set`);
   return t[1];
 };
-const GOLDEN_OK = ['recorded', 'same', 'within'];
-const judgedNote = (j) => `${j.key}: ${j.status}${j.diffShare === null ? ' (no cells to compare)' : ` (cells moved ${(100 * j.diffShare).toFixed(2)} %, tolerance ${(100 * j.tolerance).toFixed(2)} %)`}`;
+export const GOLDEN_OK = Object.freeze(['same', 'within']);
+export const goldenPasses = (j) => Boolean(j && GOLDEN_OK.includes(j.status));
+const judgedNote = (j) => {
+  if (j.status === 'missing') return `${j.key}: missing golden (fail-closed; explicit update mode required to record)`;
+  if (j.status === 'recorded') return `${j.key}: recorded new golden (fails closed until committed and verified)`;
+  return `${j.key}: ${j.status}${j.diffShare === null ? ' (no cells to compare)' : ` (cells moved ${(100 * j.diffShare).toFixed(2)} %, tolerance ${(100 * j.tolerance).toFixed(2)} %)`}`;
+};
 const edgeNote = (e) => Object.entries(e.sides).map(([s, r]) => (r.measured ? `${s} contrast ${r.contrast} frame ${r.frame} band ${r.band}` : `${s} no outside`)).join('; ');
 
 // the visual scenarios run at 4k-dpr1 only: the golden keys carry the ratio, and a random display would give keys that change in every run (the ratios of the
@@ -548,8 +560,8 @@ export async function windowGolden(ctx, tail) {
   try {
     await sleep(1500);
     const dpr = await currentDpr(guest);
-    const j = judgeGolden('window', `${tail}@dpr${dpr}`, await picture(guest), w.rect);
-    return await result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}`, judgedNote(j)], { ...j, window: w.cls, title: w.title, dpr });
+    const j = judgeGolden('window', `${tail}@dpr${dpr}`, await picture(guest), w.rect, TOLERANCE, { update: ctx?.updateGolden === true });
+    return await result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}`, judgedNote(j)], { ...j, window: w.cls, title: w.title, dpr });
   } finally {
     await closeNew(guest, w.base);
   }
@@ -571,18 +583,21 @@ export async function windowEdge(ctx, tail) {
 }
 
 /**
- * the all-black 64 x 64 tiles of the picture (every pixel R, G and B 0), counted apart: outside the Browser panel (TEdgeBrowser, the web view) and inside it.
- * `black` is the count the criterion reads (outside); `inBrowser` is the panel's own (reported, not judged here); bbox is the box of the outside tiles.
+ * Analyzes all-black `tile x tile` blocks (every pixel R=G=B=0) across the entire picture without silently excluding the Browser panel (TEdgeBrowser).
+ * `black` equals `totalBlack` (whole picture, fail-closed); `inBrowser` counts only tiles strictly contained within `browser` (never boundary-straddling tiles);
+ * `outsideBrowser` counts all other black tiles. Separate bounding boxes and share are reported for diagnostics.
  */
-export async function blackReport(guest) {
-  const pic = await picture(guest);
-  const t = await windowTable(guest);
-  const browser = childRect(t, 'TEdgeBrowser');
-  let black = 0, inBrowser = 0;
-  let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
-  for (let ty = 0; ty < pic.h; ty += 64) {
-    for (let tx = 0; tx < pic.w; tx += 64) {
-      const ex = Math.min(pic.w, tx + 64), ey = Math.min(pic.h, ty + 64);
+export function analyzeBlackTiles(pic, browser = null, tile = 64) {
+  if (!Number.isInteger(tile) || tile <= 0) throw new Error(`analyzeBlackTiles: tile must be a positive integer (got ${tile})`);
+  const hasBrowser = Boolean(browser && browser.w > 0 && browser.h > 0);
+  let totalTiles = 0, outsideBrowser = 0, inBrowser = 0;
+  let ax0 = Infinity, ay0 = Infinity, ax1 = -1, ay1 = -1;
+  let ox0 = Infinity, oy0 = Infinity, ox1 = -1, oy1 = -1;
+  let bx0 = Infinity, by0 = Infinity, bx1 = -1, by1 = -1;
+  for (let ty = 0; ty < pic.h; ty += tile) {
+    for (let tx = 0; tx < pic.w; tx += tile) {
+      totalTiles++;
+      const ex = Math.min(pic.w, tx + tile), ey = Math.min(pic.h, ty + tile);
       let isBlack = true;
       for (let y = ty; y < ey && isBlack; y++) {
         for (let x = tx; x < ex; x++) {
@@ -591,18 +606,59 @@ export async function blackReport(guest) {
         }
       }
       if (!isBlack) continue;
-      const cx = (tx + ex) / 2, cy = (ty + ey) / 2;
-      if (browser && cx >= browser.x && cx < browser.x + browser.w && cy >= browser.y && cy < browser.y + browser.h) { inBrowser++; continue; }
-      black++;
-      x0 = Math.min(x0, tx); y0 = Math.min(y0, ty); x1 = Math.max(x1, ex); y1 = Math.max(y1, ey);
+      ax0 = Math.min(ax0, tx); ay0 = Math.min(ay0, ty); ax1 = Math.max(ax1, ex); ay1 = Math.max(ay1, ey);
+      const insideBrowser = hasBrowser && tx >= browser.x && ex <= browser.x + browser.w && ty >= browser.y && ey <= browser.y + browser.h;
+      if (insideBrowser) {
+        inBrowser++;
+        bx0 = Math.min(bx0, tx); by0 = Math.min(by0, ty); bx1 = Math.max(bx1, ex); by1 = Math.max(by1, ey);
+      } else {
+        outsideBrowser++;
+        ox0 = Math.min(ox0, tx); oy0 = Math.min(oy0, ty); ox1 = Math.max(ox1, ex); oy1 = Math.max(oy1, ey);
+      }
     }
   }
-  return { black, inBrowser, bbox: black ? [x0, y0, x1, y1] : null, browser: roundRect(browser) };
+  const totalBlack = outsideBrowser + inBrowser;
+  return {
+    black: totalBlack,
+    totalBlack,
+    outsideBrowser,
+    inBrowser,
+    totalTiles,
+    blackShare: totalTiles > 0 ? totalBlack / totalTiles : 0,
+    bbox: totalBlack ? [ax0, ay0, ax1, ay1] : null,
+    outsideBbox: outsideBrowser ? [ox0, oy0, ox1, oy1] : null,
+    inBrowserBbox: inBrowser ? [bx0, by0, bx1, by1] : null,
+    browser: roundRect(browser),
+  };
 }
 
-const blackNote = (r) => `black tiles outside the Browser panel ${r.black}${r.bbox ? ` (box ${r.bbox.join(',')})` : ''}; inside the Browser panel ${r.inBrowser}`;
+/**
+ * the all-black 64 x 64 tiles of the picture (every pixel R, G and B 0) across the whole picture, with separate diagnostics for tiles strictly inside vs outside the Browser panel (TEdgeBrowser).
+ */
+export async function blackReport(guest) {
+  const pic = await picture(guest);
+  const t = await windowTable(guest);
+  const browser = childRect(t, 'TEdgeBrowser');
+  return analyzeBlackTiles(pic, browser);
+}
 
-/** after a window of the set is open: the picture has no all-black 64 x 64 tile outside the Browser panel */
+const blackNote = (r) =>
+  `black tiles total ${r.totalBlack}/${r.totalTiles} (${(100 * r.blackShare).toFixed(2)} %)${r.bbox ? ` (box ${r.bbox.join(',')})` : ''}: outside Browser ${r.outsideBrowser}${r.outsideBbox ? ` (box ${r.outsideBbox.join(',')})` : ''}, inside Browser ${r.inBrowser}${r.inBrowserBbox ? ` (box ${r.inBrowserBbox.join(',')})` : ''}`;
+
+const blackResultFields = (r) => ({
+  black: r.black,
+  totalBlack: r.totalBlack,
+  outsideBrowser: r.outsideBrowser,
+  browserBlack: r.inBrowser,
+  totalTiles: r.totalTiles,
+  blackShare: r.blackShare,
+  bbox: r.bbox,
+  outsideBbox: r.outsideBbox,
+  browserBbox: r.inBrowserBbox,
+  browser: r.browser,
+});
+
+/** after a window of the set is open: the picture has no all-black 64 x 64 tile */
 export async function windowBlack(ctx, tail) {
   const { guest } = ctx;
   const did = await ensure(ctx);
@@ -610,7 +666,7 @@ export async function windowBlack(ctx, tail) {
   try {
     await sleep(1000);
     const r = await blackReport(guest);
-    return await result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `with ${w.cls} open: ${blackNote(r)}`], { black: r.black, browserBlack: r.inBrowser, bbox: r.bbox, browser: r.browser, window: w.cls });
+    return await result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `with ${w.cls} open: ${blackNote(r)}`], { ...blackResultFields(r), window: w.cls });
   } finally {
     await closeNew(guest, w.base);
   }
@@ -622,15 +678,15 @@ export async function themeGolden(ctx, slug) {
   const did = await ensure(ctx, { theme: themeName(slug) });
   const rect = await mainRect(guest);
   const dpr = await currentDpr(guest);
-  const j = judgeGolden('theme', `${slug}@dpr${dpr}`, await picture(guest), rect);
-  return result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, theme: themeName(slug), dpr });
+  const j = judgeGolden('theme', `${slug}@dpr${dpr}`, await picture(guest), rect, TOLERANCE, { update: ctx?.updateGolden === true });
+  return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, theme: themeName(slug), dpr });
 }
 
 /** after the theme is set: no all-black 64 x 64 tile */
 export async function themeBlack(ctx, slug) {
   const did = await ensure(ctx, { theme: themeName(slug) });
   const r = await blackReport(ctx.guest);
-  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `under ${themeName(slug)}: ${blackNote(r)}`], { black: r.black, browserBlack: r.inBrowser, bbox: r.bbox, theme: themeName(slug) });
+  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `under ${themeName(slug)}: ${blackNote(r)}`], { ...blackResultFields(r), theme: themeName(slug) });
 }
 
 /** the menu bar's text (the top bar's labels) is drawn under the theme: several colours and a luminance range */
@@ -668,8 +724,8 @@ export async function languageTopbar(ctx, code) {
   const did = await ensure(ctx, { language: code });
   const rect = await topbarRect(guest);
   const dpr = await currentDpr(guest);
-  const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect);
-  return result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
+  const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect, TOLERANCE, { update: ctx?.updateGolden === true });
+  return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
 }
 
 /** the Settings window under the language: its picture is the golden of the language */
@@ -680,8 +736,8 @@ export async function languageSettings(ctx, code) {
   try {
     await sleep(1500);
     const dpr = await currentDpr(guest);
-    const j = judgeGolden('language', `${code}/settings@dpr${dpr}`, await picture(guest), w.rect);
-    return await result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
+    const j = judgeGolden('language', `${code}/settings@dpr${dpr}`, await picture(guest), w.rect, TOLERANCE, { update: ctx?.updateGolden === true });
+    return await result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
   } finally {
     await closeNew(guest, w.base);
   }
@@ -691,7 +747,7 @@ export async function languageSettings(ctx, code) {
 export async function languageBlack(ctx, code) {
   const did = await ensure(ctx, { language: code });
   const r = await blackReport(ctx.guest);
-  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `under ${code}: ${blackNote(r)}`], { black: r.black, browserBlack: r.inBrowser, bbox: r.bbox, language: code });
+  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), `under ${code}: ${blackNote(r)}`], { ...blackResultFields(r), language: code });
 }
 
 /** the Settings window's edges under the language */
@@ -715,9 +771,9 @@ export async function dprTopbar(ctx, value) {
   try {
     const got = await setDpr(ctx, value);
     const dpr = dprKey(got);
-    const j = judgeGolden('dpr', `topbar@dpr${dpr}`, await picture(guest), await topbarRect(guest));
+    const j = judgeGolden('dpr', `topbar@dpr${dpr}`, await picture(guest), await topbarRect(guest), TOLERANCE, { update: ctx?.updateGolden === true });
     const set = Math.abs(got - value) < 0.01;
-    return await result(ctx, set && GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), `ratio ${dpr} (asked ${value})`, judgedNote(j)], { ...j, dpr, asked: value });
+    return await result(ctx, set && goldenPasses(j), [...did.map((d) => `set ${d}`), `ratio ${dpr} (asked ${value})`, judgedNote(j)], { ...j, dpr, asked: value });
   } finally {
     await restoreDpr(ctx);
   }
@@ -746,7 +802,7 @@ export async function dprEdge(ctx, value) {
 export async function blackInitial(ctx) {
   const did = await ensure(ctx);
   const r = await blackReport(ctx.guest);
-  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), blackNote(r)], { black: r.black, browserBlack: r.inBrowser, bbox: r.bbox, browser: r.browser });
+  return result(ctx, r.black === 0, [...did.map((d) => `set ${d}`), blackNote(r)], blackResultFields(r));
 }
 
 /** the whole picture at the start: its golden (start.tsv) */
@@ -754,8 +810,8 @@ export async function pictureStart(ctx) {
   const did = await ensure(ctx);
   const pic = await picture(ctx.guest);
   const dpr = await currentDpr(ctx.guest);
-  const j = judgeGolden('start', `picture@dpr${dpr}`, pic, { x: 0, y: 0, w: pic.w, h: pic.h });
-  return result(ctx, GOLDEN_OK.includes(j.status), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, dpr });
+  const j = judgeGolden('start', `picture@dpr${dpr}`, pic, { x: 0, y: 0, w: pic.w, h: pic.h }, TOLERANCE, { update: ctx?.updateGolden === true });
+  return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, dpr });
 }
 
 /** the menu bar's text at the start */
@@ -817,13 +873,13 @@ export async function textDpr(ctx, value) {
   }
 }
 
-/** the whole picture at the ratio: no all-black 64 x 64 tile outside the Browser panel */
+/** the whole picture at the ratio: no all-black 64 x 64 tile */
 export async function blackDpr(ctx, value) {
   await ensure(ctx);
   try {
     const got = await setDpr(ctx, value);
     const r = await blackReport(ctx.guest);
-    return await result(ctx, r.black === 0 && Math.abs(got - value) < 0.01, [`ratio ${dprKey(got)} (asked ${value})`, blackNote(r)], { black: r.black, browserBlack: r.inBrowser, bbox: r.bbox, dpr: dprKey(got) });
+    return await result(ctx, r.black === 0 && Math.abs(got - value) < 0.01, [`ratio ${dprKey(got)} (asked ${value})`, blackNote(r)], { ...blackResultFields(r), dpr: dprKey(got) });
   } finally {
     await restoreDpr(ctx);
   }

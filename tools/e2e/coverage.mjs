@@ -33,9 +33,17 @@ export function parseMin(text) {
   return { scenarios: out.scenarios, coverage: out.coverage };
 }
 
-/** a scenario result passes its own rule: it ran, is not skipped, and is ok (a mark scenario counts as passing only when it is ok too) */
+/** a scenario result passes its own rule: it ran without error, browser/request errors, engine stops/stalls, or DPR mismatch, is not skipped, and is ok (a mark scenario counts as passing only when it is ok too) */
 export function passing(s) {
-  return s.skipped !== true && s.ok === true;
+  if (!s || typeof s !== 'object') return false;
+  if (s.skipped === true || s.ok !== true) return false;
+  if ((s.error ?? null) !== null) return false;
+  if (s.dprOk !== undefined && s.dprOk !== null && s.dprOk !== true) return false;
+  if ((s.pageErrors ?? 0) !== 0 || (s.consoleErrors ?? 0) !== 0 || (s.failedRequests ?? 0) !== 0 || (s.stuckToasts ?? 0) !== 0) return false;
+  if ((s.engineStops ?? 0) !== 0 || s.engineStuckRunning === true) return false;
+  if ((s.startStalls ?? 0) !== 0 || (s.engineLateWriteLost ?? 0) !== 0) return false;
+  if (s.presentFps != null && !(typeof s.presentFps === 'number' && s.presentFps > 0)) return false;
+  return true;
 }
 
 /**
@@ -48,6 +56,7 @@ export function computeCoverage({ features, rows, mins = {} }) {
   const passCount = new Map(AREAS.map((a) => [a, new Set()]));
   let unknownCovers = 0;
   for (const row of rows) {
+    if (!row || row.error != null || row.servedHeadersMatch === false || row.accessGate === false) continue;
     for (const s of row.scenarios ?? []) {
       if (!passing(s)) continue;
       if (s.area && passCount.has(s.area)) passCount.get(s.area).add(s.id ?? s.name);
