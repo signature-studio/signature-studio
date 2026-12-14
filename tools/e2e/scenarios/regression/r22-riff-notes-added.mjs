@@ -2,8 +2,9 @@
 // Expectation: Accept on the riff window adds the notes, so the grid's picture changes by at least RIFF_MIN_CHANGED pixels; Cancel (the window's close box) changes
 // it by none. The thin vertical lines that move in the grid (the playback and the velocity lane's bars) and the grid's cursor column (notesChanged) are left out of the count.
 // The engine is engine-idle 3 s after.
-import { changedIn, lidsOf, MENU_BAR, openMenuLabel, PIANO_ROLL, picture, rect, result, sleep, startDefault, table, waitRow } from './common.mjs';
-import { dismissPopups } from './r15-riff-machine-open.mjs';
+import { decodePngRgba } from '../../lib/perceptual.mjs';
+import { blankShare, changedIn, geometry, lidsOf, MAIN, MENU_BAR, openMenuLabel, PIANO_ROLL, picture, POPUP, rect, result, sleep, startDefault, table, tops, under, waitRow } from './common.mjs';
+import { dismissPopups, formatRiffFailureDetail } from './r15-riff-machine-open.mjs';
 
 const SCENARIO = {
   name: 'riff-notes-added',
@@ -14,7 +15,7 @@ const SCENARIO = {
 };
 const TOOLS_LABEL = { fx: 0.819, fy: 0.45 };
 const RIFF_DOWNS = 4;
-const MENU_OPEN_ATTEMPTS = 3;
+const MENU_OPEN_ATTEMPTS = 4;
 // the riff window's places, as fractions of its rectangle (the window table): Accept (lower right) and the close box (Cancel). Pressed on HEAD at 4k-dpr1 and 4k-dpr2:
 // Accept closes the window with the notes, Cancel closes it with none.
 const RIFF_PLACE = { accept: { fx: 0.958, fy: 0.953 }, cancel: { fx: 0.955, fy: 0.03 } };
@@ -30,8 +31,210 @@ const CURSOR_SHARE = 0.8;
 // (the lines alone changed 11,169 px); 4k-dpr2: Accept 82,493 px, Cancel 0 px (the lines 25,534 px). On the PR branch with the cursor column left out (#1674, one run each):
 // 4k-dpr1: Accept 50,865 px, Cancel 0 px; 4k-dpr2: Accept 101,774 px, Cancel 0 px
 const RIFF_MIN_CHANGED = 5000;
+// Riff window draw/initialization convergence before pressing Cancel or Accept:
+// wait until the window's rectangle is identical across RIFF_STILL_READS consecutive table reads (300 ms apart) AND the engine has completed an idle cycle
+// after the menu Enter (so OnShow + preset enumeration finished), then check non-black draw via a fast DPR-scaled clipped screenshot (avoiding a 6-9 s full-4K dump)
+// and re-verify the window is still visible at the same rectangle before clicking.
+const RIFF_STILL_READS = 2;
+const RIFF_DRAW_MS = 20000;
+const BLANK_LIMIT = 0.5;
+const CAPTION_DY = 8;
+const KEY_SETTLE_MS = 1500;
+const STUCK_POPUP_MS = 6000;
 
 const gridOf = (r) => ({ x: r.x + GRID.left * r.w, y: r.y + GRID.top * r.h, w: r.w * (1 - GRID.left - GRID.right), h: r.h * (1 - GRID.top - GRID.bottom) });
+const insideRect = (q, p) => p.x >= q.x && p.x < q.x + q.w && p.y >= q.y && p.y < q.y + q.h;
+const overlaps = (w, g) => w.ax < g.x + g.w && w.ax + w.w > g.x && w.ay < g.y + g.h && w.ay + w.h > g.y;
+const keyOf = (r) => `${r.x},${r.y},${r.w},${r.h}`;
+const visiblePopupsOf = (rows) => tops(rows).filter((w) => w.cls === POPUP && w.vis);
+
+/**
+ * A neutral guest point outside every avoided rectangle (the Piano roll grid, the TOOLS label, open popups):
+ * picks the first free corner so openMenuLabel always performs a real pointer move onto TOOLS.
+ */
+export function neutralPark(gw, gh, avoid = []) {
+  const corners = [{ x: gw - 2, y: gh - 2 }, { x: 1, y: gh - 2 }, { x: gw - 2, y: 1 }, { x: 1, y: 1 }];
+  return corners.find((p) => !avoid.some((q) => insideRect(q, p))) ?? corners[0];
+}
+
+/** True when the last `need` consecutive rectangle comparisons all matched. */
+export function settledRun(same, need = RIFF_STILL_READS) {
+  return same.length >= need && same.slice(-need).every(Boolean);
+}
+
+/** Click coordinates (guest px) for Accept or Cancel (close box) inside the riff window's settled rectangle. */
+export function pressPoint(r, accept) {
+  const place = accept ? RIFF_PLACE.accept : RIFF_PLACE.cancel;
+  return { x: r.x + place.fx * r.w, y: r.y + place.fy * r.h };
+}
+
+/** DPR-scaled CSS screenshot clip for a guest rectangle `r` inside `#desktop` geometry `g`. */
+export function clipRectCss(g, r) {
+  const k = g.w > 0 ? g.gw / g.w : 1;
+  const x = Math.max(g.x, Math.floor(g.x + r.x / k));
+  const y = Math.max(g.y, Math.floor(g.y + r.y / k));
+  const maxW = Math.max(1, Math.floor(g.x + g.w - x));
+  const maxH = Math.max(1, Math.floor(g.y + g.h - y));
+  const width = Math.max(1, Math.min(maxW, Math.ceil(r.w / k)));
+  const height = Math.max(1, Math.min(maxH, Math.ceil(r.h / k)));
+  return { x, y, width, height, scale: 1 };
+}
+
+/**
+ * Visible windows overlapping the Piano roll grid that can occlude it:
+ * any non-chrome top-level window (excluding the Piano roll, its descendants, and `riffLid`),
+ * plus when `baseLids` is provided, any newly opened visible sibling child window (e.g. a Sytrus plugin editor opened by Riff machine).
+ */
+export function coveringRows(rows, pr, grid, riffLid = null, baseLids = null) {
+  const own = new Set([pr.lid, ...under(rows, pr.lid).map((w) => w.lid)]);
+  const baseSet = baseLids ? (baseLids instanceof Set ? baseLids : new Set(baseLids)) : null;
+  return rows.filter((w) => {
+    if (!w.vis || own.has(w.lid) || w.lid === riffLid) return false;
+    if (w.cls === MAIN || w.cls === MENU_BAR || w.cls === POPUP) return false;
+    if (!overlaps(w, grid)) return false;
+    if (!w.child) return true;
+    return baseSet !== null && pr.child && w.parent === pr.parent && !baseSet.has(w.lid);
+  });
+}
+
+/**
+ * Finds an uncovered point on the Piano roll's caption bar (guest px) to raise it without landing a stray click on a covering window.
+ * Prefers the visible TNewCaption child when present; returns null if every candidate point is occluded.
+ */
+export function safeCaptionPoint(pr, covering = [], capChild = null, k = 1) {
+  const bar = capChild && capChild.w > 10 && capChild.h > 4
+    ? { x: capChild.ax, y: capChild.ay, w: capChild.w, h: capChild.h }
+    : { x: pr.ax, y: pr.ay, w: pr.w, h: Math.max(4, Math.round(CAPTION_DY * 2 * k)) };
+  const y = Math.min(pr.ay + Math.max(1, pr.h - 2), Math.round(bar.y + bar.h / 2));
+  const coverRects = covering.map((w) => rect(w));
+  for (const fx of [0.5, 0.35, 0.65, 0.25, 0.75]) {
+    const pt = { x: Math.round(bar.x + bar.w * fx), y };
+    if (!coverRects.some((c) => insideRect(c, pt))) return pt;
+  }
+  return null;
+}
+
+/** Moves the pointer to `away` with a 1 px post-leave nudge so FL Studio clears stale hover-hint text. */
+async function parkAt(guest, away) {
+  await guest.move(await guest.pointAt(Math.max(0, away.x - 1), away.y));
+  await guest.move(await guest.pointAt(away.x, away.y));
+}
+
+async function readIdleN(guest) {
+  try {
+    const n = await guest.ev('(() => { const a = window.__app?.idles; return a && a.length ? a[a.length - 1].n : null; })()');
+    return typeof n === 'number' ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readLastInputSeq(guest) {
+  try {
+    const s = await guest.ev('(() => { const r = window.__app?.latency?.records; return r ? (r.length ? r[r.length - 1].seq : 0) : null; })()');
+    return typeof s === 'number' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Polls in-page until every input record after `mark` (at least `minCount`) finishes (tIdle or dropped), avoiding Worker ring FIFO inversion. */
+export async function waitRecordsDone(guest, mark, minCount = 1, ms = KEY_SETTLE_MS) {
+  if (mark === null || typeof guest.ev !== 'function') return true;
+  try {
+    const ok = await guest.ev(
+      `new Promise((resolve) => {
+        const t0 = performance.now();
+        const check = () => {
+          const rs = (window.__app?.latency?.records ?? []).filter((r) => r.seq > ${Number(mark)});
+          if (rs.length >= ${Number(minCount)} && rs.every((r) => r.tIdle !== null || r.dropped !== null)) return resolve(true);
+          if (performance.now() - t0 >= ${Number(ms)}) return resolve(false);
+          setTimeout(check, 5);
+        };
+        check();
+      })`,
+      ms + 2000,
+    );
+    return ok === true;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Dispatches one key press with per-phase input-record settle gating so keyUp never overtakes rawKeyDown
+ * and sequential ArrowDown/Enter presses stay strictly ordered under 4K playback load.
+ */
+export async function sendKeySettled(guest, code, key, vk, settleMs = KEY_SETTLE_MS) {
+  const canGate = typeof guest.send === 'function' && (await readLastInputSeq(guest)) !== null;
+  if (!canGate) {
+    await guest.key(code, key, vk);
+    return { gated: false, downOk: true, upOk: true };
+  }
+  const mDown = await readLastInputSeq(guest);
+  await guest.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: 0 });
+  const downOk = await waitRecordsDone(guest, mDown, 1, settleMs);
+  await sleep(20);
+  const mUp = await readLastInputSeq(guest);
+  await guest.send('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: 0 });
+  const upOk = await waitRecordsDone(guest, mUp, 1, settleMs);
+  await sleep(20);
+  return { gated: true, downOk, upOk };
+}
+
+/**
+ * Dismisses any open TQuickPopupMenuWindow before opening TOOLS:
+ * runs r15's Escape-only dismissPopups first; if a popup stays visible under slow 4K frames or key focus drift,
+ * retries with settle-gated Escapes (up to `settleMs` wait each) and only as a last resort clicks the safe neutral park corner outside all popups and the grid.
+ */
+export async function clearStuckPopups(guest, { forceEscape = false, park = null, settleMs = 1500, base = [], pollMs = 150 } = {}) {
+  const clear = await dismissPopups(guest, { forceEscape });
+  if (clear.cleared) return { cleared: true, method: 'dismissPopups', detail: '' };
+  const initialDetail = formatRiffFailureDetail(await table(guest), base);
+  const waitCleared = async () => {
+    const t0 = Date.now();
+    for (;;) {
+      const rows = await table(guest);
+      if (visiblePopupsOf(rows).length === 0) return { cleared: true, rows };
+      if (Date.now() - t0 >= settleMs) return { cleared: false, rows };
+      await sleep(pollMs);
+    }
+  };
+  for (let i = 0; i < 2; i++) {
+    await guest.focusDesktop();
+    await sendKeySettled(guest, 'Escape', 'Escape', 27);
+    const res = await waitCleared();
+    if (res.cleared) return { cleared: true, method: 'settled-escape', detail: initialDetail };
+  }
+  if (park) {
+    const rows = await table(guest);
+    const popups = visiblePopupsOf(rows);
+    if (popups.length > 0 && !popups.some((p) => insideRect(rect(p), park))) {
+      await guest.click(park.x, park.y);
+      const res = await waitCleared();
+      if (res.cleared) return { cleared: true, method: 'park-click', detail: initialDetail };
+      return { cleared: false, method: 'park-click', detail: `${initialDetail}; after park-click: ${formatRiffFailureDetail(res.rows, base)}` };
+    }
+  }
+  return { cleared: false, method: 'settled-escape', detail: `${initialDetail}; after settled-escape: ${formatRiffFailureDetail(await table(guest), base)}` };
+}
+
+/** Fast non-black check of a guest rectangle via DPR-scaled clipped PNG capture, falling back to deskDumpBase64(true) when capture is unavailable. */
+async function clippedBlankShare(guest, r) {
+  if (typeof guest.send === 'function') {
+    try {
+      const g = await geometry(guest);
+      const clip = clipRectCss(g, r);
+      const { data } = await guest.send('Page.captureScreenshot', { format: 'png', clip });
+      const { width, height, rgba } = decodePngRgba(Buffer.from(data, 'base64'));
+      return { black: blankShare({ w: width, h: height, bytes: rgba, stride: width * 4 }, { x: 0, y: 0, w: width, h: height }), via: 'clip' };
+    } catch {
+      // fall back to full compositor dump below
+    }
+  }
+  const pic = await picture(guest);
+  return { black: blankShare(pic, r), via: 'dump', windows: pic.windows };
+}
 
 /** the settled picture: the rectangle's pixels are the same in two reads 300 ms apart, or the limit passes (`still` is false then; the picture is read either way) */
 async function settledPicture(guest, r, ms = 4000) {
@@ -97,37 +300,203 @@ async function waitGone(guest, lid, ms) {
 }
 
 /**
- * one run of the riff machine from TOOLS: accept true presses the riff window's Accept place, false its close box (Cancel). The pointer rests on the TOOLS label (on the
- * menu bar, not the grid) while the grid's picture is read: before the menu opens, and 3 s after the riff window closed.
+ * Waits until the Riff machine window has settled and drawn before clicking Cancel or Accept:
+ * 1) its rectangle is non-zero and identical across RIFF_STILL_READS consecutive table reads (300 ms apart);
+ * 2) the engine completed at least one idle turn after `idleMark` (so OnShow + preset listing finished) and is not stopped;
+ * 3) a fast DPR-scaled clipped screenshot (or dump fallback) is not mostly black (blankShare < BLANK_LIMIT);
+ * 4) a post-capture window check confirms `riff.lid` is still visible at the same rectangle before clicking.
  */
-async function riffOnce(guest, area, accept) {
-  const bar = (await table(guest)).find((w) => w.cls === MENU_BAR && w.child && w.ay < 60);
-  if (!bar) return { opened: false, pressed: false, gone: false, still: false, changed: 0, label: null };
-  const park = await guest.pointAt(bar.ax + TOOLS_LABEL.fx * bar.w, bar.ay + TOOLS_LABEL.fy * bar.h);
-  await guest.move(park);
-  const before = await settledPicture(guest, area);
-  const base = lidsOf(await table(guest));
-  let riff = null;
-  for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS && riff === null; attempt++) {
-    const clear = await dismissPopups(guest, { forceEscape: attempt > 1 });
-    if (!clear.cleared) break;
-    await guest.focusDesktop();
-    if (!(await openMenuLabel(guest, TOOLS_LABEL.fx, TOOLS_LABEL.fy))) continue;
-    await guest.focusDesktop();
-    for (let i = 0; i < RIFF_DOWNS; i++) { await guest.key('ArrowDown', 'ArrowDown', 40); await sleep(250); }
-    await guest.key('Enter', 'Enter', 13);
-    const hit = await waitRow(guest, (w) => !w.child && w.vis && /riff/i.test(w.text) && !base.includes(w.lid), 15000);
-    if (hit.row) riff = hit.row;
+export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, idleMark = null } = {}) {
+  const t0 = Date.now();
+  const same = [];
+  let r = rect(riff), prevKey = keyOf(r), reads = 0, idleN = null;
+  for (;;) {
+    const rows = await table(guest);
+    const w = rows.find((x) => !x.child && x.lid === riff.lid);
+    reads++;
+    if (!w || !w.vis) return { drawn: false, rect: null, openLid: null, reads, waitedMs: Date.now() - t0, why: 'the riff window is not visible' };
+    r = rect(w);
+    const key = keyOf(r);
+    same.push(r.w > 0 && r.h > 0 && key === prevKey);
+    prevKey = key;
+    const st = (await guest.state())?.state ?? null;
+    if (st === 'error' || st === 'exited') {
+      return { drawn: false, rect: r, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `engine ${st}` };
+    }
+    idleN = await readIdleN(guest);
+    const idleAdvanced = idleMark === null || idleN === null || idleN > idleMark;
+    if (settledRun(same) && st === 'engine-idle' && idleAdvanced) {
+      const sample = await clippedBlankShare(guest, r);
+      const confirmRows = sample.windows ?? (await table(guest));
+      const live = confirmRows.find((x) => !x.child && x.lid === riff.lid && x.vis);
+      if (!live) {
+        return { drawn: false, rect: null, openLid: null, reads, waitedMs: Date.now() - t0, why: 'the riff window closed during draw check' };
+      }
+      const liveRect = rect(live);
+      if (keyOf(liveRect) !== key) {
+        prevKey = keyOf(liveRect);
+        same.push(false);
+      } else if (sample.black < BLANK_LIMIT) {
+        return { drawn: true, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `settled (${sample.via})` };
+      } else if (Date.now() - t0 >= ms) {
+        return { drawn: false, rect: liveRect, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `mostly black (black share ${sample.black.toFixed(2)})` };
+      }
+    }
+    if (Date.now() - t0 >= ms) {
+      return { drawn: false, rect: r, openLid: riff.lid, reads, waitedMs: Date.now() - t0, why: `not settled in ${ms} ms (idle ${idleN}, rectangle ${key}, ${reads} table reads)` };
+    }
+    if (pollMs > 0) await sleep(pollMs);
   }
-  if (riff === null) return { opened: false, pressed: false, gone: false, still: before.still, changed: 0, label: null };
-  const place = accept ? RIFF_PLACE.accept : RIFF_PLACE.cancel;
-  await guest.click(riff.ax + place.fx * riff.w, riff.ay + place.fy * riff.h);
+}
+
+/**
+ * Ensures the Piano roll is unobstructed before reading the post-close grid picture:
+ * only clicks an uncovered caption point when `coveringRows` detects an occluding window (never clicks unconditionally),
+ * and re-reads the window table afterwards to verify the post-raise state.
+ */
+export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { settleMs = 300 } = {}) {
+  const rows = await table(guest);
+  const pr = rows.find((w) => w.lid === ctx.prLid);
+  if (!pr || !pr.vis) return { visible: false, raised: false, clicked: false, covering: [], afterCovering: [] };
+  const covering = coveringRows(rows, pr, ctx.area, riffLid, baseLids);
+  const labelOf = (w) => `${w.cls}(${JSON.stringify(w.text)})`;
+  if (covering.length === 0) return { visible: true, raised: false, clicked: false, covering: [], afterCovering: [] };
+  const capChild = rows.find((w) => w.child && w.vis && w.parent === pr.lid && w.cls === 'TNewCaption' && w.w > 10 && w.h > 4) ?? null;
+  let k = ctx.k ?? 1;
+  if (ctx.k === undefined) {
+    const g = await geometry(guest).catch(() => null);
+    if (g && g.w > 0) k = g.gw / g.w;
+  }
+  const pt = safeCaptionPoint(pr, covering, capChild, k);
+  if (!pt) {
+    return { visible: true, raised: false, clicked: false, covering: covering.map(labelOf), afterCovering: covering.map(labelOf) };
+  }
+  await guest.click(pt.x, pt.y);
+  if (settleMs > 0) await sleep(settleMs);
+  const afterRows = await table(guest);
+  const afterPr = afterRows.find((w) => w.lid === ctx.prLid);
+  const afterTopCovering = afterPr && afterPr.vis ? coveringRows(afterRows, afterPr, ctx.area, riffLid, null) : covering;
+  return {
+    visible: Boolean(afterPr?.vis),
+    raised: Boolean(afterPr?.vis) && afterTopCovering.length === 0,
+    clicked: true,
+    covering: covering.map(labelOf),
+    afterCovering: afterTopCovering.map(labelOf),
+  };
+}
+
+/**
+ * Waits for a new visible top-level Riff machine window up to `ms`, bailing out early after `stuckMs`
+ * if the TOOLS drop-down (`popLid`) is still visibly open (meaning Enter did not activate the menu item).
+ */
+async function waitRiffWindow(guest, base, popLid, ms = 15000, stuckMs = STUCK_POPUP_MS) {
+  const t0 = Date.now();
+  for (;;) {
+    const t = await table(guest);
+    const hit = t.find((w) => !w.child && w.vis && /riff/i.test(w.text) && !base.includes(w.lid));
+    if (hit) return { row: hit, t, stuckPopup: false };
+    const elapsed = Date.now() - t0;
+    if (elapsed >= ms) return { row: null, t, stuckPopup: false };
+    if (elapsed >= stuckMs && t.some((w) => !w.child && w.lid === popLid && w.cls === POPUP && w.vis)) {
+      return { row: null, t, stuckPopup: true };
+    }
+    await sleep(300);
+  }
+}
+
+const idle = (diag, still) => ({ opened: false, pressed: false, gone: false, still, changed: 0, label: null, drawn: null, front: null, diag });
+
+/**
+ * One run of the riff machine from TOOLS: accept true presses the riff window's Accept place, false its close box (Cancel).
+ * The pointer rests on a neutral corner of the guest (off the grid and off the TOOLS label) between snapshots and menu opens.
+ * `before` reuses the unobstructed grid picture left by Cancel so Accept avoids back-to-back 4K full-desk dumps.
+ */
+async function riffOnce(guest, ctx, accept, before = null) {
+  const { area } = ctx;
+  const bar = (await table(guest)).find((w) => w.cls === MENU_BAR && w.child && w.ay < 60);
+  if (!bar) return idle('the menu bar is not in the window table', false);
+  const label = { x: bar.ax + TOOLS_LABEL.fx * bar.w, y: bar.ay + TOOLS_LABEL.fy * bar.h };
+  const g = await geometry(guest);
+  ctx.k = g.w > 0 ? g.gw / g.w : 1;
+  const away = neutralPark(g.gw, g.gh, [area, { x: label.x - 20, y: label.y - 10, w: 40, h: 20 }]);
+  await parkAt(guest, away);
+  const pre = before ?? (await settledPicture(guest, area));
+  const baseRows = await table(guest);
+  const base = lidsOf(baseRows);
+  const baseSet = new Set(base);
+  const diag = [];
+  let riff = null;
+  let enterIdleMark = null;
+  for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS && riff === null; attempt++) {
+    const clear = await clearStuckPopups(guest, { forceEscape: attempt > 1, park: away, base });
+    if (!clear.cleared) {
+      diag.push(`attempt ${attempt}: popups not dismissed (${clear.detail})`);
+      break;
+    }
+    if (clear.method !== 'dismissPopups') {
+      diag.push(`attempt ${attempt}: popup cleared via ${clear.method} (${clear.detail})`);
+    }
+    // If retry Escape closed Piano roll (TEventEditForm), reopen it with F7 before opening TOOLS.
+    const prNow = (await table(guest)).find((w) => w.lid === ctx.prLid);
+    if (!prNow || !prNow.vis) {
+      await guest.focusDesktop();
+      await sendKeySettled(guest, 'F7', 'F7', 118);
+      const prRe = await waitRow(guest, (w) => w.cls === PIANO_ROLL && w.vis && /^Piano roll/.test(w.text), 10000);
+      if (prRe.row) ctx.prLid = prRe.row.lid;
+    }
+    await parkAt(guest, away);
+    await guest.focusDesktop();
+    const openMark = await readLastInputSeq(guest);
+    const pop = await openMenuLabel(guest, TOOLS_LABEL.fx, TOOLS_LABEL.fy);
+    if (!pop) {
+      diag.push(`attempt ${attempt}: TOOLS drop-down did not open (${formatRiffFailureDetail(await table(guest), base)})`);
+      continue;
+    }
+    await sleep(300);
+    const settled = (await table(guest)).find((w) => !w.child && w.lid === pop.lid && w.cls === POPUP && w.vis);
+    if (!settled) {
+      diag.push(`attempt ${attempt}: TOOLS drop-down dismissed before ArrowDown (${formatRiffFailureDetail(await table(guest), base)})`);
+      continue;
+    }
+    await waitRecordsDone(guest, openMark, 0, KEY_SETTLE_MS);
+    await guest.focusDesktop();
+    for (let i = 0; i < RIFF_DOWNS; i++) {
+      await sendKeySettled(guest, 'ArrowDown', 'ArrowDown', 40);
+      await sleep(250);
+    }
+    enterIdleMark = await readIdleN(guest);
+    await sendKeySettled(guest, 'Enter', 'Enter', 13);
+    const hit = await waitRiffWindow(guest, base, pop.lid, 15000, STUCK_POPUP_MS);
+    if (hit.row) riff = hit.row;
+    else diag.push(`attempt ${attempt}: ${hit.stuckPopup ? 'TOOLS drop-down kept keys' : 'no Riff machine window'} (${formatRiffFailureDetail(hit.t, base)})`);
+  }
+  if (riff === null) return idle(diag.join('; '), pre.still);
+  const drawn = await riffDrawn(guest, riff, { idleMark: enterIdleMark });
+  if (!drawn.drawn) {
+    diag.push(`no press: the riff window is not drawn (${drawn.why}${drawn.openLid ? `; openLid=${drawn.openLid}` : ''})`);
+    if (drawn.openLid) {
+      await guest.focusDesktop();
+      await sendKeySettled(guest, 'Escape', 'Escape', 27);
+      await waitGone(guest, drawn.openLid, 2000);
+    }
+    return { ...idle(diag.join('; '), pre.still), opened: true, label: riff.text, drawn, front: null };
+  }
+  const at = pressPoint(drawn.rect, accept);
+  await guest.click(at.x, at.y);
   const gone = await waitGone(guest, riff.lid, 10000);
   await sleep(3000);
-  await guest.move(park);
+  await parkAt(guest, away);
+  const front = await frontPianoRoll(guest, ctx, riff.lid, baseSet);
+  await parkAt(guest, away);
   const after = await settledPicture(guest, area);
-  return { opened: true, pressed: true, gone, still: before.still, changed: notesChanged(before.pic, after.pic, area), label: riff.text };
+  return { opened: true, pressed: true, gone, still: pre.still, changed: notesChanged(pre.pic, after.pic, area), label: riff.text, drawn, front, after, diag: diag.join('; ') };
 }
+
+const detailOf = (press, r) => [
+  `riff machine (${press}) detail: drawn ${r.drawn ? `${r.drawn.drawn} after ${r.drawn.waitedMs} ms in ${r.drawn.reads} reads (${r.drawn.why})` : 'n/a'}`,
+  `Piano roll visible ${r.front?.visible ?? 'n/a'}, raised ${r.front?.raised ?? 'n/a'}, covered by ${r.front?.covering.join(', ') || 'none'}`,
+  `menu ${r.diag || 'opened at the first attempt'}`,
+].join('; ');
 
 export default {
   ...SCENARIO,
@@ -137,16 +506,20 @@ export default {
     await guest.key('F7', 'F7', 118);
     const pr = await waitRow(guest, (w) => w.cls === PIANO_ROLL && /^Piano roll/.test(w.text), 15000);
     if (!pr.row) return result(false, (await guest.state())?.state ?? null, [...start.notes, 'no Piano roll window after F7']);
-    const area = gridOf(rect(pr.row));
+    const ctx = { area: gridOf(rect(pr.row)), prLid: pr.row.lid };
     const notes = [...start.notes];
-    const cancel = await riffOnce(guest, area, false);
-    const accept = await riffOnce(guest, area, true);
+    const cancel = await riffOnce(guest, ctx, false);
+    const reuseBefore = cancel.front?.visible && cancel.front.afterCovering.length === 0 ? (cancel.after ?? null) : null;
+    const accept = await riffOnce(guest, ctx, true, reuseBefore);
     const state = (await guest.state())?.state ?? null;
     const ok = cancel.opened && cancel.pressed && cancel.gone && cancel.changed < RIFF_MIN_CHANGED
       && accept.opened && accept.pressed && accept.gone && accept.changed >= RIFF_MIN_CHANGED && state === 'engine-idle';
     notes.push(`riff machine control (Cancel, close box): "${cancel.label}" opened ${cancel.opened}, closed ${cancel.gone}, grid changed ${cancel.changed} px (must be under ${RIFF_MIN_CHANGED}; the picture still before ${cancel.still})`);
-    notes.push(`riff machine (Accept): "${accept.label}" opened ${accept.opened}, closed ${accept.gone}, grid changed ${accept.changed} px (need ${RIFF_MIN_CHANGED}; the picture still before ${accept.still}); engine ${state}`);
-    log(notes.at(-1));
+    notes.push(detailOf('Cancel', cancel));
+    const acceptLine = `riff machine (Accept): "${accept.label}" opened ${accept.opened}, closed ${accept.gone}, grid changed ${accept.changed} px (need ${RIFF_MIN_CHANGED}; the picture still before ${accept.still}); engine ${state}`;
+    notes.push(acceptLine);
+    notes.push(detailOf('Accept', accept));
+    log(acceptLine);
     return result(ok, state, notes, { cancel: { changed: cancel.changed }, accept: { changed: accept.changed } });
   },
 };
