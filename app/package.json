@@ -18,7 +18,7 @@
     "test:worker": "node test/worker/run.mjs"
   },
   "dependencies": {
-    "fflate": "^0.8.3",
+    "fflate": "^0.8.4",
     "file-selector": "^5.0.3"
   },
   "devDependencies": {
