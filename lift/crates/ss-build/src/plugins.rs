@@ -2156,7 +2156,7 @@ mod tests {
             .iter()
             .any(|d| d.plugin == "ilsvg");
         let want_dlls = 167 + usize::from(has_ilsvg);
-        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
+        assert_eq!(wave_rows(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
         let patched = format!("{root}/patched");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -2164,7 +2164,7 @@ mod tests {
         );
         write_patcher_folder(&table, &patched);
         write_wave_folders(&table, &patched);
-        assert_eq!(read_rows_from(&patched).unwrap().len(), want_dlls, "the same count with Patcher's two DLLs as the folder patcher of the copy (Issue #1659), not as the table's two folders");
+        assert_eq!(wave_rows(&patched).unwrap().len(), want_dlls, "the same count with Patcher's two DLLs as the folder patcher of the copy (Issue #1659), not as the table's two folders");
         let stale = format!("{root}/stale");
         fs::create_dir_all(format!("{stale}/old")).unwrap();
         fs::write(format!("{stale}/old/plugin.tsv"), format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.old.old_x64.dll\tPlugins\\Fruity\\Effects\\Old\\Old_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))).unwrap();
@@ -2215,11 +2215,50 @@ mod tests {
         }
     }
 
+    /// Issue #1838: a copy of lift/plugins with an external module's folder (a 本体 row `VST3\<file>.vst3`, as the external installers' rows are)
+    /// gives the same second wave DLLs as the copy without it, and the same count.
+    #[test]
+    fn the_second_wave_skips_the_external_module_folders() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-external");
+        let _scratch = Scratch::new(root);
+        let tool = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tools/plugin-layout/wave2-plugins.mjs"
+        );
+        let table = format!("{root}/table");
+        assert!(Command::new("node")
+            .args([tool, table.as_str()])
+            .status()
+            .expect("node")
+            .success());
+        let wave = read_rows_from(&table).unwrap();
+        let state = format!("{root}/state");
+        copy_dir(Path::new(plugins_dir()), Path::new(&state));
+        write_wave_folders(&table, &state);
+        let without = second_wave_dlls(&state, &wave).unwrap();
+        let sha = "8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a";
+        fs::create_dir_all(format!("{state}/fresh-air")).unwrap();
+        fs::write(
+            format!("{state}/fresh-air/plugin.tsv"),
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.fresh-air.fresh-air.dll\tVST3\\Fresh Air.vst3\t本体\t{sha}\t3244032\tnone\t\t-\n"),
+        )
+        .unwrap();
+        assert!(read_rows_from(&state).unwrap().iter().any(|d| d.is_external()));
+        assert_eq!(second_wave_dlls(&state, &wave).unwrap(), without);
+        assert_eq!(wave_rows(&state).unwrap().len(), without.len());
+    }
+
+    /// The rows of a plugins folder that the second wave counts: an external module's row (Issue #1838) is not a row of the table, and the table
+    /// is not out of date for it, so it is left out.
+    fn wave_rows(dir: &str) -> Result<Vec<Dll>, String> {
+        Ok(read_rows_from(dir)?.into_iter().filter(|d| !d.is_external()).collect())
+    }
+
     /// The DLLs of the second wave, from a plugins folder (lift/plugins, or a copy with the wave's folders) and the table's rows. A DLL is counted
     /// once, by its guest path: the folder's row is the one kept (its key is the realmod's name). A row of the folder that is neither in the
     /// table nor in the first wave's folders means that the table is out of date.
     fn second_wave_dlls(plugins: &str, table: &[Dll]) -> Result<Vec<Dll>, String> {
-        let rows = read_rows_from(plugins)?;
+        let rows = wave_rows(plugins)?;
         let table_guests: BTreeSet<String> = table.iter().map(|d| d.guest.to_lowercase()).collect();
         if let Some(d) = rows
             .iter()
