@@ -774,6 +774,95 @@ ok "engine-build.yml build-engine invokes run-engine-gates.sh" \
 ok "run-engine-gates.sh invokes verify-engine-bundle.sh (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/run-engine-gates.sh" | grep -cE '^[[:space:]]*(exec[[:space:]]+)?bash[[:space:]]+tools/harness-v2/verify-engine-bundle\.sh([[:space:]]|$)')" \
   1
+ok "T-01: run-engine-gates.sh enforces real-DLL ss-pe & ss-decode Rust tests fail-closed with 0 SKIPPED" "$(
+  reg="$top/tools/harness-v2/run-engine-gates.sh"
+  nc=$(grep -vE '^[[:space:]]*#' "$reg")
+  if printf '%s\n' "$nc" | grep -qF 'lift/out-app/host/binaries/win64/FLEngine_x64.dll' &&
+    printf '%s\n' "$nc" | grep -qF 'lift/out-app/host/lift/out-ext/dsp_ippv2_x64.dll' &&
+    printf '%s\n' "$nc" | grep -qF 'lift/out-app/dll/dsp_ippv2_x64.2000000.dll' &&
+    printf '%s\n' "$nc" | grep -qF 'FLENGINE_PE=' &&
+    printf '%s\n' "$nc" | grep -qF 'FLENGINE_DLL=' &&
+    printf '%s\n' "$nc" | grep -qF 'DSP_IPPV2_PE=' &&
+    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-pe -p ss-decode -- --nocapture --skip dsp_ippv2_f_' &&
+    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-decode --test msvc_switch dsp_ippv2_f_ -- --nocapture' &&
+    printf '%s\n' "$nc" | grep -qF 'SKIPPED|skip:'; then
+    td="$T/t01-real-dll"
+    rm -rf "$td"
+    mkdir -p "$td/bin" "$td/lift/target/release" "$td/tools/harness-v2" \
+      "$td/lift/out-app/bundle/raw/ss-Oz" "$td/lift/out-app/gen" "$td/tmp/wasm-tc/bin"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$td/lift/target/release/ss-build"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$td/tools/harness-v2/verify-engine-bundle.sh"
+    chmod +x "$td/lift/target/release/ss-build" "$td/tools/harness-v2/verify-engine-bundle.sh"
+    printf '{"bundle":{"version":"t01-test"}}\n' > "$td/lift/out-app/bundle/raw/ss-Oz/manifest.json"
+    printf '0\tfn\n' > "$td/lift/out-app/gen/wasm-func-names.tsv"
+    cat > "$td/bin/cargo" <<'CARGO_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+mode=$(cat "$PWD/.stub-mode")
+case "$mode" in
+  skip_upper)
+    echo "SKIPPED: $FLENGINE_PE: missing" >&2
+    echo "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
+    exit 0 ;;
+  skip_lower)
+    echo "skip: $FLENGINE_DLL not found" >&2
+    echo "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
+    exit 0 ;;
+  mismatch)
+    if printf '%s\n' "$*" | grep -q -- '--skip dsp_ippv2_f_'; then
+      echo "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s"
+    else
+      echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s"
+    fi
+    exit 0 ;;
+  ok)
+    [ "$FLENGINE_PE" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 11
+    [ "$FLENGINE_DLL" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 12
+    [ "$BLEND2D_PE" = "$PWD/lift/out-app/dll/Blend2D.4700000.dll" ] || exit 13
+    [ "$FREETYPE_PE" = "$PWD/lift/out-app/dll/freetype_x64.4b00000.dll" ] || exit 14
+    [ "$QFC_PE" = "$PWD/lift/out-app/host/lift/out-qfc/quickfontcache_x64.dll" ] || exit 15
+    [ "$SYTRUS_PE" = "$PWD/lift/out-app/host/lift/out-plugins/generators.sytrus.sytrus_x64.dll" ] || exit 16
+    [ "$BALANCE_PE" = "$PWD/lift/out-app/host/lift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll" ] || exit 17
+    if printf '%s\n' "$*" | grep -q -- '--skip dsp_ippv2_f_'; then
+      [ "$DSP_IPPV2_PE" = "$PWD/lift/out-app/host/lift/out-ext/dsp_ippv2_x64.dll" ] || exit 18
+      echo "test result: ok. 238 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
+    else
+      [ "$DSP_IPPV2_PE" = "$PWD/lift/out-app/dll/dsp_ippv2_x64.2000000.dll" ] || exit 19
+      echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.00s"
+    fi
+    exit 0 ;;
+esac
+exit 99
+CARGO_STUB
+    chmod +x "$td/bin/cargo"
+    run_case() {
+      printf '%s\n' "$1" > "$td/.stub-mode"
+      (cd "$td" && PATH="$td/bin:$PATH" RUNNER_TEMP="$td/tmp" GITHUB_OUTPUT="$td/out.txt" BUNDLE_HIT=false bash "$reg") >/dev/null 2>&1
+    }
+    c_missing=false; run_case ok || c_missing=true
+    for rel in \
+      "lift/out-app/host/binaries/win64/FLEngine_x64.dll" \
+      "lift/out-app/host/lift/out-ext/dsp_ippv2_x64.dll" \
+      "lift/out-app/dll/dsp_ippv2_x64.2000000.dll" \
+      "lift/out-app/dll/Blend2D.4700000.dll" \
+      "lift/out-app/dll/freetype_x64.4b00000.dll" \
+      "lift/out-app/host/lift/out-qfc/quickfontcache_x64.dll" \
+      "lift/out-app/host/lift/out-plugins/generators.sytrus.sytrus_x64.dll" \
+      "lift/out-app/host/lift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll" \
+      "lift/out-app/host-extra/plugins/Plugins/Fruity/Effects/Fruity Balance/Fruity Balance_x64.dll" \
+      "lift/out-app/host-extra/plugins/Plugins/Fruity/Effects/Fruity Filter/Fruity Filter_x64.dll"; do
+      mkdir -p "$td/$(dirname "$rel")"
+      printf 'MZ' > "$td/$rel"
+    done
+    c_skip_u=false; run_case skip_upper || c_skip_u=true
+    c_skip_l=false; run_case skip_lower || c_skip_l=true
+    c_mismatch=false; run_case mismatch || c_mismatch=true
+    c_ok=false; run_case ok && grep -qx 'v=t01-test' "$td/out.txt" && c_ok=true
+    printf '%s|%s|%s|%s|%s' "$c_missing" "$c_skip_u" "$c_skip_l" "$c_mismatch" "$c_ok"
+  else
+    echo static-fail
+  fi
+)" "true|true|true|true|true"
 ok "run-dependabot-bundle-verify.sh invokes verify-engine-bundle.sh (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/run-dependabot-bundle-verify.sh" | grep -cE '^[[:space:]]*(exec[[:space:]]+)?bash[[:space:]]+tools/harness-v2/verify-engine-bundle\.sh([[:space:]]|$)')" \
   1

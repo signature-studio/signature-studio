@@ -1,8 +1,89 @@
 #!/usr/bin/env bash
 # tools/harness-v2/run-engine-gates.sh
 # Builds engine + bundle (or builds app/dist and verifies exact-hash cached bundle when BUNDLE_HIT=true),
+# runs real-DLL ss-pe / ss-decode Rust tests fail-closed with zero SKIPPED outputs (T-01),
 # enforces shared engine bundle gates, writes/verifies lift/out-app/bundle/wasm-func-names.tsv.gz, and exports bundle version.
 set -euo pipefail
+
+real_dll_log=""
+cleanup_real_dll_log() {
+  if [ -n "${real_dll_log:-}" ]; then
+    rm -f "$real_dll_log"
+  fi
+}
+trap cleanup_real_dll_log EXIT
+
+run_real_dll_rust_tests() {
+  local flengine="$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll"
+  local dsp_raw="$PWD/lift/out-app/host/lift/out-ext/dsp_ippv2_x64.dll"
+  local dsp_rebased="$PWD/lift/out-app/dll/dsp_ippv2_x64.2000000.dll"
+  local blend2d="$PWD/lift/out-app/dll/Blend2D.4700000.dll"
+  local freetype="$PWD/lift/out-app/dll/freetype_x64.4b00000.dll"
+  local qfc="$PWD/lift/out-app/host/lift/out-qfc/quickfontcache_x64.dll"
+  local sytrus="$PWD/lift/out-app/host/lift/out-plugins/generators.sytrus.sytrus_x64.dll"
+  local balance="$PWD/lift/out-app/host/lift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll"
+  local setjmp_balance="$PWD/lift/out-app/host-extra/plugins/Plugins/Fruity/Effects/Fruity Balance/Fruity Balance_x64.dll"
+  local setjmp_filter="$PWD/lift/out-app/host-extra/plugins/Plugins/Fruity/Effects/Fruity Filter/Fruity Filter_x64.dll"
+  local f
+  for f in "$flengine" "$dsp_raw" "$dsp_rebased" "$blend2d" "$freetype" "$qfc" "$sytrus" "$balance" "$setjmp_balance" "$setjmp_filter"; do
+    [ -s "$f" ] || { echo "run-engine-gates: missing real DLL for Rust tests: $f" >&2; exit 1; }
+  done
+
+  real_dll_log=$(mktemp "${RUNNER_TEMP:-/tmp}/ss-real-dll-tests.XXXXXX")
+
+  # Pass 1: all ss-pe + ss-decode tests using unrebased dsp_ippv2_x64.dll (0x180000000),
+  # deferring the two msvc_switch tests that require the 0x2000000-rebased image to Pass 2.
+  FLENGINE_PE="$flengine" \
+  FLENGINE_DLL="$flengine" \
+  DSP_IPPV2_PE="$dsp_raw" \
+  BLEND2D_PE="$blend2d" \
+  FREETYPE_PE="$freetype" \
+  QFC_PE="$qfc" \
+  SYTRUS_PE="$sytrus" \
+  BALANCE_PE="$balance" \
+    cargo test --locked --manifest-path lift/Cargo.toml -p ss-pe -p ss-decode -- --nocapture --skip dsp_ippv2_f_ 2>&1 | tee "$real_dll_log"
+
+  if grep -qE 'SKIPPED|skip:' "$real_dll_log"; then
+    echo "run-engine-gates: real-DLL Rust tests (pass 1) reported skipped test(s); failing closed (T-01)" >&2
+    grep -nE 'SKIPPED|skip:' "$real_dll_log" >&2
+    exit 1
+  fi
+  local pass1_passed pass1_failed pass1_ignored pass1_filtered
+  read -r pass1_passed pass1_failed pass1_ignored pass1_filtered < <(
+    awk '/^test result: ok\./ { p += $4; f += $6; ig += $8; fl += $12 } END { printf "%d %d %d %d\n", p + 0, f + 0, ig + 0, fl + 0 }' "$real_dll_log"
+  )
+  if [ "$pass1_passed" -le 0 ] || [ "$pass1_failed" -ne 0 ] || [ "$pass1_ignored" -ne 0 ]; then
+    echo "run-engine-gates: real-DLL Rust tests (pass 1) unexpected counts: passed=$pass1_passed failed=$pass1_failed ignored=$pass1_ignored (T-01)" >&2
+    exit 1
+  fi
+
+  # Pass 2: msvc_switch tests that require the 0x2000000-rebased dsp_ippv2_x64.2000000.dll.
+  : > "$real_dll_log"
+  FLENGINE_PE="$flengine" \
+  FLENGINE_DLL="$flengine" \
+  DSP_IPPV2_PE="$dsp_rebased" \
+  BLEND2D_PE="$blend2d" \
+  FREETYPE_PE="$freetype" \
+  QFC_PE="$qfc" \
+  SYTRUS_PE="$sytrus" \
+  BALANCE_PE="$balance" \
+    cargo test --locked --manifest-path lift/Cargo.toml -p ss-decode --test msvc_switch dsp_ippv2_f_ -- --nocapture 2>&1 | tee "$real_dll_log"
+
+  if grep -qE 'SKIPPED|skip:' "$real_dll_log"; then
+    echo "run-engine-gates: real-DLL Rust tests (pass 2) reported skipped test(s); failing closed (T-01)" >&2
+    grep -nE 'SKIPPED|skip:' "$real_dll_log" >&2
+    exit 1
+  fi
+  local pass2_passed pass2_failed pass2_ignored
+  read -r pass2_passed pass2_failed pass2_ignored < <(
+    awk '/^test result: ok\./ { p += $4; f += $6; ig += $8 } END { printf "%d %d %d\n", p + 0, f + 0, ig + 0 }' "$real_dll_log"
+  )
+  if [ "$pass2_passed" -lt 2 ] || [ "$pass2_failed" -ne 0 ] || [ "$pass2_ignored" -ne 0 ] || [ "$pass2_passed" -ne "$pass1_filtered" ]; then
+    echo "run-engine-gates: real-DLL Rust tests (pass 2) unexpected counts: passed=$pass2_passed failed=$pass2_failed ignored=$pass2_ignored pass1_filtered=$pass1_filtered (T-01)" >&2
+    exit 1
+  fi
+  echo "run-engine-gates: real-DLL Rust tests passed (pass1=$pass1_passed, pass2=$pass2_passed, total=$((pass1_passed + pass2_passed)), 0 skipped)"
+}
 
 if [ "${BUNDLE_HIT:-}" = "true" ]; then
   npm ci --prefix app
@@ -10,6 +91,7 @@ if [ "${BUNDLE_HIT:-}" = "true" ]; then
 else
   export PATH="$RUNNER_TEMP/wasm-tc/bin:$PATH"
   lift/target/release/ss-build engine
+  run_real_dll_rust_tests
   lift/target/release/ss-build bundle
 fi
 
