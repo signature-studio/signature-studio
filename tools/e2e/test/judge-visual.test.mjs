@@ -19,6 +19,7 @@ import { AREAS } from '../lib/scenario.mjs';
 import { computeCoverage, passing, readFeatures } from '../coverage.mjs';
 import {
   EDGE_MIN_CONTRAST,
+  GOLDEN_KINDS,
   GOLDEN_OK,
   analyzeBlackTiles,
   cellsOf,
@@ -369,8 +370,10 @@ test('T-05 repository invariant: every area scenario cover ID exists in tools/e2
 
 // ---- T-08: visual.mjs fail-closed goldens, contrast >= 20, and black-tile reporting -----------------------------------
 
-test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines and only writes under explicit update mode', () => {
+test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines and only writes via explicit record CLI', () => {
   assert.deepEqual([...GOLDEN_OK], ['same', 'within']);
+  assert.equal(Object.isFrozen(GOLDEN_KINDS), true);
+  assert.throws(() => GOLDEN_KINDS.push('bogus'), TypeError);
   assert.equal(goldenPasses({ status: 'same' }), true);
   assert.equal(goldenPasses({ status: 'within' }), true);
   assert.equal(goldenPasses({ status: 'recorded' }), false, 'recorded status must never pass');
@@ -384,7 +387,7 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     const hashFile = path.join(dir, 'window.tsv');
     const cellsFile = path.join(dir, 'window.cells.tsv');
 
-    // 1. Default mode: missing baseline fails closed AND does NOT create/write golden files (carries kind + cells for explicit record)
+    // 1. judgeGolden is strictly read-only: missing baseline fails closed AND does NOT create/write golden files
     const missing = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
     assert.equal(missing.kind, 'window');
     assert.equal(missing.status, 'missing');
@@ -392,8 +395,8 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     assert.equal(missing.diffShare, null);
     assert.equal(typeof missing.cells, 'string');
     assert.equal(goldenPasses(missing), false);
-    assert.equal(fs.existsSync(hashFile), false, 'default mode must not create hash TSV');
-    assert.equal(fs.existsSync(cellsFile), false, 'default mode must not create cells TSV');
+    assert.equal(fs.existsSync(hashFile), false, 'judgeGolden must not create hash TSV');
+    assert.equal(fs.existsSync(cellsFile), false, 'judgeGolden must not create cells TSV');
 
     // 2. Explicit CLI recording entry point (`node tools/e2e/lib/visual.mjs record <run.jsonl> --golden-dir DIR`)
     const jsonlFile = path.join(dir, 'run.jsonl');
@@ -404,7 +407,7 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     assert.equal(fs.existsSync(hashFile), true);
     assert.equal(fs.existsSync(cellsFile), true);
 
-    // 3. Re-running default mode against recorded baseline passes with 'same'
+    // 3. Re-running judgeGolden against recorded baseline passes with 'same'
     const same = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
     assert.equal(same.status, 'same');
     assert.equal(goldenPasses(same), true);
@@ -428,12 +431,7 @@ test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines an
     assert.deepEqual(recordGoldensFromRuns([diffLine], { goldenDir: dir, overwrite: true }), { recorded: 0, updated: 1, skipped: 0 });
     assert.equal(judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir }).status, 'same');
 
-    // 6. Direct update: true on a missing key writes baseline and returns 'recorded', which STILL fails goldenPasses()
-    const recorded = judgeGolden('window', 'second@dpr1', picA, rect, 0.02, { goldenDir: dir, update: true });
-    assert.equal(recorded.status, 'recorded');
-    assert.equal(goldenPasses(recorded), false, 'recorded baseline must fail closed until committed and re-verified');
-
-    // 7. Missing/corrupt/negative tolerance column fails closed even when cells match (diffShare === 0)
+    // 6. Missing/corrupt/negative tolerance column fails closed even when cells match (diffShare === 0)
     const picACells = cellsOf(picA, rect);
     fs.writeFileSync(cellsFile, `# key\tcells\nsample@dpr1\t${picACells}\n`);
     for (const badRow of [
@@ -475,72 +473,66 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
 });
 
-test('T-08 visual edge inventory: all Default-theme tmidiform edge scenarios are already marked expectFail: new', async () => {
+test('T-08 visual edge inventory: all 37 edgeReadings scenarios carry expectFail: new pending live |contrast| >= 20 verification', async () => {
   const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
   const edgeFiles = fs.readdirSync(dir)
     .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
     .sort();
+  assert.equal(edgeFiles.length, 37);
   const unmarked = [];
   for (const file of edgeFiles) {
     const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
     if (sc.expectFail == null) unmarked.push(file);
   }
-  assert.deepEqual(unmarked, [
-    'theme-veela-edge.mjs',
-    'window-right-click-channel-rack-edge.mjs',
-    'window-right-click-mixer-edge.mjs',
-    'window-tedgebrowser-edge.mjs',
-  ]);
+  assert.deepEqual(unmarked, []);
 });
 
-test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser, preserves outside bbox, and reports full-picture totals', () => {
+test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser and reports canonical non-aliased fields', () => {
   // 128 x 128 picture = 4 tiles of 64 x 64: (0,0), (64,0), (0,64), (64,64)
   const clean = makePic(128, 128, () => [16, 20, 24]);
   const rClean = analyzeBlackTiles(clean, { x: 0, y: 0, w: 64, h: 64 });
-  assert.equal(rClean.black, 0);
-  assert.equal(rClean.totalBlack, 0);
+  assert.equal('black' in rClean, false, 'no L-103/L-108 duplicate alias key');
+  assert.equal('bbox' in rClean, false, 'no L-103/L-108 duplicate alias key');
   assert.equal(rClean.outsideBrowser, 0);
   assert.equal(rClean.inBrowser, 0);
+  assert.equal(rClean.totalBlack, 0);
   assert.equal(rClean.totalTiles, 4);
   assert.equal(rClean.blackShare, 0);
   assert.equal(rClean.outsideShare, 0);
-  assert.equal(rClean.bbox, null);
+  assert.equal(rClean.outsideBbox, null);
   assert.equal(rClean.allBbox, null);
   assert.equal(rClean.inBrowserBbox, null);
 
-  // Tile (0,0)-(64,64) strictly inside Browser panel: counted in inBrowser & totalBlack, not outside black (#1533)
+  // Tile (0,0)-(64,64) strictly inside Browser panel: counted in inBrowser & totalBlack, not outsideBrowser (#1533)
   const insideOnly = makePic(128, 128, (x, y) => (x < 64 && y < 64 ? [0, 0, 0] : [20, 20, 20]));
   const rInside = analyzeBlackTiles(insideOnly, { x: 0, y: 0, w: 64, h: 64 });
-  assert.equal(rInside.black, 0);
   assert.equal(rInside.outsideBrowser, 0);
   assert.equal(rInside.inBrowser, 1);
   assert.equal(rInside.totalBlack, 1);
   assert.equal(rInside.blackShare, 0.25);
   assert.equal(rInside.outsideShare, 0);
-  assert.equal(rInside.bbox, null, 'bbox stays null when no outside-Browser tile is black');
+  assert.equal(rInside.outsideBbox, null);
   assert.deepEqual(rInside.allBbox, [0, 0, 64, 64]);
   assert.deepEqual(rInside.inBrowserBbox, [0, 0, 64, 64]);
 
   // Tile (0,0)-(64,64) straddling Browser right edge (browser width 48 -> tile center 32 is inside, but x=48..64 spills outside)
   const rStraddle = analyzeBlackTiles(insideOnly, { x: 0, y: 0, w: 48, h: 64 });
-  assert.equal(rStraddle.black, 1, 'tile spilling outside Browser bounds must fail outside-Browser black === 0');
-  assert.equal(rStraddle.outsideBrowser, 1);
+  assert.equal(rStraddle.outsideBrowser, 1, 'tile spilling outside Browser bounds must fail outsideBrowser === 0');
   assert.equal(rStraddle.inBrowser, 0, 'tile spilling outside Browser bounds must not be classified as inBrowser');
   assert.equal(rStraddle.totalBlack, 1);
-  assert.deepEqual(rStraddle.bbox, [0, 0, 64, 64]);
+  assert.deepEqual(rStraddle.outsideBbox, [0, 0, 64, 64]);
   assert.deepEqual(rStraddle.allBbox, [0, 0, 64, 64]);
   assert.equal(rStraddle.inBrowserBbox, null);
 
   // Both an inside-Browser black tile (0,0) and an outside-Browser black tile (64,64)
   const mixed = makePic(128, 128, (x, y) => ((x < 64 && y < 64) || (x >= 64 && y >= 64) ? [0, 0, 0] : [30, 30, 30]));
   const rMixed = analyzeBlackTiles(mixed, { x: 0, y: 0, w: 64, h: 64 });
-  assert.equal(rMixed.black, 1);
   assert.equal(rMixed.outsideBrowser, 1);
   assert.equal(rMixed.inBrowser, 1);
   assert.equal(rMixed.totalBlack, 2);
   assert.equal(rMixed.blackShare, 0.5);
   assert.equal(rMixed.outsideShare, 0.25);
-  assert.deepEqual(rMixed.bbox, [64, 64, 128, 128], 'bbox preserves outside-Browser bounding box');
+  assert.deepEqual(rMixed.outsideBbox, [64, 64, 128, 128]);
   assert.deepEqual(rMixed.allBbox, [0, 0, 128, 128]);
   assert.deepEqual(rMixed.inBrowserBbox, [0, 0, 64, 64]);
 });
