@@ -166,7 +166,7 @@ export async function startAccessProxy(targetUrl, token) {
   };
 }
 
-// opts.config: another wrangler config (decision 0224: a Worker WITHOUT the PERF_BUCKET binding)
+// opts.config: another primary config; opts.additionalConfigs: local service Workers in the same runtime.
 // The Worker is configured for the test Access application. `url` is the address behind the Access proxy (every request carries a valid token); `directUrl` is the Worker itself (no token unless the request has one).
 // opts.keys: use these keys (and their tokens) instead of making new ones. opts.unconfigured: the Worker exactly as wrangler.jsonc ships it (no team, no AUD: it answers 403 to everything).
 export async function startWorker(workDir, vars = {}, opts = {}) {
@@ -179,7 +179,8 @@ export async function startWorker(workDir, vars = {}, opts = {}) {
   const args = [
     'dev',
     '--local',
-    ...(opts.config ? ['--config', opts.config] : []),
+    ...(opts.config || opts.additionalConfigs ? ['--config', opts.config ?? path.join(APP, 'wrangler.jsonc')] : []),
+    ...(opts.additionalConfigs ?? []).flatMap((config) => ['--config', config]),
     '--ip',
     '127.0.0.1',
     '--port',

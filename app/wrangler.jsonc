@@ -19,6 +19,14 @@
     // decision 0224: the measurement beacons (POST /__perf) are kept in this bucket under perf/. A bucket that is NOT the serving one.
     { "binding": "PERF_BUCKET", "bucket_name": "signature-studio-cache" },
   ],
+  // L-129: the browser error report (POST /api/client-error) goes to the bridge's RPC entry point over a Service Binding (no public endpoint). Top level only: previews have no such binding.
+  "services": [
+    {
+      "binding": "PROJECT_BRIDGE",
+      "service": "signature-studio-project-bridge",
+      "entrypoint": "ClientErrorBridge",
+    },
+  ],
   "vars": {
     // Fail closed: with these two empty the Worker answers 403 to every request.
     "ACCESS_TEAM_DOMAIN": "cabbage916.cloudflareaccess.com",

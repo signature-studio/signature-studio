@@ -59,6 +59,14 @@ import {
 } from './ui/screen-fit.ts';
 import { collectBrowserInfo, collectClientInfo, webglRenderer, type BrowserInfo } from './perf/browser-info.ts';
 import {
+  ClientErrorReporter,
+  installPageErrorReports,
+  isUnexpectedEngineStop,
+  postClientError,
+  WHERE_ENGINE_STOP_UNEXPECTED,
+} from './perf/client-error-reporter.ts';
+import type { ClientErrorBrowser, ClientErrorEngineStop } from '../shared/client-error.ts';
+import {
   FailureReporter,
   detectCapabilities,
   installFailureWatch,
@@ -315,6 +323,10 @@ let failedStage: StageId | null = null;
 let cycleLast: number | null = null;
 let cycleLastN = 0;
 let endRequested = false;
+/** the page asked the engine to exit (window.__app.exitRequest): the stop that follows is the page's own, not an error (L-129) */
+let exitRequested = false;
+/** the page is being left (pagehide): the engine's stop that follows is the page's own, not an error (L-129) */
+let pageLeft = false;
 let errorEl: HTMLDivElement | null = null;
 let exitEl: HTMLDivElement | null = null;
 
@@ -419,12 +431,16 @@ const app: AppApi = {
     endRequested = true;
     client.stop();
   },
-  exitRequest: () => client.exitRequest(),
+  exitRequest: () => {
+    exitRequested = true;
+    client.exitRequest();
+  },
 };
 window.__app = app;
 // Issue #1385: a page that is left (a reload, a close) asks FL to close, so that the files FL keeps open (a saved project) are closed and kept. pagehide only: visibilitychange also fires when the
 // person switches to another tab, and FL must not close then.
 window.addEventListener('pagehide', () => {
+  pageLeft = true;
   detachedDesktop.close();
   client.exitRequest();
 });
@@ -473,6 +489,7 @@ function showError(
   where: string,
   stage: StageId | null = null,
   kind: FailureKind = 'boot-exception',
+  extra: { stack?: string; engineStop?: ClientErrorEngineStop | null; plugin?: string | null } = {},
 ): void {
   app.error = { what, where };
   clock.error = true;
@@ -500,6 +517,15 @@ function showError(
   addLog('error', `${what} [${where}]`);
   beacons.end('error');
   void failures.report(kind, { stage: stage ?? failedStage, where, message: what }); // decision 0257: the small report of the failure, apart from the big beacon
+  clientErrors.report({
+    kind,
+    message: what,
+    where,
+    stage: stage ?? failedStage,
+    stack: extra.stack ?? null,
+    engineStop: extra.engineStop ?? null,
+    plugin: extra.plugin ?? null,
+  }); // L-129: the same failure for the bridge, with its stack and the engine's stop facts
 }
 
 // ---- display: CSS size of the desktop (the room); the engine's clock state; the input ----
@@ -1006,13 +1032,59 @@ installFailureWatch(
     clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     listen: (type, fn) => window.addEventListener(type, fn),
   },
-  failures,
+  {
+    report: (kind, detail) => {
+      // L-129: the stall before the first idle and the leaving before it reach the bridge too (the page's own errors are reported with their stack below)
+      if (kind === 'no-first-idle' || kind === 'left-before-first-idle')
+        clientErrors.report({ kind, message: detail?.message ?? kind, where: kind });
+      return failures.report(kind, detail);
+    },
+  },
   {
     reachedIdle: () => app.timeline.idle !== undefined,
     failed: () => app.error !== null,
     ended: () => app.exit !== null,
   },
 );
+// L-129 (Phase 2): the page's error report to the bridge (POST /api/client-error). Every failure above is reported with its stack; the page's own uncaught errors and rejections too. Silent on failure, no option.
+function browserForReport(): ClientErrorBrowser | null {
+  const c = clientNow();
+  const uad = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
+  return {
+    name: c?.browser.name ?? null,
+    version: c?.browser.version ?? null,
+    os: c?.browser.os ?? null,
+    arch: null,
+    mobile: typeof uad?.mobile === 'boolean' ? uad.mobile : null,
+  };
+}
+let reportCapabilities: ReturnType<typeof detectCapabilities> | null = null;
+const clientErrors = new ClientErrorReporter({
+  facts: () => ({
+    bundle: app.manifest
+      ? {
+          version: app.manifest.bundle.version,
+          sha: app.manifest.engine.wasm.sha256 ? app.manifest.engine.wasm.sha256.slice(0, 12) : null,
+        }
+      : null,
+    browser: browserForReport(),
+    capabilities: (reportCapabilities ??= detectCapabilities()), // probed once per page: it creates WebGL2 contexts
+    pagePath: location.pathname,
+    pageMs: performance.now(),
+  }),
+  post: postClientError,
+  now: () => performance.now(),
+});
+installPageErrorReports(window, clientErrors);
+audio?.onChange(() => {
+  if (audio.state !== 'error') return;
+  clientErrors.report({
+    kind: 'engine-error',
+    message: audio.error?.split('\n')[0] ?? 'the audio output failed',
+    where: 'audio-worklet',
+    stage: 'audio',
+  });
+});
 app.perf = {
   recorder: perfRecorder,
   snapshot: (reason = 'periodic') => makeBeacon(reason, beaconSeq),
@@ -1313,13 +1385,32 @@ const client = new EngineClient({
         'engine worker, running (the engine trapped before it could stop by itself)',
         'end',
         'engine-trap',
+        { engineStop: exitStop, plugin: app.imageReads.at(-1)?.name ?? null },
       );
+    // L-129: an engine that stopped by itself while the page did not end it (not the page's own stop, its exit request, or the stop after the page was left; the engine's finish and a restart are not stops)
+    if (isUnexpectedEngineStop(info.reason, { endRequested, exitRequested, pageLeft }))
+      clientErrors.report({
+        kind: 'engine-error',
+        message: info.message.split('\n')[0] || 'the engine stopped on its own, before the page ended it',
+        where: WHERE_ENGINE_STOP_UNEXPECTED,
+        stage: 'end',
+        engineStop: exitStop,
+        plugin: app.imageReads.at(-1)?.name ?? null,
+      });
     beacons.end('exit');
   },
-  error: (phase, message) => {
+  error: (phase, message, stack) => {
     detachedDesktop.close();
-    showError(message, `engine worker, ${phase}`, 'end', 'engine-error');
+    showError(message, `engine worker, ${phase}`, 'end', 'engine-error', { stack });
   },
+  threadError: (tid, message) =>
+    clientErrors.report({
+      kind: 'engine-error',
+      message: `guest thread ${tid}: ${message}`,
+      where: 'os-pthread',
+      plugin: app.imageReads.at(-1)?.name ?? null,
+    }),
+  renderError: (where, message) => clientErrors.report({ kind: 'engine-error', message, where, stage: 'render' }),
 });
 
 const detachedDesktop = new DetachedDesktop(window, {
@@ -1464,6 +1555,14 @@ function wireLazyDownloads(
       r.ok ? 'info' : 'error',
       r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`,
     );
+    if (!r.ok)
+      clientErrors.report({
+        kind: 'load-failed',
+        message: `lazy file ${r.name} failed: ${r.message}`,
+        where: 'lazy-asset',
+        stage: 'lazy',
+        plugin: r.name,
+      });
   };
   lazyFetchOne = (path: string): Promise<LazyResult> | null => {
     const existing = lazyInFlight.get(path);
@@ -1560,7 +1659,16 @@ async function boot(): Promise<void> {
       type: 'module',
       name: 'ss-lazy-bytes',
     });
-    lazyByteWorker.onerror = (e) => addLog('warn', `the lazy byte server stopped: ${e.message}`);
+    lazyByteWorker.onerror = (e) => {
+      addLog('warn', `the lazy byte server stopped: ${e.message}`);
+      clientErrors.report({
+        kind: 'engine-error',
+        message: `the lazy byte server stopped: ${e.message}`,
+        where: 'lazy-byte-worker',
+        stage: 'lazy',
+        location: `${e.filename}:${e.lineno}:${e.colno}`,
+      });
+    };
     lazyByteWorker.postMessage({
       type: 'start',
       shared: lazyShared,

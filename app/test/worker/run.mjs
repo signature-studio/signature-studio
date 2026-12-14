@@ -43,7 +43,16 @@ try {
 
   const dev = await startWorker(work, {}, { keys });
   stops.push(dev.stop);
-  const access = await startWorker(work, {}, { keys });
+  const bridge = path.join(work, 'wrangler.mock-bridge.jsonc');
+  fs.writeFileSync(
+    bridge,
+    JSON.stringify({
+      name: 'signature-studio-project-bridge',
+      main: path.join(APP, 'test/worker/mock-bridge.mjs'),
+      compatibility_date: '2025-01-01',
+    }),
+  );
+  const access = await startWorker(work, {}, { keys, additionalConfigs: [bridge] });
   stops.push(access.stop);
   const closed = await startWorker(work, {}, { unconfigured: true });
   stops.push(closed.stop);
@@ -73,7 +82,17 @@ try {
   const noperfWorker = await startWorker(nowork, {}, { config: noperf, keys });
   stops.push(noperfWorker.stop);
 
+  // L-129: a Worker whose config has no PROJECT_BRIDGE binding (a preview has none): a valid error report is answered 204 and forwarded nowhere
+  const unboundConfig = path.join(work, 'wrangler.unbound.jsonc');
+  fs.writeFileSync(unboundConfig, JSON.stringify({ ...base, services: undefined }, null, 2));
+  const unboundWork = workDirOf('worker-test-unbound');
+  fs.rmSync(unboundWork, { recursive: true, force: true });
+  fs.mkdirSync(unboundWork, { recursive: true });
+  const unboundWorker = await startWorker(unboundWork, {}, { config: unboundConfig, keys });
+  stops.push(unboundWorker.stop);
+
   const env = {
+    WORKER_UNBOUND_URL: unboundWorker.url,
     ...wranglerEnv(work),
     WORKER_DEV_WORK: work,
     WORKER_NOPERF_URL: noperfWorker.url,

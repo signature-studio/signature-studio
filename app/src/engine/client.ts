@@ -18,6 +18,12 @@ import type {
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
 import { newDeskControl } from './desk-link.ts';
 
+/** the stack of a browser error, when it has one (the event's `error` is any: only a string `stack` is taken) */
+const stackOf = (e: unknown): string | undefined => {
+  const s = (e as { stack?: unknown } | null | undefined)?.stack;
+  return typeof s === 'string' ? s : undefined;
+};
+
 export interface ExitInfo {
   reason: 'finished' | 'stopped' | 'trap';
   code: number;
@@ -34,7 +40,12 @@ export const STOP_GRACE_MS = 3000;
 export interface ClientEvents {
   log(level: 'info' | 'warn' | 'error', text: string): void;
   exit(info: ExitInfo): void;
-  error(phase: string, message: string): void;
+  /** `stack` is the stack of the error when the browser gives one (L-129: the error report keeps its frames) */
+  error(phase: string, message: string, stack?: string): void;
+  /** L-129: a guest thread (an operating system pthread Worker) failed; the engine goes on without it */
+  threadError?(tid: number, message: string): void;
+  /** L-129: the desktop's WebGL context was lost again, or not restored in time (render Worker) */
+  renderError?(where: string, message: string): void;
   /** a named instant reported by the Worker; `at` is milliseconds since the page's navigation started (performance.now() of the page) */
   mark?(name: string, at: number, detail?: Record<string, unknown>): void;
   /** lines the engine printed (stdout 'out', stderr 'err') */
@@ -185,7 +196,7 @@ export class EngineClient {
     w.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data, 'engine');
     w.onerror = (ev) => {
       const msg = `${ev.message || 'the engine Worker raised an error'} (${ev.filename}:${ev.lineno})`;
-      this.events.error('worker', msg);
+      this.events.error('worker', msg, stackOf(ev.error));
       // decision 0189: a plain event (no message) = the main script was not loaded; record what the page can still learn (no retry, nothing hidden)
       if (isPlainWorkerStartEvent(ev))
         void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => {
@@ -207,7 +218,7 @@ export class EngineClient {
     // a render Worker that crashes fails the start before the engine is ready, and ends the run after it (the desktop cannot be drawn any more; A-03)
     r.onerror = (ev) => {
       const msg = `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`;
-      this.events.error('render', msg);
+      this.events.error('render', msg, stackOf(ev.error));
       this.workerDied(msg);
     };
     r.onmessageerror = () => {
@@ -452,6 +463,12 @@ export class EngineClient {
           presents: m.presents,
           ...(m.restart ? { restart: true } : {}),
         });
+        break;
+      case 'thread-error':
+        this.events.threadError?.(m.tid, m.message);
+        break;
+      case 'render-error':
+        this.events.renderError?.(m.where, m.message);
         break;
       case 'error':
         this.events.error(m.phase, m.message);

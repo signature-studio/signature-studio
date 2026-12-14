@@ -351,6 +351,12 @@ export class PageAudio {
           });
         else this.onSample(m);
       };
+      node.onprocessorerror = () => {
+        // L-129: a processor that throws ends the output; the page's listeners see the error state (main.ts reports it)
+        this.state = 'error';
+        this.error = 'the AudioWorklet processor ss-out failed';
+        this.changed();
+      };
       node.connect(ctx.destination);
       this.node = node;
       if (ctx.state === 'running') this.startedAt ??= performance.now();

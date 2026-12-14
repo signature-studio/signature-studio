@@ -188,6 +188,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       regState?.put(record);
     },
     mark,
+    threadFailed: (tid, message) => post({ t: 'thread-error', tid, message }),
     stdout: (line) => pushLog('out', line),
     stderr: (line) => {
       pushLog('err', line);
