@@ -20,7 +20,8 @@ void ss_imp_LoadLibraryW(void);
  * rcx = name, rdx = hFile, r8d = dwFlags. */
 void ss_imp_LoadLibraryExW(void);
 
-/* kernel32!FreeLibrary: BOOL FreeLibrary(HMODULE hLibModule). rcx = handle. */
+/* kernel32!FreeLibrary: BOOL FreeLibrary(HMODULE hLibModule). rcx = handle. A value that is no module handle (NULL included)
+ * gives FALSE and an error code (ss_load.c, free_not_a_module); the lifted DLL's own handle still stops. */
 void ss_imp_FreeLibrary(void);
 
 /* kernel32!SetDllDirectoryW: BOOL SetDllDirectoryW(LPCWSTR lpPathName). rcx = path or NULL. */
