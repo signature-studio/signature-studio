@@ -783,8 +783,8 @@ ok "T-01: run-engine-gates.sh enforces real-DLL ss-pe & ss-decode Rust tests fai
     printf '%s\n' "$nc" | grep -qF 'FLENGINE_PE=' &&
     printf '%s\n' "$nc" | grep -qF 'FLENGINE_DLL=' &&
     printf '%s\n' "$nc" | grep -qF 'DSP_IPPV2_PE=' &&
-    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-pe -p ss-decode -- --nocapture --skip dsp_ippv2_f_' &&
-    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-decode --test msvc_switch dsp_ippv2_f_ -- --nocapture' &&
+    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --no-fail-fast --manifest-path lift/Cargo.toml -p ss-pe -p ss-decode -- --nocapture --skip dsp_ippv2_f_' &&
+    printf '%s\n' "$nc" | grep -qF 'cargo test --locked --no-fail-fast --manifest-path lift/Cargo.toml -p ss-decode --test msvc_switch dsp_ippv2_f_ -- --nocapture' &&
     printf '%s\n' "$nc" | grep -qF 'SKIPPED|skip:'; then
     td="$T/t01-real-dll"
     rm -rf "$td"
@@ -815,6 +815,15 @@ case "$mode" in
       echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s"
     fi
     exit 0 ;;
+  fail_rc)
+    if printf '%s\n' "$*" | grep -q -- '--skip dsp_ippv2_f_'; then
+      echo "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
+      exit 101
+    else
+      echo "pass2-ran" > "$PWD/.pass2-ran"
+      echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.00s"
+      exit 0
+    fi ;;
   ok)
     [ "$FLENGINE_PE" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 11
     [ "$FLENGINE_DLL" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 12
@@ -857,12 +866,14 @@ CARGO_STUB
     c_skip_u=false; run_case skip_upper || c_skip_u=true
     c_skip_l=false; run_case skip_lower || c_skip_l=true
     c_mismatch=false; run_case mismatch || c_mismatch=true
+    rm -f "$td/.pass2-ran"
+    c_fail_rc=false; { ! run_case fail_rc; } && [ -f "$td/.pass2-ran" ] && c_fail_rc=true
     c_ok=false; run_case ok && grep -qx 'v=t01-test' "$td/out.txt" && c_ok=true
-    printf '%s|%s|%s|%s|%s' "$c_missing" "$c_skip_u" "$c_skip_l" "$c_mismatch" "$c_ok"
+    printf '%s|%s|%s|%s|%s|%s' "$c_missing" "$c_skip_u" "$c_skip_l" "$c_mismatch" "$c_fail_rc" "$c_ok"
   else
     echo static-fail
   fi
-)" "true|true|true|true|true"
+)" "true|true|true|true|true|true"
 ok "run-dependabot-bundle-verify.sh invokes verify-engine-bundle.sh (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/run-dependabot-bundle-verify.sh" | grep -cE '^[[:space:]]*(exec[[:space:]]+)?bash[[:space:]]+tools/harness-v2/verify-engine-bundle\.sh([[:space:]]|$)')" \
   1
