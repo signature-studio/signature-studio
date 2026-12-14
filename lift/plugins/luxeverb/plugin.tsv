@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.luxeverb.luxeverb_x64.dll	Plugins\Fruity\Effects\Luxeverb\LuxeVerb_x64.dll	本体	95c197ceaf43e4abe54671e3b98fd852f55bb1274bcae2018467319bbcdd01ab	4341248	rva:0x19190,0x33740,0x33760	--pdata	-
