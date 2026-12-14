@@ -15080,6 +15080,446 @@ test('FT-1a: mint-app-token HTTP 429/403 rate-limit bounded backoff + zero-REST-
   }
 });
 
+test('FT-1b: zero-REST-quota --no-git-identity callers, gh_api_retry/post_comment_idempotent 429/403 bounded backoff + permission-403 fail-fast, and resilient pr-review submit-review minting', async () => {
+  // 1. Workflow & runner script caller wiring: non-git-commit callers pass --no-git-identity; git-committing open-pr preserves default git-identity mode
+  const agSrc = fs.readFileSync(path.join(repo, '.github/workflows/agent-v2.yml'), 'utf8');
+  assert.match(agSrc, /\. tools\/harness-v2\/mint-app-token\.sh --no-git-identity && bash tools\/harness-v2\/run-select-and-route\.sh/);
+  assert.match(agSrc, /\. tools\/harness-v2\/mint-app-token\.sh --no-git-identity; pr=\$\(gh pr list/);
+  assert.match(agSrc, /\. tools\/harness-v2\/mint-app-token\.sh --no-git-identity; if \[ "\$\{SELECT_RES:-success\}" = "success" \];[\s\S]*bash tools\/harness-v2\/report-worker-attempt\.sh/);
+  assert.match(agSrc, /\n\s+\. tools\/harness-v2\/mint-app-token\.sh\n\s+branch="agent\/issue-\$ISSUE"/, 'open-pr commits/pushes and MUST keep default git-identity mode');
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-ft1b-'));
+  try {
+    // 1b. Execute run-auto-merge.sh & run-restack-children.sh offline with stubbed node: both must forward --no-git-identity, unset GIT_CONFIG_GLOBAL, preserve script args, and clean up temp dir
+    const runnerBin = path.join(tmp, 'runner-bin');
+    const runnerTemp = path.join(tmp, 'runner-rt');
+    const runnerLog = path.join(tmp, 'runner-node.jsonl');
+    fs.mkdirSync(runnerBin, { recursive: true });
+    fs.mkdirSync(runnerTemp, { recursive: true });
+    fs.writeFileSync(
+      path.join(runnerBin, 'node'),
+      [
+        `#!${process.execPath}`,
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        'const args = process.argv.slice(2);',
+        'const script = path.basename(args[0] || "");',
+        "fs.appendFileSync(process.env.RUNNER_NODE_LOG, JSON.stringify({ script, args: args.slice(1), ghConfigDir: process.env.GH_CONFIG_DIR || null, gitConfigGlobal: Object.prototype.hasOwnProperty.call(process.env, 'GIT_CONFIG_GLOBAL') ? process.env.GIT_CONFIG_GLOBAL : '<unset>' }) + '\\n');",
+        "if (script === 'mint-app-token.mjs') {",
+        '  const dir = args[1];',
+        "  fs.mkdirSync(path.join(dir, 'gh'), { recursive: true, mode: 0o700 });",
+        "  fs.writeFileSync(path.join(dir, 'gh', 'hosts.yml'), 'github.com:\\n  oauth_token: ghs_fake\\n  git_protocol: https\\n', { mode: 0o600 });",
+        '}',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const runnerBaseEnv = {
+      ...process.env,
+      PATH: `${runnerBin}:${process.env.PATH}`,
+      RUNNER_TEMP: runnerTemp,
+      RUNNER_NODE_LOG: runnerLog,
+      APP_CLIENT_ID: 'Iv1.test',
+      APP_PRIVATE_KEY: 'dummy-pem',
+      APP_INSTALLATION_ID: '12345',
+      GIT_CONFIG_GLOBAL: '/stale/must/be/unset',
+    };
+
+    const amRes = spawnSync(
+      'bash',
+      [path.join(repo, 'tools/harness-v2/run-auto-merge.sh'), '2050', 'a'.repeat(40), 'Auto-Merge Gate (app-ci)'],
+      { cwd: repo, encoding: 'utf8', env: runnerBaseEnv },
+    );
+    assert.equal(amRes.status, 0, amRes.stderr);
+    const amCalls = fs.readFileSync(runnerLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(amCalls.length, 2);
+    assert.equal(amCalls[0].script, 'mint-app-token.mjs');
+    assert.equal(amCalls[0].args[1], '--no-git-identity', 'run-auto-merge.sh must pass --no-git-identity');
+    assert.equal(amCalls[1].script, 'auto-merge-gate.mjs');
+    assert.deepEqual(amCalls[1].args, ['check-and-merge', '2050', 'a'.repeat(40), 'Auto-Merge Gate (app-ci)']);
+    assert.equal(amCalls[1].gitConfigGlobal, '<unset>', 'run-auto-merge.sh must unset GIT_CONFIG_GLOBAL');
+    assert.ok(amCalls[1].ghConfigDir && amCalls[1].ghConfigDir.startsWith(amCalls[0].args[0]));
+    assert.equal(fs.existsSync(amCalls[0].args[0]), false, 'run-auto-merge.sh EXIT trap must clean up minted dir');
+
+    fs.writeFileSync(runnerLog, '');
+    const pushEv = path.join(tmp, 'push-ev.json');
+    fs.writeFileSync(pushEv, JSON.stringify({ before: 'b'.repeat(40) }));
+    const rcRes = spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-restack-children.sh')], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { ...runnerBaseEnv, GITHUB_EVENT_PATH: pushEv, GITHUB_SHA: 'c'.repeat(40) },
+    });
+    assert.equal(rcRes.status, 0, rcRes.stderr);
+    const rcCalls = fs.readFileSync(runnerLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rcCalls.length, 2);
+    assert.equal(rcCalls[0].script, 'mint-app-token.mjs');
+    assert.equal(rcCalls[0].args[1], '--no-git-identity', 'run-restack-children.sh must pass --no-git-identity');
+    assert.equal(rcCalls[1].script, 'restack-open-prs.mjs');
+    assert.deepEqual(rcCalls[1].args, ['b'.repeat(40), 'c'.repeat(40)]);
+    assert.equal(rcCalls[1].gitConfigGlobal, '<unset>', 'run-restack-children.sh must unset GIT_CONFIG_GLOBAL');
+    assert.equal(fs.existsSync(rcCalls[0].args[0]), false, 'run-restack-children.sh EXIT trap must clean up minted dir');
+
+    // 2. gh_api_retry & post_comment_idempotent rate-limit (429 + 403) bounded backoff, multi-page -i header stripping, and permission-403 fail-fast
+    const binDir = path.join(tmp, 'bin');
+    const rtDir = path.join(tmp, 'rt');
+    const sleepLog = path.join(tmp, 'sleeps.log');
+    const ghLog = path.join(tmp, 'gh.jsonl');
+    const stateFile = path.join(tmp, 'state.json');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rtDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'sleep'), '#!/usr/bin/env bash\necho "$1" >> "$TEST_SLEEP_LOG"\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      [
+        `#!${process.execPath}`,
+        "const fs = require('node:fs');",
+        'const a = process.argv.slice(2);',
+        "fs.appendFileSync(process.env.GH_LOG_FILE, JSON.stringify(a) + '\\n');",
+        "const st = fs.existsSync(process.env.STATE_FILE) ? JSON.parse(fs.readFileSync(process.env.STATE_FILE, 'utf8')) : {};",
+        'const bump = (k) => { st[k] = (st[k] || 0) + 1; fs.writeFileSync(process.env.STATE_FILE, JSON.stringify(st)); return st[k]; };',
+        'const mode = process.env.FT1B_MODE || "";',
+        'const nowSec = Math.floor(Date.now() / 1000);',
+        'const expose = "Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-RateLimit-Remaining, X-RateLimit-Reset\\r\\n";',
+        "const isPost = a[0] === 'api' && a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';",
+        "const isDedupe = a[0] === 'api' && !isPost && a.some((x) => x.includes('/comments?since='));",
+        "const isComments = a[0] === 'api' && !isPost && !isDedupe && a.some((x) => x.includes('/comments'));",
+        "const isIssue = a[0] === 'api' && !isPost && a.some((x) => /\\/issues\\/\\d+$/.test(x));",
+        "const isSubOrBlock = a[0] === 'api' && !isPost && a.some((x) => /blocked_by|sub_issues/.test(x));",
+        'if (isSubOrBlock) { process.stdout.write("[]"); process.exit(0); }',
+        'if (mode === "report-rate-limit") {',
+        '  if (isComments) {',
+        '    const n = bump("get");',
+        '    if (n === 1) { process.stdout.write(`HTTP/2.0 429 Too Many Requests\\n${expose}Retry-After: 7\\r\\n\\r\\n{"message":"secret_rl_body_1"}`); process.stderr.write("gh: Too Many Requests (HTTP 429)\\n"); process.exit(1); }',
+        '    if (n === 2) { process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: ${nowSec + 22}\\r\\n\\r\\n{"message":"API rate limit exceeded"}`); process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\n"); process.exit(1); }',
+        '    if (n === 3) { process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}Retry-After: 300\\r\\n\\r\\n{"message":"secondary rate limit"}`); process.stderr.write("gh: secondary rate limit (HTTP 403)\\n"); process.exit(1); }',
+        '    if (n === 4) { process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 4999\\r\\n\\r\\n{"message":"You have exceeded a secondary rate limit."}`); process.stderr.write("gh: You have exceeded a secondary rate limit. (HTTP 403)\\n"); process.exit(1); }',
+        '    const p1 = JSON.stringify([{ user: { type: "Bot", login: "oc-bridge-for-signature-studio[bot]" }, body: "<!-- project-bridge:run -->\\nHTTP/2.0 200 OK\\nRetry-After: 99" }]);',
+        '    const p2 = JSON.stringify([{ user: { type: "Bot", login: "oc-worker-for-signature-studio[bot]" }, body: "<!-- harness-v2:status:in-progress --> Worker started (attempt 2, tier slow)." }]);',
+        '    process.stdout.write(`HTTP/2.0 200 OK\\n${expose}Content-Type: application/json\\r\\n\\r\\n${p1}\\nHTTP/2.0 200 OK\\n${expose}Content-Type: application/json\\r\\n\\r\\n${p2}`);',
+        '    process.exit(0);',
+        '  }',
+        '  if (isDedupe) {',
+        '    const d = bump("dedupe");',
+        '    if (d === 1) { process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: ${nowSec + 300}\\r\\n\\r\\n{"message":"API rate limit exceeded"}`); process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\n"); process.exit(1); }',
+        '    process.stdout.write(`HTTP/2.0 200 OK\\n${expose}\\r\\n[]\\nHTTP/2.0 200 OK\\n${expose}\\r\\n[]`);',
+        '    process.exit(0);',
+        '  }',
+        '  if (isPost) {',
+        '    const p = bump("post");',
+        '    if (p === 1) { process.stdout.write(`HTTP/2.0 429 Too Many Requests\\n${expose}Retry-After: 1\\r\\n\\r\\n{"message":"slow down"}`); process.stderr.write("gh: Too Many Requests (HTTP 429)\\n"); process.exit(1); }',
+        '    process.stdout.write(`HTTP/2.0 201 Created\\n${expose}\\r\\n{"id":999}`);',
+        '    process.exit(0);',
+        '  }',
+        '}',
+        'if (mode === "report-perm-403-post") {',
+        '  if (isPost) {',
+        '    bump("post");',
+        '    process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 4999\\r\\nX-RateLimit-Reset: ${nowSec + 50}\\r\\n\\r\\n{"message":"Resource not accessible by integration"}`);',
+        '    process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\\n");',
+        '    process.exit(1);',
+        '  }',
+        '}',
+        'if (mode === "report-perm-403-stderr-only") {',
+        '  if (isPost) {',
+        '    bump("post");',
+        '    process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\\n");',
+        '    process.exit(1);',
+        '  }',
+        '}',
+        'if (mode === "rsr-rate-limit") {',
+        '  const hasInc = a.includes("-i");',
+        '  if (isIssue && !hasInc) { process.stdout.write(\'{"number":2051,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}\'); process.exit(0); }',
+        '  if (isIssue && hasInc) {',
+        '    const n = bump("issue");',
+        '    if (n === 1) { process.stdout.write(`HTTP/2.0 429 Too Many Requests\\n${expose}Retry-After: 11\\r\\n\\r\\n{"message":"Too Many Requests"}`); process.stderr.write("gh: Too Many Requests (HTTP 429)\\n"); process.exit(1); }',
+        '    if (n === 2) { process.stdout.write(`HTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 4999\\r\\n\\r\\n{"message":"API rate limit exceeded"}`); process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\n"); process.exit(1); }',
+        '    process.stdout.write(`HTTP/2.0 200 OK\\n${expose}\\r\\n{"number":2051,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}`);',
+        '    process.exit(0);',
+        '  }',
+        '  if (isComments) {',
+        '    const n = bump("comments");',
+        '    if (n === 1) {',
+        '      const httpDate = new Date((nowSec + 14) * 1000).toUTCString();',
+        '      const p1 = JSON.stringify([{ id: 1, user: { type: "User", login: "pycabbage" }, body: "page 1" }]);',
+        '      process.stdout.write(`HTTP/2.0 200 OK\\n${expose}\\r\\n${p1}\\nHTTP/2.0 429 Too Many Requests\\n${expose}Retry-After: ${httpDate}\\r\\n\\r\\n{"message":"Too Many Requests"}`);',
+        '      process.stderr.write("gh: Too Many Requests (HTTP 429)\\n");',
+        '      process.exit(1);',
+        '    }',
+        '    const trig = JSON.stringify([{ id: 920, user: { type: "Bot", login: "oc-bridge-for-signature-studio[bot]" }, body: "<!-- project-bridge:run:retry -->" }]);',
+        '    process.stdout.write(`HTTP/2.0 200 OK\\n${expose}\\r\\n${trig}\\nHTTP/2.0 200 OK\\n${expose}\\r\\n[]`);',
+        '    process.exit(0);',
+        '  }',
+        '  if (isDedupe) {',
+        '    const body = \'[{"id":920,"user":{"type":"Bot","login":"oc-bridge-for-signature-studio[bot]"},"body":"<!-- project-bridge:run:retry -->"}]\';',
+        '    process.stdout.write(hasInc ? `HTTP/2.0 200 OK\\n${expose}\\r\\n${body}` : body);',
+        '    process.exit(0);',
+        '  }',
+        '  if (isPost) {',
+        '    const p = bump("post");',
+        '    if (p === 1) { process.stdout.write(`HTTP/2.0 429 Too Many Requests\\n${expose}Retry-After: 9\\r\\n\\r\\n{"message":"Too Many Requests"}`); process.stderr.write("gh: Too Many Requests (HTTP 429)\\n"); process.exit(1); }',
+        '    process.stdout.write(`HTTP/2.0 201 Created\\n${expose}\\r\\n{"id":777}`);',
+        '    process.exit(0);',
+        '  }',
+        '}',
+        'if (mode === "rsr-perm-403-paginated") {',
+        '  const hasInc = a.includes("-i");',
+        '  const issueJson = \'{"number":2051,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}\';',
+        '  if (isIssue) { process.stdout.write(hasInc ? `HTTP/2.0 200 OK\\n${expose}\\r\\n${issueJson}` : issueJson); process.exit(0); }',
+        '  if (isDedupe) { process.stdout.write(\'[{"id":920,"user":{"type":"Bot","login":"oc-bridge-for-signature-studio[bot]"},"body":"<!-- project-bridge:run:retry -->"}]\'); process.exit(0); }',
+        '  if (isComments) {',
+        '    bump("comments");',
+        '    // Page 1 200 OK body mentions "rate limit" — MUST NOT poison Page 2 genuine permission 403',
+        '    const p1 = JSON.stringify([{ id: 1, user: { type: "User", login: "pycabbage" }, body: "discussed rate limit yesterday" }]);',
+        '    process.stdout.write(`HTTP/2.0 200 OK\\n${expose}\\r\\n${p1}\\nHTTP/2.0 403 Forbidden\\n${expose}X-RateLimit-Remaining: 4999\\r\\n\\r\\n{"message":"Resource not accessible by integration"}`);',
+        '    process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\\n");',
+        '    process.exit(1);',
+        '  }',
+        '}',
+        'process.stderr.write(`unexpected gh call in mode=${mode}: ${JSON.stringify(a)}\\n`);',
+        'process.exit(9);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const commonEnv = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: rtDir,
+      GH_REPO: 'signature-studio/signature-studio',
+      RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/55555555',
+      GH_LOG_FILE: ghLog,
+      TEST_SLEEP_LOG: sleepLog,
+      STATE_FILE: stateFile,
+    };
+
+    // 2a. report-worker-attempt.sh survives 429 (Retry-After: 7 & 1->clamped to 2), 403 (x-ratelimit-reset +22 & +300->60, Retry-After: 300->60, secondary rate limit->15), and multi-page -i response
+    const repRl = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+      encoding: 'utf8',
+      env: {
+        ...commonEnv,
+        FT1B_MODE: 'report-rate-limit',
+        SELECT_RES: 'failure',
+        EVENT_ISSUE: '2050',
+        WORKER_RES: 'skipped',
+        PR_RES: 'skipped',
+        REVIEW_RES: 'skipped',
+      },
+    });
+    assert.equal(repRl.status, 0, `report-worker-attempt.sh rate-limit retry failed: ${repRl.stderr}`);
+    const repRlSleeps = fs.readFileSync(sleepLog, 'utf8').trim().split('\n').map(Number);
+    assert.equal(repRlSleeps.length, 6, `expected 4 GET + 2 POST/dedupe sleeps, got ${JSON.stringify(repRlSleeps)}`);
+    assert.equal(repRlSleeps[0], 7, '429 Retry-After: 7 must sleep 7s');
+    assert.ok(repRlSleeps[1] >= 20 && repRlSleeps[1] <= 24, `403 x-ratelimit-reset +22s expected ~22s, got ${repRlSleeps[1]}`);
+    assert.equal(repRlSleeps[2], 60, '403 Retry-After: 300 must clamp to 60s');
+    assert.equal(repRlSleeps[3], 15, '403 secondary rate limit without Retry-After/reset must use attempt-4 base delay 15s');
+    assert.equal(repRlSleeps[4], 2, '429 Retry-After: 1 must clamp up to attempt-1 base delay 2s');
+    assert.equal(repRlSleeps[5], 60, '403 x-ratelimit-reset +300s must clamp to 60s');
+    const repRlCalls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(repRlCalls.every((c) => c[0] === 'api' && c.includes('-i')), 'every gh api retry call must pass -i');
+    const repPosted = repRlCalls.filter((c) => c.includes('POST'));
+    assert.equal(repPosted.length, 2);
+    assert.match(
+      repPosted[1].find((x) => x.startsWith('body=')) ?? '',
+      /^<!-- harness-v2:attempt:failed tier=slow stage=infra -->|body=<!-- harness-v2:attempt:failed tier=slow stage=infra -->/,
+      'multi-page -i stripping must preserve page-2 tier=slow marker',
+    );
+    assert.equal(repRl.stderr.includes('secret_rl_body_1'), false, 'stderr must never leak raw error response body');
+
+    // 2b. report-worker-attempt.sh fails fast with 0 retries & 0 sleeps on genuine permission 403 (even with Access-Control-Expose-Headers listing Retry-After/X-RateLimit-Remaining)
+    for (const permMode of ['report-perm-403-post', 'report-perm-403-stderr-only']) {
+      fs.writeFileSync(ghLog, '');
+      fs.writeFileSync(sleepLog, '');
+      fs.rmSync(stateFile, { force: true });
+      const repPerm = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+        encoding: 'utf8',
+        env: {
+          ...commonEnv,
+          FT1B_MODE: permMode,
+          SELECT_RES: 'success',
+          CLAIMED: '[2050]',
+          ROUTES_JSON: '{"2050":{"tier":"primary"}}',
+          WORKER_RES: 'failure',
+          PR_RES: 'skipped',
+          REVIEW_RES: 'skipped',
+        },
+      });
+      assert.notEqual(repPerm.status, 0, `${permMode} must exit non-zero`);
+      const permCalls = fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+      const permSleeps = fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean);
+      assert.equal(permCalls.length, 1, `${permMode} must fail fast on attempt 1 with 0 retries`);
+      assert.deepEqual(permSleeps, [], `${permMode} must NOT sleep on permission 403`);
+    }
+
+    // 2c. run-select-and-route.sh survives 429 (Retry-After seconds & HTTP-date on page 2) + 403 (API rate limit exceeded) and strips multi-page headers cleanly
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(sleepLog, '');
+    fs.rmSync(stateFile, { force: true });
+    const rsrEv = path.join(tmp, 'ev-2051.json');
+    const rsrOut = path.join(tmp, 'out-2051.txt');
+    fs.writeFileSync(
+      rsrEv,
+      JSON.stringify({
+        issue: { number: 2051 },
+        comment: { id: 920, created_at: '2026-12-13T07:00:00Z', user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: '<!-- project-bridge:run:retry -->' },
+      }),
+    );
+    const rsrRl = spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...commonEnv,
+        FT1B_MODE: 'rsr-rate-limit',
+        GITHUB_OUTPUT: rsrOut,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        GITHUB_EVENT_PATH: rsrEv,
+        OPENCODE_MODEL: 'console-t/p',
+        OPENCODE_MODEL_SLOW: 'console-t/s',
+      },
+    });
+    assert.equal(rsrRl.status, 0, `run-select-and-route.sh rate-limit retry failed: ${rsrRl.stderr}`);
+    assert.match(fs.readFileSync(rsrOut, 'utf8'), /^claimed=\[2051\]$/m);
+    const rsrRlSleeps = fs.readFileSync(sleepLog, 'utf8').trim().split('\n').map(Number);
+    assert.equal(rsrRlSleeps.length, 4, `expected 2 issue + 1 comments + 1 post sleep, got ${JSON.stringify(rsrRlSleeps)}`);
+    assert.equal(rsrRlSleeps[0], 11, 'issue GET 429 Retry-After: 11 must sleep 11s');
+    assert.equal(rsrRlSleeps[1], 4, 'issue GET 403 API rate limit exceeded must use attempt-2 base delay 4s');
+    assert.ok(rsrRlSleeps[2] >= 12 && rsrRlSleeps[2] <= 16, `comments page-2 429 HTTP-date +14s expected ~14s, got ${rsrRlSleeps[2]}`);
+    assert.equal(rsrRlSleeps[3], 9, 'POST 429 Retry-After: 9 must sleep 9s');
+
+    // 2d. run-select-and-route.sh fails fast with 0 retries on paginated page-2 genuine permission 403 (even when page-1 200 OK body mentions "rate limit")
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(sleepLog, '');
+    fs.rmSync(stateFile, { force: true });
+    const rsrPerm = spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...commonEnv,
+        FT1B_MODE: 'rsr-perm-403-paginated',
+        GITHUB_OUTPUT: rsrOut,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        GITHUB_EVENT_PATH: rsrEv,
+        OPENCODE_MODEL: 'console-t/p',
+        OPENCODE_MODEL_SLOW: 'console-t/s',
+      },
+    });
+    assert.notEqual(rsrPerm.status, 0, 'paginated page-2 genuine permission 403 must exit non-zero');
+    const rsrPermState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(rsrPermState.comments, 1, 'paginated page-2 permission 403 must fail fast with 0 retries');
+    assert.deepEqual(fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean), [], 'must NOT sleep on permission 403');
+
+    // 3. pr-review.yml submit-review inline token minting: zero-REST-quota (POST /access_tokens only, zero /app or /users/, unsets GIT_CONFIG_GLOBAL) + 429/403 bounded backoff + permission-403 fail-fast
+    const prYml = fs.readFileSync(path.join(repo, '.github/workflows/pr-review.yml'), 'utf8');
+    assert.ok(prYml.split('\n').length - 1 <= 150, 'pr-review.yml must stay within 150-line deploy-lint cap');
+    assert.match(prYml, /unset GIT_CONFIG_GLOBAL; export GH_CONFIG_DIR="\$_app_dir\/gh"/);
+    const inlineMatch = prYml.match(/node --input-type=module -e '([^']+)' "\$_app_dir"/);
+    assert.ok(inlineMatch, 'pr-review.yml submit-review inline node token minter must exist');
+    const inlineScript = inlineMatch[1];
+    assert.equal(inlineScript.includes('/users/'), false, 'submit-review minting must NOT make /users/ REST call');
+    assert.equal(inlineScript.includes('"/app"'), false, 'submit-review minting must NOT make /app REST call');
+
+    const { privateKey: reviewKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const preloadPath = path.join(tmp, 'pr-review-preload.mjs');
+    fs.writeFileSync(
+      preloadPath,
+      [
+        "import fs from 'node:fs';",
+        'const fixedNowMs = Date.parse("2026-12-13T07:00:00Z");',
+        'const fixedNowSec = Math.floor(fixedNowMs / 1000);',
+        'Date.now = () => fixedNowMs;',
+        'Math.random = () => 0;',
+        'const logPath = process.env.PR_MINT_LOG;',
+        'const mode = process.env.PR_MINT_MODE;',
+        'const log = (entry) => fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n");',
+        'globalThis.setTimeout = (fn, ms) => { log({ kind: "sleep", ms }); fn(); return 0; };',
+        'let call = 0;',
+        'globalThis.fetch = async (url, init) => {',
+        '  call++;',
+        '  log({ kind: "fetch", method: init?.method || "GET", url: String(url) });',
+        '  if (mode === "ok") return Response.json({ token: "ghs_pr_review_ok" }, { status: 201 });',
+        '  if (mode === "rate-limit") {',
+        '    if (call === 1) return new Response("secret_pr_body", { status: 429, headers: { "Retry-After": "7" } });',
+        '    if (call === 2) return new Response("API rate limit exceeded", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(fixedNowSec + 300) } });',
+        '    if (call === 3) return new Response("You have exceeded a secondary rate limit.", { status: 403, headers: { "x-ratelimit-remaining": "4999" } });',
+        '    return Response.json({ token: "ghs_pr_review_after_rl" }, { status: 201 });',
+        '  }',
+        '  if (mode === "perm-403") {',
+        '    return new Response("{\\"message\\":\\"Resource not accessible by integration\\"}", { status: 403, headers: { "x-ratelimit-remaining": "4999" } });',
+        '  }',
+        '  if (mode === "transient-503") {',
+        '    if (call === 1) return new Response("bad gateway", { status: 503 });',
+        '    return Response.json({ token: "ghs_pr_review_after_503" }, { status: 201 });',
+        '  }',
+        '  throw new Error("unknown mode");',
+        '};',
+      ].join('\n'),
+    );
+
+    const runInlineMinter = (mode, outDirName) => {
+      const outDir = path.join(tmp, outDirName);
+      const logFile = path.join(tmp, `${outDirName}.jsonl`);
+      fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+      const res = spawnSync(
+        process.execPath,
+        ['--import', preloadPath, '--input-type=module', '-e', inlineScript, outDir],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            APP_CLIENT_ID: 'Iv23liReviewClient',
+            APP_PRIVATE_KEY: reviewKey,
+            APP_INSTALLATION_ID: '987654',
+            PR_MINT_MODE: mode,
+            PR_MINT_LOG: logFile,
+          },
+        },
+      );
+      const events = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+      return { res, outDir, events };
+    };
+
+    // 3a. Happy path: 1 POST /access_tokens only, 0700/0600 gh/hosts.yml, zero git/ dir
+    const prOk = runInlineMinter('ok', 'pr-ok');
+    assert.equal(prOk.res.status, 0, prOk.res.stderr);
+    assert.deepEqual(prOk.events, [{ kind: 'fetch', method: 'POST', url: 'https://api.github.com/app/installations/987654/access_tokens' }]);
+    assert.equal(fs.existsSync(path.join(prOk.outDir, 'git')), false, 'submit-review must not create git/ dir');
+    assert.equal(fs.statSync(path.join(prOk.outDir, 'gh')).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(prOk.outDir, 'gh', 'hosts.yml')).mode & 0o777, 0o600);
+    assert.equal(
+      fs.readFileSync(path.join(prOk.outDir, 'gh', 'hosts.yml'), 'utf8'),
+      'github.com:\n  oauth_token: ghs_pr_review_ok\n  git_protocol: https\n',
+    );
+
+    // 3b. HTTP 429 (Retry-After: 7) + 403 (x-ratelimit-reset +300s -> 60000ms) + 403 (secondary rate limit -> 8000ms)
+    const prRl = runInlineMinter('rate-limit', 'pr-rl');
+    assert.equal(prRl.res.status, 0, prRl.res.stderr);
+    assert.equal(prRl.events.filter((e) => e.kind === 'fetch').length, 4);
+    assert.deepEqual(
+      prRl.events.filter((e) => e.kind === 'sleep').map((e) => e.ms),
+      [7000, 60000, 8000],
+    );
+    assert.equal(prRl.res.stderr.includes('secret_pr_body'), false, 'submit-review stderr must not leak response body');
+    assert.match(fs.readFileSync(path.join(prRl.outDir, 'gh', 'hosts.yml'), 'utf8'), /oauth_token: ghs_pr_review_after_rl/);
+
+    // 3c. Genuine permission HTTP 403 fails fast on attempt 1 (0 retries, 0 sleeps)
+    const prPerm = runInlineMinter('perm-403', 'pr-perm');
+    assert.notEqual(prPerm.res.status, 0);
+    assert.match(prPerm.res.stderr, /submit-review: token HTTP 403/);
+    assert.equal(prPerm.events.filter((e) => e.kind === 'fetch').length, 1, 'permission 403 must not retry');
+    assert.deepEqual(prPerm.events.filter((e) => e.kind === 'sleep'), [], 'permission 403 must not sleep');
+
+    // 3d. Existing 503 transient retry preserved
+    const pr503 = runInlineMinter('transient-503', 'pr-503');
+    assert.equal(pr503.res.status, 0, pr503.res.stderr);
+    assert.equal(pr503.events.filter((e) => e.kind === 'fetch').length, 2);
+    assert.deepEqual(pr503.events.filter((e) => e.kind === 'sleep').map((e) => e.ms), [2000]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Wave 28a: prepare-worker-branch.sh handles behind-main clean_merge fast-path vs already-up-to-date MQ same-SHA escalation without 0-commit trap', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave28a-'));
   try {

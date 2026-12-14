@@ -6,5 +6,5 @@ set -euo pipefail
 
 before=$(jq -r '.before // ""' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH required}")
 after=${GITHUB_SHA:?GITHUB_SHA required}
-. tools/harness-v2/mint-app-token.sh
+. tools/harness-v2/mint-app-token.sh --no-git-identity
 node tools/harness-v2/restack-open-prs.mjs "$before" "$after"
