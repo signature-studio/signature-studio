@@ -23,10 +23,12 @@ export function shouldCountRequestFailed({ url = '', errorText = '', duringReloa
 
 const WV2_PREFIX = '/_wv2/';
 const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+const MAX_UPSTREAM_CREDITS = 256;
 const WV2_HOST_SEGMENT_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 const WV2_TRANSIENT_HTTP_CONSOLE_RE =
   /^Failed to load resource:[^0-9\r\n]*\bstatus of (502|503|504)(?: \([^)\r\n]*\))?$/;
-const WV2_TRANSIENT_TIMEOUT_CONSOLE_RE = /\bTimeoutError:\s*signal timed out\b/;
+const WV2_TRANSIENT_TIMEOUT_CONSOLE_RE =
+  /^(?:error fetching [A-Za-z0-9_./:-]+ )?TimeoutError: signal timed out$/;
 const JS_RUNTIME_OR_CSP_CONSOLE_RE =
   /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|EvalError|URIError)\b|Content Security Policy/i;
 
@@ -48,38 +50,86 @@ function isWv2ProxyUrl(url) {
   }
 }
 
+function getHeaderValue(headers, lowerName) {
+  if (!headers || typeof headers !== 'object') return '';
+  if (typeof headers.get === 'function') {
+    return String(headers.get(lowerName) ?? '').trim().toLowerCase();
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lowerName) return String(v ?? '').trim().toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Distinguishes genuine third-party upstream responses relayed by `handleWv2Proxy()` from
+ * proxy-owned `relayError()` responses and local server/Access proxy 502 fallbacks:
+ *   - `handleWv2Proxy()` upstream passthrough (`app/shared/net-proxy.ts`) ALWAYS sets
+ *     `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`,
+ *     while stripping `Cross-Origin-Opener-Policy` (`STRIP_WV2_RESP_HEADERS`).
+ *   - Proxy-owned `relayError()` (`baseRelayHeaders()` -> `ISOLATION_HEADERS`) ALWAYS sets
+ *     `Cross-Origin-Opener-Policy: same-origin` (and fails closed).
+ *   - Local dev/Access proxy 502 fallbacks (`vite.config.ts`, `delivery.mjs`) omit COEP/CORP
+ *     (and fail closed).
+ */
+function isUpstreamWv2PassthroughHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return false;
+  if (getHeaderValue(headers, 'cross-origin-opener-policy')) return false;
+  if (getHeaderValue(headers, 'x-wv2-proxy-error')) return false;
+  return (
+    getHeaderValue(headers, 'cross-origin-embedder-policy') === 'require-corp' &&
+    getHeaderValue(headers, 'cross-origin-resource-policy') === 'same-origin'
+  );
+}
+
 /**
  * Returns true if an HTTP response should count toward `failedRequests`.
- * Counts all `status >= 400` responses except transient external upstream gateway errors
- * (HTTP 502/503/504) strictly on `/_wv2/<host>/...` reverse-proxy paths.
- * All non-`/_wv2/` 4xx/5xx responses and all `/_wv2/` 4xx/500/other-5xx responses always fail closed.
+ * Fails closed for all `status >= 400` responses EXCEPT verified third-party upstream
+ * gateway errors (HTTP 502/503/504) relayed through `/_wv2/<host>/...` (proven via
+ * upstream passthrough headers: COEP `require-corp`, CORP `same-origin`, no COOP).
+ * Proxy-owned `relayError(502)` responses, local proxy 502 fallbacks, headerless responses,
+ * non-`/_wv2/` 4xx/5xx responses, and `/_wv2/` 4xx/500/other-5xx responses ALWAYS fail closed.
  */
-export function shouldCountFailedResponse({ url = '', status = 0 } = {}) {
+export function shouldCountFailedResponse({ url = '', status = 0, headers = null } = {}) {
   const code = Number(status);
   if (!Number.isFinite(code) || code < 400) return false;
-  if (TRANSIENT_UPSTREAM_STATUSES.has(code) && isWv2ProxyUrl(url)) return false;
+  if (
+    TRANSIENT_UPSTREAM_STATUSES.has(code) &&
+    isWv2ProxyUrl(url) &&
+    isUpstreamWv2PassthroughHeaders(headers)
+  ) {
+    return false;
+  }
   return true;
 }
 
 /**
  * Returns true if a page `console.error` event should count toward `consoleErrors`.
- * Excludes ONLY transient external `/_wv2/<host>/...` upstream failures:
- *   - Chromium `Failed to load resource: ... status of (502|503|504)` messages
- *   - Third-party `/_wv2/` chunk `TimeoutError: signal timed out` logs
- * All non-`/_wv2/` URLs, empty URLs, `/_wv2-bridge.js`, query/fragment spoofs, `/_wv2/` 4xx/500,
- * CSP violations, and JS runtime exceptions always fail closed.
+ * Excludes ONLY:
+ *   - Anchored third-party `/_wv2/<host>/...` chunk `TimeoutError: signal timed out` logs
+ *     (`TimeoutError: signal timed out` or `error fetching <token> TimeoutError: signal timed out`)
+ *   - Chromium `Failed to load resource: ... status of (502|503|504)` messages strictly on
+ *     `/_wv2/<host>/...` when correlated with a verified upstream passthrough response
+ *     (`verifiedUpstreamTransient: true`, never proxy-owned `relayError(502)`)
+ * All non-`/_wv2/` URLs, empty URLs, `/_wv2-bridge.js`, query/fragment spoofs, unverified 502/503/504
+ * console errors, `/_wv2/` 4xx/500, CSP violations, and JS runtime exceptions ALWAYS fail closed.
  */
-export function shouldCountConsoleError({ text = '', url = '' } = {}) {
+export function shouldCountConsoleError({ text = '', url = '', verifiedUpstreamTransient = false } = {}) {
   if (!isWv2ProxyUrl(url)) return true;
   const msg = String(text ?? '').trim();
   if (JS_RUNTIME_OR_CSP_CONSOLE_RE.test(msg)) return true;
-  if (WV2_TRANSIENT_HTTP_CONSOLE_RE.test(msg)) return false;
   if (WV2_TRANSIENT_TIMEOUT_CONSOLE_RE.test(msg)) return false;
+  if (verifiedUpstreamTransient && WV2_TRANSIENT_HTTP_CONSOLE_RE.test(msg)) return false;
   return true;
 }
 
+function matchTransientHttpConsoleStatus(text) {
+  const m = WV2_TRANSIENT_HTTP_CONSOLE_RE.exec(String(text ?? '').trim());
+  return m ? Number(m[1]) : null;
+}
+
 /** page events: attached when the page is made, read at the end */
-export function attachDetectors(page) {
+export function attachDetectors(page, { onIgnoredUpstream } = {}) {
   const d = {
     pageErrors: 0,
     consoleErrors: 0,
@@ -90,6 +140,7 @@ export function attachDetectors(page) {
   };
   const activeNet = new Set();
   const reloadExpectedAborts = new Set();
+  const verifiedUpstreamCredits = new Map();
   let awaitingCommit = 0;
   const isNetRequest = (r) => /\/_net(\/|\?|$)/.test(String(r?.url?.() ?? ''));
   page.on('request', (r) => {
@@ -128,9 +179,19 @@ export function attachDetectors(page) {
     };
   }
   const note = (s) => { if (d.details.length < MAX_DETAILS) d.details.push(s.slice(0, 300)); };
+  const emitIgnored =
+    typeof onIgnoredUpstream === 'function'
+      ? onIgnoredUpstream
+      : (line) => { process.stderr.write(`${line}\n`); };
   const noteIgnoredUpstream = (s) => {
     d.ignoredUpstreamErrors++;
-    if (d.ignoredUpstreamDetails.length < MAX_DETAILS) d.ignoredUpstreamDetails.push(s.slice(0, 300));
+    const clipped = s.slice(0, 300);
+    if (d.ignoredUpstreamDetails.length < MAX_DETAILS) {
+      d.ignoredUpstreamDetails.push(clipped);
+      emitIgnored(`[detect] ignored transient /_wv2/ upstream error (#${d.ignoredUpstreamErrors}): ${clipped}`);
+    } else if (d.ignoredUpstreamErrors === MAX_DETAILS + 1) {
+      emitIgnored(`[detect] additional transient /_wv2/ upstream errors omitted from stderr after ${MAX_DETAILS} entries`);
+    }
   };
   page.on('pageerror', (e) => { d.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
   page.on('console', (m) => {
@@ -138,7 +199,15 @@ export function attachDetectors(page) {
     const text = String(m.text?.() ?? '');
     const url = String(m.location?.()?.url ?? '');
     const entry = `console.error: ${text} (at ${url || '-'})`;
-    if (!shouldCountConsoleError({ text, url })) {
+    const httpStatus = matchTransientHttpConsoleStatus(text);
+    const creditKey = httpStatus !== null ? `${httpStatus}:${url}` : null;
+    const verifiedUpstreamTransient = creditKey !== null && (verifiedUpstreamCredits.get(creditKey) ?? 0) > 0;
+    if (!shouldCountConsoleError({ text, url, verifiedUpstreamTransient })) {
+      if (verifiedUpstreamTransient && creditKey !== null) {
+        const left = (verifiedUpstreamCredits.get(creditKey) ?? 1) - 1;
+        if (left <= 0) verifiedUpstreamCredits.delete(creditKey);
+        else verifiedUpstreamCredits.set(creditKey, left);
+      }
       noteIgnoredUpstream(entry);
       return;
     }
@@ -157,11 +226,19 @@ export function attachDetectors(page) {
     const status = r.status();
     if (!(status >= 400)) return;
     const url = String(r.url?.() ?? '');
+    const headers = typeof r.headers === 'function' ? r.headers() : r.headers;
     const entry = `HTTP ${status}: ${url}`;
-    if (!shouldCountFailedResponse({ url, status })) {
+    const creditKey = `${status}:${url}`;
+    if (!shouldCountFailedResponse({ url, status, headers })) {
+      if (verifiedUpstreamCredits.size >= MAX_UPSTREAM_CREDITS && !verifiedUpstreamCredits.has(creditKey)) {
+        const oldestKey = verifiedUpstreamCredits.keys().next().value;
+        if (oldestKey !== undefined) verifiedUpstreamCredits.delete(oldestKey);
+      }
+      verifiedUpstreamCredits.set(creditKey, (verifiedUpstreamCredits.get(creditKey) ?? 0) + 1);
       noteIgnoredUpstream(entry);
       return;
     }
+    verifiedUpstreamCredits.delete(creditKey);
     d.failedRequests++;
     note(entry);
   });
