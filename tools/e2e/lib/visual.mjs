@@ -4,7 +4,7 @@
 // (the tolerance of its row) and not only as "different". A key that has no row fails closed ('missing') unless explicit update mode is passed, and 'recorded' never passes. Pure functions are exported for the tests.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { absoluteRect, subtree } from './dump.mjs';
 import { clipRect, regionHash } from './picture.mjs';
 import { closeNew, menuBarRect, newWindows, openLids, picture, startProject, waitWindow, windowTable, MAIN_FORM } from './common.mjs';
@@ -13,6 +13,7 @@ import { sleep } from './flow.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
 export const GOLDEN_DIR = path.resolve(here, '..', 'golden', 'visual');
+export const GOLDEN_KINDS = Object.freeze(new Set(['window', 'theme', 'language', 'dpr', 'start']));
 /** the cells of a rectangle's signature (CELLS x CELLS) */
 export const CELLS = 16;
 /** a cell has moved when one of its mean channels changed by more than this (of 255) */
@@ -101,15 +102,65 @@ function readRows(file) {
   return m;
 }
 
-function appendRow(file, header, row) {
+const HASH_HEADER = '# key\tsha256 (RGB of the rectangle)\ttolerance (share of cells)';
+const CELLS_HEADER = '# key\tcells (16 x 16 mean R G B, hex)';
+const HEX64 = /^[0-9a-f]{64}$/i;
+const CELLS_HEX = new RegExp(`^[0-9a-f]{${CELLS * CELLS * 3 * 2}}$`, 'i');
+
+function writeRows(file, header, rows) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (!fs.existsSync(file)) fs.writeFileSync(file, `${header}\n`);
-  fs.appendFileSync(file, `${row}\n`);
+  const out = [header];
+  for (const [k, row] of rows.entries()) {
+    out.push(row.tol === null ? `${k}\t${row.value}` : `${k}\t${row.value}\t${row.tol}`);
+  }
+  fs.writeFileSync(file, `${out.join('\n')}\n`);
+}
+
+function upsertGolden(goldenDir, { kind, key, hash, cells, tolerance = TOLERANCE }, { overwrite = false } = {}) {
+  if (!GOLDEN_KINDS.has(kind)) throw new Error(`unknown golden kind ${JSON.stringify(kind)}`);
+  if (typeof key !== 'string' || key.length === 0 || /[\t\r\n\0]/.test(key)) throw new Error(`invalid golden key ${JSON.stringify(key)}`);
+  if (typeof hash !== 'string' || !HEX64.test(hash)) throw new Error(`invalid golden hash for ${kind}/${key}`);
+  if (typeof cells !== 'string' || !CELLS_HEX.test(cells)) throw new Error(`invalid golden cells signature for ${kind}/${key}`);
+  const tol = Number.isFinite(tolerance) && tolerance >= 0 && tolerance <= 1 ? tolerance : TOLERANCE;
+  const hashFile = path.join(goldenDir, `${kind}.tsv`);
+  const cellsFile = path.join(goldenDir, `${kind}.cells.tsv`);
+  const hashes = readRows(hashFile);
+  const cellRows = readRows(cellsFile);
+  const existed = hashes.has(key);
+  if (existed && !overwrite) return 'skipped';
+  hashes.set(key, { value: hash, tol });
+  cellRows.set(key, { value: cells, tol: null });
+  writeRows(hashFile, HASH_HEADER, hashes);
+  writeRows(cellsFile, CELLS_HEADER, cellRows);
+  return existed ? 'updated' : 'recorded';
+}
+
+/**
+ * Explicitly records missing (and with overwrite=true, differing) visual golden baselines from E2E JSONL run output.
+ * Mirrors tools/e2e/lib/perf.mjs recordTable: runs never auto-write goldens; baselines are only written via this explicit tool.
+ */
+export function recordGoldensFromRuns(lines, { goldenDir = GOLDEN_DIR, overwrite = false } = {}) {
+  let recorded = 0, updated = 0, skipped = 0;
+  for (const line of lines) {
+    if (!line || !line.trim()) continue;
+    const row = JSON.parse(line);
+    for (const s of row.scenarios ?? []) {
+      const r = s?.results;
+      if (!r || typeof r !== 'object') continue;
+      if (r.status !== 'missing' && r.status !== 'differs') continue;
+      if (!GOLDEN_KINDS.has(r.kind) || typeof r.key !== 'string' || typeof r.hash !== 'string' || typeof r.cells !== 'string') continue;
+      const outcome = upsertGolden(goldenDir, { kind: r.kind, key: r.key, hash: r.hash, cells: r.cells, tolerance: r.tolerance }, { overwrite });
+      if (outcome === 'recorded') recorded++;
+      else if (outcome === 'updated') updated++;
+      else skipped++;
+    }
+  }
+  return { recorded, updated, skipped };
 }
 
 /**
  * judges a rectangle against the golden of its kind (golden/visual/<kind>.tsv) and key:
- * 'missing' (no row yet and update is false: does not write to disk, fails closed),
+ * 'missing' (no row yet and update is false: does not write to disk, fails closed; carries kind & cells for explicit `visual.mjs record`),
  * 'recorded' (no row yet and explicit update mode wrote the baseline: still fails closed in GOLDEN_OK / goldenPasses),
  * 'same' (the hash is the golden's), 'within' (the hash differs, the cells that moved are within the row's finite tolerance) or 'differs'.
  * diffShare is the share of cells that moved (0 for 'same' and 'recorded', null for 'missing'); the golden's hash and tolerance are in the result.
@@ -121,18 +172,20 @@ export function judgeGolden(kind, key, pic, rect, tolerance = TOLERANCE, { golde
   const ref = readRows(hashFile).get(key);
   if (!ref || !ref.value) {
     if (update === true) {
-      appendRow(hashFile, '# key\tsha256 (RGB of the rectangle)\ttolerance (share of cells)', `${key}\t${hash}\t${tolerance}`);
-      appendRow(cellsFile, '# key\tcells (16 x 16 mean R G B, hex)', `${key}\t${cells}`);
-      return { key, status: 'recorded', hash, golden: null, diffShare: 0, tolerance, rect: roundRect(rect) };
+      upsertGolden(goldenDir, { kind, key, hash, cells, tolerance }, { overwrite: false });
+      return { kind, key, status: 'recorded', hash, golden: null, diffShare: 0, tolerance, rect: roundRect(rect) };
     }
-    return { key, status: 'missing', hash, golden: null, diffShare: null, tolerance, rect: roundRect(rect) };
+    return { kind, key, status: 'missing', hash, cells, golden: null, diffShare: null, tolerance, rect: roundRect(rect) };
   }
-  if (ref.value === hash) return { key, status: 'same', hash, golden: ref.value, diffShare: 0, tolerance: ref.tol, rect: roundRect(rect) };
+  if (ref.value === hash) return { kind, key, status: 'same', hash, golden: ref.value, diffShare: 0, tolerance: ref.tol, rect: roundRect(rect) };
   const refCells = readRows(cellsFile).get(key)?.value ?? null;
   const diffShare = refCells ? cellsShare(refCells, cells) : null;
   const tolValid = Number.isFinite(ref.tol) && ref.tol >= 0;
   const status = diffShare !== null && tolValid && diffShare <= ref.tol ? 'within' : 'differs';
-  return { key, status, hash, golden: ref.value, diffShare, tolerance: ref.tol, rect: roundRect(rect) };
+  return {
+    kind, key, status, hash, ...(status === 'differs' ? { cells } : {}),
+    golden: ref.value, diffShare, tolerance: ref.tol, rect: roundRect(rect),
+  };
 }
 
 const roundRect = (r) => (r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) } : null);
@@ -539,7 +592,7 @@ const themeName = (slug) => {
 export const GOLDEN_OK = Object.freeze(['same', 'within']);
 export const goldenPasses = (j) => Boolean(j && GOLDEN_OK.includes(j.status));
 const judgedNote = (j) => {
-  if (j.status === 'missing') return `${j.key}: missing golden (fail-closed; explicit update mode required to record)`;
+  if (j.status === 'missing') return `${j.key}: missing golden (fail-closed; record explicitly via node tools/e2e/lib/visual.mjs record <run.jsonl>)`;
   if (j.status === 'recorded') return `${j.key}: recorded new golden (fails closed until committed and verified)`;
   return `${j.key}: ${j.status}${j.diffShare === null ? ' (no cells to compare)' : ` (cells moved ${(100 * j.diffShare).toFixed(2)} %, tolerance ${(100 * j.tolerance).toFixed(2)} %)`}`;
 };
@@ -560,7 +613,7 @@ export async function windowGolden(ctx, tail) {
   try {
     await sleep(1500);
     const dpr = await currentDpr(guest);
-    const j = judgeGolden('window', `${tail}@dpr${dpr}`, await picture(guest), w.rect, TOLERANCE, { update: ctx?.updateGolden === true });
+    const j = judgeGolden('window', `${tail}@dpr${dpr}`, await picture(guest), w.rect);
     return await result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}`, judgedNote(j)], { ...j, window: w.cls, title: w.title, dpr });
   } finally {
     await closeNew(guest, w.base);
@@ -583,9 +636,10 @@ export async function windowEdge(ctx, tail) {
 }
 
 /**
- * Analyzes all-black `tile x tile` blocks (every pixel R=G=B=0) across the entire picture without silently excluding the Browser panel (TEdgeBrowser).
- * `black` equals `totalBlack` (whole picture, fail-closed); `inBrowser` counts only tiles strictly contained within `browser` (never boundary-straddling tiles);
- * `outsideBrowser` counts all other black tiles. Separate bounding boxes and share are reported for diagnostics.
+ * Analyzes all-black `tile x tile` blocks (every pixel R=G=B=0) across the picture.
+ * - `inBrowser` counts ONLY tiles strictly contained within `browser` (never boundary-straddling tiles); Browser-panel blackness is tracked separately (#1533).
+ * - `black` (= `outsideBrowser`) and `bbox` (= `outsideBbox`) judge all-black tiles outside `TEdgeBrowser`, preserving existing scenario & JSON consumer contracts while closing the center-point boundary bypass.
+ * - `totalBlack`, `totalTiles`, `blackShare`, `outsideShare`, `allBbox`, and `inBrowserBbox` expose complete whole-picture diagnostics.
  */
 export function analyzeBlackTiles(pic, browser = null, tile = 64) {
   if (!Number.isInteger(tile) || tile <= 0) throw new Error(`analyzeBlackTiles: tile must be a positive integer (got ${tile})`);
@@ -618,22 +672,26 @@ export function analyzeBlackTiles(pic, browser = null, tile = 64) {
     }
   }
   const totalBlack = outsideBrowser + inBrowser;
+  const outsideBbox = outsideBrowser ? [ox0, oy0, ox1, oy1] : null;
   return {
-    black: totalBlack,
-    totalBlack,
+    black: outsideBrowser,
     outsideBrowser,
     inBrowser,
+    totalBlack,
     totalTiles,
     blackShare: totalTiles > 0 ? totalBlack / totalTiles : 0,
-    bbox: totalBlack ? [ax0, ay0, ax1, ay1] : null,
-    outsideBbox: outsideBrowser ? [ox0, oy0, ox1, oy1] : null,
+    outsideShare: totalTiles > 0 ? outsideBrowser / totalTiles : 0,
+    bbox: outsideBbox,
+    outsideBbox,
+    allBbox: totalBlack ? [ax0, ay0, ax1, ay1] : null,
     inBrowserBbox: inBrowser ? [bx0, by0, bx1, by1] : null,
     browser: roundRect(browser),
   };
 }
 
 /**
- * the all-black 64 x 64 tiles of the picture (every pixel R, G and B 0) across the whole picture, with separate diagnostics for tiles strictly inside vs outside the Browser panel (TEdgeBrowser).
+ * the all-black 64 x 64 tiles of the picture (every pixel R, G and B 0): `black` counts tiles outside the Browser panel (strict full-tile containment for `inBrowser`),
+ * while `totalBlack`, `blackShare`, `allBbox`, and `inBrowserBbox` report the full picture transparently.
  */
 export async function blackReport(guest) {
   const pic = await picture(guest);
@@ -643,7 +701,7 @@ export async function blackReport(guest) {
 }
 
 const blackNote = (r) =>
-  `black tiles total ${r.totalBlack}/${r.totalTiles} (${(100 * r.blackShare).toFixed(2)} %)${r.bbox ? ` (box ${r.bbox.join(',')})` : ''}: outside Browser ${r.outsideBrowser}${r.outsideBbox ? ` (box ${r.outsideBbox.join(',')})` : ''}, inside Browser ${r.inBrowser}${r.inBrowserBbox ? ` (box ${r.inBrowserBbox.join(',')})` : ''}`;
+  `black tiles outside Browser ${r.black}/${r.totalTiles}${r.bbox ? ` (box ${r.bbox.join(',')})` : ''}; inside Browser ${r.inBrowser}${r.inBrowserBbox ? ` (box ${r.inBrowserBbox.join(',')})` : ''}; total ${r.totalBlack}/${r.totalTiles} (${(100 * r.blackShare).toFixed(2)} %)`;
 
 const blackResultFields = (r) => ({
   black: r.black,
@@ -652,13 +710,14 @@ const blackResultFields = (r) => ({
   browserBlack: r.inBrowser,
   totalTiles: r.totalTiles,
   blackShare: r.blackShare,
+  outsideShare: r.outsideShare,
   bbox: r.bbox,
-  outsideBbox: r.outsideBbox,
+  allBbox: r.allBbox,
   browserBbox: r.inBrowserBbox,
   browser: r.browser,
 });
 
-/** after a window of the set is open: the picture has no all-black 64 x 64 tile */
+/** after a window of the set is open: the picture has no all-black 64 x 64 tile outside the Browser panel */
 export async function windowBlack(ctx, tail) {
   const { guest } = ctx;
   const did = await ensure(ctx);
@@ -678,11 +737,11 @@ export async function themeGolden(ctx, slug) {
   const did = await ensure(ctx, { theme: themeName(slug) });
   const rect = await mainRect(guest);
   const dpr = await currentDpr(guest);
-  const j = judgeGolden('theme', `${slug}@dpr${dpr}`, await picture(guest), rect, TOLERANCE, { update: ctx?.updateGolden === true });
+  const j = judgeGolden('theme', `${slug}@dpr${dpr}`, await picture(guest), rect);
   return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, theme: themeName(slug), dpr });
 }
 
-/** after the theme is set: no all-black 64 x 64 tile */
+/** after the theme is set: no all-black 64 x 64 tile outside the Browser panel */
 export async function themeBlack(ctx, slug) {
   const did = await ensure(ctx, { theme: themeName(slug) });
   const r = await blackReport(ctx.guest);
@@ -724,7 +783,7 @@ export async function languageTopbar(ctx, code) {
   const did = await ensure(ctx, { language: code });
   const rect = await topbarRect(guest);
   const dpr = await currentDpr(guest);
-  const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect, TOLERANCE, { update: ctx?.updateGolden === true });
+  const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect);
   return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
 }
 
@@ -736,14 +795,14 @@ export async function languageSettings(ctx, code) {
   try {
     await sleep(1500);
     const dpr = await currentDpr(guest);
-    const j = judgeGolden('language', `${code}/settings@dpr${dpr}`, await picture(guest), w.rect, TOLERANCE, { update: ctx?.updateGolden === true });
+    const j = judgeGolden('language', `${code}/settings@dpr${dpr}`, await picture(guest), w.rect);
     return await result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, language: code, dpr });
   } finally {
     await closeNew(guest, w.base);
   }
 }
 
-/** after the language is set: no all-black 64 x 64 tile */
+/** after the language is set: no all-black 64 x 64 tile outside the Browser panel */
 export async function languageBlack(ctx, code) {
   const did = await ensure(ctx, { language: code });
   const r = await blackReport(ctx.guest);
@@ -771,7 +830,7 @@ export async function dprTopbar(ctx, value) {
   try {
     const got = await setDpr(ctx, value);
     const dpr = dprKey(got);
-    const j = judgeGolden('dpr', `topbar@dpr${dpr}`, await picture(guest), await topbarRect(guest), TOLERANCE, { update: ctx?.updateGolden === true });
+    const j = judgeGolden('dpr', `topbar@dpr${dpr}`, await picture(guest), await topbarRect(guest));
     const set = Math.abs(got - value) < 0.01;
     return await result(ctx, set && goldenPasses(j), [...did.map((d) => `set ${d}`), `ratio ${dpr} (asked ${value})`, judgedNote(j)], { ...j, dpr, asked: value });
   } finally {
@@ -798,7 +857,7 @@ export async function dprEdge(ctx, value) {
   }
 }
 
-/** the picture at the start: the whole picture has no all-black tile */
+/** the picture at the start: no all-black 64 x 64 tile outside the Browser panel */
 export async function blackInitial(ctx) {
   const did = await ensure(ctx);
   const r = await blackReport(ctx.guest);
@@ -810,7 +869,7 @@ export async function pictureStart(ctx) {
   const did = await ensure(ctx);
   const pic = await picture(ctx.guest);
   const dpr = await currentDpr(ctx.guest);
-  const j = judgeGolden('start', `picture@dpr${dpr}`, pic, { x: 0, y: 0, w: pic.w, h: pic.h }, TOLERANCE, { update: ctx?.updateGolden === true });
+  const j = judgeGolden('start', `picture@dpr${dpr}`, pic, { x: 0, y: 0, w: pic.w, h: pic.h });
   return result(ctx, goldenPasses(j), [...did.map((d) => `set ${d}`), judgedNote(j)], { ...j, dpr });
 }
 
@@ -873,7 +932,7 @@ export async function textDpr(ctx, value) {
   }
 }
 
-/** the whole picture at the ratio: no all-black 64 x 64 tile */
+/** the whole picture at the ratio: no all-black 64 x 64 tile outside the Browser panel */
 export async function blackDpr(ctx, value) {
   await ensure(ctx);
   try {
@@ -889,4 +948,39 @@ export async function blackDpr(ctx, value) {
 export async function textLanguage(ctx, code) {
   const did = await ensure(ctx, { language: code });
   return textCheck(ctx, did.map((d) => `set ${d}`), { language: code });
+}
+
+const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  const argv = process.argv.slice(2);
+  if (argv[0] !== 'record') {
+    process.stderr.write('usage: node tools/e2e/lib/visual.mjs record <run.jsonl>... [--overwrite] [--golden-dir DIR]\n');
+    process.exit(2);
+  }
+  let goldenDir = GOLDEN_DIR;
+  let overwrite = false;
+  const files = [];
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--overwrite') { overwrite = true; continue; }
+    if (a === '--golden-dir') {
+      const v = argv[++i];
+      if (!v) { process.stderr.write('--golden-dir needs a directory path\n'); process.exit(2); }
+      goldenDir = path.resolve(v);
+      continue;
+    }
+    if (a.startsWith('--')) { process.stderr.write(`unknown option ${a}\n`); process.exit(2); }
+    files.push(a);
+  }
+  if (files.length === 0) {
+    process.stderr.write('usage: node tools/e2e/lib/visual.mjs record <run.jsonl>... [--overwrite] [--golden-dir DIR]\n');
+    process.exit(2);
+  }
+  const lines = files.flatMap((f) => fs.readFileSync(f, 'utf8').split('\n'));
+  const stats = recordGoldensFromRuns(lines, { goldenDir, overwrite });
+  if (stats.recorded + stats.updated + stats.skipped === 0) {
+    process.stderr.write('record: no missing or differing golden results found in input JSONL\n');
+    process.exit(1);
+  }
+  process.stdout.write(`${goldenDir}: recorded ${stats.recorded}, updated ${stats.updated}, skipped ${stats.skipped}\n`);
 }

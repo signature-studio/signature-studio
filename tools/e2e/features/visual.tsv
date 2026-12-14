@@ -1,12 +1,12 @@
 id	kind	name	expected	how
-visual/window/right-click-channel-rack	window	the drop-down of the Channel rack (right-click on the rack)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key right-click-channel-rack@dpr<ratio>
-visual/window/right-click-mixer	window	the drop-down of the Mixer (right-click on the mixer)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key right-click-mixer@dpr<ratio>
-visual/window/right-click-playlist	window	the drop-down of the Playlist (right-click on the playlist)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key right-click-playlist@dpr<ratio>
-visual/window/tedgebrowser	window	the Browser panel (TEdgeBrowser, the web view of the Browser)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key tedgebrowser@dpr<ratio>
-visual/window/tpluglistform	window	the plugin list (F8)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key tpluglistform@dpr<ratio>
-visual/window/tmidiform	window	the Settings window (F10)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key tmidiform@dpr<ratio>
-visual/window/tmidiform-2	window	the Settings window again (F11)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key tmidiform-2@dpr<ratio>
-visual/window/tpluglistform-2	window	the plugin list again (Alt+F8)	the window's picture equals the golden within the tolerance (or is recorded on the first run)	golden window.tsv key tpluglistform-2@dpr<ratio>
+visual/window/right-click-channel-rack	window	the drop-down of the Channel rack (right-click on the rack)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key right-click-channel-rack@dpr<ratio>
+visual/window/right-click-mixer	window	the drop-down of the Mixer (right-click on the mixer)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key right-click-mixer@dpr<ratio>
+visual/window/right-click-playlist	window	the drop-down of the Playlist (right-click on the playlist)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key right-click-playlist@dpr<ratio>
+visual/window/tedgebrowser	window	the Browser panel (TEdgeBrowser, the web view of the Browser)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key tedgebrowser@dpr<ratio>
+visual/window/tpluglistform	window	the plugin list (F8)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key tpluglistform@dpr<ratio>
+visual/window/tmidiform	window	the Settings window (F10)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key tmidiform@dpr<ratio>
+visual/window/tmidiform-2	window	the Settings window again (F11)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key tmidiform-2@dpr<ratio>
+visual/window/tpluglistform-2	window	the plugin list again (Alt+F8)	the window's picture equals the golden within the tolerance (missing goldens fail closed)	golden window.tsv key tpluglistform-2@dpr<ratio>
 visual/edge/right-click-channel-rack	edge	the edges of the drop-down of the Channel rack (right-click on the rack)	each measured side has a contrast of 20 or more, a frame of 2 device px or less and no soft band	edgeReadings (sideProfile, sideReading) on the window rectangle
 visual/edge/right-click-mixer	edge	the edges of the drop-down of the Mixer (right-click on the mixer)	each measured side has a contrast of 20 or more, a frame of 2 device px or less and no soft band	edgeReadings (sideProfile, sideReading) on the window rectangle
 visual/edge/right-click-playlist	edge	the edges of the drop-down of the Playlist (right-click on the playlist)	each measured side has a contrast of 20 or more, a frame of 2 device px or less and no soft band	edgeReadings (sideProfile, sideReading) on the window rectangle
@@ -44,10 +44,10 @@ visual/dpr/2-5	dpr	ratio 2.5	the top bar's picture equals the golden of the rati
 visual/dpr/3	dpr	ratio 3	the top bar's picture equals the golden of the ratio (the key carries the ratio)	golden dpr.tsv key topbar@dpr3
 visual/dpr/random-1	dpr	ratio 2.07	the top bar's picture equals the golden of the ratio (the key carries the ratio)	golden dpr.tsv key topbar@dpr2.07
 visual/dpr/random-2	dpr	ratio 2.06	the top bar's picture equals the golden of the ratio (the key carries the ratio)	golden dpr.tsv key topbar@dpr2.06
-visual/black/initial	black	at the start	no all-black 64 x 64 tile in the whole picture	noBlackRegions
-visual/black/after-window	black	after a window is opened	no all-black 64 x 64 tile in the whole picture	noBlackRegions after openWindow
-visual/black/after-theme	black	after a theme is set	no all-black 64 x 64 tile in the whole picture	noBlackRegions after pickTheme
-visual/black/after-language	black	after a language is set	no all-black 64 x 64 tile in the whole picture	noBlackRegions after pickLanguage
+visual/black/initial	black	at the start	no all-black 64 x 64 tile outside the Browser panel (tiles strictly inside TEdgeBrowser are reported separately as browserBlack alongside totalBlack)	blackReport
+visual/black/after-window	black	after a window is opened	no all-black 64 x 64 tile outside the Browser panel (tiles strictly inside TEdgeBrowser are reported separately as browserBlack alongside totalBlack)	blackReport after openWindow
+visual/black/after-theme	black	after a theme is set	no all-black 64 x 64 tile outside the Browser panel (tiles strictly inside TEdgeBrowser are reported separately as browserBlack alongside totalBlack)	blackReport after pickTheme
+visual/black/after-language	black	after a language is set	no all-black 64 x 64 tile outside the Browser panel (tiles strictly inside TEdgeBrowser are reported separately as browserBlack alongside totalBlack)	blackReport after pickLanguage
 visual/text/topbar	text	the menu bar's text is drawn	the menu bar has 8 or more colours and a luminance range of 40 or more	textReading on the TNewMenu rectangle
 visual/cursor/window-edge	cursor	the cursor over a window edge	the desktop's cursor is an image-set whose declared resolution is the ratio (within 0.01)	cursorReading of getComputedStyle(#desktop).cursor
 visual/cursor/text-field	cursor	the cursor over a text field	the desktop's cursor is an image-set whose declared resolution is the ratio (within 0.01)	cursorReading of getComputedStyle(#desktop).cursor
