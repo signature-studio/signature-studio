@@ -30,6 +30,7 @@ const {
   CLIENT_ERROR_KINDS,
   ClientErrorBridge,
   computeClientErrorFingerprint,
+  detectPrScope,
   extractClientErrorFingerprint,
   GH_RETRY_DELAYS_MS,
   handleClientErrorReport,
@@ -54,6 +55,7 @@ const {
   readKillSwitchResumeState,
   reconcileKillSwitchResume,
   recoverDeadInProgressWorkers,
+  requiredChecksForScope,
   RULES,
   sanitizeClientErrorPayload,
   setProjectStatus,
@@ -64,7 +66,16 @@ const {
   WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS,
 } = await import('../pm-work/project-bridge/src/index.ts');
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
-import { LLM_REVIEW_CHECK_NAMES } from '../tools/harness-v2/auto-merge-gate.mjs';
+import {
+  APP_E2E_CHECKS,
+  CHECK_BUILD_ENGINE,
+  CHECK_LLM_REVIEW,
+  CHECK_TIER0,
+  ENGINE_E2E_CHECKS,
+  LLM_REVIEW_CHECK_NAMES,
+  detectPrScope as gateDetectPrScope,
+  requiredChecksForScope as gateRequiredChecksForScope,
+} from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
   BRIDGE_CI_FAILURE_RE,
   BRIDGE_LLM_SENDBACK_MARKER,
@@ -789,6 +800,9 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
       if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_token' });
+      if (/\/issues\/\d+$/.test(u) && (init?.method ?? 'GET') === 'GET') {
+        return Response.json({ number: Number(u.slice(u.lastIndexOf('/') + 1)), state: 'closed' });
+      }
       if (u.includes('/dependencies/blocking')) {
         return Response.json(
           Object.values(downstreamNodes).map((n) => ({ number: n.number, node_id: n.id, state: 'open' })),
@@ -844,6 +858,9 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_token' });
+        if (/\/issues\/\d+$/.test(u) && (init?.method ?? 'GET') === 'GET') {
+          return Response.json({ number: Number(u.slice(u.lastIndexOf('/') + 1)), state: 'closed' });
+        }
         if (u.includes('/dependencies/blocking')) {
           return Response.json([
             { number: 1605, node_id: 'I_1605', state: 'open' },
@@ -926,6 +943,9 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
       if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_iso_token' });
+      if (/\/issues\/\d+$/.test(u) && (init?.method ?? 'GET') === 'GET') {
+        return Response.json({ number: Number(u.slice(u.lastIndexOf('/') + 1)), state: 'closed' });
+      }
       if (u.includes('/dependencies/blocking')) {
         return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
       }
@@ -1666,7 +1686,7 @@ test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end se
       if (u.includes(`/commits/${csSha}/check-runs`)) {
         return Response.json({
           check_runs: [
-            { id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' },
+            { id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' },
             { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'neutral' },
           ],
         });
@@ -1950,6 +1970,7 @@ test('project-bridge kill-switch KV: read-only GET /kill-switch, no POST /sweep,
   try {
     const calls = [];
     globalThis.fetch = mkBridgeFetch(calls, {
+      rest: (u) => (u.endsWith('/issues/1597') ? Response.json({ number: 1597, state: 'closed' }) : undefined),
       graphql: (q) =>
         q.includes('issue(number: $number)')
           ? gJson({ repository: { issue: mkBridgeNode({ number: 1596, status: 'In progress' }) } })
@@ -1995,6 +2016,7 @@ test('project-bridge kill-switch KV: read-only GET /kill-switch, no POST /sweep,
     }
 
     globalThis.fetch = mkBridgeFetch(calls, {
+      rest: (u) => (u.endsWith('/issues/1597') ? Response.json({ number: 1597, state: 'closed' }) : undefined),
       graphql: (q) =>
         q.includes('issue(number: $number)')
           ? gJson({ repository: { issue: mkBridgeNode({ number: 1596, status: 'In progress' }) } })
@@ -2162,6 +2184,7 @@ test('project-bridge L-115 + L-117 event-driven unblocked-retry: non-halting pm-
     const evCalls = [];
     globalThis.fetch = mkBridgeFetch(evCalls, {
       rest: (u) => {
+        if (u.endsWith('/issues/1700')) return Response.json({ number: 1700, state: 'closed' });
         if (u.includes('/blocking')) return Response.json([1599, 1605, 1609, ...ns].map((n) => ({ number: n, node_id: `I_${n}`, state: 'open' })));
         const pm = /agent%2Fissue-(161[45689]|162[01])/.exec(u);
         if (pm) { const n = Number(pm[1]); return Response.json([{ number: n - 1500, state: 'open', head: { ref: `agent/issue-${n}`, sha: String(n % 10).repeat(40), repo: { full_name: REPO } } }]); }
@@ -2176,7 +2199,7 @@ test('project-bridge L-115 + L-117 event-driven unblocked-retry: non-halting pm-
     assert.deepEqual([1599, 1605, 1609, ...ns].map((n) => postedCmt(evCalls, n)?.body?.body), [U, BC.runMarker, undefined, U, undefined, undefined, U, U, undefined, undefined, U, U, U, undefined]);
     const rbCalls = [], finNode = mkIr(1617, [sC, decompCmt, wc(1, fB)]);
     globalThis.fetch = mkBridgeFetch(rbCalls, {
-      rest: (u) => (u.includes('/blocking') ? Response.json([{ number: 1612, node_id: 'I_1612', state: 'open' }]) : u.includes('/1612/comments') ? new Response('e', { status: 502 }) : undefined),
+      rest: (u) => (u.endsWith('/issues/1700') ? Response.json({ number: 1700, state: 'closed' }) : u.includes('/blocking') ? Response.json([{ number: 1612, node_id: 'I_1612', state: 'open' }]) : u.includes('/1612/comments') ? new Response('e', { status: 502 }) : undefined),
       graphql: (q, v) => (q.includes('node(id: $id)') ? gJson({ node: v.id === 'I_1617' ? finNode : inRevD }) : emptySweepGql(q)),
     });
     const rbRes = await sendWebhook('issues', { action: 'closed', repository: { full_name: REPO }, issue: { number: 1700, node_id: 'I_1700', state: 'closed' } });
@@ -2321,7 +2344,7 @@ test('project-bridge Invariant 2 stall elimination: attempt:failed auto-retry, l
     const wave = [1605, 1610, 1611, 1612, 1613, 1614, 1615].map((n) => mkBridgeNode({ number: n, status: 'Backlog' }));
     const waveById = new Map(wave.map((n) => [n.id, n]));
     globalThis.fetch = mkBridgeFetch(raceCalls, {
-      rest: (u) => (u.includes('/dependencies/blocking') ? Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]) : undefined),
+      rest: (u) => (u.endsWith('/issues/1596') ? Response.json({ number: 1596, state: 'closed' }) : u.includes('/dependencies/blocking') ? Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]) : undefined),
       graphql: (q, v) => {
         if (q.includes('updateProjectV2ItemFieldValue')) {
           const nd = waveById.get(String(v.item).replace(/^PVTI_/, ''));
@@ -2364,7 +2387,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
       inspectCommitChecksForRecheck([ok(1, 'Tier-0 Fast Gate', null, 'in_progress'), ok(2, 'CodeQL')]),
       inspectCommitChecksForRecheck([ok(1, 'Tier-0 Fast Gate', 'failure'), ok(2, 'CodeQL')]),
     ], ['checks-pending', 'ready', 'checks-pending', 'checks-failing']);
-    const okC = [ok(10, 'Tier-0 Fast Gate'), ok(11, 'LLM Code Review'), ok(12, 'CodeQL'), ok(13, 'Auto-Merge Gate (app-ci)', 'failure')];
+    const okC = [ok(10, CHECK_TIER0), ok(11, 'LLM Code Review'), ok(12, 'CodeQL'), ok(13, 'Auto-Merge Gate (app-ci)', 'failure')];
     const okP1 = Array.from({ length: 100 }, (_, i) => ok(i + 1, `C${i}`));
     const rPr = { number: 1640, state: 'open', draft: false, auto_merge: null, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
     const rMk = `<!-- project-bridge:auto-merge:recheck pr=#1640 sha=${shaA} -->`;
@@ -2385,6 +2408,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
           if (u.includes(`/commits/${shaA}/check-runs`)) { const p = checkRunPages[Number((/[?&]page=(\d+)/.exec(u) ?? [, '1'])[1]) - 1] ?? []; return Response.json(Array.isArray(p) ? { check_runs: p } : p); }
           if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([{ ...prData, auto_merge: undefined }]);
           if (u.endsWith('/pulls/1640')) return Response.json(prData);
+          if (u.includes('/pulls/1640/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1640/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: shaA }]);
           if (u.includes('/issues/1597/comments?')) return Response.json(issueComments);
         },
@@ -2413,7 +2437,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
       const depPr = { number: 1645, state: 'open', draft: false, auto_merge: null, user: { login: BC.dependabotLogin }, head: { ref: 'dependabot/npm/vite', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
       globalThis.fetch = mkBridgeFetch(depCalls, {
         rest: (u) => {
-          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' }, { id: 2, name: 'CodeQL', status: 'completed', conclusion }] });
+          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }, { id: 2, name: 'CodeQL', status: 'completed', conclusion }] });
           if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([depPr]);
           if (u.endsWith('/pulls/1645')) return Response.json(depPr);
           if (u.includes('/pulls/1645/files')) return Response.json([{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }]);
@@ -2477,7 +2501,8 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
           if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([{ ...agentPr, auto_merge: null }]);
           if (u.includes('/check-suites/911/check-runs')) return Response.json({ check_runs: [{ name: 'LLM Code Review', conclusion: 'failure', app: { slug: 'github-actions' } }] });
           if (u.includes('/pulls/1640/reviews')) return Response.json(reviews);
-          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [ok(1, 'Tier-0 Fast Gate'), { ...ok(2, 'LLM Code Review', 'failure'), app: { slug: 'github-actions' } }] });
+          if (u.includes('/pulls/1640/files?')) return Response.json([{ filename: 'README.md' }]);
+          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [ok(1, CHECK_TIER0), { ...ok(2, 'LLM Code Review', 'failure'), app: { slug: 'github-actions' } }] });
         },
         graphql: (q) => (q.includes('issue(number: $number)') ? gJson({ repository: { issue: mkBridgeNode({ status: 'In review', comments: [botCmt(agoIso(15), W_BOT, `${prM} PR`), ...extraC] }) } }) : undefined),
       });
@@ -2592,6 +2617,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
       }
       return mkBridgeFetch(uCalls, {
         rest: (ru) => {
+          if (ru.endsWith('/issues/1700')) return Response.json({ number: 1700, state: 'closed' });
           if (ru.includes('/dependencies/blocking')) {
             return Response.json([1605, 1606, 1607, 1608].map((n) => ({ number: n, node_id: `I_${n}`, state: 'open' })));
           }
@@ -2813,6 +2839,7 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
     const env1 = () => ({ ...mkTestEnv('l119-secret', async () => ksVal), BRIDGE_STATE_KV: state1.kv });
     const calls = [];
     globalThis.fetch = mkBridgeFetch(calls, {
+      rest: (u) => (u.endsWith('/issues/1597') ? Response.json({ number: 1597, state: 'closed' }) : undefined),
       graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: mkBridgeNode({ number: 1597, status: 'In review' }) }) : emptySweepGql(q)),
     });
     const passiveOnlyRes = await mkSignedWebhook(env1())('issue_comment', mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, `${BC.startedMarker} started`, { created_at: minsAgo(1) }));
@@ -2894,10 +2921,10 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
       mkGqlPr({ number: 3012, issue: 2012, shaVal: prSha(2012) }),
       mkGqlPr({ number: 3013, issue: 2013, shaVal: prSha(2013), reviewsHasNext: true }),
       mkGqlPr({ number: 3014, issue: 2014, shaVal: prSha(2014) }),
-      mkGqlPr({ number: 3015, issue: 2015, shaVal: prSha(2015), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } }, { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+      mkGqlPr({ number: 3015, issue: 2015, shaVal: prSha(2015), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } }, { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
       mkGqlPr({ number: 3016, issue: 2016, shaVal: prSha(2016), omitRollup: true }),
-      mkGqlPr({ number: 3017, issue: 2017, shaVal: prSha(2017), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2017).toUpperCase() }, submittedAt: minsAgo(40) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }, { databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-      mkGqlPr({ number: 3018, issue: 2018, shaVal: prSha(2018), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }, { databaseId: 2, name: 'Build Engine', status: 'COMPLETED', conclusion: 'FAILURE' }] }),
+      mkGqlPr({ number: 3017, issue: 2017, shaVal: prSha(2017), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2017).toUpperCase() }, submittedAt: minsAgo(40) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }, { databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+      mkGqlPr({ number: 3018, issue: 2018, shaVal: prSha(2018), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'IN_PROGRESS', conclusion: null }, { databaseId: 2, name: 'Build Engine', status: 'COMPLETED', conclusion: 'FAILURE' }] }),
     ];
     const resumeById = new Map(resumeIssues.map((n) => [n.id, n]));
     const rCalls = [];
@@ -2906,7 +2933,8 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
       rest: (u) => {
         if (u.endsWith('/pulls/3011')) return Response.json({ number: 3011, state: 'open', draft: false, mergeable: false, mergeable_state: 'dirty', head: { ref: 'agent/issue-2011', sha: prSha(2011), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
         if (u.includes('/pulls/3013/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: prSha(2013), submitted_at: minsAgo(45) }]);
-        if (u.includes(`/commits/${prSha(2016)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'cancelled' }, { id: 2, name: 'Tier-1 E2E (${{ matrix.shard }})', status: 'completed', conclusion: 'cancelled' }] });
+        if (u.includes('/pulls/3017/files?')) return Response.json([{ filename: 'README.md' }]);
+        if (u.includes(`/commits/${prSha(2016)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'cancelled' }, { id: 2, name: 'Tier-1 E2E (${{ matrix.shard }})', status: 'completed', conclusion: 'cancelled' }] });
       },
       graphql: (q, v) => {
         if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(resumeIssues)) } });
@@ -3063,9 +3091,10 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
 
     // 4d. Cooldown deferrals (auto-merge:recheck, merge-conflict with attempt:failed, pr-review:rerun) count as remainingResumable (NOT errors), keep resumePending=true, and launch once cooldown expires
     const coolNode = mkNodeWithItemId({ number: 4460, status: 'In review', comments: [botCmt(minsAgo(60), W_BOT, `${BC.attemptPrOpenedPrefix} tier=primary --> P`), botCmt(minsAgo(1), B_BOT, `${BC.autoMergeRecheckPrefix}pr=#5460 sha=${prSha(4460)} -->`)] });
-    const coolPr = mkGqlPr({ number: 5460, issue: 4460, shaVal: prSha(4460), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(4460) }, submittedAt: minsAgo(30) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+    const coolPr = mkGqlPr({ number: 5460, issue: 4460, shaVal: prSha(4460), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(4460) }, submittedAt: minsAgo(30) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
     const coolCalls = [];
     globalThis.fetch = mkBridgeFetch(coolCalls, {
+      rest: (u) => (u.includes('/pulls/5460/files?') ? Response.json([{ filename: 'README.md' }]) : undefined),
       graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage(lean([coolNode])) } }) : q.includes('pullRequests(states: OPEN') ? gJson({ repository: { pullRequests: gPage([coolPr]) } }) : q.includes('nodes(ids: $ids)') ? gJson({ nodes: [coolNode] }) : undefined),
     });
     const coolRes = await reconcileKillSwitchResume('ghs_tok', nowMs);
@@ -3366,12 +3395,12 @@ test('project-bridge Wave 22 normal-operation event-chain fixes: N1-A, N2-A..D, 
     const approvedRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: shaA }];
     const recheckMk = `${BC.autoMergeRecheckPrefix}pr=#1640 sha=${shaA} -->`;
     for (const [mode, slug, branch, runs, reviews, expectPosted, expectReason] of [
-      ['gh-actions-refs-pull-merge-approved-supersedes-llm-fail', 'github-actions', 'refs/pull/1640/merge', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'CodeQL'), { ...ok(3, 'LLM Code Review', 'failure'), ...ghApp }], approvedRev, true, null],
-      ['gh-actions-refs-pull-head-unapproved-llm-fail-skips', 'github-actions', 'refs/pull/1640/head', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'CodeQL'), { ...ok(3, 'LLM Code Review', 'failure'), ...ghApp }], [], false, 'checks-failing'],
-      ['gh-actions-agent-branch-all-green-with-codeql-and-approved', 'github-actions', 'agent/issue-1597', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'Analyze (javascript-typescript)'), ok(3, 'LLM Code Review')], approvedRev, true, null],
-      ['gh-actions-premature-without-codeql-skips', 'github-actions', 'agent/issue-1597', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'LLM Code Review')], approvedRev, false, 'codeql-pending'],
-      ['gh-actions-green-without-oc-pm-approved-skips', 'github-actions', 'agent/issue-1597', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'CodeQL'), ok(3, 'LLM Code Review')], [], false, 'review-not-approved'],
-      ['ghas-auto-merge-gate-pending-skips', 'github-advanced-security', 'agent/issue-1597', [ok(1, 'Tier-0 Fast Gate'), ok(2, 'CodeQL'), ok(3, 'Auto-Merge Gate (app-ci)', null, 'in_progress')], approvedRev, false, 'checks-pending'],
+      ['gh-actions-refs-pull-merge-approved-supersedes-llm-fail', 'github-actions', 'refs/pull/1640/merge', [ok(1, CHECK_TIER0), ok(2, 'CodeQL'), { ...ok(3, 'LLM Code Review', 'failure'), ...ghApp }], approvedRev, true, null],
+      ['gh-actions-refs-pull-head-unapproved-llm-fail-skips', 'github-actions', 'refs/pull/1640/head', [ok(1, CHECK_TIER0), ok(2, 'CodeQL'), { ...ok(3, 'LLM Code Review', 'failure'), ...ghApp }], [], false, 'checks-failing'],
+      ['gh-actions-agent-branch-all-green-with-codeql-and-approved', 'github-actions', 'agent/issue-1597', [ok(1, CHECK_TIER0), ok(2, 'Analyze (javascript-typescript)'), ok(3, 'LLM Code Review')], approvedRev, true, null],
+      ['gh-actions-premature-without-codeql-skips', 'github-actions', 'agent/issue-1597', [ok(1, CHECK_TIER0), ok(2, 'LLM Code Review')], approvedRev, false, 'codeql-pending'],
+      ['gh-actions-green-without-oc-pm-approved-skips', 'github-actions', 'agent/issue-1597', [ok(1, CHECK_TIER0), ok(2, 'CodeQL'), ok(3, 'LLM Code Review')], [], false, 'review-not-approved'],
+      ['ghas-auto-merge-gate-pending-skips', 'github-advanced-security', 'agent/issue-1597', [ok(1, CHECK_TIER0), ok(2, 'CodeQL'), ok(3, 'Auto-Merge Gate (app-ci)', null, 'in_progress')], approvedRev, false, 'checks-pending'],
     ]) {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
@@ -3379,6 +3408,7 @@ test('project-bridge Wave 22 normal-operation event-chain fixes: N1-A, N2-A..D, 
           if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: runs });
           if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([{ ...agentPr, auto_merge: undefined }]);
           if (u.endsWith('/pulls/1640')) return Response.json(agentPr);
+          if (u.includes('/pulls/1640/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1640/reviews')) return Response.json(reviews);
           if (u.includes('/issues/1597/comments?')) return Response.json([]);
         },
@@ -3435,7 +3465,8 @@ test('project-bridge Wave 22 normal-operation event-chain fixes: N1-A, N2-A..D, 
           if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([{ ...agentPr, auto_merge: undefined }]);
           if (u.endsWith('/pulls/1640')) return Response.json({ ...agentPr, auto_merge: autoMerge });
           if (u.includes('/check-suites/952/check-runs')) return Response.json({ check_runs: suiteRuns });
-          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [ok(1, 'Tier-0 Fast Gate'), ok(2, 'LLM Code Review'), ...suiteRuns.map((r, i) => ({ ...r, id: i + 3 }))] });
+          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [ok(1, CHECK_TIER0), ok(2, 'LLM Code Review'), ...suiteRuns.map((r, i) => ({ ...r, id: i + 3 }))] });
+          if (u.includes('/pulls/1640/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1640/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: shaA }]);
         },
         graphql: (q) => (q.includes('issue(number: $number)') ? gJson({ repository: { issue: mkBridgeNode({ status: 'In review', comments: [botCmt(agoIso(15), W_BOT, `${prM} PR`), ...extraCmts] }) } }) : undefined),
@@ -3679,7 +3710,7 @@ test('project-bridge Wave 23 L-120 Dependabot PR resume in reconcileKillSwitchRe
         number: 1740,
         reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1740) }, submittedAt: minsAgo(25) }],
         checks: [
-          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+          { databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
           { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
           { databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' },
         ],
@@ -3691,7 +3722,7 @@ test('project-bridge Wave 23 L-120 Dependabot PR resume in reconcileKillSwitchRe
         number: 1742,
         reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1742) }, submittedAt: minsAgo(20) }],
         checks: [
-          { databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          { databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' },
           { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
         ],
       }),
@@ -3729,7 +3760,7 @@ test('project-bridge Wave 23 L-120 Dependabot PR resume in reconcileKillSwitchRe
         const m = /\/issues\/(\d+)\/comments\?/.exec(u);
         if (m) return Response.json(comments2[Number(m[1])] ?? []);
         if (u.includes('/pulls/1741/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: prSha(1741), submitted_at: minsAgo(15) }]);
-        if (u.includes(`/commits/${prSha(1741)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' }, { id: 2, name: 'LLM Code Review', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }] });
+        if (u.includes(`/commits/${prSha(1741)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }, { id: 2, name: 'LLM Code Review', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }] });
       },
       graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : gJson({ repository: { pullRequests: gPage(prs2) } })),
     });
@@ -3826,12 +3857,12 @@ test('project-bridge Wave 23 L-120 Dependabot PR resume in reconcileKillSwitchRe
       mkDepPr({
         number: 1774,
         reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1774) }, submittedAt: minsAgo(15) }],
-        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }],
       }), // recheck postComment throws 502
       mkDepPr({
         number: 1775,
         reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(1775) }, submittedAt: minsAgo(15) }],
-        checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }],
       }), // succeeds despite earlier PR errors
     ];
     const fbCalls = [];
@@ -3883,7 +3914,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
   const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
   const failM = `${BC.attemptFailedPrefix} tier=primary stage=agent --> fail`;
   const okRun = (id, name, conclusion = 'success', status = 'completed') => ({ id, name, status, conclusion });
-  const greenRuns = [okRun(1, 'Tier-0 Fast Gate'), okRun(2, 'LLM Code Review'), okRun(3, 'CodeQL')];
+  const greenRuns = [okRun(1, CHECK_TIER0), okRun(2, 'LLM Code Review'), okRun(3, 'CodeQL')];
   const approvedRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha, submitted_at: agoIso(10) }];
   const changesRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: sha, submitted_at: agoIso(10) }];
   const recheckMk = `${BC.autoMergeRecheckPrefix}pr=#1788 sha=${sha} -->`;
@@ -3936,6 +3967,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1788')) return Response.json(prData);
+          if (u.includes('/pulls/1788/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1788/reviews')) return Response.json(reviews);
           if (u.includes(`/commits/${sha}/check-runs`)) return Response.json({ check_runs: runs });
           if (u.endsWith(`/commits/${sha}/status`)) return Response.json(commitStatus);
@@ -3975,6 +4007,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
             return Response.json(prGets === 1 ? { ...cleanPr, mergeable: null, mergeable_state: 'unknown' } : secondPr);
           }
           if (u.includes('/pulls/1788/reviews')) return Response.json(approvedRev);
+          if (u.includes('/pulls/1788/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes(`/commits/${sha}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha}/status`)) return Response.json({ state: 'pending', total_count: 0 });
         },
@@ -3997,8 +4030,9 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
           return Response.json({ check_runs: [{ name: 'LLM Code Review', conclusion: 'failure', app: { slug: 'github-actions' } }] });
         }
         if (u.includes('/pulls/1788/reviews')) return Response.json(approvedRev);
+        if (u.includes('/pulls/1788/files?')) return Response.json([{ filename: 'README.md' }]);
         if (u.includes(`/commits/${sha}/check-runs`)) {
-          return Response.json({ check_runs: [okRun(1, 'Tier-0 Fast Gate'), { ...okRun(2, 'LLM Code Review', 'failure'), app: { slug: 'github-actions' } }] });
+          return Response.json({ check_runs: [okRun(1, CHECK_TIER0), { ...okRun(2, 'LLM Code Review', 'failure'), app: { slug: 'github-actions' } }] });
         }
       },
       graphql: (q) =>
@@ -4434,9 +4468,10 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
     const rc1000Calls = [];
     globalThis.fetch = mkBridgeFetch(rc1000Calls, {
       rest: (u) => {
-        if (u.includes(`/commits/${sha}/check-runs`)) return Response.json({ check_runs: [okRun(1, 'Tier-0 Fast Gate'), okRun(2, 'CodeQL')] });
+        if (u.includes(`/commits/${sha}/check-runs`)) return Response.json({ check_runs: [okRun(1, CHECK_TIER0), okRun(2, 'CodeQL')] });
         if (u.includes(`/commits/${sha}/pulls`)) return Response.json([{ ...agentPr, auto_merge: undefined }]);
         if (u.endsWith('/pulls/1722')) return Response.json(agentPr);
+        if (u.includes('/pulls/1722/files?')) return Response.json([{ filename: 'README.md' }]);
         if (u.includes('/pulls/1722/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha }]);
         if (u.includes('/issues/1599/comments?')) {
           assert.match(u, /[?&]since=/, 'recheck-agent-auto-merge MUST pass ?since= to avoid 1,000-comment REST cliff');
@@ -4659,7 +4694,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
   const ciRecheckMk = (s) => `${BC.autoMergeRecheckPrefix}pr=#1839 sha=${s} -->`;
   const deqRecheckMk = (s) => `${BC.autoMergeRecheckPrefix}pr=#1839 sha=${s} source=dequeued -->`;
   const okRun = (id, name, conclusion = 'success', status = 'completed') => ({ id, name, status, conclusion });
-  const greenRuns = [okRun(1, 'Tier-0 Fast Gate'), okRun(2, 'LLM Code Review'), okRun(3, 'CodeQL')];
+  const greenRuns = [okRun(1, CHECK_TIER0), okRun(2, 'LLM Code Review'), okRun(3, 'CodeQL')];
   const approvedRev = (s) => [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: s, submitted_at: agoIso(20) }];
   const mkPr = (s, extra = {}) => ({
     number: 1839,
@@ -4739,6 +4774,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4766,6 +4802,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4798,6 +4835,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4834,6 +4872,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha2));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha2));
           if (u.includes(`/commits/${sha2}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha2}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4857,6 +4896,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4892,6 +4932,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4935,6 +4976,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -4968,6 +5010,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       globalThis.fetch = mkBridgeFetch(calls, {
         rest: (u) => {
           if (u.endsWith('/pulls/1839')) return Response.json(mkPr(sha1));
+          if (u.includes('/pulls/1839/files?')) return Response.json([{ filename: 'README.md' }]);
           if (u.includes('/pulls/1839/reviews')) return Response.json(approvedRev(sha1));
           if (u.includes(`/commits/${sha1}/check-runs`)) return Response.json({ check_runs: greenRuns });
           if (u.endsWith(`/commits/${sha1}/status`)) return Response.json({ state: 'pending', total_count: 0 });
@@ -5686,6 +5729,9 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
         if (u.includes('/pulls?state=open')) {
           return Response.json([]);
         }
+        if (u.endsWith('/issues/1596')) {
+          return Response.json({ number: 1596, state: 'closed' });
+        }
         if (u.endsWith('/graphql')) {
           const q = String(reqBody?.query ?? '');
           if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
@@ -5765,6 +5811,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
         const u = String(url);
         const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_dedupe_wu_tok' });
+        if (u.endsWith('/issues/1596')) return Response.json({ number: 1596, state: 'closed' });
         if (u.includes('/dependencies/blocking')) {
           return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
         }
@@ -6102,7 +6149,7 @@ test('project-bridge Wave 34 (L-128): allowlist pre-filter, L-115 unstarted Depe
       files = [{ filename: 'app/package.json' }],
       reviews = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha(5), submitted_at: minsAgo(10) }],
       checkRuns = [
-        { id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+        { id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
         { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'neutral', app: { slug: 'github-advanced-security' } },
       ],
       comments = [],
@@ -6184,7 +6231,7 @@ test('project-bridge Wave 34 (L-128): allowlist pre-filter, L-115 unstarted Depe
       files = [{ filename: 'app/package.json' }],
       reviews = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: sha(6), submitted_at: minsAgo(10) }],
       checkRuns = [
-        { id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' },
+        { id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' },
         { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'neutral' },
       ],
       comments = [],
@@ -8224,6 +8271,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       // Recovery reuses knownItemIds without calling addProjectV2ItemById a second time
       const updatedItems = [];
       globalThis.fetch = mkBridgeFetch([], {
+        rest: (u) => (u.endsWith('/issues/2203') ? Response.json({ number: 2203, state: 'closed' }) : undefined),
         graphql: (q, v) => {
           if (q.includes('addProjectV2ItemById')) {
             addCount++;
@@ -8308,6 +8356,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       let passiveStatusFails = true;
       const passiveUpdatedItems = [];
       globalThis.fetch = mkBridgeFetch([], {
+        rest: (u) => (u.endsWith('/issues/2203') ? Response.json({ number: 2203, state: 'closed' }) : undefined),
         graphql: (q, v) => {
           if (q.includes('addProjectV2ItemById')) {
             passiveAddCount++;
@@ -8415,7 +8464,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       const unblockMutations = [];
       const backlogNoItemId = mkBridgeNode({ number: 2215, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] });
       globalThis.fetch = mkBridgeFetch([], {
-        rest: (u) => (u.includes('/dependencies/blocking') ? Response.json([{ number: 2215, node_id: 'I_2215', state: 'open' }]) : undefined),
+        rest: (u) => (u.endsWith('/issues/2214') ? Response.json({ number: 2214, state: 'closed' }) : u.includes('/dependencies/blocking') ? Response.json([{ number: 2215, node_id: 'I_2215', state: 'open' }]) : undefined),
         graphql: (q, v) => {
           if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage([]) } });
           if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
@@ -8714,17 +8763,18 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
       ];
       const prs = [
         mkPr({ number: 3501, issue: 2501, shaVal: prSha(2501), mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
-        mkPr({ number: 3502, issue: 2502, shaVal: prSha(2502), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2502) }, submittedAt: minsAgo(325) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3503, issue: 2503, shaVal: prSha(2503), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+        mkPr({ number: 3502, issue: 2502, shaVal: prSha(2502), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2502) }, submittedAt: minsAgo(325) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3503, issue: 2503, shaVal: prSha(2503), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'resolve', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
         mkPr({ number: 3504, issue: 2504, shaVal: prSha(2504), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2504) }, submittedAt: minsAgo(340) }], checks: [{ databaseId: 1, name: 'Tier-1 E2E', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
         mkPr({ number: 3505, issue: 2505, shaVal: prSha(2505), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2505) }, submittedAt: minsAgo(360) }], checks: [{ databaseId: 1, name: 'Tier-1 E2E', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
-        mkPr({ number: 3506, issue: 2506, shaVal: prSha(2506), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2506) }, submittedAt: minsAgo(340) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3507, issue: 2507, shaVal: prSha(2507), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }] }),
-        mkPr({ number: 3508, issue: 2508, shaVal: prSha(2508), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
+        mkPr({ number: 3506, issue: 2506, shaVal: prSha(2506), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2506) }, submittedAt: minsAgo(340) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3507, issue: 2507, shaVal: prSha(2507), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'IN_PROGRESS', conclusion: null }] }),
+        mkPr({ number: 3508, issue: 2508, shaVal: prSha(2508), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'LLM Code Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
       ];
       const byId = new Map(issues.map((n) => [n.id, n]));
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => (u.includes('/pulls/3506/files?') ? Response.json([{ filename: 'docs/notes.md' }]) : undefined),
         graphql: (q, v) => {
           if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(issues)) } });
           if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage(prs) } });
@@ -8844,7 +8894,7 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
             return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: prSha(2701), submitted_at: minsAgo(520) }]);
           }
           if (u.includes(`/commits/${prSha(2701)}/check-runs`)) {
-            return Response.json({ check_runs: [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' }] });
+            return Response.json({ check_runs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }] });
           }
           return undefined;
         },
@@ -8924,20 +8974,21 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
         mkNode({ number: 2814, status: 'In progress', updatedAt: minsAgo(250), comments: [botCmt(minsAgo(270), W_BOT, `${BC.startedMarker} s`), botCmt(minsAgo(260), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> f`), botCmt(minsAgo(250), B_BOT, BC.requeueMarker)] }),
       ];
       const droppedPrs = [
-        mkPr({ number: 3803, issue: 2803, shaVal: prSha(2803), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2803) }, submittedAt: minsAgo(215) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3803, issue: 2803, shaVal: prSha(2803), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2803) }, submittedAt: minsAgo(215) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
         mkPr({ number: 3804, issue: 2804, shaVal: prSha(2804), mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
         mkPr({ number: 3805, issue: 2805, shaVal: prSha(2805), checks: [{ databaseId: 1, name: 'Tier-1 E2E', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } }] }),
-        mkPr({ number: 3806, issue: 2806, shaVal: prSha(2806), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }] }),
-        mkPr({ number: 3807, issue: 2807, shaVal: prSha(2807), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3808, issue: 2808, shaVal: prSha(2808), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }] }),
-        mkPr({ number: 3809, issue: 2809, shaVal: prSha(2809), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2809) }, submittedAt: minsAgo(190) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3810, issue: 2810, shaVal: prSha(2810), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2810) }, submittedAt: minsAgo(210) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3812, issue: 2812, shaVal: prSha(2812), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2812) }, submittedAt: minsAgo(220) }], checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
-        mkPr({ number: 3813, issue: 2813, shaVal: prSha(2813), checks: [{ databaseId: 1, name: 'Tier-0 Fast Gate', status: 'IN_PROGRESS', conclusion: null }] }),
+        mkPr({ number: 3806, issue: 2806, shaVal: prSha(2806), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'IN_PROGRESS', conclusion: null }] }),
+        mkPr({ number: 3807, issue: 2807, shaVal: prSha(2807), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3808, issue: 2808, shaVal: prSha(2808), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'IN_PROGRESS', conclusion: null }] }),
+        mkPr({ number: 3809, issue: 2809, shaVal: prSha(2809), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: prSha(2809) }, submittedAt: minsAgo(190) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }, { databaseId: 2, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3810, issue: 2810, shaVal: prSha(2810), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2810) }, submittedAt: minsAgo(210) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3812, issue: 2812, shaVal: prSha(2812), reviews: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: prSha(2812) }, submittedAt: minsAgo(220) }], checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+        mkPr({ number: 3813, issue: 2813, shaVal: prSha(2813), checks: [{ databaseId: 1, name: CHECK_TIER0, status: 'IN_PROGRESS', conclusion: null }] }),
       ];
       const byId = new Map(droppedIssues.map((n) => [n.id, n]));
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => (u.includes('/pulls/3809/files?') ? Response.json([{ filename: 'docs/notes.md' }]) : undefined),
         graphql: (q, v) => {
           if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
           if (q.includes('comments(last: 100, before: $before)')) {
@@ -8980,6 +9031,1278 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
       for (const skipped of [2811, 2812, 2813, 2814]) {
         assert.equal(postedCmt(calls, skipped), undefined, `#${skipped} must strictly NOT be touched`);
         assert.deepEqual(statusMutationsFor(calls, `PVTI_I_${skipped}`), [], `#${skipped} must not mutate Status`);
+      }
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    bridgeRuntime.sleep = origSleep;
+  }
+});
+
+test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM review across unrelated runs, >2,100-comment newest-window/?since= fallback, finish/closed freshness guards, and scope-matched required checks', async () => {
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  const sleeps = [];
+  bridgeRuntime.sleep = async (ms) => {
+    sleeps.push(ms);
+  };
+
+  const R_BOT = 'oc-pm-for-signature-studio';
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+  const failM = `${BC.attemptFailedPrefix} tier=primary stage=agent --> fail`;
+  const env = mkTestEnv('wave36c-secret');
+  const sendWebhook = mkSignedWebhook(env);
+  const okRun = (id, name, conclusion = 'success', status = 'completed', extra = {}) => ({
+    id,
+    name,
+    status,
+    conclusion,
+    ...extra,
+  });
+  const mkNodeWithItemId = (opts) => {
+    const n = mkBridgeNode(opts);
+    if (n.projectItems.nodes[0]) n.projectItems.nodes[0].id = `PVTI_I_${opts.number}`;
+    return n;
+  };
+  const lean = (a) =>
+    a.map(({ id, number, state, author, repository, issueType, subIssues, projectItems }) => ({
+      id,
+      number,
+      state,
+      author,
+      repository,
+      issueType,
+      subIssues,
+      projectItems,
+    }));
+
+  try {
+    // 1. H-02: Preserve pendingLlmReview & reviewChangesUnhandled across unrelated run:ci-failure / run:retry / run:merge-conflict / run / run:unblocked-retry; clear ONLY on review-addressing sendback or new head SHA
+    {
+      const nowMs = Date.parse('2026-12-14T10:00:00Z');
+      const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const reviewCmt = botCmt(minsAgo(30), R_BOT, `${BC.llmReviewMarker} PR #2601 (${shaA.slice(0, 12)}): fix bug`);
+
+      for (const [label, unrelatedBody] of [
+        ['ci-failure-same-sha', `${BC.ciFailurePrefix}sha=${shaA} -->`],
+        ['retry', BC.retryMarker],
+        ['merge-conflict', BC.mergeConflictMarker],
+        ['run', BC.runMarker],
+        ['unblocked-retry', BC.unblockedRetryMarker],
+      ]) {
+        const afterUnrelated = inspectIssueComments(
+          mkBridgeNode({
+            number: 2600,
+            comments: [reviewCmt, botCmt(minsAgo(20), B_BOT, unrelatedBody)],
+          }),
+          nowMs,
+        );
+        assert.deepEqual(
+          afterUnrelated.pendingLlmReview,
+          { prNumber: 2601, shaPrefix: shaA.slice(0, 12) },
+          `${label}: unrelated bridge run must preserve pendingLlmReview`,
+        );
+        assert.equal(afterUnrelated.latestReviewSendbackAt, null, `${label}: unrelated bridge run must NOT update latestReviewSendbackAt`);
+        assert.equal(afterUnrelated.latestBridgeRunAt, Date.parse(minsAgo(20)), `${label}: latestBridgeRunAt still tracks all bridge runs`);
+
+        const afterUnrelatedStarted = inspectIssueComments(
+          mkBridgeNode({
+            number: 2600,
+            comments: [
+              reviewCmt,
+              botCmt(minsAgo(20), B_BOT, unrelatedBody),
+              botCmt(minsAgo(19), W_BOT, `${BC.startedMarker} worker`),
+              botCmt(minsAgo(10), W_BOT, prM),
+            ],
+          }),
+          nowMs,
+        );
+        assert.deepEqual(
+          afterUnrelatedStarted.pendingLlmReview,
+          { prNumber: 2601, shaPrefix: shaA.slice(0, 12) },
+          `${label}: startedMarker for an unrelated run must still preserve pendingLlmReview`,
+        );
+      }
+
+      // New head SHA via ci-failure clears old-SHA pendingLlmReview; llmSendbackMarker and sendbackMarker clear pendingLlmReview & update latestReviewSendbackAt
+      const movedSha = inspectIssueComments(
+        mkBridgeNode({
+          number: 2600,
+          comments: [reviewCmt, botCmt(minsAgo(15), B_BOT, `${BC.ciFailurePrefix}sha=${shaB} -->`)],
+        }),
+        nowMs,
+      );
+      assert.equal(movedSha.pendingLlmReview, null, 'new head SHA must clear stale pendingLlmReview');
+      assert.equal(movedSha.latestReviewSendbackAt, null);
+
+      for (const [label, sendbackBody] of [
+        ['llm-sendback', BC.llmSendbackMarker],
+        ['human-sendback', BC.sendbackMarker],
+      ]) {
+        const cleared = inspectIssueComments(
+          mkBridgeNode({
+            number: 2600,
+            comments: [reviewCmt, botCmt(minsAgo(15), B_BOT, sendbackBody)],
+          }),
+          nowMs,
+        );
+        assert.equal(cleared.pendingLlmReview, null, `${label} must clear pendingLlmReview`);
+        assert.equal(cleared.latestReviewSendbackAt, Date.parse(minsAgo(15)), `${label} must update latestReviewSendbackAt`);
+      }
+
+      // H-02 end-to-end: reconcileKillSwitchResume keeps reviewChangesUnhandled=true after run:ci-failure & run:retry on same SHA, then stops once llmSendbackMarker posts
+      const mkResumePr = (num, issueNum, shaVal, revAt) => ({
+        number: num,
+        isDraft: false,
+        headRefName: `agent/issue-${issueNum}`,
+        headRefOid: shaVal,
+        baseRefName: 'main',
+        headRepository: { nameWithOwner: REPO },
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'BLOCKED',
+        autoMergeRequest: null,
+        author: { __typename: 'Bot', login: W_BOT },
+        reviews: {
+          pageInfo: { hasNextPage: false, hasPreviousPage: false },
+          nodes: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'CHANGES_REQUESTED', commit: { oid: shaVal }, submittedAt: revAt }],
+        },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  contexts: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: [{ __typename: 'CheckRun', databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } }],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      });
+      const nCi = mkNodeWithItemId({
+        number: 2601,
+        status: 'In review',
+        comments: [
+          botCmt(minsAgo(50), W_BOT, prM),
+          botCmt(minsAgo(35), B_BOT, `${BC.ciFailurePrefix}sha=${shaA} -->`),
+          botCmt(minsAgo(34), W_BOT, `${BC.startedMarker} ci`),
+          botCmt(minsAgo(25), W_BOT, prM),
+        ],
+      });
+      const nRetry = mkNodeWithItemId({
+        number: 2602,
+        status: 'In review',
+        comments: [
+          botCmt(minsAgo(50), W_BOT, prM),
+          botCmt(minsAgo(30), B_BOT, BC.retryMarker),
+          botCmt(minsAgo(29), W_BOT, `${BC.startedMarker} retry`),
+          botCmt(minsAgo(20), W_BOT, prM),
+        ],
+      });
+      const nHandled = mkNodeWithItemId({
+        number: 2603,
+        status: 'In review',
+        comments: [
+          botCmt(minsAgo(50), W_BOT, prM),
+          botCmt(minsAgo(30), B_BOT, BC.llmSendbackMarker),
+          botCmt(minsAgo(29), W_BOT, `${BC.startedMarker} fix`),
+          botCmt(minsAgo(20), W_BOT, prM),
+        ],
+      });
+      const byIdH02 = new Map([nCi, nRetry, nHandled].map((n) => [n.id, n]));
+      const resumeCalls = [];
+      globalThis.fetch = mkBridgeFetch(resumeCalls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([nCi, nRetry, nHandled])) } });
+          if (q.includes('pullRequests(states: OPEN')) {
+            return gJson({
+              repository: {
+                pullRequests: gPage([
+                  mkResumePr(3601, 2601, shaA, minsAgo(40)),
+                  mkResumePr(3602, 2602, shaA, minsAgo(40)),
+                  mkResumePr(3603, 2603, shaA, minsAgo(40)),
+                ]),
+              },
+            });
+          }
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byIdH02.get(id) ?? null) });
+          return undefined;
+        },
+      });
+      const resH02 = await reconcileKillSwitchResume('ghs_h02', nowMs);
+      assert.deepEqual(resH02.triggered, [2601, 2602], 'unrelated ci-failure/retry must NOT mark CHANGES_REQUESTED as handled, while llm-sendback must');
+      assert.equal(postedCmt(resumeCalls, 2601)?.body?.body, BC.llmSendbackMarker);
+      assert.equal(postedCmt(resumeCalls, 2602)?.body?.body, BC.llmSendbackMarker);
+      assert.equal(postedCmt(resumeCalls, 2603), undefined);
+
+      // H-02 end-to-end: recover-ci-failure & flush-pending-llm-sendback still dispatch llmSendbackMarker after unrelated ci-failure/retry on same SHA, and skip with stale-review-sha on new head SHA
+      const agentPr = { number: 3604, state: 'open', draft: false, head: { ref: 'agent/issue-2604', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+      for (const [mode, prHeadSha, expectPosted, expectReason] of [
+        ['flush-same-sha-after-ci-failure-run', shaA, BC.llmSendbackMarker, null],
+        ['flush-new-sha-clears-pending-review', shaB, undefined, 'stale-review-sha'],
+      ]) {
+        const calls = [];
+        const finAt = new Date().toISOString();
+        const tMinus = (m) => new Date(Date.now() - m * 60_000).toISOString();
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/pulls/3604')) return Response.json({ ...agentPr, head: { ...agentPr.head, sha: prHeadSha } });
+            return undefined;
+          },
+          graphql: (q) =>
+            q.includes('node(id: $id)')
+              ? gJson({
+                  node: mkNodeWithItemId({
+                    number: 2604,
+                    status: 'In review',
+                    comments: [
+                      botCmt(tMinus(30), R_BOT, `${BC.llmReviewMarker} PR #3604 (${shaA.slice(0, 12)}): fix`),
+                      botCmt(tMinus(20), B_BOT, `${BC.ciFailurePrefix}sha=${shaA} -->`),
+                      botCmt(tMinus(19), W_BOT, `${BC.startedMarker} ci`),
+                      botCmt(finAt, W_BOT, prM),
+                    ],
+                  }),
+                })
+              : undefined,
+        });
+        const r = await sendWebhook('issue_comment', {
+          ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: finAt }),
+          issue: { number: 2604, node_id: 'I_2604', state: 'open' },
+        });
+        assert.equal(postedCmt(calls, 2604)?.body?.body, expectPosted, mode);
+        if (expectReason) assert.equal(acts(r)[1].reason, expectReason, mode);
+      }
+
+      // recover-ci-failure (LLM-review-only failure with CHANGES_REQUESTED review + subsequent unrelated run:retry) MUST launch llmSendbackMarker instead of skipping llm-review-handled
+      const ciRevCalls = [];
+      const tAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+      globalThis.fetch = mkBridgeFetch(ciRevCalls, {
+        rest: (u) => {
+          if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([agentPr]);
+          if (u.includes('/check-suites/9604/check-runs')) {
+            return Response.json({ check_runs: [{ id: 1, name: CHECK_LLM_REVIEW, status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } }] });
+          }
+          if (u.includes('/pulls/3604/reviews')) {
+            return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: shaA, submitted_at: tAgo(30) }]);
+          }
+          return undefined;
+        },
+        graphql: (q) =>
+          q.includes('issue(number: $number)')
+            ? gJson({
+                repository: {
+                  issue: mkNodeWithItemId({
+                    number: 2604,
+                    status: 'In review',
+                    comments: [
+                      botCmt(tAgo(40), W_BOT, prM),
+                      botCmt(tAgo(20), B_BOT, BC.retryMarker),
+                      botCmt(tAgo(10), W_BOT, prM),
+                    ],
+                  }),
+                },
+              })
+            : undefined,
+      });
+      const ciRevRes = await sendWebhook('check_suite', {
+        action: 'completed',
+        repository: { full_name: REPO },
+        check_suite: { id: 9604, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2604', head_sha: shaA, pull_requests: [] },
+      });
+      assert.equal(ciRevRes.status, 200);
+      assert.equal(postedCmt(ciRevCalls, 2604)?.body?.body, BC.llmSendbackMarker);
+    }
+
+    // 2. H-04: >2,100-comment issues never permanently fail verified=false (newest-window >=24h + ?since= fallback matching Wave 28a, while still failing closed on null nodes / unverified bursts)
+    {
+      const nowMs = Date.now();
+      const agoIso = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const longPr = { number: 3700, state: 'open', draft: false, head: { ref: 'agent/issue-2700', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+
+      // 2a. >2,100-comment issue whose 20 backward GraphQL pages already span >=24h: recover-ci-failure & flush-pending-llm-sendback succeed with 0 REST comment calls
+      for (const [label, extraPage20Cmt, expectPosted, expectReason] of [
+        ['over-2100-recovers-ci-failure', null, `${BC.ciFailurePrefix}sha=${shaA} -->`, null],
+        ['over-2100-honors-retried-sha-on-page-20', botCmt(agoIso(30 * 60), B_BOT, `${BC.ciFailurePrefix}sha=${shaA} -->`), undefined, 'already-retried-sha'],
+      ]) {
+        let gqlPages = 0;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([longPr]);
+            if (u.includes('/check-suites/9700/check-runs')) {
+              return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure')] });
+            }
+            if (u.includes('/issues/2700/comments?')) throw new Error(`unexpected REST comment fetch: ${u}`);
+            return undefined;
+          },
+          graphql: (q, v) => {
+            if (q.includes('issue(number: $number)')) {
+              return gJson({
+                repository: {
+                  issue: mkNodeWithItemId({
+                    number: 2700,
+                    status: 'In review',
+                    comments: [botCmt(agoIso(15), W_BOT, prM)],
+                    commentsHasPrev: true,
+                    commentsCursor: 'cur_20',
+                  }),
+                },
+              });
+            }
+            if (q.includes('comments(last: 100, before: $before)')) {
+              gqlPages++;
+              const idx = Number(String(v.before).slice(4));
+              const pageNodes =
+                idx === 1
+                  ? [
+                      ...(extraPage20Cmt ? [extraPage20Cmt] : []),
+                      { createdAt: agoIso(36 * 60), author: { __typename: 'User', login: 'pycabbage' }, body: 'older than 24h' },
+                    ]
+                  : [{ createdAt: agoIso((21 - idx) * 90), author: { __typename: 'User', login: 'pycabbage' }, body: `page ${idx}` }];
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: true, startCursor: `cur_${idx - 1}` },
+                    nodes: pageNodes,
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+        });
+        const r = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9700, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2700', head_sha: shaA, pull_requests: [] },
+        });
+        assert.equal(gqlPages, 20, label);
+        assert.equal(postedCmt(calls, 2700)?.body?.body, expectPosted, label);
+        if (expectReason) assert.equal(acts(r)[0].reason, expectReason, label);
+      }
+
+      // 2b. >2,100-comment issue on flush-pending-llm-sendback: flushes pending LLM review without failing unverified-comments
+      {
+        let gqlPages = 0;
+        const calls = [];
+        const finAt = agoIso(0);
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => (u.endsWith('/pulls/3700') ? Response.json(longPr) : undefined),
+          graphql: (q, v) => {
+            if (q.includes('node(id: $id)') && q.includes('comments(last: 100)')) {
+              return gJson({
+                node: mkNodeWithItemId({
+                  number: 2700,
+                  status: 'In review',
+                  comments: [
+                    botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`),
+                    botCmt(agoIso(2), R_BOT, `${BC.llmReviewMarker} PR #3700 (${shaA.slice(0, 12)}): fix`),
+                    botCmt(finAt, W_BOT, prM),
+                  ],
+                  commentsHasPrev: true,
+                  commentsCursor: 'cur_20',
+                }),
+              });
+            }
+            if (q.includes('comments(last: 100, before: $before)')) {
+              gqlPages++;
+              const idx = Number(String(v.before).slice(4));
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: true, startCursor: `cur_${idx - 1}` },
+                    nodes: [{ createdAt: agoIso(idx === 1 ? 30 * 60 : (21 - idx) * 60), author: { __typename: 'User', login: 'pycabbage' }, body: `p${idx}` }],
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+        });
+        const r = await sendWebhook('issue_comment', {
+          ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: finAt }),
+          issue: { number: 2700, node_id: 'I_2700', state: 'open' },
+        });
+        assert.equal(gqlPages, 23, '3 tail pages for set-status In review + 20 full pages for flush-pending-llm-sendback');
+        assert.equal(postedCmt(calls, 2700)?.body?.body, BC.llmSendbackMarker);
+        assert.equal(acts(r)[1].triggered, true);
+      }
+
+      // 2b2. >2,100-comment issue on reconcileKillSwitchResume:
+      // - No-PR burst whose pm-decomposed marker sits beyond the truncated 2,100-comment / 1,000-comment ?since= tail (windowVerified=true, pmDecomposedVerified=false) fails closed (does NOT misroute to plain retry!)
+      // - No-PR >2,100-comment issue whose pm-decomposed state IS resolved inside the verified tail (pmDecomposedVerified=true) resumes cleanly (unblocked-retry or retry)
+      // - Open-PR >2,100-comment issue whose prior ci-failure predates the 24h window recovers boundedly once per window via windowVerified even without pmDecomposedVerified
+      {
+        const mkTailHydrateMock = (nodeMap, page1Extra, oldestMins = 180, sinceTruncated = true) => ({
+          rest: (u) => {
+            if (u.includes('/comments?since=')) {
+              if (sinceTruncated) {
+                return Response.json(
+                  Array.from({ length: 100 }, (_, i) => ({
+                    id: 5000 + i,
+                    created_at: agoIso(5),
+                    user: { login: 'pycabbage', type: 'User' },
+                    body: `burst-${i}`,
+                  })),
+                );
+              }
+              return Response.json([]);
+            }
+            return undefined;
+          },
+          graphql: (q, v) => {
+            if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([...nodeMap.values()])) } });
+            if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+            if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => nodeMap.get(id) ?? null) });
+            if (q.includes('comments(last: 100, before: $before)')) {
+              const idx = Number(String(v.before).slice(4));
+              const extra = idx === 1 ? page1Extra : [];
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: true, startCursor: `cur_${idx - 1}` },
+                    nodes: [
+                      ...extra,
+                      { createdAt: agoIso(idx === 1 ? oldestMins : 15), author: { __typename: 'User', login: 'pycabbage' }, body: `r${idx}` },
+                    ],
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+        });
+
+        // Case A: >1,000-comment burst where older pm-decomposed sits beyond the truncated 2,100-comment tail -> pmDecomposedVerified=false -> fails closed (no plain retry!)
+        const burstBeyondTailNode = mkNodeWithItemId({
+          number: 2701,
+          status: 'In review',
+          comments: [botCmt(agoIso(20), W_BOT, failM)],
+          commentsHasPrev: true,
+          commentsCursor: 'cur_20',
+        });
+        const burstFailClosedCalls = [];
+        globalThis.fetch = mkBridgeFetch(
+          burstFailClosedCalls,
+          mkTailHydrateMock(new Map([[burstBeyondTailNode.id, burstBeyondTailNode]]), [], 180, true),
+        );
+        const resFailClosed = await reconcileKillSwitchResume('ghs_h04_resume_fc', nowMs, { maxSubrequests: 80 });
+        assert.deepEqual(
+          [resFailClosed.triggered, resFailClosed.completed, postedCmt(burstFailClosedCalls, 2701)],
+          [[], true, undefined],
+          'no-PR >2,100-comment burst with unresolved pm-decomposed beyond tail must fail closed instead of routing to plain retry',
+        );
+
+        // Case B: pm-decomposed resolved inside the verified tail -> resumes via unblocked-retry
+        const tailDecompNode = mkNodeWithItemId({
+          number: 2702,
+          status: 'Backlog',
+          blockedBy: [{ state: 'CLOSED' }],
+          comments: [
+            botCmt(agoIso(30), W_BOT, `${BC.startedMarker} s`),
+            botCmt(agoIso(25), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split'),
+            botCmt(agoIso(20), W_BOT, failM),
+          ],
+          commentsHasPrev: true,
+          commentsCursor: 'cur_20',
+        });
+        const tailDecompCalls = [];
+        globalThis.fetch = mkBridgeFetch(
+          tailDecompCalls,
+          mkTailHydrateMock(new Map([[tailDecompNode.id, tailDecompNode]]), [], 30 * 60, false),
+        );
+        const resTailDecomp = await reconcileKillSwitchResume('ghs_h04_resume_decomp', nowMs, { maxSubrequests: 80 });
+        assert.deepEqual(
+          [resTailDecomp.triggered, postedCmt(tailDecompCalls, 2702)?.body?.body],
+          [[2702], BC.unblockedRetryMarker],
+        );
+
+        // Case C: sendback + attempt:failed inside the verified tail -> pmDecomposedVerified=true -> resumes via retry
+        const tailResolvedRetryNode = mkNodeWithItemId({
+          number: 2703,
+          status: 'In review',
+          comments: [botCmt(agoIso(40), B_BOT, BC.sendbackMarker), botCmt(agoIso(20), W_BOT, failM)],
+          commentsHasPrev: true,
+          commentsCursor: 'cur_20',
+        });
+        const tailRetryCalls = [];
+        globalThis.fetch = mkBridgeFetch(
+          tailRetryCalls,
+          mkTailHydrateMock(new Map([[tailResolvedRetryNode.id, tailResolvedRetryNode]]), [], 30 * 60, false),
+        );
+        const resTailRetry = await reconcileKillSwitchResume('ghs_h04_resume_retry', nowMs, { maxSubrequests: 80 });
+        assert.deepEqual(
+          [resTailRetry.triggered, postedCmt(tailRetryCalls, 2703)?.body?.body],
+          [[2703], BC.retryMarker],
+        );
+
+        // Case D: open-PR >2,100-comment issue whose old ci-failure predates the 24h window recovers boundedly once via windowVerified even when pmDecomposedVerified=false
+        const openPrWindowNode = mkNodeWithItemId({
+          number: 2704,
+          status: 'In review',
+          comments: [botCmt(agoIso(20), W_BOT, prM)],
+          commentsHasPrev: true,
+          commentsCursor: 'cur_20',
+        });
+        const openPrWindowPr = {
+          number: 3704,
+          isDraft: false,
+          headRefName: 'agent/issue-2704',
+          headRefOid: shaA,
+          baseRefName: 'main',
+          headRepository: { nameWithOwner: REPO },
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'BLOCKED',
+          autoMergeRequest: null,
+          author: { __typename: 'Bot', login: W_BOT },
+          reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: [] },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  statusCheckRollup: {
+                    contexts: {
+                      pageInfo: { hasNextPage: false },
+                      nodes: [
+                        { __typename: 'CheckRun', databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'github-actions' } } },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        };
+        const openPrWindowCalls = [];
+        globalThis.fetch = mkBridgeFetch(openPrWindowCalls, {
+          graphql: (q, v) => {
+            if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([openPrWindowNode])) } });
+            if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([openPrWindowPr]) } });
+            if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: [openPrWindowNode] });
+            if (q.includes('comments(last: 100, before: $before)')) {
+              const idx = Number(String(v.before).slice(4));
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: true, startCursor: `cur_${idx - 1}` },
+                    nodes: [{ createdAt: agoIso(idx === 1 ? 30 * 60 : (21 - idx) * 60), author: { __typename: 'User', login: 'pycabbage' }, body: `w${idx}` }],
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+        });
+        const resOpenPrWindow = await reconcileKillSwitchResume('ghs_h04_open_pr', nowMs, { maxSubrequests: 80 });
+        assert.deepEqual(
+          [resOpenPrWindow.triggered, postedCmt(openPrWindowCalls, 2704)?.body?.body],
+          [[2704], `${BC.ciFailurePrefix}sha=${shaA} -->`],
+          'open-PR >2,100-comment issue with older ci-failure outside 24h window recovers boundedly once via windowVerified',
+        );
+      }
+
+      // 2c. >2,100-comment burst issue (<24h across 20 GraphQL pages) falls back to REST ?since= (24h window):
+      // honors older marker from ?since=, falls back to >=130m GraphQL tail if ?since= truncates, and fails closed if <130m AND ?since= truncates or null node present
+      for (const [label, oldestGqlMins, sinceResp, hasNullOnPage20, expectBody, expectReason] of [
+        [
+          'burst-since-honors-5h-old-ci-failure',
+          30,
+          [
+            { id: 2050, created_at: agoIso(300), user: { login: BC.botLogin, type: 'Bot' }, body: `${BC.ciFailurePrefix}sha=${shaA} -->` },
+            { id: 2200, created_at: agoIso(10), user: { login: BC.workerBotLogin, type: 'Bot' }, body: prM },
+          ],
+          false,
+          undefined,
+          'already-retried-sha',
+        ],
+        [
+          'burst-since-clear-dispatches-ci-failure',
+          30,
+          [{ id: 2200, created_at: agoIso(10), user: { login: BC.workerBotLogin, type: 'Bot' }, body: prM }],
+          false,
+          `${BC.ciFailurePrefix}sha=${shaA} -->`,
+          null,
+        ],
+        [
+          'burst-since-truncated-but-gql-tail-exceeds-lease-recovers',
+          180,
+          { notAnArray: true },
+          false,
+          `${BC.ciFailurePrefix}sha=${shaA} -->`,
+          null,
+        ],
+        [
+          'burst-since-truncated-and-short-gql-tail-fails-closed',
+          30,
+          { notAnArray: true },
+          false,
+          undefined,
+          'unverified-comments',
+        ],
+        [
+          'over-2100-with-null-node-fails-closed',
+          30 * 60,
+          [],
+          true,
+          undefined,
+          'unverified-comments',
+        ],
+      ]) {
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([longPr]);
+            if (u.includes('/check-suites/9701/check-runs')) {
+              return Response.json({ check_runs: [okRun(1, 'Tier-1 E2E (smoke-dpr1)', 'failure')] });
+            }
+            if (u.includes('/issues/2700/comments?since=')) return Response.json(sinceResp);
+            return undefined;
+          },
+          graphql: (q, v) => {
+            if (q.includes('issue(number: $number)')) {
+              return gJson({
+                repository: {
+                  issue: mkNodeWithItemId({
+                    number: 2700,
+                    status: 'In review',
+                    comments: [botCmt(agoIso(10), W_BOT, prM)],
+                    commentsHasPrev: true,
+                    commentsCursor: 'cur_20',
+                  }),
+                },
+              });
+            }
+            if (q.includes('comments(last: 100, before: $before)')) {
+              const idx = Number(String(v.before).slice(4));
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: true, startCursor: `cur_${idx - 1}` },
+                    nodes:
+                      idx === 1 && hasNullOnPage20
+                        ? [null]
+                        : [{ createdAt: agoIso(idx === 1 ? oldestGqlMins : 15), author: { __typename: 'User', login: 'pycabbage' }, body: `b${idx}` }],
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+        });
+        const r = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9701, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2700', head_sha: shaA, pull_requests: [] },
+        });
+        assert.equal(postedCmt(calls, 2700)?.body?.body, expectBody, label);
+        if (expectReason) assert.equal(acts(r)[0].reason, expectReason, label);
+        if (!hasNullOnPage20 && oldestGqlMins < 24 * 60) {
+          assert.equal(calls.some((c) => c.method === 'GET' && c.url.includes('/issues/2700/comments?since=')), true, `${label}: must use ?since= fallback`);
+        }
+      }
+    }
+
+    // 3. H-06: agent-finished-in-review freshness guard (both set-status and flush-pending-llm-sendback) & issues.closed live issue.state re-fetch before moving Project #3 to Done
+    {
+      const nowMs = Date.now();
+      const agoIso = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const pr2800 = { number: 3800, state: 'open', draft: false, head: { ref: 'agent/issue-2800', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+
+      for (const [label, cmts, eventCreatedAt, expectStatusMut, expectReason0, expectReason1] of [
+        [
+          'delayed-pr-opened-behind-two-newer-started-skips-both-actions',
+          [
+            botCmt(agoIso(5), W_BOT, prM),
+            botCmt(agoIso(4), R_BOT, `${BC.llmReviewMarker} PR #3800 (${shaA.slice(0, 12)}): fix`),
+            botCmt(agoIso(3), W_BOT, `${BC.startedMarker} s2`),
+            botCmt(agoIso(1), W_BOT, `${BC.startedMarker} s3`),
+          ],
+          agoIso(5),
+          false,
+          'stale-in-review',
+          'in-flight-lease',
+        ],
+        [
+          'delayed-pr-opened-behind-newer-finish-skips-both-actions',
+          [
+            botCmt(agoIso(10), W_BOT, prM),
+            botCmt(agoIso(8), R_BOT, `${BC.llmReviewMarker} PR #3800 (${shaA.slice(0, 12)}): fix`),
+            botCmt(agoIso(2), W_BOT, failM),
+          ],
+          agoIso(10),
+          false,
+          'stale-in-review',
+          'stale-in-review',
+        ],
+        [
+          'delayed-pr-opened-behind-requeue-marker-skips-both-actions',
+          [
+            botCmt(agoIso(10), W_BOT, prM),
+            botCmt(agoIso(5), B_BOT, BC.requeueMarker),
+          ],
+          agoIso(10),
+          false,
+          'stale-in-review',
+          'stale-in-review',
+        ],
+        [
+          'missing-created-at-with-in-flight-lease-skips',
+          [botCmt(agoIso(20), W_BOT, `${BC.startedMarker} active-start`)],
+          undefined,
+          false,
+          'stale-in-review',
+          'in-flight-lease',
+        ],
+        [
+          'missing-created-at-with-expired-lease-is-not-wedged',
+          [botCmt(agoIso(200), W_BOT, `${BC.startedMarker} abandoned-start`)],
+          undefined,
+          true,
+          null,
+          'no-pending-llm-review',
+        ],
+        [
+          'fresh-pr-opened-after-started-transitions-to-in-review',
+          [botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s1`), botCmt(agoIso(1), W_BOT, prM)],
+          agoIso(1),
+          true,
+          null,
+          'no-pending-llm-review',
+        ],
+      ]) {
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => (u.endsWith('/pulls/3800') ? Response.json(pr2800) : undefined),
+          graphql: (q) =>
+            q.includes('node(id: $id)')
+              ? gJson({ node: mkNodeWithItemId({ number: 2800, status: 'In progress', comments: cmts }) })
+              : undefined,
+        });
+        const r = await sendWebhook('issue_comment', {
+          ...mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, eventCreatedAt ? { created_at: eventCreatedAt } : {}),
+          issue: { number: 2800, node_id: 'I_2800', state: 'open' },
+        });
+        const mutated = calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'));
+        assert.equal(mutated, expectStatusMut, label);
+        assert.equal(postedCmt(calls, 2800), undefined, `${label}: stale finish must never post sendback`);
+        if (expectReason0) assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, expectReason0], label);
+        else assert.equal(acts(r)[0].status, 'In review', label);
+        assert.deepEqual([acts(r)[1].skipped, acts(r)[1].reason], [true, expectReason1], label);
+      }
+
+      // H-06 + L-119 issues.closed live state re-fetch:
+      // (a) confirmed reopen (state=open with updated_at > closed_at) skips Done terminally (HTTP 200, 0 retries, 0 Project #3 writes);
+      // (b) read-replica lag (state=open with updated_at <= closed_at initially, catching up to state=closed on +15s waitUntil retry) retries passively and writes Done (zero L-119 dead-end);
+      // (c) ambiguous reopen without timestamps runs bounded [15s, 30s, 60s] retries and NEVER writes Done;
+      // (d) truly closed issue moves to Done immediately (HTTP 200, 0 retries).
+      const mkCtx = () => {
+        const pending = [];
+        return {
+          pending,
+          ctx: {
+            waitUntil(p) {
+              pending.push(p);
+            },
+          },
+        };
+      };
+      const sendWithCtx = async (event, payload, ctx) => {
+        const body = JSON.stringify(payload);
+        const res = await app.request(
+          '/webhook',
+          { method: 'POST', body, headers: { 'x-github-event': event, 'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, body) } },
+          env,
+          ctx,
+        );
+        return { status: res.status, json: await res.json() };
+      };
+      const closedAtIso = '2026-12-14T10:00:00Z';
+      const reopenedAfterIso = '2026-12-14T10:00:05Z';
+      const stalePreCloseIso = '2026-12-14T09:59:50Z';
+      const waitUntilSleeps = () => sleeps.filter((ms) => WEBHOOK_WAIT_UNTIL_RETRY_DELAYS_MS.includes(ms));
+
+      // (a) Confirmed reopen: terminal skip, HTTP 200, 0 retries, 0 Done writes
+      {
+        sleeps.length = 0;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/issues/2801')) return Response.json({ number: 2801, state: 'open', updated_at: reopenedAfterIso });
+            if (u.includes('/dependencies/blocking')) return Response.json([]);
+            return undefined;
+          },
+          graphql: (q) => emptySweepGql(q),
+        });
+        const { pending, ctx } = mkCtx();
+        const r = await sendWithCtx(
+          'issues',
+          {
+            action: 'closed',
+            repository: { full_name: REPO },
+            issue: { number: 2801, node_id: 'I_2801', state: 'closed', closed_at: closedAtIso, updated_at: closedAtIso },
+          },
+          ctx,
+        );
+        assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, pending.length], [200, true, undefined, 0]);
+        assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, 'issue-reopened']);
+        assert.equal(
+          calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')),
+          false,
+        );
+      }
+
+      // (b) L-119 read-replica lag right after close -> transient retry at +15s sees state=closed and writes Done
+      {
+        sleeps.length = 0;
+        let replicaCaughtUp = false;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/issues/2802')) {
+              return Response.json(
+                replicaCaughtUp
+                  ? { number: 2802, state: 'closed', updated_at: closedAtIso }
+                  : { number: 2802, state: 'open', updated_at: stalePreCloseIso },
+              );
+            }
+            if (u.includes('/dependencies/blocking')) return Response.json([]);
+            return undefined;
+          },
+          graphql: (q) => emptySweepGql(q),
+        });
+        const prevSleep = bridgeRuntime.sleep;
+        bridgeRuntime.sleep = async (ms) => {
+          sleeps.push(ms);
+          if (ms === 15_000) replicaCaughtUp = true;
+        };
+        try {
+          const { pending, ctx } = mkCtx();
+          const r = await sendWithCtx(
+            'issues',
+            {
+              action: 'closed',
+              repository: { full_name: REPO },
+              issue: { number: 2802, node_id: 'I_2802', state: 'closed', closed_at: closedAtIso, updated_at: closedAtIso },
+            },
+            ctx,
+          );
+          assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, pending.length], [500, false, true, 1]);
+          assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, 'issue-reopened']);
+          assert.equal(
+            calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')),
+            false,
+            'initial lagged open read must NOT write Done before retry confirms closed',
+          );
+          await Promise.all(pending);
+          assert.deepEqual(waitUntilSleeps(), [15_000]);
+          assert.equal(
+            calls.some(
+              (c) =>
+                c.url.endsWith('/graphql') &&
+                String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+                c.body?.variables?.option === BC.statusOptions.Done,
+            ),
+            true,
+            'waitUntil retry must move issue to Done once replica reports state=closed',
+          );
+        } finally {
+          bridgeRuntime.sleep = prevSleep;
+        }
+      }
+
+      // (c) Ambiguous non-closed live state without newer timestamp runs bounded [15s, 30s, 60s] retries and NEVER writes Done
+      {
+        sleeps.length = 0;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/issues/2803')) return Response.json({ number: 2803, state: 'open' });
+            if (u.includes('/dependencies/blocking')) return Response.json([]);
+            return undefined;
+          },
+          graphql: (q) => emptySweepGql(q),
+        });
+        const { pending, ctx } = mkCtx();
+        const r = await sendWithCtx(
+          'issues',
+          { action: 'closed', repository: { full_name: REPO }, issue: { number: 2803, node_id: 'I_2803', state: 'closed' } },
+          ctx,
+        );
+        assert.deepEqual([r.status, r.json.retryScheduled, pending.length], [500, true, 1]);
+        await Promise.all(pending);
+        assert.deepEqual(waitUntilSleeps(), [15_000, 30_000, 60_000]);
+        assert.equal(
+          calls.some((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')),
+          false,
+        );
+      }
+
+      // (d) Truly closed issue moves to Done immediately with HTTP 200 and 0 retries
+      {
+        sleeps.length = 0;
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/issues/2804')) return Response.json({ number: 2804, state: 'closed', updated_at: closedAtIso });
+            if (u.includes('/dependencies/blocking')) return Response.json([]);
+            return undefined;
+          },
+          graphql: (q) => emptySweepGql(q),
+        });
+        const { pending, ctx } = mkCtx();
+        const r = await sendWithCtx(
+          'issues',
+          { action: 'closed', repository: { full_name: REPO }, issue: { number: 2804, node_id: 'I_2804', state: 'closed', closed_at: closedAtIso } },
+          ctx,
+        );
+        assert.deepEqual([r.status, r.json.ok, r.json.retryScheduled, pending.length], [200, true, undefined, 0]);
+        assert.equal(acts(r)[0].status, 'Done');
+        assert.equal(
+          calls.some(
+            (c) =>
+              c.url.endsWith('/graphql') &&
+              String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+              c.body?.variables?.option === BC.statusOptions.Done,
+          ),
+          true,
+        );
+      }
+    }
+
+    // 4. H-11: Scope-matched required checks in inspectCommitChecksForRecheck
+    //    Source of truth: tools/harness-v2/auto-merge-gate.mjs (pm-work/project-bridge/src/index.ts is single-file zero-comment, so parity is enforced here).
+    //    Note: Dependabot PR commit check-runs intentionally require only CHECK_TIER0 here because Tier-1 E2E/engine builds run externally on main via issue_comment and are enforced by auto-merge-gate.mjs.
+    {
+      // 4a. 1:1 parity with tools/harness-v2/auto-merge-gate.mjs across every path category (including renames via previous_filename)
+      for (const files of [
+        [{ filename: 'README.md' }],
+        [{ filename: 'pm-work/project-bridge/src/index.ts' }],
+        [{ filename: 'app/src/main.ts' }],
+        [{ filename: 'spec/project-bridge.test.mjs' }],
+        [{ filename: 'guard/scan.sh' }],
+        [{ filename: 'tools/e2e/run.mjs' }],
+        [{ filename: 'tools/ab/gates.mjs' }],
+        [{ filename: 'tools/harness-v2/auto-merge-gate.mjs' }],
+        [{ filename: 'tools/perf-gate/run.mjs' }],
+        [{ filename: '.github/workflows/app-ci.yml' }],
+        [{ filename: 'lift/crates/ss-wasmgen/src/lower.rs' }],
+        [{ filename: 'ci/versions.env' }],
+        [{ filename: 'inputs/plugin-classes.tsv' }],
+        [{ filename: 'app/scripts/pack-assets.mjs' }],
+        [{ filename: 'app/src/bundle/manifest.ts' }],
+        [{ filename: 'tools/installer-extract.mjs' }],
+        [{ filename: 'tools/external-inputs/extract.mjs' }],
+        [{ filename: 'tools/plugin-layout/image-sizes.mjs' }],
+        [{ filename: '.github/workflows/engine-build.yml' }],
+        [{ filename: '.github/actions/run-e2e/action.yml' }],
+        [{ filename: 'tools/harness-v2/run-engine-assets.sh' }],
+        [{ filename: 'tools/harness-v2/extract-resources.sh' }],
+        [{ filename: 'README.md', previous_filename: 'lift/old.rs' }],
+        [{ filename: 'lift/a.rs' }, { filename: 'app/src/b.ts' }],
+      ]) {
+        const bridgeScope = detectPrScope(files);
+        const gateScope = gateDetectPrScope(files);
+        assert.deepEqual(bridgeScope, gateScope, `detectPrScope drift for ${JSON.stringify(files)}`);
+        assert.deepEqual(
+          [...requiredChecksForScope(bridgeScope)],
+          gateRequiredChecksForScope(gateScope),
+          `requiredChecksForScope drift for ${JSON.stringify(files)}`,
+        );
+      }
+
+      // 4b. Direct unit tests on inspectCommitChecksForRecheck
+      const tier0AndCodeql = [okRun(1, CHECK_TIER0), okRun(2, CHECK_LLM_REVIEW), okRun(3, 'CodeQL')];
+      const fullEngineChecks = [
+        okRun(1, CHECK_TIER0),
+        okRun(2, CHECK_LLM_REVIEW),
+        okRun(3, CHECK_BUILD_ENGINE),
+        ...ENGINE_E2E_CHECKS.map((n, i) => okRun(10 + i, n)),
+        okRun(30, 'CodeQL'),
+      ];
+      const fullAppChecks = [
+        okRun(1, CHECK_TIER0),
+        okRun(2, CHECK_LLM_REVIEW),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(10 + i, n)),
+        okRun(30, 'CodeQL'),
+      ];
+      const engineScope = detectPrScope([{ filename: 'lift/crates/ss-wasmgen/src/lower.rs' }]);
+      const appScope = detectPrScope([{ filename: 'app/src/main.ts' }]);
+      const docsScope = detectPrScope([{ filename: 'README.md' }]);
+
+      assert.equal(inspectCommitChecksForRecheck(tier0AndCodeql, { ocPmApprovedOnHead: true, scope: engineScope }), 'checks-pending', 'H-11 repro: lift/ PR with only Tier-0+LLM+CodeQL must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck(fullAppChecks, { ocPmApprovedOnHead: true, scope: engineScope }), 'checks-pending', 'wrong scope (app checks on engine PR) must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck(fullEngineChecks, { ocPmApprovedOnHead: true, scope: engineScope }), 'ready');
+      assert.equal(
+        inspectCommitChecksForRecheck(
+          fullEngineChecks.map((r) => (r.name === 'Tier-1 Perf Gate (L-105)' ? { ...r, conclusion: 'skipped' } : r)),
+          { ocPmApprovedOnHead: true, scope: engineScope },
+        ),
+        'checks-pending',
+        'skipped required check must NOT evaluate ready',
+      );
+      assert.equal(inspectCommitChecksForRecheck(tier0AndCodeql, { ocPmApprovedOnHead: true, scope: appScope }), 'checks-pending', 'app/ PR missing APP_E2E_CHECKS must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck(fullAppChecks.slice(0, -2), { ocPmApprovedOnHead: true, scope: appScope }), 'checks-pending', 'app/ PR missing Tier-1 Perf Gate must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck(fullAppChecks, { ocPmApprovedOnHead: true, scope: appScope }), 'ready');
+      assert.equal(inspectCommitChecksForRecheck([okRun(1, 'CodeQL')], { ocPmApprovedOnHead: true, scope: docsScope }), 'checks-pending', 'docs PR missing Tier-0 must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck([okRun(1, CHECK_TIER0)], { ocPmApprovedOnHead: false, scope: docsScope }), 'checks-pending', 'unapproved PR missing LLM Code Review must NOT be ready');
+      assert.equal(inspectCommitChecksForRecheck([okRun(1, CHECK_TIER0)], { ocPmApprovedOnHead: true, scope: docsScope }), 'ready', 'oc-pm APPROVED satisfies LLM Code Review when no LLM check is pending');
+
+      // 4c. End-to-end: recheck-agent-auto-merge, pull_request.dequeued, recover-ci-failure, reconcileKillSwitchResume, and trigger-dependabot enforce scope-required checks
+      const enginePr = {
+        number: 3900,
+        state: 'open',
+        merged: false,
+        draft: false,
+        mergeable: true,
+        mergeable_state: 'clean',
+        auto_merge: null,
+        head: { ref: 'agent/issue-2900', sha: shaA, repo: { id: 1, full_name: REPO } },
+        base: { ref: 'main', repo: { id: 1, full_name: REPO } },
+      };
+      const approvedRev = [{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'APPROVED', commit_id: shaA, submitted_at: new Date(Date.now() - 10 * 60_000).toISOString() }];
+
+      for (const [label, prFiles, runs, expectPosted, expectReason] of [
+        ['engine-pr-missing-engine-checks-skips', [{ filename: 'lift/runtime/ss_win.c' }], tier0AndCodeql, false, 'checks-pending'],
+        ['engine-pr-with-full-engine-checks-posts', [{ filename: 'lift/runtime/ss_win.c' }], fullEngineChecks, true, null],
+        ['app-pr-missing-app-e2e-skips', [{ filename: 'app/src/main.ts' }], tier0AndCodeql, false, 'checks-pending'],
+        ['app-pr-with-full-app-e2e-posts', [{ filename: 'app/src/main.ts' }], fullAppChecks, true, null],
+        ['truncated-pr-files-fails-closed', { notAnArray: true }, fullEngineChecks, false, 'unverified-pr-files'],
+        ['empty-pr-files-fails-closed', [], fullEngineChecks, false, 'unverified-pr-files'],
+      ]) {
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: runs });
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([enginePr]);
+            if (u.endsWith('/pulls/3900')) return Response.json(enginePr);
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json(prFiles);
+            if (u.includes('/issues/2900/comments?')) return Response.json([]);
+            return undefined;
+          },
+        });
+        const r = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9900, app: { slug: 'github-advanced-security' }, conclusion: 'success', head_branch: 'agent/issue-2900', head_sha: shaA, pull_requests: [] },
+        });
+        assert.equal(Boolean(postedCmt(calls, 2900)), expectPosted, label);
+        if (expectReason) assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, expectReason], label);
+      }
+
+      // pull_request.dequeued on app PR missing APP_E2E_CHECKS skips with checks-pending (does not post source=dequeued recheck)
+      {
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => {
+            if (u.endsWith('/pulls/3900')) return Response.json(enginePr);
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json([{ filename: 'app/src/main.ts' }]);
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: tier0AndCodeql });
+            if (u.endsWith(`/commits/${shaA}/status`)) return Response.json({ state: 'pending', total_count: 0 });
+            return undefined;
+          },
+          graphql: (q) =>
+            q.includes('issue(number: $number)')
+              ? gJson({ repository: { issue: mkNodeWithItemId({ number: 2900, status: 'In review', comments: [botCmt(new Date(Date.now() - 20 * 60_000).toISOString(), W_BOT, prM)] }) } })
+              : undefined,
+        });
+        const r = await sendWebhook('pull_request', {
+          action: 'dequeued',
+          reason: 'CHECKS_FAILED',
+          repository: { full_name: REPO },
+          pull_request: { number: 3900, state: 'open', merged: false, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
+        });
+        assert.equal(postedCmt(calls, 2900), undefined);
+        assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, 'checks-pending']);
+
+        // Truncated/empty PR file list on pull_request.dequeued reports unverified-pr-files (consistent with other scope paths)
+        const deqUnverCalls = [];
+        globalThis.fetch = mkBridgeFetch(deqUnverCalls, {
+          rest: (u) => {
+            if (u.endsWith('/pulls/3900')) return Response.json(enginePr);
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json([]);
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: tier0AndCodeql });
+            if (u.endsWith(`/commits/${shaA}/status`)) return Response.json({ state: 'pending', total_count: 0 });
+            return undefined;
+          },
+          graphql: (q) =>
+            q.includes('issue(number: $number)')
+              ? gJson({ repository: { issue: mkNodeWithItemId({ number: 2900, status: 'In review', comments: [botCmt(new Date(Date.now() - 20 * 60_000).toISOString(), W_BOT, prM)] }) } })
+              : undefined,
+        });
+        const rUnver = await sendWebhook('pull_request', {
+          action: 'dequeued',
+          reason: 'CHECKS_FAILED',
+          repository: { full_name: REPO },
+          pull_request: { number: 3900, state: 'open', merged: false, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
+        });
+        assert.deepEqual([acts(rUnver)[0].skipped, acts(rUnver)[0].reason], [true, 'unverified-pr-files']);
+      }
+
+      // recover-ci-failure (Auto-Merge Gate failure & APPROVED LLM-review failure) + reconcileKillSwitchResume do NOT post auto-merge:recheck on engine PR missing engine checks
+      {
+        const amgCalls = [];
+        globalThis.fetch = mkBridgeFetch(amgCalls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([enginePr]);
+            if (u.includes('/check-suites/9902/check-runs')) return Response.json({ check_runs: [okRun(1, 'Auto-Merge Gate (engine-build)', 'failure')] });
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [...tier0AndCodeql, okRun(4, 'Auto-Merge Gate (engine-build)', 'failure')] });
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json([{ filename: 'lift/crates/ss-pe/src/lib.rs' }]);
+            return undefined;
+          },
+        });
+        const amgRes = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9902, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2900', head_sha: shaA, pull_requests: [] },
+        });
+        assert.equal(postedCmt(amgCalls, 2900), undefined);
+        assert.deepEqual([acts(amgRes)[0].skipped, acts(amgRes)[0].reason], [true, 'non-blocking-or-llm-review']);
+
+        // Unverified PR file list on Auto-Merge Gate failure reports dedicated unverified-pr-files reason
+        const amgUnverCalls = [];
+        globalThis.fetch = mkBridgeFetch(amgUnverCalls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([enginePr]);
+            if (u.includes('/check-suites/9902/check-runs')) return Response.json({ check_runs: [okRun(1, 'Auto-Merge Gate (engine-build)', 'failure')] });
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [...tier0AndCodeql, okRun(4, 'Auto-Merge Gate (engine-build)', 'failure')] });
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json([]);
+            return undefined;
+          },
+        });
+        const amgUnverRes = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9902, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2900', head_sha: shaA, pull_requests: [] },
+        });
+        assert.deepEqual([acts(amgUnverRes)[0].skipped, acts(amgUnverRes)[0].reason], [true, 'unverified-pr-files']);
+
+        const llmCalls = [];
+        globalThis.fetch = mkBridgeFetch(llmCalls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([enginePr]);
+            if (u.includes('/check-suites/9903/check-runs')) return Response.json({ check_runs: [okRun(1, CHECK_LLM_REVIEW, 'failure', 'completed', { app: { slug: 'github-actions' } })] });
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [okRun(1, CHECK_TIER0), okRun(2, CHECK_LLM_REVIEW, 'failure', 'completed', { app: { slug: 'github-actions' } }), okRun(3, 'CodeQL')] });
+            if (u.includes('/pulls/3900/reviews')) return Response.json(approvedRev);
+            if (u.includes('/pulls/3900/files?')) return Response.json([{ filename: 'lift/crates/ss-pe/src/lib.rs' }]);
+            return undefined;
+          },
+          graphql: (q) =>
+            q.includes('issue(number: $number)')
+              ? gJson({ repository: { issue: mkNodeWithItemId({ number: 2900, status: 'In review', comments: [botCmt(new Date(Date.now() - 20 * 60_000).toISOString(), W_BOT, prM)] }) } })
+              : undefined,
+        });
+        const llmRes = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9903, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-2900', head_sha: shaA, pull_requests: [] },
+        });
+        assert.equal(postedCmt(llmCalls, 2900), undefined);
+        assert.deepEqual([acts(llmRes)[0].skipped, acts(llmRes)[0].reason], [true, 'llm-review-handled']);
+
+        const resumeNow = Date.parse('2026-12-14T11:00:00Z');
+        const resumeEngineNode = mkNodeWithItemId({ number: 2900, status: 'In review', comments: [botCmt(new Date(resumeNow - 20 * 60_000).toISOString(), W_BOT, prM)] });
+        const resumeEnginePr = {
+          number: 3900,
+          isDraft: false,
+          headRefName: 'agent/issue-2900',
+          headRefOid: shaA,
+          baseRefName: 'main',
+          headRepository: { nameWithOwner: REPO },
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'BLOCKED',
+          autoMergeRequest: null,
+          author: { __typename: 'Bot', login: W_BOT },
+          reviews: {
+            pageInfo: { hasNextPage: false, hasPreviousPage: false },
+            nodes: [{ author: { __typename: 'Bot', login: R_BOT }, state: 'APPROVED', commit: { oid: shaA }, submittedAt: new Date(resumeNow - 10 * 60_000).toISOString() }],
+          },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  statusCheckRollup: {
+                    contexts: {
+                      pageInfo: { hasNextPage: false },
+                      nodes: [
+                        { __typename: 'CheckRun', databaseId: 1, name: CHECK_TIER0, status: 'COMPLETED', conclusion: 'SUCCESS' },
+                        { __typename: 'CheckRun', databaseId: 2, name: CHECK_LLM_REVIEW, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' } } },
+                        { __typename: 'CheckRun', databaseId: 3, name: 'CodeQL', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        };
+        const resumeEngineCalls = [];
+        globalThis.fetch = mkBridgeFetch(resumeEngineCalls, {
+          rest: (u) => (u.includes('/pulls/3900/files?') ? Response.json([{ filename: 'lift/crates/ss-pe/src/lib.rs' }]) : undefined),
+          graphql: (q) => {
+            if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([resumeEngineNode])) } });
+            if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([resumeEnginePr]) } });
+            if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: [resumeEngineNode] });
+            return undefined;
+          },
+        });
+        const resEngine = await reconcileKillSwitchResume('ghs_h11_resume', resumeNow);
+        assert.deepEqual([resEngine.triggered, postedCmt(resumeEngineCalls, 2900)], [[], undefined]);
+
+        // Inside 120s auto-merge-recheck cooldown, evaluateOpenAgentPrRecovery defers BEFORE fetching /pulls/<N>/files
+        const cooldownNode = mkNodeWithItemId({
+          number: 2900,
+          status: 'In review',
+          comments: [
+            botCmt(new Date(resumeNow - 20 * 60_000).toISOString(), W_BOT, prM),
+            botCmt(new Date(resumeNow - 30_000).toISOString(), B_BOT, `${BC.autoMergeRecheckPrefix}pr=#3900 sha=${shaA} -->`),
+          ],
+        });
+        let filesFetchedDuringCooldown = 0;
+        const cooldownCalls = [];
+        globalThis.fetch = mkBridgeFetch(cooldownCalls, {
+          rest: (u) => {
+            if (u.includes('/pulls/3900/files?')) {
+              filesFetchedDuringCooldown++;
+              return Response.json([{ filename: 'README.md' }]);
+            }
+            return undefined;
+          },
+          graphql: (q) => {
+            if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([cooldownNode])) } });
+            if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([resumeEnginePr]) } });
+            if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: [cooldownNode] });
+            return undefined;
+          },
+        });
+        const resCooldown = await reconcileKillSwitchResume('ghs_h11_cooldown', resumeNow);
+        assert.deepEqual(resCooldown.deferredIssues, [{ issue: 2900, reason: 'auto-merge-recheck-cooldown' }]);
+        assert.equal(filesFetchedDuringCooldown, 0, 'cooldown check must short-circuit before fetching /pulls/N/files');
+      }
+
+      // Dependabot recheck missing CHECK_TIER0 (CodeQL only) skips with checks-pending
+      {
+        const depCalls = [];
+        globalThis.fetch = mkBridgeFetch(depCalls, {
+          rest: (u) => {
+            if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [okRun(1, 'CodeQL', 'neutral')] });
+            return undefined;
+          },
+        });
+        const depRes = await sendWebhook('check_suite', {
+          action: 'completed',
+          repository: { full_name: REPO },
+          check_suite: { id: 9901, app: { slug: 'github-advanced-security' }, conclusion: 'neutral', head_branch: 'dependabot/npm_and_yarn/app/vite-8.4.1', head_sha: shaA, pull_requests: [] },
+        });
+        assert.deepEqual([acts(depRes)[0].skipped, acts(depRes)[0].reason], [true, 'checks-pending']);
       }
     }
   } finally {
