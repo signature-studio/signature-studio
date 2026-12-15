@@ -1,7 +1,7 @@
 /* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the two hooks): the loader's work for a third-party VST3 (Serum2.vst3, ImageBase 0x8000000) as a real module of the engine.
  * Ported from harness/vst3a/main_vst3a.c (decision 0165): (1) the IMPLICIT TLS of the module (S-vst-tls), (2) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
  * IAT slot into a register and calls it later (S-vst3a-iatptr; harness/image.c leaves each slot at its own VA), (3) the module's TLS callbacks run before the first DllMain (ss_realmod_pre_attach).
- * Only the modules of the table vst3_mods (Issue #1834: keyed by ImageBase) are touched. The ordinal imports of a module without an ordinal row get no pseudo-VA (the 17 ordinal imports of Serum2.vst3 stay `ss_unsupported`: a named stop if reached). */
+ * Only the modules of the list vst3_mods (Issue #1834: keyed by ImageBase) are touched. The ordinal imports of a module without an ordinal row get no pseudo-VA (the 17 ordinal imports of Serum2.vst3 stay `ss_unsupported`: a named stop if reached). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,9 +45,10 @@ static void teb_peb(uint8_t *teb)
     if (!cur) { uint64_t p = peb_get(); memcpy(teb + 0x60, &p, 8); }
 }
 
-/* The VST3 modules that the glue serves, keyed by ImageBase (Issue #1834). A row is in the table before its image is mapped; wrp1_after_image_load sets its size, and the TLS and IAT work of a
- * module touches only its own row. Serum2.vst3 (ImageBase 0x8000000) is the first row, with the generated ordinal table; wrp1_vst3_declare adds a row for another module. */
-typedef struct {
+/* The VST3 modules that the glue serves, keyed by ImageBase (Issue #1834): a list in declaration order, with no limit on its rows. A row is in the list before its image is mapped; wrp1_after_image_load sets its size, and the TLS and IAT work of a
+ * module touches only its own row. Serum2.vst3 (ImageBase 0x8000000) is the first row, with the generated ordinal table; wrp1_vst3_declare appends a row for another module. */
+typedef struct wrp1_vst3_mod {
+    struct wrp1_vst3_mod *next;  /* the next row in declaration order, NULL = the last */
     uint64_t base;               /* the key: ImageBase */
     uint64_t size;               /* SizeOfImage once the image is mapped; 0 before */
     const wrp1_ord_row *ord;     /* the module's ordinal table, NULL = none */
@@ -60,33 +61,34 @@ typedef struct {
     uint64_t tls_cb[8];
     int ntls_cb;
 } wrp1_vst3_mod;
-#define WRP1_VST3_MAX 4
-static wrp1_vst3_mod vst3_mods[WRP1_VST3_MAX] = { { .base = UINT64_C(0x8000000), .ord = wrp1_ord_table, .nord = &wrp1_ord_count } };
-static int nvst3 = 1;
+static wrp1_vst3_mod serum2_mod = { .base = UINT64_C(0x8000000), .ord = wrp1_ord_table, .nord = &wrp1_ord_count };
+static wrp1_vst3_mod *vst3_mods = &serum2_mod, *vst3_last = &serum2_mod;
 
 static wrp1_vst3_mod *mod_of(uint64_t base)
 {
-    for (int i = 0; i < nvst3; i++)
-        if (vst3_mods[i].base == base) return &vst3_mods[i];
+    for (wrp1_vst3_mod *vm = vst3_mods; vm; vm = vm->next)
+        if (vm->base == base) return vm;
     return NULL;
 }
 
 /* the loaded module whose image holds address a */
 static wrp1_vst3_mod *mod_at(uint64_t a)
 {
-    for (int i = 0; i < nvst3; i++)
-        if (vst3_mods[i].size && a >= vst3_mods[i].base && a < vst3_mods[i].base + vst3_mods[i].size) return &vst3_mods[i];
+    for (wrp1_vst3_mod *vm = vst3_mods; vm; vm = vm->next)
+        if (vm->size && a >= vm->base && a < vm->base + vm->size) return vm;
     return NULL;
 }
 
-/* adds the row of another VST3 module (the C test of Issue #1834 declares a second base); its ordinal table is its own, as Serum2's is */
+/* appends the row of another VST3 module (the C test of Issue #1834 declares a second base); its ordinal table is its own, as Serum2's is */
 void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *nord)
 {
-    if (nvst3 == WRP1_VST3_MAX) { fprintf(stderr, "wrp1: more than %d VST3 modules\n", WRP1_VST3_MAX); exit(98); }
-    vst3_mods[nvst3].base = base;
-    vst3_mods[nvst3].ord = ord;
-    vst3_mods[nvst3].nord = nord;
-    nvst3++;
+    wrp1_vst3_mod *vm = (wrp1_vst3_mod *)calloc(1, sizeof *vm);
+    if (!vm) { fprintf(stderr, "wrp1: no memory for a VST3 module row\n"); exit(98); }
+    vm->base = base;
+    vm->ord = ord;
+    vm->nord = nord;
+    vst3_last->next = vm;
+    vst3_last = vm;
 }
 
 static int tls_setup(wrp1_vst3_mod *vm, uint64_t base, uint64_t size)
@@ -196,8 +198,7 @@ void ss_realmod_pre_thread(uint32_t reason)
     if (ss_teb_cur) teb_peb(ss_teb_cur);   /* a thread's TEB: the PEB pointer (wall W23) */
     tbl = ss_thread_tls_values ? ss_thread_tls_values() : NULL;
     if (!tbl) return;
-    for (int i = 0; i < nvst3; i++) {
-        wrp1_vst3_mod *vm = &vst3_mods[i];
+    for (wrp1_vst3_mod *vm = vst3_mods; vm; vm = vm->next) {
         if (!vm->tls_have) continue;
         if (reason == 2) {
             if (!tbl[vm->tls_idx]) {
