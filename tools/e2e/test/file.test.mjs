@@ -411,7 +411,7 @@ test('inspectFlpBuffer and compareFlpStructure validate FLhd/FLdt chunks and det
   assert.equal(inspectFlpBuffer(Buffer.from('FLhd\x06\x00\x00\x00')).valid, false);
 });
 
-test('readSavedBytes reads saved file bytes via readSaved(opfsPath) and OPFS guestPath fallback', async () => {
+test('readSavedBytes reads only from opfsPath and fails closed when opfsPath is null (no guestPath source-file fallback)', async () => {
   const flp = makeFlp();
   const opfsFiles = new Map([
     ['/Projects/a.flp', flp],
@@ -422,19 +422,21 @@ test('readSavedBytes reads saved file bytes via readSaved(opfsPath) and OPFS gue
   const fromOpfs = await readSavedBytes(guest, { opfsPath: '/Projects/a.flp', guestPath: null });
   assert.deepEqual(fromOpfs, flp);
 
-  const fromGuestPath = await readSavedBytes(guest, { opfsPath: null, guestPath: 'C:\\Users\\user\\Documents\\b.flp' });
-  assert.deepEqual(fromGuestPath, flp);
+  // Even if the uploaded pre-save demo exists at guestPath in OPFS, opfsPath === null MUST return null (fail closed)
+  const noOpfsPath = await readSavedBytes(guest, { opfsPath: null, guestPath: 'C:\\Users\\user\\Documents\\b.flp' });
+  assert.equal(noOpfsPath, null);
 
   assert.equal(await readSavedBytes(guest, { opfsPath: '/Projects/missing.flp', guestPath: null }), null);
 });
 
-test('verifyReloadedProject validates saved .flp structure and reloaded project state, failing closed on corruption or mismatch', async () => {
+test('verifyReloadedProject validates saved .flp structure and post-reload persistence, failing closed on corruption or mismatch', async () => {
   const flpBuf = makeFlp({ channels: 2, generator: 'Sytrus', insert: 'Fruity Delay 3', noteBytes: 48 });
   const opfsFiles = new Map([['/Projects/NewStuff.flp', flpBuf]]);
   const { guest, model } = makeMockGuest({
     title: 'NewStuff.flp - FL Studio',
     windows: [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'NewStuff.flp - FL Studio' }],
     opfsFiles,
+    guestTextLines: ['NewStuff.flp'],
   });
 
   const before = await readProjectSnapshot(guest, { flp: inspectFlpBuffer(flpBuf) });
@@ -443,23 +445,24 @@ test('verifyReloadedProject validates saved .flp structure and reloaded project 
 
   const savedFile = { name: 'NewStuff.flp', guestPath: 'C:\\Projects\\NewStuff.flp', size: flpBuf.length, opfsPath: '/Projects/NewStuff.flp' };
 
-  // 1) Happy path: valid .flp matching structure + reload returns idle with matching title
+  // 1) Default behavior requires guest memory match (checkGuestText defaults to true) + valid opfsPath .flp matching structure
   const okRes = await verifyReloadedProject({ guest }, savedFile, before, {
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.flp.valid, true);
   assert.equal(okRes.structure.ok, true);
+  assert.equal(okRes.guestTextLines, 1);
 
-  // 2) Missing saved .flp bytes -> fails closed
-  const missingRes = await verifyReloadedProject(
+  // 2) Missing opfsPath (e.g. addDownload path) fails closed even if guestPath exists in OPFS
+  const missingOpfsRes = await verifyReloadedProject(
     { guest },
-    { name: 'Missing.flp', guestPath: null, size: 100, opfsPath: null },
+    { name: 'NewStuff.flp', guestPath: 'C:\\Projects\\NewStuff.flp', size: flpBuf.length, opfsPath: null },
     before,
-    { reload: async () => ({ opened: true, state: 'engine-idle', title: 'Missing.flp - FL Studio' }) },
+    { reload: async () => ({ opened: true, state: 'engine-idle', title: 'NewStuff.flp - FL Studio' }) },
   );
-  assert.equal(missingRes.ok, false);
-  assert.match(missingRes.reasons.join('; '), /missing \.flp bytes/);
+  assert.equal(missingOpfsRes.ok, false);
+  assert.match(missingOpfsRes.reasons.join('; '), /missing \.flp bytes/);
 
   // 3) Corrupted saved .flp header -> fails closed
   const badMagicRes = await verifyReloadedProject({ guest }, savedFile, before, {
@@ -469,33 +472,30 @@ test('verifyReloadedProject validates saved .flp structure and reloaded project 
   assert.equal(badMagicRes.ok, false);
   assert.match(badMagicRes.reasons.join('; '), /invalid FLhd header/);
 
-  // 4) Reloaded title does not match saved project stem -> fails closed
-  model.title = 'Untitled - FL Studio';
-  model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'Untitled - FL Studio' }];
-  const wrongTitleRes = await verifyReloadedProject({ guest }, savedFile, before, {
-    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
-  });
-  assert.equal(wrongTitleRes.ok, false);
-  assert.match(wrongTitleRes.reasons.join('; '), /did not match stem/);
-
-  // 5) With checkGuestText: true, matching window title alone MUST NOT bypass guest-memory requirement (0 lines -> fail closed!)
+  // 4) Default (checkGuestText: true): matching window title alone MUST NOT bypass guest-memory requirement (0 lines -> fail closed!)
   model.title = 'NewStuff.flp - FL Studio';
   model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'NewStuff.flp - FL Studio' }];
   model.guestTextLines = [];
   const guestTextMissing = await verifyReloadedProject({ guest }, savedFile, before, {
-    checkGuestText: true,
     requireStructureComparison: true,
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
   assert.equal(guestTextMissing.ok, false);
   assert.match(guestTextMissing.reasons.join('; '), /not found in guest memory/);
 
-  // 6) With checkGuestText: true and guestTextLines > 0 (persist() boots default project while guestText confirms persisted name) -> passes
+  // 5) Explicit checkGuestText: false mode checks reloaded main title and rejects mismatched title
   model.title = 'Untitled - FL Studio';
   model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'Untitled - FL Studio' }];
+  const wrongTitleRes = await verifyReloadedProject({ guest }, savedFile, before, {
+    checkGuestText: false,
+    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
+  });
+  assert.equal(wrongTitleRes.ok, false);
+  assert.match(wrongTitleRes.reasons.join('; '), /did not match stem/);
+
+  // 6) With default checkGuestText: true and guestTextLines > 0 (persist() boots default project while guestText confirms persisted name) -> passes
   model.guestTextLines = ['NewStuff.flp'];
   const guestTextRes = await verifyReloadedProject({ guest }, savedFile, before, {
-    checkGuestText: true,
     requireStructureComparison: true,
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
@@ -593,4 +593,8 @@ test('pageLog baseline stays accurate across PAGE_LOG_LIMIT (5000) front-splicin
   assert.equal(pwCross.length, 1);
   assert.equal(pwCross[0].name, 'cross.wav');
   assert.equal(pwCross[0].size, 22050);
+
+  // 4) If the pre-action tail fingerprint cannot be found at all, slicePageLogSince fails closed (returns [] rather than unscoped pre-action lines)
+  const unrelatedLog = ['[info] the engine finished writing a file "stale.flp" (4096 bytes)'];
+  assert.deepEqual(slicePageLogSince(unrelatedLog, baseCross), []);
 });

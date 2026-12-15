@@ -111,7 +111,8 @@ export function slicePageLogSince(lines, from = 0) {
         return arr.slice(endIdx);
       }
     }
-    return arr;
+    // Fail closed if the pre-action tail fingerprint is no longer present: never return unscoped pre-action lines.
+    return [];
   }
   const start = Number.isFinite(Number(from)) && Number(from) > 0 ? Math.floor(Number(from)) : 0;
   return arr.slice(start);
@@ -392,12 +393,13 @@ export function exportCase(ctx, index, ext) {
   return writtenCase(ctx, () => menuPath(ctx.guest, ['File', '#9', `#${index}`]), ext);
 }
 
-/** read raw bytes of a saved file from browser storage (window.__app.readSaved or OPFS guestPath), or null when unavailable */
+/**
+ * read raw bytes of a saved file strictly from its engine-placed OPFS copy (`file.opfsPath` via `window.__app.readSaved`).
+ * Fails closed (returns null) when `opfsPath` is missing/null so callers never fall back to reading a pre-save uploaded source file via `guestPath`.
+ */
 export async function readSavedBytes(guest, file) {
-  if (!file) return null;
-  const opfsPath = typeof file.opfsPath === 'string' && file.opfsPath.length > 0 ? file.opfsPath : null;
-  const guestPath = typeof file.guestPath === 'string' && file.guestPath.length > 0 ? file.guestPath : null;
-  if (!opfsPath && !guestPath) return null;
+  const opfsPath = typeof file?.opfsPath === 'string' && file.opfsPath.length > 0 ? file.opfsPath : null;
+  if (!opfsPath) return null;
   const b64 = await guest.ev(`(async () => {
     const toB64 = (buf) => {
       const u = new Uint8Array(buf);
@@ -406,20 +408,8 @@ export async function readSavedBytes(guest, file) {
       return btoa(s);
     };
     const op = ${JSON.stringify(opfsPath)};
-    if (op && window.__app && typeof window.__app.readSaved === 'function') {
+    if (window.__app && typeof window.__app.readSaved === 'function') {
       try { return toB64(await window.__app.readSaved(op)); } catch {}
-    }
-    const gp = ${JSON.stringify(guestPath)};
-    if (gp && /^[Cc]:\\\\/.test(gp) && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
-      const parts = gp.slice(3).split('\\\\').filter(Boolean);
-      if (parts.length > 0) {
-        try {
-          let dir = await navigator.storage.getDirectory();
-          for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
-          const f = await (await dir.getFileHandle(parts[parts.length - 1])).getFile();
-          return toB64(await f.arrayBuffer());
-        } catch {}
-      }
     }
     return null;
   })()`).catch(() => null);
@@ -514,15 +504,15 @@ export async function readProjectSnapshot(guest, opts = {}) {
 }
 
 /**
- * verify a saved .flp file's binary structure and reload round-trip state:
- * 1) validates saved .flp bytes (non-empty, valid FLhd/FLdt; fails closed on missing/invalid structural baseline when `beforeSnapshot` provides `flp` or `requireStructureComparison` is true),
- * 2) reloads via `reload` (or `persist(page, guest)`) and strictly requires `reloaded.opened === true`, `engine-idle`, main form presence, and either guest-memory match (`checkGuestText: true`) or main title match (`checkGuestText: false`).
+ * verify a saved .flp file's binary structure and post-reload persistence:
+ * 1) reads bytes strictly from `savedFile.opfsPath` (or explicit `flpBytes`), validates FLhd/FLdt, and runs `compareFlpStructure` when `beforeSnapshot` provides `flp` or `requireStructureComparison` is true (failing closed on missing/invalid baseline),
+ * 2) reloads via `reload` (or `persist(page, guest)`) and strictly requires `reloaded.opened === true`, `engine-idle`, main form presence, and guest-memory stem match (`checkGuestText: true` by default; `checkGuestText: false` requires reloaded main title match).
  */
 export async function verifyReloadedProject(
   ctx,
   savedFile,
   beforeSnapshot = null,
-  { reload = null, flpBytes = null, expectedStem = null, checkGuestText = false, requireStructureComparison = false } = {},
+  { reload = null, flpBytes = null, expectedStem = null, checkGuestText = true, requireStructureComparison = false } = {},
 ) {
   const { guest, page } = ctx;
   const reasons = [];
