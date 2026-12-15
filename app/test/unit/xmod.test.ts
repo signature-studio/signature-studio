@@ -1,5 +1,5 @@
 import type { Worker } from 'node:worker_threads';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { installXmod, XmodLoader } from '../../src/engine/xmod.ts';
 import {
   LazyByteClient,
@@ -327,4 +327,176 @@ it('indexes PE image pages in the engine instance using slot + 1', async () => {
   expect(state.ss_xmod_unindexed.value).toBe(0);
   expect(table.get(0)).toBeTypeOf('function');
   expect(table.get(1)).toBeTypeOf('function');
+});
+
+it('starts a worker with the plugin modules already compiled: the startup snapshot carries them, so the file is neither read nor compiled again', async () => {
+  const p1 = xmodPluginFixture(0x3100);
+  const { client } = await readyFiles([p1]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const mod = engineFixture('cb_host');
+  const descriptors = WebAssembly.Module.imports(mod);
+
+  let inst1: WebAssembly.Instance | null = null;
+  const state1 = dispatchState();
+  const loader1 = new XmodLoader(
+    '/data',
+    [new LazyFileSource(meta('p1.wasm', p1.length, 0), client)],
+    () => inst1 && { ...inst1.exports, ...state1 },
+    () => memory,
+  );
+  const imp1: WebAssembly.Imports = { env: { cb_host: () => {} } };
+  installXmod(imp1, descriptors, loader1);
+  inst1 = new WebAssembly.Instance(mod, imp1);
+  expect(loader1.loadAt(16)).toBe(1);
+
+  const desc = loader1.getSyncDescriptor();
+  expect(desc.compiledModules.map((c) => c.lazyIdx)).toEqual([0]);
+  const src2 = new LazyFileSource(desc.lazy[0]!, new LazyByteClient(desc.lazyShared!));
+  const reads2 = vi.spyOn(src2, 'readInto');
+  let inst2: WebAssembly.Instance | null = null;
+  const state2 = dispatchState();
+  const loader2 = new XmodLoader(
+    desc.root,
+    [src2],
+    () => inst2 && { ...inst2.exports, ...state2 },
+    () => memory,
+    desc.syncSab,
+    desc.compiledModules,
+  );
+  let w2Hits = 0;
+  const imp2: WebAssembly.Imports = {
+    env: {
+      cb_host: () => {
+        w2Hits++;
+      },
+    },
+  };
+  installXmod(imp2, descriptors, loader2);
+  inst2 = new WebAssembly.Instance(mod, imp2);
+
+  expect(loader2.hasPendingSync()).toBe(1);
+  expect(loader2.syncFromShared()).toBe(1);
+  expect(reads2).not.toHaveBeenCalled();
+  expect(loader2.receiveCompiledModule(0, desc.compiledModules[0]!.module)).toBe(false);
+  expect((inst2.exports.call_xmod as (a: number, b: number, slot: number) => number)(0x3100, 1, 0)).toBe(1);
+  expect(w2Hits).toBe(1);
+});
+
+it('takes a plugin that another worker publishes while this worker is suspended in its wait, and does not compile it again (JSPI)', async () => {
+  const jspi = WebAssembly as unknown as {
+    Suspending: new (fn: (cp: number) => Promise<void>) => WebAssembly.ImportValue;
+    promising: (fn: WebAssembly.ExportValue) => (...args: number[]) => Promise<unknown>;
+  };
+  const p1 = xmodPluginFixture(0x4000);
+  const { client } = await readyFiles([p1]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const mod = engineFixture('pause');
+  const descriptors = WebAssembly.Module.imports(mod);
+
+  // Worker #1 loads the plugin and passes its module on by message; the message reaches worker #2 on a later turn of its loop
+  const src1 = new LazyFileSource(meta('p1.wasm', p1.length, 0), client);
+  const reads1 = vi.spyOn(src1, 'readInto');
+  let inst1: WebAssembly.Instance | null = null;
+  const state1 = dispatchState();
+  const loader1 = new XmodLoader(
+    '/data',
+    [src1],
+    () => inst1 && { ...inst1.exports, ...state1 },
+    () => memory,
+  );
+  const imp1: WebAssembly.Imports = { env: { pause: () => {} } };
+  installXmod(imp1, descriptors, loader1);
+  inst1 = new WebAssembly.Instance(mod, imp1);
+
+  // Worker #2 has no startup snapshot: it is created before the load
+  const src2 = new LazyFileSource(meta('p1.wasm', p1.length, 0), client);
+  const reads2 = vi.spyOn(src2, 'readInto');
+  let inst2: WebAssembly.Instance | null = null;
+  const state2 = dispatchState();
+  const loader2 = new XmodLoader(
+    '/data',
+    [src2],
+    () => inst2 && { ...inst2.exports, ...state2 },
+    () => memory,
+    loader1.getSyncDescriptor().syncSab,
+  );
+  // the guest's miss path: synchronize, and suspend first only while a module is still on its way (as ss_xmod_sync does)
+  const pause = new jspi.Suspending(async (cp: number) => {
+    if (cp !== 1) return;
+    if (loader2.hasPendingSync()) await loader2.waitForPendingModules();
+    loader2.syncFromShared();
+  });
+  const imp2: WebAssembly.Imports = { env: { pause } };
+  installXmod(imp2, descriptors, loader2);
+  inst2 = new WebAssembly.Instance(mod, imp2);
+
+  const delivered: Array<[number, WebAssembly.Module]> = [];
+  loader1.onModuleCompiled = (lazyIdx, module) => {
+    delivered.push([lazyIdx, module]);
+    setTimeout(() => loader2.receiveCompiledModule(lazyIdx, module), 0);
+  };
+  expect(loader1.loadAt(16)).toBe(1);
+  expect(reads1).toHaveBeenCalledTimes(1);
+  expect(delivered.map(([lazyIdx]) => lazyIdx)).toEqual([0]);
+  expect(loader2.hasPendingSync()).toBe(1);
+
+  const enter = jspi.promising(inst2.exports.cb as WebAssembly.ExportValue);
+  await enter(1);
+  expect(loader2.hasPendingSync()).toBe(0);
+  expect(reads2).not.toHaveBeenCalled();
+  expect(await jspi.promising(inst2.exports.call_xmod as WebAssembly.ExportValue)(0x4000, 0, 0)).toBe(1);
+});
+
+it('a worker that does not receive a published plugin module in time compiles it itself after the wait', async () => {
+  const p1 = xmodPluginFixture(0x5000);
+  const { client } = await readyFiles([p1]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const mod = engineFixture('cb_host');
+  const descriptors = WebAssembly.Module.imports(mod);
+
+  let inst1: WebAssembly.Instance | null = null;
+  const state1 = dispatchState();
+  const loader1 = new XmodLoader(
+    '/data',
+    [new LazyFileSource(meta('p1.wasm', p1.length, 0), client)],
+    () => inst1 && { ...inst1.exports, ...state1 },
+    () => memory,
+  );
+  const imp1: WebAssembly.Imports = { env: { cb_host: () => {} } };
+  installXmod(imp1, descriptors, loader1);
+  inst1 = new WebAssembly.Instance(mod, imp1);
+
+  const src2 = new LazyFileSource(meta('p1.wasm', p1.length, 0), client);
+  const reads2 = vi.spyOn(src2, 'readInto');
+  let inst2: WebAssembly.Instance | null = null;
+  const state2 = dispatchState();
+  const loader2 = new XmodLoader(
+    '/data',
+    [src2],
+    () => inst2 && { ...inst2.exports, ...state2 },
+    () => memory,
+    loader1.getSyncDescriptor().syncSab,
+  );
+  let w2Hits = 0;
+  const imp2: WebAssembly.Imports = {
+    env: {
+      cb_host: () => {
+        w2Hits++;
+      },
+    },
+  };
+  installXmod(imp2, descriptors, loader2);
+  inst2 = new WebAssembly.Instance(mod, imp2);
+
+  expect(loader1.loadAt(16)).toBe(1);
+  expect(loader2.hasPendingSync()).toBe(1);
+  await loader2.waitForPendingModules(10);
+  expect(reads2).not.toHaveBeenCalled();
+  expect(loader2.syncFromShared()).toBe(1);
+  expect(reads2).toHaveBeenCalledTimes(1);
+  expect((inst2.exports.call_xmod as (a: number, b: number, slot: number) => number)(0x5000, 1, 0)).toBe(1);
+  expect(w2Hits).toBe(1);
 });
