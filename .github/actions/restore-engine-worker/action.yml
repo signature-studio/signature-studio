@@ -20,7 +20,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: ${{ runner.temp }}/wasm-tc
-        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh', '.github/actions/setup-engine-toolchain/action.yml') }}
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh') }}
     - id: rust-cache
       uses: runs-on/cache/restore@v5.0.7
       env:

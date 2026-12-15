@@ -42,7 +42,7 @@ runs:
       run: git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
     - id: lock-keys
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; git worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
+      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - name: Restore demo projects from R2 cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -82,7 +82,7 @@ runs:
           git rev-parse --verify origin/main^{commit} >/dev/null
           tm="$RUNNER_TEMP/trusted-perf"
           trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
-          git worktree add --detach "$tm" origin/main
+          GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" origin/main
           env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix "$tm/app"
           env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix "$tm/tools/e2e"
           if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then

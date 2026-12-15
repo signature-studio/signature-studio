@@ -34,7 +34,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: ${{ runner.temp }}/wasm-tc
-        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh', '.github/actions/setup-engine-toolchain/action.yml') }}
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh') }}
     - if: steps.wasm-tc.outputs.cache-hit != 'true'
       uses: emscripten-core/setup-emsdk@v16
       with:
@@ -101,7 +101,7 @@ runs:
             vf "$k" "$va/external/${k##*/}" || { echo "setup-engine-toolchain: failed inline lock verify $k" >&2; exit 1; }
           done < "$tm/ci/external-installers.txt"
         fi
-        # run-engine-assets.sh is C-03 locked and hashed into all 5 asset cache keys (host/extra-resources/plugin-builtin/external/demo), so any PR edit isolates its own cache key; origin/main does not yet support --extract-only pre-merge, so switching this call to "$tm" is a 1-line post-merge follow-up.
+        # run-engine-assets.sh and extract-resources.sh are C-03 locked and hashed into the 5 asset cache keys, so running PR-tree extraction secret-free validates harness edits pre-merge while non-editing PRs hit origin/main caches.
         LOCK_FILE="$tm/ci/artifacts.lock" EXT_LIST="$tm/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" VERIFIED_EXT_DIR="$va/external" SRC="s3://signature-studio-artifacts/$fk" bash tools/harness-v2/run-engine-assets.sh --extract-only "${HIT_HOST:-false}" "${HIT_RES:-false}" "${HIT_EXT:-false}" 0 "${HIT_PLUGINS:-false}"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
