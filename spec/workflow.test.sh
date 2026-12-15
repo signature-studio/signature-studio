@@ -7,6 +7,14 @@
 # - Inline production deploy in app-ci.yml & engine-build.yml (zero standalone deploy.yml).
 # - Credential isolation in agent-v2.yml, Tier-1 E2E (smoke + regression), and guard/scan.sh clean.
 set -u
+workflow_only=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --workflow-only) workflow_only=1 ;;
+    *) echo "workflow.test.sh: unknown option: $_arg" >&2; exit 2 ;;
+  esac
+done
+unset _arg
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); top=$here/..; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
 trap 'rm -rf "$T"' EXIT
@@ -532,6 +540,29 @@ ok "D-06: run-tier0.sh runs scrubbed npm run test:worker in both modes & quarant
   if [ "$qr_has_delivery" = "true" ] &&
     grep -qF 'env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run test:worker --prefix "$dep_app/app"' "$t0" &&
     grep -qF 'env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run test:worker --prefix app' "$t0"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+ok "T-02: dead specs/tools removed, gen-wave-plugins & plugin-hooks fixed, Tier-0 runs all pure-repo specs once without double-running" "$(
+  t0="$top/tools/harness-v2/run-tier0.sh"
+  dt0="$top/tools/harness-v2/run-dependabot-tier0.sh"
+  gw="$top/pm-work/tools/gen-wave-plugins.mjs"
+  ph="$top/tools/plugin-hooks/detect.mjs"
+  if [ ! -e "$top/spec/filedlg-bridge.test.mjs" ] &&
+    [ ! -e "$top/spec/instr-coverage.test.mjs" ] &&
+    [ ! -e "$top/tools/instr-coverage" ] &&
+    grep -qF "installer: join(root, 'inputs', 'installer-files.tsv')" "$gw" &&
+    grep -qF 'lift/target/release/ss-build engine' "$gw" &&
+    grep -qF 'lift/out-app/bundle/raw/ss-Oz' "$gw" &&
+    ! grep -qF '../plugin-classes/pe.mjs' "$ph" &&
+    grep -qF 'bash spec/workflow.test.sh --workflow-only' "$t0" &&
+    grep -qF 'bash spec/workflow.test.sh --workflow-only' "$dt0" &&
+    grep -qF 'for _spec in spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do' "$t0" &&
+    grep -qF 'for _spec in spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do' "$dt0" &&
+    grep -qF 'spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs' "$t0" &&
+    grep -qF 'spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs' "$dt0"; then
     echo true
   else
     echo false
@@ -1963,29 +1994,41 @@ ok_node() {
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
 done
-# Run spec/harness-v2.test.mjs under the scrubbed agent-v2 judge env (issue_comment + GIT_CONFIG_GLOBAL=/dev/null + no GH tokens)
-# so ambient CI/git env regressions fail fast in Tier-0 instead of only inside agent-v2 guard/judge.sh.
-ok_node "node --test spec/harness-v2.test.mjs" \
-  env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
-  GITHUB_EVENT_NAME=issue_comment \
-  JUDGE_IN_SPEC=1 \
-  GIT_NO_REPLACE_OBJECTS=1 \
-  GIT_CONFIG_NOSYSTEM=1 \
-  GIT_CONFIG_GLOBAL=/dev/null \
-  GIT_ATTR_NOSYSTEM=1 \
-  GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
-  node --test spec/harness-v2.test.mjs
-ok_node "node spec/installer-files.test.mjs" node spec/installer-files.test.mjs
-ok_node "node spec/installer-extract.test.mjs" node spec/installer-extract.test.mjs
-if [ -d "$top/pm-work/project-bridge/node_modules" ]; then
-  ok_node "node --test spec/project-bridge.test.mjs" node --test spec/project-bridge.test.mjs
+if [ "$workflow_only" -eq 0 ]; then
+  # Run spec/harness-v2.test.mjs under the scrubbed agent-v2 judge env (issue_comment + GIT_CONFIG_GLOBAL=/dev/null + no GH tokens)
+  # so ambient CI/git env regressions fail fast in Tier-0 instead of only inside agent-v2 guard/judge.sh.
+  ok_node "node --test spec/harness-v2.test.mjs" \
+    env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+    -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    GITHUB_EVENT_NAME=issue_comment \
+    JUDGE_IN_SPEC=1 \
+    GIT_NO_REPLACE_OBJECTS=1 \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_ATTR_NOSYSTEM=1 \
+    GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
+    node --test spec/harness-v2.test.mjs
+  wf_pure_specs=()
+  for _spec in "$top"/spec/*.test.mjs "$top"/tools/e2e/test/*.test.mjs "$top"/pm-work/tools/gen-wave-plugins.test.mjs; do
+    [ -f "$_spec" ] || continue
+    _rel="${_spec#"$top"/}"
+    case "$_rel" in
+      spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
+        continue
+        ;;
+      spec/project-bridge.test.mjs)
+        [ -d "$top/pm-work/project-bridge/node_modules" ] || continue
+        ;;
+    esac
+    wf_pure_specs+=("$_rel")
+  done
+  unset _spec _rel
+  ok "pure-repo spec discovery non-empty (T-02)" "$([ "${#wf_pure_specs[@]}" -gt 0 ] && echo yes || echo no)" yes
+  ok_node "node --test pure-repo specs (${#wf_pure_specs[@]} files)" \
+    env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+    -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    node --test "${wf_pure_specs[@]}"
 fi
-ok_node "node --test spec/perf-gate.test.mjs" node --test spec/perf-gate.test.mjs
-ok_node "node --test spec/ab-gates.test.mjs" node --test spec/ab-gates.test.mjs
-ok_node "node spec/place-plugin-dlls.test.mjs" node spec/place-plugin-dlls.test.mjs
-ok_node "node spec/plugin-run.test.mjs" node spec/plugin-run.test.mjs
-ok_node "node spec/boot-bundle.test.mjs" node spec/boot-bundle.test.mjs
-ok_node "node --test tools/e2e/test/*.test.mjs" bash -c 'node --test tools/e2e/test/*.test.mjs'
 
 [ -e "$T/failed" ] && fail=1
 exit $fail

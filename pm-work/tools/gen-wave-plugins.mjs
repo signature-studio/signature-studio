@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // pm-work/tools/gen-wave-plugins.mjs [--dry-run] [--classes FILE] [--deferred FILE] [--hooks FILE] [--installer FILE] [--template FILE] [--out DIR] [--start NNN] : 第 2 波の下書き(内蔵プラグインのフォルダを 3 つずつまとめた Issue)を作る。GitHub には書かない(書くのは create-issues.mjs --existing)。
-// 入力: 分類の表(既定 inputs/plugin-classes.tsv)・hook 点の表(inputs/plugin-hooks.tsv)・インストーラのファイルの一覧(inputs/fl-installer-files.tsv。Data の件数だけ)・後回しの一覧(inputs/vfx-deferred.tsv)。
+// 入力: 分類の表(既定 inputs/plugin-classes.tsv)・hook 点の表(inputs/plugin-hooks.tsv)・インストーラのファイルの一覧(inputs/installer-files.tsv。Data の件数だけ)・後回しの一覧(inputs/vfx-deferred.tsv)。
 // 単位はプラグインのフォルダ(Plugins\Fruity\<種別>\<フォルダ>\)。本体と補助の DLL は同じフォルダに在る。
 // 除く: VFX 系のフォルダ(フォルダの DLL に VFX が yes の物が 1 つでも在る)と、lift/plugins/ に既に在る 4 フォルダ(Fruity Balance・Fruity Filter・Fruity Delay 2 = #1369・#1370。Sytrus = #1400)。
 // バッチ: Effects のバッチの後に Generators のバッチ。名前順に 3 フォルダずつ(各種類の最後のバッチだけ端数)。下書き番号は --start(既定 041)から。
 // 段: バッチの先頭から 15 バッチずつ。ステージ 1 は blocked_by が #1370・#1371 だけ。ステージ 2 はステージ 1 の先頭 3 バッチも、ステージ 3 はステージ 2 の先頭 3 バッチも blocked_by に足す(同時に走るバッチを段で抑える)。
 // フォルダの dir: lift/plugins/<dir>/。dir はフォルダの名前を小文字にし、空白をハイフンにしたもの。Effects と Generators で同じ名前の 2 フォルダは、dir を <種別>-<名前> にする。
-// key: <種別の小文字>.<dir>.<DLL の名(小文字。空白は _)>。hook: 本体の 要・既存 は hook 点の表の 3 つの RVA(rva:)、他は none。omit は -(setjmp の入口は #1370 の自動の検出が決める)。args は --pdata。accept は fe-build engine の直前に node tools/place-plugin-dlls.mjs を 1 回入れ、本文の「1 プラグインの入れ方」に、その手順の 1 行を書く(作業ツリーに無いバッチの DLL は、受け入れの前に置く)。
+// key: <種別の小文字>.<dir>.<DLL の名(小文字。空白は _)>。hook: 本体の 要・既存 は hook 点の表の 3 つの RVA(rva:)、他は none。omit は -(setjmp の入口は #1370 の自動の検出が決める)。args は --pdata。accept は ss-build engine の直前に node tools/place-plugin-dlls.mjs を 1 回入れ、本文の「1 プラグインの入れ方」に、その手順の 1 行を書く(作業ツリーに無いバッチの DLL は、受け入れの前に置く)。
 // 本文: テンプレート(既定 pm-work/issue-drafts/wave2-template.md)の @@...@@ をバッチの内容で置き換える。plugin.tsv の行は、本文の tsv ステップに全文で書く。
 // 拒否(終了コード 1。何も書かない): テンプレートに @@ 以外の未確定の語が在る、本文に #数字 や L-0 が在る、置き換えの後に @@ が残る、後回しと VFX の DLL の集合が違う、第 1 波の 4 フォルダが表に無い、本体の無いフォルダが在る、dir・key・guest が一意でない、禁止の数値が散文に在る(SHA-256 の列を除く)。
 // --dry-run: 件数と段と先頭 5 件を出す。検査は同じに行い、書かない。
@@ -22,7 +22,7 @@ const defaults = {
   classes: join(root, 'inputs', 'plugin-classes.tsv'),
   deferred: join(root, 'inputs', 'vfx-deferred.tsv'),
   hooks: join(root, 'inputs', 'plugin-hooks.tsv'),
-  installer: join(root, 'inputs', 'fl-installer-files.tsv'),
+  installer: join(root, 'inputs', 'installer-files.tsv'),
   template: join(root, 'pm-work', 'issue-drafts', 'wave2-template.md'),
   out: join(root, 'pm-work', 'issue-drafts', 'wave2'),
   start: '041',
@@ -245,12 +245,12 @@ const acceptOf = (p) => {
   return [
     tests,
     ...dataTests,
-    'npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && node tools/place-plugin-dlls.mjs && lift/target/release/fe-build engine && lift/target/release/fe-build bundle',
-    'node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/boot.json"',
+    'npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine && lift/target/release/ss-build bundle',
+    'node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/boot.json"',
     `node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(r.error==null&&r.state==="engine-idle"&&r.standIn===false&&r.elapsedMs<=12500?0:1)' "$RUNNER_TEMP/boot.json"`,
-    `node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" ${slugArgs} > "$RUNNER_TEMP/plugin-run.jsonl"`,
+    `node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" ${slugArgs} > "$RUNNER_TEMP/plugin-run.jsonl"`,
     `node -e 'const L=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\\n").map((l)=>JSON.parse(l));process.exit(L.length===${p.bodies}&&L.every((r)=>r.instantiated===true&&r.error===null&&r.elapsedMs<=12500${processed}${dataMissing})?0:1)' "$RUNNER_TEMP/plugin-run.jsonl"`,
-    'node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/flow.jsonl"',
+    'node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/flow.jsonl"',
     `node -e 'const L=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\\n").map((l)=>JSON.parse(l));const ok=(r)=>r.error===null&&r.state==="engine-idle"&&r.standIn===false&&r.trapped===false&&r.hostErrors===0&&r.opened===true&&r.elapsedMs<=12500&&r.preBootBytes<=314368711&&(!/^[BD]$/.test(r.flow)||r.welcomeClosed===true);process.exit(L.length===4&&L.map((r)=>r.flow).join("")==="ABCD"&&L.every(ok)?0:1)' "$RUNNER_TEMP/flow.jsonl"`,
     `test -z "$(git diff --name-only origin/main...HEAD -- . ':!lift/plugins')"`,
   ].join(' && ');
@@ -281,7 +281,7 @@ const dataSection = (p) => {
     `- 宣言の場所: 下の各フォルダに、\`lift/plugins/<dir>/data.tsv\` を 1 つ足す。書式(4 列: \`guest\`・\`installer\`・\`sha256\`・\`size\`。TAB 区切り)と、取り出し・配信の仕組みは #{{${DATA_DRAFT}}} の本文のとおり。`,
     ...rows.map((x) => `- ${folderName(x.m.f)}(\`lift/plugins/${dirs[x.m.i]}/data.tsv\`): ${x.n} ファイル・${x.bytes.toLocaleString('en-US')} B。直下の \`${x.m.f}\\Data\\\` の下の行のうち、この束の DLL でない物。`),
     `- この束の Data: ${rows.length} フォルダ・${n} ファイル・計 ${bytes.toLocaleString('en-US')} B。`,
-    '- 行の値は、`inputs/fl-installer-files.tsv` の該当行(guest・大きさ・SHA-256)から写す。一覧に無い行は書かない。宣言する行の数は、上の件数と同じにする。',
+    '- 行の値は、`inputs/installer-files.tsv` の該当行(guest・大きさ・SHA-256)から写す。一覧に無い行は書かない。宣言する行の数は、上の件数と同じにする。',
     `- 道具の出力: \`tools/plugin-run/run.mjs\`(#{{${TOOL_DRAFT}}})の各行に \`missingInInventory\` を載せる。#{{${TOOL_DRAFT}}} の本文の項目に無ければ、\`tools/p3-audio-probe/measure.mjs\` の \`missingInInventory\` と同じ数え方(インストーラの一覧に在る絶対パスの要求で、見つからず、.dll でない物。名前も同じ)で、道具に足す。`,
     ...(nested ? ['- 宣言に含めない物: 「本文に書いた表」の「Data の外(入れ子)」の行。'] : []),
     '- 共有のファイル(`lift/harness/seeds/vfs-seed-idle1.tsv`・`lift/harness/web/pack.args`)には 1 行も足さない。',

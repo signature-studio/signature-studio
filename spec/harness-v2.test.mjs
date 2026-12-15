@@ -6788,6 +6788,141 @@ if (specIdx !== -1 && args[specIdx + 1]) {
   }
 });
 
+test('T-02: run-tier0.sh passes --workflow-only, runs pure-repo specs once under scrubbed env, excludes commercial-installer specs, and fails closed', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-run-tier0-t02-'));
+  try {
+    const originBare = path.join(tmp, 'origin.git');
+    const workRepo = path.join(tmp, 'work');
+    const rt = path.join(tmp, 'rt');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(workRepo, { recursive: true });
+    fs.mkdirSync(rt, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+    };
+    const runGit = (cwd, ...args) => execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+
+    runGit(tmp, 'init', '--bare', '-q', originBare);
+    runGit(originBare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+    runGit(workRepo, 'init', '-q', '-b', 'main');
+    runGit(workRepo, 'remote', 'add', 'origin', originBare);
+    runGit(workRepo, 'config', 'user.name', 'test');
+    runGit(workRepo, 'config', 'user.email', 'test@example.invalid');
+
+    fs.mkdirSync(path.join(workRepo, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(workRepo, 'app/package.json'), '{"name":"app","version":"1.0.0"}\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'base');
+    runGit(workRepo, 'push', '-q', 'origin', 'main');
+    runGit(workRepo, 'fetch', '-q', 'origin', 'main');
+
+    for (const d of ['tools/harness-v2', 'guard', 'spec', 'tools/e2e/test', 'pm-work/tools', 'pm-work/project-bridge']) {
+      fs.mkdirSync(path.join(workRepo, d), { recursive: true });
+    }
+    fs.copyFileSync(path.join(repo, 'tools/harness-v2/run-tier0.sh'), path.join(workRepo, 'tools/harness-v2/run-tier0.sh'));
+    for (const sh of ['guard/scan.sh', 'guard/flags.sh', 'spec/guard.test.sh']) {
+      fs.writeFileSync(path.join(workRepo, sh), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    }
+    const wfArgsLog = path.join(rt, 'wf-args.log');
+    const runsLog = path.join(rt, 'runs.log');
+    const h2EnvLog = path.join(rt, 'h2-env.log');
+    fs.writeFileSync(
+      path.join(workRepo, 'spec/workflow.test.sh'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(wfArgsLog)}\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(workRepo, 'spec/harness-v2.test.mjs'),
+      `import test from 'node:test';\nimport fs from 'node:fs';\ntest('h2', () => {\n  fs.appendFileSync(${JSON.stringify(runsLog)}, 'spec/harness-v2.test.mjs\\n');\n  fs.writeFileSync(${JSON.stringify(h2EnvLog)}, JSON.stringify({ ev: process.env.GITHUB_EVENT_NAME || '', gcfg: process.env.GIT_CONFIG_GLOBAL || '', nosys: process.env.GIT_CONFIG_NOSYSTEM || '', gh: process.env.GH_TOKEN || '', ght: process.env.GITHUB_TOKEN || '', judge: process.env.JUDGE_IN_SPEC || '' }));\n});\n`,
+    );
+    for (const rel of [
+      'spec/extra-pure.test.mjs',
+      'tools/e2e/test/e2e-stub.test.mjs',
+      'pm-work/tools/gen-wave-plugins.test.mjs',
+    ]) {
+      fs.writeFileSync(
+        path.join(workRepo, rel),
+        `import fs from 'node:fs';\nfs.appendFileSync(${JSON.stringify(runsLog)}, ${JSON.stringify(`${rel}\n`)});\n`,
+      );
+    }
+    for (const excluded of [
+      'spec/external-extract.test.mjs',
+      'spec/external-inno-legacy.test.mjs',
+      'spec/external-inno-small.test.mjs',
+    ]) {
+      fs.writeFileSync(path.join(workRepo, excluded), 'process.exit(1);\n');
+    }
+    fs.writeFileSync(path.join(binDir, 'npm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 't02 fixture');
+    const headSha = runGit(workRepo, 'rev-parse', 'HEAD');
+
+    const ghOut = path.join(rt, 'github_output');
+    fs.writeFileSync(ghOut, '');
+    const runTier0 = () =>
+      spawnSync('bash', ['tools/harness-v2/run-tier0.sh'], {
+        cwd: workRepo,
+        encoding: 'utf8',
+        env: {
+          ...gitEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: rt,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_SHA: headSha,
+          GITHUB_OUTPUT: ghOut,
+          GH_TOKEN: 'should-be-scrubbed',
+          GITHUB_TOKEN: 'should-be-scrubbed',
+        },
+      });
+
+    const okRes = runTier0();
+    assert.equal(okRes.status, 0, `run-tier0 failed: stdout=${okRes.stdout}\nstderr=${okRes.stderr}`);
+    assert.equal(fs.readFileSync(wfArgsLog, 'utf8').trim(), '--workflow-only');
+    const ran = fs.readFileSync(runsLog, 'utf8').trim().split('\n').sort();
+    assert.deepEqual(ran, [
+      'pm-work/tools/gen-wave-plugins.test.mjs',
+      'spec/extra-pure.test.mjs',
+      'spec/harness-v2.test.mjs',
+      'tools/e2e/test/e2e-stub.test.mjs',
+    ]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(h2EnvLog, 'utf8')), {
+      ev: 'issue_comment',
+      gcfg: '/dev/null',
+      nosys: '1',
+      gh: '',
+      ght: '',
+      judge: '1',
+    });
+
+    // Fail-closed: failing pure-repo spec breaks Tier-0
+    fs.writeFileSync(path.join(workRepo, 'spec/extra-pure.test.mjs'), 'process.exit(1);\n');
+    const failSpecRes = runTier0();
+    assert.notEqual(failSpecRes.status, 0, 'failing pure-repo spec must fail run-tier0.sh');
+
+    // Fail-closed: missing spec/harness-v2.test.mjs breaks Tier-0
+    fs.writeFileSync(path.join(workRepo, 'spec/extra-pure.test.mjs'), 'process.exit(0);\n');
+    fs.rmSync(path.join(workRepo, 'spec/harness-v2.test.mjs'));
+    const missingH2Res = runTier0();
+    assert.notEqual(missingH2Res.status, 0, 'missing spec/harness-v2.test.mjs must fail run-tier0.sh');
+    assert.match(missingH2Res.stderr, /missing spec\/harness-v2\.test\.mjs/);
+
+    // Fail-closed: spec/workflow.test.sh rejects unknown flags with exit 2
+    const badWfArg = spawnSync('bash', [path.join(repo, 'spec/workflow.test.sh'), '--unknown-flag'], {
+      cwd: repo,
+      encoding: 'utf8',
+    });
+    assert.equal(badWfArg.status, 2);
+    assert.match(badWfArg.stderr, /unknown option/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('setup-opencode OIDC step masks oidc/token, writes OPENCODE_API_KEY, and fails closed on missing/invalid inputs', () => {
   const actionYml = fs.readFileSync(path.join(repo, '.github/actions/setup-opencode/action.yml'), 'utf8');
   const m = /name:\s*Sign in to OpenCode via OIDC[\s\S]*?run:\s*\|\n([\s\S]+)$/.exec(actionYml);
@@ -22456,6 +22591,8 @@ test('Wave 35a (#510): stacked merge_group app-only PR behind unmerged engine PR
     fs.writeFileSync(path.join(work, 'guard/flags.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(path.join(work, 'spec/guard.test.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(path.join(work, 'spec/workflow.test.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(work, 'spec/harness-v2.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+    fs.writeFileSync(path.join(work, 'spec/ab-stub.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
     fs.copyFileSync(path.join(repo, 'tools/harness-v2/detect-engine-scope.sh'), path.join(work, 'tools/harness-v2/detect-engine-scope.sh'));
     fs.copyFileSync(path.join(repo, 'tools/harness-v2/run-tier0.sh'), path.join(work, 'tools/harness-v2/run-tier0.sh'));
     git(work, 'add', '-A');

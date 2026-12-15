@@ -77,7 +77,7 @@ test('a bundle with Data declares each folder in its data.tsv: the acceptance ch
     const { body, accepts } = parse(f);
     const folders = [...body.matchAll(/^- [^\n]+?\(`lift\/plugins\/([a-z0-9-]+)\/data\.tsv`\): (\d+) ファイル/gm)];
     if (folders.length === 0) {
-      assert.ok(!body.includes('data.tsv'), f);
+      assert.ok(!body.includes('## Data の宣言(この束)') && !accepts[0].includes('data.tsv'), f);
       continue;
     }
     bundles++;
@@ -97,7 +97,7 @@ test('each body has one accept line that runs the plugin tool on its own folders
     assert.equal(accepts.length, 1, f);
     const a = accepts[0];
     assert.ok(!a.includes('\n'), f);
-    assert.match(a, /node tools\/plugin-run\/run\.mjs "\$PWD\/lift\/out-app\/bundle\/raw\/fl-Oz" '[a-z0-9-]+'/, f);
+    assert.match(a, /node tools\/plugin-run\/run\.mjs "\$PWD\/lift\/out-app\/bundle\/raw\/ss-Oz" '[a-z0-9-]+'/, f);
     assert.match(a, /node tools\/boot-check\/boot-bundle\.mjs/, f);
     assert.match(a, /r\.elapsedMs<=12500/, f);
     assert.match(a, /node tools\/smoke\/welcome-flow\.mjs/, f);
