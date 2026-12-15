@@ -1,0 +1,3 @@
+# Fruity Vocoder (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-vocoder.fruity_vocoder_x64.dll	Plugins\Fruity\Effects\Fruity Vocoder\Fruity Vocoder_x64.dll	本体	f0f9b4f95caecb46e4dcda47aef0bcf2febf57863c1d56371f37f7d18f433bff	3814912	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
