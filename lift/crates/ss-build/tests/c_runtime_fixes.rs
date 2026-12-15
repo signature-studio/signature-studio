@@ -1918,6 +1918,44 @@ static int64_t parse_units(const char *hex, uint16_t *str, int64_t cap)
     return n;
 }
 
+/* The face argument (argv[2]) names a created font, or one of three sentinels (decision 0236, PROVISIONAL; tests only): "(default)" is the default
+ * font a new memory DC starts with, "(stock 13)" the stock SYSTEM_FONT selected by SelectObject, "(screen)" a DC of GetDC(NULL) with its
+ * default font. */
+static int face_is(const char *s)
+{
+    return strcmp(g_argv[2], s) == 0;
+}
+
+static uint64_t make_dc(void)
+{
+    R[1] = 0;
+    if (face_is("(screen)")) ss_imp_GetDC();
+    else ss_imp_CreateCompatibleDC();
+    return R[0];
+}
+
+static uint64_t g_font;
+
+static void select_font(uint64_t dc, uint8_t *lf)
+{
+    uint64_t font;
+
+    g_font = 0;
+    if (face_is("(default)") || face_is("(screen)")) return;
+    if (face_is("(stock 13)")) {
+        R[1] = SS_GDI_STOCK_SYSTEM_FONT;
+        ss_imp_GetStockObject();
+    } else {
+        R[1] = (uint64_t)(uintptr_t)lf;
+        ss_imp_CreateFontIndirectW();
+    }
+    font = R[0];
+    g_font = font;
+    R[1] = dc;
+    R[2] = font;
+    ss_imp_SelectObject();
+}
+
 /* argv: seed directory, face, lfHeight, lfWeight, lfItalic, lfCharSet, the text as hexadecimal UTF-16 units separated by commas. */
 static void run_case(void)
 {
@@ -1925,7 +1963,7 @@ static void run_case(void)
     static uint8_t tm[60];
     static uint8_t sz[8];
     static uint16_t str[256];
-    uint64_t dc, font;
+    uint64_t dc;
     int64_t n = 0;
     const char *p;
 
@@ -1945,15 +1983,8 @@ static void run_case(void)
         p = *end == ',' ? end + 1 : end;
     }
 
-    R[1] = 0;
-    ss_imp_CreateCompatibleDC();
-    dc = R[0];
-    R[1] = (uint64_t)(uintptr_t)lf;
-    ss_imp_CreateFontIndirectW();
-    font = R[0];
-    R[1] = dc;
-    R[2] = font;
-    ss_imp_SelectObject();
+    dc = make_dc();
+    select_font(dc, lf);
 
     R[1] = dc;
     R[2] = (uint64_t)(uintptr_t)tm;
@@ -1978,6 +2009,20 @@ static void run_case(void)
     R[9] = (uint64_t)(uintptr_t)sz;
     ss_imp_GetTextExtentPointW();
     printf("EXTW cx=%d cy=%d\n", get_i32(sz), get_i32(sz + 4));
+
+    if (g_font != 0) {
+        static uint8_t gl[SS_GDI_LOGFONTW_SIZE];
+        char name[32] = "";
+        int k;
+
+        memset(gl, 0, sizeof gl);
+        R[1] = g_font;
+        R[2] = SS_GDI_LOGFONTW_SIZE;
+        R[8] = (uint64_t)(uintptr_t)gl;
+        ss_imp_GetObjectW();
+        for (k = 0; k < 31 && gl[SS_GDI_LF_FACENAME + 2 * k]; k++) name[k] = (char)gl[SS_GDI_LF_FACENAME + 2 * k];
+        printf("OBJ ret=%llu height=%d weight=%d face=%s\n", (unsigned long long)R[0], get_i32(gl), get_i32(gl + 16), name);
+    }
 }
 
 static uint64_t g_stk[16];
@@ -1991,7 +2036,7 @@ static void run_draw(void)
     static uint16_t str[256];
     static int32_t rc[4];
     static ss_rsurf view;
-    uint64_t dc, font, bmp, screen;
+    uint64_t dc, bmp, screen;
     int64_t n;
     int w = 0, h = 0, cch = 0;
     uint32_t flags, fg, bk;
@@ -2006,15 +2051,8 @@ static void run_draw(void)
     lf[23] = (uint8_t)atoi(g_argv[6]);
     for (size_t k = 0; g_argv[2][k] && k < 31; k++) lf[28 + 2 * k] = (uint8_t)g_argv[2][k];
     n = parse_units(g_argv[7], str, 256);
-    R[1] = 0;
-    ss_imp_CreateCompatibleDC();
-    dc = R[0];
-    R[1] = (uint64_t)(uintptr_t)lf;
-    ss_imp_CreateFontIndirectW();
-    font = R[0];
-    R[1] = dc;
-    R[2] = font;
-    ss_imp_SelectObject();
+    dc = make_dc();
+    select_font(dc, lf);
     sscanf(g_argv[13], "%d,%d", &w, &h);
     R[1] = 0;
     ss_imp_GetDC();
@@ -2325,9 +2363,10 @@ impl SeedFont {
     }
 }
 
-fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> String {
+/// The arguments of C_GDI_TEXT_HARNESS's metrics case: the seed, the face, lfHeight, lfWeight, lfItalic, lfCharSet and the text.
+fn gdi_text_args(seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> Vec<String> {
     let units: Vec<String> = text.iter().map(|u| format!("{u:x}")).collect();
-    let args = vec![
+    vec![
         seed.display().to_string(),
         face.to_string(),
         height.to_string(),
@@ -2335,11 +2374,17 @@ fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, i
         italic.to_string(),
         "0".to_string(),
         units.join(","),
-    ];
-    let run = Command::new(bin)
-        .args(&args)
-        .output()
-        .expect("run compiled GDI text test");
+    ]
+}
+
+/// Runs the harness with the given arguments and SS_MONITOR_DPR (decision 0212) as given, or unset for None.
+fn run_harness(bin: &Path, args: &[String], dpr: Option<&str>) -> String {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).env_remove("SS_MONITOR_DPR");
+    if let Some(v) = dpr {
+        cmd.env("SS_MONITOR_DPR", v);
+    }
+    let run = cmd.output().expect("run compiled GDI text test");
     assert!(
         run.status.success(),
         "GDI text test failed:\nstdout:\n{}\nstderr:\n{}",
@@ -2347,6 +2392,10 @@ fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, i
         String::from_utf8_lossy(&run.stderr)
     );
     String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> String {
+    run_harness(bin, &gdi_text_args(seed, face, height, weight, italic, text), None)
 }
 
 fn fields(out: &str, prefix: &str) -> HashMap<String, i64> {
@@ -2485,6 +2534,28 @@ fn gdi_text_metrics_from_font_seed() {
         &"Aあ日".encode_utf16().collect::<Vec<u16>>(),
     );
 
+    // Decision 0236 (PROVISIONAL): the default font of a DC, the stock SYSTEM_FONT and the screen DC's font measure as the created Arial -12 of
+    // weight 400, the height and weight of the system LOGFONTW (lfHeight -12, lfWeight 400, Segoe UI answered by the Arial substitute).
+    let arial = run_gdi_text(&bin_path, &seed, "Arial", -12, 0, 0, &ascii);
+    assert!(!arial.contains("STOP "), "Arial -12 stopped:\n{arial}");
+    let e = SeedFont::load(&seed.join("LiberationSans-Regular.ttf")).expected(-12, &ascii);
+    assert_eq!(fields(&arial, "TM ")["height"], e.height, "Arial -12: tmHeight");
+    for face in ["(default)", "(stock 13)", "(screen)"] {
+        let out = run_gdi_text(&bin_path, &seed, face, -12, 0, 0, &ascii);
+        assert!(!out.contains("STOP "), "{face}: the call stopped:\n{out}");
+        assert_eq!(fields(&out, "TM "), fields(&arial, "TM "), "{face}: GetTextMetricsW");
+        assert_eq!(
+            fields(&out, "EXT "),
+            fields(&arial, "EXT "),
+            "{face}: GetTextExtentPoint32W"
+        );
+        assert_eq!(
+            fields(&out, "EXTW "),
+            fields(&arial, "EXTW "),
+            "{face}: GetTextExtentPointW"
+        );
+    }
+
     let stops = [
         ("Segoe UI", 0, 0, "Hi", "GetTextMetricsW", "not on the table"),
         ("Lucida Console", 700, 0, "Hi", "GetTextMetricsW", "bold"),
@@ -2539,28 +2610,9 @@ fn run_gdi_draw(
     text: &[u16],
     draw: &[String],
 ) -> String {
-    let units: Vec<String> = text.iter().map(|u| format!("{u:x}")).collect();
-    let mut args = vec![
-        seed.display().to_string(),
-        face.to_string(),
-        height.to_string(),
-        weight.to_string(),
-        "0".to_string(),
-        "0".to_string(),
-        units.join(","),
-    ];
+    let mut args = gdi_text_args(seed, face, height, weight, 0, text);
     args.extend(draw.iter().cloned());
-    let run = Command::new(bin)
-        .args(&args)
-        .output()
-        .expect("run compiled GDI text drawing test");
-    assert!(
-        run.status.success(),
-        "GDI text drawing test failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    String::from_utf8_lossy(&run.stdout).into_owned()
+    run_harness(bin, &args, None)
 }
 
 /// The pixels of the bitmap of a drawing call, as [R, G, B] (the ROW lines hold COLORREF values 0x00BBGGRR).
@@ -2815,6 +2867,83 @@ fn gdi_text_composite_glyph_and_collection_face() {
     assert!(
         Bitmap::parse(&out, 30, 30).ink(&[WHITE, SENT]).is_some(),
         "the kana glyph of the collection is drawn"
+    );
+}
+
+#[test]
+fn gdi_text_system_font_draws_as_arial_12() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("system");
+    let text: Vec<u16> = "AaIi".encode_utf16().collect();
+    let draws = [
+        draw_args("text", (2, 2), "-", 0, (60, 24), 2, (0x000000, 0xFFFFFF)),
+        draw_args(
+            "dt",
+            (-1, 0),
+            "0,0,60,24",
+            0x1 | 0x20,
+            (60, 24),
+            2,
+            (0x000000, 0xFFFFFF),
+        ),
+        draw_args("eto", (2, 2), "0,0,60,24", 0x2, (60, 24), 2, (0x000000, 0xFFFFFF)),
+    ];
+    for draw in &draws {
+        let arial = run_gdi_draw(&bin, &seed, "Arial", -12, 0, &text, draw);
+        assert!(!arial.contains("STOP "), "Arial -12 stopped:\n{arial}");
+        assert!(
+            Bitmap::parse(&arial, 60, 24).ink(&[WHITE, SENT]).is_some(),
+            "Arial -12 draws the text"
+        );
+        for face in ["(default)", "(stock 13)"] {
+            let out = run_gdi_draw(&bin, &seed, face, -12, 0, &text, draw);
+            assert!(!out.contains("STOP "), "{face} {}: stopped:\n{out}", draw[0]);
+            assert_eq!(
+                out, arial,
+                "{face} {}: the pixels and the return value are those of Arial -12",
+                draw[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn gdi_text_system_font_is_96_dpi_at_every_page_ratio() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("dpr");
+    let text: Vec<u16> = "AaIi".encode_utf16().collect();
+    let args = gdi_text_args(&seed, "(stock 13)", -12, 0, 0, &text);
+    let arial = run_gdi_text(&bin, &seed, "Arial", -12, 0, 0, &text);
+    let obj = |out: &str| {
+        out.lines()
+            .find(|l| l.starts_with("OBJ "))
+            .unwrap_or_else(|| panic!("no OBJ line in:\n{out}"))
+            .to_string()
+    };
+    for dpr in [None, Some("15000"), Some("20000")] {
+        let tag = dpr.unwrap_or("default");
+        let out = run_harness(&bin, &args, dpr);
+        assert!(!out.contains("STOP "), "(stock 13) at {tag}: stopped:\n{out}");
+        assert_eq!(
+            fields(&out, "TM "),
+            fields(&arial, "TM "),
+            "(stock 13) at {tag}: GetTextMetricsW"
+        );
+        assert_eq!(
+            fields(&out, "EXT "),
+            fields(&arial, "EXT "),
+            "(stock 13) at {tag}: GetTextExtentPoint32W"
+        );
+        assert_eq!(
+            obj(&out),
+            "OBJ ret=92 height=-12 weight=400 face=Segoe UI",
+            "(stock 13) at {tag}: GetObjectW keeps the 96 DPI system LOGFONTW it always answered"
+        );
+    }
+    let created = gdi_text_args(&seed, "Arial", -16, 0, 0, &text);
+    let out = run_harness(&bin, &created, Some("15000"));
+    assert_eq!(
+        obj(&out),
+        "OBJ ret=92 height=-16 weight=0 face=Arial",
+        "a created font answers its own LOGFONTW at any page ratio"
     );
 }
 

@@ -77,8 +77,9 @@
  * gdi32!GetStockObject: HGDIOBJ f(int i). ecx.
  * user32!LoadIconW: HICON f(HINSTANCE hInstance, LPCWSTR lpIconName). rcx, rdx.
  * gdi32!CreateFontIndirectW: HFONT f(const LOGFONTW *lplf). rcx.
- * gdi32!GetObjectW: int f(HANDLE h, int c, LPVOID pv). rcx, edx, r8 (decision 0068): answers only a live created font with
- * c == sizeof(LOGFONTW) = 0x5c and a non-NULL pv (the copy of the 92 bytes is stored, 92 is returned); every other form stops. */
+ * gdi32!GetObjectW: int f(HANDLE h, int c, LPVOID pv). rcx, edx, r8 (decision 0068): answers a live created font, and the stock SYSTEM_FONT
+ * (decision 0236: its system LOGFONTW, at 96 DPI), with c == sizeof(LOGFONTW) = 0x5c and a non-NULL pv (the copy of the 92 bytes is stored, 92 is
+ * returned); every other form stops. */
 void ss_imp_CreatePalette(void);
 void ss_imp_DeleteObject(void);
 void ss_imp_GetStockObject(void);

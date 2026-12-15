@@ -610,7 +610,7 @@ void ss_text_hook(const char *api, uint64_t hdc) {
         for (i = 0; i < sizeof lf; i++) printf("%s%02x", i % 28 == 0 ? "\nsigengine:     " : "", lf[i]);
         printf("\n");
     } else {
-        printf("sigengine:   font selected into hdc: handle %#llx (a stock or default font of the virtual DC table: no LOGFONTW is recorded for it; decision 0066 gives a LOGFONT only to the fonts CreateFontIndirectW made)\n", ULL(hfont));
+        printf("sigengine:   font selected into hdc: handle %#llx (a stock or default font of the virtual DC table: this record holds no LOGFONTW for it; the text calls measure it with the system LOGFONTW, decision 0236 PROVISIONAL)\n", ULL(hfont));
     }
     n = ering_n < 30 ? ering_n : 30;
     printf("sigengine:   the last %llu lifted function entries before this call, newest first (seq = entries since the call began):\n", ULL(n));

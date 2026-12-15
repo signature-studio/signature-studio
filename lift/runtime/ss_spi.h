@@ -91,6 +91,8 @@
  * Windows 10 (the Fonts page gives them for Windows Vista and 7); the other fields are choices (unofficial hints in the decision). */
 #define SS_SPI_FONT_POINTS         9
 #define SS_SPI_FONT_HEIGHT         (-(SS_SPI_FONT_POINTS * SS_GDC_LOGPIXELSY / 72))
+/* The same height at the 96 DPI of 100% whatever the page's ratio: the lfHeight that GetObjectW answers for the system font (decision 0236). */
+#define SS_SPI_FONT_HEIGHT_96      (-(int32_t)(SS_SPI_FONT_POINTS * SS_SCREEN_DPI_DEFAULT / 72u))
 #define SS_SPI_FONT_WEIGHT         400     /* FW_NORMAL (Learn: "400 is normal") */
 #define SS_SPI_FONT_CHARSET        1       /* DEFAULT_CHARSET */
 #define SS_SPI_FONT_OUTPRECISION   0       /* OUT_DEFAULT_PRECIS */
