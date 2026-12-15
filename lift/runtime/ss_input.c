@@ -1011,7 +1011,11 @@ int ss_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int re
 
             if (!ev_n || guard++ > EV_MAX) return 0;
             if (!ev_thread(&evq[ev_head], &et)) {
-                if (evq[ev_head].kind == SS_IN_KDOWN || evq[ev_head].kind == SS_IN_KUP) ss_win_input_note("key event dropped: no target", 0);
+                if (evq[ev_head].kind == SS_IN_KDOWN || evq[ev_head].kind == SS_IN_KUP) {
+                    ss_win_input_note("key event dropped: no target", 0);
+                    /* the message is lost, the key is not: a key-up that finds no window still ends the key's state, so a modifier cannot stay down (the page sends the key-up of every key it holds, app/src/input/tracker.ts) */
+                    set_key(key_sync, evq[ev_head].vk, evq[ev_head].kind == SS_IN_KDOWN);
+                }
                 ev_head = (ev_head + 1u) % EV_MAX;       /* S-no-target: an event for no window is dropped */
                 ev_n--;
                 continue;
