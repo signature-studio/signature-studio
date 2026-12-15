@@ -4340,12 +4340,12 @@ const uint64_t ss_resp_count = 1;
 const wrp1_ord_row wrp1_ord_table[] = { { "kernel32.dll", 7, 0x6007 }, { "comctl.dll", 3, 0x6103 } };
 const unsigned wrp1_ord_count = 2;
 
-static struct { uint64_t va, rcx, rdx; } calls[16];
+static struct { uint64_t va, rcx, rdx; } calls[32];
 static int ncalls;
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
     (void)r8; (void)r9;
-    CHECK(ncalls < 16);
+    CHECK(ncalls < 32);
     calls[ncalls].va = va; calls[ncalls].rcx = rcx; calls[ncalls].rdx = rdx;
     ncalls++;
     return 0;
@@ -4485,12 +4485,76 @@ static void suite_range(void)
     CHECK(R[0] == 0);
 }
 
+/* no limit on the rows: Serum 2's row and six more (the former fixed table held four), each with its own ordinal table, TLS slot, callback and range */
+static void suite_many(void)
+{
+    enum { N = 6 };
+    static wrp1_ord_row ords[N][1];
+    static const unsigned nord = 1;
+    uint64_t base[N], idx[N], b = 0, s = 0;
+    uint32_t old = 0;
+
+    for (uint64_t k = 0; k < N; k++) {
+        base[k] = OTHER_BASE + k * UINT64_C(0x100000);
+        ords[k][0].dll = "comctl.dll";
+        ords[k][0].ordinal = 3;
+        ords[k][0].va = 0x6300 + k * 0x100;
+        wrp1_vst3_declare(base[k], ords[k], &nord);
+    }
+    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
+    for (uint64_t k = 0; k < N; k++) build_image(base[k], (uint8_t)(0x30 + k), base[k] + 0x1400);
+    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
+    for (uint64_t k = 0; k < N; k++) wrp1_after_image_load(base[k], IMAGE_SIZE);
+
+    CHECK(rd(SERUM_BASE + 0x1160) == 0x6103);
+    for (uint64_t k = 0; k < N; k++) {
+        CHECK(rd(base[k] + 0x1140) == 0x7000);
+        CHECK(rd(base[k] + 0x1148) == UINT64_C(0x8000000000000007));
+        CHECK(rd(base[k] + 0x1160) == 0x6300 + k * 0x100);
+        idx[k] = rd32(base[k] + 0x1240);
+        CHECK(ss_tls_values[idx[k]] != 0);
+        CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx[k]])[15] == 0x30 + k);
+        CHECK(wrp1_vst3_range(base[k] + IMAGE_SIZE - 1, &b, &s) == 1 && b == base[k] && s == IMAGE_SIZE);
+    }
+    CHECK(wrp1_vst3_range(base[N - 1] + IMAGE_SIZE, &b, &s) == 0);
+
+    ss_realmod_pre_attach(SERUM_BASE, 0);
+    for (uint64_t k = 0; k < N; k++) ss_realmod_pre_attach(base[k], (int)k + 1);
+    CHECK(ncalls == N + 1);
+    CHECK(calls[0].va == SERUM_BASE + 0x1400 && calls[0].rcx == SERUM_BASE && calls[0].rdx == 1);
+    for (uint64_t k = 0; k < N; k++)
+        CHECK(calls[k + 1].va == base[k] + 0x1400 && calls[k + 1].rcx == base[k] && calls[k + 1].rdx == 1);
+
+    ss_realmod_pre_thread(2);
+    CHECK(ncalls == 2 * (N + 1));
+    CHECK(calls[N + 1].va == SERUM_BASE + 0x1400 && calls[N + 1].rcx == SERUM_BASE && calls[N + 1].rdx == 2);
+    for (uint64_t k = 0; k < N; k++) {
+        CHECK(thread_slots[idx[k]] != 0);
+        CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx[k]])[15] == 0x30 + k);
+        CHECK(calls[N + 2 + k].va == base[k] + 0x1400 && calls[N + 2 + k].rcx == base[k] && calls[N + 2 + k].rdx == 2);
+    }
+
+    ss_realmod_pre_thread(3);
+    CHECK(ncalls == 3 * (N + 1));
+    CHECK(calls[2 * (N + 1)].va == SERUM_BASE + 0x1400 && calls[2 * (N + 1)].rdx == 3);
+    for (uint64_t k = 0; k < N; k++)
+        CHECK(calls[2 * (N + 1) + 1 + k].va == base[k] + 0x1400 && calls[2 * (N + 1) + 1 + k].rdx == 3);
+
+    R[1] = base[N - 1] + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
+    CHECK(wrp1_vst3_virtualprotect() == 1);
+    CHECK(R[0] == 1 && old == 0x20);
+    R[1] = base[N / 2] + 0x2000;
+    __wrap_ss_imp_LockResource();
+    CHECK(R[0] == base[N / 2] + 0x2000);
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
 
     if (strcmp(suite, "glue") == 0) suite_glue();
     else if (strcmp(suite, "range") == 0) suite_range();
+    else if (strcmp(suite, "many") == 0) suite_many();
     else {
         fprintf(stderr, "unknown suite `%s`\n", suite);
         return 2;
@@ -4558,6 +4622,13 @@ fn wrp1_vst3_glue_serves_each_registered_base_with_its_own_tls_and_imports() {
 #[test]
 fn wrp1_vst3_range_and_protect_answer_per_registered_module() {
     run_wrp1_vst3_suite("range");
+}
+
+/// The module table of harness/two/wrp1_vst3.c has no fixed limit: Serum 2's row and six declared rows are served, each with
+/// its own ordinal table, TLS block, TLS callback, range and protection answers.
+#[test]
+fn wrp1_vst3_glue_serves_more_registered_modules_than_a_fixed_table_held() {
+    run_wrp1_vst3_suite("many");
 }
 
 /// An anonymous PAGE_READWRITE object is mapped (ss_vmap.c, the mmap path of the native build), and ImageNtHeader answers
