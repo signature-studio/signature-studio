@@ -1,0 +1,3 @@
+# Fruity X-Y Controller (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-x-y-controller.fruity_x_y_controller_x64.dll	Plugins\Fruity\Effects\Fruity X-Y Controller\Fruity X-Y Controller_x64.dll	本体	fb15b4d525504c1b0f990c77a32a262b2202d1a6daa4cd80204818d16012a40c	3772928	rva:0x17bc0,0x31d80,0x31da0	--pdata	-
