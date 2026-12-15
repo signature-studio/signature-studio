@@ -1,5 +1,5 @@
 import { Script } from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   NET_MAX_RESP_BYTES,
   WV2_BRIDGE_PATH,
@@ -1052,5 +1052,179 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     await expect(patchedFetch('https://search.cloud.image-line.com/v2/sounds')).rejects.toThrow('Failed to fetch');
     await expect(failingResp.json()).rejects.toThrow('Failed to fetch');
     await expect(failingReader.read()).rejects.toThrow('Failed to fetch');
+  });
+});
+
+describe('same-origin /_wv2/ bounded retry', () => {
+  const url = 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio';
+  const upstreamStatus = (status: number) =>
+    new Response('upstream', { status, headers: { 'Content-Type': 'text/plain' } });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(['GET', 'HEAD'])(
+    'retries a transient 502/503/504 %s after 150 ms and 400 ms, then returns the eventual response',
+    async (method) => {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(upstreamStatus(503))
+        .mockResolvedValueOnce(upstreamStatus(504))
+        .mockResolvedValueOnce(new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+      const pending = handleWv2Proxy(new Request(url, { method }), fetcher);
+      await vi.advanceTimersByTimeAsync(149);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(399);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      const res = await pending;
+      expect(res.status).toBe(200);
+    },
+  );
+
+  it('cancels the body of each discarded 5xx response before retrying', async () => {
+    const cancel = vi.fn();
+    const discarded = new Response(new ReadableStream({ cancel }), { status: 502 });
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(discarded)
+      .mockResolvedValueOnce(new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+    const pending = handleWv2Proxy(new Request(url), fetcher);
+    await vi.advanceTimersByTimeAsync(150);
+    expect((await pending).status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['GET', 'HEAD'])(
+    'retries a thrown upstream fetch error for %s, then gives up with a 502 relay error keeping COEP and CORP',
+    async (method) => {
+      const fetcher = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+      const pending = handleWv2Proxy(new Request(url, { method }), fetcher);
+      await vi.advanceTimersByTimeAsync(550);
+      const res = await pending;
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain('fetch failed');
+      expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    },
+  );
+
+  it.each([502, 503, 504])(
+    'passes the final %i through with rewritten headers when every GET attempt fails with a gateway status',
+    async (status) => {
+      const fetcher = vi.fn(async () => upstreamStatus(status));
+      const pending = handleWv2Proxy(new Request(url), fetcher);
+      await vi.advanceTimersByTimeAsync(550);
+      const res = await pending;
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(res.status).toBe(status);
+      expect(await res.text()).toBe('upstream');
+      expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    },
+  );
+
+  it('bounds each attempt by a 12 s header deadline and retries the timed-out attempt', async () => {
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(
+        (_input: RequestInfo | URL, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+          }),
+      )
+      .mockResolvedValueOnce(new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+    const pending = handleWv2Proxy(new Request(url), fetcher);
+    await vi.advanceTimersByTimeAsync(11999);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1 + 150);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect((await pending).status).toBe(200);
+  });
+
+  it('does not cut off a slow body that keeps streaming after the response headers arrive', async () => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => body.error(new DOMException('aborted', 'AbortError')));
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller;
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/octet-stream' } },
+      );
+    });
+    const res = await handleWv2Proxy(new Request(url), fetcher);
+    await vi.advanceTimersByTimeAsync(13000);
+    body.enqueue(new TextEncoder().encode('late'));
+    body.close();
+    expect(await res.text()).toBe('late');
+  });
+
+  it('does not retry after the client aborts the request', async () => {
+    const client = new AbortController();
+    const fetcher = vi.fn(async () => {
+      client.abort();
+      throw new TypeError('fetch failed');
+    });
+    const res = await handleWv2Proxy(new Request(url, { signal: client.signal }), fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(502);
+  });
+
+  it('stops without retrying when the client aborts while the upstream response headers are pending', async () => {
+    const client = new AbortController();
+    const fetcher = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        }),
+    );
+    const pending = handleWv2Proxy(new Request(url, { signal: client.signal }), fetcher);
+    await vi.advanceTimersByTimeAsync(10);
+    client.abort();
+    const res = await pending;
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(502);
+  });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])(
+    'makes exactly one attempt for %s and passes a 503 through',
+    async (method) => {
+      const fetcher = vi.fn(async () => upstreamStatus(503));
+      const res = await handleWv2Proxy(new Request(url, { method, body: 'x' }), fetcher);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(res.status).toBe(503);
+    },
+  );
+
+  it('makes exactly one attempt for a POST whose fetch throws', async () => {
+    const fetcher = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+    const res = await handleWv2Proxy(new Request(url, { method: 'POST', body: 'x' }), fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(502);
+  });
+
+  it('makes exactly one attempt for a POST answered with a gateway status', async () => {
+    const fetcher = vi.fn(async () => upstreamStatus(503));
+    const res = await handleWv2Proxy(new Request(url, { method: 'POST', body: 'x' }), fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(503);
+  });
+
+  it.each([404, 500])('does not retry a GET answered with %i', async (status) => {
+    const fetcher = vi.fn(async () => upstreamStatus(status));
+    const res = await handleWv2Proxy(new Request(url), fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(status);
   });
 });
