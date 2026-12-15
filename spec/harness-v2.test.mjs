@@ -214,6 +214,7 @@ import {
   MAX_UNBLOCKS_PER_RUN,
   MIN_E2E_UNCOVERED_FEATURES,
   MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS,
+  PM_CREATE_ABORTED_MARKER,
   PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
   PM_SPLIT_ABORTED_MARKER_PREFIX,
@@ -277,6 +278,7 @@ import {
   hasDistinctTitleSubjects,
   hasExistingClientErrorVerdict,
   inferHotFiles,
+  isAbortedCreateIssue,
   isClientErrorSnapshot,
   isDecomposeRequestComment,
   isSupersededSplitMonolith,
@@ -3278,6 +3280,554 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   for (const f of SHARED_HOT_FILES) {
     assert.ok(hotPrompt.includes(`\`${f}\``), `buildPmPrompt must list shared hot file ${f}`);
   }
+});
+
+test('Wave 36b (H-10): applyPlan top-level Issue creation failure compensation, bounded retries, and retryable dedup exemption', () => {
+  const mockProjectWithDone = () => ({
+    id: 'PVT_3',
+    fields: {
+      nodes: [
+        {
+          id: 'F_STATUS',
+          name: 'Status',
+          options: [
+            { id: 'O_Ready', name: 'Ready' },
+            { id: 'O_Backlog', name: 'Backlog' },
+            { id: 'O_Done', name: 'Done' },
+          ],
+        },
+        { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+      ],
+    },
+  });
+  const baseBody = `## 対象\n- app/src/engine/worker.ts\n\`\`\`accept\nnode --test app/test/unit/audio-ring.test.ts\n\`\`\`\n\n${PM_MARKER}`;
+  const makeItem = (title, extra = {}) => ({
+    title,
+    type: 'Task',
+    size: 'M',
+    blocked_by: [],
+    blocked_by_local: [],
+    body: baseBody,
+    ...extra,
+  });
+
+  // 1. Mid-way attachBlocker failure after createIssue -> closes half-created issue as not_planned,
+  //    stamps PM_CREATE_ABORTED_MARKER in body, posts abort comment, does NOT add to Project #3, surfaces original error + cause
+  const blkClosed = [];
+  const blkComments = [];
+  let blkAddedProject = false;
+  let blkErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 attachBlocker mid-way failure compensation',
+        issues: [makeItem('音声リングバッファの診断カウンタを追加する', { blocked_by: [1609] })],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1910, id: 91910, node_id: 'I_1910', ...payload }),
+        fetchBlocker: (_r, n) => ({ number: n, id: 90000 + n, state: 'open' }),
+        attachBlocker: () => {
+          throw new Error('HTTP 502 Bad Gateway attaching blocker');
+        },
+        addProjectItem: () => {
+          blkAddedProject = true;
+          return 'PVTI_I_1910';
+        },
+        setProjectField: () => {},
+        postIssueComment: (_r, n, body) => blkComments.push({ n, body }),
+        closeIssue: (_r, n, payload) => blkClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    blkErr = err;
+  }
+  assert.ok(blkErr instanceof Error);
+  assert.match(blkErr.message, /top-level issue #1910 setup failed: HTTP 502 Bad Gateway attaching blocker/);
+  assert.match(blkErr.message, /compensated=\[#1910\], uncompensated=\[\]/);
+  assert.match(blkErr.cause?.message ?? '', /HTTP 502 Bad Gateway attaching blocker/);
+  assert.equal(blkAddedProject, false, 'attachBlocker failure must not call addProjectItem during compensation');
+  assert.equal(blkClosed.length, 1);
+  assert.deepEqual([blkClosed[0].n, blkClosed[0].payload.state, blkClosed[0].payload.state_reason], [1910, 'closed', 'not_planned']);
+  assert.ok(blkClosed[0].payload.body.includes(PM_CREATE_ABORTED_MARKER));
+  assert.equal(blkComments.length, 1);
+  assert.equal(blkComments[0].n, 1910);
+  assert.ok(blkComments[0].body.startsWith(`${PM_CREATE_ABORTED_MARKER}\n`));
+  assert.match(blkComments[0].body, /HTTP 502 Bad Gateway attaching blocker/);
+
+  // 2. Mid-way addProjectItem failure -> closes orphan as not_planned + abort comment, no setProjectField calls
+  const addClosed = [];
+  const addComments = [];
+  const addFields = [];
+  let addErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 addProjectItem failure compensation',
+        issues: [makeItem('Worker スレッドの起動テレメトリを整備する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1911, id: 91911, node_id: 'I_1911', ...payload }),
+        addProjectItem: () => {
+          throw new Error('HTTP 503 Project API unavailable');
+        },
+        setProjectField: (_p, itemId, fieldId, optionId) => addFields.push({ itemId, fieldId, optionId }),
+        postIssueComment: (_r, n, body) => addComments.push({ n, body }),
+        closeIssue: (_r, n, payload) => addClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    addErr = err;
+  }
+  assert.ok(addErr instanceof Error);
+  assert.match(addErr.message, /HTTP 503 Project API unavailable/);
+  assert.match(addErr.message, /compensated=\[#1911\], uncompensated=\[\]/);
+  assert.deepEqual(addFields, []);
+  assert.deepEqual([addClosed[0].n, addClosed[0].payload.state, addClosed[0].payload.state_reason], [1911, 'closed', 'not_planned']);
+  assert.equal(addComments.length, 1);
+  assert.ok(addComments[0].body.startsWith(`${PM_CREATE_ABORTED_MARKER}\n`));
+
+  // 3a. Mid-way Size setProjectField failure after addProjectItem succeeded -> closes as not_planned,
+  //     posts abort comment, AND best-effort moves existing Project item to Done
+  const sizeClosed = [];
+  const sizeComments = [];
+  const sizeDoneMoves = [];
+  let sizeErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 Size setProjectField failure compensation',
+        issues: [makeItem('Worker キュー滞留ログの閾値検証を追加する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1912, id: 91912, node_id: 'I_1912', ...payload }),
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, itemId, fieldId, optionId) => {
+          if (fieldId === 'F_SIZE') throw new Error('HTTP 500 Size update failed');
+          if (fieldId === 'F_STATUS' && optionId === 'O_Done') sizeDoneMoves.push(itemId);
+        },
+        postIssueComment: (_r, n, body) => sizeComments.push({ n, body }),
+        closeIssue: (_r, n, payload) => sizeClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    sizeErr = err;
+  }
+  assert.ok(sizeErr instanceof Error);
+  assert.match(sizeErr.message, /HTTP 500 Size update failed/);
+  assert.match(sizeErr.message, /compensated=\[#1912\], uncompensated=\[\]/);
+  assert.equal(sizeClosed.length, 1);
+  assert.deepEqual(sizeDoneMoves, ['PVTI_I_1912'], 'compensation must best-effort sync already-added Project item to Done');
+  assert.equal(sizeComments.length, 1);
+
+  // 3b. Mid-way Status setProjectField failure + Done sync also throws -> best-effort Done error swallowed, original Status error surfaces cleanly
+  const statusClosed = [];
+  let statusErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 Status setProjectField failure compensation with failing Done sync',
+        issues: [makeItem('Worker メッセージ処理のタイムアウト監視を追加する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1913, id: 91913, node_id: 'I_1913', ...payload }),
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, _itemId, fieldId, optionId) => {
+          if (fieldId === 'F_STATUS' && optionId === 'O_Ready') throw new Error('HTTP 500 Status update failed');
+          if (fieldId === 'F_STATUS' && optionId === 'O_Done') throw new Error('HTTP 500 Done sync failed');
+        },
+        postIssueComment: () => {},
+        closeIssue: (_r, n, payload) => statusClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    statusErr = err;
+  }
+  assert.ok(statusErr instanceof Error);
+  assert.match(statusErr.message, /HTTP 500 Status update failed/);
+  assert.match(statusErr.message, /compensated=\[#1913\], uncompensated=\[\]/);
+  assert.match(statusErr.cause?.message ?? '', /HTTP 500 Status update failed/);
+  assert.equal(statusClosed.length, 1);
+
+  // 4. Multi-issue plan: issue #1 finishes cleanly, issue #2 fails mid-way -> ONLY issue #2 is compensated (#1 stays untouched)
+  let multiNum = 1919;
+  const multiClosed = [];
+  const multiComments = [];
+  let multiErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 multi-issue partial failure must only compensate failing second issue',
+        issues: [
+          makeItem('WebGL2 描画フレーム計測フックを worker へ追加する'),
+          makeItem('OPFS チャンクキャッシュ検証メトリクスを worker へ追加する'),
+        ],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => {
+          const n = ++multiNum;
+          return { number: n, id: 90000 + n, node_id: `I_${n}`, ...payload };
+        },
+        addProjectItem: (_p, nid) => {
+          if (nid === 'I_1921') throw new Error('HTTP 502 Project add failed on second issue');
+          return `PVTI_${nid}`;
+        },
+        setProjectField: () => {},
+        postIssueComment: (_r, n, body) => multiComments.push({ n, body }),
+        closeIssue: (_r, n, payload) => multiClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    multiErr = err;
+  }
+  assert.ok(multiErr instanceof Error);
+  assert.match(multiErr.message, /top-level issue #1921 setup failed: HTTP 502 Project add failed on second issue/);
+  assert.match(multiErr.message, /compensated=\[#1921\], uncompensated=\[\]/);
+  assert.deepEqual(multiClosed.map((c) => c.n), [1921], 'already-completed issue #1920 must NOT be compensated');
+  assert.deepEqual(multiComments.map((c) => c.n), [1921]);
+
+  // 5a. Bounded compensation retry: closeIssue fails attempt 1, succeeds attempt 2 -> retried cleanly with hook
+  let retryCloseTries = 0;
+  const retryHookCalls = [];
+  const retryComments = [];
+  let retryErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 transient closeIssue retry recovers on attempt 2',
+        issues: [makeItem('オーディオクロック遅延メトリクスを追加する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1930, id: 91930, node_id: 'I_1930', ...payload }),
+        addProjectItem: () => {
+          throw new Error('HTTP 502 Project timeout');
+        },
+        setProjectField: () => {},
+        postIssueComment: (_r, n, body) => retryComments.push({ n, body }),
+        closeIssue: () => {
+          retryCloseTries++;
+          if (retryCloseTries === 1) throw new Error('HTTP 503 transient close error');
+        },
+        onCompensateRetry: ({ issueNum, attempt }) => retryHookCalls.push({ issueNum, attempt }),
+      },
+    );
+  } catch (err) {
+    retryErr = err;
+  }
+  assert.equal(retryCloseTries, 2);
+  assert.deepEqual(retryHookCalls, [{ issueNum: 1930, attempt: 1 }]);
+  assert.equal(retryComments.length, 1);
+  assert.match(retryErr?.message ?? '', /compensated=\[#1930\], uncompensated=\[\]/);
+  assert.match(retryErr?.cause?.message ?? '', /HTTP 502 Project timeout/);
+
+  // 5b. Permanent closeIssue failure (all 3 attempts) -> bounded to 3 tries, NO false abort comment, NO Done sync,
+  //     and BOTH original error + uncompensated close error surface cleanly
+  let permCloseTries = 0;
+  const permComments = [];
+  const permDone = [];
+  let permErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 permanent closeIssue failure must stay bounded and surface original error',
+        issues: [makeItem('Worker 音声フレーム欠落検知テストを追加する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1931, id: 91931, node_id: 'I_1931', ...payload }),
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, itemId, fieldId, optionId) => {
+          if (fieldId === 'F_SIZE') throw new Error('HTTP 502 Size field timeout');
+          if (fieldId === 'F_STATUS' && optionId === 'O_Done') permDone.push(itemId);
+        },
+        postIssueComment: (_r, n, body) => permComments.push({ n, body }),
+        closeIssue: () => {
+          permCloseTries++;
+          throw new Error('HTTP 503 Close Unavailable');
+        },
+      },
+    );
+  } catch (err) {
+    permErr = err;
+  }
+  assert.equal(permCloseTries, 3, 'closeIssue must retry at most 3 times');
+  assert.deepEqual(permComments, [], 'must NOT post false closing comment when closeIssue failed');
+  assert.deepEqual(permDone, [], 'must NOT set Done on still-open uncompensated issue');
+  assert.ok(permErr instanceof Error);
+  assert.match(permErr.message, /HTTP 502 Size field timeout/);
+  assert.match(permErr.message, /compensated=\[\], uncompensated=\[#1931\(HTTP 503 Close Unavailable\)\]/);
+  assert.match(permErr.cause?.message ?? '', /HTTP 502 Size field timeout/);
+
+  // 5c. closeIssue succeeds but postIssueComment throws -> swallowed cleanly, original error surfaces
+  let cmtFailClosed = false;
+  let cmtFailErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 comment failure during compensation must not mask original error',
+        issues: [makeItem('Worker 例外トレースのバッファ上限を検証する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: 1932, id: 91932, node_id: 'I_1932', ...payload }),
+        addProjectItem: () => {
+          throw new Error('HTTP 500 Project add exploded');
+        },
+        setProjectField: () => {},
+        closeIssue: () => {
+          cmtFailClosed = true;
+        },
+        postIssueComment: () => {
+          throw new Error('HTTP 500 Comment API down');
+        },
+      },
+    );
+  } catch (err) {
+    cmtFailErr = err;
+  }
+  assert.equal(cmtFailClosed, true);
+  assert.ok(cmtFailErr instanceof Error);
+  assert.match(cmtFailErr.message, /HTTP 500 Project add exploded/);
+  assert.match(cmtFailErr.message, /compensated=\[#1932\], uncompensated=\[\]/);
+  assert.match(cmtFailErr.cause?.message ?? '', /HTTP 500 Project add exploded/);
+
+  // 5d. Malformed createIssue response without valid integer number -> never calls closeIssue with invalid number, surfaces uncompensated
+  let badNumCloseCalled = false;
+  let badNumErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 malformed createIssue response must surface uncompensated cleanly',
+        issues: [makeItem('Worker 初期化応答のエラーハンドリングを検証する')],
+      },
+      {
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        createIssue: (_r, payload) => ({ number: undefined, id: 99999, node_id: 'I_BAD', ...payload }),
+        addProjectItem: () => {
+          throw new Error('HTTP 500 Project failure on malformed issue');
+        },
+        setProjectField: () => {},
+        closeIssue: () => {
+          badNumCloseCalled = true;
+        },
+        postIssueComment: () => {},
+      },
+    );
+  } catch (err) {
+    badNumErr = err;
+  }
+  assert.equal(badNumCloseCalled, false);
+  assert.ok(badNumErr instanceof Error);
+  assert.match(badNumErr.message, /HTTP 500 Project failure on malformed issue/);
+  assert.match(badNumErr.message, /uncompensated=\[null\(invalid issue number\)\]/);
+
+  // 6. Decompose mode mid-way failure (attachBlocker on target fails) -> compensates half-created prerequisite #1940
+  const decompFailClosed = [];
+  const decompFailComments = [];
+  let decompFailErr = null;
+  const decompReqCmt = {
+    id: 1,
+    user: { type: 'Bot', login: WORKER_BOT_LOGIN },
+    body: `${DECOMPOSE_REQUEST_MARKER}\nAttempt 3 failed on app/src/engine/worker.ts`,
+  };
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'H-10 decompose mid-way failure compensates prerequisite issue',
+        decomposeTarget: { number: 1605 },
+        issues: [makeItem('前提となる Worker 初期化フックを切り出す')],
+      },
+      {
+        triggerEvent: 'issue_comment',
+        triggerIssueNum: '1605',
+        repoRoot: repo,
+        fetchOpenIssues: () => [],
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchProject: mockProjectWithDone,
+        fetchProjectItemStatus: () => 'In review',
+        fetchIssue: () => ({
+          number: 1605,
+          node_id: 'I_1605',
+          title: 'Target task',
+          body: 'app/src/engine/worker.ts',
+          state: 'open',
+          type: { name: 'Task' },
+          user: { type: 'User', login: 'pycabbage' },
+        }),
+        fetchIssueComments: () => [decompReqCmt],
+        fetchIssueBlockers: () => [],
+        fetchIssueBlocking: () => [],
+        createIssue: (_r, payload) => ({ number: 1940, id: 91940, node_id: 'I_1940', ...payload }),
+        attachBlocker: () => {
+          throw new Error('HTTP 500 decompose blocker link failed');
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+        postIssueComment: (_r, n, body) => decompFailComments.push({ n, body }),
+        closeIssue: (_r, n, payload) => decompFailClosed.push({ n, payload }),
+      },
+    );
+  } catch (err) {
+    decompFailErr = err;
+  }
+  assert.ok(decompFailErr instanceof Error);
+  assert.match(decompFailErr.message, /HTTP 500 decompose blocker link failed/);
+  assert.match(decompFailErr.message, /compensated=\[#1940\], uncompensated=\[\]/);
+  assert.deepEqual(
+    decompFailClosed.map((c) => [c.n, c.payload.state, c.payload.state_reason]),
+    [[1940, 'closed', 'not_planned']],
+  );
+  assert.ok(decompFailComments.some((c) => c.n === 1940 && c.body.startsWith(`${PM_CREATE_ABORTED_MARKER}\n`)));
+
+  // 7. isAbortedCreateIssue + retryable dedup exemption (trusted only) + anti-spoofing + prompt tagging
+  const abortedTitle = '音声リングバッファの診断カウンタを追加する';
+  const abortedTrusted = {
+    number: 1910,
+    title: abortedTitle,
+    body: blkClosed[0].payload.body,
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  const abortedUntrusted = { ...abortedTrusted, number: 1914, trustedAuthor: false };
+  const humanNotPlanned = { number: 1915, title: abortedTitle, body: baseBody, stateReason: 'NOT_PLANNED', trustedAuthor: true };
+  assert.equal(isAbortedCreateIssue(abortedTrusted), true);
+  assert.equal(isAbortedCreateIssue(abortedUntrusted), false);
+  assert.equal(isAbortedCreateIssue({ ...abortedTrusted, trustedAuthor: undefined }), false);
+  assert.equal(isAbortedCreateIssue({ ...abortedTrusted, stateReason: 'COMPLETED' }), false);
+  assert.equal(
+    isAbortedCreateIssue({ ...humanNotPlanned, body: `Check \`${PM_CREATE_ABORTED_MARKER}\` in prose` }),
+    false,
+  );
+  assert.equal(isAbortedCreateIssue(humanNotPlanned), false);
+
+  const retryPlanInput = {
+    action: 'apply',
+    reason: 'Retry task whose previous creation was aborted mid-setup',
+    issues: [{ title: abortedTitle, size: 'M', blocked_by: [], body: '## 対象\n- app/src/engine/worker.ts\n```accept\nnode --test app/test/unit/audio-ring.test.ts\n```' }],
+  };
+  const retryValidated = validatePmPlan(retryPlanInput, { openIssues: [], closedIssues: [abortedTrusted], repoRoot: repo });
+  assert.equal(retryValidated.ok, true, 'validatePmPlan must exempt trusted NOT_PLANNED PM_CREATE_ABORTED_MARKER issue');
+  assert.equal(retryValidated.issues.length, 1);
+
+  const spoofRejected = validatePmPlan(retryPlanInput, { openIssues: [], closedIssues: [abortedUntrusted], repoRoot: repo });
+  assert.equal(spoofRejected.ok, false, 'validatePmPlan must NOT exempt untrusted spoofed PM_CREATE_ABORTED_MARKER');
+
+  const humanRejected = validatePmPlan(retryPlanInput, { openIssues: [], closedIssues: [humanNotPlanned], repoRoot: repo });
+  assert.equal(humanRejected.ok, false, 'validatePmPlan must preserve L-117 dedup for normal human NOT_PLANNED issues');
+
+  const llmInjectedMarker = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'LLM must never inject PM_CREATE_ABORTED_MARKER',
+      issues: [{ title: abortedTitle, size: 'M', blocked_by: [], body: `${retryPlanInput.issues[0].body}\n${PM_CREATE_ABORTED_MARKER}` }],
+    },
+    { openIssues: [], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(llmInjectedMarker.ok, false);
+  assert.match(llmInjectedMarker.error, /reserved harness marker/);
+
+  // applyPlan normal success path retries cleanly across trusted aborted closed issue (0 closes, 0 abort comments)
+  const okClosed = [];
+  const okComments = [];
+  const okRes = applyPlan('signature-studio/signature-studio', retryValidated, {
+    repoRoot: repo,
+    fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [abortedTrusted],
+    fetchOpenPrs: () => [],
+    fetchProject: mockProjectWithDone,
+    createIssue: (_r, payload) => ({ number: 1950, id: 91950, node_id: 'I_1950', ...payload }),
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: () => {},
+    postIssueComment: (_r, n, body) => okComments.push({ n, body }),
+    closeIssue: (_r, n, payload) => okClosed.push({ n, payload }),
+  });
+  assert.deepEqual(okRes.applied, [{ number: 1950, title: abortedTitle, size: 'M', status: 'Ready' }]);
+  assert.deepEqual(okClosed, []);
+  assert.deepEqual(okComments, []);
+
+  // applyPlan live dedup still blocks untrusted spoofed PM_CREATE_ABORTED_MARKER
+  const spoofApplyRes = applyPlan('signature-studio/signature-studio', retryValidated, {
+    repoRoot: repo,
+    fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [abortedUntrusted],
+    fetchOpenPrs: () => [],
+    fetchProject: mockProjectWithDone,
+    createIssue: () => {
+      throw new Error('must not bypass live dedup on untrusted spoofed PM_CREATE_ABORTED_MARKER');
+    },
+  });
+  assert.equal(spoofApplyRes.applied.length, 0);
+  assert.match(spoofApplyRes.skipped?.[0]?.reason ?? '', /live duplicate/);
+
+  // buildPmPrompt tags trusted aborted-create as [ABORTED_CREATE_RETRYABLE] and untrusted spoofed as [NOT_PLANNED]
+  const retryPrompt = buildPmPrompt({
+    snapshot: { openIssues: [], closedIssues: [abortedTrusted, abortedUntrusted], openPrs: [] },
+  });
+  assert.match(retryPrompt, /#1910 \[ABORTED_CREATE_RETRYABLE\]/);
+  assert.equal(retryPrompt.includes('#1910 [NOT_PLANNED]'), false);
+  assert.match(retryPrompt, /#1914 \[NOT_PLANNED\]/);
 });
 
 test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, anti-loop, repo path-existence check, cycle prevention, and live applyPlan linking', () => {
