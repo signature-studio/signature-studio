@@ -1,0 +1,4 @@
+# Frequency Splitter (Effects). hook: the three Delphi hook points of the main DLL (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370). The helper engine_x64.dll (補助) has no hook point (none).
+key	guest	role	sha256	size	hook	args	omit
+effects.frequency-splitter.frequency_splitter_x64.dll	Plugins\Fruity\Effects\Frequency Splitter\Frequency Splitter_x64.dll	本体	070ff38c25e7887620395196368ebcdbd8e06907b759da1ae1afbee42d0843a4	4386816	rva:0x191e0,0x33820,0x33840	--pdata	-
+effects.frequency-splitter.engine_x64.dll	Plugins\Fruity\Effects\Frequency Splitter\engine_x64.dll	補助	193848aab512232c5804d7edc662d9bd6fda8f97121409f56a13676e8f6c6da1	3352064	none	--pdata	-
