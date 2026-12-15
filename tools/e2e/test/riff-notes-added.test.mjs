@@ -7,15 +7,21 @@ import { fileURLToPath } from 'node:url';
 import r22, {
   captionBlockerRows,
   clearStuckPopups,
+  clickSettled,
   clipRectCss,
   coveringRows,
+  decidePressAction,
+  evaluateClickRecords,
   frontPianoRoll,
   neutralPark,
   pressPoint,
+  pressRiffButton,
   riffDrawn,
+  runAcceptAfterCancel,
   safeCaptionPoint,
   sendKeySettled,
   settledRun,
+  waitRiffWindow,
 } from '../scenarios/regression/r22-riff-notes-added.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -95,11 +101,11 @@ test('riff-notes-added: pressPoint places Accept and Cancel inside the settled r
 
 test('riff-notes-added: clipRectCss scales guest coordinates to CSS pixels across DPR 1 and DPR 2', () => {
   const g1 = { x: 0, y: 0, w: 3840, h: 2160, gw: 3840, gh: 2160, dpr: 1 };
-  assert.deepEqual(clipRectCss(g1, { x: 1753, y: 827, w: 334, h: 506 }), { x: 1753, y: 827, width: 334, height: 506, scale: 1 });
+  assert.deepEqual(clipRectCss(g1, { x: 1753, y: 827, w: 334, h: 506 }), { x: 1753, y: 827, width: 334, height: 506 });
   const g2 = { x: 0, y: 0, w: 1920, h: 1080, gw: 3840, gh: 2160, dpr: 2 };
-  assert.deepEqual(clipRectCss(g2, { x: 1586, y: 574, w: 668, h: 1012 }), { x: 793, y: 287, width: 334, height: 506, scale: 1 });
+  assert.deepEqual(clipRectCss(g2, { x: 1586, y: 574, w: 668, h: 1012 }), { x: 793, y: 287, width: 334, height: 506 });
   // clamps cleanly at viewport right/bottom edge
-  assert.deepEqual(clipRectCss(g2, { x: 3700, y: 2100, w: 300, h: 200 }), { x: 1850, y: 1050, width: 70, height: 30, scale: 1 });
+  assert.deepEqual(clipRectCss(g2, { x: 3700, y: 2100, w: 300, h: 200 }), { x: 1850, y: 1050, width: 70, height: 30 });
 });
 
 test('riff-notes-added: coveringRows detects top-level occluders and newly opened sibling plugin editors without flagging pre-existing siblings', () => {
@@ -139,26 +145,30 @@ test('riff-notes-added: safeCaptionPoint picks an uncovered point on the caption
   assert.equal(safeCaptionPoint(pr, fullCover, cap, 2), null);
 });
 
-test('riff-notes-added: riffDrawn waits for rect stability + idle advance + consecutive non-black clipped hashes, and rejects changing pictures', async () => {
+test('riff-notes-added: riffDrawn waits for rect stability + idle advance + consecutive non-black page.screenshot clips (never secondary-CDP clip), and rejects changing pictures', async () => {
   const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
   const riff0 = row(70, 'TPRScoreCreatorForm', 1586, 574, 668, 1012, { text: 'Piano roll - riff machine' });
-  const litPng = solidPng(8, 8, 90, 100, 110).toString('base64');
-  const darkPng = solidPng(8, 8, 0, 0, 0).toString('base64');
+  const litPng = solidPng(8, 8, 90, 100, 110);
+  const darkPng = solidPng(8, 8, 0, 0, 0);
 
-  // 1. Waits until idleN advances past idleMark and consecutive clipped hashes converge (1 dark + 3 identical lit = 4 captures, 0 full 4K dumps)
+  // 1. Waits until idleN advances past idleMark and consecutive clipped page.screenshot hashes converge (never touches guest.send Page.captureScreenshot, which clobbers DPR on 4k-dpr2)
   let poll = 0, clipCalls = 0, fullDumps = 0;
+  const shotOpts = [];
   const guest1 = {
     async state() { return { state: 'engine-idle' }; },
-    async send(method) {
-      if (method === 'Page.captureScreenshot') {
+    page: {
+      async screenshot(opts) {
         clipCalls++;
-        return { data: clipCalls === 1 ? darkPng : litPng };
-      }
-      throw new Error(`unexpected send ${method}`);
+        shotOpts.push(opts);
+        return clipCalls === 1 ? darkPng : litPng;
+      },
+    },
+    async send(method) {
+      throw new Error(`must never call secondary-session CDP ${method} during riffDrawn`);
     },
     async ev(expr) {
       if (expr.includes('deskDumpBase64(false)')) { poll++; return [tableLine(main), tableLine(riff0)].join('\n'); }
-      if (expr.includes('deskDumpBase64(true)')) { fullDumps++; throw new Error('should not call 4K dump when clip works'); }
+      if (expr.includes('deskDumpBase64(true)')) { fullDumps++; throw new Error('should not call 4K dump when page.screenshot clip works'); }
       if (expr.includes('__app?.idles')) return poll >= 3 ? 12 : 10;
       if (expr.includes('getBoundingClientRect')) return { x: 0, y: 0, w: 1920, h: 1080, gw: 3840, gh: 2160, dpr: 2 };
       return null;
@@ -169,17 +179,21 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + cons
   assert.match(d1.why, /^settled \(clip, 4 captures\)$/);
   assert.equal(clipCalls, 4);
   assert.equal(fullDumps, 0);
+  assert.deepEqual(shotOpts[0], { type: 'png', clip: { x: 793, y: 287, width: 334, height: 506 }, scale: 'css' });
   assert.deepEqual(d1.rect, { x: 1586, y: 574, w: 668, h: 1012 });
 
   // 2. Fixed rectangle + idle advanced + non-black picture that keeps changing every capture -> drawn=false
   let frameIdx = 0;
   const guestChanging = {
     async state() { return { state: 'engine-idle' }; },
-    async send() {
-      frameIdx++;
-      const c = 40 + (frameIdx * 17) % 180;
-      return { data: solidPng(8, 8, c, 100, 120).toString('base64') };
+    page: {
+      async screenshot() {
+        frameIdx++;
+        const c = 40 + (frameIdx * 17) % 180;
+        return solidPng(8, 8, c, 100, 120);
+      },
     },
+    async send(method) { throw new Error(`must never call secondary-session CDP ${method}`); },
     async ev(expr) {
       if (expr.includes('deskDumpBase64(false)')) return [tableLine(main), tableLine(riff0)].join('\n');
       if (expr.includes('__app?.idles')) return 20;
@@ -197,7 +211,7 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + cons
   let tableReads = 0;
   const guest2 = {
     async state() { return { state: 'engine-idle' }; },
-    async send() { return { data: litPng }; },
+    page: { async screenshot() { return litPng; } },
     async ev(expr) {
       if (expr.includes('deskDumpBase64(false)')) {
         tableReads++;
@@ -215,7 +229,7 @@ test('riff-notes-added: riffDrawn waits for rect stability + idle advance + cons
   // 4. Rejects mostly black window on timeout and reports openLid so caller can close it
   const guest3 = {
     async state() { return { state: 'engine-idle' }; },
-    async send() { return { data: darkPng }; },
+    page: { async screenshot() { return darkPng; } },
     async ev(expr) {
       if (expr.includes('deskDumpBase64(false)')) return [tableLine(main), tableLine(riff0)].join('\n');
       if (expr.includes('__app?.idles')) return 20;
@@ -393,7 +407,420 @@ test('riff-notes-added: sendKeySettled gates rawKeyDown and keyUp sequentially a
   assert.deepEqual(trace, ['rawKeyDown:ArrowDown:seq11', 'wait:11', 'keyUp:ArrowDown:seq12', 'wait:12']);
 });
 
-test('riff-notes-added: scenario preserves unchanged pass criteria (RIFF_MIN_CHANGED=5000, expectFail=null, no expectStop)', () => {
+test('riff-notes-added: evaluateClickRecords classifies valid, reordered, pending, dropped, incomplete, and move-stalled clicks', () => {
+  const down = (tInject, tIdle = tInject + 10, dropped = null) => ({ desc: 'button L down at screen (2224, 604)', tInject, tIdle, dropped });
+  const up = (tInject, tIdle = tInject + 10, dropped = null) => ({ desc: 'button L up at screen (2224, 604)', tInject, tIdle, dropped });
+
+  const ok = evaluateClickRecords([down(1000, 1012), up(1062, 1075)]);
+  assert.deepEqual(ok, { text: 'd:0ms,u:62ms', ordered: true, valid: true, stalled: false, pendingCount: 0, droppedCount: 0, reason: 'ok' });
+
+  // Worker input-ring FIFO inversion: BUP injected inline before BDOWN flushes from driver.queue
+  const reordered = evaluateClickRecords([down(1080, 1090), up(1020, 1030)]);
+  assert.equal(reordered.valid, false);
+  assert.equal(reordered.stalled, true);
+  assert.equal(reordered.ordered, false);
+  assert.equal(reordered.reason, 'reordered');
+
+  // Trapped in driver.queue (tInject=null) and unfinished in engine (tIdle=null)
+  const trapped = evaluateClickRecords([down(null, null), up(1050, 1060)]);
+  assert.equal(trapped.stalled, true);
+  assert.equal(trapped.pendingCount, 1);
+  assert.equal(trapped.reason, 'pending');
+  assert.equal(trapped.text, 'd:pend,u:0ms');
+
+  const busy = evaluateClickRecords([down(1000, 1010), up(1060, null)]);
+  assert.equal(busy.stalled, true);
+  assert.equal(busy.pendingCount, 1);
+  assert.equal(busy.reason, 'pending');
+  assert.equal(busy.text, 'd:0ms,u:60ms(busy)');
+
+  // Dropped, incomplete, no-records (fails closed: not a ring stall), error, and move stalls
+  assert.equal(evaluateClickRecords([down(1000, 1010, 'queue full'), up(1060, 1070)]).reason, 'dropped');
+  assert.equal(evaluateClickRecords([up(1060, 1070)]).reason, 'incomplete');
+  const noRec = evaluateClickRecords([]);
+  assert.equal(noRec.reason, 'no-records');
+  assert.equal(noRec.valid, false);
+  assert.equal(noRec.stalled, false);
+  assert.equal(evaluateClickRecords(null).reason, 'error');
+  assert.equal(evaluateClickRecords([down(1000, 1010), up(1060, 1070)], { moveOk: false, movePending: 1 }).reason, 'move-pending');
+  assert.equal(evaluateClickRecords([down(1000, 1010), up(1060, 1070)], { moveOk: false, moveDropped: 1 }).reason, 'move-dropped');
+});
+
+test('riff-notes-added: decidePressAction fails closed on valid stationary clicks and retries only on delivery stalls or rect shifts', () => {
+  assert.equal(decidePressAction({ gone: true, click: { stalled: false }, attempt: 0 }), 'done');
+  // Valid ordered click on an unmoved window that did not close -> must NEVER retry (zero masking)
+  assert.equal(decidePressAction({ gone: false, click: { stalled: false }, rectChanged: false, attempt: 0, maxAttempts: 2 }), 'fail');
+  // Stalled delivery -> retries up to maxAttempts, then fails
+  assert.equal(decidePressAction({ gone: false, click: { stalled: true }, rectChanged: false, attempt: 0, maxAttempts: 2 }), 'retry');
+  assert.equal(decidePressAction({ gone: false, click: { stalled: true }, rectChanged: false, attempt: 1, maxAttempts: 2 }), 'fail');
+  // Mid-click window movement -> retries once on updated coordinates
+  assert.equal(decidePressAction({ gone: false, click: { stalled: false }, rectChanged: true, attempt: 0, maxAttempts: 2 }), 'retry');
+  assert.equal(decidePressAction({ gone: false, click: { stalled: false }, rectChanged: true, attempt: 1, maxAttempts: 2 }), 'fail');
+});
+
+test('riff-notes-added: clickSettled gates move, mousePressed, and mouseReleased sequentially and falls back when ungated', async () => {
+  const trace = [];
+  let seq = 20;
+  const records = [];
+  const guest = {
+    async pointAt(gx, gy) { return { x: gx / 2, y: gy / 2 }; },
+    async send(method, params) {
+      assert.equal(method, 'Input.dispatchMouseEvent');
+      seq++;
+      trace.push(`${params.type}:seq${seq}`);
+      if (params.type === 'mousePressed') records.push({ seq, desc: 'button L down at screen (2224, 604)', tInject: 1000, tIdle: 1012, dropped: null });
+      if (params.type === 'mouseReleased') records.push({ seq, desc: 'button L up at screen (2224, 604)', tInject: 1065, tIdle: 1080, dropped: null });
+    },
+    async ev(expr) {
+      if (expr.includes('new Promise')) {
+        trace.push(`wait:seq${seq}`);
+        return { ok: true, count: 1, pending: 0, dropped: 0 };
+      }
+      if (expr.includes('.map((r) =>')) return records;
+      if (expr.includes('latency?.records')) return seq;
+      return null;
+    },
+    async click() { throw new Error('must use settle-gated dispatch when latency hook exists'); },
+  };
+  const res = await clickSettled(guest, 2224, 604, { settleMs: 200, postMoveMs: 0, holdMs: 0, postUpMs: 0 });
+  assert.equal(res.gated, true);
+  assert.equal(res.valid, true);
+  assert.equal(res.stalled, false);
+  assert.equal(res.reason, 'ok');
+  assert.match(res.diag, /inj d:0ms,u:65ms, ok/);
+  assert.deepEqual(trace, [
+    'mouseMoved:seq21', 'wait:seq21',
+    'mousePressed:seq22', 'wait:seq22',
+    'mouseReleased:seq23', 'wait:seq23',
+  ]);
+
+  // Skips mouseReleased when mousePressed emits 0 records (did not reach #desktop -> no-records, fails closed)
+  const traceNoRec = [];
+  const noRecGuest = {
+    async pointAt(gx, gy) { return { x: gx, y: gy }; },
+    async send(method, params) { traceNoRec.push(params.type); },
+    async ev(expr) {
+      if (expr.includes('new Promise')) return { ok: false, count: 0, pending: 0, dropped: 0 };
+      if (expr.includes('.map((r) =>')) return [];
+      if (expr.includes('latency?.records')) return 5;
+      return null;
+    },
+    async click() { throw new Error('must not call ungated click'); },
+  };
+  const noRecRes = await clickSettled(noRecGuest, 100, 200, { settleMs: 10, postMoveMs: 0, holdMs: 0, postUpMs: 0 });
+  assert.equal(noRecRes.reason, 'no-records');
+  assert.equal(noRecRes.stalled, false);
+  assert.match(noRecRes.diag, /u:skip.*css=\(100,200\)/);
+  assert.deepEqual(traceNoRec, ['mouseMoved', 'mousePressed']);
+
+  // Fallback when latency hook is absent
+  const clicks = [];
+  const ungatedGuest = {
+    async pointAt(gx, gy) { return { x: gx, y: gy }; },
+    async send() { throw new Error('should not dispatch raw CDP without latency hook'); },
+    async ev() { return null; },
+    async click(x, y) { clicks.push({ x, y }); },
+  };
+  const fallback = await clickSettled(ungatedGuest, 100, 200, { postMoveMs: 0, holdMs: 0, postUpMs: 0 });
+  assert.equal(fallback.gated, false);
+  assert.equal(fallback.reason, 'ungated');
+  assert.deepEqual(clicks, [{ x: 100, y: 200 }]);
+});
+
+test('riff-notes-added: pressRiffButton retries stalled Cancel clicks, never retries valid stationary failures, and adapts to rect shifts', async () => {
+  const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
+  const riff0 = row(70, 'TPRScoreCreatorForm', 1586, 574, 668, 1012, { text: 'Piano roll - riff machine' });
+
+  const makeMockGuest = ({ onAttempt, rectFor }) => {
+    let seq = 0;
+    let attemptIdx = -1;
+    let open = true;
+    let curRecords = [];
+    const dispatches = [];
+    return {
+      dispatches,
+      async pointAt(gx, gy) { return { x: gx / 2, y: gy / 2 }; },
+      async send(method, params) {
+        if (method !== 'Input.dispatchMouseEvent') throw new Error(`unexpected ${method}`);
+        seq++;
+        if (params.type === 'mousePressed') {
+          attemptIdx++;
+          dispatches.push({ x: params.x, y: params.y });
+          const cfg = onAttempt(attemptIdx);
+          curRecords = cfg.records;
+          if (cfg.closes) open = false;
+        }
+      },
+      async ev(expr) {
+        if (expr.includes('deskDumpBase64(false)')) {
+          if (!open) return tableLine(main);
+          const r = rectFor ? rectFor(attemptIdx) : riff0;
+          return `${tableLine(main)}\n${tableLine(r)}`;
+        }
+        if (expr.includes('new Promise')) return { ok: true, count: 2, pending: 0, dropped: 0 };
+        if (expr.includes('.map((r) =>')) return curRecords;
+        if (expr.includes('latency?.records')) return seq;
+        return null;
+      },
+    };
+  };
+
+  // 1. Live 152023371184 replay: attempt 1 stalls (BDOWN pending in driver.queue, stays open), drains pending before attempt 2 settles and closes
+  const gRetry = makeMockGuest({
+    onAttempt: (i) => (i === 0
+      ? { closes: false, records: [{ desc: 'button L down at screen (2224, 604)', tInject: null, tIdle: null, dropped: null }, { desc: 'button L up at screen (2224, 604)', tInject: 1050, tIdle: 1060, dropped: null }] }
+      : { closes: true, records: [{ desc: 'button L down at screen (2224, 604)', tInject: 2000, tIdle: 2010, dropped: null }, { desc: 'button L up at screen (2224, 604)', tInject: 2060, tIdle: 2070, dropped: null }] }),
+  });
+  const resRetry = await pressRiffButton(gRetry, riff0, false, {
+    maxAttempts: 2, retryWaitMs: 0, finalWaitMs: 0, betweenMs: 0, clickOpts: { postMoveMs: 0, holdMs: 0, postUpMs: 0 },
+  });
+  assert.equal(resRetry.pressed, true);
+  assert.equal(resRetry.gone, true);
+  assert.equal(resRetry.attempts.length, 2);
+  assert.match(resRetry.attempts[0], /pending/);
+  assert.match(resRetry.attempts[1], /ok\)$/);
+
+  // 1b. Pending drain closes Riff window before retry -> skips 2nd click so no stray click lands on Piano roll grid underneath
+  let drainCalls = 0;
+  let drainOpen = true;
+  let drainSeq = 0;
+  const drainPresses = [];
+  const gDrainCloses = {
+    async pointAt(gx, gy) { return { x: gx / 2, y: gy / 2 }; },
+    async send(method, params) {
+      drainSeq++;
+      if (params.type === 'mousePressed') drainPresses.push(params);
+    },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return drainOpen ? `${tableLine(main)}\n${tableLine(riff0)}` : tableLine(main);
+      if (expr.includes('new Promise')) {
+        // The 4th waitRecordsState call is the pre-retry pending drain (after move, down, up)
+        drainCalls++;
+        if (drainCalls === 4) drainOpen = false;
+        return { ok: true, count: 1, pending: 0, dropped: 0 };
+      }
+      if (expr.includes('.map((r) =>')) {
+        return [{ desc: 'button L down at screen (2224, 604)', tInject: null, tIdle: null, dropped: null }, { desc: 'button L up at screen (2224, 604)', tInject: 1050, tIdle: 1060, dropped: null }];
+      }
+      if (expr.includes('latency?.records')) return drainSeq;
+      return null;
+    },
+  };
+  const resDrainCloses = await pressRiffButton(gDrainCloses, riff0, false, {
+    maxAttempts: 2, retryWaitMs: 0, finalWaitMs: 0, betweenMs: 0, clickOpts: { postMoveMs: 0, holdMs: 0, postUpMs: 0 },
+  });
+  assert.equal(resDrainCloses.pressed, true);
+  assert.equal(resDrainCloses.gone, true);
+  assert.equal(drainPresses.length, 1, 'must not dispatch a second click after pending drain closed the window');
+  assert.equal(drainCalls, 4, 'must drain pending records before re-reading the window table');
+
+  // 2. Zero-masking guard: attempt 1 delivers a clean ordered click on a stationary window that stays open -> fails closed after 1 attempt
+  const gNoMask = makeMockGuest({
+    onAttempt: () => ({
+      closes: false,
+      records: [{ desc: 'button L down at screen (2224, 604)', tInject: 1000, tIdle: 1010, dropped: null }, { desc: 'button L up at screen (2224, 604)', tInject: 1060, tIdle: 1070, dropped: null }],
+    }),
+  });
+  const resNoMask = await pressRiffButton(gNoMask, riff0, false, {
+    maxAttempts: 2, retryWaitMs: 0, finalWaitMs: 0, betweenMs: 0, clickOpts: { postMoveMs: 0, holdMs: 0, postUpMs: 0 },
+  });
+  assert.equal(resNoMask.pressed, true);
+  assert.equal(resNoMask.gone, false);
+  assert.equal(resNoMask.attempts.length, 1);
+  assert.equal(gNoMask.dispatches.length, 1);
+
+  // 3. Mid-click window shift -> retries once at updated live coordinates and closes
+  const shiftedRiff = row(70, 'TPRScoreCreatorForm', 1686, 674, 668, 1012, { text: 'Piano roll - riff machine' });
+  const gMoved = makeMockGuest({
+    rectFor: (attemptIdx) => (attemptIdx < 0 ? riff0 : shiftedRiff),
+    onAttempt: (i) => ({
+      closes: i === 1,
+      records: [{ desc: 'button L down at screen (2224, 604)', tInject: 1000 + i * 500, tIdle: 1010 + i * 500, dropped: null }, { desc: 'button L up at screen (2224, 604)', tInject: 1060 + i * 500, tIdle: 1070 + i * 500, dropped: null }],
+    }),
+  });
+  const resMoved = await pressRiffButton(gMoved, riff0, false, {
+    maxAttempts: 2, retryWaitMs: 0, finalWaitMs: 0, betweenMs: 0, clickOpts: { postMoveMs: 0, holdMs: 0, postUpMs: 0 },
+  });
+  assert.equal(resMoved.pressed, true);
+  assert.equal(resMoved.gone, true);
+  assert.equal(resMoved.attempts.length, 2);
+  assert.match(resMoved.attempts[0], /rect-moved/);
+  assert.ok(gMoved.dispatches[1].x > gMoved.dispatches[0].x && gMoved.dispatches[1].y > gMoved.dispatches[0].y);
+
+  // 4. Window already gone before attempt 0 -> zero clicks, pressed=false (fails closed in ok)
+  const gGone = {
+    async ev() { return tableLine(main); },
+    async send() { throw new Error('must not click when window is already gone'); },
+  };
+  const resGone = await pressRiffButton(gGone, riff0, false, {
+    maxAttempts: 2, retryWaitMs: 0, finalWaitMs: 0, betweenMs: 0, clickOpts: { postMoveMs: 0, holdMs: 0, postUpMs: 0 },
+  });
+  assert.deepEqual(resGone, { pressed: false, gone: true, attempts: [] });
+});
+
+test('riff-notes-added: runAcceptAfterCancel runs Accept on clean close or draw-failure with closed modal, and cleans up + skips only when modal stays open', async () => {
+  const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
+  const riff0 = row(70, 'TPRScoreCreatorForm', 1586, 574, 668, 1012, { text: 'Piano roll - riff machine' });
+
+  // 1. Clean Cancel close -> runs Accept reusing unobstructed after snapshot
+  const reusedArgs = [];
+  const dummyAfter = { pic: 'clean-after', still: true };
+  const cleanRes = await runAcceptAfterCancel(
+    {},
+    { opened: true, pressed: true, gone: true, openLid: null, front: { visible: true, afterCovering: [] }, after: dummyAfter },
+    async (reuse) => { reusedArgs.push(reuse); return { opened: true, pressed: true, gone: true, changed: 9000 }; },
+  );
+  assert.equal(cleanRes.changed, 9000);
+  assert.deepEqual(reusedArgs, [dummyAfter]);
+
+  // 2. Cancel failed in !drawn.drawn with window already closed / cleaned (openLid=null, gone=false) -> STILL runs Accept with reuseBefore=null and zero Escape calls
+  const drawFailArgs = [];
+  const drawFailGuest = {
+    async focusDesktop() { throw new Error('must not send cleanup Escape when openLid is null'); },
+    async send() { throw new Error('must not send cleanup Escape when openLid is null'); },
+  };
+  const drawFailRes = await runAcceptAfterCancel(
+    drawFailGuest,
+    { opened: true, pressed: false, gone: false, openLid: null, front: null, after: null },
+    async (reuse) => { drawFailArgs.push(reuse); return { opened: true, pressed: true, gone: true, changed: 8000 }; },
+  );
+  assert.equal(drawFailRes.changed, 8000);
+  assert.deepEqual(drawFailArgs, [null]);
+
+  // 3. Cancel left modal visibly open (openLid=70) -> focusDesktop + settle-gated Escape cleanup, skips Accept
+  let modalOpen = true;
+  let seq = 1;
+  const events3 = [];
+  let acceptCalled3 = false;
+  const gStale = {
+    async focusDesktop() { events3.push('focus'); },
+    async send(method, params) {
+      events3.push(`${params.type}:${params.code}`);
+      seq++;
+      if (params.type === 'keyUp' && params.code === 'Escape') modalOpen = false;
+    },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return modalOpen ? `${tableLine(main)}\n${tableLine(riff0)}` : tableLine(main);
+      if (expr.includes('latency?.records')) return expr.includes('new Promise') ? true : seq;
+      return null;
+    },
+  };
+  const staleRes = await runAcceptAfterCancel(
+    gStale,
+    { opened: true, pressed: true, gone: false, openLid: 70, front: { visible: true, afterCovering: ['TPRScoreCreatorForm'] } },
+    async () => { acceptCalled3 = true; return { opened: true }; },
+    { cleanupMs: 0 },
+  );
+  assert.equal(acceptCalled3, false);
+  assert.equal(staleRes.opened, false);
+  assert.equal(staleRes.gone, false);
+  assert.equal(staleRes.label, 'skipped');
+  assert.deepEqual(events3, ['focus', 'rawKeyDown:Escape', 'keyUp:Escape']);
+  assert.match(staleRes.diag, /skipped: Cancel left Riff machine open \(lid=70, cleanupEsc=true\)/);
+
+  // 4. Cancel left modal open and cleanup Escape also fails to close it -> still skips Accept with cleanupEsc=false
+  let acceptCalled4 = false;
+  const gStuck = {
+    async focusDesktop() {},
+    async key() {},
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return `${tableLine(main)}\n${tableLine(riff0)}`;
+      return null;
+    },
+  };
+  const stuckRes = await runAcceptAfterCancel(
+    gStuck,
+    { opened: true, pressed: true, gone: false, openLid: 70, front: null },
+    async () => { acceptCalled4 = true; return { opened: true }; },
+    { cleanupMs: 0 },
+  );
+  assert.equal(acceptCalled4, false);
+  assert.equal(stuckRes.label, 'skipped');
+  assert.match(stuckRes.diag, /skipped: Cancel left Riff machine open \(lid=70, cleanupEsc=false\)/);
+
+  // 5. Cancel timed out (opened=false, openLid=null) and TPRScoreCreatorForm leaked late -> cleans up with Escape and runs Accept cleanly
+  let leakedOpen = true;
+  let seq5 = 1;
+  const events5 = [];
+  const acceptReused5 = [];
+  const gLeaked = {
+    async focusDesktop() { events5.push('focus'); },
+    async send(method, params) {
+      events5.push(`${params.type}:${params.code}`);
+      seq5++;
+      if (params.type === 'keyUp' && params.code === 'Escape') leakedOpen = false;
+    },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return leakedOpen ? `${tableLine(main)}\n${tableLine(riff0)}` : tableLine(main);
+      if (expr.includes('latency?.records')) return expr.includes('new Promise') ? true : seq5;
+      return null;
+    },
+  };
+  const leakedRes = await runAcceptAfterCancel(
+    gLeaked,
+    { opened: false, pressed: false, gone: false, openLid: null, front: null },
+    async (reuse) => { acceptReused5.push(reuse); return { opened: true, pressed: true, gone: true, changed: 12000 }; },
+    { cleanupMs: 0 },
+  );
+  assert.equal(leakedRes.changed, 12000);
+  assert.deepEqual(acceptReused5, [null]);
+  assert.deepEqual(events5, ['focus', 'rawKeyDown:Escape', 'keyUp:Escape']);
+});
+
+test('riff-notes-added: waitRiffWindow does not bail early as stuckPopup while Enter is still executing (engine-running or pending input) and still detects genuinely stuck idle popups', async () => {
+  const main = row(1, 'TFruityLoopsMainForm', 0, 0, 3840, 2160);
+  const popup = row(177, 'TQuickPopupMenuWindow', 452, 72, 847, 941);
+  const riff0 = row(228, 'TPRScoreCreatorForm', 1586, 574, 668, 1012, { text: 'Piano roll - riff machine' });
+
+  // 1. Live 152166668685 replay: popup stays visible while engine is engine-running loading Riff machine, then becomes idle right before Riff registers -> idleSince resets while busy so it keeps waiting and catches late TPRScoreCreatorForm
+  let poll1 = 0;
+  const gBusyState = {
+    async state() { return { state: poll1 < 3 ? 'engine-running' : 'engine-idle' }; },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) {
+        poll1++;
+        return poll1 < 4 ? `${tableLine(main)}\n${tableLine(popup)}` : `${tableLine(main)}\n${tableLine(riff0)}`;
+      }
+      if (expr.includes('new Promise')) return { ok: true, count: 1, pending: 0, dropped: 0 };
+      return null;
+    },
+  };
+  const res1 = await waitRiffWindow(gBusyState, [1], 177, 2000, 15, { enterMark: 10, pollMs: 2 });
+  assert.equal(res1.stuckPopup, false);
+  assert.equal(res1.row?.lid, 228);
+
+  // 2. Engine reports idle transiently but Enter input record is still pending -> keeps waiting and catches late TPRScoreCreatorForm
+  let poll2 = 0;
+  const gBusyInput = {
+    async state() { return { state: 'engine-idle' }; },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) {
+        poll2++;
+        return poll2 < 3 ? `${tableLine(main)}\n${tableLine(popup)}` : `${tableLine(main)}\n${tableLine(riff0)}`;
+      }
+      if (expr.includes('new Promise')) return { ok: false, count: 1, pending: 1, dropped: 0 };
+      return null;
+    },
+  };
+  const res2 = await waitRiffWindow(gBusyInput, [1], 177, 2000, 15, { enterMark: 10, pollMs: 2 });
+  assert.equal(res2.stuckPopup, false);
+  assert.equal(res2.row?.lid, 228);
+
+  // 3. Genuinely stuck popup (engine-idle + 0 pending Enter records for >= stuckMs) -> bails early with stuckPopup=true
+  const gStuck = {
+    async state() { return { state: 'engine-idle' }; },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64(false)')) return `${tableLine(main)}\n${tableLine(popup)}`;
+      if (expr.includes('new Promise')) return { ok: true, count: 2, pending: 0, dropped: 0 };
+      return null;
+    },
+  };
+  const res3 = await waitRiffWindow(gStuck, [1], 177, 2000, 10, { enterMark: 10, pollMs: 2 });
+  assert.equal(res3.row, null);
+  assert.equal(res3.stuckPopup, true);
+});
+
+test('riff-notes-added: scenario preserves unchanged pass criteria (RIFF_MIN_CHANGED=5000, expectFail=null, no expectStop) and routes post-Cancel through runAcceptAfterCancel', () => {
   assert.equal(r22.name, 'riff-notes-added');
   assert.equal(r22.expectFail, null);
   assert.equal(r22.expectStop, undefined);
@@ -402,4 +829,5 @@ test('riff-notes-added: scenario preserves unchanged pass criteria (RIFF_MIN_CHA
   assert.match(src, /const RIFF_MIN_CHANGED = 5000;/);
   assert.match(src, /const ok = cancel\.opened && cancel\.pressed && cancel\.gone && cancel\.changed < RIFF_MIN_CHANGED/);
   assert.match(src, /&& accept\.opened && accept\.pressed && accept\.gone && accept\.changed >= RIFF_MIN_CHANGED && state === 'engine-idle';/);
+  assert.match(src, /const accept = await runAcceptAfterCancel\(guest, cancel,/);
 });

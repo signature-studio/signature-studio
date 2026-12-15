@@ -34,21 +34,25 @@ const CURSOR_SHARE = 0.8;
 const RIFF_MIN_CHANGED = 5000;
 // Riff window draw/initialization convergence before pressing Cancel or Accept:
 // wait until the window's rectangle matches across RIFF_STILL_READS consecutive table reads (300 ms apart), an engine idle turn completes
-// after Enter, and RIFF_STILL_READS consecutive matching DPR-scaled clipped pixel hashes (non-black) confirm
+// after Enter, and RIFF_STILL_READS consecutive matching CSS-resolution clipped pixel hashes (`scale: 'css'` via Playwright's primary session, non-black) confirm
 // OnShow, preset combo population, and painting have settled without a 6-9 s full-4K dump, then re-verify the window is still live before clicking.
 const RIFF_STILL_READS = 2;
 const RIFF_DRAW_MS = 20000;
 const BLANK_LIMIT = 0.5;
 const CAPTION_DY = 8;
 const KEY_SETTLE_MS = 1500;
+const CLICK_SETTLE_MS = 1500;
+const MAX_PRESS_ATTEMPTS = 2;
+const RIFF_OPEN_MS = 20000;
 const STUCK_POPUP_MS = 6000;
-const MENU_LOOP_BUDGET_MS = 35000;
+const MENU_LOOP_BUDGET_MS = 45000;
 
 const gridOf = (r) => ({ x: r.x + GRID.left * r.w, y: r.y + GRID.top * r.h, w: r.w * (1 - GRID.left - GRID.right), h: r.h * (1 - GRID.top - GRID.bottom) });
 const insideRect = (q, p) => p.x >= q.x && p.x < q.x + q.w && p.y >= q.y && p.y < q.y + q.h;
 const overlaps = (w, g) => w.ax < g.x + g.w && w.ax + w.w > g.x && w.ay < g.y + g.h && w.ay + w.h > g.y;
 const keyOf = (r) => `${r.x},${r.y},${r.w},${r.h}`;
 const visiblePopupsOf = (rows) => tops(rows).filter((w) => w.cls === POPUP && w.vis);
+const findRiffRow = (rows, base = []) => rows.find((w) => !w.child && w.vis && /riff/i.test(w.text) && !base.includes(w.lid)) ?? null;
 
 /**
  * A neutral guest point outside every avoided rectangle (the Piano roll grid, the TOOLS label, open popups):
@@ -70,7 +74,7 @@ export function pressPoint(r, accept) {
   return { x: r.x + place.fx * r.w, y: r.y + place.fy * r.h };
 }
 
-/** DPR-scaled CSS screenshot clip for a guest rectangle `r` inside `#desktop` geometry `g`. */
+/** DPR-scaled CSS screenshot clip (`{ x, y, width, height }`) for a guest rectangle `r` inside `#desktop` geometry `g`. */
 export function clipRectCss(g, r) {
   const k = g.w > 0 ? g.gw / g.w : 1;
   const x = Math.max(g.x, Math.floor(g.x + r.x / k));
@@ -79,7 +83,7 @@ export function clipRectCss(g, r) {
   const maxH = Math.max(1, Math.floor(g.y + g.h - y));
   const width = Math.max(1, Math.min(maxW, Math.ceil(r.w / k)));
   const height = Math.max(1, Math.min(maxH, Math.ceil(r.h / k)));
-  return { x, y, width, height, scale: 1 };
+  return { x, y, width, height };
 }
 
 /**
@@ -202,6 +206,196 @@ export async function sendKeySettled(guest, code, key, vk, settleMs = KEY_SETTLE
   return { gated: true, downOk, upOk };
 }
 
+/** Polls in-page until records after `mark` (optionally matching `descPrefix`, at least `minCount`) finish (tIdle or dropped), returning structured counts. */
+export async function waitRecordsState(guest, mark, minCount = 1, ms = CLICK_SETTLE_MS, descPrefix = null) {
+  if (mark === null || typeof guest.ev !== 'function') {
+    return { ok: true, count: minCount, pending: 0, dropped: 0, skipped: true };
+  }
+  const prefixExpr = descPrefix === null ? 'null' : JSON.stringify(String(descPrefix));
+  try {
+    const res = await guest.ev(
+      `new Promise((resolve) => {
+        const t0 = performance.now();
+        const prefix = ${prefixExpr};
+        const snap = () => {
+          const rs = (window.__app?.latency?.records ?? [])
+            .filter((r) => r.seq > ${Number(mark)} && (prefix === null || r.desc.startsWith(prefix)));
+          const pending = rs.filter((r) => r.tIdle === null && r.dropped === null).length;
+          const dropped = rs.filter((r) => r.dropped !== null).length;
+          return { ok: rs.length >= ${Number(minCount)} && pending === 0, count: rs.length, pending, dropped };
+        };
+        const check = () => {
+          const s = snap();
+          if (s.ok || performance.now() - t0 >= ${Number(ms)}) return resolve(s);
+          setTimeout(check, 5);
+        };
+        check();
+      })`,
+      ms + 2000,
+    );
+    if (res && typeof res === 'object') return res;
+    return { ok: res === true, count: minCount, pending: 0, dropped: 0 };
+  } catch {
+    return { ok: false, count: 0, pending: 0, dropped: 0, err: true };
+  }
+}
+
+/**
+ * Classifies latency records emitted by one left click (`button L down` + `button L up`).
+ * Marks `valid: true, stalled: false` only when both events were injected and reached idle in order with zero drops/pending and a settled pointer move.
+ */
+export function evaluateClickRecords(records, { moveOk = true, movePending = 0, moveDropped = 0 } = {}) {
+  if (!Array.isArray(records)) {
+    return { text: 'err', ordered: false, valid: false, stalled: true, pendingCount: 0, droppedCount: 0, reason: 'error' };
+  }
+  const pendingCount = records.filter((r) => (r.tInject === null || r.tIdle === null) && r.dropped === null).length;
+  const droppedCount = records.filter((r) => r.dropped !== null).length;
+  const base = records.find((r) => typeof r.tInject === 'number')?.tInject;
+  const fmtRec = (r) => {
+    const tag = r.desc.includes(' down ') ? 'd' : r.desc.includes(' up ') ? 'u' : '?';
+    if (r.dropped !== null) return `${tag}:drop`;
+    if (r.tInject === null) return `${tag}:pend`;
+    const rel = `${Math.round(r.tInject - base)}ms`;
+    return r.tIdle === null ? `${tag}:${rel}(busy)` : `${tag}:${rel}`;
+  };
+  const text = records.length === 0 ? 'none' : base === undefined ? `pend(${records.length})` : records.map(fmtRec).join(',');
+  if (records.length !== 2) {
+    const reason = droppedCount > 0 ? 'dropped' : pendingCount > 0 ? 'pending' : records.length === 0 ? 'no-records' : 'incomplete';
+    return { text, ordered: false, valid: false, stalled: reason !== 'no-records', pendingCount, droppedCount, reason };
+  }
+  if (droppedCount > 0) {
+    return { text, ordered: false, valid: false, stalled: true, pendingCount, droppedCount, reason: 'dropped' };
+  }
+  if (pendingCount > 0) {
+    return { text, ordered: false, valid: false, stalled: true, pendingCount, droppedCount, reason: 'pending' };
+  }
+  const ordered = records[0].desc.includes(' down ')
+    && records[1].desc.includes(' up ')
+    && typeof records[0].tInject === 'number'
+    && typeof records[1].tInject === 'number'
+    && records[0].tInject <= records[1].tInject;
+  if (!ordered) {
+    return { text, ordered: false, valid: false, stalled: true, pendingCount: 0, droppedCount: 0, reason: 'reordered' };
+  }
+  if (moveDropped > 0) {
+    return { text, ordered: true, valid: false, stalled: true, pendingCount: 0, droppedCount: 0, reason: 'move-dropped' };
+  }
+  if (!moveOk || movePending > 0) {
+    return { text, ordered: true, valid: false, stalled: true, pendingCount: 0, droppedCount: 0, reason: 'move-pending' };
+  }
+  return { text, ordered: true, valid: true, stalled: false, pendingCount: 0, droppedCount: 0, reason: 'ok' };
+}
+
+/**
+ * Zero-masking retry decision for pressing Riff machine's Cancel or Accept button:
+ * never retries after a genuinely valid ordered click on an unmoved window so product regressions fail closed;
+ * retries up to `maxAttempts` only when input delivery stalled or the window moved mid-click.
+ */
+export function decidePressAction({ gone, click, rectChanged = false, attempt = 0, maxAttempts = MAX_PRESS_ATTEMPTS }) {
+  if (gone) return 'done';
+  if (attempt + 1 >= maxAttempts) return 'fail';
+  if (click?.stalled || rectChanged) return 'retry';
+  return 'fail';
+}
+
+/**
+ * Dispatches one left click with per-phase input-record settle gating (move -> down -> up) so mouseReleased
+ * does not overtake mousePressed under 4K-dpr2 Riff preview load.
+ * If mousePressed records 0 entries (did not reach #desktop), skips mouseReleased so no orphaned release is sent.
+ * If mousePressed recorded an entry that stayed pending past `settleMs`, still sends mouseReleased to reset
+ * InputTracker's held-button mask before any retry; evaluateClickRecords then marks the attempt `pending`/`reordered` (`stalled: true`).
+ */
+export async function clickSettled(guest, gx, gy, { settleMs = CLICK_SETTLE_MS, postMoveMs = 50, holdMs = 50, postUpMs = 100 } = {}) {
+  const canGate = typeof guest.send === 'function' && typeof guest.pointAt === 'function' && (await readLastInputSeq(guest)) !== null;
+  if (!canGate) {
+    await guest.click(gx, gy);
+    return { gated: false, ordered: true, valid: true, stalled: false, pendingCount: 0, droppedCount: 0, reason: 'ungated', diag: 'ungated' };
+  }
+  const c = await guest.pointAt(gx, gy);
+  const moveMark = await readLastInputSeq(guest);
+  await guest.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c.x, y: c.y, button: 'none', buttons: 0, pointerType: 'mouse' });
+  const moveState = await waitRecordsState(guest, moveMark, 0, settleMs);
+  if (postMoveMs > 0) await sleep(postMoveMs);
+  const clickMark = await readLastInputSeq(guest);
+  const t0 = Date.now();
+  await guest.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+  const downState = await waitRecordsState(guest, clickMark, 1, settleMs, 'button ');
+  const downMs = Date.now() - t0;
+  let upTag = 'skip';
+  if (downState.count > 0) {
+    if (holdMs > 0) await sleep(holdMs);
+    const t1 = Date.now();
+    await guest.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+    const upState = await waitRecordsState(guest, clickMark, 2, settleMs, 'button ');
+    const upMs = Date.now() - t1;
+    upTag = upState.ok ? `${upMs}ms` : `to${upMs}ms`;
+    if (postUpMs > 0) await sleep(postUpMs);
+  }
+  const rawRecords = await guest.ev(
+    `(() => (window.__app?.latency?.records ?? [])
+      .filter((r) => r.seq > ${Number(clickMark)} && r.desc.startsWith('button '))
+      .map((r) => ({ desc: r.desc, tInject: r.tInject, tIdle: r.tIdle, dropped: r.dropped })))()`,
+  ).catch(() => null);
+  const moveOk = Boolean(moveState.ok && moveState.dropped === 0);
+  const meta = evaluateClickRecords(rawRecords, { moveOk, movePending: moveState.pending ?? 0, moveDropped: moveState.dropped ?? 0 });
+  const dTag = downState.ok ? `${downMs}ms` : `to${downMs}ms`;
+  const mPrefix = moveOk ? '' : `move:${moveState.dropped > 0 ? `drop(${moveState.dropped})` : `to(p${moveState.pending ?? 0})`} `;
+  const cssSuffix = meta.reason === 'no-records' ? `, css=(${Math.round(c.x)},${Math.round(c.y)})` : '';
+  return { gated: true, startMark: moveMark, ...meta, diag: `${mPrefix}d:${dTag},u:${upTag} (inj ${meta.text}, ${meta.reason}${cssSuffix})` };
+}
+
+/**
+ * Presses Riff machine's Accept or Cancel (close box) button using settle-gated mouse delivery.
+ * Re-reads the live window rectangle before each attempt and retries up to `maxAttempts` only when
+ * delivery observably stalled or the window moved mid-click.
+ */
+export async function pressRiffButton(
+  guest,
+  riff,
+  accept,
+  {
+    maxAttempts = MAX_PRESS_ATTEMPTS,
+    settleMs = CLICK_SETTLE_MS,
+    retryWaitMs = 2500,
+    finalWaitMs = 10000,
+    betweenMs = 300,
+    clickOpts = {},
+  } = {},
+) {
+  const attempts = [];
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0 && betweenMs > 0) await sleep(betweenMs);
+    const preRows = await table(guest);
+    const liveBefore = preRows.find((w) => !w.child && w.lid === riff.lid && w.vis);
+    if (!liveBefore) return { pressed: attempt > 0, gone: true, attempts };
+    const curRect = rect(liveBefore);
+    const preKey = keyOf(curRect);
+    const at = pressPoint(curRect, accept);
+    const click = await clickSettled(guest, at.x, at.y, { settleMs, ...clickOpts });
+    const waitMs = click.stalled && attempt + 1 < maxAttempts ? retryWaitMs : finalWaitMs;
+    const gone = await waitGone(guest, riff.lid, waitMs);
+    let rectChanged = false;
+    if (!gone) {
+      const postRows = await table(guest);
+      const liveAfter = postRows.find((w) => !w.child && w.lid === riff.lid && w.vis);
+      if (!liveAfter) {
+        attempts.push(`#${attempt + 1}@(${Math.round(at.x)},${Math.round(at.y)})[${preKey}]: ${click.diag}`);
+        return { pressed: true, gone: true, attempts };
+      }
+      rectChanged = keyOf(rect(liveAfter)) !== preKey;
+    }
+    attempts.push(`#${attempt + 1}@(${Math.round(at.x)},${Math.round(at.y)})[${preKey}]: ${click.diag}${rectChanged ? ' rect-moved' : ''}`);
+    const action = decidePressAction({ gone, click, rectChanged, attempt, maxAttempts });
+    if (action === 'done') return { pressed: true, gone: true, attempts };
+    if (action === 'fail') return { pressed: true, gone: false, attempts };
+    // Drain any still-pending input from the stalled press before re-checking live table / retrying so a late flush cannot click the Piano roll grid underneath.
+    if (click.startMark !== undefined && (click.pendingCount > 0 || click.reason === 'move-pending')) {
+      await waitRecordsState(guest, click.startMark, 0, settleMs);
+    }
+  }
+  return { pressed: attempts.length > 0, gone: false, attempts };
+}
+
 /**
  * Escape-only dismissal of open TQuickPopupMenuWindow popups before opening TOOLS (zero stray desktop clicks):
  * runs r15's dismissPopups first; if a popup stays visible under slow 4K frames or key-ring contention,
@@ -234,14 +428,19 @@ export async function clearStuckPopups(guest, { forceEscape = false, settleMs = 
   return { cleared: false, method: 'settled-escape', detail: `${initialDetail}; after settled-escape: ${finalDetail}${noteSuffix}`, keyNotes };
 }
 
-/** Fast non-black + pixel-hash sample of a guest rectangle via DPR-scaled clipped PNG capture, falling back to deskDumpBase64(true) when capture is unavailable. */
+/**
+ * Fast non-black + pixel-hash sample of a guest rectangle via Playwright's primary-session `page.screenshot({ clip, scale: 'css' })`,
+ * falling back directly to `deskDumpBase64(true)` when unavailable.
+ * Never calls `Page.captureScreenshot` with `clip` on `guest.cdp` (secondary CDP session): Chromium resets Playwright's primary
+ * `deviceScaleFactor: 2` override to `1` on secondary-session clipped captures, triggering `WM_DISPLAYCHANGE 1920x1080` mid-scenario on 4k-dpr2.
+ */
 async function clippedSample(guest, r) {
-  if (typeof guest.send === 'function') {
+  if (typeof guest.page?.screenshot === 'function') {
     try {
       const g = await geometry(guest);
       const clip = clipRectCss(g, r);
-      const { data } = await guest.send('Page.captureScreenshot', { format: 'png', clip });
-      const { width, height, rgba } = decodePngRgba(Buffer.from(data, 'base64'));
+      const buf = await guest.page.screenshot({ type: 'png', clip, scale: 'css' });
+      const { width, height, rgba } = decodePngRgba(buf);
       const pic = { w: width, h: height, bytes: rgba, stride: width * 4 };
       const full = { x: 0, y: 0, w: width, h: height };
       return { black: blankShare(pic, full), hash: regionHash(pic, full), via: 'clip' };
@@ -320,8 +519,8 @@ async function waitGone(guest, lid, ms) {
  * Waits until the Riff machine window has settled and drawn before clicking Cancel or Accept:
  * 1) its rectangle is non-zero and identical across RIFF_STILL_READS consecutive table reads (300 ms apart);
  * 2) the engine completed at least one idle turn after `idleMark` and is not stopped;
- * 3) RIFF_STILL_READS consecutive matching DPR-scaled clipped captures are non-black (blankShare < BLANK_LIMIT) with identical pixel hashes
- *    (confirming OnShow, preset combo population, and initial paint have converged);
+ * 3) RIFF_STILL_READS consecutive matching CSS-resolution clipped captures (`scale: 'css'` on Playwright's primary session) are non-black (blankShare < BLANK_LIMIT) with identical pixel hashes
+ *    (confirming OnShow, preset combo population, and initial paint have converged without triggering Chromium's secondary-CDP DPR reset);
  * 4) a post-capture window check confirms `riff.lid` is still visible at the same rectangle before clicking.
  */
 export async function riffDrawn(guest, riff, { ms = RIFF_DRAW_MS, pollMs = 300, idleMark = null } = {}) {
@@ -411,7 +610,7 @@ export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { set
   if (!pt) {
     return { visible: true, raised: false, clicked: false, covering: covering.map(labelOf), afterCovering: covering.map(labelOf) };
   }
-  await guest.click(pt.x, pt.y);
+  await clickSettled(guest, pt.x, pt.y);
   if (settleMs > 0) await sleep(settleMs);
   const afterRows = await table(guest);
   const afterPr = afterRows.find((w) => w.lid === ctx.prLid);
@@ -427,24 +626,38 @@ export async function frontPianoRoll(guest, ctx, riffLid, baseLids = null, { set
 
 /**
  * Waits for a new visible top-level Riff machine window up to `ms`, bailing out early after `stuckMs`
- * if the TOOLS drop-down (`popLid`) is still visibly open (meaning Enter did not activate the menu item).
+ * of consecutive IDLE time (`idleSince`) ONLY when the TOOLS drop-down (`popLid`) is still visibly open
+ * and the engine is not busy executing Enter (`!engine-running` and 0 pending input records after `enterMark`),
+ * preventing premature bailout while FL Studio synchronously loads Sytrus + Riff machine presets on slow CI runners.
  */
-async function waitRiffWindow(guest, base, popLid, ms = 15000, stuckMs = STUCK_POPUP_MS) {
+export async function waitRiffWindow(guest, base, popLid, ms = RIFF_OPEN_MS, stuckMs = STUCK_POPUP_MS, { enterMark = null, pollMs = 300 } = {}) {
   const t0 = Date.now();
+  let idleSince = null;
   for (;;) {
     const t = await table(guest);
-    const hit = t.find((w) => !w.child && w.vis && /riff/i.test(w.text) && !base.includes(w.lid));
+    const hit = findRiffRow(t, base);
     if (hit) return { row: hit, t, stuckPopup: false };
-    const elapsed = Date.now() - t0;
-    if (elapsed >= ms) return { row: null, t, stuckPopup: false };
-    if (elapsed >= stuckMs && t.some((w) => !w.child && w.lid === popLid && w.cls === POPUP && w.vis)) {
-      return { row: null, t, stuckPopup: true };
+    const now = Date.now();
+    if (now - t0 >= ms) return { row: null, t, stuckPopup: false };
+    if (t.some((w) => !w.child && w.lid === popLid && w.cls === POPUP && w.vis)) {
+      const st = typeof guest.state === 'function' ? ((await guest.state().catch(() => null))?.state ?? null) : null;
+      const busyState = st === 'engine-running';
+      const recState = enterMark !== null ? await waitRecordsState(guest, enterMark, 0, 0) : null;
+      const busyInput = Boolean(recState && recState.pending > 0);
+      if (busyState || busyInput) {
+        idleSince = null;
+      } else {
+        if (idleSince === null) idleSince = now;
+        if (now - idleSince >= stuckMs) return { row: null, t, stuckPopup: true };
+      }
+    } else {
+      idleSince = null;
     }
-    await sleep(300);
+    if (pollMs > 0) await sleep(pollMs);
   }
 }
 
-const idle = (diag, still) => ({ opened: false, pressed: false, gone: false, still, changed: 0, label: null, drawn: null, front: null, diag });
+const idle = (diag, still) => ({ opened: false, pressed: false, gone: false, still, changed: 0, label: null, drawn: null, press: [], front: null, openLid: null, diag });
 
 /**
  * One run of the riff machine from TOOLS: accept true presses the riff window's Accept place, false its close box (Cancel).
@@ -469,9 +682,17 @@ async function riffOnce(guest, ctx, accept, before = null) {
   let enterIdleMark = null;
   const menuT0 = Date.now();
   for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS && riff === null; attempt++) {
-    if (attempt > 1 && Date.now() - menuT0 >= MENU_LOOP_BUDGET_MS) {
-      diag.push(`attempt ${attempt}: skipped (menu retry budget ${MENU_LOOP_BUDGET_MS} ms exhausted)`);
-      break;
+    if (attempt > 1) {
+      const late = findRiffRow(await table(guest), base);
+      if (late) {
+        riff = late;
+        diag.push(`attempt ${attempt}: Riff machine opened late`);
+        break;
+      }
+      if (Date.now() - menuT0 >= MENU_LOOP_BUDGET_MS) {
+        diag.push(`attempt ${attempt}: skipped (menu retry budget ${MENU_LOOP_BUDGET_MS} ms exhausted)`);
+        break;
+      }
     }
     const clear = await clearStuckPopups(guest, { forceEscape: attempt > 1, base });
     if (!clear.cleared) {
@@ -515,10 +736,11 @@ async function riffOnce(guest, ctx, accept, before = null) {
       await sleep(250);
     }
     enterIdleMark = await readIdleN(guest);
+    const enterMark = await readLastInputSeq(guest);
     const ke = await sendKeySettled(guest, 'Enter', 'Enter', 13);
     if (!ke.gated) keyAnomalies.push('enter:ungated');
     else if (!ke.downOk || !ke.upOk) keyAnomalies.push(`enter:d=${ke.downOk}/u=${ke.upOk}`);
-    const hit = await waitRiffWindow(guest, base, pop.lid, 15000, STUCK_POPUP_MS);
+    const hit = await waitRiffWindow(guest, base, pop.lid, RIFF_OPEN_MS, STUCK_POPUP_MS, { enterMark });
     if (hit.row) {
       riff = hit.row;
       if (keyAnomalies.length) diag.push(`attempt ${attempt}: key settle notes [${keyAnomalies.join(',')}]`);
@@ -527,33 +749,69 @@ async function riffOnce(guest, ctx, accept, before = null) {
       diag.push(`attempt ${attempt}: ${hit.stuckPopup ? 'TOOLS drop-down kept keys' : 'no Riff machine window'} (${formatRiffFailureDetail(hit.t, base)}${kSuffix})`);
     }
   }
+  if (riff === null) {
+    const lateAfter = findRiffRow(await table(guest), base);
+    if (lateAfter) {
+      riff = lateAfter;
+      diag.push('Riff machine opened late after menu loop');
+    }
+  }
   if (riff === null) return idle(diag.join('; '), pre.still);
   const drawn = await riffDrawn(guest, riff, { idleMark: enterIdleMark });
   if (!drawn.drawn) {
     diag.push(`no press: the riff window is not drawn (${drawn.why}${drawn.openLid ? `; openLid=${drawn.openLid}` : ''})`);
+    let cleaned = true;
     if (drawn.openLid) {
       await guest.focusDesktop();
       await sendKeySettled(guest, 'Escape', 'Escape', 27);
-      await waitGone(guest, drawn.openLid, 2000);
+      cleaned = await waitGone(guest, drawn.openLid, 2000);
     }
-    return { ...idle(diag.join('; '), pre.still), opened: true, label: riff.text, drawn, front: null };
+    return { ...idle(diag.join('; '), pre.still), opened: true, label: riff.text, drawn, front: null, openLid: cleaned ? null : drawn.openLid };
   }
-  const at = pressPoint(drawn.rect, accept);
-  await guest.click(at.x, at.y);
-  const gone = await waitGone(guest, riff.lid, 10000);
+  const press = await pressRiffButton(guest, riff, accept);
+  const { pressed, gone } = press;
   await sleep(3000);
   await parkAt(guest, away);
   const front = await frontPianoRoll(guest, ctx, gone ? riff.lid : null, baseSet);
   await parkAt(guest, away);
   const after = await settledPicture(guest, area);
-  return { opened: true, pressed: true, gone, still: pre.still, changed: notesChanged(pre.pic, after.pic, area), label: riff.text, drawn, front, after, diag: diag.join('; ') };
+  return { opened: true, pressed, gone, still: pre.still, changed: notesChanged(pre.pic, after.pic, area), label: riff.text, drawn, press: press.attempts, front, after, openLid: gone ? null : riff.lid, diag: diag.join('; ') };
 }
 
 const detailOf = (press, r) => [
   `riff machine (${press}) detail: drawn ${r.drawn ? `${r.drawn.drawn} after ${r.drawn.waitedMs} ms in ${r.drawn.reads} reads (${r.drawn.why})` : 'n/a'}`,
+  `click ${r.press?.length ? r.press.join(' | ') : 'n/a'}`,
   `Piano roll visible ${r.front?.visible ?? 'n/a'}, raised ${r.front?.raised ?? 'n/a'}, covered by ${r.front?.covering.join(', ') || 'none'}`,
   `menu ${r.diag || 'opened at the first attempt'}`,
 ].join('; ');
+
+/**
+ * Runs the Accept phase after Cancel unless Cancel left the Riff machine modal still visibly open (`cancel.openLid !== null`):
+ * - When `cancel.openLid === null` (Cancel closed normally, or failed to draw with no modal left open), runs `runAccept(reuseBefore)`.
+ * - When `cancel.openLid !== null`, cleans up via `focusDesktop` + settle-gated `Escape` (matching the draw-failure cleanup path)
+ *   and skips Accept instead of running blind over a stale modal (`cancel.gone` remains false so `ok` fails closed).
+ */
+export async function runAcceptAfterCancel(guest, cancel, runAccept, { cleanupMs = 2000 } = {}) {
+  let openLid = cancel.openLid ?? null;
+  let leaked = false;
+  if (openLid === null && !cancel.gone && typeof guest.ev === 'function') {
+    const late = findRiffRow(await table(guest).catch(() => []));
+    if (late) {
+      openLid = late.lid;
+      leaked = true;
+    }
+  }
+  if (openLid !== null) {
+    await guest.focusDesktop();
+    await sendKeySettled(guest, 'Escape', 'Escape', 27);
+    const cleanupClosed = await waitGone(guest, openLid, cleanupMs);
+    if (leaked && cleanupClosed) return runAccept(null);
+    const why = leaked ? 'leaked late Riff machine' : 'Cancel left Riff machine open';
+    return { ...idle(`skipped: ${why} (lid=${openLid}, cleanupEsc=${cleanupClosed})`, false), label: 'skipped' };
+  }
+  const reuseBefore = cancel.front?.visible && cancel.front.afterCovering.length === 0 ? (cancel.after ?? null) : null;
+  return runAccept(reuseBefore);
+}
 
 export default {
   ...SCENARIO,
@@ -566,8 +824,7 @@ export default {
     const ctx = { area: gridOf(rect(pr.row)), prLid: pr.row.lid };
     const notes = [...start.notes];
     const cancel = await riffOnce(guest, ctx, false);
-    const reuseBefore = cancel.front?.visible && cancel.front.afterCovering.length === 0 ? (cancel.after ?? null) : null;
-    const accept = await riffOnce(guest, ctx, true, reuseBefore);
+    const accept = await runAcceptAfterCancel(guest, cancel, (reuseBefore) => riffOnce(guest, ctx, true, reuseBefore));
     const state = (await guest.state())?.state ?? null;
     const ok = cancel.opened && cancel.pressed && cancel.gone && cancel.changed < RIFF_MIN_CHANGED
       && accept.opened && accept.pressed && accept.gone && accept.changed >= RIFF_MIN_CHANGED && state === 'engine-idle';

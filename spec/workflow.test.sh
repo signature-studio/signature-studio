@@ -1802,9 +1802,9 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
       ([$sde.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("run-engine-assets.sh --keys ci/artifacts.lock ci/external-installers.txt ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
       ([$sea, $sde, $rew] | all([.runs.steps[] | select(.with.path? == "lift/out-app/host-extra/resources") | .with.key | contains("tools/harness-v2/run-engine-assets.sh")] | (length == 1) and all)),
       ([$sea, $sde, $re2e, $rpg] | all([.runs.steps[] | select(.with.path? == "lift/out-app/host-extra/resources/Data/Demo projects") | .with.key | contains("tools/harness-v2/run-engine-assets.sh")] | (length == 1) and all)),
-      # C-03: run-e2e and run-perf-gate execute 100% from detached origin/main worktrees on BOTH pull_request and merge_group (keeping origin/main lift/plugins intact)
-      ([$re2e.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main")))] | length == 1),
-      ([$re2e.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("git worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/e2e/run.mjs\"") and contains("$tm/tools/e2e/judge.jq") and (contains("lift/plugins") | not))] | length == 1),
+      # C-03: run-e2e and run-perf-gate execute from detached origin/main worktrees on BOTH pull_request and merge_group (keeping origin/main lift/plugins intact), with fail-closed trusted-operator HEAD exception in run-e2e using strictly origin/main $tm trust primitives (zero workspace-HEAD .mjs execution)
+      ([$re2e.runs.steps[] | select(.id == "e2e-mode" and ((.if // "") | contains("pull_request") and contains("merge_group")) and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main") and contains("use_head=false") and contains("git diff --quiet origin/main HEAD -- tools/e2e/") and contains("git worktree add --detach \"$tm\" origin/main") and contains("TRUSTED_MAIN=\"$tm\"") and contains("tools/harness-v2/constants.mjs") and contains("TRUSTED_OPERATOR_LOGINS") and contains("tools/harness-v2/verify-merge-group.mjs") and contains("collectQueuePrNumbersUpToHead") and contains("agent/issue-") and contains("dependabot/") and contains("changed_files") and (contains("node tools/harness-v2/") | not)))] | length == 1),
+      ([$re2e.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("steps.e2e-mode.outputs.use_head") and contains("git worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/e2e/run.mjs\"") and contains("$tm/tools/e2e/judge.jq") and contains("origin/main:tools/e2e/judge.jq") and contains("-u GH_TOKEN -u GITHUB_TOKEN") and (contains("git diff --quiet origin/main HEAD -- tools/e2e/judge.jq") | not) and (contains("&& judge_jq=") | not) and (contains("lift/plugins") | not)) | ((.env // {}) | has("GH_TOKEN") | not)] | length == 1),
       ([$rpg.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main")))] | length == 1),
       ([$rpg.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("git worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/perf-gate/run.mjs\""))] | length == 1),
       # Timeouts and deploy job names preserved across app-ci.yml and engine-build.yml
@@ -1856,6 +1856,93 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
     echo false
   fi
 )" true
+
+# 10h. Behavioral offline test of run-e2e e2e-mode inline trust evaluator (imports strictly from $tm origin/main, zero workspace-HEAD .mjs execution)
+ok "run-e2e e2e-mode inline evaluator permits trusted operator tools/e2e/ edits and fails closed on worker/dependabot/fork/mixed-e2e/truncated/missing-sha cases" "$(
+  js_code=$(jq -r '.runs.steps[] | select(.id == "e2e-mode") | .run' "$T/act-run-e2e.json" | sed -n "s/.*node --input-type=module -e '\(.*\)' && use_head=true.*/\1/p")
+  [ -n "$js_code" ] || { echo missing-js; exit 0; }
+  mock_bin="$T/e2e-mode-bin"; mkdir -p "$mock_bin"
+  cat > "$mock_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"api graphql"*) cat "$MOCK_GRAPHQL" ;;
+  *"/pulls/100/files"*) cat "$MOCK_FILES_100" ;;
+  *"/pulls/100"*) cat "$MOCK_PR_100" ;;
+  *"/pulls/200/files"*) cat "$MOCK_FILES_200" ;;
+  *"/pulls/200"*) cat "$MOCK_PR_200" ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+EOF
+  chmod +x "$mock_bin/gh"
+  run_eval() {
+    local ev_name="$1" ev_json="$2"
+    printf '%s' "$ev_json" > "$T/ev.json"
+    PATH="$mock_bin:$PATH" TRUSTED_MAIN="$top" GITHUB_REPOSITORY="signature-studio/signature-studio" \
+      GITHUB_EVENT_NAME="$ev_name" GITHUB_EVENT_PATH="$T/ev.json" \
+      node --input-type=module -e "$js_code" >/dev/null 2>&1 && echo allow || echo deny
+  }
+  sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  pr_op='{"number":100,"isCrossRepository":false,"changed_files":1,"head":{"ref":"harness/fix-r22","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"User"}}'
+  pr_worker='{"number":200,"isCrossRepository":false,"changed_files":1,"head":{"ref":"agent/issue-99","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"oc-worker-for-signature-studio[bot]","type":"Bot"}}'
+  pr_fork='{"number":100,"isCrossRepository":true,"changed_files":1,"head":{"ref":"harness/fix","repo":{"full_name":"evil/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"User"}}'
+  pr_op_agent='{"number":100,"isCrossRepository":false,"changed_files":1,"head":{"ref":"agent/issue-1","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"User"}}'
+  pr_op_bot='{"number":100,"isCrossRepository":false,"changed_files":1,"head":{"ref":"harness/fix","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"Bot"}}'
+  pr_op_other_base='{"number":100,"isCrossRepository":false,"changed_files":1,"head":{"ref":"harness/fix","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"agent/issue-99","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"User"}}'
+  export MOCK_GRAPHQL="$T/gql.json" MOCK_PR_100="$T/pr100.json" MOCK_FILES_100="$T/f100.json" MOCK_PR_200="$T/pr200.json" MOCK_FILES_200="$T/f200.json"
+  printf '%s' "$pr_op" > "$MOCK_PR_100"; printf '%s' '[{"filename":"tools/e2e/scenarios/regression/r22-riff-notes-added.mjs"}]' > "$MOCK_FILES_100"
+  printf '%s' "$pr_worker" > "$MOCK_PR_200"; printf '%s' '[{"filename":"app/src/main.ts"}]' > "$MOCK_FILES_200"
+  printf '%s' '{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"headCommit":{"oid":"'"$sha"'"},"pullRequest":{"number":100}}]}}}}}' > "$MOCK_GRAPHQL"
+  res=()
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_op}")")
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_worker}")")
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_fork}")")
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_op_agent}")")
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_op_bot}")")
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_op_other_base}")")
+  printf '%s' '[{"filename":"app/src/main.ts"}]' > "$MOCK_FILES_100"
+  res+=("$(run_eval pull_request "{\"pull_request\":$pr_op}")")
+  printf '%s' '[{"filename":"tools/e2e/scenarios/regression/r22-riff-notes-added.mjs"}]' > "$MOCK_FILES_100"
+  mg_ev="{\"merge_group\":{\"head_sha\":\"$sha\",\"head_ref\":\"refs/heads/gh-readonly-queue/main/pr-100-abc\",\"base_ref\":\"refs/heads/main\"}}"
+  res+=("$(run_eval merge_group "$mg_ev")")
+  printf '%s' '{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"headCommit":{"oid":"1111111111111111111111111111111111111111"},"pullRequest":{"number":200}},{"headCommit":{"oid":"'"$sha"'"},"pullRequest":{"number":100}}]}}}}}' > "$MOCK_GRAPHQL"
+  res+=("$(run_eval merge_group "$mg_ev")")
+  printf '%s' '[{"filename":"tools/e2e/scenarios/regression/r99-new.mjs"}]' > "$MOCK_FILES_200"
+  res+=("$(run_eval merge_group "$mg_ev")")
+  printf '%s' '[{"filename":"app/src/main.ts"}]' > "$MOCK_FILES_200"
+  printf '%s' '{"number":100,"isCrossRepository":false,"changed_files":2,"head":{"ref":"harness/fix-r22","repo":{"full_name":"signature-studio/signature-studio"}},"base":{"ref":"main","repo":{"full_name":"signature-studio/signature-studio"}},"user":{"login":"pycabbage","type":"User"}}' > "$MOCK_PR_100"
+  res+=("$(run_eval merge_group "$mg_ev")")
+  printf '%s' "$pr_op" > "$MOCK_PR_100"
+  printf '%s' '{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"headCommit":{"oid":"2222222222222222222222222222222222222222"},"pullRequest":{"number":100}}]}}}}}' > "$MOCK_GRAPHQL"
+  res+=("$(run_eval merge_group "$mg_ev")")
+  IFS=','; echo "${res[*]}"
+)" "allow,deny,deny,deny,deny,deny,deny,allow,allow,deny,deny,deny"
+
+# 10i. Behavioral offline test of run-e2e judge.jq unconditional fail-closed origin/main pin under use_head=true
+ok "run-e2e judge.jq pin unconditionally uses origin/main:tools/e2e/judge.jq (ignores HEAD judge edits) and exits non-zero when origin/main is missing" "$(
+  step_run=$(jq -r '.runs.steps[] | select((.run // "") | contains("origin/main:tools/e2e/judge.jq")) | .run' "$T/act-run-e2e.json")
+  judge_line=$(printf '%s\n' "$step_run" | grep -F 'origin/main:tools/e2e/judge.jq' | head -n 1)
+  [ -n "$judge_line" ] || { echo missing-judge-line; exit 0; }
+  pin_script=$(printf '%s\n' "$judge_line" | sed -e 's/\${{ steps\.e2e-mode\.outputs\.use_head }}/true/g' -e 's/\${{ inputs\.report-only }}/false/g')
+  jrepo="$T/judge-pin-repo"; rm -rf "$jrepo"; mkdir -p "$jrepo/tools/e2e"
+  git -C "$jrepo" init -q -b main
+  git -C "$jrepo" config user.email test@example.invalid
+  git -C "$jrepo" config user.name test
+  printf 'all(.ok == true)\n' > "$jrepo/tools/e2e/judge.jq"
+  git -C "$jrepo" add tools/e2e/judge.jq && git -C "$jrepo" commit -q -m init
+  git -C "$jrepo" update-ref refs/remotes/origin/main HEAD
+  # Tamper HEAD judge.jq to always pass (`true`), while e2e.jsonl has a failing scenario (`ok:false`) -> must STILL fail via origin/main judge!
+  printf 'true\n' > "$jrepo/tools/e2e/judge.jq"
+  git -C "$jrepo" commit -q -am tamper
+  jtmp="$T/judge-pin-tmp"; rm -rf "$jtmp"; mkdir -p "$jtmp"
+  printf '{"ok":false}\n' > "$jtmp/e2e.jsonl"
+  r1=0; (cd "$jrepo" && RUNNER_TEMP="$jtmp" bash -euo pipefail -c "$pin_script") >/dev/null 2>&1 || r1=$?
+  printf '{"ok":true}\n' > "$jtmp/e2e.jsonl"
+  r2=0; (cd "$jrepo" && RUNNER_TEMP="$jtmp" bash -euo pipefail -c "$pin_script") >/dev/null 2>&1 || r2=$?
+  # Delete origin/main ref -> must fail closed with non-zero exit even when e2e.jsonl has ok:true and HEAD judge.jq is true!
+  git -C "$jrepo" update-ref -d refs/remotes/origin/main
+  r3=0; (cd "$jrepo" && RUNNER_TEMP="$jtmp" bash -euo pipefail -c "$pin_script") >/dev/null 2>&1 || r3=$?
+  echo "fail_tampered=$((r1 != 0 ? 1 : 0)),pass_valid=$((r2 == 0 ? 1 : 0)),fail_closed_missing_ref=$((r3 != 0 ? 1 : 0))"
+)" "fail_tampered=1,pass_valid=1,fail_closed_missing_ref=1"
 
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 ok_node() {
