@@ -1,0 +1,3 @@
+# Fruity Send (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-send.fruity_send_x64.dll	Plugins\Fruity\Effects\Fruity Send\Fruity Send_x64.dll	本体	72caf09bbfa4eacad40b4fb7461d172cf2ff0c5cb8eee52c1466c6c8de08d80a	3708416	rva:0x17e90,0x32040,0x32060	--pdata	-
