@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { freePort } from './lib/cdp.mjs';
+import { freePort } from '../boot-check/cdp.mjs';
 
 const BUNDLE = 'ss-engine-ci-0363b050';
 const kit = path.dirname(fileURLToPath(import.meta.url));

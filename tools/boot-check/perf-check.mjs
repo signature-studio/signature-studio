@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from './cdp.mjs';
+import { bootError } from './boot.mjs';
 
 const BUNDLE = 'ss-engine-ci-0363b050';
 const PERF_PATH = '/__perf';
@@ -33,7 +34,7 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text',
 ];
 
-const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, idle: typeof a.timeline.idle === 'number' ? a.timeline.idle : null }; })()`;
+const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state }; })()`;
 const BEACON = `(() => { const a = window.__app; if (!a || !a.perf) return null; const h = a.perf.history; const last = h.length ? h[h.length - 1] : null; return {
   sent: a.perf.sent, accepted: a.perf.accepted, stored: a.perf.stored, disabled: a.perf.disabled,
   last: last ? { reason: last.reason, status: last.result.status, stored: last.result.stored, note: last.result.note } : null,
@@ -43,7 +44,20 @@ const FINAL = `(() => { const a = window.__app ?? null; return {
   engineKind: a ? a.engineKind : null,
   timelineIdle: a && typeof a.timeline.idle === 'number' ? a.timeline.idle : null,
   documentTitle: document.title,
+  standIn: document.body.innerText.includes('STAND-IN'),
 }; })()`;
+
+export function perfCheckError(out, stopped, { waitLimitMs = WAIT_LIMIT_MS, beaconWaitMs = BEACON_WAIT_MS } = {}) {
+  const base = bootError(out, stopped, waitLimitMs);
+  if (base) return base;
+  if (out.beacon === null || out.beacon.last === null || typeof out.beacon.last.status !== 'number') {
+    return `no beacon answered within ${beaconWaitMs} ms after the first idle`;
+  }
+  if (out.beacon.last.status < 200 || out.beacon.last.status >= 300) {
+    return `beacon HTTP status ${out.beacon.last.status}`;
+  }
+  return null;
+}
 
 const timed = (p, ms, what) => {
   let t;
@@ -55,7 +69,7 @@ async function main() {
   if (!logArg) throw new Error('usage: node tools/boot-check/perf-check.mjs <JSONL file>');
   const logPath = path.resolve(logArg);
   const t0 = Date.now();
-  const out = { startedAt: new Date(t0).toISOString(), state: null, engineKind: null, timelineIdle: null, beacon: null, storedHeader: null, documentTitle: null, elapsedMs: null, loadavg: null, chromeVersion: null, error: null };
+  const out = { startedAt: new Date(t0).toISOString(), state: null, engineKind: null, timelineIdle: null, standIn: null, beacon: null, storedHeader: null, documentTitle: null, elapsedMs: null, loadavg: null, chromeVersion: null, error: null };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-check-'));
   const assets = path.join(root, 'assets');
   const profile = path.join(root, 'profile');
@@ -106,10 +120,14 @@ async function main() {
     navAt = Date.now();
     const nav = await S('Page.navigate', { url: `http://127.0.0.1:${port}/` });
     if (nav.errorText) throw new Error(`navigate: ${nav.errorText}`);
-    let idleAt = null;
+    let stopped = false, idleAt = null;
     for (;;) {
       const p = await ev(POLL).catch(() => null);
-      if (p && (p.idle !== null || p.state === 'error' || p.state === 'exited')) { idleAt = Date.now(); break; }
+      if (p && (p.state === 'engine-idle' || p.state === 'error' || p.state === 'exited')) {
+        stopped = true;
+        if (p.state === 'engine-idle') idleAt = Date.now();
+        break;
+      }
       if (Date.now() - navAt >= WAIT_LIMIT_MS) break;
       await sleep(POLL_MS);
     }
@@ -125,9 +143,7 @@ async function main() {
     }
     Object.assign(out, await ev(FINAL));
     out.storedHeader = storedHeaders.length ? storedHeaders[storedHeaders.length - 1] : null;
-    if (out.timelineIdle === null && idleAt === null) out.error = `no first idle, error or exit within ${WAIT_LIMIT_MS} ms (state ${out.state ?? 'window.__app not set'})`;
-    else if (out.timelineIdle === null) out.error = `state ${out.state} before the first idle`;
-    else if (out.beacon === null || out.beacon.last === null || out.beacon.last.status === null) out.error = `no beacon answered within ${BEACON_WAIT_MS} ms after the first idle`;
+    out.error = perfCheckError(out, stopped);
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 500);
   } finally {
@@ -143,4 +159,5 @@ async function main() {
   process.exitCode = out.error ? 1 : 0;
 }
 
-await main();
+const self = process.argv[1] ? fs.realpathSync(process.argv[1]) : null;
+if (self === fs.realpathSync(fileURLToPath(import.meta.url))) await main();

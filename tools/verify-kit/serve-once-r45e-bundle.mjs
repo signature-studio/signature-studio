@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { freePort } from './lib/cdp.mjs';
+import { freePort } from '../boot-check/cdp.mjs';
 
 const SCENARIOS = { mixprof: 'scn-r45e-mixprof.json', mixplain: 'scn-p3-mixmove-300.json' };
 const usage = (msg) => {

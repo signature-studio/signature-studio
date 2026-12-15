@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { freePort } from './lib/cdp.mjs';
+import { freePort } from '../boot-check/cdp.mjs';
 
 const bundleDir = path.resolve(process.argv[2] ?? '');
 if (!fs.existsSync(path.join(bundleDir, 'manifest.json'))) {

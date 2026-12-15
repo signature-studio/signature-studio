@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from './cdp.mjs';
+import { bootError } from './boot.mjs';
 
 const BUNDLE = 'ss-engine-ci-0363b050';
 const ITERATIONS = 5;
@@ -32,7 +33,7 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text',
 ];
 
-const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, idle: typeof a.timeline.idle === 'number' ? a.timeline.idle : null }; })()`;
+const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state }; })()`;
 const FINAL = `(() => { const a = window.__app ?? null; return {
   state: a ? a.state : null,
   engineKind: a ? a.engineKind : null,
@@ -66,13 +67,12 @@ async function visit(cdp, url) {
     let stopped = false;
     for (;;) {
       const p = await ev(POLL).catch(() => null);
-      if (p && (p.idle !== null || p.state === 'error' || p.state === 'exited')) { stopped = true; break; }
+      if (p && (p.state === 'engine-idle' || p.state === 'error' || p.state === 'exited')) { stopped = true; break; }
       if (Date.now() - navAt >= WAIT_LIMIT_MS) break;
       await sleep(POLL_MS);
     }
     Object.assign(out, await ev(FINAL));
-    if (out.timelineIdle === null && !stopped) out.error = `no first idle, error or exit within ${WAIT_LIMIT_MS} ms (state ${out.state ?? 'window.__app not set'})`;
-    else if (out.timelineIdle === null) out.error = `state ${out.state} before the first idle`;
+    out.error = bootError(out, stopped, WAIT_LIMIT_MS);
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 500);
   } finally {
@@ -133,4 +133,5 @@ async function main() {
   process.exitCode = ok ? 0 : 1;
 }
 
-await main();
+const self = process.argv[1] ? fs.realpathSync(process.argv[1]) : null;
+if (self === fs.realpathSync(fileURLToPath(import.meta.url))) await main();
