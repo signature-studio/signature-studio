@@ -825,6 +825,8 @@ case "$mode" in
       exit 0
     fi ;;
   ok)
+    [ "$CARGO_INCREMENTAL" = "0" ] || exit 9
+    [ "$CARGO_PROFILE_DEV_DEBUG" = "0" ] || exit 10
     [ "$FLENGINE_PE" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 11
     [ "$FLENGINE_DLL" = "$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll" ] || exit 12
     [ "$BLEND2D_PE" = "$PWD/lift/out-app/dll/Blend2D.4700000.dll" ] || exit 13

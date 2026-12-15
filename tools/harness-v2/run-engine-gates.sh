@@ -31,11 +31,14 @@ run_real_dll_rust_tests() {
 
   local pass1_log pass2_log pass1_rc=0 pass2_rc=0 fail=0
   pass1_log=$(mktemp "${RUNNER_TEMP:-/tmp}/ss-real-dll-pass1.XXXXXX")
+  real_dll_logs+=("$pass1_log")
   pass2_log=$(mktemp "${RUNNER_TEMP:-/tmp}/ss-real-dll-pass2.XXXXXX")
-  real_dll_logs=("$pass1_log" "$pass2_log")
+  real_dll_logs+=("$pass2_log")
 
   # Pass 1: all ss-pe + ss-decode tests using unrebased dsp_ippv2_x64.dll (0x180000000),
   # deferring the two msvc_switch tests that require the 0x2000000-rebased image to Pass 2.
+  CARGO_INCREMENTAL=0 \
+  CARGO_PROFILE_DEV_DEBUG=0 \
   FLENGINE_PE="$flengine" \
   FLENGINE_DLL="$flengine" \
   DSP_IPPV2_PE="$dsp_raw" \
@@ -47,6 +50,8 @@ run_real_dll_rust_tests() {
     cargo test --locked --no-fail-fast --manifest-path lift/Cargo.toml -p ss-pe -p ss-decode -- --nocapture --skip dsp_ippv2_f_ 2>&1 | tee "$pass1_log" || pass1_rc=$?
 
   # Pass 2: msvc_switch tests that require the 0x2000000-rebased dsp_ippv2_x64.2000000.dll.
+  CARGO_INCREMENTAL=0 \
+  CARGO_PROFILE_DEV_DEBUG=0 \
   FLENGINE_PE="$flengine" \
   FLENGINE_DLL="$flengine" \
   DSP_IPPV2_PE="$dsp_rebased" \
