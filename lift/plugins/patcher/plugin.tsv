@@ -1,0 +1,4 @@
+# Patcher（Effects と Generators の本体 2 つを 1 フォルダに置く、Issue #2075）。hook: inputs/plugin-hooks.tsv の Patcher 行の RVA 3 つ（両本体とも 0x1b900・0x39b50・0x39b70）。omit: -（setjmp エントリは自動検出で除外）。補助の DLL は無い（Issue #2002）。
+key	guest	role	sha256	size	hook	args	omit
+effects.patcher.patcher_x64.dll	Plugins\Fruity\Effects\Patcher\Patcher_x64.dll	本体	ee11530d38ed2ecc8f19804d778fdbf48514eae4b8b89dc275cf7ef14dec78bf	7056384	rva:0x1b900,0x39b50,0x39b70	--pdata	-
+generators.patcher.patcher_x64.dll	Plugins\Fruity\Generators\Patcher\Patcher_x64.dll	本体	6aef57bc6e4acf17f78d401178eba3cbe9a8e7ba25d8dc60b0cd098cb0fcc370	7052800	rva:0x1b900,0x39b50,0x39b70	--pdata	-
