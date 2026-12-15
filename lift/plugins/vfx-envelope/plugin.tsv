@@ -1,0 +1,3 @@
+# VFX Envelope（Effects、本体 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x1b7b0・0x389e0・0x38a00、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。
+key	guest	role	sha256	size	hook	args	omit
+effects.vfx-envelope.vfx_envelope_x64.dll	Plugins\Fruity\Effects\VFX Envelope\VFX Envelope_x64.dll	本体	b56e108eac726b607681d29b22258ab323c5e5cdec42b0a2ab70ad459448dfc6	5758976	rva:0x1b7b0,0x389e0,0x38a00	--pdata	-
