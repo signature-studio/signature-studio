@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const CLOSED = [1315, 1319, 1324, 1336, 1337, 1338, 1382, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, 1484, 1499, 1502, 1503, 1504, 1505, 1535, 1544];
+const CLOSED = [1315, 1319, 1324, 1336, 1337, 1338, 1382, 1386, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, 1484, 1499, 1502, 1503, 1504, 1505, 1535, 1544];
 const MARK = new RegExp(`'#(${CLOSED.join('|')})'`, 'g');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const e2e = path.resolve(here, '..');
@@ -28,7 +28,9 @@ function closedMarksIn(text) {
 test('the closed-mark detector takes a quoted closed number and ignores an open one, a menu item and a bare number', () => {
   assert.deepEqual(closedMarksIn("  expectFail: '#1499',"), ["1: '#1499'"]);
   assert.deepEqual(closedMarksIn("expectFail: ['#1395', '#1419']"), ["1: '#1419'"]);
-  assert.deepEqual(closedMarksIn("expectFail: '#1386'"), []);
+  assert.deepEqual(closedMarksIn("expectFail: '#1386'"), ["1: '#1386'"]);
+  assert.deepEqual(closedMarksIn("expectFail: '#1535'"), ["1: '#1535'"]);
+  assert.deepEqual(closedMarksIn("expectFail: '#1953'"), []);
   assert.deepEqual(closedMarksIn('chooseItem(ctx, ["Add","#5","#5"])'), []);
   assert.deepEqual(closedMarksIn("// #1429 is closed\nconst x = '#14290';"), []);
 });

@@ -27,9 +27,9 @@
 // stdout: one JSON line per display row (the JSON is written also when the run failed: its error fields say what). stderr: the log.
 // Exit 0 only when every row meets the acceptance (rowPasses, the same rule as judge.jq, lib/plan.mjs scenarioPasses): servedHeadersMatch; the scenarios; no scenario is skipped or has an error (marked or not, Issue #1528);
 // each scenario has dprOk not false (its page is at the row's DPR); each scenario that has no expectFail is ok with 0 pageErrors, 0 consoleErrors, 0 stuckToasts and 0 failedRequests;
-// each scenario with an expectFail (a known defect: '#<Issue>' or 'new') has 0 pageErrors, 0 consoleErrors and 0 failedRequests, and no engine stop (engineStops 0 and not engineStuckRunning)
-// unless it declares the stop (expectStop: '#<Issue>' or 'new'); its stuckToasts and ok are only written to the JSON. The row's expectFail lists the marks of its scenarios: [{name, issue}] (a scenario with two marks gives two entries).
-// A scenario that carries a mark and passes (ok, and 0 pageErrors, consoleErrors, stuckToasts and failedRequests) is warned about on stderr: remove the mark. Temporary files are in the repository's .tmp-e2e-* and are removed.
+// each scenario with an expectFail (a known defect: '#<Issue>' or 'new') must NOT pass unexpectedly (ok === true fails closed as a stale mark), has 0 pageErrors, 0 consoleErrors and 0 failedRequests, and no engine stop (engineStops 0 and not engineStuckRunning)
+// unless it declares the stop (expectStop: '#<Issue>' or 'new'); its stuckToasts is only written to the JSON. The row's expectFail lists the marks of its scenarios: [{name, issue}] (a scenario with two marks gives two entries).
+// A scenario that carries a mark and passes (ok === true) fails acceptance in scenarioPasses and judge.jq (and logs a reminder on stderr to remove the mark). Temporary files are in the repository's .tmp-e2e-* and are removed.
 // The count of scenarios is that of the set (browser-face: 1).
 // Each scenario has: ms (the time from its start to its end), displays (its declared displays), dprOk (the page's DPR is the row's: true, false, or null for the random row),
 // engineStop: null, or when the engine stopped (engineStops > 0, or its state is error or exited) the engine's stop: the facts of its own stop report and the report's lines (lib/stop.mjs),
@@ -102,7 +102,7 @@ async function engineStopOf(page, cdp, origin, watchedExit = null) {
   return stopOf(lines, (await g.state())?.exit ?? watchedExit);
 }
 
-/** a scenario with a mark that passes (ok, and every counter 0) is warned about on stderr: its mark is to be removed (a failure is not raised by it) */
+/** logs a stale-mark reminder on stderr when a marked scenario passes cleanly (scenarioPasses and judge.jq fail closed on expectFail != null && ok === true) */
 function warnIfPassed(out) {
   const clean = out.ok === true && out.error === null && out.pageErrors === 0 && out.consoleErrors === 0 && out.stuckToasts === 0 && out.failedRequests === 0 && out.engineStops === 0;
   if (!clean) return;

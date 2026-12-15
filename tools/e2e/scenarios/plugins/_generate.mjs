@@ -85,13 +85,12 @@ function main() {
   for (const f of fs.readdirSync(here)) if (/^(builtin|external|position)-.*\.mjs$/.test(f)) fs.rmSync(path.join(here, f));
 
   const feature = [];
-  const marks = { batch: 0, insert: 0, external: 0, unmarked: 0 };
+  const marks = { batch: 0, insert: 0, external: 0 };
   let written = 0;
   for (const r of rows) {
     const external = r.kind === 'external';
     const mark = markOf({ name: r.name, kind: r.kind, issuesTsv });
-    if (mark === null) marks.unmarked++;
-    else if (mark === INSERT_MARK) marks.insert++;
+    if (mark === INSERT_MARK) marks.insert++;
     else if (mark === EXTERNAL_MARK) marks.external++;
     else marks.batch++;
     const covers = [r.id, ...FEATURE_KINDS.map((k) => `plugins/${k}/${r.slug}`)];
@@ -106,7 +105,7 @@ function main() {
   const tsv = [['id', 'kind', 'name', 'expected', 'how'], ...feature, ...TOOL_FEATURES.map((t) => [t[0], t[1], t[2], t[3], t[4]])];
   fs.writeFileSync(path.join(e2e, 'features', 'plugins.tsv'), `${tsv.map((c) => c.join('\t')).join('\n')}\n`);
   process.stdout.write(`plugins: ${rows.length} (effects ${rows.filter((r) => r.kind === 'effects').length}, generators ${rows.filter((r) => r.kind === 'generators').length}, external ${rows.filter((r) => r.kind === 'external').length}); files ${written}; feature rows ${tsv.length - 1}\n`);
-  process.stdout.write(`marks: batch Issue ${marks.batch}, ${INSERT_MARK ?? 'unmarked'} ${marks.insert}, ${EXTERNAL_MARK ?? 'unmarked'} ${marks.external}, unmarked ${marks.unmarked}\n`);
+  process.stdout.write(`marks: batch Issue ${marks.batch}, ${INSERT_MARK} ${marks.insert}, ${EXTERNAL_MARK} ${marks.external}\n`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

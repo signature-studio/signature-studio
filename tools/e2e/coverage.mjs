@@ -66,8 +66,7 @@ export function computeCoverage({ features, rows, mins = {} }) {
     for (const s of row.scenarios ?? []) {
       if (!s || typeof s !== 'object') continue;
       if (s.skipped === true) continue;
-      const marked = (s.expectFail ?? null) !== null && (!Array.isArray(s.expectFail) || s.expectFail.length > 0);
-      if (marked) {
+      if ((s.expectFail ?? null) !== null) {
         const key = s.id ?? s.name;
         const globalKey = `${s.area ?? ''}\0${key}`;
         efSeen.add(globalKey);
