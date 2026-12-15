@@ -1,0 +1,3 @@
+# Fruity Spectroman (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (none).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-spectroman.fruity_spectroman_x64.dll	Plugins\Fruity\Effects\Fruity Spectroman\Fruity Spectroman_x64.dll	本体	77b96ac8f7066c2f30819a07820f346aa39f5ea068e2d2825900b541661c05a9	3756544	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
