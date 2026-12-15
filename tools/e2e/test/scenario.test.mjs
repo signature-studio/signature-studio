@@ -166,7 +166,7 @@ test('displays: the three names and dpr:<number>, the CSS size of 3840 x 2160 at
 });
 
 test('rowPasses: a passing row, a skipped scenario, a failing one, and a mark scenario', () => {
-  const good = { servedHeadersMatch: true, error: null, scenarios: [{ ok: true, expectFail: null, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0 }] };
+  const good = { servedHeadersMatch: true, accessGate: true, error: null, scenarios: [{ ok: true, expectFail: null, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0 }] };
   assert.equal(rowPasses(good, 1), true);
   assert.equal(rowPasses({ ...good, scenarios: [{ ...good.scenarios[0], skipped: true }] }, 1), false);
   assert.equal(rowPasses({ ...good, scenarios: [{ ...good.scenarios[0], ok: false }] }, 1), false);
@@ -290,7 +290,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const judgeJq = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'judge.jq');
   const runJq = (scenarios) =>
     spawnSync('jq', ['-e', '-s', '-f', judgeJq], {
-      input: JSON.stringify({ servedHeadersMatch: true, error: null, display: { achievedFps: 60, presentFps: 60 }, scenarios }) + '\n',
+      input: JSON.stringify({ servedHeadersMatch: true, accessGate: true, error: null, display: { achievedFps: 60, presentFps: 60 }, scenarios }) + '\n',
       encoding: 'utf8',
     });
   const jqVer = spawnSync('jq', ['--version'], { stdio: 'ignore' });

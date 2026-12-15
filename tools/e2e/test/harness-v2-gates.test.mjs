@@ -64,6 +64,7 @@ const baseScenario = {
 
 const makeRow = (sc, display = { achievedFps: 60, presentFps: 30 }) => ({
   servedHeadersMatch: true,
+  accessGate: true,
   error: null,
   display,
   scenarios: [sc],

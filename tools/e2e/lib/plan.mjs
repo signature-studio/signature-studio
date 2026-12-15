@@ -106,7 +106,7 @@ export function rowsFor(name, items) {
 export function rowPasses(row, n = row.scenarios?.length) {
   const fpsOk = row.display?.achievedFps === undefined || (typeof row.display.achievedFps === 'number' && row.display.achievedFps > 0);
   const presentOk = row.display?.presentFps == null || (typeof row.display.presentFps === 'number' && row.display.presentFps > 0);
-  return row.servedHeadersMatch === true && row.error === null && fpsOk && presentOk && row.scenarios.length === n && row.scenarios.every(scenarioPasses);
+  return row.servedHeadersMatch === true && row.accessGate === true && row.error === null && fpsOk && presentOk && row.scenarios.length === n && row.scenarios.every(scenarioPasses);
 }
 
 /** the engine stopped in the scenario: its stop report (engineStops > 0), or the engine stayed in `running` for more than 90 s (engineStuckRunning) */

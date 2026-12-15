@@ -1,5 +1,6 @@
 # Harness V2 E2E gate (tools/e2e/judge.jq):
 # Hardened against V1 blind spots:
+# - Requires servedHeadersMatch == true and accessGate == true (fail-closed Access enforcement).
 # - Requires achievedFps > 0 (0 FPS never passes).
 # - Requires presentFps > 0 when presentFps is reported (real canvas presents, not just rAF).
 # - Fails on any startStalls > 0 or engineLateWriteLost > 0.
@@ -32,7 +33,7 @@ def allowed_gating_suppression:
 (.[].scenarios[] | select(.expectFail != null and .ok == true)
   | debug("E2E 警告: \(.name) は印 \(.expectFail) の付いた既知の欠陥だが通った。印を外す") | empty),
 (length >= 1 and all(.[];
-  .servedHeadersMatch == true and .error == null
+  .servedHeadersMatch == true and .accessGate == true and .error == null
   and (.display.achievedFps | type) == "number" and .display.achievedFps > 0
   and (.display.presentFps == null or ((.display.presentFps | type) == "number" and .display.presentFps > 0))
   and (.scenarios | length) >= 1

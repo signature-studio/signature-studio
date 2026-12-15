@@ -115,12 +115,12 @@ export default defineScenario({
 
 - 画素の期待値は `golden/visual/<kind>.tsv`(`キー<TAB>ハッシュ<TAB>許容誤差`)。kind は `window`・`theme`・`language`・`dpr`・`start`。ハッシュは矩形の RGB バイト列の SHA-256(`lib/picture.mjs` の `regionHash`)。
 - 同じ場所の `<kind>.cells.tsv` は、矩形を 16 x 16 の区画に分けた、区画ごとの平均の R・G・B(16 進)。ハッシュが違うときは、区画の判定で差を見る: 平均のどれかのチャンネルが 8(255 中)を超えて動いた区画の割合が、行の許容誤差以内なら `within`、超えたら `differs`(`lib/visual.mjs` の `judgeGolden`)。許容誤差の既定は 0.02(256 区画のうち 5 区画まで)。
-- キーの無い行は、その実行の画素を初回の値として書く(`recorded`)。キーには DPR を含める(`@dpr1.25` など)。
-- 更新: 値を変える理由を報告に書いた時だけ。該当の行(`<kind>.tsv` と `<kind>.cells.tsv` の両方)を消し、同じ DPR の実行で書き直す。変わった時は、報告に区画の割合を書く。
+- キーの無い行はファイルへ自動追記せず、不合格(`missing`)にする(`GOLDEN_OK` は `same` と `within` のみで、`missing` や `recorded` は合格にしない)。キーには DPR を含める(`@dpr1.25` など)。
+- 更新: 値を変える理由を報告に書いた時だけ。実行結果の JSONL から `node tools/e2e/lib/visual.mjs record <run.jsonl>...` (既存キーの上書きは `--overwrite` を併用)で `<kind>.tsv` と `<kind>.cells.tsv` を更新し、コミット後に再実行して `same` で通す。変わった時は、報告に区画の割合を書く。
 - 判定の式(`lib/visual.mjs`): 縁は、ウィンドウ矩形の 4 辺それぞれで、外側と内側の対比が 20 以上、縁の線の幅(外側にも内側にも似ない画素)が 2 以下、柔らかい帯(10〜90 %)が 2 以下。黒い領域は全体の 64 x 64 の区画で、全画素が 0 の数が 0。文字は上部バー(TNewMenu)の色の数が 8 以上、輝度の幅が 40 以上。カーソルは `image-set` で、宣言された倍率が DPR に一致(0.01 以内)。
 - DPR のシナリオは、CDP の Emulation で DPR を設定し(物理の大きさを保つ)、測って、最後に戻す。乱数の 2 点は、シード 1496 で引いた固定の値(キーに値が入る)。
 - 表示: visual の全件は `4k-dpr1`(DPR 1。乱数の表示は使わない。キーが毎回変わるため)。
-- 黒い領域: 数えるのは Browser ウィンドウ(`TEdgeBrowser`)の外だけ。Browser ウィンドウの範囲の黒い区画は `browserBlack` として別に出す(判定には入れない。原因は未確認)。
+- 黒い領域(`analyzeBlackTiles` / `blackReport`): 判定(`outsideBrowser === 0`)は Browser ウィンドウ(`TEdgeBrowser`)の外の 64 x 64 区画を見る。区画の全域が `TEdgeBrowser` 矩形に収まるものだけを `inBrowser` に分け、境界をまたぐ区画は外(`outsideBrowser`)として不合格にする。全体の件数・割合・範囲(`totalBlack`・`blackShare`・`allBbox`・`inBrowserBbox`)も結果へ出す(#1533。原因は未確認)。
 - エンジンが止まった場合: 次の visual の場面の開始で、ページを読み直して曲を開き直す(`lib/visual.mjs` の `recover`。DPR は行の基準に戻す)。
 - 印 `new` の場面(ウィンドウの境界・テキスト欄のカーソル・DPR 2.06 の設定ウィンドウ)は、判定の式に合わない値、または測れない値が出た場面。値は run の出力に残る。
 - 実行の順序(#1533): シャードの割り当ては ID の順のまま、シャードの中の実行順だけを、テーマと言語の状態が同じ場面が続くように並べる(`lib/scenario.mjs` の `runOrder`)。テーマや言語の切り替えは 1 回 30 秒ほどかかり、予算(35 分)を超えると後ろの場面が `skipped` になる。
@@ -200,7 +200,7 @@ export default defineScenario({
 
 ## 判定の基準(`judge.jq`・`rowPasses`)
 
-- `servedHeadersMatch` が true。`error` が無い。
+- `servedHeadersMatch` と `accessGate` がともに true。`error` が無い。
 - 全てのシナリオ: `skipped` が無い。`dprOk` が falseでない(ページの DPR が行の表示の DPR と同じ。`4k-random` の行は確かめない)。
 - マーク無しのシナリオ: `ok`・`pageErrors` 0・`consoleErrors` 0・`stuckToasts` 0・`failedRequests` 0。
 - マーク付きのシナリオ: `pageErrors`・`consoleErrors`・`failedRequests` が 0。エンジンの停止が無い(`engineStops` 0・`engineStuckRunning` が false)。ただし `expectStop` が在るシナリオは停止を問わない。

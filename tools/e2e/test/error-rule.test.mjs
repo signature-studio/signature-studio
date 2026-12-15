@@ -11,7 +11,7 @@ const base = {
   id: 'visual/black-dpr-random-2', ok: true, expectFail: null, expectStop: null, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0,
   engineStops: 0, engineStuckRunning: false, dprOk: null, skipped: false, error: null,
 };
-const row = (s) => ({ servedHeadersMatch: true, error: null, scenarios: [s] });
+const row = (s) => ({ servedHeadersMatch: true, accessGate: true, error: null, scenarios: [s] });
 const CRASH = 'page.evaluate: Target crashed';
 const marked = { ...base, ok: false, expectFail: 'new' };
 const crashed = { ...base, ok: false, error: CRASH };

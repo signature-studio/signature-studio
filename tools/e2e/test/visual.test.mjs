@@ -34,14 +34,17 @@ test('a small colour change (within the cell limit) is not a difference', () => 
   assert.equal(cellsShare(a, b), 0);
 });
 
-test('a hard edge is sharp; a blurred edge is not; a flat side is not an edge', () => {
+test('a hard edge is sharp; a blurred edge is not; a flat or faint (< 20 contrast) side is not sharp', () => {
   assert.equal(sideReading([0, 0, 0, 0, 0, 0, 200, 200, 200, 200, 200, 200]).sharp, true);
   const blur = sideReading([0, 0, 0, 0, 20, 60, 100, 140, 180, 200, 200, 200]);
   assert.equal(blur.sharp, false);
   assert.equal(sideReading([50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]).sharp, false);
   const faint = sideReading([50, 50, 50, 50, 50, 50, 55, 55, 55, 55, 55, 55]);
-  assert.equal(faint.sharp, true);
+  assert.equal(faint.sharp, false);
   assert.equal(faint.contrast, 5);
+  const threshold = sideReading([50, 50, 50, 50, 50, 50, 70, 70, 70, 70, 70, 70]);
+  assert.equal(threshold.sharp, true);
+  assert.equal(threshold.contrast, 20);
 });
 
 test('a 1 px frame on a window is read as a frame of 1 with sharp sides', () => {

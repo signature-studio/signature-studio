@@ -1,0 +1,559 @@
+// Wave 37b unit tests (CODEBASE_AUDIT.md T-05 & T-08):
+// - T-05: servedHeadersMatch & accessGate fail-closed enforcement (served.mjs, plan.mjs, judge.jq),
+//   coverage.mjs passing() error/stop/DPR rejection, and judge-coverage.jq unknownCovers == 0 gate.
+// - T-08: visual.mjs fail-closed missing/recorded goldens, contrast >= 20 edge threshold,
+//   and strict whole-picture + boundary-safe black-tile reporting.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS } from '../../../app/shared/headers.ts';
+import { BR_CACHE, RAW_CACHE, bundleObjects, inProcessDelivery } from '../lib/delivery.mjs';
+import { probeServed } from '../lib/served.mjs';
+import { rowPasses } from '../lib/plan.mjs';
+import { AREAS } from '../lib/scenario.mjs';
+import { computeCoverage, passing, readFeatures } from '../coverage.mjs';
+import {
+  EDGE_MIN_CONTRAST,
+  GOLDEN_KINDS,
+  GOLDEN_OK,
+  analyzeBlackTiles,
+  cellsOf,
+  edgeReadings,
+  goldenPasses,
+  judgeGolden,
+  recordGoldensFromRuns,
+  sideReading,
+} from '../lib/visual.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..', '..', '..');
+const JUDGE = path.join(here, '..', 'judge.jq');
+const JUDGE_COV = path.join(here, '..', 'judge-coverage.jq');
+const hasJq = spawnSync('jq', ['--version']).status === 0;
+
+function makePic(w, h, rgb) {
+  const stride = w * 4;
+  const bytes = Buffer.alloc(stride * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const [r, g, b] = rgb(x, y);
+      const i = y * stride + 4 * x;
+      bytes[i] = r;
+      bytes[i + 1] = g;
+      bytes[i + 2] = b;
+      bytes[i + 3] = 255;
+    }
+  }
+  return { w, h, stride, bytes };
+}
+
+function makeServedFixture(dir) {
+  const rawDir = path.join(dir, 'raw');
+  const brDir = path.join(dir, 'br');
+  fs.mkdirSync(rawDir, { recursive: true });
+  fs.mkdirSync(brDir, { recursive: true });
+  const bundle = 'ss-Oz';
+  const brFile = 'engine.a1b2c3d4.wasm';
+  const wasmBody = Buffer.from('synthetic-wasm-bytes\n'.repeat(64));
+  const brBytes = zlib.brotliCompressSync(wasmBody);
+  fs.writeFileSync(path.join(brDir, brFile), brBytes);
+  const manifest = {
+    schema: 1,
+    bundle: { name: bundle, version: 'test' },
+    engine: {
+      kind: 'signature-studio-v1',
+      wasm: { url: `/assets/${bundle}/${brFile}`, size: wasmBody.length, sha256: '0'.repeat(64), compression: 'br', encodedSize: brBytes.length },
+      args: ['/data/engine.dll'],
+      env: {},
+      options: { root: '/data', hostFilesAbi: 'crucible-wasm-v1' },
+    },
+    seedPack: { url: `/assets/${bundle}/${brFile}`, size: wasmBody.length, sha256: '0'.repeat(64), compression: 'br', encodedSize: brBytes.length, format: 'ssseedp1' },
+    dllPack: { url: `/assets/${bundle}/${brFile}`, size: wasmBody.length, sha256: '0'.repeat(64), compression: 'br', encodedSize: brBytes.length, format: 'sspack1' },
+    lazy: [],
+  };
+  fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest));
+  return { bundle, brFile, objects: bundleObjects(rawDir, brDir, bundle) };
+}
+
+async function withWireServer({ allowNoTokenDoc = false, allowNoTokenMani = false, omitCsp = false }, fn) {
+  const baseHeaders = { ...ISOLATION_HEADERS, ...PRIVACY_HEADERS };
+  const server = http.createServer((req, res) => {
+    const hasToken = Boolean(req.headers['cf-access-jwt-assertion']);
+    if (req.url === '/') {
+      if (!hasToken && !allowNoTokenDoc) {
+        res.writeHead(403, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('forbidden');
+        return;
+      }
+      const headers = { ...baseHeaders, 'Content-Type': 'text/html; charset=utf-8' };
+      if (!omitCsp) headers['Content-Security-Policy'] = CSP;
+      res.writeHead(200, headers);
+      res.end('<!doctype html>');
+      return;
+    }
+    if (req.url === '/assets/manifest.json') {
+      if (!hasToken && !allowNoTokenMani) {
+        res.writeHead(403, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('forbidden');
+        return;
+      }
+      res.writeHead(200, { ...baseHeaders, 'Content-Type': 'application/json', 'Cache-Control': `${RAW_CACHE}, no-transform` });
+      res.end('{}');
+      return;
+    }
+    if (req.url?.startsWith('/assets/')) {
+      if (!hasToken) {
+        res.writeHead(403, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('forbidden');
+        return;
+      }
+      res.writeHead(200, { ...baseHeaders, 'Content-Type': 'application/wasm', 'Cache-Control': `${BR_CACHE}, no-transform`, 'Content-Encoding': 'gzip' });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404, baseHeaders);
+    res.end('not found');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  try {
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+  }
+}
+
+// ---- T-05: servedHeadersMatch + accessGate (served.mjs, plan.mjs, judge.jq) -------------------------------------------
+
+test('T-05 probeServed: requires Access 403 on wire and worker, and folds accessGate into servedHeadersMatch', async () => {
+  const dir = fs.mkdtempSync(path.join(repo, '.tmp-test-served-'));
+  const delivery = await inProcessDelivery();
+  try {
+    const { bundle, brFile, objects } = makeServedFixture(dir);
+    const runProbe = (origin) =>
+      probeServed({
+        origin,
+        token: delivery.newToken(),
+        bundle,
+        brFile,
+        objects,
+        accessEnv: delivery.accessEnv,
+        manifestCacheStored: RAW_CACHE,
+      });
+
+    // 1. Healthy Access gate + valid headers -> both accessGate and servedHeadersMatch true
+    await withWireServer({}, async (origin) => {
+      const r = await runProbe(origin);
+      assert.equal(r.accessGate, true, JSON.stringify(r.checks));
+      assert.equal(r.servedHeadersMatch, true, JSON.stringify(r.checks));
+      assert.equal(r.checks.length, 9);
+      assert.ok(r.checks.every((c) => c.diffs.length === 0));
+    });
+
+    // 2. Fail-open document route (200 with valid headers, no token) -> BOTH accessGate and servedHeadersMatch false
+    await withWireServer({ allowNoTokenDoc: true }, async (origin) => {
+      const r = await runProbe(origin);
+      assert.equal(r.accessGate, false);
+      assert.equal(r.servedHeadersMatch, false);
+      const gateCheck = r.checks.find((c) => c.reading === 'wire-no-token' && c.path === '/');
+      assert.ok(gateCheck);
+      assert.equal(gateCheck.status, 200);
+      assert.match(gateCheck.diffs.join('; '), /status 200 \(want 403\)/);
+    });
+
+    // 3. Fail-open manifest route (200 without token while / returns 403) -> BOTH accessGate and servedHeadersMatch false
+    await withWireServer({ allowNoTokenMani: true }, async (origin) => {
+      const r = await runProbe(origin);
+      assert.equal(r.accessGate, false);
+      assert.equal(r.servedHeadersMatch, false);
+      const gateCheck = r.checks.find((c) => c.reading === 'wire-no-token' && c.path === '/assets/manifest.json');
+      assert.ok(gateCheck);
+      assert.equal(gateCheck.status, 200);
+      assert.match(gateCheck.diffs.join('; '), /status 200 \(want 403\)/);
+    });
+
+    // 4. Healthy Access gate but missing CSP header -> accessGate true, servedHeadersMatch false
+    await withWireServer({ omitCsp: true }, async (origin) => {
+      const r = await runProbe(origin);
+      assert.equal(r.accessGate, true);
+      assert.equal(r.servedHeadersMatch, false);
+    });
+  } finally {
+    await delivery.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T-05 plan.mjs & judge.jq: both fail closed unless servedHeadersMatch === true AND accessGate === true', { skip: !hasJq && 'jq is not installed' }, () => {
+  const sc = {
+    id: 'smoke/opfs-file-open',
+    name: 'opfs-file-open',
+    area: 'smoke',
+    ok: true,
+    expectFail: null,
+    expectStop: null,
+    pageErrors: 0,
+    consoleErrors: 0,
+    stuckToasts: 0,
+    failedRequests: 0,
+    engineStops: 0,
+    engineStuckRunning: false,
+    dprOk: true,
+    skipped: false,
+    error: null,
+    startStalls: 0,
+    engineLateWriteLost: 0,
+    presentFps: 30,
+  };
+  const makeRow = (overrides = {}) => ({
+    servedHeadersMatch: true,
+    accessGate: true,
+    error: null,
+    display: { achievedFps: 60, presentFps: 30 },
+    scenarios: [sc],
+    ...overrides,
+  });
+  const runJudge = (row) => spawnSync('jq', ['-e', '-s', '-f', JUDGE], { input: `${JSON.stringify(row)}\n`, encoding: 'utf8' });
+
+  // Passing baseline
+  assert.equal(rowPasses(makeRow(), 1), true);
+  assert.equal(runJudge(makeRow()).status, 0);
+
+  // accessGate false -> rejected by both
+  assert.equal(rowPasses(makeRow({ accessGate: false }), 1), false);
+  assert.notEqual(runJudge(makeRow({ accessGate: false })).status, 0);
+
+  // accessGate null -> rejected by both
+  assert.equal(rowPasses(makeRow({ accessGate: null }), 1), false);
+  assert.notEqual(runJudge(makeRow({ accessGate: null })).status, 0);
+
+  // accessGate omitted -> rejected by both
+  const omitted = makeRow();
+  delete omitted.accessGate;
+  assert.equal(rowPasses(omitted, 1), false);
+  assert.notEqual(runJudge(omitted).status, 0);
+
+  // servedHeadersMatch false with accessGate true -> rejected by both
+  assert.equal(rowPasses(makeRow({ servedHeadersMatch: false }), 1), false);
+  assert.notEqual(runJudge(makeRow({ servedHeadersMatch: false })).status, 0);
+});
+
+// ---- T-05: coverage.mjs passing() & judge-coverage.jq unknownCovers == 0 ----------------------------------------------
+
+test('T-05 coverage.mjs passing(): rejects errors, browser/request errors, stops, stalls, late-write drops, bad presentFps, and DPR mismatch', () => {
+  const clean = {
+    id: 'page/ok',
+    area: 'page',
+    ok: true,
+    skipped: false,
+    expectFail: null,
+    error: null,
+    pageErrors: 0,
+    consoleErrors: 0,
+    failedRequests: 0,
+    stuckToasts: 0,
+    engineStops: 0,
+    engineStuckRunning: false,
+    startStalls: 0,
+    engineLateWriteLost: 0,
+    dprOk: true,
+    presentFps: 45,
+    covers: ['page/module/a'],
+  };
+  assert.equal(passing(clean), true);
+  assert.equal(passing({ ...clean, dprOk: null }), true, 'random display dprOk: null is allowed');
+
+  const invalidCases = [
+    ['null', null],
+    ['skipped', { ...clean, skipped: true }],
+    ['not ok', { ...clean, ok: false }],
+    ['scenario error', { ...clean, error: 'page.evaluate: Target crashed' }],
+    ['pageErrors > 0', { ...clean, pageErrors: 1 }],
+    ['consoleErrors > 0', { ...clean, consoleErrors: 2 }],
+    ['failedRequests > 0', { ...clean, failedRequests: 1 }],
+    ['stuckToasts > 0', { ...clean, stuckToasts: 1 }],
+    ['engineStops > 0', { ...clean, engineStops: 1 }],
+    ['engineStuckRunning', { ...clean, engineStuckRunning: true }],
+    ['startStalls > 0', { ...clean, startStalls: 1 }],
+    ['engineLateWriteLost > 0', { ...clean, engineLateWriteLost: 1 }],
+    ['dprOk false', { ...clean, dprOk: false }],
+    ['presentFps zero', { ...clean, presentFps: 0 }],
+    ['presentFps negative', { ...clean, presentFps: -5 }],
+  ];
+  const features = [{ id: 'page/module/a', area: 'page' }];
+  for (const [label, sc] of invalidCases) {
+    assert.equal(passing(sc), false, `passing() must reject ${label}`);
+    if (sc && typeof sc === 'object') {
+      const cov = computeCoverage({ features, rows: [{ servedHeadersMatch: true, accessGate: true, error: null, scenarios: [sc] }] });
+      assert.equal(cov.covered, 0, `computeCoverage must not count feature for ${label}`);
+      assert.equal(cov.perArea.page.scenarios, 0, `computeCoverage must not count scenario for ${label}`);
+    }
+  }
+
+  // Row-level delivery or execution failure (including null or omitted servedHeadersMatch / accessGate) must fail closed
+  for (const badRow of [
+    { error: 'row 4k-dpr1: boom', servedHeadersMatch: true, accessGate: true, scenarios: [clean] },
+    { error: null, servedHeadersMatch: false, accessGate: true, scenarios: [clean] },
+    { error: null, servedHeadersMatch: null, accessGate: true, scenarios: [clean] },
+    { error: null, accessGate: true, scenarios: [clean] },
+    { error: null, servedHeadersMatch: true, accessGate: false, scenarios: [clean] },
+    { error: null, servedHeadersMatch: true, accessGate: null, scenarios: [clean] },
+    { error: null, servedHeadersMatch: true, scenarios: [clean] },
+  ]) {
+    const cov = computeCoverage({ features, rows: [badRow] });
+    assert.equal(cov.covered, 0);
+    assert.equal(cov.perArea.page.scenarios, 0);
+  }
+});
+
+test('T-05 judge-coverage.jq: enforces unknownCovers == 0 alongside per-area minimums', { skip: !hasJq && 'jq is not installed' }, () => {
+  const runCovJudge = (doc) => spawnSync('jq', ['-e', '-f', JUDGE_COV], { input: JSON.stringify(doc), encoding: 'utf8' });
+  const base = {
+    total: 2,
+    covered: 2,
+    unknownCovers: 0,
+    perArea: {
+      page: { features: 2, covered: 2, ratio: 1, scenarios: 2, min: { scenarios: 1, coverage: 0.5 } },
+      audio: { features: 0, covered: 0, ratio: 0, scenarios: 0, min: null },
+    },
+  };
+
+  assert.equal(runCovJudge(base).status, 0);
+
+  // unknownCovers > 0 must fail even when every area exceeds its .min
+  const withUnknown = runCovJudge({ ...base, unknownCovers: 1 });
+  assert.notEqual(withUnknown.status, 0);
+  assert.match(withUnknown.stderr, /unknownCovers/);
+
+  // Missing, null, negative, or non-numeric unknownCovers must fail closed
+  const omitted = { ...base };
+  delete omitted.unknownCovers;
+  assert.notEqual(runCovJudge(omitted).status, 0);
+  assert.notEqual(runCovJudge({ ...base, unknownCovers: null }).status, 0);
+  assert.notEqual(runCovJudge({ ...base, unknownCovers: -1 }).status, 0);
+  assert.notEqual(runCovJudge({ ...base, unknownCovers: '0' }).status, 0);
+
+  // Area below .min still fails even when unknownCovers === 0
+  const lowArea = runCovJudge({
+    ...base,
+    perArea: {
+      ...base.perArea,
+      page: { features: 2, covered: 0, ratio: 0, scenarios: 0, min: { scenarios: 1, coverage: 0.5 } },
+    },
+  });
+  assert.notEqual(lowArea.status, 0);
+});
+
+test('T-05 repository invariant: every area scenario cover ID exists in tools/e2e/features/*.tsv (zero unknownCovers)', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  const ids = new Set(features.map((f) => f.id));
+  const unknown = [];
+  for (const area of AREAS) {
+    const dir = path.join(repo, 'tools', 'e2e', 'scenarios', area);
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.mjs') && !f.startsWith('_')).sort()) {
+      const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
+      for (const c of sc.covers ?? []) {
+        if (!ids.has(c)) unknown.push(`${area}/${file}: ${c}`);
+      }
+    }
+  }
+  assert.deepEqual(unknown, []);
+});
+
+// ---- T-08: visual.mjs fail-closed goldens, contrast >= 20, and black-tile reporting -----------------------------------
+
+test('T-08 visual.mjs judgeGolden: fails closed on missing/recorded baselines and only writes via explicit record CLI', () => {
+  assert.deepEqual([...GOLDEN_OK], ['same', 'within']);
+  assert.equal(Object.isFrozen(GOLDEN_KINDS), true);
+  assert.throws(() => GOLDEN_KINDS.push('bogus'), TypeError);
+  assert.equal(goldenPasses({ status: 'same' }), true);
+  assert.equal(goldenPasses({ status: 'within' }), true);
+  assert.equal(goldenPasses({ status: 'recorded' }), false, 'recorded status must never pass');
+  assert.equal(goldenPasses({ status: 'missing' }), false, 'missing status must never pass');
+  assert.equal(goldenPasses({ status: 'differs' }), false);
+
+  const dir = fs.mkdtempSync(path.join(repo, '.tmp-test-visual-golden-'));
+  try {
+    const rect = { x: 0, y: 0, w: 32, h: 32 };
+    const picA = makePic(32, 32, () => [100, 120, 140]);
+    const hashFile = path.join(dir, 'window.tsv');
+    const cellsFile = path.join(dir, 'window.cells.tsv');
+
+    // 1. judgeGolden is strictly read-only: missing baseline fails closed AND does NOT create/write golden files
+    const missing = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
+    assert.equal(missing.kind, 'window');
+    assert.equal(missing.status, 'missing');
+    assert.equal(missing.golden, null);
+    assert.equal(missing.diffShare, null);
+    assert.equal(typeof missing.cells, 'string');
+    assert.equal(goldenPasses(missing), false);
+    assert.equal(fs.existsSync(hashFile), false, 'judgeGolden must not create hash TSV');
+    assert.equal(fs.existsSync(cellsFile), false, 'judgeGolden must not create cells TSV');
+
+    // 2. Explicit CLI recording entry point (`node tools/e2e/lib/visual.mjs record <run.jsonl> --golden-dir DIR`)
+    const jsonlFile = path.join(dir, 'run.jsonl');
+    fs.writeFileSync(jsonlFile, `${JSON.stringify({ scenarios: [{ id: 'visual/sample', results: missing }] })}\n`);
+    const cli = spawnSync(process.execPath, [path.join(here, '..', 'lib', 'visual.mjs'), 'record', jsonlFile, '--golden-dir', dir], { encoding: 'utf8' });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /recorded 1, updated 0, skipped 0/);
+    assert.equal(fs.existsSync(hashFile), true);
+    assert.equal(fs.existsSync(cellsFile), true);
+
+    // 3. Re-running judgeGolden against recorded baseline passes with 'same'
+    const same = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
+    assert.equal(same.status, 'same');
+    assert.equal(goldenPasses(same), true);
+
+    // 4. Tiny change within 2 % cell tolerance passes with 'within'; large change fails with 'differs' (carrying cells for --overwrite)
+    const picSmallDiff = makePic(32, 32, (x, y) => (x < 2 && y < 2 ? [220, 120, 140] : [100, 120, 140]));
+    const within = judgeGolden('window', 'sample@dpr1', picSmallDiff, rect, 0.02, { goldenDir: dir });
+    assert.equal(within.status, 'within');
+    assert.equal(goldenPasses(within), true);
+
+    const picBroken = makePic(32, 32, () => [0, 0, 0]);
+    const differs = judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir });
+    assert.equal(differs.status, 'differs');
+    assert.equal(typeof differs.cells, 'string');
+    assert.equal(goldenPasses(differs), false);
+
+    // 5. recordGoldensFromRuns skips existing keys without overwrite, and updates them only with overwrite=true (ignoring invalid kinds)
+    const diffLine = JSON.stringify({ scenarios: [{ id: 'visual/sample', results: differs }, { id: 'visual/bad', results: { ...differs, kind: '../escape' } }] });
+    assert.deepEqual(recordGoldensFromRuns([diffLine], { goldenDir: dir, overwrite: false }), { recorded: 0, updated: 0, skipped: 1 });
+    assert.equal(judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir }).status, 'differs');
+    // CLI exits non-zero when 0 baselines are written (existing key skipped without --overwrite)
+    const diffJsonl = path.join(dir, 'diff.jsonl');
+    fs.writeFileSync(diffJsonl, `${diffLine}\n`);
+    const cliSkip = spawnSync(process.execPath, [path.join(here, '..', 'lib', 'visual.mjs'), 'record', diffJsonl, '--golden-dir', dir], { encoding: 'utf8' });
+    assert.notEqual(cliSkip.status, 0);
+    assert.match(cliSkip.stderr, /0 baselines written.*skipped/);
+    assert.deepEqual(recordGoldensFromRuns([diffLine], { goldenDir: dir, overwrite: true }), { recorded: 0, updated: 1, skipped: 0 });
+    assert.equal(judgeGolden('window', 'sample@dpr1', picBroken, rect, 0.02, { goldenDir: dir }).status, 'same');
+    // Invalid tolerances fail closed in recordGoldensFromRuns instead of silently defaulting to TOLERANCE
+    for (const badTol of [null, -0.01, 1.5, '0.02']) {
+      const badTolLine = JSON.stringify({ scenarios: [{ id: 'visual/badtol', results: { ...differs, tolerance: badTol } }] });
+      assert.throws(() => recordGoldensFromRuns([badTolLine], { goldenDir: dir, overwrite: true }), /invalid golden tolerance/);
+    }
+
+    // 6. Missing/corrupt/negative tolerance column fails closed even when cells match (diffShare === 0)
+    const picACells = cellsOf(picA, rect);
+    fs.writeFileSync(cellsFile, `# key\tcells\nsample@dpr1\t${picACells}\n`);
+    for (const badRow of [
+      `sample@dpr1\t${'0'.repeat(64)}`,
+      `sample@dpr1\t${'0'.repeat(64)}\tNaN`,
+      `sample@dpr1\t${'0'.repeat(64)}\t-0.01`,
+    ]) {
+      fs.writeFileSync(hashFile, `# key\tsha256\ttolerance\n${badRow}\n`);
+      const corruptTol = judgeGolden('window', 'sample@dpr1', picA, rect, 0.02, { goldenDir: dir });
+      assert.equal(corruptTol.diffShare, 0, 'cells must match so this test isolates tolValid');
+      assert.equal(corruptTol.status, 'differs');
+      assert.equal(goldenPasses(corruptTol), false);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features/visual.tsv', () => {
+  assert.equal(EDGE_MIN_CONTRAST, 20);
+  assert.equal(sideReading([50, 50, 50, 50, 50, 50, 69, 69, 69, 69, 69, 69]).sharp, false);
+  assert.equal(sideReading([69, 69, 69, 69, 69, 69, 50, 50, 50, 50, 50, 50]).sharp, false);
+  assert.equal(sideReading([50, 50, 50, 50, 50, 50, 70, 70, 70, 70, 70, 70]).sharp, true);
+  assert.equal(sideReading([70, 70, 70, 70, 70, 70, 50, 50, 50, 50, 50, 50]).sharp, true);
+
+  const rect = { x: 20, y: 20, w: 60, h: 60 };
+  const lowContrast = makePic(100, 100, (x, y) => {
+    const inside = x >= 20 && x < 80 && y >= 20 && y < 80;
+    const v = inside ? 65 : 50;
+    return [v, v, v];
+  });
+  assert.equal(edgeReadings(lowContrast, rect).sharp, false);
+
+  const goodContrast = makePic(100, 100, (x, y) => {
+    const inside = x >= 20 && x < 80 && y >= 20 && y < 80;
+    const v = inside ? 75 : 50;
+    return [v, v, v];
+  });
+  assert.equal(edgeReadings(goodContrast, rect).sharp, true);
+});
+
+test('T-08 visual edge inventory: 33 carry expectFail: new, theme-veela-edge tracks #2074, and 3 live-verified scenarios remain unmarked', async () => {
+  const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
+  const edgeFiles = fs.readdirSync(dir)
+    .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
+    .sort();
+  assert.equal(edgeFiles.length, 37);
+  const unmarked = [];
+  const markedNew = [];
+  const markedTracked = [];
+  for (const file of edgeFiles) {
+    const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
+    if (sc.expectFail == null) unmarked.push(file);
+    else if (sc.expectFail === 'new') markedNew.push(file);
+    else markedTracked.push([file, sc.expectFail]);
+  }
+  assert.equal(markedNew.length, 33);
+  assert.deepEqual(markedTracked, [['theme-veela-edge.mjs', '#2074']]);
+  assert.deepEqual(unmarked, [
+    'window-right-click-channel-rack-edge.mjs',
+    'window-right-click-mixer-edge.mjs',
+    'window-tedgebrowser-edge.mjs',
+  ]);
+});
+
+test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser and reports canonical non-aliased fields', () => {
+  // 128 x 128 picture = 4 tiles of 64 x 64: (0,0), (64,0), (0,64), (64,64)
+  const clean = makePic(128, 128, () => [16, 20, 24]);
+  const rClean = analyzeBlackTiles(clean, { x: 0, y: 0, w: 64, h: 64 });
+  assert.equal('black' in rClean, false, 'no L-103/L-108 duplicate alias key');
+  assert.equal('bbox' in rClean, false, 'no L-103/L-108 duplicate alias key');
+  assert.equal(rClean.outsideBrowser, 0);
+  assert.equal(rClean.inBrowser, 0);
+  assert.equal(rClean.totalBlack, 0);
+  assert.equal(rClean.totalTiles, 4);
+  assert.equal(rClean.blackShare, 0);
+  assert.equal(rClean.outsideShare, 0);
+  assert.equal(rClean.outsideBbox, null);
+  assert.equal(rClean.allBbox, null);
+  assert.equal(rClean.inBrowserBbox, null);
+
+  // Tile (0,0)-(64,64) strictly inside Browser panel: counted in inBrowser & totalBlack, not outsideBrowser (#1533)
+  const insideOnly = makePic(128, 128, (x, y) => (x < 64 && y < 64 ? [0, 0, 0] : [20, 20, 20]));
+  const rInside = analyzeBlackTiles(insideOnly, { x: 0, y: 0, w: 64, h: 64 });
+  assert.equal(rInside.outsideBrowser, 0);
+  assert.equal(rInside.inBrowser, 1);
+  assert.equal(rInside.totalBlack, 1);
+  assert.equal(rInside.blackShare, 0.25);
+  assert.equal(rInside.outsideShare, 0);
+  assert.equal(rInside.outsideBbox, null);
+  assert.deepEqual(rInside.allBbox, [0, 0, 64, 64]);
+  assert.deepEqual(rInside.inBrowserBbox, [0, 0, 64, 64]);
+
+  // Tile (0,0)-(64,64) straddling Browser right edge (browser width 48 -> tile center 32 is inside, but x=48..64 spills outside)
+  const rStraddle = analyzeBlackTiles(insideOnly, { x: 0, y: 0, w: 48, h: 64 });
+  assert.equal(rStraddle.outsideBrowser, 1, 'tile spilling outside Browser bounds must fail outsideBrowser === 0');
+  assert.equal(rStraddle.inBrowser, 0, 'tile spilling outside Browser bounds must not be classified as inBrowser');
+  assert.equal(rStraddle.totalBlack, 1);
+  assert.deepEqual(rStraddle.outsideBbox, [0, 0, 64, 64]);
+  assert.deepEqual(rStraddle.allBbox, [0, 0, 64, 64]);
+  assert.equal(rStraddle.inBrowserBbox, null);
+
+  // Both an inside-Browser black tile (0,0) and an outside-Browser black tile (64,64)
+  const mixed = makePic(128, 128, (x, y) => ((x < 64 && y < 64) || (x >= 64 && y >= 64) ? [0, 0, 0] : [30, 30, 30]));
+  const rMixed = analyzeBlackTiles(mixed, { x: 0, y: 0, w: 64, h: 64 });
+  assert.equal(rMixed.outsideBrowser, 1);
+  assert.equal(rMixed.inBrowser, 1);
+  assert.equal(rMixed.totalBlack, 2);
+  assert.equal(rMixed.blackShare, 0.5);
+  assert.equal(rMixed.outsideShare, 0.25);
+  assert.deepEqual(rMixed.outsideBbox, [64, 64, 128, 128]);
+  assert.deepEqual(rMixed.allBbox, [0, 0, 128, 128]);
+  assert.deepEqual(rMixed.inBrowserBbox, [0, 0, 64, 64]);
+});

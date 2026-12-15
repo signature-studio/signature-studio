@@ -48,8 +48,8 @@ function diskBucket(objects) {
 }
 
 /**
- * probes: the document, the manifest (raw, no Content-Encoding) and one brotli object of the bundle.
- * `objects` are the bucket's objects of the run (lib/delivery.mjs bundleObjects); `accessCerts` is the test JWKS URL the Worker reads.
+ * probes: the document, the manifest (raw, no Content-Encoding) and one brotli object of the bundle, plus unauthenticated Access gate checks (wire and direct worker).
+ * `objects` are the bucket's objects of the run (lib/delivery.mjs bundleObjects); `accessEnv` is the test Access config the Worker reads.
  * Returns { servedHeadersMatch, accessGate, checks: [{reading, path, status, diffs}], wireContentEncoding }
  */
 export async function probeServed({ origin, token, bundle, brFile, objects, accessEnv, manifestCacheStored }) {
@@ -63,6 +63,9 @@ export async function probeServed({ origin, token, bundle, brFile, objects, acce
   const add = (reading, path, res, want, skip = []) => {
     checks.push({ reading, path, status: res.status, diffs: res.status === 200 ? compare(res, want, skip) : [`status ${res.status}`] });
   };
+  const addGate = (reading, path, res) => {
+    checks.push({ reading, path, status: res.status, diffs: res.status === 403 ? [] : [`status ${res.status} (want 403)`] });
+  };
 
   const doc = await get(`${origin}/`, token);
   add('wire', '/', doc, wantDoc);
@@ -73,15 +76,27 @@ export async function probeServed({ origin, token, bundle, brFile, objects, acce
   const wireContentEncoding = brWire.headers.get('content-encoding');
 
   const env = { ASSETS: { fetch: async () => new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } }) }, ASSETS_BUCKET: diskBucket(objects), ...accessEnv };
-  const direct = async (path) => worker.fetch(new Request(`${origin}${path}`, { headers: { 'Cf-Access-Jwt-Assertion': token } }), env);
+  const direct = async (path, authToken = token) =>
+    worker.fetch(new Request(`${origin}${path}`, { headers: authToken ? { 'Cf-Access-Jwt-Assertion': authToken } : {} }), env);
   const dMani = await direct('/assets/manifest.json');
   await dMani.body?.cancel();
   checks.push({ reading: 'worker', path: '/assets/manifest.json', status: dMani.status, diffs: dMani.status === 200 ? compare(dMani, wantMani) : [`status ${dMani.status}`] });
   const dBr = await direct(brPath);
   await dBr.body?.cancel();
   checks.push({ reading: 'worker', path: brPath, status: dBr.status, diffs: dBr.status === 200 ? compare(dBr, wantBr) : [`status ${dBr.status}`] });
-  const gate = await get(`${origin}/`, null);
-  const accessGate = gate.status === 403;
-  const servedHeadersMatch = checks.length === 5 && checks.every((c) => c.diffs.length === 0);
+
+  const gateDoc = await get(`${origin}/`, null);
+  addGate('wire-no-token', '/', gateDoc);
+  const gateMani = await get(`${origin}/assets/manifest.json`, null);
+  addGate('wire-no-token', '/assets/manifest.json', gateMani);
+  const dGateDoc = await direct('/', null);
+  await dGateDoc.body?.cancel();
+  addGate('worker-no-token', '/', dGateDoc);
+  const dGateMani = await direct('/assets/manifest.json', null);
+  await dGateMani.body?.cancel();
+  addGate('worker-no-token', '/assets/manifest.json', dGateMani);
+
+  const accessGate = gateDoc.status === 403 && gateMani.status === 403 && dGateDoc.status === 403 && dGateMani.status === 403;
+  const servedHeadersMatch = checks.length === 9 && checks.every((c) => c.diffs.length === 0) && accessGate;
   return { servedHeadersMatch, accessGate, wireContentEncoding, checks };
 }
