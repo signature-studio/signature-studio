@@ -1,5 +1,6 @@
-// The marks and the observations of the plugin scenarios (Issue #1508): a built-in plugin takes the open batch Issue that lists it, else the insertion mark #1535
-// (the Plugin database draws no row: #1535); the external plugins take #1324; a closed Issue is never a mark, and no scenario file of plugins/ marks one or 'new'.
+// The marks and the observations of the plugin scenarios (Issue #1508, S-03): a built-in plugin takes the open batch Issue that lists it, else the open insertion mark
+// INSERT_MARK (#1953, S-04 Plugin database listing order & INSTALLED_ROW); external plugins take EXTERNAL_MARK (#2039); a closed Issue (including #1535, #1324, #1544) is
+// never a mark (markOf fails closed on closed defaults), passing insertMark: null yields expectFail: null, and no scenario file of plugins/ marks a closed Issue or 'new'.
 // Every position scenario puts its plugin into the insert first. The generator's functions (scenarios/plugins/_generate.mjs) are pure: importing it does not write the files.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,8 +17,8 @@ const pluginsDir = path.join(repo, 'tools', 'e2e', 'scenarios', 'plugins');
 const CLOSED_MARK = new RegExp(`expectFail: .#(${CLOSED_ISSUES.map((n) => n.slice(1)).join('|')}).`);
 const titleOf = (n) => (issuesTsv.split(/\r?\n/).map((l) => l.split('\t')).find((f) => f[1] === n) ?? [])[2] ?? '';
 
-test('the closed Issues are the seven numbers that are closed (#1315 #1319 #1336 #1337 #1338 #1400 #1484)', () => {
-  assert.deepEqual([...CLOSED_ISSUES].sort(), ['#1315', '#1319', '#1336', '#1337', '#1338', '#1400', '#1484']);
+test('the closed Issues include the verified closed numbers (#1315 #1319 #1324 #1336 #1337 #1338 #1400 #1484 #1535 #1544)', () => {
+  assert.deepEqual([...CLOSED_ISSUES].sort(), ['#1315', '#1319', '#1324', '#1336', '#1337', '#1338', '#1400', '#1484', '#1535', '#1544']);
 });
 
 test('a built-in plugin takes the open batch Issue that lists it (its effects or instruments batch)', () => {
@@ -32,29 +33,52 @@ test('a closed batch Issue is never the mark: Fruity Center takes #1438 while it
   assert.equal(markOf({ name: 'Fruity Center', kind: 'effects', issuesTsv, closed: ['#1438'] }), INSERT_MARK);
 });
 
-test('a row that names one plugin is not a batch: Fruity Balance (#1342 splits its code), Fruity Filter (#1319 closed) and Sytrus take the insertion mark #1535', () => {
+test('a row that names one plugin is not a batch: Fruity Balance (#1342 splits its code), Fruity Filter (#1319 closed), FLEX (#1544 closed) and Sytrus take open INSERT_MARK (#1953)', () => {
   assert.match(titleOf('#1342'), /Fruity Balance を/);
   assert.equal(markOf({ name: 'Fruity Balance', kind: 'effects', issuesTsv }), INSERT_MARK);
   assert.equal(markOf({ name: 'Fruity Filter', kind: 'effects', issuesTsv }), INSERT_MARK);
   assert.equal(markOf({ name: 'Fruity Delay 2', kind: 'effects', issuesTsv }), INSERT_MARK);
   assert.equal(markOf({ name: 'Sytrus', kind: 'generators', issuesTsv }), INSERT_MARK);
+  assert.equal(markOf({ name: 'FLEX', kind: 'generators', issuesTsv }), INSERT_MARK);
 });
 
-test('the external plugins take the open Feature #1324, which names Serum 2, OTT and Vital (not the closed #1336-#1338)', () => {
-  assert.match(titleOf('#1324'), /Serum 2・OTT・Vital/);
+test('the external plugins take open EXTERNAL_MARK (#2039, not closed #1324 or #1336-#1338)', () => {
   for (const name of ['Serum 2', 'OTT', 'Vital']) assert.equal(markOf({ name, kind: 'external', issuesTsv }), EXTERNAL_MARK);
-  assert.equal(EXTERNAL_MARK, '#1324');
+  assert.equal(EXTERNAL_MARK, '#2039');
   assert.equal(CLOSED_ISSUES.includes(EXTERNAL_MARK), false);
+  assert.equal(CLOSED_ISSUES.includes('#1324'), true);
 });
 
-test('the insertion mark is an open Task of the table: #1535 is the Plugin database row (the classification data)', () => {
-  assert.equal(INSERT_MARK, '#1535');
-  assert.match(titleOf('#1535'), /Plugin database の Installed/);
+test('the insertion mark is open S-04 tracking Issue #1953 (never closed #1535)', () => {
+  assert.equal(INSERT_MARK, '#1953');
   assert.equal(CLOSED_ISSUES.includes(INSERT_MARK), false);
+  assert.equal(CLOSED_ISSUES.includes('#1535'), true);
 });
 
-test('a name the table does not name takes the insertion mark #1535, not new', () => {
+test('a name the table does not name takes open INSERT_MARK (#1953), not new or closed #1535', () => {
   assert.equal(markOf({ name: 'No Such Plugin', kind: 'effects', issuesTsv }), INSERT_MARK);
+});
+
+test('S-03 markOf fails closed if insertMark or externalMark is in CLOSED_ISSUES and supports null for unmarked generation', () => {
+  assert.throws(
+    () => markOf({ name: 'Fruity Balance', kind: 'effects', issuesTsv, insertMark: '#1535' }),
+    /insertMark #1535 is in CLOSED_ISSUES/,
+  );
+  assert.throws(
+    () => markOf({ name: 'Serum 2', kind: 'external', issuesTsv, externalMark: '#1324' }),
+    /externalMark #1324 is in CLOSED_ISSUES/,
+  );
+  assert.throws(
+    () => markOf({ name: 'Fruity Balance', kind: 'effects', issuesTsv, closed: [...CLOSED_ISSUES, INSERT_MARK] }),
+    /insertMark #1953 is in CLOSED_ISSUES/,
+  );
+  assert.throws(
+    () => markOf({ name: 'Serum 2', kind: 'external', issuesTsv, closed: [...CLOSED_ISSUES, EXTERNAL_MARK] }),
+    /externalMark #2039 is in CLOSED_ISSUES/,
+  );
+  assert.equal(markOf({ name: 'Fruity Balance', kind: 'effects', issuesTsv, insertMark: null }), null);
+  assert.equal(markOf({ name: 'Fruity Center', kind: 'effects', issuesTsv, closed: [...CLOSED_ISSUES, '#1438'], insertMark: null }), null);
+  assert.equal(markOf({ name: 'Serum 2', kind: 'external', issuesTsv, externalMark: null }), null);
 });
 
 test('batchIssuesNaming lists the batch rows that list a plugin, in the table order (closed ones included)', () => {
@@ -76,12 +100,12 @@ test('no scenario file of plugins/ marks a closed Issue (the generated and the h
   assert.deepEqual(bad, []);
 });
 
-test("no generated or preset scenario of plugins/ takes the mark 'new' (an insertion failure is #1535, an external one #1324)", () => {
+test("no generated or preset scenario of plugins/ takes the mark 'new' (an insertion failure is #1953, an external one #2039)", () => {
   const bad = fs.readdirSync(pluginsDir).filter((f) => /^(builtin|external|position|preset)-.*\.mjs$/.test(f)).filter((f) => /expectFail: ['"]new['"]/.test(fs.readFileSync(path.join(pluginsDir, f), 'utf8')));
   assert.deepEqual(bad, []);
 });
 
-test('the hand-written presets take the marks of their plugin: Fruity Balance and Sytrus #1535, Serum 2 #1324', () => {
+test('the hand-written presets take the open marks of their plugin: Fruity Balance and Sytrus #1953, Serum 2 #2039', () => {
   const mark = (f) => (fs.readFileSync(path.join(pluginsDir, f), 'utf8').match(/expectFail: '([^']+)'/) ?? [])[1];
   assert.equal(mark('preset-fruity-balance-load.mjs'), INSERT_MARK);
   assert.equal(mark('preset-sytrus-load.mjs'), INSERT_MARK);

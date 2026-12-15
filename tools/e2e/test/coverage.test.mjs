@@ -34,10 +34,62 @@ test('a feature is covered by a passing scenario that is not marked; a marked or
   assert.equal(c.perArea.page.features, 2);
   assert.equal(c.perArea.page.covered, 1);
   assert.equal(c.perArea.page.ratio, 0.5);
-  assert.equal(c.perArea.page.scenarios, 2);
+  assert.equal(c.perArea.page.scenarios, 1);
   assert.deepEqual(c.perArea.page.min, { scenarios: 1, coverage: 0.5 });
+  assert.deepEqual(c.perArea.page.expectFail, { total: 1, failed: 0, unexpectedPass: 1 });
+  assert.deepEqual(c.expectFail, { total: 1, failed: 0, unexpectedPass: 1 });
   assert.equal(c.perArea.menus.covered, 0);
+  assert.equal(c.perArea.menus.scenarios, 0);
+  assert.deepEqual(c.perArea.menus.expectFail, { total: 0, failed: 0, unexpectedPass: 0 });
   assert.equal(c.perArea.menus.min, null);
+});
+
+test('S-03 expectFail burndown: marked scenarios are never added to scenarios/covered/unknownCovers, deduplicate across displays, and separate failed vs unexpectedPass', () => {
+  const features = [
+    { id: 'page/module/a', area: 'page' },
+    { id: 'page/module/b', area: 'page' },
+    { id: 'audio/play/kick', area: 'audio' },
+  ];
+  const rows = [
+    {
+      servedHeadersMatch: true,
+      accessGate: true,
+      error: null,
+      scenarios: [
+        { id: 'page/ok-unmarked', area: 'page', ok: true, expectFail: null, covers: ['page/module/a'] },
+        { id: 'page/known-fail', area: 'page', ok: false, expectFail: '#1953', covers: ['page/module/b', 'page/unknown/ignored-when-marked'] },
+        { id: 'page/stale-pass', area: 'page', ok: true, expectFail: '#1953', covers: ['page/module/b'] },
+        { id: 'page/flaky-marked', area: 'page', ok: false, expectFail: 'new', covers: ['page/module/b'] },
+        { id: 'page/errored-marked', area: 'page', ok: true, error: 'Target crashed', expectFail: 'new', covers: ['page/module/b'] },
+        { id: 'page/skipped-marked', area: 'page', ok: false, skipped: true, expectFail: 'new', covers: ['page/module/b'] },
+        { id: 'audio/known-fail', area: 'audio', ok: false, expectFail: ['new'], covers: ['audio/play/kick'] },
+        { id: 'language-switch-all-7', name: 'language-switch-all-7', area: 'regression', ok: false, expectFail: ['#1395', 'new'], covers: [] },
+      ],
+    },
+    {
+      servedHeadersMatch: true,
+      accessGate: true,
+      error: null,
+      scenarios: [
+        { id: 'page/ok-unmarked', area: 'page', ok: true, expectFail: null, covers: ['page/module/a'] },
+        { id: 'page/known-fail', area: 'page', ok: false, expectFail: '#1953', covers: ['page/module/b'] },
+        // Same marked scenario unexpectedly passes on second display -> counts once in total & unexpectedPass
+        { id: 'page/flaky-marked', area: 'page', ok: true, expectFail: 'new', covers: ['page/module/b'] },
+      ],
+    },
+  ];
+  const c = computeCoverage({ features, rows, mins: { page: { scenarios: 1, coverage: 0.5 } } });
+  assert.equal(c.total, 3);
+  assert.equal(c.covered, 1);
+  assert.equal(c.unknownCovers, 0);
+  assert.equal(c.perArea.page.scenarios, 1);
+  assert.equal(c.perArea.page.covered, 1);
+  // page distinct non-skipped marked: known-fail (failed), stale-pass (unexpectedPass), flaky-marked (unexpectedPass), errored-marked (failed)
+  assert.deepEqual(c.perArea.page.expectFail, { total: 4, failed: 2, unexpectedPass: 2 });
+  assert.equal(c.perArea.audio.scenarios, 0);
+  assert.deepEqual(c.perArea.audio.expectFail, { total: 1, failed: 1, unexpectedPass: 0 });
+  // Top-level includes page (4) + audio (1) + regression (1) = 6 total, 4 failed, 2 unexpectedPass
+  assert.deepEqual(c.expectFail, { total: 6, failed: 4, unexpectedPass: 2 });
 });
 
 test('a cover that is not a known feature is counted apart', () => {
@@ -91,9 +143,13 @@ test('the Event editor maximize scenario lists its feature; its known failure (e
   const marked = computeCoverage({ features, rows: row(sc.expectFail) });
   assert.equal(marked.unknownCovers, 0);
   assert.equal(marked.perArea.windows.covered, 0);
+  assert.equal(marked.perArea.windows.scenarios, 0);
+  assert.deepEqual(marked.perArea.windows.expectFail, { total: 1, failed: 0, unexpectedPass: 1 });
   const unmarked = computeCoverage({ features, rows: row(null) });
   assert.equal(unmarked.unknownCovers, 0);
   assert.equal(unmarked.perArea.windows.covered, 1);
+  assert.equal(unmarked.perArea.windows.scenarios, 1);
+  assert.deepEqual(unmarked.perArea.windows.expectFail, { total: 0, failed: 0, unexpectedPass: 0 });
 });
 
 test('the riff notes scenario is registered in the regression set and covers windows/piano/riff (no expectFail mark, no unknown cover)', async () => {
@@ -148,7 +204,11 @@ test('the scenario of the window size after a restart lists its feature (a row o
   const marked = computeCoverage({ features, rows: row(sc.expectFail) });
   assert.equal(marked.unknownCovers, 0);
   assert.equal(marked.perArea.settings.covered, 0);
+  assert.equal(marked.perArea.settings.scenarios, 0);
+  assert.deepEqual(marked.perArea.settings.expectFail, { total: 1, failed: 0, unexpectedPass: 1 });
   const unmarked = computeCoverage({ features, rows: row(null) });
   assert.equal(unmarked.unknownCovers, 0);
   assert.equal(unmarked.perArea.settings.covered, 1);
+  assert.equal(unmarked.perArea.settings.scenarios, 1);
+  assert.deepEqual(unmarked.perArea.settings.expectFail, { total: 0, failed: 0, unexpectedPass: 0 });
 });

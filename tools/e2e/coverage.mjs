@@ -4,7 +4,8 @@
 // Usage: node tools/e2e/coverage.mjs --features tools/e2e/features --run e2e.jsonl [--run more.jsonl ...] --out coverage.json
 //   --features: the directory of the features: <area>.tsv, generated/<area>.tsv (or any *.tsv in generated/), and <area>.min (the minimums: `scenarios<TAB>n` and `coverage<TAB>r`).
 //   --run: a run's output (JSON lines, one row per display; each row's scenarios carry id, covers, ok, expectFail, skipped). Repeat it for every shard.
-// Output (--out, or stdout): { total, covered, unknownCovers, perArea: { <area>: { features, covered, ratio, scenarios, min } } }. scenarios: the distinct passing scenarios of the area.
+// Output (--out, or stdout): { total, covered, unknownCovers, expectFail: { total, failed, unexpectedPass }, perArea: { <area>: { features, covered, ratio, scenarios, min, expectFail: { total, failed, unexpectedPass } } } }.
+// scenarios: the distinct unmarked passing scenarios of the area (expectFail scenarios are tracked separately in expectFail burndown).
 // A feature ID that appears twice (in any files) is an error: the IDs are the keys of the coverage.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,19 +49,37 @@ export function passing(s) {
 
 /**
  * the coverage. features: [{ id, area }]; rows: the runs' rows (each { scenarios: [...] }); mins: { <area>: { scenarios, coverage } } (optional).
- * A feature is covered when a passing scenario with no expectFail mark lists it in covers (the mark scenarios are not counted).
+ * A feature is covered and an area scenario is counted ONLY when a passing scenario with no expectFail mark runs cleanly.
+ * Scenarios with an expectFail mark are tracked separately in `expectFail` and `perArea.<area>.expectFail` ({ total, failed, unexpectedPass }).
  */
 export function computeCoverage({ features, rows, mins = {} }) {
   const ids = new Set(features.map((f) => f.id));
   const covered = new Set();
   const passCount = new Map(AREAS.map((a) => [a, new Set()]));
+  const efSeen = new Set();
+  const efUnexpectedPass = new Set();
+  const areaEfSeen = new Map(AREAS.map((a) => [a, new Set()]));
+  const areaEfUnexpectedPass = new Map(AREAS.map((a) => [a, new Set()]));
   let unknownCovers = 0;
   for (const row of rows) {
     if (!row || row.error != null || row.servedHeadersMatch !== true || row.accessGate !== true) continue;
     for (const s of row.scenarios ?? []) {
+      if (!s || typeof s !== 'object') continue;
+      if (s.skipped === true) continue;
+      const marked = (s.expectFail ?? null) !== null && (!Array.isArray(s.expectFail) || s.expectFail.length > 0);
+      if (marked) {
+        const key = s.id ?? s.name;
+        const globalKey = `${s.area ?? ''}\0${key}`;
+        efSeen.add(globalKey);
+        if (s.area && areaEfSeen.has(s.area)) areaEfSeen.get(s.area).add(key);
+        if (passing(s)) {
+          efUnexpectedPass.add(globalKey);
+          if (s.area && areaEfUnexpectedPass.has(s.area)) areaEfUnexpectedPass.get(s.area).add(key);
+        }
+        continue;
+      }
       if (!passing(s)) continue;
       if (s.area && passCount.has(s.area)) passCount.get(s.area).add(s.id ?? s.name);
-      if (s.expectFail !== null && s.expectFail !== undefined) continue;
       for (const c of s.covers ?? []) {
         if (ids.has(c)) covered.add(c);
         else unknownCovers++;
@@ -71,9 +90,19 @@ export function computeCoverage({ features, rows, mins = {} }) {
   for (const a of AREAS) {
     const fs_ = features.filter((f) => f.area === a);
     const cov = fs_.filter((f) => covered.has(f.id)).length;
-    perArea[a] = { features: fs_.length, covered: cov, ratio: fs_.length ? round(cov / fs_.length) : 0, scenarios: passCount.get(a).size, min: mins[a] ?? null };
+    const efTotal = areaEfSeen.get(a).size;
+    const efPass = areaEfUnexpectedPass.get(a).size;
+    perArea[a] = {
+      features: fs_.length,
+      covered: cov,
+      ratio: fs_.length ? round(cov / fs_.length) : 0,
+      scenarios: passCount.get(a).size,
+      min: mins[a] ?? null,
+      expectFail: { total: efTotal, failed: efTotal - efPass, unexpectedPass: efPass },
+    };
   }
-  return { total: features.length, covered: covered.size, unknownCovers, perArea };
+  const expectFail = { total: efSeen.size, failed: efSeen.size - efUnexpectedPass.size, unexpectedPass: efUnexpectedPass.size };
+  return { total: features.length, covered: covered.size, unknownCovers, expectFail, perArea };
 }
 
 const round = (v) => Math.round(v * 10000) / 10000;
@@ -138,7 +167,7 @@ async function main() {
   const text = `${JSON.stringify(cov, null, 2)}\n`;
   if (a.out) fs.writeFileSync(a.out, text);
   else process.stdout.write(text);
-  process.stderr.write(`coverage: ${cov.covered} of ${cov.total} features covered (${rows.length} rows)\n`);
+  process.stderr.write(`coverage: ${cov.covered} of ${cov.total} features covered (${rows.length} rows; expectFail ${cov.expectFail.total}: ${cov.expectFail.failed} failed, ${cov.expectFail.unexpectedPass} unexpectedPass)\n`);
   return 0;
 }
 

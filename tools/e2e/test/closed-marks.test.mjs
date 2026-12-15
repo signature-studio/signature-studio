@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const CLOSED = [1315, 1319, 1336, 1337, 1338, 1382, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, 1484, 1499, 1502, 1503, 1504, 1505];
+const CLOSED = [1315, 1319, 1324, 1336, 1337, 1338, 1382, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, 1484, 1499, 1502, 1503, 1504, 1505, 1535, 1544];
 const MARK = new RegExp(`'#(${CLOSED.join('|')})'`, 'g');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const e2e = path.resolve(here, '..');
