@@ -2221,7 +2221,7 @@ mod tests {
         out
     }
 
-    /// The second wave (Issue #1379, tools/plugin-layout/wave2-plugins.mjs): 158 DLLs of the plan, with the first wave's Balance, Filter and Sytrus (lift/plugins). Their file names are
+    /// The second wave (Issue #1379, tools/plugin-layout/wave2-plugins.mjs): 156 DLLs of the plan, with the first wave's Balance, Filter, Sytrus and Tuner (lift/plugins). Their file names are
     /// not unique, and their keys are. With SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) they fit the image area: each base is 64 KiB
     /// aligned, after the one before it by that one's size, from Balance's base (0xC1D0000, after oggio's end 0xC1CF000) to below GLOBAL_BASE.
     /// The wave's folders may be in lift/plugins already (Issue #1479): the test runs on a copy that has them, on a copy that has Patcher's
@@ -2241,9 +2241,9 @@ mod tests {
             .expect("node")
             .success());
         let wave = read_rows_from(&table).unwrap();
-        assert_eq!(wave.len(), 158);
-        assert_eq!(wave.iter().filter(|d| d.main).count(), 131);
-        assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 602_206_520);
+        assert_eq!(wave.len(), 156);
+        assert_eq!(wave.iter().filter(|d| d.main).count(), 130);
+        assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 598_200_120);
         let state = format!("{root}/state");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -2254,8 +2254,8 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.plugin == "ilsvg");
-        let want_dlls = 167 + usize::from(has_ilsvg);
-        assert_eq!(wave_rows(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 158 rows");
+        let want_dlls = 166 + usize::from(has_ilsvg);
+        assert_eq!(wave_rows(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Tuner, Reverb, the Plugin Manager's and the Control Creator's .exe, LAMEenc, Fruity Delay 3, SG, optional ILSvg) and the wave's 156 rows");
         let patched = format!("{root}/patched");
         copy_dir(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
@@ -2300,7 +2300,7 @@ mod tests {
                 })
                 .map(|d| align_up(image_of(d), ALIGN))
                 .sum();
-            assert_eq!(wave_total, 748_027_904 + 524_288 + 720_896 + 6_029_312, "the wave's 748,027,904 B, Reverb's 516,096 B (aligned: 524,288), LAMEenc's 671,744 B (aligned: 720,896) and SG's 5,992,448 B (aligned: 6,029,312) of SizeOfImage");
+            assert_eq!(wave_total, 747_765_760 + 524_288 + 720_896 + 6_029_312, "the wave's 747,765,760 B (748,027,904 B less Tuner's engine_x64.dll, 249,856 B of SizeOfImage, aligned: 262,144, Issue #1997), Reverb's 516,096 B (aligned: 524,288), LAMEenc's 671,744 B (aligned: 720,896) and SG's 5,992,448 B (aligned: 6,029,312) of SizeOfImage");
             for pair in bases.windows(2).zip(sizes.iter()) {
                 assert!(
                     pair.0[1] >= pair.0[0] + align_up(*pair.1, ALIGN),
@@ -2385,13 +2385,15 @@ mod tests {
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
     /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
+    /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 11] = [
+        const FIRST_WAVE: [&str; 12] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
             r"Plugins\Fruity\Effects\Fruity Delay 3",
             r"Plugins\Fruity\Generators\Sytrus",
+            r"Plugins\Fruity\Effects\Tuner",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
             r"System\Tools\Control Creator\ControlCreator.exe",
