@@ -762,13 +762,30 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
     R[0] = SS_GDI_BITMAP_SIZE;
 }
 
+/* The LOGFONTW of the system font (decision 0066), as GetObjectW has always answered it and as the text calls read it (decision 0236):
+ * lfHeight -12 at the 96 DPI of 100% (SS_SPI_FONT_HEIGHT_96, not SS_SPI_FONT_HEIGHT: the page's ratio does not change this answer), lfWeight 400,
+ * lfFaceName "Segoe UI", every other field 0. SystemParametersInfoW answers its own 92 bytes (ss_spi.c build_font: lfCharSet 1, lfQuality 5, and
+ * the height of the page's ratio); the two are not merged, since that would change an answer GetObjectW already gives. */
+static void system_logfont(uint8_t lf[SS_GDI_LOGFONTW_SIZE])
+{
+    static const char face[] = SS_SPI_FONT_FACE;
+    int32_t ht = SS_SPI_FONT_HEIGHT_96;
+    uint32_t wt = SS_SPI_FONT_WEIGHT, k;
+
+    memset(lf, 0, SS_GDI_LOGFONTW_SIZE);
+    memcpy(lf + 0, &ht, 4);
+    memcpy(lf + 16, &wt, 4);
+    for (k = 0; k < sizeof face - 1u && SS_GDI_LF_FACENAME + 2u * k + 1u < SS_GDI_LOGFONTW_SIZE; k++)
+        lf[SS_GDI_LF_FACENAME + 2u * k] = (uint8_t)face[k];
+}
+
 /* gdi32!GetObjectW: int f(HANDLE h rcx, int c edx, LPVOID pv r8) (decision 0068). Learn (GetObjectW): "If hgdiobj is a handle to a
  * font, the LOGFONT that is returned is the LOGFONT used to create the font"; with a valid pv the return value is "the number of
  * bytes stored into the buffer", with pv NULL "the number of bytes required", zero on failure. Answered: a live created font
  * (CreateFontIndirectW), c == 0x5c (sizeof(LOGFONTW), the guest's call at 0x5c0c0f) and pv not NULL: the 92 bytes of the copy are
  * stored at pv and 92 is returned. Only the low DWORD of rdx is c (an int). The last error and every register but rax are left
- * alone. Everything else stops, and nothing is stored before a stop: a handle this table never issued or deleted, the stock objects
- * (the stock font has no decided LOGFONT), a palette, an icon, a c that is not 0x5c (the page does not say what is stored for a
+ * alone. Everything else stops, and nothing is stored before a stop: a handle this table never issued or deleted, the stock brushes
+ * and pens (a stock font answers system_logfont, decision 0236), a palette, an icon, a c that is not 0x5c (the page does not say what is stored for a
  * smaller or a larger c), a NULL pv (the page gives the byte count for it, the guest never asks). The page does not say which of
  * these fail, so none returns zero. */
 void ss_imp_GetObjectW(void)
@@ -793,16 +810,11 @@ void ss_imp_GetObjectW(void)
     switch (o->kind) {
     case SS_GDI_KIND_FONT: break;
     case SS_GDI_KIND_STOCK_FONT: {
-        static const char face[] = SS_SPI_FONT_FACE;
         uint8_t lf[SS_GDI_LOGFONTW_SIZE];
         uint32_t n = c < SS_GDI_LOGFONTW_SIZE ? c : SS_GDI_LOGFONTW_SIZE;
         uint32_t k;
         if (pv == 0) { R[0] = SS_GDI_LOGFONTW_SIZE; return; }
-        memset(lf, 0, sizeof lf);
-        /* lfHeight = -12, lfWeight = SS_SPI_FONT_WEIGHT */
-        { int32_t ht = -12; uint32_t wt = SS_SPI_FONT_WEIGHT; memcpy(lf + 0, &ht, 4); memcpy(lf + 16, &wt, 4); }
-        for (k = 0; k < sizeof face - 1u && SS_GDI_LF_FACENAME + 2u * k + 1u < SS_GDI_LOGFONTW_SIZE; k++)
-            lf[SS_GDI_LF_FACENAME + 2u * k] = (uint8_t)face[k];
+        system_logfont(lf);
         for (k = 0; k < n; k++) ss_st(pv + k, 1, lf[k]);
         R[0] = n;
         return;
@@ -4810,8 +4822,8 @@ void ss_imp_MaskBlt(void)
 }
 GDI_STOP(CreateDIBitmap, GDI_WHY_PIXEL)
 /* Decision 0129 (stop condition (d'), the first call of a text-drawing API): the stop is the same named stop, but the harness may first record who called and with what (ss_text_hook, weak: a link without
- * it stops exactly as before). The record needs the font that is selected into the DC: ss_gdi_dc_font returns the handle (0 when hdc is not a DC of this table); ss_gdi_font_logfont gives its LOGFONTW
- * (a stock or default font has none: 0). Nothing here changes what the call answers: it still stops by name. */
+ * it stops exactly as before). The record needs the font that is selected into the DC: ss_gdi_dc_font returns the handle (0 when hdc is not a DC of this table); ss_gdi_font_logfont gives the LOGFONTW of a
+ * created font (a stock or default font has none there: 0; tf_for_dc measures those with the system LOGFONTW, decision 0236). Nothing here changes what the call answers: it still stops by name. */
 void ss_text_hook(const char *api, uint64_t hdc) __attribute__((weak));
 uint64_t ss_gdi_dc_font(uint64_t hdc)
 {
@@ -4831,7 +4843,8 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
  * substitute that the seed holds for the face of the DC's font (lift/harness/seeds/os-fonts/README.md). The choices here are PROVISIONAL,
  * each one where the pages give no value:
  *  - the face: the family names of text_seed_rows, each the Windows name of the file the README gives (arial.ttf is Arial, and so on).
- *    Any other face has no substitute on the table (Segoe UI, MS Sans Serif, the stock system font of decision 0066): it stops by name.
+ *    Any other face of a created font has no substitute on the table (Segoe UI, MS Sans Serif): it stops by name. The system font (the stock
+ *    SYSTEM_FONT and the default font of a DC, decision 0236) is measured with the Arial substitute (tf_for_dc), at the em size of its LOGFONTW.
  *  - the faces: the Regular face, and for lfWeight 600 or more the bold face of the row (Arial and Tahoma have one: the row's bold file). A face
  *    with no bold file (Lucida Console, MS Gothic, Malgun Gothic, Microsoft YaHei) stops by name for bold. lfItalic stops by name (no italic
  *    face on the table); lfWidth other than 0 (stretched widths) and lfHeight 0 (the default height) stop too.
@@ -5007,6 +5020,14 @@ static int tf_file(const char *name, const uint8_t **data, uint64_t *size)
     return ss_vfs_peek_file(w, data, size) == 1;
 }
 
+/* Decision 0236 (PROVISIONAL): the stock SYSTEM_FONT, and the default font every DC starts with (the window, screen and memory DCs), are the system
+ * font. A font that is not created (ss_gdi_font_logfont gives none) is one of these two or a stop. */
+static int is_system_font(uint64_t h)
+{
+    if (ss_gdi_kind(h) == SS_GDI_KIND_STOCK_FONT) return 1;
+    return ss_gdi_kind(h) == SS_GDI_KIND_DEFAULT && objs[slot_of(h)].fmt == SS_GDI_DEFAULT_FONT;
+}
+
 /* The font the DC answers for: the LOGFONTW of the font selected into hdc (copied into lf) and the substitute's tables. Every other case stops. */
 static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_SIZE], text_font *f)
 {
@@ -5016,14 +5037,23 @@ static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_
     const uint8_t *data = NULL;
     int64_t h, num;
     uint64_t winsum;
+    int sys;
 
     if (hfont == 0) ss_stop(api, "hdc is not a DC of this table (decision 0108): no font of the DC can be read");
-    if (!ss_gdi_font_logfont(hfont, lf)) ss_stop(api, "the font selected into hdc is a stock font (the system font, face Segoe UI): the table of substitutes has no font for it (decision 0236)");
+    if (ss_gdi_font_logfont(hfont, lf)) {
+        sys = 0;
+    } else if (is_system_font(hfont)) {
+        system_logfont(lf);
+        sys = 1;
+    } else {
+        ss_stop(api, "the font selected into hdc is neither a created font nor the stock or default system font (decision 0108): no LOGFONTW is read for it");
+    }
     h = lf_i32(lf, 0);
     if (h == 0) ss_stop(api, "lfHeight 0 (the default height) is not on the pages");
     if (lf_i32(lf, 4) != 0) ss_stop(api, "lfWidth other than 0 (stretched glyph widths) is not modelled");
     if (lf[20] != 0) ss_stop(api, "lfItalic: the table of substitutes holds no italic face (os-fonts/README.md)");
-    row = text_row_for(lf);
+    /* Decision 0236 (PROVISIONAL): the system font is measured and drawn with the Arial substitute, text_seed_rows[0]; no Segoe UI file is made up. */
+    row = sys ? &text_seed_rows[0] : text_row_for(lf);
     if (row == NULL) ss_stop(api, "lfFaceName is not on the table of substitutes (lift/harness/seeds/os-fonts/README.md): no font is made up for it");
     if (lf_i32(lf, 16) >= 600) {
         if (row->bold == NULL) ss_stop(api, "lfWeight 600 or more (bold): the table of substitutes has no bold face for this face (os-fonts/README.md)");
