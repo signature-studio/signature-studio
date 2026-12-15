@@ -124,8 +124,8 @@ function dataHost(guest) {
   return `plugins/${guest.replaceAll('\\', '/').replaceAll(' ', '_')}`;
 }
 
-// The checks of the Data rows (plugins.rs validate_data): the guest path is the folder's own Data (Plugins\Fruity\<kind>\<folder>\Data\...), it is not a DLL
-// row's, and its installer row is in the list with the same SHA-256 and size. The guest paths and the host files are unique.
+// The checks of the Data rows (plugins.rs validate_data): the guest path is the folder's own Data or Artwork (Plugins\Fruity\<kind>\<folder>\Data\... or
+// ...\Artwork\..., Issue #1882), it is not a DLL row's, and its installer row is in the list with the same SHA-256 and size. The guest paths and the host files are unique.
 function validateData(data, dlls) {
   if (data.length === 0) return;
   const list = installerRows();
@@ -138,10 +138,12 @@ function validateData(data, dlls) {
       !d.guest.startsWith(DATA_PREFIX) ||
       !/^Plugins\\Fruity\\(Effects|Generators)\\/.test(d.guest) ||
       parts.length < 6 ||
-      parts[4] !== 'Data' ||
+      !['Data', 'Artwork'].includes(parts[4]) ||
       d.guest.includes('/')
     ) {
-      throw at("the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)");
+      throw at(
+        "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... or ...\\Artwork\\... (the folder's own Data or Artwork)",
+      );
     }
     if (d.guest.toLowerCase().endsWith('.dll')) throw at('a DLL is a row of plugin.tsv, not of data.tsv');
     const row = list.get(d.installer);

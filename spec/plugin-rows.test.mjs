@@ -155,6 +155,17 @@ try {
   ok('Data: 同じ guest の行が 2 つなら、例外', fails(dataDir(`${DATA_HEAD}${BLUR}\t${BLUR}\t${SHA_BLUR}\t152\n${BLUR}\t${BLUR}\t${SHA_BLUR}\t152\n`), /not unique/), 'yes');
   ok('Data: 実物の lift/plugins/sytrus/data.tsv の 109 行は、Sytrus の seed の行(@lazy-file:)になる',
     pluginRows(path.join(ROOT, 'lift/plugins')).seed.filter((r) => r[1].startsWith('@lazy-file:plugins/Plugins/Fruity/Generators/Sytrus/Data/')).length, 109);
+
+  // 6b. Artwork(Issue #1882): the Control Surface presets are the folder's Artwork, a Data row too (ControlCreator.exe lists them there). Another subfolder is refused.
+  const ART = 'Plugins\\Fruity\\Effects\\Control Surface\\Artwork\\Styles\\Bevels\\Default.ilcontrol';
+  const SHA_ART = 'efcd41e1decd7d60ce404945b0f2f8e019adcedd509ff8a269a143e82d55435f';
+  const rart = pluginRows(dataDir(`${DATA_HEAD}${ART}\t${ART}\t${SHA_ART}\t54\n`));
+  ok('Artwork: 1 行は Data と同じく seed の行(@lazy-file:、host は Artwork の下)になる',
+    rart.seed.slice(1).map((r) => r.join('\t')), [`${GUEST}${ART}\t@lazy-file:plugins/Plugins/Fruity/Effects/Control_Surface/Artwork/Styles/Bevels/Default.ilcontrol\t${SHA_ART}`]);
+  ok('Artwork: 大きさが一覧と違えば、例外', fails(dataDir(`${DATA_HEAD}${ART}\t${ART}\t${SHA_ART}\t53\n`), /installer list says 54/), 'yes');
+  ok('Artwork: sha256 が一覧と違えば、例外', fails(dataDir(`${DATA_HEAD}${ART}\t${ART}\t${SHA_BLUR}\t54\n`), /installer list/), 'yes');
+  ok('Artwork: Data でも Artwork でもない他のサブフォルダは、例外',
+    fails(dataDir(`${DATA_HEAD}Plugins\\Fruity\\Effects\\Control Surface\\Presets\\Bevels\\Default.ilcontrol\tPlugins\\Fruity\\Effects\\Control Surface\\Presets\\Bevels\\Default.ilcontrol\t${SHA_ART}\t54\n`), /own Data or Artwork/), 'yes');
   const SHA_EXE = '66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7';
   const EXE_ROW = ['plugin-manager.pluginmanager.dll', 'System\\Tools\\Plugin Manager\\PluginManager.exe', '補助', SHA_EXE, '7158856', 'none', '', '-'].join('\t');
   const exe = pluginRows(plugins({ 'plugin-manager': `${HEADER}\n${EXE_ROW}\n` }));

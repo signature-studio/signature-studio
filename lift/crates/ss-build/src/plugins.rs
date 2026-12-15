@@ -342,8 +342,8 @@ pub fn installer_list(path: &str) -> Result<BTreeMap<String, (u64, String)>, Str
 }
 
 /// The checks of the Data rows (Issue #1478; plugins.rs and extract-installer.mjs read the same rows): the guest path is the folder's own Data
-/// (`Plugins\Fruity\<kind>\<folder>\Data\...`), it is not a DLL and not a DLL row's, and its installer row is in the list with the same
-/// SHA-256 and size. The guest paths and the host files are unique.
+/// or Artwork (`Plugins\Fruity\<kind>\<folder>\Data\...`, Issue #1882: the Control Surface presets are its Artwork), it is not a DLL and not a DLL
+/// row's, and its installer row is in the list with the same SHA-256 and size. The guest paths and the host files are unique.
 pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, String)>) -> Result<(), String> {
     let mut guests: BTreeSet<String> = dlls.iter().map(|d| d.guest.to_lowercase()).collect();
     let mut hosts = BTreeSet::new();
@@ -354,11 +354,11 @@ pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, 
             && parts[0] == "Plugins"
             && parts[1] == "Fruity"
             && matches!(parts[2], "Effects" | "Generators")
-            && parts[4] == "Data"
+            && matches!(parts[4], "Data" | "Artwork")
             && !d.guest.contains('/');
         if !own {
             return Err(at(
-                "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)",
+                "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... or ...\\Artwork\\... (the folder's own Data or Artwork)",
             ));
         }
         if d.guest.to_lowercase().ends_with(".dll") {
@@ -2333,6 +2333,23 @@ mod tests {
         );
     }
 
+    /// Issue #1882: the Control Creator's presets are the Artwork files of Control Surface (ControlCreator.exe lists them there), so the Artwork of a
+    /// folder is a Data row too. Another subfolder of a folder is refused, even when the installer list has its row.
+    #[test]
+    fn an_artwork_row_is_a_data_row_and_another_subfolder_is_refused() {
+        let head = "guest\tinstaller\tsha256\tsize\n";
+        let guest = "Plugins\\Fruity\\Effects\\Control Surface\\Artwork\\Styles\\Bevels\\Default.ilcontrol";
+        let sha = "efcd41e1decd7d60ce404945b0f2f8e019adcedd509ff8a269a143e82d55435f";
+        let data = parse_data("control-creator", &format!("{head}{guest}\t{guest}\t{sha}\t54\n")).unwrap();
+        validate_data(&data, &[], &installer()).unwrap();
+        assert_eq!(data[0].seed_row(), format!("{GUEST_ROOT}{guest}\t@lazy-file:plugins/Plugins/Fruity/Effects/Control_Surface/Artwork/Styles/Bevels/Default.ilcontrol\t{sha}"));
+        let other = "Plugins\\Fruity\\Effects\\Distructor\\module\\impulses\\IMP Cabinet Model A.wv";
+        let (size, other_sha) = installer()[other].clone();
+        let data = parse_data("distructor", &format!("{head}{other}\t{other}\t{other_sha}\t{size}\n")).unwrap();
+        let err = validate_data(&data, &[], &installer()).unwrap_err();
+        assert!(err.contains("(the folder's own Data or Artwork)"), "{err}");
+    }
+
     /// The Sytrus Data (109 files, lift/plugins/sytrus/data.tsv): the rows the shared seed table had (#1414), with the same host files and SHA-256s.
     /// The checks are on all the Data rows of lift/plugins; the counts are on Sytrus's rows, so another folder's data.tsv does not change them.
     #[test]
@@ -2427,7 +2444,7 @@ mod tests {
         );
         data.sort_by(|a, b| a.guest.cmp(&b.guest));
         validate_data(&data, &dlls, &installer()).unwrap();
-        assert_eq!(data.len(), 660);
+        assert_eq!(data.len(), 776);
 
         let fixed_seed = read_text(concat!(
             env!("CARGO_MANIFEST_DIR"),
