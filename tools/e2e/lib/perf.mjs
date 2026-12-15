@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sleep } from './flow.mjs';
 import { closeNew, menuBarRect, menuLabelPlace, openLids, windowTable } from './common.mjs';
 import { grantPersistentStorage } from './storage-permission.mjs';
+import { PRODUCT_TARGETS } from '../../perf-gate/eval.mjs';
 
 export { sleep } from './flow.mjs';
 
@@ -18,7 +19,16 @@ export const GOLDEN_DIR = path.resolve(here, '..', 'golden', 'perf');
 export const BASELINE = path.join(GOLDEN_DIR, 'baseline.tsv');
 // the coarse limits (the runner's own spread is not known to be smaller): a time or a busy share may be 1.5 x the baseline, a memory growth 1.3 x, a fall of the present rate 1/1.5
 export const LIMIT = { time: 1.5, fps: 1.5, busy: 1.5, memory: 1.3, latency: 1.5 };
-// Hard absolute floors/ceilings (Harness V2): prevents silent regression drift even if baseline drifts
+// Product performance targets derived from single source of truth in tools/perf-gate/eval.mjs (CODEBASE_AUDIT T-07).
+// Distinct from CI software-runner regression guardrails in ABS_LIMIT.
+export const PRODUCT_TARGET = Object.freeze({
+  startupEngineIdleMs: PRODUCT_TARGETS.p1.engineIdleMsMax,
+  startupFirstIdleMs: PRODUCT_TARGETS.p1.engineIdleMsMax,
+  interactiveVisualRate: PRODUCT_TARGETS.p2.minInteractiveRate,
+  maxUnderrunQuanta: PRODUCT_TARGETS.p3.underrunQuantaMax,
+  maxLateWriteLost: PRODUCT_TARGETS.p3.engineLateWriteLostMax,
+});
+// Hard absolute regression floors/ceilings for CI runners (Harness V2): prevents silent regression drift even if baseline drifts
 export const ABS_LIMIT = {
   startupEngineIdleMs: 15000,
   startupFirstIdleMs: 14000,
@@ -77,6 +87,7 @@ export class Judge {
   constructor(base, { nproc = nprocNow(), loadavgBefore = loadNow() } = {}) {
     this.base = base;
     this.items = {};
+    this.targets = {};
     this.notes = [];
     this.nproc = nproc;
     this.loadavg = { before: loadavgBefore, after: null };
@@ -103,9 +114,27 @@ export class Judge {
     this.notes.push(`${item}: ${round(value)} ${unit} (${pass === true ? 'as expected' : 'not as expected'})`);
     return pass === true;
   }
+  /** records explicit end-user product target achievement separately from regression pass/items (CODEBASE_AUDIT T-07) */
+  target(item, value, { kind, limit, unit }) {
+    const finiteVal = typeof value === 'number' && Number.isFinite(value);
+    const achieved = finiteVal && (kind === 'upper' ? value <= limit : value >= limit);
+    this.targets[item] = { value: round(value), unit, limit, kind, achieved };
+    const cmp = kind === 'upper' ? '<=' : '>=';
+    this.notes.push(`product target ${item}: ${round(value) ?? 'null'} ${unit} (${cmp} ${limit} ${unit}: ${achieved ? 'MET' : 'NOT_MET'})`);
+    return achieved;
+  }
   results() {
     this.loadavg.after = loadNow();
-    return { items: this.items, nproc: this.nproc, loadavg: this.loadavg };
+    const entries = Object.values(this.targets);
+    const out = { items: this.items, nproc: this.nproc, loadavg: this.loadavg };
+    if (entries.length > 0) {
+      out.targetAchievement = {
+        gateScope: 'e2e-regression',
+        allAchieved: entries.every((t) => t.achieved),
+        targets: this.targets,
+      };
+    }
+    return out;
   }
 }
 
@@ -339,14 +368,16 @@ export async function receivedHz(guest, before, ms) {
 }
 
 /**
- * Harness V2 pinned baseline lookup (replaces broken Issue #1509 self-comparison `sameRunBase`):
- * Always prefers the pinned golden baseline (tools/e2e/golden/perf/baseline.tsv) so a build can never
- * pass by comparing a regressed build against itself; only falls back to `value` when unrecorded.
+ * Harness V2 pinned baseline lookup (fails closed when the item or baseline file is missing;
+ * never falls back to self-comparison against `value`, closing CODEBASE_AUDIT T-07).
  */
 export function sameRunBase(item, value, baselineFile = BASELINE) {
   const pinned = readTable(baselineFile);
-  if (pinned.has(item)) return new Map([[item, pinned.get(item)]]);
-  return new Map([[item, { value }]]);
+  const entry = pinned.get(item);
+  if (entry && typeof entry.value === 'number' && Number.isFinite(entry.value) && entry.value > 0) {
+    return new Map([[item, entry]]);
+  }
+  return new Map();
 }
 const dprOf = (page) => page.evaluate(() => window.devicePixelRatio);
 
@@ -361,10 +392,11 @@ export async function measureStartup(ctx, baselineFile = BASELINE) {
   const s = await startupRuns(browser, ctx.origin, viewport, dpr);
   const eng = median(s.engineIdle), first = median(s.firstIdle);
   const pinned = readTable(baselineFile);
-  const baseMap = new Map([
-    ['startup.engineIdle.ms', pinned.get('startup.engineIdle.ms') ?? { value: ABS_LIMIT.startupEngineIdleMs }],
-    ['startup.firstIdle.ms', pinned.get('startup.firstIdle.ms') ?? { value: ABS_LIMIT.startupFirstIdleMs }],
-  ]);
+  const baseMap = new Map();
+  for (const key of ['startup.engineIdle.ms', 'startup.firstIdle.ms']) {
+    const entry = pinned.get(key);
+    if (entry && typeof entry.value === 'number' && Number.isFinite(entry.value) && entry.value > 0) baseMap.set(key, entry);
+  }
   const j = new Judge(baseMap);
   const ok1 = s.error === null && eng !== null
     && j.ratio('startup.engineIdle.ms', eng, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.engineIdle })
@@ -372,7 +404,9 @@ export async function measureStartup(ctx, baselineFile = BASELINE) {
   const ok2 = s.error === null && first !== null
     && j.ratio('startup.firstIdle.ms', first, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.firstIdle })
     && j.flag('startup.firstIdle.absCeiling', first, first <= ABS_LIMIT.startupFirstIdleMs, 'ms');
-  j.notes.push(`pinned baseline: engine-idle ${baseMap.get('startup.engineIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupEngineIdleMs} ms); first-idle ${baseMap.get('startup.firstIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupFirstIdleMs} ms)`);
+  j.target('startup.engineIdle.ms', eng, { kind: 'upper', limit: PRODUCT_TARGET.startupEngineIdleMs, unit: 'ms' });
+  j.target('startup.firstIdle.ms', first, { kind: 'upper', limit: PRODUCT_TARGET.startupFirstIdleMs, unit: 'ms' });
+  j.notes.push(`pinned baseline: engine-idle ${baseMap.get('startup.engineIdle.ms')?.value ?? 'missing'} ms (ceiling ${ABS_LIMIT.startupEngineIdleMs} ms); first-idle ${baseMap.get('startup.firstIdle.ms')?.value ?? 'missing'} ms (ceiling ${ABS_LIMIT.startupFirstIdleMs} ms)`);
   j.notes.push(`runs ${s.runs.length} at ${viewport.width}x${viewport.height} DPR ${dpr}: engine-idle ${s.engineIdle.join(', ')} ms; first idle ${s.firstIdle.join(', ')} ms${s.error ? `; error ${s.error}` : ''}`);
   return { ok: ok1 && ok2, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };
 }
@@ -384,12 +418,14 @@ export async function measureStartup(ctx, baselineFile = BASELINE) {
  */
 export async function measureFps(ctx, item, ms, during, baselineFile = BASELINE) {
   const pinned = readTable(baselineFile);
-  const baseEntry = pinned.get(item) ?? { value: ABS_LIMIT.minPresentFps };
-  const j = new Judge(new Map([[item, baseEntry]]));
+  const entry = pinned.get(item);
+  const baseMap = entry && typeof entry.value === 'number' && Number.isFinite(entry.value) && entry.value > 0 ? new Map([[item, entry]]) : new Map();
+  const j = new Judge(baseMap);
   const span = await presentSpan(ctx.page, ms, during);
   const { least, mean, samples, rafLeast, rafMean } = span;
   const ratioOk = least !== null && j.ratio(item, least, { kind: 'lower', limit: LIMIT.fps, unit: 'presents/s (least 1 s window)', samples: [least] });
   const floorOk = j.flag(`${item}.absFloor`, least ?? 0, least !== null && least >= ABS_LIMIT.minPresentFps, 'presents/s');
+  j.target(item, least, { kind: 'lower', limit: PRODUCT_TARGET.interactiveVisualRate, unit: 'presents/s' });
   const ok = ratioOk && floorOk;
   j.notes.push(`real canvas presents/s: least ${round(least, 2)}, mean ${round(mean, 2)} (floor >= ${ABS_LIMIT.minPresentFps}); page rAF/s (diagnostic only): least ${round(rafLeast, 2)}, mean ${round(rafMean, 2)}; ${samples.length} samples`);
   return { ok, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };
