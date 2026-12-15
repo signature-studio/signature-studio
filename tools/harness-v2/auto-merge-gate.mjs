@@ -63,8 +63,15 @@ const FAILING_CONCLUSIONS = new Set([
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const REVIEW_GATE_FILES = new Set([
   '.github/workflows/pr-review.yml',
+  '.github/actions/run-e2e/action.yml',
   'tools/harness-v2/mint-app-token.sh',
   'tools/harness-v2/mint-app-token.mjs',
+  'tools/e2e/run.mjs',
+  'tools/e2e/judge.jq',
+  'tools/e2e/judge-coverage.jq',
+  'tools/e2e/lib/scenario.mjs',
+  'tools/e2e/scenarios/smoke/index.mjs',
+  'tools/e2e/scenarios/regression/index.mjs',
 ]);
 const DEPENDABOT_ALLOWED_FILE_RE =
   /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
@@ -384,7 +391,10 @@ export function evaluateAutoMerge({
     return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
   }
   if (touchesReviewGateFiles(files)) {
-    return { action: 'skip', reason: 'PR modifies review/token-minting harness; requires human merge' };
+    return { action: 'skip', reason: 'PR modifies review/token-minting/E2E-gating harness; requires human merge' };
+  }
+  if (!isWorkerPr && files.some((f) => fileNames(f).some((name) => name.startsWith('tools/e2e/')))) {
+    return { action: 'skip', reason: 'non-worker PR modifies tools/e2e/; requires human merge' };
   }
   if (dependabotPr && !isDependabotAllowedFiles(files)) {
     return { action: 'skip', reason: 'dependabot PR modifies files outside dependency allowlist; requires human merge' };

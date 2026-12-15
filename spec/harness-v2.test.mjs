@@ -2019,11 +2019,26 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.equal(protectedHarnessSkip.action, 'skip');
   assert.match(protectedHarnessSkip.reason, /protected/);
 
-  // PRs modifying or renaming pr-review.yml or mint-app-token.sh MUST skip even when auto-merge label is set
+  // PRs modifying or renaming pr-review.yml, mint-app-token.*, run-e2e/action.yml, or E2E runner/judge/gating-membership files MUST skip even when auto-merge label is set
   assert.equal(touchesReviewGateFiles(['.github/workflows/pr-review.yml']), true);
   assert.equal(touchesReviewGateFiles([{ filename: 'tools/harness-v2/mint-app-token.sh' }]), true);
+  assert.equal(touchesReviewGateFiles(['.github/actions/run-e2e/action.yml']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/run.mjs']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/judge.jq']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/judge-coverage.jq']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/lib/scenario.mjs']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/scenarios/smoke/index.mjs']), true);
+  assert.equal(touchesReviewGateFiles(['tools/e2e/scenarios/regression/index.mjs']), true);
   assert.equal(
     touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: '.github/workflows/pr-review.yml' }]),
+    true,
+  );
+  assert.equal(
+    touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: 'tools/e2e/judge.jq' }]),
+    true,
+  );
+  assert.equal(
+    touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: 'tools/e2e/lib/scenario.mjs' }]),
     true,
   );
   assert.equal(
@@ -2037,8 +2052,17 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.equal(touchesReviewGateFiles(['app/src/main.ts']), false);
   for (const reviewGateFile of [
     '.github/workflows/pr-review.yml',
+    '.github/actions/run-e2e/action.yml',
     'tools/harness-v2/mint-app-token.sh',
+    'tools/e2e/run.mjs',
+    'tools/e2e/judge.jq',
+    'tools/e2e/judge-coverage.jq',
+    'tools/e2e/lib/scenario.mjs',
+    'tools/e2e/scenarios/smoke/index.mjs',
+    'tools/e2e/scenarios/regression/index.mjs',
     { filename: 'docs/moved.md', previous_filename: '.github/workflows/pr-review.yml' },
+    { filename: 'docs/moved.md', previous_filename: 'tools/e2e/judge.jq' },
+    { filename: 'docs/moved.md', previous_filename: 'tools/e2e/lib/scenario.mjs' },
   ]) {
     const reviewGateSkip = evaluateAutoMerge({
       pr: { ...basePr, user: { login: 'pycabbage' }, head: { ...basePr.head, ref: 'harness/update-review' }, labels: ['auto-merge'] },
@@ -2054,6 +2078,26 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     });
     assert.equal(reviewGateSkip.action, 'skip');
     assert.match(reviewGateSkip.reason, /review\/token-minting/);
+  }
+  for (const e2eFile of [
+    'tools/e2e/scenarios/regression/r22-riff-notes-added.mjs',
+    'tools/e2e/test/riff-notes-added.test.mjs',
+    { filename: 'docs/moved.md', previous_filename: 'tools/e2e/scenarios/regression/r22-riff-notes-added.mjs' },
+  ]) {
+    const nonWorkerE2eSkip = evaluateAutoMerge({
+      pr: { ...basePr, user: { login: 'pycabbage' }, head: { ...basePr.head, ref: 'harness/fix-r22' }, labels: ['auto-merge'] },
+      files: [e2eFile],
+      reviews: approvedReview,
+      checkRuns: [
+        okRun(CHECK_TIER0, 1),
+        okRun(CHECK_LLM_REVIEW, 2),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+        okRun('CodeQL', 99),
+      ],
+      enforcedChecks: codeScanningOnly,
+    });
+    assert.equal(nonWorkerE2eSkip.action, 'skip');
+    assert.match(nonWorkerE2eSkip.reason, /tools\/e2e\/; requires human merge/);
   }
 
   const protectedRenameSkip = evaluateAutoMerge({
@@ -8437,7 +8481,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
   // Non-worker DIRTY PR blocks instead of arming --auto; worker PR with CHANGES_REQUESTED stays blocked (no collision with review-fix)
   const nonWorkerDirty = evaluateAutoMerge({
     pr: { ...baseWorkerPr, head: { ref: 'feature/x', sha, repo: { full_name: repoFull } }, user: { login: 'pycabbage' }, labels: [{ name: 'auto-merge' }], mergeable: false, mergeable_state: 'dirty' },
-    files: greenFiles,
+    files: [{ filename: 'app/src/main.ts' }],
     reviews: greenReviews,
     checkRuns: greenChecks,
     enforcedChecks: enforced,
