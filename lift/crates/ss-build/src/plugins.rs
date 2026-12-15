@@ -1792,6 +1792,18 @@ mod tests {
     }
 
     #[test]
+    fn the_patcher_bodies_are_one_folder_with_one_body_per_category() {
+        let dlls = parse_plugin("patcher", include_str!("../../../plugins/patcher/plugin.tsv")).unwrap();
+        assert_eq!(dlls.len(), 2);
+        assert!(dlls.iter().all(|d| d.main));
+        assert_eq!(
+            plugin_db_names(&dlls).unwrap(),
+            [("Effects", "Patcher"), ("Generators", "Patcher")]
+        );
+        validate(&dlls).unwrap();
+    }
+
+    #[test]
     fn the_filter_row_is_the_installer_file_and_its_entry_is_found_by_setjmp_entries() {
         let d = parse_plugin(
             "fruity-filter",
