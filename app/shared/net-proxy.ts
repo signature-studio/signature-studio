@@ -1786,6 +1786,15 @@ export function handleWv2BridgeScript(): Response {
   return new Response(WV2_BRIDGE_SCRIPT, { status: 200, headers: h });
 }
 
+/** Pre-attempt delays: a GET/HEAD gets 2 retries after 150 ms and 400 ms; every other method gets one attempt. */
+const WV2_ATTEMPT_DELAYS_MS = [0, 150, 400];
+const WV2_RETRY_STATUS = new Set([502, 503, 504]);
+/**
+ * Bounds each attempt until its response headers arrive; the body stream is not bounded, so long downloads complete.
+ * A setTimeout-driven AbortController is used instead of AbortSignal.timeout() so fake timers can drive the deadline in tests.
+ */
+const WV2_ATTEMPT_TIMEOUT_MS = 12000;
+
 /** Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). */
 export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetch): Promise<Response> {
   const reqUrl = new URL(request.url);
@@ -1819,13 +1828,38 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     if (bodyBytes.byteLength > NET_MAX_REQ_BYTES) return relayError(413, 'request body too large');
   }
 
-  let upstream: Response;
-  try {
-    const init: RequestInit = { method, headers: upHeaders, redirect: 'manual' };
-    if (bodyBytes !== null) init.body = bodyBytes.slice().buffer as ArrayBuffer;
-    upstream = await fetcher(parsed.url.toString(), init);
-  } catch (e) {
-    return relayError(502, `upstream WebView2 fetch failed: ${String((e as Error)?.message ?? e)}`);
+  const attemptDelays = method === 'GET' || method === 'HEAD' ? WV2_ATTEMPT_DELAYS_MS : [0];
+  let upstream: Response | null = null;
+  let failure: unknown = new Error('request aborted');
+  for (const [i, delayMs] of attemptDelays.entries()) {
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (request.signal.aborted) break;
+    const attemptTimeout = new AbortController();
+    const timer = setTimeout(() => attemptTimeout.abort(), WV2_ATTEMPT_TIMEOUT_MS);
+    try {
+      const init: RequestInit = {
+        method,
+        headers: upHeaders,
+        redirect: 'manual',
+        signal: AbortSignal.any([request.signal, attemptTimeout.signal]),
+      };
+      if (bodyBytes !== null) init.body = bodyBytes.slice().buffer as ArrayBuffer;
+      const response = await fetcher(parsed.url.toString(), init);
+      if (i < attemptDelays.length - 1 && WV2_RETRY_STATUS.has(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
+      upstream = response;
+    } catch (e) {
+      failure = e;
+      if (request.signal.aborted) break;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (upstream) break;
+  }
+  if (!upstream) {
+    return relayError(502, `upstream WebView2 fetch failed: ${String((failure as Error)?.message ?? failure)}`);
   }
 
   const outHeaders = new Headers();
