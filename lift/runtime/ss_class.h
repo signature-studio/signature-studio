@@ -57,6 +57,9 @@ int ss_class_lookup(const char *api, uint64_t name, uint64_t hinst, uint16_t *at
  * *prev = the previous hIcon, the class `atom` has `value` as its hIcon from now on (GetClassInfoW reports it). An atom that is not in the table stops by name. */
 #define SS_CLASS_WC_OFF_HICON 32
 void ss_class_set_hicon(const char *api, uint16_t atom, uint64_t value, uint64_t *prev);
+/* Issue #2069 (SetClassLongPtrW with GCL_STYLE -26, the write side of decision 0119): the `style` member (offset 0, UINT) of the class `atom` becomes
+ * `value` and *prev gets the previous style. An atom that is not in the table stops by name. */
+void ss_class_set_style(const char *api, uint16_t atom, uint32_t value, uint32_t *prev);
 /* Issue #1791 (GetClassLongPtrW, the read side of decision 0119): the WNDCLASSW member that nIndex names (the nine values of ss_win.h, Learn
  * GetClassLongPtr) of the class `atom`: 1 and *out. 0 when nIndex is not one of the nine (no state moves). An atom that is not in the table stops by name. */
 int ss_class_getlong_of(const char *api, uint16_t atom, int32_t index, uint64_t *out);
