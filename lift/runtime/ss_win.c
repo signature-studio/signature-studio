@@ -1378,8 +1378,10 @@ static int64_t menu_owner(uint64_t m)
 /* user32!GetSystemMenu: HMENU f(HWND hWnd rcx, BOOL bRevert edx) (decision 0119, wall 16, PROVISIONAL). Learn: "Enables the application to access the window menu ... for copying
  * and modifying"; bRevert FALSE: "returns a handle to the copy of the window menu currently in use. The copy is initially identical to the window menu, but it can be modified";
  * TRUE: "resets the window menu back to the default state. The previous window menu, if any, is destroyed"; "If the bRevert parameter is FALSE, the return value is a handle to a
- * copy of the window menu. If the bRevert parameter is TRUE, the return value is NULL". Answered: a live window of this table with WS_SYSMENU (the page does not say what a window
- * without it gets: stops). FALSE: the handle of the window's menu (made on the first call, the same afterwards); TRUE: the six items are back and NULL is returned. bRevert is a BOOL
+ * copy of the window menu. If the bRevert parameter is TRUE, the return value is NULL". Answered: a live window of this table, with or without WS_SYSMENU (Issue #2139, decision 0119,
+ * wall 16, PROVISIONAL). The page does not say what a window without WS_SYSMENU gets. The answer is its window menu, as for a window with it: the menu is not displayed and no message
+ * is sent (ss_win.h), so the screen does not differ, and the guest's later DeleteMenu finds a menu of this table. NULL was not chosen: DeleteMenu of NULL stops (menu_owner).
+ * FALSE: the handle of the window's menu (made on the first call, the same afterwards); TRUE: the six items are back and NULL is returned. bRevert is a BOOL
  * (the low 32 bits of rcx's second argument; any nonzero value is TRUE). The last error is not touched. */
 void ss_imp_GetSystemMenu(void)
 {
@@ -1390,7 +1392,6 @@ void ss_imp_GetSystemMenu(void)
 
     ss_win_check_thread(api);
     i = need_window(api, h);
-    if (!(tab[i].style & SS_WS_SYSMENU)) ss_stop(api, "the window has no WS_SYSMENU: the page does not say what GetSystemMenu returns for it (decision 0119)");
     if (revert) {
         tab[i].has_menu = 1;
         tab[i].menu_items = MENU_ALL;
