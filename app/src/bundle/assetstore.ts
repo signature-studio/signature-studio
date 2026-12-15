@@ -4,7 +4,7 @@
 // verified again (WebCrypto) before it is used. A damaged, truncated or tampered file is simply a miss.
 //   OPFS  /ss/cache/assets/<sha256 hex>.<wasm|sspack|js>      one file per asset; written through createWritable, which only shows the file once it is closed (after the page verified the bytes)
 // Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'ss-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
-// Persistent storage is required and gated before boot (engine/persist-check.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
+// OPFS is required and checked before boot (engine/persist-check.ts). Persistent storage is requested there; without a grant the start goes on best-effort with a warning. The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
 
 import type { AssetCache, AssetWriter, StoredFile } from './loader.ts';
 import type { AssetRef } from './manifest.ts';

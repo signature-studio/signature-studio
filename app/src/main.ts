@@ -1513,6 +1513,11 @@ async function boot(): Promise<void> {
       );
       return;
     }
+    if (!gateResult.persisted) {
+      const warning = `persistent storage not granted (best-effort OPFS): ${gateResult.detail ?? ''}`;
+      addLog('warn', warning);
+      console.warn(warning);
+    }
     stamp('storage_ready');
 
     setState('loading', 'loading manifest');

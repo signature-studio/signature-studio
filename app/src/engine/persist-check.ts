@@ -1,9 +1,10 @@
 // Headless pre-boot persistent OPFS verification (L-106: zero custom UI / zero modal).
-// Verifies real OPFS read/write access and persistent storage permission before any engine download or Worker spawn.
-// There is no ramfs / in-memory fallback: if OPFS or persistent storage is unavailable, boot halts via #error with 0 engine fetches.
+// Verifies real OPFS read/write access before any engine download or Worker spawn.
+// There is no ramfs / in-memory fallback: if OPFS is unavailable, boot halts via #error with 0 engine fetches.
+// A browser that does not grant persistent storage (a first visit has no grant) still starts: the status is best-effort and the detail is a warning.
 import { detectRoot, FsError, type OpfsNavigator } from '../files/opfs.ts';
 
-export type StorageGateStatus = 'granted' | 'denied' | 'unsupported' | 'blocked' | 'failed';
+export type StorageGateStatus = 'granted' | 'best-effort' | 'unsupported' | 'blocked' | 'failed';
 
 export interface StorageGateResult {
   ok: boolean;
@@ -68,14 +69,8 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
   let persisted = false;
   try {
     persisted = await storage.persisted();
-  } catch (e) {
-    return {
-      ok: false,
-      status: 'failed',
-      opfs: true,
-      persisted: false,
-      detail: `navigator.storage.persisted() failed: ${String((e as Error)?.message ?? e)}`,
-    };
+  } catch {
+    persisted = false;
   }
   if (!persisted) {
     try {
@@ -86,11 +81,12 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
   }
   if (!persisted) {
     return {
-      ok: false,
-      status: 'denied',
+      ok: true,
+      status: 'best-effort',
       opfs: true,
       persisted: false,
-      detail: 'Persistent storage permission was not granted by the browser (OPFS persistent storage is required).',
+      detail:
+        'Persistent storage was not granted by the browser. OPFS works, so the engine starts; the browser may clear this data under storage pressure.',
     };
   }
   return { ok: true, status: 'granted', opfs: true, persisted: true, detail: null };
