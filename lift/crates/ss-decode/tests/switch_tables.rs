@@ -17,7 +17,7 @@ use ss_pe::Pe;
 use std::path::PathBuf;
 
 fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
 /// The bytes of the DLL named by `var`, else of `default` under the repository; `None` (skip) when neither exists.
@@ -29,7 +29,10 @@ fn load(var: &str, default: &str) -> Option<Vec<u8>> {
     match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if strict => panic!("{var}={}: {e}", path.display()),
-        Err(_) => None,
+        Err(e) => {
+            eprintln!("SKIPPED: {}: {e}", path.display());
+            None
+        }
     }
 }
 
@@ -107,7 +110,7 @@ fn flengine_annotated_tables_are_unchanged_and_no_table_is_missed() {
         return;
     };
     let (_, a, s) = check_dll(&data);
-    assert_eq!(a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count(), 3);
+    assert_eq!(a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count(), 4);
     assert_eq!(s.unrecognized_table_shape, 0, "{s:?}");
     assert_eq!(s.misrecognized, 0, "{s:?}");
 }

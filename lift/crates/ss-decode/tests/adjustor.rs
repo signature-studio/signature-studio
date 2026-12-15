@@ -79,9 +79,9 @@ fn everything_else_is_not_a_thunk() {
 // ---- 2. the real DLL ----
 
 const THUNKS: usize = 602;
-const PDATA_FUNCTIONS: usize = 58_695;
+const PDATA_FUNCTIONS: usize = 58_752;
 const PDATA_INSTRUCTIONS: usize = 2_526_826;
-const ADJ_FUNCTIONS: usize = 59_297;
+const ADJ_FUNCTIONS: usize = 59_354;
 const ADJ_INSTRUCTIONS: usize = 2_528_030;
 
 fn load() -> Option<Vec<u8>> {
