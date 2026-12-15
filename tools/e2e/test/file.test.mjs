@@ -157,12 +157,14 @@ test('pageWrites slices from fromIndex and ignores stale pre-action write lines'
   assert.equal(start, 3);
   assert.deepEqual(await pageWrites(guest, start), []);
 
-  // Default fromIndex=0 still returns all matching lines; negative/NaN clamp to 0 safely
+  // Default fromIndex=0 returns all matching lines; negative/null/NaN fail closed to []
   const all = await pageWrites(guest);
   assert.equal(all.length, 1);
   assert.equal(all[0].size, 4096);
   assert.equal(all[0].name, 'earlier.flp');
-  assert.equal((await pageWrites(guest, -5)).length, 1);
+  assert.deepEqual(await pageWrites(guest, -5), []);
+  assert.deepEqual(await pageWrites(guest, null), []);
+  assert.deepEqual(await pageWrites(guest, Number.NaN), []);
 
   // Fresh post-baseline write line is returned while earlier line stays excluded
   model.pageLog.push('[info] the engine finished writing a file "fresh.wav" (88200 bytes)');
@@ -472,7 +474,7 @@ test('verifyReloadedProject validates saved .flp structure and post-reload persi
   assert.equal(badMagicRes.ok, false);
   assert.match(badMagicRes.reasons.join('; '), /invalid FLhd header/);
 
-  // 4) Default (checkGuestText: true): matching window title alone MUST NOT bypass guest-memory requirement (0 lines -> fail closed!)
+  // 4) Matching window title alone MUST NOT bypass guest-memory requirement (0 lines -> fail closed!)
   model.title = 'NewStuff.flp - FL Studio';
   model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'NewStuff.flp - FL Studio' }];
   model.guestTextLines = [];
@@ -483,17 +485,9 @@ test('verifyReloadedProject validates saved .flp structure and post-reload persi
   assert.equal(guestTextMissing.ok, false);
   assert.match(guestTextMissing.reasons.join('; '), /not found in guest memory/);
 
-  // 5) Explicit checkGuestText: false mode checks reloaded main title and rejects mismatched title
+  // 5) With guestTextLines > 0 (persist() boots default project while guestText confirms persisted name) -> passes
   model.title = 'Untitled - FL Studio';
   model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'Untitled - FL Studio' }];
-  const wrongTitleRes = await verifyReloadedProject({ guest }, savedFile, before, {
-    checkGuestText: false,
-    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
-  });
-  assert.equal(wrongTitleRes.ok, false);
-  assert.match(wrongTitleRes.reasons.join('; '), /did not match stem/);
-
-  // 6) With default checkGuestText: true and guestTextLines > 0 (persist() boots default project while guestText confirms persisted name) -> passes
   model.guestTextLines = ['NewStuff.flp'];
   const guestTextRes = await verifyReloadedProject({ guest }, savedFile, before, {
     requireStructureComparison: true,
@@ -502,10 +496,9 @@ test('verifyReloadedProject validates saved .flp structure and post-reload persi
   assert.equal(guestTextRes.ok, true);
   assert.equal(guestTextRes.guestTextLines, 1);
 
-  // 7) Strict reloaded.opened === true check rejects undefined, null, and false
+  // 6) Strict reloaded.opened === true check rejects undefined, null, and false
   for (const badOpened of [undefined, null, false]) {
     const res = await verifyReloadedProject({ guest }, savedFile, before, {
-      checkGuestText: true,
       requireStructureComparison: true,
       reload: async () => ({ opened: badOpened, state: 'engine-idle', title: model.title }),
     });
@@ -513,10 +506,9 @@ test('verifyReloadedProject validates saved .flp structure and post-reload persi
     assert.match(res.reasons.join('; '), /reload did not open/);
   }
 
-  // 8) Missing or invalid structural baseline MUST fail closed (never silently skip compareFlpStructure)
+  // 7) Missing or invalid structural baseline MUST fail closed (never silently skip compareFlpStructure)
   const invalidBaselineSnap = await readProjectSnapshot(guest, { flp: { valid: false, reason: 'missing source demo' } });
   const badBaseRes = await verifyReloadedProject({ guest }, savedFile, invalidBaselineSnap, {
-    checkGuestText: true,
     requireStructureComparison: true,
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
@@ -524,19 +516,60 @@ test('verifyReloadedProject validates saved .flp structure and post-reload persi
   assert.match(badBaseRes.reasons.join('; '), /expected \.flp invalid: missing source demo/);
 
   const nullBaseRes = await verifyReloadedProject({ guest }, savedFile, null, {
-    checkGuestText: true,
     requireStructureComparison: true,
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
   assert.equal(nullBaseRes.ok, false);
   assert.match(nullBaseRes.reasons.join('; '), /expected \.flp invalid: missing/);
 
-  // 9) Verify savedFiles returns at + opfsPath fields cleanly
+  // 8) Verify savedFiles returns at + opfsPath fields cleanly
   model.saved.push({ name: 'NewStuff.flp', guestPath: 'C:\\NewStuff.flp', size: flpBuf.length, at: 5555, opfsPath: '/Projects/NewStuff.flp' });
   const listed = await savedFiles(guest);
   assert.equal(listed.length, 1);
   assert.equal(listed[0].at, 5555);
   assert.equal(listed[0].opfsPath, '/Projects/NewStuff.flp');
+});
+
+test('failed pageLog baseline capture fails closed (stale pre-action writes are never admitted)', async () => {
+  const { guest, model } = makeMockGuest({
+    pageLog: [
+      '[info] the engine finished writing a file it was asked to save (8192 bytes); it is listed under "Files the engine wrote"',
+    ],
+  });
+  const baseEv = guest.ev.bind(guest);
+  let failPageLogReads = true;
+  guest.ev = async (expr) => {
+    if (failPageLogReads && expr.includes('pageLog')) {
+      throw new Error('transient CDP evaluate failure on pageLog');
+    }
+    return baseEv(expr);
+  };
+
+  // Both baseline helpers return null (not 0 / empty baseline) when evaluation throws
+  assert.equal(await capturePageLogBaseline(guest), null);
+  assert.equal(await pageLogLength(guest), null);
+  assert.deepEqual(slicePageLogSince(model.pageLog, null), []);
+
+  // Simulate transient failure ONLY during pre-action baseline capture; after action, pageLog() recovers with stale entry
+  let actionRan = false;
+  guest.ev = async (expr) => {
+    if (!actionRan && expr.includes('pageLog')) {
+      throw new Error('pre-action pageLog read failed');
+    }
+    return baseEv(expr);
+  };
+  const r = await writtenCase(
+    { guest },
+    async () => {
+      actionRan = true;
+      return 'export-last';
+    },
+    null,
+    FAST_OPTS,
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.file, null);
+  assert.deepEqual(r.pageWrites, []);
 });
 
 test('pageLog baseline stays accurate across PAGE_LOG_LIMIT (5000) front-splicing rollover', async () => {

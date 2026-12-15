@@ -29,13 +29,19 @@ export default defineScenario({
         await sleep(300);
       }
       if (!shown) throw new Error(`${id}: no Save window`);
-      await guest.ev(`(() => { const i = document.getElementById('fx-filename'); if (!i) return false; i.value = ${JSON.stringify(name)}; i.dispatchEvent(new Event('input')); return true; })()`);
+      await ctx.page.evaluate((targetName) => {
+        const i = document.getElementById('fx-filename');
+        if (!i) return false;
+        i.value = targetName;
+        i.dispatchEvent(new Event('input'));
+        return true;
+      }, name);
       await clickElement(guest, '#fx-ok');
       return id;
     }, '.flp');
     if (!w.ok) return { ok: false, engineState: w.state, notes: [`the save did not write: ${w.notes[0]}`] };
     const saved = w.saved.find((f) => f.name === name) ?? w.file;
-    const v = await verifyReloadedProject(ctx, saved, before, { checkGuestText: true, requireStructureComparison: true });
+    const v = await verifyReloadedProject(ctx, saved, before, { requireStructureComparison: true });
     return {
       ok: v.ok,
       engineState: v.state,
