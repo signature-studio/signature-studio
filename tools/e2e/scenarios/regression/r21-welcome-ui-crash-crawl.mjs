@@ -35,6 +35,8 @@ async function altKey(guest, code, key, vk) {
 }
 
 export const SETTINGS_OPEN_ATTEMPTS = 3;
+export const CONSECUTIVE_NULL_STATE_LIMIT = 3;
+const PAGE_DEAD_RE = /Target crashed|Page crashed|Session closed|has been closed/i;
 
 /** Picks a safe uncovered bottom-edge focus point on TFruityLoopsMainForm (returning null if all candidates are occluded by visible child controls or other top-level windows) to restore Win32 foreground activation without hitting menus, floating windows, or transport controls. */
 export function pickMainFocusPoint(rows = []) {
@@ -168,12 +170,124 @@ async function dismissBlockingModals(guest, { discardSave = false, notes = null 
   return { dismissed, escapedConfirm };
 }
 
-async function recordStep(guest, steps, name, fn) {
+/**
+ * Polls until Future House finishes loading (preserving the exact engine-idle + !hasModal +
+ * title/log/escapedConfirm completion contract), while exiting immediately if the page crashes,
+ * closes, throws a dead-page error, reports engine error/exited, or yields consecutive null states.
+ */
+export async function waitDemoLoadStep(
+  guest,
+  {
+    beforeMain = '',
+    logStart = 0,
+    page = null,
+    isCrashed = () => false,
+    notes = null,
+    timeoutMs = 120000,
+    pollMs = 500,
+    minElapsedMs = 3000,
+    escapedConfirmMinMs = 6000,
+    maxNullStates = CONSECUTIVE_NULL_STATE_LIMIT,
+    dismissModals = dismissBlockingModals,
+    tableFn = table,
+    engineLinesFn = engineLines,
+    sleepFn = sleep,
+  } = {},
+) {
+  const t0 = Date.now();
+  const nullLimit = Math.max(1, Number(maxNullStates) || CONSECUTIVE_NULL_STATE_LIMIT);
+  let sawEscapedConfirm = false;
+  let nullStates = 0;
+  let lastTransientErr = null;
+  let crashedDuringWait = false;
+  const onCrash = () => { crashedDuringWait = true; };
+  if (page) {
+    page.on('crash', onCrash);
+  }
+  const checkDead = () => crashedDuringWait || isCrashed() || Boolean(page?.isClosed?.());
+  try {
+    while (Date.now() - t0 < timeoutMs) {
+      if (checkDead()) {
+        const reason = `renderer crashed during demo-future-house after ${Date.now() - t0} ms`;
+        if (notes) notes.push(reason);
+        return { status: 'crashed', reason };
+      }
+      let st = null;
+      let stateErr = null;
+      try {
+        st = await guest.state();
+      } catch (e) {
+        stateErr = String(e?.message ?? e);
+      }
+      if (checkDead() || (stateErr && PAGE_DEAD_RE.test(stateErr))) {
+        const detail = stateErr ? ` (${stateErr.slice(0, 160)})` : '';
+        const reason = `renderer crashed during demo-future-house after ${Date.now() - t0} ms${detail}`;
+        if (notes) notes.push(reason);
+        return { status: 'crashed', reason };
+      }
+      if (stateErr) {
+        lastTransientErr = stateErr;
+        await sleepFn(pollMs);
+        continue;
+      }
+      if (!st) {
+        nullStates++;
+        if (nullStates >= nullLimit) {
+          const reason = `guest.state() unreadable (${nullStates} consecutive null reads after ${Date.now() - t0} ms)`;
+          if (notes) notes.push(reason);
+          return { status: 'unreadable', reason };
+        }
+        await sleepFn(pollMs);
+        continue;
+      }
+      nullStates = 0;
+      lastTransientErr = null;
+      if (st.state === 'error' || st.state === 'exited') {
+        return { status: 'stopped', state: st.state };
+      }
+      const mod = await dismissModals(guest, { discardSave: true, notes });
+      if (checkDead()) {
+        const reason = `renderer crashed during demo-future-house modal dismissal after ${Date.now() - t0} ms`;
+        if (notes) notes.push(reason);
+        return { status: 'crashed', reason };
+      }
+      if (mod?.escapedConfirm) sawEscapedConfirm = true;
+      const top = tops(await tableFn(guest).catch(() => []));
+      const mainTitle = top.find((w) => w.cls === MAIN)?.text ?? st.title ?? '';
+      const hasModal = top.some((w) => BLOCKING_MODALS.has(w.cls) || /Problems loading/i.test(w.text));
+      const lines = (await engineLinesFn(guest).catch(() => [])).slice(logStart);
+      const logHit = lines.some((l) => l.includes('Future House'));
+      const loaded = mainTitle !== beforeMain || logHit;
+      const elapsed = Date.now() - t0;
+      if (st.state === 'engine-idle' && !hasModal && elapsed > minElapsedMs && (loaded || (sawEscapedConfirm && elapsed > escapedConfirmMinMs))) {
+        return { status: 'loaded', sawEscapedConfirm };
+      }
+      await sleepFn(pollMs);
+    }
+    if (lastTransientErr && notes) {
+      notes.push(`demo-future-house timed out after transient guest.state() error: ${lastTransientErr.slice(0, 160)}`);
+    }
+    return { status: 'timeout', sawEscapedConfirm };
+  } finally {
+    if (page) {
+      page.off('crash', onCrash);
+    }
+  }
+}
+
+async function recordStep(guest, steps, name, fn, { isCrashed = () => false } = {}) {
   let err = null;
   try {
     await fn();
   } catch (e) {
     err = String(e?.message ?? e).slice(0, 240);
+  }
+  if (isCrashed() || (err && PAGE_DEAD_RE.test(err))) {
+    const crashErr = err && /renderer crashed/i.test(err)
+      ? err
+      : (err ? `renderer crashed (${err})`.slice(0, 240) : 'renderer crashed');
+    steps.push({ name, state: 'unreadable', exitCode: null, error: crashErr });
+    return false;
   }
   const s = (await guest.state().catch(() => null)) ?? { state: 'unreadable', exit: null, error: 'state unreadable' };
   const entry = {
@@ -193,17 +307,24 @@ export default {
     const steps = [];
     let consoleErrors = 0;
     let pageErrors = 0;
+    let pageCrashed = false;
     const onConsole = (m) => { if (m.type() === 'error') consoleErrors++; };
     const onPageError = () => { pageErrors++; };
+    const onCrash = () => {
+      pageCrashed = true;
+      notes.push(`renderer crashed (page crash event at ${new Date().toISOString()})`);
+    };
+    const isCrashed = () => pageCrashed || Boolean(page?.isClosed?.());
     if (page) {
       page.on('console', onConsole);
       page.on('pageerror', onPageError);
+      page.on('crash', onCrash);
     }
 
     try {
       const first = await waitStable(guest, 180000);
       if (first.state !== 'engine-idle') {
-        return result(false, first.state, [`initial boot failed: ${first.state}`]);
+        return result(false, first.state, [...notes, `initial boot failed: ${first.state}`]);
       }
 
       // 1. Welcome -> Launch Loop Starter (catches Delphi SEH across ss_call_guest host callback)
@@ -222,8 +343,8 @@ export default {
           await guest.escape();
           await sleep(400);
           await closeRemix(guest).catch(() => {});
-        });
-        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+        }, { isCrashed });
+        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
         if (await guest.findWindow((w) => w.cls === WELCOME)) {
           await closeWelcome(guest);
         }
@@ -231,8 +352,8 @@ export default {
 
       const opened = await waitProjectOpen(guest, first.title, 120000);
       if (!opened.opened) {
-        steps.push({ name: 'open-default-project', state: opened.state, exitCode: null, error: 'default project did not open' });
-        return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+        steps.push({ name: 'open-default-project', state: opened.state, exitCode: null, error: isCrashed() ? 'renderer crashed' : 'default project did not open' });
+        return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
       }
       await dismissBlockingModals(guest, { notes });
       await clearProblems(guest, { settleMs: 1000, limitMs: 10000 });
@@ -245,27 +366,16 @@ export default {
           const beforeMain = tops(await table(guest)).find((w) => w.cls === MAIN)?.text ?? (await guest.state())?.title ?? '';
           const logStart = (await engineLines(guest).catch(() => [])).length;
           await openProjectFile(guest, cdp, futureHousePath, log);
-          const t0 = Date.now();
-          let sawEscapedConfirm = false;
-          while (Date.now() - t0 < 120000) {
-            const st = await guest.state().catch(() => null);
-            if (st && (st.state === 'error' || st.state === 'exited')) break;
-            const mod = await dismissBlockingModals(guest, { discardSave: true, notes });
-            if (mod.escapedConfirm) sawEscapedConfirm = true;
-            const top = tops(await table(guest).catch(() => []));
-            const mainTitle = top.find((w) => w.cls === MAIN)?.text ?? st?.title ?? '';
-            const hasModal = top.some((w) => BLOCKING_MODALS.has(w.cls) || /Problems loading/i.test(w.text));
-            const lines = (await engineLines(guest).catch(() => [])).slice(logStart);
-            const logHit = lines.some((l) => l.includes('Future House'));
-            const loaded = mainTitle !== beforeMain || logHit;
-            if (st?.state === 'engine-idle' && !hasModal && Date.now() - t0 > 3000 && (loaded || (sawEscapedConfirm && Date.now() - t0 > 6000))) break;
-            await sleep(500);
+          const waitRes = await waitDemoLoadStep(guest, { beforeMain, logStart, page, isCrashed, notes });
+          if (waitRes.status === 'crashed' || waitRes.status === 'unreadable') {
+            throw new Error(waitRes.reason);
           }
+          if (waitRes.status === 'stopped') return;
           await clearProblems(guest, { settleMs: 1000, limitMs: 10000 });
           await dismissBlockingModals(guest, { discardSave: true, notes });
           await sleep(1000);
-        });
-        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+        }, { isCrashed });
+        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
       }
 
       // 3. Crawl all 10 Settings tabs (F10)
@@ -286,8 +396,8 @@ export default {
         await guest.focusDesktop();
         await guest.escape();
         await sleep(300);
-      });
-      if (!aliveSettings) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+      }, { isCrashed });
+      if (!aliveSettings) return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
 
       // 4. Core windows & shortcuts crawl (Playlist, Channel Rack, Piano Roll, Plugin Picker, Mixer, Riff Machine)
       const shortcuts = [
@@ -302,8 +412,8 @@ export default {
           await guest.focusDesktop();
           await act();
           await sleep(400);
-        });
-        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+        }, { isCrashed });
+        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
       }
 
       // 5. Core top menus sweep
@@ -313,27 +423,29 @@ export default {
           await sleep(250);
           await guest.escape();
           await sleep(250);
-        });
-        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+        }, { isCrashed });
+        if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
       }
 
-      return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
+      return finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed: isCrashed() });
     } finally {
       if (page) {
         page.off('console', onConsole);
         page.off('pageerror', onPageError);
+        page.off('crash', onCrash);
       }
     }
   },
 };
 
-async function finalize(steps, consoleErrors, pageErrors, notes, guest, log) {
+async function finalize(steps, consoleErrors, pageErrors, notes, guest, log, { crashed = false } = {}) {
+  const dead = crashed || steps.some((s) => s?.error && PAGE_DEAD_RE.test(String(s.error)));
   const verdict = evaluateCrashCrawl({ steps, consoleErrors, pageErrors });
-  const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable' };
+  const end = dead ? { state: 'unreadable' } : ((await guest.state().catch(() => null)) ?? { state: 'unreadable' });
   notes.push(`Crash crawl: ok=${verdict.ok} steps=${verdict.totalSteps} failed=${verdict.failedCount} consoleErrors=${consoleErrors} pageErrors=${pageErrors}`);
   log(notes.at(-1));
   for (const line of formatCrashCrawlFailureLines(verdict, end.state)) {
     notes.push(line);
   }
-  return result(verdict.ok && end.state === 'engine-idle', end.state, notes, verdict);
+  return result(!dead && verdict.ok && end.state === 'engine-idle', end.state, notes, verdict);
 }

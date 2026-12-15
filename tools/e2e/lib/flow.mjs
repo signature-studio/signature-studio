@@ -3,9 +3,20 @@
 // measured by tools/smoke/welcome-flow.mjs and tools/clipboard/measure.mjs. A window's offsets do not depend on the guest screen's size.
 import fs from 'node:fs';
 import path from 'node:path';
+import { childrenOfClass, parseDump } from './dump.mjs';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const WELCOME = 'TWelcomeWizard';
+export const GDPR = 'TGDPRModule';
+const REMIX = 'TDemucsForm';
+const MSG_FORM = 'TMsgForm';
+const SHOP_FORM = 'TInAppShopForm';
+const PAGE_DEAD_RE = /Target crashed|Page crashed|Session closed|has been closed/i;
+export const isEngineStopped = (st) => st?.state === 'error' || st?.state === 'exited';
+export async function readEngineState(guest) {
+  return guest.state().catch(() => null);
+}
+const isPageDead = (guest, err) => Boolean(guest.page?.isClosed?.()) || (err != null && PAGE_DEAD_RE.test(String(err?.message ?? err)));
 const NO_THANKS = { dx: 512, dy: 307 };
 const LIST = { dx: 235, dy: 180 };
 const DEFAULT_ROW = { dx: 235, dy: 117 };
@@ -19,41 +30,92 @@ export async function waitStable(guest, ms) {
   const t0 = Date.now();
   let s = null;
   while (Date.now() - t0 < ms) {
-    s = await guest.state().catch(() => null);
+    if (isPageDead(guest, null)) break;
+    try {
+      s = await guest.state();
+    } catch (e) {
+      s = null;
+      if (isPageDead(guest, e)) break;
+    }
     if (s && (s.state === 'engine-idle' || s.state === 'error' || s.state === 'exited')) break;
     await sleep(300);
   }
   return { ...(s ?? { state: 'unreadable' }), waitedMs: Date.now() - t0 };
 }
 
-/** the usage-data box: "No thanks". The box is centred on the #desktop box, and its "No thanks" is 75 and 20 CSS px from the centre (measured at 1836 x 1056
- *  and at 1580 x 1044 CSS px: the same offset), so it is placed in CSS px, not in guest pixels */
-const NO_THANKS_CSS = { dx: 75, dy: 20 };
-export async function noThanks(guest) {
-  const d = await guest.desk();
-  await guest.clickCss(d.x + d.w / 2 + NO_THANKS_CSS.dx, d.y + d.h / 2 + NO_THANKS_CSS.dy);
-  await sleep(2500);
-  return true;
+/** True when the usage-data prompt (TGDPRModule) is currently visible among child windows in the window table. */
+export async function hasVisibleGdpr(guest) {
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      const d = await guest.ev('window.__app.deskDumpBase64(false)', 60000);
+      const dump = parseDump(typeof d === 'string' ? d : d?.windows ?? '');
+      return childrenOfClass(dump, [GDPR]).some((c) => c.vis);
+    } catch (e) {
+      if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
+      guest.dumpRetries++;
+      await sleep(100);
+    }
+  }
 }
 
-/** the Welcome window is closed with Escape: the default project opens (tools/smoke/welcome-flow.mjs, flow B). Retries focusDesktop+Escape if headless focus slips and Welcome stays open while engine-idle (pass { retries: 1 } for strict single-shot Welcome-close gates) */
+/** the usage-data box: "No thanks". The box is centred on the #desktop box, and its "No thanks" is 75 and 20 CSS px from the centre (measured at 1836 x 1056
+ *  and at 1580 x 1044 CSS px: the same offset), so it is placed in CSS px, not in guest pixels.
+ *  Guards on visible TGDPRModule before clicking so absent prompts never receive stray clicks or fixed sleeps, and polls until TGDPRModule disappears. */
+const NO_THANKS_CSS = { dx: 75, dy: 20 };
+export async function noThanks(guest, { waitMs = 5000, pollMs = 200, settleMs = 300 } = {}) {
+  const st0 = await readEngineState(guest);
+  if (isEngineStopped(st0)) return false;
+  if (!(await hasVisibleGdpr(guest))) return false;
+  const d = await guest.desk();
+  await guest.clickCss(d.x + d.w / 2 + NO_THANKS_CSS.dx, d.y + d.h / 2 + NO_THANKS_CSS.dy);
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const poll = Math.max(1, Number(pollMs) || 200);
+  for (;;) {
+    const st = await readEngineState(guest);
+    if (isEngineStopped(st)) return false;
+    if (!(await hasVisibleGdpr(guest))) {
+      // Wait for engine-idle within the remaining budget so callers reaching Escape immediately keep a clean margin
+      while (Date.now() < deadline) {
+        const post = await readEngineState(guest);
+        if (isEngineStopped(post)) return false;
+        if (post?.state === 'engine-idle') break;
+        await sleep(poll);
+      }
+      if (settleMs > 0) await sleep(settleMs);
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(poll);
+  }
+}
+
+/** the Welcome window is closed with Escape: the default project opens (tools/smoke/welcome-flow.mjs, flow B). Retries focusDesktop+Escape if headless focus slips and Welcome stays open while engine-idle (pass { retries: 1 } for strict single-shot Welcome-close gates). Checks Welcome visibility and engine health before sending Escape at every attempt so an absent or unreadable Welcome state never receives a stray Escape that hides TStepSeqForm. */
 export async function closeWelcome(guest, { retries = 3, waitMs = 2500, pollMs = 250 } = {}) {
   const attempts = Math.max(1, Number(retries) || 1);
   for (let attempt = 0; attempt < attempts; attempt++) {
-    await guest.focusDesktop();
-    if (attempt > 0) {
-      const preState = await guest.state().catch(() => null);
-      if (preState && preState.state !== 'engine-idle') return;
-      const preWin = await guest.findWindow((x) => x.cls === WELCOME).catch(() => undefined);
-      if (!preWin) return;
+    if (attempt === 0) {
+      const initState = await readEngineState(guest);
+      if (isEngineStopped(initState)) return;
+      const initWin = await guest.findWindow((x) => x.cls === WELCOME).catch(() => null);
+      if (!initWin) return;
     }
+    await guest.focusDesktop();
+    const preState = await readEngineState(guest);
+    if (attempt === 0) {
+      if (isEngineStopped(preState)) return;
+    } else if (preState && preState.state !== 'engine-idle') {
+      return;
+    }
+    const preWin = await guest.findWindow((x) => x.cls === WELCOME).catch(() => null);
+    if (!preWin) return;
     await guest.escape();
     if (attempt + 1 >= attempts) return;
     const deadline = Date.now() + waitMs;
     let stillWelcomeIdle = true;
     while (Date.now() < deadline) {
       await sleep(pollMs);
-      const cur = await guest.state().catch(() => null);
+      const cur = await readEngineState(guest);
       if (cur && cur.state !== 'engine-idle') return;
       const win = await guest.findWindow((x) => x.cls === WELCOME).catch(() => undefined);
       if (win === null) return;
@@ -61,6 +123,70 @@ export async function closeWelcome(guest, { retries = 3, waitMs = 2500, pollMs =
     }
     if (!stillWelcomeIdle) return;
   }
+}
+
+/**
+ * Clears startup/runtime blocking modals: visible usage-data prompt (TGDPRModule), "Remix a song" (TDemucsForm),
+ * confirmation/message boxes (TMsgForm), and trial/shop overlays (TInAppShopForm). Exits early on engine error/exited.
+ */
+export async function clearBlockingModals(
+  guest,
+  { noThanksFn = noThanks, waitGoneMs = 2000, remixWaitMs = 5000 } = {},
+) {
+  const st0 = await readEngineState(guest);
+  if (isEngineStopped(st0)) {
+    return { gdpr: false, remix: false, msgForms: 0, shopForms: 0, stopped: st0.state };
+  }
+  const gdpr = await noThanksFn(guest).catch(() => false);
+  let remix = false;
+  let msgForms = 0;
+  let shopForms = 0;
+  const stuck = new Set();
+  const winKey = (w) => `${w.cls}:${w.lid ?? w.title ?? ''}`;
+  const isPresent = async (target) => {
+    const cur = await guest.windows().catch(() => []);
+    return cur.some((w) => (target.lid !== undefined ? w.lid === target.lid : w.cls === target.cls));
+  };
+  for (let round = 0; round < 6; round++) {
+    const st = await readEngineState(guest);
+    if (isEngineStopped(st)) {
+      return { gdpr, remix, msgForms, shopForms, stopped: st.state };
+    }
+    const wins = await guest.windows().catch(() => []);
+    const remixWin = wins.find((w) => w.cls === REMIX && !stuck.has(winKey(w)));
+    if (remixWin) {
+      remix = true;
+      await guest.focusDesktop();
+      await guest.escape();
+      const gone = await guest.waitFor(async () => ((await isPresent(remixWin)) ? null : true), remixWaitMs, 'the Remix dialog closes');
+      if (!gone) stuck.add(winKey(remixWin));
+      continue;
+    }
+    const msgWin = wins.find((w) => w.cls === MSG_FORM && !stuck.has(winKey(w)));
+    if (msgWin) {
+      msgForms++;
+      await guest.focusDesktop();
+      await guest.escape();
+      let gone = await guest.waitFor(async () => ((await isPresent(msgWin)) ? null : true), waitGoneMs, 'TMsgForm closes (Escape)');
+      if (!gone) {
+        await guest.key('Enter', 'Enter', 13);
+        gone = await guest.waitFor(async () => ((await isPresent(msgWin)) ? null : true), waitGoneMs, 'TMsgForm closes (Enter)');
+      }
+      if (!gone) stuck.add(winKey(msgWin));
+      continue;
+    }
+    const shopWin = wins.find((w) => w.cls === SHOP_FORM && !stuck.has(winKey(w)));
+    if (shopWin) {
+      shopForms++;
+      await guest.focusDesktop();
+      await guest.escape();
+      const gone = await guest.waitFor(async () => ((await isPresent(shopWin)) ? null : true), waitGoneMs, 'TInAppShopForm closes');
+      if (!gone) stuck.add(winKey(shopWin));
+      continue;
+    }
+    break;
+  }
+  return { gdpr, remix, msgForms, shopForms, stopped: null };
 }
 
 /** the title and the Welcome window: the project is open when the title has changed, the Welcome window is gone, and engine-idle has settled (not merely a brief gap before default-project load / TMissingPluginsForm). Pass { dismissProblemsOnWait: true } for non-startup demo/project opens so modal TMissingPluginsForm windows are dismissed while waiting instead of deadlocking title settlement. */
@@ -74,7 +200,16 @@ export async function waitProjectOpen(
   let last = null;
   let dismissedProblems = 0;
   while (Date.now() - t0 < ms) {
-    last = await guest.state().catch(() => null);
+    if (isPageDead(guest, null)) {
+      last = null;
+      break;
+    }
+    try {
+      last = await guest.state();
+    } catch (e) {
+      last = null;
+      if (isPageDead(guest, e)) break;
+    }
     if (last && (last.state === 'error' || last.state === 'exited')) break;
     if (dismissProblemsOnWait && (await dismissProblems(guest))) {
       dismissedProblems++;
@@ -88,7 +223,17 @@ export async function waitProjectOpen(
           dismissedProblems++;
           break;
         }
-        const cur = await guest.state().catch(() => null);
+        if (isPageDead(guest, null)) {
+          return { state: 'unreadable', opened: false, waitedMs: Date.now() - t0, dismissedProblems };
+        }
+        let cur = null;
+        try {
+          cur = await guest.state();
+        } catch (e) {
+          if (isPageDead(guest, e)) {
+            return { state: 'unreadable', opened: false, waitedMs: Date.now() - t0, dismissedProblems };
+          }
+        }
         if (cur && (cur.state === 'error' || cur.state === 'exited')) {
           return { ...cur, opened: false, waitedMs: Date.now() - t0, dismissedProblems };
         }
@@ -143,6 +288,8 @@ export async function clearProblems(guest, { settleMs = 0, limitMs = 20000 } = {
   let quietSince = Date.now();
   let n = 0;
   while (Date.now() - t0 < limitMs) {
+    const st = await guest.state().catch(() => null);
+    if (st && (st.state === 'error' || st.state === 'exited')) break;
     if (await isBox()) {
       n++;
       await guest.key('Enter', 'Enter', 13);
