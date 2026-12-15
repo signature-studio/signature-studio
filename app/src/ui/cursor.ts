@@ -3,7 +3,7 @@
 // A standard cursor with no CSS equivalent (IDC_UPARROW) is shown as the arrow and is reported as `unmapped` (its name and value), so the page can count it.
 // A handle of 0 is "no cursor" (Learn SetCursor: NULL removes the cursor from the screen) -> `none`.
 // A cursor the guest loaded from one of its own modules (ss_cursor_is_shared_handle) is shown as the picture of its resource (#1392, decision 0260): the engine gives the resource's pixels
-// with each osstate that names the handle (cursor-picture.ts), and the page shows them as a PNG of the same pixels (png.ts), not scaled. Until the picture has come, or when the engine has none, it is the arrow and the reason says so.
+// before the osstate that names the handle or as an independent update (cursor-picture.ts). The page shows them as a PNG of the same pixels (png.ts), not scaled. Until the picture has come, or when the engine has none, it is the arrow and the reason says so.
 // A cursor the guest made itself (CreateIconIndirect, cursorMade) is shown as the picture of its bitmaps (the engine copies them when the cursor is made; #1392), and reported as `made`.
 // The picture is given once, as image-set of its PNG at the page's device pixel ratio (the ratio as it is, a fraction too): the browser shows it at its pixels ÷ the ratio in CSS px,
 // so one picture pixel is one device pixel (#1480). The hot spot is in CSS px as well (Chromium rounds it to a whole number; see pictured).
@@ -46,6 +46,18 @@ export type CursorPictureState =
       raw?: string;
     }
   | { ok: false; why: string };
+
+/** Store pictures for later selection, but refresh the CSS immediately if this handle is already active. */
+export function receiveCursorPicture(
+  pictures: Map<number, CursorPictureState>,
+  handle: number,
+  picture: CursorPictureState,
+  activeHandle: number | undefined,
+  refresh: () => void,
+): void {
+  pictures.set(handle, picture);
+  if (handle === activeHandle) refresh();
+}
 
 /** the largest cursor the browser shows, in CSS px (#1480). Chromium drops a custom cursor whose size, ceil(pixels ÷ the resolution of its image-set), is over 128 CSS px
  *  (ui/base/cursor/cursor.cc, Cursor::AreDimensionsValidForWeb; read on Chromium's main branch) and takes the next entry of the cursor list, here `default`. pictured makes the same test

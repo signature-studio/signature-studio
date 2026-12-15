@@ -149,3 +149,107 @@ export function matchStopNotes(
   if (!notes || runtimeMessage === '') return [];
   return notes.filter((n) => runtimeMessage.includes(n.contains)).map((n) => n.note);
 }
+
+/** the lines the page takes per stream between two posts (A-21): at most LOG_QUEUE_LINES, of which the last LOG_TAIL_LINES are the most recent ones */
+export const LOG_QUEUE_LINES = 4096;
+export const LOG_TAIL_LINES = 1024;
+/** the bytes (UTF-16, 2 per character) per stream between two posts: at most LOG_QUEUE_BYTES, of which the last LOG_TAIL_BYTES are the most recent lines */
+export const LOG_QUEUE_BYTES = 1 << 19;
+export const LOG_TAIL_BYTES = 1 << 17;
+const HEAD_LINES = LOG_QUEUE_LINES - LOG_TAIL_LINES;
+const HEAD_BYTES = LOG_QUEUE_BYTES - LOG_TAIL_BYTES;
+
+/** the most recent lines of a stream, in a ring of LOG_TAIL_LINES slots; a line that falls out of it (or is longer than the ring's bytes) is counted in `skipped` */
+class RecentLines {
+  private readonly slots: Array<string | undefined> = Array.from({ length: LOG_TAIL_LINES }, () => undefined);
+  private start = 0;
+  private count = 0;
+  private bytes = 0;
+  private skipped = 0;
+
+  push(line: string): void {
+    const size = line.length * 2;
+    if (size > LOG_TAIL_BYTES) {
+      this.skipped++;
+      return;
+    }
+    while (this.count === LOG_TAIL_LINES || this.bytes + size > LOG_TAIL_BYTES) this.evict();
+    this.slots[(this.start + this.count) % LOG_TAIL_LINES] = line;
+    this.count++;
+    this.bytes += size;
+  }
+
+  private evict(): void {
+    const old = this.slots[this.start] as string;
+    this.slots[this.start] = undefined;
+    this.start = (this.start + 1) % LOG_TAIL_LINES;
+    this.count--;
+    this.bytes -= old.length * 2;
+    this.skipped++;
+  }
+
+  /** the kept lines, oldest first, and the number not kept; the ring is empty afterwards */
+  take(): { lines: string[]; skipped: number } {
+    const lines: string[] = [];
+    for (let i = 0; i < this.count; i++) lines.push(this.slots[(this.start + i) % LOG_TAIL_LINES] as string);
+    const skipped = this.skipped;
+    this.slots.fill(undefined);
+    this.start = 0;
+    this.count = 0;
+    this.bytes = 0;
+    this.skipped = 0;
+    return { lines, skipped };
+  }
+}
+
+interface StreamLog {
+  head: string[];
+  headBytes: number;
+  /** once a line went to `recent`, no later line joins `head`: the batch keeps the order of the lines */
+  headClosed: boolean;
+  recent: RecentLines;
+}
+
+/**
+ * The engine's stdout and stderr lines between two posts to the page (the Worker posts them batched). A flood of lines in one run cannot grow the queue or a message without limit:
+ * a stream keeps its first lines (the start of the run) and its most recent ones (the end of the run, where the engine says why it stopped: its stop line, runtime message, window
+ * and thread tables and exit code), and the batch says how many lines in between were not kept, as one line. Each stream has its own share, so a flood on stdout does not
+ * drop the stderr lines of the run.
+ */
+export class EngineLogQueue {
+  private readonly logs: Record<'out' | 'err', StreamLog> = {
+    out: { head: [], headBytes: 0, headClosed: false, recent: new RecentLines() },
+    err: { head: [], headBytes: 0, headClosed: false, recent: new RecentLines() },
+  };
+
+  push(stream: 'out' | 'err', line: string): void {
+    const s = this.logs[stream];
+    const size = line.length * 2;
+    if (!s.headClosed && s.head.length < HEAD_LINES && s.headBytes + size <= HEAD_BYTES) {
+      s.head.push(line);
+      s.headBytes += size;
+      return;
+    }
+    s.headClosed = true;
+    s.recent.push(line);
+  }
+
+  /** the batches to post (out, then err; a stream with nothing is left out); the queue is empty afterwards */
+  take(): Array<{ stream: 'out' | 'err'; lines: string[] }> {
+    const out: Array<{ stream: 'out' | 'err'; lines: string[] }> = [];
+    for (const stream of ['out', 'err'] as const) {
+      const s = this.logs[stream];
+      const recent = s.recent.take();
+      const lines = s.head.splice(0);
+      if (recent.skipped > 0)
+        lines.push(
+          `[${recent.skipped} lines of the engine's output were not kept (the page keeps the first ${HEAD_LINES} and the last ${LOG_TAIL_LINES} lines per stream)]`,
+        );
+      lines.push(...recent.lines);
+      s.headBytes = 0;
+      s.headClosed = false;
+      if (lines.length > 0) out.push({ stream, lines });
+    }
+    return out;
+  }
+}

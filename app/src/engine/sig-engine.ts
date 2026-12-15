@@ -180,7 +180,7 @@ export class SigEngine {
     return hasJspi();
   }
 
-  /** the engine's exports for input (lift/harness/sigengine_idle.c) as a typed object, or null when the wasm has none (a bundle built before decision 0136) */
+  /** the engine's exports for input (lift/harness/sigengine_idle.c) as a typed object, or null when the wasm does not export them (the idle scheduler is not linked in) */
   get inputApi(): EngineInput | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (
@@ -267,6 +267,8 @@ export class SigEngine {
   detachedWindows(): DetachedWindowInfo[] {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || !this.memory) throw new Error('the engine has no instance (detachedWindows)');
+    // Detached-window reporting requires both exports.
+    if (typeof ex.ss_g3_detached_scan !== 'function' || typeof ex.ss_g3_detached_table !== 'function') return [];
     const n = (ex.ss_g3_detached_scan as () => number)() >>> 0;
     if (n === 0) return [];
     const at = (ex.ss_g3_detached_table as () => number)() >>> 0;
@@ -344,8 +346,10 @@ export class SigEngine {
     const ptr = (ex.ss_filedlg_saved_poll as () => number)() >>> 0;
     if (ptr === 0) return null;
     const heap = new Uint8Array(this.memory.buffer);
+    // A-19: the NUL is looked for inside the memory only; a string that is not terminated there is no answer
     let end = ptr;
-    while (heap[end] !== 0) end++;
+    while (end < heap.length && heap[end] !== 0) end++;
+    if (end >= heap.length) return null;
     const line = new TextDecoder().decode(unshared(heap.subarray(ptr, end)));
     const m = /^(\d+)\t(\d+)\t(.+)$/.exec(line);
     if (!m) return null;
@@ -382,7 +386,8 @@ export class SigEngine {
         const p = describe() >>> 0,
           heap = new Uint8Array(mem.buffer);
         let e = p;
-        while (heap[e] !== 0) e++;
+        while (e < heap.length && heap[e] !== 0) e++;
+        if (e >= heap.length) return ''; // A-19: not terminated inside the memory (diagnostics only)
         return decoder.decode(unshared(heap.subarray(p, e)));
       },
     };

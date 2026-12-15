@@ -3,6 +3,8 @@
 //  - WebAssembly.compileStreaming: the engine wasm is compiled while it downloads (the 250-670 MB module is never held twice).
 //  - WebAssembly exceptions (the legacy encoding emcc 6.0.12 emits for -sSUPPORT_LONGJMP=wasm): the module does not validate without them.
 //  - Worker + OffscreenCanvas: the engine runs in a module Worker and shows the desktop on an OffscreenCanvas there (decisions 0223 and desk2: the only display method of the real engine; the page draws nothing).
+//  - Atomics.waitAsync (A-14): the input ring and the engine's deadline waits (input/ring.ts, engine/deadline-wait.ts) wait on it without blocking the page.
+//  - HTMLCanvasElement.transferControlToOffscreen (A-14): the desktop canvas is handed to the render Worker with it (engine/client.ts).
 // The function takes the global object as a parameter so that the unit tests can describe a browser that lacks one of them.
 
 export interface Feature {
@@ -20,6 +22,8 @@ export interface FeatureEnv {
   WebAssembly?: Partial<Record<'Suspending' | 'promising' | 'compileStreaming' | 'validate' | 'Tag', unknown>>;
   Worker?: unknown;
   OffscreenCanvas?: unknown;
+  Atomics?: Partial<Record<'waitAsync', unknown>>;
+  HTMLCanvasElement?: { prototype?: Partial<Record<'transferControlToOffscreen', unknown>> };
 }
 
 // (module (func try catch_all end)) in the legacy exception encoding: magic, version, type section (func () -> ()), function section, code section with `try (0x06) 0x40 catch_all (0x19) end end`
@@ -52,6 +56,8 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
       ehDetail = `validate threw: ${String(e)}`;
     }
   }
+  const waitAsync = has(env.Atomics?.waitAsync);
+  const transfer = has(env.HTMLCanvasElement?.prototype?.transferControlToOffscreen);
   const features: Feature[] = [
     {
       name: 'JSPI (WebAssembly JavaScript Promise Integration)',
@@ -73,6 +79,16 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
       detail: has(env.OffscreenCanvas)
         ? 'present'
         : 'missing; the engine is shown on an OffscreenCanvas in its Worker and there is no other way to show it',
+    },
+    {
+      name: 'Atomics.waitAsync',
+      ok: waitAsync,
+      detail: waitAsync ? 'present' : 'missing; the input ring and the engine deadline waits cannot wait without it',
+    },
+    {
+      name: 'HTMLCanvasElement.transferControlToOffscreen',
+      ok: transfer,
+      detail: transfer ? 'present' : 'missing; the desktop canvas cannot be handed to the render Worker without it',
     },
   ];
   const missing = features.filter((f) => !f.ok);

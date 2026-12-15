@@ -38,7 +38,7 @@ import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './eng
 import type { AppView } from './engine/appview.ts';
 import type { HostFileStats } from './engine/hostfiles.ts';
 import type { FromWorker, GuestTextBest, GuestTextNear } from './engine/protocol.ts';
-import { type CursorChoice, type CursorPictureState, cursorCss } from './ui/cursor.ts';
+import { type CursorChoice, type CursorPictureState, cursorCss, receiveCursorPicture } from './ui/cursor.ts';
 import { base64Of, pngDataUrl } from './ui/png.ts';
 import { DesktopView } from './ui/desktop.ts';
 import { engineState, type EngineClockState } from './ui/engine-status.ts';
@@ -1107,7 +1107,7 @@ app.perf = {
   history: perfState.history,
 };
 
-/** #1392: the pictures of the cursors the guest loaded from its modules or made with CreateIconIndirect, by handle (the engine sends one before each osstate that names its handle) */
+/** #1392: guest cursor pictures by handle, received before the matching osstate or updated independently. */
 const cursorPictures = new Map<number, CursorPictureState>();
 /** #1392: the engine's picture of a cursor as the page shows it: the PNG of the engine's pixels (not scaled; the size is checked against the browser's limit where it is shown, cursorCss) */
 const pictureLogged = new Map<number, string>();
@@ -1183,7 +1183,9 @@ function applyGuestCursor(): CursorChoice {
 const client = new EngineClient({
   deskCanvas: () => view.deskCanvas(),
   cursorPicture(m) {
-    cursorPictures.set(m.handle, pictureState(m));
+    receiveCursorPicture(cursorPictures, m.handle, pictureState(m), guestCursor?.cursor, () => {
+      applyGuestCursor();
+    });
   },
   osstate(m) {
     guestCursor = { cursor: m.cursor, cursorIdc: m.cursorIdc, cursorShared: m.cursorShared, cursorMade: m.cursorMade };

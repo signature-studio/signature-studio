@@ -27,3 +27,20 @@ export function watchContextLoss(target: ContextLossTarget, hooks: ContextLossHo
   });
   target.addEventListener('contextrestored', () => hooks.restored());
 }
+
+/**
+ * A WebGL upload or commit of the desktop failed (A-09). The part it did not write is a hole, and the engine has counted the frame as given, so nothing would send that part again:
+ * the presenter asks for the whole picture (resync). A resync that throws too is reported, not raised.
+ */
+export function resyncAfterFailure(presenter: { resync(): void } | null, report: (message: string) => void): void {
+  try {
+    presenter?.resync();
+  } catch (e) {
+    report(`desktop resync failed: ${String((e as Error)?.stack ?? e)}`);
+  }
+}
+
+/** A-09: the milliseconds to wait before the next resync request after a failure (0: send now); the last one was sent at `sentAt`, and the requests are at least `minMs` apart */
+export function resyncWait(sentAt: number, now: number, minMs: number): number {
+  return Math.max(0, sentAt + minMs - now);
+}

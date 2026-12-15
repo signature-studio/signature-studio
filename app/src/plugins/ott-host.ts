@@ -54,10 +54,11 @@ export function createHost(opts: HostOptions): Host {
   };
   const u8 = (): Uint8Array => new Uint8Array(mem().buffer);
   const dv = (): DataView => new DataView(mem().buffer);
-  const cstr = (p: number): string => {
+  const cstr = (p: number): string | null => {
     const m = u8();
     let e = p;
-    while (m[e] !== 0) e++;
+    while (e < m.length && m[e] !== 0) e++;
+    if (e >= m.length) return null; // A-19: a string that is not terminated inside the memory names nothing
     return dec.decode(m.subarray(p, e));
   };
   const flushLines = (): void => {
@@ -99,8 +100,8 @@ export function createHost(opts: HostOptions): Host {
     d.setInt32(buf + 32, 4096, true);
     return 0;
   };
-  const statPath = (pathp: number, buf: number): number => {
-    const data = opts.files[cstr(pathp)];
+  const statName = (name: string | null, buf: number): number => {
+    const data = name === null ? undefined : opts.files[name];
     return data ? statData(data, buf) : -ENOENT;
   };
 
@@ -154,6 +155,7 @@ export function createHost(opts: HostOptions): Host {
       },
       __syscall_openat: (_dirfd: number, pathp: number): number => {
         const name = cstr(pathp);
+        if (name === null) return -ENOENT;
         const data = opts.files[name];
         if (!data) {
           missing.push(name);
@@ -166,11 +168,11 @@ export function createHost(opts: HostOptions): Host {
       __syscall_fcntl64: (): number => 0,
       // TIOCGWINSZ answers "a terminal" on stdout/stderr so that stdio is line buffered and every line reaches print() as it is written.
       __syscall_ioctl: (fd: number, op: number): number => ((fd === 1 || fd === 2) && op === TIOCGWINSZ ? 0 : -ENOTTY),
-      __syscall_stat64: (pathp: number, buf: number): number => statPath(pathp, buf),
-      __syscall_lstat64: (pathp: number, buf: number): number => statPath(pathp, buf),
+      __syscall_stat64: (pathp: number, buf: number): number => statName(cstr(pathp), buf),
+      __syscall_lstat64: (pathp: number, buf: number): number => statName(cstr(pathp), buf),
       __syscall_newfstatat: (dirfd: number, pathp: number, buf: number): number => {
         const name = cstr(pathp);
-        return name === '' ? statData(fds.get(dirfd)?.data, buf) : statPath(pathp, buf);
+        return name === '' ? statData(fds.get(dirfd)?.data, buf) : statName(name, buf);
       },
       __syscall_fstat64: (fd: number, buf: number): number => statData(fds.get(fd)?.data, buf),
     },

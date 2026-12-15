@@ -3,6 +3,7 @@ import { EngineClient, type ExitInfo, STOP_GRACE_MS } from '../../src/engine/cli
 import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { ToRender, ToWorker } from '../../src/engine/protocol.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
+import { RingReader } from '../../src/input/ring.ts';
 
 // the page -> Worker init messages (decision 0223, C-2: the render Worker is handed the desktop canvas; the engine Worker the input ring and the link to the render Worker). Both Workers post to `sent` in the order they were created.
 const sent: (ToWorker | ToRender)[] = [];
@@ -62,6 +63,31 @@ describe('EngineClient.init message', () => {
     c.sendInput(1024, 100, ev);
     expect(sent).toEqual([{ cmd: 'input', seq: 1024, tPage: 100, ev }]);
     expect(c.ringStats.viaMessage).toBe(1);
+  });
+  it('A-11: after a full ring the events keep the page order: the ring records first, then the messages in the order sent, and the ring takes records again only once they are handled', () => {
+    g.Worker = FakeWorker;
+    const c = new EngineClient({ ...events, ...canvasOf() });
+    void c.init(manifest, assets);
+    const reader = new RingReader((sent[1] as Extract<ToWorker, { cmd: 'init' }>).desk.ring);
+    sent.length = 0;
+    const ev = { k: 'mouse', kind: 1, x: 5, y: 6, data: 0 } as const;
+    for (let i = 0; i < 1024; i++) c.sendInput(i, 100, ev);
+    c.sendInput(1024, 100, ev);
+    c.sendInput(1025, 100, ev);
+    expect(sent).toEqual([
+      { cmd: 'input', seq: 1024, tPage: 100, ev },
+      { cmd: 'input', seq: 1025, tPage: 100, ev },
+    ]);
+    const taken: number[] = [];
+    reader.drain((r) => taken.push(r.seq));
+    reader.messageHandled();
+    taken.push(1024);
+    reader.messageHandled();
+    taken.push(1025);
+    c.sendInput(1026, 100, ev);
+    expect(sent.length).toBe(2);
+    reader.drain((r) => taken.push(r.seq));
+    expect(taken).toEqual(Array.from({ length: 1027 }, (_, i) => i));
   });
   it('the render Worker is handed the desktop canvas (transferred); the engine Worker gets the input ring and the link to the render Worker (C-2)', () => {
     g.Worker = FakeWorker;

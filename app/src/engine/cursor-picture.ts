@@ -90,3 +90,90 @@ export function readCursorPicture(buffer: ArrayBufferLike, ptr: number, handle: 
     },
   };
 }
+
+/** the cursors the page has been sent a picture for, by handle at most this many (the record is cleared when it is full) */
+const CP_SENT_MAX = 256;
+
+/** what the picture is, for the question whether the page has it already: the size, the hot spot, the flags and the words of the pixels (FNV-1a and a second hash) */
+export function cursorPictureSignature(p: CursorPictureMsg): string {
+  const words = new Uint32Array(p.rgba);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as number;
+    h1 = Math.imul(h1 ^ w, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((w << 13) | (w >>> 19)), 0x85ebca6b) >>> 0;
+  }
+  return `${p.width}x${p.height}:${p.hotX},${p.hotY}:${p.made ? 1 : 0}:${p.alpha ? 1 : 0}:${p.invert}:${p.transparent}:${p.opaque}:${h1.toString(16)}_${h2.toString(16)}`;
+}
+
+/**
+ * The pictures sent to the page, by cursor handle (A-14). A handle number can name another cursor later, and a shared cursor's image can change under the same handle, so the page is sent the
+ * picture again whenever its signature differs from the one sent last for the handle.
+ */
+export class CursorPictureSent {
+  private readonly sigs = new Map<number, string>();
+  forget(handle: number): void {
+    this.sigs.delete(handle);
+  }
+  /** true when `p` is not the picture last sent for `handle` (and it is recorded as sent now) */
+  changed(handle: number, p: CursorPictureMsg): boolean {
+    const sig = cursorPictureSignature(p);
+    if (this.sigs.get(handle) === sig) return false;
+    if (!this.sigs.has(handle) && this.sigs.size >= CP_SENT_MAX) this.sigs.clear();
+    this.sigs.set(handle, sig);
+    return true;
+  }
+}
+
+/** the picture of a shared or made cursor is read again this often while it stays the cursor: the engine gives no counter of its image changes, and the osstate key does not carry the image (A-14) */
+export const CP_RECHECK_MS = 250;
+
+/** the cursor the guest chose, as the osstate names it */
+export interface CursorChoice {
+  cursor: number;
+  cursorShared: boolean;
+  cursorMade: boolean;
+}
+
+/** what the page is posted about the cursor: its picture, or the reason there is none */
+export interface CursorPicturePost {
+  handle: number;
+  why: string;
+  picture: CursorPictureMsg | null;
+}
+
+/**
+ * The cursor pictures the page is sent (A-14, #1392). A picture is read when the cursor changed (`keyChanged`), and again every CP_RECHECK_MS while a shared or made cursor stays the cursor,
+ * so an image that changed under the same handle reaches the page; it is posted when it differs from the one sent last for the handle. A reason for no picture is posted once per change of the cursor.
+ */
+export class CursorPictureSync {
+  private readonly sent = new CursorPictureSent();
+  private readAt = -Infinity;
+
+  /** true when the picture of the shared or made cursor `os` is read again at `now` although the cursor did not change */
+  recheckDue(os: CursorChoice, now: number): boolean {
+    return (os.cursorShared || os.cursorMade) && now - this.readAt >= CP_RECHECK_MS;
+  }
+
+  /** the post due at this sync, or null; `read` gives the engine's picture of a handle (null: the engine has no such export) */
+  next(
+    os: CursorChoice,
+    keyChanged: boolean,
+    now: number,
+    read: (handle: number) => CursorPictureRead | null,
+  ): CursorPicturePost | null {
+    if (!os.cursorShared && !os.cursorMade) return null;
+    if (!keyChanged && !this.recheckDue(os, now)) return null;
+    this.readAt = now;
+    const handle = os.cursor;
+    const r = read(handle);
+    if (r === null || !r.ok || r.picture === null) {
+      if (!keyChanged) return null;
+      this.sent.forget(handle); // The null post replaces the picture in the page's cache.
+      return { handle, why: r === null ? 'this engine build has no cursor picture export' : r.why, picture: null };
+    }
+    if (!this.sent.changed(handle, r.picture)) return null;
+    return { handle, why: '', picture: r.picture };
+  }
+}
