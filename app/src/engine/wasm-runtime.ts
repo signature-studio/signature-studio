@@ -1011,6 +1011,8 @@ export class WasmRuntime {
         this.opts.inputDone?.(buf >>> 0, n);
       },
       ss_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
+      ss_js_xmod_pending: (): number => this.opts.xmod.hasPendingSync(),
+      ss_js_xmod_wait: (): number => 0,
       ss_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
       ss_js_reg_put: (buf: number, len: number): void => {
         if (!this.opts.regPut) return;

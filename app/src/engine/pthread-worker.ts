@@ -177,6 +177,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_wasm_os_wake_main: (): void => {
       self.postMessage({ t: 'wake' });
     },
+    ss_js_xmod_pending: (): number => xmodLoader.hasPendingSync(),
+    ss_js_xmod_wait: (): number => 0,
     ss_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
     ss_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
 
