@@ -4080,6 +4080,157 @@ fn gdi_alphablend_failures_and_stops_by_name() {
     run_alphablend_suite("stops");
 }
 
+/// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
+/// loader and the module table only. The module loads, and again to the same handle; it has no export row, so GetProcAddress
+/// gives NULL and 127. propsys.dll stays absent.
+const C_D3D8_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[64];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+/* One row of another module; no row has d3d8.dll in its dll column. */
+const ss_resp_entry ss_resp_table[] = {
+    { "kernel32.dll", "GetProcAddress", UINT64_C(0x7FF9000000A0), ss_imp_GetProcAddress },
+};
+const uint64_t ss_resp_count = 1;
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+int main(void)
+{
+    uint64_t h;
+
+    R[1] = wstr("d3d8.dll");
+    ss_imp_LoadLibraryW();
+    h = R[0];
+    CHECK(h != 0u);
+    R[1] = wstr("d3d8.dll");
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == h);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"Direct3DCreate8";
+    g_last_err = 0;
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 127u);
+
+    /* propsys.dll stays absent (ss_load_absent[] keeps it) */
+    R[1] = wstr("propsys.dll");
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == 0u);
+    return 0;
+}
+"#;
+
+#[test]
+fn d3d8_module_loads_and_has_no_export() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_d3d8_{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_D3D8_HARNESS).expect("write C d3d8 harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile d3d8 test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled d3d8 test");
+    assert!(
+        run.status.success(),
+        "d3d8 test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 /// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
 /// maps two PE images at fixed addresses (native: guest address = host address), Serum 2's base 0x8000000 and a second
 /// base 0x9000000 that the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,

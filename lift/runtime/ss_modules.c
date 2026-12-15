@@ -113,6 +113,10 @@ static const char *const ss_modules[] = {
      * the delay-load helper got NULL and raised 0xc06d007e (Wave Candy). Windows 10 has the DLL (decision 0014), so it is a module; its one export has a response row under it.
      * Appended last (decision 0015). */
     "msimg32.dll",
+    /* N = 47, Issue #2060: d3d8.dll, which the main DLL of Fruity LSD (#2045) loads with LoadLibraryW at start. FLEngine's run stopped by name at that call
+     * ("not a virtual module", the roster of decision 0233). Windows has the DLL (decision 0014), so it is a module, and the load succeeds. No response-table row has
+     * d3d8.dll in its dll column, so GetProcAddress gives NULL and 127 for every name, as for the names of msimg32.dll with no row. Appended last (decision 0015). */
+    "d3d8.dll",
 };
 #define SS_MODULE_N (sizeof ss_modules / sizeof ss_modules[0])
 /* The deferred modules (decision 0096) are the SS_DEFERRED_N entries from index SS_DEFERRED_FIRST (blend2d.dll, quickfontcache_x64.dll).
