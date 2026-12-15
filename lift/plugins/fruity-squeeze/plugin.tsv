@@ -1,0 +1,3 @@
+# Fruity Squeeze (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-squeeze.fruity_squeeze_x64.dll	Plugins\Fruity\Effects\Fruity Squeeze\Fruity Squeeze_x64.dll	本体	040f4b2e2412fd559b39f4a155864f4a867259ad0aaa6e5c54fc0eddb4b9ca61	3826176	rva:0x17e90,0x32040,0x32060	--pdata	-
