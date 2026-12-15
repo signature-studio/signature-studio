@@ -65,7 +65,7 @@
 /* Decision 0119 (PROVISIONAL), wall 16: the window menu (system menu) of a window, user32!GetSystemMenu and user32!DeleteMenu. The handle of the menu of window index i
  * is SS_MENU_HANDLE_BASE + 4 * (i + 1) (a CHOICE WITHOUT A SOURCE: Learn gives no value for an HMENU; the region (64 KiB) lies directly before the window handles and
  * overlaps none of the other regions). The items of a fresh window menu are the six SC_ commands of the standard window menu (a choice: Learn lists SC_CLOSE, SC_MOVE
- * and SC_SIZE as examples and gives no complete list); DeleteMenu(..., MF_BYCOMMAND) removes one; nothing is displayed. Learn WM_SYSCOMMAND / About Menus: SC_SIZE 0xF000,
+ * and SC_SIZE as examples and gives no complete list); DeleteMenu(..., MF_BYCOMMAND) removes one; nothing is displayed. A window without WS_SYSMENU has a window menu too (Issue #2139: GetSystemMenu answers it as it does for a window with WS_SYSMENU). Learn WM_SYSCOMMAND / About Menus: SC_SIZE 0xF000,
  * SC_MOVE 0xF010, SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060, SC_RESTORE 0xF120; WS_SYSMENU 0x00080000 (Window Styles); MF_BYCOMMAND 0, MF_BYPOSITION 0x400. */
 #define SS_MENU_HANDLE_BASE UINT64_C(0x7F980000)
 #define SS_MENU_REGION_SIZE UINT64_C(0x00010000)
