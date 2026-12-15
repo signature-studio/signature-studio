@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  capturePageLogBaseline,
   compareFlpStructure,
   diffSavedFiles,
   inspectFlpBuffer,
@@ -11,6 +12,7 @@ import {
   readProjectSnapshot,
   readSavedBytes,
   savedFiles,
+  slicePageLogSince,
   verifyReloadedProject,
   writeAndWait,
   writtenCase,
@@ -476,19 +478,119 @@ test('verifyReloadedProject validates saved .flp structure and reloaded project 
   assert.equal(wrongTitleRes.ok, false);
   assert.match(wrongTitleRes.reasons.join('; '), /did not match stem/);
 
-  // 5) With checkGuestText: true (persist() boots default project while guestText verifies persisted name) -> passes when guestText matches
+  // 5) With checkGuestText: true, matching window title alone MUST NOT bypass guest-memory requirement (0 lines -> fail closed!)
+  model.title = 'NewStuff.flp - FL Studio';
+  model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'NewStuff.flp - FL Studio' }];
+  model.guestTextLines = [];
+  const guestTextMissing = await verifyReloadedProject({ guest }, savedFile, before, {
+    checkGuestText: true,
+    requireStructureComparison: true,
+    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
+  });
+  assert.equal(guestTextMissing.ok, false);
+  assert.match(guestTextMissing.reasons.join('; '), /not found in guest memory/);
+
+  // 6) With checkGuestText: true and guestTextLines > 0 (persist() boots default project while guestText confirms persisted name) -> passes
+  model.title = 'Untitled - FL Studio';
+  model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'Untitled - FL Studio' }];
   model.guestTextLines = ['NewStuff.flp'];
   const guestTextRes = await verifyReloadedProject({ guest }, savedFile, before, {
     checkGuestText: true,
+    requireStructureComparison: true,
     reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
   });
   assert.equal(guestTextRes.ok, true);
   assert.equal(guestTextRes.guestTextLines, 1);
 
-  // 6) Verify savedFiles returns at + opfsPath fields cleanly
+  // 7) Strict reloaded.opened === true check rejects undefined, null, and false
+  for (const badOpened of [undefined, null, false]) {
+    const res = await verifyReloadedProject({ guest }, savedFile, before, {
+      checkGuestText: true,
+      requireStructureComparison: true,
+      reload: async () => ({ opened: badOpened, state: 'engine-idle', title: model.title }),
+    });
+    assert.equal(res.ok, false, `expected reload.opened=${String(badOpened)} to fail closed`);
+    assert.match(res.reasons.join('; '), /reload did not open/);
+  }
+
+  // 8) Missing or invalid structural baseline MUST fail closed (never silently skip compareFlpStructure)
+  const invalidBaselineSnap = await readProjectSnapshot(guest, { flp: { valid: false, reason: 'missing source demo' } });
+  const badBaseRes = await verifyReloadedProject({ guest }, savedFile, invalidBaselineSnap, {
+    checkGuestText: true,
+    requireStructureComparison: true,
+    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
+  });
+  assert.equal(badBaseRes.ok, false);
+  assert.match(badBaseRes.reasons.join('; '), /expected \.flp invalid: missing source demo/);
+
+  const nullBaseRes = await verifyReloadedProject({ guest }, savedFile, null, {
+    checkGuestText: true,
+    requireStructureComparison: true,
+    reload: async () => ({ opened: true, state: 'engine-idle', title: model.title }),
+  });
+  assert.equal(nullBaseRes.ok, false);
+  assert.match(nullBaseRes.reasons.join('; '), /expected \.flp invalid: missing/);
+
+  // 9) Verify savedFiles returns at + opfsPath fields cleanly
   model.saved.push({ name: 'NewStuff.flp', guestPath: 'C:\\NewStuff.flp', size: flpBuf.length, at: 5555, opfsPath: '/Projects/NewStuff.flp' });
   const listed = await savedFiles(guest);
   assert.equal(listed.length, 1);
   assert.equal(listed[0].at, 5555);
   assert.equal(listed[0].opfsPath, '/Projects/NewStuff.flp');
+});
+
+test('pageLog baseline stays accurate across PAGE_LOG_LIMIT (5000) front-splicing rollover', async () => {
+  const PAGE_LOG_LIMIT = 5000;
+  const fullLog = Array.from({ length: PAGE_LOG_LIMIT }, (_, i) =>
+    i === 4999
+      ? '[info] the engine finished writing a file it was asked to save (1024 bytes); it is listed under "Files the engine wrote"'
+      : `[info] pre-action line ${i}`,
+  );
+  const { guest, model } = makeMockGuest({ pageLog: fullLog });
+  const pushBounded = (line) => {
+    model.pageLog.push(line);
+    if (model.pageLog.length > PAGE_LOG_LIMIT) {
+      model.pageLog.splice(0, model.pageLog.length - PAGE_LOG_LIMIT);
+    }
+  };
+
+  // 1) At the 5000-line cap, if action writes nothing, stale line at index 4999 is ignored
+  const base0 = await capturePageLogBaseline(guest);
+  assert.equal(base0.length, PAGE_LOG_LIMIT);
+  assert.deepEqual(slicePageLogSince(model.pageLog, base0), []);
+  const noopAtCap = await writtenCase({ guest }, async () => 'noop-at-cap', null, FAST_OPTS);
+  assert.equal(noopAtCap.ok, false);
+  assert.deepEqual(noopAtCap.pageWrites, []);
+
+  // 2) At the 5000-line cap, newly appended write lines survive front-splicing and are detected (ext: null)
+  const freshAtCap = await writtenCase(
+    { guest },
+    async () => {
+      pushBounded('[info] render started');
+      pushBounded('[info] the engine finished writing a file it was asked to save (8192 bytes); it is listed under "Files the engine wrote"');
+      pushBounded('[info] render finished');
+      return 'export-last';
+    },
+    null,
+    FAST_OPTS,
+  );
+  assert.equal(model.pageLog.length, PAGE_LOG_LIMIT);
+  assert.equal(freshAtCap.ok, true);
+  assert.equal(freshAtCap.pageWrites.length, 1);
+  assert.equal(freshAtCap.pageWrites[0].size, 8192);
+
+  // 3) Crossing the 5000-line cap mid-action (e.g. 4995 -> 5000 with 10 new lines) also preserves only post-action lines
+  model.pageLog.length = 0;
+  for (let i = 0; i < 4995; i++) model.pageLog.push(`[info] warm line ${i}`);
+  const baseCross = await capturePageLogBaseline(guest);
+  for (let j = 0; j < 10; j++) {
+    pushBounded(j === 5 ? '[info] the engine finished writing a file "cross.wav" (22050 bytes)' : `[info] post line ${j}`);
+  }
+  assert.equal(model.pageLog.length, PAGE_LOG_LIMIT);
+  const sliced = slicePageLogSince(model.pageLog, baseCross);
+  assert.equal(sliced.length, 10);
+  const pwCross = await pageWrites(guest, baseCross);
+  assert.equal(pwCross.length, 1);
+  assert.equal(pwCross[0].name, 'cross.wav');
+  assert.equal(pwCross[0].size, 22050);
 });

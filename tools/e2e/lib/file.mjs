@@ -34,6 +34,7 @@ export async function logSince(guest, from) {
 
 const WRITE_MARKER_RE = /finished writing a file/i;
 const FILE_BASENAME_RE = /^[^/\\:*?"<>|]+\.[A-Za-z][A-Za-z0-9]{1,7}$/;
+const PAGE_LOG_TAIL_WINDOW = 64;
 
 function extractBasename(candidate) {
   const cleaned = String(candidate ?? '').trim().replace(/^[[(<{]+/, '').replace(/[,;.)\]}>]+$/, '');
@@ -46,7 +47,11 @@ function extractBasename(candidate) {
   return base;
 }
 
-/** extract a filename (basename with extension) from a `finished writing a file` pageLog line, or null when no filename is present */
+/**
+ * extract a filename (basename with extension) from a `finished writing a file` pageLog line, or null when no filename is present.
+ * Note: app/src/main.ts logs `finished writing a file (N bytes)` without a filename, so this returns null on those lines and writtenCase
+ * treats unnamed pageLog fallback entries as size-only (allowed only when `ext === null`, failing closed for `ext !== null`).
+ */
 export function parsePageWriteName(line) {
   const s = String(line ?? '');
   const m = WRITE_MARKER_RE.exec(s);
@@ -69,12 +74,54 @@ export async function pageLogLength(guest) {
   return Number.isFinite(Number(n)) && Number(n) > 0 ? Math.floor(Number(n)) : 0;
 }
 
-/** the page log lines from `fromIndex` on that say the engine finished writing a file (window.__app.pageLog()): size, parsed filename (or null), and line */
+/**
+ * capture a pageLog baseline (`{ length, tail }`) before a save/export action.
+ * Using the pre-action tail fingerprint keeps post-action slicing accurate even when app/src/main.ts
+ * hits PAGE_LOG_LIMIT (5000) and splices old entries off the front of pageLogLines.
+ */
+export async function capturePageLogBaseline(guest) {
+  const raw = await guest.ev('window.__app && window.__app.pageLog ? window.__app.pageLog() : []').catch(() => []);
+  const lines = Array.isArray(raw) ? raw : [];
+  return {
+    length: lines.length,
+    tail: lines.slice(-PAGE_LOG_TAIL_WINDOW),
+  };
+}
+
+/** slice `lines` to entries appended after `from` (either a numeric index or a `{ length, tail }` baseline safe across PAGE_LOG_LIMIT rollover) */
+export function slicePageLogSince(lines, from = 0) {
+  const arr = Array.isArray(lines) ? lines : [];
+  if (from && typeof from === 'object' && Array.isArray(from.tail)) {
+    const tail = from.tail;
+    const baseLen = Number.isFinite(Number(from.length)) && Number(from.length) > 0 ? Math.floor(Number(from.length)) : 0;
+    if (baseLen === 0 || tail.length === 0) return arr;
+    const matchesAtEnd = (endIdx) => {
+      const startIdx = endIdx - tail.length;
+      if (startIdx < 0) return false;
+      for (let i = 0; i < tail.length; i++) {
+        if (arr[startIdx + i] !== tail[i]) return false;
+      }
+      return true;
+    };
+    if (arr.length >= baseLen && matchesAtEnd(baseLen)) {
+      return arr.slice(baseLen);
+    }
+    for (let endIdx = arr.length; endIdx >= tail.length; endIdx--) {
+      if (matchesAtEnd(endIdx)) {
+        return arr.slice(endIdx);
+      }
+    }
+    return arr;
+  }
+  const start = Number.isFinite(Number(from)) && Number(from) > 0 ? Math.floor(Number(from)) : 0;
+  return arr.slice(start);
+}
+
+/** the page log lines after `fromIndex` (number or `capturePageLogBaseline` object) that say the engine finished writing a file */
 export async function pageWrites(guest, fromIndex = 0) {
   const raw = await guest.ev('window.__app && window.__app.pageLog ? window.__app.pageLog() : []');
-  const lines = Array.isArray(raw) ? raw : [];
-  const start = Number.isFinite(Number(fromIndex)) && Number(fromIndex) > 0 ? Math.floor(Number(fromIndex)) : 0;
-  return lines.slice(start).filter((l) => typeof l === 'string' && /finished writing a file/.test(l)).map((l) => {
+  const lines = slicePageLogSince(raw, fromIndex);
+  return lines.filter((l) => typeof l === 'string' && /finished writing a file/.test(l)).map((l) => {
     const m = /\((\d+) bytes\)/.exec(l);
     return { size: m ? Number(m[1]) : 0, name: parsePageWriteName(l), line: l.slice(0, 160) };
   });
@@ -240,7 +287,7 @@ export async function writeAndWait(ctx, action, ms = 40000, { pollMs = 500, sett
   const { guest } = ctx;
   const base = await openLids(guest);
   const before = await savedFiles(guest);
-  const pageLogStart = await pageLogLength(guest);
+  const pageLogBaseline = await capturePageLogBaseline(guest);
   let id = null;
   let error = null;
   try {
@@ -260,9 +307,9 @@ export async function writeAndWait(ctx, action, ms = 40000, { pollMs = 500, sett
   if (settleMs > 0) await sleep(settleMs);
   if (await closeShop(guest)) shop = true;
   if (!error) fresh = diffSavedFiles(before, await savedFiles(guest));
-  const freshPageWrites = error ? [] : await pageWrites(guest, pageLogStart);
+  const freshPageWrites = error ? [] : await pageWrites(guest, pageLogBaseline);
   const left = await closeNew(guest, base);
-  return { id, error, shop, saved: fresh, pageWrites: freshPageWrites, pageLogStart, waitedMs: Date.now() - t0, leftOpen: left.length };
+  return { id, error, shop, saved: fresh, pageWrites: freshPageWrites, pageLogStart: pageLogBaseline.length, waitedMs: Date.now() - t0, leftOpen: left.length };
 }
 
 /** the Save of the project by its key (Ctrl+S) or by the menu item: the trial window closes and the engine's written file is listed */
@@ -430,7 +477,10 @@ export function inspectFlpBuffer(raw) {
   }
 }
 
-/** compare two inspected .flp structures (channels, notes, plugins); fails closed if either is invalid */
+/**
+ * compare two inspected .flp structures for exact equality of channels, note blocks/bytes, and sorted plugin names;
+ * fails closed if either snapshot is missing or invalid.
+ */
 export function compareFlpStructure(expected, actual) {
   const diffs = [];
   if (!expected?.valid) diffs.push(`expected .flp invalid: ${expected?.reason ?? 'missing'}`);
@@ -448,30 +498,31 @@ export function compareFlpStructure(expected, actual) {
 }
 
 /** capture a live project snapshot (engine state, main form title, top-level windows, and optional parsed .flp structure) */
-export async function readProjectSnapshot(guest, { flp = null } = {}) {
+export async function readProjectSnapshot(guest, opts = {}) {
   const st = (await guest.state().catch(() => null)) ?? { state: null, title: null };
   const table = await windowTable(guest).catch(() => null);
   const top = table?.top ?? [];
   const main = top.find((w) => w.cls === MAIN_FORM) ?? null;
-  return {
+  const snap = {
     state: st.state ?? null,
     title: main ? main.title : (st.title ?? null),
     hasMainForm: main !== null,
     windows: top.map((w) => ({ cls: w.cls, title: w.title })),
-    flp,
   };
+  if (Object.prototype.hasOwnProperty.call(opts, 'flp')) snap.flp = opts.flp;
+  return snap;
 }
 
 /**
  * verify a saved .flp file's binary structure and reload round-trip state:
- * 1) validates saved .flp bytes (non-empty, valid FLhd/FLdt, and structural match against beforeSnapshot.flp when provided),
- * 2) reloads via `reload` (or `persist(page, guest)`) and checks engine-idle, main form presence, and reloaded project identity.
+ * 1) validates saved .flp bytes (non-empty, valid FLhd/FLdt; fails closed on missing/invalid structural baseline when `beforeSnapshot` provides `flp` or `requireStructureComparison` is true),
+ * 2) reloads via `reload` (or `persist(page, guest)`) and strictly requires `reloaded.opened === true`, `engine-idle`, main form presence, and either guest-memory match (`checkGuestText: true`) or main title match (`checkGuestText: false`).
  */
 export async function verifyReloadedProject(
   ctx,
   savedFile,
   beforeSnapshot = null,
-  { reload = null, flpBytes = null, expectedStem = null, checkGuestText = false } = {},
+  { reload = null, flpBytes = null, expectedStem = null, checkGuestText = false, requireStructureComparison = false } = {},
 ) {
   const { guest, page } = ctx;
   const reasons = [];
@@ -480,9 +531,14 @@ export async function verifyReloadedProject(
   const flp = inspectFlpBuffer(rawBytes);
   if (!flp.valid || flp.size <= 0) reasons.push(flp.reason ?? 'invalid saved .flp');
 
+  const hasBaselineFlpProp =
+    beforeSnapshot !== null &&
+    beforeSnapshot !== undefined &&
+    Object.prototype.hasOwnProperty.call(beforeSnapshot, 'flp') &&
+    beforeSnapshot.flp !== undefined;
   let structure = null;
-  if (beforeSnapshot?.flp) {
-    structure = compareFlpStructure(beforeSnapshot.flp, flp);
+  if (requireStructureComparison || hasBaselineFlpProp) {
+    structure = compareFlpStructure(beforeSnapshot?.flp ?? null, flp);
     if (!structure.ok) reasons.push(...structure.diffs);
   }
 
@@ -496,8 +552,8 @@ export async function verifyReloadedProject(
   }
 
   const after = await readProjectSnapshot(guest);
-  const openedOk = reloaded ? reloaded.opened !== false : false;
-  if (!openedOk) reasons.push(`reload did not open (state ${reloaded?.state ?? after.state})`);
+  const openedOk = reloaded?.opened === true;
+  if (!openedOk) reasons.push(`reload did not open (opened ${String(reloaded?.opened)}, state ${reloaded?.state ?? after.state})`);
   if (after.state !== 'engine-idle') reasons.push(`reloaded state ${after.state} !== engine-idle`);
   if (!after.hasMainForm) reasons.push('main form missing after reload');
 
@@ -506,17 +562,22 @@ export async function verifyReloadedProject(
     ? typeof after.title === 'string' && after.title.toLowerCase().includes(stem.toLowerCase())
     : Boolean(beforeSnapshot?.title && after.title === beforeSnapshot.title);
   let guestTextLines = null;
-  if (checkGuestText && stem) {
-    const t = await guestText(guest, [stem], 0).catch(() => ({ lines: [] }));
-    guestTextLines = Array.isArray(t?.lines) ? t.lines.length : 0;
-  }
-  const identityMatched = titleMatches || (checkGuestText && guestTextLines !== null && guestTextLines > 0);
-  if (!identityMatched) {
+  if (checkGuestText) {
+    if (!stem) {
+      reasons.push('missing saved project stem for guest-memory check');
+    } else {
+      const t = await guestText(guest, [stem], 0).catch(() => ({ lines: [] }));
+      guestTextLines = Array.isArray(t?.lines) ? t.lines.length : 0;
+      if (guestTextLines <= 0) {
+        reasons.push(`saved project stem "${stem}" not found in guest memory after reload (0 lines)`);
+      }
+    }
+  } else if (!titleMatches) {
     reasons.push(`reloaded project title "${after.title ?? ''}" did not match stem "${stem ?? ''}" or before title "${beforeSnapshot?.title ?? ''}"`);
   }
 
   const ok = reasons.length === 0;
-  const note = `saved ${savedFile?.name ?? '(none)'} (${flp.size} B, magic ${flp.magic ?? 'none'}, valid ${flp.valid}, ch ${flp.channels}, plugins ${flp.plugins.length}, noteBytes ${flp.noteBytes}); reload state ${after.state}, mainForm ${after.hasMainForm}, title "${after.title ?? ''}"${guestTextLines !== null ? `, guestText ${guestTextLines}` : ''}${reasons.length > 0 ? `; diffs: ${reasons.join('; ')}` : ''}`;
+  const note = `saved ${savedFile?.name ?? '(none)'} (${flp.size} B, magic ${flp.magic ?? 'none'}, valid ${flp.valid}, ch ${flp.channels}, plugins ${flp.plugins.length}, noteBytes ${flp.noteBytes}); reload state ${after.state}, opened ${String(reloaded?.opened)}, mainForm ${after.hasMainForm}, title "${after.title ?? ''}"${guestTextLines !== null ? `, guestText ${guestTextLines}` : ''}${reasons.length > 0 ? `; diffs: ${reasons.join('; ')}` : ''}`;
   return {
     ok,
     state: after.state,
