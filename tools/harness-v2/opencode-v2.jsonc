@@ -26,11 +26,17 @@
     { "action": "tool.use", "resource": "shell:git push*--tags*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:git tag*", "effect": "deny" },
 
-    // ---- Never touch Cloudflare CLI, credentials, auth exports, or portal tools (L-010, L-011)
+    // ---- Never touch Cloudflare CLI, credentials, auth exports, or portal tools (L-010, L-011, L-132)
     { "action": "tool.use", "resource": "shell:wrangler*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:npx wrangler*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:bunx wrangler*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:cf *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:bws*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:.opencode/*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "/*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "file://*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "./*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "../*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:*opencode*auth*export*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:*opencode*auth*import*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:gh secret*", "effect": "deny" },
@@ -59,7 +65,8 @@
       "mode": "all",
       "model": "{env:OPENCODE_MODEL}",
       "permissions": [
-        { "action": "question", "resource": "*", "effect": "deny" }
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" }
       ]
     },
 
@@ -70,7 +77,8 @@
       "mode": "all",
       "model": "{env:OPENCODE_MODEL_SLOW}",
       "permissions": [
-        { "action": "question", "resource": "*", "effect": "deny" }
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" }
       ]
     },
 
@@ -85,7 +93,8 @@
         { "action": "edit", "resource": "lift/*", "effect": "deny" },
         { "action": "edit", "resource": "ci/*", "effect": "deny" },
         { "action": "edit", "resource": "guard/*", "effect": "deny" },
-        { "action": "edit", "resource": ".github/*", "effect": "deny" }
+        { "action": "edit", "resource": ".github/*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" }
       ]
     },
 

@@ -72,7 +72,7 @@ function checkWorkerMergeGroupFiles(files, pr, { readFileAtRef, groupBaseSha = '
       regFiles.push(f);
       continue;
     }
-    if (touchesProtectedHarness([f]) || names.some((n) => n.startsWith('.github/') || isLockedGatingPath(n))) {
+    if (touchesProtectedHarness([f]) || names.some((n) => n.startsWith('.github/') || n.startsWith('.opencode/') || isLockedGatingPath(n))) {
       nonRegProtected.push(...names);
     }
   }

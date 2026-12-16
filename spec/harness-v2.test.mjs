@@ -1112,12 +1112,13 @@ test('opencode-v2.jsonc & agent-policy.md: enforces L-113 2-variable model polic
       `intake must deny edit on ${protectedGlob}`,
     );
   }
-  for (const blockedShell of ['shell:git push*main*', 'shell:gh repo delete*', 'shell:wrangler*', 'shell:opencode api *']) {
+  for (const blockedShell of ['shell:git push*main*', 'shell:gh repo delete*', 'shell:wrangler*', 'shell:bws*', 'shell:opencode api *']) {
     assert.ok(
       cfg.policies.some((p) => p.action === 'tool.use' && p.resource === blockedShell && p.effect === 'deny'),
       `policies must deny ${blockedShell}`,
     );
   }
+  assert.equal(cfg.plugins, undefined, 'opencode-v2.jsonc must not define plugins (managed in BSM per L-132)');
 
   const policy = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'agent-policy.md'), 'utf8');
   assert.match(policy, /Project Crucible/);
@@ -6925,7 +6926,7 @@ test('T-02: run-tier0.sh passes --workflow-only, runs pure-repo specs once under
 
 test('setup-opencode OIDC step masks oidc/token, writes OPENCODE_API_KEY, and fails closed on missing/invalid inputs', () => {
   const actionYml = fs.readFileSync(path.join(repo, '.github/actions/setup-opencode/action.yml'), 'utf8');
-  const m = /name:\s*Sign in to OpenCode via OIDC[\s\S]*?run:\s*\|\n([\s\S]+)$/.exec(actionYml);
+  const m = /name:\s*Sign in to OpenCode via OIDC[\s\S]*?run:\s*\|\n((?: {8}.*\n?)+)/.exec(actionYml);
   assert.ok(m, 'Sign in to OpenCode via OIDC run block not found');
   const stepScript = m[1].replace(/^ {8}/gm, '');
 

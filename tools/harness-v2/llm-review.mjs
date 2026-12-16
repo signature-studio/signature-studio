@@ -191,7 +191,13 @@ export function buildReadOnlyOpenCodeConfig(agentName, model) {
       { action: 'websearch.use', resource: '*', effect: 'deny' },
       { action: 'mcp.use', resource: '*', effect: 'deny' },
       { action: 'skill.use', resource: '*', effect: 'deny' },
-      { action: 'plugin.use', resource: '*', effect: 'deny' },
+      // L-132: Block all local/filesystem/repo plugins (OpenCode ConfigPluginSource resolves .opencode/plugins/*,
+      // file://, ./, and ../ targets to absolute POSIX paths matching `/*`, and project-file policies outrank
+      // OPENCODE_CONFIG_CONTENT policies) while letting owner-managed npm plugins from BSM load untouched.
+      { action: 'plugin.use', resource: '/*', effect: 'deny' },
+      { action: 'plugin.use', resource: 'file://*', effect: 'deny' },
+      { action: 'plugin.use', resource: './*', effect: 'deny' },
+      { action: 'plugin.use', resource: '../*', effect: 'deny' },
     ],
     agents: {
       [agentName]: {

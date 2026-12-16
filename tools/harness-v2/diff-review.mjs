@@ -22,6 +22,7 @@ const PROTECTED_GATING_DIRS = [
   'tools/e2e/scenarios/regression/',
   'guard/',
   '.github/actions/',
+  '.opencode/',
 ];
 const PROTECTED_CORE_FILES = [
   'spec/guard.test.sh',
@@ -30,6 +31,7 @@ const PROTECTED_CORE_FILES = [
   'spec/perf-gate.test.mjs',
   'spec/plugin-run.test.mjs',
   'spec/project-bridge.test.mjs',
+  'spec/setup-opencode-bws.test.mjs',
   'tools/plugin-run/run.mjs',
   'tools/plugin-run/flp.mjs',
   'tools/e2e/run.mjs',

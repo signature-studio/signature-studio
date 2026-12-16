@@ -64,8 +64,10 @@ printf 'name: r2\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      
 ok "deploy-lint: add-mask in non-setup-opencode action fails" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-r2/action.yml")" 1
 printf 'name: oc\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "::add-mask::$ACCOUNT_ID"\n' > "$L/act/setup-opencode/action.yml"
 ok "deploy-lint: arbitrary add-mask in setup-opencode fails" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-opencode/action.yml")" 1
-printf 'name: oc\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n' > "$L/act/setup-opencode/action.yml"
-ok "deploy-lint: OIDC token add-mask in setup-opencode passes" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-opencode/action.yml")" 0
+printf 'name: oc\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n        echo "::add-mask::$mask_val"\n' > "$L/act/setup-opencode/action.yml"
+ok "deploy-lint: OIDC/BWS token add-mask in setup-opencode passes" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-opencode/action.yml")" 0
+printf 'name: r2\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "::add-mask::$mask_val"\n' > "$L/act/setup-r2/action.yml"
+ok "deploy-lint: mask_val add-mask in non-setup-opencode action fails" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-r2/action.yml")" 1
 { cat "$L/good-agent.yml"; echo "      - run: git push origin HEAD:main"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 direct push to main fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 cp "$L/good-app.yml" "$L/x/unknown.yml"; ok "deploy-lint: unknown workflow name fails" "$(rc bash "$g/deploy-lint.sh" "$L/x/unknown.yml")" 1
 ok "deploy-lint: actual repo app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/app-ci.yml")" 0
@@ -91,7 +93,8 @@ printf 'run: echo "::add-mask::a"\n' > "$T/.github/workflows/mk.yml"; ( cd "$T" 
 mkdir -p "$T/.github/actions/setup-r2" "$T/.github/actions/setup-opencode"
 printf 'run: echo "::add-mask::$token"\n' > "$T/.github/actions/setup-r2/action.yml"; ( cd "$T" && ok "scan: add-mask detected in non-setup-opencode action" "$(rc bash "$g/scan.sh" .github/actions/setup-r2/action.yml)" 1 )
 printf '        echo "::add-mask::$ACCOUNT_ID"\n' > "$T/.github/actions/setup-opencode/action.yml"; ( cd "$T" && ok "scan: arbitrary add-mask detected in setup-opencode" "$(rc bash "$g/scan.sh" .github/actions/setup-opencode/action.yml)" 1 )
-printf '        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n' > "$T/.github/actions/setup-opencode/action.yml"; ( cd "$T" && ok "scan: OIDC token add-mask allowed in setup-opencode" "$(rc bash "$g/scan.sh" .github/actions/setup-opencode/action.yml)" 0 )
+printf '        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n        echo "::add-mask::$mask_val"\n' > "$T/.github/actions/setup-opencode/action.yml"; ( cd "$T" && ok "scan: OIDC/BWS token add-mask allowed in setup-opencode" "$(rc bash "$g/scan.sh" .github/actions/setup-opencode/action.yml)" 0 )
+printf 'run: echo "::add-mask::$mask_val"\n' > "$T/.github/actions/setup-r2/action.yml"; ( cd "$T" && ok "scan: mask_val add-mask detected in non-setup-opencode action" "$(rc bash "$g/scan.sh" .github/actions/setup-r2/action.yml)" 1 )
 printf 'cat <<EOT > app/wrangler.jsonc\n' > "$T/tools/w.txt"; ( cd "$T" && ok "scan: wrangler write detected" "$(rc bash "$g/scan.sh" tools/w.txt)" 1 )
 printf 'const t = readFileSync("app/wrangler.jsonc");\n' > "$T/tools/r.txt"; ( cd "$T" && ok "scan: wrangler read allowed" "$(rc bash "$g/scan.sh" tools/r.txt)" 0 )
 # L-107 zero-copy rendering guard checks
@@ -619,6 +622,11 @@ Y
     ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree rejects edit to $locked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
     git -C "$H" reset --hard -q HEAD~1
   done
+  mkdir -p "$H/.opencode/plugins"
+  printf 'export default {};\n' > "$H/.opencode/plugins/evil.js"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add .opencode plugin"
+  ( cd "$H" && export FAKE_T="$T" && ok "judge (L-132): external tree rejects new .opencode/plugins/evil.js" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$H" reset --hard -q HEAD~1 && rm -rf "$H/.opencode"
   for allowed in tools/e2e/scenarios/plugins/external-serum-2.mjs tools/e2e/features/windows.tsv; do
     printf '// allowed edit\n' >> "$H/$allowed"
     git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "edit $allowed"

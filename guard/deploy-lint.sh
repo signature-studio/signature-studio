@@ -8,7 +8,7 @@
 # - ZERO reusable workflow calls (`uses: .../.github/workflows/...`).
 # - 100% immutable action pinning: either inherently-pinned local Composite Action (`$/...`),
 #   bare 40-char commit SHA (`@<40hex>`), or a SHA-pinned dependency in `.github/workflows/actions.lock`.
-# - ZERO [skip ci], [ci skip], add-mask (except L-112 OIDC $oidc/$token lines in setup-opencode), Makefile,
+# - ZERO [skip ci], [ci skip], add-mask (except L-112/L-132 $oidc/$token/$mask_val lines in setup-opencode), Makefile,
 #   or direct push to main / refs/heads/main in agent-v2.yml (C-12).
 bad=0
 chk() { echo "deploy-lint: $1"; bad=1; }
@@ -32,7 +32,7 @@ lint_file() {
   [ -z "$(git ls-files -- Makefile makefile GNUmakefile '*/Makefile' 2>/dev/null)" ] || chk "Makefile がある"
   grep -nE '\[skip ci\]|\[ci skip\]' "$f" >/dev/null && chk "$f: [skip ci] を置いている"
   if [ "$bn" = "action.yml" ] && [ "$(basename "$fdir")" = "setup-opencode" ]; then
-    grep -nF 'add-mask' "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$' >/dev/null && chk "$f: setup-opencode で許可外の add-mask を置いている(L-031/L-112)"
+    grep -nF 'add-mask' "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token|mask_val)"[[:space:]]*$' >/dev/null && chk "$f: setup-opencode で許可外の add-mask を置いている(L-031/L-112/L-132)"
   else
     grep -nF 'add-mask' "$f" >/dev/null && chk "$f: add-mask を置いている(L-031)"
   fi

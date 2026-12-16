@@ -31,6 +31,7 @@ export const LOCKED_GATING_PREFIXES = Object.freeze([
   'guard/',
   '.github/workflows/',
   '.github/actions/',
+  '.opencode/',
   'tools/harness-v2/',
   'tools/perf-gate/',
   'tools/boot-check/',
@@ -59,7 +60,7 @@ export const LOCKED_GATING_EXACT_FILES = Object.freeze([
 ]);
 const LOCKED_GATING_EXACT_SET = new Set(LOCKED_GATING_EXACT_FILES);
 export const LOCKED_HARNESS_SPEC_RE =
-  /^spec\/(?:guard|workflow|harness-v2|perf-gate|boot-bundle|place-plugin-dlls|plugin-run|ab-[^/]+|project-bridge)\.[^/]+$/;
+  /^spec\/(?:guard|workflow|harness-v2|perf-gate|boot-bundle|place-plugin-dlls|plugin-run|setup-opencode-bws|ab-[^/]+|project-bridge)\.[^/]+$/;
 export const REGRESSION_INDEX_FILE = 'tools/e2e/scenarios/regression/index.mjs';
 const NEW_REGRESSION_SCENARIO_RE =
   /^tools\/e2e\/scenarios\/regression\/(?!index\.mjs$|common\.mjs$)[A-Za-z0-9][A-Za-z0-9._-]*\.mjs$/;
