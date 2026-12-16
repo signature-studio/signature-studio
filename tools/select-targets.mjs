@@ -102,6 +102,18 @@ export function isTrustedIssueUser(user) {
   return user.type === 'Bot' && user.login === WORKER_BOT_LOGIN;
 }
 
+export function isWorkerAgentPull(pr, repo, issueNumber) {
+  if (!pr || String(pr.state ?? '').toLowerCase() !== 'open') return false;
+  if (pr.user?.type !== 'Bot' || pr.user?.login !== WORKER_BOT_LOGIN) return false;
+  const num = Number(issueNumber);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  if (String(pr.head?.ref ?? '') !== `agent/issue-${num}`) return false;
+  const repoLower = String(repo ?? '').trim().toLowerCase();
+  const headRepo = String(pr.head?.repo?.full_name ?? '').trim().toLowerCase();
+  const baseRepo = String(pr.base?.repo?.full_name ?? '').trim().toLowerCase();
+  return Boolean(repoLower && headRepo === repoLower && baseRepo === repoLower);
+}
+
 export function isTriggerSuperseded(comments, triggerCommentId, { sendback = false } = {}) {
   if (typeof triggerCommentId !== 'number' || !Array.isArray(comments)) return false;
   for (const c of comments) {
@@ -167,7 +179,7 @@ function state(repo, n, ctx = {}) {
     const ref = `agent/issue-${n}`;
     const pulls = api(`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${ref}`)}&per_page=10`);
     openAgentPrs = Array.isArray(pulls)
-      ? pulls.filter((p) => p.state === 'open' && p.head?.ref === ref && p.head?.repo?.full_name === repo).length
+      ? pulls.filter((p) => isWorkerAgentPull(p, repo, n)).length
       : 0;
   }
   return { issue, openBlockers: blocked.filter((b) => b.state === 'open').length, subIssues: subs.length, openAgentPrs, superseded, sendback };

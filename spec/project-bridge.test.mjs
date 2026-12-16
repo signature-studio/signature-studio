@@ -45,6 +45,8 @@ const {
   isLeafTask,
   isTransientGitHubError,
   isTrustedIssueAuthor,
+  isWorkerBotGraphqlAuthor,
+  isWorkerBotRestUser,
   MAX_MQ_RECHECK_PER_SHA,
   MAX_RESUME_TICKS,
   matchRules,
@@ -548,7 +550,7 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   assert.deepEqual(matchRules('issues', openedMissingRepo), []);
 
   const prRepo = { id: 1, full_name: REPO };
-  const prDeq = { action: 'dequeued', reason: 'MERGE_CONFLICT', repository: { full_name: REPO }, pull_request: { number: 1640, state: 'open', merged: false, head: { ref: 'agent/issue-1597', sha: dependabotSha, repo: prRepo }, base: { ref: 'main', repo: prRepo } } };
+  const prDeq = { action: 'dequeued', reason: 'MERGE_CONFLICT', repository: { full_name: REPO }, pull_request: { number: 1640, state: 'open', merged: false, user: { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' }, head: { ref: 'agent/issue-1597', sha: dependabotSha, repo: prRepo }, base: { ref: 'main', repo: prRepo } } };
   assert.deepEqual(matchRules('pull_request', prDeq).map((r) => r.name), ['agent-pr-dequeued-recovery']);
   for (const fn of [(p) => { p.reason = 'MANUAL'; }, (p) => { p.pull_request.merged = true; }, (p) => { p.pull_request.state = 'closed'; }, (p) => { p.pull_request.head.repo.full_name = 'attacker/signature-studio'; }]) {
     const p = structuredClone(prDeq);
@@ -1289,7 +1291,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_open_token' });
         if (u.includes('/pulls?state=open')) {
-          return Response.json(scenario === 'reopen-skip-open-pr' ? [{ number: 1640, state: 'open', head: { ref: 'agent/issue-1630', repo: { full_name: REPO } } }] : []);
+          return Response.json(scenario === 'reopen-skip-open-pr' ? [{ number: 1640, state: 'open', user: { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' }, head: { ref: 'agent/issue-1630', repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }] : []);
         }
         if (u.includes('/collaborators/')) {
           return new Response('Must have push access to view repository collaborators', { status: 403 });
@@ -1926,13 +1928,15 @@ const mkSignedWebhook = (env) => async (event, payload) => {
 };
 
 const BC = BRIDGE_CONFIG;
+const W_USER = { login: BC.workerBotLogin, type: 'Bot' };
+const W_GQL_AUTHOR = { __typename: 'Bot', login: W_BOT };
 const acts = (r, i = 0) => r.json.results[i].actions;
 const gPage = (nodes, hasNextPage = false, endCursor = null) => ({ pageInfo: { hasNextPage, endCursor }, nodes });
 const gJson = (data) => Response.json({ data });
 const emptySweepGql = (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage([]) } }) : q.includes('pullRequests(states: OPEN') ? gJson({ repository: { pullRequests: gPage([]) } }) : undefined);
 const postedCmt = (calls, n = 1597) => calls.find((c) => c.method === 'POST' && c.url.endsWith(`/issues/${n}/comments`));
 const mkCmtEv = (sender, body, extra = {}) => ({ action: 'created', repository: { full_name: REPO }, sender, issue: { number: 1597, node_id: 'I_1597', state: 'open' }, comment: { body, ...extra } });
-const mkPrEv = (action, ref = 'agent/issue-1597', state = action === 'closed' ? 'closed' : 'open') => ({ action, repository: { full_name: REPO }, pull_request: { number: 1640, state, merged: false, head: { ref, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } } });
+const mkPrEv = (action, ref = 'agent/issue-1597', state = action === 'closed' ? 'closed' : 'open') => ({ action, repository: { full_name: REPO }, pull_request: { number: 1640, state, merged: false, user: W_USER, head: { ref, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } } });
 const mkBridgeFetch = (calls, handlers = {}) => async (url, init) => {
   const u = String(url);
   const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -2009,7 +2013,7 @@ test('project-bridge kill-switch KV: read-only GET /kill-switch, no POST /sweep,
 
     // Kill-switch attempt:failed with an open PR or null node stays In review; blocked In progress moves to Backlog; blocked Backlog stays Backlog
     for (const [label, issueNode, openPrs, exp] of [
-      ['open-pr-stays-in-review', mkBridgeNode({ number: 1597, status: 'In progress' }), [{ number: 500, state: 'open', head: { ref: 'agent/issue-1597', repo: { full_name: REPO } } }], 'In review'],
+      ['open-pr-stays-in-review', mkBridgeNode({ number: 1597, status: 'In progress' }), [{ number: 500, state: 'open', user: W_USER, head: { ref: 'agent/issue-1597', repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }], 'In review'],
       ['null-issue-stays-in-review', null, [], 'In review'],
       ['blocked-in-progress-to-backlog', mkBridgeNode({ number: 1597, status: 'In progress', blockedBy: [{ state: 'OPEN' }] }), [], 'Backlog'],
       ['blocked-backlog-preserved', mkBridgeNode({ number: 1597, status: 'Backlog', blockedBy: [{ state: 'OPEN' }] }), [], 'blocked-backlog'],
@@ -2096,7 +2100,7 @@ test('project-bridge L-115/L-117 sweepUnblocked: uncapped Backlog/Ready ignition
   globalThis.fetch = mkBridgeFetch(calls, {
     graphql: (q, v) => {
       if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: v.after ? gPage(lean(page2)) : gPage(lean(page1), true, 'iss_p2') } });
-      if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: v.after ? gPage([{ number: 501, headRefName: 'agent/issue-1597', headRepository: { nameWithOwner: 'attacker/fork' } }]) : gPage([{ number: 500, headRefName: 'agent/issue-1599', headRepository: { nameWithOwner: REPO } }], true, 'pr_p2') } });
+      if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: v.after ? gPage([{ number: 501, headRefName: 'agent/issue-1597', headRepository: { nameWithOwner: 'attacker/fork' }, author: W_GQL_AUTHOR }]) : gPage([{ number: 500, headRefName: 'agent/issue-1599', headRepository: { nameWithOwner: REPO }, author: W_GQL_AUTHOR }], true, 'pr_p2') } });
       if (q.includes('nodes(ids: $ids)')) return (hydratedIds.push(...v.ids), gJson({ nodes: v.ids.map((id) => fullById.get(id) ?? null) }));
       if (q.includes('updateProjectV2ItemFieldValue')) {
         const id = String(v.item).replace(/^PVTI_/, '');
@@ -2122,7 +2126,7 @@ test('project-bridge L-115/L-117 sweepUnblocked: uncapped Backlog/Ready ignition
 
     // >100 issues & PRs (3 pages each): zero truncation, capped by maxLaunchesPerSweep=20
     const sIss = [...Array.from({ length: 80 }, (_, i) => mkN({ number: 2000 + i, status: 'In progress' })), ...Array.from({ length: 5 }, (_, i) => mkN({ number: 2080 + i, status: 'In review' })), ...Array.from({ length: 25 }, (_, i) => mkN({ number: 2100 + i, status: 'Backlog' }))];
-    const sPrs = Array.from({ length: 105 }, (_, i) => ({ number: 5000 + i, headRefName: `agent/issue-${i < 80 ? 2000 + i : 3000 + i}`, headRepository: { nameWithOwner: REPO } }));
+    const sPrs = Array.from({ length: 105 }, (_, i) => ({ number: 5000 + i, headRefName: `agent/issue-${i < 80 ? 2000 + i : 3000 + i}`, headRepository: { nameWithOwner: REPO }, author: W_GQL_AUTHOR }));
     const sById = new Map(sIss.map((n) => [n.id, n])), sCalls = [];
     const pg = (a, c, p) => { const o = c ? Number(String(c).slice(p.length)) : 0; return gPage(a.slice(o, o + 50), o + 50 < a.length, o + 50 < a.length ? `${p}${o + 50}` : null); };
     globalThis.fetch = mkBridgeFetch(sCalls, { graphql: (q, v) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: pg(lean(sIss), v.after, 'i_') } }) : q.includes('pullRequests(states: OPEN') ? gJson({ repository: { pullRequests: pg(sPrs, v.after, 'p_') } }) : q.includes('nodes(ids: $ids)') ? gJson({ nodes: v.ids.map((id) => sById.get(id) ?? null) }) : q.includes('updateProjectV2ItemFieldValue') ? ((sById.get(String(v.item).replace(/^PVTI_/, ''))?.projectItems?.nodes?.[0] && (sById.get(String(v.item).replace(/^PVTI_/, '')).projectItems.nodes[0].fieldValueByName.optionId = v.option)), gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } })) : q.includes('node(id: $id)') ? gJson({ node: sById.get(v.id) ?? null }) : undefined) });
@@ -2195,9 +2199,9 @@ test('project-bridge L-115 + L-117 event-driven unblocked-retry: non-halting pm-
         if (u.endsWith('/issues/1700')) return Response.json({ number: 1700, state: 'closed' });
         if (u.includes('/blocking')) return Response.json([1599, 1605, 1609, ...ns].map((n) => ({ number: n, node_id: `I_${n}`, state: 'open' })));
         const pm = /agent%2Fissue-(161[45689]|162[01])/.exec(u);
-        if (pm) { const n = Number(pm[1]); return Response.json([{ number: n - 1500, state: 'open', head: { ref: `agent/issue-${n}`, sha: String(n % 10).repeat(40), repo: { full_name: REPO } } }]); }
-        if (/\/pulls\/120$/.test(u)) return Response.json({ number: 120, mergeable: false, mergeable_state: 'dirty' });
-        if (/\/pulls\/11[489]$/.test(u)) return Response.json({ number: 114, mergeable: true, mergeable_state: 'clean' });
+        if (pm) { const n = Number(pm[1]); return Response.json([{ number: n - 1500, state: 'open', user: W_USER, head: { ref: `agent/issue-${n}`, sha: String(n % 10).repeat(40), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }]); }
+        if (/\/pulls\/120$/.test(u)) return Response.json({ number: 120, state: 'open', user: W_USER, mergeable: false, mergeable_state: 'dirty' });
+        if (/\/pulls\/11[489]$/.test(u)) return Response.json({ number: 114, state: 'open', user: W_USER, mergeable: true, mergeable_state: 'clean' });
         if (u.includes('/check-runs')) return Response.json({ check_runs: [u.includes('9'.repeat(40)) ? { name: 'Tier-0', status: 'completed', conclusion: 'failure' } : { name: 'Tier-0', status: 'in_progress', conclusion: null }] });
       },
       graphql: (q, v) => (q.includes('node(id: $id)') ? gJson({ node: byId.get(v.id) ?? null }) : emptySweepGql(q)),
@@ -2254,7 +2258,7 @@ test('project-bridge Invariant 2 stall elimination: attempt:failed auto-retry, l
     ]) {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
-        rest: (u) => (u.endsWith('/pulls/1640') ? Response.json({ number: 1640, state: 'open', head: { sha: liveSha, repo: { full_name: REPO } } }) : undefined),
+        rest: (u) => (u.endsWith('/pulls/1640') ? Response.json({ number: 1640, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-1597', sha: liveSha, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }) : undefined),
         graphql: (q) => (q.includes('comments(last:') ? gJson({ node: mkBridgeNode({ status, comments: cmts, ...extraNode }) }) : undefined),
       });
       const res = await sendWebhook('issue_comment', isHuman ? mkCmtEv({ login: 'pycabbage', type: 'User' }, 'human note', { user: { login: 'pycabbage', type: 'User' } }) : mkCmtEv({ login: BC.reviewBotLogin, type: 'Bot' }, `${BC.llmReviewMarker} PR #1640 (${sha.slice(0, 12)}): fix`));
@@ -2293,6 +2297,7 @@ test('project-bridge Invariant 2 stall elimination: attempt:failed auto-retry, l
                 state: 'open',
                 merged: false,
                 draft: false,
+                user: W_USER,
                 mergeable: false,
                 mergeable_state: 'dirty',
                 head: { ref: 'agent/issue-1597', sha: 'a'.repeat(40), repo: { full_name: REPO } },
@@ -2332,7 +2337,7 @@ test('project-bridge Invariant 2 stall elimination: attempt:failed auto-retry, l
     ]) {
       const calls = [];
       globalThis.fetch = mkBridgeFetch(calls, {
-        rest: (u) => (u.includes(`/commits/${sha}/pulls`) ? Response.json([{ number: 1640, state: 'open', draft: false, head: { ref: 'agent/issue-1597', sha: prSha, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } }]) : u.includes('/check-suites/888/check-runs') ? Response.json({ check_runs: runs }) : undefined),
+        rest: (u) => (u.includes(`/commits/${sha}/pulls`) ? Response.json([{ number: 1640, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-1597', sha: prSha, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } }]) : u.includes('/check-suites/888/check-runs') ? Response.json({ check_runs: runs }) : undefined),
         graphql: (q) => (q.includes('issue(number: $number)') ? gJson({ repository: { issue: mkBridgeNode({ status: 'In review', comments: cmts }) } }) : undefined),
       });
       const res = await sendWebhook('check_suite', { action: 'completed', repository: { full_name: REPO }, check_suite: { id: 888, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: 'agent/issue-1597', head_sha: sha, pull_requests: [] } });
@@ -2397,7 +2402,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
     ], ['checks-pending', 'ready', 'checks-pending', 'checks-failing']);
     const okC = [ok(10, CHECK_TIER0), ok(11, 'LLM Code Review'), ok(12, 'CodeQL'), ok(13, 'Auto-Merge Gate (app-ci)', 'failure')];
     const okP1 = Array.from({ length: 100 }, (_, i) => ok(i + 1, `C${i}`));
-    const rPr = { number: 1640, state: 'open', draft: false, auto_merge: null, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+    const rPr = { number: 1640, state: 'open', draft: false, auto_merge: null, user: W_USER, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
     const rMk = `<!-- project-bridge:auto-merge:recheck pr=#1640 sha=${shaA} -->`;
     for (const [mode, prData, checkRunPages, issueComments, rawPrs, expectPosted, expectReason] of [
       ['paginated-post', rPr, [okP1, okC], [{ user: { login: 'pycabbage', type: 'User' }, body: rMk }], [], true, null],
@@ -2462,7 +2467,7 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
     }
 
     // 2. P0-3: CodeQL / Analyze (refs/pull/) / timed_out / partial rawPrs / pr-review crash 1x rerun & 2nd-crash breaker
-    const agentPr = { number: 1640, state: 'open', draft: false, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+    const agentPr = { number: 1640, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
     for (const [mode, slug, conclusion, headBranch, rawPrs, runs, prObj, expectCi] of [
       ['codeql-ghas-failure', 'github-advanced-security', 'failure', 'agent/issue-1597', [{ number: 999, head: { ref: 'other', sha: shaA, repo: { id: 1 } }, base: { ref: 'main', repo: { id: 1 } } }], [{ name: 'CodeQL', conclusion: 'failure' }], agentPr, true],
       ['codeql-analyze-refs-pull-failure', 'github-actions', 'failure', 'refs/pull/1640/head', [], [{ name: 'Analyze (javascript-typescript)', conclusion: 'failure' }], agentPr, true],
@@ -2630,10 +2635,10 @@ test('project-bridge Wave 2B event-chain hardening: CodeQL safety net, 5 CI dead
             return Response.json([1605, 1606, 1607, 1608].map((n) => ({ number: n, node_id: `I_${n}`, state: 'open' })));
           }
           if (ru.includes('/pulls?state=open') && ru.includes('agent%2Fissue-1605')) {
-            return Response.json([{ number: 1705, state: 'open', head: { ref: 'agent/issue-1605', repo: { full_name: REPO } } }]);
+            return Response.json([{ number: 1705, state: 'open', user: W_USER, head: { ref: 'agent/issue-1605', repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }]);
           }
           if (ru.includes('/pulls?state=open') && ru.includes('agent%2Fissue-1606')) {
-            return Response.json([{ number: 1706, state: 'open', head: { ref: 'agent/issue-1606', repo: { full_name: REPO } } }]);
+            return Response.json([{ number: 1706, state: 'open', user: W_USER, head: { ref: 'agent/issue-1606', repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } }]);
           }
         },
         graphql: (q, v) => (q.includes('node(id: $id)') ? gJson({ node: uById.get(v.id) ?? null }) : emptySweepGql(q)),
@@ -2812,7 +2817,7 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
     mergeable,
     mergeStateStatus,
     autoMergeRequest,
-    author: { login: W_BOT },
+    author: W_GQL_AUTHOR,
     reviews: { pageInfo: { hasNextPage: reviewsHasNext, hasPreviousPage: false }, nodes: reviews },
     commits: {
       nodes: [
@@ -2939,7 +2944,7 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
     const rKv = mkStateKv({ lastSeen: 'on', resumePending: true, updatedAt: minsAgo(30) });
     globalThis.fetch = mkBridgeFetch(rCalls, {
       rest: (u) => {
-        if (u.endsWith('/pulls/3011')) return Response.json({ number: 3011, state: 'open', draft: false, mergeable: false, mergeable_state: 'dirty', head: { ref: 'agent/issue-2011', sha: prSha(2011), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
+        if (u.endsWith('/pulls/3011')) return Response.json({ number: 3011, state: 'open', draft: false, user: W_USER, mergeable: false, mergeable_state: 'dirty', head: { ref: 'agent/issue-2011', sha: prSha(2011), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
         if (u.includes('/pulls/3013/reviews')) return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: prSha(2013), submitted_at: minsAgo(45) }]);
         if (u.includes('/pulls/3017/files?')) return Response.json([{ filename: 'README.md' }]);
         if (u.includes(`/commits/${prSha(2016)}/check-runs`)) return Response.json({ check_runs: [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'cancelled' }, { id: 2, name: 'Tier-1 E2E (${{ matrix.shard }})', status: 'completed', conclusion: 'cancelled' }] });
@@ -3079,7 +3084,7 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
     const errKv = mkStateKv({ lastSeen: 'on', resumePending: true, resumeTicks: 0, updatedAt: minsAgo(10) });
     globalThis.fetch = mkBridgeFetch([], {
       rest: (u) => {
-        if (u.endsWith('/pulls/5450')) return Response.json({ number: 5450, state: 'open', draft: false, mergeable: null, mergeable_state: 'unknown', head: { ref: 'agent/issue-4450', sha: prSha(4450), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
+        if (u.endsWith('/pulls/5450')) return Response.json({ number: 5450, state: 'open', draft: false, user: W_USER, mergeable: null, mergeable_state: 'unknown', head: { ref: 'agent/issue-4450', sha: prSha(4450), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
         if (u.includes('/pulls/5451/reviews')) return Response.json({ unexpected: true });
         if (u.endsWith('/issues/4500/comments')) return new Response('err', { status: 502 });
       },
@@ -3155,7 +3160,7 @@ test('project-bridge Wave 22 L-119 edge-triggered kill-switch resume via BRIDGE_
     const fbCalls = [];
     globalThis.fetch = mkBridgeFetch(fbCalls, {
       rest: (u) => {
-        if (u.endsWith('/pulls/5471')) return Response.json({ number: 5471, state: 'open', draft: false, mergeable: true, mergeable_state: 'clean', head: { ref: 'agent/issue-4471', sha: prSha(4471), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
+        if (u.endsWith('/pulls/5471')) return Response.json({ number: 5471, state: 'open', draft: false, user: W_USER, mergeable: true, mergeable_state: 'clean', head: { ref: 'agent/issue-4471', sha: prSha(4471), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
       },
       graphql: (q) => (q.includes('issues(states: OPEN') ? gJson({ repository: { issues: gPage(lean([fbNode])) } }) : q.includes('pullRequests(states: OPEN') ? gJson({ repository: { pullRequests: gPage([fbPr]) } }) : q.includes('nodes(ids: $ids)') ? gJson({ nodes: [fbNode] }) : undefined),
     });
@@ -3378,7 +3383,7 @@ test('project-bridge Wave 22 normal-operation event-chain fixes: N1-A, N2-A..D, 
   const prM = '<!-- harness-v2:attempt:pr-opened tier=primary -->';
   const shaA = 'a'.repeat(40);
   const ok = (id, name, conclusion = 'success', status = 'completed') => ({ id, name, status, conclusion });
-  const agentPr = { number: 1640, state: 'open', draft: false, auto_merge: null, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+  const agentPr = { number: 1640, state: 'open', draft: false, auto_merge: null, user: W_USER, head: { ref: 'agent/issue-1597', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
   const origFetch = globalThis.fetch;
 
   try {
@@ -3932,6 +3937,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
     state: 'open',
     merged: false,
     draft: false,
+    user: W_USER,
     mergeable: true,
     mergeable_state: 'clean',
     auto_merge: null,
@@ -3946,6 +3952,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
       number: 1788,
       state: 'open',
       merged: false,
+      user: W_USER,
       head: { ref: 'agent/issue-1597', sha, repo: { full_name: REPO } },
       base: { ref: 'main', repo: { full_name: REPO } },
     },
@@ -4210,6 +4217,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
               number: 1798,
               state: 'open',
               merged: false,
+              user: W_USER,
               head: { ref: 'agent/issue-1663', sha, repo: { full_name: REPO } },
               base: { ref: 'main', repo: { full_name: REPO } },
             })
@@ -4238,6 +4246,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
                 number: 1798,
                 state: 'open',
                 merged: false,
+                user: W_USER,
                 head: { ref: 'agent/issue-1663', sha, repo: { full_name: REPO } },
                 base: { ref: 'main', repo: { full_name: REPO } },
               })
@@ -4271,6 +4280,7 @@ test('project-bridge Wave 26a: P1-5 smart dequeued auto-merge re-arm + cooldown,
               number: 1798,
               state: 'open',
               merged: false,
+              user: W_USER,
               head: { ref: 'agent/issue-1663', sha, repo: { full_name: REPO } },
               base: { ref: 'main', repo: { full_name: REPO } },
             })
@@ -4329,6 +4339,7 @@ test('project-bridge Wave 27a: recover-ci-failure checks-pending settle retry & 
     state: 'open',
     merged: false,
     draft: false,
+    user: W_USER,
     auto_merge: null,
     head: { ref: 'agent/issue-1599', sha, repo: { full_name: REPO } },
     base: { ref: 'main', repo: { full_name: REPO } },
@@ -4709,6 +4720,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
     state: 'open',
     merged: false,
     draft: false,
+    user: W_USER,
     mergeable: true,
     mergeable_state: 'clean',
     auto_merge: null,
@@ -4724,6 +4736,7 @@ test('project-bridge Wave 28a: pull_request.dequeued same-SHA escalation breaks 
       number: 1839,
       state: 'open',
       merged: false,
+      user: W_USER,
       head: { ref: 'agent/issue-1838', sha: s, repo: { full_name: REPO } },
       base: { ref: 'main', repo: { full_name: REPO } },
     },
@@ -5418,6 +5431,7 @@ test('project-bridge Wave 31: HTTP 200 transient GraphQL & truncated JSON retrie
                 state: 'open',
                 merged: false,
                 draft: false,
+                user: W_USER,
                 head: { ref: 'agent/issue-1807', sha, repo: { full_name: REPO } },
                 base: { ref: 'main', repo: { full_name: REPO } },
               },
@@ -8018,6 +8032,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
               number: 7103,
               state: prClosed ? 'closed' : 'open',
               merged: false,
+              user: W_USER,
               head: { ref: 'agent/issue-2103', repo: { full_name: REPO } },
               base: { ref: 'main', repo: { full_name: REPO } },
             });
@@ -8524,7 +8539,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       globalThis.fetch = mkBridgeFetch(calls, {
         graphql: (q, v) => {
           if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(allNodes)) } });
-          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 8306, headRefName: 'agent/issue-2306', headRepository: { nameWithOwner: REPO } }]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 8306, headRefName: 'agent/issue-2306', headRepository: { nameWithOwner: REPO }, author: W_GQL_AUTHOR }]) } });
           if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
           if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
           return undefined;
@@ -8649,6 +8664,7 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
     mergeable,
     mergeStateStatus,
     autoMergeRequest,
+    author: W_GQL_AUTHOR,
     reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: reviews },
     commits: {
       nodes: [
@@ -8853,7 +8869,7 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
       globalThis.fetch = mkBridgeFetch(calls, {
         graphql: (q, v) => {
           if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(guarded)) } });
-          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 3620, isDraft: true, headRefName: 'agent/issue-2620', headRefOid: prSha(2620), baseRefName: 'main', headRepository: { nameWithOwner: REPO } }]) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([{ number: 3620, isDraft: true, headRefName: 'agent/issue-2620', headRefOid: prSha(2620), baseRefName: 'main', headRepository: { nameWithOwner: REPO }, author: W_GQL_AUTHOR }]) } });
           if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
           if (q.includes('comments(last: 100, before: $before)')) return gJson({ node: { comments: { pageInfo: { hasPreviousPage: true, startCursor: null }, nodes: [botCmt(minsAgo(150), W_BOT, `${BC.startedMarker} truncated`)] } } });
           return undefined;
@@ -8896,7 +8912,7 @@ test('project-bridge L-130 dead-worker auto-recovery: Case 1 (no PR -> Ready + d
       globalThis.fetch = mkBridgeFetch(schedCalls, {
         rest: (u) => {
           if (u.endsWith('/pulls/3701')) {
-            return Response.json({ number: 3701, state: 'open', draft: false, mergeable: true, mergeable_state: 'blocked', auto_merge: null, head: { ref: 'agent/issue-2701', sha: prSha(2701), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
+            return Response.json({ number: 3701, state: 'open', draft: false, user: W_USER, mergeable: true, mergeable_state: 'blocked', auto_merge: null, head: { ref: 'agent/issue-2701', sha: prSha(2701), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } });
           }
           if (u.includes('/pulls/3701/reviews')) {
             return Response.json([{ user: { type: 'Bot', login: BC.reviewBotLogin }, state: 'CHANGES_REQUESTED', commit_id: prSha(2701), submitted_at: minsAgo(520) }]);
@@ -9248,7 +9264,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
       assert.equal(postedCmt(resumeCalls, 2603), undefined);
 
       // H-02 end-to-end: recover-ci-failure & flush-pending-llm-sendback still dispatch llmSendbackMarker after unrelated ci-failure/retry on same SHA, and skip with stale-review-sha on new head SHA
-      const agentPr = { number: 3604, state: 'open', draft: false, head: { ref: 'agent/issue-2604', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+      const agentPr = { number: 3604, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-2604', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
       for (const [mode, prHeadSha, expectPosted, expectReason] of [
         ['flush-same-sha-after-ci-failure-run', shaA, BC.llmSendbackMarker, null],
         ['flush-new-sha-clears-pending-review', shaB, undefined, 'stale-review-sha'],
@@ -9329,7 +9345,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
     {
       const nowMs = Date.now();
       const agoIso = (m) => new Date(nowMs - m * 60_000).toISOString();
-      const longPr = { number: 3700, state: 'open', draft: false, head: { ref: 'agent/issue-2700', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+      const longPr = { number: 3700, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-2700', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
 
       // 2a. >2,100-comment issue whose 20 backward GraphQL pages already span >=24h: recover-ci-failure & flush-pending-llm-sendback succeed with 0 REST comment calls
       for (const [label, extraPage20Cmt, expectPosted, expectReason] of [
@@ -9718,7 +9734,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
     {
       const nowMs = Date.now();
       const agoIso = (m) => new Date(nowMs - m * 60_000).toISOString();
-      const pr2800 = { number: 3800, state: 'open', draft: false, head: { ref: 'agent/issue-2800', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
+      const pr2800 = { number: 3800, state: 'open', draft: false, user: W_USER, head: { ref: 'agent/issue-2800', sha: shaA, repo: { id: 1, full_name: REPO } }, base: { ref: 'main', repo: { id: 1, full_name: REPO } } };
 
       for (const [label, cmts, eventCreatedAt, expectStatusMut, expectReason0, expectReason1] of [
         [
@@ -10065,6 +10081,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
         state: 'open',
         merged: false,
         draft: false,
+        user: W_USER,
         mergeable: true,
         mergeable_state: 'clean',
         auto_merge: null,
@@ -10123,7 +10140,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
           action: 'dequeued',
           reason: 'CHECKS_FAILED',
           repository: { full_name: REPO },
-          pull_request: { number: 3900, state: 'open', merged: false, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
+          pull_request: { number: 3900, state: 'open', merged: false, user: W_USER, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
         });
         assert.equal(postedCmt(calls, 2900), undefined);
         assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason], [true, 'checks-pending']);
@@ -10148,7 +10165,7 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
           action: 'dequeued',
           reason: 'CHECKS_FAILED',
           repository: { full_name: REPO },
-          pull_request: { number: 3900, state: 'open', merged: false, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
+          pull_request: { number: 3900, state: 'open', merged: false, user: W_USER, head: { ref: 'agent/issue-2900', sha: shaA, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } },
         });
         assert.deepEqual([acts(rUnver)[0].skipped, acts(rUnver)[0].reason], [true, 'unverified-pr-files']);
       }
@@ -10312,6 +10329,564 @@ test('project-bridge Wave 36c (H-02, H-04, H-06, H-11): preserve pending LLM rev
         });
         assert.deepEqual([acts(depRes)[0].skipped, acts(depRes)[0].reason], [true, 'checks-pending']);
       }
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    bridgeRuntime.sleep = origSleep;
+  }
+});
+
+test('project-bridge Wave 36d (H-07, H-08, #970): worker PR author auth across REST & GraphQL, sendback-if-in-review PR ownership, and sweepUnblocked comment-pagination early skip', async () => {
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  bridgeRuntime.sleep = async () => {};
+
+  const R_BOT = 'oc-pm-for-signature-studio';
+  const shaA = 'a'.repeat(40);
+  const prM = `${BC.attemptPrOpenedPrefix} tier=primary --> PR`;
+  const env = mkTestEnv('wave36d-secret');
+  const sendWebhook = mkSignedWebhook(env);
+  const okRun = (id, name, conclusion = 'success', status = 'completed') => ({
+    id,
+    name,
+    status,
+    conclusion,
+    app: { slug: 'github-actions' },
+  });
+  const mkNodeWithItemId = (opts) => {
+    const n = mkBridgeNode(opts);
+    if (n.projectItems.nodes[0]) n.projectItems.nodes[0].id = `PVTI_I_${opts.number}`;
+    return n;
+  };
+  const lean = (a) =>
+    a.map(({ id, number, state, updatedAt, author, repository, issueType, subIssues, blocking, projectItems }) => ({
+      id,
+      number,
+      state,
+      ...(updatedAt ? { updatedAt } : {}),
+      author,
+      repository,
+      issueType,
+      subIssues,
+      ...(blocking ? { blocking } : {}),
+      projectItems,
+    }));
+  const spoofRestUsers = [
+    ['human-operator', { login: 'pycabbage', type: 'User' }],
+    ['worker-login-wrong-type', { login: BC.workerBotLogin, type: 'User' }],
+    ['worker-short-rest-login', { login: W_BOT, type: 'Bot' }],
+    ['bridge-bot', { login: BC.botLogin, type: 'Bot' }],
+    ['review-bot', { login: BC.reviewBotLogin, type: 'Bot' }],
+    ['dependabot', { login: BC.dependabotLogin, type: 'Bot' }],
+    ['missing-user', undefined],
+    ['null-user', null],
+  ];
+  const spoofGqlAuthors = [
+    ['human-operator', { __typename: 'User', login: 'pycabbage' }],
+    ['worker-login-user-type', { __typename: 'User', login: W_BOT }],
+    ['bridge-bot', { __typename: 'Bot', login: B_BOT }],
+    ['review-bot', { __typename: 'Bot', login: R_BOT }],
+    ['dependabot', { __typename: 'Bot', login: 'dependabot' }],
+    ['missing-author', undefined],
+    ['null-author', null],
+  ];
+
+  try {
+    // 1. H-07: Direct REST & GraphQL worker author helper matrices
+    assert.equal(isWorkerBotRestUser({ login: BC.workerBotLogin, type: 'Bot' }), true);
+    for (const [label, user] of spoofRestUsers) {
+      assert.equal(isWorkerBotRestUser(user), false, `REST spoof ${label} must fail closed`);
+    }
+    assert.equal(isWorkerBotGraphqlAuthor({ __typename: 'Bot', login: W_BOT }), true);
+    assert.equal(isWorkerBotGraphqlAuthor({ __typename: 'Bot', login: BC.workerBotLogin }), true);
+    for (const [label, author] of spoofGqlAuthors) {
+      assert.equal(isWorkerBotGraphqlAuthor(author), false, `GraphQL spoof ${label} must fail closed`);
+    }
+
+    // 2. H-07: Webhook RULES reject spoofed agent/issue-<N> PRs across dequeued, closed-unmerged, and opened/reopened orphan-guard
+    for (const [ruleAction, expectedRule, extra] of [
+      ['dequeued', 'agent-pr-dequeued-recovery', { reason: 'MERGE_CONFLICT', state: 'open' }],
+      ['closed', 'agent-pr-closed-unmerged-recovery', { state: 'closed' }],
+      ['opened', 'agent-pr-opened-closed-issue-guard', { state: 'open' }],
+      ['reopened', 'agent-pr-opened-closed-issue-guard', { state: 'open' }],
+    ]) {
+      const validEv = {
+        action: ruleAction,
+        ...(extra.reason ? { reason: extra.reason } : {}),
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 4100,
+          state: extra.state,
+          merged: false,
+          user: W_USER,
+          head: { ref: 'agent/issue-3100', sha: shaA, repo: { full_name: REPO } },
+          base: { ref: 'main', repo: { full_name: REPO } },
+        },
+      };
+      assert.deepEqual(matchRules('pull_request', validEv).map((r) => r.name), [expectedRule], `${ruleAction} genuine worker PR must match`);
+      for (const [label, user] of spoofRestUsers) {
+        const spoofEv = structuredClone(validEv);
+        if (user === undefined) delete spoofEv.pull_request.user;
+        else spoofEv.pull_request.user = user;
+        assert.deepEqual(matchRules('pull_request', spoofEv), [], `${ruleAction} spoof (${label}) must not match ${expectedRule}`);
+      }
+    }
+
+    // 3. H-07: Live REST author verification across recover-ci-failure, recheck-agent-auto-merge, recover-merge-conflict (dequeued + restack), close-orphan-pr-if-issue-closed, and flush-pending-llm-sendback
+    const nowIso = new Date().toISOString();
+    const agoIso = (m) => new Date(Date.now() - m * 60_000).toISOString();
+    const spoofPr = {
+      number: 4101,
+      state: 'open',
+      merged: false,
+      draft: false,
+      auto_merge: null,
+      mergeable: false,
+      mergeable_state: 'dirty',
+      user: { login: 'pycabbage', type: 'User' },
+      head: { ref: 'agent/issue-3101', sha: shaA, repo: { id: 1, full_name: REPO } },
+      base: { ref: 'main', repo: { id: 1, full_name: REPO } },
+    };
+
+    // 3a. recover-ci-failure (direct agent/issue- and refs/pull/) ignores spoofed non-worker PR
+    for (const branch of ['agent/issue-3101', 'refs/pull/4101/head']) {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([spoofPr]);
+          if (u.endsWith('/pulls/4101')) return Response.json(spoofPr);
+          if (u.includes('/check-suites/9910/check-runs')) return Response.json({ check_runs: [okRun(1, CHECK_TIER0, 'failure')] });
+        },
+      });
+      const r = await sendWebhook('check_suite', {
+        action: 'completed',
+        repository: { full_name: REPO },
+        check_suite: { id: 9910, app: { slug: 'github-actions' }, conclusion: 'failure', head_branch: branch, head_sha: shaA, pull_requests: [] },
+      });
+      assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason, postedCmt(calls, 3101)], [true, 'no-matching-pr', undefined], `recover-ci-failure ${branch}`);
+    }
+
+    // 3b. recheck-agent-auto-merge (direct agent/issue- and refs/pull/) ignores spoofed non-worker PR
+    for (const branch of ['agent/issue-3101', 'refs/pull/4101/merge']) {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.includes(`/commits/${shaA}/check-runs`)) return Response.json({ check_runs: [okRun(1, CHECK_TIER0), okRun(2, CHECK_LLM_REVIEW), okRun(3, 'CodeQL')] });
+          if (u.includes(`/commits/${shaA}/pulls`)) return Response.json([spoofPr]);
+          if (u.endsWith('/pulls/4101')) return Response.json(spoofPr);
+        },
+      });
+      const r = await sendWebhook('check_suite', {
+        action: 'completed',
+        repository: { full_name: REPO },
+        check_suite: { id: 9911, app: { slug: 'github-advanced-security' }, conclusion: 'success', head_branch: branch, head_sha: shaA, pull_requests: [] },
+      });
+      assert.deepEqual([acts(r)[0].skipped, acts(r)[0].reason, postedCmt(calls, 3101)], [true, 'no-matching-pr', undefined], `recheck-agent-auto-merge ${branch}`);
+    }
+
+    // 3c. recover-merge-conflict (dequeued live PR spoof + restack-conflict spoof) & close-orphan-pr-if-issue-closed live PR spoof
+    {
+      const deqCalls = [];
+      globalThis.fetch = mkBridgeFetch(deqCalls, {
+        rest: (u) => (u.endsWith('/pulls/4101') ? Response.json(spoofPr) : undefined),
+      });
+      const deqRes = await sendWebhook('pull_request', {
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: { full_name: REPO },
+        pull_request: { ...spoofPr, user: W_USER },
+      });
+      assert.deepEqual([acts(deqRes)[0].skipped, acts(deqRes)[0].reason, postedCmt(deqCalls, 3101)], [true, 'stale-dequeued-pr', undefined]);
+
+      const restackCalls = [];
+      globalThis.fetch = mkBridgeFetch(restackCalls, {
+        rest: (u) => (u.endsWith('/pulls/4101') ? Response.json(spoofPr) : undefined),
+      });
+      const restackEv = mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, '<!-- harness-v2:restack-conflict pr=#4101 --> conflict');
+      restackEv.issue = { number: 3101, node_id: 'I_3101', state: 'open' };
+      const restackRes = await sendWebhook('issue_comment', restackEv);
+      assert.deepEqual([acts(restackRes)[0].skipped, acts(restackRes)[0].reason, postedCmt(restackCalls, 3101)], [true, 'stale-restack-pr', undefined]);
+
+      const orphanCalls = [];
+      globalThis.fetch = mkBridgeFetch(orphanCalls, {
+        rest: (u) => (u.endsWith('/pulls/4101') ? Response.json(spoofPr) : undefined),
+        graphql: (q) => (q.includes('issue(number: $number)') ? gJson({ repository: { issue: mkNodeWithItemId({ number: 3101, state: 'CLOSED', status: 'In review' }) } }) : undefined),
+      });
+      const orphanRes = await sendWebhook('pull_request', {
+        action: 'opened',
+        repository: { full_name: REPO },
+        pull_request: { ...spoofPr, user: W_USER },
+      });
+      assert.deepEqual(
+        [acts(orphanRes)[0].skipped, acts(orphanRes)[0].reason, orphanCalls.some((c) => c.method === 'PATCH'), orphanCalls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'))],
+        [true, 'untrusted-pr-author', false, false],
+      );
+    }
+
+    // 3d. flush-pending-llm-sendback rejects spoofed PR (pending review, restack conflict, and open-PR fallback)
+    {
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u) => {
+          if (u.endsWith('/pulls/4101')) return Response.json(spoofPr);
+          if (u.includes('/pulls?state=open')) return Response.json([spoofPr]);
+        },
+        graphql: (q) =>
+          q.includes('node(id: $id)')
+            ? gJson({
+                node: mkNodeWithItemId({
+                  number: 3101,
+                  status: 'In review',
+                  comments: [
+                    botCmt(agoIso(10), W_BOT, `${BC.startedMarker} s`),
+                    botCmt(agoIso(2), R_BOT, `${BC.llmReviewMarker} PR #4101 (${shaA.slice(0, 12)}): fix`),
+                    botCmt(nowIso, W_BOT, prM),
+                  ],
+                }),
+              })
+            : undefined,
+      });
+      const flushEv = mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, prM, { created_at: nowIso });
+      flushEv.issue = { number: 3101, node_id: 'I_3101', state: 'open' };
+      const flushRes = await sendWebhook('issue_comment', flushEv);
+      assert.deepEqual([acts(flushRes)[1].skipped, acts(flushRes)[1].reason, postedCmt(calls, 3101)], [true, 'stale-review-sha', undefined]);
+    }
+
+    // 3e. GraphQL PR collectors in sweepUnblocked, reconcileKillSwitchResume, and recoverDeadInProgressWorkers ignore spoofed non-worker PRs while honoring genuine worker PRs
+    {
+      const nowMs = Date.parse('2026-12-15T12:00:00Z');
+      const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const spoofedIssue = mkNodeWithItemId({ number: 3201, status: 'Backlog' });
+      const genuineIssue = mkNodeWithItemId({ number: 3202, status: 'Backlog' });
+      const byId = new Map([spoofedIssue, genuineIssue].map((n) => [n.id, n]));
+      const sweepCalls = [];
+      globalThis.fetch = mkBridgeFetch(sweepCalls, {
+        rest: (u) => {
+          if (u.includes('/pulls?state=open') && u.includes('agent%2Fissue-3201')) {
+            return Response.json([{ ...spoofPr, number: 4201, head: { ...spoofPr.head, ref: 'agent/issue-3201' } }]);
+          }
+          if (u.includes('/pulls?state=open')) return Response.json([]);
+        },
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([spoofedIssue, genuineIssue])) } });
+          if (q.includes('pullRequests(states: OPEN')) {
+            return gJson({
+              repository: {
+                pullRequests: gPage([
+                  { number: 4201, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-3201', headRefOid: shaA, headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: { __typename: 'User', login: 'pycabbage' } },
+                  { number: 4202, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-3202', headRefOid: shaA, headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: W_GQL_AUTHOR },
+                ]),
+              },
+            });
+          }
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            const nd = byId.get(String(v.item).replace(/^PVTI_/, ''));
+            if (nd?.projectItems?.nodes?.[0]) nd.projectItems.nodes[0].fieldValueByName.optionId = v.option;
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
+        },
+      });
+      const sweepRes = await sweepUnblocked('ghs_h07_sweep', { nowMs });
+      assert.deepEqual(sweepRes.triggered, [3201], 'spoofed non-worker PR must NOT block #3201 launch, while genuine worker PR must block #3202');
+
+      // reconcileKillSwitchResume & recoverDeadInProgressWorkers ignore spoofed PR (both GraphQL author & REST fallback author)
+      const resSpoofGql = mkNodeWithItemId({ number: 3203, status: 'In review', comments: [botCmt(minsAgo(30), W_BOT, prM)] });
+      const resSpoofRest = mkNodeWithItemId({ number: 3204, status: 'In review', comments: [botCmt(minsAgo(30), W_BOT, prM)] });
+      const resById = new Map([resSpoofGql, resSpoofRest].map((n) => [n.id, n]));
+      const resCalls = [];
+      globalThis.fetch = mkBridgeFetch(resCalls, {
+        rest: (u) => {
+          if (u.endsWith('/pulls/4204')) {
+            return Response.json({ ...spoofPr, number: 4204, head: { ...spoofPr.head, ref: 'agent/issue-3204' } });
+          }
+        },
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([resSpoofGql, resSpoofRest])) } });
+          if (q.includes('pullRequests(states: OPEN')) {
+            return gJson({
+              repository: {
+                pullRequests: gPage([
+                  { number: 4203, isDraft: false, headRefName: 'agent/issue-3203', headRefOid: shaA, baseRefName: 'main', headRepository: { nameWithOwner: REPO }, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', autoMergeRequest: null, author: { __typename: 'User', login: 'pycabbage' }, reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: [] }, commits: { nodes: [] } },
+                  { number: 4204, isDraft: false, headRefName: 'agent/issue-3204', headRefOid: shaA, baseRefName: 'main', headRepository: { nameWithOwner: REPO }, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN', autoMergeRequest: null, author: W_GQL_AUTHOR, reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: [] }, commits: { nodes: [] } },
+                ]),
+              },
+            });
+          }
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => resById.get(id) ?? null) });
+        },
+      });
+      const resumeRes = await reconcileKillSwitchResume('ghs_h07_resume', nowMs);
+      assert.deepEqual(resumeRes.triggered, [3203], 'spoofed GraphQL PR #4203 ignored -> #3203 falls back to no-PR retry; spoofed REST fallback PR #4204 skipped');
+      assert.equal(postedCmt(resCalls, 3203)?.body?.body, BC.retryMarker, 'must NOT post merge-conflict for spoofed GraphQL PR');
+      assert.equal(postedCmt(resCalls, 3204), undefined, 'spoofed REST PR in evaluateOpenAgentPrRecovery must be skipped');
+
+      // recoverDeadInProgressWorkers ignores spoofed GraphQL PR on stale In progress issue (recovers as no-PR -> Ready + deadWorkerRecoveryMarker instead of In review + merge-conflict)
+      const deadNode = { ...mkNodeWithItemId({ number: 3205, status: 'In progress', comments: [botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} stale`)] }), updatedAt: minsAgo(300), blocking: { nodes: [] } };
+      const deadCalls = [];
+      globalThis.fetch = mkBridgeFetch(deadCalls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([deadNode])) } });
+          if (q.includes('pullRequests(states: OPEN')) {
+            return gJson({
+              repository: {
+                pullRequests: gPage([
+                  { number: 4205, isDraft: false, headRefName: 'agent/issue-3205', headRefOid: shaA, baseRefName: 'main', headRepository: { nameWithOwner: REPO }, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', autoMergeRequest: null, author: { __typename: 'User', login: 'pycabbage' }, reviews: { pageInfo: { hasNextPage: false, hasPreviousPage: false }, nodes: [] }, commits: { nodes: [] } },
+                ]),
+              },
+            });
+          }
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: [deadNode] });
+        },
+      });
+      const deadRes = await recoverDeadInProgressWorkers('ghs_h07_dead', nowMs);
+      assert.deepEqual(deadRes.recovered, [3205]);
+      assert.equal(postedCmt(deadCalls, 3205)?.body?.body, BC.deadWorkerRecoveryMarker);
+    }
+
+    // 4. H-08: sendback-if-in-review enforces PR head.ref === agent/issue-<target>, same-repo head+base, non-draft, and verified worker bot author
+    {
+      const genuinePr = {
+        number: 4300,
+        state: 'open',
+        draft: false,
+        user: W_USER,
+        head: { ref: 'agent/issue-3300', sha: shaA, repo: { full_name: REPO } },
+        base: { ref: 'main', repo: { full_name: REPO } },
+      };
+      for (const [label, prResp, expectSent] of [
+        ['genuine-matching-worker-pr-triggers', genuinePr, true],
+        ['cross-issue-pr-ref-rejected', { ...genuinePr, head: { ...genuinePr.head, ref: 'agent/issue-9999' } }, false],
+        ['non-agent-branch-rejected', { ...genuinePr, head: { ...genuinePr.head, ref: 'harness/other' } }, false],
+        ['human-author-rejected', { ...genuinePr, user: { login: 'pycabbage', type: 'User' } }, false],
+        ['bridge-bot-author-rejected', { ...genuinePr, user: { login: BC.botLogin, type: 'Bot' } }, false],
+        ['wrong-user-type-rejected', { ...genuinePr, user: { login: BC.workerBotLogin, type: 'User' } }, false],
+        ['draft-pr-rejected', { ...genuinePr, draft: true }, false],
+        ['cross-repo-base-rejected', { ...genuinePr, base: { ref: 'main', repo: { full_name: 'attacker/signature-studio' } } }, false],
+      ]) {
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          rest: (u) => (u.endsWith('/pulls/4300') ? Response.json(prResp) : undefined),
+          graphql: (q) =>
+            q.includes('node(id: $id)')
+              ? gJson({ node: mkNodeWithItemId({ number: 3300, status: 'In review', comments: [botCmt(agoIso(15), W_BOT, prM)] }) })
+              : undefined,
+        });
+        const ev = mkCmtEv({ login: BC.reviewBotLogin, type: 'Bot' }, `${BC.llmReviewMarker} PR #4300 (${shaA.slice(0, 12)}): fix`);
+        ev.issue = { number: 3300, node_id: 'I_3300', state: 'open' };
+        const res = await sendWebhook('issue_comment', ev);
+        assert.equal(postedCmt(calls, 3300)?.body?.body, expectSent ? BC.llmSendbackMarker : undefined, label);
+        if (!expectSent) assert.deepEqual([acts(res)[0].skipped, acts(res)[0].reason], [true, 'stale-review-sha'], label);
+      }
+    }
+
+    // 5. #970: sweepUnblocked skips multi-page pm-decomposed comment pagination when page-1 already proves early skip (inFlightLease / leaseActive / hasPmDecomposed / open blocker / needs-owner), saving subrequest budget for recoverDeadInProgressWorkers
+    {
+      const nowMs = Date.parse('2026-12-15T14:00:00Z');
+      const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+      const mkPaged = (opts) =>
+        mkNodeWithItemId({
+          ...opts,
+          commentsHasPrev: true,
+          commentsCursor: `cur_${opts.number}_p2`,
+        });
+      const inFlightPaged = mkPaged({ number: 1829, status: 'Ready', comments: [botCmt(minsAgo(5), B_BOT, BC.runMarker)] });
+      const expiredLeasePaged = mkPaged({ number: 3401, status: 'Ready', comments: [botCmt(minsAgo(200), B_BOT, BC.runMarker)] });
+      const decomposedPaged = mkPaged({ number: 3402, status: 'Backlog', comments: [botCmt(minsAgo(200), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split')] });
+      const blockedPaged = mkPaged({ number: 3403, status: 'Backlog', blockedBy: [{ state: 'OPEN' }], comments: [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'note' }] });
+      const needsOwnerPaged = mkPaged({ number: 3404, status: 'Backlog', labels: [{ name: 'needs-owner' }], comments: [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'note' }] });
+      const eligiblePaged = mkPaged({ number: 3405, status: 'Backlog', comments: [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion' }] });
+      const allSweepNodes = [inFlightPaged, expiredLeasePaged, decomposedPaged, blockedPaged, needsOwnerPaged, eligiblePaged];
+      const byId = new Map(allSweepNodes.map((n) => [n.id, n]));
+
+      for (const mode of ['unreserved', 'reserved']) {
+        const commentPaginations = [];
+        const calls = [];
+        globalThis.fetch = mkBridgeFetch(calls, {
+          graphql: (q, v) => {
+            if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(allSweepNodes)) } });
+            if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+            if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+            if (q.includes('comments(last: 100, before: $before)')) {
+              commentPaginations.push({ id: v.id, before: v.before });
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: false, startCursor: null },
+                    nodes: [botCmt(minsAgo(500), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> old-split')],
+                  },
+                },
+              });
+            }
+            if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
+          },
+        });
+        const counter = { used: 0, limit: 40 };
+        const res = await sweepUnblocked('ghs_970', {
+          nowMs,
+          ...(mode === 'reserved' ? { maxSubrequests: 40, minRemainingSubrequests: 18, subrequestCounter: counter } : {}),
+        });
+        assert.deepEqual(
+          commentPaginations,
+          [{ id: 'I_3405', before: 'cur_3405_p2' }],
+          `${mode}: ONLY genuinely eligible #3405 may paginate older comments; #1829/#3401/#3402/#3403/#3404 must make 0 comment-page fetches`,
+        );
+        assert.equal(res.activeCount, 1, `${mode}: inFlightLease #1829 must still be counted in activeCount`);
+        assert.deepEqual(res.triggered, [], `${mode}: #3405 fails closed after finding older pm-decomposed on page 2`);
+      }
+
+      // End-to-end #970 tick: 9-page Ready inFlightLease (#1829) + 10-page stale In progress orphan (#1818) under maxSubrequests=40
+      const ready1829 = { ...mkPaged({ number: 1829, status: 'Ready', comments: [botCmt(minsAgo(5), B_BOT, BC.runMarker)] }), updatedAt: minsAgo(5), blocking: { nodes: [] } };
+      const orphan1818 = {
+        ...mkNodeWithItemId({
+          number: 1818,
+          status: 'In progress',
+          comments: [botCmt(minsAgo(220), W_BOT, `${BC.startedMarker} stale`), botCmt(minsAgo(210), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> f`)],
+          commentsHasPrev: true,
+          commentsCursor: 'cur_1818_9',
+        }),
+        updatedAt: minsAgo(210),
+        blocking: { nodes: [] },
+      };
+      const tickById = new Map([ready1829, orphan1818].map((n) => [n.id, n]));
+      let pagesFetched1829 = 0;
+      let pagesFetched1818 = 0;
+      const tickCalls = [];
+      const kvStore = new Map();
+      const stateKv = { get: async (k) => kvStore.get(k) ?? null, put: async (k, v) => { kvStore.set(k, v); } };
+      globalThis.fetch = mkBridgeFetch(tickCalls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([ready1829, orphan1818])) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => tickById.get(id) ?? null) });
+          if (q.includes('comments(last: 100, before: $before)')) {
+            if (v.id === 'I_1829') {
+              pagesFetched1829++;
+              return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] } } });
+            }
+            if (v.id === 'I_1818') {
+              pagesFetched1818++;
+              const rem = Number(String(v.before).slice('cur_1818_'.length));
+              return gJson({
+                node: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: rem > 1, startCursor: rem > 1 ? `cur_1818_${rem - 1}` : null },
+                    nodes: [{ createdAt: minsAgo(300 + (10 - rem) * 60), author: { __typename: 'User', login: 'pycabbage' }, body: `p${rem}` }],
+                  },
+                },
+              });
+            }
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const tickOut = await handleScheduled(
+        { cron: '*/2 * * * *' },
+        { ...mkTestEnv('970-tick', async () => 'off'), BRIDGE_STATE_KV: stateKv },
+        { nowMs, maxSubrequests: 40 },
+      );
+      assert.equal(pagesFetched1829, 0, '#970: Ready inFlightLease #1829 must consume 0 comment pagination subrequests');
+      assert.equal(pagesFetched1818, 9, '#1818 paginates all 9 older pages within subrequest budget');
+      assert.deepEqual(tickOut.deadWorkerRecovery.recovered, [1818], '#1818 must recover on the same tick without budget exhaustion');
+      assert.equal(tickOut.deadWorkerRecovery.budgetExhausted, undefined);
+      assert.equal(postedCmt(tickCalls, 1818)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.ok(tickCalls.length <= 40, `tick must fit well under 40 subrequests, got ${tickCalls.length}`);
+    }
+
+    // H-07 on dependabot-pr-dequeued worker release (recheckDeferredAgentPrsAfterDependabotDequeue):
+    // ignore spoofed human PR on agent/issue-9001 while releasing genuine worker bot PR on agent/issue-9002
+    {
+      const shaDep = 'd'.repeat(40);
+      const depBranch = 'dependabot/npm_and_yarn/app/wrangler-4.173.1';
+      const relCalls = [];
+      globalThis.fetch = mkBridgeFetch(relCalls, {
+        graphql: (q) => {
+          if (q.includes('mergeQueue(branch: "main")')) {
+            return gJson({
+              repository: {
+                mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+                pullRequests: gPage([
+                  {
+                    number: 9001,
+                    isDraft: false,
+                    baseRefName: 'main',
+                    headRefName: 'agent/issue-9001',
+                    headRefOid: shaA,
+                    author: { __typename: 'User', login: 'pycabbage' },
+                    headRepository: { nameWithOwner: REPO },
+                    baseRepository: { nameWithOwner: REPO },
+                    mergeQueueEntry: null,
+                    autoMergeRequest: null,
+                  },
+                  {
+                    number: 9002,
+                    isDraft: false,
+                    baseRefName: 'main',
+                    headRefName: 'agent/issue-9002',
+                    headRefOid: shaA,
+                    author: W_GQL_AUTHOR,
+                    headRepository: { nameWithOwner: REPO },
+                    baseRepository: { nameWithOwner: REPO },
+                    mergeQueueEntry: null,
+                    autoMergeRequest: null,
+                  },
+                ]),
+              },
+            });
+          }
+          return undefined;
+        },
+        rest: (u) => {
+          if (u.endsWith('/pulls/9094')) {
+            return Response.json({
+              number: 9094,
+              state: 'open',
+              merged: false,
+              draft: false,
+              mergeable: false,
+              mergeable_state: 'dirty',
+              auto_merge: null,
+              changed_files: 2,
+              user: { type: 'Bot', login: BC.dependabotLogin },
+              head: { ref: depBranch, sha: shaDep, repo: { full_name: REPO } },
+              base: { ref: 'main', repo: { full_name: REPO } },
+            });
+          }
+          if (u.includes('/pulls/9002/reviews')) {
+            return Response.json([{ user: { type: 'Bot', login: `${R_BOT}[bot]` }, state: 'APPROVED', commit_id: shaA, submitted_at: '2026-12-16T03:00:00Z' }]);
+          }
+          if (u.includes(`/commits/${shaA}/check-runs`)) {
+            return Response.json({
+              check_runs: [
+                okRun(1, 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)'),
+                { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'success', app: { slug: 'github-advanced-security' } },
+              ],
+            });
+          }
+          return undefined;
+        },
+      });
+      const relRes = await sendWebhook('pull_request', {
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 9094,
+          state: 'open',
+          merged: false,
+          draft: false,
+          user: { type: 'Bot', login: BC.dependabotLogin },
+          head: { ref: depBranch, sha: shaDep, repo: { full_name: REPO } },
+          base: { ref: 'main', repo: { full_name: REPO } },
+        },
+      });
+      assert.equal(relRes.status, 200);
+      assert.equal(relRes.json.results[0].rule, 'dependabot-pr-dequeued');
+      assert.deepEqual(relRes.json.results[0].actions[0].releasedWorkers, [9002]);
+      assert.equal(postedCmt(relCalls, 9001), undefined, 'spoofed human agent/issue-9001 PR must NOT be released');
+      assert.equal(postedCmt(relCalls, 9002)?.body?.body, `${BC.autoMergeRecheckPrefix}pr=#9002 sha=${shaA} -->`);
     }
   } finally {
     globalThis.fetch = origFetch;

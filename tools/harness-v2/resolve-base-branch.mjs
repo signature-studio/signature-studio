@@ -3,16 +3,21 @@
 // Resolves the PR base branch for an agent-v2 worker issue:
 // - Returns `main` by default.
 // - Returns `agent/issue-<P>` ONLY when the issue has a single open `blocked_by` parent `#P`
-//   that already has an open non-draft same-repo PR whose head branch is `agent/issue-<P>`.
+//   that already has an open non-draft same-repo PR authored by the worker bot whose head branch is `agent/issue-<P>`.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORKER_BOT_LOGIN } from './constants.mjs';
 
 const BASE_BRANCH_RE = /^(?:main|agent\/issue-[1-9][0-9]*)$/;
 const maxBuffer = 64 * 1024 * 1024;
 
 export function isValidBaseBranch(ref) {
   return typeof ref === 'string' && BASE_BRANCH_RE.test(ref);
+}
+
+export function isWorkerBotPullAuthor(pr) {
+  return Boolean(pr?.user && typeof pr.user === 'object' && pr.user.type === 'Bot' && pr.user.login === WORKER_BOT_LOGIN);
 }
 
 export function resolveBaseBranch({ issueNumber = null, repo = '', blockers = [], openPrs = [] } = {}) {
@@ -35,6 +40,7 @@ export function resolveBaseBranch({ issueNumber = null, repo = '', blockers = []
   const repoLower = String(repo ?? '').trim().toLowerCase();
   const matches = (Array.isArray(openPrs) ? openPrs : []).filter((pr) => {
     if (String(pr?.state ?? '').toLowerCase() !== 'open' || pr?.draft === true) return false;
+    if (!isWorkerBotPullAuthor(pr)) return false;
     if (String(pr?.head?.ref ?? '') !== expectedHead) return false;
     const headRepo = String(pr?.head?.repo?.full_name ?? '').trim().toLowerCase();
     const baseRepo = String(pr?.base?.repo?.full_name ?? '').trim().toLowerCase();
