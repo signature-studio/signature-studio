@@ -2439,13 +2439,14 @@ const HOST_BOILERPLATE_PHRASE_RE = /\b(?:plugin\s+database|mixer\s+fx|channel\s+
 const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
 
 function stripPluginHostBoilerplate(nfkc) {
-  if (PLUGIN_INTEGRATION_TITLE_HINT_RE.test(nfkc)) {
-    return nfkc.replace(PLUGIN_INTEGRATION_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
+  let out = nfkc;
+  if (PLUGIN_DB_EXTERNAL_TAIL_RE.test(out)) {
+    out = out.replace(PLUGIN_DB_EXTERNAL_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
   }
-  if (PLUGIN_DB_EXTERNAL_TAIL_RE.test(nfkc)) {
-    return nfkc.replace(PLUGIN_DB_EXTERNAL_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
+  if (PLUGIN_INTEGRATION_TITLE_HINT_RE.test(out)) {
+    out = out.replace(PLUGIN_INTEGRATION_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
   }
-  return nfkc;
+  return out;
 }
 
 export function extractTitleSubjectTokens(title = '') {
@@ -2542,9 +2543,9 @@ const TEMPLATE_SUBSET_PRODUCT_TOKENS = new Set([
 
 const SINGLE_PLUGIN_TEMPLATE_RES = [
   /^(?:(?:内蔵(?:エフェクト|インストゥルメント|ジェネレーター?)|外部(?:プラグイン|VST[23]?))\s+)?(.+?)\s+を[、,]?\s*1\s*プラグイン\s*1\s*wasm\b/i,
-  /^(?:外部\s*(?:プラグイン|VST[23]?)\s+)?([^\n]+?)(?:\s*を\s*|\s*の\s*|\s+)外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)/i,
-  /^外部\s*(?:プラグイン|VST[23]?)\s+([^\n]+?)\s+を\s*(?:単体で|個別に|独立して)?\s*(?:統合|実装|登録|導入)/i,
   /^([^\n]+?)\s+を\s*Plugin\s+database\s*の外部/i,
+  /^(?:外部\s*(?:プラグイン|VST[23]?)\s+)?([^\n]+?)(?:\s*を\s*|\s*の\s*|\s+)外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+  /^外部\s*(?:プラグイン|VST[23]?)\s+([^\n]+?)\s+を\s*(?:単体で|個別に|独立して)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
 ];
 const MULTI_PLUGIN_ENTITY_SEP_RE =
   /(?:[・〜~／/+]|、|,|\band\b|\d+\s*[:：]|(?<=[A-Za-z0-9])\s*と\s*(?=[A-Za-z0-9]))/i;
@@ -2565,6 +2566,9 @@ function extractSingleTemplatePluginEntity(title = '') {
   return { rawEntity, tokens };
 }
 
+// Advisory heuristic extracting external plugin binary stems (.vst3, .vst3_64, .vst, .ssx) from
+// non-goal-stripped bodies. Used only to relax identicalAcceptAndPaths when titles are already
+// subject-distinct; never overrides sameTemplateEntity or same-plugin duplicate checks.
 const EXTERNAL_PLUGIN_ARTIFACT_RE =
   /(?:(?:^|\n)[ \t]*(?:[-*][ \t]+)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})(?=\.(?:vst3(?:_64)?|vst2?|ssx)[ \t]*(?:$|[\r\n/\\`"'）)」』、,。]))|(?:[/\\`"'（(「『:：、,・>\u3000-\u9FFF])([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})|(?:[ \t])([A-Za-z0-9][A-Za-z0-9_.-]{0,60}))\.(?:vst3(?:_64)?|vst2?|ssx)(?![A-Za-z0-9_])/gi;
 
@@ -2683,6 +2687,42 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
   const mb = new Set([...sb].map(toMajorToken));
   const onlyA = [...ma].filter((t) => !mb.has(t));
   const onlyB = [...mb].filter((t) => !ma.has(t));
+  const isWholeTitleSameEntityOrEdition = (() => {
+    const stemsAAll = new Set([...ma].map(tokenStem));
+    const stemsBAll = new Set([...mb].map(tokenStem));
+    const isBrandOrEditionExtra = (tokens) => {
+      const stems = new Set(tokens.map(tokenStem));
+      return [...stems].every(
+        (s) =>
+          TEMPLATE_TIER_EDITION_TOKENS.has(s) ||
+          (SHARED_BRAND_PREFIX_TOKENS.has(s) &&
+            (s !== 'filter' || stems.has('fab')) &&
+            (s !== 'studio' || stems.has('fl'))),
+      );
+    };
+    if (onlyA.length === 0 && onlyB.length === 0) return true;
+    if (
+      onlyA.length > 0 &&
+      onlyB.length > 0 &&
+      (compactEntityKey(onlyA) === compactEntityKey(onlyB) ||
+        compactEntityKey(onlyA, { sorted: true }) === compactEntityKey(onlyB, { sorted: true }))
+    ) {
+      return true;
+    }
+    if (
+      onlyA.length === 1 &&
+      onlyB.length === 1 &&
+      tokenStem(onlyA[0]) === tokenStem(onlyB[0]) &&
+      !sharesDistinctUnversionedBrand(stemsAAll, stemsBAll) &&
+      (tokenMajor(onlyA[0]) === null || tokenMajor(onlyB[0]) === null)
+    ) {
+      return true;
+    }
+    return isBrandOrEditionExtra([...onlyA, ...onlyB]);
+  })();
+  if (sameTemplateEntity && !isWholeTitleSameEntityOrEdition) {
+    sameTemplateEntity = false;
+  }
   if (
     onlyA.length === 0 ||
     onlyB.length === 0 ||

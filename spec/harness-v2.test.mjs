@@ -24158,6 +24158,10 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
   assert.deepEqual([...extractTitleSubjectTokens('Channel Rack のドラッグ並び替えを修正する')], ['channel', 'rack']);
   assert.deepEqual([...extractTitleSubjectTokens('Mixer FX のルーティングを修正する')], ['mixer', 'fx']);
   assert.deepEqual([...extractTitleSubjectTokens('Plugin database の列挙順を修正する')], ['database']);
+  assert.deepEqual(
+    [...extractTitleSubjectTokens('Kilohearts Carve EQ を Plugin database の外部 VST3 として統合する')],
+    ['kilohearts', 'carve', 'eq'],
+  );
   assert.deepEqual([...extractTitleSubjectTokens('Phase 1 audio buffer fix')], ['audio', 'buffer']);
   assert.deepEqual([...extractTitleSubjectTokens('Phase 2 audio buffer fix')], ['audio', 'buffer']);
   assert.equal(hasDistinctTitleSubjects('Audio phase inversion bug', 'Audio inversion bug'), false);
@@ -24340,6 +24344,22 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     false,
     'same-plugin audio crash follow-up with distinct body/accept/paths must not be hard-blocked',
   );
+  // Tail-aspect words placed after 統合 (crash, window, audio, 統合後に...) must also stay on the scoring fallback path
+  for (const tailTitle of [
+    'Kilohearts Carve EQ 外部 VST3 の統合後に crash する',
+    'Kilohearts Carve EQ 外部 VST3 の統合後に window 最小化を修正する',
+    'Kilohearts Carve EQ 外部 VST3 の統合後の audio 途切れを修正する',
+    'Carve EQ 外部 VST3 の統合後に crash する',
+    'Kilohearts Carve EQ 外部 VST3 の統合を実装する: crash 修正',
+    'Kilohearts Carve EQ 外部 VST3 の統合を実装する: window 描画崩れ',
+    'Kilohearts Carve EQ 外部 VST3 の統合を実装する: audio 途切れ',
+  ]) {
+    assert.equal(
+      issueSimilarity(carveIssue, { title: tailTitle, body: distinctDefectBody }).isDuplicate,
+      false,
+      `tail-aspect follow-up with distinct body/accept/paths must not hard-block via sameTemplateEntity: ${tailTitle}`,
+    );
+  }
   // Bare line-start multi-word .vst3 filenames capture full stem (not only final word)
   const bareLineBody = (peLine) =>
     `## 対象\n${peLine}\n- \`lift/crates/ss-build/src/plugins.rs\`\n\`\`\`accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n\`\`\``;
