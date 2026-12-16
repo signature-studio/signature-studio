@@ -19,7 +19,6 @@ const repo = path.resolve(here, '..', '..', '..');
 /** Builds a deterministic mock Playwright chromium object that records launchPersistentContext calls. */
 function makeMockChromium({
   initialPages = 1,
-  nullBrowser = false,
   failLaunch = null,
   failNewCdp = null,
   failGrant = null,
@@ -39,7 +38,7 @@ function makeMockChromium({
       const emitter = new EventEmitter();
       let newPageCalls = 0;
       let closeCalls = 0;
-      let browserCdpDetached = 0;
+      let cdpDetached = 0;
 
       const makePage = () => {
         const pe = new EventEmitter();
@@ -51,24 +50,6 @@ function makeMockChromium({
       };
 
       const pages = Array.from({ length: initialPages }, () => makePage());
-      const browserCdp = {
-        async send(method, params) {
-          cdpCalls.push({ id, method, params });
-          if (failGrant && method === 'Browser.setPermission') throw failGrant;
-          return {};
-        },
-        async detach() {
-          browserCdpDetached++;
-        },
-      };
-      const pwBrowser = {
-        async newBrowserCDPSession() {
-          return browserCdp;
-        },
-        newContext() {
-          throw new Error('OTR browser.newContext() must never be called');
-        },
-      };
       const context = Object.assign(emitter, {
         pages: () => pages,
         async newPage() {
@@ -77,13 +58,19 @@ function makeMockChromium({
           pages.push(p);
           return p;
         },
-        browser: () => (nullBrowser ? null : pwBrowser),
+        // Match Playwright's documented BrowserContext.browser() === null for launchPersistentContext().
+        browser: () => null,
         async newCDPSession() {
           if (failNewCdp) throw failNewCdp;
           return {
-            async send(method) {
+            async send(method, params) {
+              cdpCalls.push({ id, method, params });
               if (method === 'Target.getTargetInfo') return { targetInfo: { browserContextId: id } };
+              if (failGrant && method === 'Browser.setPermission') throw failGrant;
               return {};
+            },
+            async detach() {
+              cdpDetached++;
             },
           };
         },
@@ -92,7 +79,7 @@ function makeMockChromium({
           emitter.emit('close');
           if (failClose) throw failClose;
         },
-        _stats: () => ({ id, newPageCalls, closeCalls, browserCdpDetached }),
+        _stats: () => ({ id, newPageCalls, closeCalls, cdpDetached }),
       });
       // Simulate Chromium writing an OPFS file inside the profile directory.
       fs.mkdirSync(path.join(profileDir, 'Default', 'File System'), { recursive: true });
@@ -177,14 +164,16 @@ test('newPage: launches persistent context with preserved options, reuses pages(
   assert.equal(options.bypassCSP, true);
   assert.deepEqual(options.args, browserArgs('begin', 41234));
 
-  // Reused initial blank tab (no orphaned tab created) and granted persistent-storage without detaching browserCdp.
+  // Reused initial blank tab (no orphaned tab created) and granted persistent-storage via persistent CDP session (context.browser() === null).
   assert.equal(pg.context._stats().newPageCalls, 0);
-  assert.equal(pg.context._stats().browserCdpDetached, 0);
+  assert.equal(pg.context._stats().cdpDetached, 0);
+  assert.equal(pg.context.browser(), null);
+  assert.equal(pg.browserCdp, pg.cdp);
   assert.equal(pg.browserContextId, 'ctx-1');
-  assert.equal(mock.cdpCalls.length, 1);
-  assert.equal(mock.cdpCalls[0].method, 'Browser.setPermission');
-  assert.equal(mock.cdpCalls[0].params.origin, 'http://127.0.0.1:4173');
-  assert.equal(mock.cdpCalls[0].params.browserContextId, 'ctx-1');
+  const permCalls = mock.cdpCalls.filter((c) => c.method === 'Browser.setPermission');
+  assert.equal(permCalls.length, 1);
+  assert.equal(permCalls[0].params.origin, 'http://127.0.0.1:4173');
+  assert.equal(permCalls[0].params.browserContextId, 'ctx-1');
 
   // Closing context unconditionally deletes the throwaway profileDir (and is idempotent).
   await pg.context.close();
@@ -218,14 +207,14 @@ test('newPage: unconditionally removes throwaway profileDir on launch error, set
   await assert.rejects(() => newPage(b2, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }), /permission denied/);
   assert.equal(fs.existsSync(m2.launches[0].profileDir), false);
 
-  // 3. context.browser() returns null -> fails closed (never silently skips grantPersistentStorage) and deletes profileDir
-  const mNull = makeMockChromium({ nullBrowser: true });
-  const bNull = await launchBrowser('raf', 41004, { chromium: mNull.chromium, repoDir: sandbox });
+  // 3. newCDPSession throws after context opened -> context closed AND profileDir removed
+  const mCdp = makeMockChromium({ failNewCdp: new Error('cdp attach failed') });
+  const bCdp = await launchBrowser('raf', 41004, { chromium: mCdp.chromium, repoDir: sandbox });
   await assert.rejects(
-    () => newPage(bNull, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }),
-    /no browser handle with newBrowserCDPSession/,
+    () => newPage(bCdp, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }),
+    /cdp attach failed/,
   );
-  assert.equal(fs.existsSync(mNull.launches[0].profileDir), false);
+  assert.equal(fs.existsSync(mCdp.launches[0].profileDir), false);
 
   // 4. context.close() itself rejects -> profileDir STILL removed in finally
   const m3 = makeMockChromium({ failClose: new Error('target already closed') });
@@ -265,8 +254,8 @@ test('delivery-tests.mjs ownPage & perf.mjs startupOnce: inherit persistent laun
   await fp.close();
   assert.equal(fs.existsSync(ownProfile), false);
 
-  // perf.mjs startupOnce(browser, ...) works with context OR context.browser() and cleans up profileDir in finally
-  const res = await startupOnce(parentPg.context.browser(), 'http://127.0.0.1:4173', { width: 1920, height: 1080 }, 2);
+  // perf.mjs startupOnce(context, ...) works when context.browser() === null and cleans up profileDir in finally
+  const res = await startupOnce(parentPg.context, 'http://127.0.0.1:4173', { width: 1920, height: 1080 }, 2);
   assert.equal(res.state, 'engine-idle');
   assert.equal(res.error, null);
   assert.equal(mock.launches.length, 3);

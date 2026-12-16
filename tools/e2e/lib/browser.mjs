@@ -144,11 +144,6 @@ export async function newPage(browser, {
     closeWrapped = true;
     launcher.openContexts.add(context);
     contextLaunchers.set(context, launcher);
-    const pwBrowser = typeof context.browser === 'function' ? context.browser() : null;
-    if (!pwBrowser || typeof pwBrowser.newBrowserCDPSession !== 'function') {
-      throw new Error('persistent context has no browser handle with newBrowserCDPSession()');
-    }
-    contextLaunchers.set(pwBrowser, launcher);
     if (typeof context.once === 'function') {
       context.once('close', () => {
         launcher.openContexts.delete(context);
@@ -158,18 +153,18 @@ export async function newPage(browser, {
 
     const existingPages = typeof context.pages === 'function' ? context.pages() : [];
     const page = existingPages[0] ?? await context.newPage();
+    // Use the context's persistent CDP session directly (handles Browser.setPermission, Browser.resetPermissions,
+    // and Target.getTargets across goto/reload without depending on context.browser(), which Playwright documents as null for persistent contexts).
     const cdp = await context.newCDPSession(page);
     const { targetInfo } = await cdp.send('Target.getTargetInfo');
-    // Playwright Chromium launchPersistentContext attaches the owning Browser handle; fail closed above instead of silently skipping permissions.
-    const browserCdp = await pwBrowser.newBrowserCDPSession();
     if (origin) {
-      await grantPersistentStorage(browserCdp, targetInfo.browserContextId, origin);
+      await grantPersistentStorage(cdp, targetInfo.browserContextId, origin);
     }
     return {
       context,
       page,
       cdp,
-      browserCdp,
+      browserCdp: cdp,
       browserContextId: targetInfo.browserContextId,
       origin,
       profileDir,
