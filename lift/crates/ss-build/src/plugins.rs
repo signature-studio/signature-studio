@@ -2144,8 +2144,8 @@ mod tests {
 
     /// The second wave's folders as pm-work/tools/gen-wave-plugins.mjs writes them: the folder without its kind prefix (with the prefix when
     /// another folder has the same name), and the keys `<kind>.<folder>.<file>`. The table's folders are `<kind>-<folder>` with their keys
-    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder's main DLLs are all in the copy or all out of
-    /// it: a folder of the copy with a main DLL missing stops the test, and a registered folder gets only its missing helper rows. The capacity test
+    /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder may be in the copy with only some of its DLLs
+    /// (Issue #2099): the rows the copy does not have are appended to its plugin.tsv, and the rows it has keep their folder. The capacity test
     /// models the whole wave even when a plugin registers only its main DLL. Check by guest path rather than folder name because Patcher's two
     /// folders can share the name `patcher` in the copy (Issue #1659).
     fn write_wave_folders(table: &str, state: &str) {
@@ -2169,21 +2169,8 @@ mod tests {
             let shared = folders.iter().filter(|f| name_of(f) == name_of(folder)).count() > 1;
             let dir = if shared { folder.clone() } else { name_of(folder) };
             let dest = format!("{state}/{dir}/plugin.tsv");
-            let mains: Vec<_> = rows.iter().filter(|d| d.main).collect();
-            let copied_mains = mains
-                .iter()
-                .filter(|d| copied.contains(&d.guest.to_lowercase()))
-                .count();
-            assert!(
-                copied_mains == 0 || copied_mains == mains.len(),
-                "{state}/{dir}: some of the folder's main DLLs are in the copy, but not all"
-            );
             let missing = gen_rows(kind, &dir, &text, |guest| !copied.contains(&guest.to_lowercase()));
             if Path::new(&format!("{state}/{dir}")).exists() {
-                assert!(
-                    copied_mains == mains.len(),
-                    "{state}/{dir}: the folder is in the copy, but its main DLL is not"
-                );
                 let mut existing = fs::read_to_string(&dest).unwrap();
                 let existing_rows = parse_plugin(&dir, &existing).unwrap();
                 assert!(
@@ -2215,6 +2202,22 @@ mod tests {
         }
         fs::create_dir_all(format!("{state}/patcher")).unwrap();
         fs::write(format!("{state}/patcher/plugin.tsv"), tsv).unwrap();
+    }
+
+    /// Issue #2099: a table folder with its main DLLs only, as a copy has it when the folder's helper is not in lift/plugins. The folder's plugin.tsv
+    /// has the 本体 row, and write_wave_folders appends the 補助 row to it.
+    fn write_main_rows_folder(table: &str, state: &str, folder: &str) {
+        let text = fs::read_to_string(format!("{table}/{folder}/plugin.tsv")).unwrap();
+        let mains: BTreeSet<String> = parse_plugin(folder, &text)
+            .unwrap()
+            .iter()
+            .filter(|d| d.main)
+            .map(|d| d.guest.to_lowercase())
+            .collect();
+        let (kind, dir) = folder.split_once('-').unwrap();
+        fs::create_dir_all(format!("{state}/{dir}")).unwrap();
+        let rows = gen_rows(kind, dir, &text, |guest| mains.contains(&guest.to_lowercase()));
+        fs::write(format!("{state}/{dir}/plugin.tsv"), format!("{PLUGIN_HEADER}{rows}")).unwrap();
     }
 
     fn gen_rows(kind: &str, dir: &str, text: &str, include: impl Fn(&str) -> bool) -> String {
@@ -2250,7 +2253,8 @@ mod tests {
     /// not unique, and their keys are. With SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) they fit the image area: each base is 64 KiB
     /// aligned, after the one before it by that one's size, from Balance's base (0xC1D0000, after oggio's end 0xC1CF000) to below GLOBAL_BASE.
     /// The wave's folders may be in lift/plugins already (Issue #1479): the test runs on a copy that has them, on a copy that has Patcher's
-    /// folder `patcher` (Issue #1659) instead of the two table folders, and on lift/plugins as it is.
+    /// folder `patcher` (Issue #1659) instead of the two table folders, on a copy that has FL Studio Mobile's folder with its 本体 row only (Issue
+    /// #2099: write_wave_folders appends the 補助 row), and on lift/plugins as it is.
     #[test]
     fn the_second_wave_is_160_dlls_and_fits_the_image_area() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-plugins");
@@ -2289,6 +2293,14 @@ mod tests {
         write_patcher_folder(&table, &patched);
         write_wave_folders(&table, &patched);
         assert_eq!(wave_rows(&patched).unwrap().len(), want_dlls, "the same count with Patcher's two DLLs as the folder patcher of the copy (Issue #1659), not as the table's two folders");
+        let partial = format!("{root}/partial");
+        copy_dir(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
+            Path::new(&partial),
+        );
+        write_main_rows_folder(&table, &partial, "generators-fl-studio-mobile");
+        write_wave_folders(&table, &partial);
+        assert_eq!(wave_rows(&partial).unwrap().len(), want_dlls, "the same count with FL Studio Mobile's folder of the copy holding its 本体 row only: the 補助 row is appended to it (Issue #2099)");
         let stale = format!("{root}/stale");
         fs::create_dir_all(format!("{stale}/old")).unwrap();
         fs::write(format!("{stale}/old/plugin.tsv"), format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.old.old_x64.dll\tPlugins\\Fruity\\Effects\\Old\\Old_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))).unwrap();
@@ -2307,6 +2319,7 @@ mod tests {
         for plugins in [
             state.as_str(),
             patched.as_str(),
+            partial.as_str(),
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins"),
         ] {
             let dlls = second_wave_dlls(plugins, &wave).unwrap();
