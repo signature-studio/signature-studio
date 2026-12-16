@@ -352,7 +352,7 @@ ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + 
       ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") == "")] | (length == 1) and all),
       ([$pr.jobs.resolve.steps[] | select(.id == "out") | (.run | contains("dependabot-pr.mjs resolve \"$GITHUB_EVENT_PATH\" --pr-review"))] | (length == 1) and all),
       ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("node:crypto") and contains("for _a in 1 2 3 4 5") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("comments?since=${t0}&per_page=100") and contains("continue;")] | (length == 1) and all),
-      ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 2) and all)
+      ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 3) and all)
     ] | all
   ' "$AJ" "$PRJ" "$T/act-setup-opencode.json")
   [ "$jq_ok" = "true" ] && [ -x "$rsr" ] && bash -n "$rsr" \
@@ -455,9 +455,9 @@ ok "agent-v2: canonical issue+stage meta.json, strict report-worker-attempt.sh d
 )" true
 ok "L-113: pr-review and pm-triage use ONLY vars.OPENCODE_MODEL (zero OPENCODE_MODEL_SLOW)" \
   "$(jq -s -r '.[0] as $pr | .[1] as $pm | [($pr.jobs["llm-review"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pr | tostring) | contains("OPENCODE_MODEL_SLOW") | not), ($pm.jobs["pm-plan"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pm | tostring) | contains("OPENCODE_MODEL_SLOW") | not)] | all' "$PRJ" "$PMJ")" true
-ok "setup-opencode: fail-closed OIDC token exchange via stdin --config - with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
-  "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("--config -") and (contains("--oauth2-bearer") | not) and (contains("subject_token=$oidc") | not) and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
-ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID and exec-scrub OIDC/OPENCODE_API_KEY across every job run step" \
+ok "setup-opencode: fail-closed OIDC token exchange + SHA-256 verified bws OPENCODE_CONFIG_CONTENT fetch with 10x retry/jitter, ::add-mask::, and heredoc GITHUB_ENV (L-112/L-132)" \
+  "$(jq -r '[((.inputs | keys | sort) == ["bws-access-token","bws-secret-id","client-id"]), (.inputs["client-id"].required == true), (.inputs["bws-access-token"].required == true), (.inputs["bws-secret-id"].required == false), (.inputs["bws-secret-id"].default == "8f1c2d19-08ae-4856-9362-b521018033ba"), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("--config -") and (contains("--oauth2-bearer") | not) and (contains("subject_token=$oidc") | not) and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all), ([.runs.steps[] | select((.run // "") | contains("bitwarden/sdk-sm/releases/download/bws-v")) | ((.env | keys | sort) == ["BWS_ACCESS_TOKEN","BWS_SECRET_ID"]) and (.env.BWS_ACCESS_TOKEN == "${{ inputs.bws-access-token }}") and (.env.BWS_SECRET_ID == "${{ inputs.bws-secret-id }}") and (.run | contains("exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") and contains("sha256sum -c -") and contains("unzip -q -o \"$bws_dir/bws.zip\" bws -d \"$bws_dir\"") and contains("trap '\''rm -rf \"$bws_dir\"'\'' EXIT") and contains("delays=(2 4 8 15 25 35 45 60 60)") and contains("for attempt in 1 2 3 4 5 6 7 8 9 10") and contains("secret get \"$BWS_SECRET_ID\" --output json") and (contains("--access-token") | not) and contains("jq -er") and contains("mask_val=${cfg//%/%25}") and contains("::add-mask::$mask_val") and contains("OPENCODE_CONFIG_CONTENT<<") and contains("unset BWS_ACCESS_TOKEN") and (contains("node") | not))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
+ok "agent-v2, pr-review, pm-triage wire client-id + bws-access-token and exec-scrub OIDC/OPENCODE_API_KEY/OPENCODE_CONFIG_CONTENT across every job run step" \
   "$(jq -s -r '
     [
       { doc: .[0], job: "worker" },
@@ -467,10 +467,10 @@ ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_
       .doc.jobs[.job].steps as $steps |
       ($steps | map(.uses == "$/.github/actions/setup-opencode") | index(true)) as $sidx |
       ($sidx != null) and
-      ([$steps[] | select(.uses == "$/.github/actions/setup-opencode") | ((.with | keys) == ["client-id"]) and (.with["client-id"] == "${{ vars.OPENCODE_OIDC_CLIENT_ID }}")] | (length == 1) and all) and
-      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all) and
+      ([$steps[] | select(.uses == "$/.github/actions/setup-opencode") | ((.with | keys | sort) == ["bws-access-token","client-id"]) and (.with["client-id"] == "${{ vars.OPENCODE_OIDC_CLIENT_ID }}") and (.with["bws-access-token"] == "${{ secrets.BWS_ACCESS_TOKEN }}")] | (length == 1) and all) and
+      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY=") and contains("OPENCODE_CONFIG_CONTENT="))] | (length == 1) and all) and
       ([$steps[] | select(.run != null) | .run | contains("exec env -u") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL")] | all) and
-      ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL")] | all)
+      ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u OPENCODE_CONFIG_CONTENT")] | all)
     )
   ' "$AJ" "$PRJ" "$PMJ")" true
 ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or direct App access_tokens minting" \
@@ -784,7 +784,7 @@ ok "verify-engine-bundle.sh gates startStalls == 0 (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/verify-engine-bundle.sh" | grep -cF 'startStalls // 0')" \
   1
 
-# 9. Zero add-mask outside setup-opencode OIDC token lines, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
+# 9. Zero add-mask outside setup-opencode OIDC/BWS token lines, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
 ok "workflows & non-setup-opencode actions: zero add-mask" "$(
   mask_files=("$WF"/*.yml)
   for p in "$ACT"/*/action.yml; do
@@ -792,8 +792,8 @@ ok "workflows & non-setup-opencode actions: zero add-mask" "$(
   done
   grep -cF 'add-mask' "${mask_files[@]}" | awk -F: '{s+=$2} END{print s+0}'
 )" 0
-ok "setup-opencode: zero disallowed add-mask lines (only \$oidc and \$token)" \
-  "$(grep -F 'add-mask' "$ACT/setup-opencode/action.yml" | grep -cvE '^[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$')" 0
+ok "setup-opencode: zero disallowed add-mask lines (only \$oidc, \$token, and \$mask_val)" \
+  "$(grep -F 'add-mask' "$ACT/setup-opencode/action.yml" | grep -cvE '^[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token|mask_val)"[[:space:]]*$')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: opencode run avoids \$(cat ...) CLI arg (single-line & multi-line)" "$("$PY" -c '
 import glob, json, re, sys
@@ -1882,6 +1882,48 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
     grep -qF 'artifacts.lock' "$top/tools/harness-v2/extract-resources.sh" &&
     grep -qF 'verify_locked_file' "$top/tools/harness-v2/run-engine-assets.sh" &&
     grep -qF 'export function isLockedGatingFile(' "$top/tools/harness-v2/diff-review.mjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "L-132: setup-opencode bws OPENCODE_CONFIG_CONTENT, workflow line caps & planner scrubs, opencode-v2 shell:bws* deny, and L-132 ledger/docs sync" "$(
+  so_lines=$(wc -l < "$ACT/setup-opencode/action.yml" | tr -d ' ')
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  pr_lines=$(wc -l < "$WF/pr-review.yml" | tr -d ' ')
+  pm_lines=$(wc -l < "$WF/pm-triage.yml" | tr -d ' ')
+  l132_nf=$(awk -F'\t' '$1 == "L-132" && $2 == "2026-12-16" { print NF }' "$top/pm-work/ledger/instructions.tsv")
+  pm_planner_ok=$(jq -r '[.jobs["pm-plan"].steps[] | select(.id == "planner") | (.run | contains("env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT node tools/harness-v2/pm-triage.mjs validate") and contains("env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT bash guard/scan.sh") and contains("env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT node tools/harness-v2/pm-triage.mjs build-retry-prompt"))] | (length == 1) and all' "$PMJ")
+  ag_redact_ok=$(jq -r '[.jobs.worker.steps[] | select((.run // "") | contains("--redact")) | (.run | contains("OPENCODE_API_KEY=\\nOPENCODE_CONFIG_CONTENT=\\n"))] | (length == 1) and all' "$AJ")
+  if [ "$so_lines" -le 120 ] && [ "$ag_lines" -le 400 ] && [ "$pr_lines" -le 150 ] && [ "$pm_lines" -le 160 ] &&
+    [ "$l132_nf" = "5" ] && [ "$pm_planner_ok" = "true" ] && [ "$ag_redact_ok" = "true" ] &&
+    grep -qF '"resource": "shell:bws*"' "$top/tools/harness-v2/opencode-v2.jsonc" &&
+    grep -qF '"resource": "edit:.opencode/*"' "$top/tools/harness-v2/opencode-v2.jsonc" &&
+    grep -qF '"action": "plugin.use", "resource": "/*"' "$top/tools/harness-v2/opencode-v2.jsonc" &&
+    grep -qF '"action": "edit", "resource": ".opencode/*"' "$top/tools/harness-v2/opencode-v2.jsonc" &&
+    ! grep -qE '"plugins"[[:space:]]*:' "$top/tools/harness-v2/opencode-v2.jsonc" &&
+    ! grep -qF "{ action: 'plugin.use', resource: '*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "{ action: 'plugin.use', resource: '/*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "{ action: 'plugin.use', resource: 'file://*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "{ action: 'tool.use', resource: 'shell:*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "{ action: 'mcp.use', resource: '*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "{ action: 'skill.use', resource: '*', effect: 'deny' }" "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF "'.opencode/'," "$top/tools/harness-v2/constants.mjs" &&
+    grep -qF 'setup-opencode-bws' "$top/tools/harness-v2/constants.mjs" &&
+    grep -qF "'.opencode/'," "$top/tools/harness-v2/diff-review.mjs" &&
+    grep -qF "'spec/setup-opencode-bws.test.mjs'," "$top/tools/harness-v2/diff-review.mjs" &&
+    grep -qF "name.startsWith('.opencode/')" "$top/tools/harness-v2/auto-merge-gate.mjs" &&
+    grep -qF "n.startsWith('.opencode/')" "$top/tools/harness-v2/verify-merge-group.mjs" &&
+    grep -qF '.opencode;' "$top/guard/judge.sh" &&
+    grep -qF 'spec/setup-opencode-bws.test.mjs' "$top/guard/judge.sh" &&
+    grep -qF 'spec/setup-opencode-bws.test.mjs' "$top/guard/flags.sh" &&
+    grep -qF "grep -zqE '^\\.opencode/'" "$WF/agent-v2.yml" &&
+    ! grep -qF 'plugins under .opencode/ stay tracked' "$top/.gitignore" &&
+    grep -qF 'L-132' "$top/AGENTS.md" &&
+    grep -qF 'BWS_ACCESS_TOKEN' "$top/AGENTS.md" &&
+    grep -qF 'L-132' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-132' "$top/docs/HARNESS_V2.md"; then
     echo true
   else
     echo false

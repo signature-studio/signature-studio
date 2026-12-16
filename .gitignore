@@ -1,4 +1,4 @@
-# Not committed: generated, vendor-owned or machine-local. `.opencode/` is NOT ignored on purpose (`.opencode/plugins/` holds the harness).
+# Not committed: generated, vendor-owned or machine-local. `.opencode/` is intentionally unignored (except generated config below) and protected against worker edits and auto-merge; plugins are managed in Bitwarden Secrets Manager (L-132), not git.
 # 生成物・FL のバイナリ・インストーラは git に入れない(公開以前の問題)。調査の抜粋は公開してよい。
 
 # real engine bundle (wasm 143 MB) and the FL binaries: not our own work, never in git
@@ -54,7 +54,7 @@ tmp/
 *.msi
 *.tar.gz
 
-# this machine's model override (scripts/set-model-profile.sh bedrock). The plugins under .opencode/ stay tracked.
+# Generated per-run OpenCode config (do not commit). Plugins are injected via OPENCODE_CONFIG_CONTENT from Bitwarden Secrets Manager (L-132), and `.opencode/**` is protected against worker edits and auto-merge.
 .opencode/opencode.jsonc
 .opencode/opencode.json
 

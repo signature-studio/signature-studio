@@ -159,7 +159,7 @@ export function touchesProtectedHarness(files = []) {
 }
 
 export function touchesReviewGateFiles(files = []) {
-  return files.some((f) => fileNames(f).some((name) => REVIEW_GATE_FILES.has(name)));
+  return files.some((f) => fileNames(f).some((name) => REVIEW_GATE_FILES.has(name) || name.startsWith('.opencode/')));
 }
 
 export function detectPrScope(files = []) {

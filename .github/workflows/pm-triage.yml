@@ -77,19 +77,20 @@ jobs:
         uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
+          bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
       - name: Run sandboxed read-only PM planner (zero GitHub token)
         id: planner
         if: steps.precheck.outputs.allow == 'true'
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
-          trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
-          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$OPENCODE_MODEL" .opencode/opencode.jsonc; pf="$RUNNER_TEMP/pm-prompt.md"
+          trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\nOPENCODE_CONFIG_CONTENT=\n" >> "$GITHUB_ENV" || true' EXIT
+          env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT node tools/harness-v2/llm-review.mjs write-readonly-config pm "$OPENCODE_MODEL" .opencode/opencode.jsonc; pf="$RUNNER_TEMP/pm-prompt.md"
           for _t in 1 2; do
             : > "$RUNNER_TEMP/pm-val.err"; : > "$RUNNER_TEMP/pm-scan.err"
             if ! env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent pm < "$pf" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log"; then tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true; exit 1; fi
-            if env -u OPENCODE_API_KEY node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json" 2> "$RUNNER_TEMP/pm-val.err" && env -u OPENCODE_API_KEY bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json" > "$RUNNER_TEMP/pm-scan.err" 2>&1; then break; fi
+            if env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json" 2> "$RUNNER_TEMP/pm-val.err" && env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json" > "$RUNNER_TEMP/pm-scan.err" 2>&1; then break; fi
             cat "$RUNNER_TEMP/pm-val.err" "$RUNNER_TEMP/pm-scan.err" > "$RUNNER_TEMP/pm-retry.err"; cat "$RUNNER_TEMP/pm-retry.err" >&2 || true; [ "$_t" -lt 2 ] || break
-            env -u OPENCODE_API_KEY node tools/harness-v2/pm-triage.mjs build-retry-prompt "$RUNNER_TEMP/pm-prompt.md" "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-retry.err" > "$RUNNER_TEMP/pm-prompt-retry.md"; pf="$RUNNER_TEMP/pm-prompt-retry.md"
+            env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT node tools/harness-v2/pm-triage.mjs build-retry-prompt "$RUNNER_TEMP/pm-prompt.md" "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-retry.err" > "$RUNNER_TEMP/pm-prompt-retry.md"; pf="$RUNNER_TEMP/pm-prompt-retry.md"
           done
       - name: Validate plan JSON & guard scan
         id: validate
@@ -100,7 +101,7 @@ jobs:
           NO_UNTRIAGED: ${{ steps.precheck.outputs.no_untriaged }}
           PLANNER_OUTCOME: ${{ steps.planner.outcome }}
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
+          [ -z "${OPENCODE_API_KEY+x}${OPENCODE_CONFIG_CONTENT+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u OPENCODE_CONFIG_CONTENT bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           if [ "$ALLOW" != "true" ]; then if [ "$CE_MODE" = "true" ] && [ "$NO_UNTRIAGED" != "true" ]; then mkdir -p "$RUNNER_TEMP/pm-out"; printf 'pm-plan precheck failed before budget check\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; exit 1; fi; printf 'has_actions=false\nclient_error_redrive=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$CE_MODE" = "true" ] && [ "$PLANNER_OUTCOME" != "success" ]; then printf 'pm-plan failed (outcome=%s)\n' "$PLANNER_OUTCOME" > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; exit 1; fi
           if ! { node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json" && bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json"; }; then [ "$CE_MODE" = "true" ] && { printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"; printf 'has_actions=false\nclient_error_redrive=true\n' >> "$GITHUB_OUTPUT"; } || true; exit 1; fi
