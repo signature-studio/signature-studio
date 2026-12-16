@@ -24802,3 +24802,284 @@ test('L-133b: external-extra-mode.mjs enforces pull_request-only, fast-path diff
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('pm-triage external-loader split dedup (run 49838258338): distinct plugins sharing wrp1/GetPluginFactory/SSX templates pass while same-plugin, version, alias, monolith, and wrp1-infra duplicates stay blocked', () => {
+  const freshAir2163Title = 'Fresh Air の共有コアと VST3 本体を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+  const freshAir2164Title = 'Fresh Air を Plugin database の外部項目へ登録し、Mixer FX から音声を処理させる';
+  const sylenth1LoaderTitle = 'Sylenth1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+  const sylenth1Stage2Title = 'Sylenth1 を Plugin database の外部項目へ登録し、Channel Rack から音を鳴らす';
+  const wrp1Suffix = ' の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+
+  const makeWrp1LoaderBody = (name, peFile) =>
+    [
+      `## Goal\ninputs/external-plugins.tsv に登録済みの ${name} の VST3 本体（${peFile}）を wrp1 の VST3 ホスト境界で読み込み、GetPluginFactory の呼び出しまでゲストの中で通す。`,
+      '## Concrete File Pointers',
+      '- inputs/external-plugins.tsv',
+      '- ci/artifacts.lock',
+      '- lift/harness/seeds/wrp1-imports.txt',
+      '- lift/runtime/ss_wall_wrp1.h',
+      '- lift/runtime/ss_wall_wrp1.c',
+      '- lift/harness/two/wrp1_vst3.c',
+      '- lift/crates/ss-build/tests/wrp1_imports.rs',
+      '## Accept\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build --test wrp1_imports\n```',
+    ].join('\n');
+
+  const freshAir2163 = { title: freshAir2163Title, body: makeWrp1LoaderBody('Fresh Air', 'Fresh Air.vst3') };
+  const sylenth1Loader = { title: sylenth1LoaderTitle, body: makeWrp1LoaderBody('Sylenth1', 'Sylenth1.vst3') };
+
+  // Token extraction: loader boilerplate stripped for plugin entities, preserved for wrp1 infra & path/feature tokens
+  assert.deepEqual([...extractTitleSubjectTokens(sylenth1LoaderTitle)], ['sylenth1']);
+  assert.deepEqual([...extractTitleSubjectTokens(freshAir2163Title)], ['fresh', 'air']);
+  assert.deepEqual(
+    [...extractTitleSubjectTokens('Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する')],
+    ['softube', 'volume', 'pan', 'utility'],
+  );
+  assert.deepEqual(
+    [...extractTitleSubjectTokens(`kHs Channel Mixer${wrp1Suffix}`)],
+    ['kilohearts', 'channel', 'mixer'],
+  );
+  assert.deepEqual(
+    [...extractTitleSubjectTokens(`Sylenth1/MAIM/SublabXL${wrp1Suffix}`)],
+    ['sylenth1', 'maim', 'sublab', 'xl'],
+  );
+  assert.deepEqual([...extractTitleSubjectTokens('file/export/flac の回帰を修正する')], ['file/export/flac']);
+  assert.deepEqual(
+    [...extractTitleSubjectTokens('wrp1 の VST3 境界で GetPluginFactory 呼び出しのエラー処理を追加する')],
+    ['wrp1', 'get', 'factory'],
+  );
+  assert.deepEqual(
+    [...extractTitleSubjectTokens('wrp1 の VST3 を読み込み、GetPluginFactory のエラー処理を追加する')],
+    ['wrp1', 'get', 'factory'],
+  );
+
+  // Exact run 49838258338 failure (Sylenth1 vs #2163 Fresh Air) — title-only AND shared wrp1_imports accept/paths
+  assert.equal(issueSimilarity(sylenth1LoaderTitle, freshAir2163Title).isDuplicate, false);
+  assert.equal(issueSimilarity(sylenth1Loader, freshAir2163).isDuplicate, false);
+
+  // Distinct multi-vendor split-loader pairs (title-only & shared wrp1 accept/paths with distinct PE artifacts)
+  const distinctLoaderPairs = [
+    ['MAIM', 'Fresh Air', 'MAIM.vst3', 'Fresh Air.vst3'],
+    ['Valhalla Freq Echo', 'Valhalla Room', 'ValhallaFreqEcho.vst3', 'ValhallaRoom.vst3'],
+    ['Valhalla Space Modulator', 'Valhalla Supermassive', 'ValhallaSpaceModulator.vst3', 'ValhallaSupermassive.vst3'],
+    ['SublabXL', 'Massive XL', 'SubLabXL.vst3', 'Massive XL.vst3'],
+    ['Kickstart 2', 'Sylenth1', 'Kickstart 2.vst3', 'Sylenth1.vst3'],
+    ['FabFilter Pro-Q 3', 'FabFilter Pro-L 2', 'FabFilter Pro-Q 3.vst3', 'FabFilter Pro-L 2.vst3'],
+    ['kHs Chorus', 'kHs Clipper', 'kHs Chorus.vst3_64', 'kHs Clipper.vst3_64'],
+    ['kHs Channel Mixer', 'Kilohearts Carve EQ', 'kHs Channel Mixer.vst3_64', 'Carve EQ.vst3_64'],
+    ['Kilohearts Filter', 'Kilohearts Comb Filter', 'kHs Filter.vst3_64', 'kHs Comb Filter.vst3_64'],
+    ['A.O.M. Invisible Limiter', 'A.O.M. Invisible Limiter G2', 'Invisible Limiter.vst3', 'Invisible Limiter G2.vst3'],
+    ['A.O.M. Invisible Limiter G2', 'A.O.M. Wave Shredder', 'Invisible Limiter G2.vst3', 'Wave Shredder.vst3'],
+    ['u-he Diva', 'u-he Zebra2', 'Diva.vst3', 'Zebra2.vst3'],
+  ];
+  for (const [a, b, peA, peB] of distinctLoaderPairs) {
+    assert.equal(
+      issueSimilarity(`${a}${wrp1Suffix}`, `${b}${wrp1Suffix}`).isDuplicate,
+      false,
+      `loader title-only false positive: ${a} vs ${b}`,
+    );
+    assert.equal(
+      issueSimilarity(
+        { title: `${a}${wrp1Suffix}`, body: makeWrp1LoaderBody(a, peA) },
+        { title: `${b}${wrp1Suffix}`, body: makeWrp1LoaderBody(b, peB) },
+      ).isDuplicate,
+      false,
+      `loader shared-accept/path distinct-PE false positive: ${a} vs ${b}`,
+    );
+  }
+  // Softube #2191 SSX loader vs sibling Softube SSX loader & alternate "を wrp1 で読み込み" phrasing
+  assert.equal(
+    issueSimilarity(
+      'Softube LoadIR の SSX 本体を読み込み、Mixer FX の音声処理へ接続する',
+      'Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する',
+    ).isDuplicate,
+    false,
+  );
+  assert.equal(
+    issueSimilarity('Sylenth1 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す', freshAir2163Title).isDuplicate,
+    false,
+  );
+  // Same-plugin Stage 1 (loader) vs Stage 2 (Plugin database integration) must NOT self-collide
+  assert.equal(issueSimilarity(freshAir2163Title, freshAir2164Title).isDuplicate, false);
+  assert.equal(issueSimilarity(sylenth1LoaderTitle, sylenth1Stage2Title).isDuplicate, false);
+
+  // End-to-end validatePmPlan split of #1808 alongside open #2163/#2164 (run 49838258338 scenario)
+  const freshAir2164Body = [
+    '## Goal\n先行タスクで読み込みが通った Fresh Air を、Plugin database の外部項目へ登録し、Mixer FX から音声を処理させる。',
+    '## Concrete File Pointers',
+    '- app/src/plugins/ott-host.ts',
+    '- app/test/unit/plugins-ott.test.ts',
+    '- lift/crates/ss-build/src/plugins.rs',
+    '- inputs/external-plugins.tsv',
+    '## Accept\n```accept\nnpm test --prefix app -- plugins-ott\n```',
+  ].join('\n');
+  const sylenth1Stage2Body = [
+    '## Goal\n先行タスクで読み込みが通った Sylenth1 を、Plugin database の外部項目へ登録し、Channel Rack から音を鳴らす。',
+    '## Concrete File Pointers',
+    '- lift/crates/ss-build/src/plugins.rs',
+    '- lift/runtime/ss_wall_wrp1.c',
+    '- inputs/external-plugins.tsv',
+    '## Accept\n```accept\nlift/target/release/ss-build tables && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "Sylenth1"\n```',
+  ].join('\n');
+  const openForSplit = [
+    {
+      number: 1808,
+      title: 'Sylenth1 外部プラグインの統合を実装する: Plugin database と Channel Rack から鳴らす',
+      body: 'lift/runtime/ss_wall_wrp1.c',
+      state: 'open',
+      status: 'Ready',
+      trustedAuthor: true,
+      issueType: 'Task',
+      blockedTruncated: false,
+      openBlockers: [],
+      blockingDependents: [],
+      comments: [],
+    },
+    {
+      number: 2163,
+      title: freshAir2163Title,
+      body: freshAir2163.body,
+      state: 'open',
+      status: 'Ready',
+      trustedAuthor: true,
+      issueType: 'Task',
+    },
+    {
+      number: 2164,
+      title: freshAir2164Title,
+      body: freshAir2164Body,
+      state: 'open',
+      status: 'Backlog',
+      trustedAuthor: true,
+      issueType: 'Task',
+    },
+  ];
+  const okSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split #1808 into wrp1 loader and Plugin database integration stages.',
+      issues: [],
+      unblocks: [],
+      splits: [
+        {
+          target_issue: 1808,
+          rationale: 'Separate wrp1 VST3 boundary loading from Plugin database wiring.',
+          replacements: [
+            { title: sylenth1LoaderTitle, size: 'M', body: sylenth1Loader.body, blocked_by: [], blocked_by_local: [] },
+            { title: sylenth1Stage2Title, size: 'M', body: sylenth1Stage2Body, blocked_by: [], blocked_by_local: [0] },
+          ],
+        },
+      ],
+    },
+    { openIssues: openForSplit, closedIssues: [], openPrs: [], repoRoot: repo },
+  );
+  assert.equal(okSplit.ok, true, `split #1808 alongside #2163/#2164 must pass: ${okSplit.error ?? ''}`);
+
+  // Negative validatePmPlan split: re-filing Fresh Air loader alongside #2163 MUST be rejected
+  const dupSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Duplicate Fresh Air loader replacement must fail closed.',
+      issues: [],
+      unblocks: [],
+      splits: [
+        {
+          target_issue: 1808,
+          rationale: 'Should fail dedup against #2163.',
+          replacements: [
+            { title: `Fresh Air${wrp1Suffix}`, size: 'M', body: freshAir2163.body, blocked_by: [], blocked_by_local: [] },
+            { title: sylenth1Stage2Title, size: 'M', body: sylenth1Stage2Body, blocked_by: [], blocked_by_local: [0] },
+          ],
+        },
+      ],
+    },
+    { openIssues: openForSplit, closedIssues: [], openPrs: [], repoRoot: repo },
+  );
+  assert.equal(dupSplit.ok, false, 'duplicate Fresh Air split replacement must be rejected');
+  assert.match(dupSplit.error ?? '', /duplicates existing issue/);
+
+  // True duplicates, version variants, brand aliases, defect/tier variants, monoliths, and wrp1 infra MUST stay blocked
+  const trueLoaderDuplicates = [
+    [`Fresh Air${wrp1Suffix}`, freshAir2163Title],
+    ['Fresh Air の VST3 を wrp1 の VST3 境界で読み込み、初期化まで通す', freshAir2163Title],
+    ['Fresh Air を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す', freshAir2163Title],
+    [`Sylenth1 3.075${wrp1Suffix}`, sylenth1LoaderTitle],
+    [`Sylenth1 v3.075${wrp1Suffix}`, sylenth1LoaderTitle],
+    [`Sylenth1 v3.075${wrp1Suffix}`, `Sylenth1 v3.074${wrp1Suffix}`],
+    [`Fresh Air Crash${wrp1Suffix}`, freshAir2163Title],
+    [`Fresh Air Pro${wrp1Suffix}`, freshAir2163Title],
+    [`kHs Chorus${wrp1Suffix}`, 'Kilohearts Chorus の共有コアと VST3 本体を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す'],
+    [`Sylenth1・MAIM${wrp1Suffix}`, sylenth1LoaderTitle],
+    [`Sylenth1/MAIM${wrp1Suffix}`, sylenth1LoaderTitle],
+    [`Sylenth1/MAIM/SublabXL${wrp1Suffix}`, sylenth1LoaderTitle],
+    [`Fresh Air・Sylenth1${wrp1Suffix}`, freshAir2163Title],
+    [`Fresh Air/Sylenth1${wrp1Suffix}`, freshAir2163Title],
+    [`Fresh Air と Sylenth1${wrp1Suffix}`, freshAir2163Title],
+    [`Fresh Air and Sylenth1${wrp1Suffix}`, freshAir2163Title],
+    [
+      'Kilohearts Carve EQ/Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+      'Kilohearts Carve EQ 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+    ],
+    [
+      'Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX で音を出す',
+      'Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する',
+    ],
+    [
+      'Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する',
+      'Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する',
+    ],
+    [
+      'wrp1 の VST3 境界で GetPluginFactory 呼び出しのエラー処理を追加する',
+      'wrp1 の VST3 境界で GetPluginFactory 呼び出しの失敗を安全に処理する',
+    ],
+    [
+      'wrp1 の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
+      'wrp1 の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+    ],
+    [
+      'Fruity Wrapper の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
+      'Fruity Wrapper の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+    ],
+    [
+      'ss_wall_wrp1.c の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
+      'ss_wall_wrp1.c の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+    ],
+  ];
+  for (const [a, b] of trueLoaderDuplicates) {
+    assert.equal(issueSimilarity(a, b).isDuplicate, true, `true loader duplicate missed: "${a}" vs "${b}"`);
+  }
+
+  // Disjoint accept/paths must NOT let Sylenth1 3.075 bypass Sylenth1 duplicate detection
+  assert.equal(
+    issueSimilarity(
+      { title: `Sylenth1 3.075${wrp1Suffix}`, body: sylenth1Loader.body },
+      { title: sylenth1LoaderTitle, body: sylenth1Stage2Body },
+    ).isDuplicate,
+    true,
+    'Sylenth1 3.075 vs Sylenth1 must remain duplicate even with disjoint accept/paths',
+  );
+  // Identical accept + identical repo paths without distinct PE artifacts must still fall back to compositeScore
+  const identicalNoPeBody =
+    '## 対象\n- `lift/runtime/ss_wall_wrp1.c`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build --test wrp1_imports\n```';
+  assert.equal(
+    issueSimilarity(
+      { title: sylenth1LoaderTitle, body: identicalNoPeBody },
+      { title: freshAir2163Title, body: identicalNoPeBody },
+    ).isDuplicate,
+    true,
+    'identical accept+paths without distinct PE artifacts must still evaluate via compositeScore',
+  );
+  // Genuine post-load defect follow-ups on the same plugin with distinct body/accept/paths must NOT be hard-blocked
+  const distinctDefectBody =
+    '## Goal\nFresh Air 読み込み後の異常終了を修正する。\n- `app/src/plugins/ott-host.ts`\n```accept\nnpm test --prefix app -- plugins-ott\n```';
+  for (const followUpTitle of [
+    'Fresh Air の VST3 を wrp1 の VST3 境界で読み込み後に crash する',
+    'Fresh Air の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory の crash を修正する',
+    'Fresh Air の VST3 を wrp1 の VST3 境界で読み込み、初期化時に音が途切れる不具合を修正する',
+  ]) {
+    assert.equal(
+      issueSimilarity(freshAir2163, { title: followUpTitle, body: distinctDefectBody }).isDuplicate,
+      false,
+      `post-load defect follow-up with distinct body/accept/paths must not hard-block: ${followUpTitle}`,
+    );
+  }
+});
