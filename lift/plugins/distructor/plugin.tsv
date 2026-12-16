@@ -1,0 +1,5 @@
+# Distructor（Effects・本体）。hook: inputs/plugin-hooks.tsv の Distructor 行の RVA 3 つ。補助の Module_x64.dll（module フォルダ）は hook なし。
+# 未登録（後続タスク、L-127）: inputs/installer-files.tsv の Data のうち impulses（module\impulses の .wv 55 件・計 508390 B）と Plugin presets（Data\Patches\Plugin presets\Effects\Distructor の .fst 47 件・計 46947 B）は、lift/plugins/distructor/data.tsv に未登録。
+key	guest	role	sha256	size	hook	args	omit
+effects.distructor.distructor_x64.dll	Plugins\Fruity\Effects\Distructor\Distructor_x64.dll	本体	ac37b64397f9d0a899d19109bbd78f42dc93cfb490088364189cd42e2f8e10c8	3656704	rva:0x17ba0,0x31d50,0x31d70	--pdata	-
+effects.distructor.module_x64.dll	Plugins\Fruity\Effects\Distructor\module\Module_x64.dll	補助	669d3f5a5ccbc7b30c9950bd355e87850768a3faefaddb99d68398de563817ae	4427776	none	--pdata	-
