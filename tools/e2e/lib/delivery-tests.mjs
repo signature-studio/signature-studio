@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { bundleObjects, liveDelivery } from './delivery.mjs';
-import { grantPersistentStorage } from './storage-permission.mjs';
+import { newPage } from './browser.mjs';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor, mimeFor } from '../../../app/shared/headers.ts';
 import worker from '../../../app/worker/index.ts';
 import { validateManifest } from '../../../app/src/bundle/manifest.ts';
@@ -185,24 +185,19 @@ export async function waitPage(page, fn, arg, ms) {
   }
 }
 
-/** a page of its own: a new context of the run's browser (no token of its own: the Access proxy adds one). Its failures are counted here, in `counts` */
+/** a page of its own: a throwaway disk-backed persistent context inheriting the run's Access proxy (no token of its own: the Access proxy adds one). Its failures are counted here, in `counts` */
 export async function ownPage(page, { viewport } = {}) {
-  const browser = page.context().browser();
-  if (!browser) throw new Error('no browser to open a page of its own');
-  const context = await browser.newContext({ viewport: viewport ?? { width: 3840, height: 2160 }, deviceScaleFactor: 1, screen: viewport ?? { width: 3840, height: 2160 } });
-  const p = await context.newPage();
+  const parentContext = page.context();
+  if (!parentContext) throw new Error('no browser context to open a page of its own');
+  const vp = viewport ?? { width: 3840, height: 2160 };
+  const origin = page.url().startsWith('http') ? new URL(page.url()).origin : null;
+  const pg = await newPage(parentContext, { viewport: vp, dpr: 1, origin });
   const counts = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, details: [] };
   const note = (s) => { if (counts.details.length < 20) counts.details.push(s.slice(0, 200)); };
-  p.on('pageerror', (e) => { counts.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
-  p.on('console', (m) => { if (m.type() === 'error') { counts.consoleErrors++; note(`console.error: ${m.text()}`); } });
-  p.on('requestfailed', (r) => { counts.failedRequests++; note(`requestfailed: ${r.url()}`); });
-  const cdp = await context.newCDPSession(p);
-  const { targetInfo } = await cdp.send('Target.getTargetInfo');
-  const origin = page.url().startsWith('http') ? new URL(page.url()).origin : null;
-  if (origin) {
-    await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
-  }
-  return { page: p, cdp, counts, close: () => context.close().catch(() => {}) };
+  pg.page.on('pageerror', (e) => { counts.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
+  pg.page.on('console', (m) => { if (m.type() === 'error') { counts.consoleErrors++; note(`console.error: ${m.text()}`); } });
+  pg.page.on('requestfailed', (r) => { counts.failedRequests++; note(`requestfailed: ${r.url()}`); });
+  return { page: pg.page, cdp: pg.cdp, counts, close: () => pg.context.close().catch(() => {}) };
 }
 
 /** the sum of the decoded sizes of the references (the bundle's manifest) */

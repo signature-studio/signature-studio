@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sleep } from './flow.mjs';
 import { closeNew, menuBarRect, menuLabelPlace, openLids, windowTable } from './common.mjs';
-import { grantPersistentStorage } from './storage-permission.mjs';
+import { newPage } from './browser.mjs';
 import { PRODUCT_TARGETS } from '../../perf-gate/eval.mjs';
 
 export { sleep } from './flow.mjs';
@@ -142,21 +142,18 @@ export class Judge {
 const STARTUP_POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, idle: typeof a.timeline.idle === 'number' ? a.timeline.idle : null, origin: performance.timeOrigin, error: a.error ? String(a.error.what ?? a.error.message ?? '').slice(0, 200) : null }; })()`;
 
 /**
- * One start-up in a page of its own (a new context: its own profile, as boot-check does): from the navigation to the engine's first idle mark (firstIdleMs, the
+ * One start-up in a page of its own (a throwaway disk-backed persistent context: its own profile, as boot-check does): from the navigation to the engine's first idle mark (firstIdleMs, the
  * same definition as tools/startup-breakdown: the page's timeline.idle) and to the state engine-idle (engineIdleMs, polled every 50 ms).
  */
 export async function startupOnce(browser, origin, viewport, dpr) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: dpr, screen: viewport });
   const out = { engineIdleMs: null, firstIdleMs: null, state: null, error: null };
+  let pg = null;
   try {
-    const page = await context.newPage();
-    const cdp = await context.newCDPSession(page);
-    const { targetInfo } = await cdp.send('Target.getTargetInfo');
-    await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
+    pg = await newPage(browser, { viewport, dpr, origin });
     const t0 = Date.now();
-    await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    await pg.page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
     for (;;) {
-      const s = await page.evaluate(STARTUP_POLL).catch(() => null);
+      const s = await pg.page.evaluate(STARTUP_POLL).catch(() => null);
       if (s) {
         out.state = s.state;
         if (s.idle !== null && out.firstIdleMs === null) out.firstIdleMs = s.origin + s.idle - t0;
@@ -171,7 +168,7 @@ export async function startupOnce(browser, origin, viewport, dpr) {
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 300);
   } finally {
-    await context.close().catch(() => {});
+    if (pg) await pg.context.close().catch(() => {});
   }
   return out;
 }
@@ -388,7 +385,7 @@ const dprOf = (page) => page.evaluate(() => window.devicePixelRatio);
 export async function measureStartup(ctx, baselineFile = BASELINE) {
   const viewport = ctx.page.viewportSize();
   const dpr = await dprOf(ctx.page);
-  const browser = ctx.page.context().browser();
+  const browser = ctx.page.context();
   const s = await startupRuns(browser, ctx.origin, viewport, dpr);
   const eng = median(s.engineIdle), first = median(s.firstIdle);
   const pinned = readTable(baselineFile);

@@ -78,15 +78,30 @@ function readBuildStats() {
 }
 
 /**
- * Issue #1819: the Chromium root process of the Playwright launch: a descendant of this process started with --remote-debugging-pipe
- * (Playwright adds it to the root only; --type= marks the renderer, GPU and utility processes). chromium.launch() returns a Browser without
- * process() (only launchServer's BrowserServer has it), so the root is found in /proc.
+ * Matches a Chromium root process cmdline (either NUL-delimited or space-joined after Chromium rewrites /proc/<pid>/cmdline)
+ * strictly to the active persistent context's --user-data-dir=<profileDir> so unrelated browsers on the host never skew rssMb.
  */
-function browserRootPid() {
+export function matchesProfileRoot(cmdline, profileDir) {
+  const raw = String(cmdline ?? '');
+  if (!profileDir || !raw.includes('--remote-debugging-pipe') || raw.includes('--type=')) return false;
+  const needle = `--user-data-dir=${profileDir}`;
+  const idx = raw.indexOf(needle);
+  if (idx < 0) return false;
+  const before = idx === 0 ? '' : raw[idx - 1];
+  const after = raw[idx + needle.length] ?? '';
+  return (before === '' || before === '\0' || before === ' ') && (after === '' || after === '\0' || after === ' ');
+}
+
+/**
+ * Issue #1819: finds the Chromium root process of a Playwright persistent context: a descendant of this process started with
+ * --remote-debugging-pipe (without --type=) and strictly matching --user-data-dir=<profileDir>.
+ */
+function browserRootPid(profileDir) {
+  if (!profileDir) return null;
   for (const pid of descendants(process.pid)) {
     try {
       const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-      if (cmd.includes('--remote-debugging-pipe') && !cmd.includes('--type=')) return pid;
+      if (matchesProfileRoot(cmd, profileDir)) return pid;
     } catch {
       /* the process has gone */
     }
@@ -94,38 +109,45 @@ function browserRootPid() {
   return null;
 }
 
+function readTreeRssMb(rootPid) {
+  return sumRssMb(descendants(rootPid).map((pid) => {
+    try {
+      return parseVmRssKiB(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+    } catch {
+      return null;
+    }
+  }));
+}
+
 /**
- * Issue #1819: samples the browser's resident memory (the root process and every process under it, VmRSS) and the live OS pthread workers of the
- * active page's browser context every 500 ms, from the browser's launch until stop(). The peaks are the p1 memory metrics (rssMb, osWorkerCount).
- * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker counts, not transients.
- * Each tick scans /proc on the gate's own event loop (descendants() reads every /proc/<pid>/stat). The scan cost grows with the process
- * count and has not been measured for a full Chrome process tree.
+ * Issue #1819: samples the active persistent Chromium context's resident memory (root process matching --user-data-dir=<profileDir>
+ * and its /proc descendants, VmRSS) and its live OS pthread workers via its browser CDP session every 500 ms until stop().
+ * The peaks across all runs (P1/P2/P3) are the p1 memory metrics (rssMb, osWorkerCount).
  */
-function startMemorySampler(browserCdp) {
-  const rootPid = browserRootPid();
-  if (rootPid === null) log('memory: the Chromium root process (--remote-debugging-pipe) was not found; rssMb is reported as missing');
+export function startMemorySampler({ findRootPid = browserRootPid, readRssMb = readTreeRssMb, intervalMs = 500 } = {}) {
   let peakRssMb = null;
   let peakWorkers = null;
   let contextId = null;
+  let browserCdp = null;
+  let profileDir = null;
+  let rootPid = null;
   let busy = false;
   let stopped = null;
   const sampleRss = () => {
+    if (!profileDir) return;
+    if (rootPid === null) rootPid = findRootPid(profileDir);
     if (rootPid === null) return;
-    const mb = sumRssMb(descendants(rootPid).map((pid) => {
-      try {
-        return parseVmRssKiB(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
-      } catch {
-        return null;
-      }
-    }));
+    const mb = readRssMb(rootPid);
     if (mb !== null && (peakRssMb === null || mb > peakRssMb)) peakRssMb = mb;
   };
   const sampleWorkers = async () => {
-    if (busy || contextId === null) return;
+    const cdp = browserCdp;
+    const id = contextId;
+    if (busy || !cdp || id === null) return;
     busy = true;
     try {
-      const { targetInfos } = await browserCdp.send('Target.getTargets', {});
-      const n = countOsPthreadWorkers(targetInfos, contextId);
+      const { targetInfos } = await cdp.send('Target.getTargets', {});
+      const n = countOsPthreadWorkers(targetInfos, id);
       if (peakWorkers === null || n > peakWorkers) peakWorkers = n;
     } catch {
       /* the next sample tries again */
@@ -135,11 +157,24 @@ function startMemorySampler(browserCdp) {
   };
   const timer = setInterval(() => {
     sampleRss();
-    sampleWorkers();
-  }, 500);
+    void sampleWorkers();
+  }, intervalMs);
   return {
-    setContext: (id) => {
+    setContext: (id, cdp = null, dir = null) => {
       contextId = id;
+      browserCdp = cdp;
+      profileDir = dir;
+      rootPid = dir ? findRootPid(dir) : null;
+      if (dir && rootPid === null) log(`memory: Chromium root process not yet found for ${path.basename(dir)}; will retry on next tick`);
+      sampleRss();
+      void sampleWorkers();
+    },
+    clearContext: () => {
+      sampleRss();
+      contextId = null;
+      browserCdp = null;
+      profileDir = null;
+      rootPid = null;
     },
     stop: async () => {
       if (stopped) return stopped;
@@ -152,7 +187,7 @@ function startMemorySampler(browserCdp) {
   };
 }
 
-async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
+async function runBootProbe(browser, delivery, runs, mem) {
   const bootSamples = [];
   let topInterp = [];
 
@@ -163,9 +198,8 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
       dpr: 1,
       origin: delivery.origin,
       token: delivery.newToken(),
-      browserCdp,
     });
-    mem.setContext(pg.browserContextId);
+    mem.setContext(pg.browserContextId, pg.browserCdp, pg.profileDir);
     try {
       const { tel, elapsedMs: elapsed, stalledAttempts } = await runBootAttempts({
         maxTries: BOOT_START_TRIES,
@@ -222,6 +256,7 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
       bootSamples.push(sample);
       log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(sample.firstPixelMs) ?? 'null'}ms engine_idle=${round2(sample.engineIdleMs) ?? 'null'}ms stalls=${sample.startStalls ?? 'null'} interpInsns=${sample.interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
     } finally {
+      mem.clearContext();
       await pg.context.close().catch(() => {});
     }
   }
@@ -495,7 +530,7 @@ async function main() {
   log(`Runner CPU calibration: calibMs=${calib.calibMs}ms cpuScale=${calib.cpuScale}x`);
 
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-perf-gate-'));
-  let delivery = null, proxy = null, browser = null, browserCdp = null, mem = null;
+  let delivery = null, proxy = null, browser = null, mem = null;
   let software = true;
   let p1 = null;
   let p2 = null;
@@ -553,12 +588,11 @@ async function main() {
     delivery = await startDelivery({ appDir, workDir, objects, log });
     proxy = await startProxy({ origin: delivery.origin, token: delivery.newToken() });
     browser = await launchBrowser('raf', proxy.port);
-    browserCdp = await browser.newBrowserCDPSession();
-    mem = startMemorySampler(browserCdp);
+    mem = startMemorySampler();
 
     // Suite 1: P1 Boot & Size
     const buildStats = readBuildStats();
-    const boot = await runBootProbe(browser, browserCdp, delivery, args.runs, mem);
+    const boot = await runBootProbe(browser, delivery, args.runs, mem);
     allHot.push(...(boot.topInterp ?? []));
     p1 = {
       wasmBrBytes: buildStats.wasmBrBytes,
@@ -581,9 +615,8 @@ async function main() {
       dpr: 1,
       origin: delivery.origin,
       token: delivery.newToken(),
-      browserCdp,
     });
-    mem.setContext(pg2.browserContextId);
+    mem.setContext(pg2.browserContextId, pg2.browserCdp, pg2.profileDir);
     try {
       await pg2.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
       const guest = new Guest(pg2.page, pg2.cdp, delivery.origin);
@@ -660,6 +693,7 @@ async function main() {
         menuInterpInsns: menuInterp.available ? menuInterp.insns : null,
       };
     } finally {
+      mem.clearContext();
       await pg2.context.close().catch(() => {});
     }
 
@@ -670,9 +704,8 @@ async function main() {
       dpr: 1,
       origin: delivery.origin,
       token: delivery.newToken(),
-      browserCdp,
     });
-    mem.setContext(pg3.browserContextId);
+    mem.setContext(pg3.browserContextId, pg3.browserCdp, pg3.profileDir);
     try {
       await pg3.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
       const guest3 = new Guest(pg3.page, pg3.cdp, delivery.origin);
@@ -682,6 +715,7 @@ async function main() {
       allHot.push(...p3Out.topInterp);
       log(`P3 Audio (${p3Out.projectName}): UR=${p3Out.p3.underrunQuanta} gap=${p3Out.p3.gapFrames} lateLost=${p3Out.p3.engineLateWriteLost} nonSilent=${p3Out.p3.nonSilentQuanta} asioAvg=${round2(p3Out.p3.asioCpuPctAvg)}% asioP95=${round2(p3Out.p3.asioCpuPctP95)}% over100=${p3Out.p3.asioOver100} uiBusy=${round2(p3Out.p3.uiBusyPct)}% interp=${p3Out.p3.audioInterpInsns}`);
     } finally {
+      mem.clearContext();
       await pg3.context.close().catch(() => {});
     }
 
@@ -720,7 +754,10 @@ async function main() {
   }
 }
 
-await main().catch((e) => {
-  process.stderr.write(`[perf-gate] FATAL: ${String(e?.stack ?? e)}\n`);
-  process.exit(1);
-});
+const self = process.argv[1] ? fs.realpathSync(process.argv[1]) : null;
+if (self === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  await main().catch((e) => {
+    process.stderr.write(`[perf-gate] FATAL: ${String(e?.stack ?? e)}\n`);
+    process.exit(1);
+  });
+}
