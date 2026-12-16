@@ -4094,7 +4094,17 @@ const canSkipDeadWorkerBeforeHydration = (
     ) {
       return true;
     }
-    return !isStaleDeadReadyComments(tail, nowMs);
+    if (tail.latestWorkerLifecycleKind !== null) return true;
+    if (
+      tail.latestLeaseStartMs !== null &&
+      nowMs - tail.latestLeaseStartMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+    ) {
+      return true;
+    }
+    if (!tail.leaseActive && (tail.verified || tail.latestRequeueAtMs !== null)) {
+      return true;
+    }
+    return false;
   }
   if (openAnyPrIssues.has(rawNode.number) && !openPrByIssue.has(rawNode.number)) {
     return true;

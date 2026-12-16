@@ -11086,7 +11086,7 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
       assert.equal(calls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')), false, 'guarded issues must never mutate Project status');
     }
 
-    // 3. Pre-hydration fast-skip: paginated healthy Ready tasks consume 0 comment-pagination subrequests while paginated eligible >180m Ready task verifies page 2 and recovers
+    // 3. Pre-hydration fast-skip & buried-run hydration: paginated healthy/requeued Ready tasks consume 0 comment-pagination subrequests, while paginated Ready tasks with a stale run on page 1 (#4307) OR with >100 human comments hiding a >180m run on page 2 (#4308) paginate and recover (and #4309 with no run on page 2 does not recover)
     {
       const mkPagedReady = (num, comments, extra = {}) =>
         mkNode({
@@ -11099,13 +11099,15 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
           ...extra,
         });
       const skipFresh = mkPagedReady(4301, [botCmt(minsAgo(15), B_BOT, BC.runMarker)]);
-      const skipNoLease = mkPagedReady(4302, [{ createdAt: minsAgo(250), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion' }]);
+      const skipRequeued = mkPagedReady(4302, [botCmt(minsAgo(250), B_BOT, BC.requeueMarker)]);
       const skipStarted = mkPagedReady(4303, [botCmt(minsAgo(260), B_BOT, BC.runMarker), botCmt(minsAgo(250), W_BOT, `${BC.startedMarker} s`)]);
       const skipDecomposed = mkPagedReady(4304, [botCmt(minsAgo(260), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split'), botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
       const skipCooldown = mkPagedReady(4305, [botCmt(minsAgo(260), B_BOT, BC.runMarker), botCmt(minsAgo(120), B_BOT, BC.deadWorkerRecoveryMarker)]);
       const skipOpenPr = mkPagedReady(4306, [botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
       const eligiblePaged = mkPagedReady(4307, [botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
-      const nodes = [skipFresh, skipNoLease, skipStarted, skipDecomposed, skipCooldown, skipOpenPr, eligiblePaged];
+      const buriedRunPaged = mkPagedReady(4308, [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion-only page 1' }]);
+      const discussionOnlyPaged = mkPagedReady(4309, [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion-only page 1' }]);
+      const nodes = [skipFresh, skipRequeued, skipStarted, skipDecomposed, skipCooldown, skipOpenPr, eligiblePaged, buriedRunPaged, discussionOnlyPaged];
       const byId = new Map(nodes.map((n) => [n.id, n]));
       const commentPaginations = [];
       const calls = [];
@@ -11114,6 +11116,9 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
           if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
           if (q.includes('comments(last: 100, before: $before)')) {
             commentPaginations.push(v.id);
+            if (v.id === 'I_4308') {
+              return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [botCmt(minsAgo(500), B_BOT, BC.runMarker)] } } });
+            }
             return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [{ createdAt: minsAgo(500), author: { __typename: 'User', login: 'pycabbage' }, body: 'older note' }] } } });
           }
           return undefined;
@@ -11126,9 +11131,11 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
           truncated: false,
         },
       });
-      assert.deepEqual(commentPaginations, ['I_4307'], 'ONLY eligible paginated Ready #4307 may paginate; all healthy/skipped Ready tasks must consume 0 pagination subrequests');
-      assert.deepEqual(res.recovered, [4307]);
+      assert.deepEqual(commentPaginations, ['I_4307', 'I_4308', 'I_4309'], 'healthy/requeued/started/decomposed/cooldown/open-PR Ready tasks must consume 0 pagination subrequests, while unverified discussion-only pages (#4308/#4309) and stale-run #4307 paginate cleanly');
+      assert.deepEqual(res.recovered, [4307, 4308], 'both #4307 and buried-run #4308 must recover, while discussion-only #4309 must not');
       assert.equal(postedCmt(calls, 4307)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 4308)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 4309), undefined);
     }
 
     // 4. Tight 2-subrequest budget (1 batch + 1 Ready recovery POST) recovers #4401 and stops cleanly with budgetExhausted=true before #4402
