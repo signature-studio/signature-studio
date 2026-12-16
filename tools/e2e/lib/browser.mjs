@@ -48,10 +48,6 @@ function resolveLauncher(browserOrContext) {
   if (browserOrContext.kind === LAUNCHER_KIND) return browserOrContext;
   const direct = contextLaunchers.get(browserOrContext);
   if (direct) return direct;
-  if (typeof browserOrContext.context === 'function') {
-    const viaPage = contextLaunchers.get(browserOrContext.context());
-    if (viaPage) return viaPage;
-  }
   throw new Error('no persistent browser launcher associated with context/browser');
 }
 
@@ -122,7 +118,11 @@ export async function newPage(browser, {
   let context = null;
   let closeWrapped = false;
   const removeProfile = () => {
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort cleanup if Chromium is still releasing files on crash */
+    }
   };
   try {
     context = await chromium.launchPersistentContext(profileDir, launchOpts);
@@ -150,7 +150,10 @@ export async function newPage(browser, {
     }
     contextLaunchers.set(pwBrowser, launcher);
     if (typeof context.once === 'function') {
-      context.once('close', () => { launcher.openContexts.delete(context); });
+      context.once('close', () => {
+        launcher.openContexts.delete(context);
+        removeProfile();
+      });
     }
 
     const existingPages = typeof context.pages === 'function' ? context.pages() : [];

@@ -233,6 +233,15 @@ test('newPage: unconditionally removes throwaway profileDir on launch error, set
   const pg3 = await newPage(b3, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' });
   await assert.rejects(() => pg3.context.close(), /target already closed/);
   assert.equal(fs.existsSync(pg3.profileDir), false);
+
+  // 5. Unexpected crash/disconnect emits 'close' without calling context.close() -> profileDir STILL removed
+  const m4 = makeMockChromium({ initialPages: 1 });
+  const b4 = await launchBrowser('raf', 41005, { chromium: m4.chromium, repoDir: sandbox });
+  const pg4 = await newPage(b4, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' });
+  assert.equal(fs.existsSync(pg4.profileDir), true);
+  pg4.context.emit('close');
+  assert.equal(fs.existsSync(pg4.profileDir), false);
+  assert.equal(b4.openContexts.size, 0);
 });
 
 test('delivery-tests.mjs ownPage & perf.mjs startupOnce: inherit persistent launcher, avoid OTR newContext, and clean up profileDirs', async (t) => {
