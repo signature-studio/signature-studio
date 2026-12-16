@@ -1,30 +1,52 @@
-// file/z-persist-saved-project: a demo song is saved (Ctrl+S: the page lists the written .flp), the page is reloaded: the saved project's name is in the guest's memory after the
-// start (the written file came back; the engine's close of the file hands it to the page's storage, see tools/persist).
+// file/z-persist-saved-project: a demo song is saved through the Save window to a chosen OPFS target (File > #5, so copyToOpfs writes the engine's output to OPFS with opfsPath),
+// the engine-written .flp header/structure is verified against the source demo, and the page is reloaded: the engine returns to idle with its main form and the saved project's name in guest memory (features/file.tsv).
+import fs from 'node:fs';
 import { defineScenario } from '../../lib/scenario.mjs';
-import { guestText, persist } from '../../lib/common.mjs';
-import { dataPath, openDataFile, writtenCase } from '../../lib/file.mjs';
+import { menuPath } from '../../lib/common.mjs';
+import { sleep } from '../../lib/flow.mjs';
+import { clickElement, dataPath, dialogState, inspectFlpBuffer, openDataFile, readProjectSnapshot, verifyReloadedProject, writtenCase } from '../../lib/file.mjs';
 
 export default defineScenario({
   id: 'file/z-persist-saved-project',
   covers: ['file/persist/saved-project'],
   expectFail: 'new',
   async run(ctx) {
-    const { guest, page, repo } = ctx;
-    const op = await openDataFile(ctx, dataPath(repo, 'Data\\Demo projects\\NewStuff.flp'));
+    const { guest, repo } = ctx;
+    const demo = dataPath(repo, 'Data\\Demo projects\\NewStuff.flp');
+    const op = await openDataFile(ctx, demo);
     if (!op.opened) return { ok: false, engineState: op.state, notes: [`the demo did not open (state ${op.state})`] };
+    const sourceFlp = fs.existsSync(demo)
+      ? inspectFlpBuffer(fs.readFileSync(demo))
+      : { valid: false, reason: `missing source demo ${demo}` };
+    const before = await readProjectSnapshot(guest, { flp: sourceFlp });
+    const name = `persist-save-${Date.now() % 1000000}.flp`;
     const w = await writtenCase(ctx, async () => {
-      await guest.focusDesktop();
-      await guest.ctrl('KeyS', 's', 83);
-      return 'ctrl-s';
+      const id = await menuPath(guest, ['File', '#5']);
+      let shown = false;
+      const t0 = Date.now();
+      while (Date.now() - t0 < 15000) {
+        if ((await dialogState(guest)).open) { shown = true; break; }
+        await sleep(300);
+      }
+      if (!shown) throw new Error(`${id}: no Save window`);
+      await ctx.page.evaluate((targetName) => {
+        const i = document.getElementById('fx-filename');
+        if (!i) return false;
+        i.value = targetName;
+        i.dispatchEvent(new Event('input'));
+        return true;
+      }, name);
+      await clickElement(guest, '#fx-ok');
+      return id;
     }, '.flp');
     if (!w.ok) return { ok: false, engineState: w.state, notes: [`the save did not write: ${w.notes[0]}`] };
-    const stem = w.file.name.replace(/\.flp$/i, '');
-    const p = await persist(page, guest);
-    const t = await guestText(guest, [stem], 0);
+    const saved = w.saved.find((f) => f.name === name) ?? w.file;
+    const v = await verifyReloadedProject(ctx, saved, before, { requireStructureComparison: true });
     return {
-      ok: p.opened === true && t.lines.length > 0,
-      engineState: p.state,
-      notes: [`saved ${w.file.name} (${w.file.size} B); after the reload: state ${p.state}, opened ${p.opened}; "${stem}" in the guest's memory: ${t.lines.length} line(s)`],
+      ok: v.ok,
+      engineState: v.state,
+      notes: v.notes,
+      results: { bytes: v.flp.size, flpValid: v.flp.valid, channels: v.flp.channels, plugins: v.flp.plugins.length, noteBytes: v.flp.noteBytes },
     };
   },
 });
