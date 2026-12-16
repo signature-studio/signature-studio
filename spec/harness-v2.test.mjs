@@ -24335,7 +24335,8 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
     const cargoAccept = '\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
     const covAccept = '\n```accept\nnode --test tools/e2e/test/coverage.test.mjs\n```';
 
-    // Legitimate core-product integration tasks referencing features/*.tsv must NOT be falsely rejected
+    // Legitimate core-product integration tasks referencing 0-uncovered-row features/*.tsv purely for reference/registration
+    // (or referencing scenario files without uncovered TSVs, matching #2172/#2174) must NOT be falsely rejected
     for (const [label, title, body] of [
       [
         'run-49815806264-kilohearts-disperser',
@@ -24348,21 +24349,23 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
         `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/features/generated/plugins.tsv を参照する。${cargoAccept}`,
       ],
       [
-        'easyflac-dll-lift-covered-export-id',
-        'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
-        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv（file/export/flac の既存行）を参照する。${cargoAccept}`,
+        'run-49815806264-bullet-registration-ref',
+        'kHs Chorus 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `## Concrete File Pointers\n- lift/crates/ss-build/src/plugins.rs\n- tools/e2e/features/plugins.tsv: 既存プラグイン登録の参照${cargoAccept}`,
       ],
       [
-        'm4a-shared-dll-wiring-covered-export-id',
-        'File > Export > M4A の書き出しを E2E で通す（AAC・MP4 の ffmpeg 系共有 DLL を配線）',
-        `ci/extract-dlls.tsv と lift/crates/ss-build/src/plugins.rs と tools/e2e/features/file.tsv（file/export/m4a の既存行）を参照する。${cargoAccept}`,
+        'easyflac-dll-lift-scenario-without-uncovered-tsv',
+        'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
+        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/scenarios/file/export-flac.mjs を対象にする。${cargoAccept}`,
       ],
     ]) {
       const res = validateL037Granularity({ title, body }, { repoRoot: tmpRepo });
       assert.equal(res.ok, true, `must allow ${label}: ${res.reason ?? ''}`);
     }
 
-    // Real E2E micro-slicing & smuggling attempts (including phrase-only row citations) MUST remain strictly rejected (L-037/L-118)
+    // Real E2E micro-slicing & smuggling attempts (including phrase-only row citations, exercise verbs
+    // with a cited covered ID, and ANY reference to a production TSV that still has uncovered rows)
+    // MUST remain strictly rejected (L-037/L-118)
     for (const [label, title, body] of [
       [
         'phrase-only-row-bypass-via-external-vst3-path',
@@ -24375,6 +24378,26 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
         `tools/e2e/features/windows.tsv の最小化行を通す。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
       ],
       [
+        'phrase-only-kakunin-with-covered-id-escape-attempt',
+        'Window 最小化を外部 VST3 として統合する',
+        `tools/e2e/features/windows.tsv の最小化行を確認する。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
+      [
+        'phrase-only-miru-with-covered-id-on-plugins-tsv',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/plugins.tsv のウィンドウ行を見る。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
+      [
+        'phrase-only-ugokasu-with-covered-id-on-plugins-tsv',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/plugins.tsv のウィンドウ行を動かす。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
+      [
+        'phrase-only-test-suru-with-covered-id-on-plugins-tsv',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/plugins.tsv のウィンドウ行をテストする。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
+      [
         'phrase-only-row-check-on-plugins-tsv',
         'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
         `tools/e2e/features/plugins.tsv のウィンドウ行を確かめる。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
@@ -24383,6 +24406,11 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
         'unenumerated-ref-to-tsv-with-uncovered-rows',
         'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
         `tools/e2e/features/windows.tsv を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
+      [
+        'production-shaped-uncovered-file-tsv-even-with-covered-id',
+        'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
+        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv（file/export/flac の既存行）を参照する。${cargoAccept}`,
       ],
       [
         'smuggled-1-uncovered-row-in-vst3-title',

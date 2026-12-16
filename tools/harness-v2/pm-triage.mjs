@@ -169,8 +169,22 @@ const E2E_SCENARIO_ADD_TITLE_RE =
   /(?:(?:追加|拡充|網羅|作成)(?:する|した|して|し|(?=[、,。]|$))|足す|足し|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:add|expand|cover)\b)/i;
 const BODY_ADDS_E2E_COVERAGE_RE =
   /(?:tools\/e2e\/(?:features|scenarios)\/[^\n。]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成)|(?:E2E\s*)?(?:の)?シナリオ(?:を|へ)(?:追加|足す|拡充|作成|網羅))/i;
-const BODY_TARGETS_FEATURE_TSV_RE =
-  /tools\/e2e\/features\/[^\n。、,;]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成|を通す|を確かめる|を検証|をカバー)/i;
+// Positive allowlist for pure read-only / registration references to tools/e2e/features/*.tsv
+// on core-product integration Tasks (zero exercise-verb denylist; any non-allowlisted wording fails closed).
+const FEATURE_TSV_MENTION_RE = /tools\/e2e\/features\/(?:generated\/)?[^/\s`"'()（）「」『』,:：;、。]+\.tsv/gi;
+const PURE_FEATURE_TSV_REF_TAIL_RE =
+  /^[`"']*(?:$|[。、,;）)]|\s*(?:を|は)?(?:参照(?:する|し|のみ)?|読(?:む|み取る)|変更しない|変えない|触れない)(?:$|[。、,;）)])|[（(][^）)\n]{0,40}(?:参照(?:のみ)?|既存(?:行)?|登録(?:一覧|形式)?)[）)](?:$|[。、,;]|(?:\s*を参照(?:する|し)?(?:$|[。、,;])))|[:：]\s*[^\n。]{0,40}(?:参照(?:のみ)?|既存(?:行|一覧|登録)?|登録(?:一覧|形式)|先例)(?:$|[。]))/;
+
+function allFeatureTsvMentionsArePureReference(text = '') {
+  const src = String(text ?? '');
+  let matched = false;
+  for (const m of src.matchAll(FEATURE_TSV_MENTION_RE)) {
+    matched = true;
+    const afterLine = src.slice((m.index ?? 0) + m[0].length).split(/\r?\n/, 1)[0];
+    if (!PURE_FEATURE_TSV_REF_TAIL_RE.test(afterLine)) return false;
+  }
+  return matched;
+}
 const E2E_UNCOVERED_HINT_RE = /(?:未網羅|\bnot\s+covered\b)/i;
 const E2E_KNOWN_AREA_TOKEN_RE = /(?:^|[^\w./-])(?:windows|settings|file|page|topbar|audio|resources)\/[a-z0-9-]+/i;
 const E2E_FEATURE_SEG = '(?:[a-z0-9_*.-]+(?:\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)?|\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)';
@@ -1331,10 +1345,10 @@ export function validateL037Granularity(
     touchesCoreProduct &&
     !titleDeclaresCoverage &&
     !isCoverageTableOnlyAccept &&
-    !BODY_TARGETS_FEATURE_TSV_RE.test(scopedBody) &&
     !E2E_UNCOVERED_HINT_RE.test(primaryText) &&
     CORE_PRODUCT_INTEGRATION_TITLE_RE.test(title) &&
-    !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle);
+    !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle) &&
+    (!referencesFeatureTsv || allFeatureTsvMentionsArePureReference(scopedBody));
   const isE2eScenarioBugfix =
     !referencesFeatureTsv &&
     !titleDeclaresCoverage &&
@@ -1407,10 +1421,7 @@ export function validateL037Granularity(
       const referencedTsvHasUncovered = referencedPaths.some(
         (p) => E2E_FEATURE_TSV_PATH_RE.test(p) && (uncovered.byFile.get(p.toLowerCase())?.size ?? 0) > 0,
       );
-      if (
-        !isE2eCoverageTask &&
-        (matchedUncovered.size > 0 || (isCoreProductIntegration && referencedTsvHasUncovered && explicitFeatureTokens === 0))
-      ) {
+      if (!isE2eCoverageTask && (matchedUncovered.size > 0 || (isCoreProductIntegration && referencedTsvHasUncovered))) {
         isE2eCoverageTask = true;
       }
       if (isE2eCoverageTask) {
