@@ -7119,7 +7119,7 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
 
   // 3. CodeQL not-yet-registered race: when code_scanning enforces CodeQL and NO CodeQL check run exists yet on headSha,
   // MUST return arm-auto (NEVER merge-now -> HTTP 405)
-  const emptyBaseMq = { totalCount: 0, hasDependabot: false, truncated: false };
+  const emptyBaseMq = { totalCount: 0, hasDependabot: false, armedCount: 0, hasArmedDependabot: false, truncated: false };
   const codeQlUnregistered = evaluateAutoMerge({
     pr: basePr,
     files: ['docs/guide.md'],
@@ -7571,7 +7571,7 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
     }
     if (args[0] === 'api' && args[1] === 'graphql') {
       return JSON.stringify({
-        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
       });
     }
     const url = args[args.length - 1];
@@ -7653,7 +7653,7 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
       }
       if (args[0] === 'api' && args[1] === 'graphql') {
         return JSON.stringify({
-          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
         });
       }
       const url = args[args.length - 1];
@@ -9360,7 +9360,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
         return JSON.stringify({
-          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
         });
       }
       throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
@@ -9411,7 +9411,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
         return JSON.stringify({
-          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
         });
       }
       throw new Error(`unexpected gh call: ${args.join(' ')}`);
@@ -11625,7 +11625,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
   });
   assert.equal(depPrFailedLlm.action, 'block');
 
-  const emptyBaseMq = { totalCount: 0, hasDependabot: false, truncated: false };
+  const emptyBaseMq = { totalCount: 0, hasDependabot: false, armedCount: 0, hasArmedDependabot: false, truncated: false };
   const staleReviewApproved = evaluateAutoMerge({
     pr: baseWorkerPr,
     files: appFiles,
@@ -11823,7 +11823,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
         return JSON.stringify({
-          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
         });
       }
       throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
@@ -11888,7 +11888,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: appCiGreen }]);
       if (args[0] === 'api' && args[1] === 'graphql') {
         return JSON.stringify({
-          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
         });
       }
       throw new Error(`unexpected capped restack gh call: ${args.join(' ')}`);
@@ -18499,7 +18499,7 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
     }
     if (args[0] === 'api' && args[1] === 'graphql') {
       return JSON.stringify({
-        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
       });
     }
     const url = args[args.length - 1];

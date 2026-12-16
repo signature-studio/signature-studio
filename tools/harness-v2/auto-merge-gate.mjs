@@ -619,9 +619,11 @@ export function evaluateAutoMerge({
       reason: `PR has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge`,
     };
   }
-  // Bidirectional Dependabot / non-Dependabot MQ isolation (fail-closed if main MQ state is unavailable).
-  // Eliminates deterministic mid-queue mixed-batch injection; any residual sub-second concurrent check-then-act race
-  // remains guarded fail-closed by verify-merge-group.mjs and recovered by oc-bridge dequeued recheck / push: main sweep.
+  // Bidirectional Dependabot / non-Dependabot MQ isolation (fail-closed if main MQ or armed-PR state is unavailable).
+  // Accounts for both queued (mergeQueue.entries) and armed (autoMergeRequest != null) same-repo main PRs so neither
+  // class enters MQ while the opposite class is queued or armed awaiting CodeQL; any narrow concurrent check-then-act
+  // window between GraphQL read and `gh pr merge --auto` remains guarded fail-closed by verify-merge-group.mjs and
+  // recovered by oc-bridge dequeued recheck / next push: main sweep.
   if (hasMergeQueue) {
     const validBaseMq =
       baseMergeQueue !== null &&
@@ -630,6 +632,10 @@ export function evaluateAutoMerge({
       Number.isInteger(baseMergeQueue.totalCount) &&
       baseMergeQueue.totalCount >= 0 &&
       typeof baseMergeQueue.hasDependabot === 'boolean' &&
+      typeof baseMergeQueue.armedCount === 'number' &&
+      Number.isInteger(baseMergeQueue.armedCount) &&
+      baseMergeQueue.armedCount >= 0 &&
+      typeof baseMergeQueue.hasArmedDependabot === 'boolean' &&
       typeof baseMergeQueue.truncated === 'boolean';
     if (!validBaseMq) {
       return {
@@ -639,20 +645,23 @@ export function evaluateAutoMerge({
         settleable: true,
       };
     }
-    if (dependabotPr && baseMergeQueue.totalCount > 0) {
+    if (dependabotPr && (baseMergeQueue.totalCount > 0 || baseMergeQueue.armedCount > 0 || baseMergeQueue.truncated)) {
       return {
         action: 'wait',
         reason:
-          'waiting: deferring Dependabot PR while main merge queue is non-empty (prevents mixed-batch verify-merge-group rejections)',
+          'waiting: deferring Dependabot PR while main merge queue or armed auto-merge PRs are active (prevents mixed-batch verify-merge-group rejections)',
         waitKind: 'mq-busy',
         settleable: false,
       };
     }
-    if (!dependabotPr && (baseMergeQueue.hasDependabot || (baseMergeQueue.truncated && baseMergeQueue.totalCount > 0))) {
+    if (
+      !dependabotPr &&
+      (baseMergeQueue.hasDependabot || baseMergeQueue.hasArmedDependabot || baseMergeQueue.truncated)
+    ) {
       return {
         action: 'wait',
         reason:
-          'waiting: deferring non-Dependabot PR while a Dependabot PR is in main merge queue (prevents mixed-batch verify-merge-group rejections)',
+          'waiting: deferring non-Dependabot PR while a Dependabot PR is queued or armed for main merge queue (prevents mixed-batch verify-merge-group rejections)',
         waitKind: 'mq-busy',
         settleable: false,
       };
@@ -793,7 +802,7 @@ export function fetchDependabotExternalCheckRuns(
 
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
 const PR_MERGE_QUEUE_STATE_QUERY =
-  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}}}}';
+  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} mergeQueueEntry{id} autoMergeRequest{enabledAt}}}}}';
 
 export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) {
   if (!pr || typeof pr !== 'object') return false;
@@ -806,13 +815,19 @@ export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) 
   return String(pr.author?.login ?? '').replace(/\[bot\]$/i, '') === DEPENDABOT_SHORT;
 }
 
-export function summarizeBaseMergeQueue(mergeQueue, { baseRef = 'main', repo = '' } = {}) {
+export function summarizeBaseMergeQueue(
+  mergeQueue,
+  { baseRef = 'main', repo = '', openPrs = null, openPrsTruncated = false, excludePrNumber = null } = {},
+) {
   const entries = mergeQueue?.entries;
   const rawTotal = entries?.totalCount;
   const totalCount = typeof rawTotal === 'number' ? rawTotal : Number.NaN;
   const nodes = entries?.nodes;
   if (!Number.isInteger(totalCount) || totalCount < 0 || !Array.isArray(nodes)) {
     throw new Error(`mergeQueue entries unavailable for ${repo || 'repository'}@${baseRef}`);
+  }
+  if (!Array.isArray(openPrs)) {
+    throw new Error(`open pullRequests unavailable for ${repo || 'repository'}@${baseRef}`);
   }
   let hasDependabot = false;
   let hasUnknownEntry = false;
@@ -826,10 +841,31 @@ export function summarizeBaseMergeQueue(mergeQueue, { baseRef = 'main', repo = '
       hasDependabot = true;
     }
   }
+  const excludeNum = Number(excludePrNumber);
+  let armedCount = 0;
+  let hasArmedDependabot = false;
+  for (const pr of openPrs) {
+    if (!pr || typeof pr !== 'object') {
+      hasUnknownEntry = true;
+      continue;
+    }
+    if (Number.isInteger(excludeNum) && excludeNum > 0 && Number(pr.number) === excludeNum) continue;
+    if (pr.autoMergeRequest == null) continue;
+    if (String(pr.baseRefName ?? '') !== baseRef) continue;
+    const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+    const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+    if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) continue;
+    armedCount += 1;
+    if (isGraphqlDependabotPr(pr, { baseRef, repo })) {
+      hasArmedDependabot = true;
+    }
+  }
   return {
     totalCount,
     hasDependabot,
-    truncated: totalCount > nodes.length || hasUnknownEntry,
+    armedCount,
+    hasArmedDependabot,
+    truncated: totalCount > nodes.length || hasUnknownEntry || Boolean(openPrsTruncated),
   };
 }
 
@@ -839,33 +875,59 @@ export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = g
     throw new Error(`invalid repository for mergeQueue lookup: ${repo}`);
   }
   const resolvedBaseRef = String(baseRef || 'main');
-  const raw = execGh([
-    'api',
-    'graphql',
-    '-F',
-    `owner=${owner}`,
-    '-F',
-    `name=${name}`,
-    '-F',
-    `number=${Number(prNum)}`,
-    '-F',
-    `baseRef=${resolvedBaseRef}`,
-    '-f',
-    `query=${PR_MERGE_QUEUE_STATE_QUERY}`,
-  ]);
-  const parsed = JSON.parse(raw);
-  if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
-    throw new Error(`mergeQueue GraphQL error: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
-  }
-  const repoNode = parsed?.data?.repository;
-  if (!repoNode || typeof repoNode !== 'object') {
-    throw new Error(`mergeQueue repository data unavailable for ${repo}`);
+  let mergeQueueEntry = null;
+  let rawMergeQueue;
+  const openPrs = [];
+  let openPrsTruncated = false;
+  let cursor = null;
+  for (let page = 0; page < 10; page++) {
+    const args = [
+      'api',
+      'graphql',
+      '-F',
+      `owner=${owner}`,
+      '-F',
+      `name=${name}`,
+      '-F',
+      `number=${Number(prNum)}`,
+      '-F',
+      `baseRef=${resolvedBaseRef}`,
+      '-f',
+      `query=${PR_MERGE_QUEUE_STATE_QUERY}`,
+    ];
+    if (cursor) args.push('-F', `cursor=${cursor}`);
+    const parsed = JSON.parse(execGh(args));
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      throw new Error(`mergeQueue GraphQL error: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+    }
+    const repoNode = parsed?.data?.repository;
+    if (!repoNode || typeof repoNode !== 'object') {
+      throw new Error(`mergeQueue repository data unavailable for ${repo}`);
+    }
+    if (page === 0) {
+      mergeQueueEntry = repoNode.pullRequest?.mergeQueueEntry ?? null;
+      rawMergeQueue = repoNode.mergeQueue;
+    }
+    const conn = repoNode.pullRequests;
+    if (!conn || !Array.isArray(conn.nodes)) {
+      throw new Error(`open pullRequests unavailable for ${repo}@${resolvedBaseRef}`);
+    }
+    openPrs.push(...conn.nodes);
+    if (!conn.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo?.endCursor || page === 9) {
+      openPrsTruncated = true;
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
   }
   return {
-    mergeQueueEntry: repoNode.pullRequest?.mergeQueueEntry ?? null,
-    baseMergeQueue: summarizeBaseMergeQueue(repoNode.mergeQueue, {
+    mergeQueueEntry,
+    baseMergeQueue: summarizeBaseMergeQueue(rawMergeQueue, {
       baseRef: resolvedBaseRef,
       repo: String(repo),
+      openPrs,
+      openPrsTruncated,
+      excludePrNumber: Number(prNum),
     }),
   };
 }

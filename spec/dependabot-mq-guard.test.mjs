@@ -47,6 +47,10 @@ const ENFORCED_MQ = extractEnforcedBranchChecks([
 ]);
 
 const okRun = (name, id) => ({ id, name, status: 'completed', conclusion: 'success' });
+const emptyOpenPrsConn = (nodes = [], { hasNextPage = false, endCursor = null } = {}) => ({
+  pageInfo: { hasNextPage, endCursor },
+  nodes,
+});
 
 function mkMqPrNode({
   number = 2094,
@@ -74,6 +78,39 @@ function mkWorkerMqNode(number = 2137) {
     headRefName: `agent/issue-${number}`,
     author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
   });
+}
+
+function mkOpenGqlPr({
+  number = 2137,
+  baseRefName = 'main',
+  headRefName = 'agent/issue-2124',
+  author = { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+  headRepo = REPO,
+  baseRepo = REPO,
+  mergeQueueEntry = null,
+  autoMergeRequest = null,
+} = {}) {
+  return {
+    number,
+    baseRefName,
+    headRefName,
+    author,
+    headRepository: { nameWithOwner: headRepo },
+    baseRepository: { nameWithOwner: baseRepo },
+    mergeQueueEntry,
+    autoMergeRequest,
+  };
+}
+
+function mkBaseMq(overrides = {}) {
+  return {
+    totalCount: 0,
+    hasDependabot: false,
+    armedCount: 0,
+    hasArmedDependabot: false,
+    truncated: false,
+    ...overrides,
+  };
 }
 
 function mkRestPr({
@@ -172,7 +209,7 @@ function mkLiveMockGh({ prFixtures, mqResponse, mergeCalls = [], graphqlCalls = 
   };
 }
 
-test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetchPrMergeQueueState', () => {
+test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetchPrMergeQueueState (including armed PRs & pagination)', () => {
   const validDep = mkMqPrNode().pullRequest;
   assert.equal(isGraphqlDependabotPr(validDep, { baseRef: 'main', repo: REPO }), true);
   assert.equal(
@@ -188,54 +225,108 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   );
   assert.equal(isGraphqlDependabotPr(mkWorkerMqNode().pullRequest, { repo: REPO }), false);
 
-  assert.throws(() => summarizeBaseMergeQueue(undefined, { repo: REPO }), /mergeQueue entries unavailable/);
-  assert.deepEqual(summarizeBaseMergeQueue({ entries: { totalCount: 0, nodes: [] } }, { repo: REPO }), {
-    totalCount: 0,
-    hasDependabot: false,
-    truncated: false,
+  assert.throws(() => summarizeBaseMergeQueue(undefined, { repo: REPO, openPrs: [] }), /mergeQueue entries unavailable/);
+  assert.throws(() => summarizeBaseMergeQueue({ entries: { totalCount: 0, nodes: [] } }, { repo: REPO }), /open pullRequests unavailable/);
+  assert.deepEqual(
+    summarizeBaseMergeQueue({ entries: { totalCount: 0, nodes: [] } }, { repo: REPO, openPrs: [] }),
+    mkBaseMq(),
+  );
+  assert.deepEqual(
+    summarizeBaseMergeQueue(
+      { entries: { totalCount: 2, nodes: [mkWorkerMqNode(1), mkMqPrNode({ number: 2 })] } },
+      { repo: REPO, openPrs: [] },
+    ),
+    mkBaseMq({ totalCount: 2, hasDependabot: true }),
+  );
+  assert.deepEqual(
+    summarizeBaseMergeQueue(
+      { entries: { totalCount: 55, nodes: [mkWorkerMqNode(1)] } },
+      { repo: REPO, openPrs: [] },
+    ),
+    mkBaseMq({ totalCount: 55, truncated: true }),
+  );
+  assert.deepEqual(
+    summarizeBaseMergeQueue(
+      { entries: { totalCount: 1, nodes: [{ pullRequest: null }] } },
+      { repo: REPO, openPrs: [] },
+    ),
+    mkBaseMq({ totalCount: 1, truncated: true }),
+  );
+  assert.throws(() => summarizeBaseMergeQueue(null, { repo: REPO, openPrs: [] }), /mergeQueue entries unavailable/);
+  assert.throws(
+    () => summarizeBaseMergeQueue({ entries: { totalCount: null, nodes: [] } }, { repo: REPO, openPrs: [] }),
+    /mergeQueue entries unavailable/,
+  );
+
+  // Armed PR counting: counts other same-repo main armed PRs (worker + Dependabot), ignores self & forks
+  const armedWorker = mkOpenGqlPr({ number: 2137, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } });
+  const armedDep = mkOpenGqlPr({
+    number: 2094,
+    headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+    author: { __typename: 'Bot', login: 'dependabot' },
+    autoMergeRequest: { enabledAt: '2026-12-16T02:01:00Z' },
+  });
+  const armedFork = mkOpenGqlPr({
+    number: 2999,
+    headRepo: 'fork/signature-studio',
+    autoMergeRequest: { enabledAt: '2026-12-16T02:02:00Z' },
   });
   assert.deepEqual(
-    summarizeBaseMergeQueue({ entries: { totalCount: 2, nodes: [mkWorkerMqNode(1), mkMqPrNode({ number: 2 })] } }, { repo: REPO }),
-    { totalCount: 2, hasDependabot: true, truncated: false },
+    summarizeBaseMergeQueue(
+      { entries: { totalCount: 0, nodes: [] } },
+      { repo: REPO, openPrs: [armedWorker, armedDep, armedFork], excludePrNumber: 2094 },
+    ),
+    mkBaseMq({ armedCount: 1, hasArmedDependabot: false }),
   );
   assert.deepEqual(
-    summarizeBaseMergeQueue({ entries: { totalCount: 55, nodes: [mkWorkerMqNode(1)] } }, { repo: REPO }),
-    { totalCount: 55, hasDependabot: false, truncated: true },
+    summarizeBaseMergeQueue(
+      { entries: { totalCount: 0, nodes: [] } },
+      { repo: REPO, openPrs: [armedWorker, armedDep, armedFork], excludePrNumber: 2137 },
+    ),
+    mkBaseMq({ armedCount: 1, hasArmedDependabot: true }),
   );
-  assert.deepEqual(
-    summarizeBaseMergeQueue({ entries: { totalCount: 1, nodes: [{ pullRequest: null }] } }, { repo: REPO }),
-    { totalCount: 1, hasDependabot: false, truncated: true },
-  );
-  assert.throws(() => summarizeBaseMergeQueue(null, { repo: REPO }), /mergeQueue entries unavailable/);
-  assert.throws(() => summarizeBaseMergeQueue({ entries: { totalCount: null, nodes: [] } }), /mergeQueue entries unavailable/);
 
-  // Single GraphQL call returns both mergeQueueEntry and baseMergeQueue; missing owner/name or omitted mergeQueue fails closed
+  // Paginated fetchPrMergeQueueState aggregates armed PRs across pages and fails closed on missing data
   const calls = [];
-  const state = fetchPrMergeQueueState(REPO, 2094, 'main', (args) => {
+  const state = fetchPrMergeQueueState(REPO, 2138, 'main', (args) => {
     calls.push(args);
+    const hasCursor = args.includes('cursor=CUR1');
     return JSON.stringify({
       data: {
         repository: {
-          mergeQueue: { entries: { totalCount: 2, nodes: [mkWorkerMqNode(2137), mkMqPrNode({ number: 2094 })] } },
-          pullRequest: { mergeQueueEntry: { id: 'MQE_2094', state: 'AWAITING_CHECKS', position: 2 } },
+          mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+          pullRequest: { mergeQueueEntry: null },
+          pullRequests: hasCursor
+            ? emptyOpenPrsConn([armedDep])
+            : emptyOpenPrsConn([armedWorker], { hasNextPage: true, endCursor: 'CUR1' }),
         },
       },
     });
   });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.ok(calls[0].includes('baseRef=main'));
   assert.deepEqual(state, {
-    mergeQueueEntry: { id: 'MQE_2094', state: 'AWAITING_CHECKS', position: 2 },
-    baseMergeQueue: { totalCount: 2, hasDependabot: true, truncated: false },
+    mergeQueueEntry: null,
+    baseMergeQueue: mkBaseMq({ armedCount: 2, hasArmedDependabot: true }),
   });
 
+  // Fail closed on invalid repo, omitted mergeQueue, omitted pullRequests, GraphQL errors, or null mergeQueue
   assert.throws(() => fetchPrMergeQueueState('invalid-repo-no-slash', 2094, 'main', () => '{}'), /invalid repository/);
   assert.throws(
     () =>
       fetchPrMergeQueueState(REPO, 2094, 'main', () =>
-        JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } }),
+        JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null }, pullRequests: emptyOpenPrsConn() } } }),
       ),
     /mergeQueue entries unavailable/,
+  );
+  assert.throws(
+    () =>
+      fetchPrMergeQueueState(REPO, 2094, 'main', () =>
+        JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null } } },
+        }),
+      ),
+    /open pullRequests unavailable/,
   );
   assert.throws(
     () => fetchPrMergeQueueState(REPO, 2094, 'main', () => JSON.stringify({ errors: [{ message: 'rate limited' }] })),
@@ -244,13 +335,15 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   assert.throws(
     () =>
       fetchPrMergeQueueState(REPO, 2094, 'main', () =>
-        JSON.stringify({ data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null } } } }),
+        JSON.stringify({
+          data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null }, pullRequests: emptyOpenPrsConn() } },
+        }),
       ),
     /mergeQueue entries unavailable/,
   );
 });
 
-test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non-Dependabot MQ isolation', () => {
+test('auto-merge-gate: evaluateAutoMerge enforces bidirectional queued AND armed Dependabot / non-Dependabot MQ isolation', () => {
   const depPr = mkRestPr({ number: 2094, headSha: SHA_DEP_1 });
   const depFiles = [{ filename: 'app/package.json' }];
   const depReviews = [{ id: 1, state: 'APPROVED', commit_id: SHA_DEP_1, user: { login: REVIEW_BOT_LOGIN } }];
@@ -274,11 +367,14 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
   const harnessFiles = [{ filename: 'app/src/main.ts' }];
   const harnessReviews = [{ id: 3, state: 'APPROVED', commit_id: SHA_H_1, user: { login: REVIEW_BOT_LOGIN } }];
 
-  // 1. Dependabot PR defers on BOTH merge-now AND arm-auto (pending CodeQL) when main MQ has totalCount >= 1
+  // 1. Dependabot PR defers (both merge-now and arm-auto) when MQ is non-empty OR any other PR is armed (worker or Dependabot) OR truncated
   for (const pendingCodeQl of [false, true]) {
     for (const baseMergeQueue of [
-      { totalCount: 1, hasDependabot: false, truncated: false },
-      { totalCount: 1, hasDependabot: true, truncated: false },
+      mkBaseMq({ totalCount: 1, hasDependabot: false }),
+      mkBaseMq({ totalCount: 1, hasDependabot: true }),
+      mkBaseMq({ armedCount: 1, hasArmedDependabot: false }),
+      mkBaseMq({ armedCount: 1, hasArmedDependabot: true }),
+      mkBaseMq({ truncated: true }),
     ]) {
       const dec = evaluateAutoMerge({
         pr: depPr,
@@ -296,7 +392,7 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
     }
   }
 
-  // 2. Dependabot PR proceeds cleanly (merge-now & arm-auto) when main MQ is empty (totalCount === 0)
+  // 2. Dependabot PR proceeds cleanly (merge-now & arm-auto) ONLY when MQ and armed PRs are both empty
   const depReady = evaluateAutoMerge({
     pr: depPr,
     files: depFiles,
@@ -304,7 +400,7 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
     checkRuns: mkGreenCheckRuns({ pendingCodeQl: false }),
     externalCheckRuns: mkDepExternalRuns(),
     enforcedChecks: ENFORCED_MQ,
-    baseMergeQueue: { totalCount: 0, hasDependabot: false, truncated: false },
+    baseMergeQueue: mkBaseMq(),
   });
   assert.equal(depReady.action, 'merge-now');
   assert.equal(depReady.hasMergeQueue, true);
@@ -316,20 +412,22 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
     checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
     externalCheckRuns: mkDepExternalRuns(),
     enforcedChecks: ENFORCED_MQ,
-    baseMergeQueue: { totalCount: 0, hasDependabot: false, truncated: false },
+    baseMergeQueue: mkBaseMq(),
   });
   assert.equal(depArm.action, 'arm-auto');
   assert.equal(depArm.hasMergeQueue, true);
 
-  // 3. Worker PR AND auto-merge-labeled PR defer when MQ contains a Dependabot PR or is truncated
+  // 3. Worker PR AND auto-merge-labeled PR defer when a Dependabot PR is queued OR armed OR state is truncated
   for (const [pr, files, reviews] of [
     [workerPr, workerFiles, workerReviews],
     [harnessPr, harnessFiles, harnessReviews],
   ]) {
     for (const pendingCodeQl of [false, true]) {
       for (const baseMergeQueue of [
-        { totalCount: 1, hasDependabot: true, truncated: false },
-        { totalCount: 55, hasDependabot: false, truncated: true },
+        mkBaseMq({ totalCount: 1, hasDependabot: true }),
+        mkBaseMq({ armedCount: 1, hasArmedDependabot: true }),
+        mkBaseMq({ totalCount: 55, truncated: true }),
+        mkBaseMq({ truncated: true }),
       ]) {
         const dec = evaluateAutoMerge({
           pr,
@@ -347,14 +445,14 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
     }
   }
 
-  // 4. Non-Dependabot worker & auto-merge PRs STILL batch normally when MQ has ONLY non-Dependabot PRs
+  // 4. Non-Dependabot worker & auto-merge PRs STILL batch normally when MQ/armed contain ONLY non-Dependabot PRs
   const workerBatched = evaluateAutoMerge({
     pr: workerPr,
     files: workerFiles,
     reviews: workerReviews,
     checkRuns: mkGreenCheckRuns(),
     enforcedChecks: ENFORCED_MQ,
-    baseMergeQueue: { totalCount: 5, hasDependabot: false, truncated: false },
+    baseMergeQueue: mkBaseMq({ totalCount: 5, armedCount: 2 }),
   });
   assert.equal(workerBatched.action, 'merge-now');
 
@@ -364,25 +462,30 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
     reviews: harnessReviews,
     checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
     enforcedChecks: ENFORCED_MQ,
-    baseMergeQueue: { totalCount: 5, hasDependabot: false, truncated: false },
+    baseMergeQueue: mkBaseMq({ totalCount: 5, armedCount: 2 }),
   });
   assert.equal(harnessBatched.action, 'arm-auto');
 
-  // 5. Conflicting worker PR STILL triggers merge-conflict recovery even when a Dependabot PR is in MQ
+  // 5. Conflicting worker PR STILL triggers merge-conflict recovery even when a Dependabot PR is queued or armed
   const conflictingWorker = evaluateAutoMerge({
     pr: { ...workerPr, mergeable: false, mergeable_state: 'dirty' },
     files: workerFiles,
     reviews: workerReviews,
     checkRuns: mkGreenCheckRuns(),
     enforcedChecks: ENFORCED_MQ,
-    baseMergeQueue: { totalCount: 1, hasDependabot: true, truncated: false },
+    baseMergeQueue: mkBaseMq({ armedCount: 1, hasArmedDependabot: true }),
   });
   assert.equal(conflictingWorker.action, 'merge-conflict');
   assert.equal(conflictingWorker.issueNumber, 2124);
   assert.equal(autoMergeExitCode(conflictingWorker), 0);
 
-  // 6. Missing or null baseMergeQueue under hasMergeQueue: true fails closed (waitKind: 'lookup', exit 1; never fail-open)
-  for (const badMq of [undefined, null, { totalCount: -1, hasDependabot: false, truncated: false }]) {
+  // 6. Missing, null, or malformed baseMergeQueue under hasMergeQueue: true fails closed (waitKind: 'lookup', exit 1)
+  for (const badMq of [
+    undefined,
+    null,
+    { totalCount: 0, hasDependabot: false, truncated: false },
+    mkBaseMq({ totalCount: -1 }),
+  ]) {
     const missingMqDep = evaluateAutoMerge({
       pr: depPr,
       files: depFiles,
@@ -411,7 +514,7 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
   }
 });
 
-test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ isolation with 1 GraphQL call, exit 0, and fail-closed on null mergeQueue', () => {
+test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed opposite-class PRs (empty MQ) and fail closed on null mergeQueue', () => {
   const prFixtures = {
     2094: {
       pr: mkRestPr({ number: 2094, headSha: SHA_DEP_1, mergeQueueEntry: undefined }),
@@ -434,11 +537,11 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
     },
   };
 
-  // 1. Dependabot PR blocked when MQ has non-Dependabot worker PR -> zero gh pr merge, 1 poll (no sleep), exit 0
-  const depMerges = [];
+  // 1. Empty MQ + ARMED worker PR W blocks Dependabot PR D merge-now (1 GraphQL call, 0 sleeps, 0 merges, exit 0)
+  const depBlockedByArmedW = [];
   const depGql = [];
   let sleeps = 0;
-  const depLive = runCheckAndMerge({
+  const depArmedRes = runCheckAndMerge({
     repo: REPO,
     prNum: 2094,
     headSha: SHA_DEP_1,
@@ -448,30 +551,33 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
     evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
     execGh: mkLiveMockGh({
       prFixtures,
-      mergeCalls: depMerges,
+      mergeCalls: depBlockedByArmedW,
       graphqlCalls: depGql,
       mqResponse: {
         data: {
           repository: {
-            mergeQueue: { entries: { totalCount: 2, nodes: [mkWorkerMqNode(2137), mkWorkerMqNode(1946)] } },
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({ number: 2137, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+            ]),
           },
         },
       },
     }),
   });
-  assert.equal(depLive.decision.action, 'wait');
-  assert.equal(depLive.decision.waitKind, 'mq-busy');
-  assert.equal(depLive.decision.settleable, false);
-  assert.equal(autoMergeExitCode(depLive.decision), 0);
-  assert.equal(depLive.polls, 1);
+  assert.equal(depArmedRes.decision.action, 'wait');
+  assert.equal(depArmedRes.decision.waitKind, 'mq-busy');
+  assert.equal(depArmedRes.decision.settleable, false);
+  assert.equal(autoMergeExitCode(depArmedRes.decision), 0);
+  assert.equal(depArmedRes.polls, 1);
   assert.equal(sleeps, 0);
-  assert.equal(depMerges.length, 0);
+  assert.equal(depBlockedByArmedW.length, 0);
   assert.equal(depGql.length, 1);
 
-  // 2. Worker PR blocked when MQ has Dependabot PR -> zero gh pr merge, 1 poll, exit 0
-  const workerMerges = [];
-  const workerBlocked = runCheckAndMerge({
+  // 2. Empty MQ + ARMED Dependabot PR D blocks worker PR W merge-now (0 merges, exit 0)
+  const workerBlockedByArmedD = [];
+  const workerArmedRes = runCheckAndMerge({
     repo: REPO,
     prNum: 2137,
     headSha: SHA_W_1,
@@ -481,25 +587,33 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
     evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
     execGh: mkLiveMockGh({
       prFixtures,
-      mergeCalls: workerMerges,
+      mergeCalls: workerBlockedByArmedD,
       mqResponse: {
         data: {
           repository: {
-            mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({
+                number: 2094,
+                headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                author: { __typename: 'Bot', login: 'dependabot' },
+                autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
+              }),
+            ]),
           },
         },
       },
     }),
   });
-  assert.equal(workerBlocked.decision.action, 'wait');
-  assert.equal(workerBlocked.decision.waitKind, 'mq-busy');
-  assert.equal(autoMergeExitCode(workerBlocked.decision), 0);
-  assert.equal(workerBlocked.polls, 1);
+  assert.equal(workerArmedRes.decision.action, 'wait');
+  assert.equal(workerArmedRes.decision.waitKind, 'mq-busy');
+  assert.equal(autoMergeExitCode(workerArmedRes.decision), 0);
+  assert.equal(workerArmedRes.polls, 1);
   assert.equal(sleeps, 0);
-  assert.equal(workerMerges.length, 0);
+  assert.equal(workerBlockedByArmedD.length, 0);
 
-  // 3. Worker PR proceeds cleanly when MQ has ONLY other worker PRs
+  // 3. Worker PR proceeds cleanly when MQ & armed PRs contain ONLY other worker PRs
   const workerBatchedMerges = [];
   const workerAllowed = runCheckAndMerge({
     repo: REPO,
@@ -514,6 +628,9 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
           repository: {
             mergeQueue: { entries: { totalCount: 1, nodes: [mkWorkerMqNode(1946)] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({ number: 2138, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+            ]),
           },
         },
       },
@@ -537,6 +654,7 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
           repository: {
             mergeQueue: null,
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
           },
         },
       },
@@ -548,14 +666,14 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ i
   assert.equal(nullMqMerges.length, 0);
 });
 
-test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bidirectional MQ isolation', () => {
-  // 1. fetchOpenPrsGraphql extracts mergeQueueCount + mergeQueueHasDependabot (including truncated fail-closed)
+test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bidirectional queued+armed MQ isolation and preserve restack on partial GraphQL errors', () => {
+  // 1. fetchOpenPrsGraphql extracts mergeQueueCount + mergeQueueHasDependabot (including armed Dependabot & truncated fail-closed)
   const qDep = fetchOpenPrsGraphql(REPO, () =>
     JSON.stringify({
       data: {
         repository: {
           mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
-          pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          pullRequests: emptyOpenPrsConn(),
         },
       },
     }),
@@ -567,7 +685,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       data: {
         repository: {
           mergeQueue: { entries: { totalCount: 2, nodes: [mkWorkerMqNode(2137), mkWorkerMqNode(1946)] } },
-          pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          pullRequests: emptyOpenPrsConn(),
         },
       },
     }),
@@ -579,12 +697,35 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       data: {
         repository: {
           mergeQueue: { entries: { totalCount: 55, nodes: [mkWorkerMqNode(2137)] } },
-          pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          pullRequests: emptyOpenPrsConn(),
         },
       },
     }),
   );
   assert.deepEqual(qTruncated, { nodes: [], mergeQueueCount: 55, mergeQueueHasDependabot: true });
+
+  // Later-page GraphQL error / missing pullRequests connection keeps page-0 nodes for restack & fails closed on MQ
+  let pageCalls = 0;
+  const qPage1Partial = fetchOpenPrsGraphql(REPO, () => {
+    pageCalls++;
+    if (pageCalls === 1) {
+      return JSON.stringify({
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequests: emptyOpenPrsConn([mkOpenGqlPr({ number: 2137 })], { hasNextPage: true, endCursor: 'C1' }),
+          },
+        },
+      });
+    }
+    return JSON.stringify({
+      errors: [{ message: 'page 2 timeout' }],
+      data: { repository: { pullRequests: null } },
+    });
+  });
+  assert.equal(qPage1Partial.nodes.length, 1);
+  assert.equal(qPage1Partial.mergeQueueCount, null);
+  assert.equal(qPage1Partial.mergeQueueHasDependabot, null);
 
   const mkOpenWorker = (number, issueNum, sha, overrides = {}) => ({
     number,
@@ -696,6 +837,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
           repository: {
             mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
           },
         },
       },
@@ -714,9 +856,81 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   assert.equal(conflictsDepBusy.length, 1);
   assert.equal(restackExitCode([], resDepBusy), 0);
 
-  // 3. Even when mergeQueueCount/mergeQueueHasDependabot are omitted under hasMergeQueue: true, enqueueMergeReadyPrs
-  //    fails closed (mq-busy-skipped, zero merge calls), and a Dependabot PR in openPrs with mergeQueueEntry != null
-  //    defers workers even when mergeQueueHasDependabot is explicitly false
+  // 2b. Empty MQ + ARMED opposite-class PR in openPrs:
+  //     (a) Armed Dependabot PR (not yet in MQ) defers worker PRs & other Dependabot PRs
+  const mergesArmedDep = [];
+  const resArmedDep = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenDep(2094, SHA_DEP_1, { autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+      mkOpenWorker(2137, 2124, SHA_W_1),
+      mkOpenDep(2095, SHA_DEP_2),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures,
+      mergeCalls: mergesArmedDep,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
+          },
+        },
+      },
+    }),
+  });
+  assert.deepEqual(
+    resArmedDep.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2137, status: 'mq-busy-skipped' },
+      { number: 2095, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(mergesArmedDep.length, 0);
+
+  //     (b) Armed worker PR (not yet in MQ) defers Dependabot PRs while allowing other worker PRs to enqueue
+  const mergesArmedWorker = [];
+  const resArmedWorker = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenWorker(2137, 2124, SHA_W_1, { autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+      mkOpenWorker(2138, 2125, SHA_W_2),
+      mkOpenDep(2094, SHA_DEP_1),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures,
+      mergeCalls: mergesArmedWorker,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({ number: 2137, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+            ]),
+          },
+        },
+      },
+    }),
+  });
+  assert.deepEqual(
+    resArmedWorker.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2138, status: 'enqueued' },
+      { number: 2094, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(mergesArmedWorker.length, 1);
+  assert.equal(mergesArmedWorker[0][2], '2138');
+
+  // 3. Omitted MQ state under hasMergeQueue: true fails closed (mq-busy-skipped, zero merge calls)
   const mergesOmitted = [];
   const resOmitted = enqueueMergeReadyPrs({
     repo: REPO,
@@ -730,6 +944,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
           repository: {
             mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
           },
         },
       },
@@ -744,39 +959,6 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   );
   assert.match(resOmitted[0].reason, /fail-closed/i);
   assert.equal(mergesOmitted.length, 0);
-
-  const mergesInferred = [];
-  const resInferred = enqueueMergeReadyPrs({
-    repo: REPO,
-    openPrs: [
-      mkOpenDep(2094, SHA_DEP_1, { mergeQueueEntry: { id: 'MQE_2094' } }),
-      mkOpenWorker(2137, 2124, SHA_W_1),
-      mkOpenDep(2095, SHA_DEP_2),
-    ],
-    mergeQueueCount: 1,
-    mergeQueueHasDependabot: false,
-    enforcedChecks: ENFORCED_MQ,
-    execGh: mkLiveMockGh({
-      prFixtures,
-      mergeCalls: mergesInferred,
-      mqResponse: {
-        data: {
-          repository: {
-            mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
-            pullRequest: { mergeQueueEntry: null },
-          },
-        },
-      },
-    }),
-  });
-  assert.deepEqual(
-    resInferred.map((r) => ({ number: r.number, status: r.status })),
-    [
-      { number: 2137, status: 'mq-busy-skipped' },
-      { number: 2095, status: 'mq-busy-skipped' },
-    ],
-  );
-  assert.equal(mergesInferred.length, 0);
 
   // 3b. Partial GraphQL error in fetchOpenPrsGraphql (unusable mergeQueue, usable pullRequests):
   //     does NOT throw, preserves stacked-child restacking (selectRestackTargets + applyRestackTargets),
@@ -802,10 +984,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       data: {
         repository: {
           mergeQueue: null,
-          pullRequests: {
-            pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [stackedChild, mkOpenWorker(2137, 2124, SHA_W_1), mkOpenDep(2094, SHA_DEP_1)],
-          },
+          pullRequests: emptyOpenPrsConn([stackedChild, mkOpenWorker(2137, 2124, SHA_W_1), mkOpenDep(2094, SHA_DEP_1)]),
         },
       },
     }),
@@ -843,7 +1022,9 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     execGh: mkLiveMockGh({
       prFixtures,
       mergeCalls: partialMerges,
-      mqResponse: { data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null } } } },
+      mqResponse: {
+        data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null }, pullRequests: emptyOpenPrsConn() } },
+      },
     }),
   });
   assert.deepEqual(
@@ -856,7 +1037,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   assert.equal(partialMerges.length, 0);
   assert.equal(restackExitCode(restackApplied, partialEnqueues), 0);
 
-  // 4. Once MQ has NO Dependabot PR (empty or workers-only), ALL worker candidates enqueue normally while Dependabot defers
+  // 4. Once MQ & armed PRs have NO Dependabot PR, ALL worker candidates enqueue normally while Dependabot defers
   const mergesWorkersOnly = [];
   const resWorkersOnly = enqueueMergeReadyPrs({
     repo: REPO,
@@ -876,6 +1057,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
           repository: {
             mergeQueue: { entries: { totalCount: 1, nodes: [mkWorkerMqNode(1946)] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
           },
         },
       },
@@ -891,7 +1073,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   );
   assert.equal(mergesWorkersOnly.length, 2);
 
-  // 5. Empty MQ with only Dependabot PRs enqueues at most 1 and defers the second
+  // 5. Empty MQ & zero armed PRs with only Dependabot PRs enqueues at most 1 and defers the second
   const mergesEmptyDep = [];
   const resEmptyDep = enqueueMergeReadyPrs({
     repo: REPO,
@@ -907,6 +1089,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
           repository: {
             mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
           },
         },
       },
@@ -921,7 +1104,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   );
   assert.equal(mergesEmptyDep.length, 1);
 
-  // 6. Mid-sweep race: MQ was empty at sweep start, then Dependabot PR enters MQ before worker #2137 is evaluated ->
+  // 6. Mid-sweep race: MQ was empty at sweep start, then Dependabot PR is armed before worker #2137 is evaluated ->
   //    #2137 defers via live baseMergeQueue AND marks sweep hasDependabotInMq so #2138 skips with zero extra API calls
   const mergesMidSweep = [];
   const gqlMidSweep = [];
@@ -938,8 +1121,16 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       mqResponse: {
         data: {
           repository: {
-            mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({
+                number: 2094,
+                headRefName: 'dependabot/npm_and_yarn/app/pkg-2094',
+                author: { __typename: 'Bot', login: 'dependabot' },
+                autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
+              }),
+            ]),
           },
         },
       },
@@ -953,5 +1144,5 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     ],
   );
   assert.equal(mergesMidSweep.length, 0);
-  assert.equal(gqlMidSweep.length, 1, 'second worker candidate should short-circuit after first detects Dependabot in MQ');
+  assert.equal(gqlMidSweep.length, 1, 'second worker candidate should short-circuit after first detects armed Dependabot PR');
 });
