@@ -669,6 +669,15 @@ export function evaluateAutoMerge({
     }
   }
   if (pendingCodeQl.length > 0) {
+    if (hasMergeQueue && dependabotPr) {
+      return {
+        action: 'wait',
+        reason: `all CI + E2E + Perf + LLM Review gates passed; waiting for CodeQL (${pendingCodeQl.join(', ')}) before entering Dependabot merge queue (re-checked automatically on CodeQL completion; avoids armed Dependabot PRs blocking non-Dependabot PRs)`,
+        pending: pendingCodeQl,
+        waitKind: 'checks',
+        settleable: false,
+      };
+    }
     return {
       action: 'arm-auto',
       reason: `all CI + E2E + Perf + LLM Review gates passed; arming auto-merge for pending CodeQL (${pendingCodeQl.join(', ')})`,
@@ -1086,13 +1095,13 @@ export function disarmStaleAutoMerge({ repo, prNum, execGh = gh } = {}) {
   }
 }
 
-export function shouldDisarmArmedPr(decision, pr) {
+export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
   if (!pr || pr.auto_merge == null || pr.mergeQueueEntry != null) return false;
-  return (
-    decision?.action === 'block' ||
-    decision?.action === 'merge-conflict' ||
-    (decision?.action === 'wait' && decision?.waitKind === 'mq-busy')
-  );
+  if (decision?.action === 'block' || decision?.action === 'merge-conflict') return true;
+  if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
+    return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
+  }
+  return false;
 }
 
 // Re-evaluates and disarms stale armed non-MQ PRs (whose gates moved to block, merge-conflict, or mq-busy) so a
@@ -1125,12 +1134,12 @@ export function reconcileStaleArmedPrs({
         externalRunsCache,
         execGh,
       });
-      const { decision, pr: livePr } = evalRes;
+      const { decision, pr: livePr, baseMergeQueue: liveBaseMq } = evalRes;
       if (livePr && livePr.auto_merge == null && livePr.mergeQueueEntry == null) {
         disarmedNumbers.add(num);
         continue;
       }
-      if (shouldDisarmArmedPr(decision, livePr)) {
+      if (shouldDisarmArmedPr(decision, livePr, liveBaseMq)) {
         const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
         if (disarm.disarmed) disarmedNumbers.add(num);
         if (decision?.action === 'merge-conflict' && decision.issueNumber) {
@@ -1436,7 +1445,7 @@ export function runCheckAndMerge({
   let conflictNotification = null;
   let orphanClosure = null;
   let autoMergeDisarm = null;
-  if (shouldDisarmArmedPr(result.decision, result.pr)) {
+  if (shouldDisarmArmedPr(result.decision, result.pr, result.baseMergeQueue)) {
     autoMergeDisarm = disarmStaleAutoMerge({ repo, prNum, execGh });
   }
   if (result.decision?.action === 'merge-conflict' && result.decision.issueNumber) {

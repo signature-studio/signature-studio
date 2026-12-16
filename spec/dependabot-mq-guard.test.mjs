@@ -418,7 +418,9 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional queued AND armed
     }
   }
 
-  // 2. Dependabot PR proceeds cleanly (merge-now & arm-auto) ONLY when MQ and armed PRs are both empty
+  // 2. Dependabot PR proceeds cleanly (merge-now) when MQ & armed PRs are empty and CodeQL completed,
+  //    AND waits (never arms auto-merge) while CodeQL is pending under hasMergeQueue so a later CodeQL failure
+  //    can NEVER leave a stale armed Dependabot PR blocking worker/harness PRs (oc-bridge re-checks on CodeQL completion)
   const depReady = evaluateAutoMerge({
     pr: depPr,
     files: depFiles,
@@ -431,7 +433,7 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional queued AND armed
   assert.equal(depReady.action, 'merge-now');
   assert.equal(depReady.hasMergeQueue, true);
 
-  const depArm = evaluateAutoMerge({
+  const depWaitCodeQl = evaluateAutoMerge({
     pr: depPr,
     files: depFiles,
     reviews: depReviews,
@@ -440,8 +442,11 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional queued AND armed
     enforcedChecks: ENFORCED_MQ,
     baseMergeQueue: mkBaseMq(),
   });
-  assert.equal(depArm.action, 'arm-auto');
-  assert.equal(depArm.hasMergeQueue, true);
+  assert.equal(depWaitCodeQl.action, 'wait');
+  assert.equal(depWaitCodeQl.waitKind, 'checks');
+  assert.equal(depWaitCodeQl.settleable, false);
+  assert.deepEqual(depWaitCodeQl.pending, ['CodeQL']);
+  assert.equal(autoMergeExitCode(depWaitCodeQl), 0);
 
   // 3. Worker PR AND auto-merge-labeled PR defer when a Dependabot PR is queued OR armed OR state is truncated
   for (const [pr, files, reviews] of [
@@ -832,10 +837,26 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
   assert.equal(autoMergeExitCode(nullMqEval.decision), 1);
   assert.equal(nullMqMerges.length, 0);
 
-  // 5. Stale armed PR disarming in runCheckAndMerge: armed Dependabot PR with failing CodeQL is disarmed via --disable-auto
+  // 5. Stale armed PR disarming in runCheckAndMerge: armed Dependabot PR with failing CodeQL is disarmed via --disable-auto,
+  //    AND mq-busy NEVER disarms on truncated MQ reads (protects healthy armed PRs on >50 MQ / >1000 open PRs)
   assert.equal(shouldDisarmArmedPr({ action: 'block' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
   assert.equal(shouldDisarmArmedPr({ action: 'merge-conflict' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
-  assert.equal(shouldDisarmArmedPr({ action: 'wait', waitKind: 'mq-busy' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
+  assert.equal(
+    shouldDisarmArmedPr({ action: 'wait', waitKind: 'mq-busy' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }, mkBaseMq()),
+    true,
+  );
+  assert.equal(
+    shouldDisarmArmedPr(
+      { action: 'wait', waitKind: 'mq-busy' },
+      { auto_merge: { enabled_by: {} }, mergeQueueEntry: null },
+      mkBaseMq({ truncated: true }),
+    ),
+    false,
+  );
+  assert.equal(
+    shouldDisarmArmedPr({ action: 'wait', waitKind: 'mq-busy' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }, null),
+    false,
+  );
   assert.equal(shouldDisarmArmedPr({ action: 'arm-auto' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), false);
   assert.equal(shouldDisarmArmedPr({ action: 'block' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: { id: 'MQE_1' } }), false);
   assert.equal(
@@ -902,6 +923,73 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
   assert.equal(failedArmedRes.autoMergeDisarm?.disarmed, true);
   assert.deepEqual(disarmCallsPerPr, [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']]);
   assert.equal(mergeCallsPerPr.length, 0);
+
+  // 5b. Zero-event deadlock prevention: Dependabot PR #2094 with pending CodeQL NEVER arms auto-merge under hasMergeQueue,
+  //     so worker PR #2137 is NEVER frozen even if #2094's CodeQL subsequently fails with zero events or push:main sweeps
+  const pendingCodeQlDepFixtures = {
+    2094: {
+      ...prFixtures[2094],
+      checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
+    },
+    2137: prFixtures[2137],
+  };
+  const pendingDepMerges = [];
+  const depPendingRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2094,
+    headSha: SHA_DEP_1,
+    evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+    execGh: mkLiveMockGh({
+      prFixtures: pendingCodeQlDepFixtures,
+      mergeCalls: pendingDepMerges,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(depPendingRes.decision.action, 'wait');
+  assert.equal(depPendingRes.decision.waitKind, 'checks');
+  assert.equal(autoMergeExitCode(depPendingRes.decision), 0);
+  assert.equal(pendingDepMerges.length, 0, 'Dependabot PR must never arm --auto while CodeQL is pending under hasMergeQueue');
+
+  // Worker PR #2137 immediately enqueues without waiting on #2094's pending/failing CodeQL
+  const workerUnblockedMerges = [];
+  const workerUnblockedRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2137,
+    headSha: SHA_W_1,
+    evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+    execGh: mkLiveMockGh({
+      prFixtures: pendingCodeQlDepFixtures,
+      mergeCalls: workerUnblockedMerges,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({
+                number: 2094,
+                headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                headRefOid: SHA_DEP_1,
+                author: { __typename: 'Bot', login: 'dependabot' },
+                autoMergeRequest: null,
+              }),
+            ]),
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(workerUnblockedRes.decision.action, 'merge-now');
+  assert.equal(workerUnblockedMerges.length, 1);
+  assert.equal(workerUnblockedMerges[0][2], '2137');
 });
 
 test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bidirectional queued+armed MQ isolation and preserve restack on partial GraphQL errors', () => {
