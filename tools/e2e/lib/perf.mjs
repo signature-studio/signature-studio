@@ -145,11 +145,11 @@ const STARTUP_POLL = `(() => { const a = window.__app; if (!a) return null; retu
  * One start-up in a page of its own (a throwaway disk-backed persistent context: its own profile, as boot-check does): from the navigation to the engine's first idle mark (firstIdleMs, the
  * same definition as tools/startup-breakdown: the page's timeline.idle) and to the state engine-idle (engineIdleMs, polled every 50 ms).
  */
-export async function startupOnce(browser, origin, viewport, dpr) {
+export async function startupOnce(context, origin, viewport, dpr) {
   const out = { engineIdleMs: null, firstIdleMs: null, state: null, error: null };
   let pg = null;
   try {
-    pg = await newPage(browser, { viewport, dpr, origin });
+    pg = await newPage(context, { viewport, dpr, origin });
     const t0 = Date.now();
     await pg.page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
     for (;;) {
@@ -174,9 +174,9 @@ export async function startupOnce(browser, origin, viewport, dpr) {
 }
 
 /** the start-up runs of one scenario: STARTUP_RUNS starts in turn; each run's numbers, and the medians */
-export async function startupRuns(browser, origin, viewport, dpr, runs = STARTUP_RUNS) {
+export async function startupRuns(context, origin, viewport, dpr, runs = STARTUP_RUNS) {
   const list = [];
-  for (let i = 0; i < runs; i++) list.push(await startupOnce(browser, origin, viewport, dpr));
+  for (let i = 0; i < runs; i++) list.push(await startupOnce(context, origin, viewport, dpr));
   return { runs: list, engineIdle: list.map((r) => r.engineIdleMs), firstIdle: list.map((r) => r.firstIdleMs), error: list.find((r) => r.error)?.error ?? null };
 }
 
@@ -385,8 +385,8 @@ const dprOf = (page) => page.evaluate(() => window.devicePixelRatio);
 export async function measureStartup(ctx, baselineFile = BASELINE) {
   const viewport = ctx.page.viewportSize();
   const dpr = await dprOf(ctx.page);
-  const browser = ctx.page.context();
-  const s = await startupRuns(browser, ctx.origin, viewport, dpr);
+  const context = ctx.page.context();
+  const s = await startupRuns(context, ctx.origin, viewport, dpr);
   const eng = median(s.engineIdle), first = median(s.firstIdle);
   const pinned = readTable(baselineFile);
   const baseMap = new Map();

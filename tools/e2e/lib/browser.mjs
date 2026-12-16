@@ -51,8 +51,8 @@ function resolveLauncher(browserOrContext) {
   throw new Error('no persistent browser launcher associated with context/browser');
 }
 
-/** the frame clock: 'begin' (BeginFrame control, lib/browser.mjs startFrameClock) or 'raf' (the page's own rAF, the frame-rate limit off). The loopback is
- *  sent through the proxy (lib/proxy.mjs: the access token goes with every request, as the edge of the access service does in production) */
+/** the frame clock: 'begin' (BeginFrame control, lib/browser.mjs startFrameClock) or 'raf' (the page's own rAF, the frame-rate limit off). When proxyPort is given,
+ *  loopback goes through lib/proxy.mjs; when omitted (tools/e2e/inventory.mjs), Chromium connects directly to local delivery.origin using extraHTTPHeaders token. */
 export function browserArgs(clock, proxyPort) {
   const window = `--window-size=${DISPLAY.width},${DISPLAY.height}`;
   const via = proxyPort != null ? [`--proxy-server=http://127.0.0.1:${proxyPort}`, '--proxy-bypass-list=<-loopback>'] : [];
