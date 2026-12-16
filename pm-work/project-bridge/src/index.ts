@@ -5206,10 +5206,23 @@ const isStaleFinishEvent = (
             comments.latestBridgeRunAt >= webhookCommentMs))));
 
 const DEPENDABOT_DEQUEUE_RELEASE_QUERY =
-  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } latestReviews(last: 5) { nodes { state author { __typename login } commit { oid } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }';
+  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } latestReviews(last: 20) { nodes { state author { __typename login } commit { oid } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }';
 
 const MAX_DEQUEUE_RELEASE_SUBREQUESTS = 36;
-const DEQUEUE_RELEASE_BURST_COOLDOWN_MS = 10_000;
+const DEQUEUE_RELEASE_KV_TTL_SECONDS = 60;
+
+const buildDequeueReleaseDedupeKey = (
+  direction: "dependabot-to-worker" | "worker-to-dependabot",
+  dequeuedPrNumber: number,
+  delivery?: string,
+  dequeuedHeadSha?: string,
+): string | null => {
+  const cleanDelivery = typeof delivery === "string" ? delivery.trim() : "";
+  if (cleanDelivery) return `dequeue_release_v1:${direction}:${dequeuedPrNumber}:${cleanDelivery}`;
+  const cleanSha = typeof dequeuedHeadSha === "string" ? dequeuedHeadSha.trim().toLowerCase() : "";
+  if (cleanSha) return `dequeue_release_v1:${direction}:${dequeuedPrNumber}:${cleanSha}`;
+  return null;
+};
 
 type DependabotDequeueMqNode = {
   pullRequest?: {
@@ -5307,17 +5320,43 @@ type DependabotDequeueQueryData = {
 const recheckDeferredAgentPrsAfterDependabotDequeue = async (
   token: string,
   dequeuedPrNumber: number,
-  nowMs: number,
   retryVerifySinceMs?: number,
   recentlyTriggered?: Set<number>,
   counter?: SubrequestCounter,
+  env?: Pick<Bindings, "BRIDGE_STATE_KV">,
+  delivery?: string,
+  dequeuedHeadSha?: string,
 ): Promise<number[]> => {
   const budget: SubrequestCounter = counter ?? { used: 0, limit: MAX_DEQUEUE_RELEASE_SUBREQUESTS };
   const budgetLimit =
     typeof budget.limit === "number" ? budget.limit : MAX_DEQUEUE_RELEASE_SUBREQUESTS;
   const stopForBudget = (): boolean => budget.used >= budgetLimit;
+  const dedupeKey = buildDequeueReleaseDedupeKey(
+    "dependabot-to-worker",
+    dequeuedPrNumber,
+    delivery,
+    dequeuedHeadSha,
+  );
+  if (dedupeKey && env?.BRIDGE_STATE_KV) {
+    if (stopForBudget()) return [];
+    budget.used++;
+    try {
+      const prior = await env.BRIDGE_STATE_KV.get(dedupeKey);
+      if (prior !== null) return [];
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          kind: "dequeue-release-kv-error",
+          direction: "dependabot-to-worker",
+          pr: dequeuedPrNumber,
+          op: "get",
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+    }
+  }
   let openPrs: DependabotDequeuePrNode[] = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= CHECK_SUITE_SETTLE_DELAYS_MS.length; attempt++) {
     openPrs = [];
     let mqEntries:
       | { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null }
@@ -5403,8 +5442,8 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
     }
     if (otherDependabotBlocking) return [];
     if (onlyDequeuedBlocking) {
-      if (attempt === 0) {
-        await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
+      if (attempt < CHECK_SUITE_SETTLE_DELAYS_MS.length) {
+        await sleepMs(CHECK_SUITE_SETTLE_DELAYS_MS[attempt] ?? 3000);
         continue;
       }
       return [];
@@ -5439,9 +5478,9 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
   }
   candidates.sort((a, b) => a.rank - b.rank || a.prNumber - b.prNumber);
   const triggered: number[] = [];
-  const sinceIso = new Date(nowMs - DEQUEUE_RELEASE_BURST_COOLDOWN_MS - 60_000).toISOString();
+  const kvReserve = dedupeKey && env?.BRIDGE_STATE_KV ? 1 : 0;
   for (const cand of candidates) {
-    if (budget.used + 4 > budgetLimit) break;
+    if (budget.used + 3 + kvReserve > budgetLimit) break;
     if (recentlyTriggered?.has(cand.prNumber)) continue;
     try {
       const restReviews = await fetchAllPullReviews(token, cand.prNumber, budget, stopForBudget);
@@ -5458,23 +5497,6 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
         requiredChecks: [CHECK_TIER0],
       });
       if (checkState !== "ready") continue;
-      const issueComments = await fetchIssueRestCommentsSince(
-        token,
-        cand.issueNumber,
-        sinceIso,
-        budget,
-      );
-      if (issueComments.truncated) continue;
-      const inspected = inspectIssueComments(restCommentsToIssueNode(issueComments.items), nowMs);
-      const lastRecheckMs = inspected.latestAutoMergeRecheckMs.get(
-        `${cand.prNumber}:${cand.lowerSha}`,
-      );
-      if (
-        lastRecheckMs !== undefined &&
-        nowMs - lastRecheckMs < DEQUEUE_RELEASE_BURST_COOLDOWN_MS
-      ) {
-        continue;
-      }
       if (stopForBudget()) break;
       budget.used++;
       const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${cand.prNumber} sha=${cand.lowerSha} -->`;
@@ -5494,23 +5516,67 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
       continue;
     }
   }
+  if (triggered.length > 0 && dedupeKey && env?.BRIDGE_STATE_KV && !stopForBudget()) {
+    budget.used++;
+    try {
+      await env.BRIDGE_STATE_KV.put(dedupeKey, "1", {
+        expirationTtl: DEQUEUE_RELEASE_KV_TTL_SECONDS,
+      });
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          kind: "dequeue-release-kv-error",
+          direction: "dependabot-to-worker",
+          pr: dequeuedPrNumber,
+          op: "put",
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+    }
+  }
   return triggered;
 };
 
 const recheckDeferredDependabotAfterWorkerDequeue = async (
   token: string,
   dequeuedPrNumber: number,
-  nowMs: number,
   retryVerifySinceMs?: number,
   recentlyTriggered?: Set<number>,
   counter?: SubrequestCounter,
+  env?: Pick<Bindings, "BRIDGE_STATE_KV">,
+  delivery?: string,
+  dequeuedHeadSha?: string,
 ): Promise<number[]> => {
   const budget: SubrequestCounter = counter ?? { used: 0, limit: MAX_DEQUEUE_RELEASE_SUBREQUESTS };
   const budgetLimit =
     typeof budget.limit === "number" ? budget.limit : MAX_DEQUEUE_RELEASE_SUBREQUESTS;
   const stopForBudget = (): boolean => budget.used >= budgetLimit;
+  const dedupeKey = buildDequeueReleaseDedupeKey(
+    "worker-to-dependabot",
+    dequeuedPrNumber,
+    delivery,
+    dequeuedHeadSha,
+  );
+  if (dedupeKey && env?.BRIDGE_STATE_KV) {
+    if (stopForBudget()) return [];
+    budget.used++;
+    try {
+      const prior = await env.BRIDGE_STATE_KV.get(dedupeKey);
+      if (prior !== null) return [];
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          kind: "dequeue-release-kv-error",
+          direction: "worker-to-dependabot",
+          pr: dequeuedPrNumber,
+          op: "get",
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+    }
+  }
   let openPrs: DependabotDequeuePrNode[] = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= CHECK_SUITE_SETTLE_DELAYS_MS.length; attempt++) {
     openPrs = [];
     let mqEntries:
       | { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null }
@@ -5599,8 +5665,8 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
     }
     if (otherBlocking) return [];
     if (onlyDequeuedBlocking) {
-      if (attempt === 0) {
-        await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
+      if (attempt < CHECK_SUITE_SETTLE_DELAYS_MS.length) {
+        await sleepMs(CHECK_SUITE_SETTLE_DELAYS_MS[attempt] ?? 3000);
         continue;
       }
       return [];
@@ -5622,10 +5688,10 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
   }
   candidates.sort((a, b) => a.rank - b.rank || a.prNumber - b.prNumber);
   const triggered: number[] = [];
-  const sinceIso = new Date(nowMs - DEQUEUE_RELEASE_BURST_COOLDOWN_MS - 60_000).toISOString();
+  const kvReserve = dedupeKey && env?.BRIDGE_STATE_KV ? 1 : 0;
   for (const cand of candidates) {
     if (triggered.length >= 1) break;
-    if (budget.used + 5 > budgetLimit) break;
+    if (budget.used + 4 + kvReserve > budgetLimit) break;
     if (recentlyTriggered?.has(cand.prNumber)) continue;
     try {
       const allowStatus = await checkDependabotAllowlistedFiles(token, cand.prNumber, budget);
@@ -5644,21 +5710,6 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
         requiredChecks: [CHECK_TIER0],
       });
       if (checkState !== "ready") continue;
-      const prComments = await fetchIssueRestCommentsSince(token, cand.prNumber, sinceIso, budget);
-      if (prComments.truncated) continue;
-      let latestRecheckMs: number | null = null;
-      for (const c of prComments.items) {
-        if (!isBridgeRestComment(c) || !isDependabotRecheckMarkerBody(c.body, cand.lowerSha)) {
-          continue;
-        }
-        const parsedMs = parseTimestampMs(c.created_at);
-        const effectiveMs = parsedMs ?? nowMs;
-        latestRecheckMs =
-          latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
-      }
-      if (latestRecheckMs !== null && nowMs - latestRecheckMs < DEQUEUE_RELEASE_BURST_COOLDOWN_MS) {
-        continue;
-      }
       if (stopForBudget()) break;
       budget.used++;
       await postComment(
@@ -5682,6 +5733,24 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
       continue;
     }
   }
+  if (triggered.length > 0 && dedupeKey && env?.BRIDGE_STATE_KV && !stopForBudget()) {
+    budget.used++;
+    try {
+      await env.BRIDGE_STATE_KV.put(dedupeKey, "1", {
+        expirationTtl: DEQUEUE_RELEASE_KV_TTL_SECONDS,
+      });
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          kind: "dequeue-release-kv-error",
+          direction: "worker-to-dependabot",
+          pr: dequeuedPrNumber,
+          op: "put",
+          error: errorMessage(err).slice(0, 200),
+        }),
+      );
+    }
+  }
   return triggered;
 };
 
@@ -5702,6 +5771,7 @@ const runAction = async (
   retryVerifySinceMs?: number,
   env?: Pick<Bindings, "BRIDGE_STATE_KV">,
   knownItemIds?: Map<string, string>,
+  delivery?: string,
 ): Promise<Record<string, unknown>> => {
   if (spec.kind === "trigger-dependabot") {
     if (spec.mode === "run") {
@@ -5787,14 +5857,21 @@ const runAction = async (
         pr.base?.repo?.full_name === REPO_FULL &&
         typeof pr.head.sha === "string" &&
         SHA40_RE.test(pr.head.sha);
+      const payloadShaRaw = getPath(payload, "pull_request.head.sha");
+      const payloadHeadSha =
+        typeof payloadShaRaw === "string" && SHA40_RE.test(payloadShaRaw)
+          ? payloadShaRaw.toLowerCase()
+          : "";
       const skipDeqAndRelease = async (extra: Record<string, unknown>) => {
         const releasedWorkers = await recheckDeferredAgentPrsAfterDependabotDequeue(
           token,
           prNumber,
-          nowMs,
           retryVerifySinceMs,
           recentlyTriggered,
           counter,
+          env,
+          delivery,
+          typeof extra.sha === "string" ? extra.sha : payloadHeadSha,
         );
         return skipAct(spec.kind, {
           mode: spec.mode,
@@ -7259,6 +7336,27 @@ const runAction = async (
         return skipAct(spec.kind, { issue: dequeuedIssueNumber, reason: "invalid-pr" });
       }
       const expectedRef = `${BRIDGE_CONFIG.agentBranchPrefix}${dequeuedIssueNumber}`;
+      const payloadShaRaw = getPath(payload, "pull_request.head.sha");
+      const payloadHeadSha =
+        typeof payloadShaRaw === "string" && SHA40_RE.test(payloadShaRaw)
+          ? payloadShaRaw.toLowerCase()
+          : "";
+      const withDependabotRelease = async (
+        resOrPromise: Record<string, unknown> | Promise<Record<string, unknown>>,
+      ): Promise<Record<string, unknown>> => {
+        const res = await resOrPromise;
+        const releasedDependabot = await recheckDeferredDependabotAfterWorkerDequeue(
+          token,
+          prNumber,
+          retryVerifySinceMs,
+          recentlyTriggered,
+          counter,
+          env,
+          delivery,
+          typeof res.sha === "string" ? res.sha : payloadHeadSha,
+        );
+        return releasedDependabot.length > 0 ? { ...res, releasedDependabot } : res;
+      };
       const isValidDequeuedPr = (pr: PullSummary): boolean =>
         pr.state === "open" &&
         pr.merged !== true &&
@@ -7268,11 +7366,13 @@ const runAction = async (
         pr.base?.repo?.full_name === REPO_FULL;
       let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
       if (!isValidDequeuedPr(livePr)) {
-        return skipAct(spec.kind, {
-          issue: dequeuedIssueNumber,
-          pr: prNumber,
-          reason: "stale-dequeued-pr",
-        });
+        return withDependabotRelease(
+          skipAct(spec.kind, {
+            issue: dequeuedIssueNumber,
+            pr: prNumber,
+            reason: "stale-dequeued-pr",
+          }),
+        );
       }
       const issueNode = await fetchIssueDetailsByNumber(token, dequeuedIssueNumber, "tail", nowMs);
       const checked = checkRecoveryTarget(
@@ -7284,20 +7384,6 @@ const runAction = async (
         true,
         false,
       );
-      const withDependabotRelease = async (
-        resOrPromise: Record<string, unknown> | Promise<Record<string, unknown>>,
-      ): Promise<Record<string, unknown>> => {
-        const res = await resOrPromise;
-        const releasedDependabot = await recheckDeferredDependabotAfterWorkerDequeue(
-          token,
-          prNumber,
-          nowMs,
-          retryVerifySinceMs,
-          recentlyTriggered,
-          counter,
-        );
-        return releasedDependabot.length > 0 ? { ...res, releasedDependabot } : res;
-      };
       if (!checked.ok) return withDependabotRelease(checked.result);
       const { issue, comments } = checked;
       if (comments.inFlightLease) {
@@ -8212,6 +8298,7 @@ const executeWebhookSpecs = async (
         retryVerifySinceMs,
         env,
         knownItemIds,
+        delivery,
       );
       if (typeof res.issue === "number" && res.triggered === true) {
         recentlyTriggered.add(res.issue);

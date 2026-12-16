@@ -470,6 +470,49 @@ export function enqueueMergeReadyPrs({
   const results = [];
   const externalRunsCache = new Map();
   let disarmedNumbers = new Set();
+  let enqueuedWorkerCount = 0;
+  let enqueuedAnyThisSweep = false;
+  let dependabotEnqueued = false;
+  const buildPrefetchedBaseMq = (excludePrNumber = null, extraDisarmed = null) => {
+    if (mergeQueueUnknown) {
+      return {
+        totalCount: 0,
+        hasDependabot: false,
+        armedCount: 0,
+        hasArmedDependabot: false,
+        truncated: true,
+      };
+    }
+    const excludeNum = Number(excludePrNumber);
+    let queuedInOpenPrs = 0;
+    let queuedDepInOpenPrs = false;
+    let armedCount = 0;
+    let hasArmedDependabot = false;
+    for (const p of openPrs) {
+      if (!p || typeof p !== 'object') continue;
+      const num = Number(p.number);
+      const isDep = isGraphqlDependabotPr(p, { baseRef: 'main', repo });
+      if (p.mergeQueueEntry != null) {
+        queuedInOpenPrs += 1;
+        if (isDep) queuedDepInOpenPrs = true;
+        continue;
+      }
+      if (Number.isInteger(excludeNum) && excludeNum > 0 && num === excludeNum) continue;
+      if (disarmedNumbers.has(num) || extraDisarmed?.has(num)) continue;
+      if (p.autoMergeRequest != null && isSameRepoMainOpenPr(p)) {
+        armedCount += 1;
+        if (isDep) hasArmedDependabot = true;
+      }
+    }
+    const baseQueuedCount = Math.max(typeof mergeQueueCount === 'number' ? mergeQueueCount : 0, queuedInOpenPrs);
+    return {
+      totalCount: baseQueuedCount + enqueuedWorkerCount + (dependabotEnqueued ? 1 : 0),
+      hasDependabot: Boolean(mergeQueueHasDependabot === true || queuedDepInOpenPrs || dependabotEnqueued),
+      armedCount,
+      hasArmedDependabot,
+      truncated: false,
+    };
+  };
   if (hasMergeQueue && !mergeQueueUnknown) {
     const hasDependabotCandidates = candidates.some((c) => c.isDependabot);
     const candidateNumbers = new Set(candidates.map((c) => c.number));
@@ -487,6 +530,7 @@ export function enqueueMergeReadyPrs({
         armedPrs: armedToCheck,
         enforcedChecks: resolvedEnforced,
         externalRunsCache,
+        baseMergeQueueForPr: (num, disarmedSoFar) => buildPrefetchedBaseMq(num, disarmedSoFar),
         execGh,
         nowMs,
       });
@@ -513,8 +557,6 @@ export function enqueueMergeReadyPrs({
   };
   let totalPollMs = 0;
   let { depActive: hasDependabotInMq, anyActive: mergeQueueOccupied } = recomputeBaseMqFlags();
-  let enqueuedAnyThisSweep = false;
-  let dependabotEnqueued = false;
   for (const c of candidates) {
     if (c.isDependabot && (mergeQueueOccupied || dependabotEnqueued)) {
       results.push({
@@ -568,6 +610,7 @@ export function enqueueMergeReadyPrs({
         }
         checkedIssueState = orphan.issueState ?? undefined;
       }
+      const prefetchedBaseMergeQueue = hasMergeQueue ? buildPrefetchedBaseMq(c.number) : undefined;
       let evalRes;
       for (let poll = 0; ; poll++) {
         evalRes = evaluateLivePrAutoMerge({
@@ -577,6 +620,7 @@ export function enqueueMergeReadyPrs({
           enforcedChecks: resolvedEnforced,
           skipIfAutoMergeArmed: true,
           externalRunsCache: poll === 0 ? externalRunsCache : null,
+          prefetchedBaseMergeQueue,
           execGh,
         });
         const needsMergeablePoll =
@@ -695,6 +739,8 @@ export function enqueueMergeReadyPrs({
       if (c.isDependabot) {
         dependabotEnqueued = true;
         hasDependabotInMq = true;
+      } else {
+        enqueuedWorkerCount += 1;
       }
       results.push({
         number: c.number,
@@ -713,6 +759,8 @@ export function enqueueMergeReadyPrs({
         if (c.isDependabot) {
           dependabotEnqueued = true;
           hasDependabotInMq = true;
+        } else {
+          enqueuedWorkerCount += 1;
         }
       }
       const isBenignRace =
