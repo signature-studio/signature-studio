@@ -20,15 +20,24 @@
 
 /* ---- what the host feeds in ---- */
 enum { SS_IN_MOVE = 1, SS_IN_BDOWN = 2, SS_IN_BUP = 3, SS_IN_WHEEL = 4, SS_IN_KDOWN = 5, SS_IN_KUP = 6, SS_IN_DISPLAY = 7, SS_IN_SYSCMD = 8,
-       SS_IN_DETACHED_SIZE = 9, SS_IN_DETACHED_CLOSE = 10, SS_IN_DETACHED_HOST = 11 };
+       SS_IN_DETACHED_SIZE = 9, SS_IN_DETACHED_CLOSE = 10, SS_IN_DETACHED_HOST = 11, SS_IN_TEXT = 12 };
 #define SS_IN_BTN_L 0u
 #define SS_IN_BTN_R 1u
 #define SS_IN_BTN_M 2u
 /* A mouse event at the screen point (x, y) of the virtual screen (0..1919, 0..1079; a point outside is clamped). kind MOVE; BDOWN / BUP with data = SS_IN_BTN_*; WHEEL with data = the signed delta (a multiple
  * of WHEEL_DELTA = 120). Returns 1 when queued, 0 when the event queue is full or the kind is unknown. The pointer position and the button state of GetCursorPos / GetAsyncKeyState change at once. */
 int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data);
-/* A key event: kind KDOWN / KUP, the virtual-key code, the scan code (0 = from the US table), extended = bit 24 of lParam. A KDOWN of a key that is down is an auto-repeat. */
+/* A key event: kind KDOWN / KUP, the virtual-key code, the scan code (0 = from the US table), extended = bit 0: bit 24 of lParam (the extended key); bit 1 (Issue #1947): the key an IME took, which a
+ * text field takes only as the composition (ss_input.c translate_key; the other windows get the key). A KDOWN of a key that is down is an auto-repeat. */
 int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended);
+/* Issue #1947 (PROVISIONAL): the text of an IME composition or of text typed without a key, for the focus window of the desktop. op SS_TXT_COMPOSE is the composition string now (it replaces the composition shown
+ * before), SS_TXT_COMMIT the text that stays, SS_TXT_CANCEL drops the composition (no unit); unit is one UTF-16 code unit; first = 1 on the first unit of an operation, which takes the composition shown before away first.
+ * Each unit is posted as WM_CHAR (wParam the code unit, Learn WM_CHAR), the way a typed character is; the composition is taken away with one Backspace press per unit (WM_KEYDOWN VK_BACK, whose
+ * WM_CHAR 0x08 the guest's TranslateMessage makes). Only a text field takes them (ss_input.c text_window): the focus window of any other class gets nothing. Returns 1 when queued, 0 when op is unknown or the queue is full. */
+#define SS_TXT_COMPOSE 1
+#define SS_TXT_COMMIT  2
+#define SS_TXT_CANCEL  3
+int ss_input_host_text(int op, uint32_t unit, int first);
 /* Decision 0212 (screen1, PROVISIONAL, opt-in): the display changed to w x h pixels (the browser window was resized). Queued with the input; when the GUI thread (thread 0) retrieves messages the new size becomes the size of the virtual
  * screen (ss_screen.h) and every top-level window is SENT WM_DISPLAYCHANGE (wParam the colour depth in bits, lParam LOWORD width / HIWORD height) and then WM_SETTINGCHANGE (wParam SPI_SETWORKAREA, lParam 0). Returns 1 when queued, 0 when
  * the queue is full or the size is outside the limits of ss_screen.h. Nothing is moved by the runtime: what the guest does with the message is the guest's. */

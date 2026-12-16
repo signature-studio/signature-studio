@@ -187,12 +187,14 @@ export class SigEngine {
       !ex ||
       typeof ex.ss_g3_mouse !== 'function' ||
       typeof ex.ss_g3_key !== 'function' ||
-      typeof ex.ss_g3_clock_to !== 'function'
+      typeof ex.ss_g3_clock_to !== 'function' ||
+      typeof ex.ss_g3_text !== 'function'
     )
       return null;
     const mouse = ex.ss_g3_mouse as (a: number, b: number, c: number, d: number) => number;
     const key = ex.ss_g3_key as (a: number, b: number, c: number, d: number) => number;
     const clk = ex.ss_g3_clock_to as (t: number) => void;
+    const text = ex.ss_g3_text as (op: number, unit: number, first: number) => number;
     const display =
       typeof ex.ss_g3_display === 'function' ? (ex.ss_g3_display as (w: number, h: number) => number) : null;
     const syscmd =
@@ -209,6 +211,7 @@ export class SigEngine {
       ...(display ? { display: (w: number, h: number) => display(w, h) } : {}),
       ...(syscmd ? { syscommand: (lid: number, cmd: number) => syscmd(lid, cmd) } : {}),
       ...(hz ? { hz: (v: number) => hz(v) } : {}),
+      text: (ev) => text(ev.op, ev.unit, ev.first ? 1 : 0),
     };
   }
 

@@ -6,7 +6,10 @@
 //  - clientToScreen() maps a CSS position on the desktop view to the engine's integer screen position;
 //  - WheelAccumulator turns the DOM's deltaY into the engine's wheel delta (WHEEL_DELTA 120 per notch, positive = away from the user).
 import { BTN, IN, SCREEN, type RawInput } from './events.ts';
-import { keyInfo, type KeyInfo } from './keymap.ts';
+import { KEY_FLAG, keyInfo, textRecords, type CompositionOp, type KeyInfo } from './keymap.ts';
+
+/** the `ext` word of a key record: the extended flag of the key and the IME flag (keymap.ts KEY_FLAG) */
+const keyFlags = (k: KeyInfo, ime: boolean): number => (k.ext ? KEY_FLAG.EXT : 0) | (ime ? KEY_FLAG.IME : 0);
 
 export interface ViewRect {
   left: number;
@@ -47,7 +50,7 @@ export class InputTracker {
   private mask = 0;
   private lastX = -1;
   private lastY = -1;
-  private readonly held = new Map<string, KeyInfo>();
+  private readonly held = new Map<string, { k: KeyInfo; ime: boolean }>();
   private readonly emit: (e: RawInput) => void;
   constructor(emit: (e: RawInput) => void) {
     this.emit = emit;
@@ -91,27 +94,34 @@ export class InputTracker {
     this.emit({ k: 'mouse', kind: IN.WHEEL, x, y, data: delta });
   }
 
-  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state) */
-  keyDown(code: string): boolean {
+  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME) */
+  keyDown(code: string, ime = false): boolean {
     const k = keyInfo(code);
     if (!k) return false;
-    this.held.set(code, k);
-    this.emit({ k: 'key', kind: IN.KDOWN, vk: k.vk, scan: k.scan, ext: k.ext ? 1 : 0 });
+    this.held.set(code, { k, ime });
+    this.emit({ k: 'key', kind: IN.KDOWN, vk: k.vk, scan: k.scan, ext: keyFlags(k, ime) });
     return true;
   }
 
-  keyUp(code: string): boolean {
+  /** the key-up carries the flag its key-down had (`held`), so a key goes up as it went down; the flag of the event serves a key that was not held */
+  keyUp(code: string, ime = false): boolean {
     const k = keyInfo(code);
     if (!k) return false;
+    const down = this.held.get(code);
     this.held.delete(code);
-    this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: k.ext ? 1 : 0 });
+    this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: keyFlags(k, down ? down.ime : ime) });
     return true;
+  }
+
+  /** the text of a composition or of inserted text: one record per UTF-16 code unit (keymap.ts textRecords) */
+  text(op: CompositionOp): void {
+    for (const r of textRecords(op)) this.emit({ k: 'text', kind: IN.TEXT, ...r });
   }
 
   /** the desktop lost the focus (blur, hidden tab, window deactivated): release every key (last pressed first) and every button */
   releaseAll(): void {
-    for (const [, k] of [...this.held.entries()].reverse())
-      this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: k.ext ? 1 : 0 });
+    for (const [, h] of [...this.held.entries()].reverse())
+      this.emit({ k: 'key', kind: IN.KUP, vk: h.k.vk, scan: h.k.scan, ext: keyFlags(h.k, h.ime) });
     this.held.clear();
     if (this.mask !== 0) this.pointerCancel();
   }

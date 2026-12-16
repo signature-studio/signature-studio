@@ -4,6 +4,7 @@
 // Scan codes are set 1 make codes (the same table as scan_of_vk in ss_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
 // "the right-hand ALT and CTRL keys ...; the INS, DEL, HOME, END, PAGE UP, PAGE DOWN, and arrow keys in the clusters to the left of the numeric keypad; and the divide (/) and ENTER keys in the numeric keypad".
 // Left / right modifiers are sent as VK_LSHIFT ... VK_RMENU: the engine keeps GetKeyState of the generic code in step and puts the generic code in the message (ss_input.c translate_key).
+import { TEXT_OP, type TextOp } from './events.ts';
 
 export interface KeyInfo {
   vk: number;
@@ -130,21 +131,149 @@ export interface KeyDecision {
   /** the browser's own action for it is suppressed (preventDefault) */
   prevent: boolean;
   why: string;
+  /** the key was taken by an IME composition (KEY_FLAG.IME): the engine gives it to a text field as the composition only */
+  ime?: boolean;
 }
+
+/** the `ext` flags of a key record (lift/runtime/ss_input.h ss_input_host_key): bit 0 the extended key, bit 1 a key an IME took (issue #1947) */
+export const KEY_FLAG = { EXT: 1, IME: 2 } as const;
 
 /**
  * What the desktop does with a key while it has the focus.
  *  - not forwarded and not suppressed (the browser keeps them): Tab (unless `sendTab`), Ctrl+W (and Cmd+W). Tab is how the keyboard leaves the desktop; Ctrl+W closes the tab (a page cannot stop it anyway).
  *  - F5 is the engine's (FL: show / hide the Playlist; Learn WM_KEYDOWN: a key message goes to the window with the focus): it is forwarded and the browser's reload is suppressed, like every other key of the table. Neither Chromium's reserved list (kReservedCommandIds) nor Firefox's `reserved="true"` keys contain F5, so a page may cancel it.
- *  - not forwarded: the Meta keys (the OS takes them), an IME composition (keyCode 229 / isComposing), a code the table does not know.
+ *  - not forwarded: the Meta keys (the OS takes them), a code the table does not know.
+ *  - a key an IME took (keyCode 229 / isComposing; its `code` is still the physical key) is forwarded with KEY_FLAG.IME and its browser action left alone (the IME owns it). A Japanese IME turns the letters of
+ *    the desktop into such keys, so the engine must still get them: the engine gives such a key to a text field only as the composition, and to any other window as the key (ss_input.c translate_key).
+ *    Enter, Space, Escape and the arrows that confirm or cancel a composition carry keyCode 229 too: while a window that is no text field has the focus they reach it as keys, so its default button or its Enter action can run.
+ *    This is a deliberate trade-off: the engine drops such a key for a text field only, and a non-text window cannot tell it from its own key.
  *  - every other key is forwarded and its browser action suppressed (space and arrows scroll, Backspace, Ctrl+S, Ctrl+P, Ctrl+V, F1, ...), only while the desktop has the focus (the caller attaches this to the desktop element).
  *    Ctrl+V is one of them (Issue #1482): no paste event comes, the engine's GetClipboardData reads the clipboard through the Clipboard API (app/src/engine/clipboard.ts).
  */
 export function keyPolicy(e: KeyEventLike, opts: { sendTab?: boolean } = {}): KeyDecision {
-  if (e.isComposing || e.keyCode === 229) return { forward: false, prevent: false, why: 'ime' };
+  const ime = e.isComposing === true || e.keyCode === 229;
   if (e.code === 'Tab' && !opts.sendTab) return { forward: false, prevent: false, why: 'tab-leaves-the-desktop' };
   if (e.code === 'KeyW' && (e.ctrlKey || e.metaKey)) return { forward: false, prevent: false, why: 'close-tab' };
   if (e.code === 'MetaLeft' || e.code === 'MetaRight') return { forward: false, prevent: false, why: 'meta' };
   if (!keyInfo(e.code)) return { forward: false, prevent: false, why: 'unknown-code' };
+  if (ime) return { forward: true, prevent: false, why: 'ime', ime: true };
   return { forward: true, prevent: true, why: 'forward' };
+}
+
+/**
+ * The text the page sends for an IME composition and for text that is typed without a key of the table (issue #1947). The strings are JavaScript strings, which are
+ * UTF-16: utf16Units() gives the code units the engine takes, a surrogate pair stays two units.
+ *  - compose: the composition string now (it replaces the one shown before; '' clears it);
+ *  - commit: text that stays (the result of a composition, or inserted text);
+ *  - cancel: the composition is dropped, nothing stays.
+ */
+export type CompositionOp = { k: 'compose'; text: string } | { k: 'commit'; text: string } | { k: 'cancel' };
+
+/** the code units (UTF-16) of a string, in order: the form the engine's input takes; a character outside the BMP is two units */
+export function utf16Units(text: string): number[] {
+  return Array.from({ length: text.length }, (_, i) => text.charCodeAt(i));
+}
+
+/**
+ * The text records of one operation (events.ts TextRaw, without its kind): one per UTF-16 code unit, `first` on the first one, which makes the engine take the
+ * composition shown before away. A composition that becomes '' is a cancel (one record with no unit).
+ */
+export function textRecords(op: CompositionOp): { op: TextOp; unit: number; first: boolean }[] {
+  if (op.k === 'cancel') return [{ op: TEXT_OP.CANCEL, unit: 0, first: true }];
+  const units = utf16Units(op.text);
+  if (units.length === 0) return op.k === 'compose' ? [{ op: TEXT_OP.CANCEL, unit: 0, first: true }] : [];
+  const kind = op.k === 'compose' ? TEXT_OP.COMPOSE : TEXT_OP.COMMIT;
+  return units.map((unit, i) => ({ op: kind, unit, first: i === 0 }));
+}
+
+/** the InputEvent inputTypes that carry inserted text (ImeComposer.insert) */
+const COMMIT_INPUT_TYPES = new Set(['insertText', 'insertCompositionText', 'insertFromComposition']);
+
+/**
+ * Turns the DOM composition and beforeinput facts into CompositionOps without a duplicate (issue #1947). The composition events are the authority for a composition: the
+ * beforeinput of a composition (insertCompositionText, insertFromComposition) is not used, and neither is an insertText while a composition is open. A text
+ * committed with compositionend is not sent a second time when the browser then reports it as an insertText of the same string. A key the policy forwarded
+ * (noteKey) starts a new fact: the browser's text for it is the engine's (its TranslateMessage makes the WM_CHAR), so the pending duplicate guard is dropped.
+ * The state depends on the browser's compositionend: a composition that the browser never ends keeps `composing` set, so insert() takes no commit until the next compositionend.
+ * Browsers end a composition on blur, and pointer.ts (release) takes it away on the engine's side at the same time.
+ */
+export class ImeComposer {
+  private composing = false;
+  private shown = '';
+  private endedWith: string | null = null;
+  /** reset() took the open composition away: the browser keeps the composition open, so its text is not sent until its compositionend */
+  private discarded = false;
+
+  /** a composition is open: compositionstart (or an update) was seen and no compositionend has come yet */
+  get isComposing(): boolean {
+    return this.composing;
+  }
+
+  /** compositionstart */
+  start(): CompositionOp[] {
+    this.composing = true;
+    this.shown = '';
+    this.endedWith = null;
+    this.discarded = false;
+    return [];
+  }
+
+  /** compositionupdate: `data` is the whole composition string now; an empty one takes the composition away (one cancel, the same record compositionend('') would make) */
+  update(data: string): CompositionOp[] {
+    this.composing = true;
+    if (this.discarded || data === this.shown) return [];
+    this.shown = data;
+    return [data === '' ? { k: 'cancel' } : { k: 'compose', text: data }];
+  }
+
+  /** compositionend: `data` is the text the composition ends with ('' = cancelled); a discarded composition ends with nothing sent, and so does a cancel that update('') already sent */
+  end(data: string): CompositionOp[] {
+    const shownBefore = this.shown;
+    const wasDiscarded = this.discarded;
+    this.composing = false;
+    this.discarded = false;
+    this.shown = '';
+    if (wasDiscarded) {
+      // the browser may still report the discarded text as an insertion after this compositionend: the duplicate guard drops that one report
+      this.endedWith = data;
+      return [];
+    }
+    if (data === '') {
+      this.endedWith = null;
+      return shownBefore !== '' ? [{ k: 'cancel' }] : [];
+    }
+    this.endedWith = data;
+    return [{ k: 'commit', text: data }];
+  }
+
+  /**
+   * beforeinput (`inputType` is the InputEvent's): an insertion outside a composition is a commit. A commit the browser makes without composition events (an IME's text
+   * through Input.insertText) may be labelled insertCompositionText or insertFromComposition, so those count too; a composition's own beforeinput while one is open is left to its events
+   */
+  insert(data: string, inputType: string): CompositionOp[] {
+    if (!COMMIT_INPUT_TYPES.has(inputType) || this.composing || data === '') return [];
+    if (this.endedWith !== null) {
+      const dup = this.endedWith === data;
+      this.endedWith = null;
+      if (dup) return [];
+    }
+    return [{ k: 'commit', text: data }];
+  }
+
+  /** a keydown the page handles as a key (forwarded or not): the duplicate guard of the last composition is no longer valid */
+  noteKey(): void {
+    this.endedWith = null;
+  }
+
+  /**
+   * A press, a release, a pointercancel or the loss of the focus takes an open composition away: it is cancelled in the engine, and the browser's text for it is not
+   * sent again (the browser still has the composition open until its compositionend, so `composing` stays set)
+   */
+  reset(): CompositionOp[] {
+    const take = this.composing && !this.discarded;
+    this.discarded = this.composing;
+    this.shown = '';
+    this.endedWith = null;
+    return take ? [{ k: 'cancel' }] : [];
+  }
 }

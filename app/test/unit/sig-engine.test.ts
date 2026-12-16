@@ -150,7 +150,7 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     if (mem) (eng as unknown as { memory: unknown }).memory = mem;
     return eng;
   };
-  it('inputApi passes the arguments of ss_g3_mouse / ss_g3_key / ss_g3_clock_to in the order of sigengine_idle.c', async () => {
+  it('inputApi passes the arguments of ss_g3_mouse / ss_g3_key / ss_g3_clock_to / ss_g3_text in the order of sigengine_idle.c', async () => {
     const calls: string[] = [];
     const eng = await withExports({
       ss_g3_mouse: (k: number, x: number, y: number, d: number) => {
@@ -164,15 +164,24 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
       ss_g3_clock_to: (t: number) => {
         calls.push(`clock ${t}`);
       },
+      ss_g3_text: (op: number, unit: number, first: number) => {
+        calls.push(`text ${op} ${unit} ${first}`);
+        return 1;
+      },
     });
     const api = eng.inputApi!;
     expect(api.mouse(2, 958, 599, 0)).toBe(1);
     expect(api.key(5, 0x20, 0x39, 0)).toBe(1);
     api.clockTo(36_000_160_000);
-    expect(calls).toEqual(['mouse 2 958 599 0', 'key 5 32 57 0', 'clock 36000160000']);
+    expect(api.text({ k: 'text', kind: 12, op: 2, unit: 0x65e5, first: true })).toBe(1);
+    expect(calls).toEqual(['mouse 2 958 599 0', 'key 5 32 57 0', 'clock 36000160000', 'text 2 26085 1']);
+  });
+  it('a wasm without ss_g3_text has no inputApi (the text export is required with the other input exports; no fallback)', async () => {
+    const eng = await withExports({ ss_g3_mouse: () => 1, ss_g3_key: () => 1, ss_g3_clock_to: () => undefined });
+    expect(eng.inputApi).toBeNull();
   });
   it('decision 0272: taskbarIconic needs both taskbar exports of sigengine_idle.c; syscommand is in the inputApi only with both; a bundle built before decision 0267 has neither (null, nothing is shown)', async () => {
-    const base = { ss_g3_mouse: () => 1, ss_g3_key: () => 1, ss_g3_clock_to: () => undefined };
+    const base = { ss_g3_mouse: () => 1, ss_g3_key: () => 1, ss_g3_clock_to: () => undefined, ss_g3_text: () => 1 };
     const none = await withExports(base);
     expect(none.taskbarIconic()).toBeNull();
     expect(Object.getOwnPropertyDescriptor(none.inputApi!, 'syscommand')?.value).toBeUndefined();

@@ -201,3 +201,35 @@ describe('the input ring', () => {
     expect(r.pending).toBe(1);
   });
 });
+
+describe('the input ring: text (issue #1947)', () => {
+  it('carries the text units of an operation in order, with the operation, the code unit and the first flag', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const evs: RawInput[] = [
+      { k: 'text', kind: IN.TEXT, op: 1, unit: 0x65e5, first: true },
+      { k: 'text', kind: IN.TEXT, op: 1, unit: 0xd842, first: false },
+      { k: 'text', kind: IN.TEXT, op: 3, unit: 0, first: true },
+    ];
+    evs.forEach((ev, i) => expect(w.push(i + 1, 2.5 + i, ev)).toBe(true));
+    const got: RawInput[] = [];
+    r.drain((rec) => {
+      expect(takenAtSchedulerPoint(rec.ev)).toBe(true);
+      got.push(rec.ev);
+    });
+    expect(got).toEqual(evs);
+  });
+  it('a text record behind a syscmd waits in the ring with it, for the idle', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const text: RawInput = { k: 'text', kind: IN.TEXT, op: 2, unit: 0xff21, first: true };
+    w.push(1, 0, { k: 'syscmd', kind: IN.SYSCMD, lid: 3, cmd: SC.CLOSE });
+    w.push(2, 0, text);
+    const got: RingRecord[] = [];
+    expect(r.drainN(Infinity, (rec) => (takenAtSchedulerPoint(rec.ev) ? (got.push(rec), true) : false))).toBe(0);
+    expect(got).toEqual([]);
+    expect(r.pending).toBe(2);
+  });
+});

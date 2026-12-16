@@ -10,6 +10,8 @@ import {
   type MouseRaw,
   type RawInput,
   type SyscmdRaw,
+  type TextOp,
+  type TextRaw,
 } from './events.ts';
 
 export const RING_CAPACITY = 1024;
@@ -25,7 +27,8 @@ const T_MOUSE = 1,
   T_KEY = 2,
   T_DISPLAY = 3,
   T_SYSCMD = 4,
-  T_DETACHED = 5;
+  T_DETACHED = 5,
+  T_TEXT = 6;
 
 export const newRingBuffer = (): SharedArrayBuffer => new SharedArrayBuffer(RING_BYTES);
 
@@ -83,6 +86,12 @@ export class RingWriter {
       this.i32[r + 2] = ev.kind;
       this.i32[r + 3] = ev.lid;
       this.i32[r + 4] = ev.cmd;
+      this.i32[r + 5] = 0;
+    } else if (ev.k === 'text') {
+      this.i32[r + 1] = T_TEXT;
+      this.i32[r + 2] = ev.op;
+      this.i32[r + 3] = ev.unit;
+      this.i32[r + 4] = ev.first ? 1 : 0;
       this.i32[r + 5] = 0;
     } else {
       this.i32[r + 1] = ev.k === 'detached' ? T_DETACHED | (ev.kind << 8) : T_KEY;
@@ -173,22 +182,30 @@ export class RingReader {
                   lid: this.i32[r + 3] as number,
                   cmd: this.i32[r + 4] as number,
                 }
-              : (t! & 255) === T_DETACHED
+              : t === T_TEXT
                 ? {
-                    k: 'detached',
-                    kind: t! >>> 8,
-                    hwnd: this.i32[r + 2]! >>> 0,
-                    a: this.i32[r + 3]!,
-                    b: this.i32[r + 4]!,
-                    c: this.i32[r + 5]!,
+                    k: 'text',
+                    kind: IN.TEXT,
+                    op: this.i32[r + 2] as TextOp,
+                    unit: this.i32[r + 3] as number,
+                    first: this.i32[r + 4] !== 0,
                   }
-                : {
-                    k: 'key',
-                    kind: this.i32[r + 2] as KeyRaw['kind'],
-                    vk: this.i32[r + 3] as number,
-                    scan: this.i32[r + 4] as number,
-                    ext: this.i32[r + 5] as number,
-                  };
+                : (t! & 255) === T_DETACHED
+                  ? {
+                      k: 'detached',
+                      kind: t! >>> 8,
+                      hwnd: this.i32[r + 2]! >>> 0,
+                      a: this.i32[r + 3]!,
+                      b: this.i32[r + 4]!,
+                      c: this.i32[r + 5]!,
+                    }
+                  : {
+                      k: 'key',
+                      kind: this.i32[r + 2] as KeyRaw['kind'],
+                      vk: this.i32[r + 3] as number,
+                      scan: this.i32[r + 4] as number,
+                      ext: this.i32[r + 5] as number,
+                    };
       const rec: RingRecord = { seq: this.i32[r] as number, tPage: this.f64[(r + 6) >> 1] as number, ev };
       if (fn(rec) === false) return n;
       Atomics.store(this.i32, TAIL, tail + 1);
@@ -198,7 +215,7 @@ export class RingReader {
 }
 
 /** decision 0280: the kinds of input that the runtime queues at a scheduler point, with the same functions the exports use (ss_g3_mouse / ss_g3_key / ss_g3_display). Any other kind (the task bar's syscmd, decision 0272, or a later one) is not taken there: it stays in the ring, with the records behind it, for the IdleDriver at the engine's next idle. */
-export const takenAtSchedulerPoint = (ev: RawInput): ev is MouseRaw | KeyRaw | DisplayRaw | DetachedRaw =>
+export const takenAtSchedulerPoint = (ev: RawInput): ev is MouseRaw | KeyRaw | DisplayRaw | DetachedRaw | TextRaw =>
   ev.k !== 'syscmd';
 
 export { IN };

@@ -48,7 +48,8 @@ int32_t ss_norm_page(uint32_t form, const uint16_t *src, uint32_t src_len, uint1
 
 /* RING-POLL-BEGIN (tests/gpu7_ring_poll.rs cuts the text between these two markers out of this file and compiles it natively with fake imports) */
 /* Decision 0280 (PROVISIONAL): the page's input ring, read by the scheduler. ss_js_input_poll (ss_idle_lib.js; a plain synchronous import) copies up to `max` records of the Worker's ring into `buf` (8 words each: 0 type 1 mouse / 2 key / 3 display, 1 kind, 2..4 the values of the event as for ss_g3_mouse / ss_g3_key / ss_g3_display, 5 the page's sequence number, 6 the answer of the runtime, 7 unused) and returns the count (0 when
- * the ring is empty: one Atomics.load pair); the runtime queues each with the SAME functions the exports use, writes 1 (queued) or 0 (refused) into word 6, and tells the Worker with ss_js_input_done. No wasm export is called from JS, so nothing re-enters the engine. */
+ * the ring is empty: one Atomics.load pair); the runtime queues each with the SAME functions the exports use, writes 1 (queued) or 0 (refused) into word 6, and tells the Worker with ss_js_input_done. No wasm export is called from JS, so nothing re-enters the engine.
+ * Issue #1947: type 5 is a text unit (1 op, 2 the UTF-16 unit, 3 first; ss_input_host_text). */
 int ss_js_input_poll(uint32_t *buf, int max);
 void ss_js_input_done(uint32_t *buf, int n);
 #define SS_RING_REC 8
@@ -70,6 +71,7 @@ void ss_input_ring_poll(void) {
         else if (r[0] == 2u) res = ss_input_host_key((int)r[1], r[2], r[3], (int)r[4]);
         else if (r[0] == 3u) res = ss_input_host_display(r[2], r[3]);
         else if (r[0] == 4u) res = ss_input_host_detached(r[2], (int)r[1], (int32_t)r[3], (int32_t)r[4], (int32_t)r[6]);
+        else if (r[0] == 5u) res = ss_input_host_text((int)r[1], r[2], (int)r[3]);
         r[6] = (uint32_t)res;
     }
     if (n > 0) ss_js_input_done(buf, n);
@@ -105,6 +107,8 @@ EMSCRIPTEN_KEEPALIVE int ss_g3_mouse(int kind, int x, int y, int data) { return 
 EMSCRIPTEN_KEEPALIVE int ss_g3_key(int kind, unsigned vk, unsigned scan, int ext) { return ss_input_host_key(kind, vk, scan, ext); }
 /* decision 0212: the display changed to w x h (lift/runtime/ss_input.h ss_input_host_display); 1 = queued */
 EMSCRIPTEN_KEEPALIVE int ss_g3_display(unsigned w, unsigned h) { return ss_input_host_display(w, h); }
+/* Issue #1947: one UTF-16 unit of text (lift/runtime/ss_input.h ss_input_host_text); 1 = queued. Called by the Worker when the idle path takes a record of the ring. */
+EMSCRIPTEN_KEEPALIVE int ss_g3_text(int op, unsigned unit, int first) { return ss_input_host_text(op, unit, first); }
 /* Issue #1402: the page's measured rate of requestAnimationFrame, put at an idle: DwmFlush's frames and EnumDisplaySettingsW's frequency follow it from the next call (1 = taken, 0 = refused: outside 24..1000) */
 EMSCRIPTEN_KEEPALIVE int ss_g3_hz(unsigned hz) { return ss_display_hz_put(hz); }
 /* Issue #1402: the number of DwmFlush calls so far (the page reads it at each idle, for the rate the guest is paced at) */

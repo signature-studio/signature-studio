@@ -27,6 +27,10 @@ function rig(opts: { maxQueue?: number; rate?: number; mouseResult?: number } = 
       clockTo: (ticks) => {
         calls.push(`clock ${ticks}`);
       },
+      text: (ev) => {
+        calls.push(`text ${ev.op} ${ev.unit} ${ev.first}`);
+        return 1;
+      },
       hz: (hz) => {
         calls.push(`hz ${hz}`);
         return 1;
@@ -127,6 +131,17 @@ describe("IdleDriver: the engine's idle in wall-clock mode", () => {
     expect(r.live()).toHaveLength(0);
     expect(r.d.stats.injected).toBe(1);
     expect(r.injected[0]?.[0]).toMatchObject({ seq: 7, tPage: 5 });
+  });
+
+  it('a text unit (issue #1947) is given to the engine as a text record, in order with the keys', () => {
+    const r = rig();
+    r.idle(1, 1_000_000, 0);
+    const unit: RawInput = { k: 'text', kind: IN.TEXT, op: 1, unit: 0x306b, first: true };
+    expect(r.d.submit(unit, 3, 0)).toBe('applied');
+    r.idle(2, 1_000_000, 0);
+    expect(r.d.submit(kd, 4, 0)).toBe('applied');
+    expect(r.calls).toEqual(['text 1 12395 true', 'key 5 d 1c 0']);
+    expect(r.delivered).toEqual([0, 0]);
   });
 
   it("the clock never passes the engine's next deadline (it would skip it)", () => {
@@ -297,7 +312,7 @@ describe("IdleDriver: the engine's idle in wall-clock mode", () => {
     let t = 1000;
     let nextId = 1;
     const d = new IdleDriver(
-      { mouse: () => 1, key: () => 1, clockTo: () => {} },
+      { mouse: () => 1, key: () => 1, clockTo: () => {}, text: () => 1 },
       {
         deliver: () => true,
         now: () => t,

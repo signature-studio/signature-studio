@@ -579,6 +579,12 @@ function inputPoll(ptr: number, max: number): number {
       i32[o + 2] = ev.vk;
       i32[o + 3] = ev.scan;
       i32[o + 4] = ev.ext;
+    } else if (ev.k === 'text') {
+      i32[o] = 5;
+      i32[o + 1] = ev.op;
+      i32[o + 2] = ev.unit;
+      i32[o + 3] = ev.first ? 1 : 0;
+      i32[o + 4] = 0;
     } else if (ev.k === 'display') {
       i32[o] = 3;
       i32[o + 1] = ev.kind;

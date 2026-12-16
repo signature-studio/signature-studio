@@ -12,6 +12,7 @@ export const IN = {
   DETACHED_SIZE: 9,
   DETACHED_CLOSE: 10,
   DETACHED_HOST: 11,
+  TEXT: 12,
 } as const;
 /** the system commands the page may send (Learn WM_SYSCOMMAND; lift/runtime/ss_input.h ss_input_host_syscommand accepts SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060 and SC_RESTORE 0xF120) */
 export const SC = { CLOSE: 0xf060, RESTORE: 0xf120 } as const;
@@ -29,15 +30,21 @@ export type MouseRaw = {
   data: number;
 };
 export type KeyRaw = { k: 'key'; kind: typeof IN.KDOWN | typeof IN.KUP; vk: number; scan: number; ext: number };
+/** Issue #1947: one UTF-16 code unit of text for the focused window (lift/runtime/ss_input.h SS_IN_TEXT). `op` is what the unit does (TEXT_OP); `first` marks the first unit of an operation: the composition shown before is taken away first */
+export type TextRaw = { k: 'text'; kind: typeof IN.TEXT; op: TextOp; unit: number; first: boolean };
+/** the text operations: the composition now shown (replaced at each update), a committed text (it stays), the composition dropped (nothing stays) */
+export const TEXT_OP = { COMPOSE: 1, COMMIT: 2, CANCEL: 3 } as const;
+export type TextOp = (typeof TEXT_OP)[keyof typeof TEXT_OP];
 /** decision 0212: the display changed to width x height (lift/runtime/ss_input.h SS_IN_DISPLAY): not a user's input; it travels the same road so that it reaches the engine only when the engine is idle */
 export type DisplayRaw = { k: 'display'; kind: typeof IN.DISPLAY; width: number; height: number };
 /** decision 0272: the taskbar button of window `lid` was pressed (lift/runtime/ss_input.h SS_IN_SYSCMD: the engine sends WM_SYSCOMMAND(cmd) to the window when its thread next retrieves messages). `lid` is the number the engine itself reported (ss_g3_taskbar_iconic); the page names no window */
 export type SyscmdRaw = { k: 'syscmd'; kind: typeof IN.SYSCMD; lid: number; cmd: number };
 /** One record addressed to a detached guest root. Operands are local physical x/y/data, vk/scan/ext, or width/height/0. */
 export type DetachedRaw = { k: 'detached'; hwnd: number; kind: number; a: number; b: number; c: number };
-export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw | DetachedRaw;
+export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw | DetachedRaw | TextRaw;
 
 export const describeRaw = (r: RawInput): string => {
+  if (r.k === 'text') return `text ${r.op} unit 0x${r.unit.toString(16)}${r.first ? ' first' : ''}`;
   if (r.k === 'detached') return `detached input ${r.kind} for HWND ${r.hwnd} (${r.a}, ${r.b}, ${r.c})`;
   if (r.k === 'display') return `display change to ${r.width}x${r.height}`;
   if (r.k === 'syscmd') return `system command 0x${r.cmd.toString(16)} for window ${r.lid}`;
