@@ -33,10 +33,8 @@
     "ACCESS_AUD": "88222f77dafac61c8406a9cbf1f87b032fc4777eceee37af97a56b7b7fcdbd88",
   },
   "previews": {
-    "r2_buckets": [
-      { "binding": "ASSETS_BUCKET", "bucket_name": "signature-studio-assets" },
-      { "binding": "PERF_BUCKET", "bucket_name": "signature-studio-cache" },
-    ],
+    // D-01/D-02: PR previews bind zero R2 buckets (and zero Service Bindings) so previews cannot access production R2 or serve stale production engine assets; only static app/dist is served behind fail-closed checkAccess().
+    "r2_buckets": [],
     "vars": {
       "ACCESS_TEAM_DOMAIN": "cabbage916.cloudflareaccess.com",
       "ACCESS_AUD": "88222f77dafac61c8406a9cbf1f87b032fc4777eceee37af97a56b7b7fcdbd88",

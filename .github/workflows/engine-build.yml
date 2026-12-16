@@ -278,7 +278,7 @@ jobs:
           STATE: "${{ needs.scope.result }}|${{ needs.scope.outputs.engine_changed == 'true' && (github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')) }}|${{ needs.scope.outputs.has_dependabot == 'true' && (needs.build-engine.result == 'skipped' && needs.verify-dependabot-engine.result || 'unexpected-build-engine') || needs.build-engine.result }}|${{ needs.e2e-tier1.result }}|${{ needs.perf-gate.result }}"
         run: 'IFS="|" read -r SC REQ B E P <<< "$STATE"; echo "merge-gate(engine-build): sc=$SC req=$REQ b=$B e=$E p=$P" && [ "$SC" = "success" ] && { [ "$REQ" = "true" ] && [ "$B" = "success" ] && [ "$E" = "success" ] && [ "$P" = "success" ] || { [ "$REQ" != "true" ] && [[ "$B" =~ ^(success|skipped)$ ]] && [[ "$E" =~ ^(success|skipped)$ ]] && [[ "$P" =~ ^(success|skipped)$ ]]; }; }'
   deploy-preview:
-    name: Deploy PR Worker Preview (no production R2 writes)
+    name: Deploy PR Worker Preview (static app/dist on main Worker, no R2/engine)
     needs:
       - build-engine
       - e2e-tier1
@@ -289,11 +289,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: main
           persist-credentials: false
-      - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/deploy-worker
         with:
-          sync-r2: "false"
           preview-name: pr-${{ github.event.pull_request.number }}
           app-dist-artifact: app-dist-engine-${{ github.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

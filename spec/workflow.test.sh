@@ -569,21 +569,21 @@ ok "T-02: dead specs/tools removed, gen-wave-plugins & plugin-hooks fixed, Tier-
   fi
 )" true
 
-# 7b. Workers Preview Deploy (same-repo PRs only, no production env, no R2 writes) & Wrangler fail-closed previews
+# 7b. Workers Preview Deploy (same-repo PRs only, immutable ref:main checkout, no production env, zero setup-r2, no R2 bindings/writes) & Wrangler fail-closed previews (D-01/D-02)
 for f in app-ci.yml engine-build.yml; do
-  ok "$f deploy-preview gated on same-repo PR, no production env, sync-r2=false, preview-name=pr-*" \
-    "$(jq -r '[(.jobs["deploy-preview"].environment // "none"), (.jobs["deploy-preview"].if | test("pull_request") and test("head\\.repo\\.full_name == github\\.repository")), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | .with["sync-r2"]][0]), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | .with["preview-name"]][0] | startswith("pr-"))] | join("|")' "$T/$f.json")" \
-    "none|true|false|true"
+  ok "$f deploy-preview gated on same-repo PR, ref:main checkout, no production env, zero setup-r2, sync-r2!=true, preview-name=pr-*, Deploy PR Worker Preview prefix" \
+    "$(jq -r '[(.jobs["deploy-preview"].environment // "none"), (.jobs["deploy-preview"].name | startswith("Deploy PR Worker Preview")), (.jobs["deploy-preview"].if | test("pull_request") and test("head\\.repo\\.full_name == github\\.repository")), ([.jobs["deploy-preview"].steps[] | select((.uses // "") | startswith("actions/checkout@")) | .with.ref == "main" and .with["persist-credentials"] == false] | (length == 1) and all), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/setup-r2")] | length == 0), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | (.with["sync-r2"] // "false") == "false"][0]), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | .with["preview-name"]][0] | startswith("pr-"))] | join("|")' "$T/$f.json")" \
+    "none|true|true|true|true|true|true"
 done
-ok "deploy-worker action supports preview-name & guards R2 upload on preview-name == ''" \
-  "$(jq -r '[(.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("ss-build upload")) | .if | contains("preview-name == '\'''\''")][0])] | join("|")' "$T/act-deploy-worker.json")" \
-  "true|true|true"
-ok "app/wrangler.jsonc enables preview_urls with workers_dev=false, fail-closed previews Access vars, and zero preview service bindings (L-129)" \
-  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET"),!c.previews?.services?.length].join("|"))' "$top/app/wrangler.jsonc")" \
+ok "deploy-worker action supports preview-name, validates preview inputs + app/dist overlay + zero wrangler build, and guards R2 upload on preview-name == ''" \
+  "$(jq -r '[(.inputs["sync-r2"].default == "false"), (.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("ss-build upload")) | .if | contains("preview-name == '\'''\''")][0]), ([.runs.steps[] | select((.run // "") | contains("pr-[1-9][0-9]*") and contains("rm -rf app/dist"))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("-type l") and contains("_headers") and contains("wrangler.*") and contains("c.build!==undefined"))] | length == 1)] | join("|")' "$T/act-deploy-worker.json")" \
   "true|true|true|true|true|true"
-ok "app/wrangler.jsonc uses signature-studio worker & signature-studio-* R2 buckets (L-104)" \
-  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); const bs=[...(c.r2_buckets??[]),...(c.previews?.r2_buckets??[])]; console.log([c.name==="signature-studio",bs.length>=4,bs.every(b=>String(b.bucket_name||"").startsWith("signature-studio-"))].join("|"))' "$top/app/wrangler.jsonc")" \
-  "true|true|true"
+ok "app/wrangler.jsonc isolates PR previews: workers_dev=false, preview_urls=true, no build command, fail-closed Access vars, previews.r2_buckets==[], zero preview services (D-01/D-02/L-129)" \
+  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,c.build===undefined,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),Array.isArray(c.previews?.r2_buckets)&&c.previews.r2_buckets.length===0,!c.previews?.services?.length].join("|"))' "$top/app/wrangler.jsonc")" \
+  "true|true|true|true|true|true|true"
+ok "app/wrangler.jsonc uses signature-studio worker & signature-studio-* top-level R2 buckets with zero preview R2 buckets (L-104/D-01)" \
+  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); const prod=c.r2_buckets??[]; const prev=c.previews?.r2_buckets??[]; console.log([c.name==="signature-studio",prod.length>=2,prod.some(b=>b.binding==="ASSETS_BUCKET"),prod.some(b=>b.binding==="PERF_BUCKET"),prod.every(b=>String(b.bucket_name||"").startsWith("signature-studio-")),prev.length===0].join("|"))' "$top/app/wrangler.jsonc")" \
+  "true|true|true|true|true|true"
 ok "setup-r2 action uses signature-studio-cache R2 bucket (L-104)" \
   "$(grep -c 'RUNS_ON_S3_BUCKET_CACHE=signature-studio-cache' "$ACT/setup-r2/action.yml")" 1
 ok "app-ci.yml pull_request has NO paths filter (prevents Protect main Ruleset deadlock)" \
@@ -1803,7 +1803,7 @@ ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, C
       ($eb.jobs.scope.outputs.has_dependabot == "${{ steps.verify-mg.outputs.has_dependabot }}"),
       (($eb.jobs["build-engine"].if // "") | contains("needs.scope.outputs.has_dependabot != '\''true'\''")),
       ([$eb.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("func-names-")) | .with["retention-days"] == 90] | (length == 1) and all),
-      ([$eb.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/setup-r2")] | length == 1),
+      ([$eb.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/setup-r2")] | length == 0),
       (($eb.jobs["build-dependabot-engine"].needs // []) | index("resolve-dependabot") != null and index("scope") != null),
       (($eb.jobs["build-dependabot-engine"].if // "") | contains("merge_group") and contains("needs.scope.outputs.has_dependabot == '\''true'\''")),
       (($eb.jobs["bundle-dependabot-engine"].if // "") | contains("merge_group")),

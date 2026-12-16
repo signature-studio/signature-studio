@@ -1,12 +1,12 @@
 name: Deploy Worker (Production or PR Preview, Optional R2 Bundle Sync)
-description: Deploys Cloudflare Worker (production deploy on main or preview --name on same-repo PRs); syncs engine bundle to R2 only when sync-r2 is true and preview-name is empty.
+description: Deploys Cloudflare Worker (production deploy on main or isolated static app/dist preview --name on same-repo PRs); syncs engine bundle to R2 only when sync-r2 is true and preview-name is empty.
 inputs:
   sync-r2:
-    description: Set true for engine-build main deploy to upload bundle & verify manifest; always skipped when preview-name is set
+    description: Set true for engine-build main deploy to upload bundle & verify manifest; always forbidden when preview-name is set
     required: false
     default: "false"
   preview-name:
-    description: Optional Cloudflare Worker Preview name (e.g. pr-123); when set, runs preview --name and skips all production R2 writes
+    description: Optional Cloudflare Worker Preview name (pr-<N>); deploys static app/dist onto main Worker with zero R2 bindings and forbids R2 sync
     required: false
     default: ""
   app-dist-artifact:
@@ -38,12 +38,35 @@ runs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
       run: bash tools/harness-v2/verify-deploy-head.sh
+    - name: Validate preview inputs & reset app/dist (D-01)
+      if: inputs.preview-name != '' || inputs.app-dist-artifact != ''
+      shell: bash
+      env:
+        PREVIEW_NAME: ${{ inputs.preview-name }}
+        SYNC_R2: ${{ inputs.sync-r2 }}
+        APP_DIST_ARTIFACT: ${{ inputs.app-dist-artifact }}
+      run: |
+        [ -z "$PREVIEW_NAME" ] || { [ "$SYNC_R2" != "true" ] && [ -n "$APP_DIST_ARTIFACT" ] && [[ "$PREVIEW_NAME" =~ ^pr-[1-9][0-9]*$ ]]; } || { echo "deploy-worker: invalid preview inputs" >&2; exit 1; }
+        [ -z "$APP_DIST_ARTIFACT" ] || rm -rf app/dist
     - name: Download freshly built app/dist artifact
       if: inputs.app-dist-artifact != ''
       uses: actions/download-artifact@v7.0.0
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
+    - name: Validate app/dist overlay & wrangler config (D-01)
+      if: inputs.app-dist-artifact != '' || inputs.preview-name != ''
+      shell: bash
+      env:
+        PREVIEW_NAME: ${{ inputs.preview-name }}
+        APP_DIST_ARTIFACT: ${{ inputs.app-dist-artifact }}
+      run: |
+        if [ -n "$APP_DIST_ARTIFACT" ]; then
+          [ -d app/dist ] && [ ! -L app/dist ] && [ -f app/dist/index.html ] && [ ! -L app/dist/index.html ] || { echo "deploy-worker: invalid app/dist" >&2; exit 1; }
+          bad=$(find app/dist \( -type l -o \( ! -type f ! -type d \) -o -iname '.wrangler' -o -iname 'wrangler.*' -o -iname '_worker.js' -o -iname '_routes.json' -o -iname '_headers' -o -iname '_redirects' -o -iname '.assetsignore' \) -print -quit)
+          [ -z "$bad" ] || { echo "deploy-worker: forbidden app/dist entry: $bad" >&2; exit 1; }
+        fi
+        [ -z "$PREVIEW_NAME" ] || node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync("app/wrangler.jsonc","utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1"));if(c.build!==undefined||Object.values(c.env??{}).some(e=>e&&e.build!==undefined)){console.error("deploy-worker: wrangler build forbidden on preview");process.exit(1);}'
     - name: Restore engine bundle from R2 cache (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       uses: runs-on/cache/restore@v5.0.7
