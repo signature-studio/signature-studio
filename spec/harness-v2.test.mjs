@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
+import { EXTERNAL_EXTRA_DATA_FILES, evaluateExternalExtraMode } from '../tools/harness-v2/external-extra-mode.mjs';
 import { GATING_ALLOWED_MARKS } from '../tools/e2e/lib/scenario.mjs';
 import {
   BRIDGE_BOT_LOGIN,
@@ -2022,10 +2023,16 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.equal(protectedHarnessSkip.action, 'skip');
   assert.match(protectedHarnessSkip.reason, /protected/);
 
-  // PRs modifying or renaming pr-review.yml, mint-app-token.*, run-e2e/action.yml, or E2E runner/judge/gating-membership files MUST skip even when auto-merge label is set
+  // PRs modifying or renaming pr-review.yml, mint-app-token.*, run-e2e/action.yml, setup-external-extra/action.yml,
+  // extract-external-extra.sh, external-extra-mode.mjs, ci/external-extra.tsv, ci/artifacts.lock, or E2E runner/judge/gating-membership files MUST skip even when auto-merge label is set
   assert.equal(touchesReviewGateFiles(['.github/workflows/pr-review.yml']), true);
   assert.equal(touchesReviewGateFiles([{ filename: 'tools/harness-v2/mint-app-token.sh' }]), true);
   assert.equal(touchesReviewGateFiles(['.github/actions/run-e2e/action.yml']), true);
+  assert.equal(touchesReviewGateFiles(['.github/actions/setup-external-extra/action.yml']), true);
+  assert.equal(touchesReviewGateFiles(['tools/harness-v2/extract-external-extra.sh']), true);
+  assert.equal(touchesReviewGateFiles(['tools/harness-v2/external-extra-mode.mjs']), true);
+  assert.equal(touchesReviewGateFiles(['ci/external-extra.tsv']), true);
+  assert.equal(touchesReviewGateFiles(['ci/artifacts.lock']), true);
   assert.equal(touchesReviewGateFiles(['tools/e2e/run.mjs']), true);
   assert.equal(touchesReviewGateFiles(['tools/e2e/judge.jq']), true);
   assert.equal(touchesReviewGateFiles(['tools/e2e/judge-coverage.jq']), true);
@@ -2045,6 +2052,14 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     true,
   );
   assert.equal(
+    touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: 'ci/artifacts.lock' }]),
+    true,
+  );
+  assert.equal(
+    touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: 'tools/harness-v2/external-extra-mode.mjs' }]),
+    true,
+  );
+  assert.equal(
     touchesProtectedHarness([{ filename: 'docs/old.md', previous_filename: 'tools/harness-v2/reconcile.mjs' }]),
     true,
   );
@@ -2056,7 +2071,12 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   for (const reviewGateFile of [
     '.github/workflows/pr-review.yml',
     '.github/actions/run-e2e/action.yml',
+    '.github/actions/setup-external-extra/action.yml',
     'tools/harness-v2/mint-app-token.sh',
+    'tools/harness-v2/extract-external-extra.sh',
+    'tools/harness-v2/external-extra-mode.mjs',
+    'ci/external-extra.tsv',
+    'ci/artifacts.lock',
     'tools/e2e/run.mjs',
     'tools/e2e/judge.jq',
     'tools/e2e/judge-coverage.jq',
@@ -2064,6 +2084,11 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     'tools/e2e/scenarios/smoke/index.mjs',
     'tools/e2e/scenarios/regression/index.mjs',
     { filename: 'docs/moved.md', previous_filename: '.github/workflows/pr-review.yml' },
+    { filename: 'docs/moved.md', previous_filename: '.github/actions/setup-external-extra/action.yml' },
+    { filename: 'docs/moved.md', previous_filename: 'tools/harness-v2/extract-external-extra.sh' },
+    { filename: 'docs/moved.md', previous_filename: 'tools/harness-v2/external-extra-mode.mjs' },
+    { filename: 'docs/moved.md', previous_filename: 'ci/external-extra.tsv' },
+    { filename: 'docs/moved.md', previous_filename: 'ci/artifacts.lock' },
     { filename: 'docs/moved.md', previous_filename: 'tools/e2e/judge.jq' },
     { filename: 'docs/moved.md', previous_filename: 'tools/e2e/lib/scenario.mjs' },
   ]) {
@@ -2074,7 +2099,9 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       checkRuns: [
         okRun(CHECK_TIER0, 1),
         okRun(CHECK_LLM_REVIEW, 2),
-        ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+        okRun(CHECK_BUILD_ENGINE, 3),
+        ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 30)),
         okRun('CodeQL', 99),
       ],
       enforcedChecks: codeScanningOnly,
@@ -24490,5 +24517,288 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
     }
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('L-133b: external-extra-mode.mjs enforces pull_request-only, fast-path diff, trusted operator, SHA/shallow-merge integrity, regular 100644 non-symlink files, and detached origin/main constants isolation', () => {
+  assert.deepEqual(EXTERNAL_EXTRA_DATA_FILES, ['ci/external-extra.tsv', 'ci/artifacts.lock']);
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const tmp = fs.mkdtempSync(path.join(repoRoot, '.tmp-l133b-ext-mode-'));
+  const REPO_NAME = 'signature-studio/signature-studio';
+  const runGit = (dir, args) =>
+    execFileSync('git', ['-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+    }).trim();
+
+  try {
+    const work = path.join(tmp, 'work');
+    fs.mkdirSync(path.join(work, 'ci'), { recursive: true });
+    fs.mkdirSync(path.join(work, 'tools/harness-v2'), { recursive: true });
+    runGit(work, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(work, 'ci/external-extra.tsv'), 'foo\tsmall\tinstallers/foo.zip\t10\tFoo\n');
+    fs.writeFileSync(path.join(work, 'ci/artifacts.lock'), `installers/foo.zip\t10\t${'a'.repeat(64)}\tetag1\n`);
+    fs.writeFileSync(path.join(work, 'README.md'), 'base\n');
+    fs.copyFileSync(path.join(repoRoot, 'tools/harness-v2/constants.mjs'), path.join(work, 'tools/harness-v2/constants.mjs'));
+    fs.copyFileSync(path.join(repoRoot, 'tools/harness-v2/external-extra-mode.mjs'), path.join(work, 'tools/harness-v2/external-extra-mode.mjs'));
+    runGit(work, ['add', '.']);
+    runGit(work, ['commit', '-q', '-m', 'base']);
+    const baseSha = runGit(work, ['rev-parse', 'HEAD']);
+    runGit(work, ['update-ref', 'refs/remotes/origin/main', baseSha]);
+
+    const writeEvent = (name, obj) => {
+      const p = path.join(tmp, `${name}.json`);
+      fs.writeFileSync(p, JSON.stringify(obj));
+      return p;
+    };
+    const makePr = (overrides = {}) => ({
+      isCrossRepository: false,
+      user: { login: 'pycabbage', type: 'User' },
+      head: { ref: 'harness/l133-valhalla-extra-plugins', sha: baseSha, repo: { full_name: REPO_NAME, fork: false } },
+      base: { ref: 'main', repo: { full_name: REPO_NAME } },
+      ...overrides,
+    });
+    const makeEnv = (evPath, sha, extra = {}) => ({
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_REPOSITORY: REPO_NAME,
+      GITHUB_EVENT_PATH: evPath,
+      GITHUB_SHA: sha,
+      ...extra,
+    });
+
+    // 1. Unchanged fast-path (even with unrelated file modified) -> fail-closed useHead=false
+    runGit(work, ['checkout', '-q', '-b', 'harness/unrelated']);
+    fs.writeFileSync(path.join(work, 'README.md'), 'changed\n');
+    runGit(work, ['commit', '-q', '-am', 'unrelated']);
+    const unrelatedSha = runGit(work, ['rev-parse', 'HEAD']);
+    const evUnrelated = writeEvent('unrelated', { pull_request: makePr({ head: { ref: 'harness/unrelated', sha: unrelatedSha, repo: { full_name: REPO_NAME, fork: false } } }) });
+    const resUnchanged = evaluateExternalExtraMode({ env: makeEnv(evUnrelated, unrelatedSha), cwd: work });
+    assert.deepEqual(resUnchanged, { useHead: false, reason: 'data-files-unchanged' });
+
+    // 2. Trusted-operator PR modifying ci/external-extra.tsv (direct HEAD === pr.head.sha) -> ALLOW
+    runGit(work, ['checkout', '-q', '-b', 'harness/l133-valhalla', baseSha]);
+    fs.appendFileSync(path.join(work, 'ci/external-extra.tsv'), 'bar\tsmall\tinstallers/bar.zip\t20\tBar\n');
+    runGit(work, ['commit', '-q', '-am', 'add bar']);
+    const prHeadSha = runGit(work, ['rev-parse', 'HEAD']);
+    const validPr = makePr({ head: { ref: 'harness/l133-valhalla', sha: prHeadSha, repo: { full_name: REPO_NAME, fork: false } } });
+    const validEv = writeEvent('valid', { pull_request: validPr });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(validEv, prHeadSha), cwd: work }), {
+      useHead: true,
+      reason: 'trusted-operator-data-only',
+    });
+
+    // 3. Non-pull_request events MUST fail closed immediately
+    for (const evName of ['merge_group', 'push', 'issue_comment', '']) {
+      const r = evaluateExternalExtraMode({ env: makeEnv(validEv, prHeadSha, { GITHUB_EVENT_NAME: evName }), cwd: work });
+      assert.equal(r.useHead, false, `event=${evName} must deny`);
+      assert.equal(r.reason, 'non-pull-request-event');
+    }
+
+    // 4. Author / branch / repo / base / payload / SHA fail-closed deny cases
+    const denyCases = [
+      ['untrusted human', { user: { login: 'random-user', type: 'User' } }, 'untrusted-author'],
+      ['bot with trusted login', { user: { login: 'pycabbage', type: 'Bot' } }, 'untrusted-author'],
+      ['worker bot', { user: { login: WORKER_BOT_LOGIN, type: 'Bot' } }, 'untrusted-author'],
+      ['agent/issue-* branch', { head: { ...validPr.head, ref: 'agent/issue-2155' } }, 'disallowed-head-ref'],
+      ['dependabot/* branch', { head: { ...validPr.head, ref: 'dependabot/cargo/serde-1.0' } }, 'disallowed-head-ref'],
+      ['empty head ref', { head: { ...validPr.head, ref: '' } }, 'disallowed-head-ref'],
+      ['fork flag true', { head: { ...validPr.head, repo: { full_name: REPO_NAME, fork: true } } }, 'cross-repo-or-fork'],
+      ['isCrossRepository true', { isCrossRepository: true }, 'cross-repo-or-fork'],
+      ['head repo mismatch', { head: { ...validPr.head, repo: { full_name: 'evil/signature-studio', fork: false } } }, 'repo-mismatch'],
+      ['base repo mismatch', { base: { ref: 'main', repo: { full_name: 'evil/signature-studio' } } }, 'repo-mismatch'],
+      ['non-main base ref', { base: { ref: 'agent/issue-99', repo: { full_name: REPO_NAME } } }, 'non-main-base'],
+      ['invalid pr.head.sha', { head: { ...validPr.head, sha: 'not-a-sha' } }, 'invalid-sha'],
+      ['mismatched pr.head.sha on 1-parent commit', { head: { ...validPr.head, sha: 'b'.repeat(40) } }, 'head-pr-sha-mismatch'],
+    ];
+    for (const [label, patch, expectedReason] of denyCases) {
+      const p = writeEvent(`deny-${label.replace(/[^a-z0-9]+/gi, '_')}`, { pull_request: { ...validPr, ...patch } });
+      const r = evaluateExternalExtraMode({ env: makeEnv(p, prHeadSha), cwd: work });
+      assert.equal(r.useHead, false, `${label} must deny`);
+      assert.equal(r.reason, expectedReason, `${label} reason`);
+    }
+    // GITHUB_SHA != HEAD and missing/malformed event JSON
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(validEv, 'c'.repeat(40)), cwd: work }), {
+      useHead: false,
+      reason: 'head-github-sha-mismatch',
+    });
+    const badJson = path.join(tmp, 'bad.json');
+    fs.writeFileSync(badJson, '{not-json');
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(badJson, prHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'invalid-event-json',
+    });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(path.join(tmp, 'missing.json'), prHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'invalid-event-json',
+    });
+
+    // 5. 2-parent PR merge commit (refs/pull/<N>/merge) accepted even on shallow fetch-depth=1 clone!
+    runGit(work, ['checkout', '-q', 'main']);
+    fs.writeFileSync(path.join(work, 'README.md'), 'main-advanced\n');
+    runGit(work, ['commit', '-q', '-am', 'advance main']);
+    const main2Sha = runGit(work, ['rev-parse', 'HEAD']);
+    runGit(work, ['checkout', '-q', '--detach', main2Sha]);
+    runGit(work, ['merge', '-q', '--no-ff', '-m', 'Merge PR head into main', prHeadSha]);
+    const mergeSha = runGit(work, ['rev-parse', 'HEAD']);
+    runGit(work, ['update-ref', 'refs/pull/2155/merge', mergeSha]);
+    // Verify parents order: parents[0] = main2Sha, parents[1] = prHeadSha
+    assert.equal(runGit(work, ['show', '-s', '--format=%P', mergeSha]), `${main2Sha} ${prHeadSha}`);
+    // Shallow clone at depth=1 (simulating actions/checkout fetch-depth: 1 + setup-r2 depth=1 origin/main fetch)
+    const shallow = path.join(tmp, 'shallow');
+    fs.mkdirSync(shallow, { recursive: true });
+    runGit(shallow, ['init', '-q']);
+    runGit(shallow, ['remote', 'add', 'origin', work]);
+    runGit(shallow, ['fetch', '-q', '--no-tags', '--depth=1', 'origin', 'refs/pull/2155/merge']);
+    runGit(shallow, ['checkout', '-q', '--detach', 'FETCH_HEAD']);
+    runGit(shallow, ['fetch', '-q', '--no-tags', '--depth=1', 'origin', 'refs/heads/main:refs/remotes/origin/main']);
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(validEv, mergeSha), cwd: shallow }), {
+      useHead: true,
+      reason: 'trusted-operator-data-only',
+    });
+    // Swapped parent (pr.head.sha === parents[0] instead of parents[1]) MUST fail closed!
+    const swappedEv = writeEvent('swapped', {
+      pull_request: makePr({ head: { ref: 'harness/l133-valhalla', sha: main2Sha, repo: { full_name: REPO_NAME, fork: false } } }),
+    });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(swappedEv, mergeSha), cwd: shallow }), {
+      useHead: false,
+      reason: 'head-pr-sha-mismatch',
+    });
+
+    // 5b. Commit message body containing forged `parent <sha>` lines MUST NOT spoof 2-parent merge commit!
+    runGit(work, ['checkout', '-q', '-b', 'harness/spoof-msg', prHeadSha]);
+    const spoofPrSha = 'd'.repeat(40);
+    fs.appendFileSync(path.join(work, 'ci/external-extra.tsv'), 'baz\tsmall\tinstallers/baz.zip\t30\tBaz\n');
+    runGit(work, ['commit', '-q', '-am', `spoof\n\nparent ${spoofPrSha}\n`]);
+    const spoofCommitSha = runGit(work, ['rev-parse', 'HEAD']);
+    const spoofEv = writeEvent('spoof-msg', {
+      pull_request: makePr({ head: { ref: 'harness/spoof-msg', sha: spoofPrSha, repo: { full_name: REPO_NAME, fork: false } } }),
+    });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(spoofEv, spoofCommitSha), cwd: work }), {
+      useHead: false,
+      reason: 'head-pr-sha-mismatch',
+    });
+
+    // 6. Detached $tm CLI isolation: workspace HEAD tampering with constants.mjs has ZERO effect when invoked via $tm!
+    const tm = path.join(tmp, 'trusted-main');
+    runGit(work, ['worktree', 'add', '--detach', tm, 'origin/main']);
+    runGit(work, ['checkout', '-q', 'harness/l133-valhalla']);
+    fs.writeFileSync(
+      path.join(work, 'tools/harness-v2/constants.mjs'),
+      "export const TRUSTED_OPERATOR_LOGINS = new Set(['pycabbage', 'evil-user']);\n",
+    );
+    runGit(work, ['commit', '-q', '-am', 'tamper workspace constants']);
+    const tamperedHeadSha = runGit(work, ['rev-parse', 'HEAD']);
+    const evilEv = writeEvent('evil', {
+      pull_request: makePr({
+        user: { login: 'evil-user', type: 'User' },
+        head: { ref: 'harness/evil', sha: tamperedHeadSha, repo: { full_name: REPO_NAME, fork: false } },
+      }),
+    });
+    const cliEvil = spawnSync('node', [path.join(tm, 'tools/harness-v2/external-extra-mode.mjs')], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...process.env, ...makeEnv(evilEv, tamperedHeadSha) },
+    });
+    assert.equal(cliEvil.status, 0);
+    assert.equal(cliEvil.stdout, 'use_head=false\n');
+    assert.match(cliEvil.stderr, /untrusted-author/);
+    assert.doesNotMatch(cliEvil.stdout + cliEvil.stderr, /evil-user/);
+
+    const goodTamperedEv = writeEvent('good-tampered', {
+      pull_request: makePr({
+        head: { ref: 'harness/l133-valhalla', sha: tamperedHeadSha, repo: { full_name: REPO_NAME, fork: false } },
+      }),
+    });
+    const cliGood = spawnSync('node', [path.join(tm, 'tools/harness-v2/external-extra-mode.mjs')], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...process.env, ...makeEnv(goodTamperedEv, tamperedHeadSha) },
+    });
+    assert.equal(cliGood.status, 0);
+    assert.equal(cliGood.stdout, 'use_head=true\n');
+    assert.match(cliGood.stderr, /trusted-operator-data-only/);
+
+    // 6b. Symlinked $RUNNER_TEMP / $tm path still runs CLI main() via realpathSync isMain guard
+    const tmLink = path.join(tmp, 'trusted-main-link');
+    fs.symlinkSync(tm, tmLink);
+    const cliSymlinkTm = spawnSync('node', [path.join(tmLink, 'tools/harness-v2/external-extra-mode.mjs')], {
+      cwd: work,
+      encoding: 'utf8',
+      env: { ...process.env, ...makeEnv(goodTamperedEv, tamperedHeadSha) },
+    });
+    assert.equal(cliSymlinkTm.status, 0);
+    assert.equal(cliSymlinkTm.stdout, 'use_head=true\n');
+    assert.match(cliSymlinkTm.stderr, /trusted-operator-data-only/);
+
+    // 7. Non-symlink regular-file & 100644 mode & working-tree integrity rejections
+    // 7a. Uncommitted regular-file edit on disk -> working-tree-mismatch
+    fs.appendFileSync(path.join(work, 'ci/external-extra.tsv'), 'dirty\tsmall\tinstallers/dirty.zip\t1\tDirty\n');
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(goodTamperedEv, tamperedHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'working-tree-mismatch',
+    });
+    runGit(work, ['checkout', '--', 'ci/external-extra.tsv']);
+
+    // 7b. Disk symlink replacing ci/external-extra.tsv -> symlink-rejected
+    const outside = path.join(tmp, 'outside.tsv');
+    fs.writeFileSync(outside, 'secret\n');
+    fs.unlinkSync(path.join(work, 'ci/external-extra.tsv'));
+    fs.symlinkSync(outside, path.join(work, 'ci/external-extra.tsv'));
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(goodTamperedEv, tamperedHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'symlink-rejected',
+    });
+    fs.unlinkSync(path.join(work, 'ci/external-extra.tsv'));
+    runGit(work, ['checkout', '--', 'ci/external-extra.tsv']);
+
+    // 7c. Symlink parent directory ci -> real_ci on disk -> symlink-rejected
+    fs.renameSync(path.join(work, 'ci'), path.join(work, 'real_ci'));
+    fs.symlinkSync(path.join(work, 'real_ci'), path.join(work, 'ci'));
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(goodTamperedEv, tamperedHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'symlink-rejected',
+    });
+    fs.unlinkSync(path.join(work, 'ci'));
+    fs.renameSync(path.join(work, 'real_ci'), path.join(work, 'ci'));
+
+    // 7d. Committed 120000 symlink in HEAD -> invalid-git-blob-mode
+    runGit(work, ['checkout', '-q', '-b', 'harness/symlink-blob', tamperedHeadSha]);
+    fs.unlinkSync(path.join(work, 'ci/artifacts.lock'));
+    fs.symlinkSync('../README.md', path.join(work, 'ci/artifacts.lock'));
+    runGit(work, ['add', 'ci/artifacts.lock']);
+    runGit(work, ['commit', '-q', '-m', 'commit symlink lock']);
+    const symBlobSha = runGit(work, ['rev-parse', 'HEAD']);
+    const symEv = writeEvent('sym-blob', {
+      pull_request: makePr({ head: { ref: 'harness/symlink-blob', sha: symBlobSha, repo: { full_name: REPO_NAME, fork: false } } }),
+    });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(symEv, symBlobSha), cwd: work }), {
+      useHead: false,
+      reason: 'invalid-git-blob-mode',
+    });
+
+    // 7e. Committed 100755 executable mode in HEAD -> invalid-git-blob-mode
+    runGit(work, ['checkout', '-q', '-b', 'harness/exec-blob', tamperedHeadSha]);
+    fs.chmodSync(path.join(work, 'ci/artifacts.lock'), 0o755);
+    runGit(work, ['update-index', '--chmod=+x', 'ci/artifacts.lock']);
+    runGit(work, ['commit', '-q', '-m', 'chmod +x lock']);
+    const execBlobSha = runGit(work, ['rev-parse', 'HEAD']);
+    const execEv = writeEvent('exec-blob', {
+      pull_request: makePr({ head: { ref: 'harness/exec-blob', sha: execBlobSha, repo: { full_name: REPO_NAME, fork: false } } }),
+    });
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(execEv, execBlobSha), cwd: work }), {
+      useHead: false,
+      reason: 'invalid-git-blob-mode',
+    });
+
+    // 7f. Missing origin/main ref -> git-diff-failed
+    runGit(work, ['checkout', '-q', tamperedHeadSha]);
+    runGit(work, ['worktree', 'remove', '--force', tm]);
+    runGit(work, ['update-ref', '-d', 'refs/remotes/origin/main']);
+    assert.deepEqual(evaluateExternalExtraMode({ env: makeEnv(goodTamperedEv, tamperedHeadSha), cwd: work }), {
+      useHead: false,
+      reason: 'git-diff-failed',
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

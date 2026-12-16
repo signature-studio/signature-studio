@@ -64,8 +64,13 @@ export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
 const REVIEW_GATE_FILES = new Set([
   '.github/workflows/pr-review.yml',
   '.github/actions/run-e2e/action.yml',
+  '.github/actions/setup-external-extra/action.yml',
   'tools/harness-v2/mint-app-token.sh',
   'tools/harness-v2/mint-app-token.mjs',
+  'tools/harness-v2/extract-external-extra.sh',
+  'tools/harness-v2/external-extra-mode.mjs',
+  'ci/external-extra.tsv',
+  'ci/artifacts.lock',
   'tools/e2e/run.mjs',
   'tools/e2e/judge.jq',
   'tools/e2e/judge-coverage.jq',
@@ -394,7 +399,7 @@ export function evaluateAutoMerge({
     return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
   }
   if (touchesReviewGateFiles(files)) {
-    return { action: 'skip', reason: 'PR modifies review/token-minting/E2E-gating harness; requires human merge' };
+    return { action: 'skip', reason: 'PR modifies review/token-minting/E2E-gating/external-extra harness; requires human merge' };
   }
   if (!isWorkerPr && files.some((f) => fileNames(f).some((name) => name.startsWith('tools/e2e/')))) {
     return { action: 'skip', reason: 'non-worker PR modifies tools/e2e/; requires human merge' };

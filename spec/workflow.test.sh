@@ -1913,7 +1913,7 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
     .[0] as $eb | .[1] as $ac | .[2] as $ag | .[3] as $dw |
     .[4] as $sea | .[5] as $see | .[6] as $set | .[7] as $re2e | .[8] as $rpg | .[12] as $sr2 | .[13] as $sde | .[14] as $sec | .[15] as $rew |
     [
-      # C-01: ZERO PR code before ANY R2_ARTIFACT_* step across build-engine, setup-r2, setup-external-extra, setup-engine-assets, run-e2e, run-perf-gate; explicit trusted paths on --keys; ZERO L-103/L-108 pre-merge compat shim; app-dist-engine retention-days=7 preserved
+      # C-01 / L-133b: ZERO PR code before ANY R2_ARTIFACT_* step across build-engine, setup-r2, setup-external-extra (L-133b data-only HEAD read gated by detached origin/main external-extra-mode.mjs + extract-external-extra.sh), setup-engine-assets, run-e2e, run-perf-gate; explicit trusted paths on --keys; ZERO L-103/L-108 pre-merge compat shim; app-dist-engine retention-days=7 preserved
       ([$eb.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("app-dist-engine-")) | .with["retention-days"] == 7] | (length == 1) and all),
       ($eb.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-external-extra") | index(true)) as $ext_i | (map(.uses == "$/.github/actions/setup-engine-assets") | index(true)) as $sea_i | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $set_i | ($ext_i != null and $sea_i != null and $set_i != null and $ext_i < $set_i and $sea_i < $set_i)),
       ([$sr2.runs.steps[] | select((.run // "") | contains("read-endpoint.mjs") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main"))] | length == 1),
@@ -1927,8 +1927,8 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
       ([$sde.runs.steps[] | select(.id != "lock-keys" and ((.run // "") | contains("bash \"$tm/tools/harness-v2/run-engine-assets.sh\" --extract-only"))) | (((.env // {}) | length == 0) and (.run | contains("steps.lock-keys.outputs.sha") and contains("steps.lock-keys.outputs.assets_sha") and contains("steps.lock-keys.outputs.res_sha") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("LOCK_FILE=\"$tm/ci/artifacts.lock\"") and contains("EXT_LIST=\"$tm/ci/external-installers.txt\"")))] | length == 1),
       ([$sde.runs.steps[] | select(.name == "Place builtin plugin DLLs & data from host-extra/plugins") | (((.env // {}) | length == 0) and (.run | contains("steps.lock-keys.outputs.sha") and contains("steps.lock-keys.outputs.place_sha") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("sha256sum \"$tm/tools/place-plugin-dlls.mjs\"") and contains("node \"$tm/tools/place-plugin-dlls.mjs\" --root \"$PWD\" --strict")))] | length == 1),
       (($set.inputs | keys | any(test("r2-art"))) | not),
-      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main") and contains("extract-external-extra.sh\" --keys")))] | length == 1),
-      ([$see.runs.steps[] | select((.run // "") | contains("extract-external-extra.sh") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main"))] | length == 2),
+      ([$see.runs.steps[] | select(.id == "extra-keys" and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("origin/main") and contains("env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node \"$tm/tools/harness-v2/external-extra-mode.mjs\"") and contains("bash \"$tm/tools/harness-v2/extract-external-extra.sh\" --keys \"$data_dir/ci/external-extra.tsv\" \"$data_dir/ci/artifacts.lock\" \"$tm/tools/harness-v2/extract-external-extra.sh\"")))] | length == 1),
+      ([$see.runs.steps[] | select((.run // "") | contains("bash \"$tm/tools/harness-v2/extract-external-extra.sh\"") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("origin/main") and contains("env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node \"$tm/tools/harness-v2/external-extra-mode.mjs\"") and (contains("node tools/harness-v2/") | not) and (contains("bash tools/harness-v2/") | not))] | length == 2),
       ([$re2e.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
       ([$rpg.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
       ([$sec.runs.steps[] | select(.id == "lock-keys" and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach") and contains("origin/main") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\" \"$tm/ci/external-installers.txt\" ci/plugin-builtin-prefixes.txt lift/plugins")))] | length == 1),
@@ -2030,6 +2030,38 @@ ok "L-132: setup-opencode bws OPENCODE_CONFIG_CONTENT, workflow line caps & plan
     grep -qF 'BWS_ACCESS_TOKEN' "$top/AGENTS.md" &&
     grep -qF 'L-132' "$top/pm-work/AGENTS.md" &&
     grep -qF 'L-132' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "L-133b: Trusted-Operator Data-Only setup-external-extra (<=120 lines, detached origin/main helper + scrubbed AWS/GITHUB_OUTPUT + origin/main extract-external-extra.sh) and 5-file REVIEW_GATE_FILES hold" "$(
+  see_lines=$(wc -l < "$ACT/setup-external-extra/action.yml" | tr -d ' ')
+  l133_nf=$(awk -F'\t' '$1 == "L-133" && $2 == "2026-12-16" { print NF }' "$top/pm-work/ledger/instructions.tsv")
+  see_ok=$(jq -r '
+    [
+      ([.runs.steps[] | ((.if // "") | contains("github.event_name != '\''merge_group'\''"))] | all),
+      ([.runs.steps[] | select(.id == "extra-keys" and ((.env // {}) | length == 0) and ((.run // "") | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node \"$tm/tools/harness-v2/external-extra-mode.mjs\"") and contains("bash \"$tm/tools/harness-v2/extract-external-extra.sh\" --keys \"$data_dir/ci/external-extra.tsv\" \"$data_dir/ci/artifacts.lock\" \"$tm/tools/harness-v2/extract-external-extra.sh\"") and (contains("node tools/harness-v2/") | not) and (contains("bash tools/harness-v2/") | not)))] | length == 1),
+      ([.runs.steps[] | select(((.env // {}) | has("AWS_ACCESS_KEY_ID") and has("AWS_SECRET_ACCESS_KEY")) and (.run != null) and ((.run | contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" \"$ref\"") and contains("env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node \"$tm/tools/harness-v2/external-extra-mode.mjs\"") and contains("bash \"$tm/tools/harness-v2/extract-external-extra.sh\" \"${p%%:*}\" lift/out-app/external-extra \"$data_dir/ci/external-extra.tsv\" \"$data_dir/ci/artifacts.lock\"") and (contains("node tools/harness-v2/") | not) and (contains("bash tools/harness-v2/") | not))))] | length == 1)
+    ] | all
+  ' "$T/act-setup-external-extra.json")
+  amg="$top/tools/harness-v2/auto-merge-gate.mjs"
+  eem="$top/tools/harness-v2/external-extra-mode.mjs"
+  if [ "$see_lines" -le 120 ] && [ "$l133_nf" = "5" ] && [ "$see_ok" = "true" ] &&
+    [ -f "$eem" ] &&
+    grep -qF "from './constants.mjs'" "$eem" &&
+    grep -qF 'export function evaluateExternalExtraMode(' "$eem" &&
+    grep -qF 'const isMain =' "$eem" &&
+    grep -qF "'.github/actions/setup-external-extra/action.yml'," "$amg" &&
+    grep -qF "'tools/harness-v2/extract-external-extra.sh'," "$amg" &&
+    grep -qF "'tools/harness-v2/external-extra-mode.mjs'," "$amg" &&
+    grep -qF "'ci/external-extra.tsv'," "$amg" &&
+    grep -qF "'ci/artifacts.lock'," "$amg" &&
+    grep -qF 'L-133b' "$top/AGENTS.md" &&
+    grep -qF 'L-133b' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-133b' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'tools/harness-v2/external-extra-mode.mjs' "$top/docs/HARNESS_V2.md"; then
     echo true
   else
     echo false
