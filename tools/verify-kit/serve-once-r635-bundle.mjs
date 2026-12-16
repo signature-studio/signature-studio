@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { freePort } from './lib/cdp.mjs';
+import { freePort } from '../boot-check/cdp.mjs';
 
 const SCENARIOS = { lat: 'scn-lat-ff.json', song: 'scn-s3a-song.json', front: 'scn-r635-front-song.json', mixmove: 'scn-p3-mixmove-300.json', probe: 'scn-r635-probe-f9.json' };
 const usage = (msg) => {

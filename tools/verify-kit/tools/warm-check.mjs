@@ -39,7 +39,7 @@ try {
     for (;;) {
       await sleep(500);
       st = JSON.parse(await ev(STATE).catch(() => '{}'));
-      if (st.state === 'error' || st.state === 'exited' || typeof st.idle === 'number') break;
+      if (st.state === 'error' || st.state === 'exited' || st.state === 'engine-idle') break;
       if ((Date.now() - t0) / 1000 > WAIT) break;
     }
     const tl = await ev(`JSON.stringify((() => { const a = window.__app; return a ? { timeline: a.timeline, assets: (a.perf && a.perf.snapshot ? a.perf.snapshot('probe').assets : null) } : null; })())`).catch(() => null);
@@ -49,7 +49,11 @@ try {
   }
 } catch (e) { res.exception = String(e.stack ?? e).slice(0, 600); }
 delete res.page;
+const ok = !res.exception && res.loads.length === N && res.loads.every((l) => l.state === 'engine-idle' && typeof l.firstIdleMs === 'number');
+res.ok = ok;
 fs.writeFileSync(path.join(OUT, 'warm-' + B + '.json'), JSON.stringify(res, null, 1));
 console.log(JSON.stringify(res, null, 1).slice(0, 4000));
-await close();
-process.exit(0);
+let closeErr = null;
+try { await close(); } catch (e) { closeErr = e; }
+if (closeErr) console.error('warm-check close failed:', String(closeErr.message ?? closeErr));
+process.exit(ok && !closeErr ? 0 : 1);

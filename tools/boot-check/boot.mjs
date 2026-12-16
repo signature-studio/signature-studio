@@ -29,7 +29,8 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text',
 ];
 
-const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, idle: typeof a.timeline.idle === 'number' ? a.timeline.idle : null }; })()`;
+// the state, not timeline.idle: the Worker sends the 'idle' mark before the 'idle' message that sets engine-idle, so timeline.idle is set for a moment while the state is still 'running'
+const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state }; })()`;
 const FINAL = `(() => { const a = window.__app ?? null; return {
   state: a ? a.state : null,
   engineKind: a ? a.engineKind : null,
@@ -38,6 +39,14 @@ const FINAL = `(() => { const a = window.__app ?? null; return {
   documentTitle: document.title,
   standIn: document.body.innerText.includes('STAND-IN'),
 }; })()`;
+
+export function bootError(out, stopped, waitLimitMs = WAIT_LIMIT_MS) {
+  if (out.timelineIdle === null && !stopped) return `no first idle, error or exit within ${waitLimitMs} ms (state ${out.state ?? 'window.__app not set'})`;
+  if (out.timelineIdle === null) return `state ${out.state} before the first idle`;
+  if (out.state !== 'engine-idle') return `state ${out.state} after the first idle (expected engine-idle)`;
+  if (out.standIn === true) return 'STAND-IN displayed';
+  return null;
+}
 
 const timed = (p, ms, what) => {
   let t;
@@ -83,13 +92,12 @@ async function main() {
     let stopped = false;
     for (;;) {
       const p = await ev(POLL).catch(() => null);
-      if (p && (p.idle !== null || p.state === 'error' || p.state === 'exited')) { stopped = true; break; }
+      if (p && (p.state === 'engine-idle' || p.state === 'error' || p.state === 'exited')) { stopped = true; break; }
       if (Date.now() - navAt >= WAIT_LIMIT_MS) break;
       await sleep(POLL_MS);
     }
     Object.assign(out, await ev(FINAL));
-    if (out.timelineIdle === null && !stopped) out.error = `no first idle, error or exit within ${WAIT_LIMIT_MS} ms (state ${out.state ?? 'window.__app not set'})`;
-    else if (out.timelineIdle === null) out.error = `state ${out.state} before the first idle`;
+    out.error = bootError(out, stopped, WAIT_LIMIT_MS);
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 500);
   } finally {
@@ -105,4 +113,5 @@ async function main() {
   process.exitCode = out.error ? 1 : 0;
 }
 
-await main();
+const self = process.argv[1] ? fs.realpathSync(process.argv[1]) : null;
+if (self === fs.realpathSync(fileURLToPath(import.meta.url))) await main();

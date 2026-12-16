@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { freePort } from './lib/cdp.mjs';
+import { freePort } from '../boot-check/cdp.mjs';
 
 const usage = (msg) => {
   process.stderr.write(`serve-once-r36-bundle: ${msg}\nusage: node tools/verify-kit/serve-once-r36-bundle.mjs <absolute path to the bundle directory> <label: [a-z0-9]+>\n`);

@@ -789,11 +789,13 @@ async function handle(ops, keepGoing = false) {
   return res;
 }
 
+let allOk = true;
 try {
   if (has('probe')) {
     await B.goto(URL0);
     await sleep(2000);
     const r = await handle([{ op: 'waitIdle', ms: 600000, minIdles: 20 }, { op: 'wait', ms: 1500 }]);
+    if (r.ended || (r.results ?? []).some((x) => x.error) || r.state?.state === 'no-app') allOk = false;
     const g = await geometry();
     const vis = (ws) => ws.filter((w) => w.vis && w.w > 0).map((w) => `${w.lid} ${w.cls} '${w.title}' @${w.x},${w.y} ${w.w}x${w.h} z${w.z}`);
     console.log(JSON.stringify({ state: r.state, geo: g, windows: vis(await windows()), surfaces: (await surfaces()).length }));
@@ -803,6 +805,7 @@ try {
     await runOp({ op: 'shot', name: 'probe-after' });
   } else {
     const scen = JSON.parse(fs.readFileSync(opt('scenarios'), 'utf8')).filter((x) => !ONLY || ONLY.includes(x.name));
+    if (scen.length === 0) throw new Error('no matching scenarios');
     const report = [];
     for (let rep = 1; rep <= REPEAT; rep++) for (const sc of scen) {
       const t0 = Date.now();
@@ -838,8 +841,12 @@ try {
     }
     const md = ['| scenario | what | result | detail |', '|---|---|---|---|', ...report.map((x) => `| ${x.name}${REPEAT > 1 ? ' #' + x.rep : ''} | ${(x.what ?? '').replace(/\|/g, '/')} | ${x.ok ? 'ok' : x.stopped ? 'STOPPED' : 'NOT OK'} | ${x.stopped ? (x.beaconExit?.message ?? x.exitText ?? '').replace(/\|/g, '/').slice(0, 160) : x.menuCycles ? `cycles ${x.menuCycles.completed}/${x.menuCycles.n}, popup surface ${x.menuCycles.popupSeen}` : ''} |`)];
     fs.writeFileSync(path.join(OUT, 'report.md'), md.join('\n') + '\n');
+    allOk = report.length > 0 && report.every((x) => x.ok === true);
   }
+} catch (e) {
+  allOk = false;
+  console.error(String(e?.stack ?? e));
 } finally {
-  await B.close();
+  await B.close().catch((e) => { allOk = false; console.error('close failed:', String(e?.message ?? e)); });
 }
-process.exit(0);
+process.exit(allOk ? 0 : 1);

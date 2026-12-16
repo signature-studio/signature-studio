@@ -3,7 +3,7 @@
 // no proxy / IPv6 / QUIC / background networking, a net-log written for the check afterwards.
 import fs from 'node:fs';
 import path from 'node:path';
-import { Cdp, launchChrome, shutdown, sleep } from './cdp.mjs';
+import { Cdp, launchChrome, shutdown, sleep } from '../../boot-check/cdp.mjs';
 import { summarizeNetlog } from './netlog.mjs';
 
 export { sleep };

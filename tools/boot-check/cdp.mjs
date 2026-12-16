@@ -6,6 +6,8 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 
 const CHROME = 'google-chrome';
+export const LAUNCH_TIMEOUT_MS = 60000;
+export const REQUEST_TIMEOUT_MS = 2000;
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function freePort() {
@@ -38,26 +40,48 @@ export function descendants(root) {
   return out;
 }
 
-export async function launchChrome({ profile, extraArgs = [], url = 'about:blank' }) {
+export async function launchChrome({
+  profile,
+  extraArgs = [],
+  url = 'about:blank',
+  chromeBin = CHROME,
+  launchTimeoutMs = LAUNCH_TIMEOUT_MS,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  pollIntervalMs = 100,
+}) {
   const port = await freePort();
   fs.mkdirSync(profile, { recursive: true });
   const args = [
     '--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage', '--mute-audio', ...extraArgs, url,
   ];
-  const proc = spawn(CHROME, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
+  let spawnError = null;
+  proc.on('error', (err) => { spawnError = err; });
   proc.stderr.on('data', (d) => { if (stderr.length < 200000) stderr += d; });
   // a cold start (a new profile, a loaded machine) can take more than 10 s to open the DevTools port: the wait is by time, and ends early when Chrome has exited
-  const deadline = Date.now() + 60000;
+  const deadline = Date.now() + launchTimeoutMs;
   let ws = null;
-  while (!ws && proc.exitCode === null && Date.now() < deadline) {
+  while (!ws && !spawnError && proc.exitCode === null && proc.signalCode === null && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
-      ws = (await r.json());
-    } catch { await sleep(100); }
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(Math.min(requestTimeoutMs, remaining)),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      ws = await r.json();
+    } catch {
+      const waitMs = Math.min(pollIntervalMs, deadline - Date.now());
+      if (waitMs > 0 && !spawnError && proc.exitCode === null && proc.signalCode === null) await sleep(waitMs);
+    }
   }
-  if (!ws) { proc.kill('SIGKILL'); throw new Error('Chrome did not start: ' + stderr.slice(0, 500)); }
+  if (!ws) {
+    try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+    const detail = spawnError ? `${spawnError.message}${stderr ? '; ' + stderr : ''}` : stderr;
+    throw new Error('Chrome did not start: ' + detail.slice(0, 500));
+  }
   return { proc, port, profile, version: ws, args, getStderr: () => stderr };
 }
 
