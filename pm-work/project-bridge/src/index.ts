@@ -5206,10 +5206,10 @@ const isStaleFinishEvent = (
             comments.latestBridgeRunAt >= webhookCommentMs))));
 
 const DEPENDABOT_DEQUEUE_RELEASE_QUERY =
-  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } } } } }';
+  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } latestReviews(last: 5) { nodes { state author { __typename login } commit { oid } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }';
 
-const MAX_DEQUEUE_WORKER_RELEASE = 8;
 const MAX_DEQUEUE_RELEASE_SUBREQUESTS = 36;
+const DEQUEUE_RELEASE_BURST_COOLDOWN_MS = 10_000;
 
 type DependabotDequeueMqNode = {
   pullRequest?: {
@@ -5233,6 +5233,50 @@ type DependabotDequeuePrNode = {
   baseRepository?: { nameWithOwner?: string | null } | null;
   mergeQueueEntry?: { id?: string | null } | null;
   autoMergeRequest?: { enabledAt?: string | null } | null;
+  latestReviews?: {
+    nodes?: Array<{
+      state?: string | null;
+      author?: { __typename?: string | null; login?: string | null } | null;
+      commit?: { oid?: string | null } | null;
+    } | null> | null;
+  } | null;
+  commits?: {
+    nodes?: Array<{
+      commit?: { statusCheckRollup?: { state?: string | null } | null } | null;
+    } | null> | null;
+  } | null;
+};
+
+const dequeueCandidateEligibilityRank = (pr: DependabotDequeuePrNode): number => {
+  const lowerSha = typeof pr.headRefOid === "string" ? pr.headRefOid.toLowerCase() : "";
+  const rollupState = String(
+    pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? "",
+  ).toUpperCase();
+  const revNodes = pr.latestReviews?.nodes;
+  if (!Array.isArray(revNodes)) {
+    if (rollupState === "FAILURE" || rollupState === "ERROR") return 3;
+    return 2;
+  }
+  let approvedOnHead = false;
+  let changesRequestedOnHead = false;
+  for (const r of revNodes) {
+    if (!r || String(r.commit?.oid ?? "").toLowerCase() !== lowerSha) continue;
+    const state = String(r.state ?? "").toUpperCase();
+    if (state === "CHANGES_REQUESTED") changesRequestedOnHead = true;
+    else if (
+      state === "APPROVED" &&
+      r.author?.__typename === "Bot" &&
+      typeof r.author.login === "string" &&
+      stripBotSuffix(r.author.login) === REVIEW_BOT_SHORT
+    ) {
+      approvedOnHead = true;
+    }
+  }
+  if (changesRequestedOnHead || rollupState === "FAILURE" || rollupState === "ERROR") return 3;
+  if (approvedOnHead) {
+    return rollupState === "SUCCESS" || rollupState === "EXPECTED" ? 0 : 1;
+  }
+  return 3;
 };
 
 const isGraphqlDependabotPrNode = (pr: {
@@ -5371,6 +5415,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
     prNumber: number;
     issueNumber: number;
     lowerSha: string;
+    rank: number;
   }> = [];
   for (const pr of openPrs) {
     if (pr.isDraft !== false) continue;
@@ -5389,15 +5434,13 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
       prNumber: pr.number,
       issueNumber,
       lowerSha: pr.headRefOid.toLowerCase(),
+      rank: dequeueCandidateEligibilityRank(pr),
     });
   }
-  candidates.sort((a, b) => a.prNumber - b.prNumber);
+  candidates.sort((a, b) => a.rank - b.rank || a.prNumber - b.prNumber);
   const triggered: number[] = [];
-  const sinceIso = new Date(
-    nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
-  ).toISOString();
+  const sinceIso = new Date(nowMs - DEQUEUE_RELEASE_BURST_COOLDOWN_MS - 60_000).toISOString();
   for (const cand of candidates) {
-    if (triggered.length >= MAX_DEQUEUE_WORKER_RELEASE) break;
     if (budget.used + 4 > budgetLimit) break;
     if (recentlyTriggered?.has(cand.prNumber)) continue;
     try {
@@ -5428,7 +5471,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
       );
       if (
         lastRecheckMs !== undefined &&
-        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+        nowMs - lastRecheckMs < DEQUEUE_RELEASE_BURST_COOLDOWN_MS
       ) {
         continue;
       }
@@ -5564,20 +5607,22 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
     }
     break;
   }
-  const candidates: Array<{ prNumber: number; lowerSha: string }> = [];
+  const candidates: Array<{ prNumber: number; lowerSha: string; rank: number }> = [];
   for (const pr of openPrs) {
     if (pr.isDraft !== false) continue;
     if (typeof pr.number !== "number" || !Number.isInteger(pr.number) || pr.number <= 0) continue;
     if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
     if (!isGraphqlDependabotPrNode(pr)) continue;
     if (typeof pr.headRefOid !== "string" || !SHA40_RE.test(pr.headRefOid)) continue;
-    candidates.push({ prNumber: pr.number, lowerSha: pr.headRefOid.toLowerCase() });
+    candidates.push({
+      prNumber: pr.number,
+      lowerSha: pr.headRefOid.toLowerCase(),
+      rank: dequeueCandidateEligibilityRank(pr),
+    });
   }
-  candidates.sort((a, b) => a.prNumber - b.prNumber);
+  candidates.sort((a, b) => a.rank - b.rank || a.prNumber - b.prNumber);
   const triggered: number[] = [];
-  const sinceIso = new Date(
-    nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
-  ).toISOString();
+  const sinceIso = new Date(nowMs - DEQUEUE_RELEASE_BURST_COOLDOWN_MS - 60_000).toISOString();
   for (const cand of candidates) {
     if (triggered.length >= 1) break;
     if (budget.used + 5 > budgetLimit) break;
@@ -5611,10 +5656,7 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
         latestRecheckMs =
           latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
       }
-      if (
-        latestRecheckMs !== null &&
-        nowMs - latestRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
-      ) {
+      if (latestRecheckMs !== null && nowMs - latestRecheckMs < DEQUEUE_RELEASE_BURST_COOLDOWN_MS) {
         continue;
       }
       if (stopForBudget()) break;

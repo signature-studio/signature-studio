@@ -1843,9 +1843,11 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
     true,
   );
 
-  // 2. Starvation prevention: 25 unready lower-numbered agent PRs (#1001..#1025) ahead of approved, green
-  //    deferred PR #2137 — capping enqueues (not pre-filter candidates) ensures #2137 is still released!
+  // 2. Starvation prevention: 65 unready lower-numbered agent PRs (#1001..#1065) ahead of approved, green
+  //    deferred PR #2137 — eligibility ranking + high REST ceiling ensures #2137 is released both with and
+  //    without GraphQL review/rollup metadata!
   const unreadyNodes = [];
+  const rankedUnreadyNodes = [];
   const starvFixtures = {
     2137: {
       pr: mkRestPr({
@@ -1861,17 +1863,21 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
       checkRuns: mkGreenCheckRuns(),
     },
   };
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 65; i++) {
     const n = 1001 + i;
     const sha = String(i + 20).padStart(2, '0').repeat(20);
-    unreadyNodes.push(
-      mkOpenGqlPr({
-        number: n,
-        headRefName: `agent/issue-${n}`,
-        headRefOid: sha,
-        labels: { nodes: [] },
-      }),
-    );
+    const baseNode = mkOpenGqlPr({
+      number: n,
+      headRefName: `agent/issue-${n}`,
+      headRefOid: sha,
+      labels: { nodes: [] },
+    });
+    unreadyNodes.push(baseNode);
+    rankedUnreadyNodes.push({
+      ...baseNode,
+      latestReviews: { nodes: [] },
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+    });
     starvFixtures[n] = {
       pr: mkRestPr({
         number: n,
@@ -1886,14 +1892,59 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
       checkRuns: mkGreenCheckRuns(),
     };
   }
-  unreadyNodes.push(
-    mkOpenGqlPr({
-      number: 2137,
-      headRefName: 'agent/issue-2124',
-      headRefOid: SHA_W_1,
-      labels: { nodes: [] },
-    }),
-  );
+  const readyNode2137 = mkOpenGqlPr({
+    number: 2137,
+    headRefName: 'agent/issue-2124',
+    headRefOid: SHA_W_1,
+    labels: { nodes: [] },
+  });
+  unreadyNodes.push(readyNode2137);
+  rankedUnreadyNodes.push({
+    ...readyNode2137,
+    latestReviews: {
+      nodes: [
+        {
+          state: 'APPROVED',
+          author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+          commit: { oid: SHA_W_1 },
+        },
+      ],
+    },
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+  });
+
+  // (a) With GraphQL review/rollup metadata: #2137 is ranked first ahead of all 65 unready lower-numbered PRs
+  const rankedStarvMerges = [];
+  const baseRankedStarvExec = mkLiveMockGh({
+    prFixtures: starvFixtures,
+    mergeCalls: rankedStarvMerges,
+    mqResponse: {
+      data: {
+        repository: {
+          mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+          pullRequest: { mergeQueueEntry: null },
+          pullRequests: emptyOpenPrsConn(rankedUnreadyNodes),
+        },
+      },
+    },
+  });
+  const rankedStarvRes = releaseDeferredPrsAfterDisarm({
+    repo: REPO,
+    disarmedPrNum: 2094,
+    disarmedIsDependabot: true,
+    enforcedChecks: ENFORCED_MQ,
+    maxInspect: 5,
+    execGh: (args) =>
+      args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`
+        ? JSON.stringify({ number: 2124, state: 'open' })
+        : baseRankedStarvExec(args),
+  });
+  assert.deepEqual(rankedStarvRes.released, [2137]);
+  assert.deepEqual(rankedStarvMerges, [
+    ['pr', 'merge', '2137', '--repo', REPO, '--auto', '--merge', '--match-head-commit', SHA_W_1],
+  ]);
+
+  // (b) Even without GraphQL review/rollup metadata across 65 unready lower-numbered PRs, #2137 is still released
   const starvMerges = [];
   const baseStarvExec = mkLiveMockGh({
     prFixtures: starvFixtures,
@@ -2523,8 +2574,8 @@ test(
   assert.equal(occupiedMerges.length, 0);
 
   // 5. Dependabot dequeue release: queued Dependabot PR #2094 defers worker #2137 as mq-busy, then #2094 is dequeued
-  //    without merging -> oc-bridge dependabot-pr-dequeued posts auto-merge:recheck for #2137 (respecting 120s cooldown
-  //    and failing closed if another Dependabot PR remains queued/armed) -> dependabot-pr.mjs resolves -> #2137 enqueues!
+  //    without merging -> oc-bridge dependabot-pr-dequeued posts auto-merge:recheck for #2137 (respecting 10s burst
+  //    dedupe and failing closed if another Dependabot PR remains queued/armed) -> dependabot-pr.mjs resolves -> #2137 enqueues!
   const deqState = { depInMq: true };
   const deqWorkerInitial = evaluateLivePrAutoMerge({
     repo: REPO,
@@ -2699,21 +2750,69 @@ test(
       ['pr', 'merge', '2137', '--repo', REPO, '--auto', '--merge', '--match-head-commit', SHA_W_1],
     ]);
 
-    // Cooldown dedupe & fail-closed when another Dependabot PR remains queued or armed
-    const cooldownCalls = [];
-    globalThis.fetch = mkDeqBridgeFetch(cooldownCalls, {
+    // Burst dedupe when prior recheck was posted <10s ago (simultaneous dequeue burst / duplicate delivery)
+    const burstDedupeCalls = [];
+    globalThis.fetch = mkDeqBridgeFetch(burstDedupeCalls, {
       issue2124Comments: [
         {
           user: { type: 'Bot', login: BRIDGE_BOT_LOGIN },
           body: `<!-- project-bridge:auto-merge:recheck pr=#2137 sha=${SHA_W_1} -->`,
-          created_at: new Date(Date.now() - 30_000).toISOString(),
+          created_at: new Date(Date.now() - 3_000).toISOString(),
         },
       ],
     });
-    const cooldownRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
-    assert.equal(cooldownRes.json.results[0].actions[0].releasedWorkers, undefined);
-    assert.equal(cooldownCalls.some((c) => c.method === 'POST' && c.url.includes('/comments')), false);
+    const burstDedupeRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
+    assert.equal(burstDedupeRes.json.results[0].actions[0].releasedWorkers, undefined);
+    assert.equal(burstDedupeCalls.some((c) => c.method === 'POST' && c.url.includes('/comments')), false);
 
+    // D (#2094) -> W (#2137) recheck at t0 -> D2 (#2095) enters MQ -> W's issue_comment-triggered Auto-Merge Gate
+    // runs on main (NOT on SHA_W_1!) and exits mq-busy -> D2 (#2095) dequeues at t0+60s (still within 120s of t0!):
+    // because 60s >= 10s DEQUEUE_RELEASE_BURST_COOLDOWN_MS, W MUST be released immediately without relying on SHA_W_1 check runs!
+    const d2Calls = [];
+    const baseD2Fetch = mkDeqBridgeFetch(d2Calls, {
+      issue2124Comments: [
+        {
+          user: { type: 'Bot', login: BRIDGE_BOT_LOGIN },
+          body: `<!-- project-bridge:auto-merge:recheck pr=#2137 sha=${SHA_W_1} -->`,
+          created_at: new Date(Date.now() - 60_000).toISOString(),
+        },
+      ],
+    });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/pulls/2095')) {
+        return Response.json({
+          number: 2095,
+          state: 'open',
+          merged: false,
+          draft: false,
+          mergeable: false,
+          mergeable_state: 'dirty',
+          auto_merge: null,
+          changed_files: 2,
+          user: { login: BRIDGE_CONFIG.dependabotLogin },
+          head: { ref: 'dependabot/npm_and_yarn/app/pkg-2095', sha: SHA_DEP_2, repo: { full_name: REPO } },
+          base: { ref: 'main', repo: { full_name: REPO } },
+        });
+      }
+      return baseD2Fetch(url, init);
+    };
+    const d2DeqPayload = {
+      ...deqWebhookPayload,
+      pull_request: {
+        ...deqWebhookPayload.pull_request,
+        number: 2095,
+        head: { ref: 'dependabot/npm_and_yarn/app/pkg-2095', sha: SHA_DEP_2, repo: { full_name: REPO } },
+      },
+    };
+    const d2DeqRes = await sendBridgeWebhook('pull_request', d2DeqPayload);
+    assert.deepEqual(d2DeqRes.json.results[0].actions[0].releasedWorkers, [2137]);
+    assert.equal(
+      d2Calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/2124/comments'))?.body?.body,
+      `<!-- project-bridge:auto-merge:recheck pr=#2137 sha=${SHA_W_1} -->`,
+    );
+
+    // Fail closed when another Dependabot PR remains queued in MQ or armed
     const otherDepQueuedCalls = [];
     globalThis.fetch = mkDeqBridgeFetch(otherDepQueuedCalls, {
       mqEntries: {
@@ -2775,10 +2874,10 @@ test(
       'unapproved lower-numbered PRs should stop after /reviews with zero wasted /check-runs calls',
     );
 
-    // Bounded replica-lag retry: if GraphQL attempt 0 still lists ONLY the just-dequeued #2094 in MQ, retry once and release #2137
+    // Bounded replica-lag retry: match on MQ GraphQL query body; attempt 1 still lists ONLY #2094 in MQ -> retry once & release #2137
     const origSleep = bridgeRuntime.sleep;
     let sleepCount = 0;
-    let gqlAttempt = 0;
+    let mqGqlAttempt = 0;
     bridgeRuntime.sleep = async () => {
       sleepCount++;
     };
@@ -2787,9 +2886,10 @@ test(
       const baseLagFetch = mkDeqBridgeFetch(lagCalls);
       globalThis.fetch = async (url, init) => {
         const u = String(url);
-        if (u.endsWith('/graphql')) {
-          gqlAttempt++;
-          if (gqlAttempt === 1) {
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (u.endsWith('/graphql') && String(reqBody?.query ?? '').includes('mergeQueue(branch: "main")')) {
+          mqGqlAttempt++;
+          if (mqGqlAttempt === 1) {
             lagCalls.push({ url: u, method: init?.method ?? 'GET' });
             return Response.json({
               data: {
@@ -2806,12 +2906,46 @@ test(
         return baseLagFetch(url, init);
       };
       const lagRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
-      assert.equal(gqlAttempt, 2);
+      assert.equal(mqGqlAttempt, 2);
       assert.equal(sleepCount, 1);
       assert.deepEqual(lagRes.json.results[0].actions[0].releasedWorkers, [2137]);
     } finally {
       bridgeRuntime.sleep = origSleep;
     }
+
+    // Kill-switch suppression: dependabot-check-suite-failure-disarm must be suppressed with 0 GitHub API calls when KILL_SWITCH_KV is on
+    const ksEnv = { ...env, KILL_SWITCH_KV: { get: async () => 'on' } };
+    const ksCalls = [];
+    globalThis.fetch = async (url) => {
+      ksCalls.push(String(url));
+      return Response.json({});
+    };
+    const ksBody = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: REPO },
+      check_suite: {
+        id: 7099,
+        app: { slug: 'github-advanced-security' },
+        conclusion: 'failure',
+        head_branch: depBranch,
+        head_sha: SHA_DEP_1,
+        pull_requests: [{ number: 2094 }],
+      },
+    });
+    const ksResRaw = await bridgeApp.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body: ksBody,
+        headers: { 'x-github-event': 'check_suite', 'x-hub-signature-256': signBody(ksBody) },
+      },
+      ksEnv,
+    );
+    const ksResJson = await ksResRaw.json();
+    assert.equal(ksResRaw.status, 200);
+    assert.equal(ksResJson.killSwitch, true);
+    assert.equal(ksResJson.results[0].actions[0].reason, 'kill-switch');
+    assert.equal(ksCalls.length, 0);
 
     // Repeat dequeue of same Dependabot PR #2094 within 120s (hitting dependabot-recheck-cooldown) still releases #2137
     const repeatDepDeqCalls = [];

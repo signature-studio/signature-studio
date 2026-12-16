@@ -812,8 +812,9 @@ export function fetchDependabotExternalCheckRuns(
 }
 
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
+const REVIEW_BOT_SHORT = REVIEW_BOT_LOGIN.replace(/\[bot\]$/i, '');
 const PR_MERGE_QUEUE_STATE_QUERY =
-  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName headRefName headRefOid author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} labels(first:20){nodes{name}} mergeQueueEntry{id} autoMergeRequest{enabledAt}}}}}';
+  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName headRefName headRefOid author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} labels(first:20){nodes{name}} mergeQueueEntry{id} autoMergeRequest{enabledAt} latestReviews(last:5){nodes{state authorAssociation author{__typename login} commit{oid}}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}';
 const MAX_ARMED_RECONCILE_PER_PASS = 10;
 const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
 
@@ -1208,13 +1209,48 @@ export function reconcileStaleArmedPrs({
 }
 
 export const MAX_RELEASE_AFTER_DISARM = 20;
-export const MAX_RELEASE_INSPECT_AFTER_DISARM = 60;
+export const MAX_RELEASE_INSPECT_AFTER_DISARM = 200;
+
+function releaseCandidateEligibilityRank(pr, isDep = false) {
+  const lowerSha = String(pr?.headRefOid ?? '').toLowerCase();
+  const rollupState = String(pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? '').toUpperCase();
+  const revNodes = pr?.latestReviews?.nodes;
+  if (!Array.isArray(revNodes)) {
+    if (rollupState === 'FAILURE' || rollupState === 'ERROR') return 3;
+    return 2;
+  }
+  let approvedOnHead = false;
+  let changesRequestedOnHead = false;
+  for (const r of revNodes) {
+    if (!r || String(r.commit?.oid ?? '').toLowerCase() !== lowerSha) continue;
+    const state = String(r.state ?? '').toUpperCase();
+    if (state === 'CHANGES_REQUESTED') changesRequestedOnHead = true;
+    else if (state === 'APPROVED') {
+      const isOcPm =
+        r.author?.__typename === 'Bot' &&
+        String(r.author?.login ?? '').replace(/\[bot\]$/i, '') === REVIEW_BOT_SHORT;
+      const isTrustedHuman =
+        !isDep &&
+        isTrustedHumanActor(
+          { login: r.author?.login, type: r.author?.__typename },
+          r.authorAssociation,
+        );
+      if (isOcPm || isTrustedHuman) approvedOnHead = true;
+    }
+  }
+  if (changesRequestedOnHead || rollupState === 'FAILURE' || rollupState === 'ERROR') return 3;
+  if (approvedOnHead) {
+    return rollupState === 'SUCCESS' || rollupState === 'EXPECTED' ? 0 : 1;
+  }
+  return 3;
+}
 
 // Releases waiting opposite-class PRs immediately after a stale armed PR self-disarms, is disarmed via reconcile,
 // or completes an Auto-Merge Gate (pr-review) recheck without re-enqueuing, so a Dependabot PR whose CodeQL fails
 // or leaves MQ never leaves waiting worker or auto-merge-labeled PRs frozen until the next push: main sweep.
-// Caps successful enqueues at maxRelease and bounds REST inspections separately via maxInspect so unready
-// lower-numbered PRs do not starve higher-numbered ready PRs (any overflow beyond maxInspect waits for push: main).
+// Ranks candidates by GraphQL review/rollup eligibility signals ahead of ascending PR number, then caps successful
+// enqueues at maxRelease and REST inspections separately at maxInspect so unready lower-numbered PRs never starve
+// higher-numbered ready PRs.
 export function releaseDeferredPrsAfterDisarm({
   repo,
   disarmedPrNum,
@@ -1222,6 +1258,7 @@ export function releaseDeferredPrsAfterDisarm({
   excludePrNumbers = null,
   enforcedChecks,
   execGh = gh,
+  nowMs = Date.now(),
   maxRelease = MAX_RELEASE_AFTER_DISARM,
   maxInspect = MAX_RELEASE_INSPECT_AFTER_DISARM,
 } = {}) {
@@ -1276,9 +1313,15 @@ export function releaseDeferredPrsAfterDisarm({
     } else if (!isDep) {
       continue;
     }
-    candidates.push({ number: num, headRef, headSha, isDependabot: isDep });
+    candidates.push({
+      number: num,
+      headRef,
+      headSha,
+      isDependabot: isDep,
+      rank: releaseCandidateEligibilityRank(p, isDep),
+    });
   }
-  candidates.sort((a, b) => a.number - b.number);
+  candidates.sort((a, b) => a.rank - b.rank || a.number - b.number);
   const externalRunsCache = new Map();
   const released = [];
   const results = [];
@@ -1308,6 +1351,25 @@ export function releaseDeferredPrsAfterDisarm({
         break;
       }
       if (!candEval.mergeArgs) {
+        if (candEval.decision?.action === 'merge-conflict' && candEval.decision.issueNumber) {
+          const notif = notifyMergeConflict({
+            repo,
+            issueNumber: candEval.decision.issueNumber,
+            prNum: cand.number,
+            headSha: cand.headSha,
+            execGh,
+            nowMs,
+          });
+          results.push({
+            number: cand.number,
+            headRef: cand.headRef,
+            headSha: cand.headSha,
+            action: notif.closedPr ? 'close-orphan' : 'merge-conflict',
+            status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'conflict-notified' : 'conflict-deduped',
+            reason: notif.closedPr ? notif.reason : candEval.decision.reason,
+          });
+          continue;
+        }
         results.push({
           number: cand.number,
           headRef: cand.headRef,

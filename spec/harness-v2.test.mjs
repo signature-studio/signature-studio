@@ -15283,6 +15283,8 @@ test('Wave 26a: P1-5 conflictRetries reset on pr-opened & P2-7 closed-issue orph
         autoMergeRequest: null,
       },
     ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: { requiredContexts: new Set(), hasMergeQueue: true, hasCodeScanningCodeQl: false },
     execGh: (args) => {
       enqueueOrphanCalls.push(args);
