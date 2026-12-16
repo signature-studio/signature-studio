@@ -309,7 +309,8 @@ export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
 const ALREADY_MERGED_RE = /already merged/i;
 const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
-const NOT_ARMED_RE = /auto-?merge is not enabled|not enabled|already disabled/i;
+const NOT_ARMED_RE =
+  /auto-?merge(?:\s+is)?\s+(?:not enabled|already disabled)|does not have auto-?merge enabled/i;
 const STALE_PR_RE =
   /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
 const CLEAN_STATUS_RE = /in clean status/i;
@@ -1207,11 +1208,13 @@ export function reconcileStaleArmedPrs({
 }
 
 export const MAX_RELEASE_AFTER_DISARM = 20;
+export const MAX_RELEASE_INSPECT_AFTER_DISARM = 60;
 
-// Releases waiting opposite-class PRs immediately after a stale armed PR self-disarms or is disarmed via reconcile,
-// so a Dependabot PR whose CodeQL fails (disarmed via oc-bridge's dependabot-check-suite-failure-disarm route) never
-// leaves waiting worker or auto-merge-labeled PRs frozen until the next push: main sweep. Bounded to maxRelease
-// candidates per pass (any overflow beyond maxRelease waits for the next PR gate event or push: main sweep).
+// Releases waiting opposite-class PRs immediately after a stale armed PR self-disarms, is disarmed via reconcile,
+// or completes an Auto-Merge Gate (pr-review) recheck without re-enqueuing, so a Dependabot PR whose CodeQL fails
+// or leaves MQ never leaves waiting worker or auto-merge-labeled PRs frozen until the next push: main sweep.
+// Caps successful enqueues at maxRelease and bounds REST inspections separately via maxInspect so unready
+// lower-numbered PRs do not starve higher-numbered ready PRs (any overflow beyond maxInspect waits for push: main).
 export function releaseDeferredPrsAfterDisarm({
   repo,
   disarmedPrNum,
@@ -1220,6 +1223,7 @@ export function releaseDeferredPrsAfterDisarm({
   enforcedChecks,
   execGh = gh,
   maxRelease = MAX_RELEASE_AFTER_DISARM,
+  maxInspect = MAX_RELEASE_INSPECT_AFTER_DISARM,
 } = {}) {
   if (!repo || !enforcedChecks?.hasMergeQueue) {
     return { attempted: false, released: [], results: [], skippedReason: 'no-merge-queue' };
@@ -1275,11 +1279,14 @@ export function releaseDeferredPrsAfterDisarm({
     candidates.push({ number: num, headRef, headSha, isDependabot: isDep });
   }
   candidates.sort((a, b) => a.number - b.number);
-  const bounded = candidates.slice(0, maxRelease);
   const externalRunsCache = new Map();
   const released = [];
   const results = [];
-  for (const cand of bounded) {
+  let inspected = 0;
+  for (const cand of candidates) {
+    if (released.length >= maxRelease) break;
+    if (inspected >= maxInspect) break;
+    inspected++;
     try {
       const candEval = evaluateLivePrAutoMerge({
         repo,
@@ -1364,7 +1371,7 @@ export function releaseDeferredPrsAfterDisarm({
       if (!disarmedIsDependabot && ALREADY_QUEUED_RE.test(msg)) break;
     }
   }
-  return { attempted: true, evaluated: bounded.length, released, results };
+  return { attempted: true, evaluated: inspected, released, results };
 }
 
 export function closeOrphanPrIfIssueClosed({ repo, issueNumber, prNum, execGh = gh } = {}) {
@@ -1753,6 +1760,26 @@ export function runCheckAndMerge({
           }
         : reconcileRelease;
     }
+  }
+  if (
+    !releasedDeferredPrs &&
+    selfCheckName === 'Auto-Merge Gate (pr-review)' &&
+    !result.mergeArgs &&
+    !autoMergeDisarm?.disarmed &&
+    result.enforcedChecks?.hasMergeQueue &&
+    result.pr?.mergeQueueEntry === null &&
+    result.pr?.auto_merge == null &&
+    result.decision?.waitKind !== 'mq-busy' &&
+    result.decision?.waitKind !== 'lookup' &&
+    result.decision?.waitKind !== 'mergeable'
+  ) {
+    releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
+      repo,
+      disarmedPrNum: Number(prNum),
+      disarmedIsDependabot: isDependabotPr(result.pr ?? {}),
+      enforcedChecks: result.enforcedChecks,
+      execGh,
+    });
   }
   return {
     ...result,

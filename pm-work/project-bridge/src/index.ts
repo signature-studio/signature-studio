@@ -5782,12 +5782,10 @@ const runAction = async (
         });
       }
       if (livePr.auto_merge != null) {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "auto-merge-armed",
         });
       }
@@ -5887,12 +5885,10 @@ const runAction = async (
         latestDequeuedRecheckMs !== null &&
         nowMs - latestDequeuedRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
       ) {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "dependabot-recheck-cooldown",
         });
       }
@@ -5977,7 +5973,7 @@ const runAction = async (
         }
         let latestRecheckMs: number | null = null;
         for (const c of prComments.items) {
-          if (!isBridgeRestComment(c) || c.body.trim().toLowerCase() !== recheckMarker) continue;
+          if (!isBridgeRestComment(c) || !isDependabotRecheckMarkerBody(c.body, lowerSha)) continue;
           const parsedMs = parseTimestampMs(c.created_at);
           const effectiveMs = parsedMs ?? nowMs;
           latestRecheckMs =
@@ -7322,11 +7318,13 @@ const runAction = async (
         return launchMergeConflict();
       }
       if (livePr.auto_merge != null) {
-        return skipAct(spec.kind, {
-          issue: issue.number,
-          pr: prNumber,
-          reason: "auto-merge-armed",
-        });
+        return withDependabotRelease(
+          skipAct(spec.kind, {
+            issue: issue.number,
+            pr: prNumber,
+            reason: "auto-merge-armed",
+          }),
+        );
       }
       if (livePr.base?.ref !== "main") {
         return withDependabotRelease(
@@ -7455,12 +7453,14 @@ const runAction = async (
         lastDequeuedRecheckMs !== undefined &&
         nowMs - lastDequeuedRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
       ) {
-        return skipAct(spec.kind, {
-          issue: issue.number,
-          pr: prNumber,
-          sha: lowerSha,
-          reason: "auto-merge-recheck-cooldown",
-        });
+        return withDependabotRelease(
+          skipAct(spec.kind, {
+            issue: issue.number,
+            pr: prNumber,
+            sha: lowerSha,
+            reason: "auto-merge-recheck-cooldown",
+          }),
+        );
       }
       if (priorDequeuedRecheckCount >= MAX_MQ_RECHECK_PER_SHA) {
         return launchMergeConflict({ sha: lowerSha, mqSameShaEscalation: true });

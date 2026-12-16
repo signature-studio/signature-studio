@@ -7571,7 +7571,29 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
     }
     if (args[0] === 'api' && args[1] === 'graphql') {
       return JSON.stringify({
-        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        data: {
+          repository: {
+            mergeQueue: {
+              entries: {
+                totalCount: 1,
+                nodes: [
+                  {
+                    pullRequest: {
+                      number: 1630,
+                      baseRefName: 'main',
+                      headRefName: 'agent/issue-1630',
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      headRepository: { nameWithOwner: repoName },
+                      baseRepository: { nameWithOwner: repoName },
+                    },
+                  },
+                ],
+              },
+            },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
       });
     }
     const url = args[args.length - 1];
