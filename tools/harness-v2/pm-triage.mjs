@@ -2433,7 +2433,7 @@ const BRAND_CANONICAL_ALIASES = new Map([
 ]);
 const PLUGIN_INTEGRATION_TITLE_HINT_RE = /(?:外部\s*(?:VST[23]?|プラグイン)|1\s*プラグイン\s*1\s*wasm)/i;
 const PLUGIN_INTEGRATION_TAIL_RE =
-  /(?:統合|実装|登録|導入|接続|1\s*wasm|[:：]\s*(?:Plugin\s+database|Mixer\s+FX|Channel\s+Rack))[^\n]*$/i;
+  /(?:統合(?!後|時|済)|1\s*wasm|[:：]\s*(?:Plugin\s+database|Mixer\s+FX|Channel\s+Rack))[^\n]*$/i;
 const PLUGIN_DB_EXTERNAL_TAIL_RE = /を\s*Plugin\s+database\s*の外部[^\n]*$/i;
 const HOST_BOILERPLATE_PHRASE_RE = /\b(?:plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
 const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
@@ -2849,7 +2849,7 @@ export function issueSimilarity(a, b) {
   let isDuplicate = false;
   if (waveExemption || disjointPluginTargets || rescopedFromNotPlannedBatch) {
     isDuplicate = false;
-  } else if (subjectCmp.sameTemplateEntity) {
+  } else if (subjectCmp.sameTemplateEntity && !disjointTargets) {
     isDuplicate = true;
   } else if (distinctTitleEntityExemption && !identicalAcceptAndPaths) {
     // Intentional trade-off for Japanese boilerplate plugin templates: disjoint/brand-prefixed

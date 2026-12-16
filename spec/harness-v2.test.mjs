@@ -24158,6 +24158,7 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
   assert.deepEqual([...extractTitleSubjectTokens('Channel Rack のドラッグ並び替えを修正する')], ['channel', 'rack']);
   assert.deepEqual([...extractTitleSubjectTokens('Mixer FX のルーティングを修正する')], ['mixer', 'fx']);
   assert.deepEqual([...extractTitleSubjectTokens('Plugin database の列挙順を修正する')], ['database']);
+  assert.deepEqual([...extractTitleSubjectTokens('外部プラグイン接続時の Channel Rack 表示崩れ')], ['channel', 'rack']);
   assert.deepEqual(
     [...extractTitleSubjectTokens('Kilohearts Carve EQ を Plugin database の外部 VST3 として統合する')],
     ['kilohearts', 'carve', 'eq'],
@@ -24344,7 +24345,7 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     false,
     'same-plugin audio crash follow-up with distinct body/accept/paths must not be hard-blocked',
   );
-  // Tail-aspect words placed after 統合 (crash, window, audio, 統合後に...) must also stay on the scoring fallback path
+  // Tail-aspect words placed after 統合 (ASCII or Japanese-only defect tails) must stay on the scoring fallback path when accept/paths are disjoint
   for (const tailTitle of [
     'Kilohearts Carve EQ 外部 VST3 の統合後に crash する',
     'Kilohearts Carve EQ 外部 VST3 の統合後に window 最小化を修正する',
@@ -24353,6 +24354,9 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     'Kilohearts Carve EQ 外部 VST3 の統合を実装する: crash 修正',
     'Kilohearts Carve EQ 外部 VST3 の統合を実装する: window 描画崩れ',
     'Kilohearts Carve EQ 外部 VST3 の統合を実装する: audio 途切れ',
+    'Kilohearts Carve EQ 外部 VST3 の統合で音が途切れる',
+    'Kilohearts Carve EQ 外部 VST3 の統合を実装する: 音が途切れる',
+    'Kilohearts Carve EQ を外部 VST3 として統合し、音が途切れる不具合を修正する',
   ]) {
     assert.equal(
       issueSimilarity(carveIssue, { title: tailTitle, body: distinctDefectBody }).isDuplicate,
