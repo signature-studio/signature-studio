@@ -25,6 +25,9 @@
 /* The current tick count, without advancing the clock (for tests and tools). */
 uint64_t ss_sys_clock_ticks(void);
 
+/* Sample the same clock as timeGetTime, synchronizing a wall-paced OS worker without adding a synthetic read tick. */
+uint64_t ss_sys_clock_sample_ticks(void);
+
 /* A yield (SwitchToThread) that found no other thread ready: the clock moves by SS_YIELD_TICKS (decision 0424). */
 void ss_sys_clock_yield(void);
 
