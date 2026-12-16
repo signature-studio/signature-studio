@@ -117,6 +117,44 @@ eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
 sha=${GITHUB_SHA:?GITHUB_SHA required}
 
+# C-21: Fail-closed npm audit gate scoped strictly to packages whose package*.json changed in this diff
+# (3x bounded retry on transient registry/network errors; zero registry calls on unrelated PRs).
+run_npm_audit_pkg() {
+  local pkg_dir="$1"
+  local attempt=1
+  local max_attempts=3
+  local out=""
+  local rc=0
+  while true; do
+    rc=0
+    out=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm audit --prefix "$pkg_dir" --audit-level=high 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      [ -n "$out" ] && printf '%s\n' "$out"
+      return 0
+    fi
+    if printf '%s\n' "$out" | grep -qF '# npm audit report'; then
+      printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    if [ "$attempt" -lt "$max_attempts" ] && printf '%s\n' "$out" | grep -qiE 'audit endpoint returned an error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|EPIPE|FETCH_ERROR|E(429|50[0-4])([^0-9A-Za-z]|$)|socket hang up|HTTP[[:space:]]+(429|50[0-4])([^0-9]|$)|(^|[^0-9A-Za-z])(429|50[0-4])[[:space:]]+(Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|npm warn audit (429|50[0-4])([^0-9]|$)'; then
+      echo "run-tier0: npm audit ($pkg_dir) transient error on attempt $attempt/$max_attempts; retrying in ${attempt}s..." >&2
+      sleep "$attempt"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    printf '%s\n' "$out" >&2
+    return "$rc"
+  done
+}
+
+for _audit_pkg in app pm-work/project-bridge tools/e2e; do
+  _audit_diff=$(git diff --no-renames --name-only "$BASE"...HEAD -- "$_audit_pkg/package.json" "$_audit_pkg/package-lock.json")
+  if [ -n "$_audit_diff" ]; then
+    run_npm_audit_pkg "$_audit_pkg"
+  fi
+done
+unset _audit_pkg _audit_diff
+
 if [ "$app" = "true" ]; then
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix app
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm run fmt:check --prefix app
