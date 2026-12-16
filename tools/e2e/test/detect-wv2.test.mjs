@@ -552,53 +552,101 @@ test('attachDetectors correlates /_wv2/ 502/503/504 HTML-body JSON.parse SyntaxE
     assert.equal(det.consoleErrors, 1, 'stale credit must not mask SyntaxError after proxy-owned relayError(502)');
   }
 
-  // 6. Negative: verified 502 with application/json content-type does NOT grant HTML-body parse credit
+  // 6. Negative: unpaired verified 503 followed by /_wv2/ 200 text/html invalidates gateway credits -> SyntaxError counts
   {
     const { page, emit } = makeMockPage();
     const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
+    emitResponse(emit, 503, WV2_ENCODER_URL, UPSTREAM_PASSTHROUGH_HEADERS);
+    emitConsole(
+      emit,
+      'Failed to load resource: the server responded with a status of 503 (Service Unavailable)',
+      WV2_ENCODER_URL,
+    );
+    emitResponse(emit, 200, WV2_WAVEFORM_URL, {
+      ...UPSTREAM_PASSTHROUGH_HEADERS,
+      'content-type': 'text/html; charset=utf-8',
+    });
+    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, WV2_CHUNK_001_URL);
+    assert.equal(det.failedRequests, 0);
+    assert.equal(det.consoleErrors, 1, 'unpaired 503 credit must be invalidated by subsequent /_wv2/ 200 text/html');
+    assert.equal(det.ignoredUpstreamErrors, 2);
+  }
+
+  // 7. Negative: verified 502 with application/json content-type does NOT grant (and clears prior) HTML-body parse credit
+  {
+    const { page, emit } = makeMockPage();
+    const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
+    emitResponse(emit, 502, WV2_ENCODER_URL, UPSTREAM_PASSTHROUGH_HEADERS);
     emitResponse(emit, 502, WV2_WAVEFORM_URL, {
       ...UPSTREAM_PASSTHROUGH_HEADERS,
       'content-type': 'application/json; charset=utf-8',
     });
     emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, WV2_CHUNK_001_URL);
     assert.equal(det.failedRequests, 0);
-    assert.equal(det.consoleErrors, 1, 'JSON 502 must not grant HTML-body SyntaxError credit');
+    assert.equal(det.consoleErrors, 1, 'JSON 502 must clear prior credits and never grant HTML-body SyntaxError credit');
   }
 
-  // 7. Negative: app URLs (/assets/index.js, /_wv2-bridge.js, empty URL) fail closed EVEN WITH a verified 502,
-  //    and do NOT consume the /_wv2/ gateway credit
+  // 8. Negative: non-/_wv2/ URLs, unrelated /_wv2/ JS errors, CSP, TimeoutError, and pageerror invalidate pending gateway credit
+  const invalidatingConsoleEvents = [
+    ['http://127.0.0.1:37561/assets/index.js', LIVE_HTML_JSON_SYNTAX_ERROR, 2, 'app /assets/index.js'],
+    ['http://127.0.0.1:37561/_wv2-bridge.js', LIVE_HTML_JSON_SYNTAX_ERROR, 2, '/_wv2-bridge.js'],
+    ['', LIVE_HTML_JSON_SYNTAX_ERROR, 2, 'empty console url'],
+    [
+      WV2_CHUNK_001_URL,
+      'error fetching 001 SyntaxError: Unexpected token \'}\', "}..." is not valid JSON',
+      2,
+      'unrelated SyntaxError',
+    ],
+    [WV2_CHUNK_001_URL, 'ReferenceError: x is not defined', 2, 'ReferenceError'],
+    [WV2_CHUNK_001_URL, 'TypeError: boom', 2, 'TypeError'],
+    [
+      WV2_CHUNK_001_URL,
+      'Refused to load because it violates the following Content Security Policy directive',
+      2,
+      'CSP violation',
+    ],
+    [WV2_CHUNK_URL, 'error fetching 002 TimeoutError: signal timed out', 1, 'intervening TimeoutError'],
+  ];
+  for (const [url, text, expectedConsoleErrors, label] of invalidatingConsoleEvents) {
+    const { page, emit } = makeMockPage();
+    const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
+    emitResponse(emit, 502, WV2_WAVEFORM_URL, UPSTREAM_PASSTHROUGH_HEADERS);
+    emitConsole(emit, text, url);
+    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, WV2_CHUNK_001_URL);
+    assert.equal(
+      det.consoleErrors,
+      expectedConsoleErrors,
+      `${label} must invalidate pending gateway credit so subsequent SyntaxError fails closed`,
+    );
+  }
   {
     const { page, emit } = makeMockPage();
     const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
     emitResponse(emit, 502, WV2_WAVEFORM_URL, UPSTREAM_PASSTHROUGH_HEADERS);
-    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, 'http://127.0.0.1:37561/assets/index.js');
-    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, 'http://127.0.0.1:37561/_wv2-bridge.js');
-    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, '');
-    assert.equal(det.consoleErrors, 3, 'non-/_wv2/ URLs must always fail closed');
-    // Unrelated JS errors / CSP from /_wv2/ also fail closed EVEN WITH a verified 502
-    emitConsole(
-      emit,
-      'error fetching 001 SyntaxError: Unexpected token \'}\', "}..." is not valid JSON',
-      WV2_CHUNK_001_URL,
-    );
-    emitConsole(emit, 'ReferenceError: x is not defined', WV2_CHUNK_001_URL);
-    emitConsole(emit, 'TypeError: boom', WV2_CHUNK_001_URL);
-    emitConsole(
-      emit,
-      'Refused to load because it violates the following Content Security Policy directive',
-      WV2_CHUNK_001_URL,
-    );
-    assert.equal(det.consoleErrors, 7);
-    // Uncaught pageerror ALWAYS fails closed even with matching text + prior verified 502
     emit('pageerror', new Error(LIVE_HTML_JSON_SYNTAX_ERROR));
-    assert.equal(det.pageErrors, 1);
-    // The original verified 502 credit is still intact for its single matching /_wv2/ HTML JSON.parse log
     emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, WV2_CHUNK_001_URL);
-    assert.equal(det.consoleErrors, 7);
-    assert.equal(det.ignoredUpstreamErrors, 2);
+    assert.equal(det.pageErrors, 1);
+    assert.equal(det.consoleErrors, 1, 'pageerror must invalidate pending gateway credit');
   }
 
-  // 8. Negative: page.reload() main-frame commit clears stale gateway credits
+  // 9. Positive: non-/_wv2/ 200 (e.g. /__perf beacon) does not break valid /_wv2/ 502 -> HTML JSON.parse correlation
+  {
+    const { page, emit } = makeMockPage();
+    const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
+    emitResponse(emit, 502, WV2_WAVEFORM_URL, UPSTREAM_PASSTHROUGH_HEADERS);
+    emitResponse(emit, 200, 'http://127.0.0.1:37561/__perf', { 'content-type': 'text/plain' });
+    emitConsole(
+      emit,
+      'Failed to load resource: the server responded with a status of 502 (Bad Gateway)',
+      WV2_WAVEFORM_URL,
+    );
+    emitConsole(emit, LIVE_HTML_JSON_SYNTAX_ERROR, WV2_CHUNK_001_URL);
+    assert.equal(det.failedRequests, 0);
+    assert.equal(det.consoleErrors, 0);
+    assert.equal(det.ignoredUpstreamErrors, 3);
+  }
+
+  // 10. Negative: page.reload() main-frame commit clears stale gateway credits
   {
     const { page, emit } = makeMockPage();
     const mainFrame = { id: 'main' };
@@ -613,7 +661,7 @@ test('attachDetectors correlates /_wv2/ 502/503/504 HTML-body JSON.parse SyntaxE
     assert.equal(det.consoleErrors, 1, 'gateway credit must not survive main-frame page.reload()');
   }
 
-  // 9. Bounded credits: capped at MAX_UPSTREAM_CREDITS (256)
+  // 11. Bounded credits: capped at MAX_UPSTREAM_CREDITS (256)
   {
     const { page, emit } = makeMockPage();
     const det = attachDetectors(page, { onIgnoredUpstream: () => {} });
