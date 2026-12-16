@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -118,7 +117,7 @@ function compareSemver(a, b) {
 }
 
 test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touched package*.json dirs across PR/push/merge_group', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-audit-scope-'));
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-npm-audit-scope-'));
   try {
     const { workRepo, rt, binDir, baseSha } = createTier0Fixture(tmp);
     const auditCallsLog = path.join(rt, 'audit-calls.log');
@@ -196,7 +195,7 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
     });
     assert.equal(prBridge.status, 0, prBridge.stderr);
     assert.match(fs.readFileSync(ghOut, 'utf8'), /^app_or_harness_changed=false$/m);
-    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix pm-work/project-bridge --audit-level=high']);
+    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix pm-work/project-bridge --audit-level=high --registry=https://registry.npmjs.org/']);
     assert.deepEqual(readLogLines(auditEnvLog), ['GO=|GE=|GP=|GS=']);
 
     // 3. Touching ONLY tools/e2e/package.json audits tools/e2e only
@@ -213,7 +212,7 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
       GITHUB_SHA: e2eSha,
     });
     assert.equal(prE2e.status, 0, prE2e.stderr);
-    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix tools/e2e --audit-level=high']);
+    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix tools/e2e --audit-level=high --registry=https://registry.npmjs.org/']);
 
     // 4. Touching app/package-lock.json audits app on BOTH push (main) and merge_group
     runGit(workRepo, 'checkout', '-q', '-B', 'app-lock', 'origin/main');
@@ -228,7 +227,7 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
       GITHUB_SHA: appSha,
     });
     assert.equal(pushApp.status, 0, pushApp.stderr);
-    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix app --audit-level=high']);
+    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix app --audit-level=high --registry=https://registry.npmjs.org/']);
 
     const mgEventPath = path.join(rt, 'mg-event.json');
     fs.writeFileSync(
@@ -241,14 +240,14 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
       GITHUB_SHA: appSha,
     });
     assert.equal(mgApp.status, 0, mgApp.stderr);
-    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix app --audit-level=high']);
+    assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix app --audit-level=high --registry=https://registry.npmjs.org/']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
 test('C-21: run-tier0.sh fails immediately on vulnerabilities/deterministic errors and uses bounded 3x retry (fail-closed) on transient errors', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-audit-retry-'));
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-npm-audit-retry-'));
   try {
     const { workRepo, rt, binDir } = createTier0Fixture(tmp);
     const auditCallsLog = path.join(rt, 'audit-calls.log');
@@ -285,11 +284,13 @@ test('C-21: run-tier0.sh fails immediately on vulnerabilities/deterministic erro
       });
     };
 
-    // 1. Vulnerability report (even if advisory text mentions 502 Bad Gateway) -> fails closed on attempt 1 (zero retries)
+    // 1. Large (>128KB) vulnerability report (even if advisory text mentions 502 Bad Gateway) -> fails closed on attempt 1 (zero retries, zero SIGPIPE)
     writeFakeNpm(binDir, {
       auditCallsLog,
       auditEnvLog,
       auditScriptBody: `printf '# npm audit report\\n\\nws 8.0.0 - 8.22.2\\nSeverity: high\\n502 Bad Gateway proxy handling DoS\\n3 high severity vulnerabilities\\n'
+head -c 131072 /dev/zero | tr '\\0' 'x'
+printf '\\n'
 exit 1`,
     });
     const vulnRes = runPr();
@@ -348,7 +349,7 @@ exit 1`,
 });
 
 test('C-21: run-dependabot-tier0.sh skips Cargo-only PRs, audits 3-way merged dep-app on package*.json diffs, retries transient errors, and fails closed with cleanup', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-audit-dep-'));
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-npm-audit-dep-'));
   try {
     const { workRepo, rt, binDir } = createTier0Fixture(tmp);
     const auditCallsLog = path.join(rt, 'audit-calls.log');
@@ -438,8 +439,8 @@ exit 0`,
     assert.equal(appOkRes.status, 0, appOkRes.stderr);
     const expectedPrefix = path.join(rt, 'dep-app', 'app');
     assert.deepEqual(readLogLines(auditCallsLog), [
-      `audit --prefix ${expectedPrefix} --audit-level=high`,
-      `audit --prefix ${expectedPrefix} --audit-level=high`,
+      `audit --prefix ${expectedPrefix} --audit-level=high --registry=https://registry.npmjs.org/`,
+      `audit --prefix ${expectedPrefix} --audit-level=high --registry=https://registry.npmjs.org/`,
     ]);
     assert.deepEqual(readLogLines(auditEnvLog), ['GO=|GE=|GP=|GS=', 'GO=|GE=|GP=|GS=']);
     assert.equal(fs.existsSync(path.join(rt, 'dep-app')), true);

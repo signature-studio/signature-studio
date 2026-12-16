@@ -113,16 +113,18 @@ run_npm_audit_pkg() {
   local rc=0
   while true; do
     rc=0
-    out=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm audit --prefix "$pkg_dir" --audit-level=high 2>&1) || rc=$?
+    out=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm audit --prefix "$pkg_dir" --audit-level=high --registry=https://registry.npmjs.org/ 2>&1) || rc=$?
     if [ "$rc" -eq 0 ]; then
       [ -n "$out" ] && printf '%s\n' "$out"
       return 0
     fi
-    if printf '%s\n' "$out" | grep -qF '# npm audit report'; then
-      printf '%s\n' "$out" >&2
-      return "$rc"
-    fi
-    if [ "$attempt" -lt "$max_attempts" ] && printf '%s\n' "$out" | grep -qiE 'audit endpoint returned an error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|EPIPE|FETCH_ERROR|E(429|50[0-4])([^0-9A-Za-z]|$)|socket hang up|HTTP[[:space:]]+(429|50[0-4])([^0-9]|$)|(^|[^0-9A-Za-z])(429|50[0-4])[[:space:]]+(Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|npm warn audit (429|50[0-4])([^0-9]|$)'; then
+    case "$out" in
+      *'# npm audit report'*)
+        printf '%s\n' "$out" >&2
+        return "$rc"
+        ;;
+    esac
+    if [ "$attempt" -lt "$max_attempts" ] && grep -qiE 'audit endpoint returned an error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|EPIPE|FETCH_ERROR|E(429|50[0-4])([^0-9A-Za-z]|$)|socket hang up|HTTP[[:space:]]+(429|50[0-4])([^0-9]|$)|(^|[^0-9A-Za-z])(429|50[0-4])[[:space:]]+(Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|npm warn audit (429|50[0-4])([^0-9]|$)' <<<"$out"; then
       echo "run-dependabot-tier0: npm audit ($pkg_dir) transient error on attempt $attempt/$max_attempts; retrying in ${attempt}s..." >&2
       sleep "$attempt"
       attempt=$((attempt + 1))
