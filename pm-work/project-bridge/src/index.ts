@@ -5209,6 +5209,7 @@ const DEPENDABOT_DEQUEUE_RELEASE_QUERY =
   'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } } } } }';
 
 const MAX_DEQUEUE_WORKER_RELEASE = 8;
+const MAX_DEQUEUE_RELEASE_SUBREQUESTS = 36;
 
 type DependabotDequeueMqNode = {
   pullRequest?: {
@@ -5261,51 +5262,79 @@ type DependabotDequeueQueryData = {
 
 const recheckDeferredAgentPrsAfterDependabotDequeue = async (
   token: string,
+  dequeuedPrNumber: number,
   nowMs: number,
   retryVerifySinceMs?: number,
   recentlyTriggered?: Set<number>,
   counter?: SubrequestCounter,
 ): Promise<number[]> => {
-  const openPrs: DependabotDequeuePrNode[] = [];
-  let mqEntries:
-    | { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null }
-    | null
-    | undefined;
-  let cursor: string | null = null;
-  try {
-    for (let page = 0; page < 5; page++) {
-      const data: DependabotDequeueQueryData | undefined =
-        await ghGraphql<DependabotDequeueQueryData>(
-          token,
-          DEPENDABOT_DEQUEUE_RELEASE_QUERY,
-          { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, after: cursor },
-          counter,
-        );
-      const repoNode: DependabotDequeueQueryData["repository"] = data?.repository;
-      if (!repoNode) return [];
-      if (page === 0) mqEntries = repoNode.mergeQueue?.entries;
-      const conn: ForwardPage<DependabotDequeuePrNode> | null | undefined = repoNode.pullRequests;
-      if (!conn || !Array.isArray(conn.nodes)) return [];
-      for (const node of conn.nodes) {
-        if (!node) return [];
-        openPrs.push(node);
+  const budget: SubrequestCounter = counter ?? { used: 0, limit: MAX_DEQUEUE_RELEASE_SUBREQUESTS };
+  const budgetLimit =
+    typeof budget.limit === "number" ? budget.limit : MAX_DEQUEUE_RELEASE_SUBREQUESTS;
+  const stopForBudget = (): boolean => budget.used >= budgetLimit;
+  let openPrs: DependabotDequeuePrNode[] = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    openPrs = [];
+    let mqEntries:
+      | { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null }
+      | null
+      | undefined;
+    let cursor: string | null = null;
+    try {
+      for (let page = 0; page < 5; page++) {
+        if (stopForBudget()) return [];
+        budget.used++;
+        const data: DependabotDequeueQueryData | undefined =
+          await ghGraphql<DependabotDequeueQueryData>(
+            token,
+            DEPENDABOT_DEQUEUE_RELEASE_QUERY,
+            { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, after: cursor },
+            budget,
+          );
+        const repoNode: DependabotDequeueQueryData["repository"] = data?.repository;
+        if (!repoNode) return [];
+        if (page === 0) mqEntries = repoNode.mergeQueue?.entries;
+        const conn: ForwardPage<DependabotDequeuePrNode> | null | undefined = repoNode.pullRequests;
+        if (!conn || !Array.isArray(conn.nodes)) return [];
+        for (const node of conn.nodes) {
+          if (!node) return [];
+          openPrs.push(node);
+        }
+        if (!conn.pageInfo?.hasNextPage) break;
+        if (!conn.pageInfo.endCursor || page === 4) return [];
+        cursor = conn.pageInfo.endCursor;
       }
-      if (!conn.pageInfo?.hasNextPage) break;
-      if (!conn.pageInfo.endCursor || page === 4) return [];
-      cursor = conn.pageInfo.endCursor;
+    } catch {
+      return [];
     }
-  } catch {
-    return [];
-  }
-  const mqTotal = typeof mqEntries?.totalCount === "number" ? mqEntries.totalCount : Number.NaN;
-  const mqNodes = mqEntries?.nodes;
-  if (!Number.isInteger(mqTotal) || mqTotal < 0 || !Array.isArray(mqNodes)) return [];
-  if (mqTotal > mqNodes.length) return [];
-  for (const entry of mqNodes) {
-    if (!entry?.pullRequest || isGraphqlDependabotPrNode(entry.pullRequest)) return [];
-  }
-  for (const pr of openPrs) {
-    if (pr.autoMergeRequest != null && isGraphqlDependabotPrNode(pr)) return [];
+    const mqTotal = typeof mqEntries?.totalCount === "number" ? mqEntries.totalCount : Number.NaN;
+    const mqNodes = mqEntries?.nodes;
+    if (!Number.isInteger(mqTotal) || mqTotal < 0 || !Array.isArray(mqNodes)) return [];
+    if (mqTotal > mqNodes.length) return [];
+    let onlyDequeuedBlocking = false;
+    let otherDependabotBlocking = false;
+    for (const entry of mqNodes) {
+      if (!entry?.pullRequest) return [];
+      if (isGraphqlDependabotPrNode(entry.pullRequest)) {
+        if (entry.pullRequest.number === dequeuedPrNumber) onlyDequeuedBlocking = true;
+        else otherDependabotBlocking = true;
+      }
+    }
+    for (const pr of openPrs) {
+      if (pr.autoMergeRequest != null && isGraphqlDependabotPrNode(pr)) {
+        if (pr.number === dequeuedPrNumber) onlyDequeuedBlocking = true;
+        else otherDependabotBlocking = true;
+      }
+    }
+    if (otherDependabotBlocking) return [];
+    if (onlyDequeuedBlocking) {
+      if (attempt === 0) {
+        await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
+        continue;
+      }
+      return [];
+    }
+    break;
   }
   const candidates: Array<{
     prNumber: number;
@@ -5336,17 +5365,19 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
   const sinceIso = new Date(
     nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
   ).toISOString();
-  for (const cand of candidates.slice(0, MAX_DEQUEUE_WORKER_RELEASE)) {
+  for (const cand of candidates) {
+    if (triggered.length >= MAX_DEQUEUE_WORKER_RELEASE) break;
+    if (budget.used + 4 > budgetLimit) break;
     if (recentlyTriggered?.has(cand.prNumber)) continue;
     try {
-      const restReviews = await fetchAllPullReviews(token, cand.prNumber, counter);
+      const restReviews = await fetchAllPullReviews(token, cand.prNumber, budget, stopForBudget);
       if (restReviews.truncated) continue;
       const latestVerdict = findLatestOcPmReviewOnHead(
         normalizeRestReviews(restReviews.items),
         cand.lowerSha,
       );
       if (latestVerdict?.state !== "APPROVED") continue;
-      const restRuns = await fetchCommitCheckRuns(token, cand.lowerSha, counter);
+      const restRuns = await fetchCommitCheckRuns(token, cand.lowerSha, budget, stopForBudget);
       if (restRuns.truncated) continue;
       const checkState = inspectCommitChecksForRecheck(restRuns.runs, {
         ocPmApprovedOnHead: true,
@@ -5357,7 +5388,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
         token,
         cand.issueNumber,
         sinceIso,
-        counter,
+        budget,
       );
       if (issueComments.truncated) continue;
       const inspected = inspectIssueComments(restCommentsToIssueNode(issueComments.items), nowMs);
@@ -5370,8 +5401,10 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
       ) {
         continue;
       }
+      if (stopForBudget()) break;
+      budget.used++;
       const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${cand.prNumber} sha=${cand.lowerSha} -->`;
-      await postComment(token, cand.issueNumber, marker, counter, retryVerifySinceMs);
+      await postComment(token, cand.issueNumber, marker, budget, retryVerifySinceMs);
       recentlyTriggered?.add(cand.prNumber);
       triggered.push(cand.prNumber);
     } catch {
@@ -5486,6 +5519,7 @@ const runAction = async (
       const skipDeqAndRelease = async (extra: Record<string, unknown>) => {
         const releasedWorkers = await recheckDeferredAgentPrsAfterDependabotDequeue(
           token,
+          prNumber,
           nowMs,
           retryVerifySinceMs,
           recentlyTriggered,

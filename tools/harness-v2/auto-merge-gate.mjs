@@ -1117,7 +1117,7 @@ export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
 // Dependabot PRs skip/wait checks/review) so a failed check on an armed Dependabot or worker PR never freezes
 // opposite-class PRs even when no push: main sweep runs. Prioritizes armed Dependabot PRs ahead of armed workers
 // before bounding to maxCheck so heavy worker traffic never starves Dependabot disarming.
-// Human-armed PRs without the `auto-merge` label evaluate to `skip` and are intentionally never disarmed automatically.
+// Non-worker, non-Dependabot human-armed PRs without the `auto-merge` label evaluate to `skip` and are never disarmed.
 export function reconcileStaleArmedPrs({
   repo,
   armedPrs = [],
@@ -1207,9 +1207,10 @@ export function reconcileStaleArmedPrs({
 
 export const MAX_RELEASE_AFTER_DISARM = 20;
 
-// Releases waiting opposite-class PRs immediately after a stale armed PR self-disarms, so a Dependabot PR whose
-// CodeQL fails (disarmed via oc-bridge's dependabot-check-suite-failure-disarm route) never leaves waiting worker or
-// auto-merge-labeled PRs frozen until the next push: main sweep.
+// Releases waiting opposite-class PRs immediately after a stale armed PR self-disarms or is disarmed via reconcile,
+// so a Dependabot PR whose CodeQL fails (disarmed via oc-bridge's dependabot-check-suite-failure-disarm route) never
+// leaves waiting worker or auto-merge-labeled PRs frozen until the next push: main sweep. Bounded to maxRelease
+// candidates per pass (any overflow beyond maxRelease waits for the next PR gate event or push: main sweep).
 export function releaseDeferredPrsAfterDisarm({
   repo,
   disarmedPrNum,

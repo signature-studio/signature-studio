@@ -57,7 +57,9 @@ registerHooks({
   },
 });
 
-const { app: bridgeApp, BRIDGE_CONFIG, matchRules } = await import('../pm-work/project-bridge/src/index.ts');
+const { app: bridgeApp, BRIDGE_CONFIG, bridgeRuntime, matchRules } = await import(
+  '../pm-work/project-bridge/src/index.ts'
+);
 
 const REPO = 'signature-studio/signature-studio';
 const SHA_DEP_1 = '1'.repeat(40);
@@ -2562,6 +2564,78 @@ test('end-to-end zero-worker-event recovery: armed Dependabot PR CodeQL failure 
     const otherDepArmedRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
     assert.equal(otherDepArmedRes.json.results[0].actions[0].releasedWorkers, undefined);
     assert.equal(otherDepArmedCalls.some((c) => c.method === 'POST' && c.url.includes('/comments')), false);
+
+    // 10 lower-numbered unapproved agent PRs (#1001..#1010) ahead of approved, green, deferred PR #2137:
+    // capping posted triggers (not inspections) + SubrequestCounter budget ensures #2137 is still released!
+    const lowUnapprovedPrs = Array.from({ length: 10 }, (_, i) => {
+      const n = 1001 + i;
+      return mkOpenGqlPr({
+        number: n,
+        headRefName: `agent/issue-${n}`,
+        headRefOid: `${String(i + 10).padStart(2, '0')}`.repeat(20),
+        mergeQueueEntry: null,
+        autoMergeRequest: null,
+      });
+    });
+    const manyUnapprovedCalls = [];
+    const baseManyFetch = mkDeqBridgeFetch(manyUnapprovedCalls, { extraOpenPrs: lowUnapprovedPrs });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (/\/pulls\/10(?:0[1-9]|10)\/reviews/.test(u)) {
+        manyUnapprovedCalls.push({ url: u, method: init?.method ?? 'GET' });
+        return Response.json([]);
+      }
+      return baseManyFetch(url, init);
+    };
+    const manyUnapprovedRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
+    assert.deepEqual(manyUnapprovedRes.json.results[0].actions[0].releasedWorkers, [2137]);
+    assert.equal(
+      manyUnapprovedCalls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/2124/comments'))?.body?.body,
+      `<!-- project-bridge:auto-merge:recheck pr=#2137 sha=${SHA_W_1} -->`,
+    );
+    assert.equal(
+      manyUnapprovedCalls.some((c) => c.url.includes('/check-runs') && !c.url.includes(SHA_W_1)),
+      false,
+      'unapproved lower-numbered PRs should stop after /reviews with zero wasted /check-runs calls',
+    );
+
+    // Bounded replica-lag retry: if GraphQL attempt 0 still lists ONLY the just-dequeued #2094 in MQ, retry once and release #2137
+    const origSleep = bridgeRuntime.sleep;
+    let sleepCount = 0;
+    let gqlAttempt = 0;
+    bridgeRuntime.sleep = async () => {
+      sleepCount++;
+    };
+    try {
+      const lagCalls = [];
+      const baseLagFetch = mkDeqBridgeFetch(lagCalls);
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('/graphql')) {
+          gqlAttempt++;
+          if (gqlAttempt === 1) {
+            lagCalls.push({ url: u, method: init?.method ?? 'GET' });
+            return Response.json({
+              data: {
+                repository: {
+                  mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094, headRefName: depBranch })] } },
+                  pullRequests: emptyOpenPrsConn([
+                    mkOpenGqlPr({ number: 2137, headRefName: 'agent/issue-2124', headRefOid: SHA_W_1 }),
+                  ]),
+                },
+              },
+            });
+          }
+        }
+        return baseLagFetch(url, init);
+      };
+      const lagRes = await sendBridgeWebhook('pull_request', deqWebhookPayload);
+      assert.equal(gqlAttempt, 2);
+      assert.equal(sleepCount, 1);
+      assert.deepEqual(lagRes.json.results[0].actions[0].releasedWorkers, [2137]);
+    } finally {
+      bridgeRuntime.sleep = origSleep;
+    }
   } finally {
     globalThis.fetch = origFetchDeq;
   }
