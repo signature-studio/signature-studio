@@ -2,7 +2,7 @@
 //! deploy step gave it, and the working directory is the repository root, so the source paths the compiler sees
 //! (and the strings it puts in the wasm) are the same as before. The lists and argument files stay where they are.
 //!
-//! usage: ss-build engine | extract | external | tables | bundle | upload | endpoint
+//! usage: ss-build engine | extract | external | tables | bundle | upload [--no-prune] | prune | endpoint
 //! The plans (the stages and steps in run order) are functions that the tests compare with tests/plan/*.txt.
 
 use std::collections::BTreeSet;
@@ -1426,8 +1426,8 @@ fn upload_sync_steps() -> Vec<Step> {
     ]
 }
 
-/// The copy that makes the new bundle live. It is always the last step of upload(), after the bundle's files are up,
-/// so the manifest never names a file that is not there yet.
+/// The copy that makes the new bundle live. It comes after the bundle's files in upload(), so the manifest never names
+/// a file that is not there yet.
 fn upload_manifest_step() -> Step {
     let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json");
     let manifest_key = format!("{R2_BUCKET}manifest.json");
@@ -1667,15 +1667,36 @@ fn prune_stale_r2_assets() -> Result<(), String> {
     delete_r2_keys(R2_BUCKET_NAME, &stale)
 }
 
-fn upload_steps() -> Vec<Step> {
+/// The steps of upload(): the sync calls and the manifest copy, then the prune unless `prune` is false (`--no-prune`).
+fn upload_steps(prune: bool) -> Vec<Step> {
     let mut steps = upload_sync_steps();
     steps.push(upload_manifest_step());
-    steps.push(Step::PruneR2Assets);
+    if prune {
+        steps.push(Step::PruneR2Assets);
+    }
     steps
 }
 
-fn upload() -> Result<(), String> {
-    for step in &upload_steps() {
+/// The maintenance command that `upload` or `prune` selects from the arguments (the program name skipped).
+#[derive(Debug, PartialEq)]
+enum Maintenance {
+    Upload { prune: bool },
+    Prune,
+}
+
+/// None for any other arguments, which `main` reports as usage.
+fn maintenance_command(args: &[String]) -> Option<Maintenance> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["upload"] => Some(Maintenance::Upload { prune: true }),
+        ["upload", "--no-prune"] => Some(Maintenance::Upload { prune: false }),
+        ["prune"] => Some(Maintenance::Prune),
+        _ => None,
+    }
+}
+
+fn upload(prune: bool) -> Result<(), String> {
+    for step in &upload_steps(prune) {
         run(step)?;
     }
     Ok(())
@@ -1775,6 +1796,11 @@ fn extract() -> Result<(), String> {
     Ok(())
 }
 
+fn usage() -> ExitCode {
+    eprintln!("usage: ss-build engine | extract | external | tables | bundle | upload [--no-prune] | prune | endpoint");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -1789,12 +1815,13 @@ fn main() -> ExitCode {
         Some("external") => external(),
         Some("tables") => plugins::generate(false),
         Some("bundle") => bundle(),
-        Some("upload") => upload(),
+        Some("upload") | Some("prune") => match maintenance_command(&args) {
+            Some(Maintenance::Upload { prune }) => upload(prune),
+            Some(Maintenance::Prune) => prune_stale_r2_assets(),
+            None => return usage(),
+        },
         Some("endpoint") => endpoint(),
-        _ => {
-            eprintln!("usage: ss-build engine | extract | external | tables | bundle | upload | endpoint");
-            return ExitCode::from(2);
-        }
+        _ => return usage(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1810,8 +1837,8 @@ mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
         external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
-        manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step, stage_lines, stale_r2_keys,
-        upload_steps, Step, EXTRA_GROUPS,
+        maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step,
+        stage_lines, stale_r2_keys, upload_steps, Maintenance, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -2020,9 +2047,37 @@ mod tests {
     #[test]
     fn upload_plan_matches_recorded_text() {
         assert_eq!(
-            stage_lines("upload", &upload_steps()).join("\n") + "\n",
+            stage_lines("upload", &upload_steps(true)).join("\n") + "\n",
             include_str!("../tests/plan/upload.txt")
         );
+    }
+
+    #[test]
+    fn upload_without_prune_stops_after_the_manifest() {
+        let full = stage_lines("upload", &upload_steps(true));
+        let without = stage_lines("upload", &upload_steps(false));
+        assert_eq!(without[0], "stage upload: 3 step(s)");
+        assert_eq!(without[1..], full[1..full.len() - 1]);
+        assert!(!without.iter().any(|line| line.contains("prune")));
+    }
+
+    #[test]
+    fn maintenance_arguments_choose_upload_or_prune() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            maintenance_command(&args(&["upload"])),
+            Some(Maintenance::Upload { prune: true })
+        );
+        assert_eq!(
+            maintenance_command(&args(&["upload", "--no-prune"])),
+            Some(Maintenance::Upload { prune: false })
+        );
+        assert_eq!(maintenance_command(&args(&["prune"])), Some(Maintenance::Prune));
+        assert_eq!(maintenance_command(&args(&["upload", "--no-prune", "x"])), None);
+        assert_eq!(maintenance_command(&args(&["upload", "x"])), None);
+        assert_eq!(maintenance_command(&args(&["upload", "--prune"])), None);
+        assert_eq!(maintenance_command(&args(&["prune", "x"])), None);
+        assert_eq!(maintenance_command(&args(&["prune", "--no-prune"])), None);
     }
 
     #[test]
