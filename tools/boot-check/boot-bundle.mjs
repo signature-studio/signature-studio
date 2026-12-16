@@ -17,7 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
 const appDir = path.join(repo, 'app');
 const WAIT_LIMIT_MS = 180000;
-const POLL_MS = 1000;
+export const POLL_MS = 100;
 const CDP_TIMEOUT_MS = 20000;
 const COLD_LIMIT_MS = 60000;
 
@@ -49,6 +49,42 @@ const timed = (p, ms, what) => {
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${ms} ms: ${what}`)), ms); })]).finally(() => clearTimeout(t));
 };
 
+/** Navigate, poll until terminal state, read FINAL, run optional afterIdle, and measure elapsedMs to terminal state (before FINAL/afterIdle). */
+export async function measureBoot({ send, evaluate, url, afterIdle, now = Date.now, wait = sleep, pollMs = POLL_MS, waitLimitMs = WAIT_LIMIT_MS }) {
+  const out = { state: null, engineKind: null, timelineIdle: null, engineLog30: null, standIn: null, documentTitle: null, elapsedMs: null, error: null };
+  let engineLog = null, navAt = null, idleAt = null;
+  try {
+    navAt = now();
+    const nav = await send('Page.navigate', { url });
+    if (nav?.errorText) throw new Error(`navigate: ${nav.errorText}`);
+    let stopped = false;
+    // the Worker's 'idle' mark sets timeline.idle, but the state becomes 'engine-idle' only with its 'idle' message, which comes after hostFiles.release(): wait for the state
+    for (;;) {
+      const p = await evaluate(POLL).catch(() => null);
+      if (p && (p.state === 'engine-idle' || p.state === 'error' || p.state === 'exited')) { idleAt = now(); stopped = true; break; }
+      if (now() - navAt >= waitLimitMs) break;
+      await wait(pollMs);
+    }
+    const { engineLog: all, ...fin } = await evaluate(FINAL);
+    engineLog = all;
+    Object.assign(out, fin, { engineLog30: all ? all.slice(0, 30) : null });
+    if (out.timelineIdle === null && !stopped) out.error = `no first idle, error or exit within ${waitLimitMs} ms (state ${out.state ?? 'window.__app not set'})`;
+    else if (out.timelineIdle === null) out.error = `state ${out.state} before the first idle`;
+    else if (!stopped) out.error = `state ${out.state} after the first idle, no engine-idle within ${waitLimitMs} ms`;
+    if (afterIdle && out.error === null && out.state === 'engine-idle') {
+      await afterIdle({ send, evaluate });
+      const { engineLog: after, ...fin2 } = await evaluate(FINAL);
+      engineLog = after;
+      Object.assign(out, fin2, { engineLog30: after ? after.slice(0, 30) : null });
+    }
+  } catch (e) {
+    out.error = String(e?.message ?? e).slice(0, 500);
+  } finally {
+    if (navAt !== null) out.elapsedMs = (idleAt ?? now()) - navAt;
+  }
+  return { out, engineLog };
+}
+
 /** One start-up of the bundle in its own Chrome: `out` is the check's JSON object (engineLog30: the first 30 lines of the engine's log); `engineLog` is the whole log (null when the page has no app). `afterIdle` see the header. */
 export async function bootBundle(bundleDir, { afterIdle } = {}) {
   const t0 = Date.now();
@@ -59,7 +95,7 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
   const root = fs.mkdtempSync(path.join(repo, '.tmp-boot-'));
   const assets = path.join(root, 'assets');
   const profile = path.join(root, 'profile');
-  let server = null, chrome = null, cdp = null, navAt = null;
+  let server = null, chrome = null, cdp = null;
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
     process.env.SS_ASSETS_DIR = assets;
@@ -83,34 +119,12 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
       return r.result.value;
     };
     await S('Page.enable');
-
-    navAt = Date.now();
-    const nav = await S('Page.navigate', { url: `http://127.0.0.1:${port}/` });
-    if (nav.errorText) throw new Error(`navigate: ${nav.errorText}`);
-    let stopped = false;
-    // the Worker's 'idle' mark sets timeline.idle, but the state becomes 'engine-idle' only with its 'idle' message, which comes after hostFiles.release(): wait for the state
-    for (;;) {
-      const p = await ev(POLL).catch(() => null);
-      if (p && (p.state === 'engine-idle' || p.state === 'error' || p.state === 'exited')) { stopped = true; break; }
-      if (Date.now() - navAt >= WAIT_LIMIT_MS) break;
-      await sleep(POLL_MS);
-    }
-    const { engineLog: all, ...fin } = await ev(FINAL);
-    engineLog = all;
-    Object.assign(out, fin, { engineLog30: all ? all.slice(0, 30) : null });
-    if (out.timelineIdle === null && !stopped) out.error = `no first idle, error or exit within ${WAIT_LIMIT_MS} ms (state ${out.state ?? 'window.__app not set'})`;
-    else if (out.timelineIdle === null) out.error = `state ${out.state} before the first idle`;
-    else if (!stopped) out.error = `state ${out.state} after the first idle, no engine-idle within ${WAIT_LIMIT_MS} ms`;
-    if (afterIdle && out.error === null && out.state === 'engine-idle') {
-      await afterIdle({ send: S, evaluate: ev });
-      const { engineLog: after, ...fin2 } = await ev(FINAL);
-      engineLog = after;
-      Object.assign(out, fin2, { engineLog30: after ? after.slice(0, 30) : null });
-    }
+    const measured = await measureBoot({ send: S, evaluate: ev, url: `http://127.0.0.1:${port}/`, afterIdle });
+    Object.assign(out, measured.out);
+    engineLog = measured.engineLog;
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 500);
   } finally {
-    if (navAt !== null) out.elapsedMs = Date.now() - navAt;
     out.loadavg = os.loadavg();
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');

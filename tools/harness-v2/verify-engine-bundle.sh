@@ -164,7 +164,7 @@ console.log(`verify-engine-bundle: verified ${brHashes.size} brotli assets and $
 boot_rc=0
 node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "${RUNNER_TEMP:?RUNNER_TEMP required}/boot.json" || boot_rc=$?
 if [ -s "$RUNNER_TEMP/boot.json" ]; then
-  jq -c '{elapsedMs, samples, coldMs, state, standIn, error, loadavg}' "$RUNNER_TEMP/boot.json" 2>/dev/null \
+  jq -c '{elapsedMs, timelineIdle, samples, coldMs, state, standIn, error, loadavg}' "$RUNNER_TEMP/boot.json" 2>/dev/null \
     | sed 's/^/verify-engine-bundle: boot telemetry: /' || true
 fi
 if [ "$boot_rc" -ne 0 ] || ! jq -e '.error == null and .standIn == false and .state == "engine-idle" and .elapsedMs != null and .elapsedMs <= 15000' "$RUNNER_TEMP/boot.json" >/dev/null; then
