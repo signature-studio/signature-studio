@@ -8052,7 +8052,7 @@ test('resolve-base-branch: stacked agent/issue-<P> only for single open blocker 
   assert.equal(isValidBaseBranch('agent/issue-1599;rm'), false);
 
   const repoName = 'signature-studio/signature-studio';
-  const sameRepoPr = (num, issueNum, extra = {}) => ({ number: num, state: 'open', draft: false, head: { ref: `agent/issue-${issueNum}`, repo: { full_name: repoName } }, base: { ref: 'main', repo: { full_name: repoName } }, ...extra });
+  const sameRepoPr = (num, issueNum, extra = {}) => ({ number: num, state: 'open', draft: false, user: { login: WORKER_BOT_LOGIN, type: 'Bot' }, head: { ref: `agent/issue-${issueNum}`, repo: { full_name: repoName } }, base: { ref: 'main', repo: { full_name: repoName } }, ...extra });
   const rb = (issueNumber, blockers, openPrs) => resolveBaseBranch({ issueNumber, repo: repoName, blockers, openPrs });
   assert.equal(rb(1604, [], []).baseBranch, 'main');
   assert.equal(rb(1604, [{ number: 1599, state: 'closed' }], [sameRepoPr(1700, 1599)]).baseBranch, 'main');
@@ -8071,7 +8071,7 @@ test('resolve-base-branch: stacked agent/issue-<P> only for single open blocker 
     fs.mkdirSync(binDir, { recursive: true });
     const mockGh = path.join(binDir, 'gh');
     const runRb = () => spawnSync(process.execPath, [path.join(repo, 'tools/harness-v2/resolve-base-branch.mjs'), '1604'], { encoding: 'utf8', env: { PATH: `${binDir}:${process.env.PATH}`, GH_REPO: repoName } });
-    fs.writeFileSync(mockGh, `#!/usr/bin/env bash\ncase "$*" in\n  *dependencies/blocked_by*) printf '[[{"number":1599,"state":"open"}]]\\n' ;;\n  *pulls\\?state=open*) printf '[[{"number":1701,"state":"open","draft":false,"head":{"ref":"agent/issue-1599","repo":{"full_name":"${repoName}"}},"base":{"ref":"main","repo":{"full_name":"${repoName}"}}}]]\\n' ;;\n  *) printf '[]\\n' ;;\nesac\n`, { mode: 0o755 });
+    fs.writeFileSync(mockGh, `#!/usr/bin/env bash\ncase "$*" in\n  *dependencies/blocked_by*) printf '[[{"number":1599,"state":"open"}]]\\n' ;;\n  *pulls\\?state=open*) printf '[[{"number":1701,"state":"open","draft":false,"user":{"login":"${WORKER_BOT_LOGIN}","type":"Bot"},"head":{"ref":"agent/issue-1599","repo":{"full_name":"${repoName}"}},"base":{"ref":"main","repo":{"full_name":"${repoName}"}}}]]\\n' ;;\n  *) printf '[]\\n' ;;\nesac\n`, { mode: 0o755 });
     const cli = runRb();
     assert.equal(cli.status, 0, cli.stderr);
     assert.equal(cli.stdout.trim(), 'agent/issue-1599');

@@ -445,6 +445,8 @@ export const RULES: readonly Rule[] = [
       reason: { not: "MANUAL" },
       "pull_request.state": "open",
       "pull_request.merged": false,
+      "pull_request.user.type": "Bot",
+      "pull_request.user.login": BRIDGE_CONFIG.workerBotLogin,
       "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.agentBranchPrefix },
       "pull_request.head.repo.full_name": REPO_FULL,
       "pull_request.base.repo.full_name": REPO_FULL,
@@ -458,6 +460,8 @@ export const RULES: readonly Rule[] = [
     match: {
       "repository.full_name": REPO_FULL,
       "pull_request.merged": false,
+      "pull_request.user.type": "Bot",
+      "pull_request.user.login": BRIDGE_CONFIG.workerBotLogin,
       "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.agentBranchPrefix },
       "pull_request.head.repo.full_name": REPO_FULL,
       "pull_request.base.repo.full_name": REPO_FULL,
@@ -531,6 +535,8 @@ export const RULES: readonly Rule[] = [
     match: {
       "repository.full_name": REPO_FULL,
       "pull_request.state": "open",
+      "pull_request.user.type": "Bot",
+      "pull_request.user.login": BRIDGE_CONFIG.workerBotLogin,
       "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.agentBranchPrefix },
       "pull_request.head.repo.full_name": REPO_FULL,
       "pull_request.base.repo.full_name": REPO_FULL,
@@ -1339,13 +1345,24 @@ const WORKER_BOT_SHORT = stripBotSuffix(BRIDGE_CONFIG.workerBotLogin);
 const REVIEW_BOT_SHORT = stripBotSuffix(BRIDGE_CONFIG.reviewBotLogin);
 const DEPENDABOT_SHORT = stripBotSuffix(BRIDGE_CONFIG.dependabotLogin);
 
+export const isWorkerBotRestUser = (
+  user: { login?: string; type?: string } | null | undefined,
+): boolean => user?.type === "Bot" && user.login === BRIDGE_CONFIG.workerBotLogin;
+
+export const isWorkerBotGraphqlAuthor = (
+  author: { __typename?: string | null; login?: string | null } | null | undefined,
+): boolean =>
+  author?.__typename === "Bot" &&
+  typeof author.login === "string" &&
+  stripBotSuffix(author.login) === WORKER_BOT_SHORT;
+
 export const isTrustedIssueAuthor = (node: IssueDetailsNode): boolean => {
   const author = node.author;
   if (!author || typeof author.login !== "string") return false;
   if (author.__typename === "User") {
     return (BRIDGE_CONFIG.trustedOperatorLogins as readonly string[]).includes(author.login);
   }
-  return author.__typename === "Bot" && stripBotSuffix(author.login) === WORKER_BOT_SHORT;
+  return isWorkerBotGraphqlAuthor(author);
 };
 
 export const inspectIssueComments = (
@@ -2359,15 +2376,41 @@ const fetchAllOpenPrsForResume = (token: string, counter?: SubrequestCounter) =>
   >(token, RECONCILE_PRS_QUERY, (d) => d.repository?.pullRequests, counter);
 
 const collectOpenAgentPrIssues = (
-  prs: readonly Pick<SweepPrNode, "headRefName" | "headRepository">[],
+  prs: readonly Pick<SweepPrNode, "headRefName" | "headRepository" | "author">[],
 ): Set<number> => {
   const openPrIssues = new Set<number>();
   for (const pr of prs) {
     if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
+    if (!isWorkerBotGraphqlAuthor(pr.author)) continue;
     const issueNum = parseAgentIssueNumber(pr.headRefName);
     if (issueNum !== null) openPrIssues.add(issueNum);
   }
   return openPrIssues;
+};
+
+const collectOpenAgentPrMap = (
+  prs: readonly (SweepPrNode | ResumePrNode)[],
+): {
+  openAnyPrIssues: Set<number>;
+  openPrByIssue: Map<number, ResumePrNode & { number: number }>;
+} => {
+  const openAnyPrIssues = new Set<number>();
+  const openPrByIssue = new Map<number, ResumePrNode & { number: number }>();
+  for (const pr of prs) {
+    if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
+    if (!isWorkerBotGraphqlAuthor(pr.author)) continue;
+    const issueNum = parseAgentIssueNumber(pr.headRefName);
+    if (issueNum !== null) {
+      openAnyPrIssues.add(issueNum);
+      if (pr.isDraft === false && typeof pr.number === "number") {
+        const existing = openPrByIssue.get(issueNum);
+        if (!existing || pr.number > existing.number) {
+          openPrByIssue.set(issueNum, pr as ResumePrNode & { number: number });
+        }
+      }
+    }
+  }
+  return { openAnyPrIssues, openPrByIssue };
 };
 
 const collectOpenDependabotPrs = <T extends SweepPrNode>(
@@ -2591,6 +2634,28 @@ export const sweepUnblocked = async (
   const errors: Array<{ issue: number; itemId?: string; error: string; rollbackError?: string }> =
     [];
 
+  const sweepCommentMode = (rawNode: IssueDetailsNode): CommentHydrationMode => {
+    const page1 = inspectIssueComments(rawNode, nowMs);
+    if (page1.inFlightLease || page1.leaseActive || page1.hasPmDecomposed) return "none";
+    if (!isLeafTask(rawNode) || !isTrustedIssueAuthor(rawNode)) return "none";
+    if (
+      Array.isArray(rawNode.blockedBy?.nodes) &&
+      rawNode.blockedBy.nodes.some((b) => b?.state !== "CLOSED")
+    ) {
+      return "none";
+    }
+    if (
+      Array.isArray(rawNode.labels?.nodes) &&
+      rawNode.labels.nodes.some(
+        (l) =>
+          typeof l?.name === "string" && l.name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel,
+      )
+    ) {
+      return "none";
+    }
+    return "pm-decomposed";
+  };
+
   const batches: Array<Array<{ id: string; number: number; status: string }>> = [];
   for (let i = 0; i < candidates.length; i += SWEEP_HYDRATE_BATCH_SIZE) {
     batches.push(candidates.slice(i, i + SWEEP_HYDRATE_BATCH_SIZE));
@@ -2618,11 +2683,12 @@ export const sweepUnblocked = async (
       for (const rawNode of batchData.nodes ?? []) {
         const cand = rawNode?.id ? candById.get(rawNode.id) : undefined;
         if (!rawNode || !cand) continue;
+        const commentMode = sweepCommentMode(rawNode);
         const needsPagination =
           rawNode.blockedBy?.pageInfo?.hasNextPage === true ||
           rawNode.projectItems?.pageInfo?.hasNextPage === true ||
           rawNode.labels?.pageInfo?.hasNextPage === true ||
-          needsCommentPagination(rawNode.comments, "pm-decomposed", nowMs);
+          needsCommentPagination(rawNode.comments, commentMode, nowMs);
         if (needsPagination && remainingSubrequests() <= minRemainingSubrequests) {
           reserveExhausted = true;
           break;
@@ -2632,7 +2698,7 @@ export const sweepUnblocked = async (
           rawNode,
           counter,
           stopForReserve,
-          "pm-decomposed",
+          commentMode,
           nowMs,
         );
         if (needsPagination && remainingSubrequests() <= minRemainingSubrequests) {
@@ -2673,7 +2739,7 @@ export const sweepUnblocked = async (
           rawNode,
           counter,
           undefined,
-          "pm-decomposed",
+          sweepCommentMode(rawNode),
           nowMs,
         ),
       }),
@@ -3027,6 +3093,7 @@ const evaluateOpenAgentPrRecovery = async (
   },
 ): Promise<ResumeEvaluation> => {
   const { mode, counter, budgetRemaining } = options;
+  if (!isWorkerBotGraphqlAuthor(openPr.author)) return { kind: "skip" };
   const prNumber = openPr.number;
   const origHeadSha = typeof openPr.headRefOid === "string" ? openPr.headRefOid.toLowerCase() : "";
   let headSha = origHeadSha;
@@ -3047,13 +3114,7 @@ const evaluateOpenAgentPrRecovery = async (
       undefined,
       counter,
     );
-    if (
-      restPr.state !== "open" ||
-      restPr.draft === true ||
-      restPr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issue.number}` ||
-      restPr.head?.repo?.full_name !== REPO_FULL ||
-      restPr.base?.repo?.full_name !== REPO_FULL
-    ) {
+    if (!isOpenWorkerPullForIssue(restPr, issue.number)) {
       return { kind: "skip" };
     }
     if (typeof restPr.head?.sha === "string" && SHA40_RE.test(restPr.head.sha)) {
@@ -3411,21 +3472,7 @@ export const reconcileKillSwitchResume = async (
     };
   }
 
-  const openAnyPrIssues = new Set<number>();
-  const openPrByIssue = new Map<number, ResumePrNode & { number: number }>();
-  for (const pr of prsResp.nodes) {
-    if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
-    const issueNum = parseAgentIssueNumber(pr.headRefName);
-    if (issueNum !== null) {
-      openAnyPrIssues.add(issueNum);
-      if (pr.isDraft === false && typeof pr.number === "number") {
-        const existing = openPrByIssue.get(issueNum);
-        if (!existing || pr.number > existing.number) {
-          openPrByIssue.set(issueNum, pr as ResumePrNode & { number: number });
-        }
-      }
-    }
-  }
+  const { openAnyPrIssues, openPrByIssue } = collectOpenAgentPrMap(prsResp.nodes);
   const dependabotPrs = collectOpenDependabotPrs(prsResp.nodes).filter(
     (pr) => !excluded?.has(pr.number),
   );
@@ -4108,21 +4155,7 @@ export const recoverDeadInProgressWorkers = async (
     });
   }
 
-  const openAnyPrIssues = new Set<number>();
-  const openPrByIssue = new Map<number, ResumePrNode & { number: number }>();
-  for (const pr of prsResp.nodes) {
-    if (pr.headRepository?.nameWithOwner !== REPO_FULL) continue;
-    const issueNum = parseAgentIssueNumber(pr.headRefName);
-    if (issueNum !== null) {
-      openAnyPrIssues.add(issueNum);
-      if (pr.isDraft === false && typeof pr.number === "number") {
-        const existing = openPrByIssue.get(issueNum);
-        if (!existing || pr.number > existing.number) {
-          openPrByIssue.set(issueNum, pr as ResumePrNode & { number: number });
-        }
-      }
-    }
-  }
+  const { openAnyPrIssues, openPrByIssue } = collectOpenAgentPrMap(prsResp.nodes);
 
   const leafTrusted: Array<IssueDetailsNode & { id: string; number: number }> = [];
   for (const raw of issuesResp.nodes) {
@@ -4533,7 +4566,7 @@ type PullSummary = {
   mergeable_state?: string | null;
   mergeStateStatus?: string | null;
   auto_merge?: unknown;
-  user?: { login?: string };
+  user?: { login?: string; type?: string } | null;
   head?: { ref?: string; sha?: string; repo?: { id?: number; full_name?: string } };
   base?: { ref?: string; repo?: { id?: number; full_name?: string } };
 };
@@ -4723,6 +4756,14 @@ const isValidDependabotPull = (
   pr.head.repo?.full_name === REPO_FULL &&
   pr.base?.repo?.full_name === REPO_FULL;
 
+const isOpenWorkerPullForIssue = (pr: PullSummary, issueNumber: number): boolean =>
+  pr.state === "open" &&
+  pr.draft !== true &&
+  isWorkerBotRestUser(pr.user) &&
+  pr.head?.ref === `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}` &&
+  pr.head?.repo?.full_name === REPO_FULL &&
+  pr.base?.repo?.full_name === REPO_FULL;
+
 const isValidAgentPull = (
   pr: PullSummary,
   expectedBranch: string,
@@ -4731,6 +4772,7 @@ const isValidAgentPull = (
   typeof pr.number === "number" &&
   pr.state === "open" &&
   pr.draft === false &&
+  isWorkerBotRestUser(pr.user) &&
   pr.head?.ref === expectedBranch &&
   pr.head.sha === headSha &&
   pr.head.repo?.full_name === REPO_FULL &&
@@ -4743,6 +4785,7 @@ const isValidAnyAgentPull = (
   typeof pr.number === "number" &&
   pr.state === "open" &&
   pr.draft === false &&
+  isWorkerBotRestUser(pr.user) &&
   parseAgentIssueNumber(pr.head?.ref) !== null &&
   pr.head?.sha === headSha &&
   pr.head.repo?.full_name === REPO_FULL &&
@@ -4950,7 +4993,11 @@ const findOpenAgentPr = async (
   return Array.isArray(pulls)
     ? (pulls.find(
         (pr) =>
-          pr.state === "open" && pr.head?.ref === ref && pr.head?.repo?.full_name === REPO_FULL,
+          pr.state === "open" &&
+          isWorkerBotRestUser(pr.user) &&
+          pr.head?.ref === ref &&
+          pr.head?.repo?.full_name === REPO_FULL &&
+          pr.base?.repo?.full_name === REPO_FULL,
       ) ?? null)
     : null;
 };
@@ -4986,6 +5033,7 @@ const openAgentPrNeedsRecovery = async (
   }
   if (typeof pr.number === "number") {
     const p = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${pr.number}`);
+    if (p.state !== "open" || !isWorkerBotRestUser(p.user)) return false;
     if (p.mergeable === false || p.mergeable_state === "dirty") return true;
   }
   const sha = pr.head?.sha;
@@ -5469,7 +5517,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
     if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
     if (typeof pr.headRefOid !== "string" || !SHA40_RE.test(pr.headRefOid)) continue;
     const issueNumber = parseAgentIssueNumber(pr.headRefName);
-    if (issueNumber === null) continue;
+    if (issueNumber === null || !isWorkerBotGraphqlAuthor(pr.author)) continue;
     candidates.push({
       prNumber: pr.number,
       issueNumber,
@@ -6618,14 +6666,7 @@ const runAction = async (
           `/repos/${REPO_FULL}/pulls/${pending.prNumber}`,
         );
         const headSha = typeof pr.head?.sha === "string" ? pr.head.sha.toLowerCase() : "";
-        if (
-          pr.state !== "open" ||
-          pr.draft === true ||
-          pr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issue.number}` ||
-          pr.head?.repo?.full_name !== REPO_FULL ||
-          pr.base?.repo?.full_name !== REPO_FULL ||
-          !headSha.startsWith(pending.shaPrefix)
-        ) {
+        if (!isOpenWorkerPullForIssue(pr, issue.number) || !headSha.startsWith(pending.shaPrefix)) {
           return skipAct(spec.kind, { issue: issue.number, reason: "stale-review-sha" });
         }
       } else if (!(await hasOpenAgentPr(token, issue.number))) {
@@ -6681,12 +6722,7 @@ const runAction = async (
           "GET",
           `/repos/${REPO_FULL}/pulls/${comments.pendingRestackConflictPr}`,
         );
-        const validRestackPr =
-          pr.state === "open" &&
-          pr.draft !== true &&
-          pr.head?.ref === `${BRIDGE_CONFIG.agentBranchPrefix}${issue.number}` &&
-          pr.head?.repo?.full_name === REPO_FULL &&
-          pr.base?.repo?.full_name === REPO_FULL;
+        const validRestackPr = isOpenWorkerPullForIssue(pr, issue.number);
         if (validRestackPr) {
           return launchMergeConflict();
         }
@@ -6702,7 +6738,7 @@ const runAction = async (
       openPr.mergeable === undefined && openPr.mergeable_state === undefined
         ? await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${openPr.number}`)
         : openPr;
-    if (fullPr.state !== "open" || fullPr.draft === true) {
+    if (!isOpenWorkerPullForIssue(fullPr, issue.number)) {
       return skipAct(spec.kind, { issue: issue.number, reason: "no-pending-llm-review" });
     }
     if (fullPr.mergeable === false || fullPr.mergeable_state === "dirty") {
@@ -6863,8 +6899,7 @@ const runAction = async (
         );
         const headSha = typeof pr.head?.sha === "string" ? pr.head.sha.toLowerCase() : "";
         if (
-          pr.state !== "open" ||
-          pr.head?.repo?.full_name !== REPO_FULL ||
+          !isOpenWorkerPullForIssue(pr, target.number) ||
           !headSha.startsWith(prShaMatch[2].toLowerCase())
         ) {
           return skipAct(spec.kind, { issue: target.number, reason: "stale-review-sha" });
@@ -7337,7 +7372,20 @@ const runAction = async (
       if (typeof prNumber !== "number" || !Number.isInteger(prNumber) || prNumber <= 0) {
         return skipAct(spec.kind, { issue: dequeuedIssueNumber, reason: "invalid-pr" });
       }
-      const expectedRef = `${BRIDGE_CONFIG.agentBranchPrefix}${dequeuedIssueNumber}`;
+      if (
+        !isWorkerBotRestUser(
+          getPath(payload, "pull_request.user") as
+            | { login?: string; type?: string }
+            | null
+            | undefined,
+        )
+      ) {
+        return skipAct(spec.kind, {
+          issue: dequeuedIssueNumber,
+          pr: prNumber,
+          reason: "untrusted-pr-author",
+        });
+      }
       const payloadShaRaw = getPath(payload, "pull_request.head.sha");
       const payloadHeadSha =
         typeof payloadShaRaw === "string" && SHA40_RE.test(payloadShaRaw)
@@ -7360,12 +7408,7 @@ const runAction = async (
         return releasedDependabot.length > 0 ? { ...res, releasedDependabot } : res;
       };
       const isValidDequeuedPr = (pr: PullSummary): boolean =>
-        pr.state === "open" &&
-        pr.merged !== true &&
-        pr.draft !== true &&
-        pr.head?.ref === expectedRef &&
-        pr.head?.repo?.full_name === REPO_FULL &&
-        pr.base?.repo?.full_name === REPO_FULL;
+        pr.merged !== true && isOpenWorkerPullForIssue(pr, dequeuedIssueNumber);
       let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
       if (!isValidDequeuedPr(livePr)) {
         return withDependabotRelease(
@@ -7619,13 +7662,7 @@ const runAction = async (
     const issueNumber = target.number;
     const prNumber = Number.parseInt(match[1], 10);
     const pr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
-    if (
-      pr.state !== "open" ||
-      pr.draft === true ||
-      pr.head?.ref !== `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}` ||
-      pr.head?.repo?.full_name !== REPO_FULL ||
-      pr.base?.repo?.full_name !== REPO_FULL
-    ) {
+    if (!isOpenWorkerPullForIssue(pr, issueNumber)) {
       return skipAct(spec.kind, { issue: issueNumber, pr: prNumber, reason: "stale-restack-pr" });
     }
     const issueNode = await fetchIssueDetails(
@@ -7684,6 +7721,20 @@ const runAction = async (
     ) {
       return skipAct(spec.kind);
     }
+    if (
+      !isWorkerBotRestUser(
+        getPath(payload, "pull_request.user") as
+          | { login?: string; type?: string }
+          | null
+          | undefined,
+      )
+    ) {
+      return skipAct(spec.kind, {
+        issue: issueNumber,
+        pr: prNumber,
+        reason: "untrusted-pr-author",
+      });
+    }
     const issue = await fetchIssueDetailsByNumber(token, issueNumber, "none", nowMs);
     if (
       !issue?.id ||
@@ -7696,6 +7747,13 @@ const runAction = async (
       return skipAct(spec.kind, { issue: issue.number, pr: prNumber, reason: "issue-open" });
     }
     const pr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+    if (!isWorkerBotRestUser(pr.user)) {
+      return skipAct(spec.kind, {
+        issue: issue.number,
+        pr: prNumber,
+        reason: "untrusted-pr-author",
+      });
+    }
     let closedPr = false;
     if (
       pr.state === "open" &&
@@ -7757,6 +7815,16 @@ const runAction = async (
   if (spec.kind === "requeue-unmerged-pr-issue") {
     const issueNumber = parseAgentIssueNumber(getPath(payload, "pull_request.head.ref"));
     if (issueNumber === null) return skipAct(spec.kind);
+    if (
+      !isWorkerBotRestUser(
+        getPath(payload, "pull_request.user") as
+          | { login?: string; type?: string }
+          | null
+          | undefined,
+      )
+    ) {
+      return skipAct(spec.kind, { issue: issueNumber, reason: "untrusted-pr-author" });
+    }
     const issueNode = await fetchIssueDetailsByNumber(token, issueNumber, "tail", nowMs);
     if (
       issueNode?.id &&
@@ -8018,8 +8086,7 @@ const runAction = async (
           ? await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${targetPr.number}`)
           : targetPr;
       if (
-        fullPr.state !== "open" ||
-        fullPr.draft === true ||
+        !isOpenWorkerPullForIssue(fullPr, issueNumber) ||
         fullPr.base?.ref !== "main" ||
         fullPr.auto_merge != null
       ) {
@@ -8158,8 +8225,7 @@ const runAction = async (
                     )
                   : targetPr;
               if (
-                fullPr.state === "open" &&
-                fullPr.draft !== true &&
+                isOpenWorkerPullForIssue(fullPr, issueNumber) &&
                 fullPr.base?.ref === "main" &&
                 fullPr.auto_merge == null
               ) {
