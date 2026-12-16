@@ -4044,11 +4044,18 @@ const isStaleDeadWorkerComments = (comments: CommentInspection, nowMs: number): 
     comments.latestFinishedAtMs !== null &&
     nowMs - comments.latestFinishedAtMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs);
 
+const isStaleDeadReadyComments = (comments: CommentInspection, nowMs: number): boolean =>
+  comments.leaseActive &&
+  comments.latestWorkerLifecycleKind === null &&
+  comments.latestLeaseStartMs !== null &&
+  nowMs - comments.latestLeaseStartMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs;
+
 const canSkipDeadWorkerBeforeHydration = (
   rawNode: IssueDetailsNode,
   nowMs: number,
   openAnyPrIssues: ReadonlySet<number>,
   openPrByIssue: ReadonlyMap<number, ResumePrNode & { number: number }>,
+  fallbackStatus?: "In progress" | "Ready",
 ): boolean => {
   if (!rawNode.id || typeof rawNode.number !== "number") return true;
   if (!isLeafTask(rawNode) || !isTrustedIssueAuthor(rawNode)) return true;
@@ -4067,12 +4074,27 @@ const canSkipDeadWorkerBeforeHydration = (
     return true;
   }
   const projectItem = getProjectItem(rawNode);
+  const statusName =
+    projectItem !== undefined
+      ? optionIdToStatusName(projectItem.fieldValueByName?.optionId)
+      : fallbackStatus;
   if (
     projectItem !== undefined &&
-    (projectItem.isArchived === true ||
-      optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress")
+    (projectItem.isArchived === true || (statusName !== "In progress" && statusName !== "Ready"))
   ) {
     return true;
+  }
+  if (statusName === "Ready") {
+    if (openAnyPrIssues.has(rawNode.number)) return true;
+    const tail = inspectIssueComments(rawNode, nowMs);
+    if (tail.hasNullNode || tail.hasPmDecomposed) return true;
+    if (
+      tail.latestDeadWorkerRecoveryMs !== null &&
+      nowMs - tail.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+    ) {
+      return true;
+    }
+    return !isStaleDeadReadyComments(tail, nowMs);
   }
   if (openAnyPrIssues.has(rawNode.number) && !openPrByIssue.has(rawNode.number)) {
     return true;
@@ -4215,6 +4237,7 @@ export const recoverDeadInProgressWorkers = async (
   type DeadWorkerCandidate = {
     id: string;
     number: number;
+    status: "In progress" | "Ready";
     existingItemId?: string;
     openBlocking: number;
     updatedAtMs: number | null;
@@ -4229,11 +4252,14 @@ export const recoverDeadInProgressWorkers = async (
       (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
     );
     if (!projectItem || projectItem.isArchived === true) continue;
-    if (optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress") continue;
+    const statusName = optionIdToStatusName(projectItem.fieldValueByName?.optionId);
+    if (statusName !== "In progress" && statusName !== "Ready") continue;
+    if (statusName === "Ready" && openAnyPrIssues.has(raw.number)) continue;
     const updatedAtMs = parseTimestampMs(raw.updatedAt);
     candidates.push({
       id: raw.id,
       number: raw.number,
+      status: statusName,
       ...(typeof projectItem.id === "string" && projectItem.id.length > 0
         ? { existingItemId: projectItem.id }
         : {}),
@@ -4272,11 +4298,14 @@ export const recoverDeadInProgressWorkers = async (
 
   for (let i = 0; i < candidates.length; i += RESUME_HYDRATE_BATCH_SIZE) {
     if (recovered.length >= recoveryLimit) break;
-    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
+    const batch = candidates.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
+    const minBatchHeadroom = batch.some((c) => c.status === "In progress")
+      ? LAUNCH_HEADROOM_SUBREQUESTS + 1
+      : 2;
+    if (budgetRemaining() < minBatchHeadroom) {
       budgetExhausted = true;
       break;
     }
-    const batch = candidates.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
     let batchData: { nodes?: Array<IssueDetailsNode | null> | null };
     try {
       counter.used++;
@@ -4305,7 +4334,9 @@ export const recoverDeadInProgressWorkers = async (
     for (const cand of batch) {
       const node = byId.get(cand.id);
       if (!node) continue;
-      if (canSkipDeadWorkerBeforeHydration(node, nowMs, openAnyPrIssues, openPrByIssue)) {
+      if (
+        canSkipDeadWorkerBeforeHydration(node, nowMs, openAnyPrIssues, openPrByIssue, cand.status)
+      ) {
         inspectedCount++;
         continue;
       }
@@ -4323,15 +4354,22 @@ export const recoverDeadInProgressWorkers = async (
 
     for (const pair of [...fastPairs, ...paginatedPairs]) {
       if (recovered.length >= recoveryLimit) break;
-      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
-        budgetExhausted = true;
-        break;
-      }
       const needsExtraHydration =
         pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
         pair.node.projectItems?.pageInfo?.hasNextPage === true ||
         pair.node.labels?.pageInfo?.hasNextPage === true ||
         needsCommentPagination(pair.node.comments, "dead-worker", nowMs);
+      const batchProjectItem = getProjectItem(pair.node);
+      const batchStatus =
+        batchProjectItem !== undefined
+          ? optionIdToStatusName(batchProjectItem.fieldValueByName?.optionId)
+          : pair.cand.status;
+      const minPairHeadroom =
+        batchStatus === "Ready" && !needsExtraHydration ? 1 : LAUNCH_HEADROOM_SUBREQUESTS;
+      if (budgetRemaining() < minPairHeadroom) {
+        budgetExhausted = true;
+        break;
+      }
       let issue: IssueDetailsNode;
       try {
         issue = needsExtraHydration
@@ -4357,18 +4395,18 @@ export const recoverDeadInProgressWorkers = async (
       }
       if (inspectNeedsOwner(issue) !== "none") continue;
       if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
-        if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+        if (needsExtraHydration && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
           budgetExhausted = true;
           break;
         }
         continue;
       }
       const latestItem = getProjectItem(issue);
-      if (
-        !latestItem ||
-        latestItem.isArchived === true ||
-        optionIdToStatusName(latestItem.fieldValueByName?.optionId) !== "In progress"
-      ) {
+      if (!latestItem || latestItem.isArchived === true) {
+        continue;
+      }
+      const latestStatus = optionIdToStatusName(latestItem.fieldValueByName?.optionId);
+      if (latestStatus !== "In progress" && latestStatus !== "Ready") {
         continue;
       }
       const comments = inspectIssueComments(issue, nowMs);
@@ -4380,13 +4418,36 @@ export const recoverDeadInProgressWorkers = async (
         continue;
       }
       if (comments.hasPmDecomposed) continue;
-      if (!isStaleDeadWorkerComments(comments, nowMs)) {
-        continue;
-      }
       if (
         comments.latestDeadWorkerRecoveryMs !== null &&
         nowMs - comments.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
       ) {
+        continue;
+      }
+      if (latestStatus === "Ready") {
+        if (openAnyPrIssues.has(issue.number)) continue;
+        if (!isStaleDeadReadyComments(comments, nowMs)) continue;
+        if (budgetRemaining() < 1) {
+          budgetExhausted = true;
+          break;
+        }
+        counter.used++;
+        try {
+          await postComment(token, issue.number, BRIDGE_CONFIG.deadWorkerRecoveryMarker, counter);
+          recovered.push(issue.number);
+          actions.push({
+            issue: issue.number,
+            status: "Ready",
+            reason: "dead-worker-expired-ready",
+          });
+        } catch (err) {
+          const entry = { issue: issue.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+        }
+        continue;
+      }
+      if (!isStaleDeadWorkerComments(comments, nowMs)) {
         continue;
       }
 
