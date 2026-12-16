@@ -7120,12 +7120,14 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
 
   // 3. CodeQL not-yet-registered race: when code_scanning enforces CodeQL and NO CodeQL check run exists yet on headSha,
   // MUST return arm-auto (NEVER merge-now -> HTTP 405)
+  const emptyBaseMq = { totalCount: 0, hasDependabot: false, armedCount: 0, hasArmedDependabot: false, truncated: false };
   const codeQlUnregistered = evaluateAutoMerge({
     pr: basePr,
     files: ['docs/guide.md'],
     reviews: approvedReview,
     checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), okRun('Merge Gate (app-ci)', 3)],
     enforcedChecks: mqRules,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(codeQlUnregistered.action, 'arm-auto');
   assert.equal(codeQlUnregistered.hasMergeQueue, true);
@@ -7144,6 +7146,7 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
       okRun('Analyze (javascript-typescript)', 31),
     ],
     enforcedChecks: mqRules,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(analyzeOnlyNoSummary.action, 'arm-auto');
 
@@ -7160,6 +7163,7 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
       { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'neutral' },
     ],
     enforcedChecks: mqRules,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(readyForQueue.action, 'merge-now');
   assert.equal(readyForQueue.hasMergeQueue, true);
@@ -7185,6 +7189,7 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
         previewRun,
       ],
       enforcedChecks: mqRules,
+      baseMergeQueue: emptyBaseMq,
     });
     assert.equal(res.action, 'merge-now', `preview state ${previewRun.status}/${previewRun.conclusion} must not stall auto-merge`);
   }
@@ -7258,6 +7263,7 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
       { id: 50, name: phantomName, status: 'completed', conclusion: 'cancelled' },
     ],
     enforcedChecks: engineMqRules,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(withPhantom.action, 'merge-now');
   assert.equal(withPhantom.hasMergeQueue, true);
@@ -7565,7 +7571,31 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
       return '';
     }
     if (args[0] === 'api' && args[1] === 'graphql') {
-      return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      return JSON.stringify({
+        data: {
+          repository: {
+            mergeQueue: {
+              entries: {
+                totalCount: 1,
+                nodes: [
+                  {
+                    pullRequest: {
+                      number: 1630,
+                      baseRefName: 'main',
+                      headRefName: 'agent/issue-1630',
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      headRepository: { nameWithOwner: repoName },
+                      baseRepository: { nameWithOwner: repoName },
+                    },
+                  },
+                ],
+              },
+            },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      });
     }
     const url = args[args.length - 1];
     if (url.startsWith(`repos/${repoName}/rules/branches/main`)) {
@@ -7600,7 +7630,14 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
     throw new Error(`unexpected gh args: ${args.join(' ')}`);
   };
 
-  const results = enqueueMergeReadyPrs({ repo: repoName, openPrs, skipNumbers: new Set([1636]), execGh: mockGh });
+  const results = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs,
+    skipNumbers: new Set([1636]),
+    mergeQueueCount: 1,
+    mergeQueueHasDependabot: false,
+    execGh: mockGh,
+  });
   assert.equal(rulesReads, 1, 'branch protection rules should be fetched once per sweep');
   assert.deepEqual(
     results.map((r) => ({ number: r.number, action: r.action, status: r.status })),
@@ -7629,6 +7666,8 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
       makeNode({ number: 1640, headRefName: 'agent/issue-1640', headRefOid: shaRace }),
       makeNode({ number: 1641, headRefName: 'agent/issue-1641', headRefOid: shaErr }),
     ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: extractEnforcedBranchChecks(JSON.parse(branchRulesResp)[0]),
     execGh: (args) => {
       if (args[0] === 'pr' && args[1] === 'merge') {
@@ -7636,7 +7675,9 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via a
         throw new Error('HTTP 502 Bad Gateway');
       }
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        return JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        });
       }
       const url = args[args.length - 1];
       if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(url)) {
@@ -9299,12 +9340,15 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
   const restackResults = enqueueMergeReadyPrs({
     repo: repoFull,
     openPrs,
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     sleepFn: () => {},
     mergeablePollDelaysMs: [10, 10],
     nowMs,
     execGh: (args) => {
       if (args[0] === 'pr' && args[1] === 'merge') {
+        if (args.includes('--disable-auto')) return '';
         restackMerges.push(args);
         return '';
       }
@@ -9339,7 +9383,9 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
       if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: greenChecks }]);
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        return JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        });
       }
       throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
     },
@@ -9364,11 +9410,14 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
   const pendingCheckRes = enqueueMergeReadyPrs({
     repo: repoFull,
     openPrs: armedDirtyPr,
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     sleepFn: () => {},
     mergeablePollDelaysMs: [],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         pendingCheckNotifs.push(args[args.indexOf('--body') + 1]);
         return '';
@@ -9386,7 +9435,9 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
       }
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        return JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        });
       }
       throw new Error(`unexpected gh call: ${args.join(' ')}`);
     },
@@ -9398,11 +9449,14 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
   const lookupFailRes = enqueueMergeReadyPrs({
     repo: repoFull,
     openPrs: armedDirtyPr,
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     sleepFn: () => {},
     mergeablePollDelaysMs: [],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         lookupFailNotifs.push(args);
         return '';
@@ -11597,6 +11651,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
   });
   assert.equal(depPrFailedLlm.action, 'block');
 
+  const emptyBaseMq = { totalCount: 0, hasDependabot: false, armedCount: 0, hasArmedDependabot: false, truncated: false };
   const staleReviewApproved = evaluateAutoMerge({
     pr: baseWorkerPr,
     files: appFiles,
@@ -11608,6 +11663,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       { ...failRun('resolve', 32, 'timed_out'), ...ghApp },
     ],
     enforcedChecks: enforced,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(staleReviewApproved.action, 'merge-now');
 
@@ -11617,6 +11673,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
     reviews: ocPmApproved,
     checkRuns: appCiGreen,
     enforcedChecks: enforced,
+    baseMergeQueue: emptyBaseMq,
   });
   assert.equal(absentReviewRunApproved.action, 'merge-now');
 
@@ -11750,11 +11807,14 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
   const unarmedResults = enqueueMergeReadyPrs({
     repo: repoFull,
     openPrs: unarmedOpenPrs,
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     sleepFn: (ms) => unarmedSleeps.push(ms),
     mergeablePollDelaysMs: [10, 10],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         unarmedComments.push({ issue: args[2], body: args[args.indexOf('--body') + 1] });
         return '';
@@ -11789,7 +11849,9 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: [failRun(CHECK_TIER0, 1)] }]);
       if (p.includes('/comments')) return JSON.stringify([[]]);
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        return JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        });
       }
       throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
     },
@@ -11826,6 +11888,8 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
   const cappedResults = enqueueMergeReadyPrs({
     repo: repoFull,
     openPrs: cappedOpenPrs,
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     sleepFn: (ms) => cappedSleeps.push(ms),
     mergeablePollDelaysMs: [10, 10],
@@ -11850,7 +11914,9 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
       if (p.includes('/reviews')) return JSON.stringify([ocPmApproved]);
       if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: appCiGreen }]);
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        return JSON.stringify({
+          data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+        });
       }
       throw new Error(`unexpected capped restack gh call: ${args.join(' ')}`);
     },
@@ -15218,6 +15284,8 @@ test('Wave 26a: P1-5 conflictRetries reset on pr-opened & P2-7 closed-issue orph
         autoMergeRequest: null,
       },
     ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: { requiredContexts: new Set(), hasMergeQueue: true, hasCodeScanningCodeQl: false },
     execGh: (args) => {
       enqueueOrphanCalls.push(args);
@@ -18459,7 +18527,9 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
       return '';
     }
     if (args[0] === 'api' && args[1] === 'graphql') {
-      return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      return JSON.stringify({
+        data: { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } }, pullRequest: { mergeQueueEntry: null }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+      });
     }
     const url = args[args.length - 1];
     if (/^repos\/[^/]+\/[^/]+\/issues\/\d+$/.test(url)) return JSON.stringify({ state: 'open' });
@@ -18533,6 +18603,7 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
     repo: repoName,
     openPrs: [mkDepNode({ number: 1715, headRefOid: sha1 }), mkDepNode({ number: 1716, headRefOid: sha2 }), mkDepNode({ number: 1718, headRefOid: sha3 })],
     mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     execGh: (args) => {
       if (String(args[args.length - 1] ?? '').includes('/actions/workflows/app-ci.yml/runs?')) {
@@ -18559,6 +18630,7 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
     repo: repoName,
     openPrs: [mkDepNode({ number: 1715, headRefOid: sha1 }), mkDepNode({ number: 1716, headRefOid: sha2 })],
     mergeQueueCount: 1,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     execGh: mkMockGh(merges2),
   });
@@ -18593,6 +18665,7 @@ test('Wave 34 (L-128) B5: restack-open-prs.mjs selects allowlisted dependabot/* 
       },
     ],
     mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
     enforcedChecks: enforced,
     execGh: mkMockGh(merges3),
   });
