@@ -2351,7 +2351,6 @@ const normalizePluginTargetKey = (name) =>
   String(name ?? '')
     .trim()
     .toLowerCase()
-    .replace(/^external\./, '')
     .replace(/^khs[\s_-]+/, 'kilohearts ')
     .replace(/^kilohearts[\s_-]+khs[\s_-]+/, 'kilohearts ')
     .replace(/[\s-]+/g, '');
@@ -2508,12 +2507,18 @@ function compactEntityKey(tokens, { sorted = false } = {}) {
 // Brands whose unversioned and v2+ built-in plugins ship as distinct DLLs (e.g. Fruity Parametric EQ vs EQ 2,
 // Fruity NoteBook vs NoteBook 2), unlike external plugins where unversioned "Serum" and "Serum 2" refer to one target.
 const DISTINCT_UNVERSIONED_MAJOR_BRANDS = new Set(['fruity']);
-// Edition/tier/defect qualifiers that must NOT exempt same-plugin title variants (e.g. "Serum" vs "Serum Pro",
-// "Fruity NoteBook" vs "Fruity NoteBook Crash") from dedupe.
-const TEMPLATE_EDITION_MODIFIERS = new Set([
+// Edition/tier qualifiers that still identify the same plugin integration target
+// (e.g. "Serum" vs "Serum Pro", "Serum Lite" vs "Serum Pro").
+const TEMPLATE_TIER_EDITION_TOKENS = new Set([
   'pro', 'lite', 'ce', 'se', 'le', 'plus', 'full', 'deluxe', 'edition', 'complete',
   'total', 'collection', 'suite', 'bundle', 'pack', 'ultimate', 'standard', 'basic',
   'essentials', 'legacy', 'classic',
+]);
+// Edition/tier/defect qualifiers that must NOT exempt same-plugin title variants (e.g. "Serum" vs "Serum Pro",
+// "Fruity NoteBook" vs "Fruity NoteBook Crash") from dedupe via distinctTemplateEntity; defect/UI-aspect words
+// remain on the title/composite fallback path rather than hard-forcing sameTemplateEntity.
+const TEMPLATE_EDITION_MODIFIERS = new Set([
+  ...TEMPLATE_TIER_EDITION_TOKENS,
   'crash', 'crashes', 'error', 'errors', 'bug', 'bugs', 'hang', 'freeze', 'stall',
   'fail', 'failure', 'trap', 'abort', 'slow', 'lag', 'glitch', 'noise', 'audio',
   'sound', 'gui', 'window', 'load', 'loading', 'init', 'open', 'close', 'render',
@@ -2561,13 +2566,13 @@ function extractSingleTemplatePluginEntity(title = '') {
 }
 
 const EXTERNAL_PLUGIN_ARTIFACT_RE =
-  /(?:(?:[/\\`"'（(「『:：、,・>\u3000-\u9FFF])([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})|(?:^|[\s])([A-Za-z0-9][A-Za-z0-9_.-]{0,60}))\.(?:vst3(?:_64)?|vst2?|ssx)(?![A-Za-z0-9_])/gi;
+  /(?:(?:^|\n)[ \t]*(?:[-*][ \t]+)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})(?=\.(?:vst3(?:_64)?|vst2?|ssx)[ \t]*(?:$|[\r\n/\\`"'）)」』、,。]))|(?:[/\\`"'（(「『:：、,・>\u3000-\u9FFF])([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})|(?:[ \t])([A-Za-z0-9][A-Za-z0-9_.-]{0,60}))\.(?:vst3(?:_64)?|vst2?|ssx)(?![A-Za-z0-9_])/gi;
 
 function extractExternalPluginArtifacts(text = '') {
   const out = new Set();
   const src = String(text ?? '').normalize('NFKC');
   for (const match of src.matchAll(EXTERNAL_PLUGIN_ARTIFACT_RE)) {
-    const rawName = match[1] ?? match[2] ?? '';
+    const rawName = match[1] ?? match[2] ?? match[3] ?? '';
     const stem = rawName
       .trim()
       .toLowerCase()
@@ -2660,12 +2665,14 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
         } else if (
           samePluginCategory &&
           (isBrandPrefixOnlyExtra(extraTokens) ||
-            extraTokens.every((t) => TEMPLATE_EDITION_MODIFIERS.has(tokenStem(t))))
+            extraTokens.every((t) => TEMPLATE_TIER_EDITION_TOKENS.has(tokenStem(t))))
         ) {
           sameTemplateEntity = true;
         }
       } else if ([...tplOnlyA, ...tplOnlyB].every((t) => TEMPLATE_EDITION_MODIFIERS.has(tokenStem(t)))) {
-        sameTemplateEntity = samePluginCategory;
+        if ([...tplOnlyA, ...tplOnlyB].every((t) => TEMPLATE_TIER_EDITION_TOKENS.has(tokenStem(t)))) {
+          sameTemplateEntity = samePluginCategory;
+        }
       } else {
         distinctTemplateEntity = true;
       }
@@ -2788,14 +2795,17 @@ export function issueSimilarity(a, b) {
   const normWs = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
   const exactSameAccept = Boolean(acceptA && acceptB && normWs(acceptA) === normWs(acceptB));
   const exactSamePaths = Boolean(pathScore !== null && pathScore === 1);
-  const extArtifactsA = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(ea.body)));
-  const extArtifactsB = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(eb.body)));
-  const hasDistinctExternalArtifacts =
-    extArtifactsA.size > 0 &&
-    extArtifactsB.size > 0 &&
-    [...extArtifactsA].some((x) => !extArtifactsB.has(x)) &&
-    [...extArtifactsB].some((x) => !extArtifactsA.has(x));
-  const identicalAcceptAndPaths = exactSameAccept && exactSamePaths && !hasDistinctExternalArtifacts;
+  let identicalAcceptAndPaths = exactSameAccept && exactSamePaths;
+  if (identicalAcceptAndPaths && distinctTitleEntityExemption) {
+    const extArtifactsA = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(ea.body)));
+    const extArtifactsB = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(eb.body)));
+    const hasDistinctExternalArtifacts =
+      extArtifactsA.size > 0 &&
+      extArtifactsB.size > 0 &&
+      [...extArtifactsA].some((x) => !extArtifactsB.has(x)) &&
+      [...extArtifactsB].some((x) => !extArtifactsA.has(x));
+    if (hasDistinctExternalArtifacts) identicalAcceptAndPaths = false;
+  }
   let isDuplicate = false;
   if (waveExemption || disjointPluginTargets || rescopedFromNotPlannedBatch) {
     isDuplicate = false;

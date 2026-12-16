@@ -24162,7 +24162,7 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
   assert.deepEqual([...extractTitleSubjectTokens('Phase 2 audio buffer fix')], ['audio', 'buffer']);
   assert.equal(hasDistinctTitleSubjects('Audio phase inversion bug', 'Audio inversion bug'), false);
   assert.deepEqual(
-    extractPluginRunTargets('node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "external.kHs Chorus"', 'kHs Chorus'),
+    extractPluginRunTargets('node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "kHs Chorus"', 'kHs Chorus'),
     ['kiloheartschorus'],
   );
   assert.deepEqual(
@@ -24312,6 +24312,60 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     ).isDuplicate,
     true,
     'mismatched body PE filename must never bypass kHs/Kilohearts alias duplicate detection',
+  );
+
+  // Same-plugin defect/UI-aspect follow-up with distinct body/accept/paths must NOT be hard-marked duplicate via sameTemplateEntity
+  const distinctDefectBody = [
+    '## Goal',
+    'Kilohearts Carve EQ のウィンドウ最小化時のフォーカス崩れを修正する。',
+    '## Concrete File Pointers',
+    '- app/src/ui/window-focus.ts',
+    '```accept',
+    'npm run test:unit --prefix app -- window-focus',
+    '```',
+  ].join('\n');
+  assert.equal(
+    issueSimilarity(
+      carveIssue,
+      { title: 'Kilohearts Carve EQ の window 最小化を外部 VST3 として統合する', body: distinctDefectBody },
+    ).isDuplicate,
+    false,
+    'same-plugin defect/UI-aspect follow-up with distinct body/accept/paths must fall back to scoring rather than hard sameTemplateEntity',
+  );
+  assert.equal(
+    issueSimilarity(
+      carveIssue,
+      { title: 'Kilohearts Carve EQ の audio crash を外部 VST3 として統合する', body: distinctDefectBody },
+    ).isDuplicate,
+    false,
+    'same-plugin audio crash follow-up with distinct body/accept/paths must not be hard-blocked',
+  );
+  // Bare line-start multi-word .vst3 filenames capture full stem (not only final word)
+  const bareLineBody = (peLine) =>
+    `## 対象\n${peLine}\n- \`lift/crates/ss-build/src/plugins.rs\`\n\`\`\`accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n\`\`\``;
+  assert.equal(
+    issueSimilarity(
+      { title: `Kilohearts Carve EQ${extSuffix}`, body: bareLineBody('Carve EQ.vst3_64') },
+      { title: `Kilohearts Slice EQ${extSuffix}`, body: bareLineBody('Slice EQ.vst3_64') },
+    ).isDuplicate,
+    false,
+    'bare line-start multi-word .vst3_64 names sharing final word ("EQ") must extract distinct full stems',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: `Softube Volume and Pan Utility${extSuffix}`, body: bareLineBody('Volume and Pan Utility.vst3') },
+      { title: `Softube Saturation Knob${extSuffix}`, body: bareLineBody('Saturation Knob.vst3') },
+    ).isDuplicate,
+    false,
+    'bare line-start 4-word .vst3 name ("Volume and Pan Utility.vst3") must extract full stem',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: `Softube Volume and Pan Utility${extSuffix}`, body: bareLineBody('Volume and Pan Utility.vst3') },
+      { title: `Kilohearts Carve EQ${extSuffix}`, body: bareLineBody('Volume and Pan Utility.vst3') },
+    ).isDuplicate,
+    true,
+    'identical bare line-start .vst3 artifact plus identical accept/paths must still fall back to compositeScore',
   );
 });
 
