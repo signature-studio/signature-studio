@@ -2,6 +2,7 @@
 // spec/boot-bundle.test.mjs : tools/boot-check/boot-bundle.mjs の起動の合成を、合成の結果とダミーの起動で確かめる。1 回目はコールド起動(coldMs)、続く 3 回はウォーム起動。elapsedMs は温かい 3 回の中央値(その run の他の項目も、その run の値)、samples は温かい 3 回の elapsedMs を測った順に出す。error は 1 回目の停止、次に温かい 3 回のどれかの停止(1 回でも error・idle でない・STAND-IN なら、その error)。1 回目が 60,000 ms を超えたら「cold boot too slow」。使い方の誤りは終了コード 2。
 // 実際の Chrome は使わない(bootSeries にダミーの起動を渡す)。終了コード 0 = 全部通った。
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -260,14 +261,49 @@ check('POLL_MS is 100 ms to avoid 1s quantization overhead', () => POLL_MS, 100)
   );
   ok('composeBoot: surfaces failing cold diagnostics even when median warm succeeded', [composed.error, composed.appError.what, composed.cdpErrors], ['state error before the first idle', 'no WebGL2', ['console: gl null']]);
 
-  const cdpSrc = fs.readFileSync(path.join(ROOT, 'tools/boot-check/cdp.mjs'), 'utf8');
+  const { launchChrome, Cdp } = await import(pathToFileURL(path.join(ROOT, 'tools/boot-check/cdp.mjs')).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'boot-bundle-spec-'));
+  let fakeChrome = null;
+  try {
+    const argsFile = path.join(tmp, 'argv.json');
+    const fakeBin = path.join(tmp, 'fake-chrome.mjs');
+    fs.writeFileSync(fakeBin, `#!/usr/bin/env node
+import fs from 'node:fs';
+import http from 'node:http';
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+const port = Number(process.argv.find((a) => a.startsWith('--remote-debugging-port=')).split('=')[1]);
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ Browser: 'FakeChrome/159.0', webSocketDebuggerUrl: 'ws://127.0.0.1:' + port + '/devtools/browser/fake' }));
+});
+srv.listen(port, '127.0.0.1');
+`, { mode: 0o755 });
+    fakeChrome = await launchChrome({ profile: path.join(tmp, 'prof'), chromeBin: fakeBin, launchTimeoutMs: 5000, requestTimeoutMs: 1000 });
+    const spawnedArgs = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    ok('launchChrome: actually passes --enable-unsafe-swiftshader and --disable-gpu to the spawned Chrome process', [
+      fakeChrome.args.includes('--enable-unsafe-swiftshader'),
+      spawnedArgs.includes('--enable-unsafe-swiftshader'),
+      spawnedArgs.includes('--disable-gpu'),
+    ], [true, true, true]);
+  } finally {
+    if (fakeChrome) try { fakeChrome.proc.kill('SIGKILL'); } catch { /* gone */ }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  let closedErr = null;
+  try {
+    await Cdp.prototype.send.call({ closed: true, ws: { readyState: 3 }, nextId: 1, pending: new Map() }, 'Target.closeTarget', { targetId: 't1' });
+  } catch (e) {
+    closedErr = e.message;
+  }
+  ok('Cdp.send: rejects immediately on a closed socket instead of hanging', closedErr, 'ws closed');
+
   const bbSrc = fs.readFileSync(TOOL, 'utf8');
-  ok('Chrome 159 harness: cdp.mjs enables --enable-unsafe-swiftshader and boot-bundle.mjs drops redundant OTR createBrowserContext',
-    /'--enable-unsafe-swiftshader'/.test(cdpSrc) &&
+  ok('Chrome 159 harness: boot-bundle.mjs drops redundant OTR createBrowserContext and bounds Target.closeTarget cleanup',
     !/Target\.createBrowserContext|Target\.disposeBrowserContext/.test(bbSrc) &&
     /Browser\.setPermission/.test(bbSrc) &&
     /persistent-storage/.test(bbSrc) &&
-    /Target\.closeTarget/.test(bbSrc),
+    /timed\(cdp\.send\('Target\.closeTarget'/.test(bbSrc),
     true);
 }
 

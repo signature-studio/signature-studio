@@ -169,7 +169,7 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
     if (cdpErrors.length > 0 && !out.cdpErrors) out.cdpErrors = cdpErrors.slice(-CDP_ERROR_LIMIT);
   } finally {
     out.loadavg = os.loadavg();
-    if (cdp && targetId !== null) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    if (cdp && !cdp.closed && targetId !== null) await timed(cdp.send('Target.closeTarget', { targetId }), 5000, 'Target.closeTarget').catch(() => {});
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');
     if (server) await server.close().catch(() => {});
