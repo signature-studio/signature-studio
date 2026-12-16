@@ -24125,3 +24125,294 @@ fs.appendFileSync(${JSON.stringify(postedPath)}, JSON.stringify({ issue, body })
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): distinct Kilohearts/Valhalla/Softube/FabFilter/A.O.M./u-he plugins accepted while true duplicates, aliases, identical-body fallback, and monoliths stay blocked', () => {
+  const extSuffix = ' 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する';
+  const carveTitle = `Kilohearts Carve EQ${extSuffix}`;
+  const makeExtBody = (name, peFile, accept = 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build') =>
+    [
+      '## Goal',
+      `${name}（外部 VST3・エフェクト）を Plugin database へ登録し、Mixer FX から音を処理させる。`,
+      '## Concrete File Pointers',
+      `- inputs/external-plugins.tsv: 行「${name}」（PE: extracted/External/${peFile}）`,
+      '- ci/external-extra.tsv・ci/artifacts.lock',
+      '- lift/crates/ss-build/src/plugins.rs',
+      '- lift/harness/vst/win32-resp.txt・lift/harness/seeds/wrp1-imports.txt・lift/runtime/ss_wall_wrp1.c',
+      '- app/src/plugins/ott-host.ts',
+      '- tools/e2e/scenarios/plugins/external-serum-2.mjs',
+      '## Non-Goals / Invariants',
+      '- 他の個別プラグインは対象外。',
+      '```accept',
+      accept,
+      '```',
+    ].join('\n');
+  const carveIssue = { title: carveTitle, body: makeExtBody('Carve EQ', 'Carve EQ.vst3_64') };
+
+  // Tokenization: brand aliases canonicalized (no kHs -> ['k','hs']), host boilerplate stripped only on plugin integration tails, DAW UI titles preserved
+  assert.deepEqual([...extractTitleSubjectTokens(`kHs Chorus${extSuffix}`)], ['kilohearts', 'chorus']);
+  assert.deepEqual([...extractTitleSubjectTokens(`Kilohearts Chorus${extSuffix}`)], ['kilohearts', 'chorus']);
+  assert.deepEqual([...extractTitleSubjectTokens(`kHs 3-Band EQ${extSuffix}`)], ['kilohearts', '3-band', 'eq']);
+  assert.deepEqual([...extractTitleSubjectTokens(`kHs Channel Mixer${extSuffix}`)], ['kilohearts', 'channel', 'mixer']);
+  assert.deepEqual([...extractTitleSubjectTokens(`A.O.M. Invisible Limiter G2${extSuffix}`)], ['aom', 'invisible', 'limiter', 'g2']);
+  assert.deepEqual([...extractTitleSubjectTokens(`u-he Diva${extSuffix}`)], ['uhe', 'diva']);
+  assert.deepEqual([...extractTitleSubjectTokens('Channel Rack のドラッグ並び替えを修正する')], ['channel', 'rack']);
+  assert.deepEqual([...extractTitleSubjectTokens('Mixer FX のルーティングを修正する')], ['mixer', 'fx']);
+  assert.deepEqual([...extractTitleSubjectTokens('Plugin database の列挙順を修正する')], ['database']);
+  assert.deepEqual(
+    extractPluginRunTargets('node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "external.kHs Chorus"', 'kHs Chorus'),
+    ['kiloheartschorus'],
+  );
+  assert.deepEqual(
+    extractPluginRunTargets('node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "Kilohearts Chorus"', 'Kilohearts Chorus'),
+    ['kiloheartschorus'],
+  );
+
+  // All 10 Kilohearts candidates falsely rejected in Actions run 49815806264 against #2153 (title-only, cloned shared-path/accept body with distinct PE, and pairwise)
+  const khs10 = [
+    ['Disperser', 'Disperser.vst3_64'],
+    ['Faturator', 'Faturator.vst3_64'],
+    ['Multipass', 'Multipass.vst3_64'],
+    ['Slice EQ', 'Slice EQ.vst3_64'],
+    ['Snap Heap', 'Snap Heap.vst3_64'],
+    ['kHs 3-Band EQ', 'kHs 3-Band EQ.vst3_64'],
+    ['kHs Bitcrush', 'kHs Bitcrush.vst3_64'],
+    ['kHs Channel Mixer', 'kHs Channel Mixer.vst3_64'],
+    ['kHs Chorus', 'kHs Chorus.vst3_64'],
+    ['kHs Clipper', 'kHs Clipper.vst3_64'],
+  ];
+  for (const [name, pe] of khs10) {
+    const cand = { title: `${name}${extSuffix}`, body: makeExtBody(name, pe) };
+    assert.equal(issueSimilarity(cand.title, carveTitle).isDuplicate, false, `title-only run 49815806264 case collided: ${name}`);
+    assert.equal(issueSimilarity(cand, carveIssue).isDuplicate, false, `shared-accept/path distinct-PE case collided: ${name}`);
+  }
+  for (let i = 0; i < khs10.length; i++) {
+    for (let j = i + 1; j < khs10.length; j++) {
+      const a = { title: `${khs10[i][0]}${extSuffix}`, body: makeExtBody(khs10[i][0], khs10[i][1]) };
+      const b = { title: `${khs10[j][0]}${extSuffix}`, body: makeExtBody(khs10[j][0], khs10[j][1]) };
+      assert.equal(issueSimilarity(a, b).isDuplicate, false, `pairwise Kilohearts collision: ${khs10[i][0]} vs ${khs10[j][0]}`);
+    }
+  }
+
+  // Distinct multi-vendor & subset pairs (Valhalla L-133, Softube run 49696526193, FabFilter, A.O.M., u-he, Kilohearts subsets)
+  for (const [a, b, peA, peB] of [
+    ['Valhalla Room', 'Valhalla Freq Echo', 'ValhallaRoom_x64.vst3', 'ValhallaFreqEcho_x64.vst3'],
+    ['Valhalla Room', 'Valhalla Space Modulator', 'ValhallaRoom_x64.vst3', 'ValhallaSpaceModulator_x64.vst3'],
+    ['Valhalla Room', 'Valhalla Supermassive', 'ValhallaRoom_x64.vst3', 'ValhallaSupermassive_x64.vst3'],
+    ['Softube Saturation Knob', 'Kilohearts Carve EQ', 'Saturation Knob.vst3', 'Carve EQ.vst3_64'],
+    ['Softube Flow Mixing Suite', 'Kilohearts Carve EQ', 'Flow Mixing Suite.vst3', 'Carve EQ.vst3_64'],
+    ['Softube Flow Mixing Suite', 'Softube Saturation Knob', 'Flow Mixing Suite.vst3', 'Saturation Knob.vst3'],
+    ['Softube Amplifiers', 'Softube LoadIR', 'Amplifiers.vst3', 'LoadIR.vst3'],
+    ['Softube Volume and Pan Utility', 'Softube Saturation Knob', 'Volume and Pan Utility.vst3', 'Saturation Knob.vst3'],
+    ['FabFilter Pro-Q 4', 'FabFilter Pro-L 2', 'FabFilter Pro-Q 4.vst3', 'FabFilter Pro-L 2.vst3'],
+    ['FabFilter Pro-C 2', 'FabFilter Saturn 2', 'FabFilter Pro-C 2.vst3', 'FabFilter Saturn 2.vst3'],
+    ['A.O.M. Invisible Limiter', 'A.O.M. Invisible Limiter G2', 'Invisible Limiter.vst3', 'Invisible Limiter G2.vst3'],
+    ['A.O.M. Invisible Limiter G2', 'A.O.M. Invisible Limiter G3', 'Invisible Limiter G2.vst3', 'Invisible Limiter G3.vst3'],
+    ['A.O.M. TranQuilizr', 'A.O.M. Stereo Imager D', 'TranQuilizr.vst3', 'Stereo Imager D.vst3'],
+    ['u-he Diva', 'u-he Hive 2', 'Diva.vst3', 'Hive.vst3'],
+    ['u-he Repro-1', 'u-he Repro-5', 'Repro-1.vst3', 'Repro-5.vst3'],
+    ['kHs Filter', 'kHs Comb Filter', 'kHs Filter.vst3_64', 'kHs Comb Filter.vst3_64'],
+    ['kHs Filter', 'kHs Filter Table', 'kHs Filter.vst3_64', 'kHs Filter Table.vst3_64'],
+    ['kHs Distortion', 'kHs Phase Distortion', 'kHs Distortion.vst3_64', 'kHs Phase Distortion.vst3_64'],
+    ['kHs Shaper', 'kHs Transient Shaper', 'kHs Shaper.vst3_64', 'kHs Transient Shaper.vst3_64'],
+    ['kHs Gate', 'kHs Trance Gate', 'kHs Gate.vst3_64', 'kHs Trance Gate.vst3_64'],
+    ['kHs Delay', 'kHs Dual Delay', 'kHs Delay.vst3_64', 'kHs Dual Delay.vst3_64'],
+  ]) {
+    assert.equal(issueSimilarity(`${a}${extSuffix}`, `${b}${extSuffix}`).isDuplicate, false, `title-only vendor pair collided: ${a} vs ${b}`);
+    assert.equal(
+      issueSimilarity(
+        { title: `${a}${extSuffix}`, body: makeExtBody(a, peA) },
+        { title: `${b}${extSuffix}`, body: makeExtBody(b, peB) },
+      ).isDuplicate,
+      false,
+      `full-body vendor pair collided: ${a} vs ${b}`,
+    );
+  }
+
+  // End-to-end validatePmPlan filing all 10 Kilohearts Tasks alongside open #2153
+  const planRes = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'File 10 distinct Kilohearts VST3 integration Tasks alongside #2153.',
+      issues: khs10.map(([name, pe]) => ({
+        title: `${name}${extSuffix}`,
+        size: 'M',
+        body: makeExtBody(name, pe),
+      })),
+    },
+    {
+      openIssues: [{ number: 2153, title: carveIssue.title, body: carveIssue.body, state: 'open' }],
+      repoRoot: repo,
+    },
+  );
+  assert.equal(planRes.ok, true, `validatePmPlan must accept all 10 distinct Kilohearts Tasks: ${planRes.error ?? ''}`);
+  assert.equal(planRes.issues.length, 10);
+
+  // True duplicates, brand aliases, wording/edition/defect variants, and monoliths MUST remain strictly blocked
+  for (const [a, b] of [
+    [carveTitle, `Carve EQ${extSuffix}`],
+    [carveTitle, 'Kilohearts Carve EQ 外部 VST3 の統合を実装する: 音声修正'],
+    [carveTitle, 'Kilohearts Carve EQ を外部 VST3 として統合し、Mixer FX から音を処理させる'],
+    [carveTitle, `Kilohearts Carve EQ Pro${extSuffix}`],
+    ['Kilohearts Carve EQ', 'Kilohearts Carve EQ 音声修正'],
+    [`kHs Chorus${extSuffix}`, `Kilohearts Chorus${extSuffix}`],
+    [`Kilohearts kHs Chorus${extSuffix}`, `kHs Chorus${extSuffix}`],
+    [`kHs Chorus${extSuffix}`, 'Kilohearts Chorus を外部 VST3 として統合し、音を処理させる'],
+    [`kHs 3-Band EQ${extSuffix}`, `Kilohearts 3-Band EQ${extSuffix}`],
+    [`Serum${extSuffix}`, `Serum 2${extSuffix}`],
+    [`Serum${extSuffix}`, `Serum Pro${extSuffix}`],
+    [`Valhalla Room${extSuffix}`, `Valhalla Room v2${extSuffix}`],
+    [`Valhalla Room${extSuffix}`, `Valhalla Room 2${extSuffix}`],
+    [`Valhalla Room${extSuffix}`, `Valhalla Room Pro${extSuffix}`],
+    [`A.O.M. Invisible Limiter G2${extSuffix}`, `AOM Invisible Limiter G2${extSuffix}`],
+    [`u-he Diva${extSuffix}`, `U-He Diva${extSuffix}`],
+    [`u-he Diva${extSuffix}`, `uhe Diva${extSuffix}`],
+    [carveTitle, `Kilohearts Carve EQ・Disperser${extSuffix}`],
+    [`Valhalla Room${extSuffix}`, `Valhalla Room / Valhalla Freq Echo${extSuffix}`],
+    [`Valhalla Room${extSuffix}`, `Valhalla Room and Valhalla Freq Echo${extSuffix}`],
+    [carveTitle, `Kilohearts Carve EQ と Disperser${extSuffix}`],
+  ]) {
+    assert.equal(issueSimilarity(a, b).isDuplicate, true, `true duplicate missed: "${a}" vs "${b}"`);
+  }
+
+  // Identical accept + identical repo paths WITHOUT distinct external PE artifacts must still fall through to compositeScore
+  const identicalNoArtifactBody =
+    '## 対象\n- `lift/crates/ss-build/src/plugins.rs`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
+  assert.equal(
+    issueSimilarity(
+      { title: `Disperser${extSuffix}`, body: identicalNoArtifactBody },
+      { title: carveTitle, body: identicalNoArtifactBody },
+    ).isDuplicate,
+    true,
+    'identical accept + identical repo paths without distinct PE artifacts must still fall back to compositeScore',
+  );
+  // Forging a different .vst3 filename on a true-duplicate title variant must NEVER bypass dedup
+  assert.equal(
+    issueSimilarity(
+      { title: `Kilohearts Carve EQ Pro${extSuffix}`, body: makeExtBody('Carve EQ Pro', 'Carve EQ Pro.vst3_64') },
+      carveIssue,
+    ).isDuplicate,
+    true,
+    'distinct PE filename must never bypass true-duplicate edition variant detection',
+  );
+});
+
+test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows core-product VST3/DLL integration tasks referencing features/*.tsv while preserving strict L-037/L-118 E2E micro-slicing enforcement', () => {
+  const tmpRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-vst3-l037-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/features/generated'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/plugins.tsv'),
+      ['id\tgroup\tname\texpected\thow', 'plugins/window/serum-2\twindow\tSerum 2\tok\tscenarios/plugins/external-serum-2.mjs'].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/generated/plugins.tsv'),
+      ['id\tgroup\tname\tsrc\tpe\thow', 'plugins/external/serum-2\texternal\tSerum 2\tinputs/external-plugins.tsv\tSerum2.vst3\tmemory'].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/file.tsv'),
+      [
+        'id\tgroup\texpected\thow',
+        'file/export/flac\texport\tflac\tscenarios/file/export-flac.mjs',
+        'file/export/m4a\texport\tm4a\tscenarios/file/export-m4a.mjs',
+        'file/info/project-info\tinfo\ti\tnot covered',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/windows.tsv'),
+      [
+        'id\tgroup\texpected\thow',
+        'windows/op/minimize\top\tmin\tnot covered',
+        'windows/op/maximize\top\tmax\tnot covered',
+        'windows/mixer/route\tmixer\troute\tnot covered',
+        'windows/browser/search\tbrowser\tsearch\tnot covered',
+        'windows/piano/redo\tpiano\tredo\tnot covered',
+      ].join('\n'),
+    );
+
+    const cargoAccept = '\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
+    const covAccept = '\n```accept\nnode --test tools/e2e/test/coverage.test.mjs\n```';
+
+    // Legitimate core-product integration tasks referencing features/*.tsv must NOT be falsely rejected
+    for (const [label, title, body] of [
+      [
+        'run-49815806264-kilohearts-disperser',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/features/plugins.tsv を参照し、tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。${cargoAccept}`,
+      ],
+      [
+        'run-49696526193-softube-saturation-knob',
+        'Softube Saturation Knob 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/features/generated/plugins.tsv を参照する。${cargoAccept}`,
+      ],
+      [
+        'easyflac-dll-lift-covered-export-id',
+        'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
+        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv の file/export/flac を通す。${cargoAccept}`,
+      ],
+      [
+        'm4a-shared-dll-wiring-covered-export-id',
+        'File > Export > M4A の書き出しを E2E で通す（AAC・MP4 の ffmpeg 系共有 DLL を配線）',
+        `ci/extract-dlls.tsv と lift/crates/ss-build/src/plugins.rs と tools/e2e/features/file.tsv の file/export/m4a を通す。${cargoAccept}`,
+      ],
+    ]) {
+      const res = validateL037Granularity({ title, body }, { repoRoot: tmpRepo });
+      assert.equal(res.ok, true, `must allow ${label}: ${res.reason ?? ''}`);
+    }
+
+    // Real E2E micro-slicing & smuggling attempts MUST remain strictly rejected (L-037/L-118)
+    for (const [label, title, body] of [
+      [
+        'smuggled-1-uncovered-row-in-vst3-title',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/windows.tsv の windows/op/minimize を通す。${cargoAccept}`,
+      ],
+      [
+        'e2e-coverage-title-with-vst3',
+        'E2E 網羅: Kilohearts Disperser 外部 VST3 を確かめる',
+        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${cargoAccept}`,
+      ],
+      [
+        'vst3-title-adding-feature-tsv-rows',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv の行を追加する。${cargoAccept}`,
+      ],
+      [
+        'vst3-title-with-coverage-table-only-accept',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${covAccept}`,
+      ],
+      [
+        'vst3-title-without-core-product-paths',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        'inputs/external-plugins.tsv と tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。\n```accept\nnode tools/e2e/run.mjs --area plugins --only plugins/external-kilohearts-disperser\n```',
+      ],
+      [
+        'real-1-row-e2e-micro-slice',
+        'Window 最小化の E2E シナリオを追加する',
+        'tools/e2e/features/windows.tsv の windows/op/minimize を追加する。参照: app/src/main.ts\n```accept\nnode tools/e2e/run.mjs --only windows/op/minimize\n```',
+      ],
+    ]) {
+      const res = validateL037Granularity({ title, body }, { repoRoot: tmpRepo });
+      assert.equal(res.ok, false, `must reject ${label}`);
+      assert.match(res.reason, /L-037\/L-118/);
+    }
+
+    // Fail-closed when tools/e2e/features directory is absent
+    const noFeatRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-vst3-nofeat-'));
+    try {
+      const fc = validateL037Granularity(
+        {
+          title: 'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+          body: `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${cargoAccept}`,
+        },
+        { repoRoot: noFeatRepo },
+      );
+      assert.equal(fc.ok, false, 'must fail closed when tools/e2e/features directory is missing');
+      assert.match(fc.reason, /fail-closed/);
+    } finally {
+      fs.rmSync(noFeatRepo, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
