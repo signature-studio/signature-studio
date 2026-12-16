@@ -1,3 +1,4 @@
+// Auto-discovered and executed in CI by Tier-0 (tools/harness-v2/run-tier0.sh, run-dependabot-tier0.sh, spec/workflow.test.sh T-02).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -84,8 +85,10 @@ function mkWorkerMqNode(number = 2137) {
 
 function mkOpenGqlPr({
   number = 2137,
+  isDraft = false,
   baseRefName = 'main',
   headRefName = 'agent/issue-2124',
+  headRefOid = SHA_W_1,
   author = { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
   headRepo = REPO,
   baseRepo = REPO,
@@ -94,8 +97,10 @@ function mkOpenGqlPr({
 } = {}) {
   return {
     number,
+    isDraft,
     baseRefName,
     headRefName,
+    headRefOid,
     author,
     headRepository: { nameWithOwner: headRepo },
     baseRepository: { nameWithOwner: baseRepo },
@@ -279,6 +284,7 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   const armedDep = mkOpenGqlPr({
     number: 2094,
     headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+    headRefOid: SHA_DEP_1,
     author: { __typename: 'Bot', login: 'dependabot' },
     autoMergeRequest: { enabledAt: '2026-12-16T02:01:00Z' },
   });
@@ -324,6 +330,10 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   assert.deepEqual(state, {
     mergeQueueEntry: null,
     baseMergeQueue: mkBaseMq({ armedCount: 2, hasArmedDependabot: true }),
+    armedPrs: [
+      { number: 2137, headRef: 'agent/issue-2124', headSha: SHA_W_1, isDependabot: false },
+      { number: 2094, headRef: 'dependabot/npm_and_yarn/app/wrangler-4.173.1', headSha: SHA_DEP_1, isDependabot: true },
+    ],
   });
 
   // Fail closed on invalid repo, omitted mergeQueue, omitted pullRequests, GraphQL errors, or null mergeQueue
@@ -553,9 +563,24 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
     },
   };
 
-  // 1. Empty MQ + ARMED worker PR W blocks Dependabot PR D merge-now (1 GraphQL call, 0 sleeps, 0 merges, exit 0)
+  // 1. Empty MQ + genuinely settling ARMED worker PR W (CodeQL pending) blocks Dependabot PR D merge-now (0 disarms, 0 merges, exit 0)
+  const settlingWorkerFixtures = {
+    ...prFixtures,
+    2137: {
+      ...prFixtures[2137],
+      pr: mkRestPr({
+        number: 2137,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2124',
+        headSha: SHA_W_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
+    },
+  };
   const depBlockedByArmedW = [];
-  const depGql = [];
+  const depDisarmsOnSettlingW = [];
   let sleeps = 0;
   const depArmedRes = runCheckAndMerge({
     repo: REPO,
@@ -566,16 +591,16 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
     },
     evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
     execGh: mkLiveMockGh({
-      prFixtures,
+      prFixtures: settlingWorkerFixtures,
       mergeCalls: depBlockedByArmedW,
-      graphqlCalls: depGql,
+      disarmCalls: depDisarmsOnSettlingW,
       mqResponse: {
         data: {
           repository: {
             mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
             pullRequests: emptyOpenPrsConn([
-              mkOpenGqlPr({ number: 2137, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+              mkOpenGqlPr({ number: 2137, headRefOid: SHA_W_1, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
             ]),
           },
         },
@@ -588,11 +613,25 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
   assert.equal(autoMergeExitCode(depArmedRes.decision), 0);
   assert.equal(depArmedRes.polls, 1);
   assert.equal(sleeps, 0);
+  assert.equal(depDisarmsOnSettlingW.length, 0);
   assert.equal(depBlockedByArmedW.length, 0);
-  assert.equal(depGql.length, 1);
 
-  // 2. Empty MQ + ARMED Dependabot PR D blocks worker PR W merge-now (0 merges, exit 0)
+  // 2. Empty MQ + genuinely settling ARMED Dependabot PR D (CodeQL pending) blocks worker PR W merge-now (0 disarms, 0 merges, exit 0)
+  const settlingDepFixtures = {
+    ...prFixtures,
+    2094: {
+      ...prFixtures[2094],
+      pr: mkRestPr({
+        number: 2094,
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
+    },
+  };
   const workerBlockedByArmedD = [];
+  const workerDisarmsOnSettlingD = [];
   const workerArmedRes = runCheckAndMerge({
     repo: REPO,
     prNum: 2137,
@@ -602,8 +641,9 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
     },
     evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
     execGh: mkLiveMockGh({
-      prFixtures,
+      prFixtures: settlingDepFixtures,
       mergeCalls: workerBlockedByArmedD,
+      disarmCalls: workerDisarmsOnSettlingD,
       mqResponse: {
         data: {
           repository: {
@@ -613,6 +653,7 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
               mkOpenGqlPr({
                 number: 2094,
                 headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                headRefOid: SHA_DEP_1,
                 author: { __typename: 'Bot', login: 'dependabot' },
                 autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
               }),
@@ -627,7 +668,117 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
   assert.equal(autoMergeExitCode(workerArmedRes.decision), 0);
   assert.equal(workerArmedRes.polls, 1);
   assert.equal(sleeps, 0);
+  assert.equal(workerDisarmsOnSettlingD.length, 0);
   assert.equal(workerBlockedByArmedD.length, 0);
+
+  // 2b. On-demand deadlock recovery in per-PR runCheckAndMerge (NO push:main sweep & NO event on armed D):
+  //     Armed Dependabot PR #2094 has failing CodeQL -> worker PR #2137 finishes CI, disarms #2094 via --disable-auto,
+  //     re-evaluates itself immediately, and enqueues cleanly!
+  const staleArmedDepFixtures = {
+    2094: {
+      ...prFixtures[2094],
+      pr: mkRestPr({
+        number: 2094,
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+    },
+    2137: prFixtures[2137],
+  };
+  const onDemandWorkerMerges = [];
+  const onDemandDepDisarms = [];
+  const workerRecoversRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2137,
+    headSha: SHA_W_1,
+    evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+    execGh: mkLiveMockGh({
+      prFixtures: staleArmedDepFixtures,
+      mergeCalls: onDemandWorkerMerges,
+      disarmCalls: onDemandDepDisarms,
+      mqResponse: () => ({
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(
+              staleArmedDepFixtures[2094].pr.auto_merge
+                ? [
+                    mkOpenGqlPr({
+                      number: 2094,
+                      headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                      headRefOid: SHA_DEP_1,
+                      author: { __typename: 'Bot', login: 'dependabot' },
+                      autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
+                    }),
+                  ]
+                : [],
+            ),
+          },
+        },
+      }),
+    }),
+  });
+  assert.deepEqual(onDemandDepDisarms, [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']]);
+  assert.equal(workerRecoversRes.decision.action, 'merge-now');
+  assert.equal(onDemandWorkerMerges.length, 1);
+  assert.equal(onDemandWorkerMerges[0][2], '2137');
+
+  // 2c. Symmetric on-demand disarm in per-PR runCheckAndMerge:
+  //     Armed worker PR #2137 has failing CodeQL -> Dependabot PR #2094 disarms #2137 and enqueues immediately!
+  const staleArmedWorkerFixtures = {
+    2094: prFixtures[2094],
+    2137: {
+      ...prFixtures[2137],
+      pr: mkRestPr({
+        number: 2137,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2124',
+        headSha: SHA_W_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+    },
+  };
+  const onDemandDepMerges = [];
+  const onDemandWorkerDisarms = [];
+  const depRecoversRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2094,
+    headSha: SHA_DEP_1,
+    evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+    execGh: mkLiveMockGh({
+      prFixtures: staleArmedWorkerFixtures,
+      mergeCalls: onDemandDepMerges,
+      disarmCalls: onDemandWorkerDisarms,
+      mqResponse: () => ({
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(
+              staleArmedWorkerFixtures[2137].pr.auto_merge
+                ? [mkOpenGqlPr({ number: 2137, headRefOid: SHA_W_1, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } })]
+                : [],
+            ),
+          },
+        },
+      }),
+    }),
+  });
+  assert.deepEqual(onDemandWorkerDisarms, [['pr', 'merge', '2137', '--repo', REPO, '--disable-auto']]);
+  assert.equal(depRecoversRes.decision.action, 'merge-now');
+  assert.equal(onDemandDepMerges.length, 1);
+  assert.equal(onDemandDepMerges[0][2], '2094');
 
   // 3. Worker PR proceeds cleanly when MQ & armed PRs contain ONLY other worker PRs
   const workerBatchedMerges = [];
@@ -791,7 +942,7 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   );
   assert.deepEqual(qTruncated, { nodes: [], mergeQueueCount: 55, mergeQueueHasDependabot: true });
 
-  // Later-page GraphQL error / missing pullRequests connection keeps page-0 nodes for restack & fails closed on MQ
+  // Later-page thrown exit-1 GraphQL error with pullRequests: null keeps page-0 nodes for restack & fails closed on MQ
   let pageCalls = 0;
   const qPage1Partial = fetchOpenPrsGraphql(REPO, () => {
     pageCalls++;
@@ -805,10 +956,11 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
         },
       });
     }
-    return JSON.stringify({
+    const body = JSON.stringify({
       errors: [{ message: 'page 2 timeout' }],
       data: { repository: { pullRequests: null } },
     });
+    throw Object.assign(new Error('Command failed: gh api graphql'), { status: 1, stdout: body, stderr: 'gh: page 2 timeout\n' });
   });
   assert.equal(qPage1Partial.nodes.length, 1);
   assert.equal(qPage1Partial.mergeQueueCount, null);

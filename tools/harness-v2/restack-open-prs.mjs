@@ -23,6 +23,7 @@ import {
   isGraphqlDependabotPr,
   isUnknownMergeability,
   notifyMergeConflict,
+  reconcileStaleArmedPrs,
   shouldDisarmArmedPr,
   summarizeBaseMergeQueue,
 } from './auto-merge-gate.mjs';
@@ -234,6 +235,14 @@ export function fetchOpenPrsGraphql(repo, execGh = gh) {
       }
       if (parsedErrBody?.data?.repository?.pullRequests) {
         raw = stdout;
+      } else if (page > 0) {
+        hadGqlErrors = true;
+        openPrsTruncated = true;
+        const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 200);
+        process.stderr.write(
+          `restack-open-prs: GraphQL error on page ${page + 1} (${msg}); continuing restack with ${nodes.length} fetched PRs and fail-closed MQ deferral\n`,
+        );
+        break;
       } else {
         throw err;
       }
@@ -460,7 +469,7 @@ export function enqueueMergeReadyPrs({
   };
   const results = [];
   const externalRunsCache = new Map();
-  const disarmedNumbers = new Set();
+  let disarmedNumbers = new Set();
   if (hasMergeQueue && !mergeQueueUnknown) {
     const hasDependabotCandidates = candidates.some((c) => c.isDependabot);
     const candidateNumbers = new Set(candidates.map((c) => c.number));
@@ -472,64 +481,17 @@ export function enqueueMergeReadyPrs({
       if (isGraphqlDependabotPr(p, { baseRef: 'main', repo })) return true;
       return hasDependabotCandidates && !candidateNumbers.has(num);
     });
-    for (const p of armedToCheck) {
-      const num = Number(p.number);
-      const headRef = String(p.headRefName ?? '');
-      const headSha = String(p.headRefOid ?? '');
-      try {
-        const evalRes = evaluateLivePrAutoMerge({
-          repo,
-          prNum: num,
-          headSha,
-          enforcedChecks: resolvedEnforced,
-          skipIfAutoMergeArmed: false,
-          externalRunsCache,
-          execGh,
-        });
-        const { decision, pr: livePr } = evalRes;
-        if (livePr && livePr.auto_merge == null && livePr.mergeQueueEntry == null) {
-          disarmedNumbers.add(num);
-          continue;
-        }
-        if (shouldDisarmArmedPr(decision, livePr)) {
-          const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
-          if (disarm.disarmed) disarmedNumbers.add(num);
-          if (decision?.action === 'merge-conflict' && decision.issueNumber) {
-            const notif = notifyMergeConflict({
-              repo,
-              issueNumber: decision.issueNumber,
-              prNum: num,
-              headSha,
-              execGh,
-              nowMs,
-            });
-            results.push({
-              number: num,
-              headRef,
-              headSha,
-              action: notif.closedPr ? 'close-orphan' : 'merge-conflict',
-              status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'conflict-notified' : 'conflict-deduped',
-              conflictNotified: notif.notified,
-              disarmed: disarm.disarmed,
-              reason: notif.closedPr ? notif.reason : decision.reason,
-            });
-          } else if (disarm.disarmed) {
-            results.push({
-              number: num,
-              headRef,
-              headSha,
-              action: 'disarm-auto',
-              status: 'disarmed',
-              reason: `${decision.reason}; disabled stale auto-merge`,
-            });
-          }
-        }
-      } catch (err) {
-        const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
-        process.stderr.write(
-          `restack-open-prs: failed to re-evaluate armed PR #${num} (${msg}); keeping fail-closed MQ deferral\n`,
-        );
-      }
+    if (armedToCheck.length > 0) {
+      const reconciled = reconcileStaleArmedPrs({
+        repo,
+        armedPrs: armedToCheck,
+        enforcedChecks: resolvedEnforced,
+        externalRunsCache,
+        execGh,
+        nowMs,
+      });
+      disarmedNumbers = reconciled.disarmedNumbers;
+      results.push(...reconciled.entries);
     }
   }
   const isActiveQueuedOrArmed = (p) =>

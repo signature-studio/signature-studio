@@ -803,7 +803,9 @@ export function fetchDependabotExternalCheckRuns(
 
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
 const PR_MERGE_QUEUE_STATE_QUERY =
-  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} mergeQueueEntry{id} autoMergeRequest{enabledAt}}}}}';
+  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName headRefName headRefOid author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} mergeQueueEntry{id} autoMergeRequest{enabledAt}}}}}';
+const MAX_ARMED_RECONCILE_PER_PASS = 10;
+const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
 
 export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) {
   if (!pr || typeof pr !== 'object') return false;
@@ -814,6 +816,31 @@ export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) 
   if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) return false;
   if (pr.author?.__typename !== 'Bot') return false;
   return String(pr.author?.login ?? '').replace(/\[bot\]$/i, '') === DEPENDABOT_SHORT;
+}
+
+function collectArmedSameRepoPrs(openPrs, { baseRef = 'main', repo = '', excludePrNumber = null } = {}) {
+  const excludeNum = Number(excludePrNumber);
+  const armed = [];
+  for (const pr of openPrs ?? []) {
+    if (!pr || typeof pr !== 'object' || pr.isDraft) continue;
+    const num = Number(pr.number);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    if (Number.isInteger(excludeNum) && excludeNum > 0 && num === excludeNum) continue;
+    if (pr.mergeQueueEntry != null || pr.autoMergeRequest == null) continue;
+    if (String(pr.baseRefName ?? '') !== baseRef) continue;
+    const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+    const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+    if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) continue;
+    const headSha = String(pr.headRefOid ?? '');
+    if (!HEX_SHA_RE.test(headSha)) continue;
+    armed.push({
+      number: num,
+      headRef: String(pr.headRefName ?? ''),
+      headSha,
+      isDependabot: isGraphqlDependabotPr(pr, { baseRef, repo }),
+    });
+  }
+  return armed;
 }
 
 export function summarizeBaseMergeQueue(
@@ -930,6 +957,11 @@ export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = g
       openPrsTruncated,
       excludePrNumber: Number(prNum),
     }),
+    armedPrs: collectArmedSameRepoPrs(openPrs, {
+      baseRef: resolvedBaseRef,
+      repo: String(repo),
+      excludePrNumber: Number(prNum),
+    }),
   };
 }
 
@@ -991,13 +1023,15 @@ export function evaluateLivePrAutoMerge({
 
   let mergeQueueLookupFailed = false;
   let baseMergeQueue;
+  let armedPrs = [];
   if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry == null) {
     let fetched = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const mqState = fetchPrMergeQueueState(repo, prNum, baseRef, execGh);
-        if (pr.mergeQueueEntry === undefined) pr.mergeQueueEntry = mqState.mergeQueueEntry;
+        pr.mergeQueueEntry = mqState.mergeQueueEntry;
         baseMergeQueue = mqState.baseMergeQueue;
+        armedPrs = mqState.armedPrs ?? [];
         fetched = true;
         break;
       } catch (err) {
@@ -1029,7 +1063,7 @@ export function evaluateLivePrAutoMerge({
     action: decision.action,
     hasMergeQueue: Boolean(decision.hasMergeQueue),
   });
-  return { decision, mergeArgs, pr };
+  return { decision, mergeArgs, pr, baseMergeQueue, armedPrs, enforcedChecks: resolvedEnforced };
 }
 
 export function disarmStaleAutoMerge({ repo, prNum, execGh = gh } = {}) {
@@ -1059,6 +1093,84 @@ export function shouldDisarmArmedPr(decision, pr) {
     decision?.action === 'merge-conflict' ||
     (decision?.action === 'wait' && decision?.waitKind === 'mq-busy')
   );
+}
+
+// Re-evaluates and disarms stale armed non-MQ PRs (whose gates moved to block, merge-conflict, or mq-busy) so a
+// failed check on an armed Dependabot or worker PR never freezes opposite-class PRs even when no push: main sweep runs.
+// Human-armed PRs without the `auto-merge` label evaluate to `skip` and are intentionally never disarmed automatically.
+export function reconcileStaleArmedPrs({
+  repo,
+  armedPrs = [],
+  enforcedChecks,
+  externalRunsCache = null,
+  execGh = gh,
+  nowMs = Date.now(),
+  maxCheck = MAX_ARMED_RECONCILE_PER_PASS,
+} = {}) {
+  const disarmedNumbers = new Set();
+  const entries = [];
+  const list = Array.isArray(armedPrs) ? armedPrs.slice(0, maxCheck) : [];
+  for (const p of list) {
+    const num = Number(p?.number);
+    const headSha = String(p?.headSha ?? p?.headRefOid ?? '');
+    const headRef = String(p?.headRef ?? p?.headRefName ?? '');
+    if (!Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(headSha)) continue;
+    try {
+      const evalRes = evaluateLivePrAutoMerge({
+        repo,
+        prNum: num,
+        headSha,
+        enforcedChecks,
+        skipIfAutoMergeArmed: false,
+        externalRunsCache,
+        execGh,
+      });
+      const { decision, pr: livePr } = evalRes;
+      if (livePr && livePr.auto_merge == null && livePr.mergeQueueEntry == null) {
+        disarmedNumbers.add(num);
+        continue;
+      }
+      if (shouldDisarmArmedPr(decision, livePr)) {
+        const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
+        if (disarm.disarmed) disarmedNumbers.add(num);
+        if (decision?.action === 'merge-conflict' && decision.issueNumber) {
+          const notif = notifyMergeConflict({
+            repo,
+            issueNumber: decision.issueNumber,
+            prNum: num,
+            headSha,
+            execGh,
+            nowMs,
+          });
+          entries.push({
+            number: num,
+            headRef,
+            headSha,
+            action: notif.closedPr ? 'close-orphan' : 'merge-conflict',
+            status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'conflict-notified' : 'conflict-deduped',
+            conflictNotified: notif.notified,
+            disarmed: disarm.disarmed,
+            reason: notif.closedPr ? notif.reason : decision.reason,
+          });
+        } else if (disarm.disarmed) {
+          entries.push({
+            number: num,
+            headRef,
+            headSha,
+            action: 'disarm-auto',
+            status: 'disarmed',
+            reason: `${decision.reason}; disabled stale auto-merge`,
+          });
+        }
+      }
+    } catch (err) {
+      const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
+      process.stderr.write(
+        `auto-merge-gate: failed to re-evaluate armed PR #${num} (${msg}); keeping fail-closed MQ deferral\n`,
+      );
+    }
+  }
+  return { disarmedNumbers, entries };
 }
 
 export function closeOrphanPrIfIssueClosed({ repo, issueNumber, prNum, execGh = gh } = {}) {
@@ -1289,6 +1401,37 @@ export function runCheckAndMerge({
     sleepFn(delayMs);
     polls++;
   }
+  let reconciledArmed = null;
+  if (
+    result.decision?.action === 'wait' &&
+    result.decision?.waitKind === 'mq-busy' &&
+    result.baseMergeQueue &&
+    !result.baseMergeQueue.truncated &&
+    Array.isArray(result.armedPrs) &&
+    result.armedPrs.length > 0
+  ) {
+    const depSelf = isDependabotPr(result.pr ?? {});
+    const blockingArmed = depSelf
+      ? result.baseMergeQueue.totalCount === 0
+        ? result.armedPrs
+        : []
+      : !result.baseMergeQueue.hasDependabot
+        ? result.armedPrs.filter((p) => p.isDependabot)
+        : [];
+    if (blockingArmed.length > 0) {
+      reconciledArmed = reconcileStaleArmedPrs({
+        repo,
+        armedPrs: blockingArmed,
+        enforcedChecks: result.enforcedChecks,
+        execGh,
+        nowMs: nowFn(),
+      });
+      if (reconciledArmed.disarmedNumbers.size > 0) {
+        result = evaluate({ repo, prNum, headSha, selfCheckName, execGh });
+        polls++;
+      }
+    }
+  }
   let mergeOutcome = null;
   let conflictNotification = null;
   let orphanClosure = null;
@@ -1361,7 +1504,7 @@ export function runCheckAndMerge({
       });
     }
   }
-  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification, orphanClosure, autoMergeDisarm };
+  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification, orphanClosure, autoMergeDisarm, reconciledArmed };
 }
 
 export function autoMergeExitCode(decision = {}) {
