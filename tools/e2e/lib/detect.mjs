@@ -29,6 +29,10 @@ const WV2_TRANSIENT_HTTP_CONSOLE_RE =
   /^Failed to load resource:[^0-9\r\n]*\bstatus of (502|503|504)(?: \([^)\r\n]*\))?$/;
 const WV2_TRANSIENT_TIMEOUT_CONSOLE_RE =
   /^(?:error fetching [A-Za-z0-9_./:-]+ )?TimeoutError: signal timed out$/;
+const WV2_TRANSIENT_HTML_JSON_CONSOLE_RE =
+  /^error fetching [A-Za-z0-9_./:-]+ SyntaxError: Unexpected token '<', (?:\.\.\.)?"\s*<[\s\S]{0,32}"(?:\.\.\.)? is not valid JSON(?:\r?\n[ \t]+at (?!.*\bSyntaxError\b)(?:[^\r\n;()]+\([^)\r\n]+\)|(?:async )?[^\s\r\n;()]+:\d+:\d+))*$/;
+const NON_SYNTAX_JS_RUNTIME_OR_CSP_CONSOLE_RE =
+  /\b(?:TypeError|ReferenceError|RangeError|EvalError|URIError)\b|Content Security Policy/i;
 const JS_RUNTIME_OR_CSP_CONSOLE_RE =
   /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|EvalError|URIError)\b|Content Security Policy/i;
 
@@ -111,12 +115,22 @@ export function shouldCountFailedResponse({ url = '', status = 0, headers = null
  *   - Chromium `Failed to load resource: ... status of (502|503|504)` messages strictly on
  *     `/_wv2/<host>/...` when correlated with a verified upstream passthrough response
  *     (`verifiedUpstreamTransient: true`, never proxy-owned `relayError(502)`)
+ *   - Anchored third-party `/_wv2/<host>/...` chunk HTML-body `JSON.parse` failures
+ *     (`error fetching <token> SyntaxError: Unexpected token '<', "<..."... is not valid JSON`
+ *     with optional V8 stack frames) when correlated 1-for-1 with a verified upstream `/_wv2/`
+ *     502/503/504 non-JSON passthrough response (`verifiedUpstreamGateway: true`)
  * All non-`/_wv2/` URLs, empty URLs, `/_wv2-bridge.js`, query/fragment spoofs, unverified 502/503/504
- * console errors, `/_wv2/` 4xx/500, CSP violations, and JS runtime exceptions ALWAYS fail closed.
+ * console errors, `/_wv2/` 4xx/500, CSP violations, and uncorrelated JS runtime exceptions ALWAYS fail closed.
  */
-export function shouldCountConsoleError({ text = '', url = '', verifiedUpstreamTransient = false } = {}) {
+export function shouldCountConsoleError({
+  text = '',
+  url = '',
+  verifiedUpstreamTransient = false,
+  verifiedUpstreamGateway = false,
+} = {}) {
   if (!isWv2ProxyUrl(url)) return true;
   const msg = String(text ?? '').trim();
+  if (verifiedUpstreamGateway && isTransientHtmlJsonConsoleMessage(msg)) return false;
   if (JS_RUNTIME_OR_CSP_CONSOLE_RE.test(msg)) return true;
   if (WV2_TRANSIENT_TIMEOUT_CONSOLE_RE.test(msg)) return false;
   if (verifiedUpstreamTransient && WV2_TRANSIENT_HTTP_CONSOLE_RE.test(msg)) return false;
@@ -126,6 +140,11 @@ export function shouldCountConsoleError({ text = '', url = '', verifiedUpstreamT
 function matchTransientHttpConsoleStatus(text) {
   const m = WV2_TRANSIENT_HTTP_CONSOLE_RE.exec(String(text ?? '').trim());
   return m ? Number(m[1]) : null;
+}
+
+function isTransientHtmlJsonConsoleMessage(text) {
+  const msg = String(text ?? '').trim();
+  return !NON_SYNTAX_JS_RUNTIME_OR_CSP_CONSOLE_RE.test(msg) && WV2_TRANSIENT_HTML_JSON_CONSOLE_RE.test(msg);
 }
 
 /** page events: attached when the page is made, read at the end */
@@ -141,6 +160,7 @@ export function attachDetectors(page, { onIgnoredUpstream } = {}) {
   const activeNet = new Set();
   const reloadExpectedAborts = new Set();
   const verifiedUpstreamCredits = new Map();
+  let verifiedUpstreamGatewayCredits = 0;
   let awaitingCommit = 0;
   const isNetRequest = (r) => /\/_net(\/|\?|$)/.test(String(r?.url?.() ?? ''));
   page.on('request', (r) => {
@@ -167,6 +187,7 @@ export function attachDetectors(page, { onIgnoredUpstream } = {}) {
         if (committed || (mainFrame && frame && frame !== mainFrame)) return;
         committed = true;
         awaitingCommit -= 1;
+        verifiedUpstreamGatewayCredits = 0;
       };
       page.on('framenavigated', onNav);
       try {
@@ -202,11 +223,15 @@ export function attachDetectors(page, { onIgnoredUpstream } = {}) {
     const httpStatus = matchTransientHttpConsoleStatus(text);
     const creditKey = httpStatus !== null ? `${httpStatus}:${url}` : null;
     const verifiedUpstreamTransient = creditKey !== null && (verifiedUpstreamCredits.get(creditKey) ?? 0) > 0;
-    if (!shouldCountConsoleError({ text, url, verifiedUpstreamTransient })) {
+    const verifiedUpstreamGateway =
+      verifiedUpstreamGatewayCredits > 0 && isTransientHtmlJsonConsoleMessage(text);
+    if (!shouldCountConsoleError({ text, url, verifiedUpstreamTransient, verifiedUpstreamGateway })) {
       if (verifiedUpstreamTransient && creditKey !== null) {
         const left = (verifiedUpstreamCredits.get(creditKey) ?? 1) - 1;
         if (left <= 0) verifiedUpstreamCredits.delete(creditKey);
         else verifiedUpstreamCredits.set(creditKey, left);
+      } else if (verifiedUpstreamGateway) {
+        verifiedUpstreamGatewayCredits = Math.max(0, verifiedUpstreamGatewayCredits - 1);
       }
       noteIgnoredUpstream(entry);
       return;
@@ -235,10 +260,17 @@ export function attachDetectors(page, { onIgnoredUpstream } = {}) {
         if (oldestKey !== undefined) verifiedUpstreamCredits.delete(oldestKey);
       }
       verifiedUpstreamCredits.set(creditKey, (verifiedUpstreamCredits.get(creditKey) ?? 0) + 1);
+      if (
+        !/\bjson\b/i.test(getHeaderValue(headers, 'content-type')) &&
+        verifiedUpstreamGatewayCredits < MAX_UPSTREAM_CREDITS
+      ) {
+        verifiedUpstreamGatewayCredits += 1;
+      }
       noteIgnoredUpstream(entry);
       return;
     }
     verifiedUpstreamCredits.delete(creditKey);
+    if (isWv2ProxyUrl(url)) verifiedUpstreamGatewayCredits = 0;
     d.failedRequests++;
     note(entry);
   });
