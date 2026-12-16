@@ -1,31 +1,14 @@
-// Persistent browser-level CDP session cache for Browser.setPermission('persistent-storage', 'granted').
-// Chromium CDP BrowserHandler::Disable() calls ResetPermissions() whenever a browser CDP session
-// is detached, wiping every permission that session granted before navigation even starts.
-// Keeping one persistent session per Browser (until browser.close()) preserves persistent-storage cleanly.
-const browserCdpSessions = new WeakMap();
+// Grants Chromium persistent-storage permission over a live persistent CDP session without detaching it.
+// Chromium CDP BrowserHandler::Disable() calls ResetPermissions() whenever a CDP session that granted
+// permissions is detached, wiping every permission before navigation even starts. Keeping the persistent
+// context's CDP session attached for the life of the context preserves persistent-storage across goto/reload.
 
-async function resolveBrowserCdp(browserOrCdp) {
-  if (typeof browserOrCdp?.send === 'function') return browserOrCdp;
-  let sessionP = browserCdpSessions.get(browserOrCdp);
-  if (!sessionP) {
-    sessionP = Promise.resolve().then(() => browserOrCdp.newBrowserCDPSession());
-    browserCdpSessions.set(browserOrCdp, sessionP);
-    if (typeof browserOrCdp.once === 'function') {
-      browserOrCdp.once('disconnected', () => {
-        if (browserCdpSessions.get(browserOrCdp) === sessionP) browserCdpSessions.delete(browserOrCdp);
-      });
-    }
-    sessionP.catch(() => {
-      if (browserCdpSessions.get(browserOrCdp) === sessionP) browserCdpSessions.delete(browserOrCdp);
-    });
+/** Grants standard Chromium persistent-storage permission on a live CDP session without detaching it. */
+export async function grantPersistentStorage(cdp, browserContextId, origin) {
+  if (typeof cdp?.send !== 'function') {
+    throw new Error('grantPersistentStorage requires a live CDP session with send()');
   }
-  return sessionP;
-}
-
-/** Grants standard Chromium persistent-storage permission to an isolated browser context without detaching the CDP session. */
-export async function grantPersistentStorage(browserOrCdp, browserContextId, origin) {
-  const browserCdp = await resolveBrowserCdp(browserOrCdp);
-  await browserCdp.send('Browser.setPermission', {
+  await cdp.send('Browser.setPermission', {
     permission: { name: 'persistent-storage' },
     setting: 'granted',
     origin,

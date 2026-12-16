@@ -60,19 +60,30 @@ export function browserArgs(clock, proxyPort) {
   return [window, '--disable-frame-rate-limit', '--disable-gpu-vsync', ...via, ...ISOLATION];
 }
 
-/** Returns a lightweight launcher handle for per-context disk-backed Chromium instances; close() cleans up any remaining open contexts. */
-export async function launchBrowser(clock = 'raf', proxyPort, { chromium = null, repoDir = REPO } = {}) {
+/** Returns a lightweight launcher handle for per-context disk-backed Chromium instances; close() cleans up any remaining open contexts and retries leftover profile dirs. */
+export async function launchBrowser(clock = 'raf', proxyPort, { chromium = null, repoDir = REPO, rmDir = (dir) => fs.rmSync(dir, { recursive: true, force: true }) } = {}) {
   const openContexts = new Set();
+  const profileDirs = new Set();
   return {
     kind: LAUNCHER_KIND,
     clock,
     proxyPort,
     chromium,
     repoDir,
+    rmDir,
     openContexts,
+    profileDirs,
     async close() {
       await Promise.allSettled([...openContexts].map((ctx) => ctx.close().catch(() => {})));
       openContexts.clear();
+      for (const dir of [...profileDirs]) {
+        try {
+          rmDir(dir);
+          profileDirs.delete(dir);
+        } catch {
+          /* best-effort final retry */
+        }
+      }
     },
   };
 }
@@ -115,13 +126,15 @@ export async function newPage(browser, {
   if (bypassCSP !== undefined) launchOpts.bypassCSP = bypassCSP;
 
   const profileDir = createProfileDir(launcher.repoDir);
+  launcher.profileDirs.add(profileDir);
   let context = null;
   let closeWrapped = false;
   const removeProfile = () => {
     try {
-      fs.rmSync(profileDir, { recursive: true, force: true });
+      launcher.rmDir(profileDir);
+      launcher.profileDirs.delete(profileDir);
     } catch {
-      /* best-effort cleanup if Chromium is still releasing files on crash */
+      /* kept in launcher.profileDirs so context.close() / browser.close() retries after Chromium releases file locks */
     }
   };
   try {

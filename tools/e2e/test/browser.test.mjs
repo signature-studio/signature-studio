@@ -231,6 +231,27 @@ test('newPage: unconditionally removes throwaway profileDir on launch error, set
   pg4.context.emit('close');
   assert.equal(fs.existsSync(pg4.profileDir), false);
   assert.equal(b4.openContexts.size, 0);
+  assert.equal(b4.profileDirs.size, 0);
+
+  // 6. Transient rmSync failure on unexpected 'close' keeps profileDir tracked so browser.close() retries and deletes it
+  let rmAttempts = 0;
+  const m5 = makeMockChromium({ initialPages: 1 });
+  const b5 = await launchBrowser('raf', 41006, {
+    chromium: m5.chromium,
+    repoDir: sandbox,
+    rmDir: (dir) => {
+      rmAttempts++;
+      if (rmAttempts === 1) throw new Error('EBUSY');
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  });
+  const pg5 = await newPage(b5, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' });
+  pg5.context.emit('close');
+  assert.equal(fs.existsSync(pg5.profileDir), true, 'still present after transient EBUSY');
+  assert.equal(b5.profileDirs.has(pg5.profileDir), true, 'still tracked for retry');
+  await b5.close();
+  assert.equal(fs.existsSync(pg5.profileDir), false, 'browser.close() retried and deleted profileDir');
+  assert.equal(b5.profileDirs.size, 0);
 });
 
 test('delivery-tests.mjs ownPage & perf.mjs startupOnce: inherit persistent launcher, avoid OTR newContext, and clean up profileDirs', async (t) => {
