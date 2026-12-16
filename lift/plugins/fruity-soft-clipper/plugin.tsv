@@ -1,0 +1,3 @@
+# Fruity Soft Clipper (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-soft-clipper.fruity_soft_clipper_x64.dll	Plugins\Fruity\Effects\Fruity Soft Clipper\Fruity Soft Clipper_x64.dll	本体	5265e6fd12abf29487177301d845024aa7871ebba8b3da199399bae82aaf02ca	3718656	rva:0x17bc0,0x31d70,0x31d90	--pdata	-

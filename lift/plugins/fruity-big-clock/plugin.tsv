@@ -1,0 +1,4 @@
+# Fruity Big Clock（エフェクト、本体 1・補助 0）。hook: inputs/plugin-hooks.tsv の 3 つの RVA。
+# omit: -（setjmp の入口は自動検出で除外、#1370）。
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-big-clock.fruity_big_clock_x64.dll	Plugins\Fruity\Effects\Fruity Big Clock\Fruity Big Clock_x64.dll	本体	1e4bbcea2b62680bf318ee831aa200baba53c8662d6b8009d2b8fa24711d8284	3598336	rva:0x17ba0,0x31d60,0x31d80	--pdata	-

@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-lsd.fruity_lsd_x64.dll	Plugins\Fruity\Effects\Fruity LSD\Fruity LSD_x64.dll	本体	876e01d83b1ec9e9bdebbc21cc83542540cb5f52d9861484ac0fe10116699bd9	4504064	rva:0x19490,0x33c50,0x33c70	--pdata	-
