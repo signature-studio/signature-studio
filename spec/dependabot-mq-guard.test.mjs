@@ -2327,12 +2327,13 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
   );
   assert.equal(liveSettleRecMerges.length, 1);
 
-  // (e) enqueueMergeReadyPrs passes prefetched snapshot to reconcileStaleArmedPrs and evaluateLivePrAutoMerge -> 0 open-PR GraphQL pagination!
+  // (e) enqueueMergeReadyPrs reuses start-of-sweep snapshot across reconcile, unready candidates, and mergeable settle polls,
+  //     and performs ONLY 1 live fetchPrMergeQueueState verification right before execGh(mergeArgs)
   let sweepOpenPrGqlCalls = 0;
   let sweepPollCount = 0;
   const sweepMerges = [];
   const baseSweepExec = mkLiveMockGh({
-    prFixtures: { 2137: starvFixtures[2137] },
+    prFixtures: { 2137: starvFixtures[2137], 1001: starvFixtures[1001] },
     mergeCalls: sweepMerges,
     mqResponse: {
       data: {
@@ -2347,6 +2348,13 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
   const sweepRes = enqueueMergeReadyPrs({
     repo: REPO,
     openPrs: [
+      mkOpenGqlPr({
+        number: 1001,
+        headRefName: 'agent/issue-1001',
+        headRefOid: mkUniqueSha('aa', 1001),
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+      }),
       mkOpenGqlPr({
         number: 2137,
         headRefName: 'agent/issue-2124',
@@ -2381,14 +2389,115 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
           );
         }
       }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/1001`) {
+        return JSON.stringify({ number: 1001, state: 'open' });
+      }
       if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`) {
         return JSON.stringify({ number: 2124, state: 'open' });
       }
       return baseSweepExec(args);
     },
   });
-  assert.equal(sweepRes[0].status, 'enqueued');
-  assert.equal(sweepOpenPrGqlCalls, 0, 'enqueueMergeReadyPrs must reuse sweep snapshot with 0 open-PR pagination queries');
+  assert.equal(sweepRes.find((r) => r.number === 2137)?.status, 'enqueued');
+  assert.equal(
+    sweepOpenPrGqlCalls,
+    1,
+    'enqueueMergeReadyPrs must use 0 open-PR pagination queries during unready eval/mergeable polls and exactly 1 pre-enqueue live verification',
+  );
+
+  // (f) Mid-sweep Dependabot arrival caught by pre-enqueue live fetchPrMergeQueueState:
+  //     Start-of-sweep snapshot is empty, then Dependabot #2094 enters MQ before #2137 enqueues ->
+  //     pre-enqueue live check detects #2094, defers #2137 as mq-busy-skipped (0 merge calls), AND short-circuits #2138!
+  const midRaceMerges = [];
+  let midRaceOpenPrGqlCalls = 0;
+  const midRaceFixtures = {
+    2137: starvFixtures[2137],
+    2138: {
+      ...starvFixtures[2137],
+      pr: mkRestPr({
+        number: 2138,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2125',
+        headSha: SHA_W_2,
+        mergeQueueEntry: undefined,
+      }),
+      reviews: [{ id: 2, state: 'APPROVED', commit_id: SHA_W_2, user: { login: REVIEW_BOT_LOGIN } }],
+    },
+  };
+  const baseMidRaceExec = mkLiveMockGh({
+    prFixtures: midRaceFixtures,
+    mergeCalls: midRaceMerges,
+    mqResponse: {
+      data: {
+        repository: {
+          mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
+          pullRequest: { mergeQueueEntry: null },
+          pullRequests: emptyOpenPrsConn([]),
+        },
+      },
+    },
+  });
+  const midRaceRes = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenGqlPr({ number: 2137, headRefName: 'agent/issue-2124', headRefOid: SHA_W_1, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' }),
+      mkOpenGqlPr({ number: 2138, headRefName: 'agent/issue-2125', headRefOid: SHA_W_2, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' }),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        const q = args.find((a) => String(a).startsWith('query=')) ?? '';
+        if (q.includes('pullRequests(states:OPEN')) midRaceOpenPrGqlCalls++;
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`) {
+        return JSON.stringify({ number: 2124, state: 'open' });
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2125`) {
+        return JSON.stringify({ number: 2125, state: 'open' });
+      }
+      return baseMidRaceExec(args);
+    },
+  });
+  assert.deepEqual(
+    midRaceRes.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2137, status: 'mq-busy-skipped' },
+      { number: 2138, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(midRaceMerges.length, 0);
+  assert.equal(midRaceOpenPrGqlCalls, 1, 'second worker candidate short-circuits once pre-enqueue check detects Dependabot');
+
+  // (g) Pre-enqueue live fetchPrMergeQueueState GraphQL failure fails closed as mq-busy-skipped with 0 merge calls
+  const preEnqErrMerges = [];
+  const basePreEnqErrExec = mkLiveMockGh({
+    prFixtures: { 2137: starvFixtures[2137] },
+    mergeCalls: preEnqErrMerges,
+    mqResponse: { data: { repository: { pullRequest: { mergeQueueEntry: null } } } },
+  });
+  const preEnqErrRes = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenGqlPr({ number: 2137, headRefName: 'agent/issue-2124', headRefOid: SHA_W_1, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' }),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: (args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        const q = args.find((a) => String(a).startsWith('query=')) ?? '';
+        if (q.includes('pullRequests(states:OPEN')) throw new Error('HTTP 502 Bad Gateway');
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`) {
+        return JSON.stringify({ number: 2124, state: 'open' });
+      }
+      return basePreEnqErrExec(args);
+    },
+  });
+  assert.equal(preEnqErrRes[0].status, 'mq-busy-skipped');
+  assert.equal(preEnqErrMerges.length, 0);
 
   // 3. Non-enqueuing Auto-Merge Gate (pr-review) recheck (e.g. after source=dequeued) releases opposite-class PRs:
   //    Dequeued unarmed Dependabot PR #2094 fails CodeQL on recheck -> runCheckAndMerge releases waiting worker #2137!

@@ -19,6 +19,7 @@ import {
   evaluateLivePrAutoMerge,
   extractWorkerIssueNumber,
   fetchEnforcedBranchChecks,
+  fetchPrMergeQueueState,
   isConflictingPr,
   isGraphqlDependabotPr,
   isUnknownMergeability,
@@ -473,9 +474,9 @@ export function enqueueMergeReadyPrs({
   let enqueuedWorkerCount = 0;
   let enqueuedAnyThisSweep = false;
   let dependabotEnqueued = false;
-  // Reuses the start-of-sweep open-PR / mergeQueue snapshot (updated locally as PRs disarm or enqueue) so
-  // multi-candidate sweeps and mergeable polls do not multiply open-PR GraphQL pagination. The residual
-  // mid-sweep race window is guarded fail-closed by verify-merge-group.mjs and recovered via oc-bridge dequeues.
+  // Reuses the start-of-sweep open-PR / mergeQueue snapshot during candidate evaluation and mergeable polling
+  // (avoiding candidate x polls x open-PR pagination multiplication), then performs a live fetchPrMergeQueueState
+  // re-read immediately before each execGh(mergeArgs) so mid-sweep Dependabot/worker entries never mix batches.
   const buildPrefetchedBaseMq = (excludePrNumber = null, extraDisarmed = null) => {
     if (mergeQueueUnknown) {
       return {
@@ -547,6 +548,7 @@ export function enqueueMergeReadyPrs({
     p?.mergeQueueEntry != null ||
     (!disarmedNumbers.has(Number(p?.number)) && isSameRepoMainOpenPr(p) && p?.autoMergeRequest != null);
   const recomputeBaseMqFlags = () => {
+    if (!hasMergeQueue) return { depActive: false, anyActive: false };
     const depActive =
       mergeQueueUnknown ||
       mergeQueueHasDependabot === true ||
@@ -735,6 +737,71 @@ export function enqueueMergeReadyPrs({
             : 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
         });
         continue;
+      }
+      if (hasMergeQueue) {
+        let liveMqState;
+        try {
+          liveMqState = fetchPrMergeQueueState(repo, c.number, 'main', execGh, {
+            excludePrNumbers: disarmedNumbers,
+          });
+        } catch (err) {
+          const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 200);
+          process.stderr.write(
+            `restack-open-prs: pre-enqueue live mergeQueue lookup failed for PR #${c.number} (${msg}); deferring fail-closed\n`,
+          );
+          results.push({
+            number: c.number,
+            headRef: c.headRef,
+            headSha: c.headSha,
+            action: 'skip',
+            status: 'mq-busy-skipped',
+            reason: 'pre-enqueue live mergeQueue state unavailable (fail-closed); deferring PR',
+          });
+          continue;
+        }
+        if (liveMqState.mergeQueueEntry != null) {
+          enqueuedAnyThisSweep = true;
+          mergeQueueOccupied = true;
+          if (c.isDependabot) {
+            dependabotEnqueued = true;
+            hasDependabotInMq = true;
+          } else {
+            enqueuedWorkerCount += 1;
+          }
+          results.push({
+            number: c.number,
+            headRef: c.headRef,
+            headSha: c.headSha,
+            action: 'skip',
+            status: 'race-skipped',
+            reason: 'already queued in merge queue',
+          });
+          continue;
+        }
+        const liveBaseMq = liveMqState.baseMergeQueue;
+        const liveTruncated = !liveBaseMq || liveBaseMq.truncated;
+        const liveDepBlocking = Boolean(liveBaseMq?.hasDependabot || liveBaseMq?.hasArmedDependabot);
+        const liveAnyBlocking = Boolean(liveDepBlocking || liveBaseMq?.totalCount > 0 || liveBaseMq?.armedCount > 0);
+        if (liveTruncated || (c.isDependabot ? liveAnyBlocking : liveDepBlocking)) {
+          if (liveAnyBlocking) mergeQueueOccupied = true;
+          if (liveDepBlocking) {
+            mergeQueueOccupied = true;
+            hasDependabotInMq = true;
+          }
+          results.push({
+            number: c.number,
+            headRef: c.headRef,
+            headSha: c.headSha,
+            action: 'skip',
+            status: 'mq-busy-skipped',
+            reason: liveTruncated
+              ? 'pre-enqueue live mergeQueue state truncated (fail-closed); deferring PR'
+              : c.isDependabot
+                ? 'live merge queue or armed PR set became non-empty mid-sweep; deferring dependabot PR'
+                : 'live dependabot PR entered merge queue or armed mid-sweep; deferring non-dependabot PR',
+          });
+          continue;
+        }
       }
       execGh(mergeArgs);
       enqueuedAnyThisSweep = true;

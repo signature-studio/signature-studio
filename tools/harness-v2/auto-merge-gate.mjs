@@ -1241,19 +1241,19 @@ export function reconcileStaleArmedPrs({
     const headSha = String(p?.headSha ?? p?.headRefOid ?? '');
     const headRef = String(p?.headRef ?? p?.headRefName ?? '');
     if (!Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(headSha)) continue;
-    let prefetchedBaseMergeQueue;
-    if (typeof baseMergeQueueForPr === 'function') {
-      prefetchedBaseMergeQueue = baseMergeQueueForPr(num, disarmedNumbers);
-    } else if (rawMergeQueue !== undefined && Array.isArray(openPrs)) {
-      prefetchedBaseMergeQueue = summarizeBaseMergeQueue(rawMergeQueue, {
-        baseRef: 'main',
-        repo: String(repo),
-        openPrs,
-        openPrsTruncated: Boolean(openPrsTruncated),
-        excludePrNumbers: new Set([num, ...disarmedNumbers]),
-      });
-    }
     try {
+      let prefetchedBaseMergeQueue;
+      if (typeof baseMergeQueueForPr === 'function') {
+        prefetchedBaseMergeQueue = baseMergeQueueForPr(num, disarmedNumbers);
+      } else if (rawMergeQueue !== undefined && Array.isArray(openPrs)) {
+        prefetchedBaseMergeQueue = summarizeBaseMergeQueue(rawMergeQueue, {
+          baseRef: 'main',
+          repo: String(repo),
+          openPrs,
+          openPrsTruncated: Boolean(openPrsTruncated),
+          excludePrNumbers: new Set([num, ...disarmedNumbers]),
+        });
+      }
       const evalRes = evaluateLivePrAutoMerge({
         repo,
         prNum: num,
