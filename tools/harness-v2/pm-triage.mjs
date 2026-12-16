@@ -2436,14 +2436,21 @@ const PLUGIN_INTEGRATION_TAIL_RE =
   /(?:統合(?!後|時|済)|1\s*wasm|[:：]\s*(?:Plugin\s+database|Mixer\s+FX|Channel\s+Rack))[^\n]*$/i;
 const PLUGIN_DB_EXTERNAL_TAIL_RE = /を\s*Plugin\s+database\s*の外部[^\n]*$/i;
 const HOST_BOILERPLATE_PHRASE_RE = /\b(?:plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
-const EXTERNAL_LOADER_BRIDGE_SRC =
-  '(?:の\\s*(?:(?:共有コア(?:と|・)\\s*)?(?:VST[23]?|SSX)(?:\\s*(?:本体|ローダー|プラグイン))?|共有コア)\\s*を\\s*(?:wrp1(?:\\s*の\\s*(?:VST[23]?|ホスト)?\\s*境界)?\\s*(?:経由)?[でへ]\\s*)?|を\\s*wrp1(?:\\s*の\\s*(?:VST[23]?|ホスト)?\\s*境界)?\\s*(?:経由)?[でへ]\\s*)(?:読み込(?:み|む|め)|ロード(?:し|す|でき))(?!後|時|済)';
+// Matches Stage-1 external plugin loader clauses:
+// 1. "<Plugin> の [共有コアと] (VST[23]?|SSX|共有コア) を wrp1 [の ... 境界] で 読み込/ロード" (requires wrp1)
+// 2. "<Plugin> を wrp1 [の ... 境界] で 読み込/ロード" (requires wrp1)
+// 3. "<Plugin> の SSX [本体|ローダー|プラグイン] を 読み込/ロード" (Softube SSX loader, e.g. #2191)
+// Trailing `(?!後|時|済)` keeps post-load defect follow-ups ("読み込み後に crash") outside loader staging.
+const WRP1_BRIDGE_SRC = 'wrp1(?:\\s*の\\s*(?:VST[23]?|ホスト)?\\s*境界)?\\s*(?:経由)?[でへ]\\s*';
+const LOADER_VERB_SRC = '(?:読み込(?:み|む|め)|ロード(?:し|す|でき))(?!後|時|済)';
+const EXTERNAL_LOADER_BRIDGE_SRC = `(?:の\\s*(?:(?:共有コア(?:と|・)\\s*)?(?:VST[23]?|SSX)(?:\\s*(?:本体|ローダー|プラグイン))?|共有コア)\\s*を\\s*${WRP1_BRIDGE_SRC}|を\\s*${WRP1_BRIDGE_SRC}|の\\s*SSX(?:\\s*(?:本体|ローダー|プラグイン))?\\s*を\\s*)${LOADER_VERB_SRC}`;
 const PLUGIN_LOADER_TAIL_RE = new RegExp(`${EXTERNAL_LOADER_BRIDGE_SRC}[^\\n]*$`, 'i');
 const LOADER_BOILERPLATE_PHRASE_RE =
   /\b(?:wrp1|ssx|getpluginfactory|vstpluginmain|plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
 const NON_PLUGIN_LOADER_ENTITY_TOKENS = new Set([
   'wrp1', 'wrapper', 'fruity', 'host', 'runtime', 'loader', 'boundary', 'pe', 'ssx', 'core', 'guest',
 ]);
+const INFRA_SNAKE_SYMBOL_RE = /^(?:wrp\d*|ss)_[a-z0-9_]+$/;
 const SOURCE_FILE_ENTITY_RE = /\.(?:c|h|rs|ts|tsx|js|mjs|sh|tsv|json|md|yml|yaml|txt)$/i;
 const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
 
@@ -2452,9 +2459,7 @@ function isPathLikeSubjectToken(raw) {
   if (/\.(?:c|h|rs|ts|tsx|js|mjs|sh|tsv|json|jsonc|md|yml|yaml|txt|css|html|wasm|dll|exe|vst3?|ssx|fst|flp|zip)$/i.test(raw)) {
     return true;
   }
-  return /^(?:file|mixer|channel|piano|playlist|plugins|transport|ui|browser|resilience|audio|midi|engine|project|export|import)(?:\/[a-z0-9-]+){2,}$/.test(
-    raw,
-  );
+  return /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9.-]+)+$/.test(raw);
 }
 
 function tokenizeSubjectText(nfkc) {
@@ -2494,11 +2499,15 @@ function tokenizeSubjectText(nfkc) {
     if (verMatch && !SHARED_BRAND_PREFIX_TOKENS.has(lastPart)) {
       const between = nfkc.slice(end, next.index ?? end);
       const afterNext = nfkc.slice((next.index ?? 0) + next[0].length);
-      if (/^[ \t]+$/.test(between) && !VERSION_UNIT_AFTER_RE.test(afterNext)) {
-        const normVer = verMatch[2].replace(/(?:\.0)+$/, '');
-        if (/^\d+(?:\.\d+)*$/.test(normVer)) {
-          keptParts[keptParts.length - 1] = `${lastPart}:${normVer}`;
-          if (verMatch[1]) i++;
+      if (/^[ \t]+$/.test(between)) {
+        if (!VERSION_UNIT_AFTER_RE.test(afterNext)) {
+          const normVer = verMatch[2].replace(/(?:\.0)+$/, '');
+          if (/^\d+(?:\.\d+)*$/.test(normVer)) {
+            keptParts[keptParts.length - 1] = `${lastPart}:${normVer}`;
+            if (verMatch[1]) i++;
+          }
+        } else if (verMatch[1]) {
+          i++;
         }
       }
     }
@@ -2513,7 +2522,10 @@ function isValidExternalLoaderEntityPrefix(prefix) {
   const tokens = tokenizeSubjectText(trimmed);
   if (tokens.size === 0) return false;
   if ([...tokens].some((t) => t.includes('/'))) return false;
-  return ![...tokens].every((t) => NON_PLUGIN_LOADER_ENTITY_TOKENS.has(t.replace(/:\d+(?:\.\d+)*$/, '')));
+  return ![...tokens].every((t) => {
+    const stem = t.replace(/:\d+(?:\.\d+)*$/, '');
+    return NON_PLUGIN_LOADER_ENTITY_TOKENS.has(stem) || INFRA_SNAKE_SYMBOL_RE.test(stem);
+  });
 }
 
 function stripPluginHostBoilerplate(nfkc) {

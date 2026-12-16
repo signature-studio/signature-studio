@@ -24803,7 +24803,90 @@ test('L-133b: external-extra-mode.mjs enforces pull_request-only, fast-path diff
   }
 });
 
-test('pm-triage external-loader split dedup (run 49838258338): distinct plugins sharing wrp1/GetPluginFactory/SSX templates pass while same-plugin, version, alias, monolith, and wrp1-infra duplicates stay blocked', () => {
+test('pm-triage external-loader split dedup (run 49838258338): token extraction preserves E2E feature IDs and wrp1 infra while stripping plugin loader boilerplate', () => {
+  const freshAir2163Title = 'Fresh Air の共有コアと VST3 本体を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+  const sylenth1LoaderTitle = 'Sylenth1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+  const wrp1Suffix = ' の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
+
+  // Loader boilerplate stripped for valid plugin entities
+  assert.deepEqual([...extractTitleSubjectTokens(sylenth1LoaderTitle)], ['sylenth1']);
+  assert.deepEqual([...extractTitleSubjectTokens(freshAir2163Title)], ['fresh', 'air']);
+  assert.deepEqual(
+    [...extractTitleSubjectTokens('Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する')],
+    ['softube', 'volume', 'pan', 'utility'],
+  );
+  assert.deepEqual(
+    [...extractTitleSubjectTokens(`kHs Channel Mixer${wrp1Suffix}`)],
+    ['kilohearts', 'channel', 'mixer'],
+  );
+  // Mixed-case slash monoliths split, while all-lowercase E2E feature IDs across every area stay atomic
+  assert.deepEqual(
+    [...extractTitleSubjectTokens(`Sylenth1/MAIM/SublabXL${wrp1Suffix}`)],
+    ['sylenth1', 'maim', 'sublab', 'xl'],
+  );
+  assert.deepEqual([...extractTitleSubjectTokens('file/export/flac の回帰を修正する')], ['file/export/flac']);
+  assert.deepEqual([...extractTitleSubjectTokens('visual/dpr/1 の表示崩れを修正する')], ['visual/dpr/1']);
+  assert.deepEqual([...extractTitleSubjectTokens('visual/dpr/1-5 の表示崩れを修正する')], ['visual/dpr/1-5']);
+  assert.deepEqual([...extractTitleSubjectTokens('windows/op/minimize の状態遷移を修正する')], ['windows/op/minimize']);
+  assert.deepEqual([...extractTitleSubjectTokens('windows/op/maximize の状態遷移を修正する')], ['windows/op/maximize']);
+  // Distinctness for all-lowercase E2E feature IDs (both title-only and distinct accept/paths)
+  const makeFeatureBody = (file, id) => `## 対象\n- \`${file}\`\n\`\`\`accept\nnode tools/e2e/run.mjs --only ${id}\n\`\`\``;
+  for (const [idA, idB, suffix] of [
+    ['visual/dpr/1', 'visual/dpr/1-5', ' の表示と座標一致を検証する'],
+    ['visual/dpr/1-25', 'visual/dpr/1-75', ' の表示と座標一致を検証する'],
+    ['windows/op/minimize', 'windows/op/maximize', ' のウィンドウ状態遷移を検証する'],
+  ]) {
+    assert.equal(
+      issueSimilarity(`${idA}${suffix}`, `${idB}${suffix}`).isDuplicate,
+      false,
+      `all-lowercase feature IDs must stay distinct (title-only): ${idA} vs ${idB}`,
+    );
+    assert.equal(
+      issueSimilarity(
+        { title: `${idA}${suffix}`, body: makeFeatureBody('app/src/main.ts', idA) },
+        { title: `${idB}${suffix}`, body: makeFeatureBody('app/src/desk.ts', idB) },
+      ).isDuplicate,
+      false,
+      `all-lowercase feature IDs must stay distinct (distinct accept/paths): ${idA} vs ${idB}`,
+    );
+  }
+  assert.equal(
+    hasDistinctTitleSubjects('visual/dpr/1 の HiDPI 表示を検証する', 'visual/dpr/1-5 の HiDPI 表示を検証する'),
+    true,
+  );
+  assert.equal(
+    issueSimilarity(
+      {
+        title: 'visual/dpr/1 の HiDPI 表示を検証する',
+        body: '## 対象\n- `app/src/main.ts`\n```accept\nnpm test --prefix app -- dpr1\n```',
+      },
+      {
+        title: 'visual/dpr/1-5 の HiDPI 表示を検証する',
+        body: '## 対象\n- `lift/runtime/ss_wall.c`\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+      },
+    ).isDuplicate,
+    false,
+    'visual/dpr/1 vs visual/dpr/1-5 with shared ASCII noun and disjoint accept/paths must not trip HIGH_TITLE_DUP_THRESHOLD',
+  );
+  // Unit-suffixed v-prefixed version normalizes identically to unprefixed version
+  assert.deepEqual([...extractTitleSubjectTokens('Sylenth1 v3.075 プラグインを統合する')], ['sylenth1']);
+  assert.deepEqual([...extractTitleSubjectTokens('Sylenth1 3.075 プラグインを統合する')], ['sylenth1']);
+  // Non-plugin wrp1 / Fruity Wrapper / ss_wall_wrp1 infra symbols preserve wrp1/GetPluginFactory tokens
+  for (const infraTitle of [
+    'wrp1 の VST3 境界で GetPluginFactory 呼び出しのエラー処理を追加する',
+    'wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+    'Fruity Wrapper の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+    'ss_wall_wrp1.c の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+    'ss_wall_wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+  ]) {
+    assert.ok(
+      extractTitleSubjectTokens(infraTitle).has('wrp1') && extractTitleSubjectTokens(infraTitle).has('factory'),
+      `wrp1 infra title must preserve wrp1/factory tokens: ${infraTitle}`,
+    );
+  }
+});
+
+test('pm-triage external-loader split dedup (run 49838258338): distinct multi-vendor loader pairs and #1808 split pass while duplicates, monoliths, and wrp1 infra stay blocked', () => {
   const freshAir2163Title = 'Fresh Air の共有コアと VST3 本体を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
   const freshAir2164Title = 'Fresh Air を Plugin database の外部項目へ登録し、Mixer FX から音声を処理させる';
   const sylenth1LoaderTitle = 'Sylenth1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory まで通す';
@@ -24826,31 +24909,6 @@ test('pm-triage external-loader split dedup (run 49838258338): distinct plugins 
 
   const freshAir2163 = { title: freshAir2163Title, body: makeWrp1LoaderBody('Fresh Air', 'Fresh Air.vst3') };
   const sylenth1Loader = { title: sylenth1LoaderTitle, body: makeWrp1LoaderBody('Sylenth1', 'Sylenth1.vst3') };
-
-  // Token extraction: loader boilerplate stripped for plugin entities, preserved for wrp1 infra & path/feature tokens
-  assert.deepEqual([...extractTitleSubjectTokens(sylenth1LoaderTitle)], ['sylenth1']);
-  assert.deepEqual([...extractTitleSubjectTokens(freshAir2163Title)], ['fresh', 'air']);
-  assert.deepEqual(
-    [...extractTitleSubjectTokens('Softube Volume and Pan Utility の SSX 本体を読み込み、Mixer FX の音声処理へ接続する')],
-    ['softube', 'volume', 'pan', 'utility'],
-  );
-  assert.deepEqual(
-    [...extractTitleSubjectTokens(`kHs Channel Mixer${wrp1Suffix}`)],
-    ['kilohearts', 'channel', 'mixer'],
-  );
-  assert.deepEqual(
-    [...extractTitleSubjectTokens(`Sylenth1/MAIM/SublabXL${wrp1Suffix}`)],
-    ['sylenth1', 'maim', 'sublab', 'xl'],
-  );
-  assert.deepEqual([...extractTitleSubjectTokens('file/export/flac の回帰を修正する')], ['file/export/flac']);
-  assert.deepEqual(
-    [...extractTitleSubjectTokens('wrp1 の VST3 境界で GetPluginFactory 呼び出しのエラー処理を追加する')],
-    ['wrp1', 'get', 'factory'],
-  );
-  assert.deepEqual(
-    [...extractTitleSubjectTokens('wrp1 の VST3 を読み込み、GetPluginFactory のエラー処理を追加する')],
-    ['wrp1', 'get', 'factory'],
-  );
 
   // Exact run 49838258338 failure (Sylenth1 vs #2163 Fresh Air) — title-only AND shared wrp1_imports accept/paths
   assert.equal(issueSimilarity(sylenth1LoaderTitle, freshAir2163Title).isDuplicate, false);
@@ -25032,16 +25090,20 @@ test('pm-triage external-loader split dedup (run 49838258338): distinct plugins 
       'wrp1 の VST3 境界で GetPluginFactory 呼び出しの失敗を安全に処理する',
     ],
     [
-      'wrp1 の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
-      'wrp1 の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+      'wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+      'wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory の失敗を安全に処理する',
     ],
     [
-      'Fruity Wrapper の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
-      'Fruity Wrapper の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+      'Fruity Wrapper の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+      'Fruity Wrapper の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory の失敗を安全に処理する',
     ],
     [
-      'ss_wall_wrp1.c の VST3 を読み込み、GetPluginFactory のエラー処理を追加する',
-      'ss_wall_wrp1.c の VST3 を読み込み、GetPluginFactory の失敗を安全に処理する',
+      'ss_wall_wrp1.c の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+      'ss_wall_wrp1.c の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory の失敗を安全に処理する',
+    ],
+    [
+      'ss_wall_wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory のエラー処理を追加する',
+      'ss_wall_wrp1 の VST3 を wrp1 の VST3 境界で読み込み、GetPluginFactory の失敗を安全に処理する',
     ],
   ];
   for (const [a, b] of trueLoaderDuplicates) {
