@@ -1,9 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { Worker } from 'node:worker_threads';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { brotliDecompressSync } from 'node:zlib';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChunkCache, ChunkedSource } from '../../src/engine/chunked-source.ts';
 import {
@@ -18,7 +17,16 @@ import { ChunkStoreError, FetchChunkStore, sha256Hex } from '../../src/engine/ch
 import { HostFiles, HostFilesUnsupported, installHostFiles } from '../../src/engine/hostfiles.ts';
 import { mountLazyTree } from '../../src/engine/lazy-tree.ts';
 import { parseIndex, VfsIndexError, type VfsIndex } from '../../src/engine/vfs-index.ts';
-import { BASE_FT, MOUNT, generate, pattern, standardTree, writeTree, type GenEntry } from './helpers/lazy-tree-gen.ts';
+import {
+  BASE_FT,
+  MOUNT,
+  generate,
+  pattern,
+  standardTree,
+  writeTree,
+  type GenEntry,
+  type GenStream,
+} from './helpers/lazy-tree-gen.ts';
 import { SyncDirClient } from './helpers/sync-dir-client.ts';
 
 // The expected bytes are the original files of the generator (pattern(n, seed)), not anything the code under test produced.
@@ -419,133 +427,53 @@ describe('HostFiles: lazy streams are persistent host files read with pread', ()
   });
 });
 
-// opt1's generator (tools/vfs-build.py V0.1, the format of section 19): its small test tree, and a sample of the real install tree. Skipped when the files are not on this machine.
-const OPT1 = join(homedir(), 'work', 'opt1-wine', 'vfs-out');
-function fileBytes(p: string): Buffer {
-  return readFileSync(p);
-}
-function listFiles(root: string, rel = ''): string[] {
-  const out: string[] = [];
-  for (const d of readdirSync(join(root, rel), { withFileTypes: true })) {
-    const r = rel ? `${rel}/${d.name}` : d.name;
-    if (d.isDirectory()) out.push(...listFiles(root, r));
-    else out.push(r);
-  }
-  return out;
-}
+// A tree generated here, with the cases of a real install tree that the tests above do not have: a 6 MiB file in 4 MiB chunks (a read crosses the chunk boundary),
+// Japanese and accented names, a zero-byte file and an empty folder. Every file reads back byte for byte.
+describe('a generated tree: 6 MiB in two chunks, Japanese and accented names, a zero-byte file', () => {
+  const WAV = 6 * 1024 * 1024;
+  const entries: GenEntry[] = [
+    { kind: 'dir', path: 'Data', dsec: 5, attrs: 0 },
+    { kind: 'dir', path: 'Data/Empty folder', dsec: 6, attrs: 0 },
+    { kind: 'dir', path: 'Data/Samples', dsec: 7, attrs: 0 },
+    { kind: 'file', path: 'Data/Samples/Noël.wav', data: pattern(1000, 7), dsec: 100, attrs: 0x20, stream: 0 },
+    { kind: 'file', path: 'Data/Samples/zero.bin', data: new Uint8Array(0), dsec: 101, attrs: 0x20, stream: 0 },
+    { kind: 'file', path: 'Data/Samples/日本語.wav', data: pattern(WAV, 8), dsec: -50, attrs: 0x21, stream: 1 },
+  ];
+  const streams: GenStream[] = [
+    { name: 'small-bin', coding: 0, chunkSize: 1024 },
+    { name: 'wav-pcm', coding: 0, chunkSize: 4 * 1024 * 1024 },
+  ];
+  const g = generate(entries, streams);
+  const dir = mkdtempSync(join(tmpdir(), 'lazy-tree-gen-'));
+  writeTree(dir, g);
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const idx = parseIndex(g.index, { entries: true });
 
-describe.skipIf(!existsSync(`${OPT1}/testtree-out/index.bin`))(
-  "opt1's small test tree (vfs-make-testtree.py): every file reads back byte for byte",
-  () => {
-    it('21 files, 21 directories, the mount, the 6 MiB wav across two 4 MiB chunks, Japanese and accented names, a zero-byte file', () => {
-      const out = `${OPT1}/testtree-out`,
-        src = `${OPT1}/testtree-src`;
-      const bytes = new Uint8Array(readFileSync(`${out}/index.bin`));
-      const idx = parseIndex(bytes, { entries: true });
-      expect(idx.mount).toBe(MOUNT);
-      expect(idx.nFiles).toBe(21);
-      expect(idx.nDirs).toBe(21);
-      expect(createHash('sha256').update(bytes).digest('hex').slice(0, 12)).toBe(
-        readdirSync(out)
-          .find((n) => /^index\..*\.br$/.test(n))
-          ?.split('.')[1],
-      );
-      expect(
-        Buffer.compare(
-          Buffer.from(
-            brotliDecompressSync(readFileSync(`${out}/${readdirSync(out).find((n) => /^index\..*\.br$/.test(n))}`)),
-          ),
-          Buffer.from(bytes),
-        ),
-      ).toBe(0);
-      const client = new SyncDirClient(out, idx.streams);
-      const cache = new ChunkCache(16 << 20);
-      const srcs = idx.streams.map((s, i) => new ChunkedSource(s, i, client, cache));
-      let compared = 0;
-      for (const e of idx.entries) {
-        if (e.kind !== 'file') continue;
-        const want = fileBytes(`${src}/${e.path}`);
-        expect(e.size, e.path).toBe(want.length);
-        const got = readAll(srcs[e.stream as number] as ChunkedSource, e.offset as number, e.size as number, 65536);
-        expect(Buffer.compare(Buffer.from(got), want), e.path).toBe(0);
-        compared++;
-      }
-      expect(compared).toBe(21);
-      const dirs = idx.entries.filter((e) => e.kind === 'dir').map((e) => e.path);
-      expect(dirs).toContain('Data/Empty folder');
-      expect(idx.entries.some((e) => e.path.includes('日本語'))).toBe(true);
-      expect(idx.entries.some((e) => e.path.includes('Noël'))).toBe(true);
-      const names = listFiles(src);
-      expect(names.length).toBe(21);
-    });
-  },
-);
+  it('the index: the mount, 3 directories, 3 files, the wav stream in two chunks', () => {
+    expect(idx.mount).toBe(MOUNT);
+    expect(idx.nDirs).toBe(3);
+    expect(idx.nFiles).toBe(3);
+    expect(idx.streams[1]?.chunks.length).toBe(2);
+    expect(idx.entries.filter((e) => e.kind === 'dir').map((e) => e.path)).toContain('Data/Empty folder');
+    expect(idx.entries.some((e) => e.path === 'Data/Samples/日本語.wav')).toBe(true);
+    expect(idx.entries.some((e) => e.path === 'Data/Samples/Noël.wav')).toBe(true);
+  });
 
-const REAL = `${OPT1}/run-a`;
-const ORIGINAL = join(
-  homedir(),
-  'work',
-  'opt1-wine',
-  'prefix',
-  'drive_c',
-  'Program Files',
-  'Image-Line',
-  'FL Studio 2026',
-);
-describe.skipIf(!existsSync(`${REAL}/index.bin`) || !existsSync(ORIGINAL))(
-  "opt1's index of the whole install tree (27,822 files): a sample of about 200 files, rebuilt from the chunks, is the original",
-  () => {
-    it('index.<sha12>.br decodes to index.bin; 27,822 files + 1,522 directories; 200 sampled files match the original bytes', () => {
-      const br = readdirSync(REAL).find((n) => /^index\.[0-9a-f]{12}\.br$/.test(n)) as string;
-      const bin = new Uint8Array(brotliDecompressSync(readFileSync(`${REAL}/${br}`)));
-      expect(Buffer.compare(Buffer.from(bin), readFileSync(`${REAL}/index.bin`))).toBe(0);
-      expect(createHash('sha256').update(bin).digest('hex').slice(0, 12)).toBe(br.split('.')[1]);
-      const idx = parseIndex(bin, { entries: true });
-      expect(idx.nFiles).toBe(27822);
-      expect(idx.nDirs).toBe(1522);
-      expect(idx.mount).toBe(MOUNT);
-      expect(idx.streams.length).toBeLessThanOrEqual(16);
-      const files = idx.entries.filter((e) => e.kind === 'file');
-      const sample = new Set<number>();
-      for (let k = 0; k < files.length; k += Math.floor(files.length / 181)) sample.add(k); // about 180 evenly spread
-      files
-        .map((f, i) => [f.size as number, i] as const)
-        .sort((a, b) => b[0] - a[0])
-        .slice(0, 20)
-        .forEach(([, i]) => sample.add(i)); // and the 20 largest
-      files.forEach((f, i) => {
-        if (f.size === 0 && sample.size < 215) sample.add(i);
-      });
-      const client = new SyncDirClient(REAL, idx.streams);
-      const cache = new ChunkCache(256 << 20);
-      const srcs = idx.streams.map((s, i) => new ChunkedSource(s, i, client, cache));
-      let compared = 0,
-        changed = 0,
-        missing = 0,
-        bytes = 0;
-      for (const i of sample) {
-        const e = files[i]!;
-        const p = `${ORIGINAL}/${e.path}`;
-        if (!existsSync(p)) {
-          missing++;
-          continue;
-        }
-        const want = readFileSync(p);
-        if (want.length !== e.size) {
-          changed++;
-          continue;
-        } // the prefix was used by Wine after the index was made
-        const got = readAll(srcs[e.stream as number] as ChunkedSource, e.offset as number, e.size as number, 1 << 20);
-        expect(Buffer.compare(Buffer.from(got), want), e.path).toBe(0);
-        compared++;
-        bytes += want.length;
-      }
-      // the evidence goes into the test output
-      console.log(
-        `lazy-tree real sample: ${sample.size} chosen, ${compared} compared byte for byte (${bytes} bytes), ${changed} with a different size now, ${missing} not at the original path; chunk fetches ${client.fetches}`,
-      );
-      expect(compared).toBeGreaterThanOrEqual(190);
-      expect(statSync(`${REAL}/vfs`).isDirectory()).toBe(true);
-    }, 300000);
-  },
-);
+  it('every file reads back byte for byte, in 70000-byte pieces that cross the chunk boundary', () => {
+    const client = new SyncDirClient(dir, idx.streams);
+    const cache = new ChunkCache(16 << 20);
+    const srcs = idx.streams.map((s, i) => new ChunkedSource(s, i, client, cache));
+    const want = expectedFiles(entries);
+    let compared = 0;
+    for (const e of idx.entries) {
+      if (e.kind !== 'file') continue;
+      const data = want.get(e.path)!;
+      expect(e.size, e.path).toBe(data.length);
+      const got = readAll(srcs[e.stream as number] as ChunkedSource, e.offset as number, e.size as number, 70000);
+      expect(Buffer.compare(Buffer.from(got), Buffer.from(data)), e.path).toBe(0);
+      compared++;
+    }
+    expect(compared).toBe(3);
+    expect(client.fetches).toBeGreaterThanOrEqual(3);
+  });
+});

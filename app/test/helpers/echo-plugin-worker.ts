@@ -1,8 +1,10 @@
 // A stand-in plugin thread for the protocol tests (no wasm): answers every PROCESS request with the input times 0.5 and leaves on QUIT. Runs as a node worker_threads Worker (node strips the types).
-import { workerData } from 'node:worker_threads';
+// It posts 'ready' to its parent once the request loop is about to start, so the parent does not count the thread's start-up as the first block.
+import { parentPort, workerData } from 'node:worker_threads';
 import { CMD, Slot, W, respond, waitRequest } from '../../src/plugins/protocol.ts';
 
 const slot = Slot.attach((workerData as { sab: SharedArrayBuffer }).sab);
+parentPort?.postMessage('ready');
 let last = 0;
 for (;;) {
   const seq = waitRequest(slot, last);
