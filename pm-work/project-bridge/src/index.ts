@@ -5206,7 +5206,7 @@ const isStaleFinishEvent = (
             comments.latestBridgeRunAt >= webhookCommentMs))));
 
 const DEPENDABOT_DEQUEUE_RELEASE_QUERY =
-  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } latestReviews(last: 20) { nodes { state author { __typename login } commit { oid } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }';
+  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid mergeable author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } latestReviews(last: 20) { nodes { state author { __typename login } commit { oid } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }';
 
 const MAX_DEQUEUE_RELEASE_SUBREQUESTS = 36;
 const DEQUEUE_RELEASE_KV_TTL_SECONDS = 60;
@@ -5241,6 +5241,7 @@ type DependabotDequeuePrNode = {
   baseRefName?: string | null;
   headRefName?: string | null;
   headRefOid?: string | null;
+  mergeable?: string | null;
   author?: { __typename?: string | null; login?: string | null } | null;
   headRepository?: { nameWithOwner?: string | null } | null;
   baseRepository?: { nameWithOwner?: string | null } | null;
@@ -5481,7 +5482,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
   const kvReserve = dedupeKey && env?.BRIDGE_STATE_KV ? 1 : 0;
   for (const cand of candidates) {
     if (budget.used + 3 + kvReserve > budgetLimit) break;
-    if (recentlyTriggered?.has(cand.prNumber)) continue;
+    if (recentlyTriggered?.has(cand.issueNumber)) continue;
     try {
       const restReviews = await fetchAllPullReviews(token, cand.prNumber, budget, stopForBudget);
       if (restReviews.truncated) continue;
@@ -5501,7 +5502,7 @@ const recheckDeferredAgentPrsAfterDependabotDequeue = async (
       budget.used++;
       const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${cand.prNumber} sha=${cand.lowerSha} -->`;
       await postComment(token, cand.issueNumber, marker, budget, retryVerifySinceMs);
-      recentlyTriggered?.add(cand.prNumber);
+      recentlyTriggered?.add(cand.issueNumber);
       triggered.push(cand.prNumber);
     } catch (err) {
       console.warn(
@@ -5679,6 +5680,7 @@ const recheckDeferredDependabotAfterWorkerDequeue = async (
     if (typeof pr.number !== "number" || !Number.isInteger(pr.number) || pr.number <= 0) continue;
     if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
     if (!isGraphqlDependabotPrNode(pr)) continue;
+    if (String(pr.mergeable ?? "").toUpperCase() === "CONFLICTING") continue;
     if (typeof pr.headRefOid !== "string" || !SHA40_RE.test(pr.headRefOid)) continue;
     candidates.push({
       prNumber: pr.number,

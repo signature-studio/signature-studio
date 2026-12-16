@@ -1085,13 +1085,27 @@ export function evaluateLivePrAutoMerge({
   const resolvedEnforced =
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, baseRef, { execGh });
 
+  const prLabels = new Set((pr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean));
+  const headRepo = String(pr.head?.repo?.full_name ?? '');
+  const baseRepo = String(pr.base?.repo?.full_name ?? '');
+  const prHeadRef = String(pr.head?.ref ?? '');
+  const prAuthor = String(pr.user?.login ?? '');
+  const isEarlySkipUnarmed =
+    pr.auto_merge == null &&
+    (pr.draft === true ||
+      !headRepo ||
+      headRepo !== baseRepo ||
+      prLabels.has(HOLD_MERGE_LABEL) ||
+      (!(prHeadRef.startsWith('agent/issue-') && prAuthor === WORKER_BOT_LOGIN) &&
+        !isDependabotPr(pr) &&
+        !prLabels.has(AUTO_MERGE_LABEL)));
   let mergeQueueLookupFailed = false;
   let baseMergeQueue;
   let armedPrs = [];
   let rawMergeQueue;
   let openPrs;
   let openPrsTruncated = false;
-  if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry == null) {
+  if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry == null && !isEarlySkipUnarmed) {
     let fetched = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -1811,7 +1825,7 @@ export function runCheckAndMerge({
     sleepFn(delayMs);
     polls++;
   }
-  if (usedCachedBaseMqOnFinal && result.mergeArgs) {
+  if (usedCachedBaseMqOnFinal && (result.mergeArgs || result.decision?.waitKind === 'mq-busy')) {
     result = evaluate({ repo, prNum, headSha, selfCheckName, execGh });
     polls++;
   }

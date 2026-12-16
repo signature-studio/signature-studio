@@ -74,6 +74,7 @@ const SHA_DEP_2 = '2'.repeat(40);
 const SHA_W_1 = '3'.repeat(40);
 const SHA_W_2 = '4'.repeat(40);
 const SHA_H_1 = '5'.repeat(40);
+const mkUniqueSha = (tagHex, n) => `${tagHex}${String(n).padStart(38, '0')}`;
 
 const ENFORCED_MQ = extractEnforcedBranchChecks([
   { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
@@ -132,6 +133,7 @@ function mkOpenGqlPr({
   mergeQueueEntry = null,
   autoMergeRequest = null,
   labels = undefined,
+  ...rest
 } = {}) {
   return {
     number,
@@ -145,6 +147,7 @@ function mkOpenGqlPr({
     mergeQueueEntry,
     autoMergeRequest,
     ...(labels !== undefined ? { labels } : {}),
+    ...rest,
   };
 }
 
@@ -486,6 +489,21 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional queued AND armed
   });
   assert.equal(depWaitCodeQl.action, 'wait');
   assert.equal(depWaitCodeQl.waitKind, 'checks');
+
+  const depWaitCodeQlInProgress = evaluateAutoMerge({
+    pr: depPr,
+    files: depFiles,
+    reviews: depReviews,
+    checkRuns: [
+      ...mkGreenCheckRuns({ pendingCodeQl: true }),
+      { id: 32, name: 'CodeQL', status: 'in_progress', conclusion: null },
+    ],
+    externalCheckRuns: mkDepExternalRuns(),
+    enforcedChecks: ENFORCED_MQ,
+    baseMergeQueue: mkBaseMq(),
+  });
+  assert.equal(depWaitCodeQlInProgress.action, 'wait');
+  assert.equal(depWaitCodeQlInProgress.waitKind, 'checks');
   assert.equal(depWaitCodeQl.settleable, false);
   assert.deepEqual(depWaitCodeQl.pending, ['CodeQL']);
   assert.equal(autoMergeExitCode(depWaitCodeQl), 0);
@@ -1884,7 +1902,7 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
   };
   for (let i = 0; i < 65; i++) {
     const n = 1001 + i;
-    const sha = String(i + 20).padStart(2, '0').repeat(20);
+    const sha = mkUniqueSha('aa', n);
     const baseNode = mkOpenGqlPr({
       number: n,
       headRefName: `agent/issue-${n}`,
@@ -2114,6 +2132,200 @@ test('auto-merge-gate: releaseDeferredPrsAfterDisarm avoids low-PR starvation, a
     2,
     'fast-settle loop must reuse cached baseMergeQueue across settle polls and only re-read once before final merge',
   );
+
+  // (d2) Unstubbed runCheckAndMerge (real default evaluateLivePrAutoMerge):
+  //      Poll 0 sees armed worker #2137 with mergeable=UNKNOWN while Dependabot #2094 is armed;
+  //      by poll 1 #2137 is MERGEABLE and #2094 has cleared -> cached poll 1 returns mq-busy,
+  //      so runCheckAndMerge MUST perform a live re-read BEFORE shouldDisarmArmedPr -> 0 disarms, #2137 enqueues cleanly!
+  const branchRulesJson = JSON.stringify([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    { type: 'merge_queue', parameters: { merge_method: 'MERGE' } },
+    {
+      type: 'required_status_checks',
+      parameters: {
+        required_status_checks: [{ context: 'Merge Gate (app-ci)' }, { context: 'Merge Gate (engine-build)' }],
+      },
+    },
+  ]);
+  const liveSettleClearState = { depArmed: true, prFetches: 0, openPrGqlCalls: 0 };
+  const liveSettleClearDisarms = [];
+  const liveSettleClearMerges = [];
+  const liveSettleClearFixtures = {
+    2137: {
+      ...starvFixtures[2137],
+      pr: mkRestPr({
+        number: 2137,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2124',
+        headSha: SHA_W_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeable: true,
+        mergeable_state: 'clean',
+        mergeQueueEntry: undefined,
+      }),
+    },
+  };
+  const baseLiveSettleClearExec = mkLiveMockGh({
+    prFixtures: liveSettleClearFixtures,
+    disarmCalls: liveSettleClearDisarms,
+    mergeCalls: liveSettleClearMerges,
+    mqResponse: () => ({
+      data: {
+        repository: {
+          mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+          pullRequest: { mergeQueueEntry: null },
+          pullRequests: emptyOpenPrsConn(
+            liveSettleClearState.depArmed
+              ? [
+                  mkOpenGqlPr({
+                    number: 2094,
+                    headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                    headRefOid: SHA_DEP_1,
+                    author: { __typename: 'Bot', login: 'dependabot' },
+                    autoMergeRequest: { enabledAt: '2026-12-16T03:00:00Z' },
+                  }),
+                ]
+              : [],
+          ),
+        },
+      },
+    }),
+  });
+  const liveSettleClearRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2137,
+    headSha: SHA_W_1,
+    sleepFn: () => {},
+    pollDelaysMs: [10],
+    execGh: (args) => {
+      if (args[0] === 'api' && String(args[args.length - 1]).includes('/rules/branches/')) {
+        return branchRulesJson;
+      }
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        const q = args.find((a) => String(a).startsWith('query=')) ?? '';
+        if (q.includes('pullRequests(states:OPEN')) liveSettleClearState.openPrGqlCalls++;
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/pulls/2137`) {
+        liveSettleClearState.prFetches++;
+        if (liveSettleClearState.prFetches === 1) {
+          return JSON.stringify(
+            mkRestPr({
+              number: 2137,
+              login: WORKER_BOT_LOGIN,
+              headRef: 'agent/issue-2124',
+              headSha: SHA_W_1,
+              auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+              mergeable: null,
+              mergeable_state: 'unknown',
+              mergeQueueEntry: undefined,
+            }),
+          );
+        }
+        liveSettleClearState.depArmed = false;
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`) {
+        return JSON.stringify({ number: 2124, state: 'open' });
+      }
+      return baseLiveSettleClearExec(args);
+    },
+  });
+  assert.equal(liveSettleClearRes.decision.action, 'merge-now');
+  assert.equal(liveSettleClearDisarms.length, 0, 'cached poll-0 busy snapshot MUST NOT disarm #2137 once cleared by poll 1');
+  assert.equal(liveSettleClearState.openPrGqlCalls, 2, 'poll 0 initial read + live re-read after cached mq-busy');
+  assert.equal(liveSettleClearMerges.length, 1);
+
+  // (d3) Unstubbed runCheckAndMerge: poll-0 busy armed Dependabot #2094 (failed CodeQL) stays armed on poll 1 ->
+  //      live re-read on cached mq-busy populates armedPrs -> reconcileStaleArmedPrs disarms #2094 (NOT #2137!) and #2137 enqueues!
+  const liveSettleRecState = { depArmed: true, prFetches: 0 };
+  const liveSettleRecDisarms = [];
+  const liveSettleRecMerges = [];
+  const liveSettleRecFixtures = {
+    2094: {
+      pr: mkRestPr({
+        number: 2094,
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      files: [{ filename: 'app/package.json' }],
+      reviews: [{ id: 1, state: 'APPROVED', commit_id: SHA_DEP_1, user: { login: REVIEW_BOT_LOGIN } }],
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+      externalRunId: 9095,
+    },
+    2137: liveSettleClearFixtures[2137],
+  };
+  const baseLiveSettleRecExec = mkLiveMockGh({
+    prFixtures: liveSettleRecFixtures,
+    disarmCalls: liveSettleRecDisarms,
+    mergeCalls: liveSettleRecMerges,
+    mqResponse: () => ({
+      data: {
+        repository: {
+          mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+          pullRequest: { mergeQueueEntry: null },
+          pullRequests: emptyOpenPrsConn(
+            liveSettleRecState.depArmed
+              ? [
+                  mkOpenGqlPr({
+                    number: 2094,
+                    headRefName: 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
+                    headRefOid: SHA_DEP_1,
+                    author: { __typename: 'Bot', login: 'dependabot' },
+                    autoMergeRequest: { enabledAt: '2026-12-16T03:00:00Z' },
+                  }),
+                ]
+              : [],
+          ),
+        },
+      },
+    }),
+  });
+  const liveSettleRecRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2137,
+    headSha: SHA_W_1,
+    sleepFn: () => {},
+    pollDelaysMs: [10],
+    execGh: (args) => {
+      if (args[0] === 'api' && String(args[args.length - 1]).includes('/rules/branches/')) {
+        return branchRulesJson;
+      }
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto') && args[2] === '2094') {
+        liveSettleRecState.depArmed = false;
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/pulls/2137`) {
+        liveSettleRecState.prFetches++;
+        if (liveSettleRecState.prFetches === 1) {
+          return JSON.stringify(
+            mkRestPr({
+              number: 2137,
+              login: WORKER_BOT_LOGIN,
+              headRef: 'agent/issue-2124',
+              headSha: SHA_W_1,
+              auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+              mergeable: null,
+              mergeable_state: 'unknown',
+              mergeQueueEntry: undefined,
+            }),
+          );
+        }
+      }
+      if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2124`) {
+        return JSON.stringify({ number: 2124, state: 'open' });
+      }
+      return baseLiveSettleRecExec(args);
+    },
+  });
+  assert.equal(liveSettleRecRes.decision.action, 'merge-now');
+  assert.deepEqual(
+    liveSettleRecDisarms,
+    [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']],
+    'live re-read on cached mq-busy must populate armedPrs so reconcile disarms stale #2094 instead of disarming #2137',
+  );
+  assert.equal(liveSettleRecMerges.length, 1);
 
   // (e) enqueueMergeReadyPrs passes prefetched snapshot to reconcileStaleArmedPrs and evaluateLivePrAutoMerge -> 0 open-PR GraphQL pagination!
   let sweepOpenPrGqlCalls = 0;
@@ -3075,7 +3287,7 @@ test(
       return mkOpenGqlPr({
         number: n,
         headRefName: `agent/issue-${n}`,
-        headRefOid: `${String(i + 10).padStart(2, '0')}`.repeat(20),
+        headRefOid: mkUniqueSha('bb', n),
         mergeQueueEntry: null,
         autoMergeRequest: null,
       });
@@ -3334,7 +3546,7 @@ test(
   const manyArmed = [];
   for (let i = 0; i < 12; i++) {
     const num = 3000 + i;
-    const sha = String(i + 1).padStart(2, '0').repeat(20);
+    const sha = mkUniqueSha('cc', num);
     manyArmed.push({ number: num, headRef: `agent/issue-${num}`, headSha: sha, isDependabot: false });
     prioFixtures[num] = {
       pr: mkRestPr({ number: num, login: WORKER_BOT_LOGIN, headRef: `agent/issue-${num}`, headSha: sha, auto_merge: { enabled_by: {} }, mergeQueueEntry: undefined }),
@@ -3797,6 +4009,114 @@ test(
       kv: wDeqKv,
     });
     assert.deepEqual(w2Res.json.results[0].actions[0].releasedDependabot, [2094]);
+
+    // Conflicting top-ranked Dependabot PR #2094 MUST be skipped (slot NOT wasted!) so next clean Dependabot PR #2095 IS released!
+    const conflictDepCalls = [];
+    const baseConflictDepFetch = mkWorkerDeqFetch(conflictDepCalls, {
+      extraOpenPrs: [
+        mkOpenGqlPr({
+          number: 2095,
+          headRefName: 'dependabot/npm_and_yarn/app/pkg-2095',
+          headRefOid: SHA_DEP_2,
+          mergeable: 'MERGEABLE',
+          author: { __typename: 'Bot', login: 'dependabot' },
+          autoMergeRequest: null,
+          latestReviews: {
+            nodes: [
+              {
+                state: 'APPROVED',
+                author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                commit: { oid: SHA_DEP_2 },
+              },
+            ],
+          },
+          commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+        }),
+      ],
+    });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (u.endsWith('/graphql') && String(body?.query ?? '').includes('mergeQueue(branch: "main")')) {
+        return Response.json({
+          data: {
+            repository: {
+              mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+              pullRequests: emptyOpenPrsConn([
+                mkOpenGqlPr({
+                  number: 2094,
+                  headRefName: depBranch,
+                  headRefOid: SHA_DEP_1,
+                  mergeable: 'CONFLICTING',
+                  author: { __typename: 'Bot', login: 'dependabot' },
+                  autoMergeRequest: null,
+                  latestReviews: {
+                    nodes: [
+                      {
+                        state: 'APPROVED',
+                        author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                        commit: { oid: SHA_DEP_1 },
+                      },
+                    ],
+                  },
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+                }),
+                mkOpenGqlPr({
+                  number: 2095,
+                  headRefName: 'dependabot/npm_and_yarn/app/pkg-2095',
+                  headRefOid: SHA_DEP_2,
+                  mergeable: 'MERGEABLE',
+                  author: { __typename: 'Bot', login: 'dependabot' },
+                  autoMergeRequest: null,
+                  latestReviews: {
+                    nodes: [
+                      {
+                        state: 'APPROVED',
+                        author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                        commit: { oid: SHA_DEP_2 },
+                      },
+                    ],
+                  },
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+                }),
+              ]),
+            },
+          },
+        });
+      }
+      if (u.includes('/pulls/2095/files')) {
+        return Response.json([{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }]);
+      }
+      if (u.includes('/pulls/2095/reviews')) {
+        return Response.json([
+          { user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, state: 'APPROVED', commit_id: SHA_DEP_2, submitted_at: '2026-12-16T03:00:00Z' },
+        ]);
+      }
+      if (u.includes(`/commits/${SHA_DEP_2}/check-runs`)) {
+        return Response.json({
+          check_runs: [
+            { id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'neutral', app: { slug: 'github-advanced-security' } },
+          ],
+        });
+      }
+      if (u.endsWith('/issues/2095/comments') && init?.method === 'POST') {
+        conflictDepCalls.push({ url: u, method: 'POST', body });
+        return Response.json({ id: 9095 });
+      }
+      return baseConflictDepFetch(url, init);
+    };
+    const conflictDepRes = await sendBridgeWebhook('pull_request', workerDeqPayload);
+    assert.deepEqual(conflictDepRes.json.results[0].actions[0].releasedDependabot, [2095]);
+    assert.equal(
+      conflictDepCalls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/2094/comments')),
+      false,
+      'CONFLICTING Dependabot PR #2094 must not consume the release slot',
+    );
+    assert.equal(
+      conflictDepCalls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/2095/comments'))?.body?.body,
+      `<!-- project-bridge:dependabot:recheck ${SHA_DEP_2} -->`,
+    );
   } finally {
     globalThis.fetch = origFetchWorkerDeq;
   }

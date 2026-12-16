@@ -473,6 +473,9 @@ export function enqueueMergeReadyPrs({
   let enqueuedWorkerCount = 0;
   let enqueuedAnyThisSweep = false;
   let dependabotEnqueued = false;
+  // Reuses the start-of-sweep open-PR / mergeQueue snapshot (updated locally as PRs disarm or enqueue) so
+  // multi-candidate sweeps and mergeable polls do not multiply open-PR GraphQL pagination. The residual
+  // mid-sweep race window is guarded fail-closed by verify-merge-group.mjs and recovered via oc-bridge dequeues.
   const buildPrefetchedBaseMq = (excludePrNumber = null, extraDisarmed = null) => {
     if (mergeQueueUnknown) {
       return {
