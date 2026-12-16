@@ -8521,7 +8521,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       );
     }
 
-    // 8. H-12a (strict L-115 / L-130): steady-state handleScheduled() surfaces expired Ready runs in expiredReadyRuns as observation-only without timer-driven re-dispatch, leaving live (<=180m) In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
+    // 8. H-12a (strict L-115 / L-130 Layer 4d boundary): steady-state handleScheduled() surfaces 130m<age<=180m expired Ready runs (#2301 at 135m) and Backlog-stale runs (#2308) in sweep.expiredReadyRuns as observation-only without timer-driven re-dispatch (only >180m 0-PR unstarted Ready tasks are eligible for L-130 Layer 4d recovery), leaving live (<=180m) In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
     {
       const nowMs = Date.parse('2026-12-14T12:00:00Z');
       const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
@@ -10997,11 +10997,11 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
         },
       });
       const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, { maxRecoveries: 5 });
-      assert.deepEqual(res.recovered, [4101, 2173, 4104, 4103, 4102], 'blocking #4101 first, then oldest stale #2173/#4104/#4103/#4102; #4105 capped by maxRecoveries=5');
+      assert.deepEqual(res.recovered, [4104, 4101, 2173, 4103, 4102], 'In progress #4104 recovers strictly before Ready pass (blocking #4101, then oldest stale #2173/#4103/#4102); #4105 capped by maxRecoveries=5');
       assert.deepEqual(res.actions, [
+        { issue: 4104, status: 'Ready', reason: 'dead-worker-no-pr' },
         { issue: 4101, status: 'Ready', reason: 'dead-worker-expired-ready' },
         { issue: 2173, status: 'Ready', reason: 'dead-worker-expired-ready' },
-        { issue: 4104, status: 'Ready', reason: 'dead-worker-no-pr' },
         { issue: 4103, status: 'Ready', reason: 'dead-worker-expired-ready' },
         { issue: 4102, status: 'Ready', reason: 'dead-worker-expired-ready' },
       ]);
@@ -11207,6 +11207,72 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
       assert.deepEqual(tick2.deadWorkerRecovery.recovered, []);
       assert.equal(calls.some((c) => c.url.includes('/comments')), false, 'next tick must post 0 comments');
       assert.equal(calls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')), false);
+    }
+
+    // 6. Separate In progress pass strictly precedes Ready pass: a large backlog of older Ready issues consumes 0 batch subrequests when In progress hits maxRecoveries=1
+    {
+      const olderReadyBacklog = Array.from({ length: 20 }, (_, idx) =>
+        mkNode({
+          number: 4600 + idx,
+          status: 'Ready',
+          updatedAt: minsAgo(600 + idx),
+          blocking: [{ state: 'OPEN' }],
+          comments: [botCmt(minsAgo(600 + idx), B_BOT, BC.runMarker)],
+        }),
+      );
+      const newerInProgress = mkNode({
+        number: 4699,
+        status: 'In progress',
+        updatedAt: minsAgo(200),
+        comments: [botCmt(minsAgo(200), W_BOT, `${BC.startedMarker} stale`)],
+      });
+      const all = [...olderReadyBacklog, newerInProgress];
+      const byId = new Map(all.map((n) => [n.id, n]));
+      const batchedIds = [];
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('nodes(ids: $ids)')) {
+            batchedIds.push([...v.ids]);
+            return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        maxRecoveries: 1,
+        prefetchedIssues: { nodes: lean(all), truncated: false },
+        prefetchedPrs: { nodes: [], truncated: false },
+      });
+      assert.deepEqual(res.recovered, [4699], 'In progress #4699 must recover ahead of 20 older blocking Ready tasks');
+      assert.deepEqual(batchedIds, [['I_4699']], 'Ready pass must make 0 batch GraphQL fetches once In progress exhausts maxRecoveries');
+    }
+
+    // 7. Anti-duplicate-execution handoff proof (agent-v2-<N> concurrency + select-targets.mjs isTriggerSuperseded / openAgentPrs):
+    // even if a >180m Ready trigger C1 was queued rather than dropped, posting dead-worker-recovery C2 never executes two workers
+    {
+      const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+      const workerUser = { type: 'Bot', login: BC.workerBotLogin };
+      const openTask = { state: 'open', type: { name: 'Task' }, user: workerUser, labels: [] };
+      const c1Run = { id: 100, user: bridgeUser, body: BC.runMarker };
+      const c1Retry = { id: 100, user: bridgeUser, body: BC.retryMarker };
+      const c2Recovery = { id: 200, user: bridgeUser, body: BC.deadWorkerRecoveryMarker };
+      const c3Started = { id: 201, user: workerUser, body: `${BC.startedMarker} started` };
+
+      assert.deepEqual(parseTriggerComment(c2Recovery), { ok: true, sendback: false });
+      // Case A: queued non-sendback C1 (run) wakes up after C2 (dead-worker-recovery) -> C1 is superseded and exits claimed=[]
+      assert.equal(isTriggerSuperseded([c1Run, c2Recovery], 100, { sendback: false }), true);
+      assert.match(reason(openTask, { openBlockers: 0, subIssues: 0, superseded: true, sendback: false }), /置き換え/);
+      // Case B: C2 itself is NOT superseded when C1 never started -> C2 runs once
+      assert.equal(isTriggerSuperseded([c1Run, c2Recovery], 200, { sendback: false }), false);
+      assert.equal(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 0, superseded: false, sendback: false }), '');
+      // Case C: queued sendback C1 (run:retry) runs first in FIFO agent-v2-<N> concurrency and posts status:in-progress (id=201 > 200) -> C2 is superseded
+      assert.equal(isTriggerSuperseded([c1Retry, c2Recovery, c3Started], 200, { sendback: false }), true);
+      // Case D: C1 opened a PR before C2 runs -> non-sendback C2 is rejected by openAgentPrs > 0
+      assert.match(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 1, superseded: false, sendback: false }), /agent PR/);
     }
   } finally {
     globalThis.fetch = origFetch;
