@@ -3062,7 +3062,8 @@ void ss_imp_MonitorFromWindow(void)
         return;
     }
     if (tab[i].parent >= 0) client_origin(tab[i].parent, &ox, &oy);
-    if (tab[i].iconic) {
+    /* a minimized top-level window has moved to (-32000, -32000), so its restored rectangle is measured; a minimized child keeps the rectangle it has (ss_imp_ShowWindow), the one GetWindowRect reports */
+    if (tab[i].iconic && tab[i].parent < 0) {
         l = ox + tab[i].rest_x;
         t = oy + tab[i].rest_y;
         r = l + tab[i].rest_cx;
@@ -4647,20 +4648,29 @@ static void input_window_hidden(const char *api, int64_t i);
  * "The maximized width and the maximized height of the window. For top-level windows, this value is based on the width of the primary monitor", ptMaxPosition "the position of the left side ... and the top of the maximized window.
  * For top-level windows, this value is based on the position of the primary monitor", ptMinTrackSize "can be obtained programmatically from the system metrics SM_CXMINTRACK and SM_CYMINTRACK", ptMaxTrackSize "based on the size of
  * the virtual screen and can be obtained programmatically from the system metrics SM_CXMAXTRACK and SM_CYMAXTRACK". The windows of this model have no non-client area (nc_zero), so the maximized window is the work area of
- * the primary monitor (SPI_GETWORKAREA = rcWork = the monitor: ss_monitor.h) at its origin, the maximum tracking size is the virtual screen (SM_CXVIRTUALSCREEN x SM_CYVIRTUALSCREEN: no frame is added), the minimum tracking size is 0 x 0
+ * the primary monitor (SPI_GETWORKAREA = rcWork = the monitor: ss_monitor.h) at its origin; a child window (an FL form under a parent window, e.g. the Piano roll under TWPControl) is maximized to the desk instead, the client area of its top-level window (TFruityLoopsMainForm; features/windows.tsv windows/op/maximize; Learn MINMAXINFO: the position of a child is relative to its parent), the maximum tracking size is the virtual screen (SM_CXVIRTUALSCREEN x SM_CYVIRTUALSCREEN: no frame is added), the minimum tracking size is 0 x 0
  * (no border: Wine 10.0 get_min_max_info uses 2 * the frame = 0 for a window without WS_DLGFRAME / WS_BORDER; UNOFFICIAL; the model has no border), ptReserved is the window origin (Wine 10.0; the page: "Reserved"; UNOFFICIAL).
  * The return value of the window procedure is not used (Windows ignores it). out[0..1] = ptMaxSize, [2..3] = ptMaxPosition, [4..5] = ptMinTrackSize, [6..7] = ptMaxTrackSize as the window procedure left them. S-getminmaxinfo. */
 static void get_min_max_info(const char *api, int64_t i, int32_t out[8])
 {
     uint64_t sp = R[4], mm = (sp - 64u) & ~UINT64_C(15), b_lo = 0, b_hi = 0;
     uint32_t k;
+    int child = tab[i].parent >= 0;
+    int64_t root = i;
+    int32_t dx = 0, dy = 0, desk_x = 0, desk_y = 0;
 
+    /* a child window is maximized to the desk (the client area of its top-level window): the position is the desk's origin relative to the parent (Learn MINMAXINFO: the position of a child is relative to its parent) */
+    while (tab[root].parent >= 0) root = tab[root].parent;
+    if (child) {
+        client_origin(root, &desk_x, &desk_y);
+        client_origin(tab[i].parent, &dx, &dy);
+    }
     put_i32(mm, tab[i].px);
     put_i32(mm + 4, tab[i].py);
-    put_i32(mm + 8, SS_MONITOR_WORK_RIGHT - SS_MONITOR_WORK_LEFT);
-    put_i32(mm + 12, SS_MONITOR_WORK_BOTTOM - SS_MONITOR_WORK_TOP);
-    put_i32(mm + 16, SS_MONITOR_WORK_LEFT);
-    put_i32(mm + 20, SS_MONITOR_WORK_TOP);
+    put_i32(mm + 8, child ? tab[root].pcx : SS_MONITOR_WORK_RIGHT - SS_MONITOR_WORK_LEFT);
+    put_i32(mm + 12, child ? tab[root].pcy : SS_MONITOR_WORK_BOTTOM - SS_MONITOR_WORK_TOP);
+    put_i32(mm + 16, child ? desk_x - dx : SS_MONITOR_WORK_LEFT);
+    put_i32(mm + 20, child ? desk_y - dy : SS_MONITOR_WORK_TOP);
     put_i32(mm + 24, 0);
     put_i32(mm + 28, 0);
     put_i32(mm + 32, SS_GDC_HORZRES);
@@ -4706,19 +4716,21 @@ void ss_imp_ShowWindow(void)
      * window in its most recent size and position"; "SW_MINIMIZE: Minimizes the specified window"; Learn WM_SIZE "SIZE_MAXIMIZED 2 The window has been maximized", "SIZE_MINIMIZED 1", "SIZE_RESTORED 0"; "The DefWindowProc function sends the
      * WM_SIZE and WM_MOVE messages when it processes the WM_WINDOWPOSCHANGED message". The order (UNOFFICIAL, Wine 10.0 win32u/window.c show_window / window_min_maximize): the maximized rectangle is asked first (WM_GETMINMAXINFO),
      * then WM_SHOWWINDOW when the visibility changes (Learn), then the SetWindowPos of the new rectangle with SWP_FRAMECHANGED. The rectangle of a minimized window is the one it had (the model has no icon position: S-minimized-rect),
-     * and its WM_SIZE carries the client size it has. A restore of a window that was maximized when it was minimized gives the maximized rectangle back (Wine WIN_RESTORE_MAX; UNOFFICIAL). A child window keeps the flags only (no MDI). */
+     * and its WM_SIZE carries the client size it has. A restore of a window that was maximized when it was minimized gives the maximized rectangle back (Wine WIN_RESTORE_MAX; UNOFFICIAL). A child window (an FL form in the desk, e.g. the Piano roll under TWPControl) is maximized to the desk (get_min_max_info) and restored to its own rectangle; a child that is minimized keeps its rectangle and the flags only (no icon is modelled for it), and its restore gives back the maximized rectangle when it was maximized when it was minimized. */
     {
         int top = tab[i].parent < 0 && !tab[i].msgonly;
+        int mdi = tab[i].parent >= 0 && !tab[i].msgonly;
         int cur = was_iconic ? 1 : was_zoomed ? 2 : 0, want = -1, fin;
         int32_t rx = tab[i].px, ry = tab[i].py, rcx = tab[i].pcx, rcy = tab[i].pcy;
-        int change, do_rect = 0, restore_max = tab[i].restore_max;
+        int change, rect_ok, do_rect = 0, restore_max = tab[i].restore_max;
 
         if (cmd == SS_SW_SHOWMINIMIZED || cmd == SS_SW_MINIMIZE || cmd == SS_SW_SHOWMINNOACTIVE) want = 1;
         else if (cmd == SS_SW_SHOWMAXIMIZED) want = 2;
         else if (cmd == SS_SW_SHOWNORMAL || cmd == SS_SW_RESTORE || (top && cmd == SS_SW_SHOWNOACTIVATE)) want = 0;
         fin = want;
-        if (top && want == 0 && was_iconic && restore_max) fin = 2;
-        change = top && want >= 0 && (fin != cur || (fin == 2 && !was));
+        if ((top || mdi) && want == 0 && was_iconic && restore_max) fin = 2;
+        rect_ok = top || (mdi && fin != 1 && (fin == 2 || cur == 2));
+        change = rect_ok && want >= 0 && (fin != cur || (fin == 2 && !was));
         if (change) {
             if (fin == 2) {
                 int32_t mm[8];
@@ -4747,12 +4759,13 @@ void ss_imp_ShowWindow(void)
                 do_rect = 1;
                 tab[i].min_set = 1;
             }
-            restore_max = fin == 1 ? was_zoomed : 0;
         }
+        if (fin == 1 && cur != 1) restore_max = was_zoomed;
+        else if (change) restore_max = 0;
         if (fin >= 0) {
             tab[i].iconic = fin == 1;
             tab[i].zoomed = fin == 2;
-            if (change) tab[i].restore_max = restore_max;
+            tab[i].restore_max = restore_max;
         }
         if (was != now || change) {
             ss_win_table_begin();   /* Issue #1578: the flags of the change are written before WM_SHOWWINDOW */
