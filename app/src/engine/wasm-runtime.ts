@@ -4,10 +4,11 @@
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
+import { wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
-import { installXmod, type XmodLoader } from './xmod.ts';
+import { installXmod, type XmodLoader, type XmodModuleMessage } from './xmod.ts';
 
 export type WebView2OpKind = 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
 export interface WebView2EngineOp {
@@ -224,33 +225,6 @@ interface AudioGlobalScope {
   postMessage?: (msg: unknown) => void;
 }
 
-interface JspiWebAssembly {
-  Suspending?: new <T extends (...args: never[]) => Promise<unknown>>(fn: T) => T;
-  promising?: <T extends (...args: never[]) => unknown>(
-    fn: T,
-  ) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
-}
-
-function wrapSuspending<T extends (...args: never[]) => Promise<unknown>>(fn: T): T {
-  const jspi = WebAssembly as unknown as JspiWebAssembly;
-  return typeof jspi.Suspending === 'function' ? new jspi.Suspending(fn) : fn;
-}
-
-function wrapPromising<T extends (...args: never[]) => unknown>(
-  fn: T,
-): (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>> {
-  const jspi = WebAssembly as unknown as JspiWebAssembly;
-  if (typeof jspi.promising === 'function') return jspi.promising(fn);
-  return async (...args: Parameters<T>): Promise<Awaited<ReturnType<T>>> =>
-    await (fn(...args) as Promise<Awaited<ReturnType<T>>>);
-}
-
-/** True when this JS engine supports WebAssembly JSPI (Suspending + promising). */
-export function hasJspi(): boolean {
-  const jspi = WebAssembly as unknown as JspiWebAssembly;
-  return typeof jspi.Suspending === 'function' && typeof jspi.promising === 'function';
-}
-
 export class WasmRuntime {
   memory: WebAssembly.Memory | null = null;
   instance: WebAssembly.Instance | null = null;
@@ -320,6 +294,7 @@ export class WasmRuntime {
 
   constructor(opts: WasmRuntimeOptions) {
     this.opts = opts;
+    opts.xmod.onModuleCompiled = (lazyIdx, module) => this.shareXmodModule(lazyIdx, module);
     this.initialPages = opts.memoryOptions?.initial ?? DEFAULT_INITIAL_PAGES;
     this.maxPages = opts.memoryOptions?.maximum ?? DEFAULT_MAX_PAGES;
     this.sharedMemory = opts.memoryOptions?.shared ?? true;
@@ -647,11 +622,29 @@ export class WasmRuntime {
       type: 'module',
       name: `fl-pthread-${tid}`,
     });
-    w.onmessage = (ev: MessageEvent<{ t?: string; tid?: number; line?: string; message?: string }>) => {
+    w.onmessage = (
+      ev: MessageEvent<{
+        t?: string;
+        tid?: number;
+        line?: string;
+        message?: string;
+        lazyIdx?: number;
+        module?: unknown;
+      }>,
+    ) => {
       const m = ev.data;
       if (!m || typeof m !== 'object') return;
       if (m.t === 'wake') {
         this.opts.onOsWake?.();
+      } else if (m.t === 'xmod-module') {
+        // a module this worker compiled: the other workers take it from here (a module the pool already holds is not passed on again)
+        if (
+          typeof m.lazyIdx === 'number' &&
+          m.module instanceof WebAssembly.Module &&
+          this.opts.xmod.receiveCompiledModule(m.lazyIdx, m.module)
+        ) {
+          this.shareXmodModule(m.lazyIdx, m.module, w);
+        }
       } else if (m.t === 'stdout' && typeof m.line === 'string') {
         this.opts.stdout(m.line);
       } else if (m.t === 'stderr' && typeof m.line === 'string') {
@@ -689,6 +682,19 @@ export class WasmRuntime {
     };
     w.postMessage(initMsg);
     return 1;
+  }
+
+  /** Gives a compiled plugin module to every live OS worker except `from`, the worker it came from. A worker in guest code receives it when that code next waits for a plugin (ss_js_xmod_wait), so it need not compile the plugin itself. */
+  private shareXmodModule(lazyIdx: number, module: WebAssembly.Module, from?: Worker): void {
+    const msg: XmodModuleMessage = { t: 'xmod-module', lazyIdx, module };
+    for (const w of this.osWorkers.values()) {
+      if (w === from) continue;
+      try {
+        w.postMessage(msg);
+      } catch {
+        /* a worker that is ending does not take the message */
+      }
+    }
   }
 
   /** Drops the pool's reference to an OS worker that finished, failed, or was replaced, and terminates it (a worker that already closed itself ignores it). */

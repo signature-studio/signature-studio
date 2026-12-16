@@ -6,12 +6,13 @@
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
+import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { releaseThreadJoin } from './thread-done.ts';
-import { installXmod, XmodLoader, type XmodSyncDescriptor } from './xmod.ts';
+import { installXmod, XmodLoader, type XmodModuleMessage, type XmodSyncDescriptor } from './xmod.ts';
 
 interface PthreadWorkerScope {
-  onmessage: ((ev: MessageEvent<PthreadWorkerInit>) => void) | null;
+  onmessage: ((ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage>) => void) | null;
   postMessage(message: unknown): void;
   close(): void;
 }
@@ -87,12 +88,20 @@ function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
   };
 }
 
-self.onmessage = (ev: MessageEvent<PthreadWorkerInit>) => {
+let activeXmod: XmodLoader | null = null;
+
+self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage>) => {
+  const msg = ev.data;
+  // runPthread sets activeXmod before its first await, and the init message is always the first one this worker gets
+  if ('t' in msg) {
+    activeXmod?.receiveCompiledModule(msg.lazyIdx, msg.module);
+    return;
+  }
   // a failure before the guest runs is reported to the page as the guest's own errors are (runPthread's try), so the page is never left waiting for this thread
-  runPthread(ev.data).catch((err: unknown) => {
-    releaseThreadJoin(ev.data.memory, ev.data.doneFutexPtr);
-    self.postMessage({ t: 'error', tid: ev.data.tid, message: String((err as Error)?.stack ?? err) });
-    self.postMessage({ t: 'done', tid: ev.data.tid });
+  runPthread(msg).catch((err: unknown) => {
+    releaseThreadJoin(msg.memory, msg.doneFutexPtr);
+    self.postMessage({ t: 'error', tid: msg.tid, message: String((err as Error)?.stack ?? err) });
+    self.postMessage({ t: 'done', tid: msg.tid });
     self.close();
   });
 };
@@ -159,7 +168,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     () => (instance?.exports ?? null) as Record<string, unknown> | null,
     () => memory,
     xmodDesc.syncSab,
+    xmodDesc.compiledModules,
   );
+  xmodLoader.onModuleCompiled = (lazyIdx, module) => self.postMessage({ t: 'xmod-module', lazyIdx, module });
+  activeXmod = xmodLoader;
 
   const env: Record<string, unknown> = {
     memory,
@@ -178,7 +190,14 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       self.postMessage({ t: 'wake' });
     },
     ss_js_xmod_pending: (): number => xmodLoader.hasPendingSync(),
-    ss_js_xmod_wait: (): number => 0,
+    // called only while a plugin published by another worker is still on its way (ss_xmod_sync checks ss_js_xmod_pending first),
+    // so the guest suspends on a dispatch miss only; the event loop then delivers the module. Without JSPI the module is compiled here instead.
+    ss_js_xmod_wait: hasJspi()
+      ? wrapSuspending(async (): Promise<number> => {
+          await xmodLoader.waitForPendingModules();
+          return 0;
+        })
+      : (): number => 0,
     ss_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
     ss_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
 
@@ -715,12 +734,15 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     const initTls = ex.__wasm_init_tls as ((p: number) => void) | undefined;
     if (typeof initTls === 'function') initTls(tlsPtr >>> 0);
 
-    // Mirror all xmod plugin modules already loaded on Worker #1 before entering guest code.
+    // Mirror the xmod plugin modules loaded on Worker #1 before entering guest code. The startup snapshot carries the compiled ones;
+    // a plugin published after the snapshot arrives as a message, so the loop gets a turn first if one is still missing.
+    await xmodLoader.waitForPendingModules();
     xmodLoader.syncFromShared();
 
     const entry = ex.ss_os_thread_entry as ((idx: number) => void) | undefined;
     if (typeof entry !== 'function') throw new Error('pthread-worker: export ss_os_thread_entry is missing');
-    entry(tid >>> 0);
+    // promising: the guest may suspend in ss_js_xmod_wait, and the thread ends when its body returns
+    await wrapPromising(entry)(tid >>> 0);
   } catch (err: unknown) {
     flushStreams();
     self.postMessage({ t: 'error', tid, message: String((err as Error)?.stack ?? err) });

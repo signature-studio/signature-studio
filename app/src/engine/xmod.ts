@@ -3,15 +3,31 @@
 // and instantiates it with the current engine instance's C exports.
 import type { LazyFileMeta, LazyFileSource, LazyShared } from './lazy-file.ts';
 
-/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata and the shared state/byte block (no file data) */
+/** a plugin module compiled on some worker, keyed by its lazy file index */
+export interface CompiledXmodModule {
+  lazyIdx: number;
+  module: WebAssembly.Module;
+}
+
+/** the message that gives a compiled plugin module to another worker */
+export interface XmodModuleMessage {
+  t: 'xmod-module';
+  lazyIdx: number;
+  module: WebAssembly.Module;
+}
+
+/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata, the shared state/byte block (no file data), and the modules already compiled */
 export interface XmodSyncDescriptor {
   root: string;
   lazy: LazyFileMeta[];
   lazyShared: LazyShared | null;
   syncSab: SharedArrayBuffer;
+  compiledModules: CompiledXmodModule[];
 }
 
 const XMOD_SYNC_WORDS = 1024;
+/** how long a worker waits for a plugin module another worker is sending; after this it compiles the module itself */
+const XMOD_WAIT_MS = 500;
 
 export class XmodLoader {
   private dispatchTable: WebAssembly.Table | null = null;
@@ -22,7 +38,11 @@ export class XmodLoader {
   private readonly memory: () => WebAssembly.Memory | null;
   private readonly syncSab: SharedArrayBuffer;
   private readonly syncView: Int32Array;
+  private readonly compiled = new Map<number, WebAssembly.Module>();
+  private readonly arrivals: Array<() => void> = [];
   private localSynced = 0;
+  /** set by the owner to pass each module this loader compiles itself to the other workers */
+  onModuleCompiled: ((lazyIdx: number, module: WebAssembly.Module) => void) | null = null;
 
   constructor(
     root: string,
@@ -30,6 +50,7 @@ export class XmodLoader {
     engineExports: () => Record<string, unknown> | null,
     memory: () => WebAssembly.Memory | null,
     syncSab?: SharedArrayBuffer,
+    compiledModules: ReadonlyArray<CompiledXmodModule> = [],
   ) {
     this.root = root;
     this.lazy = lazy;
@@ -37,16 +58,60 @@ export class XmodLoader {
     this.memory = memory;
     this.syncSab = syncSab ?? new SharedArrayBuffer(XMOD_SYNC_WORDS * 4);
     this.syncView = new Int32Array(this.syncSab);
+    for (const { lazyIdx, module } of compiledModules) this.compiled.set(lazyIdx, module);
   }
 
-  /** Shared descriptor handed to dedicated OS Web Worker pthreads so they can mirror every loaded xmod. */
+  /** Shared descriptor handed to dedicated OS Web Worker pthreads so they can mirror every loaded xmod without compiling it again. */
   getSyncDescriptor(): XmodSyncDescriptor {
     return {
       root: this.root,
       lazy: this.lazy.map((f) => f.meta),
       lazyShared: this.lazy[0]?.shared ?? null,
       syncSab: this.syncSab,
+      compiledModules: [...this.compiled].map(([lazyIdx, module]) => ({ lazyIdx, module })),
     };
+  }
+
+  /** Takes a plugin module that another worker compiled. false when this loader already has it (so it is not passed on again). */
+  receiveCompiledModule(lazyIdx: number, module: WebAssembly.Module): boolean {
+    if (this.compiled.has(lazyIdx)) return false;
+    this.storeCompiled(lazyIdx, module);
+    return true;
+  }
+
+  private storeCompiled(lazyIdx: number, module: WebAssembly.Module): void {
+    this.compiled.set(lazyIdx, module);
+    // a waiter that is done removes itself, so the loop runs over a copy
+    for (const arrived of this.arrivals.slice()) arrived();
+  }
+
+  /** true while a plugin that another worker published is not compiled here yet */
+  private hasMissingModules(): boolean {
+    const count = Atomics.load(this.syncView, 0);
+    for (let i = this.localSynced; i < count; i++) {
+      const lazyIdx = Atomics.load(this.syncView, 1 + i);
+      if (lazyIdx >= 0 && lazyIdx < this.lazy.length && !this.compiled.has(lazyIdx)) return true;
+    }
+    return false;
+  }
+
+  /** Resolves once the plugins that other workers published are compiled here, or after timeoutMs: syncFromShared then compiles any module that did not arrive. */
+  waitForPendingModules(timeoutMs = XMOD_WAIT_MS): Promise<void> {
+    if (!this.hasMissingModules()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onArrival = (): void => {
+        if (!this.hasMissingModules()) finish();
+      };
+      const finish = (): void => {
+        clearTimeout(timer);
+        const at = this.arrivals.indexOf(onArrival);
+        if (at >= 0) this.arrivals.splice(at, 1);
+        resolve();
+      };
+      timer = setTimeout(finish, timeoutMs);
+      this.arrivals.push(onArrival);
+    });
   }
 
   private instantiateLazyIndex(lazyIdx: number): boolean {
@@ -66,9 +131,14 @@ export class XmodLoader {
     )
       throw new Error('xmod: the engine has no dispatch state');
 
-    const code = new Uint8Array(src.size);
-    if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
-    const mod = new WebAssembly.Module(code);
+    let mod = this.compiled.get(lazyIdx);
+    if (!mod) {
+      const code = new Uint8Array(src.size);
+      if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
+      mod = new WebAssembly.Module(code);
+      this.storeCompiled(lazyIdx, mod);
+      this.onModuleCompiled?.(lazyIdx, mod);
+    }
     const c: Record<string, unknown> = {};
     for (const i of WebAssembly.Module.imports(mod)) {
       if (i.module !== 'c')

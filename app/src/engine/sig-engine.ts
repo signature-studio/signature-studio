@@ -23,7 +23,8 @@ import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 import type { SavedRecords } from './regstore.ts';
-import { hasJspi, WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
+import { hasJspi } from './jspi.ts';
+import { WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
 /** decision 0234: TextDecoder and Blob refuse a view of a SharedArrayBuffer (Chrome 156, Firefox 158); a view of a shared memory is copied first (nothing happens for an ordinary memory) */

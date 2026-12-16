@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
 import type { SavedRecords } from '../../src/engine/regstore.ts';
 import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
-import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
+import { hasJspi } from '../../src/engine/jspi.ts';
+import { WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
 
 const savedOf = (b: Uint8Array): SavedRecords => ({ length: b.length, copyTo: (dst, at) => dst.set(b, at) });
@@ -138,7 +139,7 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
     exRef = res.instance.exports as Record<string, unknown>;
     return res;
   };
-  return { rt, out, err, logs, exits, fatals, idles, attachRefs };
+  return { rt, out, err, logs, exits, fatals, idles, attachRefs, xmod };
 }
 
 describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
@@ -344,6 +345,52 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       created[1].onmessage?.({ data: { t: 'done', tid: 2 } });
       expect(created[1].terminated).toBe(2);
       expect(rt.osThreadsAlive).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('hands a plugin module to every live OS pthread worker: one compiled on Worker #1 goes to all, one reported by a worker goes on to the others once (xmod-module)', async () => {
+    const created: FakeOsWorker[] = [];
+    class FakeOsWorker {
+      posted: unknown[] = [];
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string; error?: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(msg: unknown): void {
+        this.posted.push(msg);
+      }
+      terminate(): void {
+        /* nothing */
+      }
+    }
+    vi.stubGlobal('Worker', FakeOsWorker);
+    try {
+      const { rt, attachRefs, xmod } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      const spawn = (tid: number): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(tid, 0, 0, 0, 0);
+      spawn(1);
+      spawn(2);
+      spawn(3);
+      const relayed = (w: FakeOsWorker): unknown[] => w.posted.filter((m) => (m as { t?: string }).t === 'xmod-module');
+
+      const compiled = makeSharedMemModule();
+      xmod.onModuleCompiled?.(0, compiled);
+      for (const w of created) expect(relayed(w)).toEqual([{ t: 'xmod-module', lazyIdx: 0, module: compiled }]);
+
+      const reported = makeSharedMemModule();
+      created[1].onmessage?.({ data: { t: 'xmod-module', lazyIdx: 1, module: reported } });
+      expect(relayed(created[0])).toHaveLength(2);
+      expect(relayed(created[1])).toHaveLength(1);
+      expect(relayed(created[2])).toHaveLength(2);
+      created[2].onmessage?.({ data: { t: 'xmod-module', lazyIdx: 1, module: reported } });
+      expect(relayed(created[0])).toHaveLength(2);
+      expect(relayed(created[2])).toHaveLength(2);
     } finally {
       vi.unstubAllGlobals();
     }
