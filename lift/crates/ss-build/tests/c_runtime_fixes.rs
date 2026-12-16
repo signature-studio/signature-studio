@@ -1760,6 +1760,199 @@ fn setclasslongptrw_gcl_style_replaces_the_class_style() {
     run_c_runtime_suite("class");
 }
 
+const C_ASIO_CLOCK_HARNESS: &str = r#"
+#include "ss_input.c"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static asio_drv driver;
+static ss_audio_ring_t ring;
+static double wall_ms = 123.25;
+static unsigned callbacks;
+static uint64_t block_ns[3];
+
+/* The automation lane: a value is recorded from the input path (ss_input_host_mouse stamps the event with clk()) and the
+ * guest applies it in the first block whose systemTime, in milliseconds, has reached the time it was recorded. */
+typedef struct { uint32_t ms; int32_t value; int applied_block; int32_t applied_value; } auto_point;
+static auto_point lane[2];
+static unsigned lane_n;
+
+static uint64_t read_asio64(uint64_t p) { return (ss_ld(p, 4) << 32) | ss_ld(p + 4, 4); }
+void ss_sys_clock_advance_to(uint64_t ticks);
+
+static void record_parameter(int32_t value)
+{
+    hwev *e;
+
+    CHECK(lane_n < 2u);
+    CHECK(ss_input_host_mouse(SS_IN_WHEEL, 10, 20, value) == 1);
+    e = &evq[(ev_head + ev_n - 1u) % EV_MAX];
+    CHECK(e->kind == SS_IN_WHEEL && e->data == value);
+    lane[lane_n].ms = (uint32_t)(e->ticks / SS_TICKS_PER_MS);
+    lane[lane_n].value = e->data;
+    lane[lane_n].applied_block = -1;
+    lane_n++;
+}
+
+static void play_automation(unsigned block, uint64_t time)
+{
+    uint64_t sys_ms = read_asio64(time + 0x18) / UINT64_C(1000000);
+    unsigned i;
+
+    for (i = 0; i < lane_n; i++) {
+        if (lane[i].applied_block < 0 && lane[i].ms <= sys_ms) {
+            lane[i].applied_block = (int)block;
+            lane[i].applied_value = lane[i].value;
+        }
+    }
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t time, uint64_t index, uint64_t direct, uint64_t unused)
+{
+    unsigned block = callbacks;
+    (void)unused;
+
+    CHECK(block < 3 && va == 1 && index == (block & 1u) && direct == 1);
+    CHECK((ss_ld(time + 0x30, 4) & (ASIO_TIME_SYS_VALID | ASIO_TIME_POS_VALID)) == 3);
+    CHECK(read_asio64(time + 0x20) == (uint64_t)block * driver.buf_size);
+    block_ns[block] = read_asio64(time + 0x18);
+    play_automation(block, time);
+
+    /* The user records a value 5 ms into block 0 and 7.5 ms into block 1 (the clock moves on while the guest runs). */
+    if (block == 0) {
+        ss_sys_clock_advance_to(ss_sys_clock_ticks() + 5u * SS_TICKS_PER_MS);
+        record_parameter(7001);
+    } else if (block == 1) {
+        ss_sys_clock_advance_to(ss_sys_clock_ticks() + SS_TICKS_PER_MS * 15u / 2u);
+        record_parameter(9002);
+    }
+
+    if (++callbacks == 3) driver.running = 0;
+    return 0;
+}
+
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+int ss_audio_external(void) { return 1; }
+double ss_tp_now(void) { return wall_ms; }
+double ss_audio_now_ms(void) { return ss_tp_now(); }
+int ss_thread_wall_paced(void) { return 1; }
+ss_audio_ring_t *ss_audio_ring_get(void) { return &ring; }
+float *ss_audio_ring_data(void) { static float unused[1]; return unused; }
+void ss_audio_ring_sync_consumer(void) { }
+void ss_audio_ring_set_state(uint32_t state) { ring.state = state; }
+uint64_t ss_audio_consumed(void) { return ring.read_frames; }
+void ss_audio_unlock_note(double first, uint32_t n) { (void)first; (void)n; }
+void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate)
+{
+    (void)l; (void)r; (void)n; (void)first; (void)rate;
+    wall_ms += 12.5;
+}
+void ss_tp_capture_planar(float *l, float *r, uint32_t n) { (void)l; (void)r; (void)n; abort(); }
+void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; abort(); }
+void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
+
+/* The input path (ss_input.c) without a window: the stubs answer "no window, no pointer change, no queue". */
+void ss_imp_SetCursor(void) { }
+unsigned ss_thread_current(void) { return 0u; }
+void ss_thread_wake_check(void) { }
+ss_tqueue *ss_thread_queue(unsigned idx, int create) { (void)idx; (void)create; return NULL; }
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)idx; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+int ss_thread_in_message_wait(unsigned idx) { (void)idx; return 0; }
+void ss_thread_log_locks(const char *what) { (void)what; }
+int ss_win_api_trace_on(void) { return 0; }
+void ss_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result) { (void)phase; (void)api; (void)h; (void)msg; (void)wp; (void)lp; (void)result; (void)has_result; }
+void ss_win_input_note(const char *what, uint32_t target_lid) { (void)what; (void)target_lid; }
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0u; }
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
+int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h) { (void)hwnd; (void)w; (void)h; }
+int ss_win_input_view(uint64_t hwnd, ss_win_iview *v) { (void)hwnd; (void)v; return 0; }
+void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_get(int32_t *x, int32_t *y) { (void)x; (void)y; }
+void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_reclamp(void) { }
+uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
+unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)root; (void)x; (void)y; (void)out; (void)max; return 0; }
+uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)api; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+void ss_win_input_showwindow(const char *api, uint64_t hwnd, int cmd) { (void)api; (void)hwnd; (void)cmd; }
+unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; return 0; }
+uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
+uint64_t ss_win_input_active(void) { return 0; }
+uint64_t ss_win_input_key_target(unsigned *thread) { (void)thread; return 0; }
+void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
+unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
+int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result) { (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result; return 0; }
+
+int main(void)
+{
+    uint64_t ns = 0;
+    uint8_t time[128];
+    float silence[128] = {0};
+
+    driver = (asio_drv){ .running = 1, .buf_size = 128, .sample_rate = 44100, .use_time_info = 1,
+                         .cb_buffer_switch_time_info = 1, .time_buf = time, .silence_buf = silence };
+    ss_is_os_worker = 1;
+    asio_thread_body((uintptr_t)&driver);
+    CHECK(callbacks == 3 && driver.sample_pos == 256);
+    CHECK(block_ns[1] - block_ns[0] == UINT64_C(12500000));
+    CHECK(block_ns[2] - block_ns[1] == UINT64_C(12500000));
+
+    /* Each recorded value is applied once, in the first block that starts at or after the time it was recorded. */
+    CHECK(lane_n == 2u);
+    CHECK(lane[0].applied_block == 1 && lane[0].applied_value == 7001);
+    CHECK(lane[1].applied_block == 2 && lane[1].applied_value == 9002);
+
+    /* GetSamplePosition on the UI thread reads the same clock that stamps the input records. */
+    ss_is_os_worker = 0;
+    R[1] = (uintptr_t)&driver;
+    R[2] = 0;
+    R[8] = (uintptr_t)&ns;
+    m_get_sample_position();
+    CHECK(R[0] == ASE_OK);
+    CHECK(read_asio64((uintptr_t)&ns) / UINT64_C(1000000) == ss_sys_clock_ticks() / SS_TICKS_PER_MS);
+    return 0;
+}
+"#;
+
+#[test]
+fn asio_block_timestamps_match_parameter_input_clock() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = crate_dir.join("../../runtime");
+    let base = crate_dir.join(format!("../../../.tmp-asio-clock-{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    fs::write(&c_path, C_ASIO_CLOCK_HARNESS).expect("write ASIO clock C harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+        ])
+        .arg("-I")
+        .arg(&runtime_dir)
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_sys.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile ASIO clock harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin_path).output().expect("run ASIO clock harness");
+    assert!(
+        run.status.success(),
+        "ASIO clock harness {}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();

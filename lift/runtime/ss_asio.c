@@ -307,11 +307,10 @@ static double read_xmm1_double(void)
 
 static uint64_t asio_now_ns(void)
 {
-    if (ss_audio_external()) {
-        double ms = ss_tp_now();
-        return ms > 0.0 ? (uint64_t)(ms * 1e6) : 0u;
-    }
-    return ss_sys_clock_ticks() * UINT64_C(100);
+    /* The guest converts systemTime to milliseconds (0xc56ae0), or calls timeGetTime
+     * if time info is absent. Use the guest clock in both cases: performance.now()
+     * is relative to each worker's creation, not to the Windows/input clock. */
+    return ss_sys_clock_sample_ticks() * UINT64_C(100);
 }
 
 static uint32_t asio_target_lead(const asio_drv *d)

@@ -80,7 +80,7 @@ void ss_sys_clock_advance_to(uint64_t ticks)
     }
 }
 
-/* Keep QueryPerformanceCounter / timeGetTime wall-accurate on dedicated OS audio workers even when Worker #1 is idle. */
+/* Keep guest timestamps wall-accurate on dedicated OS audio workers even when Worker #1 is idle. */
 static void os_qpc_sync(void)
 {
     double now_ms;
@@ -103,6 +103,12 @@ static void os_qpc_sync(void)
         os_qpc_wall0 = now_ms;
         os_qpc_ticks0 = now;
     }
+}
+
+uint64_t ss_sys_clock_sample_ticks(void)
+{
+    os_qpc_sync();
+    return ss_clock_now();
 }
 
 /* A read returns the current value and then moves the clock by SS_CLOCK_READ_TICKS. */
