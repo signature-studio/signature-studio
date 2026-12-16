@@ -164,13 +164,13 @@ const E2E_SCENARIO_BUGFIX_TITLE_RE =
 const CORE_PRODUCT_BUGFIX_TITLE_RE =
   /(?:(?:修正|解消|解決|復旧|防止|抑制|除去|削除|安定化)(?:する|した|して|し|させ|(?=[、,。]|$))|直す|直し|防ぐ|防ぎ|抑える|抑え|安定させ|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:fix|repair|resolve|prevent|stabilize)\b)/i;
 const CORE_PRODUCT_INTEGRATION_TITLE_RE =
-  /(?:外部\s*(?:VST[23]?|プラグイン)|1\s*プラグイン\s*1\s*wasm|共有\s*(?:DLL|コア|ライブラリ)|補助\s*DLL|\.dll\b|\blift\b|実モジュール)/i;
+  /(?:外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)|^外部\s*(?:プラグイン|VST[23]?)\s+[^\n]+?(?:統合|実装|登録|導入)|1\s*プラグイン\s*1\s*wasm|(?:共有|補助)\s*(?:DLL|コア|ライブラリ)[^\n]{0,24}(?:lift|配線|接続|実モジュール|統合|導入|登録)|lift\/plugins\b[^\n]{0,16}(?:配線|接続|統合)|\.dll\b[^\n]{0,24}(?:lift|配線|接続|実モジュール|統合)|(?:lift|実モジュール化?)\s*(?:し|する|して))/i;
 const E2E_SCENARIO_ADD_TITLE_RE =
   /(?:(?:追加|拡充|網羅|作成)(?:する|した|して|し|(?=[、,。]|$))|足す|足し|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:add|expand|cover)\b)/i;
 const BODY_ADDS_E2E_COVERAGE_RE =
   /(?:tools\/e2e\/(?:features|scenarios)\/[^\n。]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成)|(?:E2E\s*)?(?:の)?シナリオ(?:を|へ)(?:追加|足す|拡充|作成|網羅))/i;
-const BODY_ADDS_FEATURE_TSV_RE =
-  /tools\/e2e\/features\/[^\n。、,;]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成)/i;
+const BODY_TARGETS_FEATURE_TSV_RE =
+  /tools\/e2e\/features\/[^\n。、,;]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成|を通す|を確かめる|を検証|をカバー)/i;
 const E2E_UNCOVERED_HINT_RE = /(?:未網羅|\bnot\s+covered\b)/i;
 const E2E_KNOWN_AREA_TOKEN_RE = /(?:^|[^\w./-])(?:windows|settings|file|page|topbar|audio|resources)\/[a-z0-9-]+/i;
 const E2E_FEATURE_SEG = '(?:[a-z0-9_*.-]+(?:\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)?|\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)';
@@ -1331,7 +1331,7 @@ export function validateL037Granularity(
     touchesCoreProduct &&
     !titleDeclaresCoverage &&
     !isCoverageTableOnlyAccept &&
-    !BODY_ADDS_FEATURE_TSV_RE.test(scopedBody) &&
+    !BODY_TARGETS_FEATURE_TSV_RE.test(scopedBody) &&
     !E2E_UNCOVERED_HINT_RE.test(primaryText) &&
     CORE_PRODUCT_INTEGRATION_TITLE_RE.test(title) &&
     !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle);
@@ -1404,7 +1404,13 @@ export function validateL037Granularity(
           }
         }
       }
-      if (!isE2eCoverageTask && matchedUncovered.size > 0) {
+      const referencedTsvHasUncovered = referencedPaths.some(
+        (p) => E2E_FEATURE_TSV_PATH_RE.test(p) && (uncovered.byFile.get(p.toLowerCase())?.size ?? 0) > 0,
+      );
+      if (
+        !isE2eCoverageTask &&
+        (matchedUncovered.size > 0 || (isCoreProductIntegration && referencedTsvHasUncovered && explicitFeatureTokens === 0))
+      ) {
         isE2eCoverageTask = true;
       }
       if (isE2eCoverageTask) {
@@ -2445,7 +2451,7 @@ const GENERIC_TITLE_SUBJECT_TOKENS = new Set([
   'oidc', 'wip', 'mvp', '0', '1',
 ]);
 const SHARED_BRAND_PREFIX_TOKENS = new Set([
-  'fruity', 'fab', 'filter', 'fabfilter', 'softube', 'kilohearts', 'aom', 'a.o.m', 'u-he', 'uhe', 'fl', 'studio', 'valhalla', 'khs',
+  'fruity', 'fab', 'filter', 'fabfilter', 'softube', 'kilohearts', 'aom', 'uhe', 'fl', 'studio', 'valhalla',
 ]);
 const BRAND_CANONICAL_ALIASES = new Map([
   ['khs', 'kilohearts'],

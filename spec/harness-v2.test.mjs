@@ -24158,6 +24158,9 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
   assert.deepEqual([...extractTitleSubjectTokens('Channel Rack のドラッグ並び替えを修正する')], ['channel', 'rack']);
   assert.deepEqual([...extractTitleSubjectTokens('Mixer FX のルーティングを修正する')], ['mixer', 'fx']);
   assert.deepEqual([...extractTitleSubjectTokens('Plugin database の列挙順を修正する')], ['database']);
+  assert.deepEqual([...extractTitleSubjectTokens('Phase 1 audio buffer fix')], ['audio', 'buffer']);
+  assert.deepEqual([...extractTitleSubjectTokens('Phase 2 audio buffer fix')], ['audio', 'buffer']);
+  assert.equal(hasDistinctTitleSubjects('Audio phase inversion bug', 'Audio inversion bug'), false);
   assert.deepEqual(
     extractPluginRunTargets('node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "external.kHs Chorus"', 'kHs Chorus'),
     ['kiloheartschorus'],
@@ -24347,20 +24350,40 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
       [
         'easyflac-dll-lift-covered-export-id',
         'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
-        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv の file/export/flac を通す。${cargoAccept}`,
+        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv（file/export/flac の既存行）を参照する。${cargoAccept}`,
       ],
       [
         'm4a-shared-dll-wiring-covered-export-id',
         'File > Export > M4A の書き出しを E2E で通す（AAC・MP4 の ffmpeg 系共有 DLL を配線）',
-        `ci/extract-dlls.tsv と lift/crates/ss-build/src/plugins.rs と tools/e2e/features/file.tsv の file/export/m4a を通す。${cargoAccept}`,
+        `ci/extract-dlls.tsv と lift/crates/ss-build/src/plugins.rs と tools/e2e/features/file.tsv（file/export/m4a の既存行）を参照する。${cargoAccept}`,
       ],
     ]) {
       const res = validateL037Granularity({ title, body }, { repoRoot: tmpRepo });
       assert.equal(res.ok, true, `must allow ${label}: ${res.reason ?? ''}`);
     }
 
-    // Real E2E micro-slicing & smuggling attempts MUST remain strictly rejected (L-037/L-118)
+    // Real E2E micro-slicing & smuggling attempts (including phrase-only row citations) MUST remain strictly rejected (L-037/L-118)
     for (const [label, title, body] of [
+      [
+        'phrase-only-row-bypass-via-external-vst3-path',
+        'ウィンドウ最小化を外部 VST3 経路で通す',
+        `tools/e2e/features/windows.tsv の最小化行を通す。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
+      ],
+      [
+        'phrase-only-row-verify-in-vst3-integration-title',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/windows.tsv の最小化行を通す。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
+      ],
+      [
+        'phrase-only-row-check-on-plugins-tsv',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/plugins.tsv のウィンドウ行を確かめる。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
+      ],
+      [
+        'unenumerated-ref-to-tsv-with-uncovered-rows',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `tools/e2e/features/windows.tsv を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
+      ],
       [
         'smuggled-1-uncovered-row-in-vst3-title',
         'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
