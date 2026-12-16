@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { browserArgs, createProfileDir, launchBrowser, newPage, profileBaseDir } from '../lib/browser.mjs';
+import { browserArgs, createProfileDir, launchBrowser, newPage } from '../lib/browser.mjs';
 import { ownPage } from '../lib/delivery-tests.mjs';
 import { startupOnce } from '../lib/perf.mjs';
 import { formatLazyFailureDiagnostics, hasLazyFileError } from '../run.mjs';
@@ -19,6 +19,7 @@ const repo = path.resolve(here, '..', '..', '..');
 /** Builds a deterministic mock Playwright chromium object that records launchPersistentContext calls. */
 function makeMockChromium({
   initialPages = 1,
+  nullBrowser = false,
   failLaunch = null,
   failNewCdp = null,
   failGrant = null,
@@ -76,7 +77,7 @@ function makeMockChromium({
           pages.push(p);
           return p;
         },
-        browser: () => pwBrowser,
+        browser: () => (nullBrowser ? null : pwBrowser),
         async newCDPSession() {
           if (failNewCdp) throw failNewCdp;
           return {
@@ -123,24 +124,24 @@ test('zero OTR browser.newContext() calls remain across E2E & perf-gate helpers 
   assert.equal(/\bchromium\.launch\s*\(/.test(browserSrc), false, 'browser.mjs must not launch OTR chromium.launch()');
 });
 
-test('profileBaseDir & createProfileDir: use RUNNER_TEMP when set, else in-repo .tmp-e2e-profile-* (never os.tmpdir())', (t) => {
+test('createProfileDir: always creates in-repo .tmp-e2e-profile-* directory (never outside repo or os.tmpdir())', (t) => {
   const sandbox = fs.mkdtempSync(path.join(repo, '.tmp-browser-test-'));
   t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-  const runnerBase = path.join(sandbox, 'runner-temp');
-  assert.equal(profileBaseDir({ RUNNER_TEMP: runnerBase }, sandbox), runnerBase);
-  const ciProfile = createProfileDir({ RUNNER_TEMP: runnerBase }, sandbox);
-  assert.equal(path.dirname(ciProfile), runnerBase);
-  assert.match(path.basename(ciProfile), /^\.tmp-e2e-profile-/);
-  assert.equal(fs.existsSync(ciProfile), true);
+  const profileDir = createProfileDir(sandbox);
+  assert.equal(path.dirname(profileDir), sandbox);
+  assert.match(path.basename(profileDir), /^\.tmp-e2e-profile-/);
+  assert.equal(fs.existsSync(profileDir), true);
+  assert.notEqual(path.dirname(profileDir), os.tmpdir());
+});
 
-  // Local run (RUNNER_TEMP unset or blank): strictly inside repoDir, never /tmp or os.tmpdir().
-  assert.equal(profileBaseDir({}, sandbox), sandbox);
-  assert.equal(profileBaseDir({ RUNNER_TEMP: '   ' }, sandbox), sandbox);
-  const localProfile = createProfileDir({}, sandbox);
-  assert.equal(path.dirname(localProfile), sandbox);
-  assert.match(path.basename(localProfile), /^\.tmp-e2e-profile-/);
-  assert.notEqual(path.dirname(localProfile), os.tmpdir());
+test('run.mjs runFreshPage never references shared-page handle sh', () => {
+  const runSrc = fs.readFileSync(path.join(repo, 'tools/e2e/run.mjs'), 'utf8');
+  const start = runSrc.indexOf('async function runFreshPage(');
+  const end = runSrc.indexOf('async function openShared(', start);
+  assert.ok(start > 0 && end > start, 'runFreshPage body must exist');
+  const freshBody = runSrc.slice(start, end);
+  assert.equal(/\bsh\./.test(freshBody), false, 'runFreshPage must only reference pg, never undeclared sh');
 });
 
 test('newPage: launches persistent context with preserved options, reuses pages()[0], grants persistent-storage, and deletes profileDir on close', async (t) => {
@@ -148,7 +149,7 @@ test('newPage: launches persistent context with preserved options, reuses pages(
   t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
   const mock = makeMockChromium({ initialPages: 1 });
-  const browser = await launchBrowser('begin', 41234, { chromium: mock.chromium, env: {}, repoDir: sandbox });
+  const browser = await launchBrowser('begin', 41234, { chromium: mock.chromium, repoDir: sandbox });
   const pg = await newPage(browser, {
     cssWidth: 1920,
     cssHeight: 1080,
@@ -193,7 +194,7 @@ test('newPage: launches persistent context with preserved options, reuses pages(
 
   // When launchPersistentContext opens with 0 initial pages, newPage() creates one cleanly.
   const emptyMock = makeMockChromium({ initialPages: 0 });
-  const emptyBrowser = await launchBrowser('raf', undefined, { chromium: emptyMock.chromium, env: {}, repoDir: sandbox });
+  const emptyBrowser = await launchBrowser('raf', undefined, { chromium: emptyMock.chromium, repoDir: sandbox });
   const pg2 = await newPage(emptyBrowser, { cssWidth: 3840, cssHeight: 2160, dpr: 1, origin: 'http://127.0.0.1:4173' });
   assert.equal(pg2.context._stats().newPageCalls, 1);
   assert.equal(emptyMock.launches[0].options.args.some((a) => a.startsWith('--proxy-server=')), false);
@@ -207,19 +208,28 @@ test('newPage: unconditionally removes throwaway profileDir on launch error, set
 
   // 1. launchPersistentContext throws -> directory cleaned up
   const m1 = makeMockChromium({ failLaunch: new Error('launch failed') });
-  const b1 = await launchBrowser('raf', 41001, { chromium: m1.chromium, env: {}, repoDir: sandbox });
+  const b1 = await launchBrowser('raf', 41001, { chromium: m1.chromium, repoDir: sandbox });
   await assert.rejects(() => newPage(b1, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }), /launch failed/);
   assert.equal(fs.existsSync(m1.launches[0].profileDir), false);
 
   // 2. grantPersistentStorage throws after context opened -> context closed AND profileDir removed
   const m2 = makeMockChromium({ failGrant: new Error('permission denied') });
-  const b2 = await launchBrowser('raf', 41002, { chromium: m2.chromium, env: {}, repoDir: sandbox });
+  const b2 = await launchBrowser('raf', 41002, { chromium: m2.chromium, repoDir: sandbox });
   await assert.rejects(() => newPage(b2, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }), /permission denied/);
   assert.equal(fs.existsSync(m2.launches[0].profileDir), false);
 
-  // 3. context.close() itself rejects -> profileDir STILL removed in finally
+  // 3. context.browser() returns null -> fails closed (never silently skips grantPersistentStorage) and deletes profileDir
+  const mNull = makeMockChromium({ nullBrowser: true });
+  const bNull = await launchBrowser('raf', 41004, { chromium: mNull.chromium, repoDir: sandbox });
+  await assert.rejects(
+    () => newPage(bNull, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' }),
+    /no browser handle with newBrowserCDPSession/,
+  );
+  assert.equal(fs.existsSync(mNull.launches[0].profileDir), false);
+
+  // 4. context.close() itself rejects -> profileDir STILL removed in finally
   const m3 = makeMockChromium({ failClose: new Error('target already closed') });
-  const b3 = await launchBrowser('raf', 41003, { chromium: m3.chromium, env: {}, repoDir: sandbox });
+  const b3 = await launchBrowser('raf', 41003, { chromium: m3.chromium, repoDir: sandbox });
   const pg3 = await newPage(b3, { cssWidth: 1920, cssHeight: 1080, dpr: 1, origin: 'http://127.0.0.1:4173' });
   await assert.rejects(() => pg3.context.close(), /target already closed/);
   assert.equal(fs.existsSync(pg3.profileDir), false);
@@ -234,7 +244,7 @@ test('delivery-tests.mjs ownPage & perf.mjs startupOnce: inherit persistent laun
     url: 'http://127.0.0.1:4173/',
     pageEval: () => ({ state: 'engine-idle', idle: 1200, origin: Date.now() - 1500, error: null }),
   });
-  const launcher = await launchBrowser('raf', 45555, { chromium: mock.chromium, env: {}, repoDir: sandbox });
+  const launcher = await launchBrowser('raf', 45555, { chromium: mock.chromium, repoDir: sandbox });
   const parentPg = await newPage(launcher, { cssWidth: 3840, cssHeight: 2160, dpr: 1, origin: 'http://127.0.0.1:4173', token: 'tok-parent' });
 
   // delivery-tests.mjs ownPage(page, { viewport }) opens its own persistent context inheriting proxyPort 45555

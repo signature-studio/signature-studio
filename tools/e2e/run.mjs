@@ -405,9 +405,6 @@ async function runFreshPage(sc, d, env, budget) {
       fs.writeFileSync(path.join(env.logsDir, `${fileTag(d)}-${sc.name}.log`), `${lines.join('\n')}\n`);
     }
     attachFailLog(out, lines);
-  if (stopped || needsFailLog(out)) {
-    await collectLazyDiagnostics(sh.pg.page, sh.pg.cdp, env.delivery.origin, out, lines, sc.id);
-  }
     if (stopped && pg) {
       out.engineStop = crash.crashed
         ? { error: crash.message, report: [] }

@@ -30,17 +30,10 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text', '--mute-audio',
 ];
 
-/** Base directory for throwaway E2E Chromium profiles: RUNNER_TEMP on Actions, else the repository root (never /tmp or os.tmpdir()). */
-export function profileBaseDir(env = process.env, repoDir = REPO) {
-  const runnerTemp = typeof env?.RUNNER_TEMP === 'string' ? env.RUNNER_TEMP.trim() : '';
-  return runnerTemp || repoDir;
-}
-
-/** Allocates a unique per-context throwaway profile directory under RUNNER_TEMP (CI) or in-repo .tmp-e2e-profile-* (local). */
-export function createProfileDir(env = process.env, repoDir = REPO) {
-  const base = profileBaseDir(env, repoDir);
-  fs.mkdirSync(base, { recursive: true });
-  return fs.mkdtempSync(path.join(base, '.tmp-e2e-profile-'));
+/** Allocates a unique per-context throwaway profile directory inside the repository (.tmp-e2e-profile-*, never outside the repo or os.tmpdir()). */
+export function createProfileDir(repoDir = REPO) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  return fs.mkdtempSync(path.join(repoDir, '.tmp-e2e-profile-'));
 }
 
 async function loadChromium(override) {
@@ -72,14 +65,13 @@ export function browserArgs(clock, proxyPort) {
 }
 
 /** Returns a lightweight launcher handle for per-context disk-backed Chromium instances; close() cleans up any remaining open contexts. */
-export async function launchBrowser(clock = 'raf', proxyPort, { chromium = null, env = process.env, repoDir = REPO } = {}) {
+export async function launchBrowser(clock = 'raf', proxyPort, { chromium = null, repoDir = REPO } = {}) {
   const openContexts = new Set();
   return {
     kind: LAUNCHER_KIND,
     clock,
     proxyPort,
     chromium,
-    env,
     repoDir,
     openContexts,
     async close() {
@@ -126,7 +118,7 @@ export async function newPage(browser, {
   if (permissions !== undefined) launchOpts.permissions = permissions;
   if (bypassCSP !== undefined) launchOpts.bypassCSP = bypassCSP;
 
-  const profileDir = createProfileDir(launcher.env, launcher.repoDir);
+  const profileDir = createProfileDir(launcher.repoDir);
   let context = null;
   let closeWrapped = false;
   const removeProfile = () => {
@@ -153,7 +145,10 @@ export async function newPage(browser, {
     launcher.openContexts.add(context);
     contextLaunchers.set(context, launcher);
     const pwBrowser = typeof context.browser === 'function' ? context.browser() : null;
-    if (pwBrowser) contextLaunchers.set(pwBrowser, launcher);
+    if (!pwBrowser || typeof pwBrowser.newBrowserCDPSession !== 'function') {
+      throw new Error('persistent context has no browser handle with newBrowserCDPSession()');
+    }
+    contextLaunchers.set(pwBrowser, launcher);
     if (typeof context.once === 'function') {
       context.once('close', () => { launcher.openContexts.delete(context); });
     }
@@ -162,10 +157,9 @@ export async function newPage(browser, {
     const page = existingPages[0] ?? await context.newPage();
     const cdp = await context.newCDPSession(page);
     const { targetInfo } = await cdp.send('Target.getTargetInfo');
-    const browserCdp = pwBrowser && typeof pwBrowser.newBrowserCDPSession === 'function'
-      ? await pwBrowser.newBrowserCDPSession()
-      : null;
-    if (origin && browserCdp) {
+    // Playwright Chromium launchPersistentContext attaches the owning Browser handle; fail closed above instead of silently skipping permissions.
+    const browserCdp = await pwBrowser.newBrowserCDPSession();
+    if (origin) {
       await grantPersistentStorage(browserCdp, targetInfo.browserContextId, origin);
     }
     return {
