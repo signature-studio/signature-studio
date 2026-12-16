@@ -1,0 +1,3 @@
+# Hardcore（Effects、本体 1・補助 0）。guest・sha256・size は inputs/plugin-classes.tsv の本体行に従う。同表の分類どおり hook は不要。手動の除外指定はない。現在の全プラグイン行で実測した engine.args のモジュール列は、app/src/bundle/manifest.ts の上限内に収まる。
+key	guest	role	sha256	size	hook	args	omit
+effects.hardcore.hardcore_x64.dll	Plugins\Fruity\Effects\Hardcore\Hardcore_x64.dll	本体	4c52941fd339ae9acec3833e13fbcb5a2eed4add28f8a9a2ffd581ec27af969c	641536	none	--pdata	-
