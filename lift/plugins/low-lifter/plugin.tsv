@@ -1,0 +1,3 @@
+# Low Lifter（Effects）。hook: inputs/plugin-hooks.tsv の本体 DLL の RVA 3 点（0x17c10・0x31de0・0x31e00、確信 高）を指定する。omit: -（setjmp の入口は自動検出で除外、#1370）。
+key	guest	role	sha256	size	hook	args	omit
+effects.low-lifter.low_lifter_x64.dll	Plugins\Fruity\Effects\Low Lifter\Low Lifter_x64.dll	本体	ab91ed5eb70cded53e07a5af9ea06621377811afb7e838016bd71e2c4150188b	3793408	rva:0x17c10,0x31de0,0x31e00	--pdata	-
