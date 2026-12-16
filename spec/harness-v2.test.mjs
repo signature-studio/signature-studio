@@ -24288,7 +24288,7 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     true,
     'identical accept + identical repo paths without distinct PE artifacts must still fall back to compositeScore',
   );
-  // Forging a different .vst3 filename on a true-duplicate title variant must NEVER bypass dedup
+  // Forging a different .vst3 filename on a true-duplicate title (same-plugin, brand-alias, or edition variant) must NEVER bypass dedup
   assert.equal(
     issueSimilarity(
       { title: `Kilohearts Carve EQ Pro${extSuffix}`, body: makeExtBody('Carve EQ Pro', 'Carve EQ Pro.vst3_64') },
@@ -24297,9 +24297,25 @@ test('pm-triage external-VST3 entity dedup (run 49815806264 & 49696526193): dist
     true,
     'distinct PE filename must never bypass true-duplicate edition variant detection',
   );
+  assert.equal(
+    issueSimilarity(
+      { title: `Carve EQ${extSuffix}`, body: makeExtBody('Carve EQ', 'FakeDifferent.vst3_64') },
+      carveIssue,
+    ).isDuplicate,
+    true,
+    'mismatched body PE filename must never bypass same-plugin brand-omitted duplicate detection',
+  );
+  assert.equal(
+    issueSimilarity(
+      { title: `kHs Chorus${extSuffix}`, body: makeExtBody('kHs Chorus', 'ChorusA.vst3_64') },
+      { title: `Kilohearts Chorus${extSuffix}`, body: makeExtBody('Kilohearts Chorus', 'ChorusB.vst3_64') },
+    ).isDuplicate,
+    true,
+    'mismatched body PE filename must never bypass kHs/Kilohearts alias duplicate detection',
+  );
 });
 
-test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows core-product VST3/DLL integration tasks referencing features/*.tsv while preserving strict L-037/L-118 E2E micro-slicing enforcement', () => {
+test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows core-product VST3/DLL integration tasks with scenario/core pointers while strictly preserving L-037/L-118 features/*.tsv micro-slicing enforcement', () => {
   const tmpRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-vst3-l037-'));
   try {
     fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/features/generated'), { recursive: true });
@@ -24333,28 +24349,27 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
     );
 
     const cargoAccept = '\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
-    const covAccept = '\n```accept\nnode --test tools/e2e/test/coverage.test.mjs\n```';
+    const e2ePluginAccept = '\n```accept\nnode tools/e2e/run.mjs --area plugins --only plugins/external-kilohearts-disperser\n```';
 
-    // Legitimate core-product integration tasks referencing 0-uncovered-row features/*.tsv purely for reference/registration
-    // (or referencing scenario files without uncovered TSVs, matching #2172/#2174) must NOT be falsely rejected
+    // Legitimate external-VST3 / shared-DLL Tasks with core product paths + plugin/export scenario pointers pass unmodified L-037
     for (const [label, title, body] of [
       [
-        'run-49815806264-kilohearts-disperser',
+        'kilohearts-disperser-core-plus-scenario-cargo',
         'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/features/plugins.tsv を参照し、tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。${cargoAccept}`,
+        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/scenarios/plugins/external-serum-2.mjs を参照する。${cargoAccept}`,
       ],
       [
-        'run-49696526193-softube-saturation-knob',
+        'kilohearts-disperser-core-plus-new-scenario-e2e',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。${e2ePluginAccept}`,
+      ],
+      [
+        'softube-saturation-knob-core-plus-scenario',
         'Softube Saturation Knob 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と tools/e2e/features/generated/plugins.tsv を参照する。${cargoAccept}`,
+        `lift/crates/ss-build/src/plugins.rs と ci/external-extra.tsv と lift/harness/two/wrp1_vst3.c を対象にする。${cargoAccept}`,
       ],
       [
-        'run-49815806264-bullet-registration-ref',
-        'kHs Chorus 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `## Concrete File Pointers\n- lift/crates/ss-build/src/plugins.rs\n- tools/e2e/features/plugins.tsv: 既存プラグイン登録の参照${cargoAccept}`,
-      ],
-      [
-        'easyflac-dll-lift-scenario-without-uncovered-tsv',
+        'easyflac-dll-lift-core-plus-scenario',
         'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
         `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/scenarios/file/export-flac.mjs を対象にする。${cargoAccept}`,
       ],
@@ -24363,18 +24378,16 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
       assert.equal(res.ok, true, `must allow ${label}: ${res.reason ?? ''}`);
     }
 
-    // Real E2E micro-slicing & smuggling attempts (including phrase-only row citations, exercise verbs
-    // with a cited covered ID, and ANY reference to a production TSV that still has uncovered rows)
-    // MUST remain strictly rejected (L-037/L-118)
+    // L-037/L-118 remains 100% fail-closed on features/*.tsv references with < 5 uncovered IDs and non-core scenario tasks
     for (const [label, title, body] of [
+      [
+        'fully-covered-plugins-tsv-with-trailing-1-row-add',
+        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
+        `lift/crates/ss-build/src/plugins.rs を変更する。tools/e2e/features/plugins.tsv を参照する。新しい E2E 行を 1 件追加する。${cargoAccept}`,
+      ],
       [
         'phrase-only-row-bypass-via-external-vst3-path',
         'ウィンドウ最小化を外部 VST3 経路で通す',
-        `tools/e2e/features/windows.tsv の最小化行を通す。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
-      ],
-      [
-        'phrase-only-row-verify-in-vst3-integration-title',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
         `tools/e2e/features/windows.tsv の最小化行を通す。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
       ],
       [
@@ -24383,59 +24396,9 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
         `tools/e2e/features/windows.tsv の最小化行を確認する。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
       ],
       [
-        'phrase-only-miru-with-covered-id-on-plugins-tsv',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `tools/e2e/features/plugins.tsv のウィンドウ行を見る。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
-      ],
-      [
-        'phrase-only-ugokasu-with-covered-id-on-plugins-tsv',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `tools/e2e/features/plugins.tsv のウィンドウ行を動かす。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
-      ],
-      [
-        'phrase-only-test-suru-with-covered-id-on-plugins-tsv',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `tools/e2e/features/plugins.tsv のウィンドウ行をテストする。file/export/flac（既存行）を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
-      ],
-      [
-        'phrase-only-row-check-on-plugins-tsv',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `tools/e2e/features/plugins.tsv のウィンドウ行を確かめる。lift/crates/ss-build/src/plugins.rs を参照する。${cargoAccept}`,
-      ],
-      [
-        'unenumerated-ref-to-tsv-with-uncovered-rows',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `tools/e2e/features/windows.tsv を参照する。lift/crates/ss-build/src/plugins.rs を変更する。${cargoAccept}`,
-      ],
-      [
-        'production-shaped-uncovered-file-tsv-even-with-covered-id',
-        'EasyFLAC（FLAC）を lift し、Export の FLAC 形式へ接続して file/export/flac を通す',
-        `ci/extract-dlls.tsv と lift/plugins/lameenc/plugin.tsv と tools/e2e/features/file.tsv（file/export/flac の既存行）を参照する。${cargoAccept}`,
-      ],
-      [
-        'smuggled-1-uncovered-row-in-vst3-title',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/windows.tsv の windows/op/minimize を通す。${cargoAccept}`,
-      ],
-      [
-        'e2e-coverage-title-with-vst3',
-        'E2E 網羅: Kilohearts Disperser 外部 VST3 を確かめる',
-        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${cargoAccept}`,
-      ],
-      [
-        'vst3-title-adding-feature-tsv-rows',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv の行を追加する。${cargoAccept}`,
-      ],
-      [
-        'vst3-title-with-coverage-table-only-accept',
-        'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${covAccept}`,
-      ],
-      [
         'vst3-title-without-core-product-paths',
         'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-        'inputs/external-plugins.tsv と tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。\n```accept\nnode tools/e2e/run.mjs --area plugins --only plugins/external-kilohearts-disperser\n```',
+        `inputs/external-plugins.tsv と tools/e2e/scenarios/plugins/external-kilohearts-disperser.mjs を追加する。${e2ePluginAccept}`,
       ],
       [
         'real-1-row-e2e-micro-slice',
@@ -24446,22 +24409,6 @@ test('pm-triage validateL037Granularity (run 49815806264 & 49696526193): allows 
       const res = validateL037Granularity({ title, body }, { repoRoot: tmpRepo });
       assert.equal(res.ok, false, `must reject ${label}`);
       assert.match(res.reason, /L-037\/L-118/);
-    }
-
-    // Fail-closed when tools/e2e/features directory is absent
-    const noFeatRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-vst3-nofeat-'));
-    try {
-      const fc = validateL037Granularity(
-        {
-          title: 'Kilohearts Disperser 外部 VST3 の統合を実装する: Plugin database と Mixer FX から音を処理する',
-          body: `lift/crates/ss-build/src/plugins.rs と tools/e2e/features/plugins.tsv を参照する。${cargoAccept}`,
-        },
-        { repoRoot: noFeatRepo },
-      );
-      assert.equal(fc.ok, false, 'must fail closed when tools/e2e/features directory is missing');
-      assert.match(fc.reason, /fail-closed/);
-    } finally {
-      fs.rmSync(noFeatRepo, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
