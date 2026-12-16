@@ -11,7 +11,6 @@ import { browserArgs, createProfileDir, launchBrowser, newPage } from '../lib/br
 import { ownPage } from '../lib/delivery-tests.mjs';
 import { startupOnce } from '../lib/perf.mjs';
 import { formatLazyFailureDiagnostics, hasLazyFileError } from '../run.mjs';
-import { matchesProfileRoot, startMemorySampler } from '../../perf-gate/run.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
@@ -93,14 +92,13 @@ function makeMockChromium({
   return { chromium, launches, cdpCalls };
 }
 
-test('zero OTR browser.newContext() calls remain across E2E & perf-gate helpers and browser.mjs uses launchPersistentContext', () => {
+test('zero OTR browser.newContext() calls remain across tools/e2e/ and browser.mjs uses launchPersistentContext', () => {
   const files = [
     'tools/e2e/lib/browser.mjs',
     'tools/e2e/lib/delivery-tests.mjs',
     'tools/e2e/lib/perf.mjs',
     'tools/e2e/run.mjs',
     'tools/e2e/inventory.mjs',
-    'tools/perf-gate/run.mjs',
   ];
   for (const rel of files) {
     const src = fs.readFileSync(path.join(repo, rel), 'utf8');
@@ -319,48 +317,10 @@ test('LazyFileError diagnostics: detects LazyFileError and formats capped failed
   assert.deepEqual(formatLazyFailureDiagnostics({ lazy: [{ name: 'a.wasm', ok: true, message: null }], pageLog: ['[info] boot ok'] }), []);
 });
 
-test('perf-gate memory sampler: matchesProfileRoot scopes strictly to --user-data-dir=<profileDir> and tracks peaks across persistent contexts', async () => {
-  const dir = '/tmp/runner/.tmp-e2e-profile-abc123';
-  const spaceCmd = `/usr/bin/chrome-headless-shell --headless --user-data-dir=${dir} --remote-debugging-pipe about:blank`;
-  const nulCmd = `/usr/bin/chrome-headless-shell\0--headless\0--user-data-dir=${dir}\0--remote-debugging-pipe\0about:blank`;
-  const siblingCmd = `/usr/bin/chrome-headless-shell --headless --user-data-dir=${dir}999 --remote-debugging-pipe about:blank`;
-  const rendererCmd = `/usr/bin/chrome-headless-shell --type=renderer --user-data-dir=${dir} --remote-debugging-pipe`;
-  const otherBrowser = `/usr/bin/chrome-headless-shell --headless --user-data-dir=/other/profile --remote-debugging-pipe`;
-
-  assert.equal(matchesProfileRoot(spaceCmd, dir), true);
-  assert.equal(matchesProfileRoot(nulCmd, dir), true);
-  assert.equal(matchesProfileRoot(siblingCmd, dir), false, 'prefix sibling profileDir must not match');
-  assert.equal(matchesProfileRoot(rendererCmd, dir), false, 'child --type=renderer must not match');
-  assert.equal(matchesProfileRoot(otherBrowser, dir), false, 'unrelated host browser profile must not match');
-  assert.equal(matchesProfileRoot(spaceCmd, ''), false, 'empty profileDir must fail closed');
-
-  const rssByPid = new Map([[1001, 1450], [1002, 2210]]);
-  const pidByDir = new Map([['/p/1', 1001], ['/p/2', 1002]]);
-  const makeCdp = (ctxId, workerCount) => ({
-    async send(method) {
-      assert.equal(method, 'Target.getTargets');
-      return {
-        targetInfos: Array.from({ length: workerCount }, () => ({
-          type: 'worker',
-          browserContextId: ctxId,
-          url: 'http://127.0.0.1:8787/static/pthread-worker-abc.js',
-          title: '',
-        })),
-      };
-    },
-  });
-
-  const mem = startMemorySampler({
-    findRootPid: (d) => pidByDir.get(d) ?? null,
-    readRssMb: (pid) => rssByPid.get(pid) ?? null,
-    intervalMs: 10000,
-  });
-  mem.setContext('ctx-1', makeCdp('ctx-1', 2), '/p/1');
-  await new Promise((r) => setTimeout(r, 10));
-  mem.clearContext();
-  mem.setContext('ctx-2', makeCdp('ctx-2', 4), '/p/2');
-  await new Promise((r) => setTimeout(r, 10));
-  mem.clearContext();
-  const peak = await mem.stop();
-  assert.deepEqual(peak, { rssMb: 2210, osWorkerCount: 4 });
+test('perf-gate/run.mjs preserves baseline-pinned single-browser topology and browser-level CDP session', () => {
+  const src = fs.readFileSync(path.join(repo, 'tools/perf-gate/run.mjs'), 'utf8');
+  assert.match(src, /import\s*\{[^}]*\bloadChromium\b[^}]*\}\s*from\s*'\.\.\/e2e\/lib\/browser\.mjs'/);
+  assert.match(src, /browser\.newBrowserCDPSession\s*\(\)/);
+  assert.match(src, /startMemorySampler\s*\(\s*browserCdp\s*\)/);
+  assert.equal(/browserCdp\.detach\s*\(/.test(src), false, 'perf-gate must never detach browserCdp');
 });

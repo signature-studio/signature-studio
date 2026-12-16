@@ -36,7 +36,7 @@ export function createProfileDir(repoDir = REPO) {
   return fs.mkdtempSync(path.join(repoDir, '.tmp-e2e-profile-'));
 }
 
-async function loadChromium(override) {
+export async function loadChromium(override) {
   if (override) return override;
   return (await import('playwright')).chromium;
 }
