@@ -6,12 +6,14 @@ import {
   CHECK_LLM_REVIEW,
   CHECK_TIER0,
   autoMergeExitCode,
+  disarmStaleAutoMerge,
   evaluateAutoMerge,
   evaluateLivePrAutoMerge,
   extractEnforcedBranchChecks,
   fetchPrMergeQueueState,
   isGraphqlDependabotPr,
   runCheckAndMerge,
+  shouldDisarmArmedPr,
   summarizeBaseMergeQueue,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
@@ -119,6 +121,7 @@ function mkRestPr({
   headRef = 'dependabot/npm_and_yarn/app/wrangler-4.173.1',
   headSha = SHA_DEP_1,
   labels = [],
+  auto_merge = null,
   mergeable = true,
   mergeable_state = 'clean',
   mergeQueueEntry = undefined,
@@ -127,7 +130,7 @@ function mkRestPr({
     number,
     state: 'open',
     draft: false,
-    auto_merge: null,
+    auto_merge,
     mergeable,
     mergeable_state,
     user: { login },
@@ -157,9 +160,22 @@ function mkDepExternalRuns() {
   return [okRun(CHECK_TIER0, 100), ...APP_E2E_CHECKS.map((n, i) => okRun(n, 110 + i))];
 }
 
-function mkLiveMockGh({ prFixtures, mqResponse, mergeCalls = [], graphqlCalls = [], conflictComments = [] }) {
+function mkLiveMockGh({
+  prFixtures,
+  mqResponse,
+  mergeCalls = [],
+  disarmCalls = [],
+  graphqlCalls = [],
+  conflictComments = [],
+}) {
   return (args) => {
     if (args[0] === 'pr' && args[1] === 'merge') {
+      if (args.includes('--disable-auto')) {
+        disarmCalls.push(args);
+        const prNum = Number(args[2]);
+        if (prFixtures[prNum]?.pr) prFixtures[prNum].pr.auto_merge = null;
+        return '';
+      }
       mergeCalls.push(args);
       return '';
     }
@@ -664,6 +680,77 @@ test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge block armed 
   assert.equal(nullMqEval.decision.waitKind, 'lookup');
   assert.equal(autoMergeExitCode(nullMqEval.decision), 1);
   assert.equal(nullMqMerges.length, 0);
+
+  // 5. Stale armed PR disarming in runCheckAndMerge: armed Dependabot PR with failing CodeQL is disarmed via --disable-auto
+  assert.equal(shouldDisarmArmedPr({ action: 'block' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
+  assert.equal(shouldDisarmArmedPr({ action: 'merge-conflict' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
+  assert.equal(shouldDisarmArmedPr({ action: 'wait', waitKind: 'mq-busy' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), true);
+  assert.equal(shouldDisarmArmedPr({ action: 'arm-auto' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: null }), false);
+  assert.equal(shouldDisarmArmedPr({ action: 'block' }, { auto_merge: { enabled_by: {} }, mergeQueueEntry: { id: 'MQE_1' } }), false);
+  assert.equal(
+    disarmStaleAutoMerge({
+      repo: REPO,
+      prNum: 2094,
+      execGh: () => {
+        throw new Error('Auto-merge is not enabled for this pull request');
+      },
+    }).disarmed,
+    true,
+  );
+  assert.equal(
+    disarmStaleAutoMerge({
+      repo: REPO,
+      prNum: 2094,
+      execGh: () => {
+        throw new Error('HTTP 502 Bad Gateway');
+      },
+    }).disarmed,
+    false,
+  );
+
+  const failingCodeQlFixtures = {
+    2094: {
+      pr: mkRestPr({
+        number: 2094,
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      files: [{ filename: 'app/package.json' }],
+      reviews: [{ id: 1, state: 'APPROVED', commit_id: SHA_DEP_1, user: { login: REVIEW_BOT_LOGIN } }],
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+      externalRunId: 9001,
+    },
+  };
+  const disarmCallsPerPr = [];
+  const mergeCallsPerPr = [];
+  const failedArmedRes = runCheckAndMerge({
+    repo: REPO,
+    prNum: 2094,
+    headSha: SHA_DEP_1,
+    evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+    execGh: mkLiveMockGh({
+      prFixtures: failingCodeQlFixtures,
+      mergeCalls: mergeCallsPerPr,
+      disarmCalls: disarmCallsPerPr,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(),
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(failedArmedRes.decision.action, 'block');
+  assert.equal(failedArmedRes.autoMergeDisarm?.disarmed, true);
+  assert.deepEqual(disarmCallsPerPr, [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']]);
+  assert.equal(mergeCallsPerPr.length, 0);
 });
 
 test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bidirectional queued+armed MQ isolation and preserve restack on partial GraphQL errors', () => {
@@ -857,8 +944,23 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   assert.equal(restackExitCode([], resDepBusy), 0);
 
   // 2b. Empty MQ + ARMED opposite-class PR in openPrs:
-  //     (a) Armed Dependabot PR (not yet in MQ) defers worker PRs & other Dependabot PRs
+  //     (a) Armed Dependabot PR with CodeQL STILL PENDING (settling) stays armed and defers worker & Dependabot PRs
+  const armedDepSettlingFixtures = {
+    ...prFixtures,
+    2094: {
+      ...prFixtures[2094],
+      pr: mkRestPr({
+        number: 2094,
+        headRef: 'dependabot/npm_and_yarn/app/pkg-2094',
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
+    },
+  };
   const mergesArmedDep = [];
+  const disarmsArmedDep = [];
   const resArmedDep = enqueueMergeReadyPrs({
     repo: REPO,
     openPrs: [
@@ -870,14 +972,22 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     mergeQueueHasDependabot: false,
     enforcedChecks: ENFORCED_MQ,
     execGh: mkLiveMockGh({
-      prFixtures,
+      prFixtures: armedDepSettlingFixtures,
       mergeCalls: mergesArmedDep,
+      disarmCalls: disarmsArmedDep,
       mqResponse: {
         data: {
           repository: {
             mergeQueue: { entries: { totalCount: 0, nodes: [] } },
             pullRequest: { mergeQueueEntry: null },
-            pullRequests: emptyOpenPrsConn(),
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({
+                number: 2094,
+                headRefName: 'dependabot/npm_and_yarn/app/pkg-2094',
+                author: { __typename: 'Bot', login: 'dependabot' },
+                autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
+              }),
+            ]),
           },
         },
       },
@@ -890,10 +1000,96 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       { number: 2095, status: 'mq-busy-skipped' },
     ],
   );
+  assert.equal(disarmsArmedDep.length, 0);
   assert.equal(mergesArmedDep.length, 0);
 
-  //     (b) Armed worker PR (not yet in MQ) defers Dependabot PRs while allowing other worker PRs to enqueue
+  //     (a2) Armed Dependabot PR whose CodeQL FAILED is automatically disarmed (--disable-auto) so worker candidates
+  //          are NOT frozen and enqueue cleanly in the very same sweep!
+  const armedDepFailedFixtures = {
+    ...prFixtures,
+    2094: {
+      ...prFixtures[2094],
+      pr: mkRestPr({
+        number: 2094,
+        headRef: 'dependabot/npm_and_yarn/app/pkg-2094',
+        headSha: SHA_DEP_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+    },
+  };
+  const mergesAfterDepDisarm = [];
+  const disarmsFailedDep = [];
+  const resAfterDepDisarm = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenDep(2094, SHA_DEP_1, { autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+      mkOpenWorker(2137, 2124, SHA_W_1),
+      mkOpenWorker(2138, 2125, SHA_W_2),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures: armedDepFailedFixtures,
+      mergeCalls: mergesAfterDepDisarm,
+      disarmCalls: disarmsFailedDep,
+      mqResponse: () => ({
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(
+              armedDepFailedFixtures[2094].pr.auto_merge
+                ? [
+                    mkOpenGqlPr({
+                      number: 2094,
+                      headRefName: 'dependabot/npm_and_yarn/app/pkg-2094',
+                      author: { __typename: 'Bot', login: 'dependabot' },
+                      autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' },
+                    }),
+                  ]
+                : [],
+            ),
+          },
+        },
+      }),
+    }),
+  });
+  assert.deepEqual(disarmsFailedDep, [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']]);
+  assert.deepEqual(
+    resAfterDepDisarm.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2094, status: 'disarmed' },
+      { number: 2137, status: 'enqueued' },
+      { number: 2138, status: 'enqueued' },
+    ],
+  );
+  assert.equal(mergesAfterDepDisarm.length, 2);
+  assert.equal(restackExitCode([], resAfterDepDisarm), 0);
+
+  //     (b) Armed worker PR with CodeQL STILL PENDING defers Dependabot PRs while allowing other worker PRs to enqueue
+  const armedWorkerSettlingFixtures = {
+    ...prFixtures,
+    2137: {
+      ...prFixtures[2137],
+      pr: mkRestPr({
+        number: 2137,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2124',
+        headSha: SHA_W_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: mkGreenCheckRuns({ pendingCodeQl: true }),
+    },
+  };
   const mergesArmedWorker = [];
+  const disarmsArmedWorker = [];
   const resArmedWorker = enqueueMergeReadyPrs({
     repo: REPO,
     openPrs: [
@@ -905,8 +1101,9 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     mergeQueueHasDependabot: false,
     enforcedChecks: ENFORCED_MQ,
     execGh: mkLiveMockGh({
-      prFixtures,
+      prFixtures: armedWorkerSettlingFixtures,
       mergeCalls: mergesArmedWorker,
+      disarmCalls: disarmsArmedWorker,
       mqResponse: {
         data: {
           repository: {
@@ -927,8 +1124,69 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       { number: 2094, status: 'mq-busy-skipped' },
     ],
   );
+  assert.equal(disarmsArmedWorker.length, 0);
   assert.equal(mergesArmedWorker.length, 1);
   assert.equal(mergesArmedWorker[0][2], '2138');
+
+  //     (b2) Armed worker PR whose CodeQL FAILED is automatically disarmed so Dependabot PR #2094 unblocks & enqueues
+  const armedWorkerFailedFixtures = {
+    ...prFixtures,
+    2137: {
+      ...prFixtures[2137],
+      pr: mkRestPr({
+        number: 2137,
+        login: WORKER_BOT_LOGIN,
+        headRef: 'agent/issue-2124',
+        headSha: SHA_W_1,
+        auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+        mergeQueueEntry: undefined,
+      }),
+      checkRuns: [
+        ...mkGreenCheckRuns({ pendingCodeQl: true }),
+        { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'failure' },
+      ],
+    },
+  };
+  const mergesAfterWorkerDisarm = [];
+  const disarmsFailedWorker = [];
+  const resAfterWorkerDisarm = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [
+      mkOpenWorker(2137, 2124, SHA_W_1, { autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } }),
+      mkOpenDep(2094, SHA_DEP_1),
+    ],
+    mergeQueueCount: 0,
+    mergeQueueHasDependabot: false,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures: armedWorkerFailedFixtures,
+      mergeCalls: mergesAfterWorkerDisarm,
+      disarmCalls: disarmsFailedWorker,
+      mqResponse: () => ({
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn(
+              armedWorkerFailedFixtures[2137].pr.auto_merge
+                ? [mkOpenGqlPr({ number: 2137, autoMergeRequest: { enabledAt: '2026-12-16T02:00:00Z' } })]
+                : [],
+            ),
+          },
+        },
+      }),
+    }),
+  });
+  assert.deepEqual(disarmsFailedWorker, [['pr', 'merge', '2137', '--repo', REPO, '--disable-auto']]);
+  assert.deepEqual(
+    resAfterWorkerDisarm.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2137, status: 'disarmed' },
+      { number: 2094, status: 'enqueued' },
+    ],
+  );
+  assert.equal(mergesAfterWorkerDisarm.length, 1);
+  assert.equal(mergesAfterWorkerDisarm[0][2], '2094');
 
   // 3. Omitted MQ state under hasMergeQueue: true fails closed (mq-busy-skipped, zero merge calls)
   const mergesOmitted = [];
@@ -960,9 +1218,9 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   assert.match(resOmitted[0].reason, /fail-closed/i);
   assert.equal(mergesOmitted.length, 0);
 
-  // 3b. Partial GraphQL error in fetchOpenPrsGraphql (unusable mergeQueue, usable pullRequests):
-  //     does NOT throw, preserves stacked-child restacking (selectRestackTargets + applyRestackTargets),
-  //     and fails closed on enqueues (mq-busy-skipped, zero gh pr merge calls)
+  // 3b. Partial GraphQL error in fetchOpenPrsGraphql (including real `gh api graphql` exit-1 thrown error with
+  //     JSON body in err.stdout): does NOT throw, preserves stacked-child restacking (selectRestackTargets +
+  //     applyRestackTargets), and fails closed on enqueues (mq-busy-skipped, zero gh pr merge calls)
   const stackedChild = {
     number: 2201,
     isDraft: false,
@@ -978,8 +1236,8 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     autoMergeRequest: null,
     timelineItems: { nodes: [] },
   };
-  const partialRes = fetchOpenPrsGraphql(REPO, () =>
-    JSON.stringify({
+  const partialRes = fetchOpenPrsGraphql(REPO, () => {
+    const body = JSON.stringify({
       errors: [{ message: 'mergeQueue temporarily unavailable' }],
       data: {
         repository: {
@@ -987,8 +1245,9 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
           pullRequests: emptyOpenPrsConn([stackedChild, mkOpenWorker(2137, 2124, SHA_W_1), mkOpenDep(2094, SHA_DEP_1)]),
         },
       },
-    }),
-  );
+    });
+    throw Object.assign(new Error('Command failed: gh api graphql'), { status: 1, stdout: body, stderr: 'gh: mergeQueue temporarily unavailable\n' });
+  });
   assert.equal(partialRes.mergeQueueCount, null);
   assert.equal(partialRes.mergeQueueHasDependabot, null);
   assert.equal(partialRes.nodes.length, 3);

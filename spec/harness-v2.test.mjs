@@ -9325,6 +9325,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     nowMs,
     execGh: (args) => {
       if (args[0] === 'pr' && args[1] === 'merge') {
+        if (args.includes('--disable-auto')) return '';
         restackMerges.push(args);
         return '';
       }
@@ -9393,6 +9394,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     mergeablePollDelaysMs: [],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         pendingCheckNotifs.push(args[args.indexOf('--body') + 1]);
         return '';
@@ -9431,6 +9433,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     mergeablePollDelaysMs: [],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         lookupFailNotifs.push(args);
         return '';
@@ -11788,6 +11791,7 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
     mergeablePollDelaysMs: [10, 10],
     nowMs,
     execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) return '';
       if (args[0] === 'issue' && args[1] === 'comment') {
         unarmedComments.push({ issue: args[2], body: args[args.indexOf('--body') + 1] });
         return '';

@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import {
   HOLD_MERGE_LABEL,
   closeOrphanPrIfIssueClosed,
+  disarmStaleAutoMerge,
   evaluateLivePrAutoMerge,
   extractWorkerIssueNumber,
   fetchEnforcedBranchChecks,
@@ -22,6 +23,7 @@ import {
   isGraphqlDependabotPr,
   isUnknownMergeability,
   notifyMergeConflict,
+  shouldDisarmArmedPr,
   summarizeBaseMergeQueue,
 } from './auto-merge-gate.mjs';
 import { WORKER_BOT_LOGIN } from './constants.mjs';
@@ -212,7 +214,31 @@ export function fetchOpenPrsGraphql(repo, execGh = gh) {
   for (let page = 0; page < 10; page++) {
     const args = ['api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`, '-f', `query=${OPEN_PRS_QUERY}`];
     if (cursor) args.push('-F', `cursor=${cursor}`);
-    const data = JSON.parse(execGh(args));
+    let raw;
+    try {
+      raw = execGh(args);
+    } catch (err) {
+      const stdout =
+        typeof err?.stdout === 'string'
+          ? err.stdout
+          : Buffer.isBuffer(err?.stdout)
+            ? err.stdout.toString('utf8')
+            : '';
+      let parsedErrBody = null;
+      if (stdout.trim()) {
+        try {
+          parsedErrBody = JSON.parse(stdout);
+        } catch {
+          parsedErrBody = null;
+        }
+      }
+      if (parsedErrBody?.data?.repository?.pullRequests) {
+        raw = stdout;
+      } else {
+        throw err;
+      }
+    }
+    const data = JSON.parse(raw);
     const hasGqlErrors = Array.isArray(data?.errors) && data.errors.length > 0;
     if (hasGqlErrors) {
       hadGqlErrors = true;
@@ -258,7 +284,7 @@ export function fetchOpenPrsGraphql(repo, execGh = gh) {
         openPrsTruncated,
       });
       mergeQueueCount = summary.totalCount;
-      mergeQueueHasDependabot = summary.hasDependabot || summary.hasArmedDependabot || summary.truncated;
+      mergeQueueHasDependabot = summary.hasDependabot || summary.truncated;
     } catch (err) {
       process.stderr.write(
         `restack-open-prs: mergeQueue state unavailable (${err?.message ?? err}); continuing restack with fail-closed MQ deferral\n`,
@@ -424,6 +450,7 @@ export function enqueueMergeReadyPrs({
     mergeQueueCount >= 0 &&
     typeof mergeQueueHasDependabot === 'boolean';
   const mergeQueueUnknown = hasMergeQueue && !mergeQueueStateKnown;
+  const skip = skipNumbers instanceof Set ? skipNumbers : new Set(skipNumbers);
   const isSameRepoMainOpenPr = (p) => {
     if (!p || typeof p !== 'object') return false;
     if (String(p.baseRefName ?? '') !== 'main') return false;
@@ -431,20 +458,99 @@ export function enqueueMergeReadyPrs({
     const baseRepo = String(p.baseRepository?.nameWithOwner ?? '');
     return Boolean(headRepo && headRepo === baseRepo && (!repo || headRepo === repo));
   };
-  const isQueuedOrArmed = (p) => p?.mergeQueueEntry != null || (isSameRepoMainOpenPr(p) && p?.autoMergeRequest != null);
   const results = [];
-  let totalPollMs = 0;
-  let hasDependabotInMq =
-    mergeQueueUnknown ||
-    mergeQueueHasDependabot === true ||
-    openPrs.some((p) => isQueuedOrArmed(p) && isGraphqlDependabotPr(p, { baseRef: 'main', repo }));
-  let mergeQueueOccupied =
-    mergeQueueUnknown ||
-    hasDependabotInMq ||
-    (typeof mergeQueueCount === 'number' && mergeQueueCount > 0) ||
-    openPrs.some(isQueuedOrArmed);
-  let dependabotEnqueued = false;
   const externalRunsCache = new Map();
+  const disarmedNumbers = new Set();
+  if (hasMergeQueue && !mergeQueueUnknown) {
+    const hasDependabotCandidates = candidates.some((c) => c.isDependabot);
+    const candidateNumbers = new Set(candidates.map((c) => c.number));
+    const armedToCheck = openPrs.filter((p) => {
+      if (!p || p.isDraft || p.mergeQueueEntry != null || p.autoMergeRequest == null) return false;
+      const num = Number(p.number);
+      if (!Number.isInteger(num) || num <= 0 || skip.has(num)) return false;
+      if (!isSameRepoMainOpenPr(p) || !SHA_RE.test(String(p.headRefOid ?? ''))) return false;
+      if (isGraphqlDependabotPr(p, { baseRef: 'main', repo })) return true;
+      return hasDependabotCandidates && !candidateNumbers.has(num);
+    });
+    for (const p of armedToCheck) {
+      const num = Number(p.number);
+      const headRef = String(p.headRefName ?? '');
+      const headSha = String(p.headRefOid ?? '');
+      try {
+        const evalRes = evaluateLivePrAutoMerge({
+          repo,
+          prNum: num,
+          headSha,
+          enforcedChecks: resolvedEnforced,
+          skipIfAutoMergeArmed: false,
+          externalRunsCache,
+          execGh,
+        });
+        const { decision, pr: livePr } = evalRes;
+        if (livePr && livePr.auto_merge == null && livePr.mergeQueueEntry == null) {
+          disarmedNumbers.add(num);
+          continue;
+        }
+        if (shouldDisarmArmedPr(decision, livePr)) {
+          const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
+          if (disarm.disarmed) disarmedNumbers.add(num);
+          if (decision?.action === 'merge-conflict' && decision.issueNumber) {
+            const notif = notifyMergeConflict({
+              repo,
+              issueNumber: decision.issueNumber,
+              prNum: num,
+              headSha,
+              execGh,
+              nowMs,
+            });
+            results.push({
+              number: num,
+              headRef,
+              headSha,
+              action: notif.closedPr ? 'close-orphan' : 'merge-conflict',
+              status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'conflict-notified' : 'conflict-deduped',
+              conflictNotified: notif.notified,
+              disarmed: disarm.disarmed,
+              reason: notif.closedPr ? notif.reason : decision.reason,
+            });
+          } else if (disarm.disarmed) {
+            results.push({
+              number: num,
+              headRef,
+              headSha,
+              action: 'disarm-auto',
+              status: 'disarmed',
+              reason: `${decision.reason}; disabled stale auto-merge`,
+            });
+          }
+        }
+      } catch (err) {
+        const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
+        process.stderr.write(
+          `restack-open-prs: failed to re-evaluate armed PR #${num} (${msg}); keeping fail-closed MQ deferral\n`,
+        );
+      }
+    }
+  }
+  const isActiveQueuedOrArmed = (p) =>
+    p?.mergeQueueEntry != null ||
+    (!disarmedNumbers.has(Number(p?.number)) && isSameRepoMainOpenPr(p) && p?.autoMergeRequest != null);
+  const recomputeBaseMqFlags = () => {
+    const depActive =
+      mergeQueueUnknown ||
+      mergeQueueHasDependabot === true ||
+      openPrs.some((p) => isActiveQueuedOrArmed(p) && isGraphqlDependabotPr(p, { baseRef: 'main', repo }));
+    const anyActive =
+      mergeQueueUnknown ||
+      depActive ||
+      (typeof mergeQueueCount === 'number' && mergeQueueCount > 0) ||
+      openPrs.some(isActiveQueuedOrArmed);
+    return { depActive, anyActive };
+  };
+  let totalPollMs = 0;
+  let { depActive: hasDependabotInMq, anyActive: mergeQueueOccupied } = recomputeBaseMqFlags();
+  let enqueuedAnyThisSweep = false;
+  let dependabotEnqueued = false;
   for (const c of candidates) {
     if (c.isDependabot && (mergeQueueOccupied || dependabotEnqueued)) {
       results.push({
@@ -523,6 +629,17 @@ export function enqueueMergeReadyPrs({
         totalPollMs += delayMs;
       }
       const { decision, mergeArgs, pr: livePr } = evalRes;
+      let disarmedStale = false;
+      if (shouldDisarmArmedPr(decision, livePr)) {
+        const disarm = disarmStaleAutoMerge({ repo, prNum: c.number, execGh });
+        if (disarm.disarmed) {
+          disarmedStale = true;
+          disarmedNumbers.add(c.number);
+          const refreshed = recomputeBaseMqFlags();
+          hasDependabotInMq = refreshed.depActive || dependabotEnqueued;
+          mergeQueueOccupied = refreshed.anyActive || enqueuedAnyThisSweep || dependabotEnqueued;
+        }
+      }
       const issueNumber =
         decision?.action === 'merge-conflict'
           ? decision.issueNumber
@@ -533,6 +650,16 @@ export function enqueueMergeReadyPrs({
             ? extractWorkerIssueNumber(c.headRef)
             : null;
       if (issueNumber) {
+        if (!disarmedStale && livePr?.auto_merge != null && livePr?.mergeQueueEntry == null) {
+          const disarm = disarmStaleAutoMerge({ repo, prNum: c.number, execGh });
+          if (disarm.disarmed) {
+            disarmedStale = true;
+            disarmedNumbers.add(c.number);
+            const refreshed = recomputeBaseMqFlags();
+            hasDependabotInMq = refreshed.depActive || dependabotEnqueued;
+            mergeQueueOccupied = refreshed.anyActive || enqueuedAnyThisSweep || dependabotEnqueued;
+          }
+        }
         const notif = notifyMergeConflict({
           repo,
           issueNumber,
@@ -561,6 +688,7 @@ export function enqueueMergeReadyPrs({
           action: 'merge-conflict',
           status: notif.notified ? 'conflict-notified' : 'conflict-deduped',
           conflictNotified: notif.notified,
+          ...(disarmedStale ? { disarmed: true } : {}),
           reason:
             decision?.action === 'merge-conflict'
               ? decision.reason
@@ -579,6 +707,7 @@ export function enqueueMergeReadyPrs({
           headSha: c.headSha,
           action: decision.action,
           status: decision?.waitKind === 'mq-busy' ? 'mq-busy-skipped' : decision.action,
+          ...(disarmedStale ? { disarmed: true } : {}),
           reason: decision.reason,
         });
         continue;
@@ -597,6 +726,7 @@ export function enqueueMergeReadyPrs({
         continue;
       }
       execGh(mergeArgs);
+      enqueuedAnyThisSweep = true;
       mergeQueueOccupied = true;
       if (c.isDependabot) {
         dependabotEnqueued = true;
@@ -614,6 +744,7 @@ export function enqueueMergeReadyPrs({
     } catch (err) {
       const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
       if (/already in(?: the)? merge queue/i.test(msg)) {
+        enqueuedAnyThisSweep = true;
         mergeQueueOccupied = true;
         if (c.isDependabot) {
           dependabotEnqueued = true;

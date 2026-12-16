@@ -309,6 +309,7 @@ export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
 const ALREADY_MERGED_RE = /already merged/i;
 const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
+const NOT_ARMED_RE = /auto-?merge is not enabled|not enabled|already disabled/i;
 const STALE_PR_RE =
   /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
 const CLEAN_STATUS_RE = /in clean status/i;
@@ -1031,6 +1032,35 @@ export function evaluateLivePrAutoMerge({
   return { decision, mergeArgs, pr };
 }
 
+export function disarmStaleAutoMerge({ repo, prNum, execGh = gh } = {}) {
+  const num = Number(prNum);
+  if (!repo || !Number.isInteger(num) || num <= 0) {
+    return { disarmed: false, alreadyDisarmed: false, reason: 'invalid-target' };
+  }
+  try {
+    execGh(['pr', 'merge', String(num), '--repo', repo, '--disable-auto']);
+    return { disarmed: true, alreadyDisarmed: false, reason: 'disabled-auto-merge' };
+  } catch (err) {
+    const msg = String(err?.stderr ?? err?.message ?? err).trim();
+    if (NOT_ARMED_RE.test(msg) || ALREADY_CLOSED_PR_RE.test(msg)) {
+      return { disarmed: true, alreadyDisarmed: true, reason: 'already-disarmed-or-closed', message: msg };
+    }
+    process.stderr.write(
+      `auto-merge-gate: failed to disable stale auto-merge on PR #${num} (${msg.slice(0, 200)})\n`,
+    );
+    return { disarmed: false, alreadyDisarmed: false, reason: 'disarm-failed', message: msg };
+  }
+}
+
+export function shouldDisarmArmedPr(decision, pr) {
+  if (!pr || pr.auto_merge == null || pr.mergeQueueEntry != null) return false;
+  return (
+    decision?.action === 'block' ||
+    decision?.action === 'merge-conflict' ||
+    (decision?.action === 'wait' && decision?.waitKind === 'mq-busy')
+  );
+}
+
 export function closeOrphanPrIfIssueClosed({ repo, issueNumber, prNum, execGh = gh } = {}) {
   const issueNum = Number(issueNumber);
   const prNumber = Number(prNum);
@@ -1262,6 +1292,10 @@ export function runCheckAndMerge({
   let mergeOutcome = null;
   let conflictNotification = null;
   let orphanClosure = null;
+  let autoMergeDisarm = null;
+  if (shouldDisarmArmedPr(result.decision, result.pr)) {
+    autoMergeDisarm = disarmStaleAutoMerge({ repo, prNum, execGh });
+  }
   if (result.decision?.action === 'merge-conflict' && result.decision.issueNumber) {
     let checkedIssueState;
     try {
@@ -1327,7 +1361,7 @@ export function runCheckAndMerge({
       });
     }
   }
-  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification, orphanClosure };
+  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification, orphanClosure, autoMergeDisarm };
 }
 
 export function autoMergeExitCode(decision = {}) {
@@ -1349,12 +1383,17 @@ function main(argv) {
     return 2;
   }
 
-  const { decision, mergeOutcome, conflictNotification, orphanClosure } = runCheckAndMerge({
+  const { decision, mergeOutcome, conflictNotification, orphanClosure, autoMergeDisarm } = runCheckAndMerge({
     repo,
     prNum,
     headSha,
     selfCheckName,
   });
+  if (autoMergeDisarm) {
+    process.stderr.write(
+      `auto-merge-gate: auto-merge-disarmed=${Boolean(autoMergeDisarm.disarmed)} reason=${autoMergeDisarm.reason}\n`,
+    );
+  }
   if (conflictNotification) {
     process.stderr.write(
       `auto-merge-gate: conflict-notified=${Boolean(conflictNotification.notified)} reason=${conflictNotification.reason} issue=#${conflictNotification.issueNumber ?? '?'}\n`,
@@ -1372,6 +1411,7 @@ function main(argv) {
   }
   const output = {
     ...decision,
+    ...(autoMergeDisarm ? { autoMergeDisarm } : {}),
     ...(conflictNotification ? { conflictNotification } : {}),
     ...(orphanClosure ? { orphanClosure } : {}),
     ...(mergeOutcome
