@@ -5,8 +5,9 @@
 // 2) sweep open same-repo agent/issue-* PRs and allowlisted dependabot/* Bot PRs targeting main via auto-merge-gate.mjs
 //    to enqueue merge-ready PRs with bidirectional Dependabot/non-Dependabot Merge Queue isolation (both restack-open-prs.mjs
 //    and per-PR auto-merge-gate.mjs serialize at most 1 dependabot/* PR only when main's mergeQueue is empty AND defer
-//    non-Dependabot PRs while a Dependabot PR is in main's mergeQueue to prevent mixed-batch verify-merge-group rejections
-//    and adjacent lockfile collisions).
+//    non-Dependabot PRs while a Dependabot PR is in main's mergeQueue — intentionally prioritizing worker throughput under
+//    active traffic per L-128 to prevent mixed-batch verify-merge-group rejections and adjacent lockfile collisions; any
+//    residual sub-second concurrent check-then-act race remains guarded fail-closed by verify-merge-group.mjs).
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -204,25 +205,44 @@ export function fetchOpenPrsGraphql(repo, execGh = gh) {
   if (!owner || !name) throw new Error(`invalid GH_REPO: ${repo}`);
   const nodes = [];
   let mergeQueueCount = null;
-  let mergeQueueHasDependabot = false;
+  let mergeQueueHasDependabot = null;
+  let mergeQueueResolved = false;
   let cursor = null;
   for (let page = 0; page < 10; page++) {
     const args = ['api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`, '-f', `query=${OPEN_PRS_QUERY}`];
     if (cursor) args.push('-F', `cursor=${cursor}`);
     const data = JSON.parse(execGh(args));
-    if (Array.isArray(data?.errors) && data.errors.length > 0) {
-      throw new Error(`openPrs GraphQL error: ${data.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+    const hasGqlErrors = Array.isArray(data?.errors) && data.errors.length > 0;
+    if (hasGqlErrors) {
+      process.stderr.write(
+        `restack-open-prs: GraphQL partial error on page ${page + 1} (${data.errors.map((e) => e?.message ?? String(e)).join('; ')}); continuing restack with fail-closed MQ deferral\n`,
+      );
+      mergeQueueCount = null;
+      mergeQueueHasDependabot = null;
+      mergeQueueResolved = true;
     }
-    if (mergeQueueCount === null) {
+    if (!mergeQueueResolved) {
       const mq = data?.data?.repository?.mergeQueue;
-      if (mq !== undefined && mq !== null) {
+      try {
         const summary = summarizeBaseMergeQueue(mq, { baseRef: 'main', repo });
         mergeQueueCount = summary.totalCount;
         mergeQueueHasDependabot = summary.hasDependabot || (summary.truncated && summary.totalCount > 0);
+      } catch (err) {
+        process.stderr.write(
+          `restack-open-prs: mergeQueue state unavailable (${err?.message ?? err}); continuing restack with fail-closed MQ deferral\n`,
+        );
+        mergeQueueCount = null;
+        mergeQueueHasDependabot = null;
       }
+      mergeQueueResolved = true;
     }
     const conn = data?.data?.repository?.pullRequests;
-    if (!conn) break;
+    if (!conn) {
+      if (page === 0 && hasGqlErrors) {
+        throw new Error(`openPrs GraphQL error: ${data.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+      }
+      break;
+    }
     nodes.push(...(conn.nodes ?? []));
     if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
     cursor = conn.pageInfo.endCursor;
@@ -367,7 +387,7 @@ export function enqueueMergeReadyPrs({
   openPrs = [],
   skipNumbers = new Set(),
   mergeQueueCount = null,
-  mergeQueueHasDependabot = false,
+  mergeQueueHasDependabot = null,
   execGh = gh,
   enforcedChecks = undefined,
   sleepFn = sleepSync,
@@ -379,12 +399,21 @@ export function enqueueMergeReadyPrs({
   if (candidates.length === 0) return [];
   const resolvedEnforced =
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, 'main', { execGh });
+  const hasMergeQueue = Boolean(resolvedEnforced?.hasMergeQueue);
+  const mergeQueueStateKnown =
+    typeof mergeQueueCount === 'number' &&
+    Number.isInteger(mergeQueueCount) &&
+    mergeQueueCount >= 0 &&
+    typeof mergeQueueHasDependabot === 'boolean';
+  const mergeQueueUnknown = hasMergeQueue && !mergeQueueStateKnown;
   const results = [];
   let totalPollMs = 0;
   let hasDependabotInMq =
-    Boolean(mergeQueueHasDependabot) ||
+    mergeQueueUnknown ||
+    mergeQueueHasDependabot === true ||
     openPrs.some((p) => p?.mergeQueueEntry != null && isGraphqlDependabotPr(p, { baseRef: 'main', repo }));
   let mergeQueueOccupied =
+    mergeQueueUnknown ||
     hasDependabotInMq ||
     (typeof mergeQueueCount === 'number' && mergeQueueCount > 0) ||
     openPrs.some((p) => p?.mergeQueueEntry != null);
@@ -398,9 +427,11 @@ export function enqueueMergeReadyPrs({
         headSha: c.headSha,
         action: 'skip',
         status: 'mq-busy-skipped',
-        reason: dependabotEnqueued
-          ? 'at most 1 dependabot PR enqueued per sweep (1-at-a-time serialization)'
-          : 'merge queue is non-empty; deferring dependabot PR until queue drains',
+        reason: mergeQueueUnknown
+          ? 'main merge queue state unavailable (fail-closed); deferring dependabot PR'
+          : dependabotEnqueued
+            ? 'at most 1 dependabot PR enqueued per sweep (1-at-a-time serialization)'
+            : 'merge queue is non-empty; deferring dependabot PR until queue drains',
       });
       continue;
     }
@@ -411,7 +442,9 @@ export function enqueueMergeReadyPrs({
         headSha: c.headSha,
         action: 'skip',
         status: 'mq-busy-skipped',
-        reason: 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
+        reason: mergeQueueUnknown
+          ? 'main merge queue state unavailable (fail-closed); deferring non-dependabot PR'
+          : 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
       });
       continue;
     }
@@ -531,7 +564,9 @@ export function enqueueMergeReadyPrs({
           headSha: c.headSha,
           action: 'skip',
           status: 'mq-busy-skipped',
-          reason: 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
+          reason: mergeQueueUnknown
+            ? 'main merge queue state unavailable (fail-closed); deferring non-dependabot PR'
+            : 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
         });
         continue;
       }

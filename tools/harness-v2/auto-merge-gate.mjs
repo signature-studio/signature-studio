@@ -369,7 +369,7 @@ export function evaluateAutoMerge({
   selfCheckName = '',
   enforcedChecks = null,
   mergeQueueLookupFailed = false,
-  baseMergeQueue = null,
+  baseMergeQueue,
 }) {
   const state = String(pr.state ?? '').toLowerCase();
   if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
@@ -619,7 +619,26 @@ export function evaluateAutoMerge({
       reason: `PR has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge`,
     };
   }
-  if (hasMergeQueue && baseMergeQueue !== null) {
+  // Bidirectional Dependabot / non-Dependabot MQ isolation (fail-closed if main MQ state is unavailable).
+  // Eliminates deterministic mid-queue mixed-batch injection; any residual sub-second concurrent check-then-act race
+  // remains guarded fail-closed by verify-merge-group.mjs and recovered by oc-bridge dequeued recheck / push: main sweep.
+  if (hasMergeQueue) {
+    const validBaseMq =
+      baseMergeQueue !== null &&
+      typeof baseMergeQueue === 'object' &&
+      typeof baseMergeQueue.totalCount === 'number' &&
+      Number.isInteger(baseMergeQueue.totalCount) &&
+      baseMergeQueue.totalCount >= 0 &&
+      typeof baseMergeQueue.hasDependabot === 'boolean' &&
+      typeof baseMergeQueue.truncated === 'boolean';
+    if (!validBaseMq) {
+      return {
+        action: 'wait',
+        reason: 'waiting: main merge queue state unavailable (fail-closed; re-run auto-merge job to retry)',
+        waitKind: 'lookup',
+        settleable: true,
+      };
+    }
     if (dependabotPr && baseMergeQueue.totalCount > 0) {
       return {
         action: 'wait',
@@ -788,7 +807,6 @@ export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) 
 }
 
 export function summarizeBaseMergeQueue(mergeQueue, { baseRef = 'main', repo = '' } = {}) {
-  if (mergeQueue === undefined) return null;
   const entries = mergeQueue?.entries;
   const rawTotal = entries?.totalCount;
   const totalCount = typeof rawTotal === 'number' ? rawTotal : Number.NaN;
@@ -817,7 +835,9 @@ export function summarizeBaseMergeQueue(mergeQueue, { baseRef = 'main', repo = '
 
 export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = gh) {
   const [owner, name] = String(repo).split('/');
-  if (!owner || !name) return { mergeQueueEntry: null, baseMergeQueue: null };
+  if (!owner || !name) {
+    throw new Error(`invalid repository for mergeQueue lookup: ${repo}`);
+  }
   const resolvedBaseRef = String(baseRef || 'main');
   const raw = execGh([
     'api',
@@ -907,13 +927,13 @@ export function evaluateLivePrAutoMerge({
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, baseRef, { execGh });
 
   let mergeQueueLookupFailed = false;
-  let baseMergeQueue = null;
-  if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry === undefined) {
+  let baseMergeQueue;
+  if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry == null) {
     let fetched = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const mqState = fetchPrMergeQueueState(repo, prNum, baseRef, execGh);
-        pr.mergeQueueEntry = mqState.mergeQueueEntry;
+        if (pr.mergeQueueEntry === undefined) pr.mergeQueueEntry = mqState.mergeQueueEntry;
         baseMergeQueue = mqState.baseMergeQueue;
         fetched = true;
         break;

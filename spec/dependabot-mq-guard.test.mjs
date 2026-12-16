@@ -21,9 +21,11 @@ import {
   WORKER_BOT_LOGIN,
 } from '../tools/harness-v2/constants.mjs';
 import {
+  applyRestackTargets,
   enqueueMergeReadyPrs,
   fetchOpenPrsGraphql,
   restackExitCode,
+  selectRestackTargets,
 } from '../tools/harness-v2/restack-open-prs.mjs';
 
 const REPO = 'signature-studio/signature-studio';
@@ -186,7 +188,7 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   );
   assert.equal(isGraphqlDependabotPr(mkWorkerMqNode().pullRequest, { repo: REPO }), false);
 
-  assert.equal(summarizeBaseMergeQueue(undefined), null);
+  assert.throws(() => summarizeBaseMergeQueue(undefined, { repo: REPO }), /mergeQueue entries unavailable/);
   assert.deepEqual(summarizeBaseMergeQueue({ entries: { totalCount: 0, nodes: [] } }, { repo: REPO }), {
     totalCount: 0,
     hasDependabot: false,
@@ -207,7 +209,7 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
   assert.throws(() => summarizeBaseMergeQueue(null, { repo: REPO }), /mergeQueue entries unavailable/);
   assert.throws(() => summarizeBaseMergeQueue({ entries: { totalCount: null, nodes: [] } }), /mergeQueue entries unavailable/);
 
-  // Single GraphQL call returns both mergeQueueEntry and baseMergeQueue; legacy mock without mergeQueue stays null
+  // Single GraphQL call returns both mergeQueueEntry and baseMergeQueue; missing owner/name or omitted mergeQueue fails closed
   const calls = [];
   const state = fetchPrMergeQueueState(REPO, 2094, 'main', (args) => {
     calls.push(args);
@@ -227,11 +229,14 @@ test('auto-merge-gate: isGraphqlDependabotPr, summarizeBaseMergeQueue, and fetch
     baseMergeQueue: { totalCount: 2, hasDependabot: true, truncated: false },
   });
 
-  const legacyState = fetchPrMergeQueueState(REPO, 2094, 'main', () =>
-    JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } }),
+  assert.throws(() => fetchPrMergeQueueState('invalid-repo-no-slash', 2094, 'main', () => '{}'), /invalid repository/);
+  assert.throws(
+    () =>
+      fetchPrMergeQueueState(REPO, 2094, 'main', () =>
+        JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } }),
+      ),
+    /mergeQueue entries unavailable/,
   );
-  assert.deepEqual(legacyState, { mergeQueueEntry: null, baseMergeQueue: null });
-
   assert.throws(
     () => fetchPrMergeQueueState(REPO, 2094, 'main', () => JSON.stringify({ errors: [{ message: 'rate limited' }] })),
     /mergeQueue GraphQL error/,
@@ -375,6 +380,35 @@ test('auto-merge-gate: evaluateAutoMerge enforces bidirectional Dependabot / non
   assert.equal(conflictingWorker.action, 'merge-conflict');
   assert.equal(conflictingWorker.issueNumber, 2124);
   assert.equal(autoMergeExitCode(conflictingWorker), 0);
+
+  // 6. Missing or null baseMergeQueue under hasMergeQueue: true fails closed (waitKind: 'lookup', exit 1; never fail-open)
+  for (const badMq of [undefined, null, { totalCount: -1, hasDependabot: false, truncated: false }]) {
+    const missingMqDep = evaluateAutoMerge({
+      pr: depPr,
+      files: depFiles,
+      reviews: depReviews,
+      checkRuns: mkGreenCheckRuns(),
+      externalCheckRuns: mkDepExternalRuns(),
+      enforcedChecks: ENFORCED_MQ,
+      baseMergeQueue: badMq,
+    });
+    assert.equal(missingMqDep.action, 'wait');
+    assert.equal(missingMqDep.waitKind, 'lookup');
+    assert.equal(missingMqDep.settleable, true);
+    assert.equal(autoMergeExitCode(missingMqDep), 1);
+
+    const missingMqWorker = evaluateAutoMerge({
+      pr: workerPr,
+      files: workerFiles,
+      reviews: workerReviews,
+      checkRuns: mkGreenCheckRuns(),
+      enforcedChecks: ENFORCED_MQ,
+      baseMergeQueue: badMq,
+    });
+    assert.equal(missingMqWorker.action, 'wait');
+    assert.equal(missingMqWorker.waitKind, 'lookup');
+    assert.equal(autoMergeExitCode(missingMqWorker), 1);
+  }
 });
 
 test('auto-merge-gate: evaluateLivePrAutoMerge and runCheckAndMerge enforce MQ isolation with 1 GraphQL call, exit 0, and fail-closed on null mergeQueue', () => {
@@ -680,7 +714,37 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
   assert.equal(conflictsDepBusy.length, 1);
   assert.equal(restackExitCode([], resDepBusy), 0);
 
-  // 3. Even if mergeQueueHasDependabot is omitted, a Dependabot PR in openPrs with mergeQueueEntry != null defers workers
+  // 3. Even when mergeQueueCount/mergeQueueHasDependabot are omitted under hasMergeQueue: true, enqueueMergeReadyPrs
+  //    fails closed (mq-busy-skipped, zero merge calls), and a Dependabot PR in openPrs with mergeQueueEntry != null
+  //    defers workers even when mergeQueueHasDependabot is explicitly false
+  const mergesOmitted = [];
+  const resOmitted = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: [mkOpenWorker(2137, 2124, SHA_W_1), mkOpenDep(2095, SHA_DEP_2)],
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures,
+      mergeCalls: mergesOmitted,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+            pullRequest: { mergeQueueEntry: null },
+          },
+        },
+      },
+    }),
+  });
+  assert.deepEqual(
+    resOmitted.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2137, status: 'mq-busy-skipped' },
+      { number: 2095, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.match(resOmitted[0].reason, /fail-closed/i);
+  assert.equal(mergesOmitted.length, 0);
+
   const mergesInferred = [];
   const resInferred = enqueueMergeReadyPrs({
     repo: REPO,
@@ -689,11 +753,20 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
       mkOpenWorker(2137, 2124, SHA_W_1),
       mkOpenDep(2095, SHA_DEP_2),
     ],
+    mergeQueueCount: 1,
+    mergeQueueHasDependabot: false,
     enforcedChecks: ENFORCED_MQ,
     execGh: mkLiveMockGh({
       prFixtures,
       mergeCalls: mergesInferred,
-      mqResponse: { data: { repository: { pullRequest: { mergeQueueEntry: null } } } },
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 1, nodes: [mkMqPrNode({ number: 2094 })] } },
+            pullRequest: { mergeQueueEntry: null },
+          },
+        },
+      },
     }),
   });
   assert.deepEqual(
@@ -704,6 +777,84 @@ test('restack-open-prs: fetchOpenPrsGraphql and enqueueMergeReadyPrs enforce bid
     ],
   );
   assert.equal(mergesInferred.length, 0);
+
+  // 3b. Partial GraphQL error in fetchOpenPrsGraphql (unusable mergeQueue, usable pullRequests):
+  //     does NOT throw, preserves stacked-child restacking (selectRestackTargets + applyRestackTargets),
+  //     and fails closed on enqueues (mq-busy-skipped, zero gh pr merge calls)
+  const stackedChild = {
+    number: 2201,
+    isDraft: false,
+    baseRefName: 'agent/issue-2200',
+    headRefName: 'agent/issue-2201',
+    headRefOid: SHA_W_1,
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+    headRepository: { nameWithOwner: REPO },
+    baseRepository: { nameWithOwner: REPO },
+    mergeQueueEntry: null,
+    autoMergeRequest: null,
+    timelineItems: { nodes: [] },
+  };
+  const partialRes = fetchOpenPrsGraphql(REPO, () =>
+    JSON.stringify({
+      errors: [{ message: 'mergeQueue temporarily unavailable' }],
+      data: {
+        repository: {
+          mergeQueue: null,
+          pullRequests: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [stackedChild, mkOpenWorker(2137, 2124, SHA_W_1), mkOpenDep(2094, SHA_DEP_1)],
+          },
+        },
+      },
+    }),
+  );
+  assert.equal(partialRes.mergeQueueCount, null);
+  assert.equal(partialRes.mergeQueueHasDependabot, null);
+  assert.equal(partialRes.nodes.length, 3);
+
+  const restackTargets = selectRestackTargets({
+    repo: REPO,
+    mergedParents: new Map([['agent/issue-2200', { number: 2200, mergedAtMs: Date.parse('2026-12-16T02:00:00Z') }]]),
+    openPrs: partialRes.nodes,
+  });
+  assert.equal(restackTargets.length, 1);
+  assert.equal(restackTargets[0].number, 2201);
+  const restackCalls = [];
+  const restackApplied = applyRestackTargets(REPO, restackTargets, (args) => {
+    restackCalls.push(args);
+    if (args[0] === 'api' && args[1] === `repos/${REPO}/issues/2201`) return JSON.stringify({ state: 'open' });
+    return '';
+  });
+  assert.equal(restackApplied[0].status, 'updated');
+  assert.equal(restackApplied[0].retargeted, true);
+  assert.ok(restackCalls.some((a) => a.includes('PATCH') && a.includes(`repos/${REPO}/pulls/2201`)));
+  assert.ok(restackCalls.some((a) => a.includes('PUT') && a.includes(`repos/${REPO}/pulls/2201/update-branch`)));
+
+  const partialMerges = [];
+  const partialEnqueues = enqueueMergeReadyPrs({
+    repo: REPO,
+    openPrs: partialRes.nodes,
+    skipNumbers: new Set(restackTargets.map((t) => t.number)),
+    mergeQueueCount: partialRes.mergeQueueCount,
+    mergeQueueHasDependabot: partialRes.mergeQueueHasDependabot,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures,
+      mergeCalls: partialMerges,
+      mqResponse: { data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null } } } },
+    }),
+  });
+  assert.deepEqual(
+    partialEnqueues.map((r) => ({ number: r.number, status: r.status })),
+    [
+      { number: 2137, status: 'mq-busy-skipped' },
+      { number: 2094, status: 'mq-busy-skipped' },
+    ],
+  );
+  assert.equal(partialMerges.length, 0);
+  assert.equal(restackExitCode(restackApplied, partialEnqueues), 0);
 
   // 4. Once MQ has NO Dependabot PR (empty or workers-only), ALL worker candidates enqueue normally while Dependabot defers
   const mergesWorkersOnly = [];
