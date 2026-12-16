@@ -1101,6 +1101,13 @@ export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
     return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
   }
+  if (
+    isDependabotPr(pr) &&
+    decision?.action === 'wait' &&
+    (decision?.waitKind === 'checks' || decision?.waitKind === 'review')
+  ) {
+    return true;
+  }
   return false;
 }
 
