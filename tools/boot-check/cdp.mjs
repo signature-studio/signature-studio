@@ -51,8 +51,9 @@ export async function launchChrome({
 }) {
   const port = await freePort();
   fs.mkdirSync(profile, { recursive: true });
+  // --enable-unsafe-swiftshader: Chrome 159+ disables automatic SwiftShader WebGL2 fallback under --disable-gpu on GPU-less headless runners
   const args = [
-    '--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--enable-unsafe-swiftshader', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage', '--mute-audio', ...extraArgs, url,
   ];
   const proc = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -90,7 +91,7 @@ export class Cdp {
     this.nextId = 1; this.pending = new Map(); this.handlers = []; this.closed = false;
     this.ws = new WebSocket(wsUrl);
     this.opened = new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = (e) => rej(new Error('ws error')); });
-    this.ws.onclose = () => { this.closed = true; for (const [, p] of this.pending) p.reject(new Error('ws closed')); };
+    this.ws.onclose = () => { this.closed = true; for (const [, p] of this.pending) p.reject(new Error('ws closed')); this.pending.clear(); };
     this.ws.onmessage = (ev) => {
       const m = JSON.parse(ev.data);
       if (m.id && this.pending.has(m.id)) {
@@ -101,10 +102,16 @@ export class Cdp {
   }
   on(h) { this.handlers.push(h); }
   send(method, params = {}, sessionId) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('ws closed'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+      try {
+        this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e);
+      }
     });
   }
   close() { try { this.ws.close(); } catch { /* ignore */ } }

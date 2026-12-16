@@ -35,14 +35,44 @@ const ISOLATION = [
 
 // the state, not timeline.idle: the Worker sends the 'idle' mark before the 'idle' message that sets engine-idle, so timeline.idle is set for a moment while the state is still 'running'
 const POLL = `(() => { const a = window.__app; if (!a) return null; return { state: a.state }; })()`;
-const FINAL = `(() => { const a = window.__app ?? null; return {
+export const FINAL = `(() => { const a = window.__app ?? null; const standIn = document.body ? document.body.innerText.includes('STAND-IN') : false; const ok = a !== null && a.state === 'engine-idle' && !a.error && !standIn; return {
   state: a ? a.state : null,
   engineKind: a ? a.engineKind : null,
-  timelineIdle: a && typeof a.timeline.idle === 'number' ? a.timeline.idle : null,
-  engineLog: a ? a.engineLog() : null,
+  timelineIdle: a && a.timeline && typeof a.timeline.idle === 'number' ? a.timeline.idle : null,
+  engineLog: a && typeof a.engineLog === 'function' ? a.engineLog() : null,
   documentTitle: document.title,
-  standIn: document.body.innerText.includes('STAND-IN'),
+  standIn,
+  ...(ok ? {} : {
+    appError: a ? a.error : null,
+    storageGate: a ? a.storageGate : null,
+    missingFeatures: a?.features?.missing?.map((f) => f.name) ?? null,
+    timeline: a ? a.timeline : null,
+    pageLogTail: a && typeof a.pageLog === 'function' ? a.pageLog().slice(-20) : null,
+  }),
 }; })()`;
+
+const DIAG_KEYS = ['appError', 'storageGate', 'missingFeatures', 'timeline', 'pageLogTail', 'cdpErrors'];
+const CDP_ERROR_LIMIT = 20;
+
+/** Extracts a concise diagnostic string from a CDP Runtime.exceptionThrown, Log.entryAdded, or error console event (null if not an error). */
+export function formatCdpError(msg, sessionId) {
+  if (!msg || (sessionId !== undefined && msg.sessionId !== sessionId)) return null;
+  if (msg.method === 'Runtime.exceptionThrown') {
+    const d = msg.params?.exceptionDetails;
+    const text = d?.exception?.description || d?.text || 'uncaught exception';
+    return `exception: ${String(text).slice(0, 300)}`;
+  }
+  if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+    const e = msg.params.entry;
+    return `log(${e.source ?? 'other'}): ${String(e.text ?? 'error').slice(0, 300)}`;
+  }
+  if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+    const args = Array.isArray(msg.params.args) ? msg.params.args : [];
+    const text = args.map((x) => x?.description ?? x?.value ?? x?.type ?? '').filter(Boolean).join(' ') || 'console error';
+    return `console: ${String(text).slice(0, 300)}`;
+  }
+  return null;
+}
 
 const timed = (p, ms, what) => {
   let t;
@@ -50,7 +80,7 @@ const timed = (p, ms, what) => {
 };
 
 /** Navigate, poll until terminal state, read FINAL, run optional afterIdle, and measure elapsedMs to terminal state (before FINAL/afterIdle). */
-export async function measureBoot({ send, evaluate, url, afterIdle, now = Date.now, wait = sleep, pollMs = POLL_MS, waitLimitMs = WAIT_LIMIT_MS }) {
+export async function measureBoot({ send, evaluate, url, afterIdle, cdpErrors, now = Date.now, wait = sleep, pollMs = POLL_MS, waitLimitMs = WAIT_LIMIT_MS }) {
   const out = { state: null, engineKind: null, timelineIdle: null, engineLog30: null, standIn: null, documentTitle: null, elapsedMs: null, error: null };
   let engineLog = null, navAt = null, idleAt = null;
   try {
@@ -81,6 +111,9 @@ export async function measureBoot({ send, evaluate, url, afterIdle, now = Date.n
     out.error = String(e?.message ?? e).slice(0, 500);
   } finally {
     if (navAt !== null) out.elapsedMs = (idleAt ?? now()) - navAt;
+    if ((out.error !== null || out.state !== 'engine-idle' || out.standIn === true) && Array.isArray(cdpErrors) && cdpErrors.length > 0) {
+      out.cdpErrors = cdpErrors.slice(-CDP_ERROR_LIMIT);
+    }
   }
   return { out, engineLog };
 }
@@ -95,7 +128,8 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
   const root = fs.mkdtempSync(path.join(repo, '.tmp-boot-'));
   const assets = path.join(root, 'assets');
   const profile = path.join(root, 'profile');
-  let server = null, chrome = null, cdp = null;
+  let server = null, chrome = null, cdp = null, targetId = null;
+  const cdpErrors = [];
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
     process.env.SS_ASSETS_DIR = assets;
@@ -108,10 +142,16 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
     out.chromeVersion = chrome.version.Browser;
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
-    const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
-    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+    // Use the throwaway --user-data-dir profile's default context (real disk-backed OPFS, avoiding OTR/Incognito RAM-quota starvation)
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}` });
+    ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }));
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    cdp.on((msg) => {
+      const line = formatCdpError(msg, sessionId);
+      if (!line) return;
+      if (cdpErrors.length >= CDP_ERROR_LIMIT) cdpErrors.shift();
+      cdpErrors.push(line);
+    });
     const S = (method, params) => timed(cdp.send(method, params, sessionId), CDP_TIMEOUT_MS, method);
     const ev = async (expression) => {
       const r = await S('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -119,13 +159,17 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
       return r.result.value;
     };
     await S('Page.enable');
-    const measured = await measureBoot({ send: S, evaluate: ev, url: `http://127.0.0.1:${port}/`, afterIdle });
+    await S('Runtime.enable');
+    await S('Log.enable');
+    const measured = await measureBoot({ send: S, evaluate: ev, url: `http://127.0.0.1:${port}/`, afterIdle, cdpErrors });
     Object.assign(out, measured.out);
     engineLog = measured.engineLog;
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 500);
+    if (cdpErrors.length > 0 && !out.cdpErrors) out.cdpErrors = cdpErrors.slice(-CDP_ERROR_LIMIT);
   } finally {
     out.loadavg = os.loadavg();
+    if (cdp && !cdp.closed && targetId !== null) await timed(cdp.send('Target.closeTarget', { targetId }), 5000, 'Target.closeTarget').catch(() => {});
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');
     if (server) await server.close().catch(() => {});
@@ -151,7 +195,15 @@ export function composeBoot(cold, warms) {
   const samples = warms.map((w) => w.elapsedMs);
   const mid = median(samples);
   const pick = warms.find((w) => w.elapsedMs === mid) ?? warms[warms.length - 1];
-  return { ...pick, elapsedMs: mid, samples, coldMs: cold.elapsedMs, error: coldError ?? warmError ?? slow };
+  const error = coldError ?? warmError ?? slow;
+  const failDiag = {};
+  if (error !== null && warmFailure(pick) === null) {
+    const src = coldError ? cold : warms.find((w) => warmFailure(w) !== null);
+    if (src) {
+      for (const k of DIAG_KEYS) if (src[k] !== undefined && pick[k] === undefined) failDiag[k] = src[k];
+    }
+  }
+  return { ...pick, ...failDiag, elapsedMs: mid, samples, coldMs: cold.elapsedMs, error };
 }
 
 // the warm starts after the cold one: their median is the check's elapsedMs
