@@ -16,7 +16,7 @@ import {
 } from './desk-gl.ts';
 import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
-import { watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
+import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -103,6 +103,10 @@ const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).r
 let displayFrames: number | null = hasRaf ? 0 : null;
 let pendingCommit = false;
 const pendingAnswers: number[] = [];
+/** A-09: the least time between two resync requests after failures */
+const RESYNC_MIN_MS = 250;
+let resyncSentAt = Number.NEGATIVE_INFINITY;
+let resyncTimer: ReturnType<typeof setTimeout> | null = null;
 
 function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void {
   port?.postMessage(m, transfer);
@@ -156,9 +160,26 @@ function commitPending(): void {
   } catch (e) {
     pendingAnswers.length = 0;
     log('error', `desktop commit failed: ${String((e as Error)?.stack ?? e)}`);
+    resyncDesk();
   }
   if (answers.length > 0 && presentedAt.length > 0) flushDesk(true, answers.splice(0));
   else flushDesk(false);
+}
+
+/** A-09: the whole picture is sent again after a failed upload or commit, and the loop is woken to ask for it; a request within RESYNC_MIN_MS of the last one waits for the window to end (a GL path that keeps failing does not make the engine compose the whole picture at every frame) */
+function resyncDesk(): void {
+  if (resyncTimer !== null) return;
+  const wait = resyncWait(resyncSentAt, performance.now(), RESYNC_MIN_MS);
+  if (wait > 0) {
+    resyncTimer = setTimeout(() => {
+      resyncTimer = null;
+      resyncDesk();
+    }, wait);
+    return;
+  }
+  resyncSentAt = performance.now();
+  resyncAfterFailure(presenter, (m) => log('error', m));
+  wakeDesk();
 }
 
 /** Uploads changed textures immediately and acks the shared gate in <1 ms so the engine never stalls across an rAF interval; WebGL2 drawArrays commits cleanly inside the next rAF. */
@@ -191,6 +212,7 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
     }
   } catch (e) {
     log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+    resyncDesk();
   } finally {
     if (f.changed) gate?.ack(f.gen);
   }

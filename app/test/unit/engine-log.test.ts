@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { matchStopNotes, summarizeEngineLog } from '../../src/engine/engine-log.ts';
+import {
+  EngineLogQueue,
+  LOG_QUEUE_BYTES,
+  LOG_QUEUE_LINES,
+  LOG_TAIL_LINES,
+  matchStopNotes,
+  summarizeEngineLog,
+} from '../../src/engine/engine-log.ts';
 
 const SHA = 'b12c8eceb4e86199fe70ccd1d64a8c2e68e23a3e78999616b9832e836bee51db';
 // lines in the formats of a real stop (decision 0134's Chrome runs); the titles and numbers are shortened
@@ -122,5 +129,101 @@ describe('matchStopNotes', () => {
     expect(matchStopNotes('fle: indirect call to 0x33d6e70', notes)).toEqual([]);
     expect(matchStopNotes('', notes)).toEqual([]);
     expect(matchStopNotes('x', undefined)).toEqual([]);
+  });
+});
+
+describe('EngineLogQueue (A-21)', () => {
+  it('keeps the lines of each stream in order and hands them over once', () => {
+    const q = new EngineLogQueue();
+    q.push('out', 'a');
+    q.push('err', 'b');
+    q.push('out', 'c');
+    expect(q.take()).toEqual([
+      { stream: 'out', lines: ['a', 'c'] },
+      { stream: 'err', lines: ['b'] },
+    ]);
+    expect(q.take()).toEqual([]);
+  });
+
+  it('keeps the first lines and the most recent ones, and says how many lines in between were not kept (A-21)', () => {
+    const q = new EngineLogQueue();
+    const total = LOG_QUEUE_LINES + 25;
+    for (let i = 0; i < total; i++) q.push('out', `l${i}`);
+    const [b] = q.take();
+    const head = LOG_QUEUE_LINES - LOG_TAIL_LINES;
+    expect(b!.lines.length).toBe(LOG_QUEUE_LINES + 1);
+    expect(b!.lines[head - 1]).toBe(`l${head - 1}`);
+    expect(b!.lines[head]).toMatch(/^\[25 lines of the engine's output were not kept/);
+    expect(b!.lines[head + 1]).toBe(`l${total - LOG_TAIL_LINES}`);
+    expect(b!.lines.at(-1)).toBe(`l${total - 1}`);
+  });
+
+  it('keeps at most LOG_QUEUE_BYTES bytes per stream, and counts what it does not keep for both streams', () => {
+    const q = new EngineLogQueue();
+    const line = 'x'.repeat(1024);
+    for (let i = 0; i < 2000; i++) q.push(i % 2 ? 'err' : 'out', line);
+    const batches = q.take();
+    for (const b of batches) {
+      const kept = b.lines.filter((l) => l === line).length;
+      const notKept = Number(/^\[(\d+) lines/.exec(b.lines.find((l) => l.startsWith('['))!)![1]);
+      expect(kept * line.length * 2).toBeLessThanOrEqual(LOG_QUEUE_BYTES);
+      expect(kept + notKept).toBe(1000);
+    }
+    expect(batches.map((b) => b.stream)).toEqual(['out', 'err']);
+  });
+
+  it('a flood keeps the end of the run: the stop diagnostics printed last are the last lines of the batch (A-21)', () => {
+    const q = new EngineLogQueue();
+    for (let i = 0; i < 20000; i++) q.push('out', `flood ${i}`);
+    const stop = [
+      'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+      'sigengine: runtime message: fle: RaiseException',
+      'sigengine: exit code 134',
+    ];
+    for (const l of stop) q.push('out', l);
+    const out = q.take().find((b) => b.stream === 'out')!;
+    expect(out.lines.slice(-3)).toEqual(stop);
+    expect(summarizeEngineLog(out.lines)).toMatchObject({
+      stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
+      runtimeMessage: 'fle: RaiseException',
+      exitCode: 134,
+    });
+  });
+
+  it('a flood on stdout does not drop the stderr lines of the run', () => {
+    const q = new EngineLogQueue();
+    const line = 'x'.repeat(1024);
+    for (let i = 0; i < 2000; i++) q.push('out', line);
+    q.push('err', 'the runtime message');
+    const err = q.take().find((b) => b.stream === 'err');
+    expect(err).toEqual({ stream: 'err', lines: ['the runtime message'] });
+  });
+
+  it('a flood on stdout keeps the stop diagnostics the engine prints there last (sigengine.c prints them with printf)', () => {
+    const q = new EngineLogQueue();
+    const line = 'x'.repeat(1024);
+    for (let i = 0; i < 2000; i++) q.push('out', line);
+    q.push('out', 'sigengine: == stop: SIGABRT');
+    const out = q.take().find((b) => b.stream === 'out');
+    expect(out?.lines.at(-1)).toBe('sigengine: == stop: SIGABRT');
+  });
+
+  it('a line that does not fit the first lines closes them: no later line overtakes it', () => {
+    const q = new EngineLogQueue();
+    q.push('out', 'first');
+    q.push('out', 'x'.repeat(200000)); // longer than the most recent lines' bytes: not kept, and it is not in the first lines
+    q.push('out', 'last');
+    const [b] = q.take();
+    expect(b!.lines[0]).toBe('first');
+    expect(b!.lines[1]).toMatch(/^\[1 lines of the engine's output were not kept/);
+    expect(b!.lines[2]).toBe('last');
+  });
+
+  it('is empty again after a take: the next lines are kept from the start', () => {
+    const q = new EngineLogQueue();
+    for (let i = 0; i < LOG_QUEUE_LINES + 1; i++) q.push('err', 'e');
+    q.take();
+    q.push('err', 'again');
+    expect(q.take()).toEqual([{ stream: 'err', lines: ['again'] }]);
   });
 });

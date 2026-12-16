@@ -6,6 +6,8 @@ const full = (): FeatureEnv => ({
   WebAssembly: { Suspending: fn, promising: fn, compileStreaming: fn, validate: () => true, Tag: fn },
   Worker: fn,
   OffscreenCanvas: fn,
+  Atomics: { waitAsync: fn },
+  HTMLCanvasElement: { prototype: { transferControlToOffscreen: fn } },
 });
 
 describe('detectFeatures', () => {
@@ -60,6 +62,28 @@ describe('detectFeatures', () => {
     expect(blockingMissing(r).map((f) => f.name)).toEqual(['OffscreenCanvas']);
     const d = describeMissing(blockingMissing(r));
     expect(d.what).toContain('OffscreenCanvas');
+  });
+
+  it('names a browser without Atomics.waitAsync before the start (A-14)', () => {
+    const env = full();
+    delete env.Atomics!.waitAsync;
+    const r = detectFeatures(env);
+    expect(r.ok).toBe(false);
+    expect(r.missing.map((f) => f.name)).toEqual(['Atomics.waitAsync']);
+    expect(describeMissing(blockingMissing(r)).what).toContain('Atomics.waitAsync - missing');
+  });
+
+  it('names a browser without transferControlToOffscreen before the start (A-14)', () => {
+    const env = full();
+    delete env.HTMLCanvasElement!.prototype!.transferControlToOffscreen;
+    const r = detectFeatures(env);
+    expect(r.ok).toBe(false);
+    expect(r.missing.map((f) => f.name)).toEqual(['HTMLCanvasElement.transferControlToOffscreen']);
+  });
+
+  it('a browser without the canvas class at all is named by both new checks', () => {
+    const r = detectFeatures({ ...full(), HTMLCanvasElement: undefined, Atomics: undefined });
+    expect(r.missing.map((f) => f.name)).toEqual(['Atomics.waitAsync', 'HTMLCanvasElement.transferControlToOffscreen']);
   });
 
   it('the error says what is missing and where', () => {

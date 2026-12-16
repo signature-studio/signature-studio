@@ -4,6 +4,7 @@ import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
 import { classifyEngineError, SigEngine, type EngineAssets, type EngineHost } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
+import { createHost } from '../../src/plugins/ott-host.ts';
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -195,7 +196,7 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     expect(full.inputApi!.syscommand!(7, 0xf120)).toBe(1);
     expect(calls).toEqual(['syscmd 7 f120']);
   });
-  it('a wasm without the input exports (built before decision 0136) has no inputApi and no window list', async () => {
+  it('a wasm without the input exports has no inputApi and no window list', async () => {
     const eng = await withExports({ ss_surface_table: () => 128 });
     expect(eng.inputApi).toBeNull();
     expect(eng.hasAppView).toBe(false);
@@ -280,5 +281,86 @@ describe('classifyEngineError', () => {
     expect(classifyEngineError('RangeError: WebAssembly.Memory(): could not allocate memory').what).toContain(
       'ran out of memory',
     );
+  });
+});
+
+describe('SigEngine: exports that a bundle may lack, and strings the engine may not terminate (A-14, A-19)', () => {
+  const withExports = async (ex: Record<string, unknown>, mem?: WebAssembly.Memory) => {
+    const eng = await SigEngine.create(manifest(), await assets(), host().h);
+    (eng as unknown as { instance: unknown }).instance = { exports: ex };
+    if (mem) (eng as unknown as { memory: unknown }).memory = mem;
+    return eng;
+  };
+  it('a bundle without ss_g3_detached_scan / ss_g3_detached_table has no detached windows (nothing is called)', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const eng = await withExports({ ss_g3_detached_table: () => 0 }, mem);
+    expect(eng.detachedWindows()).toEqual([]);
+    const eng2 = await withExports({ ss_g3_detached_scan: () => 1 }, mem);
+    expect(eng2.detachedWindows()).toEqual([]);
+  });
+  it('the detached windows of a bundle with both exports are read from the table (seven words each)', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Int32Array(mem.buffer, 1024, 7).set([3, 0x7f99000c, -30, 72, 640, 480, 1]);
+    const eng = await withExports({ ss_g3_detached_scan: () => 1, ss_g3_detached_table: () => 1024 }, mem);
+    expect(eng.detachedWindows()).toEqual([{ lid: 3, hwnd: 0x7f99000c, x: -30, y: 72, w: 640, h: 480, visible: true }]);
+  });
+  it('pollSaved gives nothing for a string that is not terminated inside the memory (no endless scan)', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).fill(0x41);
+    const eng = await withExports({ ss_filedlg_saved_poll: () => 100 }, mem);
+    expect(eng.pollSaved()).toBeNull();
+    const past = await withExports({ ss_filedlg_saved_poll: () => 65536 + 8 }, mem);
+    expect(past.pollSaved()).toBeNull();
+  });
+  it('the desk description of a bundle whose string is not terminated is empty, and the scan ends', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).fill(0x42);
+    const eng = await withExports(
+      { ss_desk_compose: () => 0, ss_desk_resync: () => undefined, ss_desk_describe: () => 200 },
+      mem,
+    );
+    expect(eng.deskApi!.describe()).toBe('');
+  });
+  it('a terminated description is read as before', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).set([...new TextEncoder().encode('desk line'), 0], 900);
+    const eng = await withExports(
+      { ss_desk_compose: () => 0, ss_desk_resync: () => undefined, ss_desk_describe: () => 900 },
+      mem,
+    );
+    expect(eng.deskApi!.describe()).toBe('desk line');
+  });
+  it('the plugin host reads a path that is not terminated inside the memory as no file (A-19: the scan ends)', () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).fill(0x41);
+    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
+    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
+    const stat = h.imports['env'] as Record<string, (p: number, buf: number) => number>;
+    const ENOENT = -44;
+    expect(stat['__syscall_stat64']!(100, 2048)).toBe(ENOENT);
+    expect(stat['__syscall_stat64']!(65536 + 8, 2048)).toBe(ENOENT);
+  });
+  it('an unterminated path is no empty path: newfstatat with an open fd fails instead of statting the fd (A-19)', () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).set([...new TextEncoder().encode('/ott.vst3'), 0], 0);
+    new Uint8Array(mem.buffer).fill(0x41, 512);
+    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
+    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
+    const sys = h.imports['env'] as Record<string, (...a: number[]) => number>;
+    const stat = 128;
+    const fd = sys['__syscall_openat']!(-100, 0);
+    expect(fd).toBeGreaterThan(0);
+    expect(sys['__syscall_newfstatat']!(fd, 600, stat)).toBe(-44);
+    expect(sys['__syscall_newfstatat']!(fd, 0, stat)).toBe(0);
+    expect(sys['__syscall_openat']!(-100, 600)).toBe(-44);
+    expect(h.missingFiles()).toEqual([]);
+  });
+  it('the plugin host reads a terminated path as before', () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).set([...new TextEncoder().encode('/ott.vst3'), 0], 200);
+    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
+    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
+    const stat = h.imports['env'] as Record<string, (p: number, buf: number) => number>;
+    expect(stat['__syscall_stat64']!(200, 2048)).toBe(0);
   });
 });

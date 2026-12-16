@@ -24,9 +24,10 @@ import type {
   RenderToEngine,
   ToWorker,
 } from './protocol.ts';
-import type { CursorPictureMsg } from './cursor-picture.ts';
+import type { CursorPicturePost } from './cursor-picture.ts';
+import { EngineLogQueue } from './engine-log.ts';
 import { MAX_FILE_BYTES, type FileDlgAnswer, type FileDlgItem, type FileDlgRequest } from './filedlg.ts';
-import { osStateKey, osStateOf } from './os-state.ts';
+import { OsStateSync } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
@@ -70,7 +71,6 @@ let recentList: string[] = [];
 const reports = new ReportThrottle();
 const trace = new IdleTrace();
 const checkpoints: { n: number; hash: number }[] = [];
-let lastAppSeq = -1;
 // decision 0223: the input ring. The desktop: the picture is composed here and drawn by the render Worker (C-2): `port` carries the messages, `gate` the handshake. Nothing below knows about windows.
 let ring: RingReader | null = null;
 let port: MessagePort | null = null;
@@ -780,10 +780,11 @@ function pollSavedFiles(): void {
 }
 
 // ---- the engine's stdout / stderr, batched (the engine prints about 1,600 lines; a message per line would be noise) ----
-const pending: { out: string[]; err: string[] } = { out: [], err: [] };
+// A-21: the queue is bounded (engine-log.ts): a run that prints without a pause keeps its first lines and its most recent ones (where the engine says why it stopped) and counts the rest
+const engineLog = new EngineLogQueue();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 function pushLog(stream: 'out' | 'err', line: string): void {
-  pending[stream].push(line);
+  engineLog.push(stream, line);
   if (flushTimer === null) flushTimer = setTimeout(flushLogs, 100);
 }
 function flushLogs(): void {
@@ -791,11 +792,7 @@ function flushLogs(): void {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  for (const stream of ['out', 'err'] as const) {
-    if (pending[stream].length === 0) continue;
-    post({ t: 'engine-log', stream, lines: pending[stream] });
-    pending[stream] = [];
-  }
+  for (const b of engineLog.take()) post({ t: 'engine-log', stream: b.stream, lines: b.lines });
 }
 
 async function start(): Promise<void> {
@@ -897,8 +894,6 @@ function drainRing(): void {
 // The picture (C-2): the compositor of the runtime is asked to bring the picture up to date when the render Worker asks (onRender 'want'), and when an input is answered (answerInline, the processed inputs).
 // A compose changes the picture in the engine's memory and the render Worker reads what changed from there (render-worker.ts). Nothing is composed while the render Worker has not read the last picture (gate.busy).
 // The operating system's state that is not a picture (the cursor, the title of the foreground window, the taskbar) is read at each compose, as before.
-let lastOs = '';
-let lastTitle = '';
 const taskbarReport = new TaskbarReport();
 const detachedReport = new DetachedReport();
 
@@ -1048,21 +1043,16 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
 
 function syncAppView(): void {
   if (!fruity) return;
-  const v = fruity.readAppView(lastAppSeq);
-  if (v) {
-    lastAppSeq = v.seq;
-    const os = osStateOf(v, lastTitle);
-    lastTitle = os.title;
-    const key = osStateKey(os);
-    if (key !== lastOs) {
-      lastOs = key;
-      if (os.cursorShared) {
-        if (!sentSharedCursors.has(os.cursor)) sendCursorPicture(fruity, os.cursor, true);
-      } else if (os.cursorMade) {
-        sendCursorPicture(fruity, os.cursor, false);
-      }
-      post({ t: 'osstate', ...os, abs: nowAbs() });
-    }
+  const f = fruity;
+  const r = osSync.sync(
+    (sinceSeq) => f.readAppView(sinceSeq),
+    performance.now(),
+    (h) => f.cursorPicture(h),
+  );
+  if (r !== null) {
+    // the picture goes before the osstate that names its handle (a handle number can be made again for another cursor)
+    if (r.picture !== null) sendCursorPicture(r.picture);
+    if (r.os !== null) post({ t: 'osstate', ...r.os, abs: nowAbs() });
   }
   // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
   const tb = taskbarReport.next(fruity.taskbarIconic());
@@ -1072,19 +1062,8 @@ function syncAppView(): void {
   if (det !== null) post({ t: 'detached', windows: det });
 }
 
-const sentSharedCursors = new Set<number>();
-const sentMadeCursorSig = new Map<number, string>();
-function cursorPicSig(p: CursorPictureMsg): string {
-  const words = new Uint32Array(p.rgba);
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i] as number;
-    h1 = Math.imul(h1 ^ w, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ ((w << 13) | (w >>> 19)), 0x85ebca6b) >>> 0;
-  }
-  return `${p.width}x${p.height}:${p.hotX},${p.hotY}:${p.alpha ? 1 : 0}:${p.invert}:${p.transparent}:${p.opaque}:${h1.toString(16)}_${h2.toString(16)}`;
-}
+// the operating-system state the page has, and the pictures of the shared and the made cursor it has (A-14): see OsStateSync
+const osSync = new OsStateSync();
 
 /** decision 0240: the scene mode is on, once (the render Worker's WebGL2 presenter reads the description, not the picture) */
 function sceneOn(): void {
@@ -1148,28 +1127,12 @@ function deskPoll(): void {
   }
 }
 
-/** #1392: the picture of a cursor the guest loaded from one of its modules or made with CreateIconIndirect, read now (before the osstate that names the handle, which is posted when the key changes: a handle number can be made again for another cursor, so it is not kept) */
-function sendCursorPicture(f: SigEngine, handle: number, shared: boolean): void {
-  const p = f.cursorPicture(handle);
-  if (p === null) {
-    post({ t: 'cursorpic', handle, why: 'this engine build has no cursor picture export', picture: null });
-    return;
-  }
-  if (!p.ok || p.picture === null) {
-    post({ t: 'cursorpic', handle, why: p.why, picture: null });
-    return;
-  }
-  if (shared) {
-    sentSharedCursors.add(handle);
-  } else {
-    const sig = cursorPicSig(p.picture);
-    if (sentMadeCursorSig.get(handle) === sig) return;
-    if (sentMadeCursorSig.size >= 256) sentMadeCursorSig.clear();
-    sentMadeCursorSig.set(handle, sig);
-  }
+/** #1392: the picture of a cursor the guest loaded from one of its modules or made with CreateIconIndirect, as the page is to have it (CursorPictureSync decides; its buffers are transferred, not copied again) */
+function sendCursorPicture(cp: CursorPicturePost): void {
+  const p = cp.picture;
   post(
-    { t: 'cursorpic', handle, why: '', picture: p.picture },
-    p.picture.raw ? [p.picture.rgba, p.picture.raw] : [p.picture.rgba],
+    { t: 'cursorpic', handle: cp.handle, why: cp.why, picture: p },
+    p === null ? [] : p.raw ? [p.rgba, p.raw] : [p.rgba],
   );
 }
 
