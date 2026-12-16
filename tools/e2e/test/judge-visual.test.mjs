@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS } from '../../../app/shared/headers.ts';
 import { BR_CACHE, RAW_CACHE, bundleObjects, inProcessDelivery } from '../lib/delivery.mjs';
 import { probeServed } from '../lib/served.mjs';
-import { rowPasses } from '../lib/plan.mjs';
+import { formatFailureDiagnostics, rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { AREAS } from '../lib/scenario.mjs';
 import { computeCoverage, passing, readFeatures } from '../coverage.mjs';
 import {
@@ -246,6 +246,89 @@ test('T-05 plan.mjs & judge.jq: both fail closed unless servedHeadersMatch === t
   assert.notEqual(runJudge(makeRow({ servedHeadersMatch: false })).status, 0);
 });
 
+test('S-03 plan.mjs & judge.jq: fail closed on stale expectFail marks (expectFail != null && ok === true) and stay 100% aligned', { skip: !hasJq && 'jq is not installed' }, () => {
+  const mkScenario = (overrides = {}) => ({
+    id: 'plugins/builtin-effects-fruity-balance-fruity-balance-x64',
+    name: 'plugins/builtin-effects-fruity-balance-fruity-balance-x64',
+    area: 'plugins',
+    ok: false,
+    expectFail: '#1953',
+    expectStop: null,
+    pageErrors: 0,
+    consoleErrors: 0,
+    stuckToasts: 0,
+    failedRequests: 0,
+    engineStops: 0,
+    engineStuckRunning: false,
+    dprOk: true,
+    skipped: false,
+    error: null,
+    startStalls: 0,
+    engineLateWriteLost: 0,
+    presentFps: 30,
+    ...overrides,
+  });
+  const mkRow = (scenario) => ({
+    servedHeadersMatch: true,
+    accessGate: true,
+    error: null,
+    display: { achievedFps: 60, presentFps: 30 },
+    scenarios: [scenario],
+  });
+  const runJudge = (scenario) => spawnSync('jq', ['-e', '-s', '-f', JUDGE], { input: `${JSON.stringify(mkRow(scenario))}\n`, encoding: 'utf8' });
+
+  // 1. Marked scenario that fails as expected (ok: false, clean counters) -> PASS in both
+  const expectedFail = mkScenario({ ok: false, expectFail: '#1953' });
+  assert.equal(scenarioPasses(expectedFail), true);
+  assert.equal(rowPasses(mkRow(expectedFail), 1), true);
+  assert.equal(runJudge(expectedFail).status, 0);
+
+  // 2. Stale mark on area scenario (expectFail != null && ok === true) -> FAIL CLOSED in both
+  const staleArea = mkScenario({ ok: true, expectFail: '#1953' });
+  assert.equal(scenarioPasses(staleArea), false);
+  assert.equal(rowPasses(mkRow(staleArea), 1), false);
+  assert.match(formatFailureDiagnostics(staleArea).join('\n'), /unexpected-pass expectFail="#1953"/);
+  const staleAreaRes = runJudge(staleArea);
+  assert.notEqual(staleAreaRes.status, 0);
+  assert.match(staleAreaRes.stderr, /stale expectFail/);
+
+  // 3. Stale mark on allowlisted gating regression scenario (language-switch-all-7 passing ok: true) -> FAIL CLOSED in both
+  const staleReg = mkScenario({
+    id: 'language-switch-all-7',
+    name: 'language-switch-all-7',
+    area: 'regression',
+    ok: true,
+    expectFail: ['#1395', 'new'],
+    expectStop: '#1395',
+  });
+  assert.equal(scenarioPasses(staleReg), false);
+  assert.equal(rowPasses(mkRow(staleReg), 1), false);
+  assert.match(formatFailureDiagnostics(staleReg).join('\n'), /unexpected-pass expectFail=\["#1395","new"\]/);
+  const staleRegRes = runJudge(staleReg);
+  assert.notEqual(staleRegRes.status, 0);
+  assert.match(staleRegRes.stderr, /language-switch-all-7.*stale expectFail/);
+
+  // 4. Allowlisted gating regression scenario failing as expected (ok: false) -> PASS in both
+  const expectedRegFail = { ...staleReg, ok: false };
+  assert.equal(scenarioPasses(expectedRegFail), true);
+  assert.equal(rowPasses(mkRow(expectedRegFail), 1), true);
+  assert.equal(runJudge(expectedRegFail).status, 0);
+
+  // 5. Unmarked chord-progression-start passes when ok: true and rejects closed #1386 suppression in both
+  const unmarkedR14 = mkScenario({
+    id: 'chord-progression-start',
+    name: 'chord-progression-start',
+    area: 'regression',
+    ok: true,
+    expectFail: null,
+  });
+  assert.equal(scenarioPasses(unmarkedR14), true);
+  assert.equal(runJudge(unmarkedR14).status, 0);
+  const markedR14 = { ...unmarkedR14, ok: false, expectFail: '#1386' };
+  assert.equal(scenarioPasses(markedR14), false);
+  assert.notEqual(runJudge(markedR14).status, 0);
+});
+
 // ---- T-05: coverage.mjs passing() & judge-coverage.jq unknownCovers == 0 ----------------------------------------------
 
 test('T-05 coverage.mjs passing(): rejects errors, browser/request errors, stops, stalls, late-write drops, bad presentFps, and DPR mismatch', () => {
@@ -314,19 +397,20 @@ test('T-05 coverage.mjs passing(): rejects errors, browser/request errors, stops
   }
 });
 
-test('T-05 judge-coverage.jq: enforces unknownCovers == 0 alongside per-area minimums', { skip: !hasJq && 'jq is not installed' }, () => {
+test('T-05 & S-03 judge-coverage.jq: enforces unknownCovers == 0, expectFail.unexpectedPass == 0, and per-area minimums', { skip: !hasJq && 'jq is not installed' }, () => {
   const runCovJudge = (doc) => spawnSync('jq', ['-e', '-f', JUDGE_COV], { input: JSON.stringify(doc), encoding: 'utf8' });
   const base = {
     total: 2,
     covered: 2,
     unknownCovers: 0,
+    expectFail: { total: 1, failed: 1, unexpectedPass: 0 },
     perArea: {
-      page: { features: 2, covered: 2, ratio: 1, scenarios: 2, min: { scenarios: 1, coverage: 0.5 } },
-      audio: { features: 0, covered: 0, ratio: 0, scenarios: 0, min: null },
+      page: { features: 2, covered: 2, ratio: 1, scenarios: 2, min: { scenarios: 1, coverage: 0.5 }, expectFail: { total: 1, failed: 1, unexpectedPass: 0 } },
+      audio: { features: 0, covered: 0, ratio: 0, scenarios: 0, min: null, expectFail: { total: 0, failed: 0, unexpectedPass: 0 } },
     },
   };
 
-  assert.equal(runCovJudge(base).status, 0);
+  assert.equal(runCovJudge(base).status, 0, 'expectFail.failed > 0 is allowed when .min is met by unmarked passing scenarios and unexpectedPass == 0');
 
   // unknownCovers > 0 must fail even when every area exceeds its .min
   const withUnknown = runCovJudge({ ...base, unknownCovers: 1 });
@@ -341,12 +425,31 @@ test('T-05 judge-coverage.jq: enforces unknownCovers == 0 alongside per-area min
   assert.notEqual(runCovJudge({ ...base, unknownCovers: -1 }).status, 0);
   assert.notEqual(runCovJudge({ ...base, unknownCovers: '0' }).status, 0);
 
-  // Area below .min still fails even when unknownCovers === 0
+  // S-03: stale expectFail unexpectedPass > 0 or malformed/missing expectFail burndown must fail closed
+  const staleTop = runCovJudge({ ...base, expectFail: { total: 1, failed: 0, unexpectedPass: 1 } });
+  assert.notEqual(staleTop.status, 0);
+  assert.match(staleTop.stderr, /expectFail burndown/);
+  const staleArea = runCovJudge({
+    ...base,
+    perArea: {
+      ...base.perArea,
+      page: { ...base.perArea.page, expectFail: { total: 1, failed: 0, unexpectedPass: 1 } },
+    },
+  });
+  assert.notEqual(staleArea.status, 0);
+  assert.match(staleArea.stderr, /page の expectFail burndown/);
+  const missingEf = { ...base };
+  delete missingEf.expectFail;
+  assert.notEqual(runCovJudge(missingEf).status, 0);
+  const inconsistentEf = runCovJudge({ ...base, expectFail: { total: 3, failed: 1, unexpectedPass: 0 } });
+  assert.notEqual(inconsistentEf.status, 0);
+
+  // Area below .min still fails even when unknownCovers === 0 and expectFail.unexpectedPass === 0
   const lowArea = runCovJudge({
     ...base,
     perArea: {
       ...base.perArea,
-      page: { features: 2, covered: 0, ratio: 0, scenarios: 0, min: { scenarios: 1, coverage: 0.5 } },
+      page: { features: 2, covered: 0, ratio: 0, scenarios: 0, min: { scenarios: 1, coverage: 0.5 }, expectFail: { total: 1, failed: 1, unexpectedPass: 0 } },
     },
   });
   assert.notEqual(lowArea.status, 0);

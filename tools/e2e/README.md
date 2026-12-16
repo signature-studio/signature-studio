@@ -106,7 +106,7 @@ export default defineScenario({
 
 - `scenarios/plugins/_generate.mjs`(引数なし。リポジトリから実行する)が、`features/generated/plugins.tsv`(内蔵 142 件と外部 3 件)から、1 プラグイン 1 本ずつ 4 段階のシナリオ(`builtin-<種類>-<名前>.mjs`・`external-<名前>.mjs`)と、ウィンドウの位置のシナリオ(`position-<…>.mjs`)を作る。`features/plugins.tsv`(機能の表。ウィンドウ・パラメータ・音声・止まらないの 4 行ずつ、ほかにツールとプリセットの行)も同じツールが書く。生成物は commit する。`_` で始まるファイルは、`run.mjs` が読まない。
 - 生成のやり方: `node tools/e2e/scenarios/plugins/_generate.mjs`(リポジトリのルートから。引数なし)。生成物(`builtin-*`・`external-*`・`position-*`・`features/plugins.tsv`)は commit する。生成物は手で編集しない。`_generate.mjs` は、取り込まれても何も書かない(関数はテストの `tools/e2e/test/plugin-marks.test.mjs` が使う)。
-- マーク(`_generate.mjs` の `markOf`、#1508): 内蔵は、名前を含む開いているバッチの Issue の番号(題名が「内蔵エフェクト N」「内蔵インストゥルメント N」の行)。バッチが無い物は `#1535`(Plugin database に行が描かれない件。挿入ステップで落ちる)。外部 3 本(Serum 2・OTT・Vital)は `#1324`(開いた Feature)。閉じた番号(`CLOSED_ISSUES`: #1315・#1319・#1336・#1337・#1338・#1400・#1484)はマークにしない。単独の名前の行(例: #1342)はバッチではないのでマークにしない。`#1535` が直ったら、その作業が `INSERT_MARK` のマークを外す。
+- マーク(`_generate.mjs` の `markOf`、#1508): 内蔵は、名前を含む開いているバッチの Issue の番号(題名が「内蔵エフェクト N」「内蔵インストゥルメント N」の行)。バッチが無い物は `#1953`(Plugin database 列挙順・`INSTALLED_ROW` 実測。挿入ステップで落ちる)。外部 3 本(Serum 2・OTT・Vital)は `#2039`(Plugin database 外部エントリ動的生成)。閉じた番号(`CLOSED_ISSUES`: #1315・#1319・#1324・#1336・#1337・#1338・#1400・#1484・#1535・#1544)はマークにしない(既定マークが閉じていればエラーで落ちる)。単独の名前の行(例: #1342)はバッチではないのでマークにしない。`#1953` が直ったら、`INSERT_MARK` を外して印なし(`null`)で生成する。
 - 前提の確認(#1508): 件数は一致する。Installed の enum-dir の件数は 3 で、`lift/plugins/` の内蔵 3 本(fruity-balance・fruity-filter・sytrus)と同数。名前はエンジンのログに出ないので、一覧に出る名前は確かめられない。Installed の行は描かれず(画素で読む)、項目は選べない。
 - 挿入(`lib/plugins.mjs` の `insertFromDatabase`、#1508): Mixer を `ensureMixer`(F9)で出し、挿入 1 を遅い二度押しで選ぶ → 右の欄の Slot 1 → picker(More plugins…・Plugin database・表示の切替)→ Plugin database の項目で、Browser が Plugin database(Installed)を出す。挿入欄の位置は Mixer の大きさに対する割合で求める(DPI で拡大されるため)。Installed の行が描かれているかは、Installed を選んで Right を押した後の行の領域の画素で読む(`installedRowsShown`)。行が描かれなければ、項目は選べないので、挿入はせず、結果(`results.named`・`notes`)に書く。行は描かれる(2026-12-08 の 4k-dpr1 の実測: `installedRowsShown` が真、Installed の列挙は 4 件。#1508 の「描かれない」は、このビルドでは当てはまらない)。行が描かれても、項目の行の位置が求まらなければ `insertFromDatabase` は ok にしない。位置は `databaseRowPlace`(列挙順の名前と `INSTALLED_ROW` の実測値から求める純粋関数、#1785)で求め、求まれば行を選んで ok にする。位置が求まるには次の 2 つが要る。この build では、どちらも揃っていないので ok にならない: (1) 列挙順: エンジンのログの `enum-dir` 行は件数だけで名前が無く(#1508)、名前は画素からも読まない(文字は OCR で読まない。上の「書き方」の規則)。挿入の本体では `const order = null` と書いてある。(2) `INSTALLED_ROW`: 未測定(null)。
 - `INSTALLED_ROW` の測り方(#1785、未実施): 4k-dpr1 で、挿入の手順で Installed を開き、対象のカテゴリ(Effects)と形式(Fruity)の行を Right で開いてから、`--shots DIR` で画面を保存する。Fruity を開く手順は `insertFromDatabase` に無いので、測定は診断の経路で行う。2026-12-08 の診断(`run.sh --only plugins/builtin-effects-fruity-balance-fruity-balance-x64 --displays 4k-dpr1 --shots DIR`)の画面では、Installed > Effects > Fruity(と VST3)・Generators の木は描かれているが、Fruity の子(Fruity Balance など)は開かれていないので、その行の位置は取れていない。先頭行の上端 `top` と、隣り合う 2 行の上端の差 `height` を guest px で書けば、`INSTALLED_ROW` になる。列挙順は、画面の行の並びからしか読めないので、(1) の解決が先に要る。
@@ -149,6 +149,7 @@ export default defineScenario({
   - `failedRequests` の例外(`lib/detect.mjs`): `page.reload()` 実行時に Chromium が旧ドキュメントの未完了通信を破棄する `net::ERR_ABORTED` について、`/assets/`・`/_wv2/`・`/__perf` に加え、メインフレームの `framenavigated` 確定前から送信中だった `/_net` の `Request` インスタンスに限り除外する(新ドキュメント読み込み中の `/_net` 中断・リロード外の中断・HTTP 4xx/5xx・非中断エラーは従来どおり失敗とする。この除外範囲は広げない)。
   - `/_wv2/` の一時的な上流障害の除外(`lib/detect.mjs`): `handleWv2Proxy()` が中継した第三者の上流応答で、GET/HEAD の再試行後も残った HTTP 502・503・504 のみ `failedRequests` に数えない(COEP `require-corp`・CORP `same-origin` を持ち COOP を持たない応答に限る。プロキシ自身の `relayError(502)` は失敗のまま)。同じく `/_wv2/<host>/...` の `TimeoutError: signal timed out` と、対応する上流応答を伴う `Failed to load resource: ... status of 502|503|504` を `consoleErrors` に数えない。除外した件数と先頭 40 件は `ignoredUpstreamErrors`・`ignoredUpstreamDetails` に残す。`/_wv2/` の 4xx・500・その他 5xx、`/_wv2-bridge.js` や `/_wv2/` 以外の URL(クエリ文字列に `/_wv2/` を含むものを含む)、CSP 違反、JS の例外、`pageerror` は常に失敗とし、この除外範囲は広げない。
 - 印 `#<Issue の番号>`(既に Issue がある既知の欠陥)・`new`(このシナリオが見つけた欠陥で、まだ Issue が無い): `ok` は問わない。`pageErrors`・`consoleErrors`・`failedRequests` が 0。`stuckToasts` は問わない(JSON に出す)。エンジンが止まった(`engineStops` > 0、または `engineStuckRunning`)なら失敗する。通ったら標準エラーに警告を出す(`judge.jq`)。
+- 印 `#<Issue の番号>`(既に Issue がある既知の欠陥)・`new`(このシナリオが見つけた欠陥で、まだ Issue が無い): `ok` は false でなければならない(`ok === true` は古い印として `scenarioPasses`・`judge.jq` で失敗する)。`pageErrors`・`consoleErrors`・`failedRequests` が 0。`stuckToasts` は問わない(JSON に出す)。エンジンが止まった(`engineStops` > 0、または `engineStuckRunning`)なら失敗する。
 - 停止の宣言 `expectStop`: `defineScenario`(旧い集合の `index.mjs` の `{ name, … }` も同じ)に `expectStop: '#<Issue の番号>'` または `'new'` を書くと、そのシナリオの停止だけを許す。`expectFail` が無ければ読み込みで落ちる(停止は既知の欠陥の中でだけ許す)。カウンター(`pageErrors`・`consoleErrors`・`failedRequests`)は、停止を宣言しても 0 でなければならない。
 - 予算の残り: `defineScenario` の `needsMs`(開始に必要な残りの予算。既定 0)。残りが足りなければ、そのシナリオは `skipped: true` になる。`ctx.budget.remainingMs()` で、行の残りを読める。
 - ワークレットの読み込みは、以前は HTTP 403 だった(Worker の Access の検査が、ワークレットの要求にトークンのヘッダーを付けられていなかった)。テストの中継(`lib/delivery.mjs` の `startAccessProxy`)が、トークンの無い要求にだけ付けて直した。
@@ -192,8 +193,8 @@ export default defineScenario({
 
 - 機能: `features/<領域>.tsv`(手で書く。今は見出し行だけ)と `features/generated/*.tsv`。ID が重複すれば落ちる。
 - 覆われた: `covers` に持ち、`ok` が trueで、`skipped` でなく、`expectFail` が null の結果が 1 つ以上ある機能(マーク付きの結果は数えない)。
-- 出力: `{ total, covered, unknownCovers, perArea: { <領域>: { features, covered, ratio, scenarios, min } } }`。`scenarios` はその領域の、通ったシナリオの数。
-- 判定: `jq -e -f tools/e2e/judge-coverage.jq coverage.json`。領域ごとの `features/<領域>.min`(`scenarios<TAB>最小のシナリオ数`・`coverage<TAB>最小の網羅率`)を下回ると失敗。全てのシャードの結果を合わせて判定する(1 シャードでは判定しない)。`judge.jq` は変えていない。
+- 出力: `{ total, covered, unknownCovers, expectFail: { total, failed, unexpectedPass }, perArea: { <領域>: { features, covered, ratio, scenarios, min, expectFail: { total, failed, unexpectedPass } } } }`。`scenarios` はその領域の、印なしで通ったシナリオの数(`expectFail` 付きは `expectFail` 欄へ別集計する)。
+- 判定: `jq -e -f tools/e2e/judge-coverage.jq coverage.json`。`unknownCovers == 0` かつ `expectFail.unexpectedPass == 0`(全体・領域別)かつ領域ごとの `features/<領域>.min`(`scenarios<TAB>最小のシナリオ数`・`coverage<TAB>最小の網羅率`)を満たさないと失敗。全てのシャードの結果を合わせて判定する(1 シャードでは判定しない)。
 
 `.min` の値: page 80・input 120・file 100・menus 400・windows 250・audio 80・settings 150・plugins 200・topbar 60・resilience 40・visual 120・perf 30・delivery 40(網羅率は全て 0.9)。今は見本の 39 本しか無いので、判定は落ちる(見本の結果だけで 2 / 762 の機能が覆われる)。領域の Issue が、シナリオと機能を足して埋める。
 
@@ -204,7 +205,7 @@ export default defineScenario({
 - `servedHeadersMatch` と `accessGate` がともに true。`error` が無い。
 - 全てのシナリオ: `skipped` が無い。`dprOk` が falseでない(ページの DPR が行の表示の DPR と同じ。`4k-random` の行は確かめない)。
 - マーク無しのシナリオ: `ok`・`pageErrors` 0・`consoleErrors` 0・`stuckToasts` 0・`failedRequests` 0。
-- マーク付きのシナリオ: `pageErrors`・`consoleErrors`・`failedRequests` が 0。エンジンの停止が無い(`engineStops` 0・`engineStuckRunning` が false)。ただし `expectStop` が在るシナリオは停止を問わない。
+- マーク付きのシナリオ: `ok` が true でないこと(`ok === true` は古い印として失敗)。`pageErrors`・`consoleErrors`・`failedRequests` が 0。エンジンの停止が無い(`engineStops` 0・`engineStuckRunning` が false)。ただし `expectStop` が在るシナリオは停止を問わない。
 - 判定で落ちたシナリオ(`skipped` を除く)には `failLog`(エンジンのログの末尾 200 行)が付く。
 - `--report-only`(`runPasses`): 判定の代わりに、行の数とシナリオの行の数が揃い、行の `error` が null であること。シナリオの結果では落とさない。領域の受け入れは、これを使う(個々の ok とマークは、`e2e-full` が見る)。
 
@@ -227,7 +228,7 @@ export default defineScenario({
 - `lib/proxy.mjs`: 配信への転送。ブラウザの要求を経由させ、アクセスのトークンを、トークンの無い要求(オーディオのワークレットの取得を含む)に付ける。本番では配信の前の認証の端が、ページの全ての要求に付けるのと同じ。
 - `scenarios/regression/` (#1408): 依頼者の報告 1 件 1 シナリオ(R01〜R18)。各ファイルの先頭の定数に、名前・期待・マークを書く。`index.mjs` の `ALLOWED_MARKS` が、マークに使える番号(開いている Issue)の一覧。`common.mjs` は、ウィンドウ一覧(子ウィンドウと、絶対の位置・ウィンドウの style)、既定のプロジェクトの起動、メニュー、設定のページ(タブ領域)、画素の比較、オーディオの数字を読む。
   - 実行: `bash tools/e2e/run.sh --scenarios regression --displays 4k-dpr1,4k-dpr2`。一部だけ試すには `--only 名前,名前`(開発用)。
-  - マーク付きのシナリオが全て通ったときは、stderr に `warning: expectFail scenario passed: <name> <issue>. remove the mark` を出す(通ったのに失敗扱いの時は出さない: 消えない表示・ページの例外・停止があれば、通ったとはみなさない)。
+  - マーク付きのシナリオが通ったときは、`scenarioPasses`・`judge.jq` が古い印として失敗にし、stderr にも `warning: expectFail scenario passed: <name> <issue>. remove the mark` を出す。
   - 出力の行の `expectFail` に、マーク一覧(`[{"name","issue"}]`)を出す。1 つのシナリオにマークが 2 つあるとき(R11)は、そのシナリオの `expectFail` を配列にし、一覧に 2 件出す。
   - マークの Issue 番号は `index.mjs` の `ALLOWED_MARKS`(`common.mjs` の `OPEN_ISSUES`)に在るものだけ。閉じた Issue の印は付けない。
   - 測れない操作(ウィンドウ一覧に出ない文字・ページのタイル)は、そのシナリオを落とし、報告に書く。推測の座標では判定しない。

@@ -8,8 +8,9 @@
 //   external-<slug>.mjs   the same for each external plugin (Serum 2, OTT, Vital)
 //   position-<slug>.mjs   the plugin is put into Mixer Insert 1 from the Plugin database, and its window lies inside the desktop (the displays add a random DPR)
 // and tools/e2e/features/plugins.tsv (the feature rows: window, param, audio, stop of each plugin; the tools' and presets' rows, written here).
-// The mark (markOf): the first open batch Issue of the table that lists the built-in plugin; the external plugins: #1324; otherwise #1535 (the Plugin database
-// draws no row). A closed Issue is never a mark: CLOSED_ISSUES lists the closed ones (update it when an Issue is closed). A lift folder does not decide the mark (#1508).
+// The mark (markOf): the first open batch Issue of the table that lists the built-in plugin; the external plugins: EXTERNAL_MARK (#2039); otherwise INSERT_MARK (#1953, S-04
+// Plugin database listing order & INSTALLED_ROW). A closed Issue is never a mark: CLOSED_ISSUES lists the closed ones and markOf fails closed if a default mark is closed (S-03).
+// Passing insertMark: null / externalMark: null yields expectFail: null once insertion tracking closes. A lift folder does not decide the mark (#1508).
 // The hand-written scenarios of this area (the picker, the Plugin database, the Plugin manager, the presets) are not generated; they are plain files.
 // A generated file is removed first when its plugin is no longer in the list (the names of the three prefixes only).
 import fs from 'node:fs';
@@ -17,13 +18,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FEATURE_KINDS, builtinSource, positionSource, kindOf, batchIssuesNaming, pluginRows } from '../../lib/plugins.mjs';
 
-/** the closed Issues (#1508): their numbers are never a mark. Listed here as numbers, in the generator (update it when an Issue is closed). */
-const CLOSED_NUMBERS = [1315, 1319, 1336, 1337, 1338, 1400, 1484];
+/** the closed Issues (#1508, S-03): their numbers are never a mark. Listed here as numbers, in the generator (update it when an Issue is closed). */
+const CLOSED_NUMBERS = [1315, 1319, 1324, 1336, 1337, 1338, 1400, 1484, 1535, 1544];
 export const CLOSED_ISSUES = CLOSED_NUMBERS.map((n) => `#${n}`);
-/** the mark of a plugin whose Plugin database entry is not drawn, with no open batch Issue that lists it (#1508): the classification data (#1535) */
-export const INSERT_MARK = '#1535';
-/** the mark of the external plugins (Serum 2, OTT, Vital): the open Feature #1324 names the three (#1508) */
-export const EXTERNAL_MARK = '#1324';
+/** the mark of a plugin whose Plugin database entry cannot yet be located/inserted, with no open batch Issue that lists it (S-04: #1953) */
+export const INSERT_MARK = '#1953';
+/** the mark of the external plugins (Serum 2, OTT, Vital) until Plugin database external VST3 entries are dynamically generated (#2039) */
+export const EXTERNAL_MARK = '#2039';
 
 const STEP_TEXT = {
   window: ['ウィンドウが開く(ウィンドウ一覧のクラス・タイトルに、プラグイン名が出る)', 'Mixer の挿入 1 の Slot 1 → picker → Plugin database の項目'],
@@ -47,13 +48,22 @@ const TOOL_FEATURES = [
 
 const KIND_TAG = { effects: 'effects-', generators: 'generators-', external: '' };
 
-/** the mark of a plugin: the first open batch Issue of the table that lists it (batchIssuesNaming), else INSERT_MARK (#1535: the entry is not drawn).
- *  A closed Issue (`closed`) is never the mark. A lift folder (lift/plugins/<名前>/) does not decide it: the Plugin database draws no row in this build (#1508).
- *  The external plugins take EXTERNAL_MARK (#1324). */
-export function markOf({ name, kind, issuesTsv, closed = CLOSED_ISSUES }) {
-  if (kind === 'external') return EXTERNAL_MARK;
-  const open = batchIssuesNaming(name, kind, issuesTsv).filter((n) => !closed.includes(n));
-  return open[0] ?? INSERT_MARK;
+/** the mark of a plugin: the first open batch Issue of the table that lists it (batchIssuesNaming), else insertMark (default INSERT_MARK; null generates an unmarked scenario).
+ *  A closed Issue (`closed`) is never returned: if a non-null insertMark or externalMark is in `closed`, markOf fails closed with an Error (S-03).
+ *  The external plugins take externalMark (default EXTERNAL_MARK; null generates an unmarked scenario). */
+export function markOf({ name, kind, issuesTsv, closed = CLOSED_ISSUES, insertMark = INSERT_MARK, externalMark = EXTERNAL_MARK }) {
+  const closedSet = new Set(closed);
+  const ensureOpen = (mark, label) => {
+    if (mark === null || mark === undefined) return null;
+    if (closedSet.has(mark)) {
+      throw new Error(`_generate.mjs markOf: ${label} ${mark} is in CLOSED_ISSUES and cannot be used as an expectFail mark`);
+    }
+    return mark;
+  };
+  if (kind === 'external') return ensureOpen(externalMark, 'externalMark');
+  const open = batchIssuesNaming(name, kind, issuesTsv).filter((n) => !closedSet.has(n));
+  if (open.length > 0) return open[0];
+  return ensureOpen(insertMark, 'insertMark');
 }
 
 function main() {

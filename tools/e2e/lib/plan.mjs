@@ -120,8 +120,9 @@ export const errored = (s) => (s.error ?? null) !== null;
 /**
  * the acceptance of one scenario result. A skipped scenario fails; an errored one fails (marked or not: a mark does not hide an error); a page whose DPR is not
  * the declared one fails (dprOk false), marked or not. Any startStalls > 0, engineLateWriteLost > 0, or presentFps <= 0 (when reported) fails.
- * An unmarked scenario (expectFail null) is ok with no counter. A marked one (a known defect) is judged by its counters only: 0 pageErrors, consoleErrors
- * and failedRequests (its ok and its stuckToasts are not judged), and no engine stop unless it declares the stop (expectStop: '#<Issue>' or 'new').
+ * An unmarked scenario (expectFail null) is ok with no counter. A marked one (a known defect) must NOT unexpectedly pass (ok === true fails closed as a stale
+ * expectFail mark, S-03), must have 0 pageErrors, consoleErrors and failedRequests (its stuckToasts is not judged), and no engine stop unless it declares the
+ * stop (expectStop: '#<Issue>' or 'new').
  */
 export function scenarioPasses(s) {
   if (!isAllowedGatingSuppression(s.area, s.name ?? s.id, s.expectFail ?? null, s.expectStop ?? null)) return false;
@@ -129,7 +130,7 @@ export function scenarioPasses(s) {
   if ((s.startStalls ?? 0) > 0 || (s.engineLateWriteLost ?? 0) > 0) return false;
   if (s.presentFps != null && !(typeof s.presentFps === 'number' && s.presentFps > 0)) return false;
   const quiet = s.pageErrors === 0 && s.consoleErrors === 0 && s.failedRequests === 0;
-  if ((s.expectFail ?? null) !== null) return quiet && ((s.expectStop ?? null) !== null || !stopped(s));
+  if ((s.expectFail ?? null) !== null) return s.ok !== true && quiet && ((s.expectStop ?? null) !== null || !stopped(s));
   return s.ok === true && quiet && s.stuckToasts === 0;
 }
 
@@ -240,6 +241,9 @@ export function formatFailureDiagnostics(out, { maxNotes = 8, maxDetails = 4, ma
   if (out.dprOk === false) reasons.push('dprOk=false');
   if (hasBrowserErr) reasons.push(`errors=${out.pageErrors ?? 0}/${out.consoleErrors ?? 0}/${out.failedRequests ?? 0}`);
   if ((out.stuckToasts ?? 0) > 0 && (out.expectFail ?? null) === null) reasons.push(`stuckToasts=${out.stuckToasts}`);
+  if ((out.expectFail ?? null) !== null && out.ok === true) {
+    reasons.push(`unexpected-pass expectFail=${clean(JSON.stringify(out.expectFail))}`);
+  }
   if (out.ok === false && reasons.length === 0) reasons.push(`ok=false engineState=${clean(out.engineState ?? 'unknown')}`);
   if (reasons.length > 0) lines.push(`fail-reason: ${reasons.join('; ')}`);
 

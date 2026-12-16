@@ -251,10 +251,11 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   assert.equal(frozenFlip.expectFail, null);
   assert.equal(frozenFlip.expectFail, null);
 
-  // 'new' is rejected on smoke and on non-allowlisted regression scenarios (including chord-progression-start)
+  // 'new' and closed '#1386' are rejected on smoke and on unmarked regression scenarios (including now-unmarked chord-progression-start)
   assert.throws(() => checkGatingMarks('smoke', [legacyScenario({ name: 'opfs-file-open', expectFail: 'new', run: ok.run }, 'smoke')]), /unauthorized suppression/);
   assert.throws(() => checkGatingMarks('regression', [legacyScenario({ name: 'hidpi-edge-and-text', expectFail: 'new', run: ok.run }, 'regression')]), /unauthorized suppression/);
   assert.throws(() => checkGatingMarks('regression', [legacyScenario({ name: 'chord-progression-start', expectFail: 'new', run: ok.run }, 'regression')]), /unauthorized suppression/);
+  assert.throws(() => checkGatingMarks('regression', [legacyScenario({ name: 'chord-progression-start', expectFail: '#1386', run: ok.run }, 'regression')]), /unauthorized suppression/);
 
   // Duplicate scenario name spoofing an allowlisted regression scenario is rejected
   assert.throws(
@@ -282,9 +283,11 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const unauthSmoke = mkGatingRes('smoke', 'opfs-file-open', { expectFail: 'new' });
   const unauthReg = mkGatingRes('regression', 'hidpi-edge-and-text', { expectFail: '#9999' });
   const okRegShrink = mkGatingRes('regression', 'language-switch-all-7', { expectFail: 'new' });
+  const staleRegPass = mkGatingRes('regression', 'language-switch-all-7', { ok: true, expectFail: 'new' });
   assert.equal(scenarioPasses(unauthSmoke), false);
   assert.equal(scenarioPasses(unauthReg), false);
   assert.equal(scenarioPasses(okRegShrink), true);
+  assert.equal(scenarioPasses(staleRegPass), false);
   assert.throws(() => planScenarios([legacyScenario({ name: 'opfs-file-open', expectFail: 'new', run: ok.run }, 'smoke')]), /unauthorized suppression/);
 
   const judgeJq = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'judge.jq');
@@ -298,6 +301,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   assert.notEqual(runJq([unauthSmoke]).status, 0, 'judge.jq must reject smoke expectFail');
   assert.notEqual(runJq([unauthReg]).status, 0, 'judge.jq must reject unauthorized regression expectFail');
   assert.equal(runJq([okRegShrink]).status, 0, 'judge.jq must allow shrunk allowlisted regression mark');
+  assert.notEqual(runJq([staleRegPass]).status, 0, 'judge.jq must fail closed on stale expectFail passing ok: true');
   assert.notEqual(runJq([okRegShrink, { ...okRegShrink }]).status, 0, 'judge.jq must reject duplicate gating scenario name');
 
   // 5. Required set exact file-path pinning (REQUIRED_GATING_SCENARIOS) & marked-file identity/body SHA-256 (GATING_MARKED_FILES)

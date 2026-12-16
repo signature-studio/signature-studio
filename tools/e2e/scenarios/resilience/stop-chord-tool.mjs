@@ -1,7 +1,7 @@
 // resilience/stop-chord-tool: the demo song is opened, the Piano roll is opened with F7, its TOOLS menu's chord progression tool is opened and "Start creating" is pressed (the ordinary
-// way; no test hook stops the engine). The known defect #1386 stops the engine there. Expected: the stop is shown on the page (the engine's state is exited or error), and a reload
-// brings the engine back to idle (the start completes). The stop's report (its reason and the last fle: line) is taken before the reload and kept in results.engineStop.
-// Marked #1386 (expectFail): the scenario's ok is not required; the counts of the page's exceptions and failed requests must be 0.
+// way; no test hook stops the engine). Closed #1386 previously stopped the engine here; now that #1386 is fixed, open #1635 tracks re-scoping this stop-recovery scenario.
+// Expected: the stop is shown on the page (the engine's state is exited or error), and a reload brings the engine back to idle.
+// Marked #1635 (expectFail): the counts of the page's exceptions and failed requests must be 0, and ok === true fails closed as a stale mark.
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
@@ -23,7 +23,7 @@ export default defineScenario({
   id: 'resilience/stop-chord-tool',
   covers: ['resilience/stop/state-shown', 'resilience/stop/reload-recovers'],
   displays: ['4k-dpr1'],
-  expectFail: '#1386',
+  expectFail: '#1635',
   async run({ guest, page, cdp, repo, log }) {
     await startIfStopped(guest, page, log);
     const notes = [];

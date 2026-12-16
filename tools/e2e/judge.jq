@@ -6,6 +6,7 @@
 # - Fails on any startStalls > 0 or engineLateWriteLost > 0.
 # - Fails on skipped, dprOk == false, or scenario error (marked or unmarked).
 # - Unmarked scenarios require ok == true and 0 pageErrors/consoleErrors/failedRequests/stuckToasts/engineStops.
+# - Marked scenarios (expectFail != null) fail closed if ok == true (stale expectFail mark, S-03) or on browser/request errors or undeclared engine stops.
 # - Enforces locked runtime allowlist for smoke (0 suppressions) and regression (pre-existing baseline subset only).
 def gating_marks:
   if . == null then []
@@ -25,13 +26,11 @@ def allowed_gating_suppression:
     elif ($es | length) > 0 and ($ef | length) == 0 then false
     elif .area == "regression" and (.name // .id) == "language-switch-all-7" then
       (($ef | mark_subset(["#1395", "new"])) and ($es | mark_subset(["#1395"])))
-    elif .area == "regression" and (.name // .id) == "chord-progression-start" then
-      (($ef | mark_subset(["#1386"])) and ($es | length) == 0)
     else false
     end
   end;
 (.[].scenarios[] | select(.expectFail != null and .ok == true)
-  | debug("E2E 警告: \(.name) は印 \(.expectFail) の付いた既知の欠陥だが通った。印を外す") | empty),
+  | debug("E2E 失敗: \(.name // .id) は印 \(.expectFail) の付いた既知の欠陥だが通った (stale expectFail)。印を外す") | empty),
 (length >= 1 and all(.[];
   .servedHeadersMatch == true and .accessGate == true and .error == null
   and (.display.achievedFps | type) == "number" and .display.achievedFps > 0
@@ -45,6 +44,6 @@ def allowed_gating_suppression:
     and (.engineLateWriteLost // 0) == 0
     and (.presentFps == null or ((.presentFps | type) == "number" and .presentFps > 0))
     and (if .expectFail != null
-      then .pageErrors == 0 and .consoleErrors == 0 and .failedRequests == 0
+      then .ok != true and .pageErrors == 0 and .consoleErrors == 0 and .failedRequests == 0
         and (.expectStop != null or ((.engineStops // 0) == 0 and (.engineStuckRunning // false) == false))
       else (.ok == true and .pageErrors == 0 and .consoleErrors == 0 and .failedRequests == 0 and .stuckToasts == 0) end))))

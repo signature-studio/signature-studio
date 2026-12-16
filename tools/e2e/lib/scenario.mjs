@@ -91,10 +91,6 @@ export const GATING_ALLOWED_MARKS = Object.freeze({
       expectFail: Object.freeze(['#1395', 'new']),
       expectStop: Object.freeze(['#1395']),
     }),
-    'chord-progression-start': Object.freeze({
-      expectFail: Object.freeze(['#1386']),
-      expectStop: Object.freeze([]),
-    }),
   }),
 });
 
@@ -106,10 +102,6 @@ export const GATING_MARKED_FILES = Object.freeze({
     'language-switch-all-7': Object.freeze({
       file: 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs',
       bodySha256: 'c7ecdac3c58a910f4f573f36e68d611279793956ced20ac4e1b504e41e72353e',
-    }),
-    'chord-progression-start': Object.freeze({
-      file: 'tools/e2e/scenarios/regression/r14-chord-progression-start.mjs',
-      bodySha256: '4893c0e8f76d171aeaa207a30fa457a0f19df4d200fe7bab0e2f260f415e5b06',
     }),
   }),
 });
