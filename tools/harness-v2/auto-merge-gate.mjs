@@ -369,6 +369,7 @@ export function evaluateAutoMerge({
   selfCheckName = '',
   enforcedChecks = null,
   mergeQueueLookupFailed = false,
+  baseMergeQueue = null,
 }) {
   const state = String(pr.state ?? '').toLowerCase();
   if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
@@ -618,6 +619,26 @@ export function evaluateAutoMerge({
       reason: `PR has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge`,
     };
   }
+  if (hasMergeQueue && baseMergeQueue !== null) {
+    if (dependabotPr && baseMergeQueue.totalCount > 0) {
+      return {
+        action: 'wait',
+        reason:
+          'waiting: deferring Dependabot PR while main merge queue is non-empty (prevents mixed-batch verify-merge-group rejections)',
+        waitKind: 'mq-busy',
+        settleable: false,
+      };
+    }
+    if (!dependabotPr && (baseMergeQueue.hasDependabot || (baseMergeQueue.truncated && baseMergeQueue.totalCount > 0))) {
+      return {
+        action: 'wait',
+        reason:
+          'waiting: deferring non-Dependabot PR while a Dependabot PR is in main merge queue (prevents mixed-batch verify-merge-group rejections)',
+        waitKind: 'mq-busy',
+        settleable: false,
+      };
+    }
+  }
   if (pendingCodeQl.length > 0) {
     return {
       action: 'arm-auto',
@@ -751,9 +772,53 @@ export function fetchDependabotExternalCheckRuns(
   return jobs;
 }
 
-function fetchPrMergeQueueEntry(repo, prNum, execGh = gh) {
+const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
+const PR_MERGE_QUEUE_STATE_QUERY =
+  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}}}}';
+
+export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) {
+  if (!pr || typeof pr !== 'object') return false;
+  if (String(pr.baseRefName ?? '') !== baseRef) return false;
+  if (!String(pr.headRefName ?? '').startsWith('dependabot/')) return false;
+  const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+  const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+  if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) return false;
+  if (pr.author?.__typename !== 'Bot') return false;
+  return String(pr.author?.login ?? '').replace(/\[bot\]$/i, '') === DEPENDABOT_SHORT;
+}
+
+export function summarizeBaseMergeQueue(mergeQueue, { baseRef = 'main', repo = '' } = {}) {
+  if (mergeQueue === undefined) return null;
+  const entries = mergeQueue?.entries;
+  const rawTotal = entries?.totalCount;
+  const totalCount = typeof rawTotal === 'number' ? rawTotal : Number.NaN;
+  const nodes = entries?.nodes;
+  if (!Number.isInteger(totalCount) || totalCount < 0 || !Array.isArray(nodes)) {
+    throw new Error(`mergeQueue entries unavailable for ${repo || 'repository'}@${baseRef}`);
+  }
+  let hasDependabot = false;
+  let hasUnknownEntry = false;
+  for (const node of nodes) {
+    const pr = node?.pullRequest;
+    if (!pr) {
+      hasUnknownEntry = true;
+      continue;
+    }
+    if (isGraphqlDependabotPr(pr, { baseRef, repo })) {
+      hasDependabot = true;
+    }
+  }
+  return {
+    totalCount,
+    hasDependabot,
+    truncated: totalCount > nodes.length || hasUnknownEntry,
+  };
+}
+
+export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = gh) {
   const [owner, name] = String(repo).split('/');
-  if (!owner || !name) return null;
+  if (!owner || !name) return { mergeQueueEntry: null, baseMergeQueue: null };
+  const resolvedBaseRef = String(baseRef || 'main');
   const raw = execGh([
     'api',
     'graphql',
@@ -763,10 +828,26 @@ function fetchPrMergeQueueEntry(repo, prNum, execGh = gh) {
     `name=${name}`,
     '-F',
     `number=${Number(prNum)}`,
+    '-F',
+    `baseRef=${resolvedBaseRef}`,
     '-f',
-    'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){mergeQueueEntry{id state position}}}}',
+    `query=${PR_MERGE_QUEUE_STATE_QUERY}`,
   ]);
-  return JSON.parse(raw)?.data?.repository?.pullRequest?.mergeQueueEntry ?? null;
+  const parsed = JSON.parse(raw);
+  if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+    throw new Error(`mergeQueue GraphQL error: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+  }
+  const repoNode = parsed?.data?.repository;
+  if (!repoNode || typeof repoNode !== 'object') {
+    throw new Error(`mergeQueue repository data unavailable for ${repo}`);
+  }
+  return {
+    mergeQueueEntry: repoNode.pullRequest?.mergeQueueEntry ?? null,
+    baseMergeQueue: summarizeBaseMergeQueue(repoNode.mergeQueue, {
+      baseRef: resolvedBaseRef,
+      repo: String(repo),
+    }),
+  };
 }
 
 export function fetchEnforcedBranchChecks(repo, baseRef = 'main', { execGh = gh } = {}) {
@@ -826,16 +907,19 @@ export function evaluateLivePrAutoMerge({
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, baseRef, { execGh });
 
   let mergeQueueLookupFailed = false;
-  if (resolvedEnforced?.hasMergeQueue && pr.mergeQueueEntry === undefined) {
+  let baseMergeQueue = null;
+  if (resolvedEnforced?.hasMergeQueue && baseRef === 'main' && pr.mergeQueueEntry === undefined) {
     let fetched = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        pr.mergeQueueEntry = fetchPrMergeQueueEntry(repo, prNum, execGh);
+        const mqState = fetchPrMergeQueueState(repo, prNum, baseRef, execGh);
+        pr.mergeQueueEntry = mqState.mergeQueueEntry;
+        baseMergeQueue = mqState.baseMergeQueue;
         fetched = true;
         break;
       } catch (err) {
         process.stderr.write(
-          `auto-merge-gate: failed to read mergeQueueEntry for PR #${prNum} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
+          `auto-merge-gate: failed to read mergeQueue state for PR #${prNum} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
         );
       }
     }
@@ -853,6 +937,7 @@ export function evaluateLivePrAutoMerge({
     selfCheckName,
     enforcedChecks: resolvedEnforced,
     mergeQueueLookupFailed,
+    baseMergeQueue,
   });
   const mergeArgs = buildMergeCommandArgs({
     prNum,

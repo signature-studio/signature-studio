@@ -3,10 +3,10 @@
 // Invoked on push: main (via oc-worker App token) to:
 // 1) retarget and update-branch ONLY true stacked child agent/issue-* PRs whose parent branch just merged into main, and
 // 2) sweep open same-repo agent/issue-* PRs and allowlisted dependabot/* Bot PRs targeting main via auto-merge-gate.mjs
-//    to enqueue merge-ready PRs (for sweep-driven enqueues, serializing at most 1 dependabot/* PR per sweep only when
-//    main's mergeQueue is empty and no worker PR was enqueued in the same sweep — intentionally trading sweep-driven
-//    Dependabot throughput under heavy worker traffic to prevent mixed-batch verify-merge-group rejections and adjacent
-//    lockfile collisions; per-PR run-auto-merge.sh gates still evaluate each PR's own mergeQueueEntry independently).
+//    to enqueue merge-ready PRs with bidirectional Dependabot/non-Dependabot Merge Queue isolation (both restack-open-prs.mjs
+//    and per-PR auto-merge-gate.mjs serialize at most 1 dependabot/* PR only when main's mergeQueue is empty AND defer
+//    non-Dependabot PRs while a Dependabot PR is in main's mergeQueue to prevent mixed-batch verify-merge-group rejections
+//    and adjacent lockfile collisions).
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +17,12 @@ import {
   extractWorkerIssueNumber,
   fetchEnforcedBranchChecks,
   isConflictingPr,
+  isGraphqlDependabotPr,
   isUnknownMergeability,
   notifyMergeConflict,
+  summarizeBaseMergeQueue,
 } from './auto-merge-gate.mjs';
-import { DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
-
-const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
+import { WORKER_BOT_LOGIN } from './constants.mjs';
 
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA_RE = /^[0-9a-f]{40}$/i;
@@ -39,7 +39,19 @@ function sleepSync(ms) {
 const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: "main") {
-      entries(first: 1) { totalCount }
+      entries(first: 50) {
+        totalCount
+        nodes {
+          pullRequest {
+            number
+            baseRefName
+            headRefName
+            author { __typename login }
+            headRepository { nameWithOwner }
+            baseRepository { nameWithOwner }
+          }
+        }
+      }
     }
     pullRequests(states: OPEN, first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
@@ -187,19 +199,27 @@ function fetchPushedShas(repo, beforeSha, afterSha) {
   return shas;
 }
 
-function fetchOpenPrsGraphql(repo) {
+export function fetchOpenPrsGraphql(repo, execGh = gh) {
   const [owner, name] = String(repo).split('/');
   if (!owner || !name) throw new Error(`invalid GH_REPO: ${repo}`);
   const nodes = [];
   let mergeQueueCount = null;
+  let mergeQueueHasDependabot = false;
   let cursor = null;
   for (let page = 0; page < 10; page++) {
     const args = ['api', 'graphql', '-F', `owner=${owner}`, '-F', `name=${name}`, '-f', `query=${OPEN_PRS_QUERY}`];
     if (cursor) args.push('-F', `cursor=${cursor}`);
-    const data = JSON.parse(gh(args));
+    const data = JSON.parse(execGh(args));
+    if (Array.isArray(data?.errors) && data.errors.length > 0) {
+      throw new Error(`openPrs GraphQL error: ${data.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+    }
     if (mergeQueueCount === null) {
-      const total = data?.data?.repository?.mergeQueue?.entries?.totalCount;
-      if (Number.isInteger(total) && total >= 0) mergeQueueCount = total;
+      const mq = data?.data?.repository?.mergeQueue;
+      if (mq !== undefined && mq !== null) {
+        const summary = summarizeBaseMergeQueue(mq, { baseRef: 'main', repo });
+        mergeQueueCount = summary.totalCount;
+        mergeQueueHasDependabot = summary.hasDependabot || (summary.truncated && summary.totalCount > 0);
+      }
     }
     const conn = data?.data?.repository?.pullRequests;
     if (!conn) break;
@@ -207,7 +227,7 @@ function fetchOpenPrsGraphql(repo) {
     if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
     cursor = conn.pageInfo.endCursor;
   }
-  return { nodes, mergeQueueCount };
+  return { nodes, mergeQueueCount, mergeQueueHasDependabot };
 }
 
 export function applyRestackTargets(repo, targets, execGh = gh) {
@@ -280,13 +300,6 @@ export function applyRestackTargets(repo, targets, execGh = gh) {
   return results;
 }
 
-function isGraphqlDependabotAuthor(author) {
-  if (!author || typeof author !== 'object') return false;
-  if (author.__typename !== 'Bot') return false;
-  const login = String(author.login ?? '').replace(/\[bot\]$/i, '');
-  return login === DEPENDABOT_SHORT;
-}
-
 export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumbers = new Set() } = {}) {
   const skip = skipNumbers instanceof Set ? skipNumbers : new Set(skipNumbers);
   const workerCandidates = [];
@@ -316,7 +329,7 @@ export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumber
       });
       continue;
     }
-    if (headRef.startsWith('dependabot/') && isGraphqlDependabotAuthor(pr.author)) {
+    if (isGraphqlDependabotPr(pr, { baseRef: 'main', repo })) {
       if (autoMergeArmed || isConflictingPr(pr)) continue;
       dependabotCandidates.push({
         number: num,
@@ -354,6 +367,7 @@ export function enqueueMergeReadyPrs({
   openPrs = [],
   skipNumbers = new Set(),
   mergeQueueCount = null,
+  mergeQueueHasDependabot = false,
   execGh = gh,
   enforcedChecks = undefined,
   sleepFn = sleepSync,
@@ -367,7 +381,11 @@ export function enqueueMergeReadyPrs({
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, 'main', { execGh });
   const results = [];
   let totalPollMs = 0;
+  let hasDependabotInMq =
+    Boolean(mergeQueueHasDependabot) ||
+    openPrs.some((p) => p?.mergeQueueEntry != null && isGraphqlDependabotPr(p, { baseRef: 'main', repo }));
   let mergeQueueOccupied =
+    hasDependabotInMq ||
     (typeof mergeQueueCount === 'number' && mergeQueueCount > 0) ||
     openPrs.some((p) => p?.mergeQueueEntry != null);
   let dependabotEnqueued = false;
@@ -383,6 +401,17 @@ export function enqueueMergeReadyPrs({
         reason: dependabotEnqueued
           ? 'at most 1 dependabot PR enqueued per sweep (1-at-a-time serialization)'
           : 'merge queue is non-empty; deferring dependabot PR until queue drains',
+      });
+      continue;
+    }
+    if (!c.isDependabot && (hasDependabotInMq || dependabotEnqueued) && !isConflictingPr(c)) {
+      results.push({
+        number: c.number,
+        headRef: c.headRef,
+        headSha: c.headSha,
+        action: 'skip',
+        status: 'mq-busy-skipped',
+        reason: 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
       });
       continue;
     }
@@ -481,19 +510,37 @@ export function enqueueMergeReadyPrs({
         continue;
       }
       if (!mergeArgs) {
+        if (decision?.waitKind === 'mq-busy') {
+          mergeQueueOccupied = true;
+          if (!c.isDependabot) hasDependabotInMq = true;
+        }
         results.push({
           number: c.number,
           headRef: c.headRef,
           headSha: c.headSha,
           action: decision.action,
-          status: decision.action,
+          status: decision?.waitKind === 'mq-busy' ? 'mq-busy-skipped' : decision.action,
           reason: decision.reason,
+        });
+        continue;
+      }
+      if (!c.isDependabot && (hasDependabotInMq || dependabotEnqueued)) {
+        results.push({
+          number: c.number,
+          headRef: c.headRef,
+          headSha: c.headSha,
+          action: 'skip',
+          status: 'mq-busy-skipped',
+          reason: 'dependabot PR is in main merge queue; deferring non-dependabot PR until queue drains',
         });
         continue;
       }
       execGh(mergeArgs);
       mergeQueueOccupied = true;
-      if (c.isDependabot) dependabotEnqueued = true;
+      if (c.isDependabot) {
+        dependabotEnqueued = true;
+        hasDependabotInMq = true;
+      }
       results.push({
         number: c.number,
         headRef: c.headRef,
@@ -507,7 +554,10 @@ export function enqueueMergeReadyPrs({
       const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
       if (/already in(?: the)? merge queue/i.test(msg)) {
         mergeQueueOccupied = true;
-        if (c.isDependabot) dependabotEnqueued = true;
+        if (c.isDependabot) {
+          dependabotEnqueued = true;
+          hasDependabotInMq = true;
+        }
       }
       const isBenignRace =
         /already in(?: the)? merge queue|already enabled|already merged|not open|head branch was modified|does not match/i.test(
@@ -539,7 +589,7 @@ function main(argv) {
   }
   const pushedShas = fetchPushedShas(repo, beforeSha, afterSha);
   const closedPrs = ghApiJson(`repos/${repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100`);
-  const { nodes: openPrs, mergeQueueCount } = fetchOpenPrsGraphql(repo);
+  const { nodes: openPrs, mergeQueueCount, mergeQueueHasDependabot } = fetchOpenPrsGraphql(repo);
   const openBaseRefs = new Set(
     openPrs.map((p) => String(p?.baseRefName ?? '')).filter((b) => b && b !== 'main'),
   );
@@ -558,6 +608,7 @@ function main(argv) {
     openPrs,
     skipNumbers: restackedNumbers,
     mergeQueueCount,
+    mergeQueueHasDependabot,
   });
   console.log(
     JSON.stringify(
