@@ -594,7 +594,7 @@ export function enqueueMergeReadyPrs({
       }
       const { decision, mergeArgs, pr: livePr, baseMergeQueue: liveBaseMq } = evalRes;
       let disarmedStale = false;
-      if (shouldDisarmArmedPr(decision, livePr, liveBaseMq)) {
+      if (shouldDisarmArmedPr(decision, livePr, liveBaseMq, { hasMergeQueue })) {
         const disarm = disarmStaleAutoMerge({ repo, prNum: c.number, execGh });
         if (disarm.disarmed) {
           disarmedStale = true;

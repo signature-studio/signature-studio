@@ -2788,4 +2788,272 @@ test('end-to-end zero-worker-event recovery: armed Dependabot PR CodeQL failure 
   });
   assert.equal(prioRes.disarmedNumbers.has(2094), true, 'Dependabot PR at index 12 must be prioritized ahead of 12 armed workers');
   assert.deepEqual(prioDisarms, [['pr', 'merge', '2094', '--repo', REPO, '--disable-auto']]);
+
+  //    (c) shouldDisarmArmedPr fails closed on unverified mergeQueueEntry (undefined) under hasMergeQueue: true
+  assert.equal(
+    shouldDisarmArmedPr(
+      { action: 'block' },
+      mkRestPr({ number: 2094, headRef: depBranch, headSha: SHA_DEP_1, auto_merge: { enabled_by: {} }, mergeQueueEntry: undefined }),
+      null,
+      { hasMergeQueue: true },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldDisarmArmedPr(
+      { action: 'block' },
+      mkRestPr({ number: 2094, headRef: depBranch, headSha: SHA_DEP_1, auto_merge: { enabled_by: {} }, mergeQueueEntry: null }),
+      null,
+      { hasMergeQueue: true },
+    ),
+    true,
+  );
+
+  // 8. Symmetric end-to-end worker-dequeue Dependabot release:
+  //    Queue worker PR #2137 in main MQ -> Dependabot PR #2094 defers as mq-busy (exit 0) ->
+  //    #2137 is dequeued without merge (DIRTY) -> oc-bridge agent-pr-dequeued-recovery posts
+  //    merge-conflict on #2124 AND releases strictly 1 ready Dependabot PR (#2094, not #2095) via
+  //    dependabot:recheck -> dependabot-pr.mjs resolves -> runCheckAndMerge enqueues #2094!
+  const depDeferredOnWorker = evaluateLivePrAutoMerge({
+    repo: REPO,
+    prNum: 2094,
+    headSha: SHA_DEP_1,
+    enforcedChecks: ENFORCED_MQ,
+    execGh: mkLiveMockGh({
+      prFixtures: depFixtures,
+      mqResponse: {
+        data: {
+          repository: {
+            mergeQueue: { entries: { totalCount: 1, nodes: [mkWorkerMqNode(2137)] } },
+            pullRequest: { mergeQueueEntry: null },
+            pullRequests: emptyOpenPrsConn([
+              mkOpenGqlPr({ number: 2094, headRefName: depBranch, headRefOid: SHA_DEP_1, author: { __typename: 'Bot', login: 'dependabot' } }),
+            ]),
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(depDeferredOnWorker.decision.action, 'wait');
+  assert.equal(depDeferredOnWorker.decision.waitKind, 'mq-busy');
+  assert.equal(autoMergeExitCode(depDeferredOnWorker.decision), 0);
+
+  const origFetchWorkerDeq = globalThis.fetch;
+  try {
+    const mkWorkerDeqFetch = (
+      calls,
+      { mqEntries = { totalCount: 0, nodes: [] }, extraOpenPrs = [], dep2094Comments = [] } = {},
+    ) => async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: u, method: init?.method ?? 'GET', body });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_test' });
+      if (u.endsWith('/pulls/2137')) {
+        return Response.json({
+          number: 2137,
+          state: 'open',
+          merged: false,
+          draft: false,
+          mergeable: false,
+          mergeable_state: 'dirty',
+          auto_merge: null,
+          user: { type: 'Bot', login: WORKER_BOT_LOGIN },
+          head: { ref: 'agent/issue-2124', sha: SHA_W_1, repo: { full_name: REPO } },
+          base: { ref: 'main', repo: { full_name: REPO } },
+        });
+      }
+      if (u.endsWith('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('issue(number: $number)')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_2124',
+                  number: 2124,
+                  state: 'OPEN',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  repository: { nameWithOwner: REPO },
+                  issueType: { name: 'Task' },
+                  subIssues: { totalCount: 0 },
+                  labels: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                  projectItems: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        isArchived: false,
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { optionId: BRIDGE_CONFIG.statusOptions['In review'] },
+                      },
+                    ],
+                  },
+                  comments: {
+                    pageInfo: { hasPreviousPage: false, startCursor: null },
+                    nodes: [
+                      {
+                        createdAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        body: '<!-- harness-v2:pr-opened --> PR #2137',
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_2124' } } } });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_2124' } } } });
+        }
+        return Response.json({
+          data: {
+            repository: {
+              mergeQueue: { entries: mqEntries },
+              pullRequests: emptyOpenPrsConn([
+                mkOpenGqlPr({
+                  number: 2094,
+                  headRefName: depBranch,
+                  headRefOid: SHA_DEP_1,
+                  author: { __typename: 'Bot', login: 'dependabot' },
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                }),
+                mkOpenGqlPr({
+                  number: 2095,
+                  headRefName: 'dependabot/npm_and_yarn/app/pkg-2095',
+                  headRefOid: SHA_DEP_2,
+                  author: { __typename: 'Bot', login: 'dependabot' },
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                }),
+                ...extraOpenPrs,
+              ]),
+            },
+          },
+        });
+      }
+      if (u.includes('/pulls/2094/files') || u.includes('/pulls/2095/files')) {
+        return Response.json([{ filename: 'app/package.json' }]);
+      }
+      if (u.includes('/pulls/2094/reviews')) {
+        return Response.json([
+          { user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, state: 'APPROVED', commit_id: SHA_DEP_1, submitted_at: '2026-12-16T03:00:00Z' },
+        ]);
+      }
+      if (u.includes('/pulls/2095/reviews')) {
+        return Response.json([
+          { user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, state: 'APPROVED', commit_id: SHA_DEP_2, submitted_at: '2026-12-16T03:00:00Z' },
+        ]);
+      }
+      if (u.includes(`/commits/${SHA_DEP_1}/check-runs`) || u.includes(`/commits/${SHA_DEP_2}/check-runs`)) {
+        return Response.json({
+          check_runs: [
+            { id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+            { id: 2, name: 'CodeQL', status: 'completed', conclusion: 'success', app: { slug: 'github-advanced-security' } },
+          ],
+        });
+      }
+      if (u.includes('/issues/2094/comments?')) return Response.json(dep2094Comments);
+      if (u.includes('/issues/2095/comments?')) return Response.json([]);
+      return Response.json({ id: 404 });
+    };
+
+    const workerDeqPayload = {
+      action: 'dequeued',
+      reason: 'MERGE_CONFLICT',
+      repository: { full_name: REPO },
+      pull_request: {
+        number: 2137,
+        state: 'open',
+        merged: false,
+        draft: false,
+        user: { type: 'Bot', login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-2124', sha: SHA_W_1, repo: { full_name: REPO } },
+        base: { ref: 'main', repo: { full_name: REPO } },
+      },
+    };
+    const wDeqCalls = [];
+    globalThis.fetch = mkWorkerDeqFetch(wDeqCalls);
+    const wDeqRes = await sendBridgeWebhook('pull_request', workerDeqPayload);
+    assert.equal(wDeqRes.status, 200);
+    assert.equal(wDeqRes.json.results[0].rule, 'agent-pr-dequeued-recovery');
+    assert.deepEqual(wDeqRes.json.results[0].actions[0].releasedDependabot, [2094]);
+    const depRecheckPost = wDeqCalls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/2094/comments'));
+    assert.equal(depRecheckPost?.body?.body, `<!-- project-bridge:dependabot:recheck ${SHA_DEP_1} -->`);
+    assert.equal(
+      wDeqCalls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/2095/comments')),
+      false,
+      'worker dequeue must release at most 1 Dependabot PR at a time',
+    );
+
+    // Feed posted dependabot:recheck through dependabot-pr.mjs -> runCheckAndMerge -> #2094 enqueues!
+    const depTrigger = extractPrReviewEventTrigger('issue_comment', {
+      action: 'created',
+      issue: { number: 2094, pull_request: { url: `https://api.github.com/repos/${REPO}/pulls/2094` } },
+      comment: { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: depRecheckPost.body.body },
+    });
+    assert.equal(depTrigger.ok, true);
+    const depResolved = validateDependabotPrPayload({
+      pr: depFixtures[2094].pr,
+      files: depFixtures[2094].files,
+      repo: REPO,
+      expectedSha: depTrigger.expectedSha,
+      mode: depTrigger.mode,
+    });
+    assert.equal(depResolved.ok, true);
+    const depReleasedMerges = [];
+    const depAfterWorkerDeq = runCheckAndMerge({
+      repo: REPO,
+      prNum: depResolved.prNumber,
+      headSha: depResolved.headSha,
+      evaluate: (opts) => evaluateLivePrAutoMerge({ ...opts, enforcedChecks: ENFORCED_MQ }),
+      execGh: mkLiveMockGh({
+        prFixtures: depFixtures,
+        mergeCalls: depReleasedMerges,
+        mqResponse: {
+          data: {
+            repository: {
+              mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+              pullRequest: { mergeQueueEntry: null },
+              pullRequests: emptyOpenPrsConn(),
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(depAfterWorkerDeq.decision.action, 'merge-now');
+    assert.deepEqual(depReleasedMerges, [
+      ['pr', 'merge', '2094', '--repo', REPO, '--auto', '--merge', '--match-head-commit', SHA_DEP_1],
+    ]);
+
+    // Fail closed when another worker PR remains queued in MQ or armed
+    const otherWQueuedCalls = [];
+    globalThis.fetch = mkWorkerDeqFetch(otherWQueuedCalls, {
+      mqEntries: { totalCount: 1, nodes: [mkWorkerMqNode(2138)] },
+    });
+    const otherWQueuedRes = await sendBridgeWebhook('pull_request', workerDeqPayload);
+    assert.equal(otherWQueuedRes.json.results[0].actions[0].releasedDependabot, undefined);
+    assert.equal(otherWQueuedCalls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/2094/comments')), false);
+
+    const otherWArmedCalls = [];
+    globalThis.fetch = mkWorkerDeqFetch(otherWArmedCalls, {
+      extraOpenPrs: [
+        mkOpenGqlPr({
+          number: 2138,
+          headRefName: 'agent/issue-2125',
+          headRefOid: SHA_W_2,
+          autoMergeRequest: { enabledAt: '2026-12-16T03:00:00Z' },
+        }),
+      ],
+    });
+    const otherWArmedRes = await sendBridgeWebhook('pull_request', workerDeqPayload);
+    assert.equal(otherWArmedRes.json.results[0].actions[0].releasedDependabot, undefined);
+    assert.equal(otherWArmedCalls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/2094/comments')), false);
+  } finally {
+    globalThis.fetch = origFetchWorkerDeq;
+  }
 });

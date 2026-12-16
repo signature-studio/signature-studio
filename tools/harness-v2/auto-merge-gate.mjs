@@ -1096,8 +1096,9 @@ export function disarmStaleAutoMerge({ repo, prNum, execGh = gh } = {}) {
   }
 }
 
-export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
-  if (!pr || pr.auto_merge == null || pr.mergeQueueEntry != null) return false;
+export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null, { hasMergeQueue = false } = {}) {
+  if (!pr || pr.auto_merge == null) return false;
+  if (hasMergeQueue ? pr.mergeQueueEntry !== null : pr.mergeQueueEntry != null) return false;
   if (decision?.action === 'block' || decision?.action === 'merge-conflict') return true;
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
     return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
@@ -1162,7 +1163,7 @@ export function reconcileStaleArmedPrs({
         disarmedNumbers.add(num);
         continue;
       }
-      if (shouldDisarmArmedPr(decision, livePr, liveBaseMq)) {
+      if (shouldDisarmArmedPr(decision, livePr, liveBaseMq, { hasMergeQueue: Boolean(enforcedChecks?.hasMergeQueue) })) {
         const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
         if (disarm.disarmed) disarmedNumbers.add(num);
         if (decision?.action === 'merge-conflict' && decision.issueNumber) {
@@ -1632,7 +1633,11 @@ export function runCheckAndMerge({
   let orphanClosure = null;
   let autoMergeDisarm = null;
   let releasedDeferredPrs = null;
-  if (shouldDisarmArmedPr(result.decision, result.pr, result.baseMergeQueue)) {
+  if (
+    shouldDisarmArmedPr(result.decision, result.pr, result.baseMergeQueue, {
+      hasMergeQueue: Boolean(result.enforcedChecks?.hasMergeQueue),
+    })
+  ) {
     autoMergeDisarm = disarmStaleAutoMerge({ repo, prNum, execGh });
     if (autoMergeDisarm?.disarmed && result.enforcedChecks?.hasMergeQueue) {
       releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
@@ -1709,13 +1714,18 @@ export function runCheckAndMerge({
       });
     }
   }
-  if (!releasedDeferredPrs && reconciledArmed?.disarmedNumbers.size > 0 && result.enforcedChecks?.hasMergeQueue) {
+  if (reconciledArmed?.disarmedNumbers.size > 0 && result.enforcedChecks?.hasMergeQueue) {
     const disarmedEntries = reconciledBlockingArmed.filter((p) => reconciledArmed.disarmedNumbers.has(Number(p?.number)));
     const disarmedDep = disarmedEntries.find((p) => Boolean(p?.isDependabot));
     const disarmedNonDep = disarmedEntries.find((p) => !p?.isDependabot);
-    const excludePrNumbers = new Set([Number(prNum), ...reconciledArmed.disarmedNumbers]);
+    const excludePrNumbers = new Set([
+      Number(prNum),
+      ...reconciledArmed.disarmedNumbers,
+      ...(releasedDeferredPrs?.released ?? []),
+    ]);
+    let reconcileRelease = null;
     if (disarmedDep) {
-      releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
+      reconcileRelease = releaseDeferredPrsAfterDisarm({
         repo,
         disarmedPrNum: Number(disarmedDep.number),
         disarmedIsDependabot: true,
@@ -1724,7 +1734,7 @@ export function runCheckAndMerge({
         execGh,
       });
     } else if (disarmedNonDep && !mergeOutcome?.queued) {
-      releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
+      reconcileRelease = releaseDeferredPrsAfterDisarm({
         repo,
         disarmedPrNum: Number(disarmedNonDep.number),
         disarmedIsDependabot: false,
@@ -1732,6 +1742,16 @@ export function runCheckAndMerge({
         enforcedChecks: result.enforcedChecks,
         execGh,
       });
+    }
+    if (reconcileRelease) {
+      releasedDeferredPrs = releasedDeferredPrs
+        ? {
+            attempted: Boolean(releasedDeferredPrs.attempted || reconcileRelease.attempted),
+            evaluated: (releasedDeferredPrs.evaluated ?? 0) + (reconcileRelease.evaluated ?? 0),
+            released: [...new Set([...(releasedDeferredPrs.released ?? []), ...(reconcileRelease.released ?? [])])],
+            results: [...(releasedDeferredPrs.results ?? []), ...(reconcileRelease.results ?? [])],
+          }
+        : reconcileRelease;
     }
   }
   return {
