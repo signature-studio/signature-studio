@@ -109,6 +109,91 @@ function warnIfPassed(out) {
   for (const m of marksOf(out.expectFail)) process.stderr.write(`warning: expectFail scenario passed: ${out.name} ${m}. remove the mark\n`);
 }
 
+const LAZY_FILE_ERROR_RE = /LazyFileError/i;
+const LAZY_PAGE_LOG_RE = /QuotaExceededError|LazyFileError|lazy file .* failed/i;
+
+/** Returns true when a scenario error, engine stop report, or log tail mentions LazyFileError. */
+export function hasLazyFileError({ error = null, engineStopReason = null, engineStop = null, failLog = null, lines = null } = {}) {
+  const scalars = [error, engineStopReason, engineStop?.message, engineStop?.error];
+  if (scalars.some((v) => v != null && LAZY_FILE_ERROR_RE.test(String(v)))) return true;
+  for (const list of [engineStop?.report, failLog, lines]) {
+    if (Array.isArray(list) && list.some((l) => LAZY_FILE_ERROR_RE.test(String(l)))) return true;
+  }
+  return false;
+}
+
+/**
+ * Formats bounded single-line diagnostics for failed window.__app.lazy entries and matching pageLog lines
+ * (e.g. QuotaExceededError) so CI logs expose the underlying cause behind `LazyFileError ... (other)`.
+ */
+export function formatLazyFailureDiagnostics({ lazy = [], pageLog = [] } = {}, { maxLazy = 8, maxPageLog = 8, maxChars = 240 } = {}) {
+  const lazyLimit = Math.max(1, Number(maxLazy) || 8);
+  const logLimit = Math.max(1, Number(maxPageLog) || 8);
+  const charLimit = Math.max(32, Number(maxChars) || 240);
+  const clean = (v) =>
+    String(v ?? '')
+      .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, charLimit);
+
+  const out = [];
+  const failed = Array.isArray(lazy) ? lazy.filter((r) => r && r.ok === false) : [];
+  if (failed.length > 0) {
+    const shown = failed.slice(0, lazyLimit);
+    if (failed.length > shown.length) {
+      out.push(`lazy-failed: ${failed.length} failed lazy asset(s) (showing first ${shown.length})`);
+    }
+    for (const r of shown) {
+      const label = clean(r.path ?? r.name ?? '(unknown)');
+      const reason = clean(r.message ?? r.error ?? r.reason ?? 'unknown error');
+      out.push(`lazy-failed: ${label}: ${reason}`);
+    }
+  }
+
+  const matchingLogs = Array.isArray(pageLog)
+    ? pageLog.map((l) => clean(l)).filter((l) => l && LAZY_PAGE_LOG_RE.test(l))
+    : [];
+  if (matchingLogs.length > 0) {
+    const shown = matchingLogs.slice(-logLimit);
+    if (matchingLogs.length > shown.length) {
+      out.push(`page-log: ${matchingLogs.length} matching line(s) (showing last ${shown.length})`);
+    }
+    for (const line of shown) out.push(`page-log: ${line}`);
+  }
+  return out;
+}
+
+const LAZY_DIAG_EXPR = `(() => {
+  const a = window.__app;
+  if (!a) return null;
+  const lazy = Array.isArray(a.lazy)
+    ? a.lazy.filter((r) => r && r.ok === false).map((r) => ({
+      path: r.path ?? null,
+      name: r.name ?? null,
+      message: r.message ?? null,
+      error: r.error ?? null,
+      reason: r.reason ?? null,
+    }))
+    : [];
+  const pageLog = typeof a.pageLog === 'function'
+    ? a.pageLog().filter((l) => /QuotaExceededError|LazyFileError|lazy file .* failed/i.test(String(l)))
+    : [];
+  return { lazy, pageLog };
+})()`;
+
+/** Surfaces failed window.__app.lazy entries and QuotaExceededError pageLog lines when LazyFileError occurs. */
+async function collectLazyDiagnostics(page, cdp, origin, out, lines, label) {
+  if (!hasLazyFileError({ error: out.error, engineStopReason: out.engineStopReason, engineStop: out.engineStop, failLog: out.failLog, lines })) {
+    return;
+  }
+  const raw = await new Guest(page, cdp, origin).ev(LAZY_DIAG_EXPR).catch(() => null);
+  const diagLines = formatLazyFailureDiagnostics(raw ?? {});
+  if (diagLines.length === 0) return;
+  out.lazyDiagnostics = diagLines;
+  for (const line of diagLines) log(`  ${label}: ${line}`);
+}
+
 /** logs bounded failure diagnostics (reason, notes tail, browser error details) to stderr so CI job logs and .handoff.md stay actionable without breaking JSONL stdout */
 function logFailureDiagnostics(label, out) {
   for (const line of formatFailureDiagnostics(out)) {
@@ -224,7 +309,7 @@ export function applyFreshPageCrash(out, crash, { watchError = null } = {}) {
 
 /** one startup, legacy or ownPage scenario: a page of its own, without opening a project first (an ownPage scenario opens it, as the shared page does) */
 async function runFreshPage(sc, d, env, budget) {
-  const { browser, browserCdp, delivery, shotsDir } = env;
+  const { browser, delivery, shotsDir } = env;
   const out = scenarioResult(sc, 1, d);
   const t0 = Date.now();
   const crash = createCrashTracker(t0);
@@ -236,14 +321,14 @@ async function runFreshPage(sc, d, env, budget) {
   let base = NO_BASE;
   const frames = { n: 0, s: 0, presents: 0 };
   try {
-    pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
+    pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
     pg.page.on('crash', onCrash);
     det = attachDetectors(pg.page);
     guest = new Guest(pg.page, pg.cdp, delivery.origin);
     guest.shots = shotsDir ? path.join(shotsDir, fileTag(d), sc.name) : null;
     if (guest.shots) fs.mkdirSync(guest.shots, { recursive: true });
     // a scenario that must act before the page's own scripts run (a permission state set for the load; a counter the page's load calls) has beforeLoad
-    if (sc.beforeLoad) await sc.beforeLoad({ page: pg.page, browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin });
+    if (sc.beforeLoad) await sc.beforeLoad({ page: pg.page, browserCdp: pg.browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin });
     await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
     await checkDpr(pg.page, d, out);
     await installToastWatch(pg.page);
@@ -258,7 +343,7 @@ async function runFreshPage(sc, d, env, budget) {
       base = countsOf(det, watch, guest);
     }
     log(`${sc.name} (${d.name}, DPR ${d.dpr}): started`);
-    const r = await sc.run({ guest, page: pg.page, cdp: pg.cdp, browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin, repo, budget, log: (m) => log(`  ${sc.name}: ${m}`) });
+    const r = await sc.run({ guest, page: pg.page, cdp: pg.cdp, browserCdp: pg.browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin, repo, budget, log: (m) => log(`  ${sc.name}: ${m}`) });
     out.ok = r.ok === true;
     out.engineState = r.engineState ?? null;
     out.notes = Array.isArray(r.notes) ? [...r.notes] : [];
@@ -325,6 +410,9 @@ async function runFreshPage(sc, d, env, budget) {
         ? { error: crash.message, report: [] }
         : await engineStopOf(pg.page, pg.cdp, delivery.origin, eng?.exit ?? null).catch((e) => ({ error: String(e?.message ?? e).slice(0, 300), report: [] }));
     }
+    if (pg && !crash.crashed && (stopped || needsFailLog(out))) {
+      await collectLazyDiagnostics(pg.page, pg.cdp, delivery.origin, out, lines, sc.name);
+    }
     if (pg) {
       pg.page.off('crash', onCrash);
       await pg.context.close().catch(() => {});
@@ -342,8 +430,8 @@ async function runFreshPage(sc, d, env, budget) {
  * by runRow (Issue #1528); `crashed` is set by the page's crash event, `recreated` marks a page made again (its File > New is checked by its first scenario).
  */
 async function openShared(d, env) {
-  const { browser, browserCdp, delivery } = env;
-  const pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
+  const { browser, delivery } = env;
+  const pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
   const det = attachDetectors(pg.page);
   const guest = new Guest(pg.page, pg.cdp, delivery.origin);
   const sh = { pg, det, guest, clock: null, sampler: null, watch: null, frames: { n: 0, s: 0 }, start: null, crashed: false, recreated: false };
@@ -406,7 +494,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
       out.notes.push('the page was made again: File > New made a new project');
     }
     await checkDpr(sh.pg.page, d, out);
-    const r = await sc.run({ guest: sh.guest, page: sh.pg.page, cdp: sh.pg.cdp, browserCdp: env.browserCdp, browserContextId: sh.pg.browserContextId, origin: env.delivery.origin, repo, budget, log: (m) => log(`  ${sc.id}: ${m}`), index });
+    const r = await sc.run({ guest: sh.guest, page: sh.pg.page, cdp: sh.pg.cdp, browserCdp: sh.pg.browserCdp, browserContextId: sh.pg.browserContextId, origin: env.delivery.origin, repo, budget, log: (m) => log(`  ${sc.id}: ${m}`), index });
     out.ok = r.ok === true;
     out.engineState = r.engineState ?? null;
     out.notes.push(...(r.notes ?? []));
@@ -449,6 +537,9 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     fs.writeFileSync(path.join(env.logsDir, `${fileTag(d)}-${sc.id.replace('/', '-')}.log`), `${lines.join('\n')}\n`);
   }
   attachFailLog(out, lines);
+  if (!sh.crashed && (stopped || needsFailLog(out))) {
+    await collectLazyDiagnostics(sh.pg.page, sh.pg.cdp, env.delivery.origin, out, lines, sc.id);
+  }
   if (env.shotsDir) {
     const dir = path.join(env.shotsDir, fileTag(d), sc.id.replace('/', '-'));
     fs.mkdirSync(dir, { recursive: true });
@@ -593,7 +684,7 @@ async function main() {
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-e2e-'));
   const wranglerDirs = [path.join(appDir, '.wrangler'), path.join(repo, '.wrangler')];
   const hadWrangler = wranglerDirs.map((d) => fs.existsSync(d));
-  const env = { shotsDir, logsDir, clock: args.clock ?? 'raf', browser: null, browserCdp: null, delivery: null, served: null, setupError: null };
+  const env = { shotsDir, logsDir, clock: args.clock ?? 'raf', browser: null, delivery: null, served: null, setupError: null };
   const rows = [];
   const expected = [];
   try {
@@ -610,7 +701,6 @@ async function main() {
     if (env.delivery) {
       env.proxy = await startProxy({ origin: env.delivery.origin, token: env.delivery.newToken() });
       env.browser = await launchBrowser(env.clock, env.proxy.port);
-      env.browserCdp = await env.browser.newBrowserCDPSession();
     }
     for (const { d, items } of plan) {
       expected.push(items.length);

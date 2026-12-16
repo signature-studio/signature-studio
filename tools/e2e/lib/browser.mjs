@@ -1,11 +1,20 @@
 // The browser: Playwright's Chromium (headless shell), the display (3840 x 2160 physical pixels), and the frame clock.
+// Each page runs in a throwaway disk-backed launchPersistentContext() profile (real disk OPFS instead of Chromium's
+// OTR/Incognito 5%–6.67% RAM quota cap) and unconditionally deletes its profile directory when closed.
 // 120 Hz (method i): the headless shell runs with --enable-begin-frame-control and the frames are driven by CDP HeadlessExperimental.beginFrame,
 // sent every 1000/120 ms on the wall clock (no catch-up: a frame that takes longer is followed by the next tick). Each frame calls the page's
 // requestAnimationFrame callbacks. achievedFps is what the page's own rAF counter (lib/browser.mjs rafCounter) reads per second: nothing is assumed.
-import { chromium } from 'playwright';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { grantPersistentStorage } from './storage-permission.mjs';
 
 export { grantPersistentStorage };
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(here, '..', '..', '..');
+const LAUNCHER_KIND = 'e2e-persistent-launcher';
+const contextLaunchers = new WeakMap();
 
 export const DISPLAY = { width: 3840, height: 2160, refreshHzTarget: 120 };
 
@@ -21,33 +30,165 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text', '--mute-audio',
 ];
 
-/** the frame clock: 'begin' (BeginFrame control, lib/browser.mjs startFrameClock) or 'raf' (the page's own rAF, the frame-rate limit off). The loopback is
- *  sent through the proxy (lib/proxy.mjs: the access token goes with every request, as the edge of the access service does in production) */
+/** Allocates a unique per-context throwaway profile directory inside the repository (.tmp-e2e-profile-*, never outside the repo or os.tmpdir()). */
+export function createProfileDir(repoDir = REPO) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  return fs.mkdtempSync(path.join(repoDir, '.tmp-e2e-profile-'));
+}
+
+export async function loadChromium(override) {
+  if (override) return override;
+  return (await import('playwright')).chromium;
+}
+
+function resolveLauncher(browserOrContext) {
+  if (!browserOrContext || typeof browserOrContext !== 'object') {
+    throw new Error('newPage requires a launcher from launchBrowser() or an active persistent context/browser');
+  }
+  if (browserOrContext.kind === LAUNCHER_KIND) return browserOrContext;
+  const direct = contextLaunchers.get(browserOrContext);
+  if (direct) return direct;
+  throw new Error('no persistent browser launcher associated with context/browser');
+}
+
+/** the frame clock: 'begin' (BeginFrame control, lib/browser.mjs startFrameClock) or 'raf' (the page's own rAF, the frame-rate limit off). When proxyPort is given,
+ *  loopback goes through lib/proxy.mjs; when omitted (tools/e2e/inventory.mjs), Chromium connects directly to local delivery.origin using extraHTTPHeaders token. */
 export function browserArgs(clock, proxyPort) {
   const window = `--window-size=${DISPLAY.width},${DISPLAY.height}`;
-  const proxy = `--proxy-server=http://127.0.0.1:${proxyPort}`;
-  const via = [proxy, '--proxy-bypass-list=<-loopback>'];
+  const via = proxyPort != null ? [`--proxy-server=http://127.0.0.1:${proxyPort}`, '--proxy-bypass-list=<-loopback>'] : [];
   if (clock === 'begin') return [window, '--enable-begin-frame-control', '--run-all-compositor-stages-before-draw', ...via, ...ISOLATION];
   return [window, '--disable-frame-rate-limit', '--disable-gpu-vsync', ...via, ...ISOLATION];
 }
 
-export async function launchBrowser(clock = 'raf', proxyPort) {
-  return chromium.launch({ headless: true, args: browserArgs(clock, proxyPort) });
+/** Returns a lightweight launcher handle for per-context disk-backed Chromium instances; close() cleans up any remaining open contexts and retries leftover profile dirs. */
+export async function launchBrowser(clock = 'raf', proxyPort, { chromium = null, repoDir = REPO, rmDir = (dir) => fs.rmSync(dir, { recursive: true, force: true }) } = {}) {
+  const openContexts = new Set();
+  const profileDirs = new Set();
+  return {
+    kind: LAUNCHER_KIND,
+    clock,
+    proxyPort,
+    chromium,
+    repoDir,
+    rmDir,
+    openContexts,
+    profileDirs,
+    async close() {
+      await Promise.allSettled([...openContexts].map((ctx) => ctx.close().catch(() => {})));
+      openContexts.clear();
+      for (const dir of [...profileDirs]) {
+        try {
+          rmDir(dir);
+          profileDirs.delete(dir);
+        } catch {
+          /* best-effort final retry */
+        }
+      }
+    },
+  };
 }
 
-/** a page of its own (a new context: its own profile, permissions and headers). The viewport is the CSS size of the display at this DPR. */
-export async function newPage(browser, { cssWidth, cssHeight, dpr, origin, token, browserCdp = null }) {
-  const context = await browser.newContext({
-    viewport: { width: cssWidth, height: cssHeight },
+/**
+ * Opens a fresh page in its own throwaway disk-backed launchPersistentContext() profile (real disk OPFS, avoiding OTR RAM quota caps).
+ * Reuses the initial blank page (context.pages()[0]) so no orphaned tab leaks memory, grants persistent-storage via a persistent
+ * browser-level CDP session, and unconditionally deletes the throwaway profile directory when context.close() completes or setup fails.
+ */
+export async function newPage(browser, {
+  cssWidth,
+  cssHeight,
+  dpr = 1,
+  origin = null,
+  token = null,
+  viewport = null,
+  screen = null,
+  acceptDownloads,
+  permissions,
+  bypassCSP,
+  extraHTTPHeaders,
+  headless = true,
+} = {}) {
+  const launcher = resolveLauncher(browser);
+  const chromium = await loadChromium(launcher.chromium);
+  const vp = viewport ?? (cssWidth != null && cssHeight != null ? { width: cssWidth, height: cssHeight } : { width: DISPLAY.width, height: DISPLAY.height });
+  const scr = screen ?? vp;
+  const headers = { ...(extraHTTPHeaders ?? {}) };
+  if (token) headers['Cf-Access-Jwt-Assertion'] = token;
+  const launchOpts = {
+    headless,
+    args: browserArgs(launcher.clock, launcher.proxyPort),
+    viewport: vp,
     deviceScaleFactor: dpr,
-    screen: { width: cssWidth, height: cssHeight },
-    extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': token },
-  });
-  const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  const { targetInfo } = await cdp.send('Target.getTargetInfo');
-  await grantPersistentStorage(browserCdp ?? browser, targetInfo.browserContextId, origin);
-  return { context, page, cdp, browserContextId: targetInfo.browserContextId, origin };
+    screen: scr,
+  };
+  if (Object.keys(headers).length > 0) launchOpts.extraHTTPHeaders = headers;
+  if (acceptDownloads !== undefined) launchOpts.acceptDownloads = acceptDownloads;
+  if (permissions !== undefined) launchOpts.permissions = permissions;
+  if (bypassCSP !== undefined) launchOpts.bypassCSP = bypassCSP;
+
+  const profileDir = createProfileDir(launcher.repoDir);
+  launcher.profileDirs.add(profileDir);
+  let context = null;
+  let closeWrapped = false;
+  const removeProfile = () => {
+    try {
+      launcher.rmDir(profileDir);
+      launcher.profileDirs.delete(profileDir);
+    } catch {
+      /* kept in launcher.profileDirs so context.close() / browser.close() retries after Chromium releases file locks */
+    }
+  };
+  try {
+    context = await chromium.launchPersistentContext(profileDir, launchOpts);
+    const origClose = context.close.bind(context);
+    let closePromise = null;
+    context.close = (...args) => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          try {
+            return await origClose(...args);
+          } finally {
+            launcher.openContexts.delete(context);
+            removeProfile();
+          }
+        })();
+      }
+      return closePromise;
+    };
+    closeWrapped = true;
+    launcher.openContexts.add(context);
+    contextLaunchers.set(context, launcher);
+    if (typeof context.once === 'function') {
+      context.once('close', () => {
+        launcher.openContexts.delete(context);
+        removeProfile();
+      });
+    }
+
+    const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+    const page = existingPages[0] ?? await context.newPage();
+    // Use the context's persistent CDP session directly (handles Browser.setPermission, Browser.resetPermissions,
+    // and Target.getTargets across goto/reload without depending on context.browser(), which Playwright documents as null for persistent contexts).
+    const cdp = await context.newCDPSession(page);
+    const { targetInfo } = await cdp.send('Target.getTargetInfo');
+    if (origin) {
+      await grantPersistentStorage(cdp, targetInfo.browserContextId, origin);
+    }
+    return {
+      context,
+      page,
+      cdp,
+      browserCdp: cdp,
+      browserContextId: targetInfo.browserContextId,
+      origin,
+      profileDir,
+    };
+  } catch (e) {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    if (!closeWrapped) removeProfile();
+    throw e;
+  }
 }
 
 /** the 120 Hz frame clock of one page: BeginFrame every 1000/hz ms on the wall clock; a late tick is not made up */

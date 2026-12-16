@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { launchBrowser, newPage } from '../e2e/lib/browser.mjs';
+import { browserArgs, grantPersistentStorage, loadChromium } from '../e2e/lib/browser.mjs';
 import { startProxy } from '../e2e/lib/proxy.mjs';
 import { Guest } from '../e2e/lib/guest.mjs';
 import { bundleObjects, startDelivery } from '../e2e/lib/delivery.mjs';
@@ -75,6 +75,27 @@ function readBuildStats() {
     }
   }
   return extractBuildStatsMetrics(bs, manifestSizes);
+}
+
+/** Launches perf-gate's single-browser topology pinned to tools/perf-gate/baseline.json (one Chromium root + browser-level CDP session). */
+async function launchPerfBrowser(clock = 'raf', proxyPort) {
+  const chromium = await loadChromium();
+  return chromium.launch({ headless: true, args: browserArgs(clock, proxyPort) });
+}
+
+/** Opens an isolated page inside perf-gate's shared browser process using the persistent browser-level CDP session. */
+async function newPerfPage(browser, { cssWidth, cssHeight, dpr, origin, token, browserCdp }) {
+  const context = await browser.newContext({
+    viewport: { width: cssWidth, height: cssHeight },
+    deviceScaleFactor: dpr,
+    screen: { width: cssWidth, height: cssHeight },
+    extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': token },
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  const { targetInfo } = await cdp.send('Target.getTargetInfo');
+  await grantPersistentStorage(browserCdp, targetInfo.browserContextId, origin);
+  return { context, page, cdp, browserContextId: targetInfo.browserContextId, origin };
 }
 
 /**
@@ -157,7 +178,7 @@ async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
   let topInterp = [];
 
   for (let i = 0; i < runs; i++) {
-    const pg = await newPage(browser, {
+    const pg = await newPerfPage(browser, {
       cssWidth: 1920,
       cssHeight: 1080,
       dpr: 1,
@@ -552,7 +573,7 @@ async function main() {
     const objects = bundleObjects(bundleDir, brDir, BUNDLE);
     delivery = await startDelivery({ appDir, workDir, objects, log });
     proxy = await startProxy({ origin: delivery.origin, token: delivery.newToken() });
-    browser = await launchBrowser('raf', proxy.port);
+    browser = await launchPerfBrowser('raf', proxy.port);
     browserCdp = await browser.newBrowserCDPSession();
     mem = startMemorySampler(browserCdp);
 
@@ -575,7 +596,7 @@ async function main() {
     };
 
     // Suite 2: P2 Interactive UI & Drag on a clean 1920x1080 dpr1 page
-    const pg2 = await newPage(browser, {
+    const pg2 = await newPerfPage(browser, {
       cssWidth: 1920,
       cssHeight: 1080,
       dpr: 1,
@@ -664,7 +685,7 @@ async function main() {
     }
 
     // Suite 3: P3 Song Mode Audio on a fresh clean post-startDefault page (zero P2 focus/menu carryover)
-    const pg3 = await newPage(browser, {
+    const pg3 = await newPerfPage(browser, {
       cssWidth: 1920,
       cssHeight: 1080,
       dpr: 1,
