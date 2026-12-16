@@ -95,7 +95,7 @@ jobs:
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
           r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
-      - uses: actions/download-artifact@v7.0.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           path: ${{ runner.temp }}/dep-rust
