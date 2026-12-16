@@ -17,9 +17,14 @@ import {
   validateAddedRegressionScenario,
 } from './constants.mjs';
 
-const PROTECTED_GATING_DIRS = [
+const GATING_SCENARIO_DIRS = [
   'tools/e2e/scenarios/smoke/',
   'tools/e2e/scenarios/regression/',
+  'tools/e2e/scenarios/delivery/',
+  'tools/e2e/scenarios/page/',
+];
+const PROTECTED_GATING_DIRS = [
+  ...GATING_SCENARIO_DIRS,
   'guard/',
   '.github/actions/',
   '.opencode/',
@@ -796,7 +801,7 @@ export function reviewDiff({
     //    (including multiline expectFail\n: / quoted-key / identity-escape / bare-identifier bypasses, C-12;
     //    added-line bareRe intentionally fails closed on any expectFail/expectStop token including comments/strings),
     //    while allowing fail-closed strict-subset shrinking of an existing suppression list on the same key.
-    if ((e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')) && e.kind !== 'D') {
+    if (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) && e.kind !== 'D') {
       const addedHunks = splitDiffHunks(addedHunksByFile.get(e.file) ?? []);
       const removedHunks = splitDiffHunks(removedHunksByFile.get(e.file) ?? []);
       const removedPool = { expectFail: [], expectStop: [] };
@@ -1249,9 +1254,7 @@ function main(argv) {
   const parsedEntries = parseStatusLinesZ(statusOut);
   const gatingFileContents = new Map();
   const gatingTargets = parsedEntries.filter(
-    (e) =>
-      e.kind !== 'D' &&
-      (e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')),
+    (e) => e.kind !== 'D' && GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)),
   );
   if (gatingTargets.length > 0) {
     let mergeBase = base;

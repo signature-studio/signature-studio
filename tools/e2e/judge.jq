@@ -7,7 +7,7 @@
 # - Fails on skipped, dprOk == false, or scenario error (marked or unmarked).
 # - Unmarked scenarios require ok == true and 0 pageErrors/consoleErrors/failedRequests/stuckToasts/engineStops.
 # - Marked scenarios (expectFail != null) fail closed if ok == true (stale expectFail mark, S-03) or on browser/request errors or undeclared engine stops.
-# - Enforces locked runtime allowlist for smoke (0 suppressions) and regression (pre-existing baseline subset only).
+# - Enforces locked runtime allowlist for smoke, delivery, and page (0 suppressions) and regression (pre-existing baseline subset only).
 def gating_marks:
   if . == null then []
   elif type == "array" then .
@@ -17,8 +17,10 @@ def mark_subset($allowed):
     (($actual | length) <= ($allowed | length))
     and (all($actual[]; . as $m |
       ([$actual[] | select(. == $m)] | length) <= ([$allowed[] | select(. == $m)] | length))));
+def is_gating_area:
+  .area == "smoke" or .area == "regression" or .area == "delivery" or .area == "page";
 def allowed_gating_suppression:
-  if (.area != "smoke" and .area != "regression") then true
+  if (is_gating_area | not) then true
   else
     ((.expectFail // null) | gating_marks) as $ef |
     ((.expectStop // null) | gating_marks) as $es |
@@ -36,7 +38,7 @@ def allowed_gating_suppression:
   and (.display.achievedFps | type) == "number" and .display.achievedFps > 0
   and (.display.presentFps == null or ((.display.presentFps | type) == "number" and .display.presentFps > 0))
   and (.scenarios | length) >= 1
-  and (([.scenarios[] | select(.area == "smoke" or .area == "regression") | [(.name // .id), (.repeat // 1)]] | length == (unique | length)))
+  and (([.scenarios[] | select(is_gating_area) | [(.name // .id), (.repeat // 1)]] | length == (unique | length)))
   and all(.scenarios[];
     allowed_gating_suppression
     and .skipped != true and .dprOk != false and .error == null

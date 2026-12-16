@@ -6,6 +6,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const AREAS = ['page', 'input', 'file', 'menus', 'windows', 'audio', 'settings', 'plugins', 'topbar', 'resilience', 'visual', 'perf', 'delivery'];
+/** Promoted 100%-unmarked E2E areas that execute and gate inside Tier-1 `smoke` runs (S-05). */
+export const PROMOTED_GATING_AREAS = Object.freeze(['delivery', 'page']);
+export const GATING_AREAS = Object.freeze(['smoke', 'regression', ...PROMOTED_GATING_AREAS]);
 export const DEFAULT_DISPLAYS = ['4k-dpr1', '4k-random'];
 const SCENARIO_ID = /^([a-z]+)\/([a-z0-9][a-z0-9-]*)$/;
 const FEATURE_ID = /^([a-z]+)\/[^/\s]+\/[^/\s]+$/;
@@ -30,8 +33,8 @@ export function checkMark(expectFail) {
 /** a scenario's marks as a list: none (null), one mark, or a list of marks */
 export const marksOf = (e) => (e === null || e === undefined ? [] : [e].flat());
 
-/** Locked required membership & exact file-path pins for gating smoke (17) and regression (25) sets on main (C-03).
- *  Prevents dropping OR substituting a different file under a required gating scenario name in index.mjs,
+/** Locked required membership & exact file-path pins for gating smoke (17), regression (25), delivery (47), and page (87) sets on main (C-03, S-05).
+ *  Prevents dropping OR substituting a different file under a required gating scenario name,
  *  while still permitting new unmarked scenarios (e.g. r26+). */
 export const REQUIRED_GATING_SCENARIOS = Object.freeze({
   smoke: Object.freeze({
@@ -80,10 +83,148 @@ export const REQUIRED_GATING_SCENARIOS = Object.freeze({
     'dwm-anim-pacing': 'tools/e2e/scenarios/regression/r24-dwm-anim-pacing.mjs',
     'control-creator-animate-cadence': 'tools/e2e/scenarios/regression/r25-control-creator-animate-cadence.mjs',
   }),
+  delivery: Object.freeze({
+    'delivery/access-bad-signature-refused': 'tools/e2e/scenarios/delivery/access-bad-signature-refused.mjs',
+    'delivery/access-no-token-refused': 'tools/e2e/scenarios/delivery/access-no-token-refused.mjs',
+    'delivery/access-proxy-token-passes': 'tools/e2e/scenarios/delivery/access-proxy-token-passes.mjs',
+    'delivery/access-unknown-kid-refused': 'tools/e2e/scenarios/delivery/access-unknown-kid-refused.mjs',
+    'delivery/access-valid-token': 'tools/e2e/scenarios/delivery/access-valid-token.mjs',
+    'delivery/assets-accept-ranges-etag': 'tools/e2e/scenarios/delivery/assets-accept-ranges-etag.mjs',
+    'delivery/assets-cache-immutable': 'tools/e2e/scenarios/delivery/assets-cache-immutable.mjs',
+    'delivery/assets-cache-manifest': 'tools/e2e/scenarios/delivery/assets-cache-manifest.mjs',
+    'delivery/assets-corp': 'tools/e2e/scenarios/delivery/assets-corp.mjs',
+    'delivery/assets-no-transform': 'tools/e2e/scenarios/delivery/assets-no-transform.mjs',
+    'delivery/assets-report-clean': 'tools/e2e/scenarios/delivery/assets-report-clean.mjs',
+    'delivery/beacon-first-idle-form': 'tools/e2e/scenarios/delivery/beacon-first-idle-form.mjs',
+    'delivery/beacon-known-keys': 'tools/e2e/scenarios/delivery/beacon-known-keys.mjs',
+    'delivery/beacon-no-personal-field': 'tools/e2e/scenarios/delivery/beacon-no-personal-field.mjs',
+    'delivery/beacon-post-accepted': 'tools/e2e/scenarios/delivery/beacon-post-accepted.mjs',
+    'delivery/beacon-refuses-oversize': 'tools/e2e/scenarios/delivery/beacon-refuses-oversize.mjs',
+    'delivery/beacon-refuses-wrong-type': 'tools/e2e/scenarios/delivery/beacon-refuses-wrong-type.mjs',
+    'delivery/br-decodes-to-raw': 'tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs',
+    'delivery/conditional-etag-304': 'tools/e2e/scenarios/delivery/conditional-etag-304.mjs',
+    'delivery/content-encoding-br': 'tools/e2e/scenarios/delivery/content-encoding-br.mjs',
+    'delivery/document-coep': 'tools/e2e/scenarios/delivery/document-coep.mjs',
+    'delivery/document-coop': 'tools/e2e/scenarios/delivery/document-coop.mjs',
+    'delivery/document-privacy-headers': 'tools/e2e/scenarios/delivery/document-privacy-headers.mjs',
+    'delivery/document-security-headers': 'tools/e2e/scenarios/delivery/document-security-headers.mjs',
+    'delivery/engine-idle': 'tools/e2e/scenarios/delivery/engine-idle.mjs',
+    'delivery/header-served-match': 'tools/e2e/scenarios/delivery/header-served-match.mjs',
+    'delivery/lazy-after-engine-start': 'tools/e2e/scenarios/delivery/lazy-after-engine-start.mjs',
+    'delivery/lazy-all-in-engine': 'tools/e2e/scenarios/delivery/lazy-all-in-engine.mjs',
+    'delivery/lazy-all-sha256': 'tools/e2e/scenarios/delivery/lazy-all-sha256.mjs',
+    'delivery/lazy-module-served': 'tools/e2e/scenarios/delivery/lazy-module-served.mjs',
+    'delivery/manifest-root-equals-bundle': 'tools/e2e/scenarios/delivery/manifest-root-equals-bundle.mjs',
+    'delivery/manifest-schema-valid': 'tools/e2e/scenarios/delivery/manifest-schema-valid.mjs',
+    'delivery/manifest-served': 'tools/e2e/scenarios/delivery/manifest-served.mjs',
+    'delivery/method-head-no-body': 'tools/e2e/scenarios/delivery/method-head-no-body.mjs',
+    'delivery/method-post-405': 'tools/e2e/scenarios/delivery/method-post-405.mjs',
+    'delivery/network-offline-after-start': 'tools/e2e/scenarios/delivery/network-offline-after-start.mjs',
+    'delivery/network-offline-mid-start': 'tools/e2e/scenarios/delivery/network-offline-mid-start.mjs',
+    'delivery/network-slow-start': 'tools/e2e/scenarios/delivery/network-slow-start.mjs',
+    'delivery/path-bad-400': 'tools/e2e/scenarios/delivery/path-bad-400.mjs',
+    'delivery/path-missing-404': 'tools/e2e/scenarios/delivery/path-missing-404.mjs',
+    'delivery/pre-boot-bytes': 'tools/e2e/scenarios/delivery/pre-boot-bytes.mjs',
+    'delivery/range-partial-206': 'tools/e2e/scenarios/delivery/range-partial-206.mjs',
+    'delivery/range-unsatisfiable-416': 'tools/e2e/scenarios/delivery/range-unsatisfiable-416.mjs',
+    'delivery/stored-copy-current': 'tools/e2e/scenarios/delivery/stored-copy-current.mjs',
+    'delivery/url-names-content': 'tools/e2e/scenarios/delivery/url-names-content.mjs',
+    'delivery/url-names-version': 'tools/e2e/scenarios/delivery/url-names-version.mjs',
+    'delivery/wire-decoded-glue': 'tools/e2e/scenarios/delivery/wire-decoded-glue.mjs',
+  }),
+  page: Object.freeze({
+    'page/beacon-accepted': 'tools/e2e/scenarios/page/beacon-accepted.mjs',
+    'page/beacon-display-meter': 'tools/e2e/scenarios/page/beacon-display-meter.mjs',
+    'page/beacon-first-idle': 'tools/e2e/scenarios/page/beacon-first-idle.mjs',
+    'page/beacon-no-personal-data': 'tools/e2e/scenarios/page/beacon-no-personal-data.mjs',
+    'page/beacon-own-origin': 'tools/e2e/scenarios/page/beacon-own-origin.mjs',
+    'page/beacon-periodic': 'tools/e2e/scenarios/page/beacon-periodic.mjs',
+    'page/beacon-shape': 'tools/e2e/scenarios/page/beacon-shape.mjs',
+    'page/beacon-size-limit': 'tools/e2e/scenarios/page/beacon-size-limit.mjs',
+    'page/canvas-device-pixels': 'tools/e2e/scenarios/page/canvas-device-pixels.mjs',
+    'page/canvas-fills-after-reset': 'tools/e2e/scenarios/page/canvas-fills-after-reset.mjs',
+    'page/canvas-fills-viewport': 'tools/e2e/scenarios/page/canvas-fills-viewport.mjs',
+    'page/canvas-info-reports-ratio': 'tools/e2e/scenarios/page/canvas-info-reports-ratio.mjs',
+    'page/canvas-no-scrollbars': 'tools/e2e/scenarios/page/canvas-no-scrollbars.mjs',
+    'page/canvas-pointer-maps-guest': 'tools/e2e/scenarios/page/canvas-pointer-maps-guest.mjs',
+    'page/canvas-size-matches-window': 'tools/e2e/scenarios/page/canvas-size-matches-window.mjs',
+    'page/console-no-errors-idle': 'tools/e2e/scenarios/page/console-no-errors-idle.mjs',
+    'page/console-warnings-bounded': 'tools/e2e/scenarios/page/console-warnings-bounded.mjs',
+    'page/crisp-dpr-1-25': 'tools/e2e/scenarios/page/crisp-dpr-1-25.mjs',
+    'page/crisp-dpr-1-5': 'tools/e2e/scenarios/page/crisp-dpr-1-5.mjs',
+    'page/crisp-dpr-1-75': 'tools/e2e/scenarios/page/crisp-dpr-1-75.mjs',
+    'page/crisp-dpr-1': 'tools/e2e/scenarios/page/crisp-dpr-1.mjs',
+    'page/crisp-dpr-2-5': 'tools/e2e/scenarios/page/crisp-dpr-2-5.mjs',
+    'page/crisp-dpr-2': 'tools/e2e/scenarios/page/crisp-dpr-2.mjs',
+    'page/crisp-dpr-3': 'tools/e2e/scenarios/page/crisp-dpr-3.mjs',
+    'page/crisp-random': 'tools/e2e/scenarios/page/crisp-random.mjs',
+    'page/crisp-screen-pixels': 'tools/e2e/scenarios/page/crisp-screen-pixels.mjs',
+    'page/dpr-change-back-to-start': 'tools/e2e/scenarios/page/dpr-change-back-to-start.mjs',
+    'page/dpr-change-down-1-5': 'tools/e2e/scenarios/page/dpr-change-down-1-5.mjs',
+    'page/dpr-change-keeps-drawing': 'tools/e2e/scenarios/page/dpr-change-keeps-drawing.mjs',
+    'page/dpr-change-sweep': 'tools/e2e/scenarios/page/dpr-change-sweep.mjs',
+    'page/dpr-change-up-2': 'tools/e2e/scenarios/page/dpr-change-up-2.mjs',
+    'page/first-frame-drawn': 'tools/e2e/scenarios/page/first-frame-drawn.mjs',
+    'page/focus-blur-then-focus': 'tools/e2e/scenarios/page/focus-blur-then-focus.mjs',
+    'page/focus-desktop-takes-keys': 'tools/e2e/scenarios/page/focus-desktop-takes-keys.mjs',
+    'page/focus-engine-keeps-running': 'tools/e2e/scenarios/page/focus-engine-keeps-running.mjs',
+    'page/frame-no-black-in-windows': 'tools/e2e/scenarios/page/frame-no-black-in-windows.mjs',
+    'page/fullscreen-release-restores': 'tools/e2e/scenarios/page/fullscreen-release-restores.mjs',
+    'page/fullscreen-request': 'tools/e2e/scenarios/page/fullscreen-request.mjs',
+    'page/fullscreen-toggle': 'tools/e2e/scenarios/page/fullscreen-toggle.mjs',
+    'page/headers-csp': 'tools/e2e/scenarios/page/headers-csp.mjs',
+    'page/headers-isolation': 'tools/e2e/scenarios/page/headers-isolation.mjs',
+    'page/headers-manifest-cache': 'tools/e2e/scenarios/page/headers-manifest-cache.mjs',
+    'page/headers-privacy': 'tools/e2e/scenarios/page/headers-privacy.mjs',
+    'page/history-hash-back-forward': 'tools/e2e/scenarios/page/history-hash-back-forward.mjs',
+    'page/history-navigate-back-forward': 'tools/e2e/scenarios/page/history-navigate-back-forward.mjs',
+    'page/html-desktop-focusable': 'tools/e2e/scenarios/page/html-desktop-focusable.mjs',
+    'page/html-no-data-image': 'tools/e2e/scenarios/page/html-no-data-image.mjs',
+    'page/html-only-canvas': 'tools/e2e/scenarios/page/html-only-canvas.mjs',
+    'page/html-status-line': 'tools/e2e/scenarios/page/html-status-line.mjs',
+    'page/html-title': 'tools/e2e/scenarios/page/html-title.mjs',
+    'page/module-audio-running': 'tools/e2e/scenarios/page/module-audio-running.mjs',
+    'page/module-cursor-drawn': 'tools/e2e/scenarios/page/module-cursor-drawn.mjs',
+    'page/module-delivery-manifest': 'tools/e2e/scenarios/page/module-delivery-manifest.mjs',
+    'page/persist-reload-starts-again': 'tools/e2e/scenarios/page/persist-reload-starts-again.mjs',
+    'page/picture-matches-canvas': 'tools/e2e/scenarios/page/picture-matches-canvas.mjs',
+    'page/reload-20-times': 'tools/e2e/scenarios/page/reload-20-times.mjs',
+    'page/reload-picture-after': 'tools/e2e/scenarios/page/reload-picture-after.mjs',
+    'page/resize-engine-told': 'tools/e2e/scenarios/page/resize-engine-told.mjs',
+    'page/resize-grow': 'tools/e2e/scenarios/page/resize-grow.mjs',
+    'page/resize-min-limit': 'tools/e2e/scenarios/page/resize-min-limit.mjs',
+    'page/resize-narrow': 'tools/e2e/scenarios/page/resize-narrow.mjs',
+    'page/resize-picture-kept': 'tools/e2e/scenarios/page/resize-picture-kept.mjs',
+    'page/resize-repeated': 'tools/e2e/scenarios/page/resize-repeated.mjs',
+    'page/resize-shrink': 'tools/e2e/scenarios/page/resize-shrink.mjs',
+    'page/resize-window-table': 'tools/e2e/scenarios/page/resize-window-table.mjs',
+    'page/start-first-idle-seconds': 'tools/e2e/scenarios/page/start-first-idle-seconds.mjs',
+    'page/start-reaches-idle': 'tools/e2e/scenarios/page/start-reaches-idle.mjs',
+    'page/startup-fps-timeline': 'tools/e2e/scenarios/page/startup-fps-timeline.mjs',
+    'page/startup-sequence': 'tools/e2e/scenarios/page/startup-sequence.mjs',
+    'page/startup-splash-fps': 'tools/e2e/scenarios/page/startup-splash-fps.mjs',
+    'page/visibility-engine-keeps-running': 'tools/e2e/scenarios/page/visibility-engine-keeps-running.mjs',
+    'page/visibility-hidden-then-visible': 'tools/e2e/scenarios/page/visibility-hidden-then-visible.mjs',
+    'page/visibility-presents-resume': 'tools/e2e/scenarios/page/visibility-presents-resume.mjs',
+    'page/webgl-gl-presenter': 'tools/e2e/scenarios/page/webgl-gl-presenter.mjs',
+    'page/zoom-100': 'tools/e2e/scenarios/page/zoom-100.mjs',
+    'page/zoom-110': 'tools/e2e/scenarios/page/zoom-110.mjs',
+    'page/zoom-125': 'tools/e2e/scenarios/page/zoom-125.mjs',
+    'page/zoom-150': 'tools/e2e/scenarios/page/zoom-150.mjs',
+    'page/zoom-175': 'tools/e2e/scenarios/page/zoom-175.mjs',
+    'page/zoom-200': 'tools/e2e/scenarios/page/zoom-200.mjs',
+    'page/zoom-250': 'tools/e2e/scenarios/page/zoom-250.mjs',
+    'page/zoom-300': 'tools/e2e/scenarios/page/zoom-300.mjs',
+    'page/zoom-50': 'tools/e2e/scenarios/page/zoom-50.mjs',
+    'page/zoom-67': 'tools/e2e/scenarios/page/zoom-67.mjs',
+    'page/zoom-75': 'tools/e2e/scenarios/page/zoom-75.mjs',
+    'page/zoom-90': 'tools/e2e/scenarios/page/zoom-90.mjs',
+    'page/zoom-restart-notice': 'tools/e2e/scenarios/page/zoom-restart-notice.mjs',
+  }),
 });
 
-/** Locked runtime allowlist of pre-existing gating suppressions on main (C-03).
- *  smoke allows ZERO suppressions (not even 'new'); regression allows ONLY strict subsets of the pre-existing baseline below. */
+/** Locked runtime allowlist of pre-existing gating suppressions on main (C-03, S-05).
+ *  smoke, delivery, and page allow ZERO suppressions (not even 'new'); regression allows ONLY strict subsets of the pre-existing baseline below. */
 export const GATING_ALLOWED_MARKS = Object.freeze({
   smoke: Object.freeze({}),
   regression: Object.freeze({
@@ -92,6 +233,8 @@ export const GATING_ALLOWED_MARKS = Object.freeze({
       expectStop: Object.freeze(['#1395']),
     }),
   }),
+  delivery: Object.freeze({}),
+  page: Object.freeze({}),
 });
 
 /** Locked file-path & non-mark body SHA-256 pins for every allowlisted marked gating scenario (C-03).
@@ -104,6 +247,8 @@ export const GATING_MARKED_FILES = Object.freeze({
       bodySha256: 'c7ecdac3c58a910f4f573f36e68d611279793956ced20ac4e1b504e41e72353e',
     }),
   }),
+  delivery: Object.freeze({}),
+  page: Object.freeze({}),
 });
 
 const PURE_MARK_LINE_RE =
@@ -130,9 +275,9 @@ function isMarkSubset(actual, allowed) {
   return true;
 }
 
-/** Whether a scenario in a gating set (smoke / regression) stays within the locked runtime suppression baseline. */
+/** Whether a scenario in a gating set (smoke / regression / promoted delivery & page) stays within the locked runtime suppression baseline. */
 export function isAllowedGatingSuppression(area, name, expectFail, expectStop) {
-  if (area !== 'smoke' && area !== 'regression') return true;
+  if (!Object.hasOwn(GATING_ALLOWED_MARKS, area)) return true;
   const ef = marksOf(expectFail);
   const es = marksOf(expectStop);
   if (ef.length === 0 && es.length === 0) return true;
@@ -143,9 +288,9 @@ export function isAllowedGatingSuppression(area, name, expectFail, expectStop) {
   return isMarkSubset(ef, spec.expectFail) && isMarkSubset(es, spec.expectStop);
 }
 
-/** Enforces locked runtime gating suppression limits, unique scenario names, and required set membership for smoke/regression sets. */
+/** Enforces locked runtime gating suppression limits, unique scenario names, and required set membership for gating sets. */
 export function checkGatingMarks(set, scenarios, { requireAll = true } = {}) {
-  if (set !== 'smoke' && set !== 'regression') return;
+  if (!Object.hasOwn(REQUIRED_GATING_SCENARIOS, set)) return;
   const seen = new Set();
   for (const sc of scenarios) {
     const name = sc?.name ?? sc?.id;
@@ -163,9 +308,9 @@ export function checkGatingMarks(set, scenarios, { requireAll = true } = {}) {
   }
 }
 
-/** Preloads and freezes every required gating scenario's default export before index.mjs executes so index.mjs cannot mutate .run/.name/.expectFail in place. */
+/** Preloads and freezes every required gating scenario's default export before index.mjs/area loader executes so exports cannot be mutated in place. */
 export async function freezeGatingRequiredExports(repoRoot, set, importModule = (u) => import(u)) {
-  if (set !== 'smoke' && set !== 'regression') return;
+  if (!Object.hasOwn(REQUIRED_GATING_SCENARIOS, set)) return;
   for (const relPath of Object.values(REQUIRED_GATING_SCENARIOS[set])) {
     const absPath = path.resolve(repoRoot, relPath);
     if (!fs.existsSync(absPath)) continue;
@@ -181,7 +326,7 @@ export async function freezeGatingRequiredExports(repoRoot, set, importModule = 
 
 /** Verifies:
  *  1) Every required gating scenario in REQUIRED_GATING_SCENARIOS[set] is present AND strictly the exact pinned file's default export (===),
- *     preventing index.mjs from substituting a different same-named file (marked or unmarked).
+ *     preventing substitution of a different same-named file (marked or unmarked).
  *  2) Every gating scenario carrying a non-null expectFail/expectStop mark matches GATING_MARKED_FILES[set] with unmodified non-mark bodySha256. */
 export async function verifyGatingScenarioFiles(
   repoRoot,
@@ -190,7 +335,7 @@ export async function verifyGatingScenarioFiles(
   builtScenarios,
   { importModule = (u) => import(u), requireAll = true } = {},
 ) {
-  if (set !== 'smoke' && set !== 'regression') return;
+  if (!Object.hasOwn(REQUIRED_GATING_SCENARIOS, set)) return;
   const requiredTable = REQUIRED_GATING_SCENARIOS[set];
   const pinnedMarkedTable = GATING_MARKED_FILES[set];
   const byName = new Map();

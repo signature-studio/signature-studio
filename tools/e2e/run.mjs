@@ -44,9 +44,10 @@ import { attachDetectors, installToastWatch, toastState, watchEngine } from './l
 import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
-import { AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
+import { AREAS, PROMOTED_GATING_AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
-import { resetProject, startProject } from './lib/common.mjs';
+import { POPUP, resetProject, startProject } from './lib/common.mjs';
+import { hasVisibleGdpr, sleep, WELCOME } from './lib/flow.mjs';
 import { readFeatures } from './coverage.mjs';
 
 export { displayRows, rowPasses } from './lib/plan.mjs';
@@ -65,10 +66,13 @@ const log = (...a) => process.stderr.write(`${new Date().toISOString().slice(11,
 const round2 = (v) => Math.round(v * 100) / 100;
 const fileTag = (d) => `${d.name}-${String(d.dpr).replace('.', '_').replace(':', '-')}`;
 
-/** the scenarios of one area: the files of scenarios/<area>/ (not index.mjs, not _-prefixed), each a defineScenario; the area of a file must be its folder's */
+/** the scenarios of one area: the files of scenarios/<area>/ (not index.mjs, not _-prefixed), each a defineScenario; the area of a file must be its folder's.
+ *  For promoted Tier-1 gating areas (S-05), freezes required exports and enforces zero-suppression & exact file-path pins (C-03). */
 export async function loadArea(area) {
   const dir = path.join(scenariosDir, area);
   if (!fs.existsSync(dir)) return [];
+  const promoted = PROMOTED_GATING_AREAS.includes(area);
+  if (promoted) await freezeGatingRequiredExports(repo, area);
   const out = [];
   for (const f of fs.readdirSync(dir).sort()) {
     if (!f.endsWith('.mjs') || f === 'index.mjs' || f.startsWith('_')) continue;
@@ -78,10 +82,15 @@ export async function loadArea(area) {
     if (sc.area !== area) throw new Error(`scenarios/${area}/${f}: the scenario ${sc.id} is of area ${sc.area}`);
     out.push(sc);
   }
+  if (promoted) {
+    checkGatingMarks(area, out);
+    await verifyGatingScenarioFiles(repo, area, out, out);
+  }
   return out;
 }
 
-/** an older set (scenarios/<set>/index.mjs): its objects as legacy scenarios of that set; its marks must be its ALLOWED_MARKS (or new) */
+/** an older set (scenarios/<set>/index.mjs): its objects as legacy scenarios of that set; its marks must be its ALLOWED_MARKS (or new).
+ *  When set === 'smoke', also appends PROMOTED_GATING_AREAS (S-05) so existing Tier-1 smoke shards gate promoted 0-expectFail areas with zero check-name churn. */
 export async function loadLegacySet(set) {
   const file = path.join(scenariosDir, set, 'index.mjs');
   if (!/^[a-z][a-z0-9-]*$/.test(set) || !fs.existsSync(file)) throw new Error(`--scenarios ${set}: no set at scenarios/${set}/index.mjs (smoke, browser-face, regression; or --area <領域>)`);
@@ -92,6 +101,10 @@ export async function loadLegacySet(set) {
   checkMarks(built, mod.ALLOWED_MARKS ?? null);
   checkGatingMarks(set, built);
   await verifyGatingScenarioFiles(repo, set, raw, built);
+  if (set === 'smoke') {
+    const promoted = (await Promise.all(PROMOTED_GATING_AREAS.map((a) => loadArea(a)))).flat();
+    return [...built, ...promoted];
+  }
   return built;
 }
 
@@ -226,7 +239,8 @@ const linesSince = (guest, mark) => guest.ev(`(() => {
 /** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
 const RUNTIME_TELEMETRY = `(() => {
   const a = window.__app;
-  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
+  const timeOrigin = performance.timeOrigin;
+  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin };
   const p = typeof a.canvasPresentedFrames === 'number'
     ? a.canvasPresentedFrames
     : (a.deskStats && typeof a.deskStats.presents === 'number' ? a.deskStats.presents : null);
@@ -236,8 +250,38 @@ const RUNTIME_TELEMETRY = `(() => {
   const settled = window.__e2eFirstIdleFrozen === true
     || (typeof window.__e2eFirstIdleAt === 'number' && performance.now() - window.__e2eFirstIdleAt >= 1500);
   const postIdle = base !== null && settled ? Math.max(0, lost - base) : 0;
-  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
+  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle, timeOrigin };
 })()`;
+
+/** Computes shared-page presentation & audio late-write telemetry, handling both in-place reloads and zero-dirty-frame read-only checks on an already-presenting canvas. */
+export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reloaded = false } = {}) {
+  const sec = Math.max(0.001, Number(elapsedSec) || 0.001);
+  const isReloaded =
+    reloaded ||
+    (typeof telAfter?.timeOrigin === 'number' &&
+      typeof telBefore?.timeOrigin === 'number' &&
+      telAfter.timeOrigin !== telBefore.timeOrigin);
+  let canvasPresentedFrames = null;
+  let presentFps = null;
+  if (typeof telAfter?.presents === 'number' && (isReloaded || typeof telBefore?.presents === 'number')) {
+    const dp = isReloaded ? Math.max(0, telAfter.presents) : Math.max(0, telAfter.presents - telBefore.presents);
+    canvasPresentedFrames = dp;
+    if (dp > 0 || telAfter.presents === 0) presentFps = round2(dp / sec);
+  }
+  const engineLateWriteLost = isReloaded
+    ? Math.max(0, telAfter?.postIdleLateWriteLost ?? 0)
+    : Math.max(0, (telAfter?.lateWriteLost ?? 0) - (telBefore?.lateWriteLost ?? 0));
+  return { reloaded: isReloaded, canvasPresentedFrames, presentFps, engineLateWriteLost };
+}
+
+/** Orders row items as atStartup -> legacy fresh-page -> shared/ownPage area scenarios so two Chromium/WASM instances never overlap. */
+export function orderRowItems(items) {
+  return [
+    ...items.filter(({ sc }) => sc.atStartup),
+    ...items.filter(({ sc }) => !sc.atStartup && sc.kind === 'legacy'),
+    ...items.filter(({ sc }) => !sc.atStartup && sc.kind !== 'legacy'),
+  ];
+}
 
 /** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */
 const countsOf = (det, watch, guest) => ({ pageErrors: det.pageErrors, consoleErrors: det.consoleErrors, failedRequests: det.failedRequests, stops: watch.w.stops, dumpRetries: guest.dumpRetries });
@@ -477,21 +521,30 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     }
   }
   const before = { pageErrors: sh.det.pageErrors, consoleErrors: sh.det.consoleErrors, failedRequests: sh.det.failedRequests, stops: sh.watch.w.stops, dumps: sh.guest.dumpRetries };
-  const telBefore = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0 }));
+  const telBefore = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
   // the pictures the scenario takes during its run (the export's pictures, lib/audio.mjs exportWav) go to the scenario's own directory of --shots
   sh.guest.shots = env.shotsDir ? path.join(env.shotsDir, fileTag(d), sc.id.replace('/', '-')) : null;
   let mark = { n: 0, t: null };
   try {
     mark = await logMark(sh.guest);
-    // the menus' scenarios (about 50 in a shard's 35 minutes) wait less for a late box (500 ms of quiet, not 2 s): each wait is about 5 s of the shard's budget
-    const reset = await resetProject(sh.guest, { newProject: sc.area === 'file', settleMs: sc.area === 'menus' ? 500 : 2000 });
-    if (reset.left.length) out.notes.push(`after File > New, open: ${JSON.stringify(reset.left)}`);
-    // a page made again (Issue #1528): File > New must make a new project (its form is shown, the engine is idle) before the scenario runs; until it does, each scenario checks it
-    if (sh.recreated) {
-      const st = (await sh.guest.state().catch(() => null))?.state ?? null;
-      if (!reset.form || st !== 'engine-idle') throw new Error(`the page was made again, but File > New did not make a new project (form ${reset.form}, engine ${st}): the scenario is not run`);
-      sh.recreated = false;
-      out.notes.push('the page was made again: File > New made a new project');
+    // delivery and page scenarios do not mutate FL Studio project state (recreated pages still run resetProject to uphold Issue #1528; page still dismisses stray popups),
+    // avoiding ~8 minutes of redundant Ctrl+N roundtrips across promoted Tier-1 suites.
+    if (sh.recreated || (sc.area !== 'delivery' && sc.area !== 'page')) {
+      // the menus' scenarios (about 50 in a shard's 35 minutes) wait less for a late box (500 ms of quiet, not 2 s): each wait is about 5 s of the shard's budget
+      const reset = await resetProject(sh.guest, { newProject: sc.area === 'file', settleMs: sc.area === 'menus' ? 500 : 2000 });
+      if (reset.left.length) out.notes.push(`after File > New, open: ${JSON.stringify(reset.left)}`);
+      // a page made again (Issue #1528): File > New must make a new project (its form is shown, the engine is idle) before the scenario runs; until it does, each scenario checks it
+      if (sh.recreated) {
+        const st = (await sh.guest.state().catch(() => null))?.state ?? null;
+        if (!reset.form || st !== 'engine-idle') throw new Error(`the page was made again, but File > New did not make a new project (form ${reset.form}, engine ${st}): the scenario is not run`);
+        sh.recreated = false;
+        out.notes.push('the page was made again: File > New made a new project');
+      }
+    } else if (sc.area === 'page') {
+      for (let i = 0; i < 4 && (await sh.guest.windows().catch(() => [])).some((x) => x.cls === POPUP); i++) {
+        await sh.guest.escape();
+        await sleep(300);
+      }
     }
     await checkDpr(sh.pg.page, d, out);
     const r = await sc.run({ guest: sh.guest, page: sh.pg.page, cdp: sh.pg.cdp, browserCdp: sh.pg.browserCdp, browserContextId: sh.pg.browserContextId, origin: env.delivery.origin, repo, budget, log: (m) => log(`  ${sc.id}: ${m}`), index });
@@ -503,14 +556,13 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   } catch (e) {
     out.error = String(e?.stack ?? e).slice(0, 800);
   }
-  const telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0 }));
+  const telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
   const elapsedSec = Math.max(0.001, (Date.now() - t0) / 1000);
-  if (typeof telAfter.presents === 'number' && typeof telBefore.presents === 'number') {
-    const dp = Math.max(0, telAfter.presents - telBefore.presents);
-    out.canvasPresentedFrames = dp;
-    out.presentFps = round2(dp / elapsedSec);
-  }
-  out.engineLateWriteLost = Math.max(0, (telAfter.lateWriteLost ?? 0) - (telBefore.lateWriteLost ?? 0));
+  const sharedTel = computeSharedTelemetry(telBefore, telAfter, elapsedSec);
+  const reloaded = sharedTel.reloaded;
+  if (sharedTel.canvasPresentedFrames !== null) out.canvasPresentedFrames = sharedTel.canvasPresentedFrames;
+  if (sharedTel.presentFps !== null) out.presentFps = sharedTel.presentFps;
+  out.engineLateWriteLost = sharedTel.engineLateWriteLost;
   const eng = sh.watch.w;
   out.pageErrors = sh.det.pageErrors - before.pageErrors;
   out.consoleErrors = sh.det.consoleErrors - before.consoleErrors;
@@ -550,6 +602,19 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   log(`${sc.id} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, ${out.ms} ms`);
   logFailureDiagnostics(sc.id, out);
   warnIfPassed(out);
+  // A scenario that reloaded the shared page (e.g. page/startup-*) clears injected watchers and may leave GDPR/Welcome open; restore cleanly for following shared scenarios.
+  if ((reloaded || since?.reloaded) && !sh.crashed && !sh.pg.page.isClosed()) {
+    await installToastWatch(sh.pg.page).catch(() => {});
+    await installRafCounter(sh.pg.page).catch(() => {});
+    const st = await sh.guest.state().catch(() => null);
+    if (st && st.state !== 'error' && st.state !== 'exited') {
+      const needsStart =
+        st.state !== 'engine-idle' ||
+        (await sh.guest.windows().catch(() => [])).some((w) => w.cls === WELCOME) ||
+        (await hasVisibleGdpr(sh.guest).catch(() => false));
+      if (needsStart) await startProject(sh.guest).catch(() => {});
+    }
+  }
   return out;
 }
 
@@ -569,17 +634,16 @@ async function runRow(d, items, env, served, budget) {
   let index = 0;
   let recreate = false;
   try {
-    // Run startup checks before opening the shard's shared page so their input and frame sampling never compete with it.
-    const ordered = [...items.filter(({ sc }) => sc.atStartup), ...items.filter(({ sc }) => !sc.atStartup)];
+    // Run startup and legacy fresh-page checks before opening the shard's shared page so two full Chromium/WASM instances never compete for CPU/RAM.
+    const ordered = orderRowItems(items);
     for (const { sc, repeat } of ordered) {
       if (!budget.canStart(sc.needsMs)) {
         row.scenarios.push({ ...scenarioResult(sc, repeat, d), skipped: true, ok: false });
         log(`${sc.id}: skipped (the budget of ${d.name}: ${Math.round(budget.elapsedMs())} ms used, ${Math.round(budget.remainingMs())} ms left, the scenario needs ${sc.needsMs} ms)`);
         continue;
       }
-      // a scenario that changes the display language runs in a page of its own (Issue #1740): the shared page is closed first, so that the shared
-      // scenarios after it start in a new page, in English (a new browser context keeps no state)
-      if (sc.ownPage && sh !== null) {
+      // Close any active shared page before running a fresh-page scenario (legacy, atStartup, or ownPage: Issue #1740) so contexts never overlap or leak state.
+      if ((sc.kind === 'legacy' || sc.atStartup || sc.ownPage) && sh !== null) {
         await closeShared(sh);
         frames += sh.frames.n;
         seconds += sh.frames.s;

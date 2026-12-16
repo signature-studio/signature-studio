@@ -39,14 +39,14 @@ main() {
   if [ -n "$(sgit status --porcelain)" ]; then echo "judge: commit していない変更がある"; sgit status --short | head -20; exit 1; fi
   if sgit log --format=%B "$base..HEAD" | grep -qiE '\[(skip ci|ci skip|no[ _]ci|skip actions|actions skip)\]|^[[:space:]]*skip-checks[[:space:]]*:[[:space:]]*true([[:space:]]|$)'; then echo "judge: commit の題名・本文に、deploy を止めるマーカー([skip ci] など)がある"; exit 1; fi
 
-  # Block weakening gating smoke/regression scenarios with expectFail / expectStop:
+  # Block weakening gating smoke/regression/delivery/page scenarios with expectFail / expectStop:
   # 1) Hunk-level literal/multiline/quoted/escaped/concatenated check (raw added lines)
   # 2) Full-file merge-base vs HEAD comparison (catches value-only edits inside multi-line entries & non-key expectFail)
   # Arbitrary dynamic JS mutations are additionally enforced at runtime by locked tools/e2e/lib/{scenario,plan}.mjs, run.mjs, and judge.jq.
-  mapfile -d '' gating_files < <(sgit diff --no-ext-diff --no-textconv --no-renames -z --name-only --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression)
+  mapfile -d '' gating_files < <(sgit diff --no-ext-diff --no-textconv --no-renames -z --name-only --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/scenarios/delivery tools/e2e/scenarios/page)
   if [ "${#gating_files[@]}" -gt 0 ]; then
     gating_mb=$(sgit merge-base "$base" HEAD 2>/dev/null || printf '%s' "$base")
-    gating_patch=$(sgit diff --no-ext-diff --no-textconv --no-renames --unified=0 --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression)
+    gating_patch=$(sgit diff --no-ext-diff --no-textconv --no-renames --unified=0 --diff-filter=AM "$base"...HEAD -- tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/scenarios/delivery tools/e2e/scenarios/page)
     if ! printf '%s\n' "$gating_patch" | node -e '
 const fs = require("node:fs");
 const { execFileSync, spawnSync } = require("node:child_process");
@@ -283,7 +283,7 @@ for (const f of gatingFiles) {
 
   if [ -z "${JUDGE_IN_SPEC:-}" ] && sgit diff --no-ext-diff --no-textconv -z --name-only --no-renames "$base"...HEAD | grep -zqE '^(tools|guard|spec|[.]github|[.]opencode)/'; then
     if [ "$root" != "$cwd_real" ]; then
-      if ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard spec/guard.test.sh spec/workflow.test.sh spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs spec/setup-opencode-bws.test.mjs 'spec/ab-*.test.mjs' spec/project-bridge.test.mjs tools/harness-v2 tools/place-plugin-dlls.mjs tools/select-targets.mjs tools/boot-check tools/smoke tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/judge-coverage.jq tools/e2e/coverage.mjs tools/e2e/scenarios/smoke tools/e2e/scenarios/delivery/conditional-etag-304.mjs tools/e2e/scenarios/delivery/method-post-405.mjs tools/e2e/scenarios/delivery/content-encoding-br.mjs tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs tools/e2e/scenarios/plugins/_generate.mjs tools/e2e/lib tools/e2e/test tools/perf-gate tools/ab/gates.mjs .github/workflows .github/actions .opencode; then
+      if ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard spec/guard.test.sh spec/workflow.test.sh spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs spec/setup-opencode-bws.test.mjs 'spec/ab-*.test.mjs' spec/project-bridge.test.mjs tools/harness-v2 tools/place-plugin-dlls.mjs tools/select-targets.mjs tools/boot-check tools/smoke tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/judge-coverage.jq tools/e2e/coverage.mjs tools/e2e/scenarios/smoke tools/e2e/scenarios/delivery tools/e2e/scenarios/page tools/e2e/scenarios/plugins/_generate.mjs tools/e2e/lib tools/e2e/test tools/perf-gate tools/ab/gates.mjs .github/workflows .github/actions .opencode; then
         echo "judge: 信頼済み外ツリーの判定中に自己採点対象(guard/spec/harness-v2/gating/.github/.opencode)が変更されたため拒否"
         exit 1
       fi

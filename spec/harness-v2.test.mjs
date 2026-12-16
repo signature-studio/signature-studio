@@ -23165,6 +23165,8 @@ test('Wave 35a (C-03 + C-12): locked gating modifications blocked across diff-re
     'tools/e2e/scenarios/delivery/method-post-405.mjs',
     'tools/e2e/scenarios/delivery/content-encoding-br.mjs',
     'tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs',
+    'tools/e2e/scenarios/delivery/access-valid-token.mjs',
+    'tools/e2e/scenarios/page/canvas-fills-viewport.mjs',
     'tools/e2e/scenarios/plugins/_generate.mjs',
     'tools/e2e/lib/plan.mjs',
     'tools/e2e/lib/scenario.mjs',
@@ -23928,8 +23930,8 @@ test('Wave 35a (C-03 + C-12): locked gating modifications blocked across diff-re
 
   // Parity guard: tools/e2e/judge.jq allowlist must stay 100% identical to GATING_ALLOWED_MARKS in tools/e2e/lib/scenario.mjs
   const judgeJqSrc = fs.readFileSync(path.join(repo, 'tools/e2e/judge.jq'), 'utf8');
-  const jqAllow = { smoke: {}, regression: {} };
-  const jqClauseRe = /elif \.area == "(smoke|regression)" and \(\.name \/\/ \.id\) == "([^"]+)" then\s+\(\(\$ef \| mark_subset\((\[[^\]]*\])\)\) and (?:\(\$es \| mark_subset\((\[[^\]]*\])\)\)|\(\$es \| length\) == 0)\)/g;
+  const jqAllow = { smoke: {}, regression: {}, delivery: {}, page: {} };
+  const jqClauseRe = /elif \.area == "(smoke|regression|delivery|page)" and \(\.name \/\/ \.id\) == "([^"]+)" then\s+\(\(\$ef \| mark_subset\((\[[^\]]*\])\)\) and (?:\(\$es \| mark_subset\((\[[^\]]*\])\)\)|\(\$es \| length\) == 0)\)/g;
   for (const m of judgeJqSrc.matchAll(jqClauseRe)) {
     jqAllow[m[1]][m[2]] = {
       expectFail: JSON.parse(m[3]),
@@ -23937,6 +23939,16 @@ test('Wave 35a (C-03 + C-12): locked gating modifications blocked across diff-re
     };
   }
   assert.deepEqual(jqAllow, GATING_ALLOWED_MARKS, 'tools/e2e/judge.jq allowlist must match GATING_ALLOWED_MARKS in scenario.mjs');
+
+  // S-05: diff-review.mjs blocks adding expectFail to promoted delivery/page gating scenarios
+  for (const promotedFile of ['tools/e2e/scenarios/delivery/access-valid-token.mjs', 'tools/e2e/scenarios/page/canvas-fills-viewport.mjs']) {
+    const promotedEf = reviewDiff({
+      entries: [{ kind: 'M', file: promotedFile }],
+      patchText: `--- a/${promotedFile}\n+++ b/${promotedFile}\n@@ -5 +5 @@\n+  expectFail: '#9999',\n`,
+      headRef: 'harness/s05-check',
+    });
+    assert.equal(promotedEf.violations.some((v) => v.rule === 'no-gating-suppression' && v.file === promotedFile), true, `diff-review must block expectFail in ${promotedFile}`);
+  }
 });
 
 test('Wave 35a (C-07): verify-deploy-head.sh passes on match or non-deploy-scope commits ahead and fails closed on deploy-scope/diverged/truncated/API failure', () => {

@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AREAS, GATING_ALLOWED_MARKS, GATING_MARKED_FILES, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
-import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses, scenarioPasses } from '../lib/plan.mjs';
+import { AREAS, GATING_ALLOWED_MARKS, GATING_AREAS, GATING_MARKED_FILES, PROMOTED_GATING_AREAS, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
+import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses, rowsFor, scenarioPasses } from '../lib/plan.mjs';
 
 const ok = { kind: 'scenario', run: () => ({ ok: true }) };
 const sc = (id, extra = {}) => defineScenario({ id, run: ok.run, ...extra });
@@ -209,18 +209,48 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
       return nextResolve(specifier, context);
     },
   });
-  const { loadLegacySet } = await import('../run.mjs');
+  const { computeSharedTelemetry, loadArea, loadLegacySet, orderRowItems } = await import('../run.mjs');
+  // S-05: runRow orders atStartup -> legacy -> area scenarios; shared telemetry handles reloads and idle read-only probes while failing closed on 0 total presents
+  const ord = orderRowItems([
+    { sc: { id: 'delivery/a', kind: 'scenario', atStartup: false } },
+    { sc: { id: 'opfs-file-open', kind: 'legacy', atStartup: false } },
+    { sc: { id: 'windows/start', kind: 'scenario', atStartup: true } },
+    { sc: { id: 'page/b', kind: 'scenario', atStartup: false } },
+  ]);
+  assert.deepEqual(ord.map((x) => x.sc.id), ['windows/start', 'opfs-file-open', 'delivery/a', 'page/b']);
+  const idleProbe = computeSharedTelemetry({ presents: 120, lateWriteLost: 2, timeOrigin: 1000 }, { presents: 120, lateWriteLost: 2, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 0.05);
+  assert.deepEqual(idleProbe, { reloaded: false, canvasPresentedFrames: 0, presentFps: null, engineLateWriteLost: 0 });
+  const neverPresented = computeSharedTelemetry({ presents: 0, lateWriteLost: 0, timeOrigin: 1000 }, { presents: 0, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 1);
+  assert.equal(neverPresented.presentFps, 0);
+  const reloadedOk = computeSharedTelemetry({ presents: 500, lateWriteLost: 0, timeOrigin: 1000 }, { presents: 80, lateWriteLost: 3, postIdleLateWriteLost: 0, timeOrigin: 2000 }, 40);
+  assert.deepEqual(reloadedOk, { reloaded: true, canvasPresentedFrames: 80, presentFps: 2, engineLateWriteLost: 0 });
+  const reloadedZero = computeSharedTelemetry({ presents: 500, lateWriteLost: 0, timeOrigin: 1000 }, { presents: 0, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: 2000 }, 40);
+  assert.equal(reloadedZero.presentFps, 0);
   const smoke = await loadLegacySet('smoke');
   const regression = await loadLegacySet('regression');
-  assert.ok(smoke.length >= 17);
+  const delivery = await loadArea('delivery');
+  const page = await loadArea('page');
+  assert.deepEqual(PROMOTED_GATING_AREAS, ['delivery', 'page']);
+  assert.deepEqual(GATING_AREAS, ['smoke', 'regression', 'delivery', 'page']);
+  assert.equal(delivery.length, Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length);
+  assert.equal(page.length, Object.keys(REQUIRED_GATING_SCENARIOS.page).length);
+  assert.equal(smoke.length, 17 + delivery.length + page.length);
   assert.ok(regression.length >= 25);
   for (const s of [...smoke, ...regression]) {
     assert.equal(Object.isFrozen(s), true, `${s.area}/${s.name} must be frozen`);
     assert.throws(() => { s.expectFail = '#9999'; }, TypeError);
   }
   assert.equal(Object.keys(GATING_ALLOWED_MARKS.smoke).length, 0);
+  assert.equal(Object.keys(GATING_ALLOWED_MARKS.delivery).length, 0);
+  assert.equal(Object.keys(GATING_ALLOWED_MARKS.page).length, 0);
   assert.doesNotThrow(() => planScenarios(smoke));
   assert.doesNotThrow(() => planScenarios(regression));
+  // Promoted areas populate both Tier-1 smoke display rows (4k-dpr1 includes smoke+delivery+page; 4k-dpr2 includes smoke+page)
+  const smokeDpr1 = rowsFor('4k-dpr1', planScenarios(smoke))[0].items;
+  const smokeDpr2 = rowsFor('4k-dpr2', planScenarios(smoke))[0].items;
+  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'delivery').length, 47);
+  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'page').length, 64);
+  assert.equal(smokeDpr2.filter((x) => x.sc.area === 'page').length, 3);
 
   // 3. Every dynamic/obfuscated JS mutation (bracket write, destructuring, for-of, getter, Object.fromEntries, 'new', duplicate name) is caught at runtime
   const p = 'expect';
@@ -281,14 +311,20 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     ...extra,
   });
   const unauthSmoke = mkGatingRes('smoke', 'opfs-file-open', { expectFail: 'new' });
+  const unauthDelivery = mkGatingRes('delivery', 'delivery/access-valid-token', { expectFail: 'new' });
+  const unauthPage = mkGatingRes('page', 'page/canvas-fills-viewport', { expectFail: '#9999' });
   const unauthReg = mkGatingRes('regression', 'hidpi-edge-and-text', { expectFail: '#9999' });
   const okRegShrink = mkGatingRes('regression', 'language-switch-all-7', { expectFail: 'new' });
   const staleRegPass = mkGatingRes('regression', 'language-switch-all-7', { ok: true, expectFail: 'new' });
   assert.equal(scenarioPasses(unauthSmoke), false);
+  assert.equal(scenarioPasses(unauthDelivery), false);
+  assert.equal(scenarioPasses(unauthPage), false);
   assert.equal(scenarioPasses(unauthReg), false);
   assert.equal(scenarioPasses(okRegShrink), true);
   assert.equal(scenarioPasses(staleRegPass), false);
   assert.throws(() => planScenarios([legacyScenario({ name: 'opfs-file-open', expectFail: 'new', run: ok.run }, 'smoke')]), /unauthorized suppression/);
+  assert.throws(() => planScenarios([defineScenario({ id: 'delivery/access-valid-token', expectFail: 'new', run: ok.run })]), /unauthorized suppression/);
+  assert.throws(() => planScenarios([defineScenario({ id: 'page/canvas-fills-viewport', expectFail: '#9999', run: ok.run })]), /unauthorized suppression/);
 
   const judgeJq = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'judge.jq');
   const runJq = (scenarios) =>
@@ -299,21 +335,36 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const jqVer = spawnSync('jq', ['--version'], { stdio: 'ignore' });
   assert.equal(jqVer.status, 0, 'jq is required for judge.jq gating verification');
   assert.notEqual(runJq([unauthSmoke]).status, 0, 'judge.jq must reject smoke expectFail');
+  assert.notEqual(runJq([unauthDelivery]).status, 0, 'judge.jq must reject promoted delivery expectFail');
+  assert.notEqual(runJq([unauthPage]).status, 0, 'judge.jq must reject promoted page expectFail');
   assert.notEqual(runJq([unauthReg]).status, 0, 'judge.jq must reject unauthorized regression expectFail');
   assert.equal(runJq([okRegShrink]).status, 0, 'judge.jq must allow shrunk allowlisted regression mark');
   assert.notEqual(runJq([staleRegPass]).status, 0, 'judge.jq must fail closed on stale expectFail passing ok: true');
   assert.notEqual(runJq([okRegShrink, { ...okRegShrink }]).status, 0, 'judge.jq must reject duplicate gating scenario name');
+  const okDelivery = mkGatingRes('delivery', 'delivery/access-valid-token', { ok: true });
+  assert.equal(runJq([okDelivery]).status, 0, 'judge.jq must accept clean promoted delivery scenario');
+  assert.notEqual(runJq([okDelivery, { ...okDelivery }]).status, 0, 'judge.jq must reject duplicate promoted delivery scenario name');
 
   // 5. Required set exact file-path pinning (REQUIRED_GATING_SCENARIOS) & marked-file identity/body SHA-256 (GATING_MARKED_FILES)
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.smoke).length, 17);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.regression).length, 25);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length, 47);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 87);
   assert.throws(
     () => checkGatingMarks('regression', regression.filter((s) => s.name !== 'hidpi-edge-and-text')),
     /missing required gating scenario "hidpi-edge-and-text"/,
   );
   assert.throws(
-    () => checkGatingMarks('smoke', smoke.filter((s) => s.name !== 'opfs-file-open')),
+    () => checkGatingMarks('smoke', smoke.filter((s) => s.area === 'smoke' && s.name !== 'opfs-file-open')),
     /missing required gating scenario "opfs-file-open"/,
+  );
+  assert.throws(
+    () => checkGatingMarks('delivery', delivery.filter((s) => s.name !== 'delivery/access-valid-token')),
+    /missing required gating scenario "delivery\/access-valid-token"/,
+  );
+  assert.throws(
+    () => checkGatingMarks('page', page.filter((s) => s.name !== 'page/canvas-fills-viewport')),
+    /missing required gating scenario "page\/canvas-fills-viewport"/,
   );
   // Adding a brand-new unmarked r26 scenario alongside all 25 required regression scenarios stays allowed
   assert.doesNotThrow(() => checkGatingMarks('regression', [...regression, legacyScenario({ name: 'r26-new-check', expectFail: null, run: ok.run }, 'regression')]));
@@ -346,11 +397,21 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     () => verifyGatingScenarioFiles(repoRoot, 'regression', [counterfeitMarkedR11], [legacyScenario(counterfeitMarkedR11, 'regression')], { requireAll: false }),
     /does not match pinned module export/,
   );
-  // Substituting a different object for a smoke scenario ('opfs-file-open') MUST fail closed
+  // Substituting a different object for a smoke or promoted delivery/page scenario MUST fail closed
   const counterfeitSmoke = { name: 'opfs-file-open', expectFail: null, run: ok.run };
   await assert.rejects(
     () => verifyGatingScenarioFiles(repoRoot, 'smoke', [counterfeitSmoke], [legacyScenario(counterfeitSmoke, 'smoke')], { requireAll: false }),
     /required scenario "opfs-file-open" does not match pinned module export/,
+  );
+  const counterfeitDelivery = defineScenario({ id: 'delivery/access-valid-token', run: ok.run });
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'delivery', [counterfeitDelivery], [counterfeitDelivery], { requireAll: false }),
+    /required scenario "delivery\/access-valid-token" does not match pinned module export/,
+  );
+  const counterfeitPage = defineScenario({ id: 'page/canvas-fills-viewport', run: ok.run });
+  await assert.rejects(
+    () => verifyGatingScenarioFiles(repoRoot, 'page', [counterfeitPage], [counterfeitPage], { requireAll: false }),
+    /required scenario "page\/canvas-fills-viewport" does not match pinned module export/,
   );
 
   // Rewriting r11's body in place (or sneaking code onto the expectFail line) while keeping a suppression mark fails bodySha256 check,
