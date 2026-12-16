@@ -47,6 +47,18 @@ export function lazyStoredOpener(
   };
 }
 
+/** a lazy file's verified bytes held in memory, for a file whose stored copy could not be written (the browser's storage quota is full): the byte server answers reads from them */
+export function memoryStoredFile(bytes: Uint8Array): LazyStoredFile {
+  return {
+    size: bytes.length,
+    read(dst, at) {
+      const n = Math.max(0, Math.min(dst.length, bytes.length - at));
+      dst.set(bytes.subarray(at, at + n));
+      return n;
+    },
+  };
+}
+
 async function openEntry(
   dir: () => Promise<LazyEntryDir>,
   entry: string,

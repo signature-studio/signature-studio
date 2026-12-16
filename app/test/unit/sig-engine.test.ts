@@ -281,4 +281,11 @@ describe('classifyEngineError', () => {
       'ran out of memory',
     );
   });
+  it('a full storage quota and an unreadable lazy file are named, not reported as other (Issue #2160)', () => {
+    expect(classifyEngineError('QuotaExceededError: the quota is full\n  at foo').kind).toBe('quota');
+    expect(classifyEngineError('QuotaExceededError: the quota is full').what).toContain('storage quota is full');
+    const lazy = 'LazyFileError: data/x.dll: the download failed (HTTP 404)\n  at readInto';
+    expect(classifyEngineError(lazy).kind).toBe('lazy');
+    expect(classifyEngineError(lazy).what).toContain('data/x.dll: the download failed (HTTP 404)');
+  });
 });
