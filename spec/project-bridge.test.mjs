@@ -11269,7 +11269,7 @@ test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery
       // Case B: C2 itself is NOT superseded when C1 never started -> C2 runs once
       assert.equal(isTriggerSuperseded([c1Run, c2Recovery], 200, { sendback: false }), false);
       assert.equal(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 0, superseded: false, sendback: false }), '');
-      // Case C: queued sendback C1 (run:retry) runs first in FIFO agent-v2-<N> concurrency and posts status:in-progress (id=201 > 200) -> C2 is superseded
+      // Case C: sendback C1 (run:retry) running before C2 under agent-v2-<N> cancel-in-progress:false serialization posts status:in-progress (id=201 > 200) -> C2 is superseded
       assert.equal(isTriggerSuperseded([c1Retry, c2Recovery, c3Started], 200, { sendback: false }), true);
       // Case D: C1 opened a PR before C2 runs -> non-sendback C2 is rejected by openAgentPrs > 0
       assert.match(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 1, superseded: false, sendback: false }), /agent PR/);
