@@ -1,14 +1,23 @@
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
-import type { Worker } from 'node:worker_threads';
-import { afterEach, describe, expect, it } from 'vitest';
+import { Worker } from 'node:worker_threads';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { AssetStore, STORE_PATH, entryName } from '../../src/bundle/assetstore.ts';
-import { downloadLazy, downloadOneLazy, type LazyResult } from '../../src/bundle/lazy.ts';
+import {
+  downloadLazy,
+  downloadOneLazy,
+  type LazyDelivery,
+  lazyFailOf,
+  type LazyResult,
+} from '../../src/bundle/lazy.ts';
+import { type AssetCache, LoadError } from '../../src/bundle/loader.ts';
 import type { LazyRef } from '../../src/bundle/manifest.ts';
 import { hashStoredBlob } from '../../src/bundle/sha256.ts';
 import { HostFiles, installHostFiles } from '../../src/engine/hostfiles.ts';
 import { lazyStoredOpener } from '../../src/engine/lazy-byte-store.ts';
 import {
+  LAZY_ASKS,
+  LAZY_FAILED,
   LAZY_READY,
   LAZY_SCRATCH_BYTES,
   LAZY_WAITING,
@@ -16,11 +25,12 @@ import {
   LazyFileError,
   LazyFileFeed,
   LazyFileSource,
+  lazyStateOf,
   makeLazyShared,
   type LazyFileMeta,
   type LazyShared,
 } from '../../src/engine/lazy-file.ts';
-import { FakeDir } from '../helpers/fake-opfs.ts';
+import { FakeDir, fakeEnv } from '../helpers/fake-opfs.ts';
 import { startLazyServer } from './helpers/lazy-server.ts';
 
 // Issue #1314: a file the page downloads after the engine has started. The expected bytes are the test's own random bytes, not anything the code under test made.
@@ -41,6 +51,21 @@ async function serve(
   slowMs: Record<number, number> = {},
 ): Promise<void> {
   workers.push(await startLazyServer(shared, files, delayMs, slowMs));
+}
+/** the engine's read of one lazy file on a thread of its own; `onNeed` is the page's side, which runs here while the read waits */
+function readLazyInWorker(shared: LazyShared, m: LazyFileMeta, onNeed: (path: string) => void): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./helpers/lazy-reader-node-worker.ts', import.meta.url), {
+      workerData: { shared, meta: m },
+    });
+    workers.push(w);
+    w.on('message', (x: { type: string; path?: string; message?: string; bytes?: ArrayBuffer }) => {
+      if (x.type === 'need') onNeed(x.path ?? '');
+      else if (x.type === 'read') resolve(new Uint8Array(x.bytes ?? new ArrayBuffer(0)));
+      else reject(new Error(x.message));
+    });
+    w.on('error', reject);
+  });
 }
 
 describe('lazy files: the shared block does not grow with the data', () => {
@@ -558,5 +583,292 @@ describe('lazyStoredOpener: the byte server reads a stored copy through a sync a
     const out = new Uint8Array(data.length);
     expect(f?.read(out, 0)).toBe(data.length);
     expect(Buffer.from(out).equals(data)).toBe(true);
+  });
+});
+
+describe('a full storage quota (Issue #2160): the background stops, an on-demand read is answered from memory, a failure says why', () => {
+  const body = randomBytes(200_000);
+  const other = randomBytes(5000);
+  let flakyHits = 0;
+  let downHits = 0;
+  let server: http.Server;
+  let base = '';
+  const quotaError = (): Error => Object.assign(new Error('the quota is full'), { name: 'QuotaExceededError' });
+  const ref = (name: string, url: string, b: Buffer, over: Partial<LazyRef> = {}): LazyRef => ({
+    name,
+    path: name,
+    url,
+    size: b.length,
+    sha256: sha(b),
+    compression: 'identity',
+    ...over,
+  });
+  // a store whose begin refuses the files whose SHA-256 `full` answers true for (the storage quota is full for them)
+  const storeFull = (full: (sha256: string) => boolean): AssetCache => {
+    const inner = AssetStore.open(fakeEnv(new FakeDir()));
+    return {
+      get: (r) => inner.get(r),
+      locate: (r) => inner.locate(r),
+      discard: (r) => inner.discard(r),
+      begin: (r) => (full(r.sha256) ? Promise.reject(quotaError()) : inner.begin(r)),
+    };
+  };
+  const stateOf = (shared: LazyShared, slot: number): number => Atomics.load(new Int32Array(shared.states), slot);
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      if (req.url === '/q/one.dll') {
+        res.writeHead(200, { 'Content-Length': body.length });
+        res.end(body);
+        return;
+      }
+      if (req.url === '/q/flaky.bin') {
+        flakyHits++;
+        if (flakyHits === 1) {
+          // late enough that a read started meanwhile finds the download in flight
+          setTimeout(() => {
+            res.writeHead(503);
+            res.end();
+          }, 1000);
+          return;
+        }
+        res.writeHead(200, { 'Content-Length': other.length });
+        res.end(other);
+        return;
+      }
+      if (req.url === '/q/down.bin') {
+        // breaks on the first attempt of a background download and on its two retries (LAZY_RETRIES), then comes
+        downHits++;
+        if (downHits <= 3) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Length': other.length });
+        res.end(other);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+  afterAll(() => {
+    server.close();
+  });
+
+  it('a background download stops at the first quota error: the rest are not fetched, both stay WAITING, and the failed one is not kept in the in-flight map', async () => {
+    const r1 = ref('one.dll', '/q/one.dll', body);
+    const r2 = ref('two.bin', '/q/two.bin', other);
+    const shared = makeLazyShared(2);
+    const inFlight = new Map<string, Promise<LazyResult>>();
+    let hits = 0;
+    const seen: LazyResult[] = [];
+    const results = await downloadLazy(
+      [
+        { ref: r1, feed: new LazyFileFeed(shared, 0) },
+        { ref: r2, feed: new LazyFileFeed(shared, 1) },
+      ],
+      {
+        baseUrl: base,
+        store: storeFull((h) => h === sha(body)),
+        hashStored: hashStoredBlob,
+        fetchImpl: async (url) => {
+          hits++;
+          return fetch(url);
+        },
+      },
+      (r) => seen.push(r),
+      inFlight,
+    );
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ name: 'one.dll', ok: false, quota: true });
+    expect(results[0]?.message).toContain('QuotaExceededError');
+    expect(seen).toEqual(results);
+    expect(hits).toBe(0);
+    expect(stateOf(shared, 0)).toBe(LAZY_WAITING);
+    expect(stateOf(shared, 1)).toBe(LAZY_WAITING);
+    expect(inFlight.size).toBe(0);
+  });
+
+  it('an on-demand read after that: the verified bytes go to the byte server first, and the file is READY only after its answer', async () => {
+    const r1 = ref('one.dll', '/q/one.dll', body);
+    const shared = makeLazyShared(1);
+    let delivered = null as Uint8Array | null;
+    const delivery: LazyDelivery = {
+      memory: async (path, bytes) => {
+        expect(path).toBe('one.dll');
+        expect(stateOf(shared, 0)).toBe(LAZY_WAITING);
+        delivered = bytes.slice();
+      },
+    };
+    const res = await downloadOneLazy(
+      { ref: r1, feed: new LazyFileFeed(shared, 0) },
+      { baseUrl: base, store: storeFull(() => true), hashStored: hashStoredBlob },
+      undefined,
+      delivery,
+    );
+    expect(res).toEqual({ name: 'one.dll', ok: true, message: null });
+    expect(stateOf(shared, 0)).toBe(LAZY_READY);
+    expect(delivered && Buffer.from(delivered).equals(body)).toBe(true);
+    // the byte server answers the engine's read from the bytes it holds (a server over the same bytes, as in the byte server's tests)
+    await serve(shared, [delivered]);
+    const got = new Uint8Array(body.length);
+    expect(
+      new LazyFileSource(meta('one.dll', 'one.dll', body.length, 0), new LazyByteClient(shared)).readInto(got, 0),
+    ).toBe(body.length);
+    expect(Buffer.from(got).equals(body)).toBe(true);
+  });
+
+  it('an on-demand transfer that breaks (HTTP 503) is retried, and the file comes', async () => {
+    flakyHits = 0;
+    const r = ref('flaky.bin', '/q/flaky.bin', other);
+    const shared = makeLazyShared(1);
+    const delivery: LazyDelivery = { memory: async () => {} };
+    const res = await downloadOneLazy(
+      { ref: r, feed: new LazyFileFeed(shared, 0) },
+      { baseUrl: base, store: storeFull(() => false), hashStored: hashStoredBlob },
+      undefined,
+      delivery,
+    );
+    expect(res).toEqual({ name: 'flaky.bin', ok: true, message: null });
+    expect(flakyHits).toBe(2);
+    expect(stateOf(shared, 0)).toBe(LAZY_READY);
+  });
+
+  it('a failed download is not kept in the in-flight map, and the engine says why it failed (the HTTP status, the verification)', async () => {
+    const missing = ref('missing.bin', '/q/missing.bin', other);
+    const bad = ref('bad.bin', '/q/one.dll', body, { sha256: 'f'.repeat(64) });
+    const shared = makeLazyShared(2);
+    const inFlight = new Map<string, Promise<LazyResult>>();
+    const results = await downloadLazy(
+      [
+        { ref: missing, feed: new LazyFileFeed(shared, 0) },
+        { ref: bad, feed: new LazyFileFeed(shared, 1) },
+      ],
+      { baseUrl: base, store: storeFull(() => false), hashStored: hashStoredBlob },
+      undefined,
+      inFlight,
+    );
+    expect(results.map((r) => r.ok)).toEqual([false, false]);
+    expect(inFlight.size).toBe(0);
+    const src0 = new LazyFileSource(meta('missing.bin', 'missing.bin', other.length, 0), new LazyByteClient(shared));
+    expect(() => src0.readInto(new Uint8Array(4), 0)).toThrow(/missing\.bin: the download failed \(HTTP 404\)/);
+    const src1 = new LazyFileSource(meta('bad.bin', 'bad.bin', body.length, 1), new LazyByteClient(shared));
+    expect(() => src1.readInto(new Uint8Array(4), 0)).toThrow(
+      /bad\.bin: the download failed \(the bytes do not match the manifest/,
+    );
+  });
+
+  it('a feed that fails with a quota, or with a status, names it in the engine error', () => {
+    const shared = makeLazyShared(2);
+    new LazyFileFeed(shared, 0).fail({ code: 'quota' });
+    new LazyFileFeed(shared, 1).fail({ code: 'http', status: 503 });
+    const q = new LazyFileSource(meta('q', 'q.bin', 4, 0), new LazyByteClient(shared));
+    expect(() => q.readInto(new Uint8Array(4), 0)).toThrow(
+      /q\.bin: the download failed \(the browser storage quota is full\)/,
+    );
+    const h = new LazyFileSource(meta('h', 'h.bin', 4, 1), new LazyByteClient(shared));
+    expect(() => h.readInto(new Uint8Array(4), 0)).toThrow(/h\.bin: the download failed \(HTTP 503\)/);
+  });
+
+  it('a stored copy that another page is still writing is named so, not as a broken transfer', () => {
+    const f = lazyFailOf(new LoadError('fetch', `${base}/q/x`, 'another page did not finish writing this file'));
+    expect(f).toEqual({ code: 'busy' });
+    const shared = makeLazyShared(1);
+    new LazyFileFeed(shared, 0).fail(f);
+    const src = new LazyFileSource(meta('b', 'b.bin', 4, 0), new LazyByteClient(shared));
+    expect(() => src.readInto(new Uint8Array(4), 0)).toThrow(
+      /b\.bin: the download failed \(another page is still writing the stored copy\)/,
+    );
+  });
+
+  it("a background download that keeps breaking (HTTP 503) fails, and the engine's read asks for it again and gets the file (Issue #2160)", async () => {
+    downHits = 0;
+    const r = ref('down.bin', '/q/down.bin', other);
+    const shared = makeLazyShared(1);
+    await serve(shared, [other]);
+    const feed = new LazyFileFeed(shared, 0);
+    const opts = { baseUrl: base, store: AssetStore.open(fakeEnv(new FakeDir())), hashStored: hashStoredBlob };
+    const background = await downloadLazy([{ ref: r, feed }], opts, undefined, new Map());
+    expect(background[0]).toMatchObject({ name: 'down.bin', ok: false });
+    expect(background[0]?.message).toContain('HTTP 503');
+    expect(downHits).toBe(3);
+    expect(lazyStateOf(stateOf(shared, 0))).toBe(LAZY_FAILED);
+    const asked: string[] = [];
+    const pending: Promise<LazyResult>[] = [];
+    const got = await readLazyInWorker(shared, meta('down.bin', 'down.bin', other.length, 0), (path) => {
+      asked.push(path);
+      pending.push(downloadOneLazy({ ref: r, feed }, opts, undefined, { memory: async () => {} }));
+    });
+    expect(asked).toEqual(['down.bin']);
+    expect(await Promise.all(pending)).toEqual([{ name: 'down.bin', ok: true, message: null }]);
+    expect(Buffer.from(got).equals(other)).toBe(true);
+    expect(downHits).toBe(4);
+    expect(stateOf(shared, 0)).toBe(LAZY_READY);
+  });
+
+  it("a transfer that breaks while the engine's read waits on an in-flight background download is retried, and the read still gets the file (Issue #2160)", async () => {
+    flakyHits = 0;
+    const r = ref('flaky.bin', '/q/flaky.bin', other);
+    const shared = makeLazyShared(1);
+    await serve(shared, [other]);
+    const feed = new LazyFileFeed(shared, 0);
+    const opts = { baseUrl: base, store: AssetStore.open(fakeEnv(new FakeDir())), hashStored: hashStoredBlob };
+    const inFlight = new Map<string, Promise<LazyResult>>();
+    // the download that starts at first idle (main.ts startLazy): no on-demand delivery
+    const background = downloadLazy([{ ref: r, feed }], opts, undefined, inFlight);
+    const joined: Promise<LazyResult>[] = [];
+    const got = await readLazyInWorker(shared, meta('flaky.bin', 'flaky.bin', other.length, 0), (path) => {
+      // the page's lazyFetchOne joins the download that is in flight
+      const p = inFlight.get(path);
+      if (p) joined.push(p);
+    });
+    expect(joined).toHaveLength(1);
+    expect(Buffer.from(got).equals(other)).toBe(true);
+    expect(await Promise.all(joined)).toEqual([{ name: 'flaky.bin', ok: true, message: null }]);
+    expect(await background).toEqual([{ name: 'flaky.bin', ok: true, message: null }]);
+    expect(flakyHits).toBe(2);
+    expect(stateOf(shared, 0)).toBe(LAZY_READY);
+  });
+
+  it('a read asks for a failed file a bounded number of times, then it fails by name without asking again', () => {
+    const shared = makeLazyShared(1);
+    new LazyFileFeed(shared, 0).fail({ code: 'http', status: 404 });
+    const asked: string[] = [];
+    const src = new LazyFileSource(meta('n', 'n.bin', 4, 0), new LazyByteClient(shared), {
+      onNeed: (p) => {
+        asked.push(p);
+        new LazyFileFeed(shared, 0).fail({ code: 'http', status: 404 });
+      },
+    });
+    for (let i = 0; i < LAZY_ASKS + 1; i++) {
+      expect(() => src.readInto(new Uint8Array(4), 0)).toThrow(/n\.bin: the download failed \(HTTP 404\)/);
+    }
+    expect(asked).toHaveLength(LAZY_ASKS);
+  });
+
+  it('an on-demand download whose stored copy the quota refuses, and whose memory re-fetch breaks (HTTP 503), is retried and the file comes', async () => {
+    flakyHits = 0;
+    const r = ref('flaky.bin', '/q/flaky.bin', other);
+    const shared = makeLazyShared(1);
+    const kept: Uint8Array[] = [];
+    const delivery: LazyDelivery = {
+      memory: async (_path, bytes) => {
+        kept.push(bytes.slice());
+      },
+    };
+    const res = await downloadOneLazy(
+      { ref: r, feed: new LazyFileFeed(shared, 0) },
+      { baseUrl: base, store: storeFull(() => true), hashStored: hashStoredBlob },
+      undefined,
+      delivery,
+    );
+    expect(res).toEqual({ name: 'flaky.bin', ok: true, message: null });
+    expect(flakyHits).toBe(2);
+    expect(kept.length).toBe(1);
+    expect(Buffer.from(kept[0] ?? new Uint8Array()).equals(other)).toBe(true);
+    expect(stateOf(shared, 0)).toBe(LAZY_READY);
   });
 });

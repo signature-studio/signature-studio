@@ -20,6 +20,8 @@ class FakeFile implements StoreFile {
   writeDelayMs = 0;
   /** reading the file fails (a damaged entry): the first part is answered, then the read errors */
   unreadable = false;
+  /** close() (the commit of a writable) fails for a full storage quota: the file keeps its old bytes and the writable stays open until it is aborted */
+  failCloseWithQuota = false;
   async getFile() {
     const d = this.data;
     const bad = this.unreadable;
@@ -82,6 +84,7 @@ class FakeFile implements StoreFile {
       },
       close: async () => {
         if (!open) throw new DomErr('InvalidStateError');
+        if (this.failCloseWithQuota) throw new DomErr('QuotaExceededError');
         open = false;
         this.writers--;
         const n = parts.reduce((a, p) => a + p.length, 0);

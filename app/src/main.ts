@@ -112,11 +112,13 @@ import {
   LAZY_FAILED,
   LAZY_READY,
   LazyFileFeed,
+  lazyStateOf,
   makeLazyShared,
+  rearmLazySlot,
   type LazyFileMeta,
   type LazyShared,
 } from './engine/lazy-file.ts';
-import type { LazyByteStart } from './engine/worker-lazy-bytes.ts';
+import type { LazyByteReply, LazyByteRequest } from './engine/worker-lazy-bytes.ts';
 import { WebView2Face } from './ui/webview2-surface.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -560,11 +562,29 @@ let lazyDocStates: Int32Array | null = null;
 let lazyByteWorker: Worker | null = null;
 let lazyFetchOne: ((path: string) => Promise<LazyResult> | null) | null = null;
 let pendingLazyStart: (() => void) | null = null;
+// the requests the page makes of the byte server (Issue #2160: a hand-over of memory bytes, a read of a file that has no stored copy); each is answered by its id
+const lazyByteReplies = new Map<number, (r: LazyByteReply) => void>();
+let lazyByteSeq = 0;
+function askLazyByteWorker(
+  req: (id: number) => LazyByteRequest,
+  transfer: Transferable[] = [],
+): Promise<LazyByteReply> {
+  const w = lazyByteWorker;
+  if (!w) return Promise.reject(new Error('the lazy byte server is not running'));
+  const id = ++lazyByteSeq;
+  return new Promise((resolve) => {
+    lazyByteReplies.set(id, resolve);
+    w.postMessage(req(id), transfer);
+  });
+}
 /** A-04: the engine has ended (or never started): the audio output (its AudioContext and timers) and the lazy byte server are let go */
 function releaseEngineResources(): void {
   audio?.close();
   lazyByteWorker?.terminate();
   lazyByteWorker = null;
+  // a request the byte server will not answer is failed now (its caller would otherwise wait for it for ever)
+  for (const [id, resolve] of lazyByteReplies) resolve({ type: 'read-failed', id });
+  lazyByteReplies.clear();
 }
 function startPendingLazy(): void {
   const fn = pendingLazyStart;
@@ -574,13 +594,17 @@ function startPendingLazy(): void {
 async function lazyResource(path: string): Promise<Uint8Array | null> {
   const d = lazyDocs.get(path);
   if (!d || !lazyDocStates) return null;
+  rearmLazySlot(lazyDocStates, d.slot); // a download that failed is asked for again (Issue #2160)
   void lazyFetchOne?.(path);
   for (let i = 0; i < 600; i++) {
-    const v = Atomics.load(lazyDocStates, d.slot);
+    const v = lazyStateOf(Atomics.load(lazyDocStates, d.slot));
     if (v === LAZY_READY) {
       try {
         const f = await d.file();
-        return f ? new Uint8Array(await f.arrayBuffer()) : null;
+        if (f) return new Uint8Array(await f.arrayBuffer());
+        // no stored copy (its bytes were kept by the byte server, Issue #2160): the byte server answers with them
+        const r = await askLazyByteWorker((id) => ({ type: 'read', id, slot: d.slot }));
+        return r.type === 'read-ok' ? new Uint8Array(r.bytes) : null;
       } catch {
         return null;
       }
@@ -1553,11 +1577,19 @@ function wireLazyDownloads(
   const opts = { store, onTrace: recorder.trace, hashStored: hashLazyStoredCopy };
   const onLazyResult = (r: LazyResult): void => {
     app.lazy.push(r);
+    if (r.quota) {
+      addLog(
+        'warn',
+        `the browser storage quota is full: the background downloads stop at ${r.name}; a file is fetched when the engine reads it`,
+      );
+      return;
+    }
     addLog(
       r.ok ? 'info' : 'error',
       r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`,
     );
-    if (!r.ok)
+    if (!r.ok) {
+      console.error(`lazy file ${r.name} failed: ${r.message}`);
       clientErrors.report({
         kind: 'load-failed',
         message: `lazy file ${r.name} failed: ${r.message}`,
@@ -1565,14 +1597,37 @@ function wireLazyDownloads(
         stage: 'lazy',
         plugin: r.name,
       });
+    }
+  };
+  // the bytes of a file whose stored copy cannot be written: the byte server holds them before the file is set READY (its reply comes first)
+  const memoryDelivery = {
+    memory: async (path: string, bytes: Uint8Array): Promise<void> => {
+      const slot = lazyItems.findIndex((it) => it.ref.path === path);
+      const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+      const r = await askLazyByteWorker(
+        (id) => ({ type: 'memory', id, slot, bytes: whole.buffer as ArrayBuffer }),
+        [whole.buffer as ArrayBuffer],
+      );
+      if (r.type !== 'memory-ok') throw new Error(`the byte server did not take ${path}`);
+    },
   };
   lazyFetchOne = (path: string): Promise<LazyResult> | null => {
     const existing = lazyInFlight.get(path);
-    if (existing) return existing;
+    if (existing) {
+      // a background download that the full storage quota stopped leaves the file WAITING: the read that asked for it then fetches it on demand
+      void existing.then((r) => {
+        if (r.quota) void lazyFetchOne?.(path);
+      });
+      return existing;
+    }
     const item = lazyItemByPath.get(path);
     if (!item) return null;
-    const p = downloadOneLazy(item, opts, onLazyResult);
+    const p = downloadOneLazy(item, opts, onLazyResult, memoryDelivery);
     lazyInFlight.set(path, p);
+    // a failed download is not kept: a later read of the file starts it again (Issue #2160)
+    void p.then((r) => {
+      if (!r.ok) lazyInFlight.delete(path);
+    });
     return p;
   };
   pendingLazyStart = () => {
@@ -1671,11 +1726,15 @@ async function boot(): Promise<void> {
         location: `${e.filename}:${e.lineno}:${e.colno}`,
       });
     };
+    lazyByteWorker.onmessage = (e: MessageEvent<LazyByteReply>) => {
+      lazyByteReplies.get(e.data.id)?.(e.data);
+      lazyByteReplies.delete(e.data.id);
+    };
     lazyByteWorker.postMessage({
       type: 'start',
       shared: lazyShared,
       entries: lazyRefs.map((r) => ({ entry: entryName(r as AssetRef), size: r.size })),
-    } satisfies LazyByteStart);
+    } satisfies LazyByteRequest);
     for (const [label, r] of refs) recorder.expect(label, r, base);
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];

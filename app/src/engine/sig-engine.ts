@@ -501,7 +501,10 @@ export class SigEngine {
 }
 
 /** what a thrown error from the engine's start-up means for the user: out of memory is told apart from the rest */
-export function classifyEngineError(message: string): { what: string; kind: 'oom' | 'jspi' | 'compile' | 'other' } {
+export function classifyEngineError(message: string): {
+  what: string;
+  kind: 'oom' | 'jspi' | 'compile' | 'quota' | 'lazy' | 'other';
+} {
   if (
     /out of memory|could not allocate memory|Array buffer allocation failed|WebAssembly\.Memory\(\)|RangeError: Invalid typed array length|memory access out of bounds.*grow|Cannot enlarge memory/i.test(
       message,
@@ -516,5 +519,12 @@ export function classifyEngineError(message: string): { what: string; kind: 'oom
     return { kind: 'jspi', what: `WebAssembly JSPI failed: ${message.split('\n')[0]}` };
   if (/CompileError|LinkError/.test(message))
     return { kind: 'compile', what: `the engine wasm could not be instantiated: ${message.split('\n')[0]}` };
+  if (/QuotaExceededError|storage quota/.test(message))
+    return {
+      kind: 'quota',
+      what: `the browser storage quota is full (a file of the bundle could not be stored): ${message.split('\n')[0]}`,
+    };
+  if (/LazyFileError/.test(message))
+    return { kind: 'lazy', what: `a file of the bundle could not be read: ${message.split('\n')[0]}` };
   return { kind: 'other', what: message.split('\n')[0] ?? message };
 }

@@ -3,6 +3,7 @@
 
 import { type AssetRef, type Manifest, type PackRef, formatErrors, validateManifest } from './manifest.ts';
 import { type PackFormat, parsePack } from './pack.ts';
+import { type StoreFail, storeFailCode } from './assetstore.ts';
 import { hashStoredBlob, Sha256, toHex } from './sha256.ts';
 
 export type LoadStage = 'manifest' | 'fetch' | 'decode' | 'verify' | 'compile' | 'pack';
@@ -10,11 +11,19 @@ export type LoadStage = 'manifest' | 'fetch' | 'decode' | 'verify' | 'compile' |
 export class LoadError extends Error {
   readonly stage: LoadStage;
   readonly url: string;
-  constructor(stage: LoadStage, url: string, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  /** set when the failure is the stored copy's (a write, a commit, a begin): what the browser's storage said (assetstore.ts StoreFail) */
+  readonly storeFail: StoreFail | null;
+  constructor(
+    stage: LoadStage,
+    url: string,
+    message: string,
+    options?: { cause?: unknown; storeFail?: StoreFail | null },
+  ) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'LoadError';
     this.stage = stage;
     this.url = url;
+    this.storeFail = options?.storeFail ?? null;
   }
   /** "what" and "where" for the UI */
   describe(): { what: string; where: string } {
@@ -307,7 +316,25 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
     if ((await opts.hashStored(stored)) === ref.sha256) return cacheHit();
     await store.discard(ref).catch(() => {});
   }
-  let writer = await store.begin(ref);
+  // a failure of the stored copy (begin, write, commit) is the store's: it is told apart from a failure of the transfer (the trace's fail says which)
+  const storeFailed = (e: unknown, what: string): LoadError => {
+    const code = storeFailCode(e);
+    tr.store = 'failed';
+    tr.fail = code;
+    emit();
+    return new LoadError('fetch', url, `${what}: ${String((e as Error)?.name ?? e)} (${code})`, {
+      cause: e,
+      storeFail: code,
+    });
+  };
+  const beginStored = async (): Promise<AssetWriter | null> => {
+    try {
+      return await store.begin(ref);
+    } catch (e) {
+      throw storeFailed(e, 'the stored copy could not be started');
+    }
+  };
+  let writer = await beginStored();
   for (let i = 0; !writer && i < STORE_WAIT_LIMIT; i++) {
     await new Promise((r) => setTimeout(r, STORE_WAIT_MS));
     const copy = await store.get(ref).catch(() => null);
@@ -315,13 +342,13 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
       if ((await opts.hashStored(copy)) === ref.sha256) return cacheHit();
       // The other page may still be replacing this copy. Only write once we own the writer lock.
     }
-    writer = await store.begin(ref);
+    writer = await beginStored();
   }
   if (!writer) throw new LoadError('fetch', url, 'another page did not finish writing this file');
   const sha = new Sha256();
   let loaded = 0;
   const tStore = now();
-  // the writer is open from here on: a failure of the request or of the decoding aborts it too (the file and its write lock are released)
+  // the writer is open from here on: a failure of the request, the decoding, the write or the commit aborts it too (the file and its write lock are released)
   try {
     const res = await fetchChecked(url, 'fetch', opts);
     tr.headersMs = now() - t0;
@@ -337,7 +364,9 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
           `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`,
         );
       sha.update(r.value);
-      await writer.write(r.value);
+      await writer.write(r.value).catch((e: unknown) => {
+        throw storeFailed(e, 'the stored copy could not be written');
+      });
       opts.onProgress?.({ label, url, loaded, total: ref.size, done: false, at: now() });
     }
     if (loaded !== ref.size)
@@ -345,15 +374,28 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
     const got = toHex(sha.digest());
     if (got !== ref.sha256)
       throw new LoadError('verify', url, `SHA-256 mismatch: manifest ${ref.sha256}, received ${got}`);
+    await writer.commit().catch((e: unknown) => {
+      throw storeFailed(e, 'the stored copy could not be committed');
+    });
   } catch (e) {
     await writer.abort().catch(() => {});
+    if (e instanceof LoadError) {
+      if (e.stage === 'verify') {
+        tr.store = 'failed';
+        tr.fail = 'verify';
+        emit();
+      } else if (e.storeFail === null) {
+        tr.store = 'failed';
+        tr.fail = 'fetch';
+        emit();
+      }
+      throw e;
+    }
     tr.store = 'failed';
-    tr.fail = e instanceof LoadError && e.stage === 'verify' ? 'verify' : 'fetch';
+    tr.fail = 'fetch';
     emit();
-    if (e instanceof LoadError) throw e;
     throw new LoadError('fetch', url, `the transfer broke after ${loaded} bytes: ${String(e)}`, { cause: e });
   }
-  await writer.commit();
   tr.storeMs = now() - tStore;
   tr.store = 'stored';
   opts.onProgress?.({ label, url, loaded, total: ref.size, done: true, at: now() });

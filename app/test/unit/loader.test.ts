@@ -2,12 +2,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AssetStore, entryName, STORE_PATH } from '../../src/bundle/assetstore.ts';
 import {
   type AssetCache,
   type AssetTrace,
   type AssetWriter,
   explainCompileError,
   fetchAsset,
+  fetchAssetToStore,
   fetchManifest,
   loadPack,
   loadWasm,
@@ -19,6 +21,7 @@ import type { AssetRef } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { hashStoredBlob } from '../../src/bundle/sha256.ts';
 import { MemorySource, readPackIndex } from '../../src/engine/hostfiles.ts';
+import { FakeDir, fakeEnv } from '../helpers/fake-opfs.ts';
 
 const sha = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
 // a small valid module: it imports env.memory (one page) and exports one function, `convert`
@@ -596,5 +599,76 @@ describe('the stored copies are checked against the manifest (a copy of the same
     expect(Buffer.from(out).equals(big)).toBe(true);
     expect(hashedSizes).toEqual([big.length]);
     expect(store.discarded).toEqual([]);
+  });
+});
+
+describe("fetchAssetToStore: a full storage quota at begin, write or commit is the store's failure (Issue #2160)", () => {
+  const ASSET = ref('/d/big.bin', big);
+  const openWritables = (d: FakeDir): number => {
+    let n = 0;
+    for (const f of d.files.values()) n += f.writers;
+    for (const s of d.dirs.values()) n += openWritables(s);
+    return n;
+  };
+  // a real store on an in-memory OPFS; the quota is full at one step (begin: the estimate refuses the file; write and commit: the browser refuses the bytes)
+  const make = (stage: 'begin' | 'write' | 'commit'): { root: FakeDir; cache: AssetCache } => {
+    const root = new FakeDir();
+    const env = fakeEnv(
+      root,
+      stage === 'begin' ? { estimate: async () => ({ usage: 0, quota: 2 * 1024 * 1024 }) } : {},
+    );
+    const store = AssetStore.open(env);
+    const cache: AssetCache = {
+      get: (r) => store.get(r),
+      locate: (r) => store.locate(r),
+      discard: (r) => store.discard(r),
+      begin: async (r) => {
+        const w = await store.begin(r);
+        const file = root.at([...STORE_PATH, entryName(r)].join('/'));
+        if (w && file && stage === 'write') file.failWriteAfter = 1;
+        if (w && file && stage === 'commit') file.failCloseWithQuota = true;
+        return w;
+      },
+    };
+    return { root, cache };
+  };
+
+  it.each(['begin', 'write', 'commit'] as const)(
+    'a QuotaExceededError at %s is a LoadError with the cause, the trace says quota, the writable is aborted and nothing is stored',
+    async (stage) => {
+      const { root, cache } = make(stage);
+      const traces: AssetTrace[] = [];
+      const e = await fetchAssetToStore(ASSET, 'big', {
+        baseUrl: base,
+        store: cache,
+        hashStored: hashStoredBlob,
+        onTrace: (t) => traces.push(t),
+      }).then(
+        () => null,
+        (x: unknown) => x,
+      );
+      expect(e).toBeInstanceOf(LoadError);
+      const le = e as LoadError;
+      expect(le.stage).toBe('fetch');
+      expect(le.storeFail).toBe('quota');
+      expect(le.cause).toMatchObject({ name: 'QuotaExceededError' });
+      expect(traces.at(-1)).toMatchObject({ store: 'failed', fail: 'quota' });
+      expect(openWritables(root)).toBe(0);
+      expect(await cache.get(ASSET)).toBeNull();
+    },
+  );
+
+  it('a transfer that fails (HTTP 404) is a fetch failure, not a store one, and the writable is aborted', async () => {
+    const root = new FakeDir();
+    const store = AssetStore.open(fakeEnv(root));
+    const gone = ref('/gone', Buffer.from('x'));
+    const e = await fetchAssetToStore(gone, 'gone', { baseUrl: base, store, hashStored: hashStoredBlob }).then(
+      () => null,
+      (x: unknown) => x,
+    );
+    expect(e).toBeInstanceOf(LoadError);
+    expect((e as LoadError).storeFail).toBeNull();
+    expect((e as LoadError).message).toContain('HTTP 404');
+    expect(openWritables(root)).toBe(0);
   });
 });
