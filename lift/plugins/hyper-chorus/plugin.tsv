@@ -1,0 +1,5 @@
+# Hyper Chorus（Effects、本体 1・補助 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x17c10・0x31e30・0x31e50、Delphi 系）。omit: -（setjmp エントリは自動検出で除外、#1370）。
+# 補助の Engine_x64.dll は本体が名前で読み込む依存で、hook を持たない（別のエフェクトではない）。
+key	guest	role	sha256	size	hook	args	omit
+effects.hyper-chorus.hyper_chorus_x64.dll	Plugins\Fruity\Effects\Hyper Chorus\Hyper Chorus_x64.dll	本体	6bccddd3b8126e46f0014e4ce9ff246aea1a56a648e65a2a56c6bc2fa58be046	3938304	rva:0x17c10,0x31e30,0x31e50	--pdata	-
+effects.hyper-chorus.engine_x64.dll	Plugins\Fruity\Effects\Hyper Chorus\Engine_x64.dll	補助	732ad2197280c0182cb4c6602d0d5aa7d4a1f6d465b58d65ff2a31b67e9273b1	248832	none	--pdata	-
