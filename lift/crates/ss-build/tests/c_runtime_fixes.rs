@@ -3393,6 +3393,258 @@ fn ilvideo_load_defers_cooperative_slice() {
     );
 }
 
+const C_INPUT_UNDO_REDO_HARNESS: &str = r#"
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sys.h"
+#include "ss_gdc.h"
+#include "ss_screen.h"
+#include "ss_thread.h"
+#include "ss_win.h"
+#include "ss_cursor.h"
+#include "ss_input.h"
+#include "ss_sysmetrics.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+#define WIN_H 0x1000u
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint64_t ss_sys_clock_ticks(void) { return 0; }
+unsigned ss_thread_current(void) { return 0; }
+int ss_thread_in_message_wait(unsigned idx) { (void)idx; return 0; }
+void ss_thread_log_locks(const char *what) { (void)what; }
+void ss_thread_wake_check(void) { }
+
+static ss_tqueue g_q;
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return &g_q;
+}
+
+static struct { uint64_t hwnd; uint32_t msg; uint64_t wp, lp; } g_posted[32];
+static unsigned g_nposted;
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    if (g_nposted < 32) {
+        g_posted[g_nposted].hwnd = hwnd;
+        g_posted[g_nposted].msg = msg;
+        g_posted[g_nposted].wp = wp;
+        g_posted[g_nposted].lp = lp;
+    }
+    g_nposted++;
+    return 1;
+}
+
+void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = 0; *y = 0; }
+void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_reclamp(void) { }
+void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
+int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h) { (void)hwnd; (void)w; (void)h; }
+
+int ss_win_input_view(uint64_t hwnd, ss_win_iview *v)
+{
+    if (hwnd != WIN_H) return 0;
+    memset(v, 0, sizeof *v);
+    v->live = 1;
+    v->enabled = 1;
+    v->visible = 1;
+    v->lid = 7;
+    v->root = WIN_H;
+    return 1;
+}
+
+static int g_no_focus;
+uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return g_no_focus ? 0 : WIN_H; }
+uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
+uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
+unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)root; (void)x; (void)y; (void)out; (void)max; return 0; }
+uint64_t ss_win_input_active(void) { return 0; }
+unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
+void ss_win_input_note(const char *what, uint32_t target_lid) { (void)what; (void)target_lid; }
+uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)api; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+void ss_win_input_showwindow(const char *api, uint64_t hwnd, int cmd) { (void)api; (void)hwnd; (void)cmd; }
+void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
+unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; return 0; }
+int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result)
+{
+    (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result;
+    return 0;
+}
+void ss_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result)
+{
+    (void)phase; (void)api; (void)h; (void)msg; (void)wp; (void)lp; (void)result; (void)has_result;
+}
+int ss_win_api_trace_on(void) { return 0; }
+
+static struct { uint32_t msg; uint64_t wp; } g_got[64];
+static unsigned g_ngot;
+
+/* GetMessage / TranslateMessage of the thread: every message of the queue is retrieved, and each WM_KEYDOWN is translated. */
+static void pump_and_translate(void)
+{
+    ss_tmsg m;
+    uint8_t mb[48];
+
+    g_ngot = 0;
+    g_nposted = 0;
+    while (ss_input_synth(0, 0, 0, 0, 1, SS_QS_KEY, &m)) {
+        memset(mb, 0, sizeof mb);
+        memcpy(mb + SS_MSG_OFF_HWND, &m.hwnd, 8);
+        memcpy(mb + SS_MSG_OFF_MESSAGE, &m.msg, 4);
+        memcpy(mb + SS_MSG_OFF_WPARAM, &m.wp, 8);
+        memcpy(mb + SS_MSG_OFF_LPARAM, &m.lp, 8);
+        CHECK(g_ngot < 64u);
+        g_got[g_ngot].msg = m.msg;
+        g_got[g_ngot].wp = m.wp;
+        g_ngot++;
+        if (m.msg == 0x0100u) (void)ss_input_translate("TranslateMessage", (uint64_t)(uintptr_t)mb);
+    }
+}
+
+static uint64_t last_char(void)
+{
+    for (unsigned i = g_nposted; i > 0; i--)
+        if (g_posted[i - 1].msg == 0x0102u) return g_posted[i - 1].wp;
+    return 0;
+}
+
+/* One chord: the host queues every key event first (a fast tap), then the thread retrieves and translates them. */
+static void chord(const uint32_t *keys, const int *downs, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) CHECK(ss_input_host_key(downs[i] ? SS_IN_KDOWN : SS_IN_KUP, keys[i], 0, 0) == 1);
+    pump_and_translate();
+}
+
+static void key_event(uint32_t vk, int down)
+{
+    CHECK(ss_input_host_key(down ? SS_IN_KDOWN : SS_IN_KUP, vk, 0, 0) == 1);
+    pump_and_translate();
+}
+
+int main(void)
+{
+    static const uint32_t ctrl_z[4] = { 0xA2, 0x5A, 0x5A, 0xA2 };
+    static const uint32_t ctrl_y[4] = { 0xA2, 0x59, 0x59, 0xA2 };
+    static const uint32_t ctrl_shift_z[6] = { 0xA2, 0xA0, 0x5A, 0x5A, 0xA0, 0xA2 };
+    static const uint32_t z_plain[2] = { 0x5A, 0x5A };
+    static const int down_up[4] = { 1, 1, 0, 0 };
+    static const int down_up6[6] = { 1, 1, 1, 0, 0, 0 };
+    static const int tap[2] = { 1, 0 };
+
+    chord(ctrl_z, down_up, 4);
+    CHECK(g_ngot == 4u && g_got[0].msg == 0x0100u && g_got[0].wp == 0x11u);
+    CHECK(g_got[1].msg == 0x0100u && g_got[1].wp == 0x5Au);
+    CHECK(g_got[2].msg == 0x0101u && g_got[3].msg == 0x0101u);
+    CHECK(last_char() == 0x1Au);
+    CHECK(ss_input_key_state(0x11, 0) == 0 && ss_input_key_state(0xA2, 0) == 0);
+
+    chord(ctrl_y, down_up, 4);
+    CHECK(last_char() == 0x19u);
+    CHECK(ss_input_key_state(0x11, 0) == 0 && ss_input_key_state(0xA2, 0) == 0);
+
+    chord(ctrl_shift_z, down_up6, 6);
+    CHECK(g_ngot == 6u && last_char() == 0x1Au);
+    CHECK(ss_input_key_state(0x10, 0) == 0 && ss_input_key_state(0x11, 0) == 0);
+
+    /* Control is released while no window has the keyboard focus: that key-up finds no target and is dropped, but the key must
+     * still end, or the next plain Z is Ctrl+Z (undo) and the Undo/Redo round trip takes a change back that was not asked for */
+    key_event(0xA2, 1);
+    g_no_focus = 1;
+    key_event(0xA2, 0);
+    g_no_focus = 0;
+    CHECK(ss_input_key_state(0xA2, 0) == 0 && ss_input_key_state(0x11, 0) == 0);
+    chord(z_plain, tap, 2);
+    CHECK(last_char() == 0x7Au);
+    return 0;
+}
+"#;
+
+#[test]
+fn undo_redo_key_chords_round_trip_through_input() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_undo_redo_input_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_INPUT_UNDO_REDO_HARNESS).expect("write C undo/redo input harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_input.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile undo/redo input test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled undo/redo input test");
+
+    assert!(
+        run.status.success(),
+        "undo/redo input test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 const C_OS_WORKER_CAP_HARNESS: &str = r#"
 #include "ss_thread.c"
 #include "ss_thread_wasm.h"
