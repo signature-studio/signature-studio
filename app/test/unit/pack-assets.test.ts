@@ -430,3 +430,74 @@ describe('pack-assets.mjs: brotli cache pruning (Wave 30)', () => {
     expect(fs.existsSync(path.join(cacheDir, existing))).toBe(true);
   });
 });
+
+describe('pack-assets.mjs: a cache entry is a hit only when it decodes to the source SHA-256 (Issue #2182)', () => {
+  const wasmKey = `${sha(wasm)}-q5.br`;
+  const cases: [string, Buffer][] = [
+    ['not brotli', Buffer.from('engine')],
+    ['truncated brotli', zlib.brotliCompressSync(wasm).subarray(0, 20)],
+    ['brotli of other bytes', zlib.brotliCompressSync(Buffer.from('MZ-other'))],
+  ];
+
+  it.each(cases)('discards a %s entry under the source key and regenerates it', (label, bytes) => {
+    const cacheDir = path.join(tmp, `br-cache-verify-${label.replace(/\s+/g, '-')}`);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, wasmKey), bytes);
+
+    const r = run(
+      ['--cache-dir', cacheDir, '--args', '/data/FLEngine_x64.dll'],
+      `out-verify-${label.replace(/\s+/g, '-')}`,
+    );
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('0 cache hits');
+    expect(zlib.brotliDecompressSync(fs.readFileSync(path.join(cacheDir, wasmKey)))).toEqual(wasm);
+  });
+
+  it('keeps a verified entry as a cache hit', () => {
+    const cacheDir = path.join(tmp, 'br-cache-verify-valid');
+    const args = ['--cache-dir', cacheDir, '--args', '/data/FLEngine_x64.dll'];
+    expect(run(args, 'out-verify-valid-1').status).toBe(0);
+    const again = run(args, 'out-verify-valid-2');
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.stdout).toContain('3 cache hits');
+  });
+});
+
+describe('pack-assets.mjs: manifest.json and SHA256SUMS depend only on the input (Issue #2182)', () => {
+  const args = ['--args', '/data/FLEngine_x64.dll /data/m1.2000000.dll'];
+  const miss = run(['--cache-dir', path.join(tmp, 'br-cache-det'), ...args], 'out-det-miss');
+  const hit = run(['--cache-dir', path.join(tmp, 'br-cache-det'), ...args], 'out-det-hit');
+  const off = run(['--cache-dir', 'off', ...args], 'out-det-off');
+  const bytesOf = (out: string, f: string) => fs.readFileSync(path.join(tmp, out, f));
+
+  it('writes byte-identical manifest.json and SHA256SUMS on every run, with or without cache entries', () => {
+    expect(miss.status, miss.stderr).toBe(0);
+    expect(hit.status, hit.stderr).toBe(0);
+    expect(off.status, off.stderr).toBe(0);
+    expect(hit.stdout).toContain('3 cache hits');
+    for (const f of ['raw/fl-x/manifest.json', 'SHA256SUMS']) {
+      expect(bytesOf('out-det-hit', f)).toEqual(bytesOf('out-det-miss', f));
+      expect(bytesOf('out-det-off', f)).toEqual(bytesOf('out-det-miss', f));
+    }
+  });
+
+  it('carries no clock in the manifest (no bundle.created)', () => {
+    const m = JSON.parse(bytesOf('out-det-miss', 'raw/fl-x/manifest.json').toString('utf8'));
+    expect(m.bundle).not.toHaveProperty('created');
+  });
+
+  it('lists every file of the output directory with its SHA-256, SHA256SUMS itself excluded', () => {
+    const dirOut = path.join(tmp, 'out-det-miss');
+    const files = fs
+      .readdirSync(dirOut, { recursive: true })
+      .map((f) => String(f).split(path.sep).join('/'))
+      .filter((f) => f !== 'SHA256SUMS' && fs.statSync(path.join(dirOut, f)).isFile())
+      .sort();
+    const lines = bytesOf('out-det-miss', 'SHA256SUMS').toString('utf8').trimEnd().split('\n');
+    expect(lines.map((l) => l.split('  ')[1])).toEqual(files);
+    for (const l of lines) {
+      const [digest, rel] = l.split('  ');
+      expect(sha(bytesOf('out-det-miss', rel))).toBe(digest);
+    }
+  });
+});

@@ -15,6 +15,7 @@
 //
 // The layout is the bucket's: br/<KEY_PREFIX>/<file> is each of the four files brotli-compressed, to be uploaded under the key <KEY_PREFIX>/<file> with Content-Encoding br;
 // raw/<KEY_PREFIX>/manifest.json is the manifest (no encoding). SHA256SUMS lists every file of the directory. Nothing else is written.
+// The same input gives the same manifest.json and SHA256SUMS bytes (the manifest carries no clock), with or without cache entries.
 // The keys are <KEY_PREFIX>/<base>.<12 hex of sha256>.<ext>, so `aws s3 sync out/br s3://BUCKET/` and `aws s3 cp out/raw/PREFIX/manifest.json s3://BUCKET/PREFIX/` put the bundle in place.
 // SS_ASSETS_DIR=<DIR>/.. (the parent of PREFIX, see README) serves them at /assets/ for `npm run dev` and `npm run preview`.
 import crypto from 'node:crypto';
@@ -58,6 +59,19 @@ const sha256File = (f) =>
       .on('error', rej);
   });
 
+// A cache entry is the brotli form of the source file, and its key is the source's SHA-256: it is a hit only when it decodes to that digest.
+async function cacheEntryMatches(cacheFile, sha) {
+  const h = crypto.createHash('sha256');
+  try {
+    await pipeline(fs.createReadStream(cacheFile), zlib.createBrotliDecompress(), async (decoded) => {
+      for await (const chunk of decoded) h.update(chunk);
+    });
+  } catch {
+    return false;
+  }
+  return h.digest('hex') === sha;
+}
+
 async function compressFile(src, dst, quality, size) {
   const t = zlib.createBrotliCompress({
     params: {
@@ -80,16 +94,24 @@ async function runEmitTask(task) {
 
   const cacheName = cacheDir ? `${sha}-q${quality}.br` : null;
   const cacheFile = cacheName ? path.join(cacheDir, cacheName) : null;
+  const part = `${brFile}.${process.pid}.${threadId}.part`;
   let encSize;
   let cached = false;
   if (cacheFile && fs.existsSync(cacheFile)) {
-    const part = `${brFile}.${process.pid}.${threadId}.part`;
-    fs.copyFileSync(cacheFile, part);
-    fs.renameSync(part, brFile);
-    encSize = fs.statSync(brFile).size;
-    cached = true;
-  } else {
-    const part = `${brFile}.${process.pid}.${threadId}.part`;
+    if (await cacheEntryMatches(cacheFile, sha)) {
+      fs.copyFileSync(cacheFile, part);
+      fs.renameSync(part, brFile);
+      encSize = fs.statSync(brFile).size;
+      cached = true;
+    } else {
+      try {
+        fs.rmSync(cacheFile, { force: true });
+      } catch {
+        /* ignore: the entry is rewritten below */
+      }
+    }
+  }
+  if (!cached) {
     encSize = await compressFile(srcFile, part, quality, size);
     fs.renameSync(part, brFile);
     if (cacheFile) {
@@ -410,7 +432,7 @@ if (!isMainThread) {
 
     const manifest = {
       schema: 1,
-      bundle: { name, version, created: new Date().toISOString(), ...(description ? { description } : {}) },
+      bundle: { name, version, ...(description ? { description } : {}) },
       engine: {
         kind: 'signature-studio-v1',
         wasm,
