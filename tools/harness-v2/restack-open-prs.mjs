@@ -494,6 +494,8 @@ export function enqueueMergeReadyPrs({
       results.push(...reconciled.entries);
     }
   }
+  // Intentionally counts human-armed PRs without the `auto-merge` label (which evaluate to `skip` and are never
+  // auto-disarmed), so Dependabot PRs wait behind them until the operator merges, closes, or disarms them.
   const isActiveQueuedOrArmed = (p) =>
     p?.mergeQueueEntry != null ||
     (!disarmedNumbers.has(Number(p?.number)) && isSameRepoMainOpenPr(p) && p?.autoMergeRequest != null);

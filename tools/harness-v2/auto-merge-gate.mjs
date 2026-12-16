@@ -1102,18 +1102,21 @@ export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
     return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
   }
-  if (
-    isDependabotPr(pr) &&
-    decision?.action === 'wait' &&
-    (decision?.waitKind === 'checks' || decision?.waitKind === 'review')
-  ) {
-    return true;
+  if (isDependabotPr(pr)) {
+    if (decision?.action === 'skip' && decision?.reason !== 'PR auto-merge is already enabled') {
+      return true;
+    }
+    if (decision?.action === 'wait' && (decision?.waitKind === 'checks' || decision?.waitKind === 'review')) {
+      return true;
+    }
   }
   return false;
 }
 
-// Re-evaluates and disarms stale armed non-MQ PRs (whose gates moved to block, merge-conflict, or mq-busy) so a
-// failed check on an armed Dependabot or worker PR never freezes opposite-class PRs even when no push: main sweep runs.
+// Re-evaluates and disarms stale armed non-MQ PRs (whose gates moved to block, merge-conflict, mq-busy, or for
+// Dependabot PRs skip/wait checks/review) so a failed check on an armed Dependabot or worker PR never freezes
+// opposite-class PRs even when no push: main sweep runs. Prioritizes armed Dependabot PRs ahead of armed workers
+// before bounding to maxCheck so heavy worker traffic never starves Dependabot disarming.
 // Human-armed PRs without the `auto-merge` label evaluate to `skip` and are intentionally never disarmed automatically.
 export function reconcileStaleArmedPrs({
   repo,
@@ -1126,7 +1129,19 @@ export function reconcileStaleArmedPrs({
 } = {}) {
   const disarmedNumbers = new Set();
   const entries = [];
-  const list = Array.isArray(armedPrs) ? armedPrs.slice(0, maxCheck) : [];
+  const rawList = Array.isArray(armedPrs) ? [...armedPrs] : [];
+  const isDepEntry = (p) => Boolean(p?.isDependabot || isGraphqlDependabotPr(p, { baseRef: 'main', repo }));
+  rawList.sort((a, b) => {
+    const depDiff = Number(isDepEntry(b)) - Number(isDepEntry(a));
+    if (depDiff !== 0) return depDiff;
+    return Number(a?.number ?? 0) - Number(b?.number ?? 0);
+  });
+  if (rawList.length > maxCheck) {
+    process.stderr.write(
+      `auto-merge-gate: armed PR reconcile capped at ${maxCheck}/${rawList.length} (prioritizing armed Dependabot PRs first)\n`,
+    );
+  }
+  const list = rawList.slice(0, maxCheck);
   for (const p of list) {
     const num = Number(p?.number);
     const headSha = String(p?.headSha ?? p?.headRefOid ?? '');
@@ -1199,6 +1214,7 @@ export function releaseDeferredPrsAfterDisarm({
   repo,
   disarmedPrNum,
   disarmedIsDependabot = true,
+  excludePrNumbers = null,
   enforcedChecks,
   execGh = gh,
   maxRelease = MAX_RELEASE_AFTER_DISARM,
@@ -1228,11 +1244,15 @@ export function releaseDeferredPrsAfterDisarm({
     return { attempted: true, released: [], results: [], skippedReason: 'mq-still-occupied' };
   }
   const disarmedNum = Number(disarmedPrNum);
+  const excluded = new Set(
+    excludePrNumbers ? [...excludePrNumbers].map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0) : [],
+  );
+  if (Number.isInteger(disarmedNum) && disarmedNum > 0) excluded.add(disarmedNum);
   const candidates = [];
   for (const p of mqState.openPrs ?? []) {
     if (!p || p.isDraft) continue;
     const num = Number(p.number);
-    if (!Number.isInteger(num) || num <= 0 || num === disarmedNum) continue;
+    if (!Number.isInteger(num) || num <= 0 || excluded.has(num)) continue;
     if (p.mergeQueueEntry != null || p.autoMergeRequest != null) continue;
     if (String(p.baseRefName ?? '') !== 'main') continue;
     const headRepo = String(p.headRepository?.nameWithOwner ?? '');
@@ -1574,6 +1594,7 @@ export function runCheckAndMerge({
     polls++;
   }
   let reconciledArmed = null;
+  let reconciledBlockingArmed = [];
   if (
     result.decision?.action === 'wait' &&
     result.decision?.waitKind === 'mq-busy' &&
@@ -1591,6 +1612,7 @@ export function runCheckAndMerge({
         ? result.armedPrs.filter((p) => p.isDependabot)
         : [];
     if (blockingArmed.length > 0) {
+      reconciledBlockingArmed = blockingArmed;
       reconciledArmed = reconcileStaleArmedPrs({
         repo,
         armedPrs: blockingArmed,
@@ -1683,6 +1705,31 @@ export function runCheckAndMerge({
         execGh,
         sleepFn,
         retryDelaysMs,
+      });
+    }
+  }
+  if (!releasedDeferredPrs && reconciledArmed?.disarmedNumbers.size > 0 && result.enforcedChecks?.hasMergeQueue) {
+    const disarmedEntries = reconciledBlockingArmed.filter((p) => reconciledArmed.disarmedNumbers.has(Number(p?.number)));
+    const disarmedDep = disarmedEntries.find((p) => Boolean(p?.isDependabot));
+    const disarmedNonDep = disarmedEntries.find((p) => !p?.isDependabot);
+    const excludePrNumbers = new Set([Number(prNum), ...reconciledArmed.disarmedNumbers]);
+    if (disarmedDep) {
+      releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
+        repo,
+        disarmedPrNum: Number(disarmedDep.number),
+        disarmedIsDependabot: true,
+        excludePrNumbers,
+        enforcedChecks: result.enforcedChecks,
+        execGh,
+      });
+    } else if (disarmedNonDep && !mergeOutcome?.queued) {
+      releasedDeferredPrs = releaseDeferredPrsAfterDisarm({
+        repo,
+        disarmedPrNum: Number(disarmedNonDep.number),
+        disarmedIsDependabot: false,
+        excludePrNumbers,
+        enforcedChecks: result.enforcedChecks,
+        execGh,
       });
     }
   }

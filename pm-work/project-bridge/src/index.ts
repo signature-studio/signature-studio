@@ -5205,6 +5205,182 @@ const isStaleFinishEvent = (
           (comments.latestBridgeRunAt !== null &&
             comments.latestBridgeRunAt >= webhookCommentMs))));
 
+const DEPENDABOT_DEQUEUE_RELEASE_QUERY =
+  'query($owner: String!, $repo: String!, $after: String) { repository(owner: $owner, name: $repo) { mergeQueue(branch: "main") { entries(first: 50) { totalCount nodes { pullRequest { number baseRefName headRefName author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } } } } } pullRequests(states: OPEN, baseRefName: "main", first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefName headRefOid author { __typename login } headRepository { nameWithOwner } baseRepository { nameWithOwner } mergeQueueEntry { id } autoMergeRequest { enabledAt } } } } }';
+
+const MAX_DEQUEUE_WORKER_RELEASE = 8;
+
+type DependabotDequeueMqNode = {
+  pullRequest?: {
+    number?: number;
+    baseRefName?: string | null;
+    headRefName?: string | null;
+    author?: { __typename?: string | null; login?: string | null } | null;
+    headRepository?: { nameWithOwner?: string | null } | null;
+    baseRepository?: { nameWithOwner?: string | null } | null;
+  } | null;
+};
+
+type DependabotDequeuePrNode = {
+  number?: number;
+  isDraft?: boolean;
+  baseRefName?: string | null;
+  headRefName?: string | null;
+  headRefOid?: string | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  headRepository?: { nameWithOwner?: string | null } | null;
+  baseRepository?: { nameWithOwner?: string | null } | null;
+  mergeQueueEntry?: { id?: string | null } | null;
+  autoMergeRequest?: { enabledAt?: string | null } | null;
+};
+
+const isGraphqlDependabotPrNode = (pr: {
+  baseRefName?: string | null;
+  headRefName?: string | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  headRepository?: { nameWithOwner?: string | null } | null;
+  baseRepository?: { nameWithOwner?: string | null } | null;
+}): boolean =>
+  pr.baseRefName === "main" &&
+  typeof pr.headRefName === "string" &&
+  pr.headRefName.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+  pr.author?.__typename === "Bot" &&
+  typeof pr.author.login === "string" &&
+  stripBotSuffix(pr.author.login) === DEPENDABOT_SHORT &&
+  pr.headRepository?.nameWithOwner === REPO_FULL &&
+  pr.baseRepository?.nameWithOwner === REPO_FULL;
+
+type DependabotDequeueQueryData = {
+  repository?: {
+    mergeQueue?: {
+      entries?: { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null } | null;
+    } | null;
+    pullRequests?: ForwardPage<DependabotDequeuePrNode> | null;
+  } | null;
+};
+
+const recheckDeferredAgentPrsAfterDependabotDequeue = async (
+  token: string,
+  nowMs: number,
+  retryVerifySinceMs?: number,
+  recentlyTriggered?: Set<number>,
+  counter?: SubrequestCounter,
+): Promise<number[]> => {
+  const openPrs: DependabotDequeuePrNode[] = [];
+  let mqEntries:
+    | { totalCount?: number; nodes?: DependabotDequeueMqNode[] | null }
+    | null
+    | undefined;
+  let cursor: string | null = null;
+  try {
+    for (let page = 0; page < 5; page++) {
+      const data: DependabotDequeueQueryData | undefined =
+        await ghGraphql<DependabotDequeueQueryData>(
+          token,
+          DEPENDABOT_DEQUEUE_RELEASE_QUERY,
+          { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, after: cursor },
+          counter,
+        );
+      const repoNode: DependabotDequeueQueryData["repository"] = data?.repository;
+      if (!repoNode) return [];
+      if (page === 0) mqEntries = repoNode.mergeQueue?.entries;
+      const conn: ForwardPage<DependabotDequeuePrNode> | null | undefined = repoNode.pullRequests;
+      if (!conn || !Array.isArray(conn.nodes)) return [];
+      for (const node of conn.nodes) {
+        if (!node) return [];
+        openPrs.push(node);
+      }
+      if (!conn.pageInfo?.hasNextPage) break;
+      if (!conn.pageInfo.endCursor || page === 4) return [];
+      cursor = conn.pageInfo.endCursor;
+    }
+  } catch {
+    return [];
+  }
+  const mqTotal = typeof mqEntries?.totalCount === "number" ? mqEntries.totalCount : Number.NaN;
+  const mqNodes = mqEntries?.nodes;
+  if (!Number.isInteger(mqTotal) || mqTotal < 0 || !Array.isArray(mqNodes)) return [];
+  if (mqTotal > mqNodes.length) return [];
+  for (const entry of mqNodes) {
+    if (!entry?.pullRequest || isGraphqlDependabotPrNode(entry.pullRequest)) return [];
+  }
+  for (const pr of openPrs) {
+    if (pr.autoMergeRequest != null && isGraphqlDependabotPrNode(pr)) return [];
+  }
+  const candidates: Array<{
+    prNumber: number;
+    issueNumber: number;
+    lowerSha: string;
+  }> = [];
+  for (const pr of openPrs) {
+    if (pr.isDraft !== false) continue;
+    if (typeof pr.number !== "number" || !Number.isInteger(pr.number) || pr.number <= 0) continue;
+    if (pr.baseRefName !== "main") continue;
+    if (
+      pr.headRepository?.nameWithOwner !== REPO_FULL ||
+      pr.baseRepository?.nameWithOwner !== REPO_FULL
+    )
+      continue;
+    if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
+    if (typeof pr.headRefOid !== "string" || !SHA40_RE.test(pr.headRefOid)) continue;
+    const issueNumber = parseAgentIssueNumber(pr.headRefName);
+    if (issueNumber === null) continue;
+    candidates.push({
+      prNumber: pr.number,
+      issueNumber,
+      lowerSha: pr.headRefOid.toLowerCase(),
+    });
+  }
+  candidates.sort((a, b) => a.prNumber - b.prNumber);
+  const triggered: number[] = [];
+  const sinceIso = new Date(
+    nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
+  ).toISOString();
+  for (const cand of candidates.slice(0, MAX_DEQUEUE_WORKER_RELEASE)) {
+    if (recentlyTriggered?.has(cand.prNumber)) continue;
+    try {
+      const restReviews = await fetchAllPullReviews(token, cand.prNumber, counter);
+      if (restReviews.truncated) continue;
+      const latestVerdict = findLatestOcPmReviewOnHead(
+        normalizeRestReviews(restReviews.items),
+        cand.lowerSha,
+      );
+      if (latestVerdict?.state !== "APPROVED") continue;
+      const restRuns = await fetchCommitCheckRuns(token, cand.lowerSha, counter);
+      if (restRuns.truncated) continue;
+      const checkState = inspectCommitChecksForRecheck(restRuns.runs, {
+        ocPmApprovedOnHead: true,
+        requiredChecks: [CHECK_TIER0],
+      });
+      if (checkState !== "ready") continue;
+      const issueComments = await fetchIssueRestCommentsSince(
+        token,
+        cand.issueNumber,
+        sinceIso,
+        counter,
+      );
+      if (issueComments.truncated) continue;
+      const inspected = inspectIssueComments(restCommentsToIssueNode(issueComments.items), nowMs);
+      const lastRecheckMs = inspected.latestAutoMergeRecheckMs.get(
+        `${cand.prNumber}:${cand.lowerSha}`,
+      );
+      if (
+        lastRecheckMs !== undefined &&
+        nowMs - lastRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+      ) {
+        continue;
+      }
+      const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${cand.prNumber} sha=${cand.lowerSha} -->`;
+      await postComment(token, cand.issueNumber, marker, counter, retryVerifySinceMs);
+      recentlyTriggered?.add(cand.prNumber);
+      triggered.push(cand.prNumber);
+    } catch {
+      continue;
+    }
+  }
+  return triggered;
+};
+
 const isPassiveAction = (spec: ActionSpec): boolean =>
   spec.kind === "set-status" ||
   spec.kind === "requeue-unmerged-pr-issue" ||
@@ -5307,35 +5483,38 @@ const runAction = async (
         pr.base?.repo?.full_name === REPO_FULL &&
         typeof pr.head.sha === "string" &&
         SHA40_RE.test(pr.head.sha);
-      let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
-      if (!isValidDequeuedDependabotPr(livePr)) {
+      const skipDeqAndRelease = async (extra: Record<string, unknown>) => {
+        const releasedWorkers = await recheckDeferredAgentPrsAfterDependabotDequeue(
+          token,
+          nowMs,
+          retryVerifySinceMs,
+          recentlyTriggered,
+          counter,
+        );
         return skipAct(spec.kind, {
           mode: spec.mode,
-          pr: prNumber,
           ...dequeueMeta,
-          reason: "stale-dequeued-pr",
+          ...extra,
+          ...(releasedWorkers.length > 0 ? { releasedWorkers } : {}),
         });
+      };
+      let livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
+      if (!isValidDequeuedDependabotPr(livePr)) {
+        return skipDeqAndRelease({ pr: prNumber, reason: "stale-dequeued-pr" });
       }
       if (!isPrConflicting(livePr) && !isPrMergeable(livePr)) {
         await sleepMs(MERGEABLE_SETTLE_DELAY_MS);
         livePr = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${prNumber}`);
         if (!isValidDequeuedDependabotPr(livePr)) {
-          return skipAct(spec.kind, {
-            mode: spec.mode,
-            pr: prNumber,
-            ...dequeueMeta,
-            reason: "stale-dequeued-pr",
-          });
+          return skipDeqAndRelease({ pr: prNumber, reason: "stale-dequeued-pr" });
         }
       }
       const lowerSha = livePr.head.sha.toLowerCase();
       if (isPrConflicting(livePr)) {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "dependabot-conflicting-await-rebase",
         });
       }
@@ -5357,12 +5536,10 @@ const runAction = async (
         livePr.changed_files,
       );
       if (allowStatus !== "allowed") {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason:
             allowStatus === "disallowed"
               ? "dependabot-disallowed-files"
@@ -5383,12 +5560,10 @@ const runAction = async (
         fetchIssueRestCommentsSince(token, prNumber, sinceIso),
       ]);
       if (reviews.truncated || commitRuns.truncated || prComments.truncated) {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "unverified-pr-state",
         });
       }
@@ -5397,22 +5572,18 @@ const runAction = async (
         lowerSha,
       );
       if (latestReview?.state === "CHANGES_REQUESTED") {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "review-changes-requested",
         });
       }
       if (latestReview?.state !== "APPROVED") {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "review-not-approved",
         });
       }
@@ -5421,22 +5592,18 @@ const runAction = async (
         requiredChecks: [CHECK_TIER0],
       });
       if (checkState === "checks-pending") {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "checks-pending",
         });
       }
       if (checkState !== "ready" || isCommitStatusBlocking(commitStatus)) {
-        return skipAct(spec.kind, {
-          mode: spec.mode,
+        return skipDeqAndRelease({
           issue: prNumber,
           pr: prNumber,
           sha: lowerSha,
-          ...dequeueMeta,
           reason: "checks-failing",
         });
       }
