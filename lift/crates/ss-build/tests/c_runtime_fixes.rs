@@ -1825,6 +1825,499 @@ fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
     run_memdc_caps_suite(Some("20000"), "192");
 }
 
+/// The save and the replay of the user's files (ss_vfs.c kept_file, ss_vfs_restore_*). The path normalizer of ss-rt-rust
+/// (ss_rt_path_parse) and the wildcard matcher are reduced to what the absolute paths of this test need.
+const C_VFS_PERSIST_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define ATTR_DIR_BIT   0x10u
+#define ATTR_NORMAL_   0x80u
+#define GENERIC_READ_  0x80000000u
+#define GENERIC_WRITE_ 0x40000000u
+#define CREATE_NEW_    1u
+#define CREATE_ALWAYS_ 2u
+#define OPEN_EXISTING_ 3u
+#define FILE_SHARE_READ_ 1u
+#define PCM_BYTES 4096u
+
+/* the journal's file and directory ops (ss_reg.h / reg.rs REG_OP_FILE_PUT, REG_OP_FILE_DEL, REG_OP_DIR_MAKE) */
+enum { OP_FILE_PUT = 5, OP_FILE_DEL = 6, OP_DIR_MAKE = 7 };
+
+uint64_t R[16];
+static uint64_t g_stack[16];
+static uint32_t g_last_err;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = malloc((n + 1u) * sizeof *out);
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof *out);
+    if (len) *len = n;
+    return out;
+}
+
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units)
+{
+    (void)dst;
+    (void)src;
+    (void)units;
+    ss_stop("ss_w_write", "not used by this test");
+}
+
+uint16_t *ss_w_from_ascii(const char *s)
+{
+    (void)s;
+    ss_stop("ss_w_from_ascii", "not used by this test");
+    return NULL;
+}
+
+const uint16_t *ss_env_get(const uint16_t *name)
+{
+    (void)name;
+    ss_stop("ss_env_get", "not used by this test");
+    return NULL;
+}
+
+typedef struct {
+    const uint16_t *ptr;
+    size_t len;
+} ss_rt_wslice;
+
+static int is_sep16(uint16_t c)
+{
+    return c == '\\' || c == '/';
+}
+
+int32_t ss_rt_is_windows_device(const uint16_t *c, size_t cl)
+{
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL" };
+    size_t k, i;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        size_t nl = strlen(names[k]);
+        if (cl != nl) continue;
+        for (i = 0; i < nl && ss_w_fold(c[i]) == ss_w_fold((uint16_t)(unsigned char)names[k][i]); i++) {
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t n = 0, i = 0, k;
+    (void)wild;
+    *out_n = 0;
+    *out_trail = 0;
+    *out_wild = 0;
+    if (len == 0) return 1;
+    if (len >= 2 && s[1] == ':') {
+        if (len < 3 || ss_w_fold(s[0]) != 'c' || !is_sep16(s[2])) return 1;
+        i = 2;
+    } else if (is_sep16(s[0])) {
+        if (len >= 2 && is_sep16(s[1])) return 1;
+    } else {
+        for (k = 0; k < cwd_n; k++) {
+            if (n >= out_cap) return -1;
+            out[n++] = cwd[k];
+        }
+    }
+    while (i < len) {
+        size_t j = i, cl;
+        while (j < len && !is_sep16(s[j])) j++;
+        cl = j - i;
+        if (cl == 1 && s[i] == '.') {
+        } else if (cl == 2 && s[i] == '.' && s[i + 1] == '.') {
+            if (n > 0) n--;
+        } else if (cl > 0) {
+            size_t c;
+            if (cl > 255u) return 1;
+            for (c = 0; c < cl; c++) {
+                uint16_t ch = s[i + c];
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':' || ch == '*' || ch == '?') return 1;
+            }
+            if (ss_rt_is_windows_device(s + i, cl)) return 1;
+            if (n >= out_cap) return -1;
+            out[n].ptr = s + i;
+            out[n].len = cl;
+            n++;
+        }
+        i = j + 1;
+    }
+    *out_n = n;
+    *out_trail = is_sep16(s[len - 1]) ? 1 : 0;
+    return 0;
+}
+
+int32_t ss_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen)
+{
+    (void)pat;
+    (void)plen;
+    (void)name;
+    (void)nlen;
+    ss_stop("ss_rt_wild_match", "not used by this test");
+    return 0;
+}
+
+/* The records the page would journal, in order (the save). */
+typedef struct {
+    int op;
+    uint16_t path[260];
+    size_t plen;
+    uint8_t *data;
+    uint64_t size;
+} saved_rec;
+
+#define MAX_RECS 16
+static saved_rec g_recs[MAX_RECS];
+static size_t g_nrecs;
+
+static void save_rec(int op, const uint16_t *w, size_t n, const uint8_t *data, uint64_t size)
+{
+    saved_rec *r;
+    CHECK(g_nrecs < MAX_RECS);
+    CHECK(n < 260u);
+    r = &g_recs[g_nrecs++];
+    r->op = op;
+    memcpy(r->path, w, n * sizeof *w);
+    r->path[n] = 0;
+    r->plen = n;
+    r->size = size;
+    r->data = NULL;
+    if (size) {
+        r->data = malloc((size_t)size);
+        CHECK(r->data != NULL);
+        memcpy(r->data, data, (size_t)size);
+    }
+}
+
+void ss_kept_file_put(const uint16_t *w, size_t n, const uint8_t *data, uint64_t size)
+{
+    save_rec(OP_FILE_PUT, w, n, data, size);
+}
+
+void ss_kept_file_del(const uint16_t *w, size_t n)
+{
+    save_rec(OP_FILE_DEL, w, n, NULL, 0);
+}
+
+void ss_kept_dir_make(const uint16_t *w, size_t n)
+{
+    save_rec(OP_DIR_MAKE, w, n, NULL, 0);
+}
+
+static void to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t i, n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+}
+
+/* the last record of `op` for `path` (the latest change wins) */
+static const saved_rec *find_rec(int op, const char *path)
+{
+    size_t i, n = strlen(path);
+    for (i = g_nrecs; i-- > 0;) {
+        const saved_rec *r = &g_recs[i];
+        size_t k;
+        if (r->op != op || r->plen != n) continue;
+        for (k = 0; k < n && r->path[k] == (uint16_t)(unsigned char)path[k]; k++) {
+        }
+        if (k == n) return r;
+    }
+    return NULL;
+}
+
+static uint64_t call_create_file(const char *path, uint32_t access, uint32_t share, uint32_t disp)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = disp;
+    g_stack[6] = ATTR_NORMAL_;
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = access;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = share;
+    R[9] = 0;
+    ss_imp_CreateFileW();
+    return R[0];
+}
+
+static void call_write(uint64_t h, const uint8_t *buf, uint32_t n)
+{
+    uint32_t written = 0;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)buf;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = n;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 1u);
+    CHECK(written == n);
+}
+
+static void call_close(uint64_t h)
+{
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 1u);
+}
+
+static void call_mkdir(const char *path)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = 0;
+    ss_imp_CreateDirectoryW();
+    CHECK(R[0] == 1u);
+}
+
+static uint32_t call_attrs(const char *path)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_GetFileAttributesW();
+    return (uint32_t)R[0];
+}
+
+static int state_of(const char *path, uint64_t *size, unsigned *opens, const uint8_t **data)
+{
+    uint16_t w[260];
+    uint64_t wt = 0;
+    to_utf16(path, w, 260u);
+    return ss_vfs_file_state(w, size, opens, &wt, data);
+}
+
+static void fill_pcm(uint8_t *pcm, size_t n)
+{
+    size_t i;
+    for (i = 0; i + 1u < n; i += 2u) {
+        uint16_t s = (uint16_t)(((i * 37u) ^ 0x5A5Au) & 0xFFFFu);
+        pcm[i] = (uint8_t)(s & 0xFFu);
+        pcm[i + 1u] = (uint8_t)(s >> 8);
+    }
+}
+
+static void test_vfs_save_and_replay(void)
+{
+    static const char dir_proj[] = "C:\\Users\\user\\Projects";
+    static const char dir_samples[] = "C:\\Users\\user\\Projects\\Samples";
+    static const char f_empty[] = "C:\\Users\\user\\Projects\\empty.flp";
+    static const char f_take[] = "C:\\Users\\user\\Projects\\take.wav";
+    static const char f_trunc[] = "C:\\Users\\user\\Projects\\trunc.wav";
+    uint8_t pcm[PCM_BYTES];
+    uint16_t w[260];
+    const saved_rec *r;
+    uint64_t h, size = 0;
+    unsigned opens = 0;
+    const uint8_t *data = NULL;
+    size_t i;
+
+    fill_pcm(pcm, sizeof pcm);
+    to_utf16("C:\\Users\\user", w, 260u);
+    CHECK(ss_vfs_make_dirs(w) == 0);
+
+    /* Session 1: the guest makes two folders, an empty project file, a PCM file, and a second file that it writes and then truncates to 0 bytes. */
+    call_mkdir(dir_proj);
+    call_mkdir(dir_samples);
+
+    h = call_create_file(f_empty, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+
+    h = call_create_file(f_take, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, pcm, PCM_BYTES);
+    call_close(h);
+
+    h = call_create_file(f_trunc, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, pcm, 1024u);
+    call_close(h);
+    h = call_create_file(f_trunc, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+
+    /* The save: one record per changed path under the profile. An empty file is a record of size 0, not a removal. */
+    r = find_rec(OP_DIR_MAKE, dir_proj);
+    CHECK(r != NULL);
+    r = find_rec(OP_DIR_MAKE, dir_samples);
+    CHECK(r != NULL);
+    r = find_rec(OP_FILE_PUT, f_empty);
+    CHECK(r != NULL);
+    CHECK(r->size == 0);
+    r = find_rec(OP_FILE_PUT, f_take);
+    CHECK(r != NULL);
+    CHECK(r->size == PCM_BYTES);
+    CHECK(memcmp(r->data, pcm, PCM_BYTES) == 0);
+    r = find_rec(OP_FILE_PUT, f_trunc);
+    CHECK(r != NULL);
+    CHECK(r->size == 0);
+    CHECK(find_rec(OP_FILE_DEL, f_empty) == NULL);
+
+    /* Session 2: the folder is gone; the saved records are put back in their order before the guest runs. */
+    to_utf16(dir_proj, w, 260u);
+    ss_vfs_restore_drop(w, strlen(dir_proj));
+    CHECK(state_of(f_empty, &size, &opens, &data) == 0);
+    for (i = 0; i < g_nrecs; i++) {
+        const saved_rec *s = &g_recs[i];
+        uint8_t *copy = NULL;
+        if (s->op == OP_DIR_MAKE) {
+            ss_vfs_restore_mkdir(s->path, s->plen);
+        } else if (s->op == OP_FILE_PUT) {
+            if (s->size) {
+                copy = malloc((size_t)s->size);
+                CHECK(copy != NULL);
+                memcpy(copy, s->data, (size_t)s->size);
+            }
+            ss_vfs_restore_put(s->path, s->plen, copy, s->size);
+        } else {
+            ss_vfs_restore_drop(s->path, s->plen);
+        }
+    }
+
+    /* The empty file, the empty truncated file and the folders are back; the PCM bytes are the bytes that were saved. */
+    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
+    CHECK(size == 0 && opens == 0);
+    CHECK(state_of(f_trunc, &size, &opens, &data) == 1);
+    CHECK(size == 0 && opens == 0);
+    CHECK(state_of(f_take, &size, &opens, &data) == 1);
+    CHECK(size == PCM_BYTES && opens == 0);
+    CHECK(memcmp(data, pcm, PCM_BYTES) == 0);
+    CHECK((call_attrs(dir_proj) & ATTR_DIR_BIT) != 0u);
+    CHECK((call_attrs(dir_samples) & ATTR_DIR_BIT) != 0u);
+
+    /* The replayed empty file opens like any other file and holds no bytes. */
+    h = call_create_file(f_empty, GENERIC_READ_, FILE_SHARE_READ_, OPEN_EXISTING_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
+    CHECK(size == 0 && opens == 1);
+    call_close(h);
+    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
+    CHECK(opens == 0);
+}
+
+int main(void)
+{
+    test_vfs_save_and_replay();
+    return 0;
+}
+"#;
+
+fn run_vfs_persist_suite() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_vfs_persist_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_VFS_PERSIST_HARNESS).expect("write C vfs persist harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_vfs.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile vfs persist test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .env_remove("SS_MONITOR_W")
+        .env_remove("SS_MONITOR_H")
+        .env_remove("SS_MONITOR_DPR")
+        .output()
+        .expect("run compiled vfs persist test");
+
+    assert!(
+        run.status.success(),
+        "vfs persist test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
+    run_vfs_persist_suite();
+}
+
 const C_GDI_TEXT_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
