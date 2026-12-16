@@ -2347,7 +2347,13 @@ function tokenizeShellWords(segment = '') {
   return words;
 }
 
-const normalizePluginTargetKey = (name) => String(name ?? '').trim().toLowerCase().replace(/[\s-]+/g, '');
+const normalizePluginTargetKey = (name) =>
+  String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^khs[\s_-]+/, 'kilohearts ')
+    .replace(/^kilohearts[\s_-]+khs[\s_-]+/, 'kilohearts ')
+    .replace(/[\s-]+/g, '');
 
 export function extractPluginRunTargets(acceptCmd = '', title = '') {
   if (!acceptCmd) return [];
@@ -2412,21 +2418,51 @@ const GENERIC_TITLE_SUBJECT_TOKENS = new Set([
   'instrument', 'instruments', 'generator', 'generators', 'builtin', 'built-in', 'external', 'native',
   'single', 'standalone', 'module', 'bundle', 'vst', 'vst2', 'vst3', 'test', 'tests', 'check', 'verify',
   'for', 'the', 'and', 'with', 'from', 'into', 'on', 'in', 'to', 'of', 'by', 'as', 'at', 'is', 'be', 'an',
-  'or', 'not', 'no', 'new', 'all', 'only', 'stage', 'part', 'step', 'batch', 'wave', 'phase', 'round',
+  'or', 'not', 'no', 'new', 'all', 'only', 'stage', 'part', 'step', 'batch', 'wave', 'round',
   'fps', 'hz', 'ms', 'px', 'dpr', 'dpr1', 'dpr2', 'json', 'tsv', 'md', 'sh', 'js', 'mjs', 'ts', 'rs',
   'c', 'h', 'src', 'app', 'lift', 'tools', 'spec', 'docs', 'guard', 'pm', 'r2', 'kv', 'sha', 'sha256',
   'oidc', 'wip', 'mvp', '0', '1',
 ]);
 const SHARED_BRAND_PREFIX_TOKENS = new Set([
-  'fruity', 'fab', 'filter', 'fabfilter', 'softube', 'kilohearts', 'aom', 'a.o.m', 'u-he', 'uhe', 'fl', 'studio', 'valhalla', 'khs',
+  'fruity', 'fab', 'filter', 'fabfilter', 'softube', 'kilohearts', 'aom', 'uhe', 'fl', 'studio', 'valhalla',
 ]);
+const BRAND_CANONICAL_ALIASES = new Map([
+  ['khs', 'kilohearts'],
+  ['a.o.m', 'aom'],
+  ['u-he', 'uhe'],
+]);
+const PLUGIN_INTEGRATION_TITLE_HINT_RE = /(?:外部\s*(?:VST[23]?|プラグイン)|1\s*プラグイン\s*1\s*wasm)/i;
+const PLUGIN_INTEGRATION_TAIL_RE =
+  /(?:統合(?!後|時|済)|1\s*wasm|[:：]\s*(?:Plugin\s+database|Mixer\s+FX|Channel\s+Rack))[^\n]*$/i;
+const PLUGIN_DB_EXTERNAL_TAIL_RE = /を\s*Plugin\s+database\s*の外部[^\n]*$/i;
+const HOST_BOILERPLATE_PHRASE_RE = /\b(?:plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
 const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
 
+function stripPluginHostBoilerplate(nfkc) {
+  let out = nfkc;
+  if (PLUGIN_DB_EXTERNAL_TAIL_RE.test(out)) {
+    out = out.replace(PLUGIN_DB_EXTERNAL_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
+  }
+  if (PLUGIN_INTEGRATION_TITLE_HINT_RE.test(out)) {
+    out = out.replace(PLUGIN_INTEGRATION_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
+  }
+  return out;
+}
+
 export function extractTitleSubjectTokens(title = '') {
-  const nfkc = String(title ?? '')
-    .normalize('NFKC')
-    .replace(WAVE_ORDINAL_RE, ' ')
-    .replace(/\b(?:[Cc]-\d+|[Pp][123]|[Ll]-\d+)\b/g, ' ');
+  const nfkc = stripPluginHostBoilerplate(
+    String(title ?? '')
+      .normalize('NFKC')
+      .replace(WAVE_ORDINAL_RE, ' ')
+      .replace(/\b(?:[Cc]-\d+|[Pp][123]|[Ll]-\d+)\b/g, ' '),
+  );
+  const splitCamel = (s) =>
+    s
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
   const matches = [...nfkc.matchAll(/[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*/g)];
   const out = [];
   for (let i = 0; i < matches.length; i++) {
@@ -2434,14 +2470,16 @@ export function extractTitleSubjectTokens(title = '') {
     if (!/[A-Za-z]/.test(raw)) continue;
     const start = matches[i].index ?? 0;
     const end = start + raw.length;
-    const parts = raw.includes('/')
-      ? [raw.toLowerCase()]
-      : raw
-          .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-          .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-          .toLowerCase()
-          .split(/\s+/)
-          .filter(Boolean);
+    const rawLower = raw.toLowerCase();
+    const brandAlias = BRAND_CANONICAL_ALIASES.get(rawLower);
+    const khsPrefixed = !brandAlias ? /^khs[_-](.+)$/i.exec(raw) : null;
+    const parts = brandAlias
+      ? [brandAlias]
+      : khsPrefixed
+        ? ['kilohearts', ...splitCamel(khsPrefixed[1])]
+        : raw.includes('/')
+          ? [rawLower]
+          : splitCamel(raw);
     const keptParts = parts.filter((p) => /[a-z]/.test(p) && !GENERIC_TITLE_SUBJECT_TOKENS.has(p));
     if (keptParts.length === 0) continue;
     const lastPart = keptParts[keptParts.length - 1];
@@ -2470,12 +2508,18 @@ function compactEntityKey(tokens, { sorted = false } = {}) {
 // Brands whose unversioned and v2+ built-in plugins ship as distinct DLLs (e.g. Fruity Parametric EQ vs EQ 2,
 // Fruity NoteBook vs NoteBook 2), unlike external plugins where unversioned "Serum" and "Serum 2" refer to one target.
 const DISTINCT_UNVERSIONED_MAJOR_BRANDS = new Set(['fruity']);
-// Edition/tier/defect qualifiers that must NOT exempt same-plugin title variants (e.g. "Serum" vs "Serum Pro",
-// "Fruity NoteBook" vs "Fruity NoteBook Crash") from dedupe.
-const TEMPLATE_EDITION_MODIFIERS = new Set([
+// Edition/tier qualifiers that still identify the same plugin integration target
+// (e.g. "Serum" vs "Serum Pro", "Serum Lite" vs "Serum Pro").
+const TEMPLATE_TIER_EDITION_TOKENS = new Set([
   'pro', 'lite', 'ce', 'se', 'le', 'plus', 'full', 'deluxe', 'edition', 'complete',
   'total', 'collection', 'suite', 'bundle', 'pack', 'ultimate', 'standard', 'basic',
   'essentials', 'legacy', 'classic',
+]);
+// Edition/tier/defect qualifiers that must NOT exempt same-plugin title variants (e.g. "Serum" vs "Serum Pro",
+// "Fruity NoteBook" vs "Fruity NoteBook Crash") from dedupe via distinctTemplateEntity; defect/UI-aspect words
+// remain on the title/composite fallback path rather than hard-forcing sameTemplateEntity.
+const TEMPLATE_EDITION_MODIFIERS = new Set([
+  ...TEMPLATE_TIER_EDITION_TOKENS,
   'crash', 'crashes', 'error', 'errors', 'bug', 'bugs', 'hang', 'freeze', 'stall',
   'fail', 'failure', 'trap', 'abort', 'slow', 'lag', 'glitch', 'noise', 'audio',
   'sound', 'gui', 'window', 'load', 'loading', 'init', 'open', 'close', 'render',
@@ -2494,21 +2538,55 @@ const TEMPLATE_SUBSET_PRODUCT_TOKENS = new Set([
   'enhancer', 'shaper', 'compressor', 'limiter', 'filter', 'delay', 'reverb', 'reeverb',
   'chorus', 'phaser', 'flanger', 'dist', 'overdrive', 'clipper', 'meter', 'clock',
   'visualizer', 'wrapper', 'convolver', 'vocoder', 'slicer', 'granulizer', 'scratcher',
+  'comb', 'formant', 'ladder', 'nonlinear', 'phase', 'table', 'transient', 'trance', 'g2', 'g3',
 ]);
 
-const SINGLE_PLUGIN_TEMPLATE_RE =
-  /^(?:(?:内蔵(?:エフェクト|インストゥルメント|ジェネレーター?)|外部プラグイン)\s+)?(.+?)\s+を[、,]?\s*1\s*プラグイン\s*1\s*wasm\b/i;
-const MULTI_PLUGIN_ENTITY_SEP_RE = /(?:[・〜~／/+]|、|,|\band\b|\d+\s*[:：])/i;
+const SINGLE_PLUGIN_TEMPLATE_RES = [
+  /^(?:(?:内蔵(?:エフェクト|インストゥルメント|ジェネレーター?)|外部(?:プラグイン|VST[23]?))\s+)?(.+?)\s+を[、,]?\s*1\s*プラグイン\s*1\s*wasm\b/i,
+  /^([^\n]+?)\s+を\s*Plugin\s+database\s*の外部/i,
+  /^(?:外部\s*(?:プラグイン|VST[23]?)\s+)?([^\n]+?)(?:\s*を\s*|\s*の\s*|\s+)外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+  /^外部\s*(?:プラグイン|VST[23]?)\s+([^\n]+?)\s+を\s*(?:単体で|個別に|独立して)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+];
+const MULTI_PLUGIN_ENTITY_SEP_RE =
+  /(?:[・〜~／/+]|、|,|\band\b|\d+\s*[:：]|(?<=[A-Za-z0-9])\s*と\s*(?=[A-Za-z0-9]))/i;
 
 function extractSingleTemplatePluginEntity(title = '') {
   const nfkc = String(title ?? '').normalize('NFKC').trim();
-  const m = SINGLE_PLUGIN_TEMPLATE_RE.exec(nfkc);
-  if (!m) return null;
-  const rawEntity = m[1].trim();
+  let rawEntity = '';
+  for (const re of SINGLE_PLUGIN_TEMPLATE_RES) {
+    const m = re.exec(nfkc);
+    if (m) {
+      rawEntity = m[1].trim();
+      break;
+    }
+  }
   if (!rawEntity || MULTI_PLUGIN_ENTITY_SEP_RE.test(rawEntity)) return null;
   const tokens = extractTitleSubjectTokens(rawEntity);
   if (tokens.size === 0) return null;
   return { rawEntity, tokens };
+}
+
+// Advisory heuristic extracting external plugin binary stems (.vst3, .vst3_64, .vst, .ssx) from
+// non-goal-stripped bodies. Used only to relax identicalAcceptAndPaths when titles are already
+// subject-distinct; never overrides sameTemplateEntity or same-plugin duplicate checks.
+const EXTERNAL_PLUGIN_ARTIFACT_RE =
+  /(?:(?:^|\n)[ \t]*(?:[-*][ \t]+)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})(?=\.(?:vst3(?:_64)?|vst2?|ssx)[ \t]*(?:$|[\r\n/\\`"'）)」』、,。]))|(?:[/\\`"'（(「『:：、,・>\u3000-\u9FFF])([A-Za-z0-9][A-Za-z0-9_.-]{0,40}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,40}){0,4})|(?:[ \t])([A-Za-z0-9][A-Za-z0-9_.-]{0,60}))\.(?:vst3(?:_64)?|vst2?|ssx)(?![A-Za-z0-9_])/gi;
+
+function extractExternalPluginArtifacts(text = '') {
+  const out = new Set();
+  const src = String(text ?? '').normalize('NFKC');
+  for (const match of src.matchAll(EXTERNAL_PLUGIN_ARTIFACT_RE)) {
+    const rawName = match[1] ?? match[2] ?? match[3] ?? '';
+    const stem = rawName
+      .trim()
+      .toLowerCase()
+      .replace(/^khs[\s_-]+/, 'kilohearts ')
+      .replace(/^kilohearts[\s_-]+khs[\s_-]+/, 'kilohearts ')
+      .replace(/[\s_-]+x(?:64|86)$/, '')
+      .replace(/[^a-z0-9]+/g, '');
+    if (stem.length >= 2) out.add(stem);
+  }
+  return out;
 }
 
 function analyzeTitleSubjects(titleA = '', titleB = '') {
@@ -2521,6 +2599,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
       brandOnlyShared: false,
       hasVersionMismatch: false,
       distinctTemplateEntity: false,
+      sameTemplateEntity: false,
     };
   }
   const tokenStem = (t) => t.replace(/:\d+(?:\.\d+)*$/, '');
@@ -2536,6 +2615,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
     [...DISTINCT_UNVERSIONED_MAJOR_BRANDS].some((brand) => stemsA.has(brand) && stemsB.has(brand));
 
   let distinctTemplateEntity = false;
+  let sameTemplateEntity = false;
   const tplA = extractSingleTemplatePluginEntity(titleA);
   const tplB = extractSingleTemplatePluginEntity(titleB);
   if (tplA && tplB) {
@@ -2557,8 +2637,25 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
       tokenStem(tplOnlyA[0]) === tokenStem(tplOnlyB[0]) &&
       !sharesDistinctUnversionedBrand(tplStemsA, tplStemsB) &&
       (tokenMajor(tplOnlyA[0]) === null || tokenMajor(tplOnlyB[0]) === null);
-    if (!sameCompactEntity && !sameStemUnversionedCollision) {
-      const isProperSubset = tplOnlyA.length === 0 || tplOnlyB.length === 0;
+    const isBuiltinA = /^内蔵/.test(String(titleA ?? '').trim());
+    const isBuiltinB = /^内蔵/.test(String(titleB ?? '').trim());
+    const samePluginCategory = isBuiltinA === isBuiltinB;
+    const isProperSubset = tplOnlyA.length === 0 || tplOnlyB.length === 0;
+    const isBrandPrefixOnlyExtra = (tokens) => {
+      const stems = new Set(tokens.map(tokenStem));
+      return (
+        tokens.length > 0 &&
+        [...stems].every(
+          (s) =>
+            SHARED_BRAND_PREFIX_TOKENS.has(s) &&
+            (s !== 'filter' || stems.has('fab')) &&
+            (s !== 'studio' || stems.has('fl')),
+        )
+      );
+    };
+    if (sameCompactEntity || sameStemUnversionedCollision) {
+      sameTemplateEntity = samePluginCategory;
+    } else {
       const sharesFamilyBrand = [...tplStemsA].some(
         (s) => tplStemsB.has(s) && SHARED_BRAND_PREFIX_TOKENS.has(s),
       );
@@ -2569,8 +2666,18 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
           extraTokens.every((t) => TEMPLATE_SUBSET_PRODUCT_TOKENS.has(tokenStem(t)))
         ) {
           distinctTemplateEntity = true;
+        } else if (
+          samePluginCategory &&
+          (isBrandPrefixOnlyExtra(extraTokens) ||
+            extraTokens.every((t) => TEMPLATE_TIER_EDITION_TOKENS.has(tokenStem(t))))
+        ) {
+          sameTemplateEntity = true;
         }
-      } else if (![...tplOnlyA, ...tplOnlyB].every((t) => TEMPLATE_EDITION_MODIFIERS.has(tokenStem(t)))) {
+      } else if ([...tplOnlyA, ...tplOnlyB].every((t) => TEMPLATE_EDITION_MODIFIERS.has(tokenStem(t)))) {
+        if ([...tplOnlyA, ...tplOnlyB].every((t) => TEMPLATE_TIER_EDITION_TOKENS.has(tokenStem(t)))) {
+          sameTemplateEntity = samePluginCategory;
+        }
+      } else {
         distinctTemplateEntity = true;
       }
     }
@@ -2580,6 +2687,42 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
   const mb = new Set([...sb].map(toMajorToken));
   const onlyA = [...ma].filter((t) => !mb.has(t));
   const onlyB = [...mb].filter((t) => !ma.has(t));
+  const isWholeTitleSameEntityOrEdition = (() => {
+    const stemsAAll = new Set([...ma].map(tokenStem));
+    const stemsBAll = new Set([...mb].map(tokenStem));
+    const isBrandOrEditionExtra = (tokens) => {
+      const stems = new Set(tokens.map(tokenStem));
+      return [...stems].every(
+        (s) =>
+          TEMPLATE_TIER_EDITION_TOKENS.has(s) ||
+          (SHARED_BRAND_PREFIX_TOKENS.has(s) &&
+            (s !== 'filter' || stems.has('fab')) &&
+            (s !== 'studio' || stems.has('fl'))),
+      );
+    };
+    if (onlyA.length === 0 && onlyB.length === 0) return true;
+    if (
+      onlyA.length > 0 &&
+      onlyB.length > 0 &&
+      (compactEntityKey(onlyA) === compactEntityKey(onlyB) ||
+        compactEntityKey(onlyA, { sorted: true }) === compactEntityKey(onlyB, { sorted: true }))
+    ) {
+      return true;
+    }
+    if (
+      onlyA.length === 1 &&
+      onlyB.length === 1 &&
+      tokenStem(onlyA[0]) === tokenStem(onlyB[0]) &&
+      !sharesDistinctUnversionedBrand(stemsAAll, stemsBAll) &&
+      (tokenMajor(onlyA[0]) === null || tokenMajor(onlyB[0]) === null)
+    ) {
+      return true;
+    }
+    return isBrandOrEditionExtra([...onlyA, ...onlyB]);
+  })();
+  if (sameTemplateEntity && !isWholeTitleSameEntityOrEdition) {
+    sameTemplateEntity = false;
+  }
   if (
     onlyA.length === 0 ||
     onlyB.length === 0 ||
@@ -2592,6 +2735,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
       brandOnlyShared: false,
       hasVersionMismatch: false,
       distinctTemplateEntity,
+      sameTemplateEntity,
     };
   }
   const stemsA = new Set([...ma].map(tokenStem));
@@ -2613,7 +2757,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
       return false;
     });
   });
-  return { distinct: true, disjoint, brandOnlyShared, hasVersionMismatch, distinctTemplateEntity };
+  return { distinct: true, disjoint, brandOnlyShared, hasVersionMismatch, distinctTemplateEntity, sameTemplateEntity };
 }
 
 export function hasDistinctTitleSubjects(titleA = '', titleB = '') {
@@ -2691,10 +2835,22 @@ export function issueSimilarity(a, b) {
   const normWs = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
   const exactSameAccept = Boolean(acceptA && acceptB && normWs(acceptA) === normWs(acceptB));
   const exactSamePaths = Boolean(pathScore !== null && pathScore === 1);
-  const identicalAcceptAndPaths = exactSameAccept && exactSamePaths;
+  let identicalAcceptAndPaths = exactSameAccept && exactSamePaths;
+  if (identicalAcceptAndPaths && distinctTitleEntityExemption) {
+    const extArtifactsA = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(ea.body)));
+    const extArtifactsB = extractExternalPluginArtifacts(stripNonGoalsSections(stripAcceptBlock(eb.body)));
+    const hasDistinctExternalArtifacts =
+      extArtifactsA.size > 0 &&
+      extArtifactsB.size > 0 &&
+      [...extArtifactsA].some((x) => !extArtifactsB.has(x)) &&
+      [...extArtifactsB].some((x) => !extArtifactsA.has(x));
+    if (hasDistinctExternalArtifacts) identicalAcceptAndPaths = false;
+  }
   let isDuplicate = false;
   if (waveExemption || disjointPluginTargets || rescopedFromNotPlannedBatch) {
     isDuplicate = false;
+  } else if (subjectCmp.sameTemplateEntity && !disjointTargets) {
+    isDuplicate = true;
   } else if (distinctTitleEntityExemption && !identicalAcceptAndPaths) {
     // Intentional trade-off for Japanese boilerplate plugin templates: disjoint/brand-prefixed
     // entity names bypass compositeScore whenever accept or paths differ (shared boilerplate +
