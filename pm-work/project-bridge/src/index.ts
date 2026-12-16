@@ -32,7 +32,7 @@ type ActionSpec =
   | { kind: "unblock-ready"; body: string }
   | { kind: "sweep-unblocked"; body: string }
   | { kind: "autostart-opened-issue"; body: string }
-  | { kind: "trigger-dependabot"; mode: "run" | "recheck" | "dequeued" }
+  | { kind: "trigger-dependabot"; mode: "run" | "recheck" | "dequeued" | "disarm" }
   | { kind: "recheck-agent-auto-merge" }
   | { kind: "recover-merge-conflict"; body: string }
   | { kind: "requeue-unmerged-pr-issue" }
@@ -384,6 +384,25 @@ export const RULES: readonly Rule[] = [
       "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
     },
     run: [{ kind: "trigger-dependabot", mode: "recheck" }],
+  },
+  {
+    name: "dependabot-check-suite-failure-disarm",
+    event: "check_suite",
+    action: "completed",
+    match: {
+      "repository.full_name": REPO_FULL,
+      "check_suite.app.slug": ["github-actions", "github-advanced-security"],
+      "check_suite.conclusion": [
+        "failure",
+        "timed_out",
+        "action_required",
+        "startup_failure",
+        "cancelled",
+        "stale",
+      ],
+      "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
+    },
+    run: [{ kind: "trigger-dependabot", mode: "disarm" }],
   },
   {
     name: "dependabot-pr-dequeued",
@@ -5457,6 +5476,98 @@ const runAction = async (
         ...dequeueMeta,
         dependabotRecheck: true,
       };
+    }
+    if (spec.mode === "disarm") {
+      const headSha = getPath(payload, "check_suite.head_sha");
+      if (typeof headSha !== "string" || !SHA40_RE.test(headSha)) {
+        return skipAct(spec.kind, { mode: spec.mode });
+      }
+      const lowerSha = headSha.toLowerCase();
+      const verified = await resolveCheckSuitePulls(
+        token,
+        payload,
+        headSha,
+        (ref) => ref.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix),
+        isValidDependabotPull,
+        true,
+        true,
+      );
+      if (verified.length === 0) {
+        return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: "no-matching-pr" });
+      }
+      const armed = verified.filter((pr) => pr.auto_merge != null);
+      if (armed.length === 0) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          sha: lowerSha,
+          reason: "auto-merge-not-armed",
+        });
+      }
+      const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
+      if (commitRuns.truncated) {
+        return skipAct(spec.kind, {
+          mode: spec.mode,
+          sha: lowerSha,
+          reason: "unverified-check-runs",
+        });
+      }
+      const checkState = inspectCommitChecksForRecheck(commitRuns.runs, {
+        ocPmApprovedOnHead: false,
+        requiredChecks: [CHECK_TIER0],
+      });
+      if (checkState === "ready") {
+        return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: "checks-ready" });
+      }
+      const triggered: number[] = [];
+      let lastSkipReason = "auto-merge-not-armed";
+      const recheckMarker = dependabotRecheckMarker(lowerSha);
+      for (const pr of armed) {
+        if (recentlyTriggered?.has(pr.number)) continue;
+        const allowStatus = await checkDependabotAllowlistedFiles(
+          token,
+          pr.number,
+          undefined,
+          undefined,
+          pr.changed_files,
+        );
+        if (allowStatus !== "allowed") {
+          lastSkipReason =
+            allowStatus === "disallowed"
+              ? "dependabot-disallowed-files"
+              : "truncated-dependabot-files";
+          continue;
+        }
+        const sinceIso = new Date(
+          nowMs - BRIDGE_CONFIG.autoMergeRecheckCooldownMs - 60_000,
+        ).toISOString();
+        const prComments = await fetchIssueRestCommentsSince(token, pr.number, sinceIso);
+        if (prComments.truncated) {
+          lastSkipReason = "truncated-dependabot-comments";
+          continue;
+        }
+        let latestRecheckMs: number | null = null;
+        for (const c of prComments.items) {
+          if (!isBridgeRestComment(c) || c.body.trim().toLowerCase() !== recheckMarker) continue;
+          const parsedMs = parseTimestampMs(c.created_at);
+          const effectiveMs = parsedMs ?? nowMs;
+          latestRecheckMs =
+            latestRecheckMs === null ? effectiveMs : Math.max(latestRecheckMs, effectiveMs);
+        }
+        if (
+          latestRecheckMs !== null &&
+          nowMs - latestRecheckMs < BRIDGE_CONFIG.autoMergeRecheckCooldownMs
+        ) {
+          lastSkipReason = "dependabot-recheck-cooldown";
+          continue;
+        }
+        await postComment(token, pr.number, recheckMarker, undefined, retryVerifySinceMs);
+        recentlyTriggered?.add(pr.number);
+        triggered.push(pr.number);
+      }
+      if (triggered.length === 0) {
+        return skipAct(spec.kind, { mode: spec.mode, sha: lowerSha, reason: lastSkipReason });
+      }
+      return { kind: spec.kind, mode: spec.mode, sha: lowerSha, triggered };
     }
     const headSha = getPath(payload, "check_suite.head_sha");
     if (typeof headSha !== "string" || !SHA40_RE.test(headSha)) {

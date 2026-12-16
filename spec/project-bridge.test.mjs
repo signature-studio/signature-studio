@@ -129,7 +129,7 @@ test('project-bridge structure: single source file, zero comments, top-level RUL
   assert.deepEqual(BRIDGE_CONFIG.trustedOperatorLogins, ['pycabbage']);
   assert.deepEqual([BRIDGE_CONFIG.maxConcurrentWorkers, BRIDGE_CONFIG.maxCiFailureRetries, BRIDGE_CONFIG.maxUnmergedPrRequeues, BRIDGE_CONFIG.maxUnfinishedStarts, BRIDGE_CONFIG.breakerMarker, BRIDGE_CONFIG.maxLaunchesPerSweep, BRIDGE_CONFIG.prReviewRerunCooldownMs], [undefined, undefined, undefined, undefined, undefined, 20, 120_000]);
   assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
-  assert.equal(RULES.length, 20);
+  assert.equal(RULES.length, 21);
 
   const wranglerRaw = fs.readFileSync(path.join(bridgeDir, 'wrangler.jsonc'), 'utf8');
   const wranglerWithoutCron = wranglerRaw.replace(/"\*\/2 \* \* \* \*"/g, '""');
@@ -401,7 +401,15 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     ['dependabot-codeql-neutral-recheck'],
   );
 
-  for (const badConclusion of ['failure', 'cancelled', 'skipped', 'neutral']) {
+  for (const failConclusion of ['failure', 'cancelled']) {
+    const failCs = structuredClone(checkSuiteOk);
+    failCs.check_suite.conclusion = failConclusion;
+    assert.deepEqual(
+      matchRules('check_suite', failCs).map((r) => r.name),
+      ['dependabot-check-suite-failure-disarm'],
+    );
+  }
+  for (const badConclusion of ['skipped', 'neutral']) {
     const badCs = structuredClone(checkSuiteOk);
     badCs.check_suite.conclusion = badConclusion;
     assert.deepEqual(matchRules('check_suite', badCs), []);
