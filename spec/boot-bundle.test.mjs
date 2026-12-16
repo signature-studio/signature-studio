@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // spec/boot-bundle.test.mjs : tools/boot-check/boot-bundle.mjs の起動の合成を、合成の結果とダミーの起動で確かめる。1 回目はコールド起動(coldMs)、続く 3 回はウォーム起動。elapsedMs は温かい 3 回の中央値(その run の他の項目も、その run の値)、samples は温かい 3 回の elapsedMs を測った順に出す。error は 1 回目の停止、次に温かい 3 回のどれかの停止(1 回でも error・idle でない・STAND-IN なら、その error)。1 回目が 60,000 ms を超えたら「cold boot too slow」。使い方の誤りは終了コード 2。
 // 実際の Chrome は使わない(bootSeries にダミーの起動を渡す)。終了コード 0 = 全部通った。
+import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/boot-check/boot-bundle.mjs');
@@ -30,7 +32,7 @@ const COLD = start('engine-idle', 17714);
 const WARM = start('engine-idle', 11494, { timelineIdle: 11400, engineKind: 'warm-kind' });
 const WARMS = [WARM, WARM, WARM];
 
-const { composeBoot, bootSeries, measureBoot, POLL_MS } = await import(pathToFileURL(TOOL).href).catch((e) => ({ composeBoot: undefined, bootSeries: undefined, measureBoot: undefined, POLL_MS: undefined, importError: e }));
+const { composeBoot, bootSeries, measureBoot, POLL_MS, FINAL, formatCdpError } = await import(pathToFileURL(TOOL).href).catch((e) => ({ composeBoot: undefined, bootSeries: undefined, measureBoot: undefined, POLL_MS: undefined, FINAL: undefined, formatCdpError: undefined, importError: e }));
 
 check('合成: elapsedMs は温かい 3 回の中央値(11494)', () => composeBoot(COLD, WARMS).elapsedMs, 11494);
 check('合成: coldMs は 1 回目の elapsedMs(17714)', () => composeBoot(COLD, WARMS).coldMs, 17714);
@@ -184,6 +186,89 @@ check('POLL_MS is 100 ms to avoid 1s quantization overhead', () => POLL_MS, 100)
   });
   const r7 = await measureBoot({ send: r7H.send, evaluate: r7H.evaluate, url: 'http://127.0.0.1:1/', afterIdle: r7H.afterIdle, now: r7H.now, wait: r7H.wait });
   ok('measureBoot: afterIdle throw records error while preserving pre-FINAL elapsedMs', [r7.out.elapsedMs, r7.out.error], [25, 'afterIdle boom']);
+
+  const r8H = mkHarness({
+    states: ['error'],
+    finalMs: 100,
+    finalResult: {
+      state: 'error', engineKind: 'signature-studio-v1', timelineIdle: null, engineLog: [], documentTitle: 'ss-engine-Oz · Signature Studio', standIn: false,
+      appError: { what: 'desktop not shown: no usable WebGL2', where: 'engine worker, desk' },
+      storageGate: { ok: true, status: 'granted', opfs: true, persisted: true, detail: null },
+      missingFeatures: [],
+      timeline: { page_script: 10, manifest_loaded: 50, error: 3100 },
+      pageLogTail: ['[error] desktop not shown: no usable WebGL2 [engine worker, desk]'],
+    },
+  });
+  const r8 = await measureBoot({ send: r8H.send, evaluate: r8H.evaluate, url: 'http://127.0.0.1:1/', cdpErrors: ['console: WebGL2 unavailable'], now: r8H.now, wait: r8H.wait });
+  ok('measureBoot: preserves enriched FINAL diagnostics and cdpErrors on boot failure', [r8.out.appError.what, r8.out.storageGate.status, r8.out.missingFeatures, r8.out.timeline.error, r8.out.pageLogTail.length, r8.out.cdpErrors], ['desktop not shown: no usable WebGL2', 'granted', [], 3100, 1, ['console: WebGL2 unavailable']]);
+
+  const r9H = mkHarness({
+    states: ['engine-idle'],
+    finalMs: 100,
+    finalResult: { state: 'engine-idle', engineKind: 'signature-studio-v1', timelineIdle: 100, engineLog: [], documentTitle: 'app', standIn: false },
+  });
+  const r9 = await measureBoot({ send: r9H.send, evaluate: r9H.evaluate, url: 'http://127.0.0.1:1/', cdpErrors: ['console: benign'], now: r9H.now, wait: r9H.wait });
+  ok('measureBoot: omits cdpErrors on healthy engine-idle boot', r9.out.cdpErrors === undefined, true);
+}
+
+// Chrome 159 fix & diagnostics regressions
+{
+  const evalFinal = (window, document) => vm.runInNewContext(FINAL, { window, document });
+  const okFinal = evalFinal(
+    {
+      __app: {
+        state: 'engine-idle', engineKind: 'signature-studio-v1', timeline: { idle: 500 },
+        engineLog: () => ['line1'], pageLog: () => ['p1'], error: null,
+        storageGate: { ok: true, status: 'granted' }, features: { missing: [] },
+      },
+    },
+    { title: 'Signature Studio', body: { innerText: 'ready' } },
+  );
+  ok('FINAL: healthy engine-idle keeps compact base schema without failure-only fields', [okFinal.state, okFinal.appError === undefined, okFinal.pageLogTail === undefined], ['engine-idle', true, true]);
+
+  const errFinal = evalFinal(
+    {
+      __app: {
+        state: 'error', engineKind: 'signature-studio-v1', timeline: { page_script: 1, error: 3200 },
+        engineLog: () => [], pageLog: () => Array.from({ length: 25 }, (_, i) => `log-${i}`),
+        error: { what: 'no usable WebGL2', where: 'engine worker, desk' },
+        storageGate: { ok: true, status: 'granted', opfs: true, persisted: true, detail: null },
+        features: { missing: [{ name: 'JSPI' }] },
+      },
+    },
+    { title: 'ss-engine-Oz · Signature Studio', body: { innerText: 'err' } },
+  );
+  ok('FINAL: error state captures appError, storageGate, missingFeatures, timeline, and last 20 pageLog lines', [
+    errFinal.appError.what, errFinal.storageGate.status, errFinal.missingFeatures, errFinal.timeline.error,
+    errFinal.pageLogTail.length, errFinal.pageLogTail[0], errFinal.pageLogTail[19],
+  ], ['no usable WebGL2', 'granted', ['JSPI'], 3200, 20, 'log-5', 'log-24']);
+
+  const emptyFinal = evalFinal({}, { title: '', body: null });
+  ok('FINAL: safe when window.__app is unset and document.body is null', [emptyFinal.state, emptyFinal.standIn, emptyFinal.appError, emptyFinal.storageGate, emptyFinal.missingFeatures, emptyFinal.pageLogTail], [null, false, null, null, null, null]);
+
+  ok('formatCdpError: formats exceptionThrown, error Log.entryAdded, and error consoleAPICalled for matching session only', [
+    formatCdpError({ sessionId: 's1', method: 'Runtime.exceptionThrown', params: { exceptionDetails: { exception: { description: 'ReferenceError: x' } } } }, 's1'),
+    formatCdpError({ sessionId: 's1', method: 'Log.entryAdded', params: { entry: { level: 'error', source: 'rendering', text: 'WebGL failed' } } }, 's1'),
+    formatCdpError({ sessionId: 's1', method: 'Log.entryAdded', params: { entry: { level: 'warning', source: 'rendering', text: 'warn' } } }, 's1'),
+    formatCdpError({ sessionId: 's1', method: 'Runtime.consoleAPICalled', params: { type: 'error', args: [{ value: 'gl' }, { description: 'null' }] } }, 's1'),
+    formatCdpError({ sessionId: 'other', method: 'Runtime.exceptionThrown', params: { exceptionDetails: { text: 'ignored' } } }, 's1'),
+  ], ['exception: ReferenceError: x', 'log(rendering): WebGL failed', null, 'console: gl null', null]);
+
+  const composed = composeBoot(
+    start('error', 3100, { error: 'state error before the first idle', appError: { what: 'no WebGL2', where: 'desk' }, cdpErrors: ['console: gl null'] }),
+    WARMS,
+  );
+  ok('composeBoot: surfaces failing cold diagnostics even when median warm succeeded', [composed.error, composed.appError.what, composed.cdpErrors], ['state error before the first idle', 'no WebGL2', ['console: gl null']]);
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, 'tools/boot-check/cdp.mjs'), 'utf8');
+  const bbSrc = fs.readFileSync(TOOL, 'utf8');
+  ok('Chrome 159 harness: cdp.mjs enables --enable-unsafe-swiftshader and boot-bundle.mjs drops redundant OTR createBrowserContext',
+    /'--enable-unsafe-swiftshader'/.test(cdpSrc) &&
+    !/Target\.createBrowserContext|Target\.disposeBrowserContext/.test(bbSrc) &&
+    /Browser\.setPermission/.test(bbSrc) &&
+    /persistent-storage/.test(bbSrc) &&
+    /Target\.closeTarget/.test(bbSrc),
+    true);
 }
 
 console.log(failed === 0 ? 'all passed' : `${failed} failed`);

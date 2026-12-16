@@ -51,8 +51,9 @@ export async function launchChrome({
 }) {
   const port = await freePort();
   fs.mkdirSync(profile, { recursive: true });
+  // --enable-unsafe-swiftshader: Chrome 159+ disables automatic SwiftShader WebGL2 fallback under --disable-gpu on GPU-less headless runners
   const args = [
-    '--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--enable-unsafe-swiftshader', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage', '--mute-audio', ...extraArgs, url,
   ];
   const proc = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
