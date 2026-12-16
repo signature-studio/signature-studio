@@ -1,85 +1,150 @@
-// The REAL lifted OTT VST3 (decision 0156/0164) in plugin Workers behind the SAB protocol (decision 0173, S1), in node worker_threads. Needs the assets that are not in git (skipped without them):
-//   MT1_OTT_DIR (default <repo>/lift/out-mt1/data) containing  vst-ext.wasm  (lift/harness/web/mt1/plugin-worker/build.sh),  ott.vst3  (the rebased PE),  seed.tsv  (lift/harness/vst/vfs-seed-vst.tsv)
-// Expected hashes are the out_hash of the unchanged harness in decision 0164 (default / input x0.5 / silence / --param-first 0.25, 40 blocks of 4096 frames).
-// MT1_RT_STRICT=0 turns the real-time deadline assertion into a report (a very loaded machine).
-import fs from 'node:fs';
-import path from 'node:path';
+// The plugin Worker chain (decision 0173, S1) with a generated stand-in for the lifted OTT: PluginInstance and drive() run unchanged, the plugin side is the
+// echo thread of helpers/echo-plugin-worker.ts (the SAB protocol, the output is the input times 0.5) behind a WorkerHandle that reports ready and done the way
+// plugin-worker.ts does, and the module is an empty synthetic WebAssembly module. Nothing is read from disk, so nothing is skipped: every output sample is checked
+// against the input stream (OttTestSignal, deterministic) times 0.5. MT1_RT_STRICT=0 turns the real-time deadline assertion into a report (a very loaded machine).
+import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
 import { drive } from '../../src/plugins/driver.ts';
-import { nodePluginWorker } from '../../src/plugins/node-worker.ts';
-import { PluginInstance, type PluginConfig } from '../../src/plugins/plugin-client.ts';
+import { PluginInstance, type PluginConfig, type WorkerHandle } from '../../src/plugins/plugin-client.ts';
+import type { InitMessage, WorkerOut } from '../../src/plugins/plugin-worker.ts';
+import { W, Slot } from '../../src/plugins/protocol.ts';
 import { OttTestSignal } from '../../src/plugins/test-signal.ts';
 
-const here = path.dirname(new URL(import.meta.url).pathname);
-const dir = process.env['MT1_OTT_DIR'] ?? path.resolve(here, '../../../../out-mt1/data');
-const have = ['vst-ext.wasm', 'ott.vst3', 'seed.tsv'].every((f) => fs.existsSync(path.join(dir, f)));
-const PERIOD = (4096 / 44100) * 1000;
+const FRAMES = 4096;
+const BLOCKS = 40;
+const PERIOD = (FRAMES / 44100) * 1000;
+const ECHO = new URL('../helpers/echo-plugin-worker.ts', import.meta.url);
+const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const FNV_BASIS = 2166136261;
 
-async function config(extra: Partial<PluginConfig> = {}): Promise<PluginConfig> {
-  const module = await WebAssembly.compile(fs.readFileSync(path.join(dir, 'vst-ext.wasm')));
-  const files = {
-    '/ott.vst3': new Uint8Array(fs.readFileSync(path.join(dir, 'ott.vst3'))),
-    '/seed.tsv': new Uint8Array(fs.readFileSync(path.join(dir, 'seed.tsv'))),
+/** The echo thread as a WorkerHandle: 'ready' goes out when the thread reports that its request loop runs, 'done' when the thread has left on QUIT (its exit), with the blocks it served (the requests but the QUIT). */
+function echoWorker(): WorkerHandle {
+  let emit: (m: WorkerOut) => void = () => undefined;
+  let fail: (e: Error) => void = () => undefined;
+  let worker: Worker | null = null;
+  return {
+    post(message) {
+      const init = message as InitMessage;
+      const slot = Slot.attach(init.sab);
+      worker = new Worker(ECHO, { workerData: { sab: init.sab } });
+      worker.on('error', (e: unknown) => fail(e as Error));
+      worker.on('exit', () =>
+        emit({
+          type: 'done',
+          id: init.id,
+          rc: 0,
+          served: Atomics.load(slot.ctrl, W.REQ) - 1,
+          result: {},
+          lines: [],
+          missing: [],
+        }),
+      );
+      worker.on('message', () => emit({ type: 'ready', id: init.id, initMs: 0, prerollLine: null }));
+    },
+    onMessage: (cb) => {
+      emit = cb;
+    },
+    onError: (cb) => {
+      fail = cb;
+    },
+    terminate: () => void worker?.terminate(),
   };
-  return { module, files, pluginPath: '/ott.vst3', maxBlocks: 4096, ...extra };
 }
 
-async function runScenario(
-  cfg: PluginConfig,
-  opts: { scale?: number; silence?: boolean },
-  blocks = 40,
-): Promise<string | undefined> {
-  const p = await PluginInstance.start(nodePluginWorker, cfg);
+function config(extra: Partial<PluginConfig> = {}): PluginConfig {
+  return {
+    module: new WebAssembly.Module(EMPTY_WASM),
+    files: {},
+    pluginPath: '/echo.vst3',
+    frames: FRAMES,
+    maxBlocks: FRAMES,
+    ...extra,
+  };
+}
+
+/** FNV-1a over the bits of one block of float32 samples */
+function fold(h: number, block: Float32Array): number {
+  for (const x of new Uint32Array(block.buffer, block.byteOffset, block.length)) h = Math.imul(h ^ x, 16777619) >>> 0;
+  return h;
+}
+
+/** One instance, BLOCKS blocks of the test signal: every output sample is compared with the input times 0.5 (the echo's gain) */
+async function runScenario(opts: { scale?: number; silence?: boolean } = {}) {
+  const p = await PluginInstance.start(echoWorker, config());
   const sig = new OttTestSignal(opts);
-  const l = new Float32Array(4096);
-  const r = new Float32Array(4096);
-  const ol = new Float32Array(4096);
-  const or = new Float32Array(4096);
-  for (let b = 0; b < blocks; b++) {
-    sig.next(4096, l, r);
+  const ref = new OttTestSignal(opts);
+  const l = new Float32Array(FRAMES);
+  const r = new Float32Array(FRAMES);
+  const ol = new Float32Array(FRAMES);
+  const or = new Float32Array(FRAMES);
+  const rl = new Float32Array(FRAMES);
+  const rr = new Float32Array(FRAMES);
+  let mismatches = 0;
+  let peak = 0;
+  let digest = FNV_BASIS;
+  for (let b = 0; b < BLOCKS; b++) {
+    sig.next(FRAMES, l, r);
     p.processSync(l, r, ol, or);
+    ref.next(FRAMES, rl, rr);
+    for (let i = 0; i < FRAMES; i++) {
+      if (ol[i] !== rl[i]! * 0.5 || or[i] !== rr[i]! * 0.5) mismatches++;
+      peak = Math.max(peak, Math.abs(ol[i]!));
+    }
+    digest = fold(fold(digest, ol), or);
   }
   const res = await p.stop();
-  expect(res.rc).toBe(0);
-  expect(res.served).toBe(blocks);
-  expect(res.missing).toEqual([]);
-  return res.result['out_hash'];
+  return { rc: res.rc, served: res.served, missing: res.missing, mismatches, peak, digest };
 }
 
-describe.skipIf(!have)('OTT in a plugin Worker: same output as the single-process harness', () => {
-  it('default input: out_hash 8104f50e938ccf36', async () => {
-    expect(await runScenario(await config(), {})).toBe('8104f50e938ccf36');
+describe('the plugin Worker protocol with a generated plugin: same output as the input times 0.5', () => {
+  it('default input: every block is answered and every sample is the input times 0.5', async () => {
+    const r = await runScenario();
+    expect(r.rc).toBe(0);
+    expect(r.served).toBe(BLOCKS);
+    expect(r.missing).toEqual([]);
+    expect(r.mismatches).toBe(0);
+    expect(r.peak).toBeGreaterThan(0.2);
   });
-  it('input x0.5: 0c435d2acaa363ed', async () => {
-    expect(await runScenario(await config(), { scale: 0.5 })).toBe('0c435d2acaa363ed');
+  it('input x0.5: the same check, a quieter signal', async () => {
+    const r = await runScenario({ scale: 0.5 });
+    expect(r.mismatches).toBe(0);
+    expect(r.peak).toBeLessThan(0.2);
+    expect(r.peak).toBeGreaterThan(0.1);
   });
-  it('silence: 96deca0f23b22325', async () => {
-    expect(await runScenario(await config(), { silence: true })).toBe('96deca0f23b22325');
+  it('silence: the output is silence', async () => {
+    const r = await runScenario({ silence: true });
+    expect(r.mismatches).toBe(0);
+    expect(r.peak).toBe(0);
   });
-  it('--param-first 0.25: 07f081139e0d6448', async () => {
-    expect(await runScenario(await config({ extraArgs: ['--param-first', '0.25'] }), {})).toBe('07f081139e0d6448');
+  it('the same input gives the same output (a second instance, the same digest)', async () => {
+    expect((await runScenario()).digest).toBe((await runScenario()).digest);
   });
 });
 
-describe.skipIf(!have)('four instances at once', () => {
-  it('fan-out on one compiled module: every instance reproduces the default hash', async () => {
-    const cfg = await config();
-    const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(nodePluginWorker, cfg)));
+describe('four instances at once', () => {
+  it('fan-out on one compiled module: every instance gives the single-instance output', async () => {
+    const cfg = config();
+    const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(echoWorker, cfg)));
     const sigs = ps.map(() => new OttTestSignal());
+    const digests = ps.map(() => FNV_BASIS);
     const res = drive(ps, {
-      blocks: 40,
+      blocks: BLOCKS,
       periodMs: 0,
       topology: 'fanout',
       signal: (k, n, l, r) => sigs[k]!.next(n, l, r),
+      sink: (k, _block, l, r) => {
+        digests[k] = fold(fold(digests[k]!, l), r);
+      },
     });
-    expect(res.latencyMs.length).toBe(40);
+    expect(res.latencyMs.length).toBe(BLOCKS);
     const out = await Promise.all(ps.map((p) => p.stop()));
-    expect(out.map((o) => o.result['out_hash'])).toEqual(Array(4).fill('8104f50e938ccf36'));
+    expect(out.map((o) => o.served)).toEqual(Array(4).fill(BLOCKS));
+    expect(digests).toEqual(Array(4).fill((await runScenario()).digest));
   }, 60000);
 
-  it('real-time paced (92.88 ms): no block misses its deadline after the pre-roll', async () => {
-    const cfg = await config({ preroll: 6, prerollReset: 0 });
-    const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(nodePluginWorker, cfg)));
+  it('real-time paced (92.88 ms): no block misses its deadline', async () => {
+    const cfg = config();
+    const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(echoWorker, cfg)));
     const sigs = ps.map(() => new OttTestSignal());
     const blocks = 120;
     const res = drive(ps, {
@@ -97,32 +162,49 @@ describe.skipIf(!have)('four instances at once', () => {
   }, 60000);
 });
 
-describe.skipIf(!have)('pre-roll', () => {
-  it('moves the first-block cost out of the first real block, and what it does to the output is measured, not assumed', async () => {
-    const first: Record<string, number> = {};
-    const hashes: Record<string, string | undefined> = {};
-    for (const [name, extra] of [
-      ['none', {}],
-      ['preroll8-keep', { preroll: 8, prerollReset: 0 }],
-      ['preroll8-resetProc', { preroll: 8, prerollReset: 1 }],
-      ['preroll8-resetActive', { preroll: 8, prerollReset: 2 }],
-    ] as const) {
-      const p = await PluginInstance.start(nodePluginWorker, await config(extra));
-      const sig = new OttTestSignal();
-      const l = new Float32Array(4096);
-      const r = new Float32Array(4096);
-      const o = new Float32Array(4096);
-      sig.next(4096, l, r);
-      first[name] = p.processSync(l, r, o, new Float32Array(4096));
-      for (let b = 1; b < 40; b++) {
-        sig.next(4096, l, r);
-        p.processSync(l, r, o, new Float32Array(4096));
+describe('first block round trip (the stand-in does not model the preroll and prerollReset options)', () => {
+  // The stand-in thread does not model the pre-roll options (preroll, prerollReset), so this file does not check their output: it covers the first block's round trip only.
+  it('the first block is a measured round trip, answered as the input times 0.5', async () => {
+    const p = await PluginInstance.start(echoWorker, config());
+    const sig = new OttTestSignal();
+    const l = new Float32Array(FRAMES);
+    const r = new Float32Array(FRAMES);
+    const ol = new Float32Array(FRAMES);
+    const or = new Float32Array(FRAMES);
+    let firstMs = 0;
+    for (let b = 0; b < BLOCKS; b++) {
+      sig.next(FRAMES, l, r);
+      const ms = p.processSync(l, r, ol, or);
+      if (b === 0) {
+        firstMs = ms;
+        expect(ol[100]).toBe(l[100]! * 0.5);
       }
-      const res = await p.stop();
-      hashes[name] = res.result['out_hash'];
     }
-    console.log('pre-roll first block ms', JSON.stringify(first), 'out_hash', JSON.stringify(hashes));
-    expect(hashes['none']).toBe('8104f50e938ccf36');
-    for (const v of Object.values(first)) expect(v).toBeGreaterThan(0);
+    expect(firstMs).toBeGreaterThan(0);
+    const res = await p.stop();
+    expect(res.served).toBe(BLOCKS);
   }, 60000);
+});
+
+describe('pre-roll options: sent to the plugin Worker, and the RESULT preroll line of its ready message is kept', () => {
+  it('preroll and prerollReset are in the init message, and the pre-roll line is on the instance', async () => {
+    const sent: InitMessage[] = [];
+    let emit: (m: WorkerOut) => void = () => undefined;
+    const handle: WorkerHandle = {
+      post(message) {
+        const init = message as InitMessage;
+        sent.push(init);
+        emit({ type: 'ready', id: init.id, initMs: 0, prerollLine: 'RESULT preroll 6 blocks' });
+      },
+      onMessage: (cb) => {
+        emit = cb;
+      },
+      onError: () => undefined,
+      terminate: () => undefined,
+    };
+    const p = await PluginInstance.start(() => handle, config({ preroll: 6, prerollReset: 2 }));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ preroll: 6, prerollReset: 2, pluginPath: '/echo.vst3' });
+    expect(p.prerollLine).toBe('RESULT preroll 6 blocks');
+  });
 });

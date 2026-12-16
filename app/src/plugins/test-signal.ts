@@ -1,5 +1,6 @@
 // The input stream of the OTT harness (lift/harness/vst/main_vst.c) reproduced bit for bit: a 440 Hz / 660 Hz sine pair plus xorshift32 noise, float32, 44.1 kHz. Feeding it to the plugin Worker
-// must give the harness' own out_hash (8104f50e938ccf36 for the default 40 blocks, decision 0156/0164). Used by the tests and by the paced driver; not part of the engine.
+// must give the harness' own out_hash (8104f50e938ccf36 for the default 40 blocks, decision 0156/0164). app/test/unit uses a deterministic stand-in instead of the real OTT binary,
+// so it does not check that out_hash; the signal itself is still the harness stream. Used by the tests and by the paced driver; not part of the engine.
 export class OttTestSignal {
   private rng = 0x12345678;
   private n0 = 0;

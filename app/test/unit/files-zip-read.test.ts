@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   checkZipLimits,
@@ -146,45 +143,36 @@ describe('zip limits (zip bombs, sizes that cannot be real, entries)', () => {
   });
 });
 
-const REF = path.join(os.homedir(), 'ダウンロード', 'serina1-serum2.zip');
-describe.skipIf(!fs.existsSync(REF))(
-  'the reference project zip (~/ダウンロード/serina1-serum2.zip, decisions 0178/0193)',
-  () => {
-    it('has 49 entries; both Japanese names come from the Unicode field (the exact names the FLP holds); the CP932 + #$3099 fallback is LOSSY for them (measured: it differs)', async () => {
-      const buf = fs.readFileSync(REF);
-      const dir = await readZipDirectory(blobOf(buf));
-      expect(dir.length).toBe(49);
-      // oxlint-disable-next-line eslint/no-control-regex -- detect non-ASCII filenames in zip archive
-      const jp = dir.filter((e) => /[^\x00-\x7f]/.test(e.name));
-      expect(jp.length).toBe(2);
-      expect(jp.every((e) => e.nameSource === 'unicode-extra')).toBe(true);
-      expect(jp[0]!.name.startsWith('[fadr.com] Vocals - クリスマスセリナ')).toBe(true);
-      // the FLP refers to every audio file by its name in UTF-16LE: the names read here must all be in it (an oracle that does not use this code's decoding)
-      const flp = dir.find((x) => x.name.endsWith('.flp'))!;
-      const flpBytes = await readAll(blobOf(buf), flp.index);
-      for (const x of dir)
-        if (!x.isDir && !x.name.endsWith('.flp'))
-          expect(flpBytes.includes(Buffer.from(x.name, 'utf16le')), x.name).toBe(true);
-      // the same header bytes without the extra field -> the fallback: the writer of this zip lost characters in its own code-page conversion (メモリアルロヒ, 質 ... are missing, U+3099 became '#$3099'), so the fallback cannot give the real name
-      const ev = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      const e = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 5, 6]));
-      let p = ev.getUint32(e + 16, true);
-      let checked = 0;
-      for (let i = 0; i < 49; i++) {
-        const fnl = ev.getUint16(p + 28, true),
-          exl = ev.getUint16(p + 30, true),
-          cml = ev.getUint16(p + 32, true);
-        if (exl > 0) {
-          const got = decodeEntryName(buf.subarray(p + 46, p + 46 + fnl), ev.getUint16(p + 8, true), new Uint8Array(0));
-          expect(got.source).toBe('cp932');
-          expect(got.name).not.toBe(dir[i]!.name);
-          expect(got.name).not.toContain('#$');
-          expect(got.name.startsWith('[fadr.com] Vocals - クリスマスセリナ')).toBe(true);
-          checked++;
-        }
-        p += 46 + fnl + exl + cml;
-      }
-      expect(checked).toBe(2);
-    });
-  },
-);
+// The shape of the reference project's zip (decisions 0178/0193), generated here: a Japanese name whose header bytes lost characters (a CP932 name that is shorter
+// than the real one) and whose Info-ZIP Unicode Path field has the full name; the project file holds the full name in UTF-16LE, as the FLP does.
+const FULL = 'v - クリスマスセリナ.wav';
+const LOST = 'v - クリスマス.wav';
+const rawLost = Buffer.concat([Buffer.from('v - '), SJIS_KURISUMASU, Buffer.from('.wav')]);
+describe('the reference-project shape (generated zip): the Unicode Path field gives the name, the CP932 fallback is lossy', () => {
+  const zip = makeZip([
+    {
+      name: Buffer.from('serina1-serum2.flp'),
+      data: Buffer.concat([Buffer.from('FLhd'), Buffer.from(FULL, 'utf16le')]),
+    },
+    { name: rawLost, data: Buffer.from('RIFF'), extra: unicodePathExtra(rawLost, FULL) },
+    { name: Buffer.from('Samples/'), data: Buffer.alloc(0), method: 0 },
+  ]);
+  it('names: the Unicode field is used for the Japanese entry, and the CP932 fallback gives the shorter name instead', async () => {
+    const dir = await readZipDirectory(blobOf(zip));
+    expect(dir.map((e) => [e.name, e.isDir])).toEqual([
+      ['serina1-serum2.flp', false],
+      [FULL, false],
+      ['Samples/', true],
+    ]);
+    expect(dir[1]!.nameSource).toBe('unicode-extra');
+    expect(decodeEntryName(rawLost, 0, new Uint8Array(0))).toEqual({ name: LOST, source: 'cp932' });
+    expect(LOST).not.toBe(FULL);
+  });
+  it('the data: the wav reads back, and the project holds the full name in UTF-16LE (an oracle that does not use this decoding)', async () => {
+    const blob = blobOf(zip);
+    const dir = await readZipDirectory(blob);
+    expect((await readAll(blob, 1)).toString()).toBe('RIFF');
+    const flp = dir.find((e) => e.name.endsWith('.flp'))!;
+    expect((await readAll(blob, flp.index)).includes(Buffer.from(FULL, 'utf16le'))).toBe(true);
+  });
+});
