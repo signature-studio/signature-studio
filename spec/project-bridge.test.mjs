@@ -8521,7 +8521,7 @@ test('project-bridge FT-2 (H-03, H-05, H-12): passive multi-step waitUntil backo
       );
     }
 
-    // 8. H-12a (strict L-115 / L-130): steady-state handleScheduled() surfaces expired Ready runs in expiredReadyRuns as observation-only without timer-driven re-dispatch, leaving live (<=180m) In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
+    // 8. H-12a (strict L-115 / L-130 Layer 4d boundary): steady-state handleScheduled() surfaces 130m<age<=180m expired Ready runs (#2301 at 135m) and Backlog-stale runs (#2308) in sweep.expiredReadyRuns as observation-only without timer-driven re-dispatch (only >180m 0-PR unstarted Ready tasks are eligible for L-130 Layer 4d recovery), leaving live (<=180m) In progress, In review, pm-decomposed, open-PR, <130m, and Backlog-stale tasks untouched
     {
       const nowMs = Date.parse('2026-12-14T12:00:00Z');
       const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
@@ -10887,6 +10887,399 @@ test('project-bridge Wave 36d (H-07, H-08, #970): worker PR author auth across R
       assert.deepEqual(relRes.json.results[0].actions[0].releasedWorkers, [9002]);
       assert.equal(postedCmt(relCalls, 9001), undefined, 'spoofed human agent/issue-9001 PR must NOT be released');
       assert.equal(postedCmt(relCalls, 9002)?.body?.body, `${BC.autoMergeRecheckPrefix}pr=#9002 sha=${shaA} -->`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    bridgeRuntime.sleep = origSleep;
+  }
+});
+
+test('project-bridge L-130 Layer 4d (H-12): >180m stale Ready leaf Task recovery, pre-hydration fast-skip, fail-closed guards, budget cap, and end-to-end handleScheduled', async () => {
+  const origFetch = globalThis.fetch;
+  const origSleep = bridgeRuntime.sleep;
+  bridgeRuntime.sleep = async () => {};
+
+  const nowMs = Date.parse('2026-12-16T18:45:00Z');
+  const minsAgo = (m) => new Date(nowMs - m * 60_000).toISOString();
+  const prSha = (n) => String(n % 10).repeat(40);
+  const mkNode = ({ updatedAt, blocking = [], itemId, ...opts }) => {
+    const node = mkBridgeNode(opts);
+    if (node.projectItems.nodes.length > 0) {
+      node.projectItems.nodes[0].id = itemId ?? `PVTI_I_${node.number}`;
+    }
+    return { ...node, updatedAt, blocking: { nodes: blocking } };
+  };
+  const lean = (arr) =>
+    arr.map(({ id, number, state, updatedAt, author, repository, issueType, subIssues, blocking, projectItems }) => ({
+      id,
+      number,
+      state,
+      updatedAt,
+      author,
+      repository,
+      issueType,
+      subIssues,
+      blocking,
+      projectItems,
+    }));
+  const statusMutationsFor = (calls, itemId) =>
+    calls
+      .filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') && c.body?.variables?.item === itemId)
+      .map((c) => c.body.variables.option);
+
+  try {
+    // 1. Happy paths: live #2173 pattern (worker-authored Ready >180m runMarker, 0 PRs), run:retry >180m after older attempt:failed, >180m dead-worker-recovery retry, spoofed human PR ignored (H-07), priority + mixed cap + error isolation
+    {
+      const n2173 = mkNode({
+        number: 2173,
+        status: 'Ready',
+        author: W_GQL_AUTHOR,
+        updatedAt: minsAgo(305),
+        comments: [botCmt(minsAgo(305), B_BOT, BC.runMarker)],
+      });
+      const nRetry = mkNode({
+        number: 4101,
+        status: 'Ready',
+        updatedAt: minsAgo(181),
+        blocking: [{ state: 'OPEN' }],
+        comments: [
+          botCmt(minsAgo(400), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> old-fail`),
+          botCmt(minsAgo(181), B_BOT, BC.retryMarker),
+        ],
+      });
+      const nPriorRec = mkNode({
+        number: 4102,
+        status: 'Ready',
+        updatedAt: minsAgo(185),
+        comments: [
+          botCmt(minsAgo(400), B_BOT, BC.runMarker),
+          botCmt(minsAgo(185), B_BOT, BC.deadWorkerRecoveryMarker),
+        ],
+      });
+      const nSpoofPr = mkNode({
+        number: 4103,
+        status: 'Ready',
+        updatedAt: minsAgo(250),
+        comments: [botCmt(minsAgo(250), B_BOT, BC.runMarker)],
+      });
+      const nInProg = mkNode({
+        number: 4104,
+        status: 'In progress',
+        updatedAt: minsAgo(260),
+        comments: [botCmt(minsAgo(260), W_BOT, `${BC.startedMarker} stale`)],
+      });
+      const nCapped = mkNode({
+        number: 4105,
+        status: 'Ready',
+        updatedAt: minsAgo(182),
+        comments: [botCmt(minsAgo(182), B_BOT, BC.runMarker)],
+      });
+      const all = [n2173, nRetry, nPriorRec, nSpoofPr, nInProg, nCapped];
+      const byId = new Map(all.map((n) => [n.id, n]));
+      const spoofPr = {
+        number: 9103,
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'agent/issue-4103',
+        headRefOid: prSha(4103),
+        headRepository: { nameWithOwner: REPO },
+        autoMergeRequest: null,
+        author: { __typename: 'User', login: 'pycabbage' },
+      };
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean(all)) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([spoofPr]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('updateProjectV2ItemFieldValue')) return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, { maxRecoveries: 5 });
+      assert.deepEqual(res.recovered, [4104, 4101, 2173, 4103, 4102], 'In progress #4104 recovers strictly before Ready pass (blocking #4101, then oldest stale #2173/#4103/#4102); #4105 capped by maxRecoveries=5');
+      assert.deepEqual(res.actions, [
+        { issue: 4104, status: 'Ready', reason: 'dead-worker-no-pr' },
+        { issue: 4101, status: 'Ready', reason: 'dead-worker-expired-ready' },
+        { issue: 2173, status: 'Ready', reason: 'dead-worker-expired-ready' },
+        { issue: 4103, status: 'Ready', reason: 'dead-worker-expired-ready' },
+        { issue: 4102, status: 'Ready', reason: 'dead-worker-expired-ready' },
+      ]);
+      for (const n of [2173, 4101, 4102, 4103]) {
+        assert.equal(postedCmt(calls, n)?.body?.body, BC.deadWorkerRecoveryMarker);
+        assert.deepEqual(statusMutationsFor(calls, `PVTI_I_${n}`), [], `stale Ready #${n} needs 0 status mutations`);
+      }
+      assert.deepEqual(statusMutationsFor(calls, 'PVTI_I_4104'), [BC.statusOptions.Ready], 'In progress #4104 transitions to Ready');
+      assert.equal(postedCmt(calls, 4105), undefined, '#4105 deferred by maxRecoveries=5');
+
+      // Per-issue POST failure isolation: 422 on #4101 records error and still recovers #2173
+      const errCalls = [];
+      globalThis.fetch = mkBridgeFetch(errCalls, {
+        rest: (u, b) => (u.endsWith('/issues/4101/comments') && b !== undefined ? new Response('unprocessable', { status: 422 }) : undefined),
+        graphql: (q, v) => {
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          return undefined;
+        },
+      });
+      const errRes = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        prefetchedIssues: { nodes: lean([nRetry, n2173]), truncated: false },
+        prefetchedPrs: { nodes: [], truncated: false },
+      });
+      assert.deepEqual(errRes.recovered, [2173]);
+      assert.equal(errRes.errors?.length, 1);
+      assert.equal(errRes.errors?.[0]?.issue, 4101);
+      assert.equal(postedCmt(errCalls, 2173)?.body?.body, BC.deadWorkerRecoveryMarker);
+    }
+
+    // 2. Strict fail-closed guards for Ready tasks (NONE may be touched: 0 comments, 0 status mutations)
+    {
+      const guarded = [
+        mkNode({ number: 4201, status: 'Ready', updatedAt: minsAgo(180), comments: [botCmt(minsAgo(180), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4202, status: 'Ready', updatedAt: minsAgo(135), comments: [botCmt(minsAgo(135), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4203, status: 'Ready', updatedAt: minsAgo(300), comments: [] }),
+        mkNode({ number: 4204, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), B_BOT, BC.runMarker), botCmt(minsAgo(300), W_BOT, `${BC.startedMarker} s`)] }),
+        mkNode({ number: 4205, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), B_BOT, BC.runMarker), botCmt(minsAgo(300), W_BOT, `${BC.attemptFailedPrefix} tier=primary stage=agent --> f`)] }),
+        mkNode({ number: 4206, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), B_BOT, BC.runMarker), botCmt(minsAgo(300), B_BOT, BC.requeueMarker)] }),
+        mkNode({ number: 4207, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4208, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4209, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker), botCmt(minsAgo(180), B_BOT, BC.deadWorkerRecoveryMarker)] }),
+        mkNode({ number: 4210, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(310), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split'), botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4211, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)], commentsHasPrev: true, commentsCursor: 'cur_4211' }),
+        mkNode({ number: 4212, status: 'Ready', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)], commentsHasPrev: true, commentsCursor: 'cur_4212' }),
+        mkNode({ number: 4213, status: 'Ready', updatedAt: minsAgo(300), labels: [{ name: 'needs-owner' }], comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4214, status: 'Ready', updatedAt: minsAgo(300), blockedBy: [{ state: 'OPEN' }], comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4215, status: 'Ready', updatedAt: minsAgo(300), subIssues: 1, comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4216, status: 'Ready', updatedAt: minsAgo(300), author: { __typename: 'Bot', login: B_BOT }, comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4217, status: 'Ready', updatedAt: minsAgo(300), isArchived: true, comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4218, status: 'In review', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4219, status: 'Backlog', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4220, status: 'Done', updatedAt: minsAgo(300), comments: [botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+        mkNode({ number: 4221, status: 'Ready', updatedAt: minsAgo(300), comments: [null, botCmt(minsAgo(300), B_BOT, BC.runMarker)] }),
+      ];
+      const prs = [
+        { number: 9207, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-4207', headRefOid: prSha(4207), headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: W_GQL_AUTHOR },
+        { number: 9208, isDraft: true, baseRefName: 'main', headRefName: 'agent/issue-4208', headRefOid: prSha(4208), headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: W_GQL_AUTHOR },
+      ];
+      const byId = new Map(guarded.map((n) => [n.id, n]));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('comments(last: 100, before: $before)')) {
+            if (v.before === 'cur_4211') {
+              return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [botCmt(minsAgo(500), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> old-split')] } } });
+            }
+            if (v.before === 'cur_4212') {
+              return gJson({ node: { comments: { pageInfo: { hasPreviousPage: true, startCursor: null }, nodes: [botCmt(minsAgo(400), 'human', 'truncated')] } } });
+            }
+          }
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        maxSubrequests: 100,
+        prefetchedIssues: { nodes: lean(guarded), truncated: false },
+        prefetchedPrs: { nodes: prs, truncated: false },
+      });
+      assert.deepEqual(res.recovered, []);
+      assert.equal(calls.some((c) => c.url.includes('/comments')), false, 'guarded Ready/non-Ready issues must never receive comments');
+      assert.equal(calls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')), false, 'guarded issues must never mutate Project status');
+    }
+
+    // 3. Pre-hydration fast-skip & buried-run hydration: paginated healthy/requeued Ready tasks consume 0 comment-pagination subrequests, while paginated Ready tasks with a stale run on page 1 (#4307) OR with >100 human comments hiding a >180m run on page 2 (#4308) paginate and recover (and #4309 with no run on page 2 does not recover)
+    {
+      const mkPagedReady = (num, comments, extra = {}) =>
+        mkNode({
+          number: num,
+          status: 'Ready',
+          updatedAt: minsAgo(250),
+          comments,
+          commentsHasPrev: true,
+          commentsCursor: `cur_${num}`,
+          ...extra,
+        });
+      const skipFresh = mkPagedReady(4301, [botCmt(minsAgo(15), B_BOT, BC.runMarker)]);
+      const skipRequeued = mkPagedReady(4302, [botCmt(minsAgo(250), B_BOT, BC.requeueMarker)]);
+      const skipStarted = mkPagedReady(4303, [botCmt(minsAgo(260), B_BOT, BC.runMarker), botCmt(minsAgo(250), W_BOT, `${BC.startedMarker} s`)]);
+      const skipDecomposed = mkPagedReady(4304, [botCmt(minsAgo(260), W_BOT, '<!-- harness-v2:pm-decomposed prereq=#999 --> split'), botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
+      const skipCooldown = mkPagedReady(4305, [botCmt(minsAgo(260), B_BOT, BC.runMarker), botCmt(minsAgo(120), B_BOT, BC.deadWorkerRecoveryMarker)]);
+      const skipOpenPr = mkPagedReady(4306, [botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
+      const eligiblePaged = mkPagedReady(4307, [botCmt(minsAgo(250), B_BOT, BC.runMarker)]);
+      const buriedRunPaged = mkPagedReady(4308, [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion-only page 1' }]);
+      const discussionOnlyPaged = mkPagedReady(4309, [{ createdAt: minsAgo(20), author: { __typename: 'User', login: 'pycabbage' }, body: 'discussion-only page 1' }]);
+      const nodes = [skipFresh, skipRequeued, skipStarted, skipDecomposed, skipCooldown, skipOpenPr, eligiblePaged, buriedRunPaged, discussionOnlyPaged];
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const commentPaginations = [];
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('comments(last: 100, before: $before)')) {
+            commentPaginations.push(v.id);
+            if (v.id === 'I_4308') {
+              return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [botCmt(minsAgo(500), B_BOT, BC.runMarker)] } } });
+            }
+            return gJson({ node: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [{ createdAt: minsAgo(500), author: { __typename: 'User', login: 'pycabbage' }, body: 'older note' }] } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        prefetchedIssues: { nodes: lean(nodes), truncated: false },
+        prefetchedPrs: {
+          nodes: [{ number: 9306, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-4306', headRefOid: prSha(4306), headRepository: { nameWithOwner: REPO }, autoMergeRequest: null, author: W_GQL_AUTHOR }],
+          truncated: false,
+        },
+      });
+      assert.deepEqual(commentPaginations, ['I_4307', 'I_4308', 'I_4309'], 'healthy/requeued/started/decomposed/cooldown/open-PR Ready tasks must consume 0 pagination subrequests, while unverified discussion-only pages (#4308/#4309) and stale-run #4307 paginate cleanly');
+      assert.deepEqual(res.recovered, [4307, 4308], 'both #4307 and buried-run #4308 must recover, while discussion-only #4309 must not');
+      assert.equal(postedCmt(calls, 4307)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 4308)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 4309), undefined);
+    }
+
+    // 4. Tight 2-subrequest budget (1 batch + 1 Ready recovery POST) recovers #4401 and stops cleanly with budgetExhausted=true before #4402
+    {
+      const r1 = mkNode({ number: 4401, status: 'Ready', updatedAt: minsAgo(220), comments: [botCmt(minsAgo(220), B_BOT, BC.runMarker)] });
+      const r2 = mkNode({ number: 4402, status: 'Ready', updatedAt: minsAgo(210), comments: [botCmt(minsAgo(210), B_BOT, BC.runMarker)] });
+      const byId = new Map([r1, r2].map((n) => [n.id, n]));
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => (q.includes('nodes(ids: $ids)') ? gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) }) : undefined),
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        maxSubrequests: 2,
+        prefetchedIssues: { nodes: lean([r1, r2]), truncated: false },
+        prefetchedPrs: { nodes: [], truncated: false },
+      });
+      assert.deepEqual([res.recovered, res.budgetExhausted, res.subrequestsUsed], [[4401], true, 2]);
+      assert.equal(calls.length, 2);
+      assert.equal(postedCmt(calls, 4401)?.body?.body, BC.deadWorkerRecoveryMarker);
+      assert.equal(postedCmt(calls, 4402), undefined);
+    }
+
+    // 5. End-to-end handleScheduled(): kill-switch OFF recovers #2173 while sweepUnblocked launches fresh #4500 without double-launch, and next tick (+2m) leaves #2173 untouched
+    {
+      const n2173 = mkNode({
+        number: 2173,
+        status: 'Ready',
+        author: W_GQL_AUTHOR,
+        updatedAt: minsAgo(305),
+        comments: [botCmt(minsAgo(305), B_BOT, BC.runMarker)],
+      });
+      const nFreshReady = mkNode({
+        number: 4500,
+        status: 'Ready',
+        updatedAt: minsAgo(10),
+        comments: [],
+      });
+      const byId = new Map([n2173, nFreshReady].map((n) => [n.id, n]));
+      const calls = [];
+      const kvStore = new Map();
+      const stateKv = { get: async (k) => kvStore.get(k) ?? null, put: async (k, v) => { kvStore.set(k, v); } };
+      globalThis.fetch = mkBridgeFetch(calls, {
+        rest: (u, b) => {
+          if (u.endsWith('/issues/2173/comments') && b?.body === BC.deadWorkerRecoveryMarker) {
+            n2173.comments.nodes.push(botCmt(new Date(nowMs).toISOString(), B_BOT, b.body));
+            return Response.json({ id: 92173 });
+          }
+          if (u.endsWith('/issues/4500/comments') && b?.body === BC.runMarker) {
+            nFreshReady.comments.nodes.push(botCmt(new Date(nowMs).toISOString(), B_BOT, b.body));
+            return Response.json({ id: 94500 });
+          }
+          return undefined;
+        },
+        graphql: (q, v) => {
+          if (q.includes('issues(states: OPEN')) return gJson({ repository: { issues: gPage(lean([n2173, nFreshReady])) } });
+          if (q.includes('pullRequests(states: OPEN')) return gJson({ repository: { pullRequests: gPage([]) } });
+          if (q.includes('nodes(ids: $ids)')) return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
+          return undefined;
+        },
+      });
+      const schedEnv = { ...mkTestEnv('l4d-sched', async () => 'off'), BRIDGE_STATE_KV: stateKv };
+      const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, schedEnv, { nowMs });
+      assert.deepEqual(tick1.sweep.triggered, [4500]);
+      assert.deepEqual(tick1.sweep.expiredReadyRuns, [2173]);
+      assert.deepEqual(tick1.deadWorkerRecovery.recovered, [2173]);
+      assert.deepEqual(tick1.deadWorkerRecovery.actions, [{ issue: 2173, status: 'Ready', reason: 'dead-worker-expired-ready' }]);
+      assert.deepEqual(statusMutationsFor(calls, 'PVTI_I_2173'), [], '#2173 must not mutate Status');
+      assert.equal(calls.filter((c) => c.url.endsWith('/issues/2173/comments')).length, 1);
+      assert.equal(calls.filter((c) => c.url.endsWith('/issues/4500/comments')).length, 1);
+
+      // Next cron tick (+2m): both #2173 (dead-worker-recovery 2m ago) and #4500 (run 2m ago) are untouched
+      calls.length = 0;
+      const tick2 = await handleScheduled({ cron: '*/2 * * * *' }, schedEnv, { nowMs: nowMs + 120_000 });
+      assert.deepEqual(tick2.sweep.triggered, []);
+      assert.deepEqual(tick2.deadWorkerRecovery.recovered, []);
+      assert.equal(calls.some((c) => c.url.includes('/comments')), false, 'next tick must post 0 comments');
+      assert.equal(calls.some((c) => String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue')), false);
+    }
+
+    // 6. Separate In progress pass strictly precedes Ready pass: a large backlog of older Ready issues consumes 0 batch subrequests when In progress hits maxRecoveries=1
+    {
+      const olderReadyBacklog = Array.from({ length: 20 }, (_, idx) =>
+        mkNode({
+          number: 4600 + idx,
+          status: 'Ready',
+          updatedAt: minsAgo(600 + idx),
+          blocking: [{ state: 'OPEN' }],
+          comments: [botCmt(minsAgo(600 + idx), B_BOT, BC.runMarker)],
+        }),
+      );
+      const newerInProgress = mkNode({
+        number: 4699,
+        status: 'In progress',
+        updatedAt: minsAgo(200),
+        comments: [botCmt(minsAgo(200), W_BOT, `${BC.startedMarker} stale`)],
+      });
+      const all = [...olderReadyBacklog, newerInProgress];
+      const byId = new Map(all.map((n) => [n.id, n]));
+      const batchedIds = [];
+      const calls = [];
+      globalThis.fetch = mkBridgeFetch(calls, {
+        graphql: (q, v) => {
+          if (q.includes('nodes(ids: $ids)')) {
+            batchedIds.push([...v.ids]);
+            return gJson({ nodes: v.ids.map((id) => byId.get(id) ?? null) });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return gJson({ updateProjectV2ItemFieldValue: { projectV2Item: { id: v.item } } });
+          }
+          return undefined;
+        },
+      });
+      const res = await recoverDeadInProgressWorkers('ghs_tok', nowMs, {
+        maxRecoveries: 1,
+        prefetchedIssues: { nodes: lean(all), truncated: false },
+        prefetchedPrs: { nodes: [], truncated: false },
+      });
+      assert.deepEqual(res.recovered, [4699], 'In progress #4699 must recover ahead of 20 older blocking Ready tasks');
+      assert.deepEqual(batchedIds, [['I_4699']], 'Ready pass must make 0 batch GraphQL fetches once In progress exhausts maxRecoveries');
+    }
+
+    // 7. Anti-duplicate-execution handoff proof (agent-v2-<N> concurrency + select-targets.mjs isTriggerSuperseded / openAgentPrs):
+    // even if a >180m Ready trigger C1 was queued rather than dropped, posting dead-worker-recovery C2 never executes two workers
+    {
+      const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+      const workerUser = { type: 'Bot', login: BC.workerBotLogin };
+      const openTask = { state: 'open', type: { name: 'Task' }, user: workerUser, labels: [] };
+      const c1Run = { id: 100, user: bridgeUser, body: BC.runMarker };
+      const c1Retry = { id: 100, user: bridgeUser, body: BC.retryMarker };
+      const c2Recovery = { id: 200, user: bridgeUser, body: BC.deadWorkerRecoveryMarker };
+      const c3Started = { id: 201, user: workerUser, body: `${BC.startedMarker} started` };
+
+      assert.deepEqual(parseTriggerComment(c2Recovery), { ok: true, sendback: false });
+      // Case A: queued non-sendback C1 (run) wakes up after C2 (dead-worker-recovery) -> C1 is superseded and exits claimed=[]
+      assert.equal(isTriggerSuperseded([c1Run, c2Recovery], 100, { sendback: false }), true);
+      assert.match(reason(openTask, { openBlockers: 0, subIssues: 0, superseded: true, sendback: false }), /置き換え/);
+      // Case B: C2 itself is NOT superseded when C1 never started -> C2 runs once
+      assert.equal(isTriggerSuperseded([c1Run, c2Recovery], 200, { sendback: false }), false);
+      assert.equal(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 0, superseded: false, sendback: false }), '');
+      // Case C: sendback C1 (run:retry) running before C2 under agent-v2-<N> cancel-in-progress:false serialization posts status:in-progress (id=201 > 200) -> C2 is superseded
+      assert.equal(isTriggerSuperseded([c1Retry, c2Recovery, c3Started], 200, { sendback: false }), true);
+      // Case D: C1 opened a PR before C2 runs -> non-sendback C2 is rejected by openAgentPrs > 0
+      assert.match(reason(openTask, { openBlockers: 0, subIssues: 0, openAgentPrs: 1, superseded: false, sendback: false }), /agent PR/);
     }
   } finally {
     globalThis.fetch = origFetch;

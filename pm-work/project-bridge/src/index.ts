@@ -4044,11 +4044,18 @@ const isStaleDeadWorkerComments = (comments: CommentInspection, nowMs: number): 
     comments.latestFinishedAtMs !== null &&
     nowMs - comments.latestFinishedAtMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs);
 
+const isStaleDeadReadyComments = (comments: CommentInspection, nowMs: number): boolean =>
+  comments.leaseActive &&
+  comments.latestWorkerLifecycleKind === null &&
+  comments.latestLeaseStartMs !== null &&
+  nowMs - comments.latestLeaseStartMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs;
+
 const canSkipDeadWorkerBeforeHydration = (
   rawNode: IssueDetailsNode,
   nowMs: number,
   openAnyPrIssues: ReadonlySet<number>,
   openPrByIssue: ReadonlyMap<number, ResumePrNode & { number: number }>,
+  fallbackStatus?: "In progress" | "Ready",
 ): boolean => {
   if (!rawNode.id || typeof rawNode.number !== "number") return true;
   if (!isLeafTask(rawNode) || !isTrustedIssueAuthor(rawNode)) return true;
@@ -4067,12 +4074,37 @@ const canSkipDeadWorkerBeforeHydration = (
     return true;
   }
   const projectItem = getProjectItem(rawNode);
+  const statusName =
+    projectItem !== undefined
+      ? optionIdToStatusName(projectItem.fieldValueByName?.optionId)
+      : fallbackStatus;
   if (
     projectItem !== undefined &&
-    (projectItem.isArchived === true ||
-      optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress")
+    (projectItem.isArchived === true || (statusName !== "In progress" && statusName !== "Ready"))
   ) {
     return true;
+  }
+  if (statusName === "Ready") {
+    if (openAnyPrIssues.has(rawNode.number)) return true;
+    const tail = inspectIssueComments(rawNode, nowMs);
+    if (tail.hasNullNode || tail.hasPmDecomposed) return true;
+    if (
+      tail.latestDeadWorkerRecoveryMs !== null &&
+      nowMs - tail.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+    ) {
+      return true;
+    }
+    if (tail.latestWorkerLifecycleKind !== null) return true;
+    if (
+      tail.latestLeaseStartMs !== null &&
+      nowMs - tail.latestLeaseStartMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+    ) {
+      return true;
+    }
+    if (!tail.leaseActive && (tail.verified || tail.latestRequeueAtMs !== null)) {
+      return true;
+    }
+    return false;
   }
   if (openAnyPrIssues.has(rawNode.number) && !openPrByIssue.has(rawNode.number)) {
     return true;
@@ -4215,12 +4247,14 @@ export const recoverDeadInProgressWorkers = async (
   type DeadWorkerCandidate = {
     id: string;
     number: number;
+    status: "In progress" | "Ready";
     existingItemId?: string;
     openBlocking: number;
     updatedAtMs: number | null;
     isStaleUpdatedAt: boolean;
   };
-  const candidates: DeadWorkerCandidate[] = [];
+  const inProgressCandidates: DeadWorkerCandidate[] = [];
+  const readyCandidates: DeadWorkerCandidate[] = [];
   for (let i = 0; i < leafTrusted.length; i++) {
     const raw = leafTrusted[i];
     const projectItems = resolvedProjectItems[i];
@@ -4229,11 +4263,14 @@ export const recoverDeadInProgressWorkers = async (
       (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
     );
     if (!projectItem || projectItem.isArchived === true) continue;
-    if (optionIdToStatusName(projectItem.fieldValueByName?.optionId) !== "In progress") continue;
+    const statusName = optionIdToStatusName(projectItem.fieldValueByName?.optionId);
+    if (statusName !== "In progress" && statusName !== "Ready") continue;
+    if (statusName === "Ready" && openAnyPrIssues.has(raw.number)) continue;
     const updatedAtMs = parseTimestampMs(raw.updatedAt);
-    candidates.push({
+    const candidate: DeadWorkerCandidate = {
       id: raw.id,
       number: raw.number,
+      status: statusName,
       ...(typeof projectItem.id === "string" && projectItem.id.length > 0
         ? { existingItemId: projectItem.id }
         : {}),
@@ -4241,10 +4278,15 @@ export const recoverDeadInProgressWorkers = async (
       updatedAtMs,
       isStaleUpdatedAt:
         updatedAtMs === null || nowMs - updatedAtMs > BRIDGE_CONFIG.deadWorkerStaleWindowMs,
-    });
+    };
+    if (statusName === "In progress") {
+      inProgressCandidates.push(candidate);
+    } else {
+      readyCandidates.push(candidate);
+    }
   }
 
-  if (candidates.length === 0) {
+  if (inProgressCandidates.length === 0 && readyCandidates.length === 0) {
     return {
       kind: "dead-worker-recovery",
       inspected: 0,
@@ -4257,173 +4299,312 @@ export const recoverDeadInProgressWorkers = async (
     };
   }
 
-  candidates.sort((a, b) => {
+  const compareCandidates = (a: DeadWorkerCandidate, b: DeadWorkerCandidate): number => {
     if (a.isStaleUpdatedAt !== b.isStaleUpdatedAt) return a.isStaleUpdatedAt ? -1 : 1;
     if (a.openBlocking !== b.openBlocking) return b.openBlocking - a.openBlocking;
     const aMs = a.updatedAtMs ?? 0;
     const bMs = b.updatedAtMs ?? 0;
     if (aMs !== bMs) return aMs - bMs;
     return a.number - b.number;
-  });
+  };
+  inProgressCandidates.sort(compareCandidates);
+  readyCandidates.sort(compareCandidates);
 
   let inspectedCount = 0;
   const recovered: number[] = [];
   const actions: Array<Record<string, unknown>> = [];
 
-  for (let i = 0; i < candidates.length; i += RESUME_HYDRATE_BATCH_SIZE) {
-    if (recovered.length >= recoveryLimit) break;
-    if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS + 1) {
-      budgetExhausted = true;
-      break;
-    }
-    const batch = candidates.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
-    let batchData: { nodes?: Array<IssueDetailsNode | null> | null };
-    try {
-      counter.used++;
-      batchData = await ghGraphql<{ nodes?: Array<IssueDetailsNode | null> | null }>(
-        token,
-        ISSUE_BATCH_DETAILS_QUERY,
-        { ids: batch.map((c) => c.id) },
-        counter,
-      );
-    } catch (err) {
-      const errText = errorMessage(err);
-      for (const cand of batch) {
-        const entry = { issue: cand.number, error: errText };
-        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-        errors.push(entry);
-      }
-      continue;
-    }
-
-    const byId = new Map<string, IssueDetailsNode>();
-    for (const rawNode of batchData.nodes ?? []) {
-      if (rawNode?.id) byId.set(rawNode.id, rawNode);
-    }
-    const fastPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
-    const paginatedPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
-    for (const cand of batch) {
-      const node = byId.get(cand.id);
-      if (!node) continue;
-      if (canSkipDeadWorkerBeforeHydration(node, nowMs, openAnyPrIssues, openPrByIssue)) {
-        inspectedCount++;
-        continue;
-      }
-      const needsExtraHydration =
-        node.blockedBy?.pageInfo?.hasNextPage === true ||
-        node.projectItems?.pageInfo?.hasNextPage === true ||
-        node.labels?.pageInfo?.hasNextPage === true ||
-        needsCommentPagination(node.comments, "dead-worker", nowMs);
-      if (needsExtraHydration) {
-        paginatedPairs.push({ cand, node });
-      } else {
-        fastPairs.push({ cand, node });
-      }
-    }
-
-    for (const pair of [...fastPairs, ...paginatedPairs]) {
+  for (const pass of [
+    { list: inProgressCandidates, readyPass: false },
+    { list: readyCandidates, readyPass: true },
+  ]) {
+    if (recovered.length >= recoveryLimit || budgetExhausted) break;
+    const minBatchHeadroom = pass.readyPass ? 2 : LAUNCH_HEADROOM_SUBREQUESTS + 1;
+    for (let i = 0; i < pass.list.length; i += RESUME_HYDRATE_BATCH_SIZE) {
       if (recovered.length >= recoveryLimit) break;
-      if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      if (budgetRemaining() < minBatchHeadroom) {
         budgetExhausted = true;
         break;
       }
-      const needsExtraHydration =
-        pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
-        pair.node.projectItems?.pageInfo?.hasNextPage === true ||
-        pair.node.labels?.pageInfo?.hasNextPage === true ||
-        needsCommentPagination(pair.node.comments, "dead-worker", nowMs);
-      let issue: IssueDetailsNode;
+      const batch = pass.list.slice(i, i + RESUME_HYDRATE_BATCH_SIZE);
+      let batchData: { nodes?: Array<IssueDetailsNode | null> | null };
       try {
-        issue = needsExtraHydration
-          ? await hydrateIssueConnections(
-              token,
-              pair.node,
-              counter,
-              () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
-              "dead-worker",
-              nowMs,
-            )
-          : pair.node;
+        counter.used++;
+        batchData = await ghGraphql<{ nodes?: Array<IssueDetailsNode | null> | null }>(
+          token,
+          ISSUE_BATCH_DETAILS_QUERY,
+          { ids: batch.map((c) => c.id) },
+          counter,
+        );
       } catch (err) {
-        const entry = { issue: pair.cand.number, error: errorMessage(err) };
-        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-        errors.push(entry);
-        continue;
-      }
-      inspectedCount++;
-      if (!issue.id || typeof issue.number !== "number") continue;
-      if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) {
-        continue;
-      }
-      if (inspectNeedsOwner(issue) !== "none") continue;
-      if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
-        if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
-          budgetExhausted = true;
-          break;
+        const errText = errorMessage(err);
+        for (const cand of batch) {
+          const entry = { issue: cand.number, error: errText };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
         }
         continue;
       }
-      const latestItem = getProjectItem(issue);
-      if (
-        !latestItem ||
-        latestItem.isArchived === true ||
-        optionIdToStatusName(latestItem.fieldValueByName?.optionId) !== "In progress"
-      ) {
-        continue;
+
+      const byId = new Map<string, IssueDetailsNode>();
+      for (const rawNode of batchData.nodes ?? []) {
+        if (rawNode?.id) byId.set(rawNode.id, rawNode);
       }
-      const comments = inspectIssueComments(issue, nowMs);
-      if (!comments.deadWorkerWindowVerified || !comments.pmDecomposedVerified) {
-        if (needsExtraHydration && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+      const fastPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
+      const paginatedPairs: Array<{ cand: DeadWorkerCandidate; node: IssueDetailsNode }> = [];
+      for (const cand of batch) {
+        const node = byId.get(cand.id);
+        if (!node) continue;
+        if (
+          canSkipDeadWorkerBeforeHydration(node, nowMs, openAnyPrIssues, openPrByIssue, cand.status)
+        ) {
+          inspectedCount++;
+          continue;
+        }
+        const needsExtraHydration =
+          node.blockedBy?.pageInfo?.hasNextPage === true ||
+          node.projectItems?.pageInfo?.hasNextPage === true ||
+          node.labels?.pageInfo?.hasNextPage === true ||
+          needsCommentPagination(node.comments, "dead-worker", nowMs);
+        if (needsExtraHydration) {
+          paginatedPairs.push({ cand, node });
+        } else {
+          fastPairs.push({ cand, node });
+        }
+      }
+
+      for (const pair of [...fastPairs, ...paginatedPairs]) {
+        if (recovered.length >= recoveryLimit) break;
+        const needsExtraHydration =
+          pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
+          pair.node.projectItems?.pageInfo?.hasNextPage === true ||
+          pair.node.labels?.pageInfo?.hasNextPage === true ||
+          needsCommentPagination(pair.node.comments, "dead-worker", nowMs);
+        const minPairHeadroom =
+          pass.readyPass && !needsExtraHydration ? 1 : LAUNCH_HEADROOM_SUBREQUESTS;
+        if (budgetRemaining() < minPairHeadroom) {
           budgetExhausted = true;
           break;
         }
-        continue;
-      }
-      if (comments.hasPmDecomposed) continue;
-      if (!isStaleDeadWorkerComments(comments, nowMs)) {
-        continue;
-      }
-      if (
-        comments.latestDeadWorkerRecoveryMs !== null &&
-        nowMs - comments.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
-      ) {
-        continue;
-      }
+        let issue: IssueDetailsNode;
+        try {
+          issue = needsExtraHydration
+            ? await hydrateIssueConnections(
+                token,
+                pair.node,
+                counter,
+                () => budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS,
+                "dead-worker",
+                nowMs,
+              )
+            : pair.node;
+        } catch (err) {
+          const entry = { issue: pair.cand.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+          continue;
+        }
+        inspectedCount++;
+        if (!issue.id || typeof issue.number !== "number") continue;
+        if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) {
+          continue;
+        }
+        if (inspectNeedsOwner(issue) !== "none") continue;
+        if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
+          if (budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+            budgetExhausted = true;
+            break;
+          }
+          continue;
+        }
+        const latestItem = getProjectItem(issue);
+        if (!latestItem || latestItem.isArchived === true) {
+          continue;
+        }
+        const latestStatus = optionIdToStatusName(latestItem.fieldValueByName?.optionId);
+        if (latestStatus !== "In progress" && latestStatus !== "Ready") {
+          continue;
+        }
+        const comments = inspectIssueComments(issue, nowMs);
+        if (!comments.deadWorkerWindowVerified || !comments.pmDecomposedVerified) {
+          if (needsExtraHydration && budgetRemaining() < LAUNCH_HEADROOM_SUBREQUESTS) {
+            budgetExhausted = true;
+            break;
+          }
+          continue;
+        }
+        if (comments.hasPmDecomposed) continue;
+        if (
+          comments.latestDeadWorkerRecoveryMs !== null &&
+          nowMs - comments.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
+        ) {
+          continue;
+        }
+        if (latestStatus === "Ready") {
+          if (openAnyPrIssues.has(issue.number)) continue;
+          if (!isStaleDeadReadyComments(comments, nowMs)) continue;
+          if (budgetRemaining() < 1) {
+            budgetExhausted = true;
+            break;
+          }
+          counter.used++;
+          try {
+            await postComment(token, issue.number, BRIDGE_CONFIG.deadWorkerRecoveryMarker, counter);
+            recovered.push(issue.number);
+            actions.push({
+              issue: issue.number,
+              status: "Ready",
+              reason: "dead-worker-expired-ready",
+            });
+          } catch (err) {
+            const entry = { issue: issue.number, error: errorMessage(err) };
+            console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+            errors.push(entry);
+          }
+          continue;
+        }
+        if (!isStaleDeadWorkerComments(comments, nowMs)) {
+          continue;
+        }
 
-      const existingItemId =
-        typeof latestItem.id === "string" && latestItem.id.length > 0
-          ? latestItem.id
-          : pair.cand.existingItemId;
-      const openPr = openPrByIssue.get(issue.number);
-      const hasAnyOpenPr = openAnyPrIssues.has(issue.number);
+        const existingItemId =
+          typeof latestItem.id === "string" && latestItem.id.length > 0
+            ? latestItem.id
+            : pair.cand.existingItemId;
+        const openPr = openPrByIssue.get(issue.number);
+        const hasAnyOpenPr = openAnyPrIssues.has(issue.number);
 
-      if (!hasAnyOpenPr) {
-        const statusCalls = existingItemId ? 1 : 2;
+        if (!hasAnyOpenPr) {
+          const statusCalls = existingItemId ? 1 : 2;
+          if (budgetRemaining() < statusCalls + 1) {
+            budgetExhausted = true;
+            break;
+          }
+          counter.used += statusCalls + 1;
+          try {
+            const launchRes = await launchWithStatus(
+              token,
+              "dead-worker-recovery",
+              issue.id,
+              issue.number,
+              BRIDGE_CONFIG.deadWorkerRecoveryMarker,
+              "Ready",
+              "In progress",
+              { reason: "dead-worker-no-pr" },
+              existingItemId,
+              counter,
+            );
+            if (launchRes.triggered === true) {
+              recovered.push(issue.number);
+              actions.push({ issue: issue.number, status: "Ready", reason: "dead-worker-no-pr" });
+            } else {
+              counter.used++;
+              errors.push({
+                issue: issue.number,
+                error: typeof launchRes.error === "string" ? launchRes.error : "launch-failed",
+                ...(typeof launchRes.rollbackError === "string"
+                  ? { rollbackError: launchRes.rollbackError }
+                  : {}),
+              });
+            }
+          } catch (err) {
+            const entry = { issue: issue.number, error: errorMessage(err) };
+            console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+            errors.push(entry);
+          }
+          continue;
+        }
+
+        if (!openPr) continue;
+
+        let evaluation: ResumeEvaluation;
+        try {
+          evaluation = await evaluateOpenAgentPrRecovery(
+            token,
+            issue as IssueDetailsNode & { id: string; number: number },
+            "In progress",
+            existingItemId,
+            comments,
+            openPr,
+            nowMs,
+            { mode: "dead-worker", counter, budgetRemaining },
+          );
+        } catch (err) {
+          const entry = { issue: issue.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+          continue;
+        }
+        if (evaluation.kind === "budget-exhausted") {
+          budgetExhausted = true;
+          break;
+        }
+        if (evaluation.kind === "skip") continue;
+        if (evaluation.kind === "deferred") {
+          deferredIssues.push({ issue: evaluation.issue, reason: evaluation.reason });
+          continue;
+        }
+        if (evaluation.kind === "transient-error") {
+          const entry = { issue: evaluation.issue, error: evaluation.error };
+          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+          errors.push(entry);
+          continue;
+        }
+        if (evaluation.kind === "none") {
+          const statusCalls = existingItemId ? 1 : 2;
+          if (budgetRemaining() < statusCalls) {
+            budgetExhausted = true;
+            break;
+          }
+          counter.used += statusCalls;
+          try {
+            await setProjectStatus(token, issue.id, "In review", existingItemId, counter);
+            recovered.push(issue.number);
+            actions.push({
+              issue: issue.number,
+              status: "In review",
+              pr: openPr.number,
+              reason: "dead-worker-open-pr-in-review",
+            });
+          } catch (err) {
+            const entry = { issue: issue.number, error: errorMessage(err) };
+            console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+            errors.push(entry);
+          }
+          continue;
+        }
+
+        const statusCalls = evaluation.existingItemId ? 1 : 2;
         if (budgetRemaining() < statusCalls + 1) {
           budgetExhausted = true;
           break;
         }
+        const meta: Record<string, unknown> = {
+          reason: evaluation.reason,
+          ...(evaluation.prNumber !== undefined ? { pr: evaluation.prNumber } : {}),
+          ...(evaluation.sha !== undefined ? { sha: evaluation.sha } : {}),
+        };
         counter.used += statusCalls + 1;
         try {
           const launchRes = await launchWithStatus(
             token,
             "dead-worker-recovery",
-            issue.id,
-            issue.number,
-            BRIDGE_CONFIG.deadWorkerRecoveryMarker,
-            "Ready",
+            evaluation.issueId,
+            evaluation.issueNumber,
+            evaluation.body,
+            "In review",
             "In progress",
-            { reason: "dead-worker-no-pr" },
-            existingItemId,
+            meta,
+            evaluation.existingItemId,
             counter,
           );
           if (launchRes.triggered === true) {
-            recovered.push(issue.number);
-            actions.push({ issue: issue.number, status: "Ready", reason: "dead-worker-no-pr" });
+            recovered.push(evaluation.issueNumber);
+            actions.push({ issue: evaluation.issueNumber, status: "In review", ...meta });
           } else {
             counter.used++;
             errors.push({
-              issue: issue.number,
+              issue: evaluation.issueNumber,
               error: typeof launchRes.error === "string" ? launchRes.error : "launch-failed",
               ...(typeof launchRes.rollbackError === "string"
                 ? { rollbackError: launchRes.rollbackError }
@@ -4431,116 +4612,13 @@ export const recoverDeadInProgressWorkers = async (
             });
           }
         } catch (err) {
-          const entry = { issue: issue.number, error: errorMessage(err) };
+          const entry = { issue: evaluation.issueNumber, error: errorMessage(err) };
           console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
           errors.push(entry);
         }
-        continue;
       }
-
-      if (!openPr) continue;
-
-      let evaluation: ResumeEvaluation;
-      try {
-        evaluation = await evaluateOpenAgentPrRecovery(
-          token,
-          issue as IssueDetailsNode & { id: string; number: number },
-          "In progress",
-          existingItemId,
-          comments,
-          openPr,
-          nowMs,
-          { mode: "dead-worker", counter, budgetRemaining },
-        );
-      } catch (err) {
-        const entry = { issue: issue.number, error: errorMessage(err) };
-        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-        errors.push(entry);
-        continue;
-      }
-      if (evaluation.kind === "budget-exhausted") {
-        budgetExhausted = true;
-        break;
-      }
-      if (evaluation.kind === "skip") continue;
-      if (evaluation.kind === "deferred") {
-        deferredIssues.push({ issue: evaluation.issue, reason: evaluation.reason });
-        continue;
-      }
-      if (evaluation.kind === "transient-error") {
-        const entry = { issue: evaluation.issue, error: evaluation.error };
-        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-        errors.push(entry);
-        continue;
-      }
-      if (evaluation.kind === "none") {
-        const statusCalls = existingItemId ? 1 : 2;
-        if (budgetRemaining() < statusCalls) {
-          budgetExhausted = true;
-          break;
-        }
-        counter.used += statusCalls;
-        try {
-          await setProjectStatus(token, issue.id, "In review", existingItemId, counter);
-          recovered.push(issue.number);
-          actions.push({
-            issue: issue.number,
-            status: "In review",
-            pr: openPr.number,
-            reason: "dead-worker-open-pr-in-review",
-          });
-        } catch (err) {
-          const entry = { issue: issue.number, error: errorMessage(err) };
-          console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-          errors.push(entry);
-        }
-        continue;
-      }
-
-      const statusCalls = evaluation.existingItemId ? 1 : 2;
-      if (budgetRemaining() < statusCalls + 1) {
-        budgetExhausted = true;
-        break;
-      }
-      const meta: Record<string, unknown> = {
-        reason: evaluation.reason,
-        ...(evaluation.prNumber !== undefined ? { pr: evaluation.prNumber } : {}),
-        ...(evaluation.sha !== undefined ? { sha: evaluation.sha } : {}),
-      };
-      counter.used += statusCalls + 1;
-      try {
-        const launchRes = await launchWithStatus(
-          token,
-          "dead-worker-recovery",
-          evaluation.issueId,
-          evaluation.issueNumber,
-          evaluation.body,
-          "In review",
-          "In progress",
-          meta,
-          evaluation.existingItemId,
-          counter,
-        );
-        if (launchRes.triggered === true) {
-          recovered.push(evaluation.issueNumber);
-          actions.push({ issue: evaluation.issueNumber, status: "In review", ...meta });
-        } else {
-          counter.used++;
-          errors.push({
-            issue: evaluation.issueNumber,
-            error: typeof launchRes.error === "string" ? launchRes.error : "launch-failed",
-            ...(typeof launchRes.rollbackError === "string"
-              ? { rollbackError: launchRes.rollbackError }
-              : {}),
-          });
-        }
-      } catch (err) {
-        const entry = { issue: evaluation.issueNumber, error: errorMessage(err) };
-        console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
-        errors.push(entry);
-      }
+      if (budgetExhausted) break;
     }
-    if (budgetExhausted) break;
   }
 
   return {
