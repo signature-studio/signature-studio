@@ -110,6 +110,7 @@ typedef struct {
     int32_t data;           /* button / wheel delta */
     uint32_t vk, scan;
     int ext, repeat;
+    int ime;                /* Issue #1947: a key an IME took (ss_input.h): a text field gets it only as the composition */
     uint32_t mk;            /* MK_* flags at the event (the keys and buttons the host held when it fed the event in) */
     uint64_t hwnd;          /* taskbar target or detached presentation root (0 for desktop hardware input) */
     uint64_t ticks;
@@ -118,8 +119,12 @@ typedef struct {
 static hwev evq[EV_MAX];
 static unsigned ev_head, ev_n;
 static unsigned last_consumer = (unsigned)-1;   /* decision 0280, L1c: the thread that last took a host event out of the queue or retrieved a message made of one */
+/* Issue #1947: the composition shown in the window ime_hwnd, in UTF-16 units (the units that the next SS_TXT_COMPOSE / SS_TXT_COMMIT / SS_TXT_CANCEL with first takes away) */
+static uint64_t ime_hwnd;
+static unsigned ime_len;
 
-#define OUT_MAX 32u
+#define OUT_MAX 128u   /* Issue #1947: one text event takes away a composition of ime_len units (one WM_KEYDOWN VK_BACK each) and then posts its unit. Known limit: a take-away of more than 127 units
+                        * overflows this queue and out_push drops the rest (a rename box's composition is a few units; the messages are not chunked across calls) */
 static struct { ss_tmsg m[OUT_MAX]; unsigned head, n; unsigned thread; } outq;
 
 static uint32_t lparam_xy(int32_t x, int32_t y) { return ((uint32_t)(uint16_t)y << 16) | (uint32_t)(uint16_t)x; }
@@ -133,7 +138,7 @@ static void note_changebits(const hwev *e)
 
     if (!ev_thread(e, &t)) return;
     q = ss_thread_queue(t, 1);
-    if (q) q->changebits |= e->kind == SS_IN_MOVE ? SS_QS_MOUSEMOVE : (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) ? SS_QS_KEY : SS_QS_MOUSEBUTTON;
+    if (q) q->changebits |= e->kind == SS_IN_MOVE ? SS_QS_MOUSEMOVE : (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP || e->kind == SS_IN_TEXT) ? SS_QS_KEY : SS_QS_MOUSEBUTTON;
 }
 
 static int host_mouse(uint64_t hwnd, int kind, int32_t x, int32_t y, int32_t data)
@@ -213,7 +218,8 @@ static int host_key(uint64_t hwnd, int kind, uint32_t vk, uint32_t scan, int ext
     ss_win_pointer_get(&e->x, &e->y);
     e->vk = vk;
     e->scan = scan;
-    e->ext = extended != 0;
+    e->ext = (extended & 1) != 0;
+    e->ime = (extended & 2) != 0;
     e->repeat = kind == SS_IN_KDOWN && (key_async[vk] & 0x80) != 0;     /* a key that is down and goes down again: auto-repeat */
     e->ticks = clk();
     set_key(key_async, vk, kind == SS_IN_KDOWN);
@@ -224,6 +230,27 @@ static int host_key(uint64_t hwnd, int kind, uint32_t vk, uint32_t scan, int ext
 }
 
 int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended) { return host_key(0, kind, vk, scan, extended); }
+
+/* Issue #1947: a text unit (ss_input.h SS_TXT_*) is queued like a key: its target is the key target when it is taken (translate_text). `ext` carries `first`, `vk` the code unit. */
+int ss_input_host_text(int op, uint32_t unit, int first)
+{
+    hwev *e;
+
+    if (op != SS_TXT_COMPOSE && op != SS_TXT_COMMIT && op != SS_TXT_CANCEL) return 0;
+    if (ev_n >= EV_MAX) return 0;
+    e = &evq[(ev_head + ev_n) % EV_MAX];
+    memset(e, 0, sizeof *e);
+    e->kind = SS_IN_TEXT;
+    e->data = op;
+    e->vk = unit & 0xFFFFu;
+    e->ext = first != 0;
+    ss_win_pointer_get(&e->x, &e->y);
+    e->ticks = clk();
+    ev_n++;
+    note_changebits(e);
+    ss_thread_wake_check();
+    return 1;
+}
 
 int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_t c)
 {
@@ -426,17 +453,17 @@ uint64_t ss_input_next_tick(unsigned thread)
 /* ------------------------------------------------------------------------------------------------------------- translation of a raw event into messages */
 /* The messages made for one thread, in order, before the retrieval call picks one (a message that PM_NOREMOVE leaves stays here; declared near evq). */
 
-static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t ticks, int32_t px, int32_t py)
+/* 1 when the message is made (in outq, or posted to the other thread), 0 when it is dropped (the queue is full) */
+static int out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t ticks, int32_t px, int32_t py)
 {
     ss_tmsg *m;
 
     /* Never mix messages for two different owner threads inside the single-thread outq (e.g. WM_MOUSELEAVE
      * for thread 0 when moving into PluginManager on thread N): route the mismatched thread directly via post. */
     if (outq.n > 0 && outq.thread != thread) {
-        if (ss_thread_post) (void)ss_thread_post(thread, hwnd, msg, wp, lp);
-        return;
+        return ss_thread_post ? ss_thread_post(thread, hwnd, msg, wp, lp) != 0 : 0;
     }
-    if (outq.n >= OUT_MAX) return;
+    if (outq.n >= OUT_MAX) return 0;
     outq.thread = thread;
     m = &outq.m[(outq.head + outq.n) % OUT_MAX];
     memset(m, 0, sizeof *m);
@@ -448,6 +475,7 @@ static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, 
     m->ptx = px;
     m->pty = py;
     outq.n++;
+    return 1;
 }
 
 /* The window that gets the mouse event: the capture window if some window has the capture, else the window at the point. Learn WM_MOUSEMOVE: "If the mouse is not captured, the message is posted to the window that contains
@@ -537,7 +565,7 @@ static int ev_thread(const hwev *e, unsigned *thread)
         if (!ss_win_detached_view(e->hwnd, &x, &y, thread)) return 0;
         if (e->kind == SS_IN_DETACHED_CLOSE || e->kind == SS_IN_DETACHED_SIZE) return 1;
     }
-    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) return key_target(e->hwnd, thread) != 0;
+    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP || e->kind == SS_IN_TEXT) return key_target(e->hwnd, thread) != 0;
     if (e->kind == SS_IN_WHEEL && !e->hwnd) return ss_win_input_key_target(thread) != 0;
     if (e->kind == SS_IN_DISPLAY) {   /* decision 0212: a system event, for the GUI thread: every window of this guest is owned by thread 0 (S-display-thread, a choice) */
         *thread = 0;
@@ -823,6 +851,8 @@ static void translate_wheel(const hwev *e)
     out_push(v.owner, w, SS_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 
+static int text_window(uint64_t w);
+
 static void translate_key(const hwev *e)
 {
     unsigned tt = 0;
@@ -851,9 +881,53 @@ static void translate_key(const hwev *e)
     if (alt && (msg == SS_WM_SYSKEYDOWN || msg == SS_WM_SYSKEYUP) && e->vk != VK_F10_) lp |= 1u << 29;
     if (prev) lp |= 1u << 30;
     if (!down) lp |= (1u << 30) | (1u << 31);
+    /* the key state follows the key whatever window gets the message (GetKeyState), so a key-up in another window still clears it; Issue #1947: an IME key in a text field gets no message (translate_text gives the character) */
     set_key(key_sync, e->vk, down);
+    if (e->ime && text_window(w)) return;
     out_push(v.owner, w, msg, vk, lp, e->ticks, e->x, e->y);
     ss_win_input_note(what, v.lid);
+}
+
+/* Issue #1947: the text of a composition goes to a text field only. The fields are the ones FL shows in its name boxes (TNameEditForm holds a TQuickEdit; the class names are the guest's, a choice of this model,
+ * S-text-class). Any other window gets no unit and no take-away: a take-away is a Backspace press, which an arranger or a piano roll would act on (it deletes their selection).
+ * Known limit (#1947): another edit control gets the keys an IME took as plain keys (translate_key), so it shows ASCII letters and no composition. The class list is kept here only. */
+static int text_window(uint64_t w)
+{
+    static const char *const cls[] = { "TQuickEdit", "TNameEditForm" };
+    ss_win_iview v;
+    size_t k;
+
+    if (!ss_win_input_view(w, &v)) return 0;
+    for (k = 0; k < sizeof cls / sizeof cls[0]; k++)
+        if (!strcmp(v.cls, cls[k])) return 1;
+    return 0;
+}
+
+/* Issue #1947: a text unit becomes WM_CHAR for the focus window when that window is a text field (text_window), one per UTF-16 code unit. The composition shown in the window (ime_len units) is taken away first when an operation starts (ext = first):
+ * a composition is replaced at each update and taken away by its cancel or its commit. The take-away is one Backspace press per unit as the keyboard makes it: a WM_KEYDOWN VK_BACK only, whose
+ * WM_CHAR 0x08 the guest's TranslateMessage makes (translate_key does the same for a real Backspace), so each unit deletes once. A focus window that changed starts a new count (the old composition is left where it was typed). */
+static void translate_text(const hwev *e)
+{
+    unsigned tt = 0;
+    uint64_t w = key_target(e->hwnd, &tt);
+    ss_win_iview v;
+    unsigned k;
+
+    if (!w || !ss_win_input_view(w, &v) || !text_window(w)) {
+        ime_len = 0;
+        ime_hwnd = 0;
+        return;
+    }
+    if (e->ext) {
+        if (ime_hwnd == w)
+            for (k = 0; k < ime_len; k++)
+                out_push(v.owner, w, SS_WM_KEYDOWN, 0x08u, 1u | (0x0Eu << 16), e->ticks, e->x, e->y);
+        ime_len = 0;
+        ime_hwnd = w;
+    }
+    if (e->data == SS_TXT_CANCEL) return;
+    /* only a unit that is made counts: the take-away of the next operation then deletes no more than the guest holds */
+    if (out_push(v.owner, w, SS_WM_CHAR, e->vk, 1u, e->ticks, e->x, e->y) && e->data == SS_TXT_COMPOSE) ime_len++;
 }
 
 static void translate_one(const hwev *e)
@@ -862,6 +936,7 @@ static void translate_one(const hwev *e)
     case SS_IN_MOVE: case SS_IN_BDOWN: case SS_IN_BUP: translate_mouse(e); break;
     case SS_IN_WHEEL: translate_wheel(e); break;
     case SS_IN_KDOWN: case SS_IN_KUP: translate_key(e); break;
+    case SS_IN_TEXT: translate_text(e); break;
     default: break;
     }
 }

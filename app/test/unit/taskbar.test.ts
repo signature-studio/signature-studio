@@ -119,6 +119,7 @@ describe('the syscmd event on the IdleDriver road (decision 0272: the same road 
       clockTo: (t) => {
         calls.push(`clock ${t}`);
       },
+      text: () => 1,
       ...(withSyscommand
         ? {
             syscommand: (lid: number, cmd: number) => {

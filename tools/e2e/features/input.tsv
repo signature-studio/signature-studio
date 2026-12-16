@@ -45,10 +45,10 @@ input/key/space	key	Space	空白が入力欄に入り、ゲストのメモリの
 input/key/backspace	key	Backspace	Backspace で最後の字が消え、確定した名前は残りの字になる	字を打ち、Backspace、Enter
 input/key/delete	key	Delete	Delete で挿入位置の後ろの字が消える	Home の後に Delete、Enter
 input/key/repeat	key	キーの繰り返し(押しっぱなし)	押しっぱなしの三回の押下が、三回分の動きになる(キャレットは三字、プルダウンは三項目)	autoRepeat の rawKeyDown を三回、続けて keyUp
-input/key/ime-compose	ime	IME の合成	日本語の合成文字が入力欄に入る。現状は届かない(既知の欠陥。マーク new)	Input.imeSetComposition(にほん)
-input/key/ime-convert	ime	IME の変換	変換後の文字が入力欄に入る。現状は届かない(既知の欠陥。マーク new)	合成を別の文字(日本)に差し替える
-input/key/ime-commit	ime	IME の確定	確定した文字が入力欄に入る。現状は届かない(既知の欠陥。マーク new)	Input.insertText(日本)
-input/key/ime-cancel	ime	IME の取り消し	合成を取り消すと、入力欄に文字が残らない。現状は合成の文字が届かない(マーク new)	合成(ゑ)の後に空の合成で取り消す
+input/key/ime-compose	ime	IME の合成	日本語の合成文字が入力欄に入る。合成は文字単位で WM_CHAR としてゲストへ届く	Input.imeSetComposition(にほん)
+input/key/ime-convert	ime	IME の変換	変換後の文字が入力欄に入る。合成の差し替えは直前の合成文字を消してから届く	合成を別の文字(日本)に差し替える
+input/key/ime-commit	ime	IME の確定	確定した文字が入力欄に入る。確定の文字は合成を消してから届く	Input.insertText(日本)
+input/key/ime-cancel	ime	IME の取り消し	合成を取り消すと、入力欄に文字が残らない。取り消しは合成の文字を消す	合成(ゑ)の後に空の合成で取り消す
 input/key/ctrl-n	key	Ctrl+N	空の曲で Ctrl+N: キーがエンジンに届き、ボックスは出ず、デスクの画素は変わらない。現状は「名前を付けて保存」(TNewProjForm)が出る(マーク new)	Ctrl+N(guest.ctrl)
 input/key/release	key	キーを離す	キーの押下と解放の組が、両方エンジンに届く	F12 の押下と解放
 input/clipboard/copy-prompt	clipboard	コピー(権限 prompt)	Ctrl+C が選んだ文字をページの Clipboard API へ渡す。書けない時は理由が記録に残る	Ctrl+A、Ctrl+C。権限は Browser.setPermission で prompt

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { keyInfo, keyPolicy, KEY_TABLE } from '../../src/input/keymap.ts';
+import { IN, TEXT_OP, type RawInput } from '../../src/input/events.ts';
+import { ImeComposer, keyInfo, keyPolicy, KEY_TABLE, textRecords, utf16Units } from '../../src/input/keymap.ts';
+import { InputTracker } from '../../src/input/tracker.ts';
 
 const ev = (
   code: string,
@@ -125,10 +127,219 @@ describe('what the desktop does with a key', () => {
   it('Tab goes to the engine when the user asks for it', () => {
     expect(keyPolicy(ev('Tab'), { sendTab: true })).toMatchObject({ forward: true, prevent: true });
   });
-  it('does not forward the Meta keys, an IME composition, or a code it does not know; and suppresses nothing for them', () => {
+  it('does not forward the Meta keys or a code it does not know; and suppresses nothing for them', () => {
     expect(keyPolicy(ev('MetaLeft'))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyA', { isComposing: true }))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyA', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
     expect(keyPolicy(ev('MediaPlayPause'))).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy(ev('MediaPlayPause', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
+  });
+  it('a key an IME took (isComposing or keyCode 229) is forwarded with the IME flag, and its browser action is left to the IME (issue #1947)', () => {
+    for (const o of [{ isComposing: true }, { keyCode: 229 }]) {
+      expect(keyPolicy(ev('KeyA', o))).toEqual({ forward: true, prevent: false, why: 'ime', ime: true });
+      expect(keyPolicy(ev('Space', o))).toMatchObject({ forward: true, prevent: false, ime: true });
+    }
+    expect(keyPolicy(ev('KeyA'))).toEqual({ forward: true, prevent: true, why: 'forward' });
+    expect(keyPolicy(ev('KeyA', { keyCode: 65 }))).toMatchObject({ forward: true, prevent: true, why: 'forward' });
+  });
+  it('an IME key keeps the Tab, Ctrl+W and Meta rules: the browser keeps those keys too', () => {
+    expect(keyPolicy(ev('Tab', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy(ev('KeyW', { keyCode: 229, ctrlKey: true }))).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy(ev('MetaLeft', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
+  });
+});
+
+describe('the key records of an IME key (issue #1947): the IME flag is bit 1 of ext, released with the key', () => {
+  const keys = (rs: RawInput[]) => rs.filter((r): r is Extract<RawInput, { k: 'key' }> => r.k === 'key');
+  it('a letter the IME took goes down with ext 2, and goes up with ext 2 too (a text field is given neither)', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    t.keyDown('KeyA', true);
+    t.keyUp('KeyA', true);
+    expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
+      [IN.KDOWN, 0x41, 2],
+      [IN.KUP, 0x41, 2],
+    ]);
+  });
+  it('a key without the IME keeps ext 0, and the extended key keeps ext 1 with or without the IME flag', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    t.keyDown('KeyA');
+    t.keyDown('ArrowLeft', true);
+    t.keyUp('ArrowLeft', true);
+    expect(keys(got).map((r) => r.ext)).toEqual([0, 3, 3]);
+  });
+  it('a release of the desktop (blur) sends the IME key up with the same flag it went down with', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    t.keyDown('KeyB', true);
+    t.releaseAll();
+    expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
+      [IN.KDOWN, 0x42, 2],
+      [IN.KUP, 0x42, 2],
+    ]);
+  });
+  it('a key goes up with the flag it went down with, whatever the flag of its keyup event says', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    t.keyDown('KeyA');
+    t.keyUp('KeyA', true);
+    t.keyDown('KeyB', true);
+    t.keyUp('KeyB', false);
+    expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
+      [IN.KDOWN, 0x41, 0],
+      [IN.KUP, 0x41, 0],
+      [IN.KDOWN, 0x42, 2],
+      [IN.KUP, 0x42, 2],
+    ]);
+  });
+});
+
+describe('IME composition: the text the page sends (issue #1947)', () => {
+  it('a composition is shown as its string now and ends with one commit; the browser beforeinput of the composition is not sent again', () => {
+    const c = new ImeComposer();
+    const ops = [
+      ...c.start(),
+      ...c.insert('に', 'insertCompositionText'),
+      ...c.update('に'),
+      ...c.insert('にほ', 'insertCompositionText'),
+      ...c.update('にほ'),
+      ...c.insert('日本', 'insertFromComposition'),
+      ...c.end('日本'),
+    ];
+    expect(ops).toEqual([
+      { k: 'compose', text: 'に' },
+      { k: 'compose', text: 'にほ' },
+      { k: 'commit', text: '日本' },
+    ]);
+  });
+  it('a repeated update with the same string is not sent twice', () => {
+    const c = new ImeComposer();
+    c.start();
+    expect(c.update('か')).toEqual([{ k: 'compose', text: 'か' }]);
+    expect(c.update('か')).toEqual([]);
+    expect(c.update('かん')).toEqual([{ k: 'compose', text: 'かん' }]);
+  });
+  it('a composition that ends empty is cancelled: nothing stays', () => {
+    const c = new ImeComposer();
+    const ops = [...c.start(), ...c.update('にほん'), ...c.update(''), ...c.end('')];
+    expect(ops).toEqual([{ k: 'compose', text: 'にほん' }, { k: 'cancel' }]);
+    expect(c.end('')).toEqual([]);
+  });
+  it('a commit is not sent again when the browser reports the same text as an insertText after compositionend', () => {
+    const c = new ImeComposer();
+    c.start();
+    expect(c.end('日本')).toEqual([{ k: 'commit', text: '日本' }]);
+    expect(c.insert('日本', 'insertText')).toEqual([]);
+    expect(c.insert('日本', 'insertText')).toEqual([{ k: 'commit', text: '日本' }]);
+  });
+  it('text typed without a composition is a commit (the insertText of a browser that makes no key event of it)', () => {
+    const c = new ImeComposer();
+    expect(c.insert('あ', 'insertText')).toEqual([{ k: 'commit', text: 'あ' }]);
+    expect(c.insert('', 'insertText')).toEqual([]);
+    expect(c.insert('x', 'deleteContentBackward')).toEqual([]);
+  });
+  it('an IME commit the browser labels insertCompositionText or insertFromComposition, outside a composition, is a commit too', () => {
+    const c = new ImeComposer();
+    expect(c.insert('日本', 'insertCompositionText')).toEqual([{ k: 'commit', text: '日本' }]);
+    expect(c.insert('日本', 'insertFromComposition')).toEqual([{ k: 'commit', text: '日本' }]);
+  });
+  it('an insertText while a composition is open is the composition: nothing is sent for it', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.update('あ');
+    expect(c.insert('あ', 'insertText')).toEqual([]);
+  });
+  it('a forwarded key drops the guard of the last composition, so a later insertText of the same string is sent', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.end('日本');
+    c.noteKey();
+    expect(c.insert('日本', 'insertText')).toEqual([{ k: 'commit', text: '日本' }]);
+  });
+  it('a surrogate pair stays one string and two UTF-16 code units; a composition may hold one', () => {
+    const c = new ImeComposer();
+    c.start();
+    const ops = c.end('𠮷');
+    expect(ops).toEqual([{ k: 'commit', text: '𠮷' }]);
+    expect(utf16Units('𠮷')).toEqual([0xd842, 0xdfb7]);
+    expect(utf16Units('日本')).toEqual([0x65e5, 0x672c]);
+    expect(utf16Units('')).toEqual([]);
+  });
+});
+
+describe('the text records the engine takes (issue #1947)', () => {
+  it('a composition is one record per UTF-16 unit, the first one taking the composition shown before away', () => {
+    expect(textRecords({ k: 'compose', text: '日本' })).toEqual([
+      { op: TEXT_OP.COMPOSE, unit: 0x65e5, first: true },
+      { op: TEXT_OP.COMPOSE, unit: 0x672c, first: false },
+    ]);
+  });
+  it('a surrogate pair is two records of the same operation; a commit is a commit record', () => {
+    expect(textRecords({ k: 'commit', text: '𠮷' })).toEqual([
+      { op: TEXT_OP.COMMIT, unit: 0xd842, first: true },
+      { op: TEXT_OP.COMMIT, unit: 0xdfb7, first: false },
+    ]);
+  });
+  it('a composition that becomes empty and a cancel are one cancel record with no unit; an empty commit is nothing', () => {
+    expect(textRecords({ k: 'compose', text: '' })).toEqual([{ op: TEXT_OP.CANCEL, unit: 0, first: true }]);
+    expect(textRecords({ k: 'cancel' })).toEqual([{ op: TEXT_OP.CANCEL, unit: 0, first: true }]);
+    expect(textRecords({ k: 'commit', text: '' })).toEqual([]);
+  });
+  it('the tracker sends a composition as text records of the RawInput vocabulary, in order', () => {
+    const sent: RawInput[] = [];
+    new InputTracker((r) => sent.push(r)).text({ k: 'compose', text: 'ね' });
+    expect(sent).toEqual([{ k: 'text', kind: IN.TEXT, op: TEXT_OP.COMPOSE, unit: 0x306d, first: true }]);
+  });
+  it('an IME sequence (compose, convert, commit) through the composer is the records of each step', () => {
+    const c = new ImeComposer();
+    c.start();
+    const steps = [...c.update('に'), ...c.update('にほ'), ...c.end('日本')].flatMap(textRecords);
+    expect(steps.map((s) => [s.op, s.unit, s.first])).toEqual([
+      [TEXT_OP.COMPOSE, 0x306b, true],
+      [TEXT_OP.COMPOSE, 0x306b, true],
+      [TEXT_OP.COMPOSE, 0x307b, false],
+      [TEXT_OP.COMMIT, 0x65e5, true],
+      [TEXT_OP.COMMIT, 0x672c, false],
+    ]);
+  });
+  it('a reset during a composition cancels it; a reset outside one sends nothing', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.update('か');
+    expect(c.reset()).toEqual([{ k: 'cancel' }]);
+    expect(c.reset()).toEqual([]);
+    expect(c.insert('か', 'insertText')).toEqual([]);
+    expect(c.end('')).toEqual([]);
+    expect(c.insert('か', 'insertText')).toEqual([{ k: 'commit', text: 'か' }]);
+  });
+  it('a reset takes the composition away for good: the browser still has it open, so its later update and end send no text (issue #1947 review)', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.update('にほん');
+    expect(c.reset()).toEqual([{ k: 'cancel' }]);
+    expect(c.isComposing).toBe(true);
+    expect(c.update('にほん')).toEqual([]);
+    expect(c.update('にほんご')).toEqual([]);
+    expect(c.end('日本語')).toEqual([]);
+    expect(c.isComposing).toBe(false);
+    expect(c.insert('日本語', 'insertFromComposition')).toEqual([]);
+    expect(c.insert('日本語', 'insertText')).toEqual([{ k: 'commit', text: '日本語' }]);
+  });
+  it('the compositionend of a discarded composition sends nothing; text inserted after it is a commit', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.update('か');
+    c.reset();
+    expect(c.end('')).toEqual([]);
+    expect(c.insert('か', 'insertText')).toEqual([{ k: 'commit', text: 'か' }]);
+  });
+  it('a composition started after a discarded one is sent normally', () => {
+    const c = new ImeComposer();
+    c.start();
+    c.update('か');
+    c.reset();
+    c.end('か');
+    c.start();
+    expect(c.update('き')).toEqual([{ k: 'compose', text: 'き' }]);
+    expect(c.end('木')).toEqual([{ k: 'commit', text: '木' }]);
   });
 });

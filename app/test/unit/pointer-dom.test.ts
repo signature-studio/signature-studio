@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { BTN, IN, type RawInput } from '../../src/input/events.ts';
+import { BTN, IN, TEXT_OP, type RawInput } from '../../src/input/events.ts';
 import { attachDesktopInput } from '../../src/input/pointer.ts';
 import type { InputMeta } from '../../src/ui/latency.ts';
 
@@ -7,11 +7,23 @@ import type { InputMeta } from '../../src/ui/latency.ts';
 class FakeEl extends EventTarget {
   focused = 0;
   captured: number[] = [];
+  style: Record<string, string> = {};
+  contentEditable = 'false';
+  spellcheck = true;
+  childNodes: { nodeType: number; remove(): void }[] = [];
   focus(): void {
     this.focused++;
   }
   setPointerCapture(id: number): void {
     this.captured.push(id);
+  }
+}
+// an element that allows a shadow root (the desktop is a div): the desktop must not get one, its canvas is a light-DOM child (a shadow root without a slot hides it)
+class ShadowEl extends FakeEl {
+  shadowCalls = 0;
+  attachShadow(): never {
+    this.shadowCalls++;
+    throw new Error('a shadow root of the desktop would hide its canvas');
   }
 }
 let winT: EventTarget, docT: EventTarget & { visibilityState: string };
@@ -119,6 +131,35 @@ describe('attachDesktopInput', () => {
     inside = true;
     await fall(() => docT.dispatchEvent(ptr('pointerdown')));
     expect(el.focused).toBe(4); // a press on the desktop itself does not excuse the fall
+  });
+  it("a non-text descendant of the desktop is no text entry though it inherits the desktop's editability (a WebView2 face is an iframe under it): the focus comes back; an element editable itself keeps it", async () => {
+    const { el } = make();
+    const doc = docT as unknown as { activeElement: unknown };
+    el.focus = (): void => {
+      el.focused++;
+      doc.activeElement = el;
+    };
+    const face = Object.assign(new FakeEl(), {
+      tagName: 'IFRAME',
+      isContentEditable: true,
+      contains: (): boolean => false,
+    });
+    face.contentEditable = 'inherit';
+    const field = Object.assign(new FakeEl(), { tagName: 'DIV', contains: (): boolean => false });
+    field.contentEditable = 'plaintext-only';
+    const out = async (to: FakeEl): Promise<void> => {
+      doc.activeElement = el;
+      doc.activeElement = to;
+      const ev = new Event('focusout');
+      Object.assign(ev, { relatedTarget: to });
+      el.dispatchEvent(ev);
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    await out(face);
+    expect(el.focused).toBe(1);
+    expect(doc.activeElement).toBe(el);
+    await out(field);
+    expect(el.focused).toBe(1);
   });
   it('a real click sequence: pointerdown focuses and captures, the events carry screen coordinates, pointerup ends it', () => {
     const { el, raws } = make();
@@ -324,5 +365,194 @@ describe('attachDesktopInput: the event timeStamp goes with every input it cause
     h.detach();
     el.dispatchEvent(stamped(key('keydown', 'KeyA'), 5));
     expect(got).toHaveLength(0);
+  });
+});
+
+describe('attachDesktopInput: the composition and the text the browser inserts (issue #1947)', () => {
+  const comp = (type: string, data?: string): Event & { data?: string } => Object.assign(new Event(type), { data });
+  const insert = (data: string, inputType = 'insertText'): Event & { data: string; inputType: string } =>
+    Object.assign(new Event('beforeinput', { cancelable: true }), { data, inputType });
+  // a text node the browser wrote into the desktop for a composition (the fake's childNodes take it out on remove)
+  const textNode = (el: FakeEl): void => {
+    const n = {
+      nodeType: 3,
+      remove: (): void => {
+        el.childNodes = el.childNodes.filter((c) => c !== n);
+      },
+    };
+    el.childNodes.push(n);
+  };
+  it('the main desktop is the editable element (plain text) and gets no shadow root: its canvas stays rendered', () => {
+    const el = new ShadowEl();
+    const h = attachDesktopInput(el as unknown as HTMLElement, {
+      enabled: () => true,
+      onRaw: () => undefined,
+      rect: () => rect,
+    });
+    expect(el.shadowCalls).toBe(0);
+    expect(el.contentEditable).toBe('plaintext-only');
+    h.detach();
+  });
+  it('a composition goes to the engine as text records, replaced at each update, and ends with a commit', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'にほん'));
+    el.dispatchEvent(comp('compositionupdate', '日本'));
+    el.dispatchEvent(comp('compositionend', '日本'));
+    const texts = raws.map(([r]) => r).filter((r): r is Extract<RawInput, { k: 'text' }> => r.k === 'text');
+    expect(texts.map((t) => [t.op, t.unit, t.first])).toEqual([
+      [1, 0x306b, true],
+      [1, 0x307b, false],
+      [1, 0x3093, false],
+      [1, 0x65e5, true],
+      [1, 0x672c, false],
+      [2, 0x65e5, true],
+      [2, 0x672c, false],
+    ]);
+  });
+  it('a text the browser inserts outside a composition is a commit, and the browser does not insert it', () => {
+    const { el, raws } = make();
+    const e = insert('ね');
+    el.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(true);
+    expect(raws.map(([r]) => r)).toEqual([{ k: 'text', kind: IN.TEXT, op: 2, unit: 0x306d, first: true }]);
+  });
+  it("a composition's own beforeinput is left to the browser: nothing is sent for it", () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    const e = insert('に', 'insertCompositionText');
+    el.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(false);
+    expect(raws.filter(([r]) => r.k === 'text')).toEqual([]);
+  });
+  it('the text the browser wrote for a composition leaves the desktop when the composition ends; the desktop keeps the focus', () => {
+    const { el } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    textNode(el);
+    el.dispatchEvent(comp('compositionupdate', 'に'));
+    expect(el.childNodes.map((n) => n.nodeType)).toEqual([3]);
+    el.dispatchEvent(comp('compositionend', 'に'));
+    expect(el.childNodes).toEqual([]);
+    expect(el.focused).toBe(0);
+  });
+  it('a blur while the engine cannot take input takes the composition away with no text record: a disabled engine gets nothing (issue #1947 review)', () => {
+    const { el, raws, on } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'に'));
+    raws.length = 0;
+    on.enabled = false;
+    el.dispatchEvent(new Event('blur'));
+    expect(raws.filter(([r]) => r.k === 'text')).toEqual([]);
+  });
+  it('a paste or a drop is stopped: the engine takes text through the keys and the composition only, enabled or not', () => {
+    for (const enabled of [true, false]) {
+      const { el, raws } = make(enabled);
+      for (const type of ['paste', 'drop']) {
+        const e = new Event(type, { cancelable: true });
+        el.dispatchEvent(e);
+        expect(e.defaultPrevented).toBe(true);
+      }
+      expect(raws).toHaveLength(0);
+    }
+  });
+  it('a text insertion is cancelled and sent nowhere while the engine is disabled (starting, stopped)', () => {
+    const { el, raws } = make(false);
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'に'));
+    const c = insert('に', 'insertCompositionText');
+    el.dispatchEvent(c);
+    expect(c.defaultPrevented).toBe(false); // the composition's own text: the browser writes it, the desktop takes it away when it ends
+    el.dispatchEvent(comp('compositionend', 'に'));
+    const e = insert('ね');
+    el.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(true);
+    expect(raws).toHaveLength(0);
+  });
+  it('a duplicate insertText after compositionend is cancelled and not sent a second time', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionend', '日本'));
+    const dup = insert('日本');
+    el.dispatchEvent(dup);
+    expect(dup.defaultPrevented).toBe(true);
+    const texts = raws.map(([r]) => r).filter((r): r is Extract<RawInput, { k: 'text' }> => r.k === 'text');
+    expect(texts.map((t) => [t.op, t.unit])).toEqual([
+      [2, 0x65e5],
+      [2, 0x672c],
+    ]);
+  });
+  it('a text node the browser wrote outside a composition is taken away at the input event, and kept while a composition is open', () => {
+    const { el } = make();
+    textNode(el);
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(new Event('input'));
+    expect(el.childNodes).toHaveLength(1);
+    el.dispatchEvent(comp('compositionend', 'に'));
+    textNode(el);
+    el.dispatchEvent(new Event('input'));
+    expect(el.childNodes).toEqual([]);
+  });
+  it('a press during an open composition takes the composition away before the press reaches the engine (the caret moves with the press)', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'にほん'));
+    raws.length = 0;
+    el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    const got = raws.map(([r]) => r);
+    const cancel = got.findIndex((r) => r.k === 'text' && r.op === TEXT_OP.CANCEL);
+    const down = got.findIndex((r) => r.k === 'mouse' && r.kind === IN.BDOWN);
+    expect(cancel).toBeGreaterThanOrEqual(0);
+    expect(down).toBeGreaterThan(cancel);
+    expect(got.filter((r) => r.k === 'text')).toHaveLength(1);
+  });
+  it('the take-away of a press is labelled with the press, not with the text (its label reaches the latency samples)', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'にほん'));
+    raws.length = 0;
+    el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    expect(raws.some(([r]) => r.k === 'text')).toBe(true);
+    expect(raws.every(([, from]) => from === 'pointerdown')).toBe(true);
+  });
+  it('after a press took a composition away, the browser still reports its update and end: none of its text reaches the engine (issue #1947 review)', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'にほん'));
+    el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    el.dispatchEvent(ptr('pointerup', { clientX: 300, clientY: 200, buttons: 0 }));
+    raws.length = 0;
+    el.dispatchEvent(comp('compositionupdate', 'にほんご'));
+    el.dispatchEvent(comp('compositionend', '日本語'));
+    expect(raws.filter(([r]) => r.k === 'text')).toEqual([]);
+    el.dispatchEvent(insert('日本語', 'insertFromComposition'));
+    expect(raws.filter(([r]) => r.k === 'text')).toEqual([]);
+  });
+  it('a cancelled pointer takes an open composition away too, and its later text is not sent', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'にほん'));
+    raws.length = 0;
+    el.dispatchEvent(ptr('pointercancel', { clientX: 300, clientY: 200, buttons: 0 }));
+    const cancels = raws.filter(([r]) => r.k === 'text' && r.op === TEXT_OP.CANCEL);
+    expect(cancels).toHaveLength(1);
+    el.dispatchEvent(comp('compositionupdate', 'にほんご'));
+    el.dispatchEvent(comp('compositionend', '日本語'));
+    expect(raws.filter(([r]) => r.k === 'text')).toHaveLength(1);
+  });
+  it('a hover over the desktop during an open composition keeps it: only a press or a release takes it away', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'に'));
+    raws.length = 0;
+    el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, buttons: 0 }));
+    expect(raws.filter(([r]) => r.k === 'text')).toEqual([]);
+    el.dispatchEvent(comp('compositionend', 'に'));
+  });
+  it("a key typed on the desktop while it is the editable element is the desktop's: forwarded, and its browser action suppressed", () => {
+    const { el, raws } = make();
+    const e = key('keydown', 'KeyA');
+    el.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(true);
+    expect(raws.map(([r]) => r)).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0 }]);
   });
 });

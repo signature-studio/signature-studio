@@ -42,6 +42,7 @@ function sim(opts: { maxQueue?: number } = {}) {
       log.push(`syscmd:${cmd}`);
       return 1;
     },
+    text: () => 1,
     clockTo: () => {},
   };
   const d = new IdleDriver(
@@ -374,7 +375,7 @@ describe('MergedMoves: the numbers merged into a move are answered with it, once
 describe('IdleDriver.submitBatch', () => {
   it('before the first idle the batch is dropped, each input counted', () => {
     const dropped: [number, string][] = [];
-    const engine: EngineInput = { mouse: () => 1, key: () => 1, clockTo: () => {} };
+    const engine: EngineInput = { mouse: () => 1, key: () => 1, clockTo: () => {}, text: () => 1 };
     const d = new IdleDriver(
       engine,
       { deliver: () => true, now: () => 0, setTimer: () => null, clearTimer: () => {} },
@@ -399,6 +400,7 @@ describe('IdleDriver.submitBatch', () => {
         calls.push(`key ${vk}`);
         return 1;
       },
+      text: () => 1,
       clockTo: () => {},
     };
     let resumes = 0;
@@ -434,6 +436,7 @@ describe('IdleDriver.submitBatch', () => {
         calls.push(`key ${vk}`);
         return 1;
       },
+      text: () => 1,
       clockTo: () => {},
     };
     const delivered: number[] = [];

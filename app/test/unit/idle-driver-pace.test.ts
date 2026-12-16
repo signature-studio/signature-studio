@@ -88,6 +88,7 @@ function sim(
         clockTo.push(t);
         if (t > virt) virt = t;
       },
+      text: () => 1,
     },
     host,
     {
@@ -351,7 +352,7 @@ describe('IdleDriver pace: the virtual clock follows the wall clock (decision 01
     const calls: number[] = [];
     let t = 5000;
     const d = new IdleDriver(
-      { mouse: () => 1, key: () => 1, clockTo: () => undefined },
+      { mouse: () => 1, key: () => 1, clockTo: () => undefined, text: () => 1 },
       {
         deliver: (c) => {
           calls.push(c);
@@ -382,7 +383,7 @@ describe('IdleDriver pace: the virtual clock follows the wall clock (decision 01
     const timers: [() => void, number][] = [];
     let t = 0;
     const d = new IdleDriver(
-      { mouse: () => 1, key: () => 1, clockTo: () => undefined },
+      { mouse: () => 1, key: () => 1, clockTo: () => undefined, text: () => 1 },
       {
         deliver: () => true,
         now: () => t,
