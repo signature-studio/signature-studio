@@ -336,8 +336,8 @@ static void kept_say(const char *what, const uint16_t *w, size_t n, uint64_t siz
     fprintf(stderr, "vfs-%s: \"%s\" %llu bytes\n", what, buf, (unsigned long long)size);
 }
 
-/* a file's content, as it is now, when it changed since it was last recorded (a lazy file is read first: it is written by the guest). An empty file is not kept (Issue #1385):
- * its path's record, if an earlier close kept one, is taken out (the deletion is not kept, ss_reg.c file_record) */
+/* a file's content, as it is now, when it changed since it was last recorded (a lazy file is read first: it is written by the guest). An empty file is kept as a record of size 0
+ * (the replay at start-up keeps an empty file too, Issue #1910), so a file the guest truncated to 0 bytes stays on the volume after the save. */
 static void kept_file(const char *api, ss_node *n)
 {
     size_t len;
@@ -347,13 +347,8 @@ static void kept_file(const char *api, ss_node *n)
     p = node_path(n, &len);
     if (ss_kept_file_put && ss_kept_file_del && under_profile(p, len)) {
         node_materialize(api, n);
-        if (n->size == 0) {
-            kept_say("empty", p, len, 0);
-            ss_kept_file_del(p, len);
-        } else {
-            kept_say("kept", p, len, n->size);
-            ss_kept_file_put(p, len, n->data, n->size);
-        }
+        kept_say("kept", p, len, n->size);
+        ss_kept_file_put(p, len, n->data, n->size);
     }
     free(p);
 }
