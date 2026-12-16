@@ -30,7 +30,7 @@ const COLD = start('engine-idle', 17714);
 const WARM = start('engine-idle', 11494, { timelineIdle: 11400, engineKind: 'warm-kind' });
 const WARMS = [WARM, WARM, WARM];
 
-const { composeBoot, bootSeries } = await import(pathToFileURL(TOOL).href).catch((e) => ({ composeBoot: undefined, bootSeries: undefined, importError: e }));
+const { composeBoot, bootSeries, measureBoot, POLL_MS } = await import(pathToFileURL(TOOL).href).catch((e) => ({ composeBoot: undefined, bootSeries: undefined, measureBoot: undefined, POLL_MS: undefined, importError: e }));
 
 check('合成: elapsedMs は温かい 3 回の中央値(11494)', () => composeBoot(COLD, WARMS).elapsedMs, 11494);
 check('合成: coldMs は 1 回目の elapsedMs(17714)', () => composeBoot(COLD, WARMS).coldMs, 17714);
@@ -85,6 +85,106 @@ for (const [name, outs, pick, want] of [
 }
 
 check('CLI: 引数が無ければ、使い方を出して終了コード 2(Chrome は起動しない)', () => spawnSync(process.execPath, [TOOL], { encoding: 'utf8' }).status, 2);
+
+check('POLL_MS is 100 ms to avoid 1s quantization overhead', () => POLL_MS, 100);
+
+{
+  // Deterministic fake clock/CDP: FINAL (+850ms) and afterIdle (+2500ms + second FINAL +400ms) must not inflate elapsedMs
+  const mkHarness = ({ states, finalMs = 850, finalResult, navError = null, afterIdleMs = 0, afterIdleFinal = null, afterIdleThrow = null }) => {
+    let clock = 1000;
+    let pollIdx = 0;
+    let finalCount = 0;
+    const sleeps = [];
+    const send = async (method) => {
+      if (method === 'Page.navigate') {
+        clock += 25;
+        return navError ? { errorText: navError } : { frameId: '1' };
+      }
+      return {};
+    };
+    const evaluate = async (expr) => {
+      if (expr.includes('timelineIdle')) {
+        finalCount += 1;
+        clock += finalMs;
+        if (finalCount > 1 && afterIdleFinal) return afterIdleFinal;
+        return finalResult;
+      }
+      const st = states[Math.min(pollIdx++, states.length - 1)];
+      return st === null ? null : { state: st };
+    };
+    const wait = async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    };
+    const afterIdle = afterIdleMs || afterIdleFinal || afterIdleThrow
+      ? async () => {
+          clock += afterIdleMs;
+          if (afterIdleThrow) throw new Error(afterIdleThrow);
+        }
+      : undefined;
+    return { send, evaluate, wait, now: () => clock, sleeps, afterIdle };
+  };
+
+  const r1H = mkHarness({
+    states: [null, 'running', 'engine-idle'],
+    finalMs: 850,
+    finalResult: { state: 'engine-idle', engineKind: 'wasm', timelineIdle: 210, engineLog: ['l1', 'l2'], documentTitle: 'app', standIn: false },
+  });
+  const r1 = await measureBoot({ send: r1H.send, evaluate: r1H.evaluate, url: 'http://127.0.0.1:1/', now: r1H.now, wait: r1H.wait });
+  ok('measureBoot: captures elapsedMs on engine-idle BEFORE FINAL (+850ms) runs and polls at POLL_MS=100', [r1.out.elapsedMs, r1.out.timelineIdle, r1.out.error, r1H.sleeps, r1.engineLog], [225, 210, null, [100, 100], ['l1', 'l2']]);
+
+  const r2H = mkHarness({
+    states: ['running', 'engine-idle'],
+    finalMs: 900,
+    finalResult: { state: 'engine-idle', engineKind: 'wasm', timelineIdle: 115, engineLog: ['before'], documentTitle: 'app', standIn: false },
+    afterIdleMs: 2500,
+    afterIdleFinal: { state: 'engine-idle', engineKind: 'wasm', timelineIdle: 115, engineLog: ['after1', 'after2'], documentTitle: 'done', standIn: false },
+  });
+  const r2 = await measureBoot({ send: r2H.send, evaluate: r2H.evaluate, url: 'http://127.0.0.1:1/', afterIdle: r2H.afterIdle, now: r2H.now, wait: r2H.wait });
+  ok('measureBoot: afterIdle (+2500ms) and second FINAL (+900ms) do not inflate elapsedMs while updating final state/log', [r2.out.elapsedMs, r2.out.documentTitle, r2.out.error, r2.engineLog], [125, 'done', null, ['after1', 'after2']]);
+
+  const r3H = mkHarness({
+    states: ['running', 'error'],
+    finalMs: 700,
+    finalResult: { state: 'error', engineKind: 'wasm', timelineIdle: null, engineLog: ['boom'], documentTitle: 'app', standIn: false },
+  });
+  const r3 = await measureBoot({ send: r3H.send, evaluate: r3H.evaluate, url: 'http://127.0.0.1:1/', now: r3H.now, wait: r3H.wait });
+  ok('measureBoot: captures elapsedMs on terminal error state before FINAL and preserves error message', [r3.out.elapsedMs, r3.out.error], [125, 'state error before the first idle']);
+
+  const r4H = mkHarness({
+    states: ['running', 'exited'],
+    finalMs: 600,
+    finalResult: { state: 'exited', engineKind: 'wasm', timelineIdle: 120, engineLog: ['exit'], documentTitle: 'app', standIn: false },
+  });
+  const r4 = await measureBoot({ send: r4H.send, evaluate: r4H.evaluate, url: 'http://127.0.0.1:1/', now: r4H.now, wait: r4H.wait });
+  ok('measureBoot: captures elapsedMs on terminal exited state before FINAL', [r4.out.elapsedMs, r4.out.state, r4.out.error], [125, 'exited', null]);
+
+  const r5H = mkHarness({
+    states: ['running'],
+    finalMs: 300,
+    finalResult: { state: 'running', engineKind: 'wasm', timelineIdle: null, engineLog: [], documentTitle: 'app', standIn: false },
+  });
+  const r5 = await measureBoot({ send: r5H.send, evaluate: r5H.evaluate, url: 'http://127.0.0.1:1/', now: r5H.now, wait: r5H.wait, waitLimitMs: 250 });
+  ok('measureBoot: timeout without terminal state falls back to now() - navAt', [r5.out.elapsedMs, r5.out.error.includes('within 250 ms')], [625, true]);
+
+  const r6H = mkHarness({
+    states: ['engine-idle'],
+    navError: 'net::ERR_CONNECTION_REFUSED',
+    finalResult: { state: 'engine-idle', engineKind: 'wasm', timelineIdle: 10, engineLog: [], documentTitle: 'app', standIn: false },
+  });
+  const r6 = await measureBoot({ send: r6H.send, evaluate: r6H.evaluate, url: 'http://127.0.0.1:1/', now: r6H.now, wait: r6H.wait });
+  ok('measureBoot: navigate failure falls back to now() - navAt and records navigate error', [r6.out.elapsedMs, r6.out.error], [25, 'navigate: net::ERR_CONNECTION_REFUSED']);
+
+  const r7H = mkHarness({
+    states: ['engine-idle'],
+    finalMs: 500,
+    finalResult: { state: 'engine-idle', engineKind: 'wasm', timelineIdle: 20, engineLog: [], documentTitle: 'app', standIn: false },
+    afterIdleMs: 1200,
+    afterIdleThrow: 'afterIdle boom',
+  });
+  const r7 = await measureBoot({ send: r7H.send, evaluate: r7H.evaluate, url: 'http://127.0.0.1:1/', afterIdle: r7H.afterIdle, now: r7H.now, wait: r7H.wait });
+  ok('measureBoot: afterIdle throw records error while preserving pre-FINAL elapsedMs', [r7.out.elapsedMs, r7.out.error], [25, 'afterIdle boom']);
+}
 
 console.log(failed === 0 ? 'all passed' : `${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;
