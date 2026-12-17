@@ -16,7 +16,7 @@ const INSTALLER_NAME = 'Setup Valhalla Room v2.0.5.exe';
 const INSTALLER = path.join(ROOT, 'lift/out-app/external-extra/small', INSTALLER_NAME);
 const LOCK_KEY = `installers/${INSTALLER_NAME}`;
 const UNICODE_ID = 'Inno Setup Setup Data (5.5.7) (u)';
-const SUPPORTED = 'Inno: setup data %ID% is not a supported version (6.7.0, 6.4.2, 6.4.2-xxhash, 6.4.0.1, 6.1.0, 5.5.7)';
+const SUPPORTED = 'Inno: setup data %ID% is not a supported version (6.7.0, 6.4.2, 6.4.2-xxhash, 6.4.0.1, 6.1.0, 6.0.0, 5.5.7)';
 const TSV = path.join(ROOT, 'inputs/external-plugins.tsv');
 let failed = 0;
 const ok = (name, got, want) => {
