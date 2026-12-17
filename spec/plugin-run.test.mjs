@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, requiresAudioFor, parseCliArgs, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -1269,13 +1269,25 @@ try {
       pluginKindOf({ key: 'generators.sytrus.sytrus_x64.dll' }) === 'generator' &&
       pluginKindOf({ key: 'effects.fruity-balance.fruity_balance_x64.dll' }) === 'effect');
 
-    ok('GHS-08: isSilentUtilityPlugin allows MIDI Out/Dashboard/Fruity Dance/Control Surface and rejects real instruments',
+    ok('GHS-08: isSilentUtilityPlugin allows only non-audio utility generators and rejects real instruments, audio hosts (Fruity Wrapper/Patcher/ReWired), and effects',
       isSilentUtilityPlugin('MIDI Out') === true &&
       isSilentUtilityPlugin('Dashboard') === true &&
       isSilentUtilityPlugin('Fruity Dance') === true &&
-      isSilentUtilityPlugin('Control Surface') === true &&
+      isSilentUtilityPlugin('Fruity Envelope Controller') === true &&
+      isSilentUtilityPlugin('Fruity Wrapper') === false &&
+      isSilentUtilityPlugin('Patcher') === false &&
+      isSilentUtilityPlugin('ReWired') === false &&
+      isSilentUtilityPlugin('Control Surface') === false &&
       isSilentUtilityPlugin('Sytrus') === false &&
       isSilentUtilityPlugin('3x Osc') === false);
+
+    ok('GHS-08: isSilenceOnlyFailure matches ONLY silence-only instantiated rows and rejects engineStop, scene error, or non-silence playFailures',
+      isSilenceOnlyFailure({ instantiated: true, error: null, engineStop: null, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'] }) === true &&
+      isSilenceOnlyFailure({ instantiated: true, error: null, engineStop: { exit: { reason: 'stopped', code: 134 } }, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'] }) === false &&
+      isSilenceOnlyFailure({ instantiated: true, error: 'scene err', engineStop: null, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'] }) === false &&
+      isSilenceOnlyFailure({ instantiated: true, error: null, engineStop: null, playFailures: ['fle thread 1 failed: SuspendError', 'nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'] }) === false &&
+      isSilenceOnlyFailure({ instantiated: true, error: null, engineStop: null, playFailures: [] }) === false &&
+      isSilenceOnlyFailure({ instantiated: false, error: null, engineStop: null, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'] }) === false);
 
     const genBase = { plugin: 'Sytrus', pluginKind: 'generator', sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
     const utilGenBase = { plugin: 'MIDI Out', pluginKind: 'generator', sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
@@ -1310,7 +1322,8 @@ try {
       passes({ ...fxBase, nonSilentQuanta: 12 }, { requireAudio: true }) === true &&
       passes({ ...fxBase, audioRequired: true, nonSilentQuanta: 12 }) === true);
 
-    // Multi-candidate audible retry when audioRequired=true: silent candidate #1 tries candidate #2 and selects sounding #2; if all are silent, falls back to #1 and flushes #1's capture
+    // Multi-candidate audible retry when audioRequired=true: silent-only candidate #1 tries candidate #2 and selects sounding #2; if all are silent, falls back to #1 and flushes #1's capture;
+    // non-silence failures (engineStop, SuspendError, scene error) on candidate #1 MUST NOT be masked by a sounding candidate #2!
     const retryWritten = [];
     const retryStderr = [];
     const fakeRetryEmit = (cap) => emitFailCapture(cap, {
@@ -1327,15 +1340,57 @@ try {
       attemptCandidate: async (p, { onDeferredFail }) => {
         if (p === 'silent1.flp') {
           onDeferredFail({ png: Buffer.from('S1'), shotPath: '.tmp-plugin-run-fail-s1.png', logLines: ['[err] silent-1'], runLine: 'run: silent-1\n' });
-          return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, error: null, engineStop: null, nonSilentQuanta: 0 };
+          return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'], error: null, engineStop: null, nonSilentQuanta: 0 };
         }
-        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: true, error: null, engineStop: null, nonSilentQuanta: 128 };
+        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: true, playFailures: [], error: null, engineStop: null, nonSilentQuanta: 128 };
       },
       attemptFallback: async () => { throw new Error('unused'); },
     });
-    ok('GHS-08: selectTargetAttempt retries past a silent asking candidate when audioRequired=true and passes on later audible candidate with zero fail capture',
+    ok('GHS-08: selectTargetAttempt retries past a silence-only asking candidate when audioRequired=true and passes on later audible candidate with zero fail capture',
       passes(audiblePick) && audiblePick.sceneFile === 'audible2.flp' && audiblePick.candidatesTried === 2 && retryWritten.length === 0 && retryStderr.length === 0,
       JSON.stringify({ audiblePick, retryWritten, retryStderr }));
+
+    const crashTried = [];
+    const crashNotMasked = await selectTargetAttempt({
+      pluginName: 'Sytrus',
+      pluginKind: 'generator',
+      audioRequired: true,
+      candidates: ['crash1.flp', 'audible2.flp'],
+      scene: 'c',
+      emitCapture: fakeRetryEmit,
+      attemptCandidate: async (p) => {
+        crashTried.push(p);
+        if (p === 'crash1.flp') {
+          return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, playFailures: ['state exited after the play', 'nonSilentQuanta did not rise in 8 s (nonSilentQuanta=null)'], error: null, engineStop: { exit: { reason: 'stopped', code: 134 } }, nonSilentQuanta: null };
+        }
+        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: true, playFailures: [], error: null, engineStop: null, nonSilentQuanta: 200 };
+      },
+      attemptFallback: async () => { throw new Error('unused'); },
+    });
+    ok('GHS-08: selectTargetAttempt does NOT mask candidate #1 engineStop by retrying candidate #2',
+      !passes(crashNotMasked) && crashNotMasked.sceneFile === 'crash1.flp' && crashNotMasked.engineStop !== null && crashTried.join(',') === 'crash1.flp',
+      JSON.stringify({ crashNotMasked, crashTried }));
+
+    const playErrTried = [];
+    const playErrNotMasked = await selectTargetAttempt({
+      pluginName: 'Sytrus',
+      pluginKind: 'generator',
+      audioRequired: true,
+      candidates: ['playfail1.flp', 'audible2.flp'],
+      scene: 'c',
+      emitCapture: fakeRetryEmit,
+      attemptCandidate: async (p) => {
+        playErrTried.push(p);
+        if (p === 'playfail1.flp') {
+          return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, playFailures: ['fle thread 2 failed: SuspendError', 'nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'], error: null, engineStop: null, nonSilentQuanta: 0 };
+        }
+        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: true, playFailures: [], error: null, engineStop: null, nonSilentQuanta: 200 };
+      },
+      attemptFallback: async () => { throw new Error('unused'); },
+    });
+    ok('GHS-08: selectTargetAttempt does NOT mask candidate #1 non-silence playFailure (SuspendError) by retrying candidate #2',
+      !passes(playErrNotMasked) && playErrNotMasked.sceneFile === 'playfail1.flp' && playErrTried.join(',') === 'playfail1.flp',
+      JSON.stringify({ playErrNotMasked, playErrTried }));
 
     const allSilentPick = await selectTargetAttempt({
       pluginName: 'Sytrus',
@@ -1346,12 +1401,12 @@ try {
       emitCapture: fakeRetryEmit,
       attemptCandidate: async (p, { onDeferredFail }) => {
         onDeferredFail({ png: Buffer.from(p), shotPath: `.tmp-plugin-run-fail-${p}.png`, logLines: [`[err] ${p}`], runLine: `run: ${p}\n` });
-        if (p === 'miss0.flp') return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: false, processed: false, error: 'miss', engineStop: null, nonSilentQuanta: null };
-        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, error: null, engineStop: null, nonSilentQuanta: 0 };
+        if (p === 'miss0.flp') return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: false, processed: false, playFailures: [], error: 'miss', engineStop: null, nonSilentQuanta: null };
+        return { plugin: 'Sytrus', pluginKind: 'generator', audioRequired: true, instantiated: true, processed: false, playFailures: ['nonSilentQuanta did not rise in 8 s (nonSilentQuanta=0)'], error: null, engineStop: null, nonSilentQuanta: 0 };
       },
       attemptFallback: async () => { throw new Error('unused'); },
     });
-    ok('GHS-08: selectTargetAttempt falls back to first instantiated silent candidate and flushes its exact capture when all asking candidates are silent',
+    ok('GHS-08: selectTargetAttempt falls back to first instantiated silence-only candidate and flushes its exact capture when all asking candidates are silent',
       !passes(allSilentPick) && allSilentPick.sceneFile === 'silent1.flp' && allSilentPick.candidatesTried === 3 &&
       retryWritten.length === 1 && retryWritten[0].p === '.tmp-plugin-run-fail-silent1.flp.png',
       JSON.stringify({ allSilentPick, retryWritten }));

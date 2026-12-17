@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// tools/e2e/audit-expect-fail.mjs [--json] [--gh] [--fail-on-closed]
-// Audits expectFail / expectStop marks across tools/e2e/scenarios/ (E2E-04).
+// tools/e2e/lib/audit-expect-fail.mjs [--json] [--gh] [--fail-on-closed]
+// Audits expectFail / expectStop marks across tools/e2e/scenarios/ (E2E-04; C-03 locked under tools/e2e/lib/).
 // Default mode is 100% offline/deterministic (safe for Tier-0 CI); pass --gh to query live GitHub open/closed state.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLOSED_ISSUES } from './scenarios/plugins/_generate.mjs';
+import { CLOSED_ISSUES } from '../scenarios/plugins/_generate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const defaultScenariosDir = path.join(here, 'scenarios');
+const defaultScenariosDir = path.resolve(here, '..', 'scenarios');
 
 function walkScenarioFiles(dir) {
   const out = [];

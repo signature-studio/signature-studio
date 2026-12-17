@@ -1,4 +1,4 @@
-// plugins/find-installed (Issue #1569): the Plugin Manager's "Find installed plugins" (the guest scans its plugin folders). It opens the Plugin Manager as
+// plugins/find-installed (originally investigated under closed #1569; marked 'new' until a replacement tracking Issue is filed): the Plugin Manager's "Find installed plugins" (the guest scans its plugin folders). It opens the Plugin Manager as
 // plugins/plugin-manager-opens does, clicks the button "Find installed plugins" (its caption is drawn by the window, so the place is the one measured in the
 // picture at 4k-dpr1, FIND_AT, unless a child window has that caption), and waits 8 s. The engine's log from the click on is kept by run.mjs --engine-logs
 // (the fle: lines are the observations). ok: the log has fle: lines after the click and the engine is still engine-idle.

@@ -263,28 +263,23 @@ export const pluginKindOf = (t) =>
     ? (t.startsWith('generators.') ? 'generator' : 'effect')
     : (t.key.startsWith('generators.') ? 'generator' : 'effect');
 
-/** non-audio utility/controller/host plugins permitted to use --allow-silent (GHS-08/PIN-05: real audio instruments cannot bypass audio verification) */
-export const SILENT_UTILITY_PLUGINS = new Set([
-  'controlsurface',
+/** non-audio generator utilities/controllers that emit no audio by design and are permitted to opt out via --allow-silent (GHS-08/PIN-05: excludes real instruments and audio/plugin hosts such as Fruity Wrapper, Patcher, ReWired) */
+export const SILENT_UTILITY_GENERATORS = new Set([
   'dashboard',
   'fruitydance',
   'fruityenvelopecontroller',
-  'fruityhtmlnotebook',
   'fruitykeyboardcontroller',
-  'fruitynotebook',
-  'fruitynotebook2',
   'fruityvideoplayer',
   'fruityvoltagecontroller',
-  'fruitywrapper',
   'midiout',
-  'patcher',
-  'rewired',
 ]);
 
-/** whether `name` is an allowlisted non-audio utility plugin permitted to opt out of audio output via `--allow-silent` */
-export const isSilentUtilityPlugin = (name) => SILENT_UTILITY_PLUGINS.has(keyOf(name ?? ''));
+/** whether `name` is an allowlisted non-audio utility generator permitted to opt out of audio output via `--allow-silent` */
+export const isSilentUtilityPlugin = (name) => SILENT_UTILITY_GENERATORS.has(keyOf(name ?? ''));
 
-/** whether non-silent audio output (`nonSilentQuanta > 0`) is required for row `r`: true for generators by default (GHS-08/PIN-05) or when `requireAudio` / `r.audioRequired` is set; `allowSilent` opts out ONLY for allowlisted non-audio utilities (`SILENT_UTILITY_PLUGINS`) */
+const NON_SILENT_FAILURE_PREFIX = 'nonSilentQuanta did not rise';
+
+/** whether non-silent audio output (`nonSilentQuanta > 0`) is required for row `r`: true for generators by default (GHS-08/PIN-05) or when `requireAudio` / `r.audioRequired` is set; `allowSilent` opts out ONLY for allowlisted non-audio utility generators (`SILENT_UTILITY_GENERATORS`) */
 export const requiresAudioFor = (r, { requireAudio, allowSilent } = {}) => {
   if (requireAudio === true) return true;
   if (allowSilent === true) {
@@ -296,13 +291,23 @@ export const requiresAudioFor = (r, { requireAudio, allowSilent } = {}) => {
   return r?.pluginKind === 'generator';
 };
 
+/** whether an instantiated row failed STRICTLY due to silent audio (zero scene error, zero engineStop, and playFailures contains ONLY the nonSilentQuanta failure) */
+export const isSilenceOnlyFailure = (r) =>
+  r !== null && typeof r === 'object' &&
+  r.instantiated === true &&
+  r.error === null &&
+  r.engineStop === null &&
+  Array.isArray(r.playFailures) &&
+  r.playFailures.length > 0 &&
+  r.playFailures.every((f) => String(f).startsWith(NON_SILENT_FAILURE_PREFIX));
+
 /** the failures of one play: the engine's lines of the window that are failures, the state after the play unless engine-idle, no rise of quantaWhilePlaying, and no nonSilentQuanta rise when requireAudio is true */
 export function playFailuresOf({ lines, state, stateNote = '', quanta, nonSilentQuanta, requireAudio = false, note = '' }) {
   const out = lines.filter(isPlayFailure).map((l) => l.slice(0, 300));
   if (state !== 'engine-idle') out.push(`state ${state} after the play${stateNote}`);
   if (!(quanta > 0)) out.push(`quantaWhilePlaying did not rise in ${PLAY_MS / 1000} s${note}`);
   if (requireAudio && !(typeof nonSilentQuanta === 'number' && Number.isFinite(nonSilentQuanta) && nonSilentQuanta > 0)) {
-    out.push(`nonSilentQuanta did not rise in ${PLAY_MS / 1000} s (nonSilentQuanta=${nonSilentQuanta ?? 'null'})${note}`);
+    out.push(`${NON_SILENT_FAILURE_PREFIX} in ${PLAY_MS / 1000} s (nonSilentQuanta=${nonSilentQuanta ?? 'null'})${note}`);
   }
   return out;
 }
@@ -890,8 +895,9 @@ export async function selectTargetAttempt({
   if (scene === 'd') return (await attemptFallback(0)).row;
   let pendingFail = null;
   const needAudible = audioRequired === true;
+  // Retry ONLY past silence-only rows (never past engineStop, scene error, or non-silence play failures)
   const accept = needAudible
-    ? (r) => Boolean(r?.instantiated && typeof r.nonSilentQuanta === 'number' && Number.isFinite(r.nonSilentQuanta) && r.nonSilentQuanta > 0)
+    ? (r) => Boolean(r?.instantiated && !isSilenceOnlyFailure(r))
     : (r) => Boolean(r?.instantiated);
   const deferredByCand = new Map();
   let triedCount = 0;
@@ -907,7 +913,7 @@ export async function selectTargetAttempt({
     });
   }, { accept });
   if (index >= 0) {
-    if (needAudible && !(typeof row.nonSilentQuanta === 'number' && Number.isFinite(row.nonSilentQuanta) && row.nonSilentQuanta > 0)) {
+    if (needAudible && isSilenceOnlyFailure(row)) {
       emitCapture(deferredByCand.get(candidates[index]) ?? null);
     }
     return withScene(row, 'c', formatSceneFile(candidates[index]), triedCount);
@@ -996,7 +1002,7 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
     fs.rmSync(root, { recursive: true, force: true });
   }
   const runLine = `run: ${target.name} (${target.key}) scene (${scene.kind}) ${out.error === null ? 'scene ok' : 'scene error'}, instantiated ${out.instantiated}, processed ${out.processed}, elapsedMs ${out.elapsedMs}\n`;
-  const silentRetryable = needAudio && out.instantiated && out.error === null && out.engineStop === null && !(typeof out.nonSilentQuanta === 'number' && Number.isFinite(out.nonSilentQuanta) && out.nonSilentQuanta > 0);
+  const silentRetryable = needAudio && isSilenceOnlyFailure(out);
   if (deferNonStopFail && out.engineStop === null && (!out.instantiated || silentRetryable)) {
     const deferred = failCapture ? { ...failCapture, runLine } : { png: null, shotPath: null, logLines: null, runLine };
     onDeferredFail?.(deferred);
