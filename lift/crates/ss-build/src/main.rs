@@ -31,6 +31,13 @@ const PLUGINS_DIR: &str = "lift/out-app/plugins/";
 /// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes, one per line: the three that plugin_steps builds from. The other rows of
 /// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
+const KILOHEARTS_ZIP: &str = "Kilohearts Offline Installer.zip";
+const SHARED_CORE_NAME: &str = "HeartCore.core_64";
+/// The base ss-pe rebases the shared core to in the check. Its ImageBase is 0x180000000, above 4 GiB, and ss-wasmgen refuses code there (`code above 4 GiB`).
+const SHARED_CORE_BASE: u64 = 0x4000_0000;
+const SS_PE: &str = "lift/target/release/ss-pe";
+const SS_WASMGEN: &str = "lift/target/release/ss-wasmgen";
+const EXTERNAL_PLUGINS_TSV: &str = "inputs/external-plugins.tsv";
 const INSTALLER: &str = "s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
 const RUST_RT_LIB: &str = "lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a";
 const RUST_RT_FORCE_SYMS: [&str; 18] = [
@@ -1348,12 +1355,223 @@ fn external_steps() -> Result<Vec<Step>, String> {
 fn external() -> Result<(), String> {
     let dir = format!("{OUT_APP_DIR}/external");
     if let Ok(true) = external_in(&dir, &external_names()?) {
-        return Ok(());
+        return shared_core();
     }
     for step in &external_steps()? {
         run(step)?;
     }
+    shared_core()
+}
+
+/// HeartCore.core_64, the shared core of the Kilohearts plugins (the VST3 shim loads it with LoadLibrary): taken out of the Kilohearts
+/// installer zip restored into lift/out-app/external-extra/kilohearts (ci/external-extra.tsv) by lift/harness/vst/shared-core.mjs,
+/// which checks it against its row of inputs/external-plugins.tsv. Nothing is taken when the zip is not there and the group was not restored; a restored group without its zip is an error.
+/// A core that already matches its row is kept, so the 3.8 GB zip is not extracted again. The lift check (check_shared_core_lift) still runs on every call.
+fn shared_core() -> Result<(), String> {
+    let dir = format!("{OUT_APP_DIR}/external-extra/kilohearts");
+    let zip = format!("{dir}/{KILOHEARTS_ZIP}");
+    if !Path::new(&zip).is_file() {
+        return shared_core_without_zip(&dir, group_restored(&dir));
+    }
+    shared_core_from_zip(&dir)
+}
+
+/// The core in `dir`, checked. It is taken out of the zip `dir`/KILOHEARTS_ZIP only when it does not match its row of the TSV (check_shared_core),
+/// so a matching core whose lift fails is not taken out again. The lift check (check_shared_core_lift) runs on every call.
+fn shared_core_from_zip(dir: &str) -> Result<(), String> {
+    let tsv = fs::read_to_string(EXTERNAL_PLUGINS_TSV).map_err(|e| format!("{EXTERNAL_PLUGINS_TSV}: {e}"))?;
+    let file = format!("{dir}/{SHARED_CORE_NAME}");
+    if check_shared_core(&file, &tsv).is_err() {
+        run(&Step::Run(vec![
+            "node".into(),
+            "lift/harness/vst/shared-core.mjs".into(),
+            format!("{dir}/{KILOHEARTS_ZIP}"),
+            dir.into(),
+        ]))?;
+        check_shared_core(&file, &tsv)?;
+    }
+    check_shared_core_lift(&file)
+}
+
+/// The shared core when the installer zip is not there. The engine build takes the external plugins without the Kilohearts group (its folder is
+/// removed after the cache save), so nothing is taken then, and `external` verifies nothing about the core. A restored group without its zip is an error.
+fn shared_core_without_zip(dir: &str, restored: bool) -> Result<(), String> {
+    if restored {
+        return Err(format!(
+            "{dir}/{KILOHEARTS_ZIP} is missing, though the kilohearts group is restored"
+        ));
+    }
+    println!("kilohearts: {KILOHEARTS_ZIP} is not in {dir}: HeartCore.core_64 is not taken");
     Ok(())
+}
+
+/// The columns of the row of inputs/external-plugins.tsv whose name starts with `HeartCore(`.
+fn heartcore_columns(tsv: &str) -> Result<Vec<&str>, String> {
+    tsv.lines()
+        .map(|line| line.split('\t').collect::<Vec<&str>>())
+        .find(|cols| cols.first().is_some_and(|name| name.starts_with("HeartCore(")))
+        .ok_or_else(|| "inputs/external-plugins.tsv has no HeartCore row".to_string())
+}
+
+/// The DLLs that the shared core imports from, as its row of the TSV lists them (column 6, `;` apart), lower-cased and sorted.
+fn shared_core_dlls(tsv: &str) -> Result<Vec<String>, String> {
+    let cols = heartcore_columns(tsv)?;
+    let list = cols.get(6).ok_or("the HeartCore row has no DLL list")?;
+    let mut dlls: Vec<String> = list
+        .split(';')
+        .filter(|dll| !dll.is_empty())
+        .map(|dll| dll.to_ascii_lowercase())
+        .collect();
+    dlls.sort();
+    Ok(dlls)
+}
+
+/// Whether the import directory of the PE image `data` names the DLLs of the HeartCore row of `tsv` and no others (lower-cased, sorted, so neither
+/// the case nor the order of the names counts).
+fn shared_core_imports_ok(data: &[u8], tsv: &str) -> Result<(), String> {
+    let want = shared_core_dlls(tsv)?;
+    let pe = ss_pe::Pe::parse(data).map_err(|e| format!("{e:?}"))?;
+    let imports = pe.imports().map_err(|e| format!("{e:?}"))?;
+    let mut got: Vec<String> = imports.iter().map(|import| import.dll.to_ascii_lowercase()).collect();
+    got.sort();
+    if got != want {
+        return Err(format!("the import DLLs are {got:?}, the TSV row says {want:?}"));
+    }
+    Ok(())
+}
+
+/// The size and SHA-256 of the shared core: the row of inputs/external-plugins.tsv whose name starts with `HeartCore(` (its columns 大きさ and sha256).
+fn shared_core_row(tsv: &str) -> Result<(u64, String), String> {
+    let row = heartcore_columns(tsv)?;
+    let bytes = row
+        .get(4)
+        .and_then(|size| size.parse::<u64>().ok())
+        .ok_or("the HeartCore row has no size")?;
+    let sha = row
+        .get(9)
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("the HeartCore row has no SHA-256")?;
+    Ok((bytes, sha.to_string()))
+}
+
+/// Whether `file` is there with the size and SHA-256 of the HeartCore row of `tsv` (an error says which one differs), and is a PE image
+/// (the lift reads it as one) whose import DLLs are those of the row (shared_core_imports_ok). Nothing is written.
+fn check_shared_core(file: &str, tsv: &str) -> Result<(), String> {
+    let (bytes, sha) = shared_core_row(tsv)?;
+    let got_bytes = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
+    if got_bytes != bytes {
+        return Err(format!("{file} is {got_bytes} B, the TSV row says {bytes} B"));
+    }
+    let got = sha256_hex(file)?;
+    if got != sha {
+        return Err(format!("{file} has SHA-256 {got}, the TSV row says {sha}"));
+    }
+    let data = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let (base, image) = plugins::pe_image(&data).map_err(|e| format!("{file}: {e}"))?;
+    shared_core_imports_ok(&data, tsv).map_err(|e| format!("{file}: {e}"))?;
+    println!(
+        "shared-core: {file} is {bytes} B with SHA-256 {sha}, a PE with ImageBase {base:#x} and SizeOfImage {image:#x}"
+    );
+    Ok(())
+}
+
+/// Rebases `file` to SHARED_CORE_BASE with ss-pe, checks the result with rebased_core_ok, and lifts it as one module with ss-wasmgen
+/// (`--pdata`) into a WASM module that wasm_module_ok accepts, and that V8 compiles and instantiates it with stub imports (lift/harness/vst/wasm-compile.mjs). It passes no --extra-imports:
+/// ss-wasmgen ignores that flag for one module (only gen-tables reads it), so the core's imports are not resolved by this check. The rebased image is a temporary
+/// file, removed after. The module is kept as HeartCore.core_64.wasm beside the core when the check passes, and removed when it fails (a rerun does not
+/// meet an old module: it is removed first, and ss-pe rebase refuses an existing image).
+fn check_shared_core_lift(file: &str) -> Result<(), String> {
+    let dir = Path::new(file).parent().unwrap_or(Path::new(".")).display().to_string();
+    let rebased = format!("{dir}/.tmp-shared-core-rebase");
+    let wasm = format!("{dir}/HeartCore.core_64.wasm");
+    let _ = fs::remove_file(&rebased);
+    let _ = fs::remove_file(&wasm);
+    let result = require_tool(SS_PE)
+        .and_then(|()| require_tool(SS_WASMGEN))
+        .and_then(|()| {
+            run(&Step::Run(vec![
+                SS_PE.into(),
+                "rebase".into(),
+                file.into(),
+                format!("{SHARED_CORE_BASE:#x}"),
+                rebased.clone(),
+            ]))
+        })
+        .and_then(|()| {
+            let data = fs::read(&rebased).map_err(|e| format!("{rebased}: {e}"))?;
+            let size = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
+            rebased_core_ok(&data, size).map_err(|e| format!("{rebased}: {e}"))
+        })
+        .and_then(|()| {
+            run(&Step::Run(vec![
+                SS_WASMGEN.into(),
+                rebased.clone(),
+                wasm.clone(),
+                "--pdata".into(),
+            ]))
+        })
+        .and_then(|()| {
+            let module = fs::read(&wasm).map_err(|e| format!("{wasm}: {e}"))?;
+            wasm_module_ok(&module).map_err(|e| format!("{wasm}: {e}"))
+        })
+        .and_then(|()| {
+            run(&Step::Run(vec![
+                "node".into(),
+                "lift/harness/vst/wasm-compile.mjs".into(),
+                wasm.clone(),
+            ]))
+        });
+    let _ = fs::remove_file(&rebased);
+    if result.is_err() {
+        let _ = fs::remove_file(&wasm);
+    }
+    result
+}
+
+/// Whether the tool `path` that the shared core's check runs is there. `cargo build -p ss-build` does not build ss-pe or ss-wasmgen, so a missing one
+/// is named with the command that builds both.
+fn require_tool(path: &str) -> Result<(), String> {
+    if Path::new(path).is_file() {
+        return Ok(());
+    }
+    Err(format!(
+        "{path} is missing: build it with `cargo build --release --locked --manifest-path lift/Cargo.toml -p ss-pe -p ss-wasmgen`"
+    ))
+}
+
+/// Whether `module` is a WASM module of version 1 (its magic and version, the first 8 bytes).
+fn wasm_module_ok(module: &[u8]) -> Result<(), String> {
+    if module.starts_with(b"\0asm\x01\0\0\0") {
+        Ok(())
+    } else {
+        Err("the lifted core is not a WASM module of version 1".into())
+    }
+}
+
+/// Whether `rebased` is a PE image at SHARED_CORE_BASE with the size of the original `size` B (a rebase changes only the base and its relocations).
+fn rebased_core_ok(rebased: &[u8], size: u64) -> Result<(), String> {
+    if rebased.len() as u64 != size {
+        return Err(format!(
+            "the rebased core is {} B, the original is {size} B",
+            rebased.len()
+        ));
+    }
+    let (base, _) = plugins::pe_image(rebased)?;
+    if base != SHARED_CORE_BASE {
+        return Err(format!(
+            "the rebased core has ImageBase {base:#x}, not {SHARED_CORE_BASE:#x}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a group's folder holds a `*.meta.txt`, the marker that each restored installer leaves (restore-external-extra checks the same).
+fn group_restored(dir: &str) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".meta.txt"))
+    })
 }
 
 /// The file names of the external plugins' installers (the names that `external` gives them in lift/out-app/external).
@@ -1835,10 +2053,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
-        maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step,
-        stage_lines, stale_r2_keys, upload_steps, Maintenance, Step, EXTRA_GROUPS,
+        blend2d_fetch_with, build_stats_json, bundle_plan_steps, check_shared_core, engine_plan_lines, external_in,
+        external_names, external_steps, extra_modules_step, extract_json_string_field, extract_steps, group_restored,
+        keep_lazies, lines, maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache,
+        rebased_core_ok, require_tool, seed_step, sha256_hex, shared_core_dlls, shared_core_imports_ok,
+        shared_core_row, shared_core_without_zip, stage_lines, stale_r2_keys, upload_steps, wasm_module_ok,
+        Maintenance, Step, EXTRA_GROUPS, SHARED_CORE_BASE,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -1968,6 +2188,115 @@ mod tests {
         let tail: Vec<&str> = all[all.len() - 2..].iter().map(String::as_str).collect();
         assert_eq!(tail, ["--lazy", seed]);
         assert_eq!(all.len(), 2 + fixed.lines().count() + 2);
+    }
+
+    #[test]
+    fn a_group_is_restored_when_its_folder_has_a_meta_file() {
+        let dir = Scratch::new("group-restored");
+        assert!(!group_restored(&dir.dir()));
+        fs::write(dir.path("Installer.zip"), EMPTY).expect("zip");
+        assert!(!group_restored(&dir.dir()));
+        fs::write(dir.path("Installer.meta.txt"), EMPTY).expect("meta");
+        assert!(group_restored(&dir.dir()));
+        assert!(!group_restored(&dir.path("missing")));
+    }
+
+    #[test]
+    fn a_restored_kilohearts_group_without_its_zip_is_an_error() {
+        let dir = "lift/out-app/external-extra/kilohearts";
+        assert!(shared_core_without_zip(dir, true).is_err());
+        assert!(shared_core_without_zip(dir, false).is_ok());
+    }
+
+    #[test]
+    fn shared_core_row_is_read_from_the_heartcore_row_of_the_tsv() {
+        at_root();
+        let tsv = fs::read_to_string("inputs/external-plugins.tsv").expect("inputs/external-plugins.tsv");
+        let (bytes, sha) = shared_core_row(&tsv).expect("the HeartCore row");
+        assert_eq!(bytes, 76642304);
+        assert_eq!(sha.len(), 64);
+    }
+
+    /// The smallest PE32+ image that pe_image and ss_pe::Pe::parse read: the MZ header, the PE signature at 0x40 with the AMD64 machine and
+    /// SizeOfOptionalHeader 240 (the fixed part), the optional header at 0x58 (its magic, ImageBase at +24, SizeOfImage at +56, 16 data directories
+    /// at +108) and no section.
+    fn pe_bytes() -> Vec<u8> {
+        let (opt, mut b) = (0x58usize, vec![0u8; 0x200]);
+        b[0..2].copy_from_slice(b"MZ");
+        b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        b[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+        b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        b[opt + 24..opt + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
+        b[opt + 56..opt + 60].copy_from_slice(&0x2_0000u32.to_le_bytes());
+        b[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn shared_core_check_passes_only_with_the_file_its_row_and_a_pe_image() {
+        let dir = Scratch::new("shared-core");
+        let file = dir.path("HeartCore.core_64");
+        let row = |bytes: usize, sha: &str| format!("HeartCore(test)\tzip\tform\tpath\t{bytes}\t0\t\t-\t-\t{sha}\n");
+        let zeros = "0".repeat(64);
+        assert!(check_shared_core(&file, &row(4, &zeros)).is_err());
+        let pe = pe_bytes();
+        fs::write(&file, &pe).expect("the file");
+        let sha = sha256_hex(&file).expect("sha256");
+        assert!(check_shared_core(&file, &row(pe.len(), &sha)).is_ok());
+        assert!(check_shared_core(&file, &row(pe.len() + 1, &sha)).is_err());
+        assert!(check_shared_core(&file, &row(pe.len(), &zeros)).is_err());
+        fs::write(&file, b"core").expect("the file");
+        let sha = sha256_hex(&file).expect("sha256");
+        assert!(check_shared_core(&file, &row(4, &sha)).is_err());
+        assert!(shared_core_row("名前\t提供元\n").is_err());
+    }
+
+    #[test]
+    fn the_import_dlls_of_the_shared_core_are_those_of_its_row_in_any_case_and_order() {
+        let pe = pe_bytes();
+        let row = |dlls: &str| {
+            format!(
+                "HeartCore(test)\tzip\tform\tpath\t4\t0\t{dlls}\t-\t-\t{}\n",
+                "0".repeat(64)
+            )
+        };
+        assert!(shared_core_imports_ok(&pe, &row("")).is_ok());
+        assert!(shared_core_imports_ok(&pe, &row("KERNEL32.dll")).is_err());
+        assert_eq!(
+            shared_core_dlls(&row("USER32.dll;kernel32.DLL")).expect("the DLLs"),
+            vec!["kernel32.dll", "user32.dll"]
+        );
+    }
+
+    #[test]
+    fn a_rebased_shared_core_is_at_the_base_with_the_size_of_the_original() {
+        let pe = pe_bytes();
+        let size = pe.len() as u64;
+        assert!(rebased_core_ok(&pe, size).is_err());
+        let mut at_base = pe.clone();
+        at_base[0x58 + 24..0x58 + 32].copy_from_slice(&SHARED_CORE_BASE.to_le_bytes());
+        assert!(rebased_core_ok(&at_base, size).is_ok());
+        assert!(rebased_core_ok(&at_base, size + 1).is_err());
+        assert!(rebased_core_ok(b"core", 4).is_err());
+    }
+
+    #[test]
+    fn a_missing_tool_of_the_shared_core_check_is_named_with_its_build() {
+        let dir = Scratch::new("tool");
+        fs::write(dir.path("ss-pe"), EMPTY).expect("the tool");
+        assert!(require_tool(&dir.path("ss-pe")).is_ok());
+        let err = require_tool(&dir.path("ss-wasmgen")).expect_err("the tool is missing");
+        assert!(err.contains("ss-wasmgen is missing"), "{err}");
+        assert!(err.contains("-p ss-pe -p ss-wasmgen"), "{err}");
+    }
+
+    #[test]
+    fn a_lifted_shared_core_is_a_wasm_module_of_version_one() {
+        assert!(wasm_module_ok(b"\0asm\x01\0\0\0rest").is_ok());
+        assert!(wasm_module_ok(b"\0asm\x02\0\0\0").is_err());
+        assert!(wasm_module_ok(b"MZ").is_err());
     }
 
     #[test]

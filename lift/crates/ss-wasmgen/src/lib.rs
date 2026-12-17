@@ -831,6 +831,86 @@ fn raw_call_targets_into(
     }
 }
 
+/// The most entries that V8 accepts in a table of a module (`WebAssembly.Module` refuses more: "initial table size ... is larger than implementation limit").
+const V8_MAX_TABLE_ENTRIES: u64 = 10_000_000;
+/// Table entries kept free above the indirect-call table for the dispatch tables and trampolines that come after it.
+const TABLE_RESERVE: u64 = 1 << 20;
+
+/// The shift of the indirect-call table index (index = (target - text_lo) >> shift). The table has one entry per byte of `.text`, so 0 is used
+/// whenever the span fits V8's limit (every module that V8 accepted so far). A span that does not fit (the shared core HeartCore.core_64 has 20,576,428 B)
+/// takes the least shift that fits; the functions that are not aligned to 2^shift then get slots of their own after the aligned ones (unaligned_slots).
+fn indirect_table_shift(text_lo: u64, text_hi: u64) -> u32 {
+    let span = text_hi - text_lo;
+    if span <= V8_MAX_TABLE_ENTRIES {
+        return 0;
+    }
+    (1..32)
+        .find(|&s| (span >> s) + TABLE_RESERVE <= V8_MAX_TABLE_ENTRIES)
+        .unwrap_or(31)
+}
+
+/// The table slot of the function at `va` when it is aligned to 2^shift: (va - text_lo) >> shift. A function that is not aligned shares its
+/// shifted index with the aligned function before it, so it has no such slot (unaligned_slots gives it one of its own).
+fn indirect_slot(va: u64, text_lo: u64, shift: u32) -> Option<u32> {
+    let off = va - text_lo;
+    (off & ((1u64 << shift) - 1) == 0).then_some((off >> shift) as u32)
+}
+
+/// The number of the aligned slots: ceil(span / 2^shift). The largest aligned offset below the span has the index floor((span - 1) / 2^shift),
+/// which is below this count, so no aligned slot is the first one after them (floor(span / 2^shift) is, when span is not a multiple of 2^shift).
+fn aligned_slot_count(text_lo: u64, text_hi: u64, shift: u32) -> u32 {
+    let span = text_hi - text_lo;
+    ((span + (1u64 << shift) - 1) >> shift) as u32
+}
+
+/// The own slots of the functions in `vas` that are not aligned to 2^shift: after the aligned slots (aligned_slot_count), one each,
+/// in the order of `vas`. slot_of_offset_body maps the offset of such a function to its slot.
+fn unaligned_slots(vas: &[u64], text_lo: u64, text_hi: u64, shift: u32) -> HashMap<u64, u32> {
+    let base = aligned_slot_count(text_lo, text_hi, shift);
+    vas.iter()
+        .filter(|&&va| indirect_slot(va, text_lo, shift).is_none())
+        .enumerate()
+        .map(|(j, &va)| (va, base + j as u32))
+        .collect()
+}
+
+/// The body of `(off: i32) -> i32`, the slot of an indirect call to the offset `off` from text_lo (lower.rs push_indirect_index): the aligned
+/// offset inside the span (off >> shift), the slot of an unaligned function in `unal` (unaligned_slots), and `unreachable` for any other offset.
+fn slot_of_offset_body(unal: &HashMap<u64, u32>, text_lo: u64, text_hi: u64, shift: u32) -> Body {
+    let mut c = Code::new();
+    c.local_get(0);
+    c.i32_const(((1u64 << shift) - 1) as i32);
+    c.i32_and();
+    c.i32_eqz();
+    c.if_();
+    c.local_get(0);
+    c.i32_const((text_hi - text_lo) as u32 as i32);
+    c.i32_lt_u();
+    c.if_();
+    c.local_get(0);
+    c.i32_const(shift as i32);
+    c.i32_shr_u();
+    c.return_();
+    c.end();
+    c.end();
+    let mut unal: Vec<(u64, u32)> = unal.iter().map(|(&va, &slot)| (va, slot)).collect();
+    unal.sort_unstable();
+    for (va, slot) in unal {
+        c.local_get(0);
+        c.i32_const(va.wrapping_sub(text_lo) as u32 as i32);
+        c.i32_eq();
+        c.if_();
+        c.i32_const(slot as i32);
+        c.return_();
+        c.end();
+    }
+    c.unreachable();
+    Body {
+        locals: vec![],
+        code: c,
+    }
+}
+
 /// GPR bitmask of non-volatile registers saved on the guest stack according to each PE `.pdata` RUNTIME_FUNCTION's
 /// UNWIND_CODEs (`UWOP_PUSH_NONVOL`, `UWOP_SAVE_NONVOL`, `UWOP_SAVE_NONVOL_FAR`), following `UNW_FLAG_CHAININFO` chains.
 /// Keeping these saves materialized ensures `ss_seh.c` (`unwind_one`) always reads valid register values on SEH unwind.
@@ -1279,6 +1359,15 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     if text_hi >> 32 != 0 {
         return Err("code above 4 GiB".into());
     }
+    let typed_cfg: Option<(u32, u32, u32)> = conf
+        .hybrid_dispatch
+        .filter(|_| conf.c_imports.is_some() && conf.hybrid_progress.is_some() && conf.hybrid_x.is_some());
+    // The typed indirect calls hash the unshifted target (typed_cfg), so their module keeps the table of base; only the other modules take a shift.
+    let text_shift = if typed_cfg.is_some() {
+        0
+    } else {
+        indirect_table_shift(text_lo, text_hi)
+    };
     let mut module = Module::default();
     if wasm::TLS_ON.with(|c| c.get()) != 0 {
         module.import_global("c", "__tls_base");
@@ -1362,6 +1451,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         dry: true,
         ui_ty,
         text_lo: text_lo as u32,
+        text_shift,
+        slot_fn: 0,
         mulhu: 0,
         mulhs: 0,
         divu128: 0,
@@ -1723,9 +1814,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     } else {
         HashMap::new()
     };
-    let typed_cfg: Option<(u32, u32, u32)> = conf
-        .hybrid_dispatch
-        .filter(|_| c_mode && conf.hybrid_progress.is_some() && conf.hybrid_x.is_some());
     let any_loop = closed.iter().any(|k| {
         let cfg = funs[k].cfg.as_ref().unwrap();
         !cfg.reducible || cfg.is_header.iter().any(|&h| h)
@@ -2134,6 +2222,25 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     };
     let divu128 = module.add_func(h3.clone(), divu128_body());
     let divs128 = module.add_func(h3, divs128_body(divu128));
+    let unal_slot: HashMap<u64, u32> = if text_shift == 0 {
+        HashMap::new()
+    } else {
+        let table_fns: Vec<u64> = if c_mode {
+            vec![]
+        } else {
+            closed.iter().chain(ext.iter()).copied().collect()
+        };
+        unaligned_slots(&table_fns, text_lo, text_hi, text_shift)
+    };
+    let slot_fn = if text_shift == 0 {
+        0
+    } else {
+        let ft = FuncType {
+            params: vec![Ty::I32],
+            results: vec![Ty::I32],
+        };
+        module.add_func(ft, slot_of_offset_body(&unal_slot, text_lo, text_hi, text_shift))
+    };
     if need_mx_helpers {
         // mx_slow_i64(op, a, _): cvttsd2si with the x86 integer indefinite (op 0: 32 bit, 1: 64 bit)
         let mut c = Code::new();
@@ -2407,6 +2514,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         dry: false,
         ui_ty,
         text_lo: text_lo as u32,
+        text_shift,
+        slot_fn,
         mulhu,
         mulhs,
         divu128,
@@ -2659,6 +2768,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let _ = n_core;
     let mut elems: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut n_adapters = 0;
+    let table_slot = |k: u64| indirect_slot(k, text_lo, text_shift).or_else(|| unal_slot.get(&k).copied());
     for &k in closed.iter().filter(|_| !c_mode) {
         let sg = sigs[&k];
         let (real_in, _, _, _) = liveness(&funs[&k], &effs[&k], sigs, pres, &sol.noreturn, 0, &skip[&k]);
@@ -2708,7 +2818,9 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         if conf.names {
             module.names.push((idx, format!("ia_{k:x}")));
         }
-        elems.push(((k - text_lo) as u32, vec![idx]));
+        if let Some(slot) = table_slot(k) {
+            elems.push((slot, vec![idx]));
+        }
         n_adapters += 1;
     }
     // hybrid: an indirect call whose target stays on the C path: rsp, rcx, rdx, r8, r9, rax go to R[], rax comes back
@@ -2733,13 +2845,15 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         if conf.names {
             module.names.push((idx, format!("ia_{k:x}")));
         }
-        elems.push(((k - text_lo) as u32, vec![idx]));
+        if let Some(slot) = table_slot(k) {
+            elems.push((slot, vec![idx]));
+        }
         n_adapters += 1;
     }
     rep.indirect_adapters += n_adapters;
     rep.adapter_bytes += module.bodies[n_core..].iter().map(|b| b.code.len() + 1).sum::<usize>();
     if !elems.is_empty() {
-        module.table_size = Some((text_hi - text_lo) as u32);
+        module.table_size = Some(aligned_slot_count(text_lo, text_hi, text_shift) + unal_slot.len() as u32);
         module.elems = elems;
     }
     // test adapters with the universal signature
@@ -2953,6 +3067,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         if !export_names.insert(n.as_str()) {
             return Err(format!("export name {n} is emitted twice"));
         }
+    }
+    let table = module.table_size.unwrap_or(0) as u64;
+    if table > V8_MAX_TABLE_ENTRIES {
+        return Err(format!(
+            "the module's table has {table} entries, above V8's limit of {V8_MAX_TABLE_ENTRIES}"
+        ));
     }
     let wasm = module.encode();
     rep.module_bytes = wasm.len();
@@ -3798,6 +3918,150 @@ fn xmm_check(f: &F, effs: &HashMap<u64, Eff>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_span_within_the_table_limit_is_not_shifted() {
+        assert_eq!(indirect_table_shift(0x1000, 0x1000 + V8_MAX_TABLE_ENTRIES), 0);
+        assert_eq!(indirect_slot(0x1006, 0x1000, 0), Some(6));
+    }
+
+    #[test]
+    fn a_span_above_the_table_limit_takes_the_least_shift_that_fits() {
+        let shift = indirect_table_shift(0x1000, 0x1000 + 20_576_428);
+        assert_eq!(shift, 2);
+        assert_eq!(indirect_slot(0x1008, 0x1000, shift), Some(2));
+        assert_eq!(indirect_slot(0x1006, 0x1000, shift), None);
+    }
+
+    #[test]
+    fn an_unaligned_function_gets_its_own_slot_after_the_aligned_slots_in_the_order_given() {
+        let (lo, hi) = (0x1000u64, 0x1000 + 20_576_428);
+        let shift = indirect_table_shift(lo, hi);
+        let base = ((hi - lo) >> shift) as u32;
+        let unal = unaligned_slots(&[0x1008, 0x1006, 0x100a, 0x1010], lo, hi, shift);
+        assert_eq!(unal.len(), 2);
+        assert_eq!(unal.get(&0x1006), Some(&base));
+        assert_eq!(unal.get(&0x100a), Some(&(base + 1)));
+        assert_eq!(unal.get(&0x1008), None);
+    }
+
+    #[test]
+    fn an_odd_span_has_no_aligned_slot_at_the_base_of_the_unaligned_ones() {
+        let (lo, hi) = (0x1000u64, 0x1000 + 20_576_429);
+        let shift = indirect_table_shift(lo, hi);
+        let base = aligned_slot_count(lo, hi, shift);
+        assert_eq!(base, 5_144_108);
+        let last_aligned = indirect_slot(0x1000 + 20_576_428, lo, shift).unwrap();
+        assert_eq!(last_aligned, 5_144_107);
+        assert!(last_aligned < base);
+        let unal = unaligned_slots(&[0x1006, 0x100a], lo, hi, shift);
+        assert_eq!(unal.get(&0x1006), Some(&base));
+        assert_eq!(unal.get(&0x100a), Some(&(base + 1)));
+        assert!(unal.values().all(|&slot| slot >= base));
+    }
+
+    fn sleb_at(b: &[u8], start: usize) -> (i64, usize) {
+        let (mut v, mut shift, mut i) = (0i64, 0u32, start);
+        loop {
+            let byte = b[i];
+            i += 1;
+            v |= ((byte & 0x7f) as i64) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if shift < 64 && byte & 0x40 != 0 {
+                    v |= -1i64 << shift;
+                }
+                return (v, i - start);
+            }
+        }
+    }
+
+    /// The position after the `end` that closes the `if` whose body starts at `pc`.
+    fn end_after(code: &[u8], mut pc: usize) -> Option<usize> {
+        let mut depth = 0;
+        while pc < code.len() {
+            let op = code[pc];
+            pc += 1;
+            match op {
+                0x04 => {
+                    depth += 1;
+                    pc += 1;
+                }
+                0x0b if depth == 0 => return Some(pc),
+                0x0b => depth -= 1,
+                0x20 | 0x41 => pc += sleb_at(code, pc).1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Runs the instructions of a body from slot_of_offset_body (local 0 = `off`) and returns its result, None when it traps.
+    fn run_offset_body(code: &[u8], off: i32) -> Option<i32> {
+        let mut stack: Vec<i32> = Vec::new();
+        let mut pc = 0;
+        while pc < code.len() {
+            let op = code[pc];
+            pc += 1;
+            match op {
+                0x20 => {
+                    let (local, n) = sleb_at(code, pc);
+                    pc += n;
+                    assert_eq!(local, 0);
+                    stack.push(off);
+                }
+                0x41 => {
+                    let (v, n) = sleb_at(code, pc);
+                    pc += n;
+                    stack.push(v as i32);
+                }
+                0x45 => {
+                    let a = stack.pop()?;
+                    stack.push((a == 0) as i32);
+                }
+                0x46 | 0x49 | 0x71 | 0x76 => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    stack.push(match op {
+                        0x46 => (a == b) as i32,
+                        0x49 => ((a as u32) < (b as u32)) as i32,
+                        0x71 => a & b,
+                        _ => ((a as u32) >> (b as u32 & 31)) as i32,
+                    });
+                }
+                0x04 => {
+                    pc += 1;
+                    if stack.pop()? == 0 {
+                        pc = end_after(code, pc)?;
+                    }
+                }
+                0x0b => {}
+                0x0f => return stack.pop(),
+                0x00 => return None,
+                _ => panic!("opcode {op:#x} is not in slot_of_offset_body"),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn slot_of_offset_body_maps_aligned_and_unaligned_offsets_and_traps_elsewhere() {
+        let (lo, hi) = (0x1000u64, 0x1000 + 20_576_429);
+        let shift = indirect_table_shift(lo, hi);
+        assert_eq!(shift, 2);
+        let base = aligned_slot_count(lo, hi, shift) as i32;
+        let unal = unaligned_slots(&[0x1006, 0x100a], lo, hi, shift);
+        let body = slot_of_offset_body(&unal, lo, hi, shift).code.b;
+        let slot = |offset: i64| run_offset_body(&body, offset as i32);
+        assert_eq!(slot(0), Some(0));
+        assert_eq!(slot(8), Some(2));
+        assert_eq!(slot(20_576_428), Some(5_144_107));
+        assert_eq!(slot(6), Some(base));
+        assert_eq!(slot(10), Some(base + 1));
+        assert_eq!(slot(2), None);
+        assert_eq!(slot(20_576_432), None);
+        assert_eq!(slot(-8), None);
+    }
 
     #[test]
     fn liveness_opaque_tail_callee_uses_conservative_sig() {

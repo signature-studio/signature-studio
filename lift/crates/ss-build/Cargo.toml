@@ -9,3 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "ss-build"
 path = "src/main.rs"
+
+[dependencies]
+ss-pe = { path = "../ss-pe" }
