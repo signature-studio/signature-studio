@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUDIO, audioOffReason, GESTURE_EVENTS, installAudio } from '../../src/audio/install.ts';
 import { KEEP_PULSES, KEEP_REPORTS, KEEP_UNLOCKS, PageAudio, RESUME_WAIT_MS } from '../../src/audio/page-audio.ts';
 import { GRACE_MS, SoftSink } from '../../src/audio/soft-sink.ts';
-import { audioLine, bindAudioStatus } from '../../src/audio/status.ts';
-import { W } from '../../src/audio/ring-layout.ts';
+import { audioLine, audioLogEntry } from '../../src/audio/status.ts';
+import { IN_W, W } from '../../src/audio/ring-layout.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 import { buildBeacon } from '../../src/perf/beacon.ts';
 
@@ -194,32 +194,21 @@ describe('the status the page shows', () => {
       } as never).text,
     ).toBe('音: 動作中 48 kHz · 直近 60 秒の途切れ 12');
   });
-  it('bindAudioStatus writes the text, the state and the title into the element and again on every change and every second', () => {
-    const el = { textContent: '', dataset: {} as Record<string, string>, title: '' } as unknown as HTMLElement;
-    let cb: () => void = () => {};
-    let tick: () => void = () => {};
-    let d = { ...(base as object), status: 'needs-gesture', ctxState: 'suspended' } as never;
-    const audio = {
-      detail: () => d,
-      onChange: (fn: () => void) => {
-        cb = fn;
-        return () => {};
-      },
-    } as unknown as PageAudio;
-    bindAudioStatus(el, null, audio, (fn) => {
-      tick = fn;
-    });
-    expect(el.dataset.state).toBe('needs-gesture');
-    d = base;
-    cb();
-    expect(el.dataset.state).toBe('running');
-    expect(el.textContent).toMatch(/動作中/);
-    d = { ...(base as object), underrunQuantaLast60s: 7 } as never;
-    tick();
-    expect(el.textContent).toMatch(/途切れ 7/);
-    const off = { textContent: '', dataset: {} as Record<string, string>, title: '' } as unknown as HTMLElement;
-    bindAudioStatus(off, 'no AudioWorklet', null);
-    expect(off.dataset.state).toBe('unavailable');
+  it('audioLogEntry logs a change of the status once: a refusal or a missing output as a warning, a failure as an error, the rest as information', () => {
+    const running = audioLine(null, base);
+    expect(audioLogEntry(null, running)).toEqual({ level: 'info', text: `audio running: ${running.title}` });
+    expect(audioLogEntry('running', running)).toBeNull();
+    const blocked = audioLine(null, {
+      ...(base as object),
+      status: 'blocked',
+      ctxState: 'suspended',
+      lastResume: { result: 'rejected' },
+    } as never);
+    expect(audioLogEntry('resuming', blocked)?.level).toBe('warn');
+    expect(
+      audioLogEntry('running', audioLine(null, { ...(base as object), status: 'error', error: 'x' } as never))?.level,
+    ).toBe('error');
+    expect(audioLogEntry(null, audioLine('no AudioWorklet', null))?.level).toBe('warn');
   });
 });
 
@@ -411,6 +400,28 @@ describe('PageAudio with a context that the browser keeps suspended until a gest
     expect(a.detail().error).toMatch(/no device/);
     expect(n).toBeGreaterThan(0);
   });
+
+  it('an ASIO input armed before start() opens the microphone once start() has made the node (the arm is not lost)', async () => {
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [], getAudioTracks: () => [] }));
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    vi.stubGlobal(
+      'AudioContext',
+      class extends FakeCtx {
+        createMediaStreamSource() {
+          return { connect: vi.fn(), disconnect: vi.fn() };
+        }
+      },
+    );
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    a.setInputArmed(true);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
+    await startPending(a);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(a.micActive).toBe(true);
+    expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(1);
+  });
 });
 
 describe('what the page keeps for diagnosis is bounded (the audio output is on in every session)', () => {
@@ -587,6 +598,7 @@ describe('the beacon carries the audio status and the schema check knows what ca
     softSinkFrames: 0,
     capFrames: 32768,
     error: null,
+    micError: null,
     engineGapFrames: 0,
     engineSkippedFrames: 0,
     engineGapFramesLast60s: 0,
@@ -653,6 +665,8 @@ describe('the beacon carries the audio status and the schema check knows what ca
     expect(problems({ ...detail, resumeAttempts: 0 }).join()).toMatch(/without any attempt/);
     expect(problems({ ...detail, underrunQuanta: 5000 }).join()).toMatch(/more underrun quanta/);
     expect(problems({ ...detail, nonSilentQuanta: 5000 }).join()).toMatch(/more non-silent quanta/);
+    expect(problems({ ...detail, micError: 'NotAllowedError: Permission denied' })).toEqual([]);
+    expect(problems({ ...detail, micError: 'x'.repeat(121) }).join()).toMatch(/audio.detail.micError/);
   });
 
   it('buildBeacon passes the detail through unchanged', () => {

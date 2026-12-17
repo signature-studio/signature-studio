@@ -539,6 +539,7 @@ static void asio_stop_internal(asio_drv *d)
     if (__atomic_load_n(&active_drv, __ATOMIC_ACQUIRE) == d) {
         ss_audio_ring_set_state(SS_AUDIO_OPEN);
     }
+    ss_tp_asio_input(0);
     __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
     __atomic_fetch_add(&d->gen, UINT64_C(1), __ATOMIC_RELEASE);
     if (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) && ss_audio_external()) {
@@ -740,6 +741,8 @@ static void m_start(void)
             if (ss_thread_note_priority) ss_thread_note_priority(h, ASIO_TIME_CRITICAL);
         }
     }
+    /* the microphone is requested only when the guest activated an input channel (create_buffers) and started the device; with no input channel active, nothing is requested */
+    ss_tp_asio_input(d->in_active[0] || d->in_active[1]);
     R[0] = ASE_OK;
 }
 

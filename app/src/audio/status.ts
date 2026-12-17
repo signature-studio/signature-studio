@@ -1,6 +1,6 @@
-// The small audio status the page shows in its header (decision 0211): the owner opens the page without parameters, so a silent page has to say why. Text for the user; the same words go to the beacon's
+// The audio output's state as one line of text (decision 0211): the owner opens the page without parameters, so a silent page has to say why. The page has no audio element of its own (L-106); main.ts writes the line to the page log and the console (audioLogEntry). The same words go to the beacon's
 // audio block as `status` (the kind), so a log line tells "suspended, waiting for a gesture" from "the browser refuses" from "running".
-import type { AudioDetail, AudioStatusKind, PageAudio } from './page-audio.ts';
+import type { AudioDetail, AudioStatusKind } from './page-audio.ts';
 
 export type AudioLineKind = AudioStatusKind | 'unavailable';
 export interface AudioLine {
@@ -65,25 +65,16 @@ export function audioLine(off: string | null, d: AudioDetail | null): AudioLine 
   }
 }
 
-/** keeps an element up to date: when the audio object tells of a change, and once a second (the "blocked" verdict and the underrun count are read, not announced) */
-export function bindAudioStatus(
-  el: HTMLElement | null,
-  off: string | null,
-  audio: PageAudio | null,
-  setTimer: (fn: () => void, ms: number) => unknown = (fn, ms) => setInterval(fn, ms),
-): () => AudioLine {
-  const compute = (): AudioLine => audioLine(off, audio ? audio.detail() : null);
-  const render = (): void => {
-    if (!el) return;
-    const l = compute();
-    if (el.textContent !== l.text) el.textContent = l.text;
-    if (el.dataset.state !== l.kind) el.dataset.state = l.kind;
-    if (el.title !== l.title) el.title = l.title;
-  };
-  render();
-  if (audio) {
-    audio.onChange(render);
-    setTimer(render, 1000);
-  }
-  return compute;
+export type AudioLogLevel = 'info' | 'warn' | 'error';
+export interface AudioLogEntry {
+  level: AudioLogLevel;
+  text: string;
+}
+
+/** the page log's entry for a change of the audio status (null: the same kind as before): an error or a refusal is a warning or an error, the rest is information */
+export function audioLogEntry(prev: AudioLineKind | null, line: AudioLine): AudioLogEntry | null {
+  if (prev === line.kind) return null;
+  const level: AudioLogLevel =
+    line.kind === 'error' ? 'error' : line.kind === 'blocked' || line.kind === 'unavailable' ? 'warn' : 'info';
+  return { level, text: `audio ${line.kind}: ${line.title}` };
 }

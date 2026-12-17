@@ -630,6 +630,7 @@ export class WasmRuntime {
         message?: string;
         lazyIdx?: number;
         module?: unknown;
+        armed?: boolean;
       }>,
     ) => {
       const m = ev.data;
@@ -645,6 +646,8 @@ export class WasmRuntime {
         ) {
           this.shareXmodModule(m.lazyIdx, m.module, w);
         }
+      } else if (m.t === 'asio-input') {
+        this.postAsioInput(m.armed === true);
       } else if (m.t === 'stdout' && typeof m.line === 'string') {
         this.opts.stdout(m.line);
       } else if (m.t === 'stderr' && typeof m.line === 'string') {
@@ -695,6 +698,12 @@ export class WasmRuntime {
         /* a worker that is ending does not take the message */
       }
     }
+  }
+
+  /** the guest's ASIO input state goes to the page (the message comes from the engine Worker or from an OS pthread Worker, which relays it here) */
+  private postAsioInput(armed: boolean): void {
+    const scope = globalThis as unknown as AudioGlobalScope;
+    scope.postMessage?.({ type: 'aud2-asio-input', armed });
   }
 
   /** Drops the pool's reference to an OS worker that finished, failed, or was replaced, and terminates it (a worker that already closed itself ignores it). */
@@ -1623,6 +1632,7 @@ export class WasmRuntime {
         Atomics.add(A.h, W.ASIO_WAKE, 1);
         Atomics.notify(A.h, W.ASIO_WAKE, 0x7fffffff);
       },
+      ss_js_asio_input: (armed: number): void => this.postAsioInput(armed >>> 0 !== 0),
 
       // ---- Minimal libc / Emscripten runtime shims ----
       exit: (code: number): never => this.triggerExit(code),

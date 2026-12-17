@@ -91,7 +91,8 @@ import { browserDisplayHost } from './perf/display-host.ts';
 import { engineExitMessage, engineStopFacts, type EngineStop } from './perf/exit-message.ts';
 import { warnsOf } from './perf/warns.ts';
 import { inputLatencyStats, PerfRecorder } from './perf/stats.ts';
-import { installAudio } from './audio/install.ts';
+import { audioOffReason, installAudio } from './audio/install.ts';
+import { audioLine, audioLogEntry, type AudioLine, type AudioLineKind } from './audio/status.ts';
 import { FileDialogView, SavedFilesView } from './ui/filedlg.ts';
 import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
@@ -311,6 +312,30 @@ const addLog = (level: string, text: string): void => {
   pageLogLines.push(`[${level}] ${text}`);
   if (pageLogLines.length > PAGE_LOG_LIMIT) pageLogLines.splice(0, pageLogLines.length - PAGE_LOG_LIMIT);
 };
+// the audio output's state changes and the microphone's errors go to the page log (and the console for a warning or an error); the page shows no audio element of its own (L-106)
+let audioKind: AudioLineKind | null = null;
+let audioMicError: string | null = null;
+const logAudioLine = (line: AudioLine): void => {
+  const entry = audioLogEntry(audioKind, line);
+  audioKind = line.kind;
+  if (entry === null) return;
+  addLog(entry.level, entry.text);
+  if (entry.level === 'error') console.error(`[audio] ${entry.text}`);
+  else if (entry.level === 'warn') console.warn(`[audio] ${entry.text}`);
+};
+// no audio output at all (installAudio gave null): its reason is logged once, since no change will come
+if (audio === null) logAudioLine(audioLine(audioOffReason(), null));
+audio?.onChange(() => {
+  if (!audio) return;
+  logAudioLine(audioLine(audioOffReason(), audio.detail()));
+  if (audio.micError !== audioMicError) {
+    audioMicError = audio.micError;
+    if (audioMicError !== null) {
+      addLog('warn', `audio microphone: ${audioMicError}`);
+      console.warn(`[audio] microphone: ${audioMicError}`);
+    }
+  }
+});
 const timeline = new Timeline();
 // Issue #1520 / Crucible M2: start-up downloads in the modal removed just before the engine starts
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];

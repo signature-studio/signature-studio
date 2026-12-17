@@ -109,6 +109,8 @@ export interface AudioDetail {
   softSinkFrames: number;
   capFrames: number;
   error: string | null;
+  /** the reason the microphone is off (a refusal, a missing device, a disconnect; null while it is on or was never wanted); the beacon carries it in audioDetail */
+  micError: string | null;
   /** decision 0211: what the ENGINE says it lost (its latest 1 Hz report, cumulative; null before the first report): frames of silence it wrote for a hole between two publishes (it was too late to publish them), frames it dropped because the output had passed them. The worklet counts a hole as an underrun only when it reaches it before the engine has filled it with silence, so with an output delay (audiodelay) a hole can be audible and not counted in underrunQuanta */
   engineGapFrames: number | null;
   engineSkippedFrames: number | null;
@@ -152,6 +154,11 @@ function keepLast<T>(list: T[], x: T, max: number): void {
   if (list.length > max) list.splice(0, list.length - max);
 }
 
+/** stops every track of a capture stream (the browser's microphone indicator goes off) */
+function stopTracks(stream: MediaStream): void {
+  for (const tr of stream.getTracks()) tr.stop();
+}
+
 /** navigator.getAutoplayPolicy (Firefox 112+, Safari 16.4+; Chrome has none): 'allowed' | 'allowed-muted' | 'disallowed', else null */
 function autoplayPolicyOf(ctx: AudioContext | null): string | null {
   try {
@@ -172,6 +179,10 @@ export class PageAudio {
   node: AudioWorkletNode | null = null;
   micActive = false;
   micError: string | null = null;
+  /** the engine wants the microphone (set by enableMicInput, cleared by disableMicInput): an answer that comes after a disable is dropped, and an enable during the wait is kept */
+  private micWanted = false;
+  /** a getUserMedia call is waiting for the user */
+  private micPending = false;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   state: 'idle' | 'starting' | 'running' | 'suspended' | 'error' = 'idle';
@@ -289,7 +300,7 @@ export class PageAudio {
         const r = m as unknown as WorkerReport;
         keepLast(this.reports, { ...r, page: performance.now() }, KEEP_REPORTS);
         for (const u of r.unlocks) keepLast(this.workerUnlocks, u, KEEP_UNLOCKS);
-      }
+      } else if (m.type === 'aud2-asio-input') this.setInputArmed((m as { armed?: unknown }).armed === true);
     });
   }
 
@@ -363,6 +374,7 @@ export class PageAudio {
       this.latency = { base: ctx.baseLatency, output: ctx.outputLatency };
       this.state = ctx.state === 'running' ? 'running' : 'suspended';
       this.changed();
+      if (this.micWanted) void this.enableMicInput();
     } catch (e) {
       this.state = 'error';
       this.error = String((e as Error)?.stack ?? e);
@@ -518,6 +530,7 @@ export class PageAudio {
       softSinkFrames: this.sink.frames,
       capFrames: this.opts.capFrames,
       error: this.error === null ? null : this.error.slice(0, 200),
+      micError: this.micError,
       ...this.engineLoss(now),
       deviceState: c.state === 2 ? 'playing' : c.state === 1 ? 'open' : 'closed',
       quantaWhileOpen: c.quanta - c.playing,
@@ -600,26 +613,50 @@ export class PageAudio {
     return (Atomics.load(this.header, W.WR) - Atomics.load(this.header, W.RD)) | 0;
   }
 
-  /** Opt-in live microphone capture into the planar Float32 input ring (never called automatically on boot). */
+  /** the engine's ASIO input (ss_asio.c): armed when the guest starts the device with its input channels active, disarmed when it stops */
+  setInputArmed(armed: boolean): void {
+    if (armed) void this.enableMicInput();
+    else this.disableMicInput();
+  }
+
+  /** Opt-in live microphone capture into the planar Float32 input ring. An arm before the node exists is kept (micWanted): start() opens the microphone once the node is ready. A refusal or a missing device leaves the ring off (the engine reads silence) and keeps the reason in micError. */
   async enableMicInput(): Promise<boolean> {
+    this.micWanted = true;
     if (this.micActive) return true;
+    if (this.micPending) return false;
     const ctx = this.ctx;
     const node = this.node;
     if (!ctx || !node) {
-      this.micError = 'audio context not ready';
+      if (this.state === 'error') {
+        this.micError = 'audio context not ready';
+        this.changed();
+      }
       return false;
     }
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!md || typeof md.getUserMedia !== 'function') {
       this.micError = 'getUserMedia unavailable';
+      this.changed();
       return false;
     }
+    this.micPending = true;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await md.getUserMedia({
+      stream = await md.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
       });
+      if (!this.micWanted) {
+        stopTracks(stream);
+        return false;
+      }
       const src = ctx.createMediaStreamSource(stream);
       src.connect(node);
+      const live = stream;
+      for (const tr of stream.getAudioTracks()) {
+        tr.addEventListener('ended', () => {
+          if (this.micStream === live) this.micLost('input device disconnected');
+        });
+      }
       this.micStream = stream;
       this.micSource = src;
       this.micActive = true;
@@ -628,21 +665,31 @@ export class PageAudio {
       this.changed();
       return true;
     } catch (e) {
-      this.micError = String((e as Error)?.message ?? e).slice(0, 120);
+      if (stream) stopTracks(stream);
+      const err = e as Error | undefined;
+      this.micError = `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}`.slice(0, 120);
       this.changed();
       return false;
+    } finally {
+      this.micPending = false;
     }
   }
 
+  /** the input is gone while the output goes on: the ring is switched off (the engine reads silence) and the reason is kept for the page log. micWanted is cleared too, so a reconnected device is taken again only when the guest arms its input anew */
+  private micLost(reason: string): void {
+    this.disableMicInput();
+    this.micError = reason;
+    this.changed();
+  }
+
   disableMicInput(): void {
+    this.micWanted = false;
     try {
       this.micSource?.disconnect();
     } catch {
       /* ignore */
     }
-    if (this.micStream) {
-      for (const tr of this.micStream.getTracks()) tr.stop();
-    }
+    if (this.micStream) stopTracks(this.micStream);
     this.micSource = null;
     this.micStream = null;
     this.micActive = false;

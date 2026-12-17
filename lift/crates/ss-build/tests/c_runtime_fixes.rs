@@ -1853,6 +1853,7 @@ void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double fir
 void ss_tp_capture_planar(float *l, float *r, uint32_t n) { (void)l; (void)r; (void)n; abort(); }
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; abort(); }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
+void ss_tp_asio_input(uint32_t armed) { (void)armed; }
 
 /* The input path (ss_input.c) without a window: the stubs answer "no window, no pointer change, no queue". */
 void ss_imp_SetCursor(void) { }

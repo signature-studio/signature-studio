@@ -578,6 +578,9 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       Atomics.add(aud.h, W.ASIO_WAKE, 1);
       Atomics.notify(aud.h, W.ASIO_WAKE, 0x7fffffff);
     },
+    ss_js_asio_input: (armed: number): void => {
+      self.postMessage({ t: 'asio-input', armed: armed >>> 0 !== 0 });
+    },
 
     // ---- Minimal libc / Emscripten runtime shims ----
     exit: (code: number): never => {

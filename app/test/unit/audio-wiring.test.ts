@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { onAudioMessage, stopAudioReport } from '../../src/audio/worker-hook.ts';
 import { AUDIO } from '../../src/audio/install.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
-import { DATA_OFFSET, W } from '../../src/audio/ring-layout.ts';
+import { DATA_OFFSET, IN_W, W } from '../../src/audio/ring-layout.ts';
 
 // install.ts imports the worklet with ?url, which vitest's node environment resolves like vite does; the module is loaded for AUDIO only.
 describe('audio wiring (decision 0175): the constants and the messages between the page, the Worker and the engine', () => {
@@ -184,5 +184,85 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     a.close();
     expect(closed).toHaveBeenCalledTimes(1);
     expect(internals.sinkTimer).toBeNull();
+  });
+
+  it("the engine's ASIO input opens the microphone when armed and closes it when disarmed, and nothing else opens it", () => {
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    let handler: (ev: MessageEvent) => void = () => {};
+    a.watch({
+      addEventListener: (_t: string, f: (ev: MessageEvent) => void) => {
+        handler = f;
+      },
+    } as unknown as Worker);
+    const on = vi.spyOn(a, 'enableMicInput').mockResolvedValue(true);
+    const off = vi.spyOn(a, 'disableMicInput');
+    handler({ data: { type: 'aud2-asio-input', armed: false } } as MessageEvent);
+    expect(off).toHaveBeenCalledTimes(1);
+    expect(on).not.toHaveBeenCalled();
+    handler({ data: { type: 'aud2-asio-input', armed: true } } as MessageEvent);
+    expect(on).toHaveBeenCalledTimes(1);
+    expect(off).toHaveBeenCalledTimes(1);
+    handler({ data: { type: 'aud2-asio-input', armed: 1 } } as MessageEvent); // only a true flag arms
+    expect(on).toHaveBeenCalledTimes(1);
+    expect(off).toHaveBeenCalledTimes(2);
+  });
+
+  it('a microphone that is refused or disconnected leaves the ring off with the reason in micError, and the output goes on', async () => {
+    const stop = vi.fn();
+    let ended: () => void = () => {};
+    const stream = {
+      getTracks: () => [{ stop }],
+      getAudioTracks: () => [{ stop, addEventListener: (_t: string, f: () => void) => (ended = f) }],
+    };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }))
+      .mockResolvedValueOnce(stream);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    try {
+      const a = new PageAudio({ workletUrl: '/w.js' });
+      a.ctx = { createMediaStreamSource: () => ({ connect: () => {}, disconnect: () => {} }) } as never;
+      a.node = {} as never;
+      const changes = vi.fn();
+      a.onChange(changes);
+      expect(await a.enableMicInput()).toBe(false);
+      expect(a.micError).toBe('NotAllowedError: Permission denied');
+      expect(a.detail().micError).toBe('NotAllowedError: Permission denied');
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
+      expect(await a.enableMicInput()).toBe(true);
+      expect(a.micActive).toBe(true);
+      expect(a.micError).toBeNull();
+      expect(a.detail().micError).toBeNull();
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(1);
+      ended();
+      expect(a.micActive).toBe(false);
+      expect(a.micError).toBe('input device disconnected');
+      expect(a.detail().micError).toBe('input device disconnected');
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
+      expect(stop).toHaveBeenCalled();
+      expect(changes.mock.calls.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a microphone whose source cannot be made stops the stream it got (the browser shows no microphone in use)', async () => {
+    const stop = vi.fn();
+    const getUserMedia = vi.fn().mockResolvedValueOnce({ getTracks: () => [{ stop }], getAudioTracks: () => [] });
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    try {
+      const a = new PageAudio({ workletUrl: '/w.js' });
+      a.ctx = {
+        createMediaStreamSource: () => {
+          throw new Error('InvalidStateError');
+        },
+      } as never;
+      a.node = {} as never;
+      expect(await a.enableMicInput()).toBe(false);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(a.micError).toBe('Error: InvalidStateError');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

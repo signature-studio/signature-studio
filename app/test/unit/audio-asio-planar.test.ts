@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DATA_OFFSET,
   IN_DATA_OFFSET,
@@ -295,6 +295,40 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       expect(g.fleAudioWorkerState?.().skipped).toBe(7);
     } finally {
       g.ssAudioSab = prev;
+    }
+  });
+
+  it("WasmRuntime ss_js_asio_input tells the page whether the guest's ASIO input is armed (only a non-zero flag arms)", () => {
+    const post = vi.fn();
+    vi.stubGlobal('postMessage', post);
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0, syncFromShared: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        onOsWake: () => {},
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      env.ss_js_asio_input!(1);
+      env.ss_js_asio_input!(0);
+      env.ss_js_asio_input!(2);
+      expect(post.mock.calls.map((c) => c[0])).toEqual([
+        { type: 'aud2-asio-input', armed: true },
+        { type: 'aud2-asio-input', armed: false },
+        { type: 'aud2-asio-input', armed: true },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

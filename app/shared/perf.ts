@@ -699,6 +699,7 @@ function audioBlock(
   num('audio.detail.quantaWhilePlaying', d.quantaWhilePlaying, 0, 1e12, true);
   num('audio.detail.nonSilentQuanta', d.nonSilentQuanta, 0, 1e12, true);
   str('audio.detail.error', d.error, 400, true);
+  str('audio.detail.micError', d.micError, 120, true);
   const r = d.lastResume;
   if (r !== null && r !== undefined) {
     if (!isObj(r)) out.push('audio.detail.lastResume: not an object or null');
