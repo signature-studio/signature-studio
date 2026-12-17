@@ -13,7 +13,7 @@ import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
-import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { bundleOf, bundleResources, extraInstallers, extractExtra, extractInno, extractRows, filesOf, innoName, inventoryRows, installerBinaries, installerResources, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
 import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
@@ -166,6 +166,25 @@ ok('namesItem は項目の先頭フォルダ(Sylenth1 v3.075/)を外して当た
 ok('namesItem は段が違う項目(Sylenth1 のローダーの置き場所)には当たらない', namesItem('C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.vst3', 'Sylenth1 v3.075/C__Program Files__Common Files__VST3__VendorA/Sylenth1.vst3'), false);
 ok('namesItem は先頭の段の差が 2 段以上の項目には当たらない(root フォルダは 1 段だけ)', [namesItem('Synth/Synth.vst3', 'Top/Synth/Synth.vst3'), namesItem('Synth/Synth.vst3', 'Top/Sub/Synth/Synth.vst3')], [true, false]);
 
+const bundleRow = { plugin: 'Serum 2', path: 'Serum2.vst3/Contents/x86_64-win/Serum2.vst3', bytes: 1, sha256: '0'.repeat(64) };
+const bundlePe = synthPe('x.dll');
+const bundleItems = (...extra) => [
+  { path: 'Top/Serum2.vst3/Contents/x86_64-win/Serum2.vst3', read: () => bundlePe },
+  { path: 'Top/Serum2.vst3/Contents/Resources/preset.fxp', read: () => Buffer.from('preset') },
+  { path: 'Top/Serum2.vst3/Contents/Resources/skins/a.png', read: () => Buffer.from('png') },
+  { path: 'Top/Other.vst3/Contents/Resources/x.fxp', read: () => Buffer.from('other') },
+  ...extra,
+];
+ok('bundleOf は .vst3 フォルダの段を返し、単一ファイルのモジュールには無い', [bundleOf(bundleRow.path), bundleOf('OTT.vst3'), bundleOf('data/OFFLINE/Massive XL.vst3')], ['Serum2.vst3', null, null]);
+ok('bundleResources は行の .vst3 フォルダの非 PE の付随ファイルを、フォルダの構造を保って返す(PE と他のバンドルは除く)', bundleResources([bundleRow], bundleItems()).map(({ plugin, bundle, rel, data }) => [plugin, bundle, rel, data.toString()]), [
+  ['Serum 2', 'Serum2.vst3', 'Contents/Resources/preset.fxp', 'preset'],
+  ['Serum 2', 'Serum2.vst3', 'Contents/Resources/skins/a.png', 'png'],
+]);
+ok('bundleResources は単一ファイルのモジュールの行には資源を返さない', bundleResources([{ ...bundleRow, path: 'OTT.vst3' }], bundleItems()), []);
+ok('bundleResources はバンドル外を指す相対パス(..)の項目を拒否する(何も取り出さない)', threw(() => bundleResources([bundleRow], bundleItems({ path: 'Top/Serum2.vst3/Contents/Resources/../../../../evil.txt', read: () => Buffer.from('x') }))), true);
+ok('bundleResources は行のバンドルに当たる .vst3 フォルダが 2 件あれば拒否する', threw(() => bundleResources([bundleRow], bundleItems({ path: 'Other/Serum2.vst3/Contents/x86_64-win/Serum2.vst3', read: () => bundlePe }))), true);
+ok('bundleResources は行のバンドルに当たる .vst3 フォルダが 0 件なら拒否する', threw(() => bundleResources([bundleRow], [{ path: 'Top/Other.vst3/x.dll', read: () => bundlePe }])), true);
+
 const MASSIVE = 'Massive XL 2.0.1 Setup PC.exe';
 const MASSIVE_VST3 = 'data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3';
 const MASSIVE_SHA = '2dd57547fb73f49d432c685387a72ae5619e1155de534579244fbc34ebd71659';
@@ -233,6 +252,9 @@ if (checkable(massiveDir, MASSIVE, 'Massive XL の取り出し')) {
   ok('Massive XL の VST3 は PE で、TSV の大きさと sha256 のとおりに 7-Zip で取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Massive XL.vst3', true, 92751856, MASSIVE_SHA],
   ]);
+  const rows = extractRows(pluginText, MASSIVE);
+  const taken = matchPathRows(rows, sevenZipList(massiveFile).paths, (item) => sevenZipRead(massiveFile, item));
+  ok('Massive XL の VST3・VST2・共有コアの行は、TSV の大きさと sha256 のとおりに 7-Zip で 1 件ずつ取り出せる', taken.map((b) => [b.plugin, b.data.length, b.sha256]), rows.map((r) => [r.plugin, r.bytes, r.sha256]));
 }
 function lzmaBlock(data) {
   const result = spawnSync('xz', ['--format=lzma', '-c'], { input: data });
@@ -294,7 +316,12 @@ try {
   ok('NSIS: ブロック境界をまたぐ PE を実パスで読み、オーバーレイを保持し、同じ抽出命令を重複登録しない',
     nsisBlockFiles(file).map(({ path, data }) => [path, sha256(data)]), [[relative, sha256(pe)], ['Helper.dll', sha256(pe32)]]);
   const row = { plugin: 'Example', path: relative, bytes: pe.length, sha256: sha256(pe) };
+  ok('NSIS: バンドルの下の PE 以外の項目(Other.dll)を、フォルダ付きの相対パスの資源として返す(PE は資源に含めない)',
+    installerResources(file, [{ plugin: 'Example', path: relative, base: name, bytes: 0, sha256: '' }]).map((r) => [r.plugin, r.bundle, r.rel, sha256(r.data)]),
+    [['Example', 'Example.vst3', 'Contents/x86_64-win/Other.dll', sha256(nonPe.subarray(8))]]);
   ok('NSIS: 通常の照合経路でパス・サイズ・SHA-256 が一致する PE を返す', installerBinaries(file, [row]).map((b) => b.sha256), [row.sha256]);
+  const helperRow = { plugin: 'Helper', path: 'Helper.dll', bytes: pe32.length, sha256: sha256(pe32) };
+  ok('NSIS: VST2 や共有コアの DLL(インストールフォルダ直下の Helper.dll)も行どおりの大きさと sha256 で取り出す', installerBinaries(file, [helperRow]).map((b) => [b.base, b.sha256]), [['Helper.dll', sha256(pe32)]]);
   ok('NSIS: パス不一致、末尾セグメントだけの照合、サイズ不一致、ハッシュ不一致を拒否する',
     [{ path: 'Missing.vst3' }, { path: 'Contents/x86_64-win/Example.vst3' }, { bytes: 1 }, { sha256: sha256(pe32) }]
       .every((change) => threw(() => installerBinaries(file, [{ ...row, ...change }]))), true);
@@ -335,26 +362,22 @@ if (fs.existsSync(softubeDir)) {
     }).sort();
     ok(`${slug}: 対象 PE 全件のパス・形式・サイズ・SHA-256 が TSV と一致`, got, want);
   }
-  const out = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-softube-'));
+  const withRows = installers.filter(({ name }) => extractRows(pluginText, name).length > 0);
+  const taken = withRows.flatMap(({ name }) => installerBinaries(path.join(softubeDir, name), extractRows(pluginText, name)));
+  const inventory = rows.filter((r) => installers.some(({ name }) => name === r[1]));
+  ok('softube: 行のある 6 件の installer から VST3・VST2・SSX の全行を、行どおりの大きさと SHA-256 で取り出す（Plug-in Scanner は行が無いので除く）',
+    [withRows.length, taken.map(({ plugin, sha256, data }) => `${plugin}\t${data.length}\t${sha256}`).sort()],
+    [6, inventory.map(([plugin, , , , bytes, , , , , digest]) => `${plugin}\t${bytes}\t${digest}`).sort()]);
+  const refusedOut = path.join(ROOT, '.tmp-extract-softube-refused');
+  let refused = '';
   try {
-    const args = [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--extra', 'softube', out];
-    const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
-    ok('softube: --extra はロックと全行の照合を通過する', [result.status, result.stderr], [0, '']);
-    if (result.status === 0) {
-      const extracted = result.stdout.trim().split('\n').map((line) => JSON.parse(line));
-      const inventory = rows.filter((r) => installers.some(({ name }) => name === r[1]));
-      ok('softube: --extra が書いたファイルは VST3・VST2・SSX の全行の大きさと SHA-256 に一致する',
-        [extracted.length, inventory.every(([plugin, , , relative, bytes, , , , , digest]) => {
-          // the TSV masks the vendor name as <提供元>; the extracted file keeps the installer's own name
-          const dest = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(relative.replace(/<提供元>/g, 'Softube')));
-          if (!fs.existsSync(dest)) return false;
-          const data = fs.readFileSync(dest);
-          return data.length === Number(bytes) && sha256(data) === digest;
-        })], [15, true]);
-    }
-  } finally {
-    fs.rmSync(out, { recursive: true, force: true });
+    extractExtra('softube', refusedOut);
+  } catch (e) {
+    refused = e.message;
   }
+  ok('softube の CLI 抽出は、行の無い Plug-in Scanner の installer があるため群全体を拒否し、何も書かない（配線は行の扱いが決まるまで保留）',
+    [/Plug-in Scanner .*行が無い/.test(refused), fs.existsSync(refusedOut)], [true, false]);
+  console.log('skip softube の 15 件の CLI 抽出は、Plug-in Scanner の行の扱いが決まるまで EXTRA_GROUPS に配線しない');
 }
 
 const SYLENTH = 'Sylenth1 v3.075.zip';
@@ -520,6 +543,27 @@ try {
     fs.existsSync(nestedInnoBin),
     fs.existsSync(nestedInnoBin) ? sha256(fs.readFileSync(nestedInnoBin)) : '',
   ], [0, true, sha256(pePayload)]);
+  const inno2Tsv = [
+    'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256',
+    `Demo Synth\tDemo VST2.exe\tVST2\tcf/VST2/Demo Synth.dll\t${pePayload.length}\tx64\t-\t-\t-\t${sha256(pePayload)}`,
+    `Demo Core\tDemo Core.exe\t共有コア(VST3 の shim が LoadLibrary で開く)\tcf/ProgramData/Demo/core.core_64\t${pePayload.length}\tx64\t-\t-\t-\t${sha256(pePayload)}`,
+  ].join('\n') + '\n';
+  const inno2Tmp = path.join(tmpDir, 'inno-formats');
+  fs.mkdirSync(inno2Tmp);
+  const vst2Exe = path.join(inno2Tmp, 'Demo VST2.exe');
+  const coreExe = path.join(inno2Tmp, 'Demo Core.exe');
+  fs.writeFileSync(vst2Exe, synthInno642Xxh('{cf}\\VST2\\Demo Synth.dll', pePayload));
+  fs.writeFileSync(coreExe, synthInno642Xxh('{cf}\\ProgramData\\Demo\\core.core_64', pePayload));
+  ok('extractRows は Inno の VST2 行と共有コア行を、installer 名ごとに取る', [
+    extractRows(inno2Tsv, 'Demo VST2.exe').map((r) => r.path), extractRows(inno2Tsv, 'Demo Core.exe').map((r) => r.path),
+  ], [['cf/VST2/Demo Synth.dll'], ['cf/ProgramData/Demo/core.core_64']]);
+  ok('installerBinaries は Inno Setup の VST2 と共有コアを、行どおりの大きさと sha256 で取り出す', [
+    installerBinaries(vst2Exe, extractRows(inno2Tsv, 'Demo VST2.exe')).map((b) => [b.base, b.sha256]),
+    installerBinaries(coreExe, extractRows(inno2Tsv, 'Demo Core.exe')).map((b) => [b.base, b.sha256]),
+  ], [[['Demo Synth.dll', sha256(pePayload)]], [['core.core_64', sha256(pePayload)]]]);
+  ok('installerBinaries は Inno Setup の VST2 行の sha256 が違えば拒否する（何も取り出さない）', threw(() => installerBinaries(vst2Exe, [{
+    ...extractRows(inno2Tsv, 'Demo VST2.exe')[0], sha256: '0'.repeat(64),
+  }])), true);
   const emptyLockPath = path.join(tmpDir, 'empty.lock');
   fs.writeFileSync(emptyLockPath, '# empty lock\n');
   ok('extractInno は重複 basename の lock では例外で拒否する（fail-closed）', /2 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-dup-inno'), { lockPath: dupLockPath, pluginTsvPath: nestedPluginTsv }))), true);
@@ -527,12 +571,181 @@ try {
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
+
+// Issue #1936: a zip's VST3, VST2 and shared core rows are taken (AAX is not), each checked by its size and sha256; an installer of the group with no row
+// fails the group before anything is written (no exemption: a row-less installer is refused, Issue #1936).
+const zipTmp = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-zip-'));
+try {
+  const stage = path.join(zipTmp, 'stage');
+  const bodies = [
+    ['Vendor/VST3/Demo.vst3', 'vst3 module of the zip'],
+    ['Vendor/VST2/Demo.dll', 'vst2 module of the zip'],
+    ['Vendor/ProgramData/Vendor/core.core_64', 'shared core of the zip'],
+  ];
+  for (const [item, text] of bodies) {
+    fs.mkdirSync(path.dirname(path.join(stage, item)), { recursive: true });
+    fs.writeFileSync(path.join(stage, item), text);
+  }
+  const zipName = 'Demo Bundle.zip';
+  const zip = path.join(zipTmp, zipName);
+  const made = spawnSync('7z', ['a', '-tzip', '-bd', zip, 'Vendor'], { cwd: stage, encoding: 'utf8' });
+  ok('テスト用の zip を 7-Zip で作れる', made.status, 0);
+  const formats = [
+    ['VST3', 'Vendor/VST3/Demo.vst3', 'Demo'],
+    ['VST2', 'Vendor/VST2/Demo.dll', 'Demo'],
+    ['共有コア(VST3 の shim が LoadLibrary で開く)', 'Vendor/ProgramData/Vendor/core.core_64', 'Demo'],
+    ['AAX', 'Vendor/AAX/Demo.aaxplugin', 'Demo'],
+  ];
+  const planHeader = 'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256';
+  const realRows = bodies.map(([item, text]) => {
+    const data = Buffer.from(text);
+    return [item, data.length, sha256(data)];
+  });
+  const planLines = formats.map(([format, item, plugin]) => {
+    const found = realRows.find(([p]) => p === item);
+    const [, bytes, digest] = found ?? [item, 1, '0'.repeat(64)];
+    return [plugin, zipName, format, item, bytes, 'x64', '-', '-', '-', digest].join('\t');
+  });
+  const pluginTsv = [planHeader, ...planLines].join('\n') + '\n';
+  const taken = extractRows(pluginTsv, zipName);
+  ok('extractRows は VST3・VST2・共有コアの行を取り、AAX の行を除く', taken.map((r) => r.path), [
+    'Vendor/VST3/Demo.vst3', 'Vendor/VST2/Demo.dll', 'Vendor/ProgramData/Vendor/core.core_64',
+  ]);
+  const got = installerBinaries(zip, taken);
+  ok('installerBinaries は zip の VST3・VST2・共有コアを、行どおりの大きさと sha256 で取り出す', got.map((b) => [b.base, b.data.length, b.sha256]), [
+    ['Demo.vst3', realRows[0][1], realRows[0][2]],
+    ['Demo.dll', realRows[1][1], realRows[1][2]],
+    ['core.core_64', realRows[2][1], realRows[2][2]],
+  ]);
+  const zipData = fs.readFileSync(zip);
+  const emptyName = 'Empty Installer.zip';
+  const emptyData = Buffer.from('no row names this installer');
+  const lockText = [
+    `installers/${zipName}\t${zipData.length}\t${sha256(zipData)}\tabcd1234\tDemo Bundle 1.0`,
+    `installers/${emptyName}\t${emptyData.length}\t${sha256(emptyData)}\tabcd1234\tEmpty 1.0`,
+  ].join('\n') + '\n';
+  const lockPath = path.join(zipTmp, 'zip.lock');
+  fs.writeFileSync(lockPath, lockText);
+  const extraDir = path.join(zipTmp, 'ext-extra');
+  fs.mkdirSync(path.join(extraDir, 'zipgroup'), { recursive: true });
+  fs.copyFileSync(zip, path.join(extraDir, 'zipgroup', zipName));
+  fs.writeFileSync(path.join(extraDir, 'zipgroup', emptyName), emptyData);
+  const extraTsvFor = (slug) => {
+    const tsvPath = path.join(zipTmp, `extra-${slug}.tsv`);
+    fs.writeFileSync(tsvPath, [
+      `demo-bundle\tzipgroup\tinstallers/${zipName}\t${zipData.length}\tDemo Bundle`,
+      `${slug}\tzipgroup\tinstallers/${emptyName}\t${emptyData.length}\tEmpty`,
+    ].join('\n') + '\n');
+    return tsvPath;
+  };
+  const passPlugins = path.join(zipTmp, 'plugins.tsv');
+  fs.writeFileSync(passPlugins, pluginTsv);
+  const failOut = path.join(zipTmp, 'out-fail');
+  const failure = errorOf(() => extractExtra('zipgroup', failOut, {
+    extraTsvPath: extraTsvFor('demo-empty'), extraDir, lockPath, pluginTsvPath: passPlugins,
+  }));
+  ok('extractExtra は行の無い installer が 1 件でもあれば、グループ全体を拒否し何も書かない', [/Empty Installer\.zip に inputs\/external-plugins\.tsv の抽出対象の行が無い/.test(failure), fs.existsSync(failOut)], [true, false]);
+  const passOut = path.join(zipTmp, 'out-pass');
+  const demoOnlyTsv = path.join(zipTmp, 'extra-demo-only.tsv');
+  fs.writeFileSync(demoOnlyTsv, `demo-bundle\tzipgroup\tinstallers/${zipName}\t${zipData.length}\tDemo Bundle\n`);
+  const rcPass = extractExtra('zipgroup', passOut, {
+    extraTsvPath: demoOnlyTsv, extraDir, lockPath, pluginTsvPath: passPlugins,
+  });
+  const extracted = ['Demo.vst3', 'Demo.dll', 'core.core_64'].map((file) => path.join(passOut, 'demo', file));
+  ok('extractExtra は行の揃ったグループの VST3・VST2・共有コアを行どおりに書く', [
+    rcPass,
+    extracted.every((file) => fs.existsSync(file)),
+    extracted.map((file) => (fs.existsSync(file) ? sha256(fs.readFileSync(file)) : '')),
+  ], [0, true, realRows.map(([, , digest]) => digest)]);
+} finally {
+  fs.rmSync(zipTmp, { recursive: true, force: true });
+}
+
+// Issue #1936: the non-PE files of a VST3 bundle (Contents/Resources, presets, skins) are written with their folders below resources/<bundle>/, and an
+// installer whose row names no item fails the group before anything is written.
+const bundleTmp = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-bundle-'));
+try {
+  const stage = path.join(bundleTmp, 'stage');
+  const bundlePayload = Buffer.concat([synthPe('x.dll'), Buffer.from('bundle overlay')]);
+  const items = [
+    ['Vendor/VST3/Demo.vst3/Contents/x86_64-win/Demo.vst3', bundlePayload],
+    ['Vendor/VST3/Demo.vst3/Contents/Resources/preset.fxp', Buffer.from('preset bytes')],
+    ['Vendor/VST3/Demo.vst3/Contents/Resources/skins/skin.png', Buffer.from('skin bytes')],
+  ];
+  for (const [item, data] of items) {
+    fs.mkdirSync(path.dirname(path.join(stage, item)), { recursive: true });
+    fs.writeFileSync(path.join(stage, item), data);
+  }
+  const bundleZip = path.join(bundleTmp, 'Bundle Demo.zip');
+  const madeBundle = spawnSync('7z', ['a', '-tzip', '-bd', bundleZip, 'Vendor'], { cwd: stage, encoding: 'utf8' });
+  ok('バンドルのテスト用 zip を 7-Zip で作れる', madeBundle.status, 0);
+  const bundleBytes = fs.readFileSync(bundleZip);
+  const pluginRow = (installer, relPath, data) => ['Bundle Demo', installer, 'VST3', relPath, data.length, 'x64', '-', '-', '-', sha256(data)].join('\t');
+  const bundleHeader = 'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256';
+  const bundlePlugins = path.join(bundleTmp, 'plugins.tsv');
+  fs.writeFileSync(bundlePlugins, [bundleHeader, pluginRow('Bundle Demo.zip', 'VST3/Demo.vst3/Contents/x86_64-win/Demo.vst3', bundlePayload)].join('\n') + '\n');
+  const bundleLock = (names) => names.map((name) => `installers/${name}\t${bundleBytes.length}\t${sha256(bundleBytes)}\tabcd1234\tBundle Demo 1.0`).join('\n') + '\n';
+  const bundleLockPath = path.join(bundleTmp, 'bundle.lock');
+  fs.writeFileSync(bundleLockPath, bundleLock(['Bundle Demo.zip']));
+  const bundleExtra = path.join(bundleTmp, 'extra.tsv');
+  fs.writeFileSync(bundleExtra, `bundle-demo\tbgroup\tinstallers/Bundle Demo.zip\t${bundleBytes.length}\tBundle Demo\n`);
+  const bundleDir = path.join(bundleTmp, 'ext-extra');
+  fs.mkdirSync(path.join(bundleDir, 'bgroup'), { recursive: true });
+  fs.copyFileSync(bundleZip, path.join(bundleDir, 'bgroup', 'Bundle Demo.zip'));
+  const bundleOut = path.join(bundleTmp, 'out');
+  const rcBundle = extractExtra('bgroup', bundleOut, { extraTsvPath: bundleExtra, extraDir: bundleDir, lockPath: bundleLockPath, pluginTsvPath: bundlePlugins });
+  const resourceFile = (rel) => path.join(bundleOut, 'bundle-demo', 'resources', 'Demo.vst3', rel);
+  ok('extractExtra は VST3 バンドルの PE と、その非 PE の資源を構造どおりに書く', [
+    rcBundle,
+    fs.readFileSync(path.join(bundleOut, 'bundle-demo', 'Demo.vst3')).equals(bundlePayload),
+    fs.readFileSync(resourceFile('Contents/Resources/preset.fxp'), 'utf8'),
+    fs.readFileSync(resourceFile('Contents/Resources/skins/skin.png'), 'utf8'),
+    fs.existsSync(resourceFile('Contents/x86_64-win/Demo.vst3')),
+  ], [0, true, 'preset bytes', 'skin bytes', false]);
+  const bundleRows = extractRows(fs.readFileSync(bundlePlugins, 'utf8'), 'Bundle Demo.zip');
+  ok('installerResources は zip の VST3 バンドルの非 PE の資源だけを、フォルダ付きの相対パスで返す', installerResources(bundleZip, bundleRows).map((r) => `${r.bundle}/${r.rel}`).sort(), [
+    'Demo.vst3/Contents/Resources/preset.fxp', 'Demo.vst3/Contents/Resources/skins/skin.png',
+  ]);
+
+  const badExtra = path.join(bundleTmp, 'bad-extra.tsv');
+  fs.writeFileSync(badExtra, [
+    `bundle-demo\tbgroup\tinstallers/Bundle Demo.zip\t${bundleBytes.length}\tBundle Demo`,
+    `bundle-other\tbgroup\tinstallers/Bundle Other.zip\t${bundleBytes.length}\tBundle Other`,
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(bundleDir, 'bgroup', 'Bundle Other.zip'), bundleBytes);
+  fs.writeFileSync(bundleLockPath, bundleLock(['Bundle Demo.zip', 'Bundle Other.zip']));
+  const badPlugins = path.join(bundleTmp, 'bad-plugins.tsv');
+  fs.writeFileSync(badPlugins, [
+    bundleHeader,
+    pluginRow('Bundle Demo.zip', 'VST3/Demo.vst3/Contents/x86_64-win/Demo.vst3', bundlePayload),
+    pluginRow('Bundle Other.zip', 'VST3/Missing.vst3/Contents/x86_64-win/Missing.vst3', bundlePayload),
+  ].join('\n') + '\n');
+  const failOut = path.join(bundleTmp, 'out-fail');
+  const rejected = threw(() => extractExtra('bgroup', failOut, { extraTsvPath: badExtra, extraDir: bundleDir, lockPath: bundleLockPath, pluginTsvPath: badPlugins }));
+  ok('extractExtra は 1 件のインストーラの行が当たらなければグループ全体を拒否し、もう一方の PE も資源も書かない', [rejected, fs.existsSync(failOut)], [true, false]);
+} finally {
+  fs.rmSync(bundleTmp, { recursive: true, force: true });
+}
+
+const sameName = [{ plugin: 'Demo', base: 'Demo.vst3', data: Buffer.from('a') }, { plugin: 'Demo', base: 'Demo.vst3', data: Buffer.from('a') }];
+ok('filesOf は同じ内容の同名の取り出し物を 1 件にまとめる', filesOf(sameName, [], '/o').map((f) => f.dest), [path.join('/o', 'demo', 'Demo.vst3')]);
+ok('filesOf は同じ出力先に内容の違う取り出し物があれば拒否する（何も書かない）', threw(() => filesOf([
+  { plugin: 'Demo', base: 'Demo.vst3', data: Buffer.from('a') },
+  { plugin: 'Demo', base: 'Demo.vst3', data: Buffer.from('b') },
+], [], '/o')), true);
+ok('filesOf は資源をフォルダ付きの出力先と行の path で返す', filesOf([], [{ plugin: 'Demo', bundle: 'Demo.vst3', rel: 'Contents/Resources/p.fxp', data: Buffer.from('x') }], '/o').map((f) => [f.dest, f.path]), [
+  [path.join('/o', 'demo', 'resources', 'Demo.vst3', 'Contents', 'Resources', 'p.fxp'), 'Demo.vst3/Contents/Resources/p.fxp'],
+]);
+
 if (checkable(smallDir, SYLENTH, 'Sylenth1 の取り出し')) {
   const bins = installerBinaries(smallItem(SYLENTH), vst3Rows(pluginText, SYLENTH));
   ok('Sylenth1 の VST3 とそのローダーは、伏せ字の行が zip の 1 項目ずつに当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Sylenth1 ローダー', 'Sylenth1.vst3', true, 6656, '51f327ac661c63d74df257fd096b950cc1f07d02a87591c905b8036b6eb1e2b4'],
     ['Sylenth1', 'Sylenth1.vst3', true, 9724008, '43df78fb10151572977fe944e8985667d2a911bb1ea3b47f908d02ecb8cda5fc'],
   ]);
+  const rows = extractRows(pluginText, SYLENTH);
+  const taken = installerBinaries(smallItem(SYLENTH), rows);
+  ok('Sylenth1 の VST3・VST2 とそれぞれのローダーは、VST2 のローダーと本体が同じフォルダの形でも、行の大きさと sha256 のとおりに 1 件ずつ取り出せる', taken.map((b) => [b.plugin, b.data.length, b.sha256]), rows.map((r) => [r.plugin, r.bytes, r.sha256]));
 }
 const FRESH = 'Fresh Air.Win.zip';
 if (checkable(smallDir, FRESH, 'Fresh Air の取り出し')) {
@@ -540,18 +753,67 @@ if (checkable(smallDir, FRESH, 'Fresh Air の取り出し')) {
   ok('Fresh Air の VST3 は、行の先頭フォルダ(Fresh Air.Win)が zip に無くても項目に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Fresh Air', 'Fresh Air.vst3', true, 250368, '58b22db6b2cd32cfc08e11ebe1fbabd4246cae8cf30fe39c53ada5886ef5aaaf'],
   ]);
+  const rows = extractRows(pluginText, FRESH);
+  const taken = installerBinaries(smallItem(FRESH), rows);
+  ok('Fresh Air の VST3 と共有コアは、共有コアの伏せ字 <コア名> の行でも 1 件ずつに当たり、行の大きさと sha256 のとおりに取り出せる', [
+    taken.length, taken.map((b) => [b.plugin, b.data.length, b.sha256]),
+  ], [rows.length, rows.map((r) => [r.plugin, r.bytes, r.sha256])]);
 }
 if (checkable(smallDir, MAIM, 'MAIM(Inno Setup 6.4.0.1)の取り出し')) {
-  const bins = installerBinaries(smallItem(MAIM), vst3Rows(pluginText, MAIM));
+  const bins = installerBinaries(smallItem(MAIM), extractRows(pluginText, MAIM));
   ok('MAIM(Inno Setup 6.4.0.1)の VST3 は、7-Zip で開けず Inno Setup として、行の内部名で 1 件に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['MAIM', 'Maim.vst3', true, 8948224, 'ccfdb841a4201e77528bbffad1f747d3cbe98f2c5def9e5c49b157d0e22f0592'],
   ]);
 }
 if (checkable(smallDir, VALHALLA, 'Valhalla Room(Inno Setup 5.5.7)の取り出し')) {
-  const bins = installerBinaries(smallItem(VALHALLA), vst3Rows(pluginText, VALHALLA));
-  ok('Valhalla Room(Inno Setup 5.5.7)の VST3 は、7-Zip で開けず Inno Setup として、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
+  const rows = extractRows(pluginText, VALHALLA);
+  const bins = installerBinaries(smallItem(VALHALLA), rows);
+  ok('Valhalla Room(Inno Setup 5.5.7)の VST3 と VST2 は、7-Zip で開けず Inno Setup として、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
     ['Valhalla Room', 'ValhallaRoom.vst3', true, 4051456, '2ff9c28dfc927c24535518a978ed85dbc4d0c37c432db69eb04b3190065a7c98'],
+    ...rows.filter((r) => !/\.vst3$/i.test(r.path)).map((r) => ['Valhalla Room', path.posix.basename(r.path), true, r.bytes, r.sha256]),
   ]);
+}
+if (fs.existsSync(smallDir)) {
+  for (const { name } of extraInstallers(extraText, 'small')) {
+    if (!checkable(smallDir, name, `${name} の取り出し`)) continue;
+    const rows = extractRows(pluginText, name);
+    const got = installerBinaries(smallItem(name), rows);
+    ok(`${name}: 行のすべて（${rows.length} 件）が、行どおりの大きさと sha256 で取り出せる`, got.map((b) => [b.plugin, b.data.length, b.sha256]), rows.map((r) => [r.plugin, r.bytes, r.sha256]));
+  }
+}
+
+// Issue #1936: a row whose path shape another item of the same installer shares takes the one item whose size and sha256 are the row's (Sylenth1's VST2
+// loader and its VST2 module both have the loader row's folder shape); it is refused when neither or both are the row's.
+const sharedTmp = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-shared-'));
+try {
+  const stage = path.join(sharedTmp, 'stage');
+  const sharedZip = 'Shared Shape.zip';
+  const loaderDir = 'C__Program Files__Common Files__VST2__Vendor';
+  const mainDir = 'C__Program Files__Common Files__Vendor__Sylenth1';
+  const loaderBin = Buffer.from('MZ loader of the VST2 module');
+  const mainBin = Buffer.from('MZ the VST2 module, another size and bytes');
+  fs.mkdirSync(path.join(stage, loaderDir), { recursive: true });
+  fs.mkdirSync(path.join(stage, mainDir), { recursive: true });
+  fs.writeFileSync(path.join(stage, loaderDir, 'Sylenth1.dll'), loaderBin);
+  fs.writeFileSync(path.join(stage, mainDir, 'Sylenth1.dll'), mainBin);
+  const zip = path.join(sharedTmp, sharedZip);
+  const made = spawnSync('7z', ['a', '-tzip', '-bd', zip, loaderDir, mainDir], { cwd: stage, encoding: 'utf8' });
+  ok('テスト用の zip を 7-Zip で作れる（ローダーと本体が同じフォルダの形）', made.status, 0);
+  const planHeader = 'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256';
+  const planRow = (plugin, format, rowPath, data) =>
+    [plugin, sharedZip, format, rowPath, data.length, 'x64', '-', '-', '-', sha256(data)].join('\t');
+  const loaderPath = 'C__Program Files__<VST2 共通フォルダ>__<提供元>/Sylenth1.dll';
+  const mainPath = 'C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.dll';
+  const pair = [planHeader, planRow('Sylenth1 ローダー', 'VST2(ローダー)', loaderPath, loaderBin), planRow('Sylenth1', 'VST2', mainPath, mainBin)].join('\n') + '\n';
+  const got = installerBinaries(zip, extractRows(pair, sharedZip));
+  ok('同じ形のフォルダの 2 項目は、行の大きさと sha256 で 1 件ずつに絞り、それぞれの行のとおりに取り出す', got.map((b) => [b.plugin, b.data.length, b.sha256]), [
+    ['Sylenth1 ローダー', loaderBin.length, sha256(loaderBin)],
+    ['Sylenth1', mainBin.length, sha256(mainBin)],
+  ]);
+  const neither = [planHeader, planRow('Sylenth1 ローダー', 'VST2(ローダー)', loaderPath, Buffer.from('in no zip'))].join('\n') + '\n';
+  ok('どちらの項目も行の大きさと sha256 に合わないときは 1 件に絞れず、何も取り出さない', /1 件に絞れない/.test(errorOf(() => installerBinaries(zip, extractRows(neither, sharedZip)))), true);
+} finally {
+  fs.rmSync(sharedTmp, { recursive: true, force: true });
 }
 
 process.exitCode = failed ? 1 : 0;

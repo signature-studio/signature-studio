@@ -1761,8 +1761,10 @@ fn external_modules_step() -> Step {
     ])
 }
 
-/// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869).
-/// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123).
+/// The groups of the additional installers (ci/external-extra.tsv) whose modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869).
+/// A group is taken only when its folder is here (extract below). The other groups of the manifest are not taken yet, and are listed with their reasons
+/// in UNTAKEN_GROUPS (Issue #1936): engine-build.yml restores every group's folder, and extract.mjs fails the whole group when one installer has no row
+/// in inputs/external-plugins.tsv, so taking one of them would fail the extract stage.
 const EXTRA_GROUPS: [&str; 2] = ["massive-xl", "small"];
 
 /// The VST3 modules of one group of the additional installers into plugins::EXTERNAL_MODULES_DIR (tools/external-inputs/extract.mjs --extra). The
@@ -2000,6 +2002,39 @@ mod tests {
                     group,
                     "lift/out-app/external-vst3"
                 ]
+            );
+        }
+    }
+
+    /// The groups of ci/external-extra.tsv that the extract stage does not take yet, each with its reason (Issue #1936).
+    /// Taking one of them needs the owner's decision: an installer with no row in inputs/external-plugins.tsv is refused by extract.mjs (bundles: four
+    /// installers without a row; softube: Plug-in Scanner without a row), and the rows of kilohearts name items of payload.dat, a ZIP nested in the zip.
+    const UNTAKEN_GROUPS: [(&str, &str); 3] = [
+        ("kilohearts", "its rows name items of payload.dat, a ZIP nested in the zip, which extract.mjs does not read"),
+        ("bundles", "four installers (FabFilter, Kickstart 2, A.O.M., u-he) have no row in inputs/external-plugins.tsv"),
+        ("softube", "Softube Plug-in Scanner has no row, and the group is refused as a whole (the other six installers have rows)"),
+    ];
+
+    /// Every group of ci/external-extra.tsv is either taken (EXTRA_GROUPS, each by its own extract step) or listed in UNTAKEN_GROUPS with its reason, so that
+    /// no group is dropped without a record (Issue #1936).
+    #[test]
+    fn every_group_of_the_manifest_is_taken_or_listed_as_untaken() {
+        at_root();
+        let manifest = fs::read_to_string("ci/external-extra.tsv").expect("ci/external-extra.tsv");
+        let groups: BTreeSet<&str> = manifest
+            .lines()
+            .filter(|ln| !ln.is_empty() && !ln.starts_with('#'))
+            .filter_map(|ln| ln.split('\t').nth(1))
+            .collect();
+        let taken: BTreeSet<&str> = EXTRA_GROUPS.into_iter().collect();
+        let untaken: BTreeSet<&str> = UNTAKEN_GROUPS.iter().map(|(group, _)| *group).collect();
+        assert!(taken.is_disjoint(&untaken), "a group is both taken and untaken");
+        assert_eq!(taken.union(&untaken).copied().collect::<BTreeSet<&str>>(), groups);
+        let steps = stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS)).join("\n");
+        for group in EXTRA_GROUPS {
+            assert!(
+                steps.contains(&format!("--extra {group} ")),
+                "{group} is not taken by the extract stage"
             );
         }
     }

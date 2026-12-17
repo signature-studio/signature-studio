@@ -64,7 +64,7 @@ function relativePath(strings, index) {
   throw new Error('NSIS: invalid or non-literal relative path');
 }
 
-function peFiles(header, stream) {
+function scriptFiles(header, stream, keep) {
   const { blocks } = parseBlocks(header);
   const [entries, count] = blocks[2];
   const [strings] = blocks[3];
@@ -95,7 +95,7 @@ function peFiles(header, stream) {
     const offset = header.readUInt32LE(at + 12);
     const data = records.get(offset);
     if (!data) throw new Error('NSIS: instruction does not point to a file record');
-    if (!isPe(data)) continue;
+    if (!keep(data)) continue;
     const name = relativePath(table, arg);
     const dir = name.rooted || dirIndex === null ? '' : relativePath(table, dirIndex).path;
     const path = dir ? `${dir}/${name.path}` : name.path;
@@ -109,8 +109,11 @@ function peFiles(header, stream) {
   return files;
 }
 
-/** PE records with script-relative paths, or null for an installer of a different format. */
-export function nsisBlockFiles(file) {
+/**
+ * the file records of a block-compressed NSIS installer with script-relative paths (those whose data `keep` accepts), or null for an installer of a different
+ * format. The default keeps the PE records; the bundle resources of an installer keep every record (`() => true`).
+ */
+export function nsisBlockFiles(file, keep = isPe) {
   const inst = new Installer(file);
   try {
     const start = blockHeader(inst);
@@ -133,7 +136,7 @@ export function nsisBlockFiles(file) {
       pos = block.next;
     }
     if (pos !== end) throw new Error('NSIS: block stream does not reach its declared end');
-    return peFiles(header.data.subarray(8), Buffer.concat(parts, Number(dataSize)));
+    return scriptFiles(header.data.subarray(8), Buffer.concat(parts, Number(dataSize)), keep);
   } finally {
     inst.close();
   }

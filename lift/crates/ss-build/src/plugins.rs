@@ -18,10 +18,14 @@ pub const EXTERNAL_MODULES_DIR: &str = "lift/out-app/external-vst3";
 const HOST_DIR: &str = "lift/out-app/host";
 const HOST_EXTRA_DIR: &str = "lift/out-app/host-extra";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
-/// The folder above the VST3 modules of the external installers (Issue #1838): `C:\Program Files\Common Files\VST3\<file>.vst3`. A row whose guest
-/// path starts with EXTERNAL_PREFIX is such a module; its guest path is the part after this folder.
-const COMMON_FILES_ROOT: &str = "C:\\Program Files\\Common Files\\";
-const EXTERNAL_PREFIX: &str = "VST3\\";
+/// The external modules of the external installers (Issue #1838, #1936): a row whose guest path starts with one of these prefixes is such a module,
+/// and its guest path is the prefix's folder (here: the root of the FL Studio tree's guest path, `C:\`) above the guest path. VST3 and VST2 modules are
+/// in Common Files; the shared cores of the VST3 shims are in ProgramData (SS_VIRTUAL_COMMON_APPDATA_DIR).
+const EXTERNAL_ROOTS: [(&str, &str); 3] = [
+    ("VST3\\", "C:\\Program Files\\Common Files\\"),
+    ("VST2\\", "C:\\Program Files\\Common Files\\"),
+    ("ProgramData\\", "C:\\"),
+];
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
@@ -158,18 +162,14 @@ impl Dll {
     }
 
     pub fn guest_path(&self) -> String {
-        let root = if self.is_external() {
-            COMMON_FILES_ROOT
-        } else {
-            GUEST_ROOT
-        };
+        let root = external_root(&self.guest).unwrap_or(GUEST_ROOT);
         format!("{root}{}", self.guest)
     }
 
-    /// A module of an external installer (Issue #1838): a VST3 module in Common Files\VST3, taken out of that installer (its file is
-    /// tools/external-inputs/extract.mjs's), not out of the FL Studio installer. Its guest path is `VST3\<file>.vst3`.
+    /// A module of an external installer (Issue #1838, #1936): a VST3 or VST2 module, a bundle's file or a shared core, taken out of that installer
+    /// (its file is tools/external-inputs/extract.mjs's), not out of the FL Studio installer. Its guest path starts with an EXTERNAL_ROOTS prefix.
     pub fn is_external(&self) -> bool {
-        self.guest.starts_with(EXTERNAL_PREFIX)
+        external_root(&self.guest).is_some()
     }
 
     /// the file of the seed list (relative to HOST_DIR): the folders of the DLL's path above its own folder, and the name (the key, unique).
@@ -452,6 +452,54 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
+/// The root above the guest path of an external module (EXTERNAL_ROOTS), or None for a module of the FL Studio installer.
+fn external_root(guest: &str) -> Option<&'static str> {
+    EXTERNAL_ROOTS
+        .iter()
+        .find(|(prefix, _)| guest.starts_with(*prefix))
+        .map(|(_, root)| *root)
+}
+
+/// The guest path of an external module (Issue #1936): its EXTERNAL_ROOTS prefix, then one or more names (not empty, `.`, `..`, nor with a `:`), and
+/// the file's extension by its kind. A VST3 module is `VST3\<file>.vst3`; a file of a bundle below it (`VST3\<bundle>.vst3\Contents\x86_64-win\<file>`)
+/// is a .vst3, .ssx or .dll. A VST2 module is a .dll in any folders; a shared core (.core_64, .ssx or .dll) is in any folders of ProgramData.
+fn external_guest_ok(guest: &str) -> Result<(), String> {
+    let prefix = EXTERNAL_ROOTS
+        .iter()
+        .map(|(p, _)| *p)
+        .find(|p| guest.starts_with(*p))
+        .ok_or("the guest path of an external module starts with VST3\\, VST2\\ or ProgramData\\")?;
+    if guest.contains('/') {
+        return Err("the guest path of an external module has no '/' (Windows paths are '\\' separated)".into());
+    }
+    let names: Vec<&str> = guest[prefix.len()..].split('\\').collect();
+    if names
+        .iter()
+        .any(|n| n.is_empty() || *n == "." || *n == ".." || n.contains(':'))
+    {
+        return Err("the guest path of an external module has no empty, '.', '..' or ':' name".into());
+    }
+    let file = names[names.len() - 1].to_lowercase();
+    let ends_with = |exts: &[&str]| exts.iter().any(|e| file.ends_with(e));
+    match prefix {
+        "VST3\\" if names.len() == 1 && !ends_with(&[".vst3"]) => {
+            Err("the file of an external module is a .vst3 (VST3\\file.vst3, Issue #1838)".into())
+        }
+        "VST3\\" if names.len() > 1 && !names[0].to_lowercase().ends_with(".vst3") => Err(
+            "a file of a bundle of an external module is in a .vst3 folder (VST3\\<bundle>.vst3\\..., Issue #1936)"
+                .into(),
+        ),
+        "VST3\\" if !ends_with(&[".vst3", ".ssx", ".dll"]) => {
+            Err("the file of a bundle of an external module is a .vst3, .ssx or .dll (Issue #1936)".into())
+        }
+        "VST2\\" if !ends_with(&[".dll"]) => Err("the file of a VST2 module is a .dll (Issue #1936)".into()),
+        "ProgramData\\" if !ends_with(&[".core_64", ".ssx", ".dll"]) => {
+            Err("the file of a shared core is a .core_64, .ssx or .dll (Issue #1936)".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The checks of the rows of all plugins: the keys (they are the realmod names) and the installer paths must be unique and well formed, and the
 /// hashes. The file names need not be unique (Issue #1379: the realmod's name is the key; the file name is only the installer's name).
 pub fn validate(dlls: &[Dll]) -> Result<(), String> {
@@ -472,25 +520,19 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
         if !keys.insert(d.key.clone()) {
             return Err(at("the key is not unique"));
         }
-        let parts = d.guest.split('\\').count();
         if d.is_external() {
-            if parts != 2 || d.guest.contains('/') {
-                return Err(at(
-                    "the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)",
-                ));
+            external_guest_ok(&d.guest).map_err(|m| at(&m))?;
+        } else {
+            let parts = d.guest.split('\\').count();
+            if (parts < 3 && !(parts == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
+                return Err(at("the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)"));
             }
-        } else if (parts < 3 && !(parts == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
-            return Err(at("the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)"));
         }
         if !guests.insert(d.guest.to_lowercase()) {
             return Err(at("the guest path is not unique"));
         }
         let file = d.basename().to_lowercase();
-        if d.is_external() {
-            if !file.ends_with(".vst3") {
-                return Err(at("the file of an external module is a .vst3"));
-            }
-        } else if !file.ends_with(".dll") && !file.ends_with(".exe") {
+        if !d.is_external() && !file.ends_with(".dll") && !file.ends_with(".exe") {
             return Err(at("the file is not a DLL or an .exe"));
         }
         if d.sha256.len() != 64
@@ -1914,13 +1956,69 @@ mod tests {
         );
         assert!(plugin_db_names(&dlls).unwrap().is_empty());
         for (guest, want) in [
-            ("VST3\\sub\\OTT.vst3", "the guest path of an external module"),
+            ("VST3\\..\\OTT.vst3", "the guest path of an external module"),
             ("VST3\\OTT.dll", "the file of an external module is a .vst3"),
             ("OTT.vst3", "the guest path is Plugins"),
             (
                 "Plugins\\Fruity\\Effects\\OTT\\OTT.vst3",
                 "the file is not a DLL or an .exe",
             ),
+        ] {
+            let err = validate(&parse_plugin("ott", &text(guest)).unwrap()).unwrap_err();
+            assert!(err.contains(want), "{guest}: {err}");
+        }
+    }
+
+    /// Issue #1936: the external modules are VST3 bundles (a file below a `.vst3` folder), VST2 modules (.dll in any folders) and shared cores
+    /// (.core_64, .ssx, .dll in ProgramData). Their guest paths are validated segment by segment: no empty, `.` or `..` name, nor a `:`.
+    #[test]
+    fn the_external_modules_of_a_bundle_a_vst2_and_a_shared_core_are_accepted() {
+        let sha = "8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a";
+        let text = |guest: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.ott.ott.dll\t{guest}\t本体\t{sha}\t3244032\tnone\t\t-\n")
+        };
+        for (guest, root) in [
+            (
+                "VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3",
+                "C:\\Program Files\\Common Files\\",
+            ),
+            (
+                "VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.ssx",
+                "C:\\Program Files\\Common Files\\",
+            ),
+            (
+                "VST2\\Valhalla\\ValhallaRoom_x64.dll",
+                "C:\\Program Files\\Common Files\\",
+            ),
+            ("VST2\\ValhallaRoom_x64.dll", "C:\\Program Files\\Common Files\\"),
+            ("ProgramData\\Fresh Air\\Fresh Air\\core.core_64", "C:\\"),
+            ("ProgramData\\Softube\\Amplifiers.ssx", "C:\\"),
+        ] {
+            let dlls = parse_plugin("ott", &text(guest)).unwrap();
+            validate(&dlls).unwrap_or_else(|e| panic!("{guest}: {e}"));
+            assert!(dlls[0].is_external(), "{guest}");
+            assert_eq!(dlls[0].guest_path(), format!("{root}{guest}"), "{guest}");
+        }
+        for (guest, want) in [
+            ("VST3\\a.vst3\\\\b.vst3", "the guest path of an external module"),
+            ("VST3\\.\\OTT.vst3", "the guest path of an external module"),
+            ("VST3\\Foo/Bar.vst3", "has no '/'"),
+            ("VST2\\a/../../x.dll", "has no '/'"),
+            ("ProgramData\\Fresh Air/core.core_64", "has no '/'"),
+            (
+                "VST3\\Sub\\OTT.vst3",
+                "a file of a bundle of an external module is in a .vst3 folder",
+            ),
+            (
+                "VST3\\a.vst3\\Contents\\Helper.exe",
+                "the file of a bundle of an external module",
+            ),
+            ("VST2\\ValhallaRoom_x64.vst3", "the file of a VST2 module is a .dll"),
+            (
+                "ProgramData\\Fresh Air\\core.vst3",
+                "the file of a shared core is a .core_64",
+            ),
+            ("ProgramData\\C:x\\core.core_64", "the guest path of an external module"),
         ] {
             let err = validate(&parse_plugin("ott", &text(guest)).unwrap()).unwrap_err();
             assert!(err.contains(want), "{guest}: {err}");
