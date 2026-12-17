@@ -113,6 +113,7 @@ function main(argv) {
       openIssues: snapshot.openIssues ?? [],
       closedIssues: snapshot.closedIssues ?? [],
       openPrs: snapshot.openPrs ?? [],
+      openPrsTruncated: Boolean(snapshot.openPrsTruncated || snapshot.openPrs?.truncated),
       decomposeTarget: snapshot.decomposeTarget ?? null,
       clientErrorMode: Boolean(snapshot.clientErrorMode),
       clientErrorTargets: snapshot.clientErrorTargets ?? null,

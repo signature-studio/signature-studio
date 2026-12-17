@@ -7,21 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
-import { findStackedChildPrs } from '../../tools/harness/restack-open-prs.mjs';
-import {
-  buildHandoffMarkdown,
-  buildWorkerOpenCodeConfig,
-  extractJudgeDiagnostics,
-  extractReviewFeedback,
-  formatFailingCheckRuns,
-  selectFailingActionJobIds,
-} from '../../tools/harness/worker-handoff.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const VERIFY_DEPLOY_HEAD = path.join(REPO, 'tools', 'harness', 'verify-deploy-head.sh');
-const BUNDLE_CACHE_KEY = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 const POST_DEPLOY_CHECK = path.join(REPO, 'tools', 'harness', 'post-deploy-check.sh');
 const SETUP_TRUSTED_REF = path.join(REPO, 'tools', 'harness', 'setup-trusted-ref.sh');
 const REPORT_WORKER_ATTEMPT = path.join(REPO, 'tools', 'harness', 'report-worker-attempt.sh');
@@ -243,7 +232,63 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
     });
   });
 
-  it('fails closed on diverged history or API errors', () => {
+  it('classifies all prod-runtime path categories (lift/, ci/, inputs/, .github/actions/, build/engine helpers) and refuses rollback', () => {
+    const prodRuntimeSamples = [
+      'lift/crates/ss-interp/src/lib.rs',
+      'ci/artifacts.lock',
+      'inputs/manifest.json',
+      '.github/actions/setup-r2/action.yml',
+      'tools/harness/run-engine-assets.sh',
+      'tools/harness/extract-resources.sh',
+      'tools/installer-win.mjs',
+      'tools/place-plugin-dlls.mjs',
+    ];
+    for (const filename of prodRuntimeSamples) {
+      withTempDir((dir) => {
+        const binDir = makeMockGh(dir, {
+          'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+          [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+            body: {
+              status: 'ahead',
+              ahead_by: 1,
+              behind_by: 0,
+              total_commits: 1,
+              files: [{ filename }],
+              commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+            },
+          },
+          'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+            body: {
+              workflow_runs: [
+                { id: 7001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' },
+              ],
+            },
+          },
+          'repos/org/repo/actions/runs/7001/jobs?per_page=100': {
+            body: {
+              total_count: 1,
+              jobs: [{ name: 'Deploy Production', status: 'completed', conclusion: 'success' }],
+            },
+          },
+        });
+        const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH}`,
+            GH_REPO: 'org/repo',
+            GITHUB_SHA: SHA_TARGET,
+            VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+            VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+          },
+        });
+        assert.equal(res.status, 1, `expected prod-runtime path ${filename} to refuse rollback`);
+        assert.match(res.stderr, /refusing rollback production deploy/);
+      });
+    }
+  });
+
+  it('fails closed on diverged history and compare-endpoint API errors', () => {
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -264,44 +309,27 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       assert.equal(res.status, 1);
       assert.match(res.stderr, /refusing stale production deploy/);
     });
-  });
-});
 
-describe('bundle-cache-key.sh (HRN-14 single-source cache key)', () => {
-  it('produces deterministic keys that track engine inputs and ignore docs or lift/target', () => {
+    // Explicit compare-endpoint HTTP 500 API error must also fail closed
     withTempDir((dir) => {
-      fs.mkdirSync(path.join(dir, 'lift', 'crates', 'ss-interp'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'lift', 'target', 'release'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'lift', 'crates', 'ss-interp', 'lib.rs'), 'pub fn x() -> u32 { 1 }\n');
-      fs.writeFileSync(path.join(dir, 'docs', 'readme.md'), 'hello v1\n');
-      fs.writeFileSync(path.join(dir, 'lift', 'target', 'release', 'junk.o'), 'obj1');
-
-      const outFile = path.join(dir, 'gh-output.txt');
-      const runKey = (extraArgs = []) =>
-        execFileSync('bash', [BUNDLE_CACHE_KEY, '--root', dir, ...extraArgs], {
-          encoding: 'utf8',
-          env: { ...process.env, GITHUB_OUTPUT: outFile },
-        }).trim();
-
-      const k1 = runKey();
-      assert.match(k1, /^engine-bundle-[0-9a-f]{64}$/);
-      assert.equal(runKey(), k1);
-
-      // Out-of-scope edits must NOT change cache key
-      fs.writeFileSync(path.join(dir, 'docs', 'readme.md'), 'hello v2\n');
-      fs.writeFileSync(path.join(dir, 'lift', 'target', 'release', 'junk.o'), 'obj2');
-      assert.equal(runKey(), k1);
-
-      // --pr prefix & --github-output work
-      const prKey = runKey(['--pr', '--github-output', 'bundle_key']);
-      assert.equal(prKey, k1.replace('engine-bundle-', 'engine-bundle-pr-'));
-      assert.match(fs.readFileSync(outFile, 'utf8'), new RegExp(`bundle_key=${prKey}`));
-
-      // In-scope edit MUST change cache key
-      fs.writeFileSync(path.join(dir, 'lift', 'crates', 'ss-interp', 'lib.rs'), 'pub fn x() -> u32 { 2 }\n');
-      const k2 = runKey();
-      assert.notEqual(k2, k1);
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          error: 'HTTP 500 Internal Server Error',
+        },
+      });
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /failed to compare/);
     });
   });
 });
@@ -612,124 +640,5 @@ echo "worker report ok"
       assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
       assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
     });
-  });
-
-  it('worker-handoff.mjs enforces full Tier-2 policies, fail-closed slow tier, and full output redactions', () => {
-    const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'provider/primary-model' });
-    assert.equal(cfg.model, 'provider/primary-model');
-    assert.ok(cfg.policies.length >= 30, `expected full Tier-2 deny policy set (got ${cfg.policies.length})`);
-    assert.ok(cfg.policies.some((p) => p.resource === 'shell:bws*' && p.effect === 'deny'));
-    assert.ok(cfg.policies.some((p) => p.resource === 'shell:git push*main*' && p.effect === 'deny'));
-    assert.ok(cfg.agents.worker.permissions.some((p) => p.action === 'question' && p.effect === 'deny'));
-
-    // Fail-closed on slow tier missing OPENCODE_MODEL_SLOW or invalid tier (L-113)
-    assert.throws(() => buildWorkerOpenCodeConfig('slow', { primary: 'provider/p', slow: '' }), /OPENCODE_MODEL_SLOW/);
-    assert.throws(() => buildWorkerOpenCodeConfig('turbo', { primary: 'provider/p' }), /invalid worker model tier/);
-
-    // Output redaction: </details, AWS AKIA, JWT, and 32-hex edge URLs
-    const fakeHex = '0123456789abcdef'.repeat(2);
-    const fakeAws = `AKIA${'1234567890ABCDEF'}`;
-    const fakeJwt = `eyJ${'a'.repeat(12)}.eyJ${'b'.repeat(12)}.${'c'.repeat(12)}`;
-    const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${fakeHex}.example.com/x\n`);
-    assert.doesNotMatch(diag, /<\/details>/i);
-    assert.doesNotMatch(diag, /AKIA/);
-    assert.doesNotMatch(diag, /eyJ/);
-    assert.doesNotMatch(diag, new RegExp(fakeHex));
-    assert.match(diag, /\[REDACTED_TOKEN\]/);
-    assert.match(diag, /\[REDACTED_URL\]/);
-
-    // formatFailingCheckRuns excludes Auto-Merge Gate & Preview, validates details_url
-    const runsOut = formatFailingCheckRuns(
-      [
-        { id: 1, name: 'Auto-Merge Gate (app-ci)', status: 'completed', conclusion: 'failure' },
-        { id: 2, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' },
-        {
-          id: 3,
-          name: 'Tier-0 Fast Gate',
-          status: 'completed',
-          conclusion: 'failure',
-          details_url: 'https://evil.example/x',
-          output: { title: `Failed </details> ${fakeAws}` },
-        },
-      ],
-      { prNum: 12, headSha: SHA_TARGET },
-    );
-    assert.doesNotMatch(runsOut, /Auto-Merge Gate/);
-    assert.doesNotMatch(runsOut, /Deploy PR Worker Preview/);
-    assert.doesNotMatch(runsOut, /evil\.example/);
-    assert.doesNotMatch(runsOut, /AKIA/);
-    assert.match(runsOut, /Tier-0 Fast Gate/);
-
-    // Job log excerpts + selectFailingActionJobIds + tiered judge diagnostics + trusted-human feedback + Mandatory Rules
-    const jobRuns = [
-      {
-        id: 10,
-        name: 'Tier-0 Fast Gate',
-        status: 'completed',
-        conclusion: 'failure',
-        details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/99/job/123456',
-      },
-    ];
-    assert.deepEqual(selectFailingActionJobIds(jobRuns), [{ id: '123456', name: 'Tier-0 Fast Gate' }]);
-    const withLogs = formatFailingCheckRuns(jobRuns, {
-      prNum: 12,
-      headSha: SHA_TARGET,
-      jobLogs: new Map([
-        ['123456', '2026-12-17T00:00:00Z ok\n2026-12-17T00:00:01Z AssertionError: expected 1 === 2\n'],
-      ]),
-    });
-    assert.match(withLogs, /Log excerpt:/);
-    assert.match(withLogs, /AssertionError: expected 1 === 2/);
-
-    // Tiered judge diagnostics retains early high-signal error despite >40 trailing info lines and drops benign noise
-    const longJudge = [
-      'window table: 12 entries',
-      'judge: AssertionError on line 42',
-      ...Array.from({ length: 45 }, (_, i) => `info progress line ${i}`),
-    ].join('\n');
-    const tiered = extractJudgeDiagnostics(longJudge, { maxLines: 10, maxChars: 2000 });
-    assert.match(tiered, /judge: AssertionError on line 42/);
-    assert.doesNotMatch(tiered, /window table:/);
-
-    // Trusted human feedback + Mandatory Rules in handoff markdown
-    const feedback = extractReviewFeedback(
-      [
-        {
-          user: { login: 'pycabbage', type: 'User' },
-          author_association: 'OWNER',
-          body: 'Please fix the ring buffer wrap.',
-        },
-      ],
-      [],
-    );
-    assert.equal(feedback.length, 1);
-    const handoff = buildHandoffMarkdown({
-      issueNumber: 42,
-      attempt: 2,
-      tier: 'primary',
-      comments: [
-        {
-          user: { login: 'pycabbage', type: 'User' },
-          author_association: 'OWNER',
-          body: 'Please fix the ring buffer wrap.',
-        },
-      ],
-    });
-    assert.match(handoff, /## Mandatory Rules for This Attempt/);
-    assert.match(handoff, /Please fix the ring buffer wrap\./);
-  });
-
-  it('restack-open-prs.mjs fails closed and retargets zero PRs when mergedBranches is empty', () => {
-    const openPrs = [
-      {
-        number: 500,
-        draft: false,
-        user: { login: WORKER_BOT_LOGIN },
-        head: { ref: 'agent/issue-20', sha: SHA_TARGET },
-        base: { ref: 'agent/issue-19' },
-      },
-    ];
-    assert.deepEqual(findStackedChildPrs(openPrs, new Set()), []);
-    assert.equal(findStackedChildPrs(openPrs, new Set(['agent/issue-19'])).length, 1);
   });
 });

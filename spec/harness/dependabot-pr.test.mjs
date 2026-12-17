@@ -1,7 +1,10 @@
 // spec/harness/dependabot-pr.test.mjs
 // Behavioral tests for tools/harness/dependabot-pr.mjs (L-110 / L-128 fail-closed Dependabot & PR-review triggers).
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { isDependabotAllowedFiles, isDependabotPr } from '../../tools/harness/auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
@@ -13,6 +16,10 @@ import {
   validateDependabotPrPayload,
   validatePrReviewCommentPayload,
 } from '../../tools/harness/dependabot-pr.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..', '..');
+const DEPENDABOT_PR_CLI = path.join(REPO_ROOT, 'tools', 'harness', 'dependabot-pr.mjs');
 
 const REPO = 'signature-studio/signature-studio';
 const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -271,4 +278,13 @@ test('dependabot-pr: parses and validates linked-issue auto-merge:recheck and pr
     }).ok,
     false,
   );
+
+  // CLI rejects incompatible --pr/--head-sha + --pr-review combination fail-closed (exit 2)
+  const badFlags = spawnSync(
+    process.execPath,
+    [DEPENDABOT_PR_CLI, 'resolve', '--pr', '1601', '--head-sha', HEAD_SHA, '--pr-review'],
+    { encoding: 'utf8', env: { ...process.env, GH_REPO: REPO } },
+  );
+  assert.equal(badFlags.status, 2);
+  assert.match(badFlags.stderr, /--pr-review/);
 });

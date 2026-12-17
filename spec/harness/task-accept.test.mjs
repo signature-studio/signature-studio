@@ -2,11 +2,15 @@
 // Behavioral tests for tools/harness/task-accept.mjs (HRN-04, GHS-07 unified strict accept validator).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { parseAndValidateTaskAccept, validateAcceptCommand } from '../../tools/harness/task-accept.mjs';
 
-const CLI_PATH = resolve('tools/harness/task-accept.mjs');
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = resolve(HERE, '..', '..');
+const CLI_PATH = join(REPO, 'tools', 'harness', 'task-accept.mjs');
+const RUN_WORKER_JUDGE_SH = join(REPO, 'tools', 'harness', 'run-worker-judge.sh');
 
 test('accepts clean allowlisted npm, cargo, node, and bash verification commands', () => {
   const validCmds = [
@@ -161,15 +165,8 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
     // 1. Missing TASK_ACCEPT_FILE
     const missingRes = spawnSync(
       'bash',
-      [
-        resolve('tools/harness/run-worker-judge.sh'),
-        'origin/main',
-        specFile,
-        join(tmp, 'missing.txt'),
-        outDir,
-        'agent/issue-42',
-      ],
-      { encoding: 'utf8' },
+      [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, join(tmp, 'missing.txt'), outDir, 'agent/issue-42'],
+      { cwd: REPO, encoding: 'utf8' },
     );
     assert.equal(missingRes.status, 1);
     assert.match(missingRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
@@ -179,8 +176,8 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
     writeFileSync(emptyAccept, '');
     const emptyRes = spawnSync(
       'bash',
-      [resolve('tools/harness/run-worker-judge.sh'), 'origin/main', specFile, emptyAccept, outDir, 'agent/issue-42'],
-      { encoding: 'utf8' },
+      [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, emptyAccept, outDir, 'agent/issue-42'],
+      { cwd: REPO, encoding: 'utf8' },
     );
     assert.equal(emptyRes.status, 1);
     assert.match(emptyRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
@@ -190,8 +187,8 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
     writeFileSync(noAcceptLine, 'not an accept line\n');
     const noLineRes = spawnSync(
       'bash',
-      [resolve('tools/harness/run-worker-judge.sh'), 'origin/main', specFile, noAcceptLine, outDir, 'agent/issue-42'],
-      { encoding: 'utf8' },
+      [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, noAcceptLine, outDir, 'agent/issue-42'],
+      { cwd: REPO, encoding: 'utf8' },
     );
     assert.equal(noLineRes.status, 1);
     assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);

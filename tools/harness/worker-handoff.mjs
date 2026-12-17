@@ -14,9 +14,15 @@ import {
   isTrustedHumanActor,
   latestCheckRunsByName,
 } from './auto-merge-gate.mjs';
-import { REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
+import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
 
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v3:llm-review:changes-requested -->';
+export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
+export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
+export const RETRY_MARKER = '<!-- project-bridge:run:retry -->';
+export const MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
+export const UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
+export const CI_FAILURE_MARKER_RE = /<!--\s*project-bridge:run:ci-failure\s+sha=([0-9a-f]{40})\s*-->/i;
 const WORKER_REPORT_MARKER_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->\s*/;
 
 const OPENCODE_POLICY_TEMPLATE_URL = new URL('./opencode-v3.jsonc', import.meta.url);
@@ -414,15 +420,129 @@ export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars
   return [header, judgeBlock, diffBlock].filter(Boolean).join('\n\n');
 }
 
-function isFailedWorkerComment(body = '') {
+function parseWorkerReportEvent(body = '') {
   const m = WORKER_REPORT_MARKER_RE.exec(body);
-  if (!m) return false;
+  if (!m) return null;
   try {
     const parsed = JSON.parse(m[1]);
-    return parsed?.event === 'worker.failed';
+    return typeof parsed?.event === 'string' ? parsed.event : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isFailedWorkerComment(body = '') {
+  return parseWorkerReportEvent(body) === 'worker.failed';
+}
+
+export function analyzeMergeConflictHistory(comments = []) {
+  let conflictRetries = 0;
+  let activeMergeConflict = false;
+  let mergeConflictCycle = false;
+  if (Array.isArray(comments)) {
+    for (const c of comments) {
+      const body = typeof c?.body === 'string' ? c.body : '';
+      const login = String(c?.user?.login ?? '');
+      if (login === BRIDGE_BOT_LOGIN) {
+        if (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER)) {
+          conflictRetries = 0;
+          activeMergeConflict = false;
+          mergeConflictCycle = false;
+          continue;
+        }
+        if (body.includes(MERGE_CONFLICT_MARKER)) {
+          conflictRetries += 1;
+          activeMergeConflict = true;
+          mergeConflictCycle = true;
+          continue;
+        }
+        if (CI_FAILURE_MARKER_RE.test(body)) {
+          activeMergeConflict = false;
+          mergeConflictCycle = false;
+          continue;
+        }
+        if (body.includes(LLM_SENDBACK_MARKER) || body.includes('<!-- project-bridge:run')) {
+          activeMergeConflict = false;
+          if (!body.includes(RETRY_MARKER)) mergeConflictCycle = false;
+          continue;
+        }
+      }
+      if (login === WORKER_BOT_LOGIN) {
+        const ev = parseWorkerReportEvent(body);
+        if (ev === 'worker.pr_opened') {
+          conflictRetries = 0;
+          activeMergeConflict = false;
+          mergeConflictCycle = false;
+          continue;
+        }
+        if (ev === 'worker.failed') {
+          activeMergeConflict = false;
+          continue;
+        }
+      }
+      if (login === REVIEW_BOT_LOGIN && body.trim().startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER)) {
+        mergeConflictCycle = false;
+      }
+    }
+  }
+  return { conflictRetries, activeMergeConflict, mergeConflictCycle };
+}
+
+export function inspectPrReviewVerdicts(prReviews = [], headSha = '') {
+  if (!Array.isArray(prReviews) || prReviews.length === 0) {
+    return { hasApproved: false, hasPendingChangesRequested: false };
+  }
+  const targetSha = /^[0-9a-f]{40}$/i.test(String(headSha ?? '')) ? String(headSha).toLowerCase() : '';
+  const latestByAuthor = new Map();
+  for (const r of prReviews) {
+    const login = String(r?.user?.login ?? '');
+    if (!login || (login !== REVIEW_BOT_LOGIN && !isTrustedHumanActor(r?.user, r?.author_association))) continue;
+    const state = String(r?.state ?? '').toUpperCase();
+    if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
+    const prev = latestByAuthor.get(login);
+    if (!prev || Number(r?.id ?? 0) >= Number(prev.id ?? 0)) latestByAuthor.set(login, r);
+  }
+  let hasApproved = false;
+  let hasPendingChangesRequested = false;
+  for (const r of latestByAuthor.values()) {
+    const state = String(r?.state ?? '').toUpperCase();
+    if (state === 'CHANGES_REQUESTED') hasPendingChangesRequested = true;
+    else if (state === 'APPROVED') {
+      const commitId = String(r?.commit_id ?? '').toLowerCase();
+      if (!targetSha || commitId === targetSha) hasApproved = true;
+    }
+  }
+  return { hasApproved, hasPendingChangesRequested };
+}
+
+export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = []) {
+  const history = analyzeMergeConflictHistory(comments);
+  if (!history.activeMergeConflict || history.conflictRetries > 1) return false;
+  if (inspectPrReviewVerdicts(prReviews).hasPendingChangesRequested) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (formatFailingCheckRuns(checkRuns)) return false;
+  return true;
+}
+
+export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], checkRuns = [], headSha = '') {
+  const history = analyzeMergeConflictHistory(comments);
+  if (!history.mergeConflictCycle) return false;
+  const verdicts = inspectPrReviewVerdicts(prReviews, headSha);
+  if (!verdicts.hasApproved || verdicts.hasPendingChangesRequested) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (formatFailingCheckRuns(checkRuns)) return false;
+  return true;
+}
+
+export function isCiRerunEligible(comments = [], prReviews = [], checkRuns = []) {
+  if (inspectPrReviewVerdicts(prReviews).hasPendingChangesRequested) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (!formatFailingCheckRuns(checkRuns)) return false;
+  return true;
+}
+
+export function shouldGenerateHandoff(comments = [], prReviews = []) {
+  return extractReviewFeedback(comments, prReviews).length > 0 || extractFailedSummaries(comments).length > 0;
 }
 
 /** Extracts up to the 3 most recent failed worker attempt summaries from Issue comments (model-router.mjs:981-995). */
@@ -776,8 +896,39 @@ function main(argv) {
     if (out) process.stdout.write(`${out}\n`);
     return 0;
   }
+  if (cmd === 'check-clean-merge') {
+    const [commentsFile = '', reviewsFile = '', checkRunsFile = ''] = rest;
+    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
+    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
+    return 0;
+  }
+  if (cmd === 'check-up-to-date-merge-recovery') {
+    const [commentsFile = '', reviewsFile = '', checkRunsFile = '', headSha = ''] = rest;
+    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
+    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    process.stdout.write(`${isUpToDateMergeConflictRecovery(comments, prReviews, checkRuns, headSha)}\n`);
+    return 0;
+  }
+  if (cmd === 'check-ci-rerun-eligible') {
+    const [commentsFile = '', reviewsFile = '', checkRunsFile = ''] = rest;
+    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
+    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    process.stdout.write(`${isCiRerunEligible(comments, prReviews, checkRuns)}\n`);
+    return 0;
+  }
+  if (cmd === 'should-handoff') {
+    const [commentsFile = '', reviewsFile = ''] = rest;
+    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
+    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    process.stdout.write(`${shouldGenerateHandoff(comments, prReviews)}\n`);
+    return 0;
+  }
   process.stderr.write(
-    'usage: worker-handoff.mjs write-worker-config|failure-sig|extract-judge-diag|sign-payload|select-failing-jobs|handoff|format-check-runs ...\n',
+    'usage: worker-handoff.mjs write-worker-config|failure-sig|extract-judge-diag|sign-payload|select-failing-jobs|handoff|format-check-runs|check-clean-merge|check-up-to-date-merge-recovery|check-ci-rerun-eligible|should-handoff ...\n',
   );
   return 2;
 }

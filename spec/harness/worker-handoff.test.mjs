@@ -4,14 +4,17 @@
 // tier-ordered char-cap eviction, section-aware Blocking Findings review excerpts,
 // LLM review mirror comments, failed-attempt summary extraction, and CLI verbs.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
+import { fileURLToPath } from 'node:url';
+import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  MERGE_CONFLICT_MARKER,
+  analyzeMergeConflictHistory,
   buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
   extractFailedSummaries,
@@ -21,12 +24,20 @@ import {
   formatAttemptFailureExcerpt,
   formatFailingCheckRuns,
   formatPrReviewExcerpt,
+  inspectPrReviewVerdicts,
+  isCiRerunEligible,
+  isCleanMergeEligible,
+  isUpToDateMergeConflictRecovery,
   normalizeFailureSignature,
   selectFailingActionJobIds,
+  shouldGenerateHandoff,
   signBridgePayload,
 } from '../../tools/harness/worker-handoff.mjs';
 
-const CLI_PATH = path.resolve('tools/harness/worker-handoff.mjs');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..');
+const CLI_PATH = path.join(REPO, 'tools', 'harness', 'worker-handoff.mjs');
+const PREPARE_BRANCH_SH = path.join(REPO, 'tools', 'harness', 'prepare-worker-branch.sh');
 
 test('worker-handoff: buildWorkerOpenCodeConfig loads Tier-2 policies and fails closed on missing slow model', () => {
   const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'console-test/primary-model' });
@@ -217,7 +228,33 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
   const handoff = buildHandoffMarkdown({ issueNumber: 42, attempt: 2, tier: 'slow', comments });
   assert.match(handoff, /## Failure Summary from Previous Attempt[\s\S]*engine stop: plugin "sytrus"/);
   assert.match(handoff, /### Prior Failed Attempt/);
+  assert.match(handoff, /## Mandatory Rules for This Attempt/);
   assert.equal(formatAttemptFailureExcerpt(''), '');
+
+  // Output redactions: </details, AWS AKIA, JWT, and 32-hex edge URLs + preview check exclusion
+  const fakeHex = '0123456789abcdef'.repeat(2);
+  const fakeAws = `AKIA${'1234567890ABCDEF'}`;
+  const fakeJwt = `eyJ${'a'.repeat(12)}.eyJ${'b'.repeat(12)}.${'c'.repeat(12)}`;
+  const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${fakeHex}.example.com/x\n`);
+  assert.doesNotMatch(diag, /<\/details>/i);
+  assert.doesNotMatch(diag, /AKIA/);
+  assert.doesNotMatch(diag, /eyJ/);
+  assert.doesNotMatch(diag, new RegExp(fakeHex));
+  assert.match(diag, /\[REDACTED_TOKEN\]/);
+  assert.match(diag, /\[REDACTED_URL\]/);
+
+  const previewOut = formatFailingCheckRuns([
+    { id: 1, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' },
+    {
+      id: 2,
+      name: 'Tier-0 Fast Gate',
+      status: 'completed',
+      conclusion: 'failure',
+      details_url: 'https://evil.example/x',
+    },
+  ]);
+  assert.doesNotMatch(previewOut, /Deploy PR Worker Preview/);
+  assert.doesNotMatch(previewOut, /evil\.example/);
 });
 
 test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execute cleanly', () => {
@@ -288,6 +325,210 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
     assert.equal(handoffRes.status, 0, handoffRes.stderr);
     assert.match(handoffRes.stdout, /Structured Handoff — Issue #42/);
     assert.match(handoffRes.stdout, /engine stop: plugin "sytrus"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('worker-handoff & prepare-worker-branch.sh: fail-closed metadata gating and V2 merge-recovery predicates', () => {
+  const HEAD_SHA = 'a'.repeat(40);
+  const OTHER_SHA = 'b'.repeat(40);
+  const conflictComment = { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body: MERGE_CONFLICT_MARKER };
+  const changesReqReview = {
+    id: 10,
+    state: 'CHANGES_REQUESTED',
+    commit_id: HEAD_SHA,
+    user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+    body: '### Blocking Findings\n- Fix null check',
+  };
+  const approvedReview = {
+    id: 11,
+    state: 'APPROVED',
+    commit_id: HEAD_SHA,
+    user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+    body: 'Looks good',
+  };
+  const failingCheck = [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'failure' }];
+
+  // Predicate unit tests
+  assert.deepEqual(analyzeMergeConflictHistory([conflictComment]), {
+    conflictRetries: 1,
+    activeMergeConflict: true,
+    mergeConflictCycle: true,
+  });
+  assert.equal(isCleanMergeEligible([conflictComment], [], []), true);
+  assert.equal(isCleanMergeEligible([conflictComment, conflictComment], [], []), false);
+  assert.equal(isCleanMergeEligible([conflictComment], [changesReqReview], []), false);
+  assert.equal(isCleanMergeEligible([conflictComment], [], failingCheck), false);
+  assert.equal(
+    isCleanMergeEligible(
+      [
+        conflictComment,
+        { user: { login: 'pycabbage', type: 'User' }, author_association: 'OWNER', body: 'Please fix' },
+      ],
+      [],
+      [],
+    ),
+    false,
+  );
+  assert.deepEqual(inspectPrReviewVerdicts([approvedReview], HEAD_SHA), {
+    hasApproved: true,
+    hasPendingChangesRequested: false,
+  });
+  assert.equal(isUpToDateMergeConflictRecovery([conflictComment], [approvedReview], [], HEAD_SHA), true);
+  assert.equal(isUpToDateMergeConflictRecovery([conflictComment], [approvedReview], [], OTHER_SHA), false);
+  assert.equal(isUpToDateMergeConflictRecovery([conflictComment], [changesReqReview], [], HEAD_SHA), false);
+  assert.equal(isCiRerunEligible([], [approvedReview], failingCheck), true);
+  assert.equal(isCiRerunEligible([], [changesReqReview], failingCheck), false);
+  assert.equal(shouldGenerateHandoff([], [changesReqReview]), true);
+
+  // Shell integration tests for tools/harness/prepare-worker-branch.sh
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v3-prep-branch-'));
+  try {
+    const bareDir = path.join(tmp, 'remote.git');
+    const workDir = path.join(tmp, 'work');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    execFileSync('git', ['init', '--bare', bareDir], { stdio: 'ignore' });
+    execFileSync('git', ['clone', bareDir, workDir], { stdio: 'ignore' });
+    const gitIn = (args) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: workDir, encoding: 'utf8' }).trim();
+    gitIn(['config', 'user.name', 'Test']);
+    gitIn(['config', 'user.email', 'test@example.com']);
+    gitIn(['checkout', '-b', 'main']);
+    fs.writeFileSync(path.join(workDir, 'base.txt'), 'base v1\n');
+    gitIn(['add', 'base.txt']);
+    gitIn(['commit', '-m', 'init main']);
+    gitIn(['push', '-u', 'origin', 'main']);
+
+    // Create worker branch agent/issue-42 with a clean non-conflicting change, then advance main
+    gitIn(['checkout', '-b', 'agent/issue-42']);
+    fs.writeFileSync(path.join(workDir, 'feature.txt'), 'feature v1\n');
+    gitIn(['add', 'feature.txt']);
+    gitIn(['commit', '-m', 'worker change']);
+    const workerSha = gitIn(['rev-parse', 'HEAD']);
+    gitIn(['push', '-u', 'origin', 'agent/issue-42']);
+
+    gitIn(['checkout', 'main']);
+    fs.writeFileSync(path.join(workDir, 'other.txt'), 'main advance\n');
+    gitIn(['add', 'other.txt']);
+    gitIn(['commit', '-m', 'advance main']);
+    gitIn(['push', 'origin', 'main']);
+
+    const runScenario = (name, ghBehavior) => {
+      const scTmp = path.join(tmp, `rt-${name}`);
+      fs.mkdirSync(scTmp, { recursive: true });
+      const ghOut = path.join(scTmp, 'gh.out');
+      fs.writeFileSync(ghOut, '');
+      const cfgPath = path.join(scTmp, 'gh-cfg.json');
+      fs.writeFileSync(cfgPath, JSON.stringify(ghBehavior));
+      const ghBin = path.join(binDir, 'gh');
+      fs.writeFileSync(
+        ghBin,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(cfgPath)}, 'utf8'));
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'git-credential') process.exit(0);
+if (args[0] === 'pr' && args[1] === 'list') {
+  if (cfg.failPrList) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
+  process.stdout.write(cfg.prListOut || '');
+  process.exit(0);
+}
+if (args[0] === 'api') {
+  const ep = args[args.length - 1];
+  if (ep.includes('/issues/42/comments')) {
+    if (cfg.failComments) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
+    process.stdout.write(JSON.stringify(cfg.comments || []) + '\\n');
+    process.exit(0);
+  }
+  if (ep.includes('/pulls/901/reviews')) {
+    if (cfg.failReviews) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
+    process.stdout.write(JSON.stringify(cfg.reviews || []) + '\\n');
+    process.exit(0);
+  }
+  if (ep.includes('/check-runs')) {
+    if (cfg.failChecks) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
+    process.stdout.write(JSON.stringify({ check_runs: cfg.checkRuns || [] }) + '\\n');
+    process.exit(0);
+  }
+}
+process.exit(0);
+`,
+        { mode: 0o755 },
+      );
+      fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+      const res = spawnSync('bash', [PREPARE_BRANCH_SH, '42', 'main', 'primary', '0'], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          RUNNER_TEMP: scTmp,
+          GITHUB_OUTPUT: ghOut,
+        },
+      });
+      assert.equal(res.status, 0, `${name} failed: ${res.stderr}`);
+      const outMap = Object.fromEntries(
+        fs
+          .readFileSync(ghOut, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => l.split('=')),
+      );
+      const handoff = fs.existsSync(path.join(workDir, '.handoff.md'))
+        ? fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8')
+        : null;
+      return { outMap, handoff, stderr: res.stderr };
+    };
+
+    // Case 1: Transient GitHub reviews API error fails closed (clean_merge=false, allow_unchanged_pr_diff=false)
+    const apiErr = runScenario('api-err', {
+      prListOut: `901\t${workerSha}\n`,
+      comments: [conflictComment],
+      failReviews: true,
+    });
+    assert.equal(apiErr.outMap.clean_merge, 'false');
+    assert.equal(apiErr.outMap.allow_unchanged_pr_diff, 'false');
+    assert.match(apiErr.stderr, /failed to fetch reviews/);
+
+    // Case 2: Pending CHANGES_REQUESTED review during clean merge forces clean_merge=false and writes .handoff.md
+    const pendingReview = runScenario('pending-review', {
+      prListOut: `901\t${workerSha}\n`,
+      comments: [conflictComment],
+      reviews: [{ ...changesReqReview, commit_id: workerSha }],
+      checkRuns: [],
+    });
+    assert.equal(pendingReview.outMap.clean_merge, 'false');
+    assert.ok(pendingReview.handoff, 'expected .handoff.md carrying pending review feedback');
+    assert.match(pendingReview.handoff, /Fix null check/);
+
+    // Case 3: Genuine clean merge-conflict recovery with no pending feedback/checks sets clean_merge=true
+    const cleanOk = runScenario('clean-ok', {
+      prListOut: `901\t${workerSha}\n`,
+      comments: [conflictComment],
+      reviews: [],
+      checkRuns: [],
+    });
+    assert.equal(cleanOk.outMap.clean_merge, 'true');
+    assert.equal(cleanOk.outMap.allow_unchanged_pr_diff, 'false');
+    assert.equal(cleanOk.handoff, null);
+
+    // Case 4: Already up-to-date branch + APPROVED on HEAD sets allow_unchanged_pr_diff=true and clean_merge=false
+    gitIn(['push', 'origin', 'agent/issue-42']);
+    const upToDateSha = gitIn(['rev-parse', 'origin/agent/issue-42']);
+    const upToDate = runScenario('up-to-date', {
+      prListOut: `901\t${upToDateSha}\n`,
+      comments: [conflictComment],
+      reviews: [{ ...approvedReview, commit_id: upToDateSha }],
+      checkRuns: [],
+    });
+    assert.equal(upToDate.outMap.clean_merge, 'false');
+    assert.equal(upToDate.outMap.allow_unchanged_pr_diff, 'true');
+    assert.ok(upToDate.handoff);
+    assert.match(upToDate.handoff, /merge_group/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

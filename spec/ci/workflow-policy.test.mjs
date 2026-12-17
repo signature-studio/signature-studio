@@ -184,27 +184,80 @@ describe('CI workflow & actions.lock policy enforcement (V3)', () => {
     }
   });
 
+  function listFilesRecursive(dirPath, extRe) {
+    if (!fs.existsSync(dirPath)) return [];
+    const out = [];
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) out.push(...listFilesRecursive(full, extRe));
+      else if (extRe.test(entry.name)) out.push(full);
+    }
+    return out;
+  }
+
+  const SHALLOW_FETCH_RE =
+    /\bfetch\b[\s\S]*?(?:--depth(?:=|\s+['"]?|\s*,\s*['"]?)1\b)|(?:--depth(?:=|\s+['"]?|\s*,\s*['"]?)1\b)[\s\S]*?\bfetch\b/;
+  const EXPLICIT_REFSPEC_RE = /["']?(\+?[A-Za-z0-9._/@${}-]+:refs\/[^\s"',\]]+)["']?/g;
+
+  function findUnforcedShallowRefspecs(sourceText = '') {
+    const violations = [];
+    // Join shell/YAML backslash line continuations so multi-line `run:` blocks stay intact.
+    const joinedText = String(sourceText).replace(/\\\r?\n[ \t]*/g, ' ');
+    const lines = joinedText.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      if (line.trimStart().startsWith('#') || line.trimStart().startsWith('//')) continue;
+      if (!SHALLOW_FETCH_RE.test(line)) continue;
+      for (const m of line.matchAll(EXPLICIT_REFSPEC_RE)) {
+        const spec = m[1];
+        if (!spec.startsWith('+')) violations.push({ line: idx + 1, spec });
+      }
+    }
+    // Also catch multi-line JS/MJS array-form `git` invocations like `['fetch', '--depth=1', 'origin', 'main:refs/...']`.
+    for (const arrMatch of joinedText.matchAll(/\[[^[\]]{1,400}\]/g)) {
+      const block = arrMatch[0];
+      if (!SHALLOW_FETCH_RE.test(block)) continue;
+      for (const m of block.matchAll(EXPLICIT_REFSPEC_RE)) {
+        const spec = m[1];
+        if (!spec.startsWith('+') && !violations.some((v) => v.spec === spec)) {
+          const lineNum = joinedText.slice(0, arrMatch.index ?? 0).split(/\r?\n/).length;
+          violations.push({ line: lineNum, spec });
+        }
+      }
+    }
+    return violations;
+  }
+
   it('enforces forced + refspec on all shallow --depth=1 git fetches across workflows, actions, and tools/harness/', () => {
+    // Self-check: scanner must detect unforced short-source, multiline continuation, and JS array-form shallow fetches.
+    assert.deepEqual(
+      findUnforcedShallowRefspecs('git fetch --depth=1 origin main:refs/remotes/origin/main').map((v) => v.spec),
+      ['main:refs/remotes/origin/main'],
+    );
+    assert.deepEqual(
+      findUnforcedShallowRefspecs('git fetch \\\n  --depth=1 origin refs/heads/main:refs/remotes/origin/main').map(
+        (v) => v.spec,
+      ),
+      ['refs/heads/main:refs/remotes/origin/main'],
+    );
+    assert.deepEqual(
+      findUnforcedShallowRefspecs(
+        "execFileSync('git', [\n  'fetch',\n  '--depth=1',\n  'origin',\n  'main:refs/remotes/origin/main',\n])",
+      ).map((v) => v.spec),
+      ['main:refs/remotes/origin/main'],
+    );
+    assert.deepEqual(findUnforcedShallowRefspecs('git fetch --depth=1 origin +main:refs/remotes/origin/main'), []);
+
     const scanFiles = [
       ...listWorkflowFiles(),
       ...listActionFiles(),
-      ...fs
-        .readdirSync(path.join(REPO_ROOT, 'tools', 'harness'))
-        .filter((f) => f.endsWith('.sh'))
-        .map((f) => path.join(REPO_ROOT, 'tools', 'harness', f)),
+      ...listFilesRecursive(path.join(REPO_ROOT, 'tools', 'harness'), /\.(?:sh|ya?ml|m?js)$/),
     ];
     for (const file of scanFiles) {
       const rel = path.relative(REPO_ROOT, file);
-      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-      for (let idx = 0; idx < lines.length; idx += 1) {
-        const line = lines[idx];
-        if (!/--depth=1\b/.test(line) || !/\bfetch\b/.test(line)) continue;
-        if (line.trimStart().startsWith('#')) continue;
-        // Every explicit refspec mapping src:dst on a shallow fetch must use leading '+' force prefix.
-        const refspecs = [...line.matchAll(/["']?(\+?refs\/[^\s"']+:refs\/[^\s"']+)["']?/g)].map((m) => m[1]);
-        for (const spec of refspecs) {
-          assert.ok(spec.startsWith('+'), `${rel}:${idx + 1}: shallow fetch refspec must start with '+' (${spec})`);
-        }
+      const violations = findUnforcedShallowRefspecs(fs.readFileSync(file, 'utf8'));
+      for (const v of violations) {
+        assert.fail(`${rel}:${v.line}: shallow fetch refspec must start with '+' (${v.spec})`);
       }
     }
   });

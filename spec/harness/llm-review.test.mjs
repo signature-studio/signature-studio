@@ -6,8 +6,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { REVIEW_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   buildContextualDiff,
@@ -18,9 +19,11 @@ import {
   validateReviewVerdict,
 } from '../../tools/harness/llm-review.mjs';
 
-const LLM_REVIEW_MJS = resolve('tools/harness/llm-review.mjs');
-const RUN_LLM_REVIEW_SH = resolve('tools/harness/run-llm-review.sh');
-const SUBMIT_REVIEW_SH = resolve('tools/harness/submit-review.sh');
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = resolve(HERE, '..', '..');
+const LLM_REVIEW_MJS = join(REPO, 'tools', 'harness', 'llm-review.mjs');
+const RUN_LLM_REVIEW_SH = join(REPO, 'tools', 'harness', 'run-llm-review.sh');
+const SUBMIT_REVIEW_SH = join(REPO, 'tools', 'harness', 'submit-review.sh');
 
 test('H-01 strict findings array validation rejects missing/non-array/malformed findings fail-closed', () => {
   assert.equal(validateReviewVerdict({ verdict: 'APPROVE', summary: 'ok' }).ok, false);
@@ -149,8 +152,12 @@ test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving
     'index 3333333..4444444 100644',
     '--- a/app/src/a.ts',
     '+++ b/app/src/a.ts',
-    '@@ -1,3 +1,4 @@',
-    `+const s = "deleted file mode 100644\\n+++ /dev/null\\n${'y'.repeat(5000)}";`,
+    '@@ -1,3 +1,6 @@',
+    '+const spoof = `',
+    '+deleted file mode 100644',
+    '++++ /dev/null',
+    `+${'y'.repeat(5000)}`,
+    '+`;',
     '',
   ].join('\n');
 

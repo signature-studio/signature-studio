@@ -317,6 +317,12 @@ function main(argv) {
 
   let trigger = null;
   if (Number.isInteger(prNumber) && prNumber > 0 && SHA_RE.test(expectedSha)) {
+    if (allowPrReview) {
+      process.stderr.write(
+        'dependabot-pr: --pr-review requires an issue_comment event payload and cannot be combined with --pr/--head-sha\n',
+      );
+      return 2;
+    }
     trigger = { ok: true, kind: 'dependabot', mode, prNumber, expectedSha: expectedSha.toLowerCase() };
   } else {
     const eventPath = eventPathArg || process.env.GITHUB_EVENT_PATH || '';

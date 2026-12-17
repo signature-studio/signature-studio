@@ -11,7 +11,14 @@ import {
   buildPromotedClientErrorTaskBody,
   redriveClientErrorReports,
 } from './client-error.mjs';
-import { PROJECT_NUMBER, PROJECT_ORG, ghGql } from './collect.mjs';
+import {
+  PROJECT_NUMBER,
+  PROJECT_ORG,
+  extractDecomposedPrereqs,
+  ghGql,
+  isTrustedIssueAuthor,
+  normalizeGraphqlIssueAuthor,
+} from './collect.mjs';
 import { VALID_SIZES } from './validate.mjs';
 
 export const PM_MARKER = '<!-- harness-v3:pm-triage -->';
@@ -19,6 +26,8 @@ export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v3:pm-decomposed';
 export const PM_SPLIT_MARKER_PREFIX = '<!-- harness-v3:pm-split';
 export const PM_CREATE_ABORTED_MARKER = '<!-- harness-v3:pm-create-aborted -->';
 const COMPENSATE_CLOSE_MAX_ATTEMPTS = 3;
+const ALLOWED_SPLIT_STATUSES = new Set(['Backlog', 'Ready']);
+const BLOCKER_NOT_FOUND_RE = /\b404\b|not found|not blocked by|could not resolve/i;
 
 function defaultGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -76,6 +85,30 @@ const Q_ISSUE_NODE = `
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) { id state }
+  }
+}`;
+
+const Q_LIVE_ISSUE_STATE = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      id
+      number
+      state
+      author { __typename login }
+      issueType { name }
+      projectItems(first: 10) {
+        nodes {
+          id
+          project { number }
+          fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
+        }
+      }
+      blockedBy(first: 100) { pageInfo { hasNextPage } nodes { id number state } }
+      blocking(first: 100) { pageInfo { hasNextPage } nodes { id number state } }
+    }
   }
 }`;
 
@@ -251,29 +284,172 @@ function createTaskIssue(repo, meta, { title, body, size = 'M', blockedBy = [], 
     };
   } catch (err) {
     const reason = String(err?.message ?? err).slice(0, 200);
-    compensateCreatedIssue(repo, { number: created.number, body: fullBody, itemId }, reason, {
+    const comp = compensateCreatedIssue(repo, { number: created.number, body: fullBody, itemId }, reason, {
       execGh: deps.execGh,
       meta,
     });
+    if (!comp.compensated) {
+      const msg = `${err?.message ?? err} (compensation failed for half-created issue #${created.number}: compensated: false, error: ${comp.error})`;
+      process.stderr.write(`pm-apply: ${msg}\n`);
+      const wrapped = new Error(msg);
+      wrapped.compensation = { issueNumber: Number(created.number), compensated: false, error: comp.error };
+      throw wrapped;
+    }
     throw err;
   }
 }
 
-function applyUnblockEdge(owner, name, u, gqlDeps) {
-  const issueNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(u.issue) }, gqlDeps)?.repository?.issue;
-  const blockerNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(u.removeBlocker) }, gqlDeps)?.repository?.issue;
-  if (issueNode?.id && blockerNode?.id) {
-    ghGql(M_REMOVE_BLOCKED_BY, { issueId: issueNode.id, blockingIssueId: blockerNode.id }, gqlDeps);
-    return true;
+function fetchLiveIssueState(owner, name, issueNum, gqlDeps) {
+  const node = ghGql(Q_LIVE_ISSUE_STATE, { owner, name, number: Number(issueNum) }, gqlDeps)?.repository?.issue;
+  if (!node?.id) return null;
+  const normalizedAuthor = normalizeGraphqlIssueAuthor(node.author);
+  const projItem = (node.projectItems?.nodes ?? []).find((item) => Number(item?.project?.number) === PROJECT_NUMBER);
+  const projectStatus =
+    typeof projItem?.fieldValueByName?.name === 'string' && projItem.fieldValueByName.name.trim()
+      ? projItem.fieldValueByName.name.trim()
+      : null;
+  const blockedNodes = Array.isArray(node.blockedBy?.nodes) ? node.blockedBy.nodes : [];
+  const blockingNodes = Array.isArray(node.blocking?.nodes) ? node.blocking.nodes : [];
+  const openBlockers = blockedNodes
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const openBlocking = blockingNodes
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  return {
+    id: node.id,
+    number: Number(node.number ?? issueNum),
+    state: String(node.state ?? '').toUpperCase(),
+    trustedAuthor: isTrustedIssueAuthor(normalizedAuthor),
+    issueType: String(node.issueType?.name ?? '').trim(),
+    projectItemId: projItem?.id ?? null,
+    projectStatus,
+    blockedNodes,
+    openBlockers,
+    openBlocking,
+    blockedTruncated: Boolean(node.blockedBy?.pageInfo?.hasNextPage),
+    blockingTruncated: Boolean(node.blocking?.pageInfo?.hasNextPage),
+  };
+}
+
+function fetchAllIssueComments(repo, issueNum, execGh) {
+  const raw = execGh([
+    'api',
+    '--paginate',
+    '--slurp',
+    `repos/${repo}/issues/${Number(issueNum)}/comments?per_page=100`,
+  ]);
+  const parsed = JSON.parse(raw || '[]');
+  return Array.isArray(parsed) ? parsed.flat() : [];
+}
+
+function fetchOpenWorkerPrsForIssue(repo, owner, issueNum, execGh) {
+  const targetBranch = `agent/issue-${Number(issueNum)}`;
+  const raw = execGh([
+    'api',
+    `repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${targetBranch}`)}&per_page=10`,
+  ]);
+  const parsed = JSON.parse(raw || '[]');
+  return (Array.isArray(parsed) ? parsed : []).filter(
+    (p) => String(p?.head?.ref ?? p?.headRefName ?? '') === targetBranch,
+  );
+}
+
+function applyUnblockEdge(repo, owner, name, u, meta, gqlDeps) {
+  const issueNum = Number(u.issue);
+  const removeNum = Number(u.removeBlocker);
+  const live = fetchLiveIssueState(owner, name, issueNum, gqlDeps);
+  if (!live || live.state !== 'OPEN') {
+    return { applied: false, skipped: true, reason: `live issue #${issueNum} is closed or missing` };
   }
-  return false;
+  if (!live.trustedAuthor) {
+    return { applied: false, skipped: true, reason: `live issue #${issueNum} author is not trusted` };
+  }
+  if (live.issueType !== 'Task') {
+    return { applied: false, skipped: true, reason: `live issue #${issueNum} type is not Task (${live.issueType})` };
+  }
+  const liveComments = fetchAllIssueComments(repo, issueNum, gqlDeps.execGh);
+  const protectedPrereqs = new Set(extractDecomposedPrereqs(liveComments));
+  if (protectedPrereqs.has(removeNum)) {
+    return {
+      applied: false,
+      skipped: true,
+      reason: `live issue #${issueNum} protects pm-decomposed prerequisite #${removeNum}`,
+    };
+  }
+  const liveMatch = live.blockedNodes.find((b) => Number(b?.number) === removeNum && b?.id);
+  let blockerId = liveMatch?.id ?? null;
+  if (!blockerId) {
+    if (!live.blockedTruncated) {
+      return {
+        applied: false,
+        skipped: true,
+        alreadyGone: true,
+        reason: `blocker #${removeNum} is already removed from #${issueNum}`,
+      };
+    }
+    blockerId = ghGql(Q_ISSUE_NODE, { owner, name, number: removeNum }, gqlDeps)?.repository?.issue?.id ?? null;
+    if (!blockerId) {
+      return {
+        applied: false,
+        skipped: true,
+        alreadyGone: true,
+        reason: `blocker #${removeNum} not found`,
+      };
+    }
+  }
+  try {
+    ghGql(M_REMOVE_BLOCKED_BY, { issueId: live.id, blockingIssueId: blockerId }, gqlDeps);
+  } catch (err) {
+    const msg = String(err?.stderr ?? err?.message ?? err);
+    if (BLOCKER_NOT_FOUND_RE.test(msg)) {
+      return {
+        applied: false,
+        skipped: true,
+        alreadyGone: true,
+        reason: `blocker #${removeNum} already removed from #${issueNum}`,
+      };
+    }
+    throw err;
+  }
+  const remainingOpen = live.openBlockers.filter((n) => n !== removeNum);
+  let promotedToReady = false;
+  if (remainingOpen.length === 0 && !live.blockedTruncated && live.projectStatus === 'Backlog') {
+    const itemId =
+      live.projectItemId ??
+      ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: live.id }, gqlDeps)?.addProjectV2ItemById?.item
+        ?.id ??
+      null;
+    const readyOpt = meta.statusOptions.get('Ready');
+    if (itemId && readyOpt) {
+      ghGql(
+        M_SET_PROJECT_FIELD,
+        { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId: readyOpt },
+        gqlDeps,
+      );
+      promotedToReady = true;
+    }
+  }
+  return { applied: true, skipped: false, alreadyGone: false, promotedToReady };
 }
 
 export function applyPlan(repo, plan, deps = {}) {
   const execGh = deps.execGh ?? defaultGh;
   const gqlDeps = { execGh };
   if (!plan || plan.action !== 'apply') {
-    return { applied: false, createdIssues: [], unblocks: [], splits: [], clientErrors: [] };
+    return {
+      applied: false,
+      createdIssues: [],
+      unblocks: [],
+      skippedUnblocks: [],
+      splits: [],
+      skippedSplits: [],
+      clientErrors: [],
+    };
   }
 
   const [owner, name] = String(repo).split('/');
@@ -337,34 +513,153 @@ export function applyPlan(repo, plan, deps = {}) {
   }
 
   const appliedUnblocks = [];
+  const skippedUnblocks = [];
   for (const u of standaloneUnblocks) {
-    if (applyUnblockEdge(owner, name, u, gqlDeps)) appliedUnblocks.push(u);
+    const res = applyUnblockEdge(repo, owner, name, u, meta, gqlDeps);
+    if (res.applied) appliedUnblocks.push({ ...u, promotedToReady: res.promotedToReady });
+    else skippedUnblocks.push({ ...u, alreadyGone: Boolean(res.alreadyGone), reason: res.reason });
   }
 
   const appliedSplits = [];
+  const skippedSplits = [];
   for (const s of plan.splits ?? []) {
-    const inheritedBlockers = Array.isArray(s.inheritedBlockers) ? s.inheritedBlockers : [];
+    const targetNum = Number(s.targetIssue);
+    const coupledUnblocks = coupledUnblocksByTarget.get(targetNum) ?? [];
+    const coupledDepNums = new Set(coupledUnblocks.map((u) => Number(u.issue)));
+
+    // Pre-create live re-verification: state, trusted Task, Project #3 Status, open worker PRs,
+    // full comment history for protected pm-decomposed prerequisites, and uncovered live dependents.
+    const livePre = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+    const preOpenPrs = fetchOpenWorkerPrsForIssue(repo, owner, targetNum, execGh);
+    const preStatusAllowed = livePre?.projectStatus == null || ALLOWED_SPLIT_STATUSES.has(livePre.projectStatus);
+    if (
+      !livePre ||
+      livePre.state !== 'OPEN' ||
+      !livePre.trustedAuthor ||
+      livePre.issueType !== 'Task' ||
+      !preStatusAllowed ||
+      preOpenPrs.length > 0 ||
+      livePre.blockedTruncated ||
+      livePre.blockingTruncated
+    ) {
+      const reason =
+        preOpenPrs.length > 0
+          ? `live split target #${targetNum} has open worker PR(s) (${preOpenPrs.map((p) => `#${p.number}`).join(', ')})`
+          : !preStatusAllowed
+            ? `live split target #${targetNum} Project #3 Status is "${livePre?.projectStatus}" (only Backlog/Ready allowed)`
+            : livePre?.blockedTruncated || livePre?.blockingTruncated
+              ? `live split target #${targetNum} dependency list is truncated`
+              : `live split target #${targetNum} is no longer an eligible open trusted Task`;
+      skippedSplits.push({ targetIssue: targetNum, reason });
+      for (const u of coupledUnblocks) skippedUnblocks.push({ ...u, reason: `split #${targetNum} skipped: ${reason}` });
+      continue;
+    }
+    const preUncoveredDeps = livePre.openBlocking.filter((dep) => !coupledDepNums.has(dep));
+    if (preUncoveredDeps.length > 0) {
+      const reason = `live split target #${targetNum} blocks uncovered open dependent(s) (${preUncoveredDeps.map((n) => `#${n}`).join(', ')})`;
+      skippedSplits.push({ targetIssue: targetNum, reason });
+      for (const u of coupledUnblocks) skippedUnblocks.push({ ...u, reason: `split #${targetNum} skipped: ${reason}` });
+      continue;
+    }
+    const liveCommentsPre = fetchAllIssueComments(repo, targetNum, execGh);
+    const liveProtectedPre = new Set(extractDecomposedPrereqs(liveCommentsPre));
+    const dropSet = new Set((s.dropTargetBlockers ?? []).map(Number).filter(Number.isInteger));
+    const forbiddenDrops = [...dropSet].filter((n) => liveProtectedPre.has(n)).sort((a, b) => a - b);
+    if (forbiddenDrops.length > 0) {
+      const reason = `live split target #${targetNum} cannot drop protected pm-decomposed prerequisite(s) (${forbiddenDrops.map((n) => `#${n}`).join(', ')})`;
+      skippedSplits.push({ targetIssue: targetNum, reason });
+      for (const u of coupledUnblocks) skippedUnblocks.push({ ...u, reason: `split #${targetNum} skipped: ${reason}` });
+      continue;
+    }
+    const liveInheritedBlockers = livePre.openBlockers
+      .filter((n) => n !== targetNum && !splitTargetNums.has(n) && (liveProtectedPre.has(n) || !dropSet.has(n)))
+      .sort((a, b) => a - b);
+
     const repNums = [];
     const splitCreated = [];
+    const compensateSplitCreated = (compReason) => {
+      const uncompensated = [];
+      for (const created of splitCreated) {
+        const comp = compensateCreatedIssue(repo, created, compReason, { execGh, meta });
+        if (!comp.compensated) {
+          uncompensated.push({ issueNumber: Number(created.number), compensated: false, error: comp.error });
+        }
+      }
+      return uncompensated;
+    };
+
     try {
       for (let r = 0; r < (s.replacements ?? []).length; r += 1) {
         const rep = s.replacements[r];
         const localBlockerIds = resolveLocalBlockerIds(
           rep.blockedByLocal,
           splitCreated,
-          `split #${s.targetIssue} replacement[${r}]`,
+          `split #${targetNum} replacement[${r}]`,
         );
-        const mergedBlockedBy = [...new Set([...(rep.blockedBy ?? []), ...inheritedBlockers])].sort((a, b) => a - b);
+        const mergedBlockedBy = [...new Set([...(rep.blockedBy ?? []), ...liveInheritedBlockers])].sort(
+          (a, b) => a - b,
+        );
         const created = createTaskIssue(repo, meta, { ...rep, blockedBy: mergedBlockedBy, localBlockerIds }, gqlDeps);
         splitCreated.push(created);
         repNums.push(created.number);
       }
+    } catch (err) {
+      const reason = `split #${targetNum} aborted: ${String(err?.message ?? err).slice(0, 160)}`;
+      const uncompensated = compensateSplitCreated(reason);
+      if (uncompensated.length > 0) {
+        const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
+        process.stderr.write(`pm-apply: split #${targetNum} compensation incomplete: ${detail}\n`);
+        const wrapped = new Error(`${err?.message ?? err} (uncompensated replacements: ${detail})`);
+        wrapped.uncompensated = uncompensated;
+        throw wrapped;
+      }
+      throw err;
+    }
+
+    // Late pre-close live re-verification: abort & compensate replacements if target gained an open PR,
+    // moved outside Backlog/Ready, closed, or gained uncovered dependents while replacements were being created.
+    const liveLate = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+    const lateOpenPrs = fetchOpenWorkerPrsForIssue(repo, owner, targetNum, execGh);
+    const lateStatusAllowed = liveLate?.projectStatus == null || ALLOWED_SPLIT_STATUSES.has(liveLate.projectStatus);
+    const lateUncoveredDeps = (liveLate?.openBlocking ?? []).filter((dep) => !coupledDepNums.has(dep));
+    if (
+      !liveLate ||
+      liveLate.state !== 'OPEN' ||
+      !lateStatusAllowed ||
+      lateOpenPrs.length > 0 ||
+      liveLate.blockingTruncated ||
+      lateUncoveredDeps.length > 0
+    ) {
+      const abortReason =
+        lateOpenPrs.length > 0
+          ? `live split target #${targetNum} gained open PR(s) (${lateOpenPrs.map((p) => `#${p.number}`).join(', ')}) before close`
+          : !lateStatusAllowed
+            ? `live split target #${targetNum} Project #3 Status changed to "${liveLate?.projectStatus}" before close`
+            : lateUncoveredDeps.length > 0
+              ? `live split target #${targetNum} gained uncovered open dependent(s) (${lateUncoveredDeps.map((n) => `#${n}`).join(', ')}) before close`
+              : `live split target #${targetNum} closed before split completion`;
+      const uncompensated = compensateSplitCreated(abortReason);
+      if (uncompensated.length > 0) {
+        const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
+        process.stderr.write(`pm-apply: late split abort compensation incomplete: ${detail}\n`);
+        const wrapped = new Error(`${abortReason} (uncompensated replacements: ${detail})`);
+        wrapped.uncompensated = uncompensated;
+        throw wrapped;
+      }
+      skippedSplits.push({ targetIssue: targetNum, reason: abortReason });
+      for (const u of coupledUnblocks) {
+        skippedUnblocks.push({ ...u, reason: `split #${targetNum} aborted: ${abortReason}` });
+      }
+      continue;
+    }
+
+    try {
       const marker = `${PM_SPLIT_MARKER_PREFIX} replacements=${repNums.map((n) => `#${n}`).join(',')} -->`;
       execGh([
         'api',
         '-X',
         'POST',
-        `repos/${repo}/issues/${s.targetIssue}/comments`,
+        `repos/${repo}/issues/${targetNum}/comments`,
         '-f',
         `body=${marker} Split into ${repNums.map((n) => `#${n}`).join(', ')}: ${s.reason}`,
       ]);
@@ -372,16 +667,21 @@ export function applyPlan(repo, plan, deps = {}) {
         'api',
         '-X',
         'PATCH',
-        `repos/${repo}/issues/${s.targetIssue}`,
+        `repos/${repo}/issues/${targetNum}`,
         '-f',
         'state=closed',
         '-f',
         'state_reason=not_planned',
       ]);
     } catch (err) {
-      const reason = `split #${s.targetIssue} aborted: ${String(err?.message ?? err).slice(0, 160)}`;
-      for (const created of splitCreated) {
-        compensateCreatedIssue(repo, created, reason, { execGh, meta });
+      const reason = `split #${targetNum} close failed: ${String(err?.message ?? err).slice(0, 160)}`;
+      const uncompensated = compensateSplitCreated(reason);
+      if (uncompensated.length > 0) {
+        const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
+        process.stderr.write(`pm-apply: split #${targetNum} close compensation incomplete: ${detail}\n`);
+        const wrapped = new Error(`${err?.message ?? err} (uncompensated replacements: ${detail})`);
+        wrapped.uncompensated = uncompensated;
+        throw wrapped;
       }
       throw err;
     }
@@ -389,10 +689,12 @@ export function applyPlan(repo, plan, deps = {}) {
     for (let r = 0; r < splitCreated.length; r += 1) {
       createdIssues.push({ ...splitCreated[r], title: s.replacements[r].title });
     }
-    for (const u of coupledUnblocksByTarget.get(Number(s.targetIssue)) ?? []) {
-      if (applyUnblockEdge(owner, name, u, gqlDeps)) appliedUnblocks.push(u);
+    for (const u of coupledUnblocks) {
+      const res = applyUnblockEdge(repo, owner, name, u, meta, gqlDeps);
+      if (res.applied) appliedUnblocks.push({ ...u, promotedToReady: res.promotedToReady });
+      else skippedUnblocks.push({ ...u, alreadyGone: Boolean(res.alreadyGone), reason: res.reason });
     }
-    appliedSplits.push({ targetIssue: s.targetIssue, replacements: repNums });
+    appliedSplits.push({ targetIssue: targetNum, replacements: repNums });
   }
 
   const clientErrors = [];
@@ -474,7 +776,9 @@ export function applyPlan(repo, plan, deps = {}) {
     applied: true,
     createdIssues,
     unblocks: appliedUnblocks,
+    skippedUnblocks,
     splits: appliedSplits,
+    skippedSplits,
     clientErrors,
     continuation,
   };

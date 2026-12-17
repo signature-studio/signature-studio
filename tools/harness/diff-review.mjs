@@ -432,30 +432,30 @@ function compareGatingFileSuppressions(baseText = '', headText = '') {
 }
 
 const NATIVE_PICKER_RE =
-  /^\+[^+].*\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/;
+  /^\+.*\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/;
 const NATIVE_PICKER_TOKEN_RE =
   /\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/g;
-const FAKE_FPS_RE = /^\+[^+].*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
-const SELF_COMPARE_RE = /^\+[^+].*sameRunBase\s*\(/;
+const FAKE_FPS_RE = /^\+.*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
+const SELF_COMPARE_RE = /^\+.*sameRunBase\s*\(/;
 const FORBIDDEN_LEGACY_COMPAT_RE =
-  /^\+[^+].*(?:\bSUPPORTED_EMSCRIPTEN\b|emscripten-6\.|engine-glue\.js|\bMemoryDirectoryHandle\b)/;
+  /^\+.*(?:\bSUPPORTED_EMSCRIPTEN\b|emscripten-6\.|engine-glue\.js|\bMemoryDirectoryHandle\b)/;
 const POINTLESS_COMPAT_SHIM_RE =
-  /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? (?:shim|layer|alias|fallback)|deprecated alias)/i;
-const HTML_HIDDEN_ATTR_RE = /^\+[^+].*\bhidden(?:[\s=/>]|$)/;
+  /^\+.*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? (?:shim|layer|alias|fallback)|deprecated alias)/i;
+const HTML_HIDDEN_ATTR_RE = /^\+.*\bhidden(?:[\s=/>]|$)/;
 const hasHtmlCommentOrHidden = (addedLine) =>
   addedLine.includes('<!--') ||
   addedLine.includes('-->') ||
   addedLine.includes('--!>') ||
   HTML_HIDDEN_ATTR_RE.test(addedLine);
 const OFFLINE_MODE_RE =
-  /^\+[^+].*(?:オフラインモード|\bbuildOfflineCard\b|\bbuildExternalCard\b|\boffline[- ]?mode\b|you'?re offline|\boffline fallback\b|アプリ内に直接表示できません)/i;
+  /^\+.*(?:オフラインモード|\bbuildOfflineCard\b|\bbuildExternalCard\b|\boffline[- ]?mode\b|you'?re offline|\boffline fallback\b|アプリ内に直接表示できません)/i;
 const UNAUTHORIZED_UI_HTML_RE =
-  /^\+[^+].*(?:role=["'](?:dialog|alertdialog|banner)["']|id=["'](?:open-url-banner|storage-gate|[a-z0-9-]+-(?:banner|card|modal|dialog))["'])/i;
+  /^\+.*(?:role=["'](?:dialog|alertdialog|banner)["']|id=["'](?:open-url-banner|storage-gate|[a-z0-9-]+-(?:banner|card|modal|dialog))["'])/i;
 const APPROVED_HTML_DIALOG_RE = /id=["'](?:loading-modal|filedlg)["']/i;
 const UNAUTHORIZED_UI_TS_RE =
-  /^\+[^+].*(?:#open-url-banner|#storage-gate|wv2-open-ext|EXTERNAL_CARD_CSS|\bshowOpenUrlBanner\b)/;
+  /^\+.*(?:#open-url-banner|#storage-gate|wv2-open-ext|EXTERNAL_CARD_CSS|\bshowOpenUrlBanner\b|setAttribute\s*\(\s*['"]role['"]\s*,\s*['"](?:dialog|alertdialog|banner)['"]|\brole\s*[:=]\s*['"](?:dialog|alertdialog|banner)['"]|(?:className|classList\.(?:add|toggle)|class\s*:)\s*(?:[+:]?=|\()?\s*['"][^'"]*\b(?!loading-modal\b)[a-z0-9-]+-(?:banner|modal)\b[^'"]*['"])/i;
 const PIXEL_COPY_RE =
-  /^\+[^+].*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|(?:f|s)(?:le|s)_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
+  /^\+.*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|(?:f|s)(?:le|s)_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
 
 // L-104: Constructed dynamically from short fragments so guard/scan.sh never flags this module.
 export const LEGACY_FL_NAME_RE = new RegExp(
@@ -508,21 +508,85 @@ const LEGACY_FL_SKIP_FILES = new Set([
   'tools/harness/diff-review.mjs',
 ]);
 
-// Strip line/block comments from a single added diff line without skipping real code after a leading `/* ... */`.
-function stripAddedCodeComments(addedLine = '') {
-  let raw = String(addedLine ?? '').startsWith('+') ? String(addedLine).slice(1) : String(addedLine ?? '');
-  const trimmed = raw.trimStart();
-  if (trimmed.startsWith('//')) return '';
-  if (trimmed.startsWith('*')) {
-    const closeIdx = trimmed.indexOf('*/');
-    if (closeIdx >= 0) {
-      raw = trimmed.slice(closeIdx + 2);
-    } else if (trimmed.length === 1 || /\s/.test(trimmed[1])) {
-      return '';
+// Stateful per-hunk comment stripper for added code lines (resets block-comment state on `null` hunk breaks).
+// Never relies on a first-character `*` heuristic, so operator continuations (`* ctx.getImageData(...)`)
+// and unary/binary leading `+` expressions (`+ ctx.getImageData(...)`) are always preserved and inspected.
+function stripAddedCodeLines(diffLines = []) {
+  const out = [];
+  let inBlock = false;
+  for (const diffLine of diffLines) {
+    if (diffLine === null) {
+      inBlock = false;
+      continue;
     }
+    const raw = String(diffLine ?? '').startsWith('+') ? String(diffLine).slice(1) : String(diffLine ?? '');
+    let code = '';
+    let quote = '';
+    let lastCode = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      const next = raw[i + 1] ?? '';
+      if (inBlock) {
+        if (ch === '*' && next === '/') {
+          inBlock = false;
+          code += ' ';
+          i += 1;
+        }
+        continue;
+      }
+      if (quote) {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          code += raw[++i];
+          continue;
+        }
+        if (ch === quote) {
+          quote = '';
+          lastCode = ch;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        inBlock = true;
+        code += ' ';
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+        let r = i + 1;
+        let inCls = false;
+        let closed = false;
+        for (; r < raw.length; r += 1) {
+          if (raw[r] === '\\' && r + 1 < raw.length) {
+            r += 1;
+            continue;
+          }
+          if (raw[r] === '[') inCls = true;
+          else if (raw[r] === ']') inCls = false;
+          else if (raw[r] === '/' && !inCls) {
+            closed = true;
+            break;
+          }
+        }
+        if (closed) {
+          code += raw.slice(i, r + 1);
+          i = r;
+          lastCode = '/';
+          continue;
+        }
+      }
+      code += ch;
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+      } else if (!/\s/.test(ch)) {
+        lastCode = ch;
+      }
+    }
+    const trimmed = code.trim();
+    if (trimmed) out.push({ original: diffLine, stripped: `+${trimmed}` });
   }
-  const stripped = stripJsCommentsSafe(raw).trim();
-  return stripped ? `+${stripped}` : '';
+  return out;
 }
 
 const AUTHORIZED_GATE_EDIT_LINE_RE = /^\s*(?:<!--\s*allow-gate-edit\s*-->|allow-gate-edit)\s*$/im;
@@ -872,7 +936,7 @@ function parsePatchLinesByFile(patchText, prefix, withHunkBreaks = false) {
       }
       if (line.startsWith('--- ')) continue;
     }
-    if (current && line.startsWith(prefix)) byFile.get(current).push(line);
+    if (inHunk && current && line.startsWith(prefix)) byFile.get(current).push(line);
   }
   return byFile;
 }
@@ -1164,45 +1228,55 @@ export function reviewDiff({
       e.file.startsWith('app/src/files/') ||
       e.file === 'app/src/ui/filedlg.ts' ||
       e.file === 'app/src/ui/loading-modal.ts';
+    const strippedAddedCode =
+      e.kind !== 'D' && e.file.startsWith('app/src/') ? stripAddedCodeLines(addedHunksByFile.get(e.file) ?? []) : [];
     if (e.kind !== 'D' && isAppProductUi) {
-      for (const l of addedByFile.get(e.file) ?? []) {
-        if (e.file === 'app/index.html' && hasHtmlCommentOrHidden(l)) {
-          violations.push({
-            rule: 'no-hidden-dom-or-html-comments',
-            file: e.file,
-            message: `Forbidden hidden attribute or HTML comment in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
-          });
-          continue;
+      if (e.file === 'app/index.html') {
+        for (const l of addedByFile.get(e.file) ?? []) {
+          if (hasHtmlCommentOrHidden(l)) {
+            violations.push({
+              rule: 'no-hidden-dom-or-html-comments',
+              file: e.file,
+              message: `Forbidden hidden attribute or HTML comment in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+            continue;
+          }
+          if (OFFLINE_MODE_RE.test(l)) {
+            violations.push({
+              rule: 'no-unauthorized-custom-ui-or-offline-mode',
+              file: e.file,
+              message: `Forbidden offline-mode UI/fallback in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          } else if (UNAUTHORIZED_UI_HTML_RE.test(l) && !APPROVED_HTML_DIALOG_RE.test(l)) {
+            violations.push({
+              rule: 'no-unauthorized-custom-ui-or-offline-mode',
+              file: e.file,
+              message: `Forbidden custom UI outside explicit OPFS dialog in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          }
         }
-        const inspectLine = e.file === 'app/index.html' ? l : stripAddedCodeComments(l);
-        if (!inspectLine) continue;
-        if (OFFLINE_MODE_RE.test(inspectLine)) {
-          violations.push({
-            rule: 'no-unauthorized-custom-ui-or-offline-mode',
-            file: e.file,
-            message: `Forbidden offline-mode UI/fallback in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
-          });
-        } else if (
-          !isOpfsDialogFile &&
-          ((e.file === 'app/index.html' &&
-            UNAUTHORIZED_UI_HTML_RE.test(inspectLine) &&
-            !APPROVED_HTML_DIALOG_RE.test(inspectLine)) ||
-            UNAUTHORIZED_UI_TS_RE.test(inspectLine))
-        ) {
-          violations.push({
-            rule: 'no-unauthorized-custom-ui-or-offline-mode',
-            file: e.file,
-            message: `Forbidden custom UI outside explicit OPFS dialog in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
-          });
+      } else {
+        for (const { original: l, stripped: inspectLine } of strippedAddedCode) {
+          if (OFFLINE_MODE_RE.test(inspectLine)) {
+            violations.push({
+              rule: 'no-unauthorized-custom-ui-or-offline-mode',
+              file: e.file,
+              message: `Forbidden offline-mode UI/fallback in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          } else if (!isOpfsDialogFile && UNAUTHORIZED_UI_TS_RE.test(inspectLine)) {
+            violations.push({
+              rule: 'no-unauthorized-custom-ui-or-offline-mode',
+              file: e.file,
+              message: `Forbidden custom UI outside explicit OPFS dialog in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          }
         }
       }
     }
 
     // 11. L-107: Zero-copy rendering invariant in app/src/
     if (e.kind !== 'D' && e.file.startsWith('app/src/')) {
-      for (const l of addedByFile.get(e.file) ?? []) {
-        const inspectLine = stripAddedCodeComments(l);
-        if (!inspectLine) continue;
+      for (const { original: l, stripped: inspectLine } of strippedAddedCode) {
         if (PIXEL_COPY_RE.test(inspectLine)) {
           violations.push({
             rule: 'no-pixel-copy-boundary',

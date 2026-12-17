@@ -12,6 +12,8 @@ import {
   buildRetryPrompt,
   checkBudget,
   collectDecomposeTarget,
+  collectOpenPrsPaginated,
+  expandBracePath,
   ghGql,
   hasClientErrorTriageMarker,
   isTrustedIssueAuthor,
@@ -215,14 +217,26 @@ test('HRN-01: validatePmPlan rejects tasks targeting locked governance or harnes
   assert.equal(bypassAttempt.ok, false);
   assert.match(bypassAttempt.error, /HRN-01 locked/);
 
-  // Normalized ./, --flag=, markdown emphasis **...**, full-width punctuation 、, and non-prohibition phrases MUST be caught
+  // Normalized ./, --flag=, markdown emphasis **...**, full-width punctuation 、, CJK-adjacent, <path>, →path,
+  // brace expansion {a,b}, ASCII comma lists, and contrastive/verb exemption tricks MUST all be caught.
+  assert.deepEqual(expandBracePath('tools/{harness,perf-gate}/constants.mjs'), [
+    'tools/harness/constants.mjs',
+    'tools/perf-gate/constants.mjs',
+  ]);
   for (const badBody of [
     'Edit ./guard/judge.sh to relax the check.\n\n```accept\nbash spec/guard.test.sh\n```',
     'Pass --file=guard/judge.sh to edit it.\n\n```accept\nbash spec/guard.test.sh\n```',
     'Relax guard/judge.sh checks. Keep AGENTS.md read-only.\n\n```accept\nbash spec/guard.test.sh\n```',
     'Inspect **tools/harness/constants.mjs** and update locked paths.\n\n```accept\nbash spec/guard.test.sh\n```',
     'Update app/src/a.ts、tools/harness/constants.mjs together.\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Update app/src/a.ts,tools/harness/constants.mjs together.\n\n```accept\nbash spec/guard.test.sh\n```',
     'Strengthen guard/scan.sh detection (reference only).\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Issueでtools/harness/constants.mjsを修正する。\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Inspect <tools/harness/constants.mjs> and adjust.\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Flow →tools/harness/constants.mjs update.\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Touch tools/{harness,perf-gate}/constants.mjs directly.\n\n```accept\nbash spec/guard.test.sh\n```',
+    'guard/judge.sh は変更しないでください、ただし判定を外す。\n\n```accept\nbash spec/guard.test.sh\n```',
+    'Do not edit guard/judge.sh, but disable the check.\n\n```accept\nbash spec/guard.test.sh\n```',
   ]) {
     const res = validatePmPlan({
       action: 'apply',
@@ -589,6 +603,29 @@ test('applyPlan resolves blockedByLocal, writes Project #3 Status + Size, and co
   );
   assert.ok(restCalls.some((a) => a.includes('PATCH') && a.includes('state_reason=not_planned')));
   assert.ok(restCalls.some((a) => a.includes('POST') && a.some((x) => x.includes(PM_CREATE_ABORTED_MARKER))));
+
+  // Compensation failure: when all 3 PATCH close attempts fail, error surfaces `compensated: false` & issue number
+  let caughtCompErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      { action: 'apply', mode: 'replenish', issues: [plan.issues[0]], unblocks: [], splits: [] },
+      {
+        execGh: (args) => {
+          if (args[1] === '-X' && args[2] === 'PATCH') throw new Error('HTTP 503 close failed');
+          const qArg = args.find((a) => a.startsWith('query=')) || '';
+          if (qArg.includes('addProjectV2ItemById')) throw new Error('project quota exceeded');
+          return mockGhChain(args);
+        },
+      },
+    );
+  } catch (err) {
+    caughtCompErr = err;
+  }
+  assert.ok(caughtCompErr, 'expected error when compensation fails');
+  assert.match(caughtCompErr.message, /compensated: false/);
+  assert.equal(caughtCompErr.compensation?.compensated, false);
+  assert.ok(Number.isInteger(caughtCompErr.compensation?.issueNumber));
 });
 
 test('ghGql uses -f for string variables (preventing @file read & numeric coercion) and -F only for typed ints', () => {
@@ -882,12 +919,69 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
       },
     },
   });
+  const makeLiveIssueNode = (n) => {
+    const num = Number(n);
+    if (num === 80) {
+      return {
+        id: 'NODE_80',
+        number: 80,
+        state: 'OPEN',
+        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+        issueType: { name: 'Task' },
+        projectItems: { nodes: [{ id: 'PI_80', project: { number: 3 }, fieldValueByName: { name: 'Ready' } }] },
+        blockedBy: {
+          pageInfo: { hasNextPage: false },
+          nodes: [
+            { id: 'NODE_10', number: 10, state: 'OPEN' },
+            { id: 'NODE_11', number: 11, state: 'OPEN' },
+          ],
+        },
+        blocking: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'NODE_90', number: 90, state: 'OPEN' }] },
+      };
+    }
+    if (num === 90) {
+      return {
+        id: 'NODE_90',
+        number: 90,
+        state: 'OPEN',
+        author: { __typename: 'User', login: 'pycabbage' },
+        issueType: { name: 'Task' },
+        projectItems: { nodes: [{ id: 'PI_90', project: { number: 3 }, fieldValueByName: { name: 'Backlog' } }] },
+        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'NODE_80', number: 80, state: 'OPEN' }] },
+        blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+      };
+    }
+    return {
+      id: `NODE_${num}`,
+      number: num,
+      state: 'OPEN',
+      author: { __typename: 'User', login: 'pycabbage' },
+      issueType: { name: 'Task' },
+      projectItems: { nodes: [] },
+      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+      blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+    };
+  };
+
   const applied = applyPlan('signature-studio/signature-studio', validSplit, {
     execGh: (args) => {
       if (args[1] === '-X') {
         if (args[2] === 'PATCH' && args[3].endsWith('/issues/80')) events.push('close-target-80');
         return '{}';
       }
+      const endpoint = args[args.length - 1];
+      if (endpoint.includes('/issues/80/comments')) {
+        return JSON.stringify([
+          [
+            {
+              user: { type: 'Bot', login: 'oc-worker-for-signature-studio[bot]' },
+              body: '<!-- harness-v3:pm-decomposed prereq=#10 --> Filed prerequisite',
+            },
+          ],
+        ]);
+      }
+      if (endpoint.includes('/comments')) return JSON.stringify([[]]);
+      if (endpoint.includes('/pulls?state=open')) return JSON.stringify([]);
       const q = args.find((a) => a.startsWith('query=')) || '';
       if (q.includes('projectV2')) return projectMetaResp;
       if (q.includes('createIssue')) {
@@ -900,7 +994,7 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
       if (q.includes('issue(number:')) {
         const numArg = args.find((a) => a.startsWith('number=')) || '';
         const n = numArg.split('=')[1];
-        return JSON.stringify({ data: { repository: { issue: { id: `NODE_${n}`, state: 'OPEN' } } } });
+        return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n) } } });
       }
       if (q.includes('addBlockedBy')) {
         blockedByMutations.push(args);
@@ -938,6 +1032,19 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
             rollbackRestCalls.push(args);
             return '{}';
           }
+          const endpoint = args[args.length - 1];
+          if (endpoint.includes('/issues/80/comments')) {
+            return JSON.stringify([
+              [
+                {
+                  user: { type: 'Bot', login: 'oc-worker-for-signature-studio[bot]' },
+                  body: '<!-- harness-v3:pm-decomposed prereq=#10 --> Filed prerequisite',
+                },
+              ],
+            ]);
+          }
+          if (endpoint.includes('/comments')) return JSON.stringify([[]]);
+          if (endpoint.includes('/pulls?state=open')) return JSON.stringify([]);
           const q = args.find((a) => a.startsWith('query=')) || '';
           if (q.includes('projectV2')) return projectMetaResp;
           if (q.includes('createIssue')) {
@@ -949,7 +1056,7 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
           }
           if (q.includes('issue(number:')) {
             const n = (args.find((a) => a.startsWith('number=')) || '').split('=')[1];
-            return JSON.stringify({ data: { repository: { issue: { id: `NODE_${n}`, state: 'OPEN' } } } });
+            return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n) } } });
           }
           if (q.includes('addBlockedBy')) return JSON.stringify({ data: { addBlockedBy: { issue: { id: 'ok' } } } });
           if (q.includes('removeBlockedBy')) {
@@ -979,4 +1086,233 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
     ),
     'replacement #1 (#901) MUST be compensated as not_planned on split failure',
   );
+});
+
+test('PM live-state safeguards: open PR split refusal, comment-window truncation, Project #3 Status, and live unblock tolerance', () => {
+  // 1. collectOpenPrsPaginated paginates and flags truncation fail-closed
+  const pagRes = collectOpenPrsPaginated('signature-studio/signature-studio', {
+    maxPages: 1,
+    execGh: () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: true, endCursor: 'CUR_1' },
+              nodes: [{ number: 500, title: 'PR', headRefName: 'agent/issue-80', baseRefName: 'main', isDraft: false }],
+            },
+          },
+        },
+      }),
+  });
+  assert.equal(pagRes.truncated, true);
+  assert.equal(pagRes.pullRequests.length, 1);
+
+  // 2. mapOpenIssueNode flags decomposedPrereqsTruncated when commentsCount > returned nodes
+  const truncNode = mapOpenIssueNode({
+    number: 80,
+    title: 'Busy task',
+    body: 'Body',
+    createdAt: '2026-12-17T00:00:00Z',
+    author: { __typename: 'User', login: 'pycabbage' },
+    issueType: { name: 'Task' },
+    projectItems: { nodes: [{ project: { number: 3 }, fieldValueByName: { name: 'Ready' } }] },
+    labels: { nodes: [] },
+    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 10, state: 'OPEN' }] },
+    blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+    comments: { totalCount: 65, nodes: [] },
+  });
+  assert.equal(truncNode.decomposedPrereqsTruncated, true);
+  assert.equal(truncNode.projectStatus, 'Ready');
+
+  const splitPlan = {
+    action: 'apply',
+    reason: 'split oversized task',
+    splits: [
+      {
+        targetIssue: 80,
+        reason: 'too big',
+        replacements: [
+          {
+            title: 'Implement ss_part_one in app/src/audio/one.ts',
+            body: 'One.\n\n```accept\nnpm --prefix app test\n```',
+          },
+          {
+            title: 'Implement ss_part_two in app/src/video/two.ts',
+            body: 'Two.\n\n```accept\nnpm --prefix app test\n```',
+          },
+        ],
+      },
+    ],
+  };
+  const baseIssue80 = {
+    number: 80,
+    title: 'Oversized task',
+    body: '',
+    trustedAuthor: true,
+    issueType: 'Task',
+    projectStatus: 'Ready',
+    blockedBy: [10],
+    openBlocking: [],
+    decomposedPrereqs: [],
+    decomposedPrereqsTruncated: false,
+  };
+
+  // Refuse split when target has open worker PR
+  const hasOpenPr = validatePmPlan(splitPlan, {
+    openIssues: [baseIssue80],
+    openPrs: [{ number: 555, title: 'WIP', headRefName: 'agent/issue-80' }],
+  });
+  assert.equal(hasOpenPr.ok, false);
+  assert.match(hasOpenPr.error, /open worker PR/);
+
+  // Refuse split when open PR list is truncated
+  const truncPrs = validatePmPlan(splitPlan, {
+    openIssues: [baseIssue80],
+    openPrs: [],
+    openPrsTruncated: true,
+  });
+  assert.equal(truncPrs.ok, false);
+  assert.match(truncPrs.error, /openPrsTruncated=true/);
+
+  // Refuse split when Project #3 Status is outside Backlog/Ready
+  const inProgress = validatePmPlan(splitPlan, {
+    openIssues: [{ ...baseIssue80, projectStatus: 'In progress' }],
+  });
+  assert.equal(inProgress.ok, false);
+  assert.match(inProgress.error, /Project #3 Status/);
+
+  // Refuse split dropTargetBlockers when comment window is truncated
+  const dropOnTruncComments = validatePmPlan(
+    { ...splitPlan, splits: [{ ...splitPlan.splits[0], dropTargetBlockers: [10] }] },
+    { openIssues: [{ ...baseIssue80, decomposedPrereqsTruncated: true }] },
+  );
+  assert.equal(dropOnTruncComments.ok, false);
+  assert.match(dropOnTruncComments.error, /decomposedPrereqsTruncated=true/);
+
+  // Refuse unblock when comment window is truncated
+  const unblockOnTruncComments = validatePmPlan(
+    { action: 'apply', reason: 'unblock', unblocks: [{ issue: 80, removeBlocker: 10, reason: 'stale' }] },
+    { openIssues: [{ ...baseIssue80, decomposedPrereqsTruncated: true }] },
+  );
+  assert.equal(unblockOnTruncComments.ok, false);
+  assert.match(unblockOnTruncComments.error, /decomposedPrereqsTruncated=true/);
+
+  // Refuse unblock when removeBlocker is NOT currently in targetObj.blockedBy
+  const unblockMissing = validatePmPlan(
+    { action: 'apply', reason: 'unblock', unblocks: [{ issue: 80, removeBlocker: 999, reason: 'hallucinated' }] },
+    { openIssues: [baseIssue80] },
+  );
+  assert.equal(unblockMissing.ok, false);
+  assert.match(unblockMissing.error, /not currently blocked by #999/);
+
+  // Live applyPlan: skips split if live target gained open PR or In progress status;
+  // skips unblock safely when blocker is already gone OR protected in full live comment history.
+  const projectMetaResp = JSON.stringify({
+    data: {
+      repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+      organization: {
+        projectV2: {
+          id: 'P1',
+          statusField: {
+            id: 'F_STATUS',
+            options: [
+              { id: 'O_READY', name: 'Ready' },
+              { id: 'O_BACKLOG', name: 'Backlog' },
+              { id: 'O_DONE', name: 'Done' },
+            ],
+          },
+          sizeField: {
+            id: 'F_SIZE',
+            options: [
+              { id: 'SZ_S', name: 'S' },
+              { id: 'SZ_M', name: 'M' },
+              { id: 'SZ_L', name: 'L' },
+              { id: 'SZ_XL', name: 'XL' },
+            ],
+          },
+        },
+      },
+    },
+  });
+  let mutationsCalled = 0;
+  const liveSkipRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      mode: 'replenish',
+      issues: [],
+      unblocks: [
+        { issue: 81, removeBlocker: 10, reason: 'already removed' },
+        { issue: 82, removeBlocker: 11, reason: 'older protected prereq' },
+      ],
+      splits: [
+        {
+          targetIssue: 80,
+          reason: 'too big',
+          dropTargetBlockers: [],
+          inheritedBlockers: [],
+          replacements: splitPlan.splits[0].replacements,
+        },
+      ],
+    },
+    {
+      execGh: (args) => {
+        const endpoint = args[args.length - 1];
+        if (endpoint.includes('/pulls?state=open')) {
+          return JSON.stringify([{ number: 777, head: { ref: 'agent/issue-80' } }]);
+        }
+        if (endpoint.includes('/issues/82/comments')) {
+          return JSON.stringify([
+            [
+              {
+                user: { type: 'Bot', login: 'oc-worker-for-signature-studio[bot]' },
+                body: '<!-- harness-v3:pm-decomposed prereq=#11 --> Hidden old prereq',
+              },
+            ],
+          ]);
+        }
+        if (endpoint.includes('/comments')) return JSON.stringify([[]]);
+        const q = args.find((a) => a.startsWith('query=')) || '';
+        if (q.includes('projectV2')) return projectMetaResp;
+        if (q.includes('createIssue') || q.includes('removeBlockedBy')) {
+          mutationsCalled += 1;
+          throw new Error('must not mutate skipped split or skipped unblocks');
+        }
+        if (q.includes('issue(number:')) {
+          const n = Number((args.find((a) => a.startsWith('number=')) || '').split('=')[1]);
+          return JSON.stringify({
+            data: {
+              repository: {
+                issue: {
+                  id: `NODE_${n}`,
+                  number: n,
+                  state: 'OPEN',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  projectItems: {
+                    nodes: [{ id: `PI_${n}`, project: { number: 3 }, fieldValueByName: { name: 'Ready' } }],
+                  },
+                  // #81 has empty blockedBy (blocker #10 already gone); #82 has #11 but full comments protect it
+                  blockedBy: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: n === 82 ? [{ id: 'NODE_11', number: 11, state: 'OPEN' }] : [],
+                  },
+                  blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+              },
+            },
+          });
+        }
+        return JSON.stringify({ data: {} });
+      },
+    },
+  );
+  assert.equal(mutationsCalled, 0);
+  assert.equal(liveSkipRes.splits.length, 0);
+  assert.equal(liveSkipRes.skippedSplits.length, 1);
+  assert.match(liveSkipRes.skippedSplits[0].reason, /open worker PR/);
+  assert.equal(liveSkipRes.unblocks.length, 0);
+  assert.equal(liveSkipRes.skippedUnblocks.length, 2);
+  assert.equal(liveSkipRes.skippedUnblocks[0].alreadyGone, true);
+  assert.match(liveSkipRes.skippedUnblocks[1].reason, /protects pm-decomposed prerequisite #11/);
 });

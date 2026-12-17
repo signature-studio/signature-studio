@@ -125,6 +125,14 @@ query($owner: String!, $name: String!, $cursor: String) {
         author { __typename login }
         issueType { name }
         labels(first: 20) { nodes { name } }
+        projectItems(first: 10) {
+          nodes {
+            project { number }
+            fieldValueByName(name: "Status") {
+              ... on ProjectV2ItemFieldSingleSelectValue { name }
+            }
+          }
+        }
         blockedBy(first: 20) { pageInfo { hasNextPage } nodes { number state } }
         blocking(first: 20) { pageInfo { hasNextPage } nodes { number state } }
         comments(last: 50) { totalCount nodes { author { __typename login } body } }
@@ -149,9 +157,10 @@ query($owner: String!, $name: String!) {
 }`;
 
 const Q_OPEN_PRS = `
-query($owner: String!, $name: String!) {
+query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+    pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number
         title
@@ -175,6 +184,14 @@ export function mapOpenIssueNode(node) {
     .map((b) => Number(b.number))
     .filter((n) => Number.isInteger(n) && n > 0);
   const commentNodes = Array.isArray(node?.comments?.nodes) ? node.comments.nodes : [];
+  const rawCommentsCount = Number(node?.comments?.totalCount ?? commentNodes.length);
+  const commentsCount =
+    Number.isFinite(rawCommentsCount) && rawCommentsCount >= 0 ? rawCommentsCount : commentNodes.length;
+  const projItem = (node?.projectItems?.nodes ?? []).find((item) => Number(item?.project?.number) === PROJECT_NUMBER);
+  const projectStatus =
+    typeof projItem?.fieldValueByName?.name === 'string' && projItem.fieldValueByName.name.trim()
+      ? projItem.fieldValueByName.name.trim()
+      : null;
   return {
     number: Number(node.number),
     title: String(node.title ?? ''),
@@ -182,13 +199,15 @@ export function mapOpenIssueNode(node) {
     authorLogin: normalizedAuthor?.login ?? '',
     trustedAuthor: isTrustedIssueAuthor(normalizedAuthor),
     issueType: String(node?.issueType?.name ?? ''),
+    projectStatus,
     labels: (node?.labels?.nodes ?? []).map((l) => String(l?.name ?? '')).filter(Boolean),
     blockedBy: openBlockers,
     openBlocking,
     blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
     blockingTruncated: Boolean(node?.blocking?.pageInfo?.hasNextPage),
     decomposedPrereqs: extractDecomposedPrereqs(commentNodes),
-    commentsCount: Number(node?.comments?.totalCount ?? 0),
+    decomposedPrereqsTruncated: commentsCount > commentNodes.length,
+    commentsCount,
     createdAt: String(node.createdAt ?? ''),
   };
 }
@@ -224,20 +243,41 @@ export function collectClosedIssues(repo, deps = {}) {
   });
 }
 
-export function collectOpenPrs(repo, deps = {}) {
+export function collectOpenPrsPaginated(repo, deps = {}) {
   const [owner, name] = String(repo).split('/');
-  const data = ghGql(Q_OPEN_PRS, { owner, name }, deps);
-  return (data?.repository?.pullRequests?.nodes ?? []).map((p) => {
-    const normalizedAuthor = normalizeGraphqlIssueAuthor(p?.author);
-    return {
-      number: Number(p.number),
-      title: String(p.title ?? ''),
-      headRefName: String(p.headRefName ?? ''),
-      baseRefName: String(p.baseRefName ?? ''),
-      isDraft: Boolean(p.isDraft),
-      authorLogin: normalizedAuthor?.login ?? '',
-    };
-  });
+  const maxPages = Math.max(1, Number(deps.maxPages) || 10);
+  const pullRequests = [];
+  let truncated = false;
+  let cursor = null;
+  for (let page = 0; page < maxPages; page += 1) {
+    const data = ghGql(Q_OPEN_PRS, { owner, name, cursor }, deps);
+    const conn = data?.repository?.pullRequests;
+    if (!conn) break;
+    for (const p of conn.nodes ?? []) {
+      const normalizedAuthor = normalizeGraphqlIssueAuthor(p?.author);
+      pullRequests.push({
+        number: Number(p.number),
+        title: String(p.title ?? ''),
+        headRefName: String(p.headRefName ?? ''),
+        baseRefName: String(p.baseRefName ?? ''),
+        isDraft: Boolean(p.isDraft),
+        authorLogin: normalizedAuthor?.login ?? '',
+      });
+    }
+    if (!conn.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo?.endCursor || page === maxPages - 1) {
+      truncated = true;
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
+  }
+  return { pullRequests, truncated };
+}
+
+export function collectOpenPrs(repo, deps = {}) {
+  const { pullRequests, truncated } = collectOpenPrsPaginated(repo, deps);
+  Object.defineProperty(pullRequests, 'truncated', { value: truncated, enumerable: false });
+  return pullRequests;
 }
 
 export function collectDecomposeTarget(repo, issueNum, { execGh = defaultGh } = {}) {

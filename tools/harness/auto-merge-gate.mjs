@@ -428,12 +428,20 @@ export function dependabotExternalWorkflows({ engineChanged = false, appOrHarnes
   return workflows;
 }
 
+const DEPENDABOT_RECHECK_TITLE_RE = /<!-- project-bridge:dependabot:recheck [0-9a-f]{40}(?: source=dequeued)? -->/i;
+const NOOP_RECHECK_CONCLUSIONS = new Set(['', 'skipped', 'neutral', 'success']);
+
 export function matchesDependabotRunTitle(title = '', prNum, headSha = '') {
   const s = String(title ?? '');
   const sha = String(headSha ?? '').toLowerCase();
   const num = Number(prNum);
-  if (!Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(sha)) return false;
-  return s.includes(`#${num}`) && s.toLowerCase().includes(sha.slice(0, 12));
+  if (!s || !Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(sha)) return false;
+  const prRe = new RegExp(`(?:^|\\s)#${num}(?:\\s|$)`);
+  const markerRe = new RegExp(
+    `<!-- project-bridge:dependabot:(?:run ${sha}|recheck ${sha}(?: source=dequeued)?) -->`,
+    'i',
+  );
+  return prRe.test(s) && markerRe.test(s);
 }
 
 export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
@@ -444,6 +452,37 @@ export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
       DEPENDABOT_EXTERNAL_RUN_STATUSES.has(r?.status) &&
       matchesDependabotRunTitle(r?.display_title, prNum, headSha),
   );
+}
+
+export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (r) => r?.jobs ?? []) {
+  const sorted = [...matchingRuns].sort((a, b) => Number(b?.id ?? 0) - Number(a?.id ?? 0));
+  let fallbackJobs = null;
+  for (const run of sorted) {
+    const runJobs = fetchJobs(run) ?? [];
+    if (fallbackJobs === null) fallbackJobs = runJobs;
+    const isRecheck = DEPENDABOT_RECHECK_TITLE_RE.test(String(run?.display_title ?? ''));
+    const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
+    const conclusion = String(run?.conclusion ?? '').toLowerCase();
+    const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
+    if (isRecheck && isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion) && !hasExecutedJob) continue;
+    if (
+      isCompleted &&
+      FAILING_CONCLUSIONS.has(conclusion) &&
+      !runJobs.some((j) => FAILING_CONCLUSIONS.has(String(j?.conclusion ?? '').toLowerCase()))
+    ) {
+      return [
+        ...runJobs,
+        {
+          id: Number(run?.id ?? 0),
+          name: String(run?.name || run?.display_title || 'Dependabot External Run'),
+          status: 'completed',
+          conclusion,
+        },
+      ];
+    }
+    return runJobs;
+  }
+  return fallbackJobs ?? [];
 }
 
 export function evaluateAutoMerge({
@@ -473,7 +512,7 @@ export function evaluateAutoMerge({
   if (!headRepo || headRepo !== baseRepo) return { action: 'skip', reason: 'fork PR is never auto-merged' };
 
   const labels = new Set((pr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean));
-  if (labels.has(HOLD_MERGE_LABEL)) return { action: 'skip', reason: `held by ${HOLD_MERGE_LABEL} label` };
+  if (labels.has(HOLD_MERGE_LABEL)) return { action: 'skip', hold: true, reason: `held by ${HOLD_MERGE_LABEL} label` };
 
   const headRef = String(pr.head?.ref ?? '');
   const author = String(pr.user?.login ?? '');
@@ -487,12 +526,14 @@ export function evaluateAutoMerge({
   if (!Array.isArray(files) || files.length === 0 || files.length >= 3000) {
     return {
       action: 'skip',
+      hold: true,
       reason: `PR file list unavailable or reached GitHub 3000-file cap (${Array.isArray(files) ? files.length : 0}); requires human merge`,
     };
   }
   if (Number.isInteger(pr.changed_files) && pr.changed_files >= 3000) {
     return {
       action: 'skip',
+      hold: true,
       reason: `PR changed_files=${pr.changed_files} exceeds 3000-file API cap; requires human merge`,
     };
   }
@@ -519,12 +560,14 @@ export function evaluateAutoMerge({
   if (touchesReviewGateFiles(files)) {
     return {
       action: 'skip',
+      hold: true,
       reason: 'PR modifies review/token-minting/E2E-gating/external-extra harness; requires human merge',
     };
   }
   if (!isWorkerPr && files.some((f) => fileNames(f).some((name) => name.startsWith('tools/e2e/')))) {
     return {
       action: 'skip',
+      hold: true,
       reason: 'non-worker PR modifies tools/e2e/; requires human merge',
     };
   }
@@ -533,12 +576,14 @@ export function evaluateAutoMerge({
   if (touchesProtectedHarness(files)) {
     return {
       action: 'skip',
+      hold: true,
       reason: 'PR touches HRN-01 locked governance/harness/gating surface; requires human merge',
     };
   }
   if (dependabotPr && !isDependabotAllowedFiles(files)) {
     return {
       action: 'skip',
+      hold: true,
       reason: 'dependabot PR modifies files outside dependency allowlist; requires human merge',
     };
   }
@@ -803,9 +848,10 @@ export function fetchDependabotExternalCheckRuns(
       if (externalRunsCache instanceof Map) externalRunsCache.set(cacheKey, workflowRuns);
     }
     const matching = filterDependabotExternalRuns(workflowRuns, prNum, headSha);
-    for (const run of matching) {
-      jobs.push(...ghApiPaginateArray(`repos/${repo}/actions/runs/${run.id}/jobs`, 'jobs', execGh));
-    }
+    const selectedJobs = selectDependabotExternalRunJobs(matching, (run) =>
+      ghApiPaginateArray(`repos/${repo}/actions/runs/${run.id}/jobs`, 'jobs', execGh),
+    );
+    jobs.push(...selectedJobs);
   }
   return jobs;
 }
@@ -943,6 +989,7 @@ export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null, { hasMe
   if (!pr || pr.auto_merge == null) return false;
   if (hasMergeQueue ? pr.mergeQueueEntry !== null : pr.mergeQueueEntry != null) return false;
   if (decision?.action === 'block' || decision?.action === 'merge-conflict') return true;
+  if (decision?.action === 'skip' && decision?.hold === true) return true;
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
     return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
   }

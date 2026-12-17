@@ -6,8 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-const SCRIPT = path.resolve('tools/harness/bundle-cache-key.sh');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..');
+const SCRIPT = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 
 function runKey(args, extraEnv = {}) {
   return spawnSync('bash', [SCRIPT, ...args], {

@@ -21,12 +21,14 @@ import {
   fetchDependabotExternalCheckRuns,
   isDependabotAllowedFiles,
   isDependabotPr,
+  matchesDependabotRunTitle,
   notifyMergeConflict,
   reconcileStaleArmedPrs,
   releaseDeferredPrsAfterDisarm,
   requiredChecksForScope,
   runCheckAndMerge,
   selectBlockingArmedPrs,
+  selectDependabotExternalRunJobs,
   shouldDisarmArmedPr,
   summarizeReviews,
   touchesProtectedHarness,
@@ -653,7 +655,65 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       /502 Bad Gateway/,
     );
 
-    // Armed PR disarming & stale armed reconciliation
+    // matchesDependabotRunTitle requires whole-token #N and full project-bridge:dependabot:(run|recheck) <40-hex> marker
+    assert.equal(
+      matchesDependabotRunTitle(`CI PR #902 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`, 902, HEAD_SHA),
+      true,
+    );
+    assert.equal(
+      matchesDependabotRunTitle(
+        `CI PR #902 <!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`,
+        902,
+        HEAD_SHA,
+      ),
+      true,
+    );
+    assert.equal(
+      matchesDependabotRunTitle(`CI PR #9021 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`, 902, HEAD_SHA),
+      false,
+    );
+    assert.equal(matchesDependabotRunTitle(`unrelated comment #902 ${HEAD_SHA.slice(0, 12)}`, 902, HEAD_SHA), false);
+
+    // selectDependabotExternalRunJobs skips no-op recheck runs with skipped jobs & higher job IDs so earlier success survives
+    const recheckTitle = `PR #902 <!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`;
+    const runTitle = `PR #902 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`;
+    const keptSuccessJobs = selectDependabotExternalRunJobs(
+      [
+        { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
+        { id: 200, display_title: recheckTitle, status: 'completed', conclusion: 'success' },
+      ],
+      (run) =>
+        run.id === 200
+          ? [{ id: 9001, name: CHECK_TIER0, status: 'completed', conclusion: 'skipped' }]
+          : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }],
+    );
+    assert.equal(keptSuccessJobs.length, 1);
+    assert.equal(keptSuccessJobs[0].id, 1001);
+    assert.equal(keptSuccessJobs[0].conclusion, 'success');
+
+    // selectDependabotExternalRunJobs synthesizes a failing check when newest run fails with 0 failing job rows (e.g. startup_failure)
+    const synthFailJobs = selectDependabotExternalRunJobs(
+      [
+        { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
+        { id: 300, name: 'App CI', display_title: runTitle, status: 'completed', conclusion: 'startup_failure' },
+      ],
+      (run) => (run.id === 300 ? [] : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }]),
+    );
+    assert.equal(synthFailJobs.length, 1);
+    assert.equal(synthFailJobs[0].conclusion, 'startup_failure');
+    const blockedByStartupFailure = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: synthFailJobs,
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(blockedByStartupFailure.action, 'block');
+    assert.match(blockedByStartupFailure.reason, /startup_failure/);
+
+    // Armed PR disarming: blocks, merge-conflicts, AND human-merge holds (do-not-merge, HRN-01, review-gate, non-worker tools/e2e, 3000-file cap)
     const armedBlockedPr = makeWorkerPr({ auto_merge: { enabled_at: '2026-12-17T00:00:00Z' }, mergeQueueEntry: null });
     assert.equal(
       shouldDisarmArmedPr({ action: 'block', reason: 'failing check' }, armedBlockedPr, EMPTY_MQ, {
@@ -661,6 +721,72 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       }),
       true,
     );
+    const holdCases = [
+      {
+        label: 'do-not-merge label',
+        pr: makeWorkerPr({ labels: [{ name: 'do-not-merge' }], auto_merge: { enabled_at: '2026-12-17T00:00:00Z' } }),
+        files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      },
+      {
+        label: 'HRN-01 locked path',
+        pr: armedBlockedPr,
+        files: [{ filename: 'tools/harness/constants.mjs', status: 'modified' }],
+      },
+      {
+        label: 'review-gate file',
+        pr: armedBlockedPr,
+        files: [{ filename: 'ci/artifacts.lock', status: 'modified' }],
+      },
+      {
+        label: 'non-worker tools/e2e/ with auto-merge label',
+        pr: makeWorkerPr({
+          user: { login: 'pycabbage', type: 'User' },
+          head: { ref: 'feat/e2e', sha: HEAD_SHA, repo: { full_name: REPO } },
+          labels: [{ name: 'auto-merge' }],
+          auto_merge: { enabled_at: '2026-12-17T00:00:00Z' },
+        }),
+        files: [{ filename: 'tools/e2e/scenarios/plugins/sytrus.mjs', status: 'modified' }],
+      },
+      {
+        label: '3000-file cap',
+        pr: makeWorkerPr({ changed_files: 3000, auto_merge: { enabled_at: '2026-12-17T00:00:00Z' } }),
+        files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      },
+    ];
+    for (const hc of holdCases) {
+      const dec = evaluateAutoMerge({
+        pr: hc.pr,
+        files: hc.files,
+        reviews: [makeApproval()],
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        enforcedChecks: ENFORCED_BASE,
+        baseMergeQueue: EMPTY_MQ,
+      });
+      assert.equal(dec.action, 'skip', `${hc.label} must evaluate to skip`);
+      assert.equal(
+        shouldDisarmArmedPr(dec, { ...hc.pr, mergeQueueEntry: null }, EMPTY_MQ, { hasMergeQueue: true }),
+        true,
+        `${hc.label} must disarm armed PR`,
+      );
+    }
+    // Non-worker human-armed PR without auto-merge label and without do-not-merge is NOT disarmed
+    const humanArmedPr = makeWorkerPr({
+      user: { login: 'pycabbage', type: 'User' },
+      head: { ref: 'v3/harness-scripts', sha: HEAD_SHA, repo: { full_name: REPO } },
+      labels: [],
+      auto_merge: { enabled_at: '2026-12-17T00:00:00Z' },
+      mergeQueueEntry: null,
+    });
+    const humanSkip = evaluateAutoMerge({
+      pr: humanArmedPr,
+      files: [{ filename: 'tools/harness/constants.mjs', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(humanSkip.action, 'skip');
+    assert.equal(shouldDisarmArmedPr(humanSkip, humanArmedPr, EMPTY_MQ, { hasMergeQueue: true }), false);
     const disarmCalls = [];
     const disarmed = disarmStaleAutoMerge({
       repo: REPO,

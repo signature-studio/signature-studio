@@ -28,15 +28,28 @@ export const COMPOSITE_DUP_THRESHOLD = 0.7;
 export const MAX_GITHUB_ISSUE_BODY_CHARS = 65536;
 export const VALID_SIZES = Object.freeze(['S', 'M', 'L', 'XL']);
 
-const MARKDOWN_AND_PUNCT_NORM_RE = /[*_`~、，；：（）【】「」『』|]/g;
-const PATH_TOKEN_RE =
-  /(?:^|[\s('"[,:=;])((?:\.?\/)?(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/[A-Za-z0-9_./*{},-]+|(?:\.?\/)?AGENTS\.md|(?:\.?\/)?lefthook\.yml)(?=$|[^\w./-])/gi;
+const FULLWIDTH_AND_DELIM_RE = /[、，；：（）【】「」『』|]/g;
+const WORKER_BRANCH_ISSUE_RE = /^agent\/issue-([1-9][0-9]*)$/;
+const ALLOWED_SPLIT_STATUSES = new Set(['Backlog', 'Ready']);
 
-// Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without any action verb.
+function normalizePathScanLine(text = '') {
+  return String(text ?? '')
+    .replace(/(\*\*|__|~~|`)/g, ' ')
+    .replace(/(^|[\s(])[*_]+|[*_]+(?=[\s.,;:)\]!?'"]|$)/g, '$1 ')
+    .replace(FULLWIDTH_AND_DELIM_RE, ' ');
+}
+
+const PATH_TOKEN_RE =
+  /(?<![A-Za-z0-9_./-])((?:\.?\/)?(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/(?:[A-Za-z0-9_./*-]|\{[A-Za-z0-9_./*,{}-]+(?:,[ \t]*[A-Za-z0-9_./*,{}-]+)*\})+|(?:\.?\/)?AGENTS\.md|(?:\.?\/)?lefthook\.yml)(?=$|[^A-Za-z0-9_./*-])/gi;
+
+// Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without
+// any contrastive/exception conjunction or mutating/bypass action verb in the clause.
 const EXPLICIT_PROHIBITION_RE =
   /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|編集禁止/i;
+const CONTRASTIVE_OR_EXCEPTION_RE =
+  /\b(?:but|however|except|unless|although|though|yet|instead|whereas|while|only|still)\b|ただし|但し|しかし|だが|けれど|けど|のに|一方|以外|除く|除き|のみ/i;
 const ACTION_VERB_RE =
-  /\b(?:edit|modify|update|change|add|fix|refactor|rewrite|delete|remove|patch|create|touch|replace|extend|harden|tighten|loosen|bump|drop|relax|disable|weaken|skip|bypass|soften|strip|override|unlock|revert|allow|permit|exempt|strengthen|improve|implement|rename|write|move|enhance|introduce|simplify|restructure|migrate|port|split|merge|wire|hook|adjust|tune|enforce|expand|narrow|cover|sync|clean|format|lint)\b|変更(?:する|し|を)|修正(?:する|し|を)|編集(?:する|し|を)|追加(?:する|し|を)|削除(?:する|し|を)|書き換|強化|改善|実装|緩和|無効化|スキップ|回避|解除/i;
+  /\b(?:edit|modify|update|change|add|fix|refactor|rewrite|delete|remove|patch|create|touch|replace|extend|harden|tighten|loosen|bump|drop|relax|disable|weaken|skip|bypass|soften|strip|override|unlock|revert|allow|permit|exempt|strengthen|improve|implement|rename|write|move|enhance|introduce|simplify|restructure|migrate|port|split|merge|wire|hook|adjust|tune|enforce|expand|narrow|cover|sync|clean|format|lint)\b|変更(?:する|し|を)|修正(?:する|し|を)|編集(?:する|し|を)|追加(?:する|し|を)|削除(?:する|し|を)|書き換|強化|改善|実装|緩和|無効|スキップ|回避|バイパス|解除|外す|外し|抜く|抜き|緩め|削|消|直|変え|触|書|入|足|置|移|作|増|減|置換|上書|更新|調整|設定|反映|適用|導入|統合|分割|許可|許容|省略|無視|抑止|抑制/i;
 
 const HARNESS_V3_MARKER_RE = /<!--\s*harness-v3:/i;
 const RESERVED_NESTED_MARKER_RE = /<!--[^>\n]{0,32}(?:harness-v3|project-bridge):/i;
@@ -93,12 +106,44 @@ export function ngramDice(a = '', b = '') {
   return (2 * inter) / (sa.size + sb.size);
 }
 
+export function expandBracePath(token = '', maxExpanded = 64) {
+  const s = String(token ?? '');
+  if (!s.includes('{')) return [s];
+  let results = [s];
+  for (let iter = 0; iter < 8; iter += 1) {
+    let changed = false;
+    const next = [];
+    for (const cur of results) {
+      const m = /\{([^{}]+)\}/.exec(cur);
+      if (!m) {
+        next.push(cur);
+        continue;
+      }
+      changed = true;
+      const prefix = cur.slice(0, m.index);
+      const suffix = cur.slice(m.index + m[0].length);
+      for (const alt of m[1].split(',').map((part) => part.trim())) {
+        next.push(`${prefix}${alt}${suffix}`);
+        if (next.length >= maxExpanded) break;
+      }
+      if (next.length >= maxExpanded) break;
+    }
+    results = next;
+    if (!changed || results.length >= maxExpanded) break;
+  }
+  return results;
+}
+
 export function extractReferencedPaths(text = '') {
   const out = new Set();
-  const norm = String(text ?? '').replace(MARKDOWN_AND_PUNCT_NORM_RE, ' ');
+  const norm = normalizePathScanLine(text);
   for (const m of norm.matchAll(PATH_TOKEN_RE)) {
     const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
-    if (cleaned) out.add(cleaned);
+    if (!cleaned) continue;
+    for (const expanded of expandBracePath(cleaned)) {
+      const item = expanded.replace(/[.,;:)\]'"`/]+$/g, '');
+      if (item) out.add(item);
+    }
   }
   return [...out].sort();
 }
@@ -160,8 +205,10 @@ function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
   const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
   const clause = text.slice(clauseStart, clauseEnd);
-  // Default-deny: clause must contain an explicit non-modification prohibition AND zero action verbs outside the prohibition phrase.
+  // Default-deny: clause must contain an explicit non-modification prohibition, ZERO contrastive/exception
+  // conjunctions (e.g. "but", "however", "ただし"), and ZERO action verbs outside the prohibition phrase.
   if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
+  if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
   const strippedProhibition = clause.replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
   return !ACTION_VERB_RE.test(strippedProhibition);
 }
@@ -169,14 +216,19 @@ function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {
   const forbidden = new Set();
   const scanLine = (line) => {
-    const normalized = String(line ?? '').replace(MARKDOWN_AND_PUNCT_NORM_RE, ' ');
+    const normalized = normalizePathScanLine(line);
     for (const m of normalized.matchAll(PATH_TOKEN_RE)) {
-      const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
-      if (!cleaned || !isLockedGatingTarget(cleaned)) continue;
+      const rawToken = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
+      if (!rawToken) continue;
+      const expanded = expandBracePath(rawToken)
+        .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, ''))
+        .filter(Boolean);
+      const lockedTargets = expanded.filter((p) => isLockedGatingTarget(p));
+      if (lockedTargets.length === 0) continue;
       const matchStart = (m.index ?? 0) + (m[0].length - m[1].length);
-      const matchEnd = matchStart + cleaned.length;
+      const matchEnd = matchStart + rawToken.length;
       if (isClauseExplicitProhibitionOnly(normalized, matchStart, matchEnd)) continue;
-      forbidden.add(cleaned);
+      for (const target of lockedTargets) forbidden.add(target);
     }
   };
   scanLine(String(title ?? ''));
@@ -313,6 +365,12 @@ function validateTaskCandidate(item, label, { existingPool, seenNew, ownIndex = 
   return { ok: true, value: normalized };
 }
 
+function isDecomposedPrereqsTruncated(issue) {
+  if (issue?.decomposedPrereqsTruncated === true) return true;
+  if (issue?.decomposedPrereqsTruncated === false) return false;
+  return Number(issue?.commentsCount ?? 0) > 50;
+}
+
 export function validatePmPlan(
   rawInput,
   {
@@ -320,6 +378,7 @@ export function validatePmPlan(
     openIssues = [],
     closedIssues = [],
     openPrs = [],
+    openPrsTruncated = false,
     decomposeTarget = null,
     clientErrorMode = false,
     clientErrorTargets = null,
@@ -365,6 +424,16 @@ export function validatePmPlan(
     };
   }
 
+  const prList = Array.isArray(openPrs) ? openPrs : Array.isArray(openPrs?.pullRequests) ? openPrs.pullRequests : [];
+  const prsTruncated = Boolean(openPrsTruncated || openPrs?.truncated);
+  const openPrsByIssue = new Map();
+  for (const pr of prList) {
+    const m = WORKER_BRANCH_ISSUE_RE.exec(String(pr?.headRefName ?? '').trim());
+    if (!m) continue;
+    const issueNum = Number(m[1]);
+    if (!openPrsByIssue.has(issueNum)) openPrsByIssue.set(issueNum, []);
+    openPrsByIssue.get(issueNum).push(pr);
+  }
   const openIssueMap = new Map();
   for (const i of openIssues ?? []) {
     const n = Number(i?.number);
@@ -374,7 +443,7 @@ export function validatePmPlan(
   const existingPool = [
     ...(openIssues ?? []).map((i) => ({ ref: `open #${i.number}`, title: i.title ?? '', body: i.body ?? '' })),
     ...(closedIssues ?? []).map((i) => ({ ref: `closed #${i.number}`, title: i.title ?? '', body: '' })),
-    ...(openPrs ?? []).map((p) => ({ ref: `PR #${p.number}`, title: p.title ?? '', body: '' })),
+    ...prList.map((p) => ({ ref: `PR #${p.number}`, title: p.title ?? '', body: '' })),
   ];
   const seenNew = [];
 
@@ -491,6 +560,26 @@ export function validatePmPlan(
     if (!isTrustedTaskIssue(targetObj)) {
       return { ok: false, error: `split target #${targetIssue} must be a trusted-author Task` };
     }
+    if (prsTruncated) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} refused: open PR list is truncated (openPrsTruncated=true); fail-closed to prevent closing a Task with an active worker PR`,
+      };
+    }
+    const linkedWorkerPrs = openPrsByIssue.get(targetIssue) ?? [];
+    if (linkedWorkerPrs.length > 0) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} has open worker PR(s) (${linkedWorkerPrs.map((p) => `#${p.number}`).join(', ')}) on agent/issue-${targetIssue}`,
+      };
+    }
+    const projStatus = typeof targetObj.projectStatus === 'string' ? targetObj.projectStatus.trim() : '';
+    if (projStatus && !ALLOWED_SPLIT_STATUSES.has(projStatus)) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} Project #3 Status is "${projStatus}" (only Backlog/Ready allowed for splits)`,
+      };
+    }
     if (targetObj.blockedTruncated === true) {
       return {
         ok: false,
@@ -505,6 +594,12 @@ export function validatePmPlan(
     }
     if (s.dropTargetBlockers !== undefined && !Array.isArray(s.dropTargetBlockers)) {
       return { ok: false, error: `split target #${targetIssue} dropTargetBlockers must be an array` };
+    }
+    if ((s.dropTargetBlockers ?? []).length > 0 && isDecomposedPrereqsTruncated(targetObj)) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} comment history is truncated (decomposedPrereqsTruncated=true); fail-closed to protect pm-decomposed prerequisites`,
+      };
     }
     const targetOpenBlockers = getIssueOpenBlockers(targetObj);
     const targetBlockerSet = new Set(targetOpenBlockers);
@@ -571,6 +666,21 @@ export function validatePmPlan(
     }
     if (!isTrustedTaskIssue(targetObj)) {
       return { ok: false, error: `unblock target #${issue} must be a trusted-author Task` };
+    }
+    if (isDecomposedPrereqsTruncated(targetObj)) {
+      return {
+        ok: false,
+        error: `unblock target #${issue} comment history is truncated (decomposedPrereqsTruncated=true); fail-closed to protect pm-decomposed prerequisites`,
+      };
+    }
+    const targetOpenBlockers = getIssueOpenBlockers(targetObj);
+    if (!targetOpenBlockers.includes(removeBlocker)) {
+      return {
+        ok: false,
+        error: targetObj.blockedTruncated
+          ? `unblock target #${issue} blocked_by list is truncated (blockedTruncated=true) and #${removeBlocker} is not in visible blockers`
+          : `unblock target #${issue} is not currently blocked by #${removeBlocker}`,
+      };
     }
     const protectedPrereqs = new Set(
       (targetObj.decomposedPrereqs ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0),

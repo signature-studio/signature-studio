@@ -95,21 +95,39 @@ test('diff-review blocks L-106 hidden DOM, HTML comments, offline fallback, and 
   assert.equal(offlineRes.pass, false);
   assert.ok(offlineRes.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
 
-  // Leading block comment followed by code MUST NOT bypass L-106
-  const commentPrefixOffline = reviewDiff({
-    entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],
+  // Leading block comment, unary `+`, and custom TS dialog/banner MUST NOT bypass L-106
+  for (const [file, line] of [
+    ['app/src/main.ts', '+/* note */ const msg = "offline fallback active";'],
+    ['app/src/main.ts', '+  + "offline fallback active";'],
+    ['app/src/ui/custom.ts', '+el.setAttribute("role", "dialog");'],
+    ['app/src/ui/custom.ts', '+el.classList.add("promo-banner");'],
+    ['app/src/ui/custom.ts', '+el.className = "upsell-modal";'],
+  ]) {
+    const res = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${line}\n`,
+    });
+    assert.equal(res.pass, false, `expected L-106 violation for ${file}: ${line}`);
+    assert.ok(res.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
+  }
+
+  // Approved OPFS dialog file remains exempt from custom-UI rule
+  const opfsAllowed = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'app/src/files/explorer.ts' }],
     patchText:
-      'diff --git a/app/src/main.ts b/app/src/main.ts\n+++ b/app/src/main.ts\n@@ -1 +1 @@\n+/* note */ const msg = "offline fallback active";\n',
+      'diff --git a/app/src/files/explorer.ts b/app/src/files/explorer.ts\n+++ b/app/src/files/explorer.ts\n@@ -1 +1 @@\n+el.setAttribute("role", "dialog");\n',
   });
-  assert.equal(commentPrefixOffline.pass, false);
-  assert.ok(commentPrefixOffline.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
+  assert.equal(opfsAllowed.pass, true);
 });
 
-test('diff-review blocks L-107 pixel-copy APIs in app/src/ even after leading block comments', () => {
+test('diff-review blocks L-107 pixel-copy APIs across leading +, *, and block-comment shapes', () => {
   for (const line of [
     '+const img = ctx.getImageData(0, 0, 100, 100);',
     '+/* note */ ctx.getImageData(0, 0, 100, 100);',
     '+* note */ ctx.getImageData(0, 0, 100, 100);',
+    '+  + ctx.getImageData(0, 0, 100, 100);',
+    '+  * ctx.getImageData(0, 0, 100, 100);',
+    '+/*\n+ * comment\n+ */ ctx.getImageData(0, 0, 100, 100);',
   ]) {
     const res = reviewDiff({
       entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],
@@ -119,11 +137,29 @@ test('diff-review blocks L-107 pixel-copy APIs in app/src/ even after leading bl
     assert.ok(res.violations.some((v) => v.rule === 'no-pixel-copy-boundary'));
   }
 
-  // Pure comments remain allowed
+  // Leading unary + also caught by OPFS native picker rule
+  const plusPicker = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/filedlg.ts' }],
+    patchText:
+      'diff --git a/app/src/ui/filedlg.ts b/app/src/ui/filedlg.ts\n+++ b/app/src/ui/filedlg.ts\n@@ -1 +1 @@\n+  + await window.showOpenFilePicker();\n',
+  });
+  assert.equal(plusPicker.pass, false);
+  assert.ok(plusPicker.violations.some((v) => v.rule === 'opfs-file-open-invariant'));
+
+  // Pure single-line & multi-line block comments remain allowed
   const pureComment = reviewDiff({
     entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],
-    patchText:
-      'diff --git a/app/src/ui/canvas.ts b/app/src/ui/canvas.ts\n+++ b/app/src/ui/canvas.ts\n@@ -1 +1 @@\n+// Never call ctx.getImageData(0, 0, w, h)\n+/* Pure block comment mentioning ctx.getImageData(0, 0, w, h) */\n',
+    patchText: [
+      'diff --git a/app/src/ui/canvas.ts b/app/src/ui/canvas.ts',
+      '+++ b/app/src/ui/canvas.ts',
+      '@@ -1 +1 @@',
+      '+// Never call ctx.getImageData(0, 0, w, h)',
+      '+/* Pure block comment mentioning ctx.getImageData(0, 0, w, h) */',
+      '+/*',
+      '+ * Multi-line JSDoc mentioning ctx.getImageData(0, 0, w, h)',
+      '+ */',
+      '',
+    ].join('\n'),
   });
   assert.equal(pureComment.pass, true);
 });
