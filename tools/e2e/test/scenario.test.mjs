@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AREAS, DEFERRED_PROMOTED_SCENARIOS, GATING_ALLOWED_MARKS, GATING_AREAS, GATING_MARKED_FILES, PROMOTED_GATING_AREAS, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
+import { AREAS, DEFERRED_PROMOTED_SCENARIOS, GATING_ALLOWED_MARKS, GATING_AREAS, GATING_MARKED_FILES, PROMOTED_GATING_AREAS, REQUIRED_GATING_SCENARIOS, TIER1_DISPLAYS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
 import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses, rowsFor, scenarioPasses } from '../lib/plan.mjs';
 
 const ok = { kind: 'scenario', run: () => ({ ok: true }) };
@@ -234,15 +234,22 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const page = await loadArea('page');
   assert.deepEqual(PROMOTED_GATING_AREAS, ['delivery', 'page']);
   assert.deepEqual(GATING_AREAS, ['smoke', 'regression', 'delivery', 'page']);
-  assert.equal(delivery.length, Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.delivery).length);
-  assert.equal(page.length, Object.keys(REQUIRED_GATING_SCENARIOS.page).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length);
-  for (const area of PROMOTED_GATING_AREAS) {
+  assert.deepEqual(TIER1_DISPLAYS, ['4k-dpr1', '4k-dpr2']);
+  const isTier1 = (sc) => sc.displays.some((disp) => TIER1_DISPLAYS.includes(disp));
+  const deliveryTier1 = delivery.filter(isTier1);
+  const pageTier1 = page.filter(isTier1);
+  assert.equal(deliveryTier1.length, Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.delivery).length);
+  assert.equal(pageTier1.length, Object.keys(REQUIRED_GATING_SCENARIOS.page).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length);
+  for (const [area, list] of [['delivery', delivery], ['page', page]]) {
+    const byId = new Map(list.map((s) => [s.id, s]));
     const req = new Set(Object.keys(REQUIRED_GATING_SCENARIOS[area]));
     const def = new Set(Object.keys(DEFERRED_PROMOTED_SCENARIOS[area]));
+    for (const id of req) assert.equal(isTier1(byId.get(id)), true, `${area}: pinned ${id} must declare a Tier-1 display`);
     for (const id of def) assert.equal(req.has(id), false, `${area}: ${id} cannot be both required and deferred`);
   }
   assert.equal(smoke.length, 17 + Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length + Object.keys(REQUIRED_GATING_SCENARIOS.page).length);
   assert.equal(smoke.some((s) => Object.hasOwn(DEFERRED_PROMOTED_SCENARIOS.page, s.id)), false);
+  assert.equal(smoke.every((s) => s.area === 'smoke' || isTier1(s)), true, 'every promoted smoke scenario must declare a Tier-1 display');
   assert.ok(regression.length >= 25);
   for (const s of [...smoke, ...regression]) {
     assert.equal(Object.isFrozen(s), true, `${s.area}/${s.name} must be frozen`);
@@ -357,7 +364,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.smoke).length, 17);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.regression).length, 25);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length, 47);
-  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 84);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 61);
   assert.equal(Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length, 3);
   assert.throws(
     () => checkGatingMarks('regression', regression.filter((s) => s.name !== 'hidpi-edge-and-text')),

@@ -9,6 +9,8 @@ export const AREAS = ['page', 'input', 'file', 'menus', 'windows', 'audio', 'set
 /** Promoted 100%-unmarked E2E areas that execute and gate inside Tier-1 `smoke` runs (S-05). */
 export const PROMOTED_GATING_AREAS = Object.freeze(['delivery', 'page']);
 export const GATING_AREAS = Object.freeze(['smoke', 'regression', ...PROMOTED_GATING_AREAS]);
+/** Display rows executed by mandatory Tier-1 E2E shards (smoke-dpr1 / smoke-dpr2). */
+export const TIER1_DISPLAYS = Object.freeze(['4k-dpr1', '4k-dpr2']);
 export const DEFAULT_DISPLAYS = ['4k-dpr1', '4k-random'];
 const SCENARIO_ID = /^([a-z]+)\/([a-z0-9][a-z0-9-]*)$/;
 const FEATURE_ID = /^([a-z]+)\/[^/\s]+\/[^/\s]+$/;
@@ -33,7 +35,7 @@ export function checkMark(expectFail) {
 /** a scenario's marks as a list: none (null), one mark, or a list of marks */
 export const marksOf = (e) => (e === null || e === undefined ? [] : [e].flat());
 
-/** Locked required membership & exact file-path pins for gating smoke (17), regression (25), delivery (47), and page (84) sets on main (C-03, S-05).
+/** Locked required membership & exact file-path pins for gating smoke (17), regression (25), delivery (47), and Tier-1 page (61 declaring 4k-dpr1/4k-dpr2) sets on main (C-03, S-05).
  *  Prevents dropping OR substituting a different file under a required gating scenario name,
  *  while still permitting new unmarked scenarios (e.g. r26+). */
 export const REQUIRED_GATING_SCENARIOS = Object.freeze({
@@ -148,15 +150,6 @@ export const REQUIRED_GATING_SCENARIOS = Object.freeze({
     'page/canvas-size-matches-window': 'tools/e2e/scenarios/page/canvas-size-matches-window.mjs',
     'page/console-no-errors-idle': 'tools/e2e/scenarios/page/console-no-errors-idle.mjs',
     'page/console-warnings-bounded': 'tools/e2e/scenarios/page/console-warnings-bounded.mjs',
-    'page/crisp-dpr-1-25': 'tools/e2e/scenarios/page/crisp-dpr-1-25.mjs',
-    'page/crisp-dpr-1-5': 'tools/e2e/scenarios/page/crisp-dpr-1-5.mjs',
-    'page/crisp-dpr-1-75': 'tools/e2e/scenarios/page/crisp-dpr-1-75.mjs',
-    'page/crisp-dpr-1': 'tools/e2e/scenarios/page/crisp-dpr-1.mjs',
-    'page/crisp-dpr-2-5': 'tools/e2e/scenarios/page/crisp-dpr-2-5.mjs',
-    'page/crisp-dpr-2': 'tools/e2e/scenarios/page/crisp-dpr-2.mjs',
-    'page/crisp-dpr-3': 'tools/e2e/scenarios/page/crisp-dpr-3.mjs',
-    'page/crisp-random': 'tools/e2e/scenarios/page/crisp-random.mjs',
-    'page/crisp-screen-pixels': 'tools/e2e/scenarios/page/crisp-screen-pixels.mjs',
     'page/dpr-change-back-to-start': 'tools/e2e/scenarios/page/dpr-change-back-to-start.mjs',
     'page/dpr-change-down-1-5': 'tools/e2e/scenarios/page/dpr-change-down-1-5.mjs',
     'page/dpr-change-keeps-drawing': 'tools/e2e/scenarios/page/dpr-change-keeps-drawing.mjs',
@@ -175,7 +168,6 @@ export const REQUIRED_GATING_SCENARIOS = Object.freeze({
     'page/headers-manifest-cache': 'tools/e2e/scenarios/page/headers-manifest-cache.mjs',
     'page/headers-privacy': 'tools/e2e/scenarios/page/headers-privacy.mjs',
     'page/history-hash-back-forward': 'tools/e2e/scenarios/page/history-hash-back-forward.mjs',
-    'page/history-navigate-back-forward': 'tools/e2e/scenarios/page/history-navigate-back-forward.mjs',
     'page/html-desktop-focusable': 'tools/e2e/scenarios/page/html-desktop-focusable.mjs',
     'page/html-no-data-image': 'tools/e2e/scenarios/page/html-no-data-image.mjs',
     'page/html-only-canvas': 'tools/e2e/scenarios/page/html-only-canvas.mjs',
@@ -186,7 +178,6 @@ export const REQUIRED_GATING_SCENARIOS = Object.freeze({
     'page/module-delivery-manifest': 'tools/e2e/scenarios/page/module-delivery-manifest.mjs',
     'page/persist-reload-starts-again': 'tools/e2e/scenarios/page/persist-reload-starts-again.mjs',
     'page/picture-matches-canvas': 'tools/e2e/scenarios/page/picture-matches-canvas.mjs',
-    'page/reload-20-times': 'tools/e2e/scenarios/page/reload-20-times.mjs',
     'page/reload-picture-after': 'tools/e2e/scenarios/page/reload-picture-after.mjs',
     'page/resize-engine-told': 'tools/e2e/scenarios/page/resize-engine-told.mjs',
     'page/resize-grow': 'tools/e2e/scenarios/page/resize-grow.mjs',
@@ -204,18 +195,6 @@ export const REQUIRED_GATING_SCENARIOS = Object.freeze({
     'page/visibility-hidden-then-visible': 'tools/e2e/scenarios/page/visibility-hidden-then-visible.mjs',
     'page/visibility-presents-resume': 'tools/e2e/scenarios/page/visibility-presents-resume.mjs',
     'page/webgl-gl-presenter': 'tools/e2e/scenarios/page/webgl-gl-presenter.mjs',
-    'page/zoom-100': 'tools/e2e/scenarios/page/zoom-100.mjs',
-    'page/zoom-110': 'tools/e2e/scenarios/page/zoom-110.mjs',
-    'page/zoom-125': 'tools/e2e/scenarios/page/zoom-125.mjs',
-    'page/zoom-150': 'tools/e2e/scenarios/page/zoom-150.mjs',
-    'page/zoom-175': 'tools/e2e/scenarios/page/zoom-175.mjs',
-    'page/zoom-200': 'tools/e2e/scenarios/page/zoom-200.mjs',
-    'page/zoom-250': 'tools/e2e/scenarios/page/zoom-250.mjs',
-    'page/zoom-300': 'tools/e2e/scenarios/page/zoom-300.mjs',
-    'page/zoom-50': 'tools/e2e/scenarios/page/zoom-50.mjs',
-    'page/zoom-67': 'tools/e2e/scenarios/page/zoom-67.mjs',
-    'page/zoom-75': 'tools/e2e/scenarios/page/zoom-75.mjs',
-    'page/zoom-90': 'tools/e2e/scenarios/page/zoom-90.mjs',
     'page/zoom-restart-notice': 'tools/e2e/scenarios/page/zoom-restart-notice.mjs',
   }),
 });
