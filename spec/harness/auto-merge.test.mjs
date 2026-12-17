@@ -1,29 +1,38 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  CHECK_BUILD_DEPENDABOT_ENGINE,
   CHECK_BUILD_ENGINE,
+  CHECK_BUNDLE_DEPENDABOT_ENGINE,
   CHECK_LLM_REVIEW,
+  CHECK_RESOLVE_DEPENDABOT_ENGINE,
   CHECK_TIER0,
+  CHECK_VERIFY_DEPENDABOT_ENGINE,
   TIER1_CHECKS,
   autoMergeExitCode,
   buildMergeCommandArgs,
   detectPrScope,
+  disarmStaleAutoMerge,
   evaluateAutoMerge,
   evaluateLivePrAutoMerge,
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
   isDependabotAllowedFiles,
   isDependabotPr,
+  reconcileStaleArmedPrs,
   requiredChecksForScope,
+  shouldDisarmArmedPr,
   summarizeReviews,
   touchesProtectedHarness,
 } from '../../tools/harness/auto-merge-gate.mjs';
 import {
+  BRIDGE_BOT_LOGIN,
   DEPENDABOT_LOGIN,
   REGRESSION_INDEX_FILE,
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
 } from '../../tools/harness/constants.mjs';
+import { extractDependabotEventTrigger, validateDependabotPrPayload } from '../../tools/harness/dependabot-pr.mjs';
 import { PERF_BASELINE_PATH } from '../../tools/harness/diff-review.mjs';
 import {
   collectQueuePrNumbersUpToHead,
@@ -346,11 +355,13 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(isDependabotAllowedFiles([{ filename: 'app/src/main.ts', status: 'modified' }]), false);
 
     // Dependabot waits when MQ has non-dependabot traffic
+    const depChecks = [CHECK_TIER0, ...TIER1_CHECKS];
     const depWait = evaluateAutoMerge({
       pr: makeDependabotPr(),
       files: [{ filename: 'app/package-lock.json', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS, 'CodeQL']),
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: greenChecks(depChecks),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: {
         totalCount: 1,
@@ -362,6 +373,115 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     });
     assert.equal(depWait.action, 'wait');
     assert.equal(depWait.waitKind, 'mq-busy');
+
+    // Dependabot MUST wait when head checks pass but external runs are missing (L-110/L-128)
+    const depMissingExternal = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'lift/Cargo.lock', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_BUILD_ENGINE, ...TIER1_CHECKS, 'CodeQL']),
+      externalCheckRuns: [],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depMissingExternal.action, 'wait');
+    assert.ok(depMissingExternal.pending.includes(CHECK_VERIFY_DEPENDABOT_ENGINE));
+
+    // Dependabot merges when both head Tier-0 and external Dependabot engine + E2E jobs pass (Analyze satisfies CodeQL)
+    const depAllGreen = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'lift/Cargo.lock', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, 'Analyze (rust)']),
+      externalCheckRuns: greenChecks([
+        CHECK_TIER0,
+        CHECK_RESOLVE_DEPENDABOT_ENGINE,
+        CHECK_BUILD_DEPENDABOT_ENGINE,
+        CHECK_BUNDLE_DEPENDABOT_ENGINE,
+        CHECK_VERIFY_DEPENDABOT_ENGINE,
+        ...TIER1_CHECKS,
+      ]),
+      enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depAllGreen.action, 'merge-now');
+
+    // Armed PR disarming & stale armed reconciliation
+    const armedBlockedPr = makeWorkerPr({ auto_merge: { enabled_at: '2026-12-17T00:00:00Z' }, mergeQueueEntry: null });
+    assert.equal(
+      shouldDisarmArmedPr({ action: 'block', reason: 'failing check' }, armedBlockedPr, EMPTY_MQ, {
+        hasMergeQueue: true,
+      }),
+      true,
+    );
+    const disarmCalls = [];
+    const disarmed = disarmStaleAutoMerge({
+      repo: REPO,
+      prNum: 901,
+      execGh: (args) => {
+        disarmCalls.push(args);
+        return '';
+      },
+    });
+    assert.equal(disarmed.disarmed, true);
+    assert.ok(disarmCalls[0].includes('--disable-auto'));
+
+    const recDisarms = [];
+    const rec = reconcileStaleArmedPrs({
+      repo: REPO,
+      armedPrs: [{ number: 901, headSha: HEAD_SHA, isDependabot: false }],
+      enforcedChecks: ENFORCED_BASE,
+      rawMergeQueue: { entries: { totalCount: 0, nodes: [] } },
+      openPrs: [],
+      execGh: (args) => {
+        if (args[0] === 'pr' && args.includes('--disable-auto')) {
+          recDisarms.push(args);
+          return '';
+        }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+        }
+        const endpoint = args[args.length - 1];
+        if (endpoint === `repos/${REPO}/pulls/901`) return JSON.stringify(armedBlockedPr);
+        if (endpoint.startsWith(`repos/${REPO}/pulls/901/files`)) {
+          return JSON.stringify([[{ filename: 'app/src/ui/panel.ts', status: 'modified' }]]);
+        }
+        if (endpoint.startsWith(`repos/${REPO}/pulls/901/reviews`)) {
+          return JSON.stringify([[makeApproval(HEAD_SHA, REVIEW_BOT_LOGIN, 'CHANGES_REQUESTED', 50)]]);
+        }
+        if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
+          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]) }]);
+        }
+        throw new Error(`unexpected gh: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(rec.disarmedNumbers.has(901), true);
+    assert.equal(recDisarms.length, 1);
+
+    // dependabot-pr.mjs issue_comment event parsing (fail-closed)
+    const goodEv = extractDependabotEventTrigger('issue_comment', {
+      action: 'created',
+      issue: { number: 902, pull_request: { url: 'https://api.github.com/repos/o/r/pulls/902' } },
+      comment: { user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
+    });
+    assert.deepEqual(goodEv, { ok: true, mode: 'run', prNumber: 902, expectedSha: HEAD_SHA });
+    assert.equal(
+      extractDependabotEventTrigger('issue_comment', {
+        action: 'created',
+        issue: { number: 902, pull_request: {} },
+        comment: { user: { login: 'outsider' }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
+      }).ok,
+      false,
+    );
+    const depPayloadOk = validateDependabotPrPayload({
+      pr: makeDependabotPr({ changed_files: 1 }),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      repo: REPO,
+      expectedSha: HEAD_SHA,
+      mode: 'run',
+    });
+    assert.equal(depPayloadOk.ok, true);
+    assert.equal(depPayloadOk.appOrHarnessChanged, true);
 
     // Worker PR waits when MQ has a Dependabot entry
     const workerWait = evaluateAutoMerge({

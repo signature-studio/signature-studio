@@ -3,7 +3,7 @@
 # Clean Harness V3 Tier-0 Fast Gate:
 # - Scope detection (engine_changed, app_or_harness_changed, sha)
 # - Scoped npm audit on changed package*.json
-# - guard/scan.sh --all, guard/flags.sh, guard/deploy-lint.sh
+# - guard/scan.sh, guard/flags.sh, guard/deploy-lint.sh
 # - app fmt/lint/build/test/worker-test (when app_or_harness_changed)
 # - pm-work/project-bridge check
 # - oxlint + oxfmt --check on tools/harness/ & spec/{bridge,harness,ci}/
@@ -105,11 +105,7 @@ if [ "$app" = "true" ]; then
   scrub_run npm run test:worker --prefix app
 fi
 
-if grep -q -- '--all' guard/scan.sh 2>/dev/null; then
-  scrub_run bash guard/scan.sh --all
-else
-  scrub_run bash guard/scan.sh
-fi
+scrub_run bash guard/scan.sh
 scrub_run bash guard/flags.sh "$BASE" HEAD
 if [ -f guard/deploy-lint.sh ]; then
   scrub_run bash guard/deploy-lint.sh

@@ -116,6 +116,7 @@ function main(argv) {
       decomposeTarget: snapshot.decomposeTarget ?? null,
       clientErrorMode: Boolean(snapshot.clientErrorMode),
       clientErrorTargets: snapshot.clientErrorTargets ?? null,
+      maxNewIssues: Number.isInteger(snapshot.maxNewIssues) ? snapshot.maxNewIssues : null,
     });
     if (!validated.ok) {
       process.stderr.write(`pm: validation failed (${validated.error})\n`);

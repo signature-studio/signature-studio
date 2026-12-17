@@ -1,5 +1,7 @@
 // tools/harness/pm/apply.mjs
 // Idempotent GitHub GraphQL/REST applier for validated Harness V3 PM plans.
+// Supports same-plan blocked_by_local prerequisite resolution and fail-closed compensation
+// (close as not_planned + pm-create-aborted marker + Project #3 Done sync) on half-created issues.
 import { execFileSync } from 'node:child_process';
 import {
   CLIENT_ERROR_HANDOFF_MARKER,
@@ -13,6 +15,8 @@ import { PROJECT_NUMBER, PROJECT_ORG, ghGql } from './collect.mjs';
 export const PM_MARKER = '<!-- harness-v3:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v3:pm-decomposed';
 export const PM_SPLIT_MARKER_PREFIX = '<!-- harness-v3:pm-split';
+export const PM_CREATE_ABORTED_MARKER = '<!-- harness-v3:pm-create-aborted -->';
+const COMPENSATE_CLOSE_MAX_ATTEMPTS = 3;
 
 function defaultGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -81,7 +85,74 @@ mutation($issueId: ID!, $blockingIssueId: ID!) {
   }
 }`;
 
-function createTaskIssue(repo, meta, { title, body, blockedBy = [] }, deps) {
+export function compensateCreatedIssue(repo, { number, body = '', itemId = null }, reason, { execGh, meta }) {
+  const issueNum = Number(number);
+  if (!Number.isInteger(issueNum) || issueNum <= 0) return { compensated: false, error: 'invalid issue number' };
+  const markedBody = body.includes(PM_CREATE_ABORTED_MARKER) ? body : `${body}\n\n${PM_CREATE_ABORTED_MARKER}`;
+  let closed = false;
+  let lastErr = 'unknown close error';
+  for (let attempt = 1; attempt <= COMPENSATE_CLOSE_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      execGh([
+        'api',
+        '-X',
+        'PATCH',
+        `repos/${repo}/issues/${issueNum}`,
+        '-f',
+        'state=closed',
+        '-f',
+        'state_reason=not_planned',
+        '-f',
+        `body=${markedBody}`,
+      ]);
+      closed = true;
+      break;
+    } catch (err) {
+      lastErr = String(err?.message ?? err);
+    }
+  }
+  if (!closed) return { compensated: false, error: lastErr };
+  try {
+    execGh([
+      'api',
+      '-X',
+      'POST',
+      `repos/${repo}/issues/${issueNum}/comments`,
+      '-f',
+      `body=${PM_CREATE_ABORTED_MARKER}\nTask setup aborted (${reason}); closing half-created issue #${issueNum}.`,
+    ]);
+  } catch {
+    /* best-effort audit comment */
+  }
+  const doneOpt = meta?.statusOptions?.get('Done');
+  if (doneOpt && itemId && meta?.projectId && meta?.statusFieldId) {
+    try {
+      ghGql(
+        M_SET_PROJECT_STATUS,
+        { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId: doneOpt },
+        { execGh },
+      );
+    } catch {
+      /* best-effort Project #3 Done sync */
+    }
+  }
+  return { compensated: true, error: null };
+}
+
+function resolveLocalBlockerIds(blockedByLocal, priorCreated, label) {
+  const ids = [];
+  for (const rawIdx of blockedByLocal ?? []) {
+    const idx = Number(rawIdx);
+    const target = Number.isInteger(idx) && idx >= 0 && idx < priorCreated.length ? priorCreated[idx] : null;
+    if (!target?.id) {
+      throw new Error(`apply: unresolved blocked_by_local index ${JSON.stringify(rawIdx)} for ${label}`);
+    }
+    if (!ids.includes(target.id)) ids.push(target.id);
+  }
+  return ids;
+}
+
+function createTaskIssue(repo, meta, { title, body, blockedBy = [], localBlockerIds = [] }, deps) {
   const [owner, name] = repo.split('/');
   const fullBody = body.includes(PM_MARKER) ? body : `${PM_MARKER}\n${body}`;
   const created = ghGql(M_CREATE_ISSUE, { repoId: meta.repoId, title, body: fullBody, typeId: meta.taskTypeId }, deps)
@@ -90,25 +161,44 @@ function createTaskIssue(repo, meta, { title, body, blockedBy = [] }, deps) {
     throw new Error(`apply: failed to create issue "${title}"`);
   }
 
-  let liveBlockers = 0;
-  for (const bNum of blockedBy) {
-    const bNode = ghGql(Q_ISSUE_NODE, { owner, name, number: bNum }, deps)?.repository?.issue;
-    if (bNode?.id && String(bNode.state).toUpperCase() === 'OPEN') {
-      ghGql(M_ADD_BLOCKED_BY, { issueId: created.id, blockingIssueId: bNode.id }, deps);
+  let itemId = null;
+  try {
+    let liveBlockers = 0;
+    const attachedIds = new Set();
+    for (const blockerId of localBlockerIds) {
+      if (!blockerId || attachedIds.has(blockerId)) continue;
+      ghGql(M_ADD_BLOCKED_BY, { issueId: created.id, blockingIssueId: blockerId }, deps);
+      attachedIds.add(blockerId);
       liveBlockers += 1;
     }
-  }
-
-  if (meta.projectId) {
-    const itemId = ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: created.id }, deps)
-      ?.addProjectV2ItemById?.item?.id;
-    const statusName = liveBlockers > 0 ? 'Backlog' : 'Ready';
-    const optionId = meta.statusOptions.get(statusName);
-    if (itemId && meta.statusFieldId && optionId) {
-      ghGql(M_SET_PROJECT_STATUS, { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId }, deps);
+    for (const bNum of blockedBy) {
+      const bNode = ghGql(Q_ISSUE_NODE, { owner, name, number: bNum }, deps)?.repository?.issue;
+      if (bNode?.id && String(bNode.state).toUpperCase() === 'OPEN' && !attachedIds.has(bNode.id)) {
+        ghGql(M_ADD_BLOCKED_BY, { issueId: created.id, blockingIssueId: bNode.id }, deps);
+        attachedIds.add(bNode.id);
+        liveBlockers += 1;
+      }
     }
+
+    if (meta.projectId) {
+      itemId =
+        ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: created.id }, deps)?.addProjectV2ItemById
+          ?.item?.id ?? null;
+      const statusName = liveBlockers > 0 ? 'Backlog' : 'Ready';
+      const optionId = meta.statusOptions.get(statusName);
+      if (itemId && meta.statusFieldId && optionId) {
+        ghGql(M_SET_PROJECT_STATUS, { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId }, deps);
+      }
+    }
+    return { number: Number(created.number), id: created.id, url: created.url, itemId, liveBlockers };
+  } catch (err) {
+    const reason = String(err?.message ?? err).slice(0, 200);
+    compensateCreatedIssue(repo, { number: created.number, body: fullBody, itemId }, reason, {
+      execGh: deps.execGh,
+      meta,
+    });
+    throw err;
   }
-  return { number: Number(created.number), id: created.id, url: created.url, liveBlockers };
 }
 
 export function applyPlan(repo, plan, deps = {}) {
@@ -133,8 +223,16 @@ export function applyPlan(repo, plan, deps = {}) {
   };
 
   const createdIssues = [];
-  for (const spec of plan.issues ?? []) {
-    const created = createTaskIssue(repo, meta, spec, gqlDeps);
+  const topLevelCreated = [];
+  for (let i = 0; i < (plan.issues ?? []).length; i += 1) {
+    const spec = plan.issues[i];
+    const localBlockerIds = resolveLocalBlockerIds(
+      spec.blockedByLocal ?? spec.blocked_by_local,
+      topLevelCreated,
+      `issue[${i}]`,
+    );
+    const created = createTaskIssue(repo, meta, { ...spec, localBlockerIds }, gqlDeps);
+    topLevelCreated.push(created);
     createdIssues.push({ ...created, title: spec.title });
     if (plan.mode === 'decompose' && plan.decomposeTargetNumber) {
       const targetNode = ghGql(Q_ISSUE_NODE, { owner, name, number: plan.decomposeTargetNumber }, gqlDeps)?.repository
@@ -167,8 +265,16 @@ export function applyPlan(repo, plan, deps = {}) {
   const appliedSplits = [];
   for (const s of plan.splits ?? []) {
     const repNums = [];
-    for (const rep of s.replacements ?? []) {
-      const created = createTaskIssue(repo, meta, rep, gqlDeps);
+    const splitCreated = [];
+    for (let r = 0; r < (s.replacements ?? []).length; r += 1) {
+      const rep = s.replacements[r];
+      const localBlockerIds = resolveLocalBlockerIds(
+        rep.blockedByLocal ?? rep.blocked_by_local,
+        splitCreated,
+        `split #${s.targetIssue} replacement[${r}]`,
+      );
+      const created = createTaskIssue(repo, meta, { ...rep, localBlockerIds }, gqlDeps);
+      splitCreated.push(created);
       repNums.push(created.number);
       createdIssues.push({ ...created, title: rep.title });
     }

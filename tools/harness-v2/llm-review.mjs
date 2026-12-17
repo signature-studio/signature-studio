@@ -75,6 +75,8 @@ function defaultRunGit(args) {
   });
 }
 
+// Omits >4 KiB pure-deleted file bodies to prevent multi-chunk timeouts on bulk-deletion PRs;
+// deleted tests/guards/OPFS invariants remain enforced fail-closed by deterministic diff-review.mjs and guard/flags.sh.
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');
   if (!text) return '';

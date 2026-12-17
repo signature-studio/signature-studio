@@ -148,13 +148,13 @@ export function validateClientErrorActions({
       if (!taskTitle || !taskBody) {
         return { ok: false, error: `ready_for_fix for #${issueNum} requires taskTitle and taskBody` };
       }
-      const acceptCheck = validateAcceptCommand(acceptCmd);
+      const acceptCheck = validateAcceptCommand(acceptCmd, { source: 'client-error' });
       if (!acceptCheck.ok) {
         return { ok: false, error: `ready_for_fix for #${issueNum} accept rejected: ${acceptCheck.reason}` };
       }
       let finalTaskBody = taskBody;
       if (/^```accept[ \t]*$/m.test(taskBody) || taskBody.includes('```accept')) {
-        const embedded = parseAndValidateTaskAccept(taskBody);
+        const embedded = parseAndValidateTaskAccept(taskBody, { source: 'client-error' });
         if (!embedded.ok) {
           return {
             ok: false,

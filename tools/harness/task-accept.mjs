@@ -3,8 +3,9 @@
 // Unified strict accept validator (HRN-04, GHS-07) applied to ALL task sources.
 // Parses a single ```accept fenced block (1 line) and enforces a strict O(n) positive command allowlist:
 // - Only `&&`-chained allowlisted verification commands (zero pipes, subshells, backticks, redirects, `;`, `||`, `$`, `&`).
-// - Rejects pm-work/findings/*.md checks, cargo test --no-run / --list, node --list, and arbitrary non-allowlisted commands.
-// - Accepts clean npm, cargo, node (allowlisted scripts/tests), and bash (guard/spec/tools/harness) verification commands.
+// - Never permits tools/harness/* (token/report/pm helpers), pm-work/findings/*.md, --no-run, --list, --report-only,
+//   or unbounded tools/e2e/run.mjs --area without a non-empty, non-flag --only <id[,id]> value.
+// - Supports stricter `source: 'client-error'` profile matching V2's minimal browser-originated subset.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const FENCE_OPEN_RE = /^```accept[ \t]*$/;
 const FENCE_CLOSE_RE = /^```[ \t]*$/;
 const FORBIDDEN_META_RE = /[;|`<>(){}\\\r\n\0$]|(?<!&)&(?!&)|&&&/;
-const SAFE_TOKEN_RE = /^[A-Za-z0-9_./:=+-]+$/;
+const SAFE_TOKEN_RE = /^[A-Za-z0-9_.,/:=+-]+$/;
 const FINDINGS_PATH_RE = /(?:^|\/)pm-work\/findings\/[^\s]*\.md$/i;
 
 const FORBIDDEN_ANYWHERE_BINARIES = new Set([
@@ -67,11 +68,13 @@ const FORBIDDEN_FLAGS = new Set([
 ]);
 
 const ALLOWED_NPM_PREFIXES = new Set(['app', 'pm-work/project-bridge', 'tools/e2e']);
+const CLIENT_ERROR_NPM_PREFIXES = new Set(['app']);
 const ALLOWED_NPM_SCRIPTS = new Set([
   'fmt:check',
   'lint',
   'build',
   'typecheck',
+  'type-check',
   'check',
   'test:worker',
   'test:unit',
@@ -80,7 +83,9 @@ const ALLOWED_NPM_SCRIPTS = new Set([
 ]);
 
 const ALLOWED_CARGO_MANIFESTS = new Set(['lift/Cargo.toml', 'lift/crates/ss-interp/Cargo.toml']);
-const ALLOWED_CARGO_SUBCMDS = new Set(['test', 'check', 'build', 'clippy']);
+const CLIENT_ERROR_CARGO_MANIFESTS = new Set(['lift/Cargo.toml']);
+const ALLOWED_CARGO_SUBCMDS = new Set(['test', 'check', 'build', 'clippy', 'run']);
+const CLIENT_ERROR_CARGO_SUBCMDS = new Set(['test', 'check', 'build']);
 const ALLOWED_CARGO_BOOL_FLAGS = new Set([
   '--lib',
   '--bins',
@@ -97,8 +102,8 @@ const ALLOWED_CARGO_VAL_FLAGS = new Set(['-p', '--package', '--test', '--bin', '
 const CARGO_IDENT_RE = /^[A-Za-z0-9_-]+$/;
 const CARGO_FILTER_RE = /^[A-Za-z0-9_.:-]+$/;
 
-const ALLOWED_NODE_SCRIPT_RE =
-  /^(?:app|spec|tools\/(?:e2e|plugin-run|boot-check|smoke|perf-gate|ab|harness|verify-kit))\/[A-Za-z0-9_./-]+\.m?js$/;
+// Strictly excludes tools/harness/* (token minting, PR review, PM apply, report posting) and unverified tools.
+const ALLOWED_NODE_SCRIPT_RE = /^(?:app|spec|tools\/(?:e2e|plugin-run|boot-check|smoke))\/[A-Za-z0-9_./-]+\.m?js$/;
 const ALLOWED_NODE_FLAGS = new Set([
   '--only',
   '--area',
@@ -130,8 +135,22 @@ const ALLOWED_NODE_FLAGS = new Set([
 ]);
 const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:\/[A-Za-z0-9._/-]*)?$/i;
 
-const ALLOWED_BASH_SCRIPT_RE = /^(?:guard|spec|tools\/harness)\/[A-Za-z0-9_./-]+\.sh$/;
+// Strictly allows guard/* and spec/* shell checks (never tools/harness/*). Client-error allows spec/*.sh only (no flags).
+const ALLOWED_BASH_SCRIPT_RE = /^(?:guard|spec)\/[A-Za-z0-9_./-]+\.sh$/;
+const CLIENT_ERROR_BASH_SCRIPT_RE = /^spec\/[A-Za-z0-9_.-]+\.sh$/;
 const ALLOWED_BASH_FLAGS = new Set(['--all', '--workflow-only', '--strict', '--check']);
+
+const ALLOWED_NPX_BINS = new Set(['tsc', 'vitest', 'playwright', 'oxlint', 'oxfmt']);
+const ALLOWED_NPX_FLAGS = new Set([
+  '--noEmit',
+  '--check',
+  '--deny-warnings',
+  '--run',
+  '--reporter',
+  '--project',
+  '--grep',
+  '--shard',
+]);
 
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body ?? '')
@@ -146,54 +165,96 @@ export function extractSingleAcceptCommand(body = '') {
     i = j;
   }
   if (blocks.length === 0) return { ok: false, cmd: '', reason: 'missing ```accept block (exactly 1 required)' };
-  if (blocks.length > 1)
+  if (blocks.length > 1) {
     return { ok: false, cmd: '', reason: `found ${blocks.length} \`\`\`accept blocks (exactly 1 required)` };
+  }
   if (blocks[0] === null) return { ok: false, cmd: '', reason: 'unclosed ```accept block' };
   const cmds = blocks[0].map((l) => l.trim()).filter((l) => l !== '');
-  if (cmds.length !== 1)
+  if (cmds.length !== 1) {
     return { ok: false, cmd: '', reason: `\`\`\`accept block must contain 1 command line (got ${cmds.length})` };
+  }
   return { ok: true, cmd: cmds[0], reason: '' };
 }
 
-function validateNpmSegment(tokens, seg) {
-  let i = 1;
-  if (tokens[i] === '--prefix') {
-    if (!ALLOWED_NPM_PREFIXES.has(tokens[i + 1])) {
-      return { ok: false, reason: `npm --prefix not in allowlist: ${seg}` };
+function validateNpmSegment(tokens, seg, isClientError) {
+  const allowedPrefixes = isClientError ? CLIENT_ERROR_NPM_PREFIXES : ALLOWED_NPM_PREFIXES;
+  const ddIdx = tokens.indexOf('--');
+  const headTokens = ddIdx >= 0 ? tokens.slice(1, ddIdx) : tokens.slice(1);
+  const restTokens = ddIdx >= 0 ? tokens.slice(ddIdx + 1) : [];
+
+  const nonFlag = [];
+  let sawPrefix = false;
+  for (let i = 0; i < headTokens.length; i += 1) {
+    const tok = headTokens[i];
+    if (tok === '--prefix') {
+      if (sawPrefix || !allowedPrefixes.has(headTokens[i + 1])) {
+        return { ok: false, reason: `npm --prefix not in allowlist: ${seg}` };
+      }
+      sawPrefix = true;
+      i += 1;
+    } else if (tok.startsWith('--prefix=')) {
+      const val = tok.slice('--prefix='.length);
+      if (sawPrefix || !allowedPrefixes.has(val)) {
+        return { ok: false, reason: `npm --prefix not in allowlist: ${seg}` };
+      }
+      sawPrefix = true;
+    } else if (tok.startsWith('-')) {
+      return { ok: false, reason: `npm flag not allowed: ${tok}` };
+    } else {
+      nonFlag.push(tok);
     }
-    i += 2;
   }
-  let isTestOrVerify = false;
-  if (tokens[i] === 'test') {
-    isTestOrVerify = true;
-    i += 1;
-  } else if (tokens[i] === 'run' && ALLOWED_NPM_SCRIPTS.has(tokens[i + 1])) {
-    isTestOrVerify = true;
-    i += 2;
-  } else {
+
+  let validSub = false;
+  if (nonFlag.length === 1 && nonFlag[0] === 'test') {
+    validSub = true;
+  } else if (nonFlag.length === 2 && nonFlag[0] === 'run' && ALLOWED_NPM_SCRIPTS.has(nonFlag[1])) {
+    validSub = true;
+  }
+  if (!validSub) {
     return { ok: false, reason: `npm subcommand/script not in allowlist: ${seg}` };
   }
-  if (i < tokens.length) {
-    if (tokens[i] !== '--') {
-      return { ok: false, reason: `npm trailing args must follow "--": ${seg}` };
-    }
-    for (let j = i + 1; j < tokens.length; j += 1) {
-      if (!SAFE_TOKEN_RE.test(tokens[j])) {
-        return { ok: false, reason: `npm trailing arg rejected: ${tokens[j]}` };
-      }
+  for (const tok of restTokens) {
+    if (!SAFE_TOKEN_RE.test(tok)) {
+      return { ok: false, reason: `npm trailing arg rejected: ${tok}` };
     }
   }
-  return { ok: isTestOrVerify, isRealExec: true };
+  return { ok: true, isRealExec: true };
 }
 
-function validateCargoSegment(tokens, seg) {
-  const sub = tokens[1];
+function validateCargoSegment(tokens, seg, isClientError) {
+  const allowedManifests = isClientError ? CLIENT_ERROR_CARGO_MANIFESTS : ALLOWED_CARGO_MANIFESTS;
+  const allowedSubcmds = isClientError ? CLIENT_ERROR_CARGO_SUBCMDS : ALLOWED_CARGO_SUBCMDS;
+
+  // Support global --manifest-path before subcommand (e.g. `cargo --manifest-path lift/Cargo.toml test`)
+  // as well as after subcommand (e.g. `cargo test --manifest-path lift/Cargo.toml`).
+  let idx = 1;
+  let preManifest = null;
+  while (idx < tokens.length && tokens[idx].startsWith('-')) {
+    if (tokens[idx] === '--manifest-path') {
+      if (!allowedManifests.has(tokens[idx + 1])) {
+        return { ok: false, reason: `cargo --manifest-path not in allowlist: ${seg}` };
+      }
+      preManifest = tokens[idx + 1];
+      idx += 2;
+    } else if (tokens[idx].startsWith('--manifest-path=')) {
+      const m = tokens[idx].slice('--manifest-path='.length);
+      if (!allowedManifests.has(m)) return { ok: false, reason: `cargo --manifest-path not in allowlist: ${seg}` };
+      preManifest = m;
+      idx += 1;
+    } else {
+      return { ok: false, reason: `cargo pre-subcommand flag not allowed: ${tokens[idx]}` };
+    }
+  }
+
+  const sub = tokens[idx];
   if (sub === 'fmt') {
-    let i = 2;
+    if (isClientError) return { ok: false, reason: `cargo fmt not allowed for client-error accept: ${seg}` };
+    let i = idx + 1;
     let hasCheck = false;
     while (i < tokens.length) {
       if (tokens[i] === '--manifest-path') {
-        if (!ALLOWED_CARGO_MANIFESTS.has(tokens[i + 1])) {
+        if (!allowedManifests.has(tokens[i + 1])) {
           return { ok: false, reason: `cargo --manifest-path not in allowlist: ${seg}` };
         }
         i += 2;
@@ -209,10 +270,11 @@ function validateCargoSegment(tokens, seg) {
     if (!hasCheck) return { ok: false, reason: `cargo fmt requires --check: ${seg}` };
     return { ok: true, isRealExec: true };
   }
-  if (!ALLOWED_CARGO_SUBCMDS.has(sub)) {
+  if (!sub || !allowedSubcmds.has(sub)) {
     return { ok: false, reason: `cargo subcommand not allowed: ${seg}` };
   }
-  let i = 2;
+
+  let i = idx + 1;
   let afterDoubleDash = false;
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -226,6 +288,10 @@ function validateCargoSegment(tokens, seg) {
         i += 1;
         continue;
       }
+      if (sub === 'run' && (tok === '--help' || tok === '--version' || SAFE_TOKEN_RE.test(tok))) {
+        i += 1;
+        continue;
+      }
       if (tok === '--nocapture' || tok === '--exact' || (!tok.startsWith('-') && CARGO_FILTER_RE.test(tok))) {
         i += 1;
         continue;
@@ -233,10 +299,16 @@ function validateCargoSegment(tokens, seg) {
       return { ok: false, reason: `cargo post-"--" arg not allowed: ${tok}` };
     }
     if (tok === '--manifest-path') {
-      if (!ALLOWED_CARGO_MANIFESTS.has(tokens[i + 1])) {
+      if (preManifest || !allowedManifests.has(tokens[i + 1])) {
         return { ok: false, reason: `cargo --manifest-path not in allowlist: ${seg}` };
       }
       i += 2;
+    } else if (tok.startsWith('--manifest-path=')) {
+      const m = tok.slice('--manifest-path='.length);
+      if (preManifest || !allowedManifests.has(m)) {
+        return { ok: false, reason: `cargo --manifest-path not in allowlist: ${seg}` };
+      }
+      i += 1;
     } else if (ALLOWED_CARGO_BOOL_FLAGS.has(tok)) {
       i += 1;
     } else if (ALLOWED_CARGO_VAL_FLAGS.has(tok)) {
@@ -266,7 +338,7 @@ function validateNodeSegment(tokens, seg) {
   }
   const isE2eRunner = scriptPath === 'tools/e2e/run.mjs';
   let sawArea = false;
-  let sawOnly = false;
+  let sawValidOnly = false;
   i += 1;
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -283,8 +355,22 @@ function validateNodeSegment(tokens, seg) {
       if (!ALLOWED_NODE_FLAGS.has(flagName)) {
         return { ok: false, reason: `node flag not allowed: ${tok}` };
       }
-      if (flagName === '--area') sawArea = true;
-      if (flagName === '--only') sawOnly = true;
+      if (flagName === '--area') {
+        const areaVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
+        if (!areaVal || areaVal.startsWith('-')) {
+          return { ok: false, reason: `node --area requires a non-flag area name: ${seg}` };
+        }
+        sawArea = true;
+        if (eqIdx < 0) i += 1;
+      }
+      if (flagName === '--only') {
+        const onlyVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
+        if (!onlyVal || onlyVal.startsWith('-')) {
+          return { ok: false, reason: `node --only requires a non-empty, non-flag scenario id: ${seg}` };
+        }
+        sawValidOnly = true;
+        if (eqIdx < 0) i += 1;
+      }
       if (flagName === '--url') {
         const urlVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
         if (!urlVal || !LOOPBACK_URL_RE.test(urlVal)) {
@@ -295,15 +381,19 @@ function validateNodeSegment(tokens, seg) {
     }
     i += 1;
   }
-  if (isE2eRunner && sawArea && !sawOnly) {
+  if (isE2eRunner && sawArea && !sawValidOnly) {
     return { ok: false, reason: `tools/e2e/run.mjs --area requires --only <id[,id]>: ${seg}` };
   }
   return { ok: true, isRealExec: true };
 }
 
-function validateBashSegment(tokens, seg) {
-  if (!tokens[1] || !ALLOWED_BASH_SCRIPT_RE.test(tokens[1])) {
+function validateBashSegment(tokens, seg, isClientError) {
+  const scriptRe = isClientError ? CLIENT_ERROR_BASH_SCRIPT_RE : ALLOWED_BASH_SCRIPT_RE;
+  if (!tokens[1] || !scriptRe.test(tokens[1])) {
     return { ok: false, reason: `bash script not in strict allowlist: ${seg}` };
+  }
+  if (isClientError && tokens.length > 2) {
+    return { ok: false, reason: `client-error bash accept does not allow extra arguments: ${seg}` };
   }
   for (let i = 2; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -318,7 +408,48 @@ function validateBashSegment(tokens, seg) {
   return { ok: true, isRealExec: true };
 }
 
-function validateAcceptSegment(seg) {
+function validateNpxSegment(tokens, seg, isClientError) {
+  if (isClientError) return { ok: false, reason: `npx is not allowed in client-error accept: ${seg}` };
+  let i = 1;
+  while (i < tokens.length && tokens[i].startsWith('-')) {
+    if (tokens[i] === '--no-install') {
+      i += 1;
+    } else if (tokens[i] === '--prefix') {
+      if (!ALLOWED_NPM_PREFIXES.has(tokens[i + 1])) {
+        return { ok: false, reason: `npx --prefix not in allowlist: ${seg}` };
+      }
+      i += 2;
+    } else {
+      return { ok: false, reason: `npx flag not allowed: ${tokens[i]}` };
+    }
+  }
+  const bin = tokens[i];
+  if (!bin || !ALLOWED_NPX_BINS.has(bin)) {
+    return { ok: false, reason: `npx binary not in verification allowlist: ${seg}` };
+  }
+  for (let j = i + 1; j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    if (tok.startsWith('-')) {
+      const flagHead = tok.split('=')[0];
+      if (!ALLOWED_NPX_FLAGS.has(flagHead)) {
+        return { ok: false, reason: `npx ${bin} flag not allowed: ${tok}` };
+      }
+    } else if (!SAFE_TOKEN_RE.test(tok)) {
+      return { ok: false, reason: `npx ${bin} arg rejected: ${tok}` };
+    }
+  }
+  return { ok: true, isRealExec: true };
+}
+
+function validateCdSegment(tokens, seg, isClientError) {
+  if (isClientError) return { ok: false, reason: `cd is not allowed in client-error accept: ${seg}` };
+  if (tokens.length !== 2 || !ALLOWED_NPM_PREFIXES.has(tokens[1])) {
+    return { ok: false, reason: `cd directory not in allowlist: ${seg}` };
+  }
+  return { ok: true, isRealExec: false };
+}
+
+function validateAcceptSegment(seg, { isClientError = false } = {}) {
   if (seg.includes('..')) {
     return { ok: false, reason: `accept segment contains forbidden path traversal (".."): ${seg}` };
   }
@@ -346,14 +477,17 @@ function validateAcceptSegment(seg) {
     }
   }
   const head = tokens[0];
-  if (head === 'npm') return validateNpmSegment(tokens, seg);
-  if (head === 'cargo') return validateCargoSegment(tokens, seg);
+  if (head === 'npm') return validateNpmSegment(tokens, seg, isClientError);
+  if (head === 'cargo') return validateCargoSegment(tokens, seg, isClientError);
   if (head === 'node') return validateNodeSegment(tokens, seg);
-  if (head === 'bash') return validateBashSegment(tokens, seg);
+  if (head === 'bash') return validateBashSegment(tokens, seg, isClientError);
+  if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError);
+  if (head === 'cd') return validateCdSegment(tokens, seg, isClientError);
   return { ok: false, reason: `accept command binary "${head}" is not in strict verification allowlist` };
 }
 
-export function validateAcceptCommand(cmd = '') {
+export function validateAcceptCommand(cmd = '', { source = 'default' } = {}) {
+  const isClientError = source === 'client-error';
   const raw = String(cmd ?? '').trim();
   if (!raw || raw.startsWith('#')) {
     return { ok: false, reason: 'accept command is empty or comment-only' };
@@ -375,7 +509,7 @@ export function validateAcceptCommand(cmd = '') {
     if (!seg) {
       return { ok: false, reason: 'accept command contains empty && segment' };
     }
-    const check = validateAcceptSegment(seg);
+    const check = validateAcceptSegment(seg, { isClientError });
     if (!check.ok) return { ok: false, reason: check.reason };
     if (check.isRealExec) realExecCount += 1;
   }
@@ -385,18 +519,24 @@ export function validateAcceptCommand(cmd = '') {
   return { ok: true, reason: '' };
 }
 
-export function parseAndValidateTaskAccept(body = '') {
+export function parseAndValidateTaskAccept(body = '', opts = {}) {
   const extracted = extractSingleAcceptCommand(body);
   if (!extracted.ok) return extracted;
-  const check = validateAcceptCommand(extracted.cmd);
+  const check = validateAcceptCommand(extracted.cmd, opts);
   if (!check.ok) return { ok: false, cmd: extracted.cmd, reason: check.reason };
   return { ok: true, cmd: extracted.cmd, reason: '' };
 }
 
 function main(argv) {
-  if (argv[0] === '--cmd') {
-    const cmd = argv.slice(1).join(' ');
-    const res = validateAcceptCommand(cmd);
+  let source = 'default';
+  const args = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--client-error') source = 'client-error';
+    else args.push(argv[i]);
+  }
+  if (args[0] === '--cmd') {
+    const cmd = args.slice(1).join(' ');
+    const res = validateAcceptCommand(cmd, { source });
     if (!res.ok) {
       process.stderr.write(`task-accept: ${res.reason}\n`);
       return 1;
@@ -404,12 +544,12 @@ function main(argv) {
     process.stdout.write(`accept: ${cmd.trim()}\n`);
     return 0;
   }
-  if (argv.length > 0) {
-    process.stderr.write('usage: task-accept.mjs [--cmd COMMAND] (or pass task markdown on stdin)\n');
+  if (args.length > 0) {
+    process.stderr.write('usage: task-accept.mjs [--client-error] [--cmd COMMAND] (or pass task markdown on stdin)\n');
     return 2;
   }
   const stdin = readFileSync(0, 'utf8');
-  const res = parseAndValidateTaskAccept(stdin);
+  const res = parseAndValidateTaskAccept(stdin, { source });
   if (!res.ok) {
     process.stderr.write(`task-accept: ${res.reason}\n`);
     return 1;

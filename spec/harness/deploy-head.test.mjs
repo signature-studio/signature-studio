@@ -10,9 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import { findStackedChildPrs } from '../../tools/harness/restack-open-prs.mjs';
 import {
+  buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
   extractJudgeDiagnostics,
+  extractReviewFeedback,
   formatFailingCheckRuns,
+  selectFailingActionJobIds,
 } from '../../tools/harness/worker-handoff.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -656,6 +659,64 @@ echo "worker report ok"
     assert.doesNotMatch(runsOut, /evil\.example/);
     assert.doesNotMatch(runsOut, /AKIA/);
     assert.match(runsOut, /Tier-0 Fast Gate/);
+
+    // Job log excerpts + selectFailingActionJobIds + tiered judge diagnostics + trusted-human feedback + Mandatory Rules
+    const jobRuns = [
+      {
+        id: 10,
+        name: 'Tier-0 Fast Gate',
+        status: 'completed',
+        conclusion: 'failure',
+        details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/99/job/123456',
+      },
+    ];
+    assert.deepEqual(selectFailingActionJobIds(jobRuns), [{ id: '123456', name: 'Tier-0 Fast Gate' }]);
+    const withLogs = formatFailingCheckRuns(jobRuns, {
+      prNum: 12,
+      headSha: SHA_TARGET,
+      jobLogs: new Map([
+        ['123456', '2026-12-17T00:00:00Z ok\n2026-12-17T00:00:01Z AssertionError: expected 1 === 2\n'],
+      ]),
+    });
+    assert.match(withLogs, /Log excerpt:/);
+    assert.match(withLogs, /AssertionError: expected 1 === 2/);
+
+    // Tiered judge diagnostics retains early high-signal error despite >40 trailing info lines and drops benign noise
+    const longJudge = [
+      'window table: 12 entries',
+      'judge: AssertionError on line 42',
+      ...Array.from({ length: 45 }, (_, i) => `info progress line ${i}`),
+    ].join('\n');
+    const tiered = extractJudgeDiagnostics(longJudge, { maxLines: 10, maxChars: 2000 });
+    assert.match(tiered, /judge: AssertionError on line 42/);
+    assert.doesNotMatch(tiered, /window table:/);
+
+    // Trusted human feedback + Mandatory Rules in handoff markdown
+    const feedback = extractReviewFeedback(
+      [
+        {
+          user: { login: 'pycabbage', type: 'User' },
+          author_association: 'OWNER',
+          body: 'Please fix the ring buffer wrap.',
+        },
+      ],
+      [],
+    );
+    assert.equal(feedback.length, 1);
+    const handoff = buildHandoffMarkdown({
+      issueNumber: 42,
+      attempt: 2,
+      tier: 'primary',
+      comments: [
+        {
+          user: { login: 'pycabbage', type: 'User' },
+          author_association: 'OWNER',
+          body: 'Please fix the ring buffer wrap.',
+        },
+      ],
+    });
+    assert.match(handoff, /## Mandatory Rules for This Attempt/);
+    assert.match(handoff, /Please fix the ring buffer wrap\./);
   });
 
   it('restack-open-prs.mjs fails closed and retargets zero PRs when mergedBranches is empty', () => {

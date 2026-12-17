@@ -75,15 +75,24 @@ fi
 
 echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
 echo '[]' > "$RUNNER_TEMP/pr-check-runs.json"
+echo '[]' > "$RUNNER_TEMP/issue-comments.json"
+gh api --paginate "repos/$GH_REPO/issues/$issue/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/issue-comments.json" 2>/dev/null || echo '[]' > "$RUNNER_TEMP/issue-comments.json"
+job_logs_dir="$RUNNER_TEMP/ci-job-logs"
+rm -rf "$job_logs_dir"
 if [ -n "$pr_num" ]; then
   gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json" 2>/dev/null || echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
   if [ "$conflict_detected" -eq 0 ] && [[ "$pr_head_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
     gh api --paginate "repos/$GH_REPO/commits/$pr_head_sha/check-runs?per_page=100" | jq -s '[.[].check_runs[]?]' > "$RUNNER_TEMP/pr-check-runs.json" 2>/dev/null || echo '[]' > "$RUNNER_TEMP/pr-check-runs.json"
+    mkdir -p "$job_logs_dir"
+    while IFS= read -r jid; do
+      [ -n "$jid" ] || continue
+      gh api "repos/$GH_REPO/actions/jobs/$jid/logs" > "$job_logs_dir/$jid.log" 2>/dev/null || rm -f "$job_logs_dir/$jid.log"
+    done < <(node "$script_dir/worker-handoff.mjs" select-failing-jobs "$RUNNER_TEMP/pr-check-runs.json" 3 || true)
   fi
 fi
 
 if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
-  prior_fail_reason=$(node "$script_dir/worker-handoff.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha")
+  prior_fail_reason=$(node "$script_dir/worker-handoff.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha" "$job_logs_dir")
 fi
 
 clean_merge="false"
@@ -113,5 +122,5 @@ if [ "$conflict_detected" -eq 1 ] || [ -n "$prior_fail_reason" ] || [ "$failed_a
   PRIOR_DIFF_STAT="$prior_diff_stat" \
   PRIOR_FAIL_REASON="$prior_fail_reason" \
   ALLOW_UNCHANGED_PR_DIFF="$allow_unchanged_pr_diff" \
-    node "$script_dir/worker-handoff.mjs" handoff "$issue" "$((failed_attempts + 1))" "$tier" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
+    node "$script_dir/worker-handoff.mjs" handoff "$issue" "$((failed_attempts + 1))" "$tier" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/issue-comments.json" > .handoff.md
 fi

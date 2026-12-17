@@ -88,13 +88,15 @@ export function isLockedGatingPath(file = '') {
   );
 }
 
-/** Case-insensitive matcher for PM issue text (catches bare dirs like "guard" or "tools/harness"). */
+/** Case-insensitive, posix-normalized matcher for PM issue text (catches ./guard/scan.sh, x/../guard/scan.sh, bare dirs). */
 export function isLockedGatingTarget(pathStr = '') {
   const raw = String(pathStr ?? '').trim();
-  const lower = raw.toLowerCase();
-  if (!lower) return false;
+  if (!raw) return false;
+  const normalized = path.posix.normalize(raw.replace(/\\/g, '/')).replace(/^\/+/, '').replace(/^\.\//, '');
+  const lower = normalized.toLowerCase();
+  if (!lower || lower === '.') return false;
   return (
-    isLockedGatingPath(raw) ||
+    isLockedGatingPath(normalized) ||
     LOCKED_GATING_PREFIXES_LOWER.some((p) => lower.startsWith(p) || lower === p.slice(0, -1)) ||
     LOCKED_GATING_EXACT_LOWER_SET.has(lower) ||
     LOCKED_HARNESS_SPEC_RE.test(lower)
