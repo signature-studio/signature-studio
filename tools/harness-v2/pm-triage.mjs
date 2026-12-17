@@ -839,7 +839,12 @@ function isNonListE2eRunSegment(core = '') {
     .split(/\s+/)
     .map(stripSimpleQuotes)
     .filter(Boolean);
-  return tokens.some((t) => E2E_RUNNER_TOKEN_RE.test(t)) && !tokens.some((t) => NON_EXEC_TEST_FLAG_SET.has(t));
+  if (tokens.length === 0 || tokens.some((t) => NON_EXEC_TEST_FLAG_SET.has(t))) return false;
+  if (E2E_RUNNER_TOKEN_RE.test(tokens[0])) return true;
+  if ((tokens[0] === 'node' || tokens[0] === 'bash' || tokens[0] === 'sh') && tokens.length >= 2) {
+    return E2E_RUNNER_TOKEN_RE.test(tokens[1]);
+  }
+  return false;
 }
 
 function acceptHasRealRuntimeOrTest(cmd = '') {

@@ -533,6 +533,38 @@ test('GHS-07: pm-triage validate rejects findings-only and ss-build-tables-only 
   assert.equal(rE2eList.ok, false);
   assert.match(rE2eList.reason, /GHS-07/);
 
+  // Rejects non-executing commands that merely mention tools/e2e/run.mjs as an argument (echo/grep/cat/test -f/node --check)
+  for (const fakeRunnerCmd of [
+    'echo tools/e2e/run.mjs && lift/target/release/ss-build tables',
+    'grep -q run tools/e2e/run.mjs && lift/target/release/ss-build tables',
+    'cat tools/e2e/run.mjs && lift/target/release/ss-build tables',
+    'test -f tools/e2e/run.mjs && lift/target/release/ss-build tables',
+    'node --check tools/e2e/run.mjs && lift/target/release/ss-build tables',
+  ]) {
+    const rFakePlugin = checkIssue(
+      '内蔵エフェクト Fruity Delay 2 を 1 プラグイン 1 wasm で追加する',
+      `## 対象\n- \`lift/plugins/sytrus/plugin.tsv\`\n\`\`\`accept\n${fakeRunnerCmd}\n\`\`\``,
+    );
+    assert.equal(rFakePlugin.ok, false, `non-executing runner mention must be rejected for plugin task: ${fakeRunnerCmd}`);
+    assert.match(rFakePlugin.error, /GHS-07/);
+
+    const rFakeFindings = validateRuntimeAcceptForTask({
+      title: 'ランタイム構成の整理を実装する',
+      body: 'lift/runtime/ss_vfs.c を更新する。',
+      acceptCmd: `test -f pm-work/findings/notes.md && ${fakeRunnerCmd}`,
+    });
+    assert.equal(rFakeFindings.ok, false, `non-executing runner mention must not bypass findings gate: ${fakeRunnerCmd}`);
+    assert.match(rFakeFindings.reason, /GHS-07/);
+  }
+
+  // Allows real E2E runner execution with --only
+  const okE2eExec = validateRuntimeAcceptForTask({
+    title: 'E2E 網羅: Mixer の 5 項目をシナリオで確かめる',
+    body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加する。',
+    acceptCmd: 'node tools/e2e/run.mjs --only windows/mixer/solo',
+  });
+  assert.equal(okE2eExec.ok, true, `real E2E runner execution must pass: ${okE2eExec.reason ?? ''}`);
+
   // Allows builtin plugin task with real plugin-run verification (run.mjs, flp.mjs, measure.mjs)
   const okPluginRun = checkIssue(
     '内蔵エフェクト Fruity Balance を 1 プラグイン 1 wasm で追加する',
