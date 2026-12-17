@@ -24,7 +24,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkDir, externalEntries, LIST_FILE, lockEntry } from './check.mjs';
+import { checkDir, externalEntries, LIST_FILE, lockEntry, safeKey, safeName, safePathArg } from './check.mjs';
 import { innoFiles, isInnoSetupFile } from './inno.mjs';
 import { nsisBlockFiles } from './nsis.mjs';
 import { isPe, peImports } from './pe.mjs';
@@ -37,6 +37,7 @@ const ZIP_EXT = /\.zip$/i;
 const PLUGIN_TSV = path.join(ROOT, 'inputs/external-plugins.tsv');
 const EXTRA_TSV = path.join(ROOT, 'ci/external-extra.tsv');
 const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
+const RESTORED_INPUTS = [path.join(ROOT, 'lift/out-app/external'), EXTRA_DIR];
 const PLUGIN_TSV_COLUMNS = 10;
 const INNO_FORMATS = ['VST3', 'VST2'];
 const VST3_FORMAT = /^VST3(\(|$)/;
@@ -107,18 +108,28 @@ export function binariesOf(file, depth = 0) {
   return inner;
 }
 
-/** the columns of each row of inputs/external-plugins.tsv (after its header, checked to be the 10 columns ending in sha256) */
+/**
+ * the columns of each row of inputs/external-plugins.tsv (after its header, checked to be the 10 columns ending in sha256). Each row must have 10 columns, a
+ * whole byte count, a 64-digit sha256 and a safe path (no absolute path, no ".." segment), so that a malformed row is refused whichever installer it names.
+ */
 function pluginLines(tsvText) {
   const [head, ...lines] = tsvText.split(/\r\n|\r|\n/).filter((ln) => ln !== '');
   const cols = (head ?? '').split('\t');
   if (cols.length !== PLUGIN_TSV_COLUMNS || cols[PLUGIN_TSV_COLUMNS - 1] !== 'sha256') throw new Error('inputs/external-plugins.tsv の見出しが sha256 で終わる 10 列ではない');
-  return lines.map((ln) => ln.split('\t'));
+  return lines.map((ln) => {
+    const c = ln.split('\t');
+    if (c.length !== PLUGIN_TSV_COLUMNS || !/^\d+$/.test(c[4]) || !/^[0-9a-f]{64}$/.test(c[9])) {
+      throw new Error('inputs/external-plugins.tsv の行が 10 列・整数の大きさ・64 桁の sha256 ではない');
+    }
+    safeKey(c[3]);
+    return c;
+  });
 }
 
 /** the rows of inputs/external-plugins.tsv for the installer `name` whose format passes `kind`: the path column is the PE's path */
 function rowsOf(tsvText, name, kind) {
   return pluginLines(tsvText).filter((c) => c[1] === name && kind(c[2])).map((c) => ({
-    plugin: c[0], path: c[3], base: path.posix.basename(c[3]), bytes: Number(c[4]), sha256: c[9],
+    plugin: c[0], path: c[3], base: safeName(path.posix.basename(c[3])), bytes: Number(c[4]), sha256: c[9],
   }));
 }
 
@@ -132,14 +143,21 @@ export function vst3Rows(tsvText, name) {
   return rowsOf(tsvText, name, (format) => VST3_FORMAT.test(format));
 }
 
-/** the installers of `group` in ci/external-extra.tsv: [{ group, slug, key, name }] (preserves full R2 key for nested paths) */
+/** the installers of `group` in ci/external-extra.tsv: [{ group, slug, key, name }] (preserves full R2 key for nested paths; each row has 5 columns) */
 export function extraInstallers(tsvText, group) {
-  return tsvText.split(/\r\n|\r|\n/).filter((ln) => ln !== '' && !ln.startsWith('#')).map((ln) => ln.split('\t'))
-    .filter((c) => c[1] === group).map((c) => ({ group: c[1], slug: c[0], key: c[2], name: path.posix.basename(c[2]) }));
+  safeName(group);
+  return tsvText.split(/\r\n|\r|\n/).filter((ln) => ln !== '' && !ln.startsWith('#')).map((ln) => {
+    const c = ln.split('\t');
+    if (c.length !== 5) throw new Error('ci/external-extra.tsv の行が 5 列ではない');
+    return c;
+  }).filter((c) => c[1] === group).map((c) => ({
+    group: c[1], slug: c[0], key: safeKey(c[2]), name: safeName(path.posix.basename(c[2])),
+  }));
 }
 
 /** resolves the unique ci/artifacts.lock key whose basename is `name` (handles nested keys such as installers/Softube/...; fails closed if missing or ambiguous) */
 export function lockKeyForName(lockText, name) {
+  safeName(name);
   const hits = lockText.split(/\r\n|\r|\n/)
     .filter((ln) => ln !== '' && !ln.startsWith('#'))
     .map((ln) => ln.split('\t')[0])
@@ -184,7 +202,7 @@ function rowIndex(r, names, exactDepth = false) {
 function checkedBinary(r, item, data) {
   const sha256 = crypto.createHash('sha256').update(data).digest('hex');
   if (data.length !== r.bytes || sha256 !== r.sha256) throw new Error(`${r.plugin}: ${r.path} の大きさか sha256 が inputs/external-plugins.tsv と違う`);
-  return { plugin: r.plugin, base: path.posix.basename(item), data, sha256 };
+  return { plugin: r.plugin, base: safeName(path.posix.basename(item)), data, sha256 };
 }
 
 /**
@@ -215,11 +233,54 @@ export function innoPlugins(buf, rows) {
   return matchRows(rows, innoFiles(buf, (dest) => rows.some((r) => namesItem(r.path, innoName(dest)))));
 }
 
-/** each binary written to out/<plugin>/<base> (the plugin's name in lower case, its other characters as "-"), and its line printed */
-function writeBinaries(binaries, out) {
+/**
+ * why the staging folder `out` must not be emptied and created again, or null when it may be. Refused: the file system root, the repository or a folder that
+ * contains it; a folder inside the repository other than `.tmp-*` at its top or one below lift/out-app/; and a folder that contains or lies in an input or in a
+ * restored folder (RESTORED_INPUTS), so that no tracked source and no restored installer is ever removed.
+ */
+export function stageRefusal(out, inputs) {
+  const target = path.resolve(out);
+  const within = (p, base) => p === base || p.startsWith(base + path.sep);
+  if (target === path.parse(target).root || within(ROOT, target)) return 'ファイル・システムの根か、リポジトリを含むフォルダ';
+  if (within(target, ROOT)) {
+    const [top, sub, ...rest] = path.relative(ROOT, target).split(path.sep);
+    if (!(top.startsWith('.tmp-') || (top === 'lift' && sub === 'out-app' && rest.length > 0))) {
+      return 'リポジトリの中の、.tmp-* でも lift/out-app/ の下でもないフォルダ';
+    }
+  }
+  const overlaps = [...inputs, ...RESTORED_INPUTS].some((p) => within(path.resolve(p), target) || within(target, path.resolve(p)));
+  return overlaps ? '入力か復元したフォルダと重なるフォルダ' : null;
+}
+
+/** the folder of a plugin under the staging folder: its name in lower case, its other characters as "-" */
+const pluginDir = (plugin) => plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+/**
+ * opens the staging folder `out` for one run: checked by stageRefusal, then created. Returns the set of the plugin folders this run has renewed. The pipeline
+ * (ss-build's extract stage) writes the external and the additional groups' modules into one folder, one run each, so a run renews only the plugin folders it writes.
+ */
+function openStage(out, inputs) {
+  const refusal = stageRefusal(out, inputs);
+  if (refusal) throw new Error(`取り出し先 ${out} は ${refusal} なので、作り直さない`);
+  fs.mkdirSync(path.resolve(out), { recursive: true });
+  return new Set();
+}
+
+/** empties and creates the folder of `plugin` under `out` before this run's first file of it, so nothing of an earlier run in that folder stays */
+function renewPluginDir(out, plugin, renewed) {
+  const dir = path.join(path.resolve(out), pluginDir(plugin));
+  if (renewed.has(dir)) return;
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  renewed.add(dir);
+}
+
+/** each binary written to out/<plugin>/<base> (the plugin's folder renewed by this run first), and its line printed */
+function writeBinaries(binaries, out, inputs) {
+  const renewed = openStage(out, inputs);
   for (const b of binaries) {
-    const dest = path.join(out, b.plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), b.base);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    renewPluginDir(out, b.plugin, renewed);
+    const dest = path.join(out, pluginDir(b.plugin), b.base);
     fs.writeFileSync(dest, b.data);
     process.stdout.write(`${JSON.stringify({ plugin: b.plugin, path: b.base, bytes: b.data.length, sha256: b.sha256 })}\n`);
   }
@@ -236,7 +297,7 @@ export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifact
   }
   const rows = inventoryRows(fs.readFileSync(pluginTsvPath, 'utf8'), name);
   if (rows.length === 0) throw new Error(`${name} は inputs/external-plugins.tsv に無い`);
-  writeBinaries(innoPlugins(fs.readFileSync(file), rows), out);
+  writeBinaries(innoPlugins(fs.readFileSync(file), rows), out, [file]);
   return 0;
 }
 
@@ -292,14 +353,14 @@ export function extractExtra(group, out, {
   const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name),
     () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format))));
   if (binaries.length === 0) throw new Error(`${group} の installer に抽出対象の行が無い`);
-  writeBinaries(binaries, out);
+  writeBinaries(binaries, out, [dir]);
   return 0;
 }
 
-/** writes each extracted binary to out/<plugin>/<base>, prints its JSON line, and appends its TSV row */
-function emitBinary(plugin, b, out, rows) {
-  const target = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(b.path));
-  fs.mkdirSync(path.dirname(target), { recursive: true });
+/** writes each extracted binary to out/<plugin>/<base> (the plugin's folder renewed by this run first), prints its JSON line, and appends its TSV row */
+function emitBinary(plugin, b, out, rows, renewed) {
+  renewPluginDir(out, plugin, renewed);
+  const target = path.join(out, pluginDir(plugin), safeName(path.posix.basename(b.path)));
   fs.writeFileSync(target, b.data);
   const row = {
     plugin, path: b.path, bytes: b.data.length,
@@ -320,14 +381,26 @@ function writeTsv(tsv, rows) {
 function extractFile(file, out, tsv) {
   const bins = binariesOf(file);
   if (bins.length === 0) throw new Error(`${file} から VST3 バイナリが見つからない`);
+  const renewed = openStage(out, [file]);
   const rows = [];
   for (const b of bins) {
     const base = path.posix.basename(b.path);
     const plugin = base.slice(0, base.length - path.posix.extname(base).length);
-    emitBinary(plugin, b, out, rows);
+    emitBinary(plugin, b, out, rows, renewed);
   }
   if (tsv) writeTsv(tsv, rows);
   return 0;
+}
+
+/** whether every CLI value passes its check; a refused value is named on stderr, and the caller exits 64 before anything is read or written */
+function argsSafe(check) {
+  try {
+    check();
+    return true;
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
+    return false;
+  }
 }
 
 function main(argv) {
@@ -348,6 +421,11 @@ function main(argv) {
       process.stderr.write('usage: tools/external-inputs/extract.mjs --file FILE OUT [--tsv FILE]\n');
       return 64;
     }
+    if (!argsSafe(() => {
+      safePathArg(args[0]);
+      safePathArg(args[1]);
+      if (tsv) safePathArg(tsv);
+    })) return 64;
     try {
       return extractFile(args[0], args[1], tsv);
     } catch (e) {
@@ -360,6 +438,10 @@ function main(argv) {
       process.stderr.write('usage: tools/external-inputs/extract.mjs --extra GROUP OUT\n');
       return 64;
     }
+    if (!argsSafe(() => {
+      safeName(args[1]);
+      safePathArg(args[2]);
+    })) return 64;
     try {
       return extractExtra(args[1], args[2]);
     } catch (e) {
@@ -372,6 +454,10 @@ function main(argv) {
       process.stderr.write('usage: tools/external-inputs/extract.mjs --inno FILE OUT\n');
       return 64;
     }
+    if (!argsSafe(() => {
+      safePathArg(args[1]);
+      safePathArg(args[2]);
+    })) return 64;
     try {
       return extractInno(args[1], args[2]);
     } catch (e) {
@@ -389,10 +475,16 @@ function main(argv) {
     }
   }
   const [dir, out] = args;
-  if (!dir || !out) {
+  if (!dir || !out || args.length !== 2 || lock === undefined || tsv === undefined) {
     process.stderr.write('usage: tools/external-inputs/extract.mjs DIR OUT [--lock FILE] [--tsv FILE]\n');
     return 64;
   }
+  if (!argsSafe(() => {
+    safePathArg(dir);
+    safePathArg(out);
+    safePathArg(lock);
+    if (tsv) safePathArg(tsv);
+  })) return 64;
   let entries;
   try {
     entries = externalEntries(fs.readFileSync(lock, 'utf8'), fs.readFileSync(LIST_FILE, 'utf8'));
@@ -408,10 +500,11 @@ function main(argv) {
   const rows = [];
   const plugins = new Set();
   try {
+    const renewed = openStage(out, [dir]);
     for (const e of entries) {
       const plugin = pluginName(e.used);
       for (const b of binariesOf(path.join(dir, e.name))) {
-        emitBinary(plugin, b, out, rows);
+        emitBinary(plugin, b, out, rows, renewed);
         plugins.add(plugin);
       }
     }

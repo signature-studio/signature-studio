@@ -11,26 +11,60 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const CHUNK = 1 << 24;
 
 export const LIST_FILE = path.join(ROOT, 'ci/external-installers.txt');
+const LOCK_COLUMNS = 5;
+
+/** a key of ci/artifacts.lock or the list: "/"-separated segments, none empty, "." or ".."; no absolute path, backslash, colon or control character */
+export function safeKey(key) {
+  if (typeof key !== 'string' || key.startsWith('/') || /[\x00-\x1f\x7f\\:]/.test(key) || key.split('/').some((s) => s === '' || s === '.' || s === '..')) {
+    throw new Error(`外部入力の key が安全でない: ${JSON.stringify(key)}`);
+  }
+  return key;
+}
+
+/** a name made from a key, an archive item or an argument: one path segment (no "/", "\", ".." or ".", no colon or control character) */
+export function safeName(name) {
+  if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[\x00-\x1f\x7f/\\:]/.test(name)) {
+    throw new Error(`外部入力の名前が安全でない: ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+/** a path given on the command line (DIR, OUT, --lock, --tsv, FILE): not empty, no control character, and no ".." segment; absolute paths are the operator's own */
+export function safePathArg(p) {
+  if (typeof p !== 'string' || p === '' || /[\x00-\x1f\x7f]/.test(p) || p.split(/[\\/]/).includes('..')) {
+    throw new Error(`CLI 引数の path が安全でない: ${JSON.stringify(p)}`);
+  }
+  return p;
+}
 
 function lockRows(lockText) {
   return lockText.split(/\r\n|\r|\n/)
     .filter((ln) => ln !== '' && !ln.startsWith('#'))
-    .map((ln) => ln.split('\t'));
+    .map((ln) => {
+      const c = ln.split('\t');
+      if (c.length !== LOCK_COLUMNS) throw new Error('ci/artifacts.lock の行が 5 列ではない');
+      return c;
+    });
+}
+
+/** the checkDir entry of a lock row: the name is the basename of its key, so the key must be a safe key whose basename is a safe name */
+function entryOf(c) {
+  return { name: safeName(path.posix.basename(safeKey(c[0]))), size: Number(c[1]), sha256: c[2], used: c[4] };
 }
 
 /** the rows of the lock whose key is in the list (one key per line, lock order). A key of the list that the lock does not have is an error. */
 export function externalEntries(lockText, listText) {
-  const keys = listText.split(/\r\n|\r|\n/).filter((ln) => ln !== '');
+  const keys = listText.split(/\r\n|\r|\n/).filter((ln) => ln !== '').map(safeKey);
   const rows = lockRows(lockText);
   if (!keys.every((k) => rows.some((c) => c[0] === k))) throw new Error('ci/external-installers.txt の key が ci/artifacts.lock に無い');
-  return rows.filter((c) => keys.includes(c[0])).map((c) => ({ name: path.posix.basename(c[0]), size: Number(c[1]), sha256: c[2], used: c[4] }));
+  return rows.filter((c) => keys.includes(c[0])).map(entryOf);
 }
 
 /** the row of the lock whose key is `key` (for an installer that is not in the list), in the form of checkDir's entries */
 export function lockEntry(lockText, key) {
-  const row = lockRows(lockText).find((c) => c[0] === key);
+  const row = lockRows(lockText).find((c) => c[0] === safeKey(key));
   if (!row) throw new Error(`ci/artifacts.lock に ${key} が無い`);
-  return { name: path.posix.basename(row[0]), size: Number(row[1]), sha256: row[2], used: row[4] };
+  return entryOf(row);
 }
 
 function sha256File(file) {
@@ -70,9 +104,16 @@ function main(argv) {
     lock = args[at + 1];
     args.splice(at, 2);
   }
-  const [dir] = args;
-  if (!dir || lock === undefined) {
+  const [dir, ...extra] = args;
+  if (!dir || dir.startsWith('--') || extra.length > 0 || lock === undefined) {
     process.stderr.write('usage: tools/external-inputs/check.mjs DIR [--lock FILE]\n');
+    return 64;
+  }
+  try {
+    safePathArg(dir);
+    safePathArg(lock);
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
     return 64;
   }
   let entries;
