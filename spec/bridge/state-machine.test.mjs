@@ -1,0 +1,528 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
+import {
+  createInitialIssueRecord,
+  normalizeFailureSignature,
+  transition,
+} from '../../pm-work/project-bridge/src/state-machine.ts';
+
+const T0 = 1_765_000_000_000;
+const SHA = (i) => String(i).padStart(40, 'a');
+
+describe('FSM state-machine.ts', () => {
+  it('issue.opened launches trusted unblocked Task, parks blocked or untrusted issues', () => {
+    const ok = transition(
+      null,
+      101,
+      {
+        type: 'issue.opened',
+        isTask: true,
+        authorTrusted: true,
+        blockedBy: [],
+        nodeId: 'I_101',
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(ok.next.state, 'Running');
+    assert.equal(ok.next.attemptCount, 1);
+    assert.equal(ok.next.leaseExpiresAt, T0 + FSM_THRESHOLDS.leaseMs);
+    assert.equal(
+      ok.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+    );
+    assert.equal(
+      ok.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In progress'),
+      true,
+    );
+
+    const paused = transition(
+      null,
+      102,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: true },
+      T0,
+    );
+    assert.equal(paused.next.state, 'Ready');
+    assert.equal(
+      paused.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    const blocked = transition(
+      null,
+      103,
+      {
+        type: 'issue.opened',
+        isTask: true,
+        authorTrusted: true,
+        blockedBy: [50],
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(blocked.next.state, 'Backlog');
+    assert.deepEqual(blocked.next.blockedBy, [50]);
+    assert.equal(
+      blocked.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    const untrusted = transition(
+      null,
+      104,
+      {
+        type: 'issue.opened',
+        isTask: true,
+        authorTrusted: false,
+        blockedBy: [],
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(untrusted.next.state, 'Backlog');
+    assert.equal(untrusted.effects.length, 0);
+
+    const nonTask = transition(
+      null,
+      105,
+      {
+        type: 'issue.opened',
+        isTask: false,
+        authorTrusted: true,
+        blockedBy: [],
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(nonTask.next.state, 'Backlog');
+    assert.equal(nonTask.effects.length, 0);
+  });
+
+  it('worker.failed infra does NOT increment substantiveFailures and schedules retry alarm', () => {
+    const running = transition(
+      null,
+      200,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+    const res = transition(
+      running,
+      200,
+      { type: 'worker.failed', stage: 'infra', summary: 'runner lost', killSwitch: false },
+      T0 + 5_000,
+    );
+    assert.equal(res.next.state, 'Ready');
+    assert.equal(res.next.substantiveFailures, 0);
+    assert.equal(res.next.consecutiveIdenticalFailures, 0);
+    assert.equal(res.next.modelTier, 'primary');
+    assert.equal(
+      res.effects.some(
+        (e) => e.kind === 'schedule-retry-alarm' && e.runAt === T0 + 5_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
+      ),
+      true,
+    );
+  });
+
+  it('identical-failure cap at 4 escalates ONCE to slow (L-113), then halts cleanly on 5th', () => {
+    let rec = transition(
+      null,
+      201,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+
+    // Normalize equivalent signatures across timestamps/SHAs/line numbers
+    const s1 = normalizeFailureSignature('error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms');
+    const s2 = normalizeFailureSignature('error at 2026-12-17T11:22:33Z sha cafebabe456 src/a.rs:99:1 888ms');
+    assert.equal(s1, s2);
+
+    // Failures 1..3: #3 triggers decompose
+    for (let i = 1; i <= 3; i++) {
+      const step = transition(
+        rec,
+        201,
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: `compile err sha ${SHA(i)}`,
+          killSwitch: false,
+        },
+        T0 + i * 1000,
+      );
+      rec = step.next;
+      assert.equal(rec.consecutiveIdenticalFailures, i);
+      if (i === 3) {
+        assert.equal(
+          step.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+          true,
+        );
+        assert.equal(rec.decomposeRequestCount, 1);
+      }
+    }
+
+    // Failure 4: escalates ONCE to slow (L-113)
+    const f4 = transition(
+      rec,
+      201,
+      {
+        type: 'worker.failed',
+        stage: 'judge',
+        summary: `compile err sha ${SHA(4)}`,
+        killSwitch: false,
+      },
+      T0 + 4000,
+    );
+    assert.equal(f4.next.state, 'Running');
+    assert.equal(f4.next.modelTier, 'slow_used');
+    assert.equal(
+      f4.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+
+    // Failure 5: slow already used -> transitions cleanly to Halted
+    const f5 = transition(
+      f4.next,
+      201,
+      {
+        type: 'worker.failed',
+        stage: 'judge',
+        summary: `compile err sha ${SHA(5)}`,
+        killSwitch: false,
+      },
+      T0 + 5000,
+    );
+    assert.equal(f5.next.state, 'Halted');
+    assert.equal(f5.next.haltedReason, 'identical_failure');
+    assert.equal(
+      f5.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+      true,
+    );
+    assert.equal(
+      f5.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      f5.effects.some((e) => e.kind === 'post-comment'),
+      true,
+    );
+  });
+
+  it('substantive cap at 12 (distinct errors) escalates slow once, then halts; decompose capped at 3', () => {
+    let rec = transition(
+      null,
+      202,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+
+    for (let i = 1; i <= 11; i++) {
+      const step = transition(
+        rec,
+        202,
+        {
+          type: 'worker.failed',
+          stage: 'agent',
+          summary: `distinct-error-kind-${String.fromCharCode(64 + i)}`,
+          killSwitch: false,
+        },
+        T0 + i * 1000,
+      );
+      rec = step.next;
+      assert.equal(rec.state, 'Running');
+    }
+    assert.equal(rec.decomposeRequestCount, 3);
+    assert.equal(rec.substantiveFailures, 11);
+
+    // 12th substantive failure -> single-shot slow escalation
+    const f12 = transition(
+      rec,
+      202,
+      {
+        type: 'worker.failed',
+        stage: 'open-pr',
+        summary: 'distinct-error-kind-L',
+        killSwitch: false,
+      },
+      T0 + 12_000,
+    );
+    assert.equal(f12.next.state, 'Running');
+    assert.equal(f12.next.modelTier, 'slow_used');
+    assert.equal(
+      f12.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+
+    // 13th substantive failure -> Halted (substantive_cap)
+    const f13 = transition(
+      f12.next,
+      202,
+      {
+        type: 'worker.failed',
+        stage: 'diff-review',
+        summary: 'distinct-error-kind-M',
+        killSwitch: false,
+      },
+      T0 + 13_000,
+    );
+    assert.equal(f13.next.state, 'Halted');
+    assert.equal(f13.next.haltedReason, 'substantive_cap');
+  });
+
+  it('review.changes_requested deduplicates SHAs and halts on CR ping-pong cap (10 distinct SHAs)', () => {
+    let rec = transition(
+      null,
+      203,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+
+    for (let i = 1; i <= 9; i++) {
+      rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(i) }, T0 + i * 100).next;
+      assert.equal(rec.state, 'InReview');
+      const cr = transition(
+        rec,
+        203,
+        { type: 'review.changes_requested', headSha: SHA(i), killSwitch: false },
+        T0 + i * 100 + 10,
+      );
+      assert.equal(cr.next.state, 'Running');
+      assert.equal(cr.next.changesRequestedShas.length, i);
+      rec = cr.next;
+    }
+
+    // Duplicate SHA is ignored
+    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9) }, T0 + 2000).next;
+    const dup = transition(
+      rec,
+      203,
+      { type: 'review.changes_requested', headSha: SHA(9), killSwitch: false },
+      T0 + 2010,
+    );
+    assert.equal(dup.effects.length, 0);
+    assert.equal(dup.next.state, 'InReview');
+
+    // 10th distinct SHA escalates once to slow
+    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
+    const cr10 = transition(
+      rec,
+      203,
+      { type: 'review.changes_requested', headSha: SHA(10), killSwitch: false },
+      T0 + 3010,
+    );
+    assert.equal(cr10.next.state, 'Running');
+    assert.equal(cr10.next.modelTier, 'slow_used');
+    assert.equal(
+      cr10.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+
+    // 11th distinct SHA halts cleanly
+    rec = transition(cr10.next, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(11) }, T0 + 4000).next;
+    const cr11 = transition(
+      rec,
+      203,
+      { type: 'review.changes_requested', headSha: SHA(11), killSwitch: false },
+      T0 + 4010,
+    );
+    assert.equal(cr11.next.state, 'Halted');
+    assert.equal(cr11.next.haltedReason, 'cr_pingpong');
+  });
+
+  it('cron.lease_expired recovers >180m ghost runs, increments substantiveFailures, never wakes Halted', () => {
+    const running = transition(
+      null,
+      204,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+
+    // Still within 180m window -> no-op
+    const early = transition(
+      running,
+      204,
+      { type: 'cron.lease_expired', killSwitch: false },
+      T0 + FSM_THRESHOLDS.staleRecoveryMs,
+    );
+    assert.equal(early.effects.length, 0);
+
+    // Past >180m -> recovers and increments substantiveFailures
+    const stale = transition(
+      running,
+      204,
+      { type: 'cron.lease_expired', killSwitch: false },
+      T0 + FSM_THRESHOLDS.staleRecoveryMs + 1,
+    );
+    assert.equal(stale.next.state, 'Running');
+    assert.equal(stale.next.substantiveFailures, 1);
+    assert.equal(
+      stale.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'stale-lease-recovery'),
+      true,
+    );
+
+    // Halted issue is never restarted by cron
+    const halted = {
+      ...running,
+      state: 'Halted',
+      haltedReason: 'identical_failure',
+      leaseExpiresAt: T0,
+    };
+    const cronHalted = transition(halted, 204, { type: 'cron.lease_expired', killSwitch: false }, T0 + 999_999_999);
+    assert.equal(cronHalted.next.state, 'Halted');
+    assert.equal(cronHalted.effects.length, 0);
+  });
+
+  it('trusted operator reset and blocker unblock resume halted/blocked tasks; untrusted ignored', () => {
+    const halted = {
+      ...createInitialIssueRecord(205, { isTask: true, authorTrusted: true }, T0),
+      state: 'Halted',
+      substantiveFailures: 12,
+      consecutiveIdenticalFailures: 4,
+      changesRequestedShas: [SHA(1)],
+      decomposeRequestCount: 3,
+      modelTier: 'slow_used',
+      haltedReason: 'identical_failure',
+    };
+
+    const untrusted = transition(
+      halted,
+      205,
+      { type: 'operator.reset', senderTrusted: false, killSwitch: false },
+      T0 + 100,
+    );
+    assert.equal(untrusted.next.state, 'Halted');
+    assert.equal(untrusted.effects.length, 0);
+
+    const reset = transition(halted, 205, { type: 'operator.reset', senderTrusted: true, killSwitch: false }, T0 + 200);
+    assert.equal(reset.next.state, 'Running');
+    assert.equal(reset.next.substantiveFailures, 0);
+    assert.equal(reset.next.consecutiveIdenticalFailures, 0);
+    assert.equal(reset.next.changesRequestedShas.length, 0);
+    assert.equal(reset.next.modelTier, 'primary');
+    assert.equal(reset.next.haltedReason, null);
+
+    // Blocker unblock
+    const blocked = createInitialIssueRecord(206, { isTask: true, authorTrusted: true, blockedBy: [10, 20] }, T0);
+    const b1 = transition(blocked, 206, { type: 'blocker.closed', blockerNumber: 10, killSwitch: false }, T0 + 10);
+    assert.equal(b1.next.state, 'Backlog');
+    assert.deepEqual(b1.next.blockedBy, [20]);
+    const b2 = transition(b1.next, 206, { type: 'blocker.closed', blockerNumber: 20, killSwitch: false }, T0 + 20);
+    assert.equal(b2.next.state, 'Running');
+    assert.deepEqual(b2.next.blockedBy, []);
+  });
+
+  it('issue.closed enforces HRN-03: replenish ONLY on completed + Task + trusted author', () => {
+    const trustedTask = createInitialIssueRecord(300, { isTask: true, authorTrusted: true }, T0);
+    const completed = transition(
+      trustedTask,
+      300,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 10,
+    );
+    assert.equal(completed.next.state, 'Done');
+    assert.equal(
+      completed.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'replenish'),
+      true,
+    );
+    assert.equal(
+      completed.effects.some((e) => e.kind === 'unblock-dependents' && e.closedIssue === 300),
+      true,
+    );
+
+    // not_planned -> NO replenish
+    const notPlanned = transition(
+      trustedTask,
+      300,
+      { type: 'issue.closed', stateReason: 'not_planned', killSwitch: false },
+      T0 + 10,
+    );
+    assert.equal(notPlanned.next.state, 'Done');
+    assert.equal(
+      notPlanned.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    // untrusted author -> NO replenish
+    const untrusted = createInitialIssueRecord(301, { isTask: true, authorTrusted: false }, T0);
+    const closedUntrusted = transition(
+      untrusted,
+      301,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 10,
+    );
+    assert.equal(
+      closedUntrusted.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    // non-Task -> NO replenish
+    const nonTask = createInitialIssueRecord(302, { isTask: false, authorTrusted: true }, T0);
+    const closedNonTask = transition(
+      nonTask,
+      302,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 10,
+    );
+    assert.equal(
+      closedNonTask.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+  });
+
+  it('ci.failed, pr.dequeued, review.approved, pr.closed_unmerged, and pm.decomposed obey guards', () => {
+    const inReview = {
+      ...createInitialIssueRecord(400, { isTask: true, authorTrusted: true }, T0),
+      state: 'InReview',
+      activePrNumber: 900,
+      activePrSha: SHA(1),
+    };
+
+    // Non-blocking Auto-Merge Gate failure ignored
+    const ignCi = transition(
+      inReview,
+      400,
+      { type: 'ci.failed', headSha: SHA(1), checkName: 'Auto-Merge Gate', killSwitch: false },
+      T0,
+    );
+    assert.equal(ignCi.effects.length, 0);
+
+    // Real CI failure launches worker
+    const realCi = transition(
+      inReview,
+      400,
+      { type: 'ci.failed', headSha: SHA(1), checkName: 'Merge Gate (app-ci)', killSwitch: false },
+      T0,
+    );
+    assert.equal(realCi.next.state, 'Running');
+    assert.equal(realCi.next.substantiveFailures, 1);
+
+    // Manual dequeue ignored; conflict dequeue launches worker
+    const manualDq = transition(inReview, 400, { type: 'pr.dequeued', reason: 'MANUAL', killSwitch: false }, T0);
+    assert.equal(manualDq.effects.length, 0);
+    const autoDq = transition(inReview, 400, { type: 'pr.dequeued', reason: 'MERGE_CONFLICT', killSwitch: false }, T0);
+    assert.equal(autoDq.next.state, 'Running');
+
+    // review.approved emits auto-merge-recheck
+    const approved = transition(
+      inReview,
+      400,
+      { type: 'review.approved', headSha: SHA(1), allRequiredGreen: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(
+      approved.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge-recheck'),
+      true,
+    );
+
+    // pr.closed_unmerged clears PR and re-launches
+    const closedPr = transition(inReview, 400, { type: 'pr.closed_unmerged', issueOpen: true, killSwitch: false }, T0);
+    assert.equal(closedPr.next.activePrNumber, null);
+    assert.equal(closedPr.next.state, 'Running');
+
+    // pm.decomposed moves to Backlog with prereqs
+    const dec = transition(inReview, 400, { type: 'pm.decomposed', prereqNumbers: [401, 402] }, T0);
+    assert.equal(dec.next.state, 'Backlog');
+    assert.deepEqual(dec.next.blockedBy, [401, 402]);
+    assert.equal(dec.next.pmDecomposedCount, 1);
+  });
+});

@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
+import { createMemorySql, installCloudflareShim } from './_helpers.mjs';
+
+installCloudflareShim();
+const { BridgeSqlStore, BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
+
+const T0 = 1_765_000_000_000;
+
+describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
+  it('creates 4 tables, persists CRUD, and enforces idempotency keys with pruning', () => {
+    const sql = createMemorySql();
+    const store = new BridgeSqlStore(sql);
+
+    const first = store.applyEvent(
+      10,
+      {
+        type: 'issue.opened',
+        isTask: true,
+        authorTrusted: true,
+        blockedBy: [],
+        nodeId: 'I_10',
+        killSwitch: false,
+      },
+      T0,
+      'webhook:del-1',
+    );
+    assert.equal(first.duplicate, false);
+    assert.equal(first.record.state, 'Running');
+    assert.equal(first.record.attemptCount, 1);
+
+    // Duplicate delivery is strictly idempotent
+    const dup = store.applyEvent(
+      10,
+      { type: 'worker.failed', stage: 'agent', summary: 'boom', killSwitch: false },
+      T0 + 1000,
+      'webhook:del-1',
+    );
+    assert.equal(dup.duplicate, true);
+    assert.equal(dup.effects.length, 0);
+    assert.equal(store.getIssue(10)?.substantiveFailures, 0);
+
+    // Idempotency key pruning
+    assert.equal(store.hasIdempotencyKey('webhook:del-1'), true);
+    store.pruneIdempotencyKeys(T0 + FSM_THRESHOLDS.idempotencyRetentionMs + 1);
+    assert.equal(store.hasIdempotencyKey('webhook:del-1'), false);
+  });
+
+  it('atomically unblocks dependents in one SQL sweep on issue.closed', () => {
+    const store = new BridgeSqlStore(createMemorySql());
+    store.seedIssues(
+      [
+        { issueNumber: 1, state: 'Running', isTask: true, authorTrusted: true, blockedBy: [] },
+        { issueNumber: 2, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [1] },
+        { issueNumber: 3, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [1, 99] },
+        {
+          issueNumber: 4,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [1],
+          haltedReason: 'needs_owner',
+        },
+      ],
+      T0,
+    );
+
+    const closed = store.applyEvent(
+      1,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 1000,
+    );
+    assert.equal(closed.record.state, 'Done');
+    assert.deepEqual(closed.unblockedIssues, [2, 4]);
+    assert.equal(store.getIssue(2)?.state, 'Running');
+    assert.deepEqual(store.getIssue(2)?.blockedBy, []);
+    assert.equal(store.getIssue(3)?.state, 'Backlog');
+    assert.deepEqual(store.getIssue(3)?.blockedBy, [99]);
+    // needs_owner halted issue stays Halted even after blocker closes
+    assert.equal(store.getIssue(4)?.state, 'Halted');
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2),
+      true,
+    );
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 4),
+      false,
+    );
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'replenish'),
+      true,
+    );
+  });
+
+  it('recovers expired leases >180m, drains Ready queue with limits, and seeds idempotently', () => {
+    const store = new BridgeSqlStore(createMemorySql());
+    store.applyEvent(
+      20,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    );
+    store.applyEvent(
+      21,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: true },
+      T0,
+    );
+    store.applyEvent(
+      22,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: true },
+      T0,
+    );
+
+    // Drain Ready with limit=1
+    const d1 = store.drainReadyIssues(T0 + 1000, 1);
+    assert.deepEqual(d1.launched, [21]);
+    assert.equal(d1.remaining, 1);
+    assert.equal(store.getIssue(21)?.state, 'Running');
+    assert.equal(store.getIssue(22)?.state, 'Ready');
+
+    // Recover expired lease for #20 only (>180m after T0)
+    const r = store.recoverExpiredLeases(T0 + FSM_THRESHOLDS.staleRecoveryMs + 1, 8);
+    assert.deepEqual(r.recovered, [20]);
+    assert.equal(store.getIssue(20)?.substantiveFailures, 1);
+
+    // Seed idempotency: force=false skips existing, force=true updates
+    const s1 = store.seedIssues(
+      [
+        { issueNumber: 20, state: 'Backlog' },
+        { issueNumber: 30, state: 'Ready' },
+      ],
+      T0 + 5000,
+      false,
+    );
+    assert.deepEqual(s1, { inserted: 1, updated: 0, skipped: 1 });
+    assert.equal(store.getIssue(20)?.state, 'Running');
+    const s2 = store.seedIssues([{ issueNumber: 20, state: 'Backlog' }], T0 + 6000, true);
+    assert.deepEqual(s2, { inserted: 0, updated: 1, skipped: 0 });
+    assert.equal(store.getIssue(20)?.state, 'Backlog');
+  });
+
+  it('persists dependabot_prs, enforces cooldowns, and serves BridgeStateDO HTTP endpoints', async () => {
+    const sql = createMemorySql();
+    const alarms = [];
+    const ctx = {
+      storage: {
+        sql,
+        async setAlarm(ts) {
+          alarms.push(ts);
+        },
+      },
+    };
+    const doInst = new BridgeStateDO(ctx, {});
+
+    const seedRes = await doInst.fetch(
+      new Request('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [{ issueNumber: 55, state: 'Running', isTask: true, authorTrusted: true }],
+          now: T0,
+        }),
+      }),
+    );
+    assert.equal((await seedRes.json()).inserted, 1);
+
+    const failRes = await doInst.fetch(
+      new Request('https://do/event', {
+        method: 'POST',
+        body: JSON.stringify({
+          issueNumber: 55,
+          event: { type: 'worker.failed', stage: 'infra', summary: 'network', killSwitch: false },
+          now: T0 + 1000,
+        }),
+      }),
+    );
+    const failJson = await failRes.json();
+    assert.equal(failJson.record.state, 'Ready');
+    assert.equal(alarms.length, 1);
+
+    const cd1 = await (
+      await doInst.fetch(
+        new Request('https://do/cooldown', {
+          method: 'POST',
+          body: JSON.stringify({ key: 'k1', cooldownMs: 60_000, now: T0 }),
+        }),
+      )
+    ).json();
+    const cd2 = await (
+      await doInst.fetch(
+        new Request('https://do/cooldown', {
+          method: 'POST',
+          body: JSON.stringify({ key: 'k1', cooldownMs: 60_000, now: T0 + 10_000 }),
+        }),
+      )
+    ).json();
+    const cd3 = await (
+      await doInst.fetch(
+        new Request('https://do/cooldown', {
+          method: 'POST',
+          body: JSON.stringify({ key: 'k1', cooldownMs: 60_000, now: T0 + 60_001 }),
+        }),
+      )
+    ).json();
+    assert.deepEqual([cd1.allowed, cd2.allowed, cd3.allowed], [true, false, true]);
+
+    const stats = await (await doInst.fetch(new Request('https://do/stats'))).json();
+    assert.equal(stats.total, 1);
+    assert.equal(stats.byState.Ready, 1);
+  });
+});

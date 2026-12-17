@@ -1,0 +1,582 @@
+import { BRIDGE_CONFIG, FSM_THRESHOLDS, isNonBlockingCheckName } from "./config.ts";
+import type {
+  HaltedReason,
+  IssueRecord,
+  ModelTier,
+  ProjectStatus,
+  TransitionEffect,
+  TransitionEvent,
+  TransitionResult,
+} from "./types.ts";
+
+const uniqueSorted = (nums: readonly number[]): number[] =>
+  [...new Set(nums.filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+
+export const normalizeFailureSignature = (summary: string): string => {
+  const cleaned = summary
+    .toLowerCase()
+    .replace(/\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b/g, "<ts>")
+    .replace(/\b[0-9a-f]{7,40}\b/g, "<sha>")
+    .replace(/\b0x[0-9a-f]+\b/g, "<hex>")
+    .replace(/:\d+(?::\d+)?\b/g, ":<loc>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|m|mb|kb|gib|mib)\b/g, "<num>")
+    .replace(/\b\d{4,}\b/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+  return cleaned || "unknown-failure";
+};
+
+const statusFx = (rec: IssueRecord, status: ProjectStatus): TransitionEffect => ({
+  kind: "set-project-status",
+  issueNumber: rec.issueNumber,
+  status,
+  nodeId: rec.nodeId,
+});
+
+export const createInitialIssueRecord = (
+  issueNumber: number,
+  init: {
+    isTask?: boolean;
+    authorTrusted?: boolean;
+    blockedBy?: readonly number[];
+    nodeId?: string | null;
+  },
+  now: number,
+): IssueRecord => ({
+  issueNumber,
+  nodeId: init.nodeId ?? null,
+  state: "Backlog",
+  isTask: init.isTask ?? true,
+  authorTrusted: init.authorTrusted ?? false,
+  attemptCount: 0,
+  substantiveFailures: 0,
+  lastFailureSignature: null,
+  consecutiveIdenticalFailures: 0,
+  changesRequestedShas: [],
+  decomposeRequestCount: 0,
+  pmDecomposedCount: 0,
+  modelTier: "primary",
+  activePrNumber: null,
+  activePrSha: null,
+  activeRunId: null,
+  leaseExpiresAt: null,
+  blockedBy: uniqueSorted(init.blockedBy ?? []),
+  haltedReason: null,
+  updatedAt: now,
+});
+
+const resetCycleCounters = (record: IssueRecord): IssueRecord => ({
+  ...record,
+  substantiveFailures: 0,
+  lastFailureSignature: null,
+  consecutiveIdenticalFailures: 0,
+  changesRequestedShas: [],
+  decomposeRequestCount: 0,
+  modelTier: "primary",
+  haltedReason: null,
+});
+
+const launchWorker = (
+  record: IssueRecord,
+  reason: string,
+  now: number,
+  killSwitch: boolean,
+  forceSlow = false,
+): TransitionResult => {
+  const wantsSlow = forceSlow || record.modelTier === "slow_pending";
+  if (killSwitch) {
+    const next: IssueRecord = {
+      ...record,
+      state: "Ready",
+      modelTier: wantsSlow ? "slow_pending" : record.modelTier,
+      leaseExpiresAt: null,
+      updatedAt: now,
+    };
+    return { next, effects: [statusFx(next, "Ready")] };
+  }
+  const attempt = Math.min(99, record.attemptCount + 1);
+  const dispatchTier: "primary" | "slow" = wantsSlow ? "slow" : "primary";
+  const nextModelTier: ModelTier = wantsSlow ? "slow_used" : record.modelTier;
+  const next: IssueRecord = {
+    ...record,
+    state: "Running",
+    attemptCount: record.attemptCount + 1,
+    modelTier: nextModelTier,
+    leaseExpiresAt: now + FSM_THRESHOLDS.leaseMs,
+    updatedAt: now,
+  };
+  return {
+    next,
+    effects: [
+      statusFx(next, "In progress"),
+      {
+        kind: "dispatch-worker",
+        issueNumber: record.issueNumber,
+        attempt,
+        modelTier: dispatchTier,
+        reason,
+        idempotencyKey: `worker:${record.issueNumber}:${next.attemptCount}`,
+      },
+    ],
+  };
+};
+
+const haltIssue = (
+  record: IssueRecord,
+  reason: Exclude<HaltedReason, null>,
+  detail: string,
+  now: number,
+): TransitionResult => {
+  const next: IssueRecord = {
+    ...record,
+    state: "Halted",
+    leaseExpiresAt: null,
+    activeRunId: null,
+    haltedReason: reason,
+    updatedAt: now,
+  };
+  const body = [
+    `**Autonomous execution halted** (\`${reason}\`)`,
+    `- Detail: ${detail}`,
+    `- Counters: attempts=${next.attemptCount}, substantive=${next.substantiveFailures}, identical=${next.consecutiveIdenticalFailures}, crShas=${next.changesRequestedShas.length}, modelTier=${next.modelTier}`,
+    `- Trusted operator recovery: move Project Status to **Ready** or comment \`@oc-bridge reset\`.`,
+  ].join("\n");
+  return {
+    next,
+    effects: [
+      statusFx(next, "Backlog"),
+      { kind: "add-label", issueNumber: record.issueNumber, label: BRIDGE_CONFIG.needsOwnerLabel },
+      {
+        kind: "post-comment",
+        issueNumber: record.issueNumber,
+        body,
+        idempotencyKey: `halt:${record.issueNumber}:${reason}:${next.attemptCount}:${next.substantiveFailures}:${next.changesRequestedShas.length}`,
+      },
+    ],
+  };
+};
+
+const escalateOrHalt = (
+  record: IssueRecord,
+  reason: Exclude<HaltedReason, null>,
+  detail: string,
+  slowReason: string,
+  now: number,
+  killSwitch: boolean,
+): TransitionResult =>
+  record.modelTier === "primary"
+    ? launchWorker(record, slowReason, now, killSwitch, true)
+    : haltIssue(record, reason, detail, now);
+
+const handleSubstantiveFailure = (
+  record: IssueRecord,
+  signatureInput: string,
+  reasonPrefix: string,
+  now: number,
+  killSwitch: boolean,
+  allowDecompose: boolean,
+): TransitionResult => {
+  const sig = /^[0-9a-f]{16}$/i.test(signatureInput)
+    ? signatureInput.toLowerCase()
+    : normalizeFailureSignature(signatureInput);
+  const substantiveFailures = record.substantiveFailures + 1;
+  const consecutiveIdenticalFailures =
+    record.lastFailureSignature === sig ? record.consecutiveIdenticalFailures + 1 : 1;
+  const updated: IssueRecord = {
+    ...record,
+    substantiveFailures,
+    lastFailureSignature: sig,
+    consecutiveIdenticalFailures,
+    leaseExpiresAt: null,
+    activeRunId: null,
+    updatedAt: now,
+  };
+
+  if (consecutiveIdenticalFailures >= FSM_THRESHOLDS.maxIdenticalFailures) {
+    return escalateOrHalt(
+      updated,
+      "identical_failure",
+      `Repeated identical failure ${consecutiveIdenticalFailures}x (\`${sig}\`)`,
+      `${reasonPrefix}-slow`,
+      now,
+      killSwitch,
+    );
+  }
+  if (substantiveFailures >= FSM_THRESHOLDS.maxSubstantiveFailures) {
+    return escalateOrHalt(
+      updated,
+      "substantive_cap",
+      `Reached ${substantiveFailures} substantive failures (cap ${FSM_THRESHOLDS.maxSubstantiveFailures})`,
+      `${reasonPrefix}-slow`,
+      now,
+      killSwitch,
+    );
+  }
+  if (
+    allowDecompose &&
+    !killSwitch &&
+    substantiveFailures % FSM_THRESHOLDS.decomposeCadence === 0 &&
+    updated.decomposeRequestCount < FSM_THRESHOLDS.maxDecomposeRequests &&
+    updated.pmDecomposedCount < FSM_THRESHOLDS.maxPmDecomposed
+  ) {
+    const nextDecompose = updated.decomposeRequestCount + 1;
+    return {
+      next: {
+        ...updated,
+        state: "Running",
+        decomposeRequestCount: nextDecompose,
+        leaseExpiresAt: now + FSM_THRESHOLDS.leaseMs,
+      },
+      effects: [
+        {
+          kind: "dispatch-pm",
+          mode: "decompose",
+          triggerIssue: updated.issueNumber,
+          idempotencyKey: `pm:decompose:${updated.issueNumber}:${nextDecompose}`,
+        },
+      ],
+    };
+  }
+  return launchWorker(updated, reasonPrefix, now, killSwitch);
+};
+
+export const transition = (
+  existing: IssueRecord | null,
+  issueNumber: number,
+  event: TransitionEvent,
+  now: number,
+): TransitionResult => {
+  const base = existing ?? createInitialIssueRecord(issueNumber, {}, now);
+
+  switch (event.type) {
+    case "issue.opened":
+    case "issue.typed": {
+      const blockedBy = uniqueSorted(event.blockedBy);
+      const nextBase: IssueRecord = {
+        ...base,
+        nodeId: event.nodeId ?? base.nodeId,
+        isTask: event.isTask,
+        authorTrusted: event.authorTrusted,
+        blockedBy,
+        updatedAt: now,
+      };
+      if (!nextBase.isTask || !nextBase.authorTrusted)
+        return { next: { ...nextBase, state: "Backlog" }, effects: [] };
+      if (existing && (existing.state === "Running" || existing.state === "InReview"))
+        return { next: nextBase, effects: [] };
+      if (blockedBy.length > 0) {
+        const next: IssueRecord = { ...nextBase, state: "Backlog", leaseExpiresAt: null };
+        return { next, effects: [statusFx(next, "Backlog")] };
+      }
+      return launchWorker(
+        nextBase,
+        event.type === "issue.opened" ? "opened" : "typed",
+        now,
+        event.killSwitch,
+      );
+    }
+
+    case "blocker.closed": {
+      if (!base.blockedBy.includes(event.blockerNumber)) return { next: base, effects: [] };
+      const blockedBy = base.blockedBy.filter((n) => n !== event.blockerNumber);
+      const updated: IssueRecord = { ...base, blockedBy, updatedAt: now };
+      if (blockedBy.length > 0 || !updated.isTask || !updated.authorTrusted)
+        return { next: updated, effects: [] };
+      if (updated.state === "Backlog" && updated.haltedReason === null) {
+        return launchWorker(updated, "unblocked", now, event.killSwitch);
+      }
+      if (updated.state === "Halted" && updated.haltedReason !== "needs_owner") {
+        return launchWorker(resetCycleCounters(updated), "unblocked-retry", now, event.killSwitch);
+      }
+      return { next: updated, effects: [] };
+    }
+
+    case "project.moved_to_ready":
+    case "operator.reset": {
+      if (
+        !event.senderTrusted ||
+        base.blockedBy.length > 0 ||
+        (base.state !== "Backlog" && base.state !== "Halted")
+      ) {
+        return { next: base, effects: [] };
+      }
+      return launchWorker(
+        resetCycleCounters(base),
+        event.type === "operator.reset" ? "operator-reset" : "moved-to-ready",
+        now,
+        event.killSwitch,
+      );
+    }
+
+    case "operator.sendback": {
+      if (!event.senderTrusted || base.state === "Done") return { next: base, effects: [] };
+      return launchWorker(
+        { ...base, haltedReason: null, updatedAt: now },
+        "operator-sendback",
+        now,
+        event.killSwitch,
+      );
+    }
+
+    case "dispatch.launch": {
+      if (
+        base.state !== "Ready" ||
+        event.killSwitch ||
+        base.blockedBy.length > 0 ||
+        !base.isTask ||
+        !base.authorTrusted
+      ) {
+        return { next: base, effects: [] };
+      }
+      return launchWorker(base, "dispatch-launch", now, false);
+    }
+
+    case "worker.pr_opened": {
+      if (base.state === "Done") return { next: base, effects: [] };
+      const next: IssueRecord = {
+        ...base,
+        state: "InReview",
+        activePrNumber: event.prNumber,
+        activePrSha: event.headSha || base.activePrSha,
+        leaseExpiresAt: null,
+        updatedAt: now,
+      };
+      return { next, effects: [statusFx(next, "In review")] };
+    }
+
+    case "worker.failed": {
+      if (base.state !== "Running") return { next: base, effects: [] };
+      if (event.stage === "infra") {
+        const next: IssueRecord = {
+          ...base,
+          state: "Ready",
+          leaseExpiresAt: null,
+          activeRunId: event.runId ?? base.activeRunId,
+          updatedAt: now,
+        };
+        return {
+          next,
+          effects: event.killSwitch
+            ? []
+            : [
+                {
+                  kind: "schedule-retry-alarm",
+                  issueNumber,
+                  runAt: now + FSM_THRESHOLDS.infraRetryBackoffMs,
+                  reason: "infra-backoff",
+                },
+              ],
+        };
+      }
+      return handleSubstantiveFailure(
+        base,
+        event.summary,
+        `worker-${event.stage}`,
+        now,
+        event.killSwitch,
+        true,
+      );
+    }
+
+    case "cron.lease_expired": {
+      const grace = FSM_THRESHOLDS.staleRecoveryMs - FSM_THRESHOLDS.leaseMs;
+      if (
+        base.state !== "Running" ||
+        event.killSwitch ||
+        base.leaseExpiresAt === null ||
+        now <= base.leaseExpiresAt + grace
+      ) {
+        return { next: base, effects: [] };
+      }
+      const updated: IssueRecord = {
+        ...base,
+        substantiveFailures: base.substantiveFailures + 1,
+        leaseExpiresAt: null,
+        activeRunId: null,
+        updatedAt: now,
+      };
+      if (updated.substantiveFailures >= FSM_THRESHOLDS.maxSubstantiveFailures) {
+        return escalateOrHalt(
+          updated,
+          "substantive_cap",
+          `Stale worker lease expired after ${updated.substantiveFailures} substantive failures`,
+          "stale-lease-slow",
+          now,
+          false,
+        );
+      }
+      return launchWorker(updated, "stale-lease-recovery", now, false);
+    }
+
+    case "review.changes_requested": {
+      if (
+        base.state !== "InReview" ||
+        !event.headSha ||
+        base.changesRequestedShas.includes(event.headSha)
+      ) {
+        return { next: base, effects: [] };
+      }
+      const updated: IssueRecord = {
+        ...base,
+        changesRequestedShas: [...base.changesRequestedShas, event.headSha],
+        updatedAt: now,
+      };
+      if (updated.changesRequestedShas.length >= FSM_THRESHOLDS.maxChangesRequestedShas) {
+        return escalateOrHalt(
+          updated,
+          "cr_pingpong",
+          `PR received CHANGES_REQUESTED on ${updated.changesRequestedShas.length} distinct SHAs`,
+          "review-sendback-slow",
+          now,
+          event.killSwitch,
+        );
+      }
+      return launchWorker(updated, "review-sendback", now, event.killSwitch);
+    }
+
+    case "ci.failed": {
+      if (
+        base.state !== "InReview" ||
+        !base.activePrSha ||
+        base.activePrSha !== event.headSha ||
+        isNonBlockingCheckName(event.checkName)
+      ) {
+        return { next: base, effects: [] };
+      }
+      return handleSubstantiveFailure(
+        base,
+        `ci:${event.checkName}`,
+        "ci-failure",
+        now,
+        event.killSwitch,
+        false,
+      );
+    }
+
+    case "pr.dequeued":
+    case "pr.conflict": {
+      if (base.state !== "InReview") return { next: base, effects: [] };
+      if (event.type === "pr.dequeued" && event.reason?.toUpperCase() === "MANUAL")
+        return { next: base, effects: [] };
+      return launchWorker(base, "merge-conflict", now, event.killSwitch);
+    }
+
+    case "check_suite.succeeded":
+    case "review.approved": {
+      const pmOk = event.type === "review.approved" || event.pmApproved;
+      if (
+        base.state !== "InReview" ||
+        event.killSwitch ||
+        !base.activePrNumber ||
+        !base.activePrSha ||
+        base.activePrSha !== event.headSha ||
+        !event.allRequiredGreen ||
+        !pmOk
+      ) {
+        return { next: base, effects: [] };
+      }
+      return {
+        next: { ...base, updatedAt: now },
+        effects: [
+          {
+            kind: "dispatch-review",
+            prNumber: base.activePrNumber,
+            headSha: event.headSha,
+            mode: "auto-merge-recheck",
+            idempotencyKey: `review:recheck:${base.activePrNumber}:${event.headSha}`,
+          },
+        ],
+      };
+    }
+
+    case "pr.closed_unmerged": {
+      if (base.state !== "InReview") return { next: base, effects: [] };
+      const cleared: IssueRecord = {
+        ...base,
+        activePrNumber: null,
+        activePrSha: null,
+        leaseExpiresAt: null,
+        updatedAt: now,
+      };
+      if (
+        event.issueOpen &&
+        cleared.haltedReason === null &&
+        cleared.blockedBy.length === 0 &&
+        cleared.isTask &&
+        cleared.authorTrusted
+      ) {
+        return launchWorker(cleared, "pr-closed-unmerged", now, event.killSwitch);
+      }
+      return {
+        next: { ...cleared, state: cleared.haltedReason ? "Halted" : "Backlog" },
+        effects: [],
+      };
+    }
+
+    case "issue.closed": {
+      const next: IssueRecord = {
+        ...base,
+        state: "Done",
+        leaseExpiresAt: null,
+        activeRunId: null,
+        updatedAt: now,
+      };
+      const effects: TransitionEffect[] = [
+        statusFx(next, "Done"),
+        { kind: "unblock-dependents", closedIssue: issueNumber },
+      ];
+      if (
+        event.stateReason === "completed" &&
+        next.isTask &&
+        next.authorTrusted &&
+        !event.killSwitch
+      ) {
+        effects.push({
+          kind: "dispatch-pm",
+          mode: "replenish",
+          triggerIssue: issueNumber,
+          idempotencyKey: `pm:replenish:${issueNumber}`,
+        });
+      }
+      return { next, effects };
+    }
+
+    case "pm.decomposed":
+    case "pm.done": {
+      const prereqs =
+        event.type === "pm.decomposed" ? event.prereqNumbers : (event.prereqNumbers ?? []);
+      if (prereqs.length > 0) {
+        const next: IssueRecord = {
+          ...base,
+          state: "Backlog",
+          blockedBy: uniqueSorted([...base.blockedBy, ...prereqs]),
+          pmDecomposedCount: base.pmDecomposedCount + 1,
+          leaseExpiresAt: null,
+          activeRunId: null,
+          updatedAt: now,
+        };
+        return { next, effects: [statusFx(next, "Backlog")] };
+      }
+      if (
+        base.state === "Running" &&
+        base.isTask &&
+        base.authorTrusted &&
+        base.blockedBy.length === 0
+      ) {
+        return launchWorker(
+          base,
+          "pm-noop-retry",
+          now,
+          event.type === "pm.done" ? event.killSwitch : false,
+        );
+      }
+      return { next: { ...base, updatedAt: now }, effects: [] };
+    }
+
+    case "pm.failed": {
+      if (base.state !== "Running") return { next: base, effects: [] };
+      return launchWorker(base, "pm-failed-retry", now, event.killSwitch);
+    }
+  }
+};

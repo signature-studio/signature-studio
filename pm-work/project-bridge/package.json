@@ -1,24 +1,29 @@
 {
   "name": "signature-studio-project-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "fmt": "oxfmt src/index.ts",
-    "fmt:check": "oxfmt --check src/index.ts",
-    "lint": "oxlint --type-aware --deny-warnings src/index.ts",
+    "build": "cf build",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "fmt": "oxfmt src",
+    "fmt:check": "oxfmt --check src",
+    "lint": "oxlint --type-aware --deny-warnings src",
     "typecheck": "tsc --noEmit",
-    "check": "npm run fmt:check && npm run lint && npm run typecheck"
+    "check": "tsc --noEmit && oxlint --type-aware --deny-warnings src && oxfmt --check src"
   },
   "dependencies": {
     "hono": "^4.13.23"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.1.1",
     "@cloudflare/workers-types": "^5.20261116.1",
+    "cf": "^1.0.0",
     "oxfmt": "^0.80.0",
     "oxlint": "^1.96.0",
     "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2",
-    "wrangler": "^4.173.1"
+    "vite": "^8.4.4"
   }
 }

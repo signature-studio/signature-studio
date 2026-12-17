@@ -1,0 +1,104 @@
+import type { DispatchMode, ProjectStatus } from "./types.ts";
+
+export const BRIDGE_VERSION = "v3" as const;
+
+export const TRUSTED_OPERATOR_LOGINS = ["pycabbage"] as const;
+
+export const BOT_LOGINS = {
+  bridge: "oc-bridge-for-signature-studio[bot]",
+  worker: "oc-worker-for-signature-studio[bot]",
+  review: "oc-pm-for-signature-studio[bot]",
+  dependabot: "dependabot[bot]",
+} as const;
+
+export const TRUSTED_TASK_AUTHOR_LOGINS = [
+  ...TRUSTED_OPERATOR_LOGINS,
+  BOT_LOGINS.worker,
+  BOT_LOGINS.review,
+] as const;
+
+export const FSM_THRESHOLDS = {
+  maxIdenticalFailures: 4,
+  maxSubstantiveFailures: 12,
+  maxChangesRequestedShas: 10,
+  maxDecomposeRequests: 3,
+  maxPmDecomposed: 3,
+  decomposeCadence: 3,
+  leaseMs: 130 * 60_000,
+  staleRecoveryMs: 180 * 60_000,
+  infraRetryBackoffMs: 60_000,
+  mergeConflictCooldownMs: 5 * 60_000,
+  autoMergeRecheckCooldownMs: 120_000,
+  idempotencyRetentionMs: 7 * 24 * 60 * 60_000,
+} as const;
+
+export const CRON_LIMITS = {
+  maxResumeTicks: 10,
+  maxLaunchesPerSweep: 20,
+  maxDeadRecoveriesPerTick: 8,
+} as const;
+
+export const WORKFLOW_FILES = {
+  worker: "worker.yml",
+  review: "review.yml",
+  pm: "pm.yml",
+  ci: "ci.yml",
+} as const;
+
+export const DEFAULT_DISPATCH_MODE: DispatchMode = "comment-router";
+
+export const BRIDGE_CONFIG = {
+  owner: "signature-studio",
+  repo: "signature-studio",
+  repoFull: "signature-studio/signature-studio",
+  apiBase: "https://api.github.com",
+  doSingletonName: "signature-studio/signature-studio",
+  projectId: "PVT_kwDOFElKxM4Bsk_I",
+  statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
+  statusOptions: {
+    Backlog: "f75ad846",
+    Ready: "61e4505c",
+    "In progress": "47fc9ee4",
+    "In review": "df73e18b",
+    Done: "98236657",
+  } satisfies Record<ProjectStatus, string>,
+  killSwitchKey: "agent_kill_switch",
+  killSwitchResumeStateKey: "kill_switch_resume_v1",
+  clientErrorKvPrefix: "client_error_fp_v1:",
+  clientErrorWindowPrefix: "client_error_window_v1:",
+  clientErrorMarkerPrefix: "<!-- project-bridge:client-error ",
+  clientErrorTriageMarker: "<!-- harness-v2:client-error-triage -->",
+  clientErrorStatsStart: "<!-- project-bridge:client-error-stats:start -->",
+  clientErrorStatsEnd: "<!-- project-bridge:client-error-stats:end -->",
+  clientErrorMergedPrefix: "<!-- project-bridge:client-error-merged ",
+  clientErrorDuplicatePrefix: "<!-- project-bridge:client-error-duplicate ",
+  dispatchMarkerPrefix: "<!-- harness-v3:dispatch ",
+  reportMarkerPrefix: "<!-- harness-v3:report ",
+  agentBranchPrefix: "agent/issue-",
+  dependabotBranchPrefix: "dependabot/",
+  needsOwnerLabel: "needs-owner",
+  nonBlockingCheckPrefixes: ["Deploy PR Worker Preview", "Auto-Merge Gate"],
+} as const;
+
+/** L-110/L-120: strict path allowlist for automated Dependabot PRs (no locked/workflow files). */
+export const DEPENDABOT_ALLOWED_FILE_RE =
+  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
+
+export const isTrustedOperator = (login: unknown): login is string =>
+  typeof login === "string" && (TRUSTED_OPERATOR_LOGINS as readonly string[]).includes(login);
+
+export const isTrustedTaskAuthor = (login: unknown): login is string =>
+  typeof login === "string" && (TRUSTED_TASK_AUTHOR_LOGINS as readonly string[]).includes(login);
+
+export const isNonBlockingCheckName = (name: unknown): boolean =>
+  typeof name === "string" &&
+  BRIDGE_CONFIG.nonBlockingCheckPrefixes.some((prefix) => name.startsWith(prefix));
+
+export const parseAgentIssueNumber = (ref: unknown): number | null => {
+  if (typeof ref !== "string" || !ref.startsWith(BRIDGE_CONFIG.agentBranchPrefix)) return null;
+  const suffix = ref.slice(BRIDGE_CONFIG.agentBranchPrefix.length);
+  return /^[1-9]\d*$/.test(suffix) ? Number.parseInt(suffix, 10) : null;
+};
+
+export const resolveDispatchMode = (raw: unknown): DispatchMode =>
+  raw === "workflow-dispatch" ? "workflow-dispatch" : DEFAULT_DISPATCH_MODE;
