@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/plugin-run/measure.mjs <plugin dir> <ott|serum2|vital> : starts the plugin in its own Worker (app/src/plugins/plugin-worker.ts, through PluginInstance.start)
+// tools/plugin-run/measure.mjs <plugin dir> <plugin name|file name.vst3> : starts the plugin in its own Worker (app/src/plugins/plugin-worker.ts, through PluginInstance.start)
 // from the output of lift/harness/web/mt1/plugin-worker/build.sh, runs one block (4096 frames at 44,100 Hz: the OTT test signal of app/src/plugins/test-signal.ts)
 // through IAudioProcessor::process, and prints one JSON line:
 //   {"plugin":"<name>","instantiated":true|false,"blockFrames":<n>,"nonSilent":true|false,"error":null|"<where it stopped>"}
@@ -7,23 +7,24 @@
 // times the frame count). nonSilent is true when one output sample is not 0. A NaN or Inf in the output is an error: "output: non-finite output: <count>".
 // Then the Worker is asked to quit, and its exit (rc and the files the plugin asked for and did not get) is checked.
 // Exit: 0 when error is null, 1 otherwise, 64 for a usage error (nothing on stdout). The plugin's own lines (vst: ..., RESULT ...) go to stderr.
+// The module is <plugin dir>/<name>.vst3: the argument is a plugin name (ott: ott.vst3) or a file name that ends in .vst3.
 import fs from 'node:fs';
 import path from 'node:path';
 import { PluginInstance } from '../../app/src/plugins/plugin-client.ts';
 import { nodePluginWorker } from '../../app/src/plugins/node-worker.ts';
 import { OttTestSignal } from '../../app/src/plugins/test-signal.ts';
 
-const [dir, name] = process.argv.slice(2);
-const NAMES = new Set(['ott', 'serum2', 'vital']);
-if (!dir || !NAMES.has(name) || process.argv.length !== 4) {
-  process.stderr.write('usage: node tools/plugin-run/measure.mjs <plugin dir> <ott|serum2|vital>\n');
+const [dir, arg = ''] = process.argv.slice(2);
+const file = /\.vst3$/i.test(arg) ? arg : `${arg}.vst3`;
+const name = file.slice(0, -'.vst3'.length);
+if (!dir || process.argv.length !== 4 || name === '' || name === '.' || name === '..' || /[\/\\\x00-\x1f]/.test(name)) {
+  process.stderr.write('usage: node tools/plugin-run/measure.mjs <plugin dir> <plugin name|file name.vst3>\n');
   process.exit(64);
 }
 
 const FRAMES = 4096;
 const RATE = 44100;
 const ANSWER_TIMEOUT_MS = 120000;
-const file = `${name}.vst3`;
 const result = { plugin: name, instantiated: false, blockFrames: 0, nonSilent: false, error: null };
 let stage = 'build output';
 
