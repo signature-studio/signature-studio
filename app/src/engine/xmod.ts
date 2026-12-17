@@ -16,18 +16,34 @@ export interface XmodModuleMessage {
   module: WebAssembly.Module;
 }
 
-/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata, the shared state/byte block (no file data), and the modules already compiled */
+/** the message that tells the other workers that a compile claim was released (its worker ended while compiling), so that a waiting worker takes the file over */
+export interface XmodReleasedMessage {
+  t: 'xmod-released';
+}
+
+/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata, the shared state/byte block (no file data), the modules already compiled, and the worker's owner id */
 export interface XmodSyncDescriptor {
   root: string;
   lazy: LazyFileMeta[];
   lazyShared: LazyShared | null;
   syncSab: SharedArrayBuffer;
   compiledModules: CompiledXmodModule[];
+  owner: number;
 }
 
 const XMOD_SYNC_WORDS = 1024;
-/** how long a worker waits for a plugin module another worker is sending; after this it compiles the module itself */
-const XMOD_WAIT_MS = 500;
+/** the owner counter word, placed after the list of loaded lazy indexes */
+const XMOD_OWNER_WORD = XMOD_SYNC_WORDS;
+/** the first per-file state word: the file's compile stage and its owner's id (see stateWord) */
+const XMOD_STATE_BASE = XMOD_SYNC_WORDS + 1;
+
+/** compile stages of a plugin file, in the low two bits of its state word */
+const STAGE_IDLE = 0;
+const STAGE_COMPILING = 1;
+const STAGE_COMPILED = 2;
+const STAGE_FAILED = 3;
+const STAGE_BITS = 2;
+const STAGE_MASK = (1 << STAGE_BITS) - 1;
 
 export class XmodLoader {
   private dispatchTable: WebAssembly.Table | null = null;
@@ -38,11 +54,18 @@ export class XmodLoader {
   private readonly memory: () => WebAssembly.Memory | null;
   private readonly syncSab: SharedArrayBuffer;
   private readonly syncView: Int32Array;
+  private readonly owner: number;
   private readonly compiled = new Map<number, WebAssembly.Module>();
+  /** plugins that another worker compiles or has compiled, and that this worker has not instantiated yet: the next sync instantiates them */
+  private readonly deferred = new Set<number>();
+  /** deferred plugins that this worker compiles itself, because it cannot wait for them (no JSPI) */
+  private readonly forced = new Set<number>();
   private readonly arrivals: Array<() => void> = [];
   private localSynced = 0;
   /** set by the owner to pass each module this loader compiles itself to the other workers */
   onModuleCompiled: ((lazyIdx: number, module: WebAssembly.Module) => void) | null = null;
+  /** set by the owner to tell the other workers that its compile failed (the claim ended without a module), so that they take the file over */
+  onClaimFailed: (() => void) | null = null;
 
   constructor(
     root: string,
@@ -51,17 +74,19 @@ export class XmodLoader {
     memory: () => WebAssembly.Memory | null,
     syncSab?: SharedArrayBuffer,
     compiledModules: ReadonlyArray<CompiledXmodModule> = [],
+    owner?: number,
   ) {
     this.root = root;
     this.lazy = lazy;
     this.engineExports = engineExports;
     this.memory = memory;
-    this.syncSab = syncSab ?? new SharedArrayBuffer(XMOD_SYNC_WORDS * 4);
+    this.syncSab = syncSab ?? new SharedArrayBuffer((XMOD_STATE_BASE + lazy.length) * 4);
     this.syncView = new Int32Array(this.syncSab);
+    this.owner = owner ?? this.allocateOwner();
     for (const { lazyIdx, module } of compiledModules) this.compiled.set(lazyIdx, module);
   }
 
-  /** Shared descriptor handed to dedicated OS Web Worker pthreads so they can mirror every loaded xmod without compiling it again. */
+  /** Shared descriptor handed to dedicated OS Web Worker pthreads so they can mirror every loaded xmod without compiling it again. Each descriptor carries a new owner id for the worker it is given to. */
   getSyncDescriptor(): XmodSyncDescriptor {
     return {
       root: this.root,
@@ -69,7 +94,50 @@ export class XmodLoader {
       lazyShared: this.lazy[0]?.shared ?? null,
       syncSab: this.syncSab,
       compiledModules: [...this.compiled].map(([lazyIdx, module]) => ({ lazyIdx, module })),
+      owner: this.allocateOwner(),
     };
+  }
+
+  private allocateOwner(): number {
+    return Atomics.add(this.syncView, XMOD_OWNER_WORD, 1) + 1;
+  }
+
+  private hasState(lazyIdx: number): boolean {
+    return lazyIdx >= 0 && lazyIdx < this.lazy.length && XMOD_STATE_BASE + lazyIdx < this.syncView.length;
+  }
+
+  private stateWord(stage: number): number {
+    return (this.owner << STAGE_BITS) | stage;
+  }
+
+  /** The compile stage of a plugin file as the workers share it: idle, compiling, compiled (its module is on its way to the other workers), or failed. */
+  stageOf(lazyIdx: number): number {
+    return this.hasState(lazyIdx) ? Atomics.load(this.syncView, XMOD_STATE_BASE + lazyIdx) & STAGE_MASK : STAGE_IDLE;
+  }
+
+  /**
+   * Returns the compile claims of an owner that ended (an OS Worker that failed or was terminated) to idle, and wakes the waiters, so that a
+   * waiting worker takes such a file over. A compiled file counts too while this loader does not hold its module: the module was lost on the
+   * way from the ended owner. Returns how many claims were released.
+   */
+  releaseOwner(owner: number): number {
+    let released = 0;
+    for (let lazyIdx = 0; lazyIdx < this.lazy.length && this.hasState(lazyIdx); lazyIdx++) {
+      const at = XMOD_STATE_BASE + lazyIdx;
+      const was = Atomics.load(this.syncView, at);
+      const stage = was & STAGE_MASK;
+      const lost = stage === STAGE_COMPILING || (stage === STAGE_COMPILED && !this.compiled.has(lazyIdx));
+      if (lost && was >>> STAGE_BITS === owner && Atomics.compareExchange(this.syncView, at, was, STAGE_IDLE) === was)
+        released++;
+    }
+    if (released > 0) this.wake();
+    return released;
+  }
+
+  /** Wakes the waiters, which check again which plugins are still missing: a module arrived, or a compile claim was released. */
+  wake(): void {
+    // a waiter that is done removes itself, so the loop runs over a copy
+    for (const arrived of this.arrivals.slice()) arrived();
   }
 
   /** Takes a plugin module that another worker compiled. false when this loader already has it (so it is not passed on again). */
@@ -81,37 +149,93 @@ export class XmodLoader {
 
   private storeCompiled(lazyIdx: number, module: WebAssembly.Module): void {
     this.compiled.set(lazyIdx, module);
-    // a waiter that is done removes itself, so the loop runs over a copy
-    for (const arrived of this.arrivals.slice()) arrived();
+    this.wake();
   }
 
-  /** true while a plugin that another worker published is not compiled here yet */
-  private hasMissingModules(): boolean {
+  /**
+   * The plugin files this worker waits for: published by another worker or deferred here, not compiled here, and in flight (being compiled
+   * or compiled by another worker). An idle or failed file has no compile to wait for: its sync claims and compiles it.
+   */
+  private missingModules(): number[] {
     const count = Atomics.load(this.syncView, 0);
-    for (let i = this.localSynced; i < count; i++) {
-      const lazyIdx = Atomics.load(this.syncView, 1 + i);
-      if (lazyIdx >= 0 && lazyIdx < this.lazy.length && !this.compiled.has(lazyIdx)) return true;
+    const wanted = new Set(this.deferred);
+    for (let i = this.localSynced; i < count; i++) wanted.add(Atomics.load(this.syncView, 1 + i));
+    const missing: number[] = [];
+    for (const lazyIdx of wanted) {
+      if (lazyIdx < 0 || lazyIdx >= this.lazy.length || this.compiled.has(lazyIdx)) continue;
+      const stage = this.stageOf(lazyIdx);
+      if (stage === STAGE_COMPILING || stage === STAGE_COMPILED) missing.push(lazyIdx);
     }
-    return false;
+    return missing;
   }
 
-  /** Resolves once the plugins that other workers published are compiled here, or after timeoutMs: syncFromShared then compiles any module that did not arrive. */
-  waitForPendingModules(timeoutMs = XMOD_WAIT_MS): Promise<void> {
-    if (!this.hasMissingModules()) return Promise.resolve();
+  /**
+   * Resolves once the plugin modules this worker waits for have arrived, or their compile claim ended (released by an owner that ended, or
+   * failed): the sync then takes the file over. There is no timer: a compile in flight is never abandoned while its worker lives, so a module
+   * delayed by CPU load is awaited and compiled only once, by the worker that claimed it.
+   */
+  waitForPendingModules(): Promise<void> {
+    if (this.missingModules().length === 0) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const onArrival = (): void => {
-        if (!this.hasMissingModules()) finish();
+        if (this.missingModules().length === 0) finish();
       };
       const finish = (): void => {
-        clearTimeout(timer);
         const at = this.arrivals.indexOf(onArrival);
         if (at >= 0) this.arrivals.splice(at, 1);
         resolve();
       };
-      timer = setTimeout(finish, timeoutMs);
       this.arrivals.push(onArrival);
     });
+  }
+
+  /** Ends the wait for the plugin modules still missing here: the next sync compiles them itself. Used only when the guest cannot suspend to wait (no JSPI). */
+  forceMissing(): void {
+    for (const lazyIdx of this.missingModules()) this.forced.add(lazyIdx);
+  }
+
+  /** Claims the compile of a plugin file for this worker: its stage goes from idle (or failed) to compiling. false when another worker is compiling the file or has compiled it, so its module comes from that worker. */
+  private claim(lazyIdx: number): boolean {
+    if (!this.hasState(lazyIdx)) return true;
+    const at = XMOD_STATE_BASE + lazyIdx;
+    for (;;) {
+      const was = Atomics.load(this.syncView, at);
+      const stage = was & STAGE_MASK;
+      if (stage === STAGE_COMPILING || stage === STAGE_COMPILED) return false;
+      if (Atomics.compareExchange(this.syncView, at, was, this.stateWord(STAGE_COMPILING)) === was) return true;
+    }
+  }
+
+  /** Compiles a plugin file and records the stage in its shared state word when this worker claimed it: compiled (the module goes to the other workers) or failed (the waiters take the file over). */
+  private compileFile(lazyIdx: number, src: LazyFileSource, wasmPath: string, claimed: boolean): WebAssembly.Module {
+    const at = XMOD_STATE_BASE + lazyIdx;
+    const tracked = claimed && this.hasState(lazyIdx);
+    let mod: WebAssembly.Module;
+    try {
+      const code = new Uint8Array(src.size);
+      if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
+      mod = new WebAssembly.Module(code);
+    } catch (err) {
+      if (tracked) {
+        Atomics.store(this.syncView, at, this.stateWord(STAGE_FAILED));
+        this.wake();
+        this.onClaimFailed?.();
+      }
+      throw err;
+    }
+    if (tracked) Atomics.store(this.syncView, at, this.stateWord(STAGE_COMPILED));
+    this.storeCompiled(lazyIdx, mod);
+    this.onModuleCompiled?.(lazyIdx, mod);
+    return mod;
+  }
+
+  /** The module of a plugin file for this worker: one it holds, one it compiles as the claimant, or one it compiles when it cannot wait (forced). undefined while another worker holds the file, so that its module is awaited. */
+  private moduleFor(lazyIdx: number, src: LazyFileSource, wasmPath: string): WebAssembly.Module | undefined {
+    const have = this.compiled.get(lazyIdx);
+    if (have) return have;
+    if (this.claim(lazyIdx)) return this.compileFile(lazyIdx, src, wasmPath, true);
+    if (this.forced.has(lazyIdx)) return this.compileFile(lazyIdx, src, wasmPath, false);
+    return undefined;
   }
 
   private instantiateLazyIndex(lazyIdx: number): boolean {
@@ -131,14 +255,13 @@ export class XmodLoader {
     )
       throw new Error('xmod: the engine has no dispatch state');
 
-    let mod = this.compiled.get(lazyIdx);
+    const mod = this.moduleFor(lazyIdx, src, wasmPath);
     if (!mod) {
-      const code = new Uint8Array(src.size);
-      if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
-      mod = new WebAssembly.Module(code);
-      this.storeCompiled(lazyIdx, mod);
-      this.onModuleCompiled?.(lazyIdx, mod);
+      this.deferred.add(lazyIdx);
+      return false;
     }
+    this.deferred.delete(lazyIdx);
+    this.forced.delete(lazyIdx);
     const c: Record<string, unknown> = {};
     for (const i of WebAssembly.Module.imports(mod)) {
       if (i.module !== 'c')
@@ -165,11 +288,16 @@ export class XmodLoader {
     return true;
   }
 
-  /** Synchronizes any xmod plugins loaded on Worker #1 since the last check (single relaxed atomic load on the fast path). */
+  /** Synchronizes any xmod plugins loaded on another worker since the last check, and any deferred one whose module has arrived (single relaxed atomic load on the fast path). */
   syncFromShared(): number {
     const count = Atomics.load(this.syncView, 0);
-    if (count <= this.localSynced) return 0;
+    if (count <= this.localSynced && this.deferred.size === 0) return 0;
     let added = 0;
+    const pending = Array.from(this.deferred);
+    for (const lazyIdx of pending) {
+      this.deferred.delete(lazyIdx);
+      if (this.instantiateLazyIndex(lazyIdx)) added++;
+    }
     while (this.localSynced < count) {
       const lazyIdx = Atomics.load(this.syncView, 1 + this.localSynced);
       this.localSynced++;
@@ -182,7 +310,7 @@ export class XmodLoader {
 
   /** 1 when a plugin loaded on another worker is not synchronized here yet (the non-suspending check before syncFromShared) */
   hasPendingSync(): number {
-    return Atomics.load(this.syncView, 0) > this.localSynced ? 1 : 0;
+    return Atomics.load(this.syncView, 0) > this.localSynced || this.deferred.size > 0 ? 1 : 0;
   }
 
   /** Each worker imports its own initially empty plugin table (minimum declared in xmod.wat). */
@@ -217,7 +345,7 @@ export class XmodLoader {
     return true;
   }
 
-  /** ss_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, or before), 0 when the DLL has none */
+  /** ss_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, before, or once the module that another worker compiles arrives), 0 when the DLL has none */
   loadAt(ptr: number): number {
     const mem = this.memory();
     const ex = this.engineExports();
@@ -231,7 +359,7 @@ export class XmodLoader {
     if (wasmPath === dll) return 0;
     const lazyIdx = this.lazy.findIndex((f) => `${this.root}/${f.path}` === wasmPath);
     if (lazyIdx < 0) return 0;
-    if (this.loaded.has(wasmPath)) return 1;
+    if (this.loaded.has(wasmPath) || this.deferred.has(lazyIdx)) return 1;
     this.instantiateLazyIndex(lazyIdx);
     const count = Atomics.load(this.syncView, 0);
     if (count + 1 < XMOD_SYNC_WORDS) {

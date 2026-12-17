@@ -4,7 +4,16 @@ import type { SavedRecords } from '../../src/engine/regstore.ts';
 import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
 import { hasJspi } from '../../src/engine/jspi.ts';
 import { WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
-import { XmodLoader } from '../../src/engine/xmod.ts';
+import { XmodLoader, type XmodSyncDescriptor } from '../../src/engine/xmod.ts';
+import {
+  LazyByteClient,
+  LazyFileFeed,
+  LazyFileSource,
+  makeLazyShared,
+  type LazyFileMeta,
+} from '../../src/engine/lazy-file.ts';
+import { startLazyServer } from './helpers/lazy-server.ts';
+import { engineFixture, engineWorker, xmodPluginFixture } from './helpers/xmod-fixture.ts';
 
 const savedOf = (b: Uint8Array): SavedRecords => ({ length: b.length, copyTo: (dst, at) => dst.set(b, at) });
 
@@ -391,6 +400,255 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       created[2].onmessage?.({ data: { t: 'xmod-module', lazyIdx: 1, module: reported } });
       expect(relayed(created[0])).toHaveLength(2);
       expect(relayed(created[2])).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('an OS pthread worker that dies releases the compile claims of the owner it was given (xmod owner)', async () => {
+    const created: FakeXmodWorker[] = [];
+    class FakeXmodWorker {
+      posted: unknown[] = [];
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string; error?: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(msg: unknown): void {
+        this.posted.push(msg);
+      }
+      terminate(): void {
+        /* nothing */
+      }
+    }
+    vi.stubGlobal('Worker', FakeXmodWorker);
+    try {
+      const { rt, attachRefs, xmod } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      const release = vi.spyOn(xmod, 'releaseOwner');
+      (
+        rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+      ).spawnOsWorker(1, 0, 0, 0, 0);
+      const init = created[0].posted[0] as { xmod: { owner: number } };
+      expect(release).not.toHaveBeenCalled();
+      created[0].onerror?.({ message: 'worker failed to load' });
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(init.xmod.owner);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('without JSPI the guest cannot wait for a plugin on Worker #1: its wait returns at once and the modules still missing are compiled by the sync after it', () => {
+    const wa = WebAssembly as unknown as { Suspending?: unknown };
+    const suspending = wa.Suspending;
+    delete wa.Suspending;
+    try {
+      const { rt, xmod } = makeRuntime();
+      const force = vi.spyOn(xmod, 'forceMissing');
+      const env = rt.imports.env as Record<string, () => number>;
+      expect(env.ss_js_xmod_wait!()).toBe(0);
+      expect(force).toHaveBeenCalledTimes(1);
+    } finally {
+      if (suspending !== undefined) wa.Suspending = suspending;
+    }
+  });
+
+  it('with JSPI the guest on Worker #1 suspends in its plugin wait until the wait ends, and compiles no plugin itself (ss_js_xmod_wait)', async () => {
+    if (!hasJspi()) return;
+    const { rt, xmod } = makeRuntime();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const wait = vi.spyOn(xmod, 'waitForPendingModules').mockImplementation(() => gate);
+    const force = vi.spyOn(xmod, 'forceMissing');
+    // module: imports env.ss_js_xmod_wait() -> i32 and exports run() -> i32, which calls it
+    const body = [0, 0x10, 0, 0x0b];
+    const bytes = new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(1, [1, 0x60, 0, 1, 0x7f]),
+      ...sec(2, [1, ...str('env'), ...str('ss_js_xmod_wait'), 0, 0]),
+      ...sec(3, [1, 0]),
+      ...sec(7, [1, ...str('run'), 0, 1]),
+      ...sec(10, [1, ...u32(body.length), ...body]),
+    ]);
+    const env = rt.imports.env as Record<string, WebAssembly.ImportValue>;
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+      env: { ss_js_xmod_wait: env.ss_js_xmod_wait! },
+    });
+    const { run } = instance.exports as Record<'run', WebAssembly.ExportValue>;
+    const promising = (WebAssembly as unknown as { promising: (f: WebAssembly.ExportValue) => () => Promise<number> })
+      .promising;
+    let done = false;
+    const result = promising(run)().then((v) => {
+      done = true;
+      return v;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(done).toBe(false);
+    release();
+    expect(await result).toBe(0);
+    expect(force).not.toHaveBeenCalled();
+  });
+
+  it('relays a failed compile of Worker #1 to the OS pthread workers, and passes on one an OS worker reports, so the waiters check again (xmod-released)', async () => {
+    const created: FakeXmodWorker[] = [];
+    class FakeXmodWorker {
+      posted: unknown[] = [];
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string; error?: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(msg: unknown): void {
+        this.posted.push(msg);
+      }
+      terminate(): void {
+        /* nothing */
+      }
+    }
+    const released = (w: FakeXmodWorker): unknown[] =>
+      w.posted.filter((m) => (m as { t?: string }).t === 'xmod-released');
+    vi.stubGlobal('Worker', FakeXmodWorker);
+    try {
+      const { rt, attachRefs, xmod } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      const spawn = (tid: number): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(tid, 0, 0, 0, 0);
+      spawn(1);
+      spawn(2);
+      spawn(3);
+      xmod.onClaimFailed?.();
+      for (const w of created) expect(released(w)).toEqual([{ t: 'xmod-released' }]);
+
+      const wake = vi.spyOn(xmod, 'wake');
+      created[1].onmessage?.({ data: { t: 'xmod-released' } });
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(released(created[0])).toHaveLength(2);
+      expect(released(created[1])).toHaveLength(1);
+      expect(released(created[2])).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('compiles a real plugin once for the whole pool: the module an OS worker compiles reaches the second worker and Worker #1 through spawnOsWorker, without a read', async () => {
+    const plugin = xmodPluginFixture(0x6000);
+    const shared = makeLazyShared(1);
+    const server = await startLazyServer(shared, [plugin]);
+    try {
+      new LazyFileFeed(shared, 0).ready();
+      const client = new LazyByteClient(shared);
+      const meta: LazyFileMeta = { name: 'p1.wasm', path: 'p1.wasm', size: plugin.length, slot: 0 };
+      const mod = engineFixture('cb_host');
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+
+      const src1 = new LazyFileSource(meta, client);
+      const reads1 = vi.spyOn(src1, 'readInto');
+      const one = engineWorker(mod, [src1], memory);
+
+      const created: FakeOsWorker[] = [];
+      class FakeOsWorker {
+        inbox: unknown[] = [];
+        onmessage: ((ev: { data: unknown }) => void) | null = null;
+        onerror: ((ev: { message: string; error?: unknown }) => void) | null = null;
+        constructor() {
+          created.push(this);
+        }
+        postMessage(msg: unknown): void {
+          this.inbox.push(msg);
+        }
+        terminate(): void {
+          /* nothing */
+        }
+      }
+      // the loader of an OS worker is built from the descriptor it was spawned with, as runPthread builds it; its module messages go to the pool through onmessage
+      const osWorker = (w: FakeOsWorker) => {
+        const { xmod: desc } = w.inbox[0] as { xmod: XmodSyncDescriptor };
+        const src = new LazyFileSource(desc.lazy[0]!, new LazyByteClient(desc.lazyShared!));
+        const reads = vi.spyOn(src, 'readInto');
+        const { loader } = engineWorker(mod, [src], memory, { syncSab: desc.syncSab, owner: desc.owner });
+        loader.onModuleCompiled = (lazyIdx, module) => w.onmessage?.({ data: { t: 'xmod-module', lazyIdx, module } });
+        // the pool's messages reach the worker's event loop late: deliver() hands the queued ones to its loader
+        const deliver = (): void => {
+          for (const m of w.inbox.splice(0)) {
+            const msg = m as { t?: string; lazyIdx?: number; module?: WebAssembly.Module };
+            if (msg.t === 'xmod-module') loader.receiveCompiledModule(msg.lazyIdx!, msg.module!);
+          }
+        };
+        return { loader, reads, deliver };
+      };
+
+      vi.stubGlobal('Worker', FakeOsWorker);
+      try {
+        const { rt, attachRefs } = makeRuntime({ xmod: one.loader });
+        await attachRefs(makeSharedMemModule());
+        const spawn = (tid: number): number =>
+          (
+            rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+          ).spawnOsWorker(tid, 0, 0, 0, 0);
+        spawn(1);
+        spawn(2);
+        const a = osWorker(created[0]!);
+        const b = osWorker(created[1]!);
+
+        // the first OS worker loads and compiles the plugin: its module goes to Worker #1 and on to the second OS worker
+        expect(a.loader.loadAt(16)).toBe(1);
+        expect(a.reads).toHaveBeenCalledTimes(1);
+        expect(one.loader.syncFromShared()).toBe(1);
+        expect(reads1).not.toHaveBeenCalled();
+
+        // the second OS worker's copy of the module is still in transit: it waits for it and reads nothing
+        expect(b.loader.syncFromShared()).toBe(0);
+        expect(b.loader.hasPendingSync()).toBe(1);
+        b.deliver();
+        expect(b.loader.syncFromShared()).toBe(1);
+        expect(b.loader.hasPendingSync()).toBe(0);
+        expect(b.reads).not.toHaveBeenCalled();
+        expect(a.reads).toHaveBeenCalledTimes(1);
+        expect(reads1).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      await server.terminate();
+    }
+  });
+
+  it('dispose drops the owner ids of the OS pthread workers along with the workers', async () => {
+    class FakeOwnerWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: { message: string }) => void) | null = null;
+      postMessage(): void {
+        /* the init message is not inspected */
+      }
+      terminate(): void {
+        /* nothing */
+      }
+    }
+    vi.stubGlobal('Worker', FakeOwnerWorker);
+    try {
+      const { rt, attachRefs } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      (
+        rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+      ).spawnOsWorker(1, 0, 0, 0, 0);
+      const owners = (rt as unknown as { osWorkerOwners: Map<unknown, number> }).osWorkerOwners;
+      expect(owners.size).toBe(1);
+      rt.dispose();
+      expect(owners.size).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }
