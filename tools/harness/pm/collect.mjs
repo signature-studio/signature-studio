@@ -278,12 +278,6 @@ export function collectOpenPrsPaginated(repo, deps = {}) {
   return { pullRequests, truncated };
 }
 
-export function collectOpenPrs(repo, deps = {}) {
-  const { pullRequests, truncated } = collectOpenPrsPaginated(repo, deps);
-  Object.defineProperty(pullRequests, 'truncated', { value: truncated, enumerable: false });
-  return pullRequests;
-}
-
 export function collectDecomposeTarget(repo, issueNum, { execGh = defaultGh } = {}) {
   const num = Number(issueNum);
   const issue = JSON.parse(execGh(['api', `repos/${repo}/issues/${num}`]));

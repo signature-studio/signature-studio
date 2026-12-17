@@ -104,6 +104,8 @@ test('diff-review blocks L-106 hidden DOM, HTML comments, offline fallback, and 
     ['app/src/ui/custom.ts', '+el.className = "upsell-modal";'],
     ['app/index.html', '+<script>showOpenUrlBanner("x");</script>'],
     ['app/index.html', '+<style>#storage-gate { display: block; }</style>'],
+    ['app/src/style.css', '+.a{background:url(https://x/y.png)}#storage-gate{display:block}'],
+    ['app/src/main.tsx', '+<p>https://x</p>{showOpenUrlBanner()}'],
   ]) {
     const res = reviewDiff({
       entries: [{ status: 'M', kind: 'M', file }],
@@ -130,6 +132,7 @@ test('diff-review blocks L-107 pixel-copy APIs across leading +, *, and block-co
     '+  + ctx.getImageData(0, 0, 100, 100);',
     '+  * ctx.getImageData(0, 0, 100, 100);',
     '+/*\n+ * comment\n+ */ ctx.getImageData(0, 0, 100, 100);',
+    '+<p>https://x</p>{ctx.getImageData(0,0,1,1)}',
   ]) {
     const res = reviewDiff({
       entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],

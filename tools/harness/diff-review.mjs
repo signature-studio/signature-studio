@@ -520,7 +520,7 @@ const LEGACY_FL_SKIP_FILES = new Set([
 // Stateful per-hunk comment stripper for added code lines (resets block-comment state on `null` hunk breaks).
 // Never relies on a first-character `*` heuristic, so operator continuations (`* ctx.getImageData(...)`)
 // and unary/binary leading `+` expressions (`+ ctx.getImageData(...)`) are always preserved and inspected.
-function stripAddedCodeLines(diffLines = []) {
+function stripAddedCodeLines(diffLines = [], { isCss = false } = {}) {
   const out = [];
   let inBlock = false;
   for (const diffLine of diffLines) {
@@ -555,7 +555,7 @@ function stripAddedCodeLines(diffLines = []) {
         }
         continue;
       }
-      if (ch === '/' && next === '/') break;
+      if (!isCss && ch === '/' && next === '/' && raw[i - 1] !== ':') break;
       if (ch === '/' && next === '*') {
         inBlock = true;
         code += ' ';
@@ -1238,7 +1238,9 @@ export function reviewDiff({
       e.file === 'app/src/ui/filedlg.ts' ||
       e.file === 'app/src/ui/loading-modal.ts';
     const strippedAddedCode =
-      e.kind !== 'D' && e.file.startsWith('app/src/') ? stripAddedCodeLines(addedHunksByFile.get(e.file) ?? []) : [];
+      e.kind !== 'D' && e.file.startsWith('app/src/')
+        ? stripAddedCodeLines(addedHunksByFile.get(e.file) ?? [], { isCss: e.file.endsWith('.css') })
+        : [];
     if (e.kind !== 'D' && isAppProductUi) {
       if (e.file === 'app/index.html') {
         for (const l of addedByFile.get(e.file) ?? []) {

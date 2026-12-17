@@ -42,8 +42,8 @@ function formatClosedIssuesSummary(closedIssues = []) {
     .join('\n');
 }
 
-function formatOpenPrsSummary(openPrs = []) {
-  const list = Array.isArray(openPrs) ? openPrs : Array.isArray(openPrs?.pullRequests) ? openPrs.pullRequests : [];
+function formatOpenPrsSummary(openPrs = { pullRequests: [], truncated: false }) {
+  const list = Array.isArray(openPrs?.pullRequests) ? openPrs.pullRequests : [];
   if (list.length === 0) {
     return openPrs?.truncated === true ? '- (WARNING: open PR list truncated; splits disabled fail-closed)' : '(none)';
   }
@@ -77,11 +77,11 @@ const ACCEPT_CONTRACT_NOTE = [
 ].join('\n');
 
 export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} } = {}) {
-  const mode = String(snapshot.mode ?? 'replenish');
+  const mode = String(snapshot.mode ?? '').trim();
   if (mode === 'client-error' || snapshot.clientErrorMode === true) {
     return buildClientErrorPrompt({ agentsMd, planMd, instructionsTail, snapshot });
   }
-  if (mode === 'decompose' || snapshot.decomposeTarget) {
+  if (mode !== 'replenish' && (mode === 'decompose' || snapshot.decomposeTarget)) {
     return buildDecomposePrompt({ agentsMd, planMd, instructionsTail, snapshot });
   }
 

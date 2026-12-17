@@ -15,7 +15,8 @@ client_error_redrive="${CLIENT_ERROR_REDRIVE:-false}"
 read -r -a redrive_delays <<< "${PM_REDRIVE_DELAYS:-2 4}"
 
 mint_once() {
-  if [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ] && [ -z "${GH_CONFIG_DIR:-}" ]; then
+  # Always mint fresh App token in GitHub Actions (SKIP_MINT_APP_TOKEN is ignored when GITHUB_ACTIONS=true).
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] || { [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ] && [ -z "${GH_CONFIG_DIR:-}" ]; }; then
     # shellcheck source=mint-app-token.sh
     . "$script_dir/mint-app-token.sh" --no-git-identity
   fi

@@ -215,9 +215,10 @@ if [ "${#lint_targets[@]}" -gt 0 ]; then
   scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}" '!tools/harness/opencode-v3.jsonc'
 fi
 
-# Run modular V3 behavioral specs unconditionally (fail-closed if required spec/ci/*.test.mjs are absent).
+# Run modular V3 behavioral specs unconditionally (fail-closed if required specs are absent; PR-V3-3 removes harness-v2.test.mjs check atomically).
 [ -f spec/ci/guard.test.mjs ] || { echo "run-tier0: missing required spec/ci/guard.test.mjs" >&2; exit 1; }
 [ -f spec/ci/workflow-policy.test.mjs ] || { echo "run-tier0: missing required spec/ci/workflow-policy.test.mjs" >&2; exit 1; }
+[ -f spec/harness-v2.test.mjs ] || { echo "run-tier0: missing required spec/harness-v2.test.mjs" >&2; exit 1; }
 
 scrubbed_specs=()
 for pat in spec/ci/*.test.mjs spec/harness/*.test.mjs spec/harness-v2.test.mjs; do

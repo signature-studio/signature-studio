@@ -110,11 +110,10 @@ function main(argv) {
     const rawText = readFileSync(rawFile, 'utf8');
     const snapshot = JSON.parse(readFileSync(snapshotFile, 'utf8'));
     const validated = validatePmPlan(rawText, {
-      mode: snapshot.mode ?? 'replenish',
+      mode: snapshot.mode ?? '',
       openIssues: snapshot.openIssues ?? [],
       closedIssues: snapshot.closedIssues ?? [],
-      openPrs: snapshot.openPrs ?? [],
-      openPrsTruncated: Boolean(snapshot.openPrsTruncated || snapshot.openPrs?.truncated),
+      openPrs: snapshot.openPrs ?? { pullRequests: [], truncated: false },
       decomposeTarget: snapshot.decomposeTarget ?? null,
       clientErrorMode: Boolean(snapshot.clientErrorMode),
       clientErrorTargets: snapshot.clientErrorTargets ?? null,

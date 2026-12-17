@@ -59,6 +59,7 @@ npm run check --prefix pm-work/project-bridge
 RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh --workflow-only
 [ -f spec/ci/guard.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/guard.test.mjs" >&2; exit 1; }
 [ -f spec/ci/workflow-policy.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/workflow-policy.test.mjs" >&2; exit 1; }
+[ -f spec/harness-v2.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/harness-v2.test.mjs" >&2; exit 1; }
 
 # Runs modular V3 specs AND all remaining V2/pure-repo specs (including spec/harness-v2.test.mjs while present).
 dep_tier0_specs=()

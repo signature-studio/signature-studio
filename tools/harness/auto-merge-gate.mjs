@@ -1896,6 +1896,10 @@ function main(argv) {
     process.stderr.write('usage: auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA [SELF_CHECK_NAME]\n');
     return 2;
   }
+  if (!/^[1-9][0-9]*$/.test(String(prNum).trim())) {
+    process.stderr.write(`auto-merge-gate: invalid PR_NUMBER: ${prNum}\n`);
+    return 2;
+  }
   const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
   if (!repo) {
     process.stderr.write('auto-merge-gate: GH_REPO or GITHUB_REPOSITORY is required\n');

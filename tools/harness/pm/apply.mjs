@@ -21,7 +21,7 @@ import {
   isTrustedIssueAuthor,
   normalizeGraphqlIssueAuthor,
 } from './collect.mjs';
-import { VALID_SIZES } from './validate.mjs';
+import { VALID_SIZES, canSplitInProgressTarget } from './validate.mjs';
 
 export const PM_MARKER = '<!-- harness-v3:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v3:pm-decomposed';
@@ -97,6 +97,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       id
       number
       state
+      body
       author { __typename login }
       issueType { name }
       projectItems(first: 10) {
@@ -326,6 +327,7 @@ function fetchLiveIssueState(owner, name, issueNum, gqlDeps) {
     id: node.id,
     number: Number(node.number ?? issueNum),
     state: String(node.state ?? '').toUpperCase(),
+    body: String(node.body ?? ''),
     trustedAuthor: isTrustedIssueAuthor(normalizedAuthor),
     issueType: String(node.issueType?.name ?? '').trim(),
     projectItemId: projItem?.id ?? null,
@@ -512,9 +514,12 @@ export function applyPlan(repo, plan, deps = {}) {
     createdIssues.push({ ...created, title: spec.title });
     if (plan.mode === 'decompose' && plan.decomposeTargetNumber) {
       const targetNum = Number(plan.decomposeTargetNumber);
-      const liveTarget = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
-      let movedToBacklog = false;
-      if (liveTarget?.id) {
+      try {
+        const liveTarget = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+        if (!liveTarget?.id || liveTarget.state !== 'OPEN' || !liveTarget.trustedAuthor) {
+          throw new Error(`decompose target #${targetNum} is no longer an open trusted issue`);
+        }
+        let movedToBacklog = false;
         ghGql(M_ADD_BLOCKED_BY, { issueId: liveTarget.id, blockingIssueId: created.id }, gqlDeps);
         if (liveTarget.projectStatus !== 'In progress') {
           const backlogOptionId = meta.statusOptions.get('Backlog');
@@ -540,17 +545,28 @@ export function applyPlan(repo, plan, deps = {}) {
             movedToBacklog = true;
           }
         }
+        const marker = `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${created.number} -->`;
+        const statusNote = movedToBacklog ? `; moved to Backlog until #${created.number} closes` : '';
+        execGh([
+          'api',
+          '-X',
+          'POST',
+          `repos/${repo}/issues/${targetNum}/comments`,
+          '-f',
+          `body=${marker} Filed prerequisite task #${created.number}: ${spec.title}${statusNote}`,
+        ]);
+      } catch (err) {
+        const reason = `decompose link/backlog update for target #${targetNum} failed: ${String(err?.message ?? err).slice(0, 160)}`;
+        const comp = compensateCreatedIssue(repo, created, reason, { execGh, meta });
+        if (!comp.compensated) {
+          const msg = `${err?.message ?? err} (compensation failed for prerequisite #${created.number}: compensated: false, error: ${comp.error})`;
+          process.stderr.write(`pm-apply: ${msg}\n`);
+          const wrapped = new Error(msg);
+          wrapped.compensation = { issueNumber: Number(created.number), compensated: false, error: comp.error };
+          throw wrapped;
+        }
+        throw err;
       }
-      const marker = `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${created.number} -->`;
-      const statusNote = movedToBacklog ? `; moved to Backlog until #${created.number} closes` : '';
-      execGh([
-        'api',
-        '-X',
-        'POST',
-        `repos/${repo}/issues/${targetNum}/comments`,
-        '-f',
-        `body=${marker} Filed prerequisite task #${created.number}: ${spec.title}${statusNote}`,
-      ]);
     }
   }
 
@@ -588,7 +604,12 @@ export function applyPlan(repo, plan, deps = {}) {
     // full comment history for protected pm-decomposed prerequisites, and uncovered live dependents.
     const livePre = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
     const preOpenPrs = fetchOpenWorkerPrsForIssue(repo, owner, targetNum, execGh);
-    const preStatusAllowed = livePre?.projectStatus == null || ALLOWED_SPLIT_STATUSES.has(livePre.projectStatus);
+    const preComments =
+      livePre?.projectStatus === 'In progress' ? fetchAllIssueComments(repo, targetNum, execGh) : null;
+    const preStatusAllowed =
+      livePre?.projectStatus == null ||
+      ALLOWED_SPLIT_STATUSES.has(livePre.projectStatus) ||
+      (livePre.projectStatus === 'In progress' && canSplitInProgressTarget(livePre, preComments, preOpenPrs).ok);
     if (
       !livePre ||
       livePre.state !== 'OPEN' ||
@@ -692,7 +713,12 @@ export function applyPlan(repo, plan, deps = {}) {
       }
       throw err;
     }
-    const lateStatusAllowed = liveLate?.projectStatus == null || ALLOWED_SPLIT_STATUSES.has(liveLate.projectStatus);
+    const lateComments =
+      liveLate?.projectStatus === 'In progress' ? fetchAllIssueComments(repo, targetNum, execGh) : null;
+    const lateStatusAllowed =
+      liveLate?.projectStatus == null ||
+      ALLOWED_SPLIT_STATUSES.has(liveLate.projectStatus) ||
+      (liveLate.projectStatus === 'In progress' && canSplitInProgressTarget(liveLate, lateComments, lateOpenPrs).ok);
     const lateUncoveredDeps = (liveLate?.openBlocking ?? []).filter((dep) => !coupledDepNums.has(dep));
     if (
       !liveLate ||

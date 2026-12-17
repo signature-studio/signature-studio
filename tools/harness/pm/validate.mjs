@@ -31,6 +31,48 @@ export const VALID_SIZES = Object.freeze(['S', 'M', 'L', 'XL']);
 const FULLWIDTH_AND_DELIM_RE = /[、，；：（）【】「」『』|]/g;
 const WORKER_BRANCH_ISSUE_RE = /^agent\/issue-([1-9][0-9]*)$/;
 const ALLOWED_SPLIT_STATUSES = new Set(['Backlog', 'Ready']);
+export const MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS = 3;
+const PM_SPLIT_CHILD_MARKER_PREFIX = '<!-- harness-v3:pm-split-from';
+const WORKER_FAILED_REPORT_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->/;
+
+export function countSubstantiveAttemptFailures(comments = []) {
+  if (!Array.isArray(comments) || comments.length === 0) return 0;
+  let count = 0;
+  for (const c of comments) {
+    const login = String(c?.user?.login ?? c?.author?.login ?? '').toLowerCase();
+    const body = String(c?.body ?? '');
+    if (login !== 'oc-worker-for-signature-studio[bot]' && login !== 'oc-worker-for-signature-studio') continue;
+    const m = WORKER_FAILED_REPORT_RE.exec(body);
+    if (!m) continue;
+    try {
+      const payload = JSON.parse(m[1]);
+      if (payload?.event === 'worker.failed' && payload?.stage !== 'infra') count += 1;
+    } catch {
+      /* ignore malformed marker */
+    }
+  }
+  return count;
+}
+
+export function canSplitInProgressTarget(target = {}, comments = null, linkedPrs = []) {
+  if (Array.isArray(linkedPrs) && linkedPrs.length > 0) {
+    return { ok: false, failedCount: 0, reason: 'has open PR(s)' };
+  }
+  if (String(target?.body ?? '').includes(PM_SPLIT_CHILD_MARKER_PREFIX)) {
+    return { ok: false, failedCount: 0, reason: 'is already a split child (pm-split-from)' };
+  }
+  const failedCount = Array.isArray(comments)
+    ? countSubstantiveAttemptFailures(comments)
+    : Number(target?.recentFailedWindowCount ?? 0) || 0;
+  if (failedCount >= MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS) {
+    return { ok: true, failedCount };
+  }
+  return {
+    ok: false,
+    failedCount,
+    reason: `not stalled enough (failedAttempts=${failedCount}/${MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS})`,
+  };
+}
 
 function normalizePathScanLine(text = '') {
   return String(text ?? '')
@@ -419,11 +461,10 @@ function isDecomposedPrereqsTruncated(issue) {
 export function validatePmPlan(
   rawInput,
   {
-    mode = 'replenish',
+    mode = '',
     openIssues = [],
     closedIssues = [],
-    openPrs = [],
-    openPrsTruncated = false,
+    openPrs = { pullRequests: [], truncated: false },
     decomposeTarget = null,
     clientErrorMode = false,
     clientErrorTargets = null,
@@ -448,12 +489,15 @@ export function validatePmPlan(
     return { ok: false, error: 'PM plan reason must not contain reserved harness/bridge comment markers' };
   }
 
+  const explicitMode = String(mode ?? '').trim();
   const resolvedMode =
-    clientErrorMode || mode === 'client-error'
+    clientErrorMode || explicitMode === 'client-error'
       ? 'client-error'
-      : decomposeTarget || mode === 'decompose'
-        ? 'decompose'
-        : 'replenish';
+      : explicitMode === 'replenish'
+        ? 'replenish'
+        : explicitMode === 'decompose' || decomposeTarget
+          ? 'decompose'
+          : 'replenish';
 
   if (action === 'noop') {
     return {
@@ -469,8 +513,11 @@ export function validatePmPlan(
     };
   }
 
-  const prList = Array.isArray(openPrs) ? openPrs : Array.isArray(openPrs?.pullRequests) ? openPrs.pullRequests : [];
-  const prsTruncated = Boolean(openPrsTruncated || openPrs?.truncated);
+  if (!openPrs || typeof openPrs !== 'object' || Array.isArray(openPrs) || !Array.isArray(openPrs.pullRequests)) {
+    return { ok: false, error: 'openPrs must use canonical { pullRequests, truncated } object shape' };
+  }
+  const prList = openPrs.pullRequests;
+  const prsTruncated = openPrs.truncated === true;
   const openPrsByIssue = new Map();
   for (const pr of prList) {
     const m = WORKER_BRANCH_ISSUE_RE.exec(String(pr?.headRefName ?? '').trim());
@@ -620,10 +667,20 @@ export function validatePmPlan(
     }
     const projStatus = typeof targetObj.projectStatus === 'string' ? targetObj.projectStatus.trim() : '';
     if (projStatus && !ALLOWED_SPLIT_STATUSES.has(projStatus)) {
-      return {
-        ok: false,
-        error: `split target #${targetIssue} Project #3 Status is "${projStatus}" (only Backlog/Ready allowed for splits)`,
-      };
+      const stalledInProg =
+        projStatus === 'In progress'
+          ? canSplitInProgressTarget(
+              targetObj,
+              Array.isArray(targetObj.comments) ? targetObj.comments : null,
+              linkedWorkerPrs,
+            )
+          : { ok: false, reason: 'status outside Backlog/Ready' };
+      if (!stalledInProg.ok) {
+        return {
+          ok: false,
+          error: `split target #${targetIssue} Project #3 Status is "${projStatus}" (only Backlog/Ready or stalled NO_PR In progress allowed: ${stalledInProg.reason})`,
+        };
+      }
     }
     if (targetObj.blockedTruncated === true) {
       return {
