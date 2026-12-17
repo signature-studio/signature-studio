@@ -1,0 +1,7 @@
+# Gross Beat の Data（Issue #1894）。inputs/installer-files.tsv の Plugins\Fruity\Effects\Gross Beat\Data\ の下の 5 行（計 496 B）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
+guest	installer	sha256	size
+Plugins\Fruity\Effects\Gross Beat\Data\Maps\Default.fnv	Plugins\Fruity\Effects\Gross Beat\Data\Maps\Default.fnv	a8d80a3138bdc7519cb3a10c510d6162b932eaaaf87b16e908de5e560f742ef5	80
+Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - asymmetry.fnv	Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - asymmetry.fnv	0f5018572e28dc4c957487709262a13220965c43613906a8267c6c914ea91c29	104
+Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - default.fnv	Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - default.fnv	e1bfe87814e9aca427d33d8cd9355dd3703298077e73db610d380d37f6b0d98f	104
+Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - flat.fnv	Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - flat.fnv	690959bfcbe079ce51bb37e24127de0bd3590f732bac464c86cfe6ce5d67ca38	80
+Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - small knee.fnv	Plugins\Fruity\Effects\Gross Beat\Data\Maps\Env filter - small knee.fnv	6f303fb90f008d80d1359199fbd208433513b6b2614e99c938e96d99038404fb	128
