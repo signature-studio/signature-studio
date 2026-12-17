@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, requiresAudioFor, parseCliArgs, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -1259,6 +1259,72 @@ try {
     ok('Wave 20: selectTargetAttempt clears pendingFail before each candidate so an immediate crash on candidate #2 is never overwritten by candidate #1',
       written.length === 0 && stderrChunks.length === 0,
       JSON.stringify({ written, stderrChunks }));
+  }
+
+  // (p) GHS-08 / PIN-05: Generators require non-silent audio output (nonSilentQuanta > 0) by default; --allow-silent opts out for non-audio utilities; --require-audio enforces audio for effects too
+  {
+    ok('GHS-08: pluginKindOf classifies generators.* as generator and effects.* as effect',
+      pluginKindOf('generators.sytrus.sytrus_x64.dll') === 'generator' &&
+      pluginKindOf('effects.fruity-balance.fruity_balance_x64.dll') === 'effect');
+
+    const genBase = { plugin: 'Sytrus', pluginKind: 'generator', sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
+    const fxBase = { plugin: 'Fruity Balance', pluginKind: 'effect', sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
+
+    ok('GHS-08: requiresAudioFor is true for generators by default, false when allowSilent, and true for effects only when requireAudio',
+      requiresAudioFor(genBase) === true &&
+      requiresAudioFor(genBase, { allowSilent: true }) === false &&
+      requiresAudioFor(fxBase) === false &&
+      requiresAudioFor(fxBase, { requireAudio: true }) === true &&
+      requiresAudioFor(fxBase, { requireAudio: true, allowSilent: true }) === false);
+
+    ok('GHS-08: silent generator (nonSilentQuanta === 0) fails passes(r)',
+      passes({ ...genBase, nonSilentQuanta: 0 }) === false);
+    ok('GHS-08: generator with null/undefined/NaN/negative nonSilentQuanta fails passes(r)',
+      passes({ ...genBase, nonSilentQuanta: null }) === false &&
+      passes({ ...genBase }) === false &&
+      passes({ ...genBase, nonSilentQuanta: Number.NaN }) === false &&
+      passes({ ...genBase, nonSilentQuanta: -1 }) === false);
+    ok('GHS-08: sounding generator (nonSilentQuanta > 0) passes passes(r) in scenes c and d',
+      passes({ ...genBase, nonSilentQuanta: 1 }) === true &&
+      passes({ ...genBase, sceneKind: 'd', nonSilentQuanta: 240 }) === true);
+    ok('GHS-08: silent non-audio utility generator passes only with explicit { allowSilent: true } or audioRequired: false',
+      passes({ ...genBase, plugin: 'MIDI Out', nonSilentQuanta: 0 }, { allowSilent: true }) === true &&
+      passes({ ...genBase, plugin: 'MIDI Out', audioRequired: false, nonSilentQuanta: 0 }) === true);
+    ok('GHS-08: silent effect passes by default, fails with { requireAudio: true } or audioRequired: true, and sounding effect passes',
+      passes({ ...fxBase, nonSilentQuanta: 0 }) === true &&
+      passes({ ...fxBase, nonSilentQuanta: 0 }, { requireAudio: true }) === false &&
+      passes({ ...fxBase, audioRequired: true, nonSilentQuanta: 0 }) === false &&
+      passes({ ...fxBase, nonSilentQuanta: 12 }, { requireAudio: true }) === true &&
+      passes({ ...fxBase, audioRequired: true, nonSilentQuanta: 12 }) === true);
+
+    const silentFail = playFailuresOf({ lines: [], state: 'engine-idle', quanta: 400, nonSilentQuanta: 0, requireAudio: true });
+    const nullAudioFail = playFailuresOf({ lines: [], state: 'engine-idle', quanta: 400, nonSilentQuanta: null, requireAudio: true });
+    const soundOk = playFailuresOf({ lines: [], state: 'engine-idle', quanta: 400, nonSilentQuanta: 32, requireAudio: true });
+    const fxSilentOk = playFailuresOf({ lines: [], state: 'engine-idle', quanta: 400, nonSilentQuanta: 0, requireAudio: false });
+    ok('GHS-08: playFailuresOf rejects silent/null audio when requireAudio=true and accepts sounding audio or requireAudio=false',
+      silentFail.length === 1 && /nonSilentQuanta did not rise/.test(silentFail[0]) &&
+      nullAudioFail.length === 1 && /nonSilentQuanta=null/.test(nullAudioFail[0]) &&
+      soundOk.length === 0 &&
+      fxSilentOk.length === 0,
+      JSON.stringify({ silentFail, nullAudioFail, soundOk, fxSilentOk }));
+
+    const pReq = parseCliArgs([ROOT, 'Sytrus', '--scene', 'd', '--require-audio']);
+    const pAllow = parseCliArgs([ROOT, 'MIDI Out', '--allow-silent']);
+    const pConflict = parseCliArgs([ROOT, 'Sytrus', '--require-audio', '--allow-silent']);
+    const pUnknown = parseCliArgs([ROOT, 'Sytrus', '--bogus-flag']);
+    ok('GHS-08: parseCliArgs handles --require-audio, --allow-silent, conflicts, and unknown flags',
+      pReq.error === null && pReq.scene === 'd' && pReq.requireAudio === true && pReq.allowSilent === false &&
+      pAllow.error === null && pAllow.allowSilent === true && pAllow.requireAudio === false &&
+      pConflict.error !== null && /cannot be used together/.test(pConflict.error) &&
+      pUnknown.error !== null && /unknown option/.test(pUnknown.error),
+      JSON.stringify({ pReq, pAllow, pConflict, pUnknown }));
+
+    const conflictRun = run([ROOT, 'Sytrus', '--require-audio', '--allow-silent']);
+    ok('GHS-08: conflicting --require-audio and --allow-silent exit 64 with empty stdout',
+      conflictRun.status === 64 && conflictRun.stdout === '', JSON.stringify({ status: conflictRun.status, stdout: conflictRun.stdout }));
+    const unknownRun = run([ROOT, 'Sytrus', '--bogus-flag']);
+    ok('GHS-08: unknown --flag exits 64 with empty stdout',
+      unknownRun.status === 64 && unknownRun.stdout === '', JSON.stringify({ status: unknownRun.status, stdout: unknownRun.stdout }));
   }
 }
 

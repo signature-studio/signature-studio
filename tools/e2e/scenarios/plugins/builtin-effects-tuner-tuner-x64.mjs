@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-tuner-tuner-x64',
   covers: ['plugins/effects/tuner-tuner-x64', 'plugins/window/effects-tuner-tuner-x64', 'plugins/param/effects-tuner-tuner-x64', 'plugins/audio/effects-tuner-tuner-x64', 'plugins/stop/effects-tuner-tuner-x64'],
-  expectFail: '#1458',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Tuner", kind: 'effects' });
   },

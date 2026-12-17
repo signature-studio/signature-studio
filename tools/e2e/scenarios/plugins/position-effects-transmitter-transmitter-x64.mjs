@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-transmitter-transmitter-x64',
   covers: ['plugins/window/effects-transmitter-transmitter-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1457',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Transmitter");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

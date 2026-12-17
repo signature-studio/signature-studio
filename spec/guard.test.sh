@@ -388,11 +388,38 @@ EOF
   rm -f "$T/cargo-calls.log"
   ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: non-.rs edit skips cargo fmt --check" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$([ -f "$T/cargo-calls.log" ] && wc -l < "$T/cargo-calls.log" | tr -d ' ' || echo 0)" "0/0" )
 
-  # lift/**/*.rs edit runs BOTH cargo fmt --check invocations when ss-interp/Cargo.toml exists
+  # lift/**/*.rs edit runs BOTH cargo fmt --check invocations when ss-interp/Cargo.toml exists, and lift/crates/ss-wasmgen/ triggers cargo test -p ss-wasmgen (TST-02)
   printf '// fmt edit\n' >> "$F/lift/crates/ss-wasmgen/src/lib.rs"
   git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m "edit rs file"
   rm -f "$T/cargo-calls.log"
   ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: lift/**/*.rs triggers both cargo fmt --check invocations" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$(grep -cxF 'fmt --manifest-path lift/Cargo.toml --all -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$(grep -cxF 'fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)" "0/1/1" )
+  ok "judge (TST-02): lift/crates/ss-wasmgen/ edit triggers cargo test -p ss-wasmgen" "$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-wasmgen' "$T/cargo-calls.log" 2>/dev/null || echo 0)" "1"
+
+  # Non-wasmgen .rs edit runs cargo fmt --check without running cargo test -p ss-wasmgen
+  printf 'pub fn interp() {}\n' > "$F/lift/crates/ss-interp/src/lib.rs"
+  git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m "edit ss-interp rs"
+  rm -f "$T/cargo-calls.log"
+  ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge (TST-02): non-wasmgen .rs edit skips cargo test -p ss-wasmgen" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-wasmgen' "$T/cargo-calls.log" 2>/dev/null || true)" "0/0" )
+
+  # Failing cargo test -p ss-wasmgen fails judge BEFORE accept runs (when fmt succeeds)
+  cat > "$T/cargo-stub/cargo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/cargo-calls.log"
+if [ "\$1" = "test" ] && printf '%s\n' "\$*" | grep -qF -- '-p ss-wasmgen'; then exit 1; fi
+exit 0
+EOF
+  chmod +x "$T/cargo-stub/cargo"
+  printf '// wasmgen test fail\n' >> "$F/lift/crates/ss-wasmgen/src/lib.rs"
+  git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m "edit wasmgen test fail"
+  rm -f "$T/cargo-calls.log" "$T/wasmgen-accept.flag"
+  printf 'accept: touch "%s/wasmgen-accept.flag"\n' "$T" > "$T/task-wasmgen-accept.md"
+  ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge (TST-02): failing cargo test -p ss-wasmgen fails before accept" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-wasmgen-accept.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-wasmgen' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$([ -e "$T/wasmgen-accept.flag" ] && echo ran || echo skipped)" "1/1/skipped" )
+  cat > "$T/cargo-stub/cargo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/cargo-calls.log"
+exit "\$(cat "$T/cargo.rc")"
+EOF
+  chmod +x "$T/cargo-stub/cargo"
 
   # Failing cargo fmt --check fails judge BEFORE accept runs
   printf '1\n' > "$T/cargo.rc"

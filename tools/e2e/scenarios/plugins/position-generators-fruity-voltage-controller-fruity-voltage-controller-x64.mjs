@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-generators-fruity-voltage-controller-fruity-voltage-controller-x64',
   covers: ['plugins/window/generators-fruity-voltage-controller-fruity-voltage-controller-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1470',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Fruity Voltage Controller");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

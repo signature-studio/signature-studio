@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruity-dx10-fruity-dx10-x64',
   covers: ['plugins/generators/fruity-dx10-fruity-dx10-x64', 'plugins/window/generators-fruity-dx10-fruity-dx10-x64', 'plugins/param/generators-fruity-dx10-fruity-dx10-x64', 'plugins/audio/generators-fruity-dx10-fruity-dx10-x64', 'plugins/stop/generators-fruity-dx10-fruity-dx10-x64'],
-  expectFail: '#1468',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity DX10", kind: 'generators' });
   },

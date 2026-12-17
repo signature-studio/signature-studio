@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-formula-controller-fruity-formula-controller-x64',
   covers: ['plugins/effects/fruity-formula-controller-fruity-formula-controller-x64', 'plugins/window/effects-fruity-formula-controller-fruity-formula-controller-x64', 'plugins/param/effects-fruity-formula-controller-fruity-formula-controller-x64', 'plugins/audio/effects-fruity-formula-controller-fruity-formula-controller-x64', 'plugins/stop/effects-fruity-formula-controller-fruity-formula-controller-x64'],
-  expectFail: '#1442',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Formula Controller", kind: 'effects' });
   },

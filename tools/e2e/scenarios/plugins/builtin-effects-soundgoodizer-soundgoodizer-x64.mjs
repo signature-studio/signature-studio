@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-soundgoodizer-soundgoodizer-x64',
   covers: ['plugins/effects/soundgoodizer-soundgoodizer-x64', 'plugins/window/effects-soundgoodizer-soundgoodizer-x64', 'plugins/param/effects-soundgoodizer-soundgoodizer-x64', 'plugins/audio/effects-soundgoodizer-soundgoodizer-x64', 'plugins/stop/effects-soundgoodizer-soundgoodizer-x64'],
-  expectFail: '#1456',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Soundgoodizer", kind: 'effects' });
   },

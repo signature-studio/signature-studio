@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-midi-out-midi-out-x64',
   covers: ['plugins/generators/midi-out-midi-out-x64', 'plugins/window/generators-midi-out-midi-out-x64', 'plugins/param/generators-midi-out-midi-out-x64', 'plugins/audio/generators-midi-out-midi-out-x64', 'plugins/stop/generators-midi-out-midi-out-x64'],
-  expectFail: '#1472',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "MIDI Out", kind: 'generators' });
   },

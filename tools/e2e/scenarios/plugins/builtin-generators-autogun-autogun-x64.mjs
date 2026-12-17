@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-autogun-autogun-x64',
   covers: ['plugins/generators/autogun-autogun-x64', 'plugins/window/generators-autogun-autogun-x64', 'plugins/param/generators-autogun-autogun-x64', 'plugins/audio/generators-autogun-autogun-x64', 'plugins/stop/generators-autogun-autogun-x64'],
-  expectFail: '#1463',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Autogun", kind: 'generators' });
   },

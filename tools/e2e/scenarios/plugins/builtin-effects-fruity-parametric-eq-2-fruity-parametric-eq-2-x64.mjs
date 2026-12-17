@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-parametric-eq-2-fruity-parametric-eq-2-x64',
   covers: ['plugins/effects/fruity-parametric-eq-2-fruity-parametric-eq-2-x64', 'plugins/window/effects-fruity-parametric-eq-2-fruity-parametric-eq-2-x64', 'plugins/param/effects-fruity-parametric-eq-2-fruity-parametric-eq-2-x64', 'plugins/audio/effects-fruity-parametric-eq-2-fruity-parametric-eq-2-x64', 'plugins/stop/effects-fruity-parametric-eq-2-fruity-parametric-eq-2-x64'],
-  expectFail: '#1446',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Parametric EQ 2", kind: 'effects' });
   },

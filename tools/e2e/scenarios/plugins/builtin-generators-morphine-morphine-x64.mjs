@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-morphine-morphine-x64',
   covers: ['plugins/generators/morphine-morphine-x64', 'plugins/window/generators-morphine-morphine-x64', 'plugins/param/generators-morphine-morphine-x64', 'plugins/audio/generators-morphine-morphine-x64', 'plugins/stop/generators-morphine-morphine-x64'],
-  expectFail: '#1473',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Morphine", kind: 'generators' });
   },

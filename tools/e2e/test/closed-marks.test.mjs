@@ -1,12 +1,13 @@
-// A closed Issue is never a mark (Issue #1534): no file of tools/e2e/scenarios or tools/e2e/lib names one as a quoted '#<番号>' (comments included).
-// The list is the closed Issues checked on 2026-11-28 (gh issue view). The test sees only the numbers listed here: a newly closed Issue must be added.
+// A closed Issue is never a mark (Issue #1534, E2E-04): no file of tools/e2e/scenarios or tools/e2e/lib names one as a quoted '#<番号>' (comments included).
+// The list is the closed Issues checked on 2026-11-28 plus retired built-in plugin batch Issues #1434..#1477 verified closed on 2026-12-17 (gh api). The test sees only the numbers listed here: a newly closed Issue must be added.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const CLOSED = [1315, 1319, 1324, 1336, 1337, 1338, 1382, 1386, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, 1484, 1499, 1502, 1503, 1504, 1505, 1535, 1544];
+const CLOSED_PLUGIN_BATCH = Array.from({ length: 1477 - 1434 + 1 }, (_, i) => 1434 + i);
+const CLOSED = [1315, 1319, 1324, 1336, 1337, 1338, 1382, 1386, 1400, 1406, 1409, 1411, 1415, 1416, 1419, 1421, 1429, ...CLOSED_PLUGIN_BATCH, 1484, 1499, 1502, 1503, 1504, 1505, 1535, 1544];
 const MARK = new RegExp(`'#(${CLOSED.join('|')})'`, 'g');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const e2e = path.resolve(here, '..');

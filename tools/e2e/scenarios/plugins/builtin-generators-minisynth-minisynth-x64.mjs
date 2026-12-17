@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-minisynth-minisynth-x64',
   covers: ['plugins/generators/minisynth-minisynth-x64', 'plugins/window/generators-minisynth-minisynth-x64', 'plugins/param/generators-minisynth-minisynth-x64', 'plugins/audio/generators-minisynth-minisynth-x64', 'plugins/stop/generators-minisynth-minisynth-x64'],
-  expectFail: '#1472',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Minisynth", kind: 'generators' });
   },

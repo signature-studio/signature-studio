@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-vfx-key-mapper-vfx-key-mapper-x64',
   covers: ['plugins/window/effects-vfx-key-mapper-vfx-key-mapper-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1459',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "VFX Key Mapper");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

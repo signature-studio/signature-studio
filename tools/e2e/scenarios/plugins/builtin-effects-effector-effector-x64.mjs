@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-effector-effector-x64',
   covers: ['plugins/effects/effector-effector-x64', 'plugins/window/effects-effector-effector-x64', 'plugins/param/effects-effector-effector-x64', 'plugins/audio/effects-effector-effector-x64', 'plugins/stop/effects-effector-effector-x64'],
-  expectFail: '#1435',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Effector", kind: 'effects' });
   },

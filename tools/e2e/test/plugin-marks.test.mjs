@@ -17,20 +17,32 @@ const pluginsDir = path.join(repo, 'tools', 'e2e', 'scenarios', 'plugins');
 const CLOSED_MARK = new RegExp(`expectFail: .#(${CLOSED_ISSUES.map((n) => n.slice(1)).join('|')}).`);
 const titleOf = (n) => (issuesTsv.split(/\r?\n/).map((l) => l.split('\t')).find((f) => f[1] === n) ?? [])[2] ?? '';
 
-test('the closed Issues include the verified closed numbers (#1315 #1319 #1324 #1336 #1337 #1338 #1400 #1484 #1535 #1544)', () => {
-  assert.deepEqual([...CLOSED_ISSUES].sort(), ['#1315', '#1319', '#1324', '#1336', '#1337', '#1338', '#1400', '#1484', '#1535', '#1544']);
+const EXPECTED_CLOSED_BATCH = Array.from({ length: 1477 - 1434 + 1 }, (_, i) => `#${1434 + i}`);
+
+test('the closed Issues include the verified closed numbers (#1315..#1544 plus retired plugin batch #1434..#1477, E2E-04)', () => {
+  const expected = ['#1315', '#1319', '#1324', '#1336', '#1337', '#1338', '#1400', ...EXPECTED_CLOSED_BATCH, '#1484', '#1535', '#1544'].sort();
+  assert.deepEqual([...CLOSED_ISSUES].sort(), expected);
 });
 
-test('a built-in plugin takes the open batch Issue that lists it (its effects or instruments batch)', () => {
-  assert.equal(markOf({ name: 'Fruity Center', kind: 'effects', issuesTsv }), '#1438');
-  assert.equal(markOf({ name: 'Fruity Wrapper', kind: 'effects', issuesTsv }), '#1451');
-  assert.equal(markOf({ name: 'Fruity Wrapper', kind: 'generators', issuesTsv }), '#1471');
-  assert.equal(markOf({ name: 'Wasp XT', kind: 'generators', issuesTsv }), '#1477');
-  assert.equal(markOf({ name: 'Edison', kind: 'effects', issuesTsv }), '#1435');
+test('a built-in plugin takes the open batch Issue that lists it when that batch Issue is not in closed', () => {
+  assert.equal(markOf({ name: 'Fruity Center', kind: 'effects', issuesTsv, closed: [] }), '#1438');
+  assert.equal(markOf({ name: 'Fruity Wrapper', kind: 'effects', issuesTsv, closed: [] }), '#1451');
+  assert.equal(markOf({ name: 'Fruity Wrapper', kind: 'generators', issuesTsv, closed: [] }), '#1471');
+  assert.equal(markOf({ name: 'Wasp XT', kind: 'generators', issuesTsv, closed: [] }), '#1477');
+  assert.equal(markOf({ name: 'Edison', kind: 'effects', issuesTsv, closed: [] }), '#1435');
 });
 
-test('a closed batch Issue is never the mark: Fruity Center takes #1438 while it is open, and the insertion mark once #1438 is closed', () => {
+test('a closed batch Issue is never the mark: retired batches #1434..#1477 fall back to INSERT_MARK (#1953) by default', () => {
   assert.equal(markOf({ name: 'Fruity Center', kind: 'effects', issuesTsv, closed: ['#1438'] }), INSERT_MARK);
+  for (const [name, kind] of [
+    ['Fruity Center', 'effects'],
+    ['Fruity Wrapper', 'effects'],
+    ['Fruity Wrapper', 'generators'],
+    ['Wasp XT', 'generators'],
+    ['Edison', 'effects'],
+  ]) {
+    assert.equal(markOf({ name, kind, issuesTsv }), INSERT_MARK);
+  }
 });
 
 test('a row that names one plugin is not a batch: Fruity Balance (#1342 splits its code), Fruity Filter (#1319 closed), FLEX (#1544 closed) and Sytrus take open INSERT_MARK (#1953)', () => {

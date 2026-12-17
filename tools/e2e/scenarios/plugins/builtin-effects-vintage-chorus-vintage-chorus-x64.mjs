@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-vintage-chorus-vintage-chorus-x64',
   covers: ['plugins/effects/vintage-chorus-vintage-chorus-x64', 'plugins/window/effects-vintage-chorus-vintage-chorus-x64', 'plugins/param/effects-vintage-chorus-vintage-chorus-x64', 'plugins/audio/effects-vintage-chorus-vintage-chorus-x64', 'plugins/stop/effects-vintage-chorus-vintage-chorus-x64'],
-  expectFail: '#1461',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Vintage Chorus", kind: 'effects' });
   },

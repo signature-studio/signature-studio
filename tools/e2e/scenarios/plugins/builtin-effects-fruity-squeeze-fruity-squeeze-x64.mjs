@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-squeeze-fruity-squeeze-x64',
   covers: ['plugins/effects/fruity-squeeze-fruity-squeeze-x64', 'plugins/window/effects-fruity-squeeze-fruity-squeeze-x64', 'plugins/param/effects-fruity-squeeze-fruity-squeeze-x64', 'plugins/audio/effects-fruity-squeeze-fruity-squeeze-x64', 'plugins/stop/effects-fruity-squeeze-fruity-squeeze-x64'],
-  expectFail: '#1449',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Squeeze", kind: 'effects' });
   },

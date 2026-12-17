@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-razer-chroma-razer-chroma-x64',
   covers: ['plugins/effects/razer-chroma-razer-chroma-x64', 'plugins/window/effects-razer-chroma-razer-chroma-x64', 'plugins/param/effects-razer-chroma-razer-chroma-x64', 'plugins/audio/effects-razer-chroma-razer-chroma-x64', 'plugins/stop/effects-razer-chroma-razer-chroma-x64'],
-  expectFail: '#1456',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Razer Chroma", kind: 'effects' });
   },

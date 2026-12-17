@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-low-lifter-low-lifter-x64',
   covers: ['plugins/effects/low-lifter-low-lifter-x64', 'plugins/window/effects-low-lifter-low-lifter-x64', 'plugins/param/effects-low-lifter-low-lifter-x64', 'plugins/audio/effects-low-lifter-low-lifter-x64', 'plugins/stop/effects-low-lifter-low-lifter-x64'],
-  expectFail: '#1453',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Low Lifter", kind: 'effects' });
   },

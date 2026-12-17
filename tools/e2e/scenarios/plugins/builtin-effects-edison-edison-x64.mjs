@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-edison-edison-x64',
   covers: ['plugins/effects/edison-edison-x64', 'plugins/window/effects-edison-edison-x64', 'plugins/param/effects-edison-edison-x64', 'plugins/audio/effects-edison-edison-x64', 'plugins/stop/effects-edison-edison-x64'],
-  expectFail: '#1435',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Edison", kind: 'effects' });
   },

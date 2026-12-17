@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-transporter-transporter-x64',
   covers: ['plugins/effects/transporter-transporter-x64', 'plugins/window/effects-transporter-transporter-x64', 'plugins/param/effects-transporter-transporter-x64', 'plugins/audio/effects-transporter-transporter-x64', 'plugins/stop/effects-transporter-transporter-x64'],
-  expectFail: '#1458',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Transporter", kind: 'effects' });
   },

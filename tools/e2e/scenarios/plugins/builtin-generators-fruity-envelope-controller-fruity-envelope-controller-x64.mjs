@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruity-envelope-controller-fruity-envelope-controller-x64',
   covers: ['plugins/generators/fruity-envelope-controller-fruity-envelope-controller-x64', 'plugins/window/generators-fruity-envelope-controller-fruity-envelope-controller-x64', 'plugins/param/generators-fruity-envelope-controller-fruity-envelope-controller-x64', 'plugins/audio/generators-fruity-envelope-controller-fruity-envelope-controller-x64', 'plugins/stop/generators-fruity-envelope-controller-fruity-envelope-controller-x64'],
-  expectFail: '#1469',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Envelope Controller", kind: 'generators' });
   },

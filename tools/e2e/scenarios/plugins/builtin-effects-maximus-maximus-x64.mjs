@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-maximus-maximus-x64',
   covers: ['plugins/effects/maximus-maximus-x64', 'plugins/window/effects-maximus-maximus-x64', 'plugins/param/effects-maximus-maximus-x64', 'plugins/audio/effects-maximus-maximus-x64', 'plugins/stop/effects-maximus-maximus-x64'],
-  expectFail: '#1454',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Maximus", kind: 'effects' });
   },

@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-harmless-harmless-x64',
   covers: ['plugins/generators/harmless-harmless-x64', 'plugins/window/generators-harmless-harmless-x64', 'plugins/param/generators-harmless-harmless-x64', 'plugins/audio/generators-harmless-harmless-x64', 'plugins/stop/generators-harmless-harmless-x64'],
-  expectFail: '#1471',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Harmless", kind: 'generators' });
   },

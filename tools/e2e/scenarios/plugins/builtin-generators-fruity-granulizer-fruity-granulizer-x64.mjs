@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruity-granulizer-fruity-granulizer-x64',
   covers: ['plugins/generators/fruity-granulizer-fruity-granulizer-x64', 'plugins/window/generators-fruity-granulizer-fruity-granulizer-x64', 'plugins/param/generators-fruity-granulizer-fruity-granulizer-x64', 'plugins/audio/generators-fruity-granulizer-fruity-granulizer-x64', 'plugins/stop/generators-fruity-granulizer-fruity-granulizer-x64'],
-  expectFail: '#1469',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Granulizer", kind: 'generators' });
   },

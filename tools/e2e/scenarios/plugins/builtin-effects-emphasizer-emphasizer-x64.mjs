@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-emphasizer-emphasizer-x64',
   covers: ['plugins/effects/emphasizer-emphasizer-x64', 'plugins/window/effects-emphasizer-emphasizer-x64', 'plugins/param/effects-emphasizer-emphasizer-x64', 'plugins/audio/effects-emphasizer-emphasizer-x64', 'plugins/stop/effects-emphasizer-emphasizer-x64'],
-  expectFail: '#1436',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Emphasizer", kind: 'effects' });
   },

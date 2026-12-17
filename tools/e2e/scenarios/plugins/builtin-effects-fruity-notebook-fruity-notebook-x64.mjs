@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-notebook-fruity-notebook-x64',
   covers: ['plugins/effects/fruity-notebook-fruity-notebook-x64', 'plugins/window/effects-fruity-notebook-fruity-notebook-x64', 'plugins/param/effects-fruity-notebook-fruity-notebook-x64', 'plugins/audio/effects-fruity-notebook-fruity-notebook-x64', 'plugins/stop/effects-fruity-notebook-fruity-notebook-x64'],
-  expectFail: '#1444',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity NoteBook", kind: 'effects' });
   },

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto] > plugin-run.jsonl   (Issue #1371; scenes Issue #1524; instruments Issue #1553)
+// tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto] [--require-audio|--allow-silent] > plugin-run.jsonl   (Issue #1371; scenes Issue #1524; instruments Issue #1553; generator audio verification GHS-08/PIN-05)
 // The effect and instrument plug-ins named. A name is a folder of lift/plugins/<name>/ (case, spaces and hyphens do not count: "Fruity Balance" is "fruity-balance", "Sytrus" is "sytrus").
 // Every main DLL of the folder (role 本体, key effects.* or generators.*) is checked, one headless Chrome launch per DLL and scene (a new profile, as tools/delivery-split/measure.mjs):
 //   1. the engine is idle (the page's state engine-idle); elapsedMs is the page's idle mark (ms since the navigation), the same clock as tools/delivery-split/measure.mjs;
@@ -14,15 +14,15 @@
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
 //   4. processed: Space starts the play and PLAY_MS pass. True when all of these hold: quantaWhilePlaying rises in that time (audio.detail()); no engine line written in that time is a failure
-//      (fle thread <n> failed, SuspendError, stopped here: they are listed in playFailures); the page's state is engine-idle after it.
-//      outputRms and nonSilentQuanta are recorded only: the samples of a project may be missing (the demo projects often play silence), so they are not part of processed.
-// stdout: one JSON line per main DLL: {"plugin":"Fruity Balance","instantiated":true,"processed":false,"error":null,"elapsedMs":1234.5,"playFailures":["..."],"outputRms":0,"nonSilentQuanta":0,"quantaWhilePlaying":400,"engineStop":null,"sceneKind":"c","sceneFile":"...","candidatesTried":1}
+//      (fle thread <n> failed, SuspendError, stopped here: they are listed in playFailures); the page's state is engine-idle after it;
+//      and for generators (pluginKind === "generator", unless --allow-silent is passed for non-audio utilities such as MIDI Out / Dashboard / Fruity Dance) or whenever --require-audio is passed, nonSilentQuanta > 0 (GHS-08/PIN-05).
+// stdout: one JSON line per main DLL: {"plugin":"Fruity Balance","pluginKind":"effect","audioRequired":false,"instantiated":true,"processed":false,"error":null,"elapsedMs":1234.5,"playFailures":["..."],"outputRms":0,"nonSilentQuanta":0,"quantaWhilePlaying":400,"engineStop":null,"sceneKind":"c","sceneFile":"...","candidatesTried":1}
 //   engineStop (Issue #1537): null when the engine did not stop; else the stop report's facts (tools/e2e/lib/stop.mjs stopOf: exit {reason, code}, message, stop, evidence, returnAddress, registers, report)
 //   and lastEngine, the last 5 "fle: " lines of the whole engine log, the ones printed before the play too (a stop during the scene is not in playFailures, which read the play's window only).
 //   quantaWhilePlaying and nonSilentQuanta are the rises during the play; outputRms is audio.detail().rms after it. error is set only when the scene failed or the guest did not ask for the plug-in (a failure of the play is in playFailures).
 //   sceneKind is "c" or "d" for the scene that asked for the plug-in (null when none did); sceneFile is the project of scene (c) relative to the repository (null for scene (d) and when none asked); candidatesTried is the number of scene (c)'s projects tried (0 to 5).
 // stderr: the scene's steps, the play's numbers, and on a scene error, play failure (!processed), or engine stop the last engine lines. A failed run leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
-// Exit: 0 only when every target passes passes(r) (error === null, instantiated === true, processed === true, engineStop === null, sceneKind === 'c' or 'd'), 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
+// Exit: 0 only when every target passes passes(r) (error === null, instantiated === true, processed === true, engineStop === null, sceneKind === 'c' or 'd', plus nonSilentQuanta > 0 when audioRequired is true), 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; invalid --scene, unknown --* flag, or conflicting --require-audio + --allow-silent).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -257,22 +257,37 @@ export function wasmReadRe(stem) {
 /** an engine line that is a failure of the play: a thread that failed, a suspend error, or the engine's stop (Issue #1371) */
 export const isPlayFailure = (line) => /fle thread \d+ failed|SuspendError|stopped here/.test(line);
 
-/** the failures of one play: the engine's lines of the window that are failures, the state after the play unless engine-idle, and no rise of quantaWhilePlaying (note: what the audio was doing) */
-export function playFailuresOf({ lines, state, stateNote = '', quanta, note = '' }) {
+/** whether a main DLL key (`effects.*` or `generators.*`) is a generator/instrument or an effect */
+export const pluginKindOf = (key) => (String(key ?? '').startsWith('generators.') ? 'generator' : 'effect');
+
+/** whether non-silent audio output (`nonSilentQuanta > 0`) is required for row `r`: true for generators by default (GHS-08/PIN-05) or when `requireAudio` / `r.audioRequired` is set, unless `allowSilent` (or `r.audioRequired === false`) opts out (for non-audio utilities such as MIDI Out / Dashboard / Fruity Dance) */
+export const requiresAudioFor = (r, { requireAudio, allowSilent } = {}) => {
+  if (allowSilent === true) return false;
+  if (requireAudio === true) return true;
+  if (typeof r?.audioRequired === 'boolean') return r.audioRequired;
+  return r?.pluginKind === 'generator';
+};
+
+/** the failures of one play: the engine's lines of the window that are failures, the state after the play unless engine-idle, no rise of quantaWhilePlaying, and no nonSilentQuanta rise when requireAudio is true */
+export function playFailuresOf({ lines, state, stateNote = '', quanta, nonSilentQuanta, requireAudio = false, note = '' }) {
   const out = lines.filter(isPlayFailure).map((l) => l.slice(0, 300));
   if (state !== 'engine-idle') out.push(`state ${state} after the play${stateNote}`);
   if (!(quanta > 0)) out.push(`quantaWhilePlaying did not rise in ${PLAY_MS / 1000} s${note}`);
+  if (requireAudio && !(typeof nonSilentQuanta === 'number' && Number.isFinite(nonSilentQuanta) && nonSilentQuanta > 0)) {
+    out.push(`nonSilentQuanta did not rise in ${PLAY_MS / 1000} s (nonSilentQuanta=${nonSilentQuanta ?? 'null'})${note}`);
+  }
   return out;
 }
 
-/** a result line passes (Issue #1524): the guest asked for the plug-in in scene (c) or (d), the plug-in was instantiated and processed, error is null, and engineStop is null */
-export const passes = (r) =>
+/** a result line passes (Issue #1524; GHS-08/PIN-05): the guest asked for the plug-in in scene (c) or (d), the plug-in was instantiated and processed, error is null, engineStop is null, and when non-silent audio is required (generators by default unless allowSilent, or requireAudio=true) nonSilentQuanta > 0 */
+export const passes = (r, opts = {}) =>
   r !== null && typeof r === 'object' &&
   r.error === null &&
   r.instantiated === true &&
   r.processed === true &&
   r.engineStop === null &&
-  (r.sceneKind === 'c' || r.sceneKind === 'd');
+  (r.sceneKind === 'c' || r.sceneKind === 'd') &&
+  (!requiresAudioFor(r, opts) || (typeof r.nonSilentQuanta === 'number' && Number.isFinite(r.nonSilentQuanta) && r.nonSilentQuanta > 0));
 
 /** the windows of a window list: the lid at (x, y) and the class of each line (the page's format: lid N at (x, y) WxH ... class "..." title "...") */
 function parseWindows(text) {
@@ -343,7 +358,7 @@ export function selectFailEngineLogLines(rawLines, limit = 40) {
 }
 
 /** a result line with nothing measured (the fields of the JSON line, in their order) */
-const blankRow = (plugin, error) => ({ plugin, instantiated: false, processed: false, error, elapsedMs: null, playFailures: [], outputRms: null, nonSilentQuanta: null, quantaWhilePlaying: null, engineStop: null });
+const blankRow = (plugin, error, pluginKind = null, audioRequired = null) => ({ plugin, pluginKind, ...(audioRequired === null ? {} : { audioRequired }), instantiated: false, processed: false, error, elapsedMs: null, playFailures: [], outputRms: null, nonSilentQuanta: null, quantaWhilePlaying: null, engineStop: null });
 
 const timed = (p, ms, what) => {
   let t;
@@ -632,7 +647,7 @@ export async function openProjectInDialog(
 
 /** the scene: Welcome closed ("No thanks", then the Default row by a double click), then scene (c) or (d) (Ctrl+O, the project given to the open box),
  *  the plug-in's wasm read awaited, one block of the output */
-async function runScene({ S, ev, scene, name, wasmRe }) {
+async function runScene({ S, ev, scene, name, wasmRe, requireAudio = false }) {
   const steps = [];
   const out = { steps, error: null, state: null, welcome: null, reads: [], block: null };
   const retried = async (f) => {
@@ -720,16 +735,19 @@ async function runScene({ S, ev, scene, name, wasmRe }) {
     const snap = await ev(SNAPSHOT).catch(() => null);
     const lines = await ev(`window.__app.engineLog().slice(${from})`).catch(() => []);
     const quanta = after ? after.quantaWhilePlaying - before.quantaWhilePlaying : null;
+    const nonSilentQuanta = after ? after.nonSilentQuanta - before.nonSilentQuanta : null;
     const playFailures = playFailuresOf({
       lines,
       state: snap?.state ?? null,
       stateNote: snap?.error ? ` (${snap.error.what} [${snap.error.where}])` : '',
       quanta,
+      nonSilentQuanta,
+      requireAudio,
       note: ` (ctx ${before.ctxState} -> ${after?.ctxState ?? 'none'}, device ${before.deviceState} -> ${after?.deviceState ?? 'none'}, status ${after?.status ?? 'none'})`,
     });
     const numbers = {
       quantaWhilePlaying: quanta,
-      nonSilentQuanta: after ? after.nonSilentQuanta - before.nonSilentQuanta : null,
+      nonSilentQuanta,
       outputRms: after?.rms ?? null,
     };
     process.stderr.write(`play: ${JSON.stringify(before)} -> ${JSON.stringify(after)}, state ${snap?.state ?? null}\n`);
@@ -831,6 +849,7 @@ export function emitFailCapture(capture, { stderr = (s) => process.stderr.write(
 /** Runs one plug-in target across scene (c) candidates and optional scene (d) fallback, deferring non-stop candidate fail dumps/screenshots until the target's final outcome fails so a plugin that passes on a later candidate never pollutes stderr or leaves .tmp-plugin-run-fail-*.png behind. */
 export async function selectTargetAttempt({
   pluginName,
+  pluginKind = null,
   candidates,
   scene,
   formatSceneFile = (p) => p,
@@ -850,7 +869,7 @@ export async function selectTargetAttempt({
   });
   if (index >= 0) return withScene(row, 'c', formatSceneFile(candidates[index]), index + 1);
   if (scene === 'c') {
-    if (last === null) return withScene(blankRow(pluginName, `no .flp names ${pluginName} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`), null, null, 0);
+    if (last === null) return withScene(blankRow(pluginName, `no .flp names ${pluginName} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`, pluginKind), null, null, 0);
     emitCapture(pendingFail);
     return withScene({ ...last, error: `${last.error}; scene (c) tried ${candidates.length} candidate(s)` }, null, null, candidates.length);
   }
@@ -862,8 +881,10 @@ export async function selectTargetAttempt({
 }
 
 /** one launch: the plug-in's DLL named by `target`, in the scene given ({kind:'c' or 'd', projectPath}), from the navigation to the end of the scene; returns the JSON line's object */
-async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = false, onDeferredFail = null } = {}) {
-  const out = blankRow(target.name, null);
+async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = false, onDeferredFail = null, requireAudio = false, allowSilent = false } = {}) {
+  const pluginKind = pluginKindOf(target.key);
+  const needAudio = requiresAudioFor({ pluginKind }, { requireAudio, allowSilent });
+  const out = blankRow(target.name, null, pluginKind, needAudio);
   const wasmRe = wasmReadRe(target.stem);
   const root = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
   let chrome = null, cdp = null, targetId = null, failCapture = null;
@@ -899,7 +920,7 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
     else if (snap.state !== 'engine-idle') out.error = `state ${snap.state} at the end (no engine-idle within ${WAIT_LIMIT_MS} ms)`;
     else if (out.elapsedMs === null) out.error = 'the engine is idle but the page has no idle mark';
     if (out.error === null) {
-      const sc = await runScene({ S, ev, scene, name: target.name, wasmRe });
+      const sc = await runScene({ S, ev, scene, name: target.name, wasmRe, requireAudio: needAudio });
       out.instantiated = sc.reads.some((r) => wasmRe.test(r.name) && r.requested);
       out.processed = sc.block?.processed === true;
       out.playFailures = sc.block?.playFailures ?? [];
@@ -954,62 +975,84 @@ export async function firstAsking(candidates, attempt) {
 }
 
 /** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; returns { ran, row } */
-async function measureSceneD(port, t, roots, workDir, tried) {
+async function measureSceneD(port, t, roots, workDir, tried, audioOpts = {}) {
   const kind = t.key.startsWith('generators.') ? 'generator' : 'effect';
   const slotLabel = kind === 'generator' ? 'channel rack generator plug-in' : 'mixer insert plug-in';
   const made = sceneProjectFor(t.name, roots, workDir, { kind });
   if (!made) {
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
-    return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried } };
+    return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`, kind, requiresAudioFor({ pluginKind: kind }, audioOpts)), sceneKind: null, sceneFile: null, candidatesTried: tried } };
   }
   process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
-  const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo);
+  const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo, audioOpts);
   return { ran: true, row: { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried } };
 }
 
 /** one plug-in's line (Issue #1524): scene (c) over the candidates (the first that asks for the plug-in is kept), then scene (d) when the scene is auto and no candidate asks */
-async function measureTarget(port, t, roots, scene, workDir) {
+async function measureTarget(port, t, roots, scene, workDir, audioOpts = {}) {
   const cands = scene === 'd' ? [] : candidatesFor(t.name, roots, MAX_CANDIDATES);
   if (scene !== 'd') {
     process.stderr.write(`scene (c) for ${t.name}: ${cands.length ? cands.map((p) => path.relative(repo, p)).join(' | ') : 'no .flp names it (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources'}\n`);
   }
   return selectTargetAttempt({
     pluginName: t.name,
+    pluginKind: pluginKindOf(t.key),
     candidates: cands,
     scene,
     formatSceneFile: (p) => path.relative(repo, p),
-    attemptCandidate: (p, opts) => measureOnce(port, t, { kind: 'c', projectPath: p }, repo, opts),
+    attemptCandidate: (p, opts) => measureOnce(port, t, { kind: 'c', projectPath: p }, repo, { ...opts, ...audioOpts }),
     attemptFallback: async (tried) => {
       if (scene !== 'd') {
         process.stderr.write(`scene (d) for ${t.name}: ${cands.length ? `no candidate of ${cands.length} asked for it` : 'no candidate names it'}\n`);
       }
-      return measureSceneD(port, t, roots, workDir, tried);
+      return measureSceneD(port, t, roots, workDir, tried, audioOpts);
     },
   });
 }
 
-async function main() {
-  const [bundleArg, ...rest] = process.argv.slice(2);
+/** parses CLI arguments: `<bundleDir> <plugin> [<plugin> ...] [--scene c|d|auto] [--require-audio|--allow-silent]` */
+export function parseCliArgs(argv) {
+  const [bundleArg, ...rest] = argv;
   const names = [];
   let scene = 'auto';
-  let badScene = false;
+  let requireAudio = false;
+  let allowSilent = false;
+  let error = null;
   for (let i = 0; i < rest.length; i++) {
-    if (rest[i] !== '--scene') names.push(rest[i]);
-    else if (SCENES.includes(rest[i + 1])) scene = rest[++i];
-    else badScene = true;
+    const arg = rest[i];
+    if (arg === '--scene') {
+      if (SCENES.includes(rest[i + 1])) scene = rest[++i];
+      else error = `invalid --scene value: ${rest[i + 1] ?? '(missing)'}`;
+    } else if (arg === '--require-audio') {
+      requireAudio = true;
+    } else if (arg === '--allow-silent') {
+      allowSilent = true;
+    } else if (arg.startsWith('--')) {
+      error = `unknown option: ${arg}`;
+    } else {
+      names.push(arg);
+    }
   }
-  if (!bundleArg || names.length === 0 || badScene) {
-    process.stderr.write('usage: node tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto]\n');
+  if (!error && requireAudio && allowSilent) error = '--require-audio and --allow-silent cannot be used together';
+  if (!error && (!bundleArg || names.length === 0)) error = 'missing bundle directory or plugin name';
+  return { bundleArg, names, scene, requireAudio, allowSilent, error };
+}
+
+async function main() {
+  const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.error) {
+    process.stderr.write('usage: node tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto] [--require-audio|--allow-silent]\n');
     process.exit(64);
   }
   let targets;
   try {
-    targets = resolveNames(names);
+    targets = resolveNames(cli.names);
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exit(1);
   }
-  const bundleDir = path.resolve(bundleArg);
+  const audioOpts = { requireAudio: cli.requireAudio, allowSilent: cli.allowSilent };
+  const bundleDir = path.resolve(cli.bundleArg);
   const BUNDLE = path.basename(bundleDir);
   const brDir = path.resolve(bundleDir, '..', '..', 'br', BUNDLE);
   const outDir = path.resolve(bundleDir, '..', '..', '..');
@@ -1026,7 +1069,7 @@ async function main() {
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
     for (const t of targets) {
-      const r = await measureTarget(port, t, roots, scene, top);
+      const r = await measureTarget(port, t, roots, cli.scene, top, audioOpts);
       process.stdout.write(`${JSON.stringify(r)}\n`);
       if (!passes(r)) ok = false;
     }

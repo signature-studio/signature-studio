@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-slicex-slicex-x64',
   covers: ['plugins/generators/slicex-slicex-x64', 'plugins/window/generators-slicex-slicex-x64', 'plugins/param/generators-slicex-slicex-x64', 'plugins/audio/generators-slicex-slicex-x64', 'plugins/stop/generators-slicex-slicex-x64'],
-  expectFail: '#1476',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Slicex", kind: 'generators' });
   },
