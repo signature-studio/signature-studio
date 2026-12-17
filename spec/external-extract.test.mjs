@@ -1,22 +1,18 @@
 #!/usr/bin/env node
-// spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目)を確かめる。
-// 実物が在るときは、それとも照らす: lift/out-app/external の Vital のインストーラ(Inno Setup 6.7.0)と、lift/out-app/external-extra の small の Sylenth1(zip)・
-// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)の VST3 の行と、massive-xl の Massive XL (InstallAware) および softube のブロック圧縮 NSIS 7 件。
-// 実物は、そのグループのフォルダが復元されているときだけ確かめ、無いときは skip する(small だけの作業者は Massive XL を skip する)。
-// GITHUB_ACTIONS が true のときは空振りの合格にしない: 対象グループが一つも無いときや、復元したフォルダに installer が無いときは失敗する。
-// SublabXL は spec/external-inno-small.test.mjs で確かめる。終了コード 0 = 全部通った。
+// spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目・名前と引数の検証・取り出し先の作り直し)を、
+// 合成データと、リポジトリに追跡された inputs/・ci/ の TSV だけで確かめる。外部インストーラの実物は使わない(実物は spec/external-extract-restored.check.mjs と、
+// spec/external-inno-*.test.mjs が、復元したグループの作業だけで確かめる)。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkDir, lockEntry } from '../tools/external-inputs/check.mjs';
+import { externalEntries, lockEntry, safeKey, safeName, safePathArg } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
-import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, stageRefusal, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
-import { sevenZipList, sevenZipRead } from '../tools/external-inputs/sevenzip.mjs';
 import { spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -113,34 +109,15 @@ ok('peImports は import 表の無い PE では空', peImports(none), []);
 
 const tsvFile = path.join(ROOT, 'inputs/external-plugins.tsv');
 const SUBLAB = 'SublabXL-Installer-v1.0.0.exe';
-const innoFile = path.join(ROOT, 'lift/out-app/external/VitalInstaller.exe');
-if (!fs.existsSync(innoFile)) {
-  console.log('skip Vital のインストーラが無いので、innoFiles は試さない');
-} else {
-  const buf = fs.readFileSync(innoFile);
-  ok('innoVersion は Vital のインストーラを 6.7.0 と判定する', innoVersion(buf), '6.7.0');
-  const files = innoFiles(buf);
-  ok('innoFiles は Vital の 6 件を、SHA-256 の照合を通して返す', files.map((f) => f.dest), [
-    '{app}\\Vital.exe', '{code:GetVST3Dir}\\Vital.vst3', '{code:GetVST64Dir}\\Vital.dll', '{code:GetCLAPDir}\\Vital.clap',
-    '{app}\\stub\\vc_redist.x64.exe', '{app}\\installer_icon.ico',
-  ]);
-  const v3 = files.find((f) => f.dest === '{code:GetVST3Dir}\\Vital.vst3');
-  ok('Vital.vst3 は PE で、Authenticode の署名と同じ SHA-256 を持つ', [isPe(v3.data), sha256(v3.data)], [true, 'a622a2c99b4066cd7945a4ab9bbdd698e7632a30702f6f0a7ccbf26a56b576e1']);
-}
-
-if (fs.existsSync(tsvFile)) {
-  const text = fs.readFileSync(tsvFile, 'utf8');
-  const head = text.split(/\r?\n/)[0].split('\t');
-  ok('inputs/external-plugins.tsv は見出しが sha256 で終わる 10 列', [head.length, head[9]], [10, 'sha256']);
-  const hashes = text.split(/\r?\n/).slice(1).filter((ln) => ln !== '').map((ln) => ln.split('\t')[9]);
-  ok('inputs/external-plugins.tsv の sha256 列は全行が 64 桁の 16 進', hashes.every((h) => /^[0-9a-f]{64}$/.test(h)), true);
-  ok('inputs/external-plugins.tsv の SublabXL は VST3・VST2 の 2 行を、この順で持つ', inventoryRows(text, SUBLAB).map((r) => [r.plugin, r.base, r.bytes, r.sha256]), [
-    ['SublabXL', 'SubLabXL.vst3', 68775936, '9ca22d3e0ca3e7ef0c8289bb2df32e2de65a66b13e18f99e5815e3c8eeb32652'],
-    ['SublabXL', 'SubLabXL.dll', 68637184, '3846b60083b7c0239da6bff1abd4a32ee7f19b397d7b4349ced122b000658dc8'],
-  ]);
-} else {
-  console.log('skip inputs/external-plugins.tsv が無い');
-}
+const tsvText = fs.readFileSync(tsvFile, 'utf8');
+const tsvHead = tsvText.split(/\r?\n/)[0].split('\t');
+ok('inputs/external-plugins.tsv は見出しが sha256 で終わる 10 列', [tsvHead.length, tsvHead[9]], [10, 'sha256']);
+const tsvHashes = tsvText.split(/\r?\n/).slice(1).filter((ln) => ln !== '').map((ln) => ln.split('\t')[9]);
+ok('inputs/external-plugins.tsv の sha256 列は全行が 64 桁の 16 進', tsvHashes.every((h) => /^[0-9a-f]{64}$/.test(h)), true);
+ok('inputs/external-plugins.tsv の SublabXL は VST3・VST2 の 2 行を、この順で持つ', inventoryRows(tsvText, SUBLAB).map((r) => [r.plugin, r.base, r.bytes, r.sha256]), [
+  ['SublabXL', 'SubLabXL.vst3', 68775936, '9ca22d3e0ca3e7ef0c8289bb2df32e2de65a66b13e18f99e5815e3c8eeb32652'],
+  ['SublabXL', 'SubLabXL.dll', 68637184, '3846b60083b7c0239da6bff1abd4a32ee7f19b397d7b4349ced122b000658dc8'],
+]);
 
 const synthData = Buffer.from('synthetic plugin bytes');
 const synthFiles = [{ dest: '{code:GetVST3_64Dir}\\SubLabXL.vst3', data: synthData }];
@@ -165,6 +142,48 @@ ok('namesItem は行の先頭フォルダ(Fresh Air.Win/)が項目に無くて�
 ok('namesItem は項目の先頭フォルダ(Sylenth1 v3.075/)を外して当たる', namesItem('C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.vst3', 'Sylenth1 v3.075/C__Program Files__Common Files__VendorA__Sylenth1/Sylenth1.vst3'), true);
 ok('namesItem は段が違う項目(Sylenth1 のローダーの置き場所)には当たらない', namesItem('C__Program Files__Common Files__<提供元>__Sylenth1/Sylenth1.vst3', 'Sylenth1 v3.075/C__Program Files__Common Files__VST3__VendorA/Sylenth1.vst3'), false);
 ok('namesItem は先頭の段の差が 2 段以上の項目には当たらない(root フォルダは 1 段だけ)', [namesItem('Synth/Synth.vst3', 'Top/Synth/Synth.vst3'), namesItem('Synth/Synth.vst3', 'Top/Sub/Synth/Synth.vst3')], [true, false]);
+
+const EVIL_SHA = '0'.repeat(64);
+const badKeys = ['../x.exe', 'installers/../x.exe', '/abs/x.exe', 'installers\\x.exe', 'installers/x:y.exe', 'installers//x.exe', 'installers/./x.exe', ''];
+ok('safeKey は親参照・絶対パス・バックスラッシュ・コロン・空の段を含む key を拒否する', badKeys.map((k) => threw(() => safeKey(k))), badKeys.map(() => true));
+ok('safeKey は installers/Softube/... のネストした key を通す', safeKey('installers/Softube/Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe'), 'installers/Softube/Softube LoadIR Installer (64-bit) 2.6.48 902b28b5.exe');
+const badNames = ['..', '.', '', 'a/b.exe', 'a\\b.exe', 'a:b.exe', 'a\u0000b.exe'];
+ok('safeName は区切り文字・親参照・空・コロン・制御文字を含む名前を拒否する', badNames.map((n) => threw(() => safeName(n))), badNames.map(() => true));
+ok('safePathArg は親参照を含むパスを拒否し、絶対パスと相対パスは通す', [
+  ['../x', 'a/../b', 'a\\..\\b', '', 'a\u0000b'].map((p) => threw(() => safePathArg(p))),
+  [safePathArg('/tmp/out'), safePathArg('lift/out-app/external')],
+], [[true, true, true, true, true], ['/tmp/out', 'lift/out-app/external']]);
+const lockRowFor = (key) => `${key}\t1\t${EVIL_SHA}\tetag\tEvil (VST3)\n`;
+ok('externalEntries は key が親参照・絶対パスの行を basename で隠さず拒否し、安全な key の名前を返す', [
+  threw(() => externalEntries(lockRowFor('../x.exe'), '../x.exe\n')),
+  threw(() => externalEntries(lockRowFor('/abs/x.exe'), '/abs/x.exe\n')),
+  externalEntries(lockRowFor('installers/x.exe'), 'installers/x.exe\n').map((e) => e.name),
+], [true, true, ['x.exe']]);
+ok('lockEntry は安全な key の名前を basename で返し、親参照・絶対パスの key と 5 列でない行を拒否する', [
+  lockEntry(lockRowFor('installers/a.exe'), 'installers/a.exe').name,
+  threw(() => lockEntry(lockRowFor('../x.exe'), '../x.exe')),
+  threw(() => lockEntry('installers/a.exe\t1\tabc\n', 'installers/a.exe')),
+], ['a.exe', true, true]);
+ok('lockKeyForName は親参照・区切り文字を含む名前を拒否する', [threw(() => lockKeyForName(lockRowFor('installers/a.exe'), '..')), threw(() => lockKeyForName(lockRowFor('installers/a.exe'), 'x/a.exe'))], [true, true]);
+const extraRow = (key, group = 'small') => `slug-x\t${group}\t${key}\t1\tdesc\n`;
+ok('extraInstallers は key が親参照・絶対パス・バックスラッシュの行と、5 列でない行、親参照の group を拒否する', [
+  threw(() => extraInstallers(extraRow('installers/../x.exe'), 'small')),
+  threw(() => extraInstallers(extraRow('/x.exe'), 'small')),
+  threw(() => extraInstallers(extraRow('installers\\x.exe'), 'small')),
+  threw(() => extraInstallers('slug-x\tsmall\tinstallers/x.exe\t1\n', 'small')),
+  threw(() => extraInstallers(extraRow('installers/x.exe'), '../small')),
+], [true, true, true, true, true]);
+ok('extraInstallers は安全な行を従来どおり返す', extraInstallers(extraRow('installers/Fresh Air.Win.zip'), 'small').map((x) => [x.key, x.name]), [['installers/Fresh Air.Win.zip', 'Fresh Air.Win.zip']]);
+const planHeader = 'plugin\tinstaller\tformat\tpath\tbytes\tarch\timports\truntime\tnotes\tsha256';
+const planRow = (rowPath, bytes = '1', sha = EVIL_SHA) => ['Evil', 'Evil.exe', 'VST3', rowPath, bytes, 'x64', '-', '-', '-', sha].join('\t');
+ok('vst3Rows は親参照・絶対パス・整数でない大きさ・64 桁でない sha256・10 列でない行を含む TSV を拒否する', [
+  threw(() => vst3Rows(`${planHeader}\n${planRow('../evil.vst3')}\n`, 'Evil.exe')),
+  threw(() => vst3Rows(`${planHeader}\n${planRow('/evil.vst3')}\n`, 'Evil.exe')),
+  threw(() => vst3Rows(`${planHeader}\n${planRow('a/b.vst3', 'x')}\n`, 'Evil.exe')),
+  threw(() => vst3Rows(`${planHeader}\n${planRow('a/b.vst3', '1', 'abc')}\n`, 'Evil.exe')),
+  threw(() => vst3Rows(`${planHeader}\nEvil\tEvil.exe\tVST3\ta/b.vst3\t1\n`, 'Evil.exe')),
+], [true, true, true, true, true]);
+ok('vst3Rows は安全な行を従来どおり返す', vst3Rows(`${planHeader}\n${planRow('C__Program Files/Evil.vst3')}\n`, 'Evil.exe').map((r) => [r.base, r.bytes]), [['Evil.vst3', 1]]);
 
 const MASSIVE = 'Massive XL 2.0.1 Setup PC.exe';
 const MASSIVE_VST3 = 'data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3';
@@ -201,39 +220,8 @@ ok('matchPathRows は行どおりの item なら、その binary を返す', mat
 ok('matchPathRows は item が installer に無ければ例外', threw(() => matchPathRows([massiveRow({})], ['data/other.vst3'], massiveRead)), true);
 ok('matchPathRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ sha256: '0'.repeat(64) })], [MASSIVE_VST3], massiveRead)), true);
 ok('matchPathRows は大きさが違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ bytes: massiveData.length + 1 })], [MASSIVE_VST3], massiveRead)), true);
+ok('matchPathRows は basename が ".." になる項目を、大きさと sha256 が合っても拒否する', threw(() => matchPathRows([{ plugin: 'Evil', path: 'x/..', bytes: 1, sha256: sha256(Buffer.from('x')) }], ['x/..'], () => Buffer.from('x'))), true);
 
-const CI = process.env.GITHUB_ACTIONS === 'true';
-const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
-const massiveDir = path.join(EXTRA_DIR, 'massive-xl');
-const smallDir = path.join(EXTRA_DIR, 'small');
-const softubeDir = path.join(EXTRA_DIR, 'softube');
-if (CI && !fs.existsSync(massiveDir) && !fs.existsSync(smallDir) && !fs.existsSync(softubeDir)) {
-  failed++;
-  console.log('FAIL external-extra の massive-xl も small も softube も復元されていない（GITHUB_ACTIONS では空振りの合格にしない）');
-}
-/**
- * whether the installer `name` of the group folder `dir` is here to check. A group folder that is not restored is skipped (a small-only worker does not check
- * Massive XL). A restored folder must have its installers: in GITHUB_ACTIONS a missing one fails; elsewhere it is skipped.
- */
-function checkable(dir, name, what) {
-  if (fs.existsSync(path.join(dir, name))) return true;
-  if (!fs.existsSync(dir)) console.log(`skip ${path.basename(dir)} が無いので、${what} を試さない（この作業は復元していない）`);
-  else if (CI) {
-    failed++;
-    console.log(`FAIL ${name} が無い（${path.basename(dir)} は復元されている。GITHUB_ACTIONS では ${what} を空振りの合格にしない）`);
-  } else console.log(`skip ${name} が無いので、${what} を試さない`);
-  return false;
-}
-
-if (checkable(massiveDir, MASSIVE, 'Massive XL の取り出し')) {
-  const massiveFile = path.join(massiveDir, MASSIVE);
-  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
-  ok('Massive XL のインストーラは ci/artifacts.lock の大きさと sha256 のとおり', checkDir([lockEntry(lock, `installers/${MASSIVE}`)], massiveDir).ok, true);
-  const bins = matchPathRows(vst3Rows(pluginText, MASSIVE), sevenZipList(massiveFile).paths, (item) => sevenZipRead(massiveFile, item));
-  ok('Massive XL の VST3 は PE で、TSV の大きさと sha256 のとおりに 7-Zip で取り出せる', bins.map((b) => [b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['Massive XL.vst3', true, 92751856, MASSIVE_SHA],
-  ]);
-}
 function lzmaBlock(data) {
   const result = spawnSync('xz', ['--format=lzma', '-c'], { input: data });
   if (result.status !== 0) throw new Error(`xz failed: ${result.stderr}`);
@@ -316,51 +304,7 @@ try {
   fs.rmSync(nsisTmp, { recursive: true, force: true });
 }
 
-if (fs.existsSync(softubeDir)) {
-  const lock = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
-  const installers = extraInstallers(extraText, 'softube');
-  ok('softube の 7 件のインストーラは ci/artifacts.lock の大きさと sha256 のとおりに復元されている', checkDir(installers.map((x) => lockEntry(lock, x.key)), softubeDir).ok, true);
-  const rows = pluginText.split(/\r?\n/).slice(1).map((ln) => ln.split('\t'));
-  const expected = [1, 4, 4, 1, 4, 0, 1];
-  ok('softube: 各インストーラの対象 PE 件数（スキャナは対象外）', installers.map(({ name }) => rows.filter((r) => r[1] === name).length), expected);
-  for (const { name, slug } of installers) {
-    ok(`${slug}: メタ情報が lock-verified`, /^lock-verified: true\r?$/m.test(fs.readFileSync(path.join(softubeDir, `${slug}.meta.txt`), 'utf8')), true);
-    const catalog = nsisBlockFiles(path.join(softubeDir, name));
-    const want = rows.filter((r) => r[1] === name).map((r) => [r[3], r[2], Number(r[4]), r[9]]).sort();
-    const got = catalog.flatMap(({ path, data }) => {
-      const coff = data.readUInt32LE(0x3c) + 4;
-      if (data.readUInt16LE(coff) !== 0x8664 || data.readUInt16LE(coff + 20) !== 0x20b) return [];
-      const format = path.endsWith('.vst3') ? 'VST3(ローダー)' : path.endsWith('.dll') ? 'VST2' : path.endsWith('.ssx') ? '共有コア(SSX)' : null;
-      return format ? [[path.replace(/Softube(?=[ /])/g, '<提供元>'), format, data.length, sha256(data)]] : [];
-    }).sort();
-    ok(`${slug}: 対象 PE 全件のパス・形式・サイズ・SHA-256 が TSV と一致`, got, want);
-  }
-  const out = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-softube-'));
-  try {
-    const args = [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--extra', 'softube', out];
-    const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
-    ok('softube: --extra はロックと全行の照合を通過する', [result.status, result.stderr], [0, '']);
-    if (result.status === 0) {
-      const extracted = result.stdout.trim().split('\n').map((line) => JSON.parse(line));
-      const inventory = rows.filter((r) => installers.some(({ name }) => name === r[1]));
-      ok('softube: --extra が書いたファイルは VST3・VST2・SSX の全行の大きさと SHA-256 に一致する',
-        [extracted.length, inventory.every(([plugin, , , relative, bytes, , , , , digest]) => {
-          // the TSV masks the vendor name as <提供元>; the extracted file keeps the installer's own name
-          const dest = path.join(out, plugin.toLowerCase().replace(/[^a-z0-9]+/g, '-'), path.posix.basename(relative.replace(/<提供元>/g, 'Softube')));
-          if (!fs.existsSync(dest)) return false;
-          const data = fs.readFileSync(dest);
-          return data.length === Number(bytes) && sha256(data) === digest;
-        })], [15, true]);
-    }
-  } finally {
-    fs.rmSync(out, { recursive: true, force: true });
-  }
-}
-
 const SYLENTH = 'Sylenth1 v3.075.zip';
-const MAIM = 'Maim-1.1.1-Windows.exe';
-const VALHALLA = 'Setup Valhalla Room v2.0.5.exe';
-const smallItem = (name) => path.join(smallDir, name);
 const errorOf = (fn) => {
   try {
     fn();
@@ -524,34 +468,84 @@ try {
   fs.writeFileSync(emptyLockPath, '# empty lock\n');
   ok('extractInno は重複 basename の lock では例外で拒否する（fail-closed）', /2 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-dup-inno'), { lockPath: dupLockPath, pluginTsvPath: nestedPluginTsv }))), true);
   ok('extractInno は未登録 basename の lock では例外で拒否する（fail-closed）', /0 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-miss-inno'), { lockPath: emptyLockPath, pluginTsvPath: nestedPluginTsv }))), true);
+
+  const stale = (dir) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'stale.txt'), 'left by an earlier run');
+  };
+  const staleInno = path.join(tmpDir, 'out-stale-inno');
+  stale(path.join(staleInno, 'saturation-knob'));
+  stale(path.join(staleInno, 'other-run'));
+  const staleInnoRc = extractInno(nestedExe, staleInno, { lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv });
+  ok('extractInno は取り出し先の、今回の実行が書くプラグインのフォルダを作り直す: 前の残りは消え、今回の binary だけが残る（他の実行のフォルダは残す）', [
+    staleInnoRc,
+    fs.existsSync(path.join(staleInno, 'saturation-knob', 'stale.txt')),
+    fs.existsSync(path.join(staleInno, 'saturation-knob', 'Saturation Knob.vst3')),
+    fs.existsSync(path.join(staleInno, 'other-run', 'stale.txt')),
+  ], [0, false, true, true]);
+  const staleExtra = path.join(tmpDir, 'out-stale-extra');
+  stale(path.join(staleExtra, 'saturation-knob'));
+  const staleExtraRc = extractExtra('softube', staleExtra, { extraTsvPath: nestedExtraTsv, extraDir: path.join(tmpDir, 'ext-extra'), lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv });
+  ok('extractExtra も、今回の実行が書くプラグインのフォルダを作り直す', [
+    staleExtraRc,
+    fs.existsSync(path.join(staleExtra, 'saturation-knob', 'stale.txt')),
+    fs.existsSync(path.join(staleExtra, 'saturation-knob', 'Saturation Knob.vst3')),
+  ], [0, false, true]);
+  ok('extractInno は入力を含む取り出し先を拒否し、入力を消さない', [
+    threw(() => extractInno(nestedExe, path.join(tmpDir, 'ext-extra'), { lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv })),
+    fs.existsSync(nestedExe),
+  ], [true, true]);
+  ok('extractExtra は入力のフォルダを含む取り出し先を拒否し、入力を消さない', [
+    threw(() => extractExtra('softube', path.join(tmpDir, 'ext-extra'), { extraTsvPath: nestedExtraTsv, extraDir: path.join(tmpDir, 'ext-extra'), lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv })),
+    fs.existsSync(nestedExe),
+  ], [true, true]);
+  ok('extractExtra は親参照を含むグループ名を、フォルダを開く前に拒否する', threw(() => extractExtra('../softube', path.join(tmpDir, 'out-bad-group'), { extraTsvPath: nestedExtraTsv, extraDir: path.join(tmpDir, 'ext-extra'), lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv })), true);
+
+  const outside = path.join(path.dirname(ROOT), 'stage-outside-repo');
+  const refused = [
+    [ROOT, []], [path.dirname(ROOT), []], [path.parse(ROOT).root, []], [path.join(ROOT, 'lift'), []], [path.join(ROOT, 'lift/out-app'), []],
+    [path.join(ROOT, 'app'), []], [path.join(ROOT, 'lift/out-app/external-extra/small'), []], [path.join(ROOT, 'lift/out-app/external'), []],
+    [path.join(ROOT, '.tmp-stage'), [path.join(ROOT, '.tmp-stage', 'in.exe')]], [path.join(ROOT, '.tmp-stage', 'in'), [path.join(ROOT, '.tmp-stage')]],
+  ];
+  ok('stageRefusal は、リポジトリとその親・根・製品のフォルダ・復元したフォルダ・入力と重なる取り出し先を拒否する（何も消さない）',
+    refused.map(([p, inputs]) => stageRefusal(p, inputs) !== null), refused.map(() => true));
+  ok('stageRefusal は、.tmp-* の下・lift/out-app/ の下・リポジトリの外の取り出し先を通す', [
+    stageRefusal(path.join(ROOT, '.tmp-stage'), []), stageRefusal(path.join(ROOT, 'lift/out-app/stage'), []), stageRefusal(outside, []),
+  ], [null, null, null]);
+  const extractCli = path.join(ROOT, 'tools/external-inputs/extract.mjs');
+  const checkCli = path.join(ROOT, 'tools/external-inputs/check.mjs');
+  const runCli = (script, args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  const parentOut = `${tmpDir}${path.sep}..${path.sep}cli-escape`;
+  ok('extract.mjs は親参照・グループ名の区切り文字を含む CLI 引数を拒否し（終了コード 64）、何も作らない', [
+    runCli(extractCli, ['--extra', '../small', path.join(tmpDir, 'cli-out')]).status,
+    runCli(extractCli, ['--extra', 'small/x', path.join(tmpDir, 'cli-out')]).status,
+    runCli(extractCli, ['--file', nestedExe, parentOut]).status,
+    runCli(extractCli, ['--inno', nestedExe, parentOut]).status,
+    runCli(extractCli, [nestedDir, parentOut]).status,
+    fs.existsSync(path.join(ROOT, 'cli-escape')) || fs.existsSync(path.join(tmpDir, 'cli-out')),
+  ], [64, 64, 64, 64, 64, false]);
+  const keepOut = path.join(tmpDir, 'cli-keep');
+  stale(path.join(keepOut, 'old'));
+  ok('extract.mjs DIR OUT は照合が通らないとき、取り出し先の既存内容に触らない', [
+    runCli(extractCli, [nestedDir, keepOut]).status,
+    fs.existsSync(path.join(keepOut, 'old', 'stale.txt')),
+  ], [1, true]);
+  const staleCli = path.join(tmpDir, 'cli-stale');
+  stale(path.join(staleCli, 'demo-synth'));
+  const cliStale = runCli(extractCli, ['--file', xxhExe, staleCli]);
+  ok('extract.mjs --file は今回の実行が書くプラグインのフォルダを作り直す', [
+    cliStale.status,
+    fs.existsSync(path.join(staleCli, 'demo-synth', 'stale.txt')),
+    fs.existsSync(path.join(staleCli, 'demo-synth', 'Demo Synth.vst3')),
+  ], [0, false, true]);
+  ok('check.mjs は親参照・余分な引数・--lock の値の欠落を拒否する（終了コード 64）', [
+    runCli(checkCli, [`${nestedDir}${path.sep}..`]).status,
+    runCli(checkCli, [nestedDir, '--lock', `${tmpDir}${path.sep}..${path.sep}x.lock`]).status,
+    runCli(checkCli, [nestedDir, 'extra']).status,
+    runCli(checkCli, [nestedDir, '--lock']).status,
+  ], [64, 64, 64, 64]);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
-}
-if (checkable(smallDir, SYLENTH, 'Sylenth1 の取り出し')) {
-  const bins = installerBinaries(smallItem(SYLENTH), vst3Rows(pluginText, SYLENTH));
-  ok('Sylenth1 の VST3 とそのローダーは、伏せ字の行が zip の 1 項目ずつに当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['Sylenth1 ローダー', 'Sylenth1.vst3', true, 6656, '51f327ac661c63d74df257fd096b950cc1f07d02a87591c905b8036b6eb1e2b4'],
-    ['Sylenth1', 'Sylenth1.vst3', true, 9724008, '43df78fb10151572977fe944e8985667d2a911bb1ea3b47f908d02ecb8cda5fc'],
-  ]);
-}
-const FRESH = 'Fresh Air.Win.zip';
-if (checkable(smallDir, FRESH, 'Fresh Air の取り出し')) {
-  const bins = installerBinaries(smallItem(FRESH), vst3Rows(pluginText, FRESH));
-  ok('Fresh Air の VST3 は、行の先頭フォルダ(Fresh Air.Win)が zip に無くても項目に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['Fresh Air', 'Fresh Air.vst3', true, 250368, '58b22db6b2cd32cfc08e11ebe1fbabd4246cae8cf30fe39c53ada5886ef5aaaf'],
-  ]);
-}
-if (checkable(smallDir, MAIM, 'MAIM(Inno Setup 6.4.0.1)の取り出し')) {
-  const bins = installerBinaries(smallItem(MAIM), vst3Rows(pluginText, MAIM));
-  ok('MAIM(Inno Setup 6.4.0.1)の VST3 は、7-Zip で開けず Inno Setup として、行の内部名で 1 件に当たり、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['MAIM', 'Maim.vst3', true, 8948224, 'ccfdb841a4201e77528bbffad1f747d3cbe98f2c5def9e5c49b157d0e22f0592'],
-  ]);
-}
-if (checkable(smallDir, VALHALLA, 'Valhalla Room(Inno Setup 5.5.7)の取り出し')) {
-  const bins = installerBinaries(smallItem(VALHALLA), vst3Rows(pluginText, VALHALLA));
-  ok('Valhalla Room(Inno Setup 5.5.7)の VST3 は、7-Zip で開けず Inno Setup として、TSV の大きさと sha256 のとおりに取り出せる', bins.map((b) => [b.plugin, b.base, isPe(b.data), b.data.length, b.sha256]), [
-    ['Valhalla Room', 'ValhallaRoom.vst3', true, 4051456, '2ff9c28dfc927c24535518a978ed85dbc4d0c37c432db69eb04b3190065a7c98'],
-  ]);
 }
 
 process.exitCode = failed ? 1 : 0;
