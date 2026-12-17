@@ -176,6 +176,76 @@ try {
   ok('外部: 場所が VST3\\ の 1 段の下でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\sub\\OTT.vst3')}\n` }), /external module/), 'yes');
   ok('外部: ファイルが .vst3 でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\OTT.dll')}\n` }), /\.vst3/), 'yes');
   ok('外部: FL の形(Plugins\\...)で .vst3 なら、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'Plugins\\Fruity\\Effects\\OTT\\OTT.vst3')}\n` }), /DLL or an .exe/), 'yes');
+  // 9. 共有 DLL の接続(Issue #2024): inputs/shared-dll-requests.tsv の要求 DLL と ci/plugin-builtin-prefixes.txt の Shared\ 行は、lift/plugins の realmod(seed の行)・ci/extract-dlls.tsv の抽出・
+  //    ss_modules.c の合成モジュールのいずれかに接続されるか、下の追跡の表に番号とともに載らなければならない。参照の無いと確かめた DLL の行は残らない
+  const base = (p) => p.split('\\').pop().toLowerCase();
+  const readRepo = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+  const realmod = new Set(pluginRows(path.join(ROOT, 'lift/plugins')).seed.map((r) => base(r[0])));
+  const extract = new Set(readRepo('ci/extract-dlls.tsv').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t')[0].toLowerCase()));
+  const modSrc = readRepo('lift/runtime/ss_modules.c');
+  const modStart = modSrc.indexOf('static const char *const ss_modules[] = {');
+  const synthetic = new Set([...modSrc.slice(modStart, modSrc.indexOf('\n};', modStart)).matchAll(/"([^"]+\.dll)"/g)].map((m) => m[1].toLowerCase()));
+  const requested = readRepo('inputs/shared-dll-requests.tsv').split('\n').slice(1).filter(Boolean).map((l) => l.split('\t')[1]).filter((g) => g.startsWith('Shared\\'));
+  const prefixes = readRepo('ci/plugin-builtin-prefixes.txt').split(/\r?\n/).filter((l) => l.startsWith('Shared\\') && l.endsWith('.dll'));
+  const shared = [...new Set([...requested, ...prefixes].map(base))];
+  // 追跡の表: 接続されない DLL だけを載せる。番号は pm-work の計画(plan.md)か作成表(created-issues.tsv)に実在しなければならない(下で確かめる)
+  const TRACKED = {
+    'python312.dll': '#1802（FL 内蔵の CPython 3.12）',
+    'directwavectengine_x64.dll': '#1465（内蔵インストゥルメント 3: DirectWave。どの DLL の import 列にも無く、共有 DLL 要求表にも無い）',
+  };
+  const fixedRows = readRepo('lift/harness/seeds/vfs-seed-idle1.tsv').split('\n').filter((l) => l.startsWith('C:\\')).map((l) => l.split('\t'));
+  const fixedSeed = new Set(fixedRows.map((r) => base(r[0])));
+  const unlinked = shared.filter((n) => !realmod.has(n) && !extract.has(n) && !fixedSeed.has(n) && !synthetic.has(n) && !(n in TRACKED));
+  ok('共有 DLL: 要求・プレフィックスの各 DLL は、realmod・抽出・合成モジュールのいずれかに接続されるか、追跡の表に載る', unlinked, []);
+  const trackTable = readRepo('pm-work/plan.md') + readRepo('pm-work/created-issues.tsv');
+  ok('共有 DLL: 追跡の番号は、pm-work の計画・作成表に実在する',
+    Object.entries(TRACKED).filter(([, v]) => !new RegExp(`${v.match(/^#\d+/)[0]}\\b`).test(trackTable)).map(([k]) => k), []);
+  ok('共有 DLL: 追跡先はこの Issue 以外', Object.entries(TRACKED).filter(([, v]) => !/^#\d+\b/.test(v) || /#2024\b/.test(v)).map(([k]) => k), []);
+  ok('共有 DLL: EasyFLAC・wavpack・ildsp は抽出の表に接続済みなので、追跡の表に載らない', ['easyflac_x64.dll', 'wavpackdll_x64.dll', 'ildsp_x64.dll'].filter((n) => n in TRACKED || !extract.has(n)), []);
+  // 静的な照合で参照が無い: インストーラの DLL の import 表(inputs/installer-files.tsv の 5 列目)と、製品・ハーネス・入力表の本文のどこにも名前が無い(FLEngine_x64.dll の中の名前は、この試験の外で確かめた)。実行時の要求は計測していない
+  const inventory = readRepo('inputs/installer-files.tsv').split('\n').map((l) => l.split('\t'));
+  const importNames = new Set(inventory.flatMap((r) => (r[4] ?? '').toLowerCase().split(';')).map((s) => s.trim()));
+  const bodies = [];
+  const walk = (rel) => {
+    for (const e of fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true })) {
+      const r = `${rel}/${e.name}`;
+      if (e.isDirectory()) {
+        if (!/^(target|node_modules|out-)/.test(e.name)) walk(r);
+      } else if (e.isFile() && !['ci/plugin-builtin-prefixes.txt', 'inputs/installer-files.tsv'].includes(r) && fs.statSync(path.join(ROOT, r)).size < 4_000_000) {
+        bodies.push(readRepo(r).toLowerCase());
+      }
+    }
+  };
+  for (const d of ['app/scripts', 'lift/crates', 'lift/runtime', 'lift/plugins', 'lift/harness', 'tools', 'ci', 'inputs', 'guard']) if (fs.existsSync(path.join(ROOT, d))) walk(d);
+  ok('共有 DLL: 静的な照合で参照が無い DLL(svctl64・sveng64・ILRemoteServer_x64)は、プレフィックスにも抽出にも残らず、import 表にも本文にも名前が無い',
+    ['svctl64.dll', 'sveng64.dll', 'ilremoteserver_x64.dll'].filter((n) => shared.includes(n) || extract.has(n) || importNames.has(n) || bodies.some((b) => b.includes(n))), []);
+  const ildsp = inventory.find(([guest]) => guest === 'Shared\\ildsp_x64.dll');
+  ok('共有 DLL: 追跡の DirectWaveCtEngine_x64.dll は、どの DLL の import 列にも無い(#1465 の理由の確認)', importNames.has('directwavectengine_x64.dll'), false);
+  ok('共有 DLL: ildsp_x64.dll の抽出先とハッシュはインストーラ一覧と一致する',
+    readRepo('ci/extract-dlls.tsv').split('\n').filter((l) => l.startsWith('ildsp_x64.dll\t')),
+    [`ildsp_x64.dll\tlift/out-plugins/ildsp_x64.dll\t${ildsp?.[2]}`]);
+  ok('共有 DLL: ildsp_x64.dll の抽出プレフィックスを維持する', prefixes.includes('Shared\\ildsp_x64.dll'), true);
+  ok('共有 DLL: ILVideo_x64.dll は合成モジュール(ss_modules.c の配列)に載る', synthetic.has('ilvideo_x64.dll'), true);
+  // beat_tracker・DelZip64・REX は lift しない(lift/plugins の行は無い)。固定 seed 行は @lazy-file: で、起動の seed パックには入らず、pack.args の --lazy-file が配信する。
+  // 抽出は --seed(固定行の guest 路を install tree から引く)の 1 回だけで、ci/extract-dlls.tsv には重複させない。
+  // 要求表に無く、配置されると VFS に実物として見える。フルパスの LoadLibrary は lift されない実物として ss_stop で止まる(ss_load.c の境界 (b))。到達は計測していない
+  const SHARED_LAZY = {
+    'beat_tracker.dll': 'lift/out-idle1/inputs/install/beat_tracker.dll',
+    'delzip64.dll': 'lift/out-idle1/inputs/install/delzip64.dll',
+    'rex shared library_x64.dll': 'lift/out-idle1/inputs/install/rex_shared_library_x64.dll',
+  };
+  const packArgs = readRepo('lift/harness/web/pack.args').split(/\r?\n/);
+  const lazyFile = (src) => packArgs.some((l, i) => l === src && packArgs[i - 1] === '--lazy-file');
+  ok('共有 DLL: beat_tracker・DelZip64・REX は @lazy-file: の固定 seed 行に接続され、インストーラ一覧の SHA-256 を持つ',
+    Object.entries(SHARED_LAZY).filter(([n, host]) => {
+      const inst = inventory.find(([g]) => g && base(g) === n);
+      const seedRow = fixedRows.find((r) => base(r[0]) === n);
+      return !(inst && seedRow?.[1] === `@lazy-file:${host}` && seedRow[2] === inst[2]);
+    }).map(([n]) => n), []);
+  ok('共有 DLL: beat_tracker・DelZip64・REX は pack.args の --lazy-file で配信される(SRC は抽出先、PATH は seed/ の下)',
+    Object.values(SHARED_LAZY).filter((host) => !lazyFile(`lift/out-app/host/${host}=seed/${host}`)), []);
+  ok('共有 DLL: beat_tracker・DelZip64・REX は ci/extract-dlls.tsv に載らない(抽出は --seed の 1 回だけ)',
+    Object.keys(SHARED_LAZY).filter((n) => extract.has(n)), []);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

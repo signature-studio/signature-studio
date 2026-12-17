@@ -679,3 +679,7 @@ C:\Windows\Fonts\tahomabd.ttf	lift/harness/seeds/os-fonts/DejaVuSans-Bold.ttf	e1
 C:\Program Files\Image-Line\FL Studio 21\Plugins\Fruity\Effects\Fruity Delay 2\Fruity Delay 2_x64.dll	lift/out-idle1/inputs/install/Plugins/Fruity/Effects/Fruity_Delay_2_x64.dll	c4fed60da5034d5c04019a4992563334aa6eb89e2adc211214aaca520ea928fc
 C:\Program Files\Image-Line\FL Studio 21\System\Tools\Plugin Manager\PluginManager.exe	@lazy-file:resources/System/Tools/Plugin Manager/PluginManager.exe	66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7
 C:\Program Files\Image-Line\FL Studio 21\System\Tools\Control Creator\ControlCreator.exe	@lazy-file:resources/System/Tools/Control Creator/ControlCreator.exe	4199922f4f2608c26f0a31f7ccc2d14528dc676624895ffddeee31de3b4dc884
+# Issue #2024: three Shared DLLs with no lift, on the guest's Shared folder. Served after the start (@lazy-file:, the --lazy-file lines of pack.args), not in the seed pack; no measured request names them.
+C:\Program Files\Image-Line\FL Studio 21\Shared\beat_tracker.dll	@lazy-file:lift/out-idle1/inputs/install/beat_tracker.dll	43942be8711e977db2a45f506b7565fac315bc7852bed8d8c6ff1ff351fff4e0
+C:\Program Files\Image-Line\FL Studio 21\Shared\DelZip64.dll	@lazy-file:lift/out-idle1/inputs/install/delzip64.dll	39c9763d9631e9749ff64fd72e599313ffbd644aefd23de7f5c62faa7c475fac
+C:\Program Files\Image-Line\FL Studio 21\Shared\REX Shared Library_x64.dll	@lazy-file:lift/out-idle1/inputs/install/rex_shared_library_x64.dll	5ca6835f9ec083dce4dbea24a746bc00dd790fc50298053de6ae4ec027c54272
