@@ -566,6 +566,13 @@ Y
   printf 'export default {\n  name: "ok",\n  expectFail\n  : null,\n};\n' > "$R/tools/e2e/scenarios/smoke/opfs.mjs"; cm c-w35-ml-ok
   ( cd "$R" && ok "judge (C-12): multiline expectFail\\n: null allowed" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 0 )
   git -C "$R" reset --hard -q HEAD~1
+  mkdir -p "$R/tools/e2e/scenarios/delivery" "$R/tools/e2e/scenarios/page"
+  printf 'export default { id: "delivery/access-valid-token", expectFail: "#9999" };\n' > "$R/tools/e2e/scenarios/delivery/access-valid-token.mjs"; cm c-s05-delivery-ef
+  ( cd "$R" && ok "judge (S-05): expectFail in promoted delivery scenario blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+  printf 'export default { id: "page/canvas-fills-viewport", expectFail: "new" };\n' > "$R/tools/e2e/scenarios/page/canvas-fills-viewport.mjs"; cm c-s05-page-ef
+  ( cd "$R" && ok "judge (S-05): expectFail in promoted page scenario blocked" "$(JUDGE_IN_SPEC=1 rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
 
   # C-13: judge.sh matches real GitHub skip directives only (not bare 'no ci' substring)
   printf 'int nc1;\n' > "$R/lift/runtime/nc.c"; cm "Refactor: no circular dependency"
@@ -586,7 +593,7 @@ Y
 
   # C-03: judge.sh blocks external-tree edits to locked gating suites, E2E lib/test, boot-check/smoke, judges, perf-gate, and harness specs
   # while allowing non-gating E2E areas (e.g. scenarios/plugins/) and features/
-  mkdir -p "$H/tools/e2e/lib" "$H/tools/e2e/test" "$H/tools/e2e/scenarios/smoke" "$H/tools/e2e/scenarios/regression" "$H/tools/e2e/scenarios/delivery" "$H/tools/e2e/scenarios/plugins" "$H/tools/e2e/features" "$H/tools/perf-gate" "$H/tools/boot-check" "$H/tools/smoke" "$H/tools/plugin-run" "$H/tools/p3-audio-probe" "$H/tools/ab"
+  mkdir -p "$H/tools/e2e/lib" "$H/tools/e2e/test" "$H/tools/e2e/scenarios/smoke" "$H/tools/e2e/scenarios/regression" "$H/tools/e2e/scenarios/delivery" "$H/tools/e2e/scenarios/page" "$H/tools/e2e/scenarios/plugins" "$H/tools/e2e/features" "$H/tools/perf-gate" "$H/tools/boot-check" "$H/tools/smoke" "$H/tools/plugin-run" "$H/tools/p3-audio-probe" "$H/tools/ab"
   printf '.\n' > "$H/tools/e2e/judge.jq"
   printf 'export const p = 1;\n' > "$H/tools/e2e/lib/plan.mjs"
   printf 'export const sc = 1;\n' > "$H/tools/e2e/lib/scenario.mjs"
@@ -599,6 +606,8 @@ Y
   printf 'export default { id: "delivery/method-post-405" };\n' > "$H/tools/e2e/scenarios/delivery/method-post-405.mjs"
   printf 'export default { id: "delivery/content-encoding-br" };\n' > "$H/tools/e2e/scenarios/delivery/content-encoding-br.mjs"
   printf 'export default { id: "delivery/br-decodes-to-raw" };\n' > "$H/tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs"
+  printf 'export default { id: "delivery/access-valid-token" };\n' > "$H/tools/e2e/scenarios/delivery/access-valid-token.mjs"
+  printf 'export default { id: "page/canvas-fills-viewport" };\n' > "$H/tools/e2e/scenarios/page/canvas-fills-viewport.mjs"
   printf 'export const markOf = () => null;\n' > "$H/tools/e2e/scenarios/plugins/_generate.mjs"
   printf 'export default { id: "plugins/serum" };\n' > "$H/tools/e2e/scenarios/plugins/external-serum-2.mjs"
   printf 'id\tgroup\n' > "$H/tools/e2e/features/windows.tsv"
@@ -616,7 +625,7 @@ Y
   printf 'export const pp = 1;\n' > "$H/spec/place-plugin-dlls.test.mjs"
   printf 'export const prt = 1;\n' > "$H/spec/plugin-run.test.mjs"
   git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add c03 fixtures"
-  for locked in tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/lib/plan.mjs tools/e2e/lib/scenario.mjs tools/e2e/lib/flow.mjs tools/e2e/test/scenario.test.mjs tools/e2e/scenarios/smoke/opfs.mjs tools/e2e/scenarios/regression/r01.mjs tools/e2e/scenarios/regression/index.mjs tools/e2e/scenarios/delivery/conditional-etag-304.mjs tools/e2e/scenarios/delivery/method-post-405.mjs tools/e2e/scenarios/delivery/content-encoding-br.mjs tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs tools/e2e/scenarios/plugins/_generate.mjs tools/perf-gate/eval.mjs tools/boot-check/boot-bundle.mjs tools/smoke/welcome-flow.mjs tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/select-targets.mjs tools/ab/gates.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs; do
+  for locked in tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/lib/plan.mjs tools/e2e/lib/scenario.mjs tools/e2e/lib/flow.mjs tools/e2e/test/scenario.test.mjs tools/e2e/scenarios/smoke/opfs.mjs tools/e2e/scenarios/regression/r01.mjs tools/e2e/scenarios/regression/index.mjs tools/e2e/scenarios/delivery/conditional-etag-304.mjs tools/e2e/scenarios/delivery/method-post-405.mjs tools/e2e/scenarios/delivery/content-encoding-br.mjs tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs tools/e2e/scenarios/delivery/access-valid-token.mjs tools/e2e/scenarios/page/canvas-fills-viewport.mjs tools/e2e/scenarios/plugins/_generate.mjs tools/perf-gate/eval.mjs tools/boot-check/boot-bundle.mjs tools/smoke/welcome-flow.mjs tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/select-targets.mjs tools/ab/gates.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs; do
     printf '# tamper\n' >> "$H/$locked"
     git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper $locked"
     ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03): external tree rejects edit to $locked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )

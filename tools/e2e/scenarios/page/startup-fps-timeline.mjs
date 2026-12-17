@@ -4,6 +4,7 @@
 // displayed (the frames the render Worker showed in that second: window.__app.displayFrameTimes), and marks (the start's marks that fell in that second: first_pixel, wasm_instantiated, lazy_done, idle).
 // The judgement is the recording only: 40 rows at least. The rates are the measurement; no threshold is set here (Issue #1575: the aim is to measure and to find the cause).
 import { defineScenario } from '../../lib/scenario.mjs';
+import { sleep } from '../../lib/flow.mjs';
 
 const WINDOW_S = 40;
 const WAIT_LIMIT_MS = 90000;
@@ -14,22 +15,23 @@ const MORE_MARKS = ['engine_start', 'lazy_start'];
 const CLOCK_START_MS = 3600000;
 const TICKS_PER_MS = 10000;
 
-// the recorder, before the page's own scripts run (a long task of the start is seen from its first one): the long tasks, and at each animation frame the engine's count of presents
+// the recorder, injected right after commit (not an init script: init scripts run in sandboxed WebView2 iframes and log blocked-script console errors):
+// PerformanceObserver uses buffered: true so early long tasks from navigation start are still captured, and rAF recording stops cleanly after 60 s.
 const RECORDER = `(() => {
-  if (window !== window.top || window.__fpsRec) return;
+  if (window !== window.top || window.__fpsRec) return true;
   const rec = (window.__fpsRec = { raf: [], longTasks: [], longTaskError: null });
   try {
     new PerformanceObserver((list) => { for (const e of list.getEntries()) if (e.startTime < 60000) rec.longTasks.push([e.startTime, e.duration]); }).observe({ type: 'longtask', buffered: true });
   } catch (e) { rec.longTaskError = String(e && e.message ? e.message : e); }
   const loop = () => {
     const now = performance.now();
-    if (now < 60000) {   // the page keeps the script for the scenarios that follow in its shard: the record stops at 60 s
-      const s = window.__app ? window.__app.deskStats : null;
-      rec.raf.push([now, s && typeof s.presents === 'number' ? s.presents : null]);
-    }
+    if (now >= 60000) return;
+    const s = window.__app ? window.__app.deskStats : null;
+    rec.raf.push([now, s && typeof s.presents === 'number' ? s.presents : null]);
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
+  return true;
 })();`;
 
 // the page's clock reaches the window's end (the evaluation waits in the page; the page's timers run between its long tasks)
@@ -100,8 +102,19 @@ export default defineScenario({
   displays: ['4k-dpr1', '4k-dpr2', '4k-random'],
   async run({ page, origin }) {
     const notes = [];
-    await page.addInitScript(RECORDER);
     await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    // Install RECORDER immediately post-commit (matching page/startup-splash-fps.mjs) instead of page.addInitScript so sandboxed WebView2 iframes do not trigger blocked-script errors; the brief pre-commit interval (<100 ms) has no engine presents (engine_start occurs >1 s after navigation).
+    let recorderInstalled = false;
+    for (let i = 0; i < 100; i++) {
+      if (await page.evaluate(RECORDER).catch(() => false)) {
+        recorderInstalled = true;
+        break;
+      }
+      await sleep(10);
+    }
+    if (!recorderInstalled) {
+      return { ok: false, engineState: null, notes: ['startup-fps-timeline recorder failed to install after commit'], results: { seconds: [], recorderInstalled: false } };
+    }
     const waited = await Promise.race([
       page.evaluate(UNTIL_END).then(() => true, () => false),
       new Promise((resolve) => setTimeout(() => resolve(false), WAIT_LIMIT_MS)),

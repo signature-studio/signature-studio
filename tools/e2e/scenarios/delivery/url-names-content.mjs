@@ -10,8 +10,18 @@ export default defineScenario({
   async run() {
     const refs = bundle().all.map((r) => r.ref);
     const bad = refs.filter((r) => !new RegExp(`\\.${r.sha256.slice(0, 12)}\\.[a-z0-9]+$`).test(r.url)).map((r) => r.url);
-    const urls = new Set(refs.map((r) => r.url));
-    const dup = refs.length - urls.size;
-    return { ok: bad.length === 0 && dup === 0, notes: [`${refs.length} URLs: the first 12 hex digits of the SHA-256 in ${refs.length - bad.length}; ${dup} repeated`], results: { checked: refs.length, bad: bad.slice(0, 10), badCount: bad.length, repeated: dup } };
+    // app/scripts/pack-assets.mjs:91,136,403 keys lazy files by path.basename(p, ext) + sha.slice(0, 12), so distinct guest paths with identical basename and bytes share one content-addressed URL; reject any URL mapped to two different SHA-256 hashes.
+    const byUrl = new Map();
+    const collisions = [];
+    for (const r of refs) {
+      const prev = byUrl.get(r.url);
+      if (prev !== undefined && prev !== r.sha256) collisions.push(r.url);
+      else byUrl.set(r.url, r.sha256);
+    }
+    return {
+      ok: bad.length === 0 && collisions.length === 0,
+      notes: [`${refs.length} refs (${byUrl.size} distinct URLs): the first 12 hex digits of the SHA-256 in ${refs.length - bad.length}; conflicting URL->SHA256 mappings: ${collisions.length}`],
+      results: { checked: refs.length, distinctUrls: byUrl.size, bad: bad.slice(0, 10), badCount: bad.length, collisions: collisions.slice(0, 10), collisionCount: collisions.length },
+    };
   },
 });

@@ -38,6 +38,8 @@ export const LOCKED_GATING_PREFIXES = Object.freeze([
   'tools/smoke/',
   'tools/e2e/scenarios/smoke/',
   'tools/e2e/scenarios/regression/',
+  'tools/e2e/scenarios/delivery/',
+  'tools/e2e/scenarios/page/',
   'tools/e2e/lib/',
   'tools/e2e/test/',
 ]);
@@ -51,10 +53,6 @@ export const LOCKED_GATING_EXACT_FILES = Object.freeze([
   'tools/e2e/judge.jq',
   'tools/e2e/judge-coverage.jq',
   'tools/e2e/coverage.mjs',
-  'tools/e2e/scenarios/delivery/conditional-etag-304.mjs',
-  'tools/e2e/scenarios/delivery/method-post-405.mjs',
-  'tools/e2e/scenarios/delivery/content-encoding-br.mjs',
-  'tools/e2e/scenarios/delivery/br-decodes-to-raw.mjs',
   'tools/e2e/scenarios/plugins/_generate.mjs',
   'tools/ab/gates.mjs',
 ]);
