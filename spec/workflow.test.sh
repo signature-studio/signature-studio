@@ -1938,9 +1938,9 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
       ([$sea, $sde, $rew] | all([.runs.steps[] | select((.with.path? // "") | IN("lift/out-app/host-extra/resources","lift/out-app/host-extra/plugins")) | (.with.key | contains("tools/harness-v2/extract-resources.sh"))] | (length == 2) and all)),
       ([$sea, $sde, $re2e, $rpg] | all([.runs.steps[] | select(.with.path? == "lift/out-app/host-extra/resources/Data/Demo projects") | (.with.key | contains("tools/harness-v2/run-engine-assets.sh") and contains("tools/harness-v2/extract-resources.sh"))] | (length == 1) and all)),
       # C-03: run-e2e and run-perf-gate execute from detached origin/main worktrees on BOTH pull_request and merge_group (keeping origin/main lift/plugins intact), with fail-closed trusted-operator HEAD exception in run-e2e using strictly origin/main $tm trust primitives (zero workspace-HEAD .mjs execution)
-      ([$re2e.runs.steps[] | select(.id == "e2e-mode" and ((.if // "") | contains("pull_request") and contains("merge_group")) and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main") and contains("use_head=false") and contains("git diff --quiet origin/main HEAD -- tools/e2e/") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" origin/main") and contains("TRUSTED_MAIN=\"$tm\"") and contains("tools/harness-v2/constants.mjs") and contains("TRUSTED_OPERATOR_LOGINS") and contains("tools/harness-v2/verify-merge-group.mjs") and contains("collectQueuePrNumbersUpToHead") and contains("agent/issue-") and contains("dependabot/") and contains("changed_files") and (contains("node tools/harness-v2/") | not)))] | length == 1),
+      ([$re2e.runs.steps[] | select(.id == "e2e-mode" and ((.if // "") | contains("pull_request") and contains("merge_group")) and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains("+refs/heads/main:refs/remotes/origin/main") and contains("use_head=false") and contains("git diff --quiet origin/main HEAD -- tools/e2e/") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" origin/main") and contains("TRUSTED_MAIN=\"$tm\"") and contains("tools/harness-v2/constants.mjs") and contains("TRUSTED_OPERATOR_LOGINS") and contains("tools/harness-v2/verify-merge-group.mjs") and contains("collectQueuePrNumbersUpToHead") and contains("agent/issue-") and contains("dependabot/") and contains("changed_files") and (contains("node tools/harness-v2/") | not)))] | length == 1),
       ([$re2e.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("steps.e2e-mode.outputs.use_head") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/e2e/run.mjs\"") and contains("$tm/tools/e2e/judge.jq") and contains("origin/main:tools/e2e/judge.jq") and contains("-u GH_TOKEN -u GITHUB_TOKEN") and (contains("git diff --quiet origin/main HEAD -- tools/e2e/judge.jq") | not) and (contains("&& judge_jq=") | not) and (contains("lift/plugins") | not)) | ((.env // {}) | has("GH_TOKEN") | not)] | length == 1),
-      ([$rpg.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("refs/heads/main:refs/remotes/origin/main")))] | length == 1),
+      ([$rpg.runs.steps[] | select(((.if // "") | contains("pull_request") and contains("merge_group")) and ((.run // "") | contains("+refs/heads/main:refs/remotes/origin/main")))] | length == 1),
       ([$rpg.runs.steps[] | select((.run // "") | contains("pull_request") and contains("merge_group") and contains("GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach \"$tm\" origin/main") and contains("node \"$tm/tools/perf-gate/run.mjs\""))] | length == 1),
       # Zero unhardened plain `git worktree add --detach` across all composite actions
       ([.[].runs?.steps[]? | select((.run // "") | contains("git worktree add --detach"))] | length == 0),
@@ -2260,6 +2260,99 @@ EOF
   fi
   echo "hit=$c1_ok,miss=$c2_ok,empty_pw=$c3_ok,lock_keys=$c4_ok"
 )" "hit=1,miss=1,empty_pw=1,lock_keys=1"
+
+# 10k. Shallow --depth=N git fetch refspec race prevention (structural invariant + real git MQ merge race reproduction)
+ok "shallow git fetch refspecs across all workflows, composite actions & harness scripts MUST use leading '+' force prefix" "$("$PY" -c '
+import glob, os, re, sys, yaml
+top = sys.argv[1]
+bad = []
+forced = 0
+refspec_re = re.compile(r"""["\x27]?(\+?)refs/heads/[^"\x27\s:;]+:refs/remotes/[^"\x27\s:;]+["\x27]?""")
+def check_script(label, text):
+    global forced
+    if not isinstance(text, str):
+        return
+    flat = re.sub(r"\\\r?\n", " ", text)
+    for seg in re.split(r"\r?\n|;;|;|&&|\|\|", flat):
+        if re.search(r"\bgit\b.*\bfetch\b", seg) and re.search(r"--depth(?:=|\s+)\d+", seg):
+            for m in refspec_re.finditer(seg):
+                if m.group(1) == "+":
+                    forced += 1
+                else:
+                    bad.append(f"{label}:{m.group(0)}")
+for pat in (".github/workflows/*.yml", ".github/workflows/*.yaml"):
+    for p in sorted(glob.glob(os.path.join(top, pat))):
+        rel = os.path.relpath(p, top)
+        d = yaml.safe_load(open(p, encoding="utf-8")) or {}
+        for jn, j in (d.get("jobs") or {}).items():
+            for i, s in enumerate((j or {}).get("steps") or []):
+                check_script(f"{rel}:{jn}[{i}]", (s or {}).get("run"))
+for pat in (".github/actions/*/action.yml", ".github/actions/*/action.yaml"):
+    for p in sorted(glob.glob(os.path.join(top, pat))):
+        rel = os.path.relpath(p, top)
+        d = yaml.safe_load(open(p, encoding="utf-8")) or {}
+        for i, s in enumerate(((d.get("runs") or {}).get("steps")) or []):
+            check_script(f"{rel}[{i}]", (s or {}).get("run"))
+for p in sorted(glob.glob(os.path.join(top, "tools/harness-v2/*.sh"))):
+    rel = os.path.relpath(p, top)
+    check_script(rel, open(p, encoding="utf-8").read())
+print("ok" if (not bad and forced >= 10) else f"bad={bad},forced={forced}")
+' "$top")" ok
+
+ok "behavioral git shallow fetch race: non-forced --depth=1 rejects advanced origin/main while '+' refspec updates cleanly and preserves diff + detached worktree" "$(
+  r="$T/shallow-fetch-race"; rm -rf "$r"; mkdir -p "$r"
+  git init -q --bare "$r/remote.git"
+  git clone -q "$r/remote.git" "$r/work" 2>/dev/null
+  git -C "$r/work" config user.email test@example.invalid
+  git -C "$r/work" config user.name test
+  git -C "$r/work" checkout -q -b main
+  mkdir -p "$r/work/tools/e2e"
+  printf 'export default 1;\n' > "$r/work/tools/e2e/run.mjs"
+  printf 'all(.ok == true)\n' > "$r/work/tools/e2e/judge.jq"
+  printf 'v1\n' > "$r/work/app.txt"
+  git -C "$r/work" add -A && git -C "$r/work" commit -q -m M0
+  git -C "$r/work" push -q origin main
+  m0=$(git -C "$r/work" rev-parse HEAD)
+  # Prepare M1 (MQ #1) and speculative MQ #2 commit branching from M1, while remote main stays at M0 initially
+  printf 'mq1\n' > "$r/work/mq1.txt"
+  git -C "$r/work" add -A && git -C "$r/work" commit -q -m M1
+  m1=$(git -C "$r/work" rev-parse HEAD)
+  git -C "$r/work" checkout -q -b gh-readonly-queue/main/pr-2202-test "$m1"
+  printf 'v2\n' > "$r/work/app.txt"
+  git -C "$r/work" add -A && git -C "$r/work" commit -q -m MQ2
+  git -C "$r/work" push -q origin gh-readonly-queue/main/pr-2202-test
+  mq2=$(git -C "$r/work" rev-parse HEAD)
+  # Runner shallow checkout (fetch-depth: 1 of MQ #2 speculative ref) + initial setup-r2 fetch of origin/main at M0
+  mkdir -p "$r/runner"
+  git -C "$r/runner" init -q
+  git -C "$r/runner" remote add origin "file://$r/remote.git"
+  git -C "$r/runner" fetch -q --no-tags --depth=1 origin +refs/heads/gh-readonly-queue/main/pr-2202-test:refs/remotes/origin/gh-readonly-queue/main/pr-2202-test
+  git -C "$r/runner" checkout -q --detach FETCH_HEAD
+  git -C "$r/runner" fetch -q --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+  init_ok=$([ "$(git -C "$r/runner" rev-parse origin/main)" = "$m0" ] && echo 1 || echo 0)
+  # Advance remote main from M0 -> M1 mid-job (simulating MQ #1 merge before run-e2e/run-perf-gate executes)
+  git -C "$r/work" push -q origin "$m1:refs/heads/main"
+  # Without '+': must reject as non-fast-forward and leave origin/main at M0
+  rc_noforce=0
+  git -C "$r/runner" fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main >"$r/noforce.log" 2>&1 || rc_noforce=$?
+  noforce_rejected=$([ "$rc_noforce" -ne 0 ] && grep -qi 'non-fast-forward' "$r/noforce.log" && [ "$(git -C "$r/runner" rev-parse origin/main)" = "$m0" ] && echo 1 || echo 0)
+  # With '+': must succeed, update origin/main to M1, preserve HEAD at MQ2, and support 2-dot diff + detached worktree + git show
+  rc_force=0
+  git -C "$r/runner" fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main >"$r/force.log" 2>&1 || rc_force=$?
+  force_ok=$([ "$rc_force" -eq 0 ] && [ "$(git -C "$r/runner" rev-parse origin/main)" = "$m1" ] && [ "$(git -C "$r/runner" rev-parse HEAD)" = "$mq2" ] && echo 1 || echo 0)
+  d_same=0; git -C "$r/runner" diff --quiet origin/main HEAD -- tools/e2e/ || d_same=$?
+  d_diff=0; git -C "$r/runner" diff --quiet origin/main HEAD -- app.txt || d_diff=$?
+  diff_ok=$([ "$d_same" -eq 0 ] && [ "$d_diff" -eq 1 ] && echo 1 || echo 0)
+  wt_ok=0
+  if GIT_NO_REPLACE_OBJECTS=1 git -C "$r/runner" -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add -q --detach "$r/tm" origin/main &&
+    [ "$(git -C "$r/tm" rev-parse HEAD)" = "$m1" ] &&
+    [ "$(cat "$r/tm/mq1.txt")" = "mq1" ] &&
+    [ "$(git -C "$r/runner" show origin/main:tools/e2e/judge.jq)" = "all(.ok == true)" ]; then
+    wt_ok=1
+  fi
+  git -C "$r/runner" worktree remove --force "$r/tm" 2>/dev/null || rm -rf "$r/tm"
+  echo "init=$init_ok,noforce_rejected=$noforce_rejected,force=$force_ok,diff=$diff_ok,worktree=$wt_ok"
+)" "init=1,noforce_rejected=1,force=1,diff=1,worktree=1"
 
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 ok_node() {
