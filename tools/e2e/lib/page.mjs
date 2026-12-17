@@ -4,8 +4,7 @@
 // Where headless Chromium has no such state (a tab hidden by another tab, a minimized window: both stay visible here), the page's own visibilityState and hasFocus are
 // set for the test and the events are dispatched; the scenario's notes say so. Nothing here calls a product function to act.
 import { sleep } from './flow.mjs';
-import { picture, openMenu, closeNew, newWindows, windowTable } from './common.mjs';
-import { regionHash } from './picture.mjs';
+import { picture, closeNew, menuBarRect, menuLabelPlace, newWindows, windowTable } from './common.mjs';
 import { absoluteRect, childrenOfClass } from './dump.mjs';
 
 export const CANVAS = '#desktop canvas[data-desk="1"]';
@@ -165,17 +164,51 @@ export async function beaconNow(page) {
   return { url: r.url(), body: r.postData() ?? '', headers: await r.allHeaders(), result };
 }
 
+/**
+ * Reads the presenter's actual picture dimensions & SHA-256 directly in the browser without 44 MB base64 CDP transfers:
+ * uses render-worker WebGL readback (`readbackDesk()`, same `presenter.readPixels()` as `deskDumpBase64(true)`),
+ * and only when the desktop is explicitly not shown with WebGL falls back to in-page SHA-256 over `deskDumpBase64(true)` (peek=true, never recomposing).
+ * Any other readback failure (e.g. "no scene has been drawn yet") propagates fail-closed.
+ */
+export async function pictureProbe(guest) {
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      return await guest.ev(`(async () => {
+        const a = window.__app;
+        if (a && typeof a.readbackDesk === 'function') {
+          try {
+            return await a.readbackDesk();
+          } catch (err) {
+            if (!/not shown with WebGL/i.test(String(err && err.message ? err.message : err))) throw err;
+          }
+        }
+        const d = await a.deskDumpBase64(true);
+        const bin = atob(d.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const hashBuf = await crypto.subtle.digest('SHA-256', bytes);
+        const sha256 = Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+        return { width: d.width, height: d.height, sha256 };
+      })()`, 60000);
+    } catch (e) {
+      if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
+      guest.dumpRetries++;
+      await sleep(100);
+    }
+  }
+}
+
 /** the SHA-256 of the whole picture (the guest's pixels as the engine keeps them): a change of the picture changes it */
 export async function pictureHash(guest) {
-  const p = await picture(guest);
-  return regionHash(p, { x: 0, y: 0, w: p.w, h: p.h });
+  return (await pictureProbe(guest)).sha256;
 }
 
 /** the canvas as it is now against the picture: { ok, c } where ok is the crispness (no resampling, the room's device pixels, the picture's size, on the device grid) */
 export async function crispNow(guest, page) {
   const d = await deskInfo(page);
-  const pic = await picture(guest);
-  const c = crispness(d, pic.w, pic.h);
+  const pic = await pictureProbe(guest);
+  const c = crispness(d, pic.width, pic.height);
   return { ok: c.noResample && c.matchesRoom && c.sameAsPicture && c.onDeviceGrid, c, d };
 }
 
@@ -228,14 +261,22 @@ export async function zoomCase({ guest, page, cdp }, z) {
 
 /** a change that the picture shows: the File menu opens (a drop-down), then it closes; returns the picture's hash with the drop-down, and after it */
 export async function menuChangesPicture(guest, pictureHash) {
-  const base = new Set((await guest.windows()).map((w) => w.lid));
-  await openMenu(guest, 'File');
-  await sleep(600);
-  const { pops } = await newWindows(guest, base);
+  const table = await windowTable(guest);
+  const base = new Set(table.top.map((w) => w.lid));
+  const bar = menuBarRect(table);
+  if (!bar) throw new Error('the menu bar (TNewMenu) is not in the window table');
+  const p = menuLabelPlace(bar, 'File');
+  await guest.click(p.x, p.y);
+  await sleep(800);
+  let opened = await newWindows(guest, base);
+  if (opened.pops.length === 0) {
+    await sleep(800);
+    opened = await newWindows(guest, base);
+  }
   const shown = await pictureHash();
   await closeNew(guest, base);
   await sleep(400);
-  return { pops: pops.length, shown, after: await pictureHash() };
+  return { pops: opened.pops.length, shown, after: await pictureHash() };
 }
 
 /** the window table's main form (the engine's main window): its rectangle in guest px, or null */

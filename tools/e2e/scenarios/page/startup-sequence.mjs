@@ -142,7 +142,12 @@ export default defineScenario({
     const shots = guest.shots ? path.join(guest.shots, 'startup') : null;
     if (shots) fs.mkdirSync(shots, { recursive: true });
     try {
-      await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+      const target = `${origin}/`;
+      if (typeof page.url === 'function' && page.url() === target) {
+        await page.reload({ waitUntil: 'commit', timeout: 120000 });
+      } else {
+        await page.goto(target, { waitUntil: 'commit', timeout: 120000 });
+      }
       for (let i = 0; i < 100; i++) { if (await page.evaluate(RECORDER).catch(() => false)) break; await sleep(10); }
 
       let firstPaint = null, finalView = null, preIdle = null, preShots = 0;

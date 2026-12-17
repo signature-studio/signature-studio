@@ -23,13 +23,31 @@ export function parseWindows(text) {
 const GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
 const STATE = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, title: document.title, standIn: document.body.innerText.includes('STAND-IN'), error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 600) : null, exit: a.exit ? { reason: a.exit.reason, code: a.exit.code, message: String(a.exit.message ?? '').slice(0, 400) } : null, logLength: a.engineLog().length }; })()`;
 
+const CDP_INPUT_COUNTER = Symbol('e2eCdpInputCounter');
+
+/** Wraps a CDP session's send() once so every Input.* dispatch (via Guest.send or direct cdp.send) updates one shared counter. */
+function trackCdpInputs(cdp) {
+  if (!cdp || typeof cdp.send !== 'function') return { count: 0 };
+  if (cdp[CDP_INPUT_COUNTER]) return cdp[CDP_INPUT_COUNTER];
+  const counter = { count: 0 };
+  const origSend = cdp.send.bind(cdp);
+  cdp.send = (method, params) => {
+    if (String(method).startsWith('Input.')) counter.count++;
+    return origSend(method, params);
+  };
+  cdp[CDP_INPUT_COUNTER] = counter;
+  return counter;
+}
+
 export class Guest {
   constructor(page, cdp, origin) {
     this.page = page;
     this.cdp = cdp;
     this.origin = origin;
     this.dumpRetries = 0;
+    this._inputCounter = trackCdpInputs(cdp);
   }
+  get inputCount() { return this._inputCounter.count; }
   send(method, params = {}) { return timed(this.cdp.send(method, params), method); }
   async ev(expression, limitMs = CDP_LIMIT_MS) {
     const r = await timed(this.page.evaluate(expression), 'evaluate', limitMs).catch((e) => { throw new Error(`evaluate: ${String(e?.message ?? e).slice(0, 300)}`); });

@@ -436,9 +436,11 @@ test('flow.mjs: waitProjectOpen waits out transient running gap and dismissProbl
       problemsOpen = true;
       return { state: 'engine-idle', title: 'Problems loading the project' };
     },
+    async windows() {
+      return problemsOpen ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 100, y: 100, w: 400, h: 200 }] : [];
+    },
     async findWindow(pred) {
-      const wins = problemsOpen ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 100, y: 100, w: 400, h: 200 }] : [];
-      return wins.find(pred) ?? null;
+      return (await this.windows()).find(pred) ?? null;
     },
     async guestPerCss() { return 1; },
     clicks: 0,
@@ -1547,9 +1549,11 @@ test('Wave 16: flow.mjs validates openProjectFile payload (kind/files/bytes), ca
     async state() {
       return { state: 'engine-idle', title: problemsModal ? 'Problems loading the project' : demoTitle };
     },
+    async windows() {
+      return problemsModal ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 50, y: 50, w: 400, h: 200 }] : [];
+    },
     async findWindow(pred) {
-      const wins = problemsModal ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 50, y: 50, w: 400, h: 200 }] : [];
-      return wins.find(pred) ?? null;
+      return (await this.windows()).find(pred) ?? null;
     },
     async guestPerCss() { return 1; },
     async click() {

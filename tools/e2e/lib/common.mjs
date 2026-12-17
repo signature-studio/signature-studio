@@ -29,8 +29,8 @@ export async function windowTable(guest) {
   const t0 = Date.now();
   for (;;) {
     try {
-      const text = await guest.ev('window.__app.deskDumpBase64(false)').then((d) => d.windows);
-      return parseDump(text);
+      const raw = await guest.ev('window.__app.deskDumpBase64(false).then((d) => d.windows)');
+      return parseDump(typeof raw === 'string' ? raw : raw?.windows ?? '');
     } catch (e) {
       if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
       guest.dumpRetries++;
@@ -102,15 +102,19 @@ export async function newWindows(guest, base) {
  */
 export async function closeNew(guest, base) {
   await guest.focusDesktop();
+  let cur = await newWindows(guest, base);
   for (let i = 0; i < 8; i++) {
-    const { pops, others } = await newWindows(guest, base);
-    const n = pops.length + others.length;
+    const n = cur.pops.length + cur.others.length;
     if (n === 0) return [];
     await guest.escape();
-    await waitFewer(guest, base, n, 5000);
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      cur = await newWindows(guest, base);
+      if (cur.pops.length + cur.others.length < n || Date.now() >= deadline) break;
+      await sleep(150);
+    }
   }
-  const { pops, others } = await newWindows(guest, base);
-  return [...pops, ...others];
+  return [...cur.pops, ...cur.others];
 }
 
 /**

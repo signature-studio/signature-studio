@@ -47,7 +47,7 @@ import { stopOf } from './lib/stop.mjs';
 import { AREAS, DEFERRED_PROMOTED_SCENARIOS, PROMOTED_GATING_AREAS, TIER1_DISPLAYS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { POPUP, resetProject, startProject } from './lib/common.mjs';
-import { clearProblems, hasVisibleGdpr, sleep, WELCOME } from './lib/flow.mjs';
+import { clearProblems, hasVisibleGdpr, MISSING_PLUGINS, sleep, WELCOME } from './lib/flow.mjs';
 import { readFeatures } from './coverage.mjs';
 
 export { displayRows, rowPasses } from './lib/plan.mjs';
@@ -283,14 +283,36 @@ export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reload
   return { reloaded: isReloaded, canvasPresentedFrames, presentFps, engineLateWriteLost };
 }
 
-/** Orders row items as atStartup -> legacy fresh-page -> shared/ownPage area scenarios so legacy fresh-page checks never overlap with the shared page
- *  (delivery/network-* scenarios intentionally open a throttled/offline child context via delivery-tests.mjs ownPage()). */
+const EARLY_BEACON_IDS = new Set([
+  'page/beacon-first-idle',
+  'page/beacon-accepted',
+  'page/beacon-display-meter',
+  'page/beacon-own-origin',
+  'page/beacon-periodic',
+  'page/beacon-shape',
+  'page/beacon-size-limit',
+]);
+const DEFERRED_LAZY_IDS = Object.freeze(['delivery/lazy-all-in-engine', 'delivery/stored-copy-current', 'delivery/lazy-all-sha256']);
+const SHARED_RELOAD_IDS = new Set(['page/persist-reload-starts-again', 'page/reload-picture-after']);
+const SHARED_FRESH_NAV_IDS = new Set(['page/startup-fps-timeline', 'page/startup-sequence', 'page/startup-splash-fps']);
+
+/** Orders row items as atStartup -> legacy fresh-page -> early page/beacon-* -> normal shared -> deferred lazy/OPFS verification -> page reloads -> fresh-navigation startup probes.
+ *  Running page/beacon-* right after openShared() guarantees BEACON_MAX_PERIODIC=20 (10m cap) never exhausts and isolates beacon checks from delivery/network-* ownPage traffic;
+ *  running delivery/lazy-all-in-engine -> delivery/stored-copy-current after normal shared scenarios lets startLazy() complete and close all OPFS .crswap temp files without blocking ~2 min;
+ *  putting fresh-navigation probes at the tail eliminates dead post-reload startProject() recovery runs. */
 export function orderRowItems(items) {
-  return [
-    ...items.filter(({ sc }) => sc.atStartup),
-    ...items.filter(({ sc }) => !sc.atStartup && sc.kind === 'legacy'),
-    ...items.filter(({ sc }) => !sc.atStartup && sc.kind !== 'legacy'),
-  ];
+  const startup = items.filter(({ sc }) => sc.atStartup);
+  const legacy = items.filter(({ sc }) => !sc.atStartup && sc.kind === 'legacy');
+  const shared = items.filter(({ sc }) => !sc.atStartup && sc.kind !== 'legacy');
+  const lazySet = new Set(DEFERRED_LAZY_IDS);
+  const earlyBeacons = shared.filter(({ sc }) => EARLY_BEACON_IDS.has(sc.id));
+  const normal = shared.filter(
+    ({ sc }) => !EARLY_BEACON_IDS.has(sc.id) && !lazySet.has(sc.id) && !SHARED_RELOAD_IDS.has(sc.id) && !SHARED_FRESH_NAV_IDS.has(sc.id),
+  );
+  const deferredLazy = DEFERRED_LAZY_IDS.flatMap((id) => shared.filter(({ sc }) => sc.id === id));
+  const reloads = shared.filter(({ sc }) => SHARED_RELOAD_IDS.has(sc.id));
+  const freshNavs = shared.filter(({ sc }) => SHARED_FRESH_NAV_IDS.has(sc.id));
+  return [...startup, ...legacy, ...earlyBeacons, ...normal, ...deferredLazy, ...reloads, ...freshNavs];
 }
 
 /** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */
@@ -488,9 +510,11 @@ async function openShared(d, env) {
   const pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
   const det = attachDetectors(pg.page);
   const guest = new Guest(pg.page, pg.cdp, delivery.origin);
-  const sh = { pg, det, guest, clock: null, sampler: null, watch: null, frames: { n: 0, s: 0 }, start: null, crashed: false, recreated: false };
+  const sh = { pg, det, guest, clock: null, sampler: null, watch: null, frames: { n: 0, s: 0 }, start: null, crashed: false, recreated: false, uiDirty: false, pageChecked: false, lastCleanInputCount: 0 };
   pg.page.on('crash', () => { sh.crashed = true; log(`${d.name} (DPR ${d.dpr}): the page's renderer stopped (crash)`); });
   try {
+    const { watchBeacon } = await import('./lib/delivery-tests.mjs');
+    watchBeacon(pg.page);
     await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
     await installToastWatch(pg.page);
     if (env.clock === 'begin') sh.clock = await startFrameClock(pg.cdp);
@@ -499,6 +523,7 @@ async function openShared(d, env) {
     sh.watch = watchEngine(guest);
     log(`${d.name} (DPR ${d.dpr}): the page started`);
     sh.start = await startProject(guest);
+    sh.lastCleanInputCount = guest.inputCount;
     log(`${d.name} (DPR ${d.dpr}): project ${sh.start.opened ? 'open' : 'not open'} (state ${sh.start.state})`);
     return sh;
   } catch (e) {
@@ -516,7 +541,7 @@ async function closeShared(sh) {
 }
 
 /** one scenario in the shard's page: File > New first (an empty project), then the scenario; the counts are the scenario's own (the differences) */
-async function runShared(sc, repeat, d, env, sh, index, budget) {
+async function runShared(sc, repeat, d, env, sh, index, budget, nextSharedSc = null) {
   const out = scenarioResult(sc, repeat, d);
   const t0 = Date.now();
   // an engine that an earlier scenario of the page stopped would stop every later one (#1488 for the file area; #1509: every area, the engine's own state decides):
@@ -528,6 +553,9 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
       await sh.pg.page.goto(`${env.delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
       await installToastWatch(sh.pg.page);
       await startProject(sh.guest);
+      sh.uiDirty = false;
+      sh.pageChecked = false;
+      sh.lastCleanInputCount = sh.guest.inputCount;
     }
   }
   const before = { pageErrors: sh.det.pageErrors, consoleErrors: sh.det.consoleErrors, failedRequests: sh.det.failedRequests, stops: sh.watch.w.stops, dumps: sh.guest.dumpRetries };
@@ -538,8 +566,8 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   try {
     mark = await logMark(sh.guest);
     // delivery and page scenarios do not mutate FL Studio project state (recreated pages still run resetProject to uphold Issue #1528;
-    // non-recreated delivery/page still clear any leftover Problems dialog and page dismisses stray popups),
-    // avoiding ~8 minutes of redundant Ctrl+N roundtrips across promoted Tier-1 suites.
+    // non-recreated delivery/page only probe windows() in a single pass when prior UI input, reload, or first page entry could have left a dialog/popup),
+    // avoiding redundant per-scenario deskDumpBase64(false) roundtrips across promoted Tier-1 suites.
     if (sh.recreated || (sc.area !== 'delivery' && sc.area !== 'page')) {
       // the menus' scenarios (about 50 in a shard's 35 minutes) wait less for a late box (500 ms of quiet, not 2 s): each wait is about 5 s of the shard's budget
       const reset = await resetProject(sh.guest, { newProject: sc.area === 'file', settleMs: sc.area === 'menus' ? 500 : 2000 });
@@ -551,13 +579,27 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
         sh.recreated = false;
         out.notes.push('the page was made again: File > New made a new project');
       }
-    } else {
-      await clearProblems(sh.guest, { settleMs: 0 });
-      if (sc.area === 'page') {
-        for (let i = 0; i < 4 && (await sh.guest.windows().catch(() => [])).some((x) => x.cls === POPUP); i++) {
-          await sh.guest.escape();
-          await sleep(300);
+      sh.uiDirty = false;
+      sh.lastCleanInputCount = sh.guest.inputCount;
+    } else if (!SHARED_FRESH_NAV_IDS.has(sc.id)) {
+      const needCheck =
+        sh.uiDirty ||
+        sh.guest.inputCount !== sh.lastCleanInputCount ||
+        (sc.area === 'page' && !sh.pageChecked);
+      if (needCheck) {
+        const wins = await sh.guest.windows().catch(() => []);
+        if (wins.some((x) => x.cls === MISSING_PLUGINS)) {
+          await clearProblems(sh.guest, { settleMs: 0 });
         }
+        if (sc.area === 'page' && wins.some((x) => x.cls === POPUP)) {
+          for (let i = 0; i < 4 && (await sh.guest.windows().catch(() => [])).some((x) => x.cls === POPUP); i++) {
+            await sh.guest.escape();
+            await sleep(300);
+          }
+        }
+        sh.uiDirty = false;
+        if (sc.area === 'page') sh.pageChecked = true;
+        sh.lastCleanInputCount = sh.guest.inputCount;
       }
     }
     await checkDpr(sh.pg.page, d, out);
@@ -571,8 +613,9 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     out.error = String(e?.stack ?? e).slice(0, 800);
   }
   let telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
-  // Fast non-UI shared probes (e.g. <100ms delivery HTTP checks) can finish between ~0.8 Hz idle desktop presents.
-  // Poll briefly (up to 5 s) for a real presenter tick so live canvases prove dp > 0 while stalled canvases still fail closed with presentFps: 0.
+  // Fast non-UI shared probes (e.g. <100ms delivery HTTP checks) can finish between idle desktop presents,
+  // whose quiet interval can briefly stretch past 5 s while background startLazy() decompression runs on 4-vCPU runners.
+  // Poll (up to 15 s, exiting immediately on the first real tick) so live canvases prove dp > 0 while stalled canvases still fail closed with presentFps: 0.
   if (
     typeof telAfter.presents === 'number' &&
     typeof telBefore.presents === 'number' &&
@@ -581,7 +624,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     !sh.crashed &&
     !sh.pg.page.isClosed()
   ) {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline && !sh.crashed && !sh.pg.page.isClosed()) {
       await sleep(150);
       telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => telAfter);
@@ -633,17 +676,22 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   log(`${sc.id} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, ${out.ms} ms`);
   logFailureDiagnostics(sc.id, out);
   warnIfPassed(out);
-  // A scenario that reloaded the shared page (e.g. page/startup-*) clears injected watchers and may leave GDPR/Welcome open; restore cleanly for following shared scenarios.
+  // A scenario that reloaded the shared page (e.g. page/startup-*) clears injected watchers and may leave GDPR/Welcome open; restore cleanly for following shared scenarios
+  // unless the row has ended or the very next shared scenario immediately navigates to a fresh load (avoids ~20 s wasted startProject() recovery).
+  const nextNeedsStart = nextSharedSc !== null && !SHARED_FRESH_NAV_IDS.has(nextSharedSc.id);
   if ((reloaded || since?.reloaded) && !sh.crashed && !sh.pg.page.isClosed()) {
+    sh.uiDirty = true;
     await installToastWatch(sh.pg.page).catch(() => {});
     await installRafCounter(sh.pg.page).catch(() => {});
-    const st = await sh.guest.state().catch(() => null);
-    if (st && st.state !== 'error' && st.state !== 'exited') {
-      const needsStart =
-        st.state !== 'engine-idle' ||
-        (await sh.guest.windows().catch(() => [])).some((w) => w.cls === WELCOME) ||
-        (await hasVisibleGdpr(sh.guest).catch(() => false));
-      if (needsStart) await startProject(sh.guest).catch(() => {});
+    if (nextNeedsStart) {
+      const st = await sh.guest.state().catch(() => null);
+      if (st && st.state !== 'error' && st.state !== 'exited') {
+        const needsStart =
+          st.state !== 'engine-idle' ||
+          (await sh.guest.windows().catch(() => [])).some((w) => w.cls === WELCOME) ||
+          (await hasVisibleGdpr(sh.guest).catch(() => false));
+        if (needsStart) await startProject(sh.guest).catch(() => {});
+      }
     }
   }
   return out;
@@ -667,7 +715,8 @@ async function runRow(d, items, env, served, budget) {
   try {
     // Run startup and legacy fresh-page checks before opening the shard's shared page so legacy smoke runs never compete with a background shared page.
     const ordered = orderRowItems(items);
-    for (const { sc, repeat } of ordered) {
+    for (let k = 0; k < ordered.length; k++) {
+      const { sc, repeat } = ordered[k];
       if (!budget.canStart(sc.needsMs)) {
         row.scenarios.push({ ...scenarioResult(sc, repeat, d), skipped: true, ok: false });
         log(`${sc.id}: skipped (the budget of ${d.name}: ${Math.round(budget.elapsedMs())} ms used, ${Math.round(budget.remainingMs())} ms left, the scenario needs ${sc.needsMs} ms)`);
@@ -701,7 +750,12 @@ async function runRow(d, items, env, served, budget) {
         sh.recreated = recreate;
         recreate = false;
       }
-      const res = await runShared(sc, repeat, d, env, sh, index++, budget);
+      const nextItem = ordered[k + 1] ?? null;
+      const nextSharedSc =
+        nextItem && !(nextItem.sc.kind === 'legacy' || nextItem.sc.atStartup || nextItem.sc.ownPage)
+          ? nextItem.sc
+          : null;
+      const res = await runShared(sc, repeat, d, env, sh, index++, budget, nextSharedSc);
       row.scenarios.push(res);
       // the renderer stopped (Target crashed) or the page does not answer: the page is closed and the next scenario starts a new one (Issue #1528)
       const unanswered = res.error !== null && !(await sh.guest.ev('1').then(() => true, () => false));

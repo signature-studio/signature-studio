@@ -279,6 +279,7 @@ test('flow.mjs waitStable & waitProjectOpen: exit immediately on Target crashed 
   const s2 = await waitProjectOpen({
     page: { isClosed: () => true },
     async state() { return { state: 'running' }; },
+    async windows() { return []; },
     async findWindow() { return null; },
   }, 'Welcome', 120000);
   assert.equal(s2.opened, false);
