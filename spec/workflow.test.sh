@@ -24,7 +24,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain save-engine-caches setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain save-engine-caches setup-external-extra verify-dependabot-engine restore-engine-worker restore-external-extra setup-worker-e2e)
 # C-09: Dynamically discover ALL workflows & composite actions so newly added files can never escape linting/policy gates
 ALL_WF=()
 for p in "$WF"/*.yml "$WF"/*.yaml; do
@@ -285,7 +285,7 @@ ok "setup-dependabot-engine omits hyb-cache and vst-ext restores so Dependabot C
   "$(jq -r '(.runs.steps | tostring | test("hyb-cache|hyb/cache|vst-ext|plugins/ott|plugins/serum2|plugins/vital") | not)' "$T/act-setup-dependabot-engine.json")" true
 ok "verify-dependabot-engine strips ACTIONS_*, GH/GITHUB_TOKEN, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* around npm ci & run-dependabot-bundle-verify.sh" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("tools/harness-v2/run-dependabot-bundle-verify.sh")) | ((.env.GH_TOKEN // "") == "") and (["npm ci --prefix app", "bash tools/harness-v2/run-dependabot-bundle-verify.sh"] as $cmds | .run | split("\n") as $lines | [ $cmds[] as $cmd | [$lines[] | select(contains($cmd)) | (contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_RUNTIME_URL") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_CACHE_SERVICE_V2") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN") and contains("-u AWS_ACCESS_KEY_ID") and contains("-u AWS_SECRET_ACCESS_KEY") and contains("-u AWS_SESSION_TOKEN") and contains("-u AWS_REGION") and contains("-u AWS_DEFAULT_REGION") and contains("-u AWS_ENDPOINT_URL") and contains("-u RUNS_ON_S3_BUCKET_CACHE") and contains("-u RUNS_ON_S3_BUCKET_ENDPOINT") and contains("-u RUNS_ON_S3_FORCE_PATH_STYLE") and contains("-u R2_CACHE_ASSETS_ACCESS_KEY_ID") and contains("-u R2_CACHE_ASSETS_SECRET_ACCESS_KEY") and contains("-u R2_ARTIFACT_ACCESS_KEY_ID") and contains("-u R2_ARTIFACT_SECRET_ACCESS_KEY") and contains("-u CLOUDFLARE_API_TOKEN") and contains("-u CLOUDFLARE_ACCOUNT_ID"))] | (length == 1) and all ] | all)] | (length == 1) and all' "$T/act-verify-dependabot-engine.json")" true
-for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker restore-external-extra setup-engine-toolchain save-engine-caches; do
+for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker restore-external-extra setup-worker-e2e setup-engine-toolchain save-engine-caches; do
   ok "$act_r2 scopes r2-key-id/r2-secret-key & AWS_ACCESS_KEY_ID strictly to runs-on/cache steps" \
     "$(jq -r '[([.runs.steps[] | select(.run != null) | select(((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_")) or (.run | test("inputs\\.r2-|secrets\\.R2_")))] | length == 0), ([.runs.steps[] | select((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY")) | ((.uses // "") | startswith("runs-on/cache"))] | all)] | all' "$T/act-$act_r2.json")" true
 done
@@ -2154,6 +2154,112 @@ ok "run-e2e judge.jq pin unconditionally uses origin/main:tools/e2e/judge.jq (ig
   r3=0; (cd "$jrepo" && RUNNER_TEMP="$jtmp" bash -euo pipefail -c "$pin_script") >/dev/null 2>&1 || r3=$?
   echo "fail_tampered=$((r1 != 0 ? 1 : 0)),pass_valid=$((r2 == 0 ? 1 : 0)),fail_closed_missing_ref=$((r3 != 0 ? 1 : 0))"
 )" "fail_tampered=1,pass_valid=1,fail_closed_missing_ref=1"
+
+# 10j. agent-v2 worker E2E runtime setup (setup-worker-e2e: read-only R2 npm-e2e/playwright-chromium/demo restores, scrubbed tools/e2e install, line caps & behavioral offline verification)
+ok "agent-v2 & setup-worker-e2e: read-only R2 cache parity with run-e2e, scrubbed tools/e2e + Playwright miss fallback + demo staging, and strict line caps (<=400 / <=120)" "$(
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  swe_lines=$(wc -l < "$ACT/setup-worker-e2e/action.yml" | tr -d ' ')
+  jq_ok=$(jq -s -r '
+    .[0] as $ag | .[1] as $swe | .[2] as $re2e |
+    $ag.jobs.worker.steps as $ws |
+    ($ws | map(.id == "branch") | index(true)) as $bi |
+    ($ws | map((.uses == "runs-on/cache/restore@v5.0.7") and (.with.path == "lift/out-app/bundle")) | index(true)) as $ebi |
+    ($ws | map(.uses == "$/.github/actions/setup-worker-e2e") | index(true)) as $swei |
+    ($ws | map((.run // "") | contains("npm ci --prefix app")) | index(true)) as $appi |
+    ($ws | map(.uses == "$/.github/actions/setup-opencode") | index(true)) as $opi |
+    ($ws | map(.id == "agent") | index(true)) as $agi |
+    ($ws | map(.id == "judge") | index(true)) as $jdi |
+    ([$re2e.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7" or .uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)}]) as $e2e_caches |
+    ([$swe.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null), failOnMiss: (.with["fail-on-cache-miss"] // false)}]) as $swe_caches |
+    [
+      ($bi != null and $ebi != null and $swei != null and $appi != null and $opi != null and $agi != null and $jdi != null and $bi < $ebi and $ebi < $swei and $swei < $appi and $appi < $opi and $opi < $agi and $agi < $jdi),
+      ($ws[$swei].if == null and ($ws[$swei].with | keys | sort) == ["main-sha","r2-key-id","r2-secret-key"] and $ws[$swei].with["r2-key-id"] == "${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}" and $ws[$swei].with["r2-secret-key"] == "${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}" and $ws[$swei].with["main-sha"] == "${{ steps.prep.outputs.main_sha }}"),
+      ([$ws[] | select(.uses == "$/.github/actions/setup-r2") | ((.with // {})["cache-dependency-path"] == null)] | (length == 1) and all),
+      (($swe | tostring) | test("R2_ARTIFACT_|r2-art|GH_APP_|GH_REVIEW_APP_|APP_PRIVATE_KEY|botid|mint-app-token|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not),
+      (($swe.inputs | keys | sort) == ["main-sha","r2-key-id","r2-secret-key"]),
+      ([$swe.runs.steps[] | select(.uses != null) | .uses == "runs-on/cache/restore@v5.0.7"] | (length == 3) and all),
+      (($swe_caches | length) == 3 and ($swe_caches | all(.failOnMiss == false))),
+      ([$swe_caches[] | {path, key, restoreKeys} as $c | ($e2e_caches | index($c) != null)] | (length == 3) and all),
+      ([$swe_caches[] | select(.path == "~/.cache/ms-playwright") | (.key | startswith("playwright-chromium-")) and (.restoreKeys == null)] | (length == 1) and all),
+      ([$swe_caches[] | select(.path == "lift/out-app/host-extra/resources/Data/Demo projects") | (.key | startswith("demo-")) and (.restoreKeys == null)] | (length == 1) and all),
+      ([$swe.runs.steps[] | select(.id == "lock-keys") | (.env.MAIN_SHA == "${{ inputs.main-sha }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("^[0-9a-f]{40}$") and contains("worktree add --detach \"$tm\" \"$MAIN_SHA\"") and contains("run-engine-assets.sh\" --keys \"$tm/ci/artifacts.lock\""))] | (length == 1) and all),
+      ([$swe.runs.steps[] | select(.run != null and .id != "lock-keys") | (.env.PW_CACHE_HIT == "${{ steps.pw-cache.outputs.cache-hit }}") and (.run | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY") and contains("-u GH_TOKEN -u GITHUB_TOKEN") and contains("npm ci --prefix tools/e2e") and contains("npx --prefix tools/e2e playwright install chromium") and contains("lift/out-app/host-extra/resources/Data/Demo projects") and contains("lift/out-app/host/resources/Data/"))] | (length == 1) and all)
+    ] | all
+  ' "$AJ" "$T/act-setup-worker-e2e.json" "$T/act-run-e2e.json")
+  [ "$ag_lines" -le 400 ] && [ "$swe_lines" -le 120 ] && [ "$jq_ok" = "true" ] && echo true || echo "false(ag=$ag_lines,swe=$swe_lines,jq=$jq_ok)"
+)" true
+
+ok "setup-worker-e2e behavioral offline test: scrubs all 13 env vars on npm/npx, skips Playwright download on hit, installs on miss/empty cache, stages demos & validates lock-keys" "$(
+  inst_sh="$T/swe-install.sh"; lock_sh="$T/swe-lock.sh"
+  jq -r '.runs.steps[] | select(.run != null and .id != "lock-keys") | .run' "$T/act-setup-worker-e2e.json" > "$inst_sh"
+  jq -r '.runs.steps[] | select(.id == "lock-keys") | .run' "$T/act-setup-worker-e2e.json" > "$lock_sh"
+  chmod +x "$inst_sh" "$lock_sh"
+  stub_bin="$T/swe-bin"; mkdir -p "$stub_bin"
+  cat > "$stub_bin/npm" <<'EOF'
+#!/usr/bin/env bash
+for v in ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STEP_SUMMARY GH_TOKEN GITHUB_TOKEN; do
+  if [ -n "${!v+x}" ]; then echo "LEAK:$v" >> "$STUB_LOG"; exit 91; fi
+done
+printf 'npm %s\n' "$*" >> "$STUB_LOG"
+EOF
+  cat > "$stub_bin/npx" <<'EOF'
+#!/usr/bin/env bash
+for v in ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STEP_SUMMARY GH_TOKEN GITHUB_TOKEN; do
+  if [ -n "${!v+x}" ]; then echo "LEAK:$v" >> "$STUB_LOG"; exit 92; fi
+done
+printf 'npx %s\n' "$*" >> "$STUB_LOG"
+EOF
+  chmod +x "$stub_bin/npm" "$stub_bin/npx"
+  run_inst() {
+    local dir="$1" pw_hit="$2"
+    local logf="$dir/stub.log"
+    : > "$logf"
+    (
+      cd "$dir/ws"
+      PATH="$stub_bin:$PATH" HOME="$dir/home" STUB_LOG="$logf" PW_CACHE_HIT="$pw_hit" \
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN=tok ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1 \
+        ACTIONS_RUNTIME_TOKEN=rt ACTIONS_RUNTIME_URL=http://127.0.0.1 \
+        ACTIONS_CACHE_URL=http://127.0.0.1 ACTIONS_RESULTS_URL=http://127.0.0.1 ACTIONS_CACHE_SERVICE_V2=1 \
+        GITHUB_ENV="$dir/gh_env" GITHUB_PATH="$dir/gh_path" GITHUB_OUTPUT="$dir/gh_out" GITHUB_STEP_SUMMARY="$dir/gh_sum" \
+        GH_TOKEN=ghs_x GITHUB_TOKEN=ghs_y \
+        bash "$inst_sh"
+    )
+  }
+  # Case 1: Playwright cache hit + Demo projects present -> npm ci runs scrubbed, npx skipped, Demo projects staged
+  c1="$T/swe-c1"; mkdir -p "$c1/ws/lift/out-app/host-extra/resources/Data/Demo projects/Demo songs" "$c1/home/.cache/ms-playwright/chromium-1"
+  printf 'flp' > "$c1/ws/lift/out-app/host-extra/resources/Data/Demo projects/Demo songs/Asher Postman - Future House.flp"
+  c1_ok=0
+  if run_inst "$c1" true >/dev/null 2>&1 &&
+    [ "$(cat "$c1/stub.log")" = "npm ci --prefix tools/e2e" ] &&
+    [ -f "$c1/ws/lift/out-app/host/resources/Data/Demo projects/Demo songs/Asher Postman - Future House.flp" ]; then
+    c1_ok=1
+  fi
+  # Case 2: Playwright cache miss + Demo projects missing -> npm ci & npx playwright install chromium run scrubbed, non-fatal warning
+  c2="$T/swe-c2"; mkdir -p "$c2/ws" "$c2/home"
+  c2_out=$(run_inst "$c2" false 2>&1); c2_rc=$?
+  c2_ok=0
+  if [ "$c2_rc" -eq 0 ] &&
+    [ "$(tr '\n' '|' < "$c2/stub.log")" = "npm ci --prefix tools/e2e|npx --prefix tools/e2e playwright install chromium|" ] &&
+    grep -qF '::warning::setup-worker-e2e: demo projects cache miss' <<<"$c2_out"; then
+    c2_ok=1
+  fi
+  # Case 3: Playwright cache-hit=true but empty ms-playwright dir -> defensive fallback installs chromium
+  c3="$T/swe-c3"; mkdir -p "$c3/ws" "$c3/home/.cache/ms-playwright"
+  c3_ok=0
+  if run_inst "$c3" true >/dev/null 2>&1 &&
+    [ "$(tr '\n' '|' < "$c3/stub.log")" = "npm ci --prefix tools/e2e|npx --prefix tools/e2e playwright install chromium|" ]; then
+    c3_ok=1
+  fi
+  # Case 4: lock-keys short-circuits when host-extra Demo songs already present, and fails closed on invalid MAIN_SHA when absent
+  c4="$T/swe-c4"; mkdir -p "$c4/ws/lift/out-app/host-extra/resources/Data/Demo projects/Demo songs" "$c4/ws2"
+  c4_ok=0
+  if (cd "$c4/ws" && ACTIONS_ID_TOKEN_REQUEST_TOKEN=tok ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1 MAIN_SHA=bad GITHUB_OUTPUT="$c4/out1" bash "$lock_sh") >/dev/null 2>&1 &&
+    grep -qx 'have_demo=true' "$c4/out1" &&
+    ! (cd "$c4/ws2" && ACTIONS_ID_TOKEN_REQUEST_TOKEN=tok ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1 MAIN_SHA=not-a-sha GITHUB_OUTPUT="$c4/out2" bash "$lock_sh") >/dev/null 2>&1; then
+    c4_ok=1
+  fi
+  echo "hit=$c1_ok,miss=$c2_ok,empty_pw=$c3_ok,lock_keys=$c4_ok"
+)" "hit=1,miss=1,empty_pw=1,lock_keys=1"
 
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 ok_node() {
