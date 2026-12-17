@@ -150,3 +150,37 @@ fn the_held_pairs_are_unwired_and_their_status_matches_the_runtime() {
         }
     }
 }
+
+/// The held list of the FLEX body and its helper DLLs (Issue #1599, harness/seeds/flex-held-imports.txt): each pair is unwired, and it has no wall. A wall
+/// that is defined comes with its row, and the pair leaves the list (the wall without a row would make GetProcAddress answer a stub).
+#[test]
+fn the_flex_held_pairs_are_unwired_and_have_no_wall() {
+    let text = fs::read_to_string(seed_path("flex-held-imports.txt")).unwrap();
+    let rows = split_rows(&text);
+    assert!(!rows.is_empty());
+    let wired = wired_pairs();
+    let source = runtime_source();
+    let mut pairs = BTreeSet::new();
+    for row in &rows {
+        assert_eq!(
+            row.len(),
+            3,
+            "a held row is <dll> <API> <direct|no-direct-call>: {row:?}"
+        );
+        assert!(matches!(row[2].as_str(), "direct" | "no-direct-call"), "{row:?}");
+        let key = (row[0].to_lowercase(), row[1].clone());
+        assert!(
+            pairs.insert(key.clone()),
+            "the (dll, API) pair is listed twice: {row:?}"
+        );
+        assert!(
+            !wired.contains(&key),
+            "{row:?} is answered by a wiring table: remove it from the held list"
+        );
+        let definition = format!("void ss_imp_{}(void)", key.1);
+        assert!(
+            !source.lines().any(|line| line.starts_with(&definition)),
+            "{row:?}: the wall is defined in runtime: wire it with its row and remove it from the held list"
+        );
+    }
+}
