@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# tools/harness/run-worker.sh
+# Extracted, testable worker runner replacing agent-v2.yml inline one-liner (HRN-15).
+# Scrubs all Actions OIDC/runtime/GITHUB_* env vars and reads AGENTS.md strictly from immutable $MAIN_SHA (HRN-01).
+set -euo pipefail
+
+# Re-exec cleanly without Actions OIDC/runtime/cache tokens in environment.
+if [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ]; then
+  exec env \
+    -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+    -u ACTIONS_ID_TOKEN_REQUEST_URL \
+    -u ACTIONS_RUNTIME_TOKEN \
+    -u ACTIONS_RUNTIME_URL \
+    -u ACTIONS_CACHE_URL \
+    -u ACTIONS_RESULTS_URL \
+    -u ACTIONS_CACHE_SERVICE_V2 \
+    bash --noprofile --norc -eo pipefail "$0" "$@"
+fi
+
+: "${ISSUE:?ISSUE is required}"
+: "${MAIN_SHA:?MAIN_SHA is required}"
+: "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-worker: invalid ISSUE: $ISSUE" >&2; exit 2; }
+[[ "$MAIN_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "run-worker: invalid MAIN_SHA: $MAIN_SHA" >&2; exit 2; }
+
+attempt="${ATTEMPT:-1}"
+tier="${ROUTED_TIER:-primary}"
+budget="${BUDGET_NOTE:-standard}"
+task_file="${TASK_FILE:-$RUNNER_TEMP/task.md}"
+out_dir="${OUT_DIR:-$RUNNER_TEMP/out}"
+opencode_bin="${OPENCODE_BIN:-opencode}"
+allow_unchanged="${ALLOW_UNCHANGED_PR_DIFF:-false}"
+
+[ -f "$task_file" ] || { echo "run-worker: missing task file $task_file" >&2; exit 1; }
+mkdir -p "$out_dir"
+
+sgit() {
+  HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent \
+  GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"
+}
+
+ran=0
+op_pid=""
+cleanup() {
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  if [ -n "$op_pid" ]; then
+    kill -KILL -- "-$op_pid" 2>/dev/null || true
+  fi
+  rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
+  if [ "$ran" = "1" ]; then
+    rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt"
+    printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
+  fi
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true
+    printf 'OPENCODE_API_KEY=\nOPENCODE_CONFIG_CONTENT=\n' > "$GITHUB_ENV" || true
+  fi
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true
+    : > "$GITHUB_PATH" || true
+  fi
+}
+trap cleanup EXIT
+
+# HRN-01: Read AGENTS.md strictly from immutable $MAIN_SHA (never from dirty worker branch).
+agents_md=$(sgit show "${MAIN_SHA}:AGENTS.md") || {
+  echo "run-worker: failed to read immutable AGENTS.md from $MAIN_SHA" >&2
+  exit 1
+}
+
+prompt_file="$RUNNER_TEMP/prompt.md"
+{
+  printf '%s\n' "$agents_md"
+  printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "$attempt" "$tier" "$budget"
+  printf '> Time budget: OIDC tokens expire at 60m; finish verification and commit within ~45m. Run long commands directly in the foreground. Reuse prebuilt lift/target/release/ss-build when lift/crates/ is untouched.\n\n'
+  cat "$task_file"
+  if [ -s .handoff.md ]; then
+    printf '\n\n---\n\n'
+    cat .handoff.md
+  fi
+} > "$prompt_file"
+
+before_sha=$(sgit rev-parse HEAD)
+rc=0
+ran=1
+rm -f "$out_dir/meta.json"
+printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
+
+# Scrub all GITHUB_* and ACTIONS_* vars when spawning the worker agent process group.
+scrub_args=()
+while IFS= read -r v; do
+  [ -n "$v" ] || continue
+  scrub_args+=(-u "$v")
+done < <(compgen -e | grep -E '^(GITHUB|ACTIONS)_' || true)
+
+setsid env "${scrub_args[@]}" "$opencode_bin" run --agent worker < "$prompt_file" > "$out_dir/report.md" 2> "$RUNNER_TEMP/stderr.log" &
+op_pid=$!
+wait "$op_pid" || rc=$?
+kill -KILL -- "-$op_pid" 2>/dev/null || true
+op_pid=""
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
+
+head_now=$(sgit rev-parse HEAD)
+dirty=$(sgit status --porcelain)
+if [ "$head_now" = "$before_sha" ]; then
+  if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
+    echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
+  else
+    echo "run-worker: opencode exited ($rc) with zero new commits; failing fast" >&2
+    exit 1
+  fi
+fi

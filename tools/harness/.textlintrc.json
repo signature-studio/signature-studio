@@ -1,0 +1,27 @@
+{
+  "rules": {
+    "preset-ai-words-ja": {
+      "no-ai-words": {
+        "allows": ["実測", "検査", "ゲート", "部品", "壊れる", "照合"],
+        "dictionaryPath": "./textlint-crucible-dict.json",
+        "dictionaryMode": "append"
+      },
+      "no-short-topic-comma": true
+    },
+    "@textlint-ja/preset-ai-writing": {
+      "no-ai-list-formatting": false,
+      "no-ai-hype-expressions": true,
+      "no-ai-emphasis-patterns": true,
+      "ai-tech-writing-guideline": true,
+      "no-ai-colon-continuation": true
+    },
+    "preset-jtf-style": {
+      "3.1.1.全角文字と半角文字の間": false,
+      "3.3.かっこ類と隣接する文字の間のスペースの有無": false,
+      "4.2.7.コロン(：)": false,
+      "4.3.1.丸かっこ（）": false,
+      "4.3.2.大かっこ［］": false,
+      "4.3.7.山かっこ<>": false
+    }
+  }
+}

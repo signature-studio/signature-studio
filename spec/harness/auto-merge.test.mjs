@@ -1,0 +1,450 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  CHECK_BUILD_ENGINE,
+  CHECK_LLM_REVIEW,
+  CHECK_TIER0,
+  TIER1_CHECKS,
+  autoMergeExitCode,
+  buildMergeCommandArgs,
+  detectPrScope,
+  evaluateAutoMerge,
+  executeMergeWithRetry,
+  extractEnforcedBranchChecks,
+  isDependabotAllowedFiles,
+  isDependabotPr,
+  requiredChecksForScope,
+  summarizeReviews,
+  touchesProtectedHarness,
+} from '../../tools/harness/auto-merge-gate.mjs';
+import {
+  DEPENDABOT_LOGIN,
+  REGRESSION_INDEX_FILE,
+  REVIEW_BOT_LOGIN,
+  WORKER_BOT_LOGIN,
+} from '../../tools/harness/constants.mjs';
+import { PERF_BASELINE_PATH } from '../../tools/harness/diff-review.mjs';
+import {
+  collectQueuePrNumbersUpToHead,
+  evaluateMergeGroupTrust,
+  extractMergeGroupPrNumbers,
+} from '../../tools/harness/verify-merge-group.mjs';
+
+const REPO = 'signature-studio/signature-studio';
+const HEAD_SHA = 'a'.repeat(40);
+const OLD_SHA = 'b'.repeat(40);
+
+function makeWorkerPr(overrides = {}) {
+  return {
+    number: 901,
+    state: 'open',
+    draft: false,
+    mergeable: true,
+    mergeable_state: 'clean',
+    user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+    head: { ref: 'agent/issue-42', sha: HEAD_SHA, repo: { full_name: REPO } },
+    base: { ref: 'main', sha: OLD_SHA, repo: { full_name: REPO } },
+    labels: [],
+    ...overrides,
+  };
+}
+
+function makeDependabotPr(overrides = {}) {
+  return {
+    number: 902,
+    state: 'open',
+    draft: false,
+    mergeable: true,
+    mergeable_state: 'clean',
+    user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
+    head: { ref: 'dependabot/npm_and_yarn/app/vite-6.0.0', sha: HEAD_SHA, repo: { full_name: REPO } },
+    base: { ref: 'main', sha: OLD_SHA, repo: { full_name: REPO } },
+    labels: [],
+    ...overrides,
+  };
+}
+
+function makeApproval(sha = HEAD_SHA, login = REVIEW_BOT_LOGIN, state = 'APPROVED', id = 10) {
+  return { id, state, commit_id: sha, user: { login, type: login.endsWith('[bot]') ? 'Bot' : 'User' } };
+}
+
+function greenChecks(names) {
+  return names.map((name, idx) => ({ id: idx + 1, name, status: 'completed', conclusion: 'success' }));
+}
+
+const ENFORCED_BASE = { hasCodeScanningCodeQl: false, hasMergeQueue: true, requiredContexts: new Set() };
+
+describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
+  it('holds any PR touching HRN-01 locked governance/gating/harness paths for human merge', () => {
+    const lockedSamples = [
+      'AGENTS.md',
+      'docs/DECISIONS.md',
+      'docs/HARNESS_V3.md',
+      'pm-work/ledger/instructions.tsv',
+      'pm-work/project-bridge/src/index.ts',
+      'tools/harness/constants.mjs',
+      'tools/task-accept.mjs',
+      'tools/perf-gate/run.mjs',
+      'lefthook.yml',
+      '.github/CODEOWNERS',
+      '.github/workflows/ci.yml',
+      '.github/actions/setup-r2/action.yml',
+      '.opencode/opencode.jsonc',
+      'guard/scan.sh',
+      'spec/harness/auto-merge.test.mjs',
+      'spec/bridge/issue-do.test.mjs',
+      'spec/ci/guard.test.mjs',
+    ];
+    for (const filename of lockedSamples) {
+      assert.equal(touchesProtectedHarness([{ filename }]), true, `expected locked: ${filename}`);
+      const res = evaluateAutoMerge({
+        pr: makeWorkerPr(),
+        files: [{ filename, status: 'modified' }],
+        reviews: [makeApproval()],
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        enforcedChecks: ENFORCED_BASE,
+      });
+      assert.equal(res.action, 'skip', `locked path ${filename} must skip auto-merge`);
+      assert.match(res.reason, /HRN-01|human merge/i);
+    }
+  });
+
+  it('blocks PRs that loosen tools/perf-gate/baseline.json thresholds (TST-12)', () => {
+    const base = {
+      p1: {
+        engineIdleMs: { baseline: 3000, absMax: 4500, maxRatio: 1.5 },
+      },
+    };
+    const loosened = {
+      p1: {
+        engineIdleMs: { baseline: 3000, absMax: 6000, maxRatio: 1.5 },
+      },
+    };
+    const res = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: PERF_BASELINE_PATH, status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baselineDiff: { base, head: loosened },
+    });
+    assert.equal(res.action, 'block');
+    assert.match(res.reason, /TST-12|anti-ratchet/i);
+  });
+
+  it('holds tightened tools/perf-gate/baseline.json for human merge (HRN-01) instead of blocking', () => {
+    const base = { p1: { engineIdleMs: { baseline: 3000, absMax: 4500 } } };
+    const tightened = { p1: { engineIdleMs: { baseline: 2800, absMax: 4000 } } };
+    const res = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: PERF_BASELINE_PATH, status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baselineDiff: { base, head: tightened },
+    });
+    assert.equal(res.action, 'skip');
+    assert.match(res.reason, /HRN-01/);
+  });
+});
+
+describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
+  it('waits when oc-pm APPROVED is missing or on a stale commit SHA', () => {
+    const noReview = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [{ id: 1, state: 'APPROVED', commit_id: HEAD_SHA, user: { login: 'pycabbage', type: 'User' } }],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+    });
+    assert.equal(noReview.action, 'wait');
+    assert.equal(noReview.waitKind, 'review');
+
+    const staleReview = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval(OLD_SHA)],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+    });
+    assert.equal(staleReview.action, 'wait');
+    assert.equal(staleReview.waitKind, 'review');
+  });
+
+  it('blocks immediately on CHANGES_REQUESTED from oc-pm or trusted operator', () => {
+    const res = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval(HEAD_SHA, REVIEW_BOT_LOGIN, 'CHANGES_REQUESTED', 20)],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+    });
+    assert.equal(res.action, 'block');
+    assert.match(res.reason, /changes requested/i);
+  });
+
+  it('ignores reviews from untrusted external users', () => {
+    const summary = summarizeReviews(
+      [
+        {
+          id: 1,
+          state: 'CHANGES_REQUESTED',
+          commit_id: HEAD_SHA,
+          author_association: 'NONE',
+          user: { login: 'random', type: 'User' },
+        },
+      ],
+      HEAD_SHA,
+    );
+    assert.deepEqual(summary, { approvedBy: [], changesRequestedBy: [] });
+  });
+
+  it('returns merge-now when all scope-required checks and oc-pm APPROVED pass', () => {
+    const res = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS, 'CodeQL']),
+      enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
+    });
+    assert.equal(res.action, 'merge-now');
+    assert.equal(res.hasMergeQueue, true);
+  });
+
+  it('requires Build Engine & Bundle when lift/ changes', () => {
+    const scope = detectPrScope([{ filename: 'lift/crates/ss-interp/src/lib.rs' }]);
+    assert.equal(scope.engineChanged, true);
+    assert.ok(requiredChecksForScope(scope).includes(CHECK_BUILD_ENGINE));
+
+    const waiting = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'lift/crates/ss-interp/src/lib.rs', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+    });
+    assert.equal(waiting.action, 'wait');
+    assert.ok(waiting.pending.includes(CHECK_BUILD_ENGINE));
+  });
+
+  it('arms auto-merge when only CodeQL is pending on a worker PR', () => {
+    const res = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+        { id: 99, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
+      ],
+      enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
+    });
+    assert.equal(res.action, 'arm-auto');
+  });
+
+  it('enforces Dependabot allowlist and bidirectional Merge Queue isolation', () => {
+    assert.equal(isDependabotPr(makeDependabotPr()), true);
+    assert.equal(isDependabotAllowedFiles([{ filename: 'app/package-lock.json', status: 'modified' }]), true);
+    assert.equal(isDependabotAllowedFiles([{ filename: 'app/src/main.ts', status: 'modified' }]), false);
+
+    // Dependabot waits when MQ has non-dependabot traffic
+    const depWait = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS, 'CodeQL']),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: {
+        totalCount: 1,
+        armedCount: 0,
+        hasDependabot: false,
+        hasArmedDependabot: false,
+        truncated: false,
+      },
+    });
+    assert.equal(depWait.action, 'wait');
+    assert.equal(depWait.waitKind, 'mq-busy');
+
+    // Worker PR waits when MQ has a Dependabot entry
+    const workerWait = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS, 'CodeQL']),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: {
+        totalCount: 1,
+        armedCount: 0,
+        hasDependabot: true,
+        hasArmedDependabot: false,
+        truncated: false,
+      },
+    });
+    assert.equal(workerWait.action, 'wait');
+    assert.equal(workerWait.waitKind, 'mq-busy');
+  });
+
+  it('builds merge args, retries transient failures, and handles race conditions cleanly', () => {
+    assert.deepEqual(
+      buildMergeCommandArgs({ prNum: 42, repo: REPO, headSha: HEAD_SHA, action: 'merge-now', hasMergeQueue: true }),
+      ['pr', 'merge', '42', '--repo', REPO, '--auto', '--merge', '--match-head-commit', HEAD_SHA],
+    );
+    assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'lookup' }), 1);
+    assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'checks' }), 0);
+
+    let calls = 0;
+    const retryRes = executeMergeWithRetry({
+      mergeArgs: ['pr', 'merge', '42', '--auto'],
+      retryDelaysMs: [0, 0],
+      sleepFn: () => {},
+      execGh: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('temporary 502');
+        return 'ok';
+      },
+    });
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.status, 'queued-or-armed');
+    assert.equal(retryRes.attempts, 2);
+
+    const alreadyQueued = executeMergeWithRetry({
+      mergeArgs: ['pr', 'merge', '42', '--auto'],
+      retryDelaysMs: [0],
+      sleepFn: () => {},
+      execGh: () => {
+        throw new Error('Pull request is already in the merge queue');
+      },
+    });
+    assert.equal(alreadyQueued.status, 'already-queued-or-armed');
+
+    const rules = extractEnforcedBranchChecks([
+      { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+      { type: 'merge_queue' },
+      { type: 'required_status_checks', parameters: { required_status_checks: [{ context: CHECK_TIER0 }] } },
+    ]);
+    assert.equal(rules.hasCodeScanningCodeQl, true);
+    assert.equal(rules.hasMergeQueue, true);
+    assert.equal(rules.requiredContexts.has(CHECK_TIER0), true);
+  });
+});
+
+describe('verify-merge-group: fail-closed trust gate', () => {
+  it('extracts PR numbers from headRef, commit messages, and queue entries', () => {
+    assert.deepEqual(
+      extractMergeGroupPrNumbers({
+        headRef: 'refs/heads/gh-readonly-queue/main/pr-42-deadbeef',
+        commitMessages: ['Merge pull request #41 from sig/branch'],
+        queuePrs: [42, 43],
+      }),
+      [41, 42, 43],
+    );
+    const q = collectQueuePrNumbersUpToHead(
+      [
+        { headCommit: { oid: OLD_SHA }, pullRequest: { number: 10 } },
+        { headCommit: { oid: HEAD_SHA }, pullRequest: { number: 11 } },
+        { headCommit: { oid: 'c'.repeat(40) }, pullRequest: { number: 12 } },
+      ],
+      HEAD_SHA,
+    );
+    assert.deepEqual(q, { found: true, prNumbers: [10, 11] });
+  });
+
+  it('accepts trusted operator, valid worker PR, and dependabot-only batches', () => {
+    const op = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [
+        makeWorkerPr({ number: 1, user: { login: 'pycabbage' }, head: { ref: 'feat/x', repo: { full_name: REPO } } }),
+      ],
+    });
+    assert.equal(op.ok, true);
+    assert.equal(op.hasDependabot, false);
+
+    const worker = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 2, changed_files: 1 })],
+      filesByPr: new Map([[2, [{ filename: 'app/src/ui/a.ts', status: 'modified' }]]]),
+    });
+    assert.equal(worker.ok, true);
+    assert.equal(worker.hasDependabot, false);
+
+    const dep = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeDependabotPr({ number: 3, changed_files: 1 })],
+      filesByPr: new Map([[3, [{ filename: 'lift/Cargo.lock', status: 'modified' }]]]),
+    });
+    assert.equal(dep.ok, true);
+    assert.equal(dep.hasDependabot, true);
+  });
+
+  it('rejects fork PRs, untrusted authors, mixed dependabot+worker batches, and worker edits to locked paths', () => {
+    const fork = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 10, isCrossRepository: true })],
+    });
+    assert.equal(fork.ok, false);
+    assert.match(fork.reason, /fork|cross-repo/i);
+
+    const untrusted = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 11, user: { login: 'outsider' } })],
+      filesByPr: new Map([[11, [{ filename: 'app/src/a.ts', status: 'modified' }]]]),
+    });
+    assert.equal(untrusted.ok, false);
+    assert.match(untrusted.reason, /untrusted/i);
+
+    const mixed = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 12, changed_files: 1 }), makeDependabotPr({ number: 13, changed_files: 1 })],
+      filesByPr: new Map([
+        [12, [{ filename: 'app/src/a.ts', status: 'modified' }]],
+        [13, [{ filename: 'app/package-lock.json', status: 'modified' }]],
+      ]),
+    });
+    assert.equal(mixed.ok, false);
+    assert.match(mixed.reason, /mixed dependabot/i);
+
+    const lockedEdit = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 14, changed_files: 1 })],
+      filesByPr: new Map([[14, [{ filename: 'tools/harness/constants.mjs', status: 'modified' }]]]),
+    });
+    assert.equal(lockedEdit.ok, false);
+    assert.match(lockedEdit.reason, /protected files/i);
+  });
+
+  it('allows C-03 strictly additive new regression scenario + index append for worker PRs', () => {
+    const baseIdx = [
+      "import first from './first.mjs';",
+      "export { OPEN_ISSUES as ALLOWED_MARKS } from './common.mjs';",
+      'export default [first];',
+    ].join('\n');
+    const headIdx = [
+      "import first from './first.mjs';",
+      "import second from './second.mjs';",
+      "export { OPEN_ISSUES as ALLOWED_MARKS } from './common.mjs';",
+      'export default [first, second];',
+    ].join('\n');
+    const newScenario =
+      "import { sleep } from '../../lib/flow.mjs';\nexport default { name: 'second', async run() { await sleep(1); } };\n";
+    const blobs = new Map([
+      [`${OLD_SHA}:${REGRESSION_INDEX_FILE}`, { mode: '100644', text: baseIdx }],
+      [`${HEAD_SHA}:${REGRESSION_INDEX_FILE}`, { mode: '100644', text: headIdx }],
+      [`${HEAD_SHA}:tools/e2e/scenarios/regression/second.mjs`, { mode: '100644', text: newScenario }],
+    ]);
+
+    const okRes = evaluateMergeGroupTrust({
+      repo: REPO,
+      prs: [makeWorkerPr({ number: 20, changed_files: 2 })],
+      filesByPr: new Map([
+        [
+          20,
+          [
+            { filename: 'tools/e2e/scenarios/regression/second.mjs', status: 'added' },
+            { filename: REGRESSION_INDEX_FILE, status: 'modified' },
+          ],
+        ],
+      ]),
+      readFileAtRef: (sha, file) => blobs.get(`${sha}:${file}`) ?? null,
+    });
+    assert.equal(okRes.ok, true);
+  });
+});

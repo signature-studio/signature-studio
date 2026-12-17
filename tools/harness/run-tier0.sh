@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# tools/harness/run-tier0.sh
+# Clean Harness V3 Tier-0 Fast Gate:
+# - Scope detection (engine_changed, app_or_harness_changed, sha)
+# - Scoped npm audit on changed package*.json
+# - guard/scan.sh --all, guard/flags.sh, guard/deploy-lint.sh
+# - app fmt/lint/build/test/worker-test (when app_or_harness_changed)
+# - pm-work/project-bridge check
+# - oxlint + oxfmt --check on tools/harness/ & spec/{bridge,harness,ci}/
+# - modular spec/{bridge,harness,ci}/*.test.mjs (+ pure-repo specs)
+# - diff-review.mjs --strict on pull_request
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+BASE="HEAD~1"
+ENG_BASE=""
+
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+  BASE="origin/${GITHUB_BASE_REF:?GITHUB_BASE_REF required}"
+  if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+    BASE=$(jq -er '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
+  fi
+elif [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+  BASE=$(jq -er '.merge_group.base_sha' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH required}")
+  mg_ref=$(jq -r '.merge_group.base_ref // ""' "$GITHUB_EVENT_PATH")
+  mg_branch=${mg_ref#refs/heads/}
+  if [ -n "$mg_branch" ] && git rev-parse --verify "origin/${mg_branch}^{commit}" >/dev/null 2>&1; then
+    ENG_BASE="origin/$mg_branch"
+  elif git rev-parse --verify "origin/main^{commit}" >/dev/null 2>&1; then
+    ENG_BASE="origin/main"
+  else
+    echo "run-tier0: cannot resolve origin/${mg_branch:-main} on merge_group (fail-closed)" >&2
+    exit 1
+  fi
+elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+  before=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
+  if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${before}^{commit}" >/dev/null 2>&1; then
+    BASE="$before"
+  fi
+fi
+
+ENG_BASE=${ENG_BASE:-$BASE}
+eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
+  lift/ ci/ inputs/ app/scripts/ app/src/bundle/ \
+  'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ \
+  .github/workflows/ci.yml .github/workflows/engine-build.yml .github/actions/ \
+  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh)
+app_diff=$(git diff --name-only "$BASE"...HEAD -- \
+  app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/perf-gate/ spec/ \
+  .github/workflows/ci.yml .github/actions/)
+
+eng=$([ -n "$eng_diff" ] && echo true || echo false)
+app=$([ -n "$app_diff" ] && echo true || echo false)
+sha=${GITHUB_SHA:-$(git rev-parse HEAD)}
+
+scrub_run() {
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY "$@"
+}
+
+# Scoped fail-closed npm audit when package*.json changes.
+for pkg_dir in app pm-work/project-bridge tools/e2e; do
+  if [ -n "$(git diff --no-renames --name-only "$BASE"...HEAD -- "$pkg_dir/package.json" "$pkg_dir/package-lock.json")" ]; then
+    for attempt in 1 2 3; do
+      rc=0
+      out=$(scrub_run npm audit --prefix "$pkg_dir" --audit-level=high --registry=https://registry.npmjs.org/ 2>&1) || rc=$?
+      [ "$rc" -eq 0 ] && break
+      case "$out" in *'# npm audit report'*) printf '%s\n' "$out" >&2; exit "$rc" ;; esac
+      if [ "$attempt" -lt 3 ] && grep -qiE 'ECONNRESET|ETIMEDOUT|EAI_AGAIN|429|50[0-4]|socket hang up' <<<"$out"; then
+        sleep "$attempt"
+        continue
+      fi
+      printf '%s\n' "$out" >&2
+      exit "$rc"
+    done
+  fi
+done
+
+if [ "$app" = "true" ] || [ ! -d app/node_modules ]; then
+  scrub_run npm ci --prefix app
+fi
+if [ "$app" = "true" ]; then
+  scrub_run npm run fmt:check --prefix app
+  scrub_run npm run lint --prefix app
+  scrub_run npm run build --prefix app
+  scrub_run npm test --prefix app
+  scrub_run npm run test:worker --prefix app
+fi
+
+if grep -q -- '--all' guard/scan.sh 2>/dev/null; then
+  scrub_run bash guard/scan.sh --all
+else
+  scrub_run bash guard/scan.sh
+fi
+scrub_run bash guard/flags.sh "$BASE" HEAD
+scrub_run bash guard/deploy-lint.sh
+
+scrub_run npm ci --prefix pm-work/project-bridge
+scrub_run npm run check --prefix pm-work/project-bridge
+
+# Lint & format-check Harness V3 JS modules and modular specs using app's pinned oxlint/oxfmt.
+lint_targets=()
+for d in tools/harness spec/bridge spec/harness spec/ci; do
+  [ -d "$d" ] && lint_targets+=("$d")
+done
+if [ "${#lint_targets[@]}" -gt 0 ] && [ -x app/node_modules/.bin/oxlint ] && [ -x app/node_modules/.bin/oxfmt ]; then
+  scrub_run app/node_modules/.bin/oxlint --deny-warnings "${lint_targets[@]}"
+  scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}"
+fi
+
+# Run modular V3 behavioral specs plus pure-repo root specs.
+test_files=()
+for pat in spec/bridge/*.test.mjs spec/harness/*.test.mjs spec/ci/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs; do
+  [ -f "$pat" ] || continue
+  case "$pat" in
+    spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
+      continue
+      ;;
+  esac
+  test_files+=("$pat")
+done
+[ "${#test_files[@]}" -gt 0 ] || { echo "run-tier0: no test specs found" >&2; exit 1; }
+env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+  -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+  node --test "${test_files[@]}"
+
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+  pr_spec="${RUNNER_TEMP:-/tmp}/pr-spec.md"
+  if [ "$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")" = "dependabot[bot]" ]; then
+    : > "$pr_spec"
+  else
+    jq -r '"\(.pull_request.title // "")\n\n\(.pull_request.body // "")"' "$GITHUB_EVENT_PATH" > "$pr_spec"
+  fi
+  scrub_run node "$script_dir/diff-review.mjs" --base "$BASE" --head HEAD --spec "$pr_spec" --strict
+fi
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'engine_changed=%s\napp_or_harness_changed=%s\nsha=%s\n' "$eng" "$app" "$sha" >> "$GITHUB_OUTPUT"
+elif [ "${CI:-}" = "true" ]; then
+  echo "run-tier0: GITHUB_OUTPUT is unset in CI" >&2
+  exit 1
+fi
