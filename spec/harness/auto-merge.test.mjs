@@ -706,6 +706,24 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(keptAcrossInProgressNoop[0].id, 1001);
     assert.equal(keptAcrossInProgressNoop[0].conclusion, 'success');
 
+    // Queued/pending recheck with 0 jobs created yet ALSO falls through to earlier completed run (and returns [] when none exists)
+    const keptAcrossQueuedEmptyRecheck = selectDependabotExternalRunJobs(
+      [
+        { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
+        { id: 255, display_title: recheckTitle, status: 'queued', conclusion: null },
+      ],
+      (run) => (run.id === 255 ? [] : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }]),
+    );
+    assert.equal(keptAcrossQueuedEmptyRecheck.length, 1);
+    assert.equal(keptAcrossQueuedEmptyRecheck[0].id, 1001);
+    assert.deepEqual(
+      selectDependabotExternalRunJobs(
+        [{ id: 255, display_title: recheckTitle, status: 'queued', conclusion: null }],
+        () => [],
+      ),
+      [],
+    );
+
     // Genuine in-progress recheck with a running job (conclusion: null) MUST NOT be skipped
     const activeInProgressRecheck = selectDependabotExternalRunJobs(
       [

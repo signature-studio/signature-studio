@@ -3,7 +3,11 @@
 // and deterministic precheck budget evaluator.
 import { execFileSync } from 'node:child_process';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from '../constants.mjs';
-import { CLIENT_ERROR_BATCH_SIZE, hasClientErrorTriageMarker, hasExistingClientErrorVerdict } from './client-error.mjs';
+import {
+  CLIENT_ERROR_BATCH_SIZE,
+  findExistingClientErrorVerdict,
+  hasClientErrorTriageMarker,
+} from './client-error.mjs';
 
 export const PROJECT_ORG = 'signature-studio';
 export const PROJECT_NUMBER = 3;
@@ -315,13 +319,19 @@ export function collectClientErrorTargets(repo, triggerIssueNum = null, { execGh
   for (const issue of candidates) {
     if (targets.length >= CLIENT_ERROR_BATCH_SIZE) break;
     const comments = JSON.parse(execGh(['api', `repos/${repo}/issues/${issue.number}/comments?per_page=100`]));
-    if (hasExistingClientErrorVerdict(comments)) continue;
+    // Keep open client-error reports even when an existing worker verdict comment is already present
+    // so a transient PATCH close failure can resume and close idempotently without stranding the report open.
+    const existingVerdict = findExistingClientErrorVerdict(comments);
     targets.push({
       number: Number(issue.number),
       title: String(issue.title ?? ''),
       body: String(issue.body ?? ''),
       createdAt: String(issue.created_at ?? ''),
       isTrigger: Number(triggerIssueNum) === Number(issue.number),
+      comments,
+      ...(existingVerdict
+        ? { existingVerdict: { verdict: existingVerdict.verdict, createdAt: existingVerdict.createdAt } }
+        : {}),
     });
   }
   return targets;
@@ -335,12 +345,18 @@ export function checkBudget({
 } = {}) {
   if (mode === 'client-error') {
     const targets = Array.isArray(clientErrorTargets) ? clientErrorTargets : [];
+    const resumingVerdicts = targets
+      .map((t) => {
+        const ev = t?.existingVerdict ?? findExistingClientErrorVerdict(t?.comments);
+        return ev ? { issue: Number(t.number), verdict: ev.verdict } : null;
+      })
+      .filter(Boolean);
     return {
       allow: targets.length > 0,
       mode: 'client-error',
-      reason:
-        targets.length > 0 ? `${targets.length} untriaged client-error issue(s)` : 'no untriaged client-error issues',
+      reason: targets.length > 0 ? `${targets.length} open client-error issue(s)` : 'no open client-error issues',
       targetIssues: targets.map((t) => t.number),
+      ...(resumingVerdicts.length > 0 ? { resumingVerdicts } : {}),
     };
   }
   if (mode === 'decompose') {

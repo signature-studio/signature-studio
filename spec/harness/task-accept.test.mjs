@@ -27,6 +27,8 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
     'lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
     './lift/target/release/ss-build tables && cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    'npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine && lift/target/release/ss-build bundle',
+    'cargo run --release --locked --manifest-path lift/Cargo.toml -p ss-build -- bundle',
     'node tools/e2e/run.mjs --only page/canvas-fills-viewport --displays 4k-dpr1',
     'node tools/e2e/run.mjs --area page --only page/canvas-fills-viewport,page/title --displays 4k-dpr1,4k-dpr2',
     'node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1',
@@ -43,13 +45,17 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
 });
 
 test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op args, shell pipes, and injection primitives', () => {
-  const pyBin = `py${'thon'}3`;
   const rejectedCmds = [
     'test -f pm-work/findings/audit.md',
     'node tools/e2e/run.mjs pm-work/findings/report.md',
     'cargo test --manifest-path lift/Cargo.toml --no-run',
     'cargo test --manifest-path lift/Cargo.toml --list',
     'cargo run --manifest-path lift/Cargo.toml -p ss-build -- --help',
+    'cargo run --manifest-path lift/Cargo.toml -p ss-build -- upload',
+    'cargo run --manifest-path lift/Cargo.toml -p other-crate -- bundle',
+    'rm -rf app/src && npm --prefix app test',
+    'rm -rf lift/out-app/b2d-src',
+    'node tools/place-plugin-dlls.mjs --arbitrary',
     'npm --prefix app run type-check',
     'bash guard/scan.sh --all',
     'bash guard/scan.sh --redact app/package.json',
@@ -75,7 +81,7 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'node -e "process.exit(0)"',
     'node --import ./evil.mjs spec/harness/task-accept.test.mjs',
     'node tools/e2e/run.mjs --url https://evil.example.com/x',
-    `${pyBin} -c "print(1)"`,
+    'python3 -c "print(1)"',
     'bash /tmp/arbitrary.sh',
     'bash guard/../app/evil.sh',
     'cargo fmt --manifest-path lift/Cargo.toml',
@@ -153,6 +159,9 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
     'bash guard/scan.sh',
     'bash spec/workflow.test.sh --workflow-only',
     'lift/target/release/ss-build bundle',
+    'rm -rf lift/out-app/b2d-src lift/out-app/gen && npm --prefix app test',
+    'node tools/place-plugin-dlls.mjs',
+    'cargo run --release --locked --manifest-path lift/Cargo.toml -p ss-build -- bundle',
     'npx playwright test',
   ]) {
     const r = validateAcceptCommand(badCmd, { source: 'client-error' });

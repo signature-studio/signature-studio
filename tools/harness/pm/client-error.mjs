@@ -4,6 +4,7 @@
 // and redrive/rearm helper.
 import { execFileSync } from 'node:child_process';
 import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from '../constants.mjs';
+import { LEGACY_FL_NAME_RE } from '../diff-review.mjs';
 import { parseAndValidateTaskAccept, validateAcceptCommand } from '../task-accept.mjs';
 
 export const CLIENT_ERROR_TRIAGE_MARKER = '<!-- harness-v3:client-error-triage -->';
@@ -19,7 +20,9 @@ export const CLIENT_ERROR_BATCH_SIZE = 10;
 
 export const CLIENT_ERROR_VERDICT_RE =
   /<!--\s*harness-v3:client-error:verdict=(not_planned|will_fix_at_other_issues|ready_for_fix)\b[^>]*-->/;
-export const CLIENT_ERROR_FINGERPRINT_RE = /<!--\s*project-bridge:client-error\s+fp=([0-9a-f]{16,64})\s*-->/i;
+export const CLIENT_ERROR_FINGERPRINT_RE = /^<!--\s*project-bridge:client-error\s+fingerprint=([0-9a-f]{24})\s*-->/im;
+const RATIONALE_RESERVED_MARKER_RE = /<!--\s*(?:harness-v[23]|project-bridge):/i;
+const VERDICT_PROMOTED_RE = /\bpromoted=#([1-9][0-9]*)\b/i;
 
 export const VALID_CLIENT_ERROR_VERDICTS = Object.freeze(['not_planned', 'will_fix_at_other_issues', 'ready_for_fix']);
 
@@ -152,10 +155,45 @@ export function findExistingClientErrorVerdict(comments = []) {
   for (let i = (comments ?? []).length - 1; i >= 0; i -= 1) {
     const c = comments[i];
     if (String(c?.user?.login ?? '') !== WORKER_BOT_LOGIN) continue;
-    const m = CLIENT_ERROR_VERDICT_RE.exec(String(c?.body ?? ''));
-    if (m) return { verdict: m[1], comment: c };
+    const body = String(c?.body ?? '');
+    const m = CLIENT_ERROR_VERDICT_RE.exec(body);
+    if (m) {
+      const pm = VERDICT_PROMOTED_RE.exec(m[0]);
+      const createdAt = typeof c?.created_at === 'string' && c.created_at.trim() ? c.created_at.trim() : null;
+      return {
+        verdict: m[1],
+        promotedIssue: pm ? Number(pm[1]) : null,
+        createdAt,
+        comment: c,
+      };
+    }
   }
   return null;
+}
+
+export function validateRationaleText(rawRationale, contextLabel = 'rationale') {
+  if (typeof rawRationale !== 'string') {
+    return { ok: false, error: `${contextLabel} rationale must be a string` };
+  }
+  const rationale = rawRationale.trim();
+  if (rationale.length < 10 || rationale.length > 1000) {
+    return { ok: false, error: `${contextLabel} rationale length out of bounds (10..1000)` };
+  }
+  if (RATIONALE_RESERVED_MARKER_RE.test(rationale)) {
+    return {
+      ok: false,
+      error: `${contextLabel} rationale contains reserved harness/bridge comment marker`,
+    };
+  }
+  const legacyHit = LEGACY_FL_NAME_RE.exec(rationale);
+  if (legacyHit || rationale.includes('[retired-legacy-name]')) {
+    const token = legacyHit ? legacyHit[0].trim() : '[retired-legacy-name]';
+    return {
+      ok: false,
+      error: `${contextLabel} rationale contains retired legacy naming (${JSON.stringify(token)}); expected Signature Studio / ss-* naming (L-104)`,
+    };
+  }
+  return { ok: true, rationale };
 }
 
 export function hasExistingClientErrorVerdict(comments = []) {
@@ -328,7 +366,9 @@ export function buildPromotedClientErrorTaskBody({ sourceIssue, fingerprint = nu
   const fpPart = fingerprint ? ` fp=${fingerprint}` : '';
   const marker = `${CLIENT_ERROR_PROMOTED_FROM_PREFIX}#${srcNum}${fpPart} -->`;
   const cleanBody = String(taskBody ?? '').trim();
-  return `${marker}\n${cleanBody}\n\nSource client-error report: #${srcNum}`;
+  const refParts = [`Source client-error report: #${srcNum}`];
+  if (fingerprint) refParts.push(`Fingerprint: \`${fingerprint}\``);
+  return `${marker}\n${refParts.join(' · ')}\n\n${cleanBody}`;
 }
 
 export function validateClientErrorActions({
@@ -365,10 +405,11 @@ export function validateClientErrorActions({
     if (!VALID_CLIENT_ERROR_VERDICTS.includes(verdict)) {
       return { ok: false, error: `invalid client-error verdict '${verdict}' for #${issueNum}` };
     }
-    const rationale = String(v.rationale ?? '').trim();
-    if (!rationale) {
-      return { ok: false, error: `client-error verdict for #${issueNum} requires rationale` };
+    const rationaleCheck = validateRationaleText(v.rationale, `client-error verdict #${issueNum}`);
+    if (!rationaleCheck.ok) {
+      return { ok: false, error: rationaleCheck.error };
     }
+    const { rationale } = rationaleCheck;
     const target = targetMap.get(issueNum);
     const parsedBody = parseClientErrorIssueBody(target?.body ?? '');
     if (verdict === 'not_planned') {
@@ -450,9 +491,11 @@ export function validateClientErrorActions({
       return { ok: false, error: `duplicate client-error action for issue #${issueNum}` };
     }
     seen.add(issueNum);
-    const rationale = String(h.rationale ?? '').trim();
-    if (!rationale) return { ok: false, error: `clientErrorHandoff for #${issueNum} requires rationale` };
-    validatedHandoffs.push({ issueNumber: issueNum, rationale });
+    const rationaleCheck = validateRationaleText(h.rationale, `client-error handoff #${issueNum}`);
+    if (!rationaleCheck.ok) {
+      return { ok: false, error: rationaleCheck.error };
+    }
+    validatedHandoffs.push({ issueNumber: issueNum, rationale: rationaleCheck.rationale });
   }
 
   return { ok: true, verdicts: validatedVerdicts, handoffs: validatedHandoffs };
@@ -482,8 +525,8 @@ export function redriveClientErrorReports(
   });
 
   for (const issue of sorted) {
-    const comments = JSON.parse(execGh(['api', `repos/${repo}/issues/${issue.number}/comments?per_page=100`]));
-    if (hasExistingClientErrorVerdict(comments)) continue;
+    // Open client-error issues remain redrivable even if a prior verdict comment was recorded before
+    // closeIssue failed transiently (crash-recovery resumability per L-129).
     const marker = rearm ? CLIENT_ERROR_REARM_MARKER : CLIENT_ERROR_DRAIN_MARKER;
     const detail = reason ? ` (${String(reason).trim().slice(0, 200)})` : '';
     const body = `${marker} Scheduling client-error triage ${rearm ? 're-arm' : 'redrive'}${detail}.`;

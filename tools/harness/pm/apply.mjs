@@ -9,7 +9,9 @@ import {
   CLIENT_ERROR_LINKED_MARKER_PREFIX,
   CLIENT_ERROR_VERDICT_MARKER_PREFIX,
   buildPromotedClientErrorTaskBody,
+  findExistingClientErrorVerdict,
   redriveClientErrorReports,
+  validateRationaleText,
 } from './client-error.mjs';
 import {
   PROJECT_NUMBER,
@@ -437,6 +439,37 @@ function applyUnblockEdge(repo, owner, name, u, meta, gqlDeps) {
   return { applied: true, skipped: false, alreadyGone: false, promotedToReady };
 }
 
+function closeClientErrorIssueWithRetry(
+  repo,
+  issueNum,
+  stateReason,
+  execGh,
+  { maxAttempts = COMPENSATE_CLOSE_MAX_ATTEMPTS, retryDelayMs = 0 } = {},
+) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      execGh([
+        'api',
+        '-X',
+        'PATCH',
+        `repos/${repo}/issues/${Number(issueNum)}`,
+        '-f',
+        'state=closed',
+        '-f',
+        `state_reason=${stateReason}`,
+      ]);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * retryDelayMs);
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export function applyPlan(repo, plan, deps = {}) {
   const execGh = deps.execGh ?? defaultGh;
   const gqlDeps = { execGh };
@@ -698,35 +731,43 @@ export function applyPlan(repo, plan, deps = {}) {
   }
 
   const clientErrors = [];
+  const ceRetryDelayMs = Number.isFinite(Number(deps.clientErrorCloseRetryDelayMs))
+    ? Number(deps.clientErrorCloseRetryDelayMs)
+    : deps.execGh
+      ? 0
+      : 1000;
   for (const v of plan.clientErrorVerdicts ?? []) {
+    // Defense-in-depth rationale check before writing into worker-authored comments.
+    const rCheck = validateRationaleText(v.rationale, `live client-error verdict #${v.issueNumber}`);
+    if (!rCheck.ok) throw new Error(rCheck.error);
+    // Crash-recovery resume: if a prior worker verdict comment is already recorded on this still-open
+    // report (meaning all prior side effects succeeded before PATCH close failed), finish closing
+    // idempotently without posting a duplicate verdict comment or creating a duplicate promoted task.
+    const liveComments = fetchAllIssueComments(repo, v.issueNumber, execGh);
+    const existingVerdict = findExistingClientErrorVerdict(liveComments);
+    if (existingVerdict) {
+      const resumeStateReason = existingVerdict.verdict === 'not_planned' ? 'not_planned' : 'completed';
+      closeClientErrorIssueWithRetry(repo, v.issueNumber, resumeStateReason, execGh, {
+        retryDelayMs: ceRetryDelayMs,
+      });
+      clientErrors.push({
+        issueNumber: v.issueNumber,
+        verdict: existingVerdict.verdict,
+        ...(existingVerdict.promotedIssue ? { promotedIssue: existingVerdict.promotedIssue } : {}),
+        resumed: true,
+      });
+      continue;
+    }
     if (v.verdict === 'not_planned') {
-      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}not_planned category=${v.category} --> Closing as not_planned (${v.category}): ${v.rationale}`;
+      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}not_planned category=${v.category} --> Closing as not_planned (${v.category}): ${rCheck.rationale}`;
       execGh(['api', '-X', 'POST', `repos/${repo}/issues/${v.issueNumber}/comments`, '-f', `body=${body}`]);
-      execGh([
-        'api',
-        '-X',
-        'PATCH',
-        `repos/${repo}/issues/${v.issueNumber}`,
-        '-f',
-        'state=closed',
-        '-f',
-        'state_reason=not_planned',
-      ]);
+      closeClientErrorIssueWithRetry(repo, v.issueNumber, 'not_planned', execGh, { retryDelayMs: ceRetryDelayMs });
       clientErrors.push({ issueNumber: v.issueNumber, verdict: v.verdict });
     } else if (v.verdict === 'will_fix_at_other_issues') {
       const links = v.linkedIssues.map((n) => `#${n}`).join(', ');
-      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}will_fix_at_other_issues --> ${CLIENT_ERROR_LINKED_MARKER_PREFIX} issues=${links} --> Tracked by ${links}: ${v.rationale}`;
+      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}will_fix_at_other_issues --> ${CLIENT_ERROR_LINKED_MARKER_PREFIX} issues=${links} --> Tracked by ${links}: ${rCheck.rationale}`;
       execGh(['api', '-X', 'POST', `repos/${repo}/issues/${v.issueNumber}/comments`, '-f', `body=${body}`]);
-      execGh([
-        'api',
-        '-X',
-        'PATCH',
-        `repos/${repo}/issues/${v.issueNumber}`,
-        '-f',
-        'state=closed',
-        '-f',
-        'state_reason=completed',
-      ]);
+      closeClientErrorIssueWithRetry(repo, v.issueNumber, 'completed', execGh, { retryDelayMs: ceRetryDelayMs });
       clientErrors.push({ issueNumber: v.issueNumber, verdict: v.verdict, linkedIssues: v.linkedIssues });
     } else if (v.verdict === 'ready_for_fix') {
       const promotedBody = buildPromotedClientErrorTaskBody({
@@ -740,25 +781,18 @@ export function applyPlan(repo, plan, deps = {}) {
         { title: v.taskTitle, body: promotedBody, size: v.size ?? 'M' },
         gqlDeps,
       );
-      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}ready_for_fix promoted=#${created.number} --> Promoted to Task #${created.number}: ${v.rationale}`;
+      const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}ready_for_fix promoted=#${created.number} --> Promoted to Task #${created.number}: ${rCheck.rationale}`;
       execGh(['api', '-X', 'POST', `repos/${repo}/issues/${v.issueNumber}/comments`, '-f', `body=${body}`]);
-      execGh([
-        'api',
-        '-X',
-        'PATCH',
-        `repos/${repo}/issues/${v.issueNumber}`,
-        '-f',
-        'state=closed',
-        '-f',
-        'state_reason=completed',
-      ]);
+      closeClientErrorIssueWithRetry(repo, v.issueNumber, 'completed', execGh, { retryDelayMs: ceRetryDelayMs });
       createdIssues.push({ ...created, title: v.taskTitle });
       clientErrors.push({ issueNumber: v.issueNumber, verdict: v.verdict, promotedIssue: created.number });
     }
   }
 
   for (const h of plan.clientErrorHandoffs ?? []) {
-    const body = `${CLIENT_ERROR_HANDOFF_MARKER} Requires owner/harness investigation: ${h.rationale}`;
+    const hCheck = validateRationaleText(h.rationale, `live client-error handoff #${h.issueNumber}`);
+    if (!hCheck.ok) throw new Error(hCheck.error);
+    const body = `${CLIENT_ERROR_HANDOFF_MARKER} Requires owner/harness investigation: ${hCheck.rationale}`;
     execGh(['api', '-X', 'POST', `repos/${repo}/issues/${h.issueNumber}/comments`, '-f', `body=${body}`]);
     clientErrors.push({ issueNumber: h.issueNumber, handoff: true });
   }

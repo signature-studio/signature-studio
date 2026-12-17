@@ -124,7 +124,11 @@ const CARGO_IDENT_RE = /^[A-Za-z0-9_-]+$/;
 const CARGO_FILTER_RE = /^[A-Za-z0-9_.:-]+$/;
 
 // Strictly excludes tools/harness/* (token minting, PR review, PM apply, report posting) and unverified tools.
+// Explicitly allows tools/place-plugin-dlls.mjs (canonical C-4 accept per pm-work/tools/gen-wave-plugins.mjs L248) for non-client-error tasks only.
 const ALLOWED_NODE_SCRIPT_RE = /^(?:app|spec|tools\/(?:e2e|plugin-run|boot-check|smoke))\/[A-Za-z0-9_./-]+\.m?js$/;
+const ALLOWED_C4_NODE_SCRIPTS = new Set(['tools/place-plugin-dlls.mjs']);
+// Strictly bounded cache-cleanup paths for canonical C-4 accept (`rm -rf lift/out-app/b2d-src lift/out-app/gen`).
+const ALLOWED_RM_BUILD_CACHE_PATHS = new Set(['lift/out-app/b2d-src', 'lift/out-app/gen']);
 const ALLOWED_NODE_FLAGS = new Set([
   '--only',
   '--area',
@@ -312,6 +316,41 @@ function validateCargoSegment(tokens, seg, isClientError) {
     if (!hasCheck) return { ok: false, reason: `cargo fmt requires --check: ${seg}` };
     return { ok: true, isRealExec: true };
   }
+  if (sub === 'run') {
+    if (isClientError) return { ok: false, reason: `cargo run not allowed for client-error accept: ${seg}` };
+    const ddIdx = tokens.indexOf('--', idx + 1);
+    const preArgs = ddIdx >= 0 ? tokens.slice(idx + 1, ddIdx) : tokens.slice(idx + 1);
+    const postArgs = ddIdx >= 0 ? tokens.slice(ddIdx + 1) : [];
+    let targetPkg = '';
+    for (let j = 0; j < preArgs.length; j += 1) {
+      const tok = preArgs[j];
+      if (tok === '--manifest-path') {
+        if (preManifest || !allowedManifests.has(preArgs[j + 1])) {
+          return { ok: false, reason: `cargo run --manifest-path not in allowlist: ${seg}` };
+        }
+        j += 1;
+      } else if (tok.startsWith('--manifest-path=')) {
+        const m = tok.slice('--manifest-path='.length);
+        if (preManifest || !allowedManifests.has(m)) {
+          return { ok: false, reason: `cargo run --manifest-path not in allowlist: ${seg}` };
+        }
+      } else if (tok === '-p' || tok === '--package' || tok === '--bin') {
+        targetPkg = String(preArgs[j + 1] ?? '');
+        j += 1;
+      } else if (tok === '--release' || tok === '--locked') {
+        continue;
+      } else {
+        return { ok: false, reason: `cargo run flag not allowed: ${tok}` };
+      }
+    }
+    if (targetPkg !== 'ss-build' || postArgs.length !== 1 || !ALLOWED_SS_BUILD_SUBCMDS.has(postArgs[0])) {
+      return {
+        ok: false,
+        reason: `cargo run restricted to ss-build <engine|extract|external|tables|bundle>: ${seg}`,
+      };
+    }
+    return { ok: true, isRealExec: true };
+  }
   if (!sub || !allowedSubcmds.has(sub)) {
     return { ok: false, reason: `cargo subcommand not allowed: ${seg}` };
   }
@@ -376,8 +415,12 @@ function validateNodeSegment(tokens, seg, isClientError) {
     i += 1;
   }
   const scriptPath = tokens[i];
-  if (!scriptPath || !ALLOWED_NODE_SCRIPT_RE.test(scriptPath)) {
+  const isAllowedC4Script = !isClientError && !isNodeTest && ALLOWED_C4_NODE_SCRIPTS.has(scriptPath);
+  if (!scriptPath || (!ALLOWED_NODE_SCRIPT_RE.test(scriptPath) && !isAllowedC4Script)) {
     return { ok: false, reason: `node script not in strict allowlist: ${seg}` };
+  }
+  if (isAllowedC4Script && tokens.length > i + 1) {
+    return { ok: false, reason: `${scriptPath} does not accept arbitrary arguments: ${seg}` };
   }
   const isE2eRunner = scriptPath === 'tools/e2e/run.mjs';
   let sawArea = false;
@@ -517,6 +560,19 @@ function validateSsBuildSegment(tokens, seg, isClientError) {
   return { ok: true, isRealExec: true };
 }
 
+function validateRmCleanSegment(tokens, seg, isClientError) {
+  if (isClientError) return { ok: false, reason: `rm is not allowed in client-error accept: ${seg}` };
+  if (tokens.length < 3 || tokens[1] !== '-rf') {
+    return { ok: false, reason: `rm restricted to 'rm -rf lift/out-app/b2d-src lift/out-app/gen': ${seg}` };
+  }
+  for (let i = 2; i < tokens.length; i += 1) {
+    if (!ALLOWED_RM_BUILD_CACHE_PATHS.has(tokens[i])) {
+      return { ok: false, reason: `rm target path not in strict build-cache allowlist: ${tokens[i]}` };
+    }
+  }
+  return { ok: true, isRealExec: false };
+}
+
 function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_REPO_ROOT } = {}) {
   if (seg.includes('..')) {
     return { ok: false, reason: `accept segment contains forbidden path traversal (".."): ${seg}` };
@@ -528,13 +584,15 @@ function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_
   if (FORBIDDEN_HEAD_BINARIES.has(tokens[0].toLowerCase())) {
     return { ok: false, reason: `accept segment uses forbidden head command "${tokens[0]}"` };
   }
-  for (const tok of tokens) {
+  const isBoundedRmClean = tokens[0] === 'rm' && !isClientError;
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx];
     const lower = tok.toLowerCase();
     const flagHead = lower.split('=')[0];
     if (FINDINGS_PATH_RE.test(tok)) {
       return { ok: false, reason: `accept command must not check pm-work/findings/*.md: ${tok}` };
     }
-    if (FORBIDDEN_ANYWHERE_BINARIES.has(lower)) {
+    if (FORBIDDEN_ANYWHERE_BINARIES.has(lower) && !(idx === 0 && isBoundedRmClean)) {
       return { ok: false, reason: `accept segment contains forbidden binary "${tok}"` };
     }
     if (FORBIDDEN_FLAGS.has(flagHead) && !(tokens[0] === 'cargo' && flagHead === '-p')) {
@@ -551,6 +609,7 @@ function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_
   if (head === 'bash') return validateBashSegment(tokens, seg, isClientError, repoRoot);
   if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError);
   if (head === 'cd') return validateCdSegment(tokens, seg, isClientError);
+  if (head === 'rm') return validateRmCleanSegment(tokens, seg, isClientError);
   if (ALLOWED_SS_BUILD_HEADS.has(head)) return validateSsBuildSegment(tokens, seg, isClientError);
   return { ok: false, reason: `accept command binary "${head}" is not in strict verification allowlist` };
 }

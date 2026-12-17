@@ -2,7 +2,16 @@
 // Behavioral tests for tools/harness/dependabot-pr.mjs (L-110 / L-128 fail-closed Dependabot & PR-review triggers).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -23,6 +32,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const DEPENDABOT_PR_CLI = path.join(REPO_ROOT, 'tools', 'harness', 'dependabot-pr.mjs');
 const DEPENDABOT_ENGINE_PRE_SH = path.join(REPO_ROOT, 'tools', 'harness', 'run-dependabot-engine-pre.sh');
+const RUN_TIER0_SH = path.join(REPO_ROOT, 'tools', 'harness', 'run-tier0.sh');
 
 const REPO = 'signature-studio/signature-studio';
 const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -385,6 +395,106 @@ test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way
     assert.equal(readFileSync(path.join(shallowClone, 'pr.txt'), 'utf8'), 'from-pr\n');
     assert.equal(readFileSync(path.join(shallowClone, 'main2.txt'), 'utf8'), 'm2\n');
     assert.equal(readFileSync(path.join(runnerTemp, 'dep-rust', 'bin', 'ss-build'), 'utf8'), 'stub-artifact\n');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, builds dep-app, copies safe app/dist, and rejects symlinks', () => {
+  const work = mkdtempSync(path.join(tmpdir(), 'ss-v3-tier0-dep-'));
+  try {
+    const runnerTemp = path.join(work, 'rt');
+    const depApp = path.join(runnerTemp, 'dep-app', 'app');
+    const fakeBin = path.join(work, 'bin');
+    const ghOut = path.join(work, 'gh.out');
+    mkdirSync(depApp, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(ghOut, '');
+
+    const fakeNpm = path.join(fakeBin, 'npm');
+    writeFileSync(
+      fakeNpm,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'if [[ "$*" == *"run build"* ]]; then',
+        `  mkdir -p "${depApp}/dist"`,
+        `  echo "bundle-ok" > "${depApp}/dist/index.html"`,
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeNpm, 0o755);
+
+    // 1. Fail closed when resolve.json has ok=false
+    writeFileSync(
+      path.join(runnerTemp, 'resolve.json'),
+      JSON.stringify({ ok: false, allowedFiles: false, reason: 'disallowed file' }),
+    );
+    const failRes = spawnSync('bash', [RUN_TIER0_SH], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_OUTPUT: ghOut,
+      },
+    });
+    assert.equal(failRes.status, 1);
+    assert.match(failRes.stderr, /validation failed/);
+    assert.equal(existsSync(path.join(runnerTemp, 'dep-app')), false, 'EXIT trap must clean up dep-app on failure');
+
+    // 2. Valid resolve.json builds dep-app/app, copies regular app/dist files, removes dep-app, and writes outputs
+    mkdirSync(depApp, { recursive: true });
+    writeFileSync(ghOut, '');
+    writeFileSync(
+      path.join(runnerTemp, 'resolve.json'),
+      JSON.stringify({
+        ok: true,
+        allowedFiles: true,
+        engineChanged: false,
+        appOrHarnessChanged: true,
+        headSha: HEAD_SHA,
+      }),
+    );
+    const okRes = spawnSync('bash', [RUN_TIER0_SH], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_OUTPUT: ghOut,
+      },
+    });
+    assert.equal(okRes.status, 0, `run-tier0.sh issue_comment failed: ${okRes.stderr}`);
+    assert.equal(readFileSync(path.join(work, 'app', 'dist', 'index.html'), 'utf8'), 'bundle-ok\n');
+    const outText = readFileSync(ghOut, 'utf8');
+    assert.match(outText, /engine_changed=false/);
+    assert.match(outText, /app_or_harness_changed=true/);
+    assert.match(outText, new RegExp(`sha=${HEAD_SHA}`));
+    assert.equal(existsSync(path.join(runnerTemp, 'dep-app')), false, 'dep-app must be cleaned up after copy');
+
+    // 3. Reject symlinked entry inside dep-app/app/dist fail-closed
+    mkdirSync(path.join(depApp, 'dist'), { recursive: true });
+    symlinkSync('/etc/hosts', path.join(depApp, 'dist', 'evil-link'));
+    const symRes = spawnSync('bash', [RUN_TIER0_SH], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_OUTPUT: ghOut,
+      },
+    });
+    assert.equal(symRes.status, 1);
+    assert.match(symRes.stderr, /symlink or non-regular entry rejected/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

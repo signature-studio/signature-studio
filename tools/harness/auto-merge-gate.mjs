@@ -78,25 +78,28 @@ export const FAST_SETTLING_CHECKS = new Set([
   'Merge Gate (app-ci)',
   'Merge Gate (engine-build)',
   'Submit LLM Review Verdict',
+  'Detect Engine Scope',
   'Detect Scope',
+  'resolve',
 ]);
 
-export const DEFAULT_MAX_SETTLE_MS = 120_000;
-export const DEFAULT_SETTLE_POLL_DELAYS_MS = [5_000, 10_000, 15_000];
+export const DEFAULT_MAX_SETTLE_MS = 150_000;
+export const DEFAULT_SETTLE_POLL_DELAYS_MS = [5_000, 10_000, 10_000, 15_000];
 export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
 export const MAX_RELEASE_AFTER_DISARM = 20;
 export const MAX_RELEASE_INSPECT_AFTER_DISARM = 200;
-export const MERGE_CONFLICT_DEDUPE_WINDOW_MS = 30 * 60 * 1000;
+export const MERGE_CONFLICT_DEDUPE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_ARMED_RECONCILE_PER_PASS = 10;
 const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
 const WORKER_BRANCH_ISSUE_RE = /^agent\/issue-([1-9][0-9]*)$/;
 
 const ALREADY_MERGED_RE = /already merged/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
-const STALE_PR_RE = /not open|head branch was modified|(?:head|commit)[^.\n]*does not match/i;
-const CLEAN_STATUS_RE = /clean status|cannot be enabled/i;
-const NOT_ARMED_RE = /auto-merge is not enabled|not enabled for this pull request/i;
-const ALREADY_CLOSED_PR_RE = /pull request is (?:closed|merged)|not open/i;
+const STALE_PR_RE =
+  /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
+const CLEAN_STATUS_RE = /in clean status|cannot be enabled/i;
+const NOT_ARMED_RE = /auto-?merge(?:\s+is)?\s+(?:not enabled|already disabled)|does not have auto-?merge enabled/i;
+const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
 const REVIEW_BOT_SHORT = REVIEW_BOT_LOGIN.replace(/\[bot\]$/i, '');
 
@@ -464,11 +467,13 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
     const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
     const conclusion = String(run?.conclusion ?? '').toLowerCase();
     const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
+    // Skip no-op recheck runs (completed, in_progress with all-skipped jobs, or queued/pending with 0 jobs)
+    // so they fall through to an earlier completed run on the same SHA; fallbackJobs returns [] if none exists.
     const isNoopRecheck =
       isRecheck &&
       !FAILING_CONCLUSIONS.has(conclusion) &&
       !hasExecutedJob &&
-      (runJobs.length > 0 || (isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion)));
+      (!isCompleted || NOOP_RECHECK_CONCLUSIONS.has(conclusion));
     if (isNoopRecheck) continue;
     if (
       isCompleted &&

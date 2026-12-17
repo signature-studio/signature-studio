@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { REVIEW_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   buildContextualDiff,
+  buildReviewPrompt,
   collapseLargeDeletedFiles,
   extractPriorBlockingReviews,
   mergeChunkVerdicts,
@@ -169,7 +170,9 @@ test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving
   assert.ok(collapsed.includes('deleted file mode 100644'));
   assert.ok(collapsed.includes('pure deleted file body omitted: 200 lines'));
   assert.ok(!collapsed.includes('-deleted line 150'));
-  // Modified file containing spoofed deleted-header strings inside hunk stays 100% verbatim
+  // Modified file containing spoofed deleted-header strings inside hunk stays 100% verbatim (non-vacuous line checks)
+  assert.ok(collapsed.includes('+deleted file mode 100644'), 'spoofed +deleted file mode line must survive verbatim');
+  assert.ok(collapsed.includes('++++ /dev/null'), 'spoofed ++++ /dev/null line must survive verbatim');
   assert.ok(collapsed.includes('y'.repeat(5000)));
 
   // buildContextualDiff keeps >4KiB deleted file verbatim when the uncollapsed diff already fits within maxChars
@@ -350,4 +353,33 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test('buildReviewPrompt preserves all V2 mandatory audit policy clauses', () => {
+  const prompt = buildReviewPrompt({
+    agentsMd: '# AGENTS',
+    decisionsMd: '# DECISIONS',
+    pr: {
+      number: 100,
+      title: 'Fix audio clamp',
+      body: 'Closes #100',
+      head: { ref: 'agent/issue-100', sha: 'a'.repeat(40) },
+      base: { ref: 'main' },
+    },
+    issue: { number: 100, title: 'Fix audio clamp', body: 'Clamp audio output' },
+    diffStat: 'app/src/a.ts | 2 +-',
+    diffPatch: 'diff --git a/app/src/a.ts b/app/src/a.ts\n+const x = 1;\n',
+    chunkIndex: 1,
+    chunkTotal: 2,
+  });
+  assert.match(prompt, /local workspace is checked out at the trusted base branch/);
+  assert.match(
+    prompt,
+    /Scope & Non-Goals: reject unrequested feature deletion, OPFS bypasses, fake metrics, or test\/gate weakening/,
+  );
+  assert.match(prompt, /workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target/);
+  assert.match(prompt, /advisory fail-fast hint from the single-user worker VM/);
+  assert.match(prompt, /Prior-Round Continuity & Blocking Discipline/);
+  assert.match(prompt, /Base-Branch Code Verification Against Stale Findings/);
+  assert.match(prompt, /Use "REQUEST_CHANGES" ONLY for concrete correctness, security, invariant, or policy defects/);
 });

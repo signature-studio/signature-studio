@@ -953,9 +953,9 @@ function main(argv) {
     return 0;
   }
   if (cmd === 'handoff') {
-    const [issueNumber, attempt, tier, reviewsFile = '', commentsFile = ''] = rest;
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const [issueNumber, attempt, tier, commentsFile = '', reviewsFile = ''] = rest;
     const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
+    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
     process.stdout.write(
       buildHandoffMarkdown({
         issueNumber,

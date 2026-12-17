@@ -11,6 +11,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
+import { readEndpoint } from '../../tools/harness/read-endpoint.mjs';
 import {
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   MERGE_CONFLICT_MARKER,
@@ -38,6 +39,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const CLI_PATH = path.join(REPO, 'tools', 'harness', 'worker-handoff.mjs');
 const PREPARE_BRANCH_SH = path.join(REPO, 'tools', 'harness', 'prepare-worker-branch.sh');
+const FORMAT_PR_BODY_SH = path.join(REPO, 'tools', 'harness', 'format-pr-body.sh');
 
 test('worker-handoff: buildWorkerOpenCodeConfig loads Tier-2 policies and fails closed on missing slow model', () => {
   const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'console-test/primary-model' });
@@ -231,15 +233,15 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
   assert.match(handoff, /## Mandatory Rules for This Attempt/);
   assert.equal(formatAttemptFailureExcerpt(''), '');
 
-  // Output redactions: </details, AWS AKIA, JWT, and 32-hex edge URLs + preview check exclusion
-  const fakeHex = '0123456789abcdef'.repeat(2);
+  // Output redactions: </details, AWS AKIA, JWT, and 32-hex edge URLs (using repo wrangler account_id, zero synthetic split hex) + preview check exclusion
+  const { accountId } = readEndpoint(path.join(REPO, 'app', 'wrangler.jsonc'));
   const fakeAws = `AKIA${'1234567890ABCDEF'}`;
   const fakeJwt = `eyJ${'a'.repeat(12)}.eyJ${'b'.repeat(12)}.${'c'.repeat(12)}`;
-  const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${fakeHex}.example.com/x\n`);
+  const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${accountId}.example.com/x\n`);
   assert.doesNotMatch(diag, /<\/details>/i);
   assert.doesNotMatch(diag, /AKIA/);
   assert.doesNotMatch(diag, /eyJ/);
-  assert.doesNotMatch(diag, new RegExp(fakeHex));
+  assert.equal(diag.includes(accountId), false, 'must redact 32-hex edge URL without leaking account id');
   assert.match(diag, /\[REDACTED_TOKEN\]/);
   assert.match(diag, /\[REDACTED_URL\]/);
 
@@ -375,6 +377,7 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
     assert.match(diagRes.stdout, /engine stop: plugin "sytrus"/);
 
     const commentsFile = path.join(tmp, 'comments.json');
+    const reviewsFile = path.join(tmp, 'reviews.json');
     fs.writeFileSync(
       commentsFile,
       JSON.stringify([
@@ -385,12 +388,42 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
         },
       ]),
     );
-    const handoffRes = spawnSync(process.execPath, [CLI_PATH, 'handoff', '42', '2', 'primary', '', commentsFile], {
-      encoding: 'utf8',
-    });
+    fs.writeFileSync(
+      reviewsFile,
+      JSON.stringify([
+        {
+          id: 50,
+          state: 'CHANGES_REQUESTED',
+          user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+          submitted_at: '2026-12-18T00:01:00Z',
+          body: '### Blocking Findings\n- Fix review finding alpha',
+        },
+      ]),
+    );
+    // Canonical V2 arg order: handoff ISSUE ATTEMPT TIER commentsFile reviewsFile
+    const handoffRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'handoff', '42', '2', 'primary', commentsFile, reviewsFile],
+      {
+        encoding: 'utf8',
+      },
+    );
     assert.equal(handoffRes.status, 0, handoffRes.stderr);
     assert.match(handoffRes.stdout, /Structured Handoff — Issue #42/);
     assert.match(handoffRes.stdout, /engine stop: plugin "sytrus"/);
+    assert.match(handoffRes.stdout, /Fix review finding alpha/);
+
+    // format-pr-body.sh includes verbatim single-user worker VM untrusted-output caveat on exit 0
+    const acceptLog = path.join(tmp, 'accept.log');
+    fs.writeFileSync(acceptLog, 'accept_command: npm --prefix app test\n---\nall passed\n---\naccept_exit_code: 0\n');
+    const prBodyRes = spawnSync('bash', [FORMAT_PR_BODY_SH, '42', 'main', acceptLog], { encoding: 'utf8' });
+    assert.equal(prBodyRes.status, 0, prBodyRes.stderr);
+    assert.match(prBodyRes.stdout, /<!-- runner-accept-verified -->/);
+    assert.match(
+      prBodyRes.stdout,
+      /Best-effort fail-fast check recorded in the single-user worker VM after opencode exited \(not an isolated trust boundary/,
+    );
+    assert.match(prBodyRes.stdout, /stdout\/stderr below is \*\*untrusted output\*\*/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

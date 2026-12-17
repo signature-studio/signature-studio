@@ -76,8 +76,9 @@ function defaultRunGit(args) {
 }
 
 // Omits >4 KiB pure-deleted file bodies when the uncollapsed diff exceeds maxChars, preventing
-// multi-chunk timeouts on bulk-deletion PRs; deleted tests/guards/OPFS invariants remain enforced
-// fail-closed by deterministic guard/flags.sh and guard/judge.sh.
+// multi-chunk timeouts on bulk-deletion PRs; protected-path deletions covered by explicit path lists
+// in guard/flags.sh and guard/judge.sh (--diff-filter=AMD) remain enforced fail-closed, and collapsed
+// bodies remain readable directly in the base workspace.
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');
   if (!text) return '';
