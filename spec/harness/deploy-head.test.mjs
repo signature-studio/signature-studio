@@ -157,7 +157,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           body: {
             workflow_runs: [
               { id: 5001, head_sha: SHA_AHEAD, status: 'in_progress', created_at: '2026-12-17T00:05:00Z' },
@@ -181,7 +181,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_WORKFLOWS: 'app-ci.yml',
           VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
         },
       });
@@ -204,7 +204,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           body: {
             workflow_runs: [{ id: 6001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
           },
@@ -223,7 +223,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_WORKFLOWS: 'app-ci.yml',
           VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
         },
       });
@@ -257,7 +257,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
               commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
             },
           },
-          'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
             body: {
               workflow_runs: [
                 { id: 7001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' },
@@ -278,7 +278,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             PATH: `${binDir}:${process.env.PATH}`,
             GH_REPO: 'org/repo',
             GITHUB_SHA: SHA_TARGET,
-            VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+            VERIFY_DEPLOY_WORKFLOWS: 'engine-build.yml',
             VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
           },
         });
@@ -333,8 +333,8 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
     });
   });
 
-  it('uses default workflow list (skipping 404 ci.yml), fails closed on runs/jobs HTTP errors, and enforces >250 commits / >=300 files caps', () => {
-    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): ci.yml 404 skipped, engine-build.yml checked, app-ci.yml deployed -> refuses rollback
+  it('uses real default workflow list (engine-build.yml + app-ci.yml), fails closed on 404/HTTP errors, and enforces >250 commits / >=300 files caps', () => {
+    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): checks engine-build.yml and app-ci.yml -> refuses rollback on app-ci.yml deploy
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -376,7 +376,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       assert.match(res.stderr, /refusing rollback production deploy.*app-ci\.yml/);
     });
 
-    // 2. Non-404 HTTP 500 on Actions workflow runs lookup fails closed
+    // 1b. HTTP 404 on ANY configured deploy workflow MUST fail closed (never silently skip a renamed/removed workflow)
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -390,7 +390,39 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          body: { workflow_runs: [] },
+        },
+        // app-ci.yml missing -> mockGh returns HTTP 404 Not Found
+      });
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_REPO: 'org/repo',
+        GITHUB_SHA: SHA_TARGET,
+        VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+      };
+      delete env.VERIFY_DEPLOY_WORKFLOWS;
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /failed to list main-push runs for app-ci\.yml/);
+    });
+
+    // 2. HTTP 500 on Actions workflow runs lookup fails closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+          },
+        },
+        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           error: 'HTTP 500 Internal Server Error',
         },
       });
@@ -401,7 +433,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_WORKFLOWS: 'app-ci.yml',
           VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
         },
       });
@@ -409,7 +441,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       assert.match(res.stderr, /failed to list main-push runs/);
     });
 
-    // 3. HTTP 500 on Actions run jobs lookup fails closed
+    // 3. HTTP 502 on Actions run jobs lookup fails closed
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -423,7 +455,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           body: {
             workflow_runs: [{ id: 8002, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
           },
@@ -439,7 +471,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_WORKFLOWS: 'app-ci.yml',
           VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
         },
       });

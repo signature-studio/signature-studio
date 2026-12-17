@@ -123,12 +123,12 @@ ENG_BASE=${ENG_BASE:-$BASE}
 eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   lift/ ci/ inputs/ app/scripts/ app/src/bundle/ \
   'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ \
-  .github/workflows/ci.yml .github/workflows/app-ci.yml .github/workflows/engine-build.yml .github/actions/ \
+  .github/workflows/engine-build.yml .github/actions/ \
   'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh \
   'tools/harness-v2/run-engine-*.sh' 'tools/harness-v2/extract-*.sh')
 app_diff=$(git diff --name-only "$BASE"...HEAD -- \
   app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/harness-v2/ tools/perf-gate/ spec/ \
-  .github/workflows/ci.yml .github/workflows/app-ci.yml .github/workflows/engine-build.yml .github/actions/)
+  .github/workflows/app-ci.yml .github/actions/)
 
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)

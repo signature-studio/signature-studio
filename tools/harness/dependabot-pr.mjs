@@ -288,7 +288,17 @@ function ghApiJson(path) {
 function ghApiPaginateArray(path) {
   const sep = path.includes('?') ? '&' : '?';
   const pages = JSON.parse(gh(['api', '--paginate', '--slurp', `${path}${sep}per_page=100`]) || '[]');
-  return Array.isArray(pages) ? pages.flat() : [];
+  if (!Array.isArray(pages)) {
+    throw new Error(`gh api --paginate --slurp ${path} returned non-array JSON`);
+  }
+  const out = [];
+  for (const page of pages) {
+    if (!Array.isArray(page)) {
+      throw new Error(`gh api --paginate --slurp ${path} returned non-array page`);
+    }
+    out.push(...page);
+  }
+  return out;
 }
 
 function main(argv) {

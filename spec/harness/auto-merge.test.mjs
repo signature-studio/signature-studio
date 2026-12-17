@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
+  APP_E2E_CHECKS,
   CHECK_BUILD_DEPENDABOT_ENGINE,
   CHECK_BUILD_ENGINE,
   CHECK_BUNDLE_DEPENDABOT_ENGINE,
@@ -8,6 +12,7 @@ import {
   CHECK_RESOLVE_DEPENDABOT_ENGINE,
   CHECK_TIER0,
   CHECK_VERIFY_DEPENDABOT_ENGINE,
+  ENGINE_E2E_CHECKS,
   TIER1_CHECKS,
   autoMergeExitCode,
   buildMergeCommandArgs,
@@ -20,9 +25,11 @@ import {
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
   fetchDependabotExternalCheckRuns,
+  fetchSinglePrMergeQueueEntry,
   isCancelledMatrixPlaceholderCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
+  isLlmReviewCheck,
   matchesDependabotRunTitle,
   notifyMergeConflict,
   reconcileStaleArmedPrs,
@@ -602,12 +609,93 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks(['Tier-0 Fast Gate spoofed', CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([`${CHECK_TIER0} spoofed`, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
     });
     assert.equal(prefixSpoof.action, 'wait');
     assert.ok(prefixSpoof.pending.includes(CHECK_TIER0));
+
+    // Every required check-name constant MUST match an actual job emitted by live .github/workflows/*.yml
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const appCiYml = readFileSync(join(repoRoot, '.github', 'workflows', 'app-ci.yml'), 'utf8');
+    const engYml = readFileSync(join(repoRoot, '.github', 'workflows', 'engine-build.yml'), 'utf8');
+    const revYml = readFileSync(join(repoRoot, '.github', 'workflows', 'pr-review.yml'), 'utf8');
+    assert.ok(appCiYml.includes(`name: ${CHECK_TIER0}`), `missing ${CHECK_TIER0} in app-ci.yml`);
+    assert.ok(appCiYml.includes(`name: ${APP_E2E_CHECKS[4]}`), `missing ${APP_E2E_CHECKS[4]} in app-ci.yml`);
+    assert.ok(appCiYml.includes('Reusing Cached WASM'), 'expected app-ci E2E matrix suffix');
+    assert.ok(engYml.includes(`name: ${CHECK_BUILD_ENGINE}`), `missing ${CHECK_BUILD_ENGINE} in engine-build.yml`);
+    assert.ok(engYml.includes(`name: ${ENGINE_E2E_CHECKS[4]}`), `missing ${ENGINE_E2E_CHECKS[4]} in engine-build.yml`);
+    for (const depJob of [
+      CHECK_RESOLVE_DEPENDABOT_ENGINE,
+      CHECK_BUILD_DEPENDABOT_ENGINE,
+      CHECK_BUNDLE_DEPENDABOT_ENGINE,
+      CHECK_VERIFY_DEPENDABOT_ENGINE,
+    ]) {
+      assert.ok(engYml.includes(`name: ${depJob}`), `missing ${depJob} in engine-build.yml`);
+    }
+    assert.ok(revYml.includes(`name: ${CHECK_LLM_REVIEW}`), `missing ${CHECK_LLM_REVIEW} in pr-review.yml`);
+
+    // Failing github-actions LLM review check is tolerated once oc-pm APPROVED HEAD; spoofed app slug still blocks
+    assert.equal(isLlmReviewCheck(CHECK_LLM_REVIEW, { app: { slug: 'github-actions' } }), true);
+    assert.equal(isLlmReviewCheck(CHECK_LLM_REVIEW, { app: { slug: 'other-app' } }), false);
+    const toleratedLlmFail = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
+        {
+          id: 115,
+          name: CHECK_LLM_REVIEW,
+          status: 'completed',
+          conclusion: 'failure',
+          app: { slug: 'github-actions' },
+        },
+      ],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(toleratedLlmFail.action, 'merge-now');
+    const spoofedLlmFail = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
+        {
+          id: 116,
+          name: CHECK_LLM_REVIEW,
+          status: 'completed',
+          conclusion: 'failure',
+          app: { slug: 'other-app' },
+        },
+      ],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(spoofedLlmFail.action, 'block');
+
+    // Pending CodeQL is settleable when enforcedChecks === null (V2 parity)
+    const nullEnforcedCodeQl = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
+        { id: 117, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
+      ],
+      enforcedChecks: null,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(nullEnforcedCodeQl.action, 'wait');
+    assert.equal(nullEnforcedCodeQl.settleable, true);
+
+    // fetchSinglePrMergeQueueEntry fails closed when GraphQL response omits data.repository
+    assert.throws(
+      () => fetchSinglePrMergeQueueEntry(REPO, 901, () => JSON.stringify({ data: {} })),
+      /returned no repository data/,
+    );
 
     // Cancelled unexpanded matrix placeholder check is exempt unless required; real cancelled checks still block
     const placeholderRun = {
@@ -715,7 +803,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
         CHECK_BUILD_DEPENDABOT_ENGINE,
         CHECK_BUNDLE_DEPENDABOT_ENGINE,
         CHECK_VERIFY_DEPENDABOT_ENGINE,
-        ...TIER1_CHECKS,
+        ...ENGINE_E2E_CHECKS,
       ]),
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
       baseMergeQueue: EMPTY_MQ,

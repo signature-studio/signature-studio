@@ -16,32 +16,23 @@ sha=${GITHUB_SHA:-}
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "verify-deploy-head: invalid GITHUB_SHA: $sha" >&2; exit 1; }
 
 read -r -a delays <<< "${VERIFY_DEPLOY_RETRY_DELAYS:-2 4 8}"
-read -r -a workflows <<< "${VERIFY_DEPLOY_WORKFLOWS:-ci.yml engine-build.yml app-ci.yml}"
+read -r -a workflows <<< "${VERIFY_DEPLOY_WORKFLOWS:-engine-build.yml app-ci.yml}"
 
-# Returns: 0 with valid JSON on stdout; 44 on explicit HTTP 404; 1 on other errors.
+# Returns: 0 with valid JSON on stdout; 1 on any API/HTTP error (including 404, fail-closed).
 gh_api_json() {
-  local endpoint=$1 validate_jq=$2 out="" err="" rc=0 attempt
-  local err_file
-  err_file=$(mktemp "${RUNNER_TEMP:-/tmp}/verify-deploy-err.XXXXXX")
+  local endpoint=$1 validate_jq=$2 out="" rc=0 attempt
   for attempt in 1 2 3 4; do
     rc=0
-    out=$(gh api "$endpoint" 2>"$err_file") || rc=$?
+    out=$(gh api "$endpoint" 2>/dev/null) || rc=$?
     if [ "$rc" -eq 0 ] && jq -e "$validate_jq" >/dev/null 2>&1 <<<"$out"; then
-      rm -f "$err_file"
       printf '%s\n' "$out"
       return 0
-    fi
-    err=$(cat "$err_file" 2>/dev/null || true)
-    if grep -qE 'HTTP[[:space:]]+404|404 Not Found' <<<"$err"; then
-      rm -f "$err_file"
-      return 44
     fi
     out=""
     if [ "$attempt" -lt 4 ]; then
       sleep "${delays[$((attempt - 1))]:-0}"
     fi
   done
-  rm -f "$err_file"
   return 1
 }
 
@@ -89,7 +80,7 @@ fi
 
 # Production build & runtime scope (GHS-06 / C-07): covers every file that affects deployed Worker, app/dist, or engine bundle,
 # including app/ (incl. app/tools/* imported by vite.config.ts), lift/, ci/, inputs/, build/engine helpers, and workflows/actions.
-PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|tools/harness-v2/|\.github/workflows/(ci|engine-build|app-ci)\.yml$|\.github/actions/)'
+PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|tools/harness-v2/|\.github/workflows/(engine-build|app-ci)\.yml$|\.github/actions/)'
 
 in_scope=$(jq -r --arg re "$PROD_RUNTIME_SCOPE_RE" '
   [.files[] | (.filename, (.previous_filename // empty)) | select(test($re))] | unique | .[]
@@ -132,9 +123,6 @@ for wf in "${workflows[@]}"; do
   while [ "$page" -le "$max_run_pages" ]; do
     runs_rc=0
     runs_json=$(gh_api_json "repos/$repo/actions/workflows/${wf}/runs?branch=main&event=push&per_page=100&page=${page}" 'type == "object" and (.workflow_runs | type) == "array"') || runs_rc=$?
-    if [ "$runs_rc" -eq 44 ] && [ "$page" -eq 1 ]; then
-      break
-    fi
     if [ "$runs_rc" -ne 0 ]; then
       echo "::error::verify-deploy-head: failed to list main-push runs for $wf on $repo (fail-closed; in prod runtime scope: $sample)" >&2
       exit 1

@@ -22,20 +22,43 @@ import { PERF_BASELINE_PATH, checkBaselineRatchet } from './diff-review.mjs';
 export const AUTO_MERGE_LABEL = 'auto-merge';
 export const HOLD_MERGE_LABEL = 'do-not-merge';
 
-export const CHECK_TIER0 = 'Tier-0 Fast Gate';
-export const CHECK_BUILD_ENGINE = 'Build Engine & Bundle';
+export const CHECK_TIER0 = 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)';
+export const CHECK_BUILD_ENGINE = 'Build Engine & Bundle (Zero-emsdk Cached)';
 export const CHECK_RESOLVE_DEPENDABOT_ENGINE = 'Resolve Dependabot Engine Target';
 export const CHECK_BUILD_DEPENDABOT_ENGINE = 'Build Dependabot Rust & App (Zero-Secret)';
 export const CHECK_BUNDLE_DEPENDABOT_ENGINE = 'Bundle Dependabot Engine (Zero-emsdk Cached)';
 export const CHECK_VERIFY_DEPENDABOT_ENGINE = 'Verify Dependabot Engine Bundle (Trusted Main)';
 export const CHECK_LLM_REVIEW = 'LLM Code Review';
-export const TIER1_CHECKS = Object.freeze([
+export const LLM_REVIEW_CHECK_NAMES = new Set([CHECK_LLM_REVIEW, 'Submit LLM Review Verdict', 'resolve']);
+const LLM_REVIEW_CHECK_NAMES_LOWER = new Set([...LLM_REVIEW_CHECK_NAMES].map((n) => n.toLowerCase()));
+
+export function isLlmReviewCheck(name = '', run = null) {
+  const lower = String(name ?? '')
+    .trim()
+    .toLowerCase();
+  if (!LLM_REVIEW_CHECK_NAMES_LOWER.has(lower)) return false;
+  return (
+    String(run?.app?.slug ?? '')
+      .trim()
+      .toLowerCase() === 'github-actions'
+  );
+}
+
+export const ENGINE_E2E_CHECKS = Object.freeze([
   'Tier-1 E2E (smoke-dpr1)',
   'Tier-1 E2E (smoke-dpr2)',
   'Tier-1 E2E (regression-dpr1)',
   'Tier-1 E2E (regression-dpr2)',
-  'Tier-1 Perf Gate',
+  'Tier-1 Perf Gate (L-105)',
 ]);
+export const APP_E2E_CHECKS = Object.freeze([
+  'Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)',
+  'Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)',
+  'Tier-1 E2E (regression-dpr1, Reusing Cached WASM)',
+  'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
+  'Tier-1 Perf Gate (L-105, Cached WASM)',
+]);
+export const TIER1_CHECKS = APP_E2E_CHECKS;
 
 const FAILING_CONCLUSIONS = new Set([
   'failure',
@@ -79,7 +102,6 @@ export const FAST_SETTLING_CHECKS = new Set([
   'Merge Gate (engine-build)',
   'Submit LLM Review Verdict',
   'Detect Engine Scope',
-  'Detect Scope',
   'resolve',
 ]);
 
@@ -97,7 +119,7 @@ const ALREADY_MERGED_RE = /already merged/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
 const STALE_PR_RE =
   /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
-const CLEAN_STATUS_RE = /in clean status|cannot be enabled/i;
+const CLEAN_STATUS_RE = /in clean status/i;
 const NOT_ARMED_RE = /auto-?merge(?:\s+is)?\s+(?:not enabled|already disabled)|does not have auto-?merge enabled/i;
 const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
@@ -186,8 +208,6 @@ export function detectPrScope(files = []) {
       p === 'tools/place-plugin-dlls.mjs' ||
       p.startsWith('tools/external-inputs/') ||
       p.startsWith('tools/plugin-layout/') ||
-      p === '.github/workflows/ci.yml' ||
-      p === '.github/workflows/app-ci.yml' ||
       p === '.github/workflows/engine-build.yml' ||
       p.startsWith('.github/actions/') ||
       /^tools\/harness\/(?:run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh$/.test(p),
@@ -199,11 +219,10 @@ export function detectPrScope(files = []) {
       p.startsWith('tools/e2e/') ||
       p.startsWith('tools/ab/') ||
       p.startsWith('tools/harness/') ||
+      p.startsWith('tools/harness-v2/') ||
       p.startsWith('tools/perf-gate/') ||
       p.startsWith('spec/') ||
-      p === '.github/workflows/ci.yml' ||
       p === '.github/workflows/app-ci.yml' ||
-      p === '.github/workflows/engine-build.yml' ||
       p.startsWith('.github/actions/'),
   );
   return { engineChanged, appOrHarnessChanged };
@@ -211,8 +230,8 @@ export function detectPrScope(files = []) {
 
 export function requiredChecksForScope({ engineChanged, appOrHarnessChanged }) {
   const req = [CHECK_TIER0, CHECK_LLM_REVIEW];
-  if (engineChanged) req.push(CHECK_BUILD_ENGINE, ...TIER1_CHECKS);
-  else if (appOrHarnessChanged) req.push(...TIER1_CHECKS);
+  if (engineChanged) req.push(CHECK_BUILD_ENGINE, ...ENGINE_E2E_CHECKS);
+  else if (appOrHarnessChanged) req.push(...APP_E2E_CHECKS);
   return req;
 }
 
@@ -657,6 +676,11 @@ export function evaluateAutoMerge({
   const required = requiredChecksForScope(scope);
   const latest = latestCheckRunsByName(checkRuns);
   const externalLatest = latestCheckRunsByName(externalCheckRuns);
+  const ocPmApprovedOnHead = approvedBy.includes(REVIEW_BOT_LOGIN);
+  const hasPendingLlmReviewCheck = [latest, externalLatest].some((runMap) =>
+    [...runMap.entries()].some(([name, run]) => isLlmReviewCheck(name, run) && run.status !== 'completed'),
+  );
+  const llmReviewSatisfiedByApproval = !dependabotPr && ocPmApprovedOnHead && !hasPendingLlmReviewCheck;
 
   const failing = [];
   const pendingNonCodeQl = [];
@@ -680,6 +704,13 @@ export function evaluateAutoMerge({
           pendingNonCodeQl.push(`${labelPrefix}${name}`);
         }
       } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
+        if (
+          isLlmReviewCheck(name, run) &&
+          llmReviewSatisfiedByApproval &&
+          !enforcedChecks?.requiredContexts?.has(name)
+        ) {
+          continue;
+        }
         failing.push(`${labelPrefix}${name}=${run.conclusion}`);
       }
     }
@@ -710,7 +741,7 @@ export function evaluateAutoMerge({
         if (badRun || !approvedBy.includes(REVIEW_BOT_LOGIN)) missing.push(req);
         continue;
       }
-      if (approvedBy.includes(REVIEW_BOT_LOGIN) || isSuccess(latest.get(req))) continue;
+      if (llmReviewSatisfiedByApproval || isSuccess(latest.get(req))) continue;
       missing.push(req);
       continue;
     }
@@ -742,7 +773,9 @@ export function evaluateAutoMerge({
       reason: `waiting for required/active checks: ${pending.join(', ')}`,
       pending,
       waitKind: 'checks',
-      settleable: pending.every((n) => FAST_SETTLING_CHECKS.has(n)),
+      settleable:
+        pending.length > 0 &&
+        pending.every((n) => FAST_SETTLING_CHECKS.has(n) || (enforcedChecks === null && isCodeQlCheck(n))),
     };
   }
 
@@ -893,7 +926,10 @@ export function fetchSinglePrMergeQueueEntry(repo, prNum, execGh = gh) {
   if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
     throw new Error(`mergeQueue GraphQL error: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
   }
-  return parsed?.data?.repository?.pullRequest?.mergeQueueEntry ?? null;
+  if (!parsed?.data?.repository) {
+    throw new Error(`mergeQueue GraphQL lookup returned no repository data for ${repo} PR #${prNum}`);
+  }
+  return parsed.data.repository.pullRequest?.mergeQueueEntry ?? null;
 }
 
 export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = gh, { excludePrNumbers = null } = {}) {

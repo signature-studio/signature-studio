@@ -199,13 +199,27 @@ test('diff-review requires explicit standalone directive lines for allow-native-
 });
 
 test('diff-review blocks L-104 legacy product names while accepting clean product edits', () => {
-  const badToken = ['fl', 'studio', 'web'].join('-');
-  const badRes = reviewDiff({
-    entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],
-    patchText: `diff --git a/app/src/main.ts b/app/src/main.ts\n+++ b/app/src/main.ts\n@@ -1 +1 @@\n+const app = "${badToken}";\n`,
-  });
-  assert.equal(badRes.pass, false);
-  assert.ok(badRes.violations.some((v) => v.rule === 'no-legacy-fl-naming'));
+  const legacySamples = [
+    ['fl', 'studio', 'web'].join('-'),
+    ['fl', 'engine', 'Oz'].join('-'),
+    ['fl', 'asset', 'write'].join('-'),
+    ['emscripten', 'fruity', 'v1'].join('-'),
+    `--${['fruity', 'hints'].join('-')}`,
+    ['last', 'Fle'].join(''),
+    ['PERF', 'EXIT', 'LAST', 'FLE', 'MAX'].join('_'),
+    `--${['fle', 'args'].join('-')}`,
+    `/${['fl', 'state'].join('/')}`,
+    `${['fle', ':'].join('')} ${['restart', 'requested'].join('-')}`,
+    `[err] ${['fru', 'ity'].join('')}: == stop`,
+  ];
+  for (const badToken of legacySamples) {
+    const badRes = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],
+      patchText: `diff --git a/app/src/main.ts b/app/src/main.ts\n+++ b/app/src/main.ts\n@@ -1 +1 @@\n+const v = "${badToken}";\n`,
+    });
+    assert.equal(badRes.pass, false, `expected L-104 rejection for: ${badToken}`);
+    assert.ok(badRes.violations.some((v) => v.rule === 'no-legacy-fl-naming'));
+  }
 
   const cleanRes = reviewDiff({
     entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],

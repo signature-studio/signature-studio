@@ -123,7 +123,6 @@ const CLIENT_ERROR_CARGO_BOOL_FLAGS = new Set([
 const ALLOWED_CARGO_VAL_FLAGS = new Set(['-p', '--package', '--test', '--bin', '--target']);
 const CLIENT_ERROR_CARGO_VAL_FLAGS = new Set(['-p', '--package', '--test']);
 const CARGO_IDENT_RE = /^[A-Za-z0-9_-]+$/;
-const CARGO_FILTER_RE = /^[A-Za-z0-9_.:-]+$/;
 
 // Strictly excludes tools/harness/* (token minting, PR review, PM apply, report posting) and unverified tools.
 // Explicitly allows tools/place-plugin-dlls.mjs (canonical C-4 accept per pm-work/tools/gen-wave-plugins.mjs L248) for non-client-error tasks only.
@@ -221,6 +220,10 @@ export function extractSingleAcceptCommand(body = '') {
   return { ok: true, cmd: cmds[0], reason: '' };
 }
 
+const ALLOWED_NPM_POST_DD_BOOL_FLAGS = new Set(['--run', '--bail', '--silent']);
+const ALLOWED_NPM_POST_DD_VAL_FLAGS = new Set(['--reporter', '--project']);
+const ALLOWED_NPM_TEST_FILE_RE = /^(?:src|test|tests|spec)\/[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]s$/;
+
 function validateNpmSegment(tokens, seg, isClientError) {
   const allowedPrefixes = isClientError ? CLIENT_ERROR_NPM_PREFIXES : ALLOWED_NPM_PREFIXES;
   const allowedScripts = isClientError ? CLIENT_ERROR_NPM_SCRIPTS : ALLOWED_NPM_SCRIPTS;
@@ -260,10 +263,20 @@ function validateNpmSegment(tokens, seg, isClientError) {
   if (!validSub) {
     return { ok: false, reason: `npm subcommand/script not in allowlist: ${seg}` };
   }
-  for (const tok of restTokens) {
-    if (!SAFE_TOKEN_RE.test(tok)) {
-      return { ok: false, reason: `npm trailing arg rejected: ${tok}` };
+  // Strictly allowlist post-"--" runner arguments so silent no-op flags (e.g. --passWithNoTests, -t <nonexistent>) cannot slip through.
+  for (let i = 0; i < restTokens.length; i += 1) {
+    const tok = restTokens[i];
+    if (ALLOWED_NPM_POST_DD_BOOL_FLAGS.has(tok)) continue;
+    if (ALLOWED_NPM_POST_DD_VAL_FLAGS.has(tok)) {
+      const val = restTokens[i + 1];
+      if (!val || val.startsWith('-') || !SAFE_TOKEN_RE.test(val)) {
+        return { ok: false, reason: `npm trailing flag ${tok} requires a safe non-flag value: ${seg}` };
+      }
+      i += 1;
+      continue;
     }
+    if (!tok.includes('..') && ALLOWED_NPM_TEST_FILE_RE.test(tok)) continue;
+    return { ok: false, reason: `npm trailing arg rejected (not in allowlist): ${tok}` };
   }
   return { ok: true, isRealExec: true };
 }
@@ -371,14 +384,12 @@ function validateCargoSegment(tokens, seg, isClientError) {
         i += 1;
         continue;
       }
-      if (
-        tok === '--nocapture' ||
-        (!isClientError && tok === '--exact') ||
-        (!tok.startsWith('-') && CARGO_FILTER_RE.test(tok))
-      ) {
+      if (sub === 'test' && tok === '--nocapture') {
         i += 1;
         continue;
       }
+      // Reject arbitrary positional test filters (e.g. `cargo test -p ss-build -- no_such_test`) because
+      // cargo test exits 0 when a substring filter matches 0 tests; use `-p <crate>` / `--test <target>` instead.
       return { ok: false, reason: `cargo post-"--" arg not allowed: ${tok}` };
     }
     if (tok === '--manifest-path') {
@@ -399,9 +410,8 @@ function validateCargoSegment(tokens, seg, isClientError) {
         return { ok: false, reason: `cargo ${tok} value invalid: ${seg}` };
       }
       i += 2;
-    } else if (!tok.startsWith('-') && CARGO_FILTER_RE.test(tok)) {
-      i += 1;
     } else {
+      // Reject positional cargo test filters so nonexistent filter tokens cannot silently run 0 tests and exit 0.
       return { ok: false, reason: `cargo flag/token not allowed: ${tok}` };
     }
   }

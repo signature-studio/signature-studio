@@ -239,11 +239,13 @@ export function isDuplicateCandidate(candidate, existing) {
 function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const beforeAll = text.slice(0, matchStart);
   const afterAll = text.slice(matchEnd);
+  const dotIdx = beforeAll.lastIndexOf('. ');
+  const semiIdx = beforeAll.lastIndexOf(';');
+  const jpDotIdx = beforeAll.lastIndexOf('。');
   const clauseStart = Math.max(
-    beforeAll.lastIndexOf('. ') + 2,
-    beforeAll.lastIndexOf(';') + 1,
-    beforeAll.lastIndexOf('。') + 1,
-    0,
+    dotIdx >= 0 ? dotIdx + 2 : 0,
+    semiIdx >= 0 ? semiIdx + 1 : 0,
+    jpDotIdx >= 0 ? jpDotIdx + 1 : 0,
   );
   const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
   const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
@@ -264,7 +266,7 @@ export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {})
       const rawToken = token.replace(/[.,;:)\]'"`/]+$/g, '');
       if (!rawToken) continue;
       const expanded = expandBracePath(rawToken)
-        .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, ''))
+        .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, '').replace(/^(?:\.\/|\/)+/, ''))
         .filter(Boolean);
       const lockedTargets = expanded.filter((p) => isLockedGatingTarget(p));
       if (lockedTargets.length === 0) continue;
