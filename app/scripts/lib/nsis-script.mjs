@@ -67,6 +67,25 @@ const OP_CREATEDIR = 11,
   OP_EXTRACTFILE = 20,
   OP_ASSIGNVAR = 27;
 const DEFAULT_INSTDIR = 'C:\\Program Files\\Image-Line\\FL Studio 21';
+// The installer's scratch folders ($PLUGINSDIR, $TEMP). Word-bounded: $TEMPLATES is a persistent user folder, not scratch.
+export const INSTALLER_ONLY_RE = /\$(?:PLUGINSDIR|TEMP)(?![0-9A-Za-z_])/i;
+// A destination that starts with a NSIS variable other than a register ($0-$9, $R0-$R9), such as $TEMPLATES or $APPDATA, is not under $INSTDIR. It is left to the residual inventory.
+const NON_INSTDIR_HEAD_RE = /^\$(?!\d|R\d)[A-Za-z_]/i;
+// A register ($0-$9, $R0-$R9) followed by more text, such as $0\x.bin. Only a bare register is resolved (by the caller, from its StrCpy); this is left to the residual inventory and never written with the variable in its guest path.
+const REGISTER_PREFIX_RE = /^\$(?:[0-9]|R[0-9])(?![0-9A-Za-z_]).+$/i;
+// A bare register as the whole destination ($0-$9, $R0-$R9): the caller takes its path from the StrCpy before it (see registerSource).
+const BARE_REGISTER_RE = /^\$(?:([0-9])|R([0-9]))$/;
+// A StrCpy source anchored to a directory variable ($INSTDIR\, $OUTDIR\, $_OUTDIR\): resolved like a direct destination of the same form.
+const ANCHORED_DIR_RE = /^\$(?:INSTDIR|_?OUTDIR)\\/i;
+// A NSIS variable token left in a resolved path, anywhere in it: a built-in ($0, $R0, $INSTDIR, $TEMPLATES, ...), a user variable from index 32 ($v40, as
+// Script.string writes it), or a shell folder / language / registry form ($SH(...), $LANG(...)). Word-bounded: $100 Bill.wav is a literal name.
+const NSIS_BUILTIN_TOKEN_RE = new RegExp(
+  `\\$(?:(?:${[...BUILTIN, ...SHELL.values()]
+    .map((t) => t.slice(1))
+    .concat('PROGRAMFILES(?:32|64)?', 'COMMONFILES(?:32|64)?')
+    .join('|')})(?![0-9A-Za-z_])|v[0-9]+(?![0-9A-Za-z_])|(?:SH|LANG)\\()`,
+  'i',
+);
 
 export class Script {
   constructor(inst) {
@@ -157,8 +176,22 @@ export class Script {
   }
 }
 
-/** [entry number, guest path, stream offset] of the EXTRACTFILE entries of the section 0 that the script puts under instdir (decision 0129) */
-export function installTree(script, instdir = DEFAULT_INSTDIR) {
+/** the text that the register regIdx takes from the straight-line StrCpy before the entry n (at most 4 entries back, through CREATEDIR only), or null */
+export function registerSource(script, n, secStart, regIdx) {
+  for (let k = n - 1; k >= Math.max(secStart, n - 4); k--) {
+    const w = script.words[k];
+    if (!w) break;
+    if (w[0] === OP_ASSIGNVAR && w[1] === regIdx && w[3] === 0 && w[4] === 0) return script.string(w[2]);
+    if (w[0] !== OP_CREATEDIR) break;
+  }
+  return null;
+}
+
+/** The walk of the section 0 that puts files under instdir (decision 0129): rows [entry number, full path, stream offset] and skippedTargets
+ *  (entry number -> the $TEMP or $PLUGINSDIR path that a bare register was set to). A bare register takes its path from the StrCpy before it
+ *  (registerSource): an $INSTDIR or $OUTDIR path is taken with its variables substituted, a relative one is under the current $OUTDIR. A destination that cannot be resolved (no StrCpy,
+ *  an absolute path, or a NSIS built-in variable left in the path) is left out: it goes to the residual inventory, never to a guest path with a variable in it. */
+export function walkInstallTree(script, instdir = DEFAULT_INSTDIR) {
   const sec0 = script.sections().find((s) => s.i === 0);
   const first = sec0.code,
     size = sec0.codeSize;
@@ -166,6 +199,7 @@ export function installTree(script, instdir = DEFAULT_INSTDIR) {
     varOutdir = instdir;
   const sub = (s) => s.split('$_OUTDIR').join(varOutdir).split('$INSTDIR').join(instdir).split('$OUTDIR').join(outdir);
   const rows = [];
+  const skippedTargets = new Map();
   for (let n = first; n < first + size; n++) {
     const e = script.words[n];
     const op = e[0];
@@ -175,11 +209,43 @@ export function installTree(script, instdir = DEFAULT_INSTDIR) {
     } else if (op === OP_ASSIGNVAR && e[1] === 31) {
       if (script.string(e[2]) === '$OUTDIR') varOutdir = outdir;
     } else if (op === OP_EXTRACTFILE) {
-      const name = sub(script.string(e[2]));
-      if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
-      const p = name.includes('\\') && name.includes(':') ? name : `${outdir.replace(/\\+$/, '')}\\${name}`;
+      const rawName = script.string(e[2]);
+      const name = sub(rawName);
+      if (INSTALLER_ONLY_RE.test(name) || NON_INSTDIR_HEAD_RE.test(name) || REGISTER_PREFIX_RE.test(name)) continue;
+      const reg = BARE_REGISTER_RE.exec(name);
+      let p;
+      if (reg) {
+        const raw = registerSource(script, n, first, reg[1] !== undefined ? Number(reg[1]) : 10 + Number(reg[2]));
+        if (raw === null) continue;
+        const anchored = ANCHORED_DIR_RE.test(raw);
+        const src = anchored ? sub(raw) : raw;
+        if (INSTALLER_ONLY_RE.test(src)) {
+          skippedTargets.set(n, src);
+          continue;
+        }
+        if (anchored) p = src;
+        else if (src.includes(':') || NON_INSTDIR_HEAD_RE.test(src)) continue;
+        else p = `${outdir.replace(/\\+$/, '')}\\${src.replace(/^\\+/, '')}`;
+      } else {
+        p =
+          ANCHORED_DIR_RE.test(rawName) || (name.includes('\\') && name.includes(':'))
+            ? name
+            : `${outdir.replace(/\\+$/, '')}\\${name}`;
+      }
+      if (NSIS_BUILTIN_TOKEN_RE.test(p)) continue;
       if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
     }
   }
-  return rows;
+  return { rows, skippedTargets };
+}
+
+/** [entry number, full path, stream offset] of the walk (walkInstallTree): the resolved paths, never a register or a $TEMP path */
+export function installTree(script, instdir = DEFAULT_INSTDIR) {
+  return walkInstallTree(script, instdir).rows;
+}
+
+/** the string at idx, or '' when idx is not a string of the table (a guard for the entries that are read straight down) */
+export function safeScriptString(script, idx) {
+  if (!Number.isInteger(idx) || idx <= 0 || script.so + idx * 2 >= script.send) return '';
+  return script.string(idx);
 }

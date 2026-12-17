@@ -119,8 +119,9 @@ const NSIS_TOKENS = new Map([
   ['$INSTDIR', 21],
   ['$TEMP', 25],
   ['$PLUGINSDIR', 26],
+  ['$v40', 40],
 ]);
-const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
+const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9]|v40)(?![0-9A-Za-z_]))/g;
 
 // 合成の NSIS: files を Section 0 に並べ、任意で extraSections (Section 1..) や rawOps (Section 0 末尾の任意命令) を追加する。
 function nsisInstaller(files, { extraSections = [], extraRawOps = [], outsideOps = [] } = {}) {
@@ -253,19 +254,146 @@ try {
   const badUnresolved = spawnSync(process.execPath, [TOOL, badInst, badOut], { encoding: 'utf8' });
   ok('CLI: 未解決の $0 は fail-closed で非 0 終了し出力を作らない', [badUnresolved.status !== 0, fs.existsSync(badOut)], [true, false]);
 
-  // --from-dir: tools/installer-extract.mjs --all の出力から直接モードと 1 バイト違いなく復元する
+  // $TEMPLATES(永続フォルダ)宛てを、$TEMP と誤認して黙って捨てず、未解決の NSIS 変数として fail-closed で落とす
+  const tplInst = path.join(T, 'templates.exe');
+  const tplOut = path.join(T, 'templates.tsv');
+  fs.writeFileSync(tplInst, nsisInstaller([{ dir: '', name: '$TEMPLATES\\x.flp', data: Buffer.from('tpl') }]));
+  const tplRun = spawnSync(process.execPath, [TOOL, tplInst, tplOut], { encoding: 'utf8' });
+  ok('CLI: $TEMPLATES 宛てのファイルは非 0 終了し出力を作らない(インストーラ専用として捨てない)', [tplRun.status !== 0, fs.existsSync(tplOut)], [true, false]);
+  // 歩行(installTree)自体が、レジスタで始まる未解決の宛先($0\x.bin)を Section 0 の $INSTDIR 配下として返さず、残余へ回す
+  {
+    const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const regInst = path.join(T, 'register-prefix.exe');
+    fs.writeFileSync(regInst, nsisInstaller([
+      { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+      { dir: '', name: '$0\\x.bin', data: Buffer.from('register prefix') },
+    ]));
+    const inst = new Installer(regInst);
+    try {
+      ok('installTree: レジスタで始まる未解決の宛先($0\\x.bin)は歩行の結果に出ない', installTree(new Script(inst), 'install').map(([, p]) => p), ['install\\Program.exe']);
+    } finally {
+      inst.close();
+    }
+  }
+  // 歩行(installTree)は、宛先の途中に残る NSIS 変数トークン($v40 = 利用者変数)も $INSTDIR 配下として返さない(フェイルオープンにしない)
+  {
+    const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const varInst = path.join(T, 'user-variable-token.exe');
+    fs.writeFileSync(varInst, nsisInstaller([
+      { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+      { outPath: '$INSTDIR\\Data\\$v40', name: 'x.dll', data: Buffer.from('user variable') },
+      { outPath: '$INSTDIR\\Data\\Ok', name: 'y.dll', data: Buffer.from('plain') },
+    ]));
+    const inst = new Installer(varInst);
+    try {
+      ok('installTree: 宛先の途中に残る $v40 は歩行の結果に出ない(通常の宛先は出る)', installTree(new Script(inst), 'install').map(([, p]) => p), ['install\\Program.exe', 'install\\Data\\Ok\\y.dll']);
+    } finally {
+      inst.close();
+    }
+  }
+  // 歩行(installTree)自体が、StrCpy で決まる裸のレジスタの宛先を解決して返す(呼び出し元が $0 の宛先を受け取らない)。$INSTDIR 宛てはそのまま、相対は現在の $OUTDIR の下
+  {
+    const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const resInst = path.join(T, 'register-resolved.exe');
+    fs.writeFileSync(resInst, nsisInstaller([
+      { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+      { dir: 'Data\\Resolved', name: '$0', assignVar: [0, 'resolved.bin'], data: Buffer.from('resolved payload') },
+      { dir: '', name: '$R0', assignVar: [10, '$INSTDIR\\Help\\guide.txt'], data: Buffer.from('help text') },
+    ]));
+    const inst = new Installer(resInst);
+    try {
+      ok('installTree: StrCpy で決まる裸のレジスタは解決した宛先を返す($0 を含まない)', installTree(new Script(inst), 'install').map(([, p]) => p), ['install\\Program.exe', 'install\\Data\\Resolved\\resolved.bin', 'install\\Help\\guide.txt']);
+    } finally {
+      inst.close();
+    }
+  }
+  // StrCpy の源が $OUTDIR で始まる裸のレジスタは、直接の宛先 $OUTDIR\x と同じく解決する(源を先に判定して捨てない)
+  {
+    const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const outdirInst = path.join(T, 'register-outdir-source.exe');
+    fs.writeFileSync(outdirInst, nsisInstaller([
+      { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+      { dir: 'Data\\Ovr', name: '$0', assignVar: [0, '$OUTDIR\\x.bin'], data: Buffer.from('outdir source') },
+      { dir: 'Data\\Ovr', name: '$OUTDIR\\y.bin', data: Buffer.from('direct outdir') },
+    ]));
+    const inst = new Installer(outdirInst);
+    try {
+      ok('installTree: StrCpy の源が $OUTDIR\\ で始まる裸のレジスタは、直接の $OUTDIR\\ 宛てと同じく解決する', installTree(new Script(inst), 'install').map(([, p]) => p), ['install\\Program.exe', 'install\\Data\\Ovr\\x.bin', 'install\\Data\\Ovr\\y.bin']);
+    } finally {
+      inst.close();
+    }
+  }
+  // 直前に StrCpy の無い裸のレジスタ($0)は、歩行の結果に $0 を含む宛先として出さず、残余(section0-non-instdir)として数える
+  {
+    const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const bareInst = path.join(T, 'bare-register.exe');
+    fs.writeFileSync(bareInst, nsisInstaller([
+      { dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) },
+      { dir: '', name: '$0', data: Buffer.from('bare register') },
+    ]));
+    const bareRead = new Installer(bareInst);
+    try {
+      const sc = new Script(bareRead);
+      ok('installTree: 直前に StrCpy の無い裸の $0 は歩行の結果に出ない', installTree(sc, 'install').map(([, p]) => p), ['install\\Program.exe']);
+      const { includedEntryNums, skippedTargets } = m.inspectInstallTree(sc, 'install');
+      const residuals = m.collectResidualExtracts(sc, includedEntryNums, skippedTargets, (off) => streamFile(bareRead, sc.info.dataStart, off));
+      ok('裸の $0 は残余に回り、宛先に $0 を含む guest を作らない', residuals.map((r) => [r.location, r.reason, r.target]), [['section:0', 'section0-non-instdir', '$0']]);
+    } finally {
+      bareRead.close();
+    }
+  }
+  {
+    const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+    const { Script } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+    const tplRead = new Installer(tplInst);
+    try {
+      const sc = new Script(tplRead);
+      const { entries, includedEntryNums, skippedTargets } = m.inspectInstallTree(sc, 'install');
+      const residuals = m.collectResidualExtracts(sc, includedEntryNums, skippedTargets, (off) => streamFile(tplRead, sc.info.dataStart, off));
+      ok('$TEMPLATES 宛ては $INSTDIR の行にならず、残余(section0-non-instdir)として数える(抽出は例外で止まらない)', [entries.length, residuals.map((r) => r.reason)], [0, ['section0-non-instdir']]);
+    } finally {
+      tplRead.close();
+    }
+  }
+
+  // 分類表のないインストーラで、$PLUGINSDIR・$TEMP 以外の残余(Section 0 外の FL 資産)があれば、表を書かず非 0 終了する
+  const unclassInst = path.join(T, 'unclassified.exe');
+  const unclassOut = path.join(T, 'unclassified.tsv');
+  fs.writeFileSync(unclassInst, nsisInstaller(FILES, { outsideOps: [(str) => [20, 1, str('ILWASAPI2ASIO.dll'), 0, 0, 0, 0]] }));
+  const unclassRun = spawnSync(process.execPath, [TOOL, unclassInst, unclassOut], { encoding: 'utf8' });
+  ok('CLI: 分類表のないインストーラの未分類の残余は fail-closed で非 0 終了し出力を作らない', [unclassRun.status !== 0, fs.existsSync(unclassOut)], [true, false]);
+
+  // --from-dir: tools/installer-extract.mjs --all の出力から、buildInventoryFromDir は直接モードと 1 バイト違いなく同じ表になる
   const extDir = path.join(T, 'extracted');
   const extRun = spawnSync(process.execPath, [path.join(ROOT, 'tools/installer-extract.mjs'), inst, extDir, '--all'], { encoding: 'utf8' });
   ok('CLI --from-dir 前提: installer-extract --all が終了コード 0', extRun.status, 0);
+  ok('buildInventoryFromDir: installer-extract --all の出力から直接モードと 1 バイト違いなく同じ表になる', m.tsv(m.buildInventoryFromDir(extDir)), text);
   const fromDirOut = path.join(T, 'from-dir.tsv');
   const fromDirRun = spawnSync(process.execPath, [TOOL, '--from-dir', extDir, fromDirOut], { encoding: 'utf8' });
-  ok('CLI --from-dir: 終了コード 0 で直接実行と完全に同一の TSV を書く', [fromDirRun.status, fs.readFileSync(fromDirOut, 'utf8') === text], [0, true]);
+  ok('CLI --from-dir: 直接実行と完全に同一の TSV を書く(非 FL の集合は直接モードと同じ規則)', [fromDirRun.status, fs.readFileSync(fromDirOut, 'utf8') === text], [0, true]);
 
-  // --from-dir の fail-closed 検証（MANIFEST 欠落・余分ファイル・欠落ファイル・sha256 不一致・symlink）
+  // --from-dir: 分類表のない集合に未分類の残余(宛先が $PLUGINSDIR・$TEMP 以外)があれば、CLI は終了コード 1 で拒否し表を書かない
+  const unclassDir = path.join(T, 'from-dir-unclassified');
+  fs.cpSync(extDir, unclassDir, { recursive: true });
+  fs.appendFileSync(path.join(unclassDir, 'RESIDUALS.tsv'), `99\toutside-section\tnon-section0-extract\tILWASAPI2ASIO.dll\t0\t3\t${sha256(Buffer.from('abc'))}\n`);
+  const unclassDirOut = path.join(T, 'from-dir-unclassified.tsv');
+  const unclassDirRun = spawnSync(process.execPath, [TOOL, '--from-dir', unclassDir, unclassDirOut], { encoding: 'utf8' });
+  ok('CLI --from-dir: 分類表のない集合の未分類の残余は終了コード 1 で拒否し表を書かない', [unclassDirRun.status, fs.existsSync(unclassDirOut)], [1, false]);
+
+  // buildInventoryFromDir の fail-closed 検証（MANIFEST 欠落・余分ファイル・欠落ファイル・sha256 不一致・symlink）
   const expectFromDirFail = (label, dirPath) => {
-    const target = path.join(T, `${label}.tsv`);
-    const r = spawnSync(process.execPath, [TOOL, '--from-dir', dirPath, target], { encoding: 'utf8' });
-    ok(`CLI --from-dir (${label}): 非 0 終了し出力を書かない`, [r.status !== 0, fs.existsSync(target)], [true, false]);
+    let refused = false;
+    try {
+      m.buildInventoryFromDir(dirPath);
+    } catch {
+      refused = true;
+    }
+    ok(`buildInventoryFromDir (${label}): 拒否する`, refused, true);
   };
   const noManifestDir = path.join(T, 'no-manifest');
   fs.mkdirSync(noManifestDir);
@@ -303,6 +431,25 @@ try {
   fs.rmSync(path.join(symResidualsDir, 'RESIDUALS.tsv'));
   fs.symlinkSync(path.join(extDir, 'RESIDUALS.tsv'), path.join(symResidualsDir, 'RESIDUALS.tsv'));
   expectFromDirFail('RESIDUALS symlink', symResidualsDir);
+
+  const expectGateFail = (label, dirPath) => {
+    let refused = false;
+    try {
+      m.gateFromDirResiduals(dirPath);
+    } catch {
+      refused = true;
+    }
+    ok(`gateFromDirResiduals (${label}): 拒否する`, refused, true);
+  };
+  const noResidualsDir = path.join(T, 'no-residuals');
+  fs.cpSync(extDir, noResidualsDir, { recursive: true });
+  fs.rmSync(path.join(noResidualsDir, 'RESIDUALS.tsv'));
+  expectGateFail('RESIDUALS 欠落', noResidualsDir);
+
+  const unclassifiedDir = path.join(T, 'unclassified-residuals');
+  fs.cpSync(extDir, unclassifiedDir, { recursive: true });
+  fs.appendFileSync(path.join(unclassifiedDir, 'RESIDUALS.tsv'), ['99', 'outside-section', 'non-section0-extract', 'ILWASAPI2ASIO.dll', '0', '3', sha256(Buffer.from('abc'))].join('\t') + '\n');
+  expectGateFail('未分類の残余', unclassifiedDir);
 
   // collectResidualExtracts & formatOpcodeHistogram: 既知 3 命令(11/20/27)のみを使い未展開 OP_EXTRACTFILE 全件を bytes/sha256 付きで機械列挙し、全命令の生 opcode ヒストグラムを返す
   const resInstPath = path.join(T, 'residuals.exe');
@@ -350,6 +497,34 @@ try {
     resInst.close();
   }
 
+  // 宛先は書かない: Section 0 外の宛先は呼び出しと飛び先に依る。線形に読んだ直前の SetOutPath を宛先とみなさない
+  const destInstPath = path.join(T, 'dest.exe');
+  fs.writeFileSync(
+    destInstPath,
+    nsisInstaller([{ dir: '', name: 'Program.exe', data: fakePe(['msvcrt.dll']) }], {
+      outsideOps: [
+        (str) => [11, str('$INSTDIR\\ASIO'), 1, 0, 0, 0, 0],
+        (str) => [20, 1, str('ILWASAPI2ASIO.dll'), 0, 0, 0, 0],
+        (str) => [11, str('$SYSDIR'), 1, 0, 0, 0, 0],
+        (str) => [20, 1, str('uninstall.exe'), 0, 0, 0, 0],
+        (str) => [20, 1, str('$0'), 0, 0, 0, 0],
+      ],
+    }),
+  );
+  const destInst = new Installer(destInstPath);
+  try {
+    const sc = new Script(destInst);
+    const { includedEntryNums, skippedTargets } = m.inspectInstallTree(sc, 'install');
+    const residuals = m.collectResidualExtracts(sc, includedEntryNums, skippedTargets, (off) => streamFile(destInst, sc.info.dataStart, off));
+    ok('collectResidualExtracts: 行は宛先の列を持たない(候補の宛先を推測しない)', residuals.map((r) => [r.target, Object.keys(r).join(',')]), [
+      ['ILWASAPI2ASIO.dll', 'entry,location,reason,target,offset,bytes,sha256'],
+      ['uninstall.exe', 'entry,location,reason,target,offset,bytes,sha256'],
+      ['$0', 'entry,location,reason,target,offset,bytes,sha256'],
+    ]);
+  } finally {
+    destInst.close();
+  }
+
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
   ok('CLI: 引数が無ければ使い方を出し、終了コード 64', cli.status, 64);
   const badFromDirArgs = spawnSync(process.execPath, [TOOL, '--from-dir', extDir], { encoding: 'utf8' });
@@ -389,5 +564,154 @@ try {
   ok('tsv: 注釈・見出し・行。見出しは guest の列から始まる', [text.split('\n')[0].startsWith('#'), text.split('\n')[1], text.trimEnd().split('\n').length], [true, 'guest\tbytes\tsha256\tkind\timports', 2 + rows.length]);
   ok('tsv: 各行の列の数は 5(空の列も数える)', text.split('\n').slice(2, -1).map((l) => l.split('\t').length), rows.map(() => 5));
 }
+
+// 残余の分類表(RESIDUALS.tsv の写し)。ハッシュ固定: 内容を変えたら、分類をレビューし直してから下の値を更新する
+const RESIDUALS_TSV = path.join(ROOT, 'inputs/installer-residuals.tsv');
+const RESIDUALS_REVIEWED_SHA256 = 'ceb5edaef6fe68d0fd1df9f5d9122e939e077f781a59c9e457811901400bb563';
+const residualsText = fs.readFileSync(RESIDUALS_TSV, 'utf8');
+ok('残余の分類表: 内容はレビュー済みのハッシュと一致する', sha256(Buffer.from(residualsText)), RESIDUALS_REVIEWED_SHA256);
+ok('残余の分類表: 173 件すべてに既知の分類があり、未分類・欠落が 0(宛先が確定した placed 11 件、未同梱の open は 10 件・2083410 B)', m.checkResidualClasses(residualsText), {
+  rows: 173,
+  counts: { 'installer-only': 148, 'in-tree': 4, 'placed-fl-payload': 11, 'unplaced-fl-payload': 10 },
+  openBytes: 2083410,
+});
+const residualRow = (cols) => cols.join('\t');
+const RESIDUAL_HEAD = 'entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\tclass\tguest\tevidence';
+const RESIDUAL_SHA = 'a'.repeat(64);
+const residualFile = (...rows) => [RESIDUAL_HEAD, ...rows].join('\n') + '\n';
+ok('残余の分類表: 未知の class は拒否する', (() => {
+  try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', '$PLUGINSDIR\\a.dll', '0', '1', RESIDUAL_SHA, 'unclassified', '', '']))); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+ok('残余の分類表: sha256 が無い行は拒否する', (() => {
+  try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', '$PLUGINSDIR\\a.dll', '0', '1', '', 'installer-only', '', '']))); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+ok('残余の分類表: installer-only は $PLUGINSDIR か $TEMP 宛てでなければ拒否する', (() => {
+  try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', 'Data\\a.dll', '0', '1', RESIDUAL_SHA, 'installer-only', '', '']))); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+ok('残余の分類表: entry の重複と 10 列でない行は拒否する', [
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['1', 'o', 'x', 'a', '0', '1', RESIDUAL_SHA, 'in-tree', '', '']), residualRow(['1', 'o', 'x', 'a', '0', '1', RESIDUAL_SHA, 'in-tree', '', ''])) ); return 'accepted'; } catch { return 'threw'; } })(),
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['2', 'o', 'x', 'a', '0', '1', RESIDUAL_SHA, 'in-tree', '']))); return 'accepted'; } catch { return 'threw'; } })(),
+], ['threw', 'threw']);
+ok('残余の分類表: placed-fl-payload は宛先の末尾が NSIS の対象名と一致する安全なパスを要する', [
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', 'a.wav', '0', '1', RESIDUAL_SHA, 'placed-fl-payload', 'Data\\Other\\b.wav', '']))); return 'accepted'; } catch { return 'threw'; } })(),
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', 'a.wav', '0', '1', RESIDUAL_SHA, 'placed-fl-payload', '', '']))); return 'accepted'; } catch { return 'threw'; } })(),
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', 'a.wav', '0', '1', RESIDUAL_SHA, 'placed-fl-payload', 'Data\\..\\a.wav', '']))); return 'accepted'; } catch { return 'threw'; } })(),
+  (() => { try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', 'a.wav', '0', '1', RESIDUAL_SHA, 'placed-fl-payload', 'Data\\a.wav', '']))); return 'accepted'; } catch { return 'threw'; } })(),
+], ['threw', 'threw', 'threw', 'accepted']);
+ok('残余の分類表: placed 以外の class に宛先(guest)を書けば拒否する', (() => {
+  try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', '$TEMP\\a.exe', '0', '1', RESIDUAL_SHA, 'installer-only', 'Data\\a.exe', '']))); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+ok('残余の分類表: 見出しが違えば拒否する', (() => {
+  try { m.checkResidualClasses('entry\tlocation\n1\to\n'); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+{
+  const { INSTALLER_ONLY_RE } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  ok('INSTALLER_ONLY_RE: $PLUGINSDIR と $TEMP(大文字小文字を問わず、語の終わりで)だけに一致する', [
+    ['$PLUGINSDIR\\a.dll', '$TEMP\\b.exe', '$0 -> $temp\\c.exe', 'x\\$pluginsdir\\d'].map((s) => INSTALLER_ONLY_RE.test(s)),
+    ['$TEMPLATES\\a.flp', 'Data\\$TEMPLATES\\b', '$PLUGINSDIRX\\c'].map((s) => INSTALLER_ONLY_RE.test(s)),
+  ], [[true, true, true, true], [false, false, false]]);
+}
+ok('残余の分類表: installer-only の $TEMPLATES 宛ては拒否する(永続フォルダは分類できない)', (() => {
+  try { m.checkResidualClasses(residualFile(residualRow(['1', 'outside-section', 'x', '$TEMPLATES\\a.flp', '0', '1', RESIDUAL_SHA, 'installer-only', '', '']))); return 'accepted'; } catch { return 'threw'; }
+})(), 'threw');
+ok('未分類の残余: $TEMPLATES 宛ては installer-only ではないので、表を書く前の検査で拾う', m.unclassifiedResiduals([{ target: '$TEMPLATES\\a.flp' }, { target: '$TEMP\\b.exe' }, { target: '$PLUGINSDIR\\c.dll' }]).map((r) => r.target), ['$TEMPLATES\\a.flp']);
+
+// 実測の残余行と分類表の照合(生成経路の fail-closed)。分類表の行をそのまま実測と見なし、ずれた物は拒否する
+const reviewedRows = residualsText.split('\n').filter((l) => l !== '' && !l.startsWith('#')).slice(1).map((l) => l.split('\t'));
+const measuredRows = (rows = reviewedRows) => rows.map(([entry, location, reason, target, offset, bytes, sha]) => ({ entry, location, reason, target, offset, bytes, sha256: sha }));
+const rejects = (fn) => {
+  try { fn(); return 'accepted'; } catch { return 'threw'; }
+};
+ok('reconcileResiduals: 実測行が分類表と全列一致すれば、分類の件数と未同梱の大きさを返す', m.reconcileResiduals(measuredRows(), residualsText), {
+  rows: 173,
+  counts: { 'installer-only': 148, 'in-tree': 4, 'placed-fl-payload': 11, 'unplaced-fl-payload': 10 },
+  openBytes: 2083410,
+});
+{
+  const placed = m.placedFiles(measuredRows());
+  ok('placedFiles: 宛先が確定した 11 件を、実測のオフセットと宛先で返す(Mellotron_02 の SYM_STR_*.wav)', [
+    placed.length,
+    placed[0],
+    placed[placed.length - 1],
+    placed.every(([guest]) => guest.startsWith('Data\\Patches\\Packs\\FL Mobile Samples\\Mellotron_02\\')),
+  ], [11, ['Data\\Patches\\Packs\\FL Mobile Samples\\Mellotron_02\\SYM_STR_C_2.wav', 678993], ['Data\\Patches\\Packs\\FL Mobile Samples\\Mellotron_02\\SYM_STR_F_6.wav', 2247653], true]);
+  ok('placedFiles: Section 0 のファイルと同じ宛先があれば拒否する(上書きしない)', rejects(() => m.placedFiles(measuredRows(), [[placed[0][0].toUpperCase(), 0]])), 'threw');
+  ok('placedFiles: 実測の sha256 が分類表と違えば拒否する', rejects(() => m.placedFiles(measuredRows().map((r) => (r.entry === '416' ? { ...r, sha256: RESIDUAL_SHA } : r)))), 'threw');
+}
+ok('reconcileResiduals: 分類表に無い entry が実測に出たら拒否する(未分類の残余)', rejects(() => m.reconcileResiduals([...measuredRows(), { entry: '999999', location: 'outside-section', reason: 'non-section0-extract', target: 'x.dll', offset: '0', bytes: '1', sha256: RESIDUAL_SHA }], residualsText)), 'threw');
+ok('reconcileResiduals: 1 列でも違えば拒否する(sha256・target)', [
+  rejects(() => m.reconcileResiduals(measuredRows().map((r, i) => (i === 0 ? { ...r, sha256: RESIDUAL_SHA } : r)), residualsText)),
+  rejects(() => m.reconcileResiduals(measuredRows().map((r, i) => (i === 5 ? { ...r, target: 'other.dll' } : r)), residualsText)),
+], ['threw', 'threw']);
+ok('reconcileResiduals: 分類表にあるのに実測に無い entry があれば拒否する', rejects(() => m.reconcileResiduals(measuredRows(reviewedRows.slice(1)), residualsText)), 'threw');
+ok('reconcileResiduals: bytes が読まれていない(空)実測は拒否する', rejects(() => m.reconcileResiduals(measuredRows().map((r) => ({ ...r, bytes: '' })), residualsText)), 'threw');
+ok('gateResiduals: 分類表の対象(ci/artifacts.lock の FL Studio)以外のインストーラには適用せず null を返す', m.gateResiduals(TOOL, []), null);
+ok('assertNoOpenResiduals: 未同梱の FL 資産が残れば表を書かない(拒否する)', (() => {
+  try { m.assertNoOpenResiduals(m.checkResidualClasses(residualsText)); return 'passed'; } catch { return 'threw'; }
+})(), 'threw');
+ok('assertNoOpenResiduals: 未同梱が 0 件なら通す', (() => {
+  try { m.assertNoOpenResiduals({ rows: 1, counts: { 'installer-only': 1, 'in-tree': 0, 'unplaced-fl-payload': 0 }, openBytes: 0 }); return 'passed'; } catch { return 'threw'; }
+})(), 'passed');
+
+// --from-dir の残余照合(RESIDUALS.tsv の 7 列を直接モードと同じ規則で見る)
+const RESIDUALS7_HEAD = 'entry\tlocation\treason\ttarget\toffset\tbytes\tsha256';
+const gateFromDirText = (text) => {
+  const dir = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-gate-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'RESIDUALS.tsv'), text);
+    try {
+      return m.gateFromDirResiduals(dir);
+    } catch {
+      return 'threw';
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+ok('gateFromDirResiduals: FL Studio の分類表と同じ残余の集合は、未同梱が残るため拒否する', gateFromDirText(
+  [RESIDUALS7_HEAD, ...reviewedRows.map((r) => r.slice(0, 7).join('\t'))].join('\n') + '\n',
+), 'threw');
+ok('gateFromDirResiduals: 分類表と違う集合で、残余が $PLUGINSDIR・$TEMP 宛てだけなら、直接モードと同じ規則で通す(null を返す)', gateFromDirText(
+  [RESIDUALS7_HEAD, `1\tsection:0\tsection0-temp-or-pluginsdir\t$0 -> $TEMP\\a.exe\t0\t3\t${sha256(Buffer.from('abc'))}`].join('\n') + '\n',
+), null);
+ok('gateFromDirResiduals: 分類表と違う集合で、残余が $TEMPLATES 宛て(永続フォルダ)なら、$TEMP と誤認せず拒否する', gateFromDirText(
+  [RESIDUALS7_HEAD, `1\tsection:0\tsection0-non-instdir\t$TEMPLATES\\x.flp\t0\t3\t${sha256(Buffer.from('abc'))}`].join('\n') + '\n',
+), 'threw');
+ok('gateFromDirResiduals: 分類表と違う集合で、未分類の残余(宛先が $TEMP 以外)があれば拒否する', gateFromDirText(
+  [RESIDUALS7_HEAD, `1\toutside-section\tnon-section0-extract\tILWASAPI2ASIO.dll\t0\t3\t${sha256(Buffer.from('abc'))}`].join('\n') + '\n',
+), 'threw');
+ok('gateFromDirResiduals: 見出しが 7 列でなければ拒否する', gateFromDirText('entry\tlocation\n1\to\n'), 'threw');
+ok('gateFromDirResiduals: FL Studio の分類表の一部(open を欠き installer-only だけ残った集合)は、表を書かず拒否する', gateFromDirText(
+  [RESIDUALS7_HEAD, ...reviewedRows.filter((r) => r[7] === 'installer-only').map((r) => r.slice(0, 7).join('\t'))].join('\n') + '\n',
+), 'threw');
+ok('gateFromDirResiduals: 行の無い RESIDUALS.tsv(見出しだけ)は、残余の照合ができないため拒否する', gateFromDirText(`${RESIDUALS7_HEAD}\n`), 'threw');
+{
+  const placedRows = reviewedRows.filter((cols) => cols[7] === 'placed-fl-payload').map((cols) => ({ guest: cols[8], bytes: cols[5], sha256: cols[6], kind: 'other', imports: '' }));
+  const summary = { counts: { 'placed-fl-payload': 11 } };
+  ok('assertFromDirHasPlaced: 配置済み FL 資産 11 件が展開ツリーの行に分類表どおりあれば通す', rejects(() => m.assertFromDirHasPlaced(summary, placedRows)), 'accepted');
+  ok('assertFromDirHasPlaced: 配置済み FL 資産が展開ツリーに無い(古い展開)なら拒否する', rejects(() => m.assertFromDirHasPlaced(summary, [])), 'threw');
+  ok('assertFromDirHasPlaced: 配置済み FL 資産の sha256 が分類表と違えば拒否する', rejects(() => m.assertFromDirHasPlaced(summary, placedRows.map((r, i) => (i === 0 ? { ...r, sha256: RESIDUAL_SHA } : r)))), 'threw');
+  ok('assertFromDirHasPlaced: 分類表と違う集合(null)は、行によらず通す', rejects(() => m.assertFromDirHasPlaced(null, [])), 'accepted');
+}
+
+// コミット済みの inputs/installer-files.tsv: $0 行は無く、全行に bytes と小文字 16 進 sha256、安全な相対パス(未解決の NSIS 変数なし)
+const INSTALLER_FILES = path.join(ROOT, 'inputs/installer-files.tsv');
+const installerRows = fs.readFileSync(INSTALLER_FILES, 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('#')).slice(1).map((l) => l.split('\t'));
+ok('inputs/installer-files.tsv: 見出しの次は 27412 行(Section 0 の 27401 件と placed 11 件)、$0 の行は無い', [installerRows.length, installerRows.some(([g]) => g === '$0')], [27412, false]);
+{
+  const byGuest = new Map(installerRows.map((cols) => [cols[0], cols]));
+  const placedReviewed = reviewedRows.filter((cols) => cols[7] === 'placed-fl-payload');
+  ok('inputs/installer-files.tsv: placed 11 件は分類表の宛先・bytes・sha256 と一致し、kind は other、imports は空', placedReviewed.map((cols) => {
+    const row = byGuest.get(cols[8]);
+    return row !== undefined && row[1] === cols[5] && row[2] === cols[6] && row[3] === 'other' && row[4] === '';
+  }), placedReviewed.map(() => true));
+}
+const brokenInstallerRows = installerRows.filter(([guest, bytes, sha, kind, imports, ...extra]) => {
+  if (extra.length > 0 || imports === undefined) return true;
+  if (!/^(?:0|[1-9][0-9]*)$/.test(bytes) || !/^[0-9a-f]{64}$/.test(sha) || !['dll', 'exe', 'other'].includes(kind)) return true;
+  return rejects(() => m.assertSafeGuest(guest, 'inputs/installer-files.tsv')) === 'threw';
+});
+ok('inputs/installer-files.tsv: 全行が 5 列で、bytes・sha256 があり、guest は安全な相対パス(未解決の NSIS 変数なし)', brokenInstallerRows.slice(0, 3), []);
+ok('inputs/installer-files.tsv: 見出しは 5 列の guest/bytes/sha256/kind/imports', fs.readFileSync(INSTALLER_FILES, 'utf8').split('\n').find((l) => l.startsWith('guest\t')), 'guest\tbytes\tsha256\tkind\timports');
 
 process.exitCode = failed ? 1 : 0;

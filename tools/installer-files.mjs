@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/installer-files.mjs INSTALLER OUT.tsv
 // tools/installer-files.mjs --from-dir DIR OUT.tsv
-// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、Section 0 の $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。指示一覧 L-033・L-127）。
+// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、Section 0 の $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力し、ci/artifacts.lock の FL Studio インストーラでは inputs/installer-residuals.tsv と照合して未分類を拒否する。分類表の placed-fl-payload（宛先が確定した Section 0 外の FL 資産）は、同じ表の guest に従って表へ加える。--from-dir も DIR/RESIDUALS.tsv で同じ照合を行う。指示一覧 L-033・L-127）。
 // 読みは app/scripts/extract-installer.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
 // 表(TAB 区切り): 先頭は # で始まる方針のコメント、次が見出し、残りが行。列は guest(インストール先からの相対パス)・bytes(展開後の大きさ)・sha256(展開後)・kind(dll・exe・other)・imports。
 // L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd の PE が import する DLL の名前(小文字、; 区切り)。
@@ -12,21 +12,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Installer, streamFile } from '../app/scripts/lib/nsis.mjs';
-import { Script, installTree } from '../app/scripts/lib/nsis-script.mjs';
+import { INSTALLER_ONLY_RE, Script, safeScriptString, walkInstallTree } from '../app/scripts/lib/nsis-script.mjs';
 
 const ROOT = 'install';
-const NOTE = '# Section 0 の $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
+const NOTE = '# Section 0 の $INSTDIR 配下ファイルと、Section 0 外の残余のうち宛先が確定した FL 資産 11 件(placed-fl-payload、inputs/installer-residuals.tsv)(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)。宛先が未確定の未同梱 FL 資産 10 件(unplaced-fl-payload)は本表に無い(L-127 未完了)';
 const HEADER = ['guest', 'bytes', 'sha256', 'kind', 'imports'];
 const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256'];
-// Strictly uses only the 3 NSIS opcodes already pinned in app/scripts/lib/nsis-script.mjs:66-68 (and nsis.mjs:7).
-// Identifying non-EXTRACTFILE installer opcodes is deferred to Task 1 on Actions (using the raw numeric opcode histogram).
-const OP_CREATEDIR = 11; // app/scripts/lib/nsis-script.mjs:66
+// The NSIS opcode read here is EXTRACTFILE, pinned in app/scripts/lib/nsis.mjs:7 and nsis-script.mjs:67; the walker's own opcodes live in nsis-script.mjs.
 const OP_EXTRACTFILE = 20; // app/scripts/lib/nsis-script.mjs:67, app/scripts/lib/nsis.mjs:7
-const OP_ASSIGNVAR = 27; // app/scripts/lib/nsis-script.mjs:68
 // Note: app/scripts/lib/nsis-script.mjs Script.string() decodes both NSIS u===3 variable tokens and literal '$' into text,
 // so NSIS_VAR_RE matches known NSIS register/variable token syntax while allowing literal filenames such as '$100 Bill.wav'.
 const NSIS_VAR_RE = /\$(?:(?:[0-9]|R[0-9]|v[0-9]+|CMDLINE|INSTDIR|OUTDIR|EXEDIR|LANGUAGE|TEMP|PLUGINSDIR|EXEPATH|EXEFILE|HWNDPARENT|_CLICK|_OUTDIR|WINDIR|SYSDIR|SMPROGRAMS|SMSTARTUP|DESKTOP|STARTMENU|QUICKLAUNCH|DOCUMENTS|FONTS|TEMPLATES|APPDATA|LOCALAPPDATA|PROFILE|USERAPPDATA|COMMONPROGRAMDATA)(?![0-9A-Za-z_])|(?:PROGRAMFILES|COMMONFILES)(?:32|64)?(?:\{[^}]*\}|(?![0-9A-Za-z_]))|(?:SH|LANG)\([^)]*\))/i;
 export const RESERVED_TOP_NAMES = new Set(['manifest.tsv', 'residuals.tsv']);
+// ci/artifacts.lock の FL Studio インストーラ。inputs/installer-residuals.tsv はこのインストーラの RESIDUALS.tsv を分類した物
+export const REVIEWED_INSTALLER_SHA256 = '04393e7946c7369aaa5cd9ce1c755803e922146289e1ae3263629a44f4e5fc02';
+const REVIEWED_RESIDUALS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'inputs', 'installer-residuals.tsv');
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 export function kindOf(guest) {
@@ -50,51 +50,19 @@ export function assertSafeGuest(guest, context = 'inventory') {
   }
 }
 
-// Wraps app/scripts/lib/nsis-script.mjs installTree(script, instdir): resolves immediate straight-line `StrCpy $0..$9/$R0..$R9`
-// assignments (skipping $TEMP/$PLUGINSDIR targets to match nsis-script.mjs:179 while recording skipped entry indices for RESIDUALS.tsv)
-// and fails closed on any remaining NSIS var token.
+// Wraps app/scripts/lib/nsis-script.mjs walkInstallTree(script, instdir): the resolved guest paths of the section 0 walk (a bare register takes its
+// StrCpy, $TEMP/$PLUGINSDIR targets are recorded in skippedTargets for RESIDUALS.tsv) and fails closed on any NSIS var token that is left.
 export function inspectInstallTree(script, instdir = ROOT) {
-  const sec0 = script.sections().find((s) => s.i === 0);
-  const secStart = sec0 ? sec0.code : 0;
+  const { rows, skippedTargets } = walkInstallTree(script, instdir);
   const entries = [];
   const includedEntryNums = new Set();
-  const skippedTargets = new Map();
-  for (const [n, fullPath, off] of installTree(script, instdir)) {
-    let guest = fullPath.slice(instdir.length + 1);
-    const rawName = script.words[n] ? script.string(script.words[n][2]) : '';
-    const regM = /^\$(?:([0-9])|R([0-9]))$/.exec(rawName);
-    if (regM) {
-      const regIdx = regM[1] !== undefined ? Number(regM[1]) : 10 + Number(regM[2]);
-      for (let k = n - 1; k >= Math.max(secStart, n - 4); k--) {
-        const w = script.words[k];
-        if (!w) break;
-        if (w[0] === OP_ASSIGNVAR && w[1] === regIdx && w[3] === 0 && w[4] === 0) {
-          const rhs = script.string(w[2]);
-          if (/^(?:\$TEMP|\$PLUGINSDIR)(?:\\|$)/i.test(rhs)) {
-            skippedTargets.set(n, rhs);
-            guest = null;
-          } else if (rhs.toLowerCase().startsWith('$instdir\\')) {
-            guest = rhs.slice('$instdir\\'.length);
-          } else if (rhs && !rhs.includes(':') && !NSIS_VAR_RE.test(rhs)) {
-            const prefix = guest.slice(0, guest.length - rawName.length);
-            guest = `${prefix}${rhs.replace(/^\\+/, '')}`;
-          }
-          break;
-        }
-        if (w[0] !== OP_CREATEDIR) break;
-      }
-    }
-    if (guest === null) continue;
+  for (const [n, fullPath, off] of rows) {
+    const guest = fullPath.slice(instdir.length + 1);
     assertSafeGuest(guest, 'installer-files');
     includedEntryNums.add(n);
     entries.push([guest, off]);
   }
   return { entries, includedEntryNums, skippedTargets };
-}
-
-function safeScriptString(script, idx) {
-  if (!Number.isInteger(idx) || idx <= 0 || script.so + idx * 2 >= script.send) return '';
-  return script.string(idx);
 }
 
 function sanitizeResidualString(s) {
@@ -107,6 +75,7 @@ function sanitizeResidualString(s) {
 
 // Machine-derived inventory of every OP_EXTRACTFILE (opcode 20, pinned in nsis-script.mjs:67) not extracted by
 // inspectInstallTree across all sections and outside-section code, with exact bytes & sha256 when read is supplied.
+// No destination is written: the directory of an entry outside Section 0 depends on the calls and jumps that reach it, and those are not followed yet.
 export function collectResidualExtracts(script, includedEntryNums, skippedTargets = new Map(), read = null) {
   const secs = script.sections();
   const locationOf = (n) => {
@@ -125,7 +94,7 @@ export function collectResidualExtracts(script, includedEntryNums, skippedTarget
       if (skippedTargets.has(n)) {
         reason = 'section0-temp-or-pluginsdir';
         target = `${rawName} -> ${skippedTargets.get(n)}`;
-      } else if (rawName.includes('$TEMP') || rawName.includes('$PLUGINSDIR')) {
+      } else if (INSTALLER_ONLY_RE.test(rawName)) {
         reason = 'section0-temp-or-pluginsdir';
       } else {
         reason = 'section0-non-instdir';
@@ -162,6 +131,166 @@ export function residualsTsv(rows) {
   return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256])]
     .map((cols) => `${cols.join('\t')}\n`)
     .join('');
+}
+
+// The committed classification of RESIDUALS.tsv (inputs/installer-residuals.tsv: 10 columns, the class in column 8 and the guest path in column 9).
+// Fails closed: every row needs a known class, a size and a SHA-256, and an installer-only row must be the installer's own $PLUGINSDIR or $TEMP item.
+// A placed-fl-payload row carries its guest path (a safe path whose last segment is the NSIS target); no other class may carry one.
+// Returns the counts and the size of the open (unplaced-fl-payload) rows, which block L-127 until their destinations are read from the real installer script.
+export const RESIDUAL_CLASSES = ['installer-only', 'in-tree', 'placed-fl-payload', 'unplaced-fl-payload'];
+const RESIDUAL_CLASS_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence'];
+export function checkResidualClasses(text) {
+  const [head, ...rows] = text.split('\n').filter((line) => line !== '' && !line.startsWith('#'));
+  if (head !== RESIDUAL_CLASS_HEADER.join('\t')) throw new Error(`installer-residuals: 見出しが不正: ${JSON.stringify(head ?? '')}`);
+  const entries = new Set();
+  const counts = Object.fromEntries(RESIDUAL_CLASSES.map((c) => [c, 0]));
+  let openBytes = 0;
+  rows.forEach((line, i) => {
+    const where = `installer-residuals: ${i + 1} 行目`;
+    const cols = line.split('\t');
+    if (cols.length !== RESIDUAL_CLASS_HEADER.length) throw new Error(`${where}: 10 列が必要`);
+    const [entry, , , target, , bytes, sha, cls, guest] = cols;
+    if (!/^(?:0|[1-9][0-9]*)$/.test(entry) || entries.has(entry)) throw new Error(`${where}: entry が不正または重複: ${entry}`);
+    entries.add(entry);
+    if (!/^(?:0|[1-9][0-9]*)$/.test(bytes)) throw new Error(`${where}: 不正な bytes: ${bytes}`);
+    if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error(`${where}: 不正な sha256: ${sha}`);
+    if (!RESIDUAL_CLASSES.includes(cls)) throw new Error(`${where}: 未分類または未知の class: ${cls}`);
+    if (cls === 'installer-only' && !INSTALLER_ONLY_RE.test(target)) {
+      throw new Error(`${where}: installer-only は \$PLUGINSDIR か \$TEMP 宛てのはず: ${target}`);
+    }
+    if (cls === 'placed-fl-payload') {
+      assertSafeGuest(guest, where);
+      if (guest.split('\\').pop() !== target) throw new Error(`${where}: 宛先の末尾が NSIS の対象名と一致しない: ${guest}`);
+    } else if (guest !== '') {
+      throw new Error(`${where}: ${cls} に宛先(guest)を書かない: ${guest}`);
+    }
+    counts[cls]++;
+    if (cls === 'unplaced-fl-payload') openBytes += Number(bytes);
+  });
+  return { rows: rows.length, counts, openBytes };
+}
+
+function reviewedRows(reviewedText) {
+  const [, ...body] = reviewedText.split('\n').filter((line) => line !== '' && !line.startsWith('#'));
+  return body.map((line) => line.split('\t'));
+}
+
+// Fail-closed: every freshly measured residual row (collectResidualExtracts with read) must equal a reviewed row in every column,
+// and no reviewed row may be missing from the measurement. Returns the same summary as checkResidualClasses.
+export function reconcileResiduals(rows, reviewedText) {
+  const summary = checkResidualClasses(reviewedText);
+  const reviewed = new Map();
+  for (const cols of reviewedRows(reviewedText)) reviewed.set(cols[0], cols);
+  const seen = new Set();
+  for (const r of rows) {
+    const key = String(r.entry);
+    const want = reviewed.get(key);
+    if (!want) throw new Error(`installer-residuals: 未分類の残余 entry ${key}(分類表に無い)`);
+    const got = [key, r.location, r.reason, r.target, String(r.offset), String(r.bytes), r.sha256];
+    if (got.some((v, i) => v !== want[i])) throw new Error(`installer-residuals: entry ${key} が分類表と一致しない`);
+    seen.add(key);
+  }
+  const missing = [...reviewed.keys()].filter((key) => !seen.has(key));
+  if (missing.length > 0) throw new Error(`installer-residuals: 分類表にあるが実測に無い entry: ${missing.join(',')}`);
+  return summary;
+}
+
+function installerSha256(file) {
+  const h = crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1 << 24);
+    for (let n = fs.readSync(fd, buf, 0, buf.length, null); n > 0; n = fs.readSync(fd, buf, 0, buf.length, null)) h.update(buf.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest('hex');
+}
+
+// Applies the reviewed classification to the residual rows of the pinned FL Studio installer (other installers have other rows, so they are not gated).
+// Returns the summary, or null when the installer is not the reviewed one. Throws (fail-closed) on any unclassified or mismatched row.
+export function gateResiduals(installer, residuals) {
+  if (installerSha256(installer) !== REVIEWED_INSTALLER_SHA256) return null;
+  return reconcileResiduals(residuals, fs.readFileSync(REVIEWED_RESIDUALS, 'utf8'));
+}
+
+// The FL Studio payloads outside Section 0 that the reviewed classification places (placed-fl-payload): [guest, stream offset][].
+// reconcileResiduals runs first, so each offset and size is the measured one. Throws when such a guest path is already a Section 0 file.
+export function placedFiles(residuals, sectionFiles = []) {
+  const reviewedText = fs.readFileSync(REVIEWED_RESIDUALS, 'utf8');
+  reconcileResiduals(residuals, reviewedText);
+  const placed = reviewedRows(reviewedText)
+    .filter((cols) => cols[7] === 'placed-fl-payload')
+    .map((cols) => [cols[8], Number(cols[4])]);
+  const taken = new Set(sectionFiles.map(([guest]) => guest.toLowerCase()));
+  for (const [guest] of placed) {
+    if (taken.has(guest.toLowerCase())) throw new Error(`installer: 配置する FL 資産が Section 0 のファイルと衝突: ${guest}`);
+  }
+  return placed;
+}
+
+// Fail-closed (L-127): while any FL Studio payload is still unplaced, the table is not written. The check runs before any output file is created.
+export function assertNoOpenResiduals(summary) {
+  const open = summary.counts['unplaced-fl-payload'] ?? 0;
+  if (open > 0) {
+    throw new Error(`installer-files: 未同梱の FL 資産が ${open} 件・${summary.openBytes} B 残っている(宛先と imports を確定して inputs/installer-files.tsv に載せるまで表を書かない; L-127)`);
+  }
+}
+
+// The residual rows that no reviewed class covers: anything not written to $PLUGINSDIR or $TEMP.
+export function unclassifiedResiduals(residuals) {
+  return residuals.filter((r) => !INSTALLER_ONLY_RE.test(r.target));
+}
+
+// --from-dir has no installer to hash, so it gates on the directory's RESIDUALS.tsv (7 columns, written by installer-extract --all). A set that shares an
+// entry and SHA-256 with the reviewed FL Studio set is that set: reconcileResiduals must match it exactly (a truncated or changed set fails), and its open
+// rows block the table. Any other set gets the direct mode's rule for an installer that is not pinned: every residual must be $PLUGINSDIR or $TEMP
+// (installer-only), so the table equals the direct mode's table (returns null). An empty or missing RESIDUALS.tsv is refused, so the table is never
+// written without its residual check (L-127).
+export function gateFromDirResiduals(dir) {
+  const file = path.join(dir, 'RESIDUALS.tsv');
+  if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) {
+    throw new Error(`inventory --from-dir: RESIDUALS.tsv が見つからないか通常ファイルではない: ${file}`);
+  }
+  const [head, ...body] = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line !== '');
+  if (head !== RESIDUAL_HEADER.join('\t')) throw new Error(`inventory --from-dir: RESIDUALS.tsv の見出しが不正: ${JSON.stringify(head ?? '')}`);
+  if (body.length === 0) throw new Error('inventory --from-dir: RESIDUALS.tsv に行が無い(残余の照合ができない; L-127)');
+  const residuals = body.map((line, i) => {
+    const cols = line.split('\t');
+    if (cols.length !== RESIDUAL_HEADER.length) throw new Error(`inventory --from-dir: RESIDUALS.tsv:${i + 2}: 7 列が必要`);
+    const [entry, location, reason, target, offset, bytes, sha256v] = cols;
+    return { entry, location, reason, target, offset, bytes, sha256: sha256v };
+  });
+  const reviewedText = fs.readFileSync(REVIEWED_RESIDUALS, 'utf8');
+  const reviewedKeys = new Set(reviewedRows(reviewedText).map((cols) => `${cols[0]}\t${cols[6]}`));
+  if (!residuals.some((r) => reviewedKeys.has(`${r.entry}\t${r.sha256}`))) {
+    const unclassified = unclassifiedResiduals(residuals);
+    if (unclassified.length > 0) {
+      throw new Error(`inventory --from-dir: 分類表のない集合に未分類の残余 ${unclassified.length} 件がある(表を書かない; L-127)`);
+    }
+    return null;
+  }
+  const summary = reconcileResiduals(residuals, reviewedText);
+  assertNoOpenResiduals(summary);
+  return summary;
+}
+
+// The placed FL payloads (placed-fl-payload) are outside Section 0. installer-extract --all writes each one to its reviewed guest, so the directory's
+// MANIFEST carries its row. Fail-closed (L-127): a directory without a reviewed placed payload (a stale extract) or with other bytes or sha256 is refused,
+// so the table is never written from a tree that disagrees with the reviewed classification. rows is buildInventoryFromDir's result (checked against the disk).
+export function assertFromDirHasPlaced(summary, rows) {
+  if (summary === null) return;
+  const byKey = new Map(rows.map((r) => [r.guest.toLowerCase(), r]));
+  const placed = reviewedRows(fs.readFileSync(REVIEWED_RESIDUALS, 'utf8')).filter((cols) => cols[7] === 'placed-fl-payload');
+  for (const cols of placed) {
+    const row = byKey.get(cols[8].toLowerCase());
+    if (!row) {
+      throw new Error(`inventory --from-dir: 配置済み FL 資産が展開ツリーに無い(installer-extract --all で展開し直す; 表を書かない; L-127): ${cols[8]}`);
+    }
+    if (row.bytes !== cols[5] || row.sha256 !== cols[6]) {
+      throw new Error(`inventory --from-dir: 配置済み FL 資産の大きさか sha256 が分類表と違う(表を書かない; L-127): ${cols[8]}`);
+    }
+  }
 }
 
 // The DLL names that a PE image imports (its import directory), lower case, in the order of the image. [] when the bytes are not a PE image.
@@ -311,11 +440,19 @@ function main(argv) {
       console.log('usage: tools/installer-files.mjs INSTALLER OUT.tsv  |  tools/installer-files.mjs --from-dir DIR OUT.tsv');
       return 64;
     }
-    const rows = buildInventoryFromDir(dir);
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, tsv(rows));
-    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.filter((r) => r.sha256).length} 件; --from-dir)`);
-    return 0;
+    try {
+      const gate = gateFromDirResiduals(dir);
+      const rows = buildInventoryFromDir(dir);
+      assertFromDirHasPlaced(gate, rows);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, tsv(rows));
+      const reviewed = gate ? `; 分類 ${JSON.stringify(gate.counts)}・未同梱 ${gate.openBytes} B` : '';
+      console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.filter((r) => r.sha256).length} 件; --from-dir${reviewed})`);
+      return 0;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
   }
   const [installer, out, ...extra] = argv;
   if (!installer || !out || extra.length > 0) {
@@ -326,12 +463,23 @@ function main(argv) {
   try {
     const script = new Script(inst);
     const { entries, includedEntryNums, skippedTargets } = inspectInstallTree(script, ROOT);
-    const residuals = collectResidualExtracts(script, includedEntryNums, skippedTargets);
-    const rows = buildInventory({ files: entries, read: (off) => streamFile(inst, script.info.dataStart, off) });
+    const residuals = collectResidualExtracts(script, includedEntryNums, skippedTargets, (off) => streamFile(inst, script.info.dataStart, off));
+    const gate = gateResiduals(installer, residuals);
+    const unclassified = gate === null ? unclassifiedResiduals(residuals) : [];
+    if (unclassified.length > 0) {
+      throw new Error(`installer-files: 分類表のないインストーラに未分類の残余 ${unclassified.length} 件がある(分類は ci/artifacts.lock の FL Studio だけ; 表を書かない; L-127)`);
+    }
+    if (gate !== null) assertNoOpenResiduals(gate);
+    const placed = gate === null ? [] : placedFiles(residuals, entries);
+    const rows = buildInventory({ files: [...entries, ...placed], read: (off) => streamFile(inst, script.info.dataStart, off) });
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, tsv(rows));
-    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.length} 件; 未展開 EXTRACTFILE 残余 ${residuals.length} 件)`);
+    const reviewed = gate ? `; 分類 ${JSON.stringify(gate.counts)}・未同梱 ${gate.openBytes} B` : '';
+    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.length} 件; 未展開 EXTRACTFILE 残余 ${residuals.length} 件${reviewed})`);
     return 0;
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
   } finally {
     inst.close();
   }
