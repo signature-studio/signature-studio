@@ -34,7 +34,7 @@ if [ "${1:-}" = --redact ]; then
 fi
 if [ "$#" -gt 0 ]; then files=("$@")
 else
-  diff_out=$(git diff --name-only --diff-filter=AM "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }
+  diff_out=$(git -c core.quotePath=false diff --no-renames --name-only --diff-filter=ACMR "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }
   files=()
   if [ -n "$diff_out" ]; then mapfile -t files <<<"$diff_out"; fi
 fi
@@ -88,7 +88,7 @@ for f in "${files[@]}"; do
   esac
   case "$f" in
     *.md|lift/crates/*/tests/*) ;;
-    .github/*|ci/*|app/*|lift/*|driver/*)
+    .github/*|ci/*|app/*|lift/*|driver/*|tools/*)
       case "$f" in *.py) rep python "$f:0" ;; esac
       while read -r l; do rep python "$f:$l"; done < <(grep -nE -- "$pyword" "$f" | grep -vE '^[0-9]+:[[:space:]]*(#|//|/\*|\*|<!--|--)' | grep -vE '^[0-9]+:#!.*(sh|bash|node)' | cut -d: -f1) ;;
   esac

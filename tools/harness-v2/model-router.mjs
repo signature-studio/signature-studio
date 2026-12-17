@@ -73,6 +73,45 @@ export function buildWorkerOpenCodeConfig(tier, models = {}) {
   };
 }
 
+export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
+  const raw = String(body ?? '').replace(/\r/g, '').trim();
+  if (!raw) return '';
+  if (kind === 'review') {
+    const afterMarker = raw
+      .replace(/^<!--\s*harness-v2:llm-review:changes-requested\s*-->\s*/i, '')
+      .replace(/\bPR\s+#\d+\s*\([0-9a-f]{7,40}\)\s*:?\s*/gi, '')
+      .replace(/https?:\/\/\S+/gi, '<url>')
+      .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return afterMarker.slice(0, 400);
+  }
+  const hasDiagSection = /^###\s+(?:judge\.txt|diff-review\.md)\s*$/im.test(raw);
+  if (hasDiagSection) {
+    const excerpt = formatAttemptFailureExcerpt(raw, { maxLines: 16, maxChars: 1200 });
+    const diagOnly = excerpt
+      .replace(/^[\s\S]*?(?=^###\s+(?:judge\.txt|diff-review\.md)\b)/im, '')
+      .replace(/https?:\/\/\S+/gi, '<url>')
+      .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
+      .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (diagOnly) return diagOnly.slice(0, 400);
+  }
+  const afterMarker = raw
+    .replace(/^<!--\s*harness-v2:attempt:failed\b[^>]*-->\s*/i, '')
+    .replace(/\btier=(?:primary|slow)\b/gi, 'tier=<tier>')
+    .replace(/\bRun:\s*https?:\/\/\S+/gi, '')
+    .replace(/https?:\/\/\S+/gi, '<url>')
+    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return afterMarker.slice(0, 400);
+}
+
 export function analyzeAttemptHistory(comments = []) {
   let primaryBuildFailures = 0;
   let primaryReviewFailures = 0;
@@ -90,6 +129,10 @@ export function analyzeAttemptHistory(comments = []) {
   let activeMergeConflict = false;
   let mergeConflictCycle = false;
   let decomposeRequestedSeen = false;
+  let decomposeRequestCount = 0;
+  let totalDecomposeRequests = 0;
+  let lastSubstantiveFailureSig = '';
+  let decomposeRequestFailureSig = '';
   let pmDecomposedCount = 0;
   let pmDecomposedSinceUnblock = false;
   let substantiveFailuresSinceDecomposeRequest = 0;
@@ -118,6 +161,9 @@ export function analyzeAttemptHistory(comments = []) {
           activeMergeConflict = false;
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
+          decomposeRequestCount = 0;
+          lastSubstantiveFailureSig = '';
+          decomposeRequestFailureSig = '';
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
@@ -141,6 +187,9 @@ export function analyzeAttemptHistory(comments = []) {
           activeMergeConflict = false;
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
+          decomposeRequestCount = 0;
+          lastSubstantiveFailureSig = '';
+          decomposeRequestFailureSig = '';
           pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
@@ -168,15 +217,28 @@ export function analyzeAttemptHistory(comments = []) {
       }
 
       if (login === WORKER_BOT_LOGIN) {
-        if (body.startsWith(DECOMPOSE_REQUEST_MARKER)) {
+        if (body.trimStart().startsWith(DECOMPOSE_REQUEST_MARKER)) {
           decomposeRequestedSeen = true;
+          decomposeRequestCount++;
+          totalDecomposeRequests++;
+          decomposeRequestFailureSig = lastSubstantiveFailureSig;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
+          decomposeRequestCount = 0;
+          decomposeRequestFailureSig = '';
           pmDecomposedCount++;
           pmDecomposedSinceUnblock = true;
+          substantiveFailuresSinceDecomposeRequest = 0;
+          continue;
+        }
+        if (body.includes('<!-- harness-v2:pm-unblocked')) {
+          decomposeRequestedSeen = false;
+          decomposeRequestCount = 0;
+          decomposeRequestFailureSig = '';
+          pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
@@ -207,15 +269,18 @@ export function analyzeAttemptHistory(comments = []) {
           } else if (tier === 'slow') {
             slowFailures++;
             slowSubstantiveAttempts++;
+            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else if (activeMergeConflict) {
             conflictFailures++;
           } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
             postSlowPrimaryFailures++;
+            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else {
             primaryBuildFailures++;
             primaryTotalFailures++;
+            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           }
           lastAttemptTier = tier;
@@ -241,6 +306,7 @@ export function analyzeAttemptHistory(comments = []) {
           primaryReviewFailures++;
           primaryTotalFailures++;
         }
+        lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'review');
         if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
       }
     }
@@ -255,12 +321,18 @@ export function analyzeAttemptHistory(comments = []) {
     slowFailures >= 1 ||
     postSlowPrimaryFailures >= 1 ||
     (slowUsedBeforeUnblock && primaryTotalFailures >= 1);
+  const sameUnresolvedFailure =
+    decomposeRequestedSeen &&
+    Boolean(decomposeRequestFailureSig) &&
+    lastSubstantiveFailureSig === decomposeRequestFailureSig;
   const requestDecompose =
     !activeMergeConflict &&
     slowSubstantiveAttempts >= 1 &&
     hasPostSlowSubstantiveFailure &&
     pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE &&
+    decomposeRequestCount < MAX_DECOMPOSE_PER_ISSUE &&
     !pmDecomposedSinceUnblock &&
+    !sameUnresolvedFailure &&
     (!decomposeRequestedSeen || substantiveFailuresSinceDecomposeRequest >= DECOMPOSE_RETRIGGER_INTERVAL);
 
   return {
@@ -281,6 +353,9 @@ export function analyzeAttemptHistory(comments = []) {
     activeMergeConflict,
     mergeConflictCycle,
     decomposeRequestedSeen,
+    decomposeRequestCount,
+    totalDecomposeRequests,
+    sameUnresolvedFailure,
     pmDecomposedCount,
     pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest,
@@ -1076,6 +1151,9 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
+    decomposeRequestCount: history.decomposeRequestCount,
+    totalDecomposeRequests: history.totalDecomposeRequests,
+    sameUnresolvedFailure: history.sameUnresolvedFailure,
     pmDecomposedCount: history.pmDecomposedCount,
     pmDecomposedSinceUnblock: history.pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest: history.substantiveFailuresSinceDecomposeRequest,

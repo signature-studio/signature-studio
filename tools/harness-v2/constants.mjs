@@ -32,6 +32,7 @@ export const LOCKED_GATING_PREFIXES = Object.freeze([
   '.github/workflows/',
   '.github/actions/',
   '.opencode/',
+  'pm-work/project-bridge/',
   'tools/harness-v2/',
   'tools/perf-gate/',
   'tools/boot-check/',
@@ -44,6 +45,11 @@ export const LOCKED_GATING_PREFIXES = Object.freeze([
   'tools/e2e/test/',
 ]);
 export const LOCKED_GATING_EXACT_FILES = Object.freeze([
+  'AGENTS.md',
+  'pm-work/AGENTS.md',
+  'pm-work/ledger/instructions.tsv',
+  'tools/task-accept.mjs',
+  'lefthook.yml',
   'tools/place-plugin-dlls.mjs',
   'tools/select-targets.mjs',
   'tools/plugin-run/run.mjs',
@@ -57,8 +63,10 @@ export const LOCKED_GATING_EXACT_FILES = Object.freeze([
   'tools/ab/gates.mjs',
 ]);
 const LOCKED_GATING_EXACT_SET = new Set(LOCKED_GATING_EXACT_FILES);
+const LOCKED_GATING_PREFIXES_LOWER = LOCKED_GATING_PREFIXES.map((p) => p.toLowerCase());
+const LOCKED_GATING_EXACT_LOWER_SET = new Set(LOCKED_GATING_EXACT_FILES.map((p) => p.toLowerCase()));
 export const LOCKED_HARNESS_SPEC_RE =
-  /^spec\/(?:guard|workflow|harness-v2|perf-gate|boot-bundle|place-plugin-dlls|plugin-run|setup-opencode-bws|ab-[^/]+|project-bridge)\.[^/]+$/;
+  /^spec\/(?:guard|workflow|harness-v2|perf-gate|boot-bundle|place-plugin-dlls|plugin-run|setup-opencode-bws|ab-[^/]+|project-bridge|hrn[0-9][a-z0-9-]*)\.[^/]+$/;
 export const REGRESSION_INDEX_FILE = 'tools/e2e/scenarios/regression/index.mjs';
 const NEW_REGRESSION_SCENARIO_RE =
   /^tools\/e2e\/scenarios\/regression\/(?!index\.mjs$|common\.mjs$)[A-Za-z0-9][A-Za-z0-9._-]*\.mjs$/;
@@ -459,10 +467,13 @@ export function isLockedGatingPath(file = '') {
 
 /** Case-insensitive path/directory matcher for pm-triage issue text (also catches bare directory references like "guard" or "tools/e2e/lib"). */
 export function isLockedGatingTarget(pathStr = '') {
-  const lower = String(pathStr ?? '').trim().toLowerCase();
+  const raw = String(pathStr ?? '').trim();
+  const lower = raw.toLowerCase();
   if (!lower) return false;
   return (
-    isLockedGatingPath(lower) ||
-    LOCKED_GATING_PREFIXES.some((p) => lower === p.slice(0, -1))
+    isLockedGatingPath(raw) ||
+    LOCKED_GATING_PREFIXES_LOWER.some((p) => lower.startsWith(p) || lower === p.slice(0, -1)) ||
+    LOCKED_GATING_EXACT_LOWER_SET.has(lower) ||
+    LOCKED_HARNESS_SPEC_RE.test(lower)
   );
 }
