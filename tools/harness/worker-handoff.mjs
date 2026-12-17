@@ -5,7 +5,7 @@
 // benign boot/window/asset filtering, crash/act1-net/regs dedup), section-aware PR review & mirror comment feedback,
 // failed-attempt summary extraction, sanitized CI check/job-log summaries, .handoff.md generation, and HMAC signing.
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -100,7 +100,7 @@ function engineStopDedupeKey(trimmed) {
 
 export function loadTier2Policies() {
   const raw = readFileSync(OPENCODE_POLICY_TEMPLATE_URL, 'utf8');
-  const stripped = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
+  const stripped = raw.replace(/^\s*\/\/.*$/gm, '');
   const parsed = JSON.parse(stripped);
   if (!Array.isArray(parsed?.policies) || parsed.policies.length === 0) {
     throw new Error('opencode-v3.jsonc must define non-empty Tier-2 policies');
@@ -850,7 +850,8 @@ export function buildHandoffMarkdown({
   prReviews = [],
   allowUnchangedPrDiff = false,
 } = {}) {
-  const feedback = extractReviewFeedback(comments, prReviews);
+  // Reverse feedback to newest-first so the latest blocking PR review survives 8,000-char truncation (matching V2).
+  const feedback = extractReviewFeedback(comments, prReviews).reverse();
   const failedSummaries = extractFailedSummaries(comments);
   const feedbackBlocks = feedback.map(
     (f) => `### Feedback from @${f.author}${f.createdAt ? ` (${f.createdAt})` : ''}\n${f.excerpt}`,
@@ -910,6 +911,11 @@ function loadJobLogsFromDir(dirPath, checkRuns) {
   return map.size > 0 ? map : null;
 }
 
+function readJsonArg(filePath, fallback) {
+  if (!filePath || filePath === '-') return fallback;
+  return JSON.parse(readFileSync(filePath, 'utf8'));
+}
+
 function main(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === 'write-worker-config') {
@@ -924,16 +930,36 @@ function main(argv) {
   }
   if (cmd === 'failure-sig') {
     const [stage = 'agent', file = ''] = rest;
-    const text = file && existsSync(file) ? readFileSync(file, 'utf8') : '';
+    const text = file && file !== '-' ? readFileSync(file, 'utf8') : '';
     process.stdout.write(`${normalizeFailureSignature(stage, text)}\n`);
     return 0;
   }
   if (cmd === 'extract-judge-diag') {
-    const [file = '', maxLines = '35', maxChars = '3200'] = rest;
-    if (!file || !existsSync(file)) return 0;
-    const out = extractJudgeDiagnostics(readFileSync(file, 'utf8'), {
-      maxLines: Number(maxLines) || 35,
-      maxChars: Number(maxChars) || 3200,
+    const [filePath = '', maxLines = '35', maxChars = '3200'] = rest;
+    if (!filePath || !existsSync(filePath)) return 0;
+    // Refuse symlinks and non-regular files (prevents leaking arbitrary host files via symlinked judge.txt)
+    // and bound reads to the last 512 KiB.
+    const st = lstatSync(filePath);
+    if (!st.isFile()) return 0;
+    const maxBytes = 524288;
+    let raw = '';
+    if (st.size > maxBytes) {
+      const fd = openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(maxBytes);
+        const bytesRead = readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
+        raw = buf.subarray(0, bytesRead).toString('utf8');
+        const firstNl = raw.indexOf('\n');
+        if (firstNl >= 0) raw = raw.slice(firstNl + 1);
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      raw = readFileSync(filePath, 'utf8');
+    }
+    const out = extractJudgeDiagnostics(raw, {
+      maxLines: Math.max(1, Number(maxLines) || 35),
+      maxChars: Math.max(120, Number(maxChars) || 3200),
     });
     if (out) process.stdout.write(`${out}\n`);
     return 0;
@@ -946,7 +972,7 @@ function main(argv) {
   }
   if (cmd === 'select-failing-jobs') {
     const [checkRunsFile = '', maxJobsRaw = '3'] = rest;
-    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    const checkRuns = readJsonArg(checkRunsFile, []);
     for (const item of selectFailingActionJobIds(checkRuns, Number(maxJobsRaw) || 3)) {
       process.stdout.write(`${item.id}\n`);
     }
@@ -954,8 +980,8 @@ function main(argv) {
   }
   if (cmd === 'handoff') {
     const [issueNumber, attempt, tier, commentsFile = '', reviewsFile = ''] = rest;
-    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const comments = readJsonArg(commentsFile, []);
+    const prReviews = readJsonArg(reviewsFile, []);
     process.stdout.write(
       buildHandoffMarkdown({
         issueNumber,
@@ -974,7 +1000,7 @@ function main(argv) {
   }
   if (cmd === 'format-check-runs') {
     const [checkRunsFile = '', prNum = '', headSha = '', jobLogsDir = ''] = rest;
-    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    const checkRuns = readJsonArg(checkRunsFile, []);
     const jobLogs = loadJobLogsFromDir(jobLogsDir, checkRuns);
     const out = formatFailingCheckRuns(checkRuns, { prNum, headSha, jobLogs });
     if (out) process.stdout.write(`${out}\n`);
@@ -982,32 +1008,32 @@ function main(argv) {
   }
   if (cmd === 'check-clean-merge') {
     const [commentsFile = '', reviewsFile = '', checkRunsFile = ''] = rest;
-    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
-    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    const comments = readJsonArg(commentsFile, []);
+    const prReviews = readJsonArg(reviewsFile, []);
+    const checkRuns = readJsonArg(checkRunsFile, []);
     process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
     return 0;
   }
   if (cmd === 'check-up-to-date-merge-recovery') {
     const [commentsFile = '', reviewsFile = '', checkRunsFile = '', headSha = ''] = rest;
-    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
-    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    const comments = readJsonArg(commentsFile, []);
+    const prReviews = readJsonArg(reviewsFile, []);
+    const checkRuns = readJsonArg(checkRunsFile, []);
     process.stdout.write(`${isUpToDateMergeConflictRecovery(comments, prReviews, checkRuns, headSha)}\n`);
     return 0;
   }
   if (cmd === 'check-ci-rerun-eligible') {
     const [commentsFile = '', reviewsFile = '', checkRunsFile = ''] = rest;
-    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
-    const checkRuns = checkRunsFile && existsSync(checkRunsFile) ? JSON.parse(readFileSync(checkRunsFile, 'utf8')) : [];
+    const comments = readJsonArg(commentsFile, []);
+    const prReviews = readJsonArg(reviewsFile, []);
+    const checkRuns = readJsonArg(checkRunsFile, []);
     process.stdout.write(`${isCiRerunEligible(comments, prReviews, checkRuns)}\n`);
     return 0;
   }
   if (cmd === 'should-handoff') {
     const [commentsFile = '', reviewsFile = ''] = rest;
-    const comments = commentsFile && existsSync(commentsFile) ? JSON.parse(readFileSync(commentsFile, 'utf8')) : [];
-    const prReviews = reviewsFile && existsSync(reviewsFile) ? JSON.parse(readFileSync(reviewsFile, 'utf8')) : [];
+    const comments = readJsonArg(commentsFile, []);
+    const prReviews = readJsonArg(reviewsFile, []);
     process.stdout.write(`${shouldGenerateHandoff(comments, prReviews)}\n`);
     return 0;
   }

@@ -71,9 +71,10 @@ function defaultRunGit(args) {
 /**
  * Collapses oversized pure-deleted file bodies (> maxDeletedChars) when the uncollapsed diff exceeds
  * maxChars, preserving exact git headers (`diff --git`, `deleted file mode`, `--- a/...`, `+++ /dev/null`)
- * and line counts while keeping all added/modified/renamed hunks 100% verbatim.
- * Protected-path deletions covered by explicit path lists in `guard/flags.sh` and `guard/judge.sh --diff-filter=AMD`
- * remain enforced fail-closed, and collapsed bodies remain readable directly in the base workspace.
+ * and line counts while keeping all added/modified/renamed hunks 100% verbatim (intentionally does NOT
+ * mark the chunk truncated so bulk-deletion PRs remain approvable; protected-path deletions are enforced
+ * fail-closed by `guard/flags.sh` (`--diff-filter=D`) and `guard/judge.sh` (`git diff --quiet`), and
+ * collapsed bodies remain readable directly in the base workspace).
  */
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');

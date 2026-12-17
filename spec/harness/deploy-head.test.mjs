@@ -332,6 +332,180 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       assert.match(res.stderr, /failed to compare/);
     });
   });
+
+  it('uses default workflow list (skipping 404 ci.yml), fails closed on runs/jobs HTTP errors, and enforces >250 commits / >=300 files caps', () => {
+    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): ci.yml 404 skipped, engine-build.yml checked, app-ci.yml deployed -> refuses rollback
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+          },
+        },
+        'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          body: { workflow_runs: [] },
+        },
+        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          body: {
+            workflow_runs: [{ id: 8001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
+          },
+        },
+        'repos/org/repo/actions/runs/8001/jobs?per_page=100': {
+          body: {
+            total_count: 1,
+            jobs: [{ name: 'Deploy Production', status: 'completed', conclusion: 'success' }],
+          },
+        },
+      });
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_REPO: 'org/repo',
+        GITHUB_SHA: SHA_TARGET,
+        VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+      };
+      delete env.VERIFY_DEPLOY_WORKFLOWS;
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /refusing rollback production deploy.*app-ci\.yml/);
+    });
+
+    // 2. Non-404 HTTP 500 on Actions workflow runs lookup fails closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+          },
+        },
+        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          error: 'HTTP 500 Internal Server Error',
+        },
+      });
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /failed to list main-push runs/);
+    });
+
+    // 3. HTTP 500 on Actions run jobs lookup fails closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+          },
+        },
+        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+          body: {
+            workflow_runs: [{ id: 8002, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
+          },
+        },
+        'repos/org/repo/actions/runs/8002/jobs?per_page=100': {
+          error: 'HTTP 502 Bad Gateway',
+        },
+      });
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_WORKFLOWS: 'ci.yml',
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /failed to inspect jobs/);
+    });
+
+    // 4. >250 commits cap refuses stale deploy fail-closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 251,
+            behind_by: 0,
+            total_commits: 251,
+            files: [{ filename: 'docs/a.md' }],
+            commits: [],
+          },
+        },
+      });
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /refusing stale production deploy.*ahead_by=251/);
+    });
+
+    // 5. >=300 files truncation cap refuses stale deploy fail-closed
+    withTempDir((dir) => {
+      const files300 = Array.from({ length: 300 }, (_, i) => ({ filename: `docs/f${i}.md` }));
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: files300,
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+          },
+        },
+      });
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /truncated at >=300 files/);
+    });
+  });
 });
 
 describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {

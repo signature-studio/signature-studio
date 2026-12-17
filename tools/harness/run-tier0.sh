@@ -211,7 +211,8 @@ if [ "${#lint_targets[@]}" -gt 0 ]; then
     exit 1
   fi
   scrub_run app/node_modules/.bin/oxlint --deny-warnings "${lint_targets[@]}"
-  scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}"
+  # Exclude opencode-v3.jsonc from oxfmt (oxfmt inserts trailing commas in .jsonc, which breaks strict JSON.parse after // comment stripping).
+  scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}" '!tools/harness/opencode-v3.jsonc'
 fi
 
 # Run modular V3 behavioral specs unconditionally (fail-closed if required spec/ci/*.test.mjs are absent).

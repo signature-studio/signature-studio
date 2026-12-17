@@ -210,7 +210,7 @@ test('HRN-04 / GHS-07: validatePmPlan enforces unified strict accept on regular 
 
   // V3 marker strictly required (no V2 marker fallback per L-103/L-108)
   assert.equal(hasClientErrorTriageMarker('<!-- harness-v3:client-error-triage -->'), true);
-  assert.equal(hasClientErrorTriageMarker('<!-- harness-v' + '2:client-error-triage -->'), false);
+  assert.equal(hasClientErrorTriageMarker('<!-- harness-v2:client-error-triage -->'), false);
 });
 
 test('HRN-01: validatePmPlan rejects tasks targeting locked governance or harness paths', () => {
@@ -1742,4 +1742,299 @@ test('L-129 crash-recovery: client-error close retries 3x and open verdict-comme
   assert.equal(commentPosts, 0, 'resumed verdict must NOT post a duplicate verdict comment');
   assert.equal(patchAttempts, 3, 'close PATCH must retry transient failures up to 3 attempts');
   assert.equal(resumedRes.clientErrors[0].resumed, true);
+});
+
+test('split compensation safeguards: late re-verification failure compensates; post-close transport error re-verifies target state before compensating', () => {
+  const projectMetaResp = JSON.stringify({
+    data: {
+      repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+      organization: {
+        projectV2: {
+          id: 'P1',
+          statusField: {
+            id: 'F_STATUS',
+            options: [
+              { id: 'O_READY', name: 'Ready' },
+              { id: 'O_BACKLOG', name: 'Backlog' },
+              { id: 'O_DONE', name: 'Done' },
+            ],
+          },
+          sizeField: {
+            id: 'F_SIZE',
+            options: [
+              { id: 'SZ_S', name: 'S' },
+              { id: 'SZ_M', name: 'M' },
+              { id: 'SZ_L', name: 'L' },
+              { id: 'SZ_XL', name: 'XL' },
+            ],
+          },
+        },
+      },
+    },
+  });
+  const baseSplitPlan = {
+    action: 'apply',
+    mode: 'replenish',
+    issues: [],
+    unblocks: [{ issue: 90, removeBlocker: 80, reason: 'detach after split' }],
+    splits: [
+      {
+        targetIssue: 80,
+        reason: 'too large',
+        dropTargetBlockers: [],
+        inheritedBlockers: [],
+        replacements: [
+          {
+            title: 'Implement ss_part_alpha in app/src/audio/alpha.ts',
+            body: 'Alpha.\n\n```accept\nnpm --prefix app test\n```',
+            size: 'S',
+            blockedBy: [],
+            blockedByLocal: [],
+          },
+          {
+            title: 'Implement ss_part_beta in app/src/audio/beta.ts',
+            body: 'Beta.\n\n```accept\nnpm --prefix app test\n```',
+            size: 'S',
+            blockedBy: [],
+            blockedByLocal: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const makeLiveIssueNode = (n, state80 = 'OPEN') => {
+    const num = Number(n);
+    if (num === 80) {
+      return {
+        id: 'NODE_80',
+        number: 80,
+        state: state80,
+        author: { __typename: 'User', login: 'pycabbage' },
+        issueType: { name: 'Task' },
+        projectItems: { nodes: [{ id: 'PI_80', project: { number: 3 }, fieldValueByName: { name: 'Ready' } }] },
+        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+        blocking: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'NODE_90', number: 90, state: 'OPEN' }] },
+      };
+    }
+    return {
+      id: `NODE_${num}`,
+      number: num,
+      state: 'OPEN',
+      author: { __typename: 'User', login: 'pycabbage' },
+      issueType: { name: 'Task' },
+      projectItems: { nodes: [{ id: `PI_${num}`, project: { number: 3 }, fieldValueByName: { name: 'Backlog' } }] },
+      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'NODE_80', number: 80, state: 'OPEN' }] },
+      blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+    };
+  };
+
+  // Case 1: Late pre-close re-verification lookup throws -> MUST compensate both created replacements before rethrowing
+  {
+    let issue80Queries = 0;
+    let nextRep = 910;
+    const compPatches = [];
+    assert.throws(
+      () =>
+        applyPlan('signature-studio/signature-studio', baseSplitPlan, {
+          execGh: (args) => {
+            if (args[1] === '-X') {
+              if (args[2] === 'PATCH') compPatches.push(args[3]);
+              return '{}';
+            }
+            const ep = args[args.length - 1];
+            if (ep.includes('/comments')) return JSON.stringify([[]]);
+            if (ep.includes('/pulls?state=open')) return JSON.stringify([]);
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('projectV2')) return projectMetaResp;
+            if (q.includes('createIssue')) {
+              nextRep += 1;
+              return JSON.stringify({
+                data: {
+                  createIssue: { issue: { id: `I_${nextRep}`, number: nextRep, url: `https://example/${nextRep}` } },
+                },
+              });
+            }
+            if (q.includes('issue(number:')) {
+              const n = Number((args.find((a) => a.startsWith('number=')) || '').split('=')[1]);
+              if (n === 80) {
+                issue80Queries += 1;
+                if (issue80Queries >= 2) throw new Error('HTTP 502 late re-verification outage');
+              }
+              return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n) } } });
+            }
+            if (q.includes('addProjectV2ItemById')) {
+              return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT1' } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+            }
+            return JSON.stringify({ data: {} });
+          },
+        }),
+      /late re-verification outage/,
+    );
+    assert.ok(compPatches.some((p) => p.endsWith('/issues/911')));
+    assert.ok(compPatches.some((p) => p.endsWith('/issues/912')));
+  }
+
+  // Case 2: Split close PATCH throws after committing server-side (re-fetched state=CLOSED) -> keep replacements & complete split
+  {
+    let issue80Queries = 0;
+    let nextRep = 920;
+    let unblocked = false;
+    const compPatches = [];
+    const res = applyPlan('signature-studio/signature-studio', baseSplitPlan, {
+      execGh: (args) => {
+        if (args[1] === '-X') {
+          if (args[2] === 'PATCH' && args[3].endsWith('/issues/80')) {
+            throw new Error('HTTP 502 transport reset after commit');
+          }
+          if (args[2] === 'PATCH') compPatches.push(args[3]);
+          return '{}';
+        }
+        const ep = args[args.length - 1];
+        if (ep.includes('/comments')) return JSON.stringify([[]]);
+        if (ep.includes('/pulls?state=open')) return JSON.stringify([]);
+        const q = args.find((a) => a.startsWith('query=')) || '';
+        if (q.includes('projectV2')) return projectMetaResp;
+        if (q.includes('createIssue')) {
+          nextRep += 1;
+          return JSON.stringify({
+            data: {
+              createIssue: { issue: { id: `I_${nextRep}`, number: nextRep, url: `https://example/${nextRep}` } },
+            },
+          });
+        }
+        if (q.includes('issue(number:')) {
+          const n = Number((args.find((a) => a.startsWith('number=')) || '').split('=')[1]);
+          if (n === 80) {
+            issue80Queries += 1;
+            return JSON.stringify({
+              data: { repository: { issue: makeLiveIssueNode(80, issue80Queries >= 3 ? 'CLOSED' : 'OPEN') } },
+            });
+          }
+          return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n) } } });
+        }
+        if (q.includes('removeBlockedBy')) {
+          unblocked = true;
+          return JSON.stringify({ data: { removeBlockedBy: { issue: { id: 'ok' } } } });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT1' } } } });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+        }
+        return JSON.stringify({ data: {} });
+      },
+    });
+    assert.equal(compPatches.length, 0, 'must NOT compensate replacements when target is already CLOSED');
+    assert.equal(res.splits.length, 1);
+    assert.equal(unblocked, true);
+  }
+
+  // Case 3: Split close PATCH throws and re-fetched state=OPEN -> compensate replacements & throw
+  {
+    let nextRep = 930;
+    let unblocked = false;
+    const compPatches = [];
+    assert.throws(
+      () =>
+        applyPlan('signature-studio/signature-studio', baseSplitPlan, {
+          execGh: (args) => {
+            if (args[1] === '-X') {
+              if (args[2] === 'PATCH' && args[3].endsWith('/issues/80')) {
+                throw new Error('HTTP 500 close rejected');
+              }
+              if (args[2] === 'PATCH') compPatches.push(args[3]);
+              return '{}';
+            }
+            const ep = args[args.length - 1];
+            if (ep.includes('/comments')) return JSON.stringify([[]]);
+            if (ep.includes('/pulls?state=open')) return JSON.stringify([]);
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('projectV2')) return projectMetaResp;
+            if (q.includes('createIssue')) {
+              nextRep += 1;
+              return JSON.stringify({
+                data: {
+                  createIssue: { issue: { id: `I_${nextRep}`, number: nextRep, url: `https://example/${nextRep}` } },
+                },
+              });
+            }
+            if (q.includes('issue(number:')) {
+              const n = Number((args.find((a) => a.startsWith('number=')) || '').split('=')[1]);
+              return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n, 'OPEN') } } });
+            }
+            if (q.includes('removeBlockedBy')) {
+              unblocked = true;
+              return JSON.stringify({ data: { removeBlockedBy: { issue: { id: 'ok' } } } });
+            }
+            if (q.includes('addProjectV2ItemById')) {
+              return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT1' } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+            }
+            return JSON.stringify({ data: {} });
+          },
+        }),
+      /close rejected/,
+    );
+    assert.ok(compPatches.some((p) => p.endsWith('/issues/931')));
+    assert.ok(compPatches.some((p) => p.endsWith('/issues/932')));
+    assert.equal(unblocked, false);
+  }
+
+  // Case 4: Split close PATCH throws AND post-close state re-fetch fails (UNKNOWN) -> leave replacements open fail-closed
+  {
+    let issue80Queries = 0;
+    let nextRep = 940;
+    const compPatches = [];
+    assert.throws(
+      () =>
+        applyPlan('signature-studio/signature-studio', baseSplitPlan, {
+          execGh: (args) => {
+            if (args[1] === '-X') {
+              if (args[2] === 'PATCH' && args[3].endsWith('/issues/80')) {
+                throw new Error('HTTP 502 timeout');
+              }
+              if (args[2] === 'PATCH') compPatches.push(args[3]);
+              return '{}';
+            }
+            const ep = args[args.length - 1];
+            if (ep.includes('/comments')) return JSON.stringify([[]]);
+            if (ep.includes('/pulls?state=open')) return JSON.stringify([]);
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('projectV2')) return projectMetaResp;
+            if (q.includes('createIssue')) {
+              nextRep += 1;
+              return JSON.stringify({
+                data: {
+                  createIssue: { issue: { id: `I_${nextRep}`, number: nextRep, url: `https://example/${nextRep}` } },
+                },
+              });
+            }
+            if (q.includes('issue(number:')) {
+              const n = Number((args.find((a) => a.startsWith('number=')) || '').split('=')[1]);
+              if (n === 80) {
+                issue80Queries += 1;
+                if (issue80Queries >= 3) throw new Error('HTTP 503 state check failed');
+              }
+              return JSON.stringify({ data: { repository: { issue: makeLiveIssueNode(n, 'OPEN') } } });
+            }
+            if (q.includes('addProjectV2ItemById')) {
+              return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT1' } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+            }
+            return JSON.stringify({ data: {} });
+          },
+        }),
+      /live target state could not be verified/,
+    );
+    assert.equal(compPatches.length, 0, 'UNKNOWN post-close state must leave replacements open fail-closed');
+  }
 });

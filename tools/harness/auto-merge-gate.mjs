@@ -216,24 +216,14 @@ export function requiredChecksForScope({ engineChanged, appOrHarnessChanged }) {
   return req;
 }
 
-function normalizeCheckName(name = '') {
-  const s = String(name).trim();
-  if (s.startsWith('Tier-0 Fast Gate')) return CHECK_TIER0;
-  if (s.startsWith('Build Engine & Bundle')) return CHECK_BUILD_ENGINE;
-  if (s.startsWith('Tier-1 Perf Gate')) return 'Tier-1 Perf Gate';
-  const e2eMatch = /^Tier-1 E2E \((smoke-dpr1|smoke-dpr2|regression-dpr1|regression-dpr2)(?:,[^)]*)?\)$/.exec(s);
-  if (e2eMatch) return `Tier-1 E2E (${e2eMatch[1]})`;
-  return s;
-}
-
 export function latestCheckRunsByName(checkRuns = []) {
   const map = new Map();
   for (const run of checkRuns) {
     if (!run?.name) continue;
-    const canonical = normalizeCheckName(run.name);
-    const prev = map.get(canonical);
+    const name = String(run.name).trim();
+    const prev = map.get(name);
     if (!prev || Number(run.id ?? 0) >= Number(prev.id ?? 0)) {
-      map.set(canonical, run);
+      map.set(name, run);
     }
   }
   return map;
@@ -280,6 +270,16 @@ export function isAutoMergeCheck(name = '', selfCheckName = '') {
 
 export function isNonBlockingPreviewCheck(name = '') {
   return String(name).startsWith('Deploy PR Worker Preview');
+}
+
+export function isCancelledMatrixPlaceholderCheck(name = '', run = null, enforcedChecks = null) {
+  const s = String(name ?? '');
+  return (
+    run?.status === 'completed' &&
+    String(run?.conclusion ?? '').toLowerCase() === 'cancelled' &&
+    /\$\{\{\s*matrix\.[^}]+\}\}/.test(s) &&
+    !enforcedChecks?.requiredContexts?.has(s)
+  );
 }
 
 export function extractEnforcedBranchChecks(branchRules = []) {
@@ -426,7 +426,7 @@ export function buildMergeCommandArgs({ prNum, repo, headSha, action, hasMergeQu
 
 export function dependabotExternalWorkflows({ engineChanged = false, appOrHarnessChanged = false } = {}) {
   if (!engineChanged && !appOrHarnessChanged) return [];
-  const workflows = ['ci.yml', 'app-ci.yml'];
+  const workflows = ['app-ci.yml'];
   if (engineChanged) workflows.push('engine-build.yml');
   return workflows;
 }
@@ -667,10 +667,18 @@ export function evaluateAutoMerge({
     for (const [name, run] of map.entries()) {
       if (isAutoMergeCheck(name, selfCheckName)) continue;
       if (isNonBlockingPreviewCheck(name) && !enforcedChecks?.requiredContexts?.has(name)) continue;
+      if (isCancelledMatrixPlaceholderCheck(name, run, enforcedChecks)) continue;
       if (isCodeQlCheck(name)) sawCodeQl = true;
       if (run.status !== 'completed') {
-        if (isCodeQlCheck(name)) pendingCodeQl.push(name);
-        else pendingNonCodeQl.push(`${labelPrefix}${name}`);
+        if (isCodeQlCheck(name)) {
+          const enforced =
+            enforcedChecks != null &&
+            (Boolean(enforcedChecks.requiredContexts?.has(name)) || Boolean(enforcedChecks.hasCodeScanningCodeQl));
+          if (enforced) pendingCodeQl.push(name);
+          else pendingNonCodeQl.push(`${labelPrefix}${name}`);
+        } else {
+          pendingNonCodeQl.push(`${labelPrefix}${name}`);
+        }
       } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
         failing.push(`${labelPrefix}${name}=${run.conclusion}`);
       }
@@ -683,8 +691,7 @@ export function evaluateAutoMerge({
     pendingCodeQl.push('CodeQL');
   }
   for (const ctx of enforcedChecks?.requiredContexts ?? []) {
-    const norm = normalizeCheckName(ctx);
-    if (ctx && ctx !== selfCheckName && !latest.has(norm)) pendingNonCodeQl.push(ctx);
+    if (ctx && ctx !== selfCheckName && !latest.has(ctx)) pendingNonCodeQl.push(ctx);
   }
   if (failing.length > 0) {
     return { action: 'block', reason: `failing check runs: ${failing.join(', ')}` };

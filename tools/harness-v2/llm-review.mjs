@@ -76,9 +76,10 @@ function defaultRunGit(args) {
 }
 
 // Omits >4 KiB pure-deleted file bodies when the uncollapsed diff exceeds maxChars, preventing
-// multi-chunk timeouts on bulk-deletion PRs; protected-path deletions covered by explicit path lists
-// in guard/flags.sh and guard/judge.sh (--diff-filter=AMD) remain enforced fail-closed, and collapsed
-// bodies remain readable directly in the base workspace.
+// multi-chunk timeouts on bulk-deletion PRs while keeping all added/modified/renamed hunks 100% verbatim
+// (intentionally does NOT set truncated=true so demolition PRs remain approvable; protected-path deletions
+// are enforced fail-closed by guard/flags.sh --diff-filter=D and guard/judge.sh git diff --quiet, and
+// collapsed bodies remain directly readable in the base workspace).
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');
   if (!text) return '';

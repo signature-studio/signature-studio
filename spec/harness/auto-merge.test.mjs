@@ -12,6 +12,7 @@ import {
   autoMergeExitCode,
   buildMergeCommandArgs,
   closeOrphanPrIfIssueClosed,
+  dependabotExternalWorkflows,
   detectPrScope,
   disarmStaleAutoMerge,
   evaluateAutoMerge,
@@ -19,6 +20,7 @@ import {
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
   fetchDependabotExternalCheckRuns,
+  isCancelledMatrixPlaceholderCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
   matchesDependabotRunTitle,
@@ -566,8 +568,8 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.ok(waiting.pending.includes(CHECK_BUILD_ENGINE));
   });
 
-  it('arms auto-merge when only CodeQL is pending on a worker PR', () => {
-    const res = evaluateAutoMerge({
+  it('arms auto-merge only for enforced pending CodeQL, exempts cancelled matrix placeholders, and uses exact check names', () => {
+    const enforcedCodeQl = evaluateAutoMerge({
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
@@ -578,7 +580,89 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
       baseMergeQueue: EMPTY_MQ,
     });
-    assert.equal(res.action, 'arm-auto');
+    assert.equal(enforcedCodeQl.action, 'arm-auto');
+
+    // Non-enforced pending CodeQL (hasCodeScanningCodeQl=false, not in requiredContexts) MUST wait rather than arm-auto
+    const nonEnforcedCodeQl = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+        { id: 99, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
+      ],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(nonEnforcedCodeQl.action, 'wait');
+    assert.equal(nonEnforcedCodeQl.waitKind, 'checks');
+
+    // Exact check name matching: prefix-spoofed check runs MUST NOT satisfy required checks
+    const prefixSpoof = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks(['Tier-0 Fast Gate spoofed', CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(prefixSpoof.action, 'wait');
+    assert.ok(prefixSpoof.pending.includes(CHECK_TIER0));
+
+    // Cancelled unexpanded matrix placeholder check is exempt unless required; real cancelled checks still block
+    const placeholderRun = {
+      id: 120,
+      name: 'Tier-1 E2E (${{ matrix.name }})',
+      status: 'completed',
+      conclusion: 'cancelled',
+    };
+    assert.equal(isCancelledMatrixPlaceholderCheck(placeholderRun.name, placeholderRun, ENFORCED_BASE), true);
+    assert.equal(
+      isCancelledMatrixPlaceholderCheck(placeholderRun.name, placeholderRun, {
+        ...ENFORCED_BASE,
+        requiredContexts: new Set([placeholderRun.name]),
+      }),
+      false,
+    );
+    assert.equal(
+      isCancelledMatrixPlaceholderCheck(
+        'Tier-1 E2E (smoke-dpr1)',
+        { id: 121, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'cancelled' },
+        ENFORCED_BASE,
+      ),
+      false,
+    );
+    const withPlaceholder = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]), placeholderRun],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(withPlaceholder.action, 'merge-now');
+
+    const realCancelled = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [
+        ...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        { id: 122, name: 'Extra Check', status: 'completed', conclusion: 'cancelled' },
+      ],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(realCancelled.action, 'block');
+    assert.match(realCancelled.reason, /Extra Check=cancelled/);
+
+    // Dependabot external workflow selection matches existing live workflows (app-ci.yml + optional engine-build.yml)
+    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: false, engineChanged: false }), []);
+    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: false }), ['app-ci.yml']);
+    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: true }), [
+      'app-ci.yml',
+      'engine-build.yml',
+    ]);
   });
 
   it('enforces Dependabot allowlist and bidirectional Merge Queue isolation', () => {
@@ -871,9 +955,9 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
         `${hc.label} must disarm armed PR`,
       );
     }
-    // Intentionally matches V2 L1215: an operator-armed non-worker PR without the `auto-merge` label and without
-    // `do-not-merge` is outside harness auto-merge scope (skip without hold=true), so the harness leaves operator
-    // auto-merge untouched; adding `do-not-merge` or the `auto-merge` label brings it under hold disarm.
+    // An operator-armed non-worker PR without the `auto-merge` label and without `do-not-merge` is outside harness
+    // auto-merge scope (skip without hold=true), so the harness leaves operator auto-merge untouched; adding
+    // `do-not-merge` or the `auto-merge` label brings it under hold disarm.
     const humanArmedPr = makeWorkerPr({
       user: { login: 'pycabbage', type: 'User' },
       head: { ref: 'v3/harness-scripts', sha: HEAD_SHA, repo: { full_name: REPO } },

@@ -42,6 +42,11 @@ const PREPARE_BRANCH_SH = path.join(REPO, 'tools', 'harness', 'prepare-worker-br
 const FORMAT_PR_BODY_SH = path.join(REPO, 'tools', 'harness', 'format-pr-body.sh');
 
 test('worker-handoff: buildWorkerOpenCodeConfig loads Tier-2 policies and fails closed on missing slow model', () => {
+  // opencode-v3.jsonc must parse with strict JSON.parse after stripping // comment lines only (zero trailing commas)
+  const rawJsonc = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'opencode-v3.jsonc'), 'utf8');
+  const strictParsed = JSON.parse(rawJsonc.replace(/^\s*\/\/.*$/gm, ''));
+  assert.ok(Array.isArray(strictParsed.policies) && strictParsed.policies.length > 0);
+
   const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'console-test/primary-model' });
   assert.equal(cfg.model, 'console-test/primary-model');
   assert.ok(Array.isArray(cfg.policies) && cfg.policies.length > 0);
@@ -181,6 +186,34 @@ test('worker-handoff: formatPrReviewExcerpt & extractReviewFeedback preserve Blo
     [{ id: 30, state: 'APPROVED', user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, body: 'Approved' }],
   );
   assert.equal(mirrorSuppressed.length, 0);
+
+  // buildHandoffMarkdown orders review feedback newest-first so the latest blocking review survives 8,000-char cap
+  const oldHumanComments = Array.from({ length: 4 }, (_, i) => ({
+    user: { login: 'pycabbage', type: 'User' },
+    author_association: 'OWNER',
+    created_at: `2026-12-18T00:0${i}:00Z`,
+    body: Array.from({ length: 15 }, (__, j) => `OLD_COMMENT_${i}_LINE_${j}: ${'P'.repeat(160)}`).join('\n'),
+  }));
+  const newestBlocking = {
+    id: 99,
+    state: 'CHANGES_REQUESTED',
+    user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+    submitted_at: '2026-12-18T01:00:00Z',
+    body: '### Blocking Findings\n- NEWEST_BLOCKING_REVIEW_MUST_SURVIVE',
+  };
+  const handoffNewestFirst = buildHandoffMarkdown({
+    issueNumber: 42,
+    attempt: 3,
+    tier: 'primary',
+    comments: oldHumanComments,
+    prReviews: [newestBlocking],
+  });
+  assert.match(handoffNewestFirst, /NEWEST_BLOCKING_REVIEW_MUST_SURVIVE/);
+  const newestIdx = handoffNewestFirst.indexOf('NEWEST_BLOCKING_REVIEW_MUST_SURVIVE');
+  const oldestIdx = handoffNewestFirst.indexOf('OLD_COMMENT_0_LINE_0');
+  if (oldestIdx >= 0) {
+    assert.ok(newestIdx < oldestIdx, 'newest review must precede older comments in handoff');
+  }
 });
 
 test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extract V3 worker failures and feed buildHandoffMarkdown', () => {
@@ -223,7 +256,7 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
 
   // V2 Independent Diff Review heading is NOT treated as redundant V3 PASS (L-103/L-108 zero legacy alias)
   const v2Heading = formatAttemptFailureExcerpt(
-    'Failed\n\n### diff-review.md\n```text\n## Harness V' + '2 Independent Diff Review: PASS\n```',
+    'Failed\n\n### diff-review.md\n```text\n## Harness V2 Independent Diff Review: PASS\n```',
   );
   assert.match(v2Heading, /### diff-review\.md/);
 
@@ -235,8 +268,8 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
 
   // Output redactions: </details, AWS AKIA, JWT, and 32-hex edge URLs (using repo wrangler account_id, zero synthetic split hex) + preview check exclusion
   const { accountId } = readEndpoint(path.join(REPO, 'app', 'wrangler.jsonc'));
-  const fakeAws = `AKIA${'1234567890ABCDEF'}`;
-  const fakeJwt = `eyJ${'a'.repeat(12)}.eyJ${'b'.repeat(12)}.${'c'.repeat(12)}`;
+  const fakeAws = 'AKIA1234567890ABCDEF';
+  const fakeJwt = 'eyJaaaaaaaaaaaa.eyJbbbbbbbbbbbb.cccccccccccc';
   const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${accountId}.example.com/x\n`);
   assert.doesNotMatch(diag, /<\/details>/i);
   assert.doesNotMatch(diag, /AKIA/);
@@ -375,6 +408,41 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
     });
     assert.equal(diagRes.status, 0, diagRes.stderr);
     assert.match(diagRes.stdout, /engine stop: plugin "sytrus"/);
+
+    // extract-judge-diag MUST refuse symlinks (empty output) and bound reads to the last 512 KiB
+    const judgeLink = path.join(tmp, 'judge-link.txt');
+    fs.symlinkSync(judgeFile, judgeLink);
+    const linkRes = spawnSync(process.execPath, [CLI_PATH, 'extract-judge-diag', judgeLink, '10', '500'], {
+      encoding: 'utf8',
+    });
+    assert.equal(linkRes.status, 0, linkRes.stderr);
+    assert.equal(linkRes.stdout, '');
+
+    const bigJudge = path.join(tmp, 'big-judge.txt');
+    const fillerLine = `${'noise '.repeat(16)}\n`;
+    const filler = fillerLine.repeat(6500);
+    assert.ok(Buffer.byteLength(filler, 'utf8') > 550000);
+    fs.writeFileSync(
+      bigJudge,
+      `engine stop: plugin "early-should-be-skipped" exit null stop "old"\n${filler}engine stop: plugin "late-tail-must-survive" exit null stop "trap"\n`,
+    );
+    const bigRes = spawnSync(process.execPath, [CLI_PATH, 'extract-judge-diag', bigJudge, '15', '1000'], {
+      encoding: 'utf8',
+    });
+    assert.equal(bigRes.status, 0, bigRes.stderr);
+    assert.match(bigRes.stdout, /late-tail-must-survive/);
+    assert.doesNotMatch(bigRes.stdout, /early-should-be-skipped/);
+
+    // Explicit missing non-empty file paths MUST fail closed (non-zero exit) across CLI verbs
+    const missingFile = path.join(tmp, 'does-not-exist.json');
+    for (const args of [
+      [CLI_PATH, 'check-clean-merge', missingFile],
+      [CLI_PATH, 'handoff', '42', '2', 'primary', missingFile],
+      [CLI_PATH, 'failure-sig', 'judge', missingFile],
+    ]) {
+      const failRes = spawnSync(process.execPath, args, { encoding: 'utf8' });
+      assert.equal(failRes.status, 1, `expected fail-closed exit 1 for ${args.join(' ')}`);
+    }
 
     const commentsFile = path.join(tmp, 'comments.json');
     const reviewsFile = path.join(tmp, 'reviews.json');

@@ -49,7 +49,7 @@
     { "action": "tool.use", "resource": "shell:gh api *dispatches*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:opencode api *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:*localhost:4096*", "effect": "deny" },
-    { "action": "tool.use", "resource": "shell:*127.0.0.1:4096*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*127.0.0.1:4096*", "effect": "deny" }
   ],
 
   "permissions": [],
@@ -61,8 +61,8 @@
       "model": "{env:OPENCODE_MODEL}",
       "permissions": [
         { "action": "question", "resource": "*", "effect": "deny" },
-        { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
-      ],
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" }
+      ]
     },
     "worker-slow": {
       "description": "Last-resort single-shot recovery worker (OPENCODE_MODEL_SLOW) invoked ONLY after OPENCODE_MODEL fails (never default; never twice in a row).",
@@ -70,8 +70,8 @@
       "model": "{env:OPENCODE_MODEL_SLOW}",
       "permissions": [
         { "action": "question", "resource": "*", "effect": "deny" },
-        { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
-      ],
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" }
+      ]
     },
     "reviewer": {
       "description": "Stateless read-only PR auditor (OPENCODE_MODEL).",
@@ -79,10 +79,10 @@
       "model": "{env:OPENCODE_MODEL}",
       "permissions": [
         { "action": "question", "resource": "*", "effect": "deny" },
-        { "action": "edit", "resource": "*", "effect": "deny" },
-      ],
+        { "action": "edit", "resource": "*", "effect": "deny" }
+      ]
     },
     "title": { "model": "{env:OPENCODE_MODEL}" },
-    "summary": { "model": "{env:OPENCODE_MODEL}" },
-  },
+    "summary": { "model": "{env:OPENCODE_MODEL}" }
+  }
 }

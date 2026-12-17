@@ -3,6 +3,8 @@
 // Unified strict accept validator (HRN-04, GHS-07) applied to ALL task sources.
 // Parses a single ```accept fenced block (1 line) and enforces a strict O(n) positive command allowlist:
 // - Only `&&`-chained allowlisted verification commands (zero pipes, subshells, backticks, redirects, `;`, `||`, `$`, `&`).
+// - Intentionally forbids `node -e`, shell variable expansion (`$`), `>` redirects, and arbitrary `test -f` per HRN-04
+//   (legacy Wave-2 batch generator `pm-work/tools/gen-wave-plugins.mjs` is superseded by single-plugin C-4 tasks).
 // - Never permits tools/harness/* (token/report/pm helpers), pm-work/findings/*.md, --no-run, --list, --report-only,
 //   guard/scan.sh flags or nonexistent file paths (preventing silent no-op checks), or unbounded
 //   tools/e2e/run.mjs --area without a non-empty, non-flag --only <id[,id]> value.

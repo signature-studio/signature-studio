@@ -650,9 +650,24 @@ export function applyPlan(repo, plan, deps = {}) {
     }
 
     // Late pre-close live re-verification: abort & compensate replacements if target gained an open PR,
-    // moved outside Backlog/Ready, closed, or gained uncovered dependents while replacements were being created.
-    const liveLate = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
-    const lateOpenPrs = fetchOpenWorkerPrsForIssue(repo, owner, targetNum, execGh);
+    // moved outside Backlog/Ready, closed, gained uncovered dependents, OR if the re-verification lookup fails.
+    let liveLate;
+    let lateOpenPrs;
+    try {
+      liveLate = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+      lateOpenPrs = fetchOpenWorkerPrsForIssue(repo, owner, targetNum, execGh);
+    } catch (err) {
+      const reason = `split #${targetNum} late re-verification failed: ${String(err?.message ?? err).slice(0, 160)}`;
+      const uncompensated = compensateSplitCreated(reason);
+      if (uncompensated.length > 0) {
+        const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
+        process.stderr.write(`pm-apply: late re-verification compensation incomplete: ${detail}\n`);
+        const wrapped = new Error(`${err?.message ?? err} (uncompensated replacements: ${detail})`);
+        wrapped.uncompensated = uncompensated;
+        throw wrapped;
+      }
+      throw err;
+    }
     const lateStatusAllowed = liveLate?.projectStatus == null || ALLOWED_SPLIT_STATUSES.has(liveLate.projectStatus);
     const lateUncoveredDeps = (liveLate?.openBlocking ?? []).filter((dep) => !coupledDepNums.has(dep));
     if (
@@ -686,6 +701,7 @@ export function applyPlan(repo, plan, deps = {}) {
       continue;
     }
 
+    let closeCommitted = false;
     try {
       const marker = `${PM_SPLIT_MARKER_PREFIX} replacements=${repNums.map((n) => `#${n}`).join(',')} -->`;
       execGh([
@@ -706,18 +722,40 @@ export function applyPlan(repo, plan, deps = {}) {
         '-f',
         'state_reason=not_planned',
       ]);
+      closeCommitted = true;
     } catch (err) {
-      const reason = `split #${targetNum} close failed: ${String(err?.message ?? err).slice(0, 160)}`;
-      const uncompensated = compensateSplitCreated(reason);
-      if (uncompensated.length > 0) {
-        const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
-        process.stderr.write(`pm-apply: split #${targetNum} close compensation incomplete: ${detail}\n`);
-        const wrapped = new Error(`${err?.message ?? err} (uncompensated replacements: ${detail})`);
-        wrapped.uncompensated = uncompensated;
+      // Re-verify target state before compensating so a post-commit transport error never closes
+      // replacement Tasks after the target already closed server-side (preserving scope fail-closed).
+      let postCloseState = 'UNKNOWN';
+      try {
+        const postCloseLive = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+        if (postCloseLive?.state === 'CLOSED' || postCloseLive?.state === 'OPEN') {
+          postCloseState = postCloseLive.state;
+        }
+      } catch {
+        postCloseState = 'UNKNOWN';
+      }
+      if (postCloseState === 'CLOSED') {
+        closeCommitted = true;
+      } else if (postCloseState === 'OPEN') {
+        const reason = `split #${targetNum} close failed: ${String(err?.message ?? err).slice(0, 160)}`;
+        const uncompensated = compensateSplitCreated(reason);
+        if (uncompensated.length > 0) {
+          const detail = uncompensated.map((u) => `#${u.issueNumber} (compensated: false: ${u.error})`).join(', ');
+          process.stderr.write(`pm-apply: split #${targetNum} close compensation incomplete: ${detail}\n`);
+          const wrapped = new Error(`${err?.message ?? err} (uncompensated replacements: ${detail})`);
+          wrapped.uncompensated = uncompensated;
+          throw wrapped;
+        }
+        throw err;
+      } else {
+        const wrapped = new Error(
+          `split #${targetNum} close threw and live target state could not be verified (leaving replacements ${repNums.map((n) => `#${n}`).join(', ')} open fail-closed): ${err?.message ?? err}`,
+        );
         throw wrapped;
       }
-      throw err;
     }
+    if (!closeCommitted) continue;
 
     for (let r = 0; r < splitCreated.length; r += 1) {
       createdIssues.push({ ...splitCreated[r], title: s.replacements[r].title });
