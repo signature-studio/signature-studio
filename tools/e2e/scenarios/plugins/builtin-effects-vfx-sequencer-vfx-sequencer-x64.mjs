@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-vfx-sequencer-vfx-sequencer-x64',
   covers: ['plugins/effects/vfx-sequencer-vfx-sequencer-x64', 'plugins/window/effects-vfx-sequencer-vfx-sequencer-x64', 'plugins/param/effects-vfx-sequencer-vfx-sequencer-x64', 'plugins/audio/effects-vfx-sequencer-vfx-sequencer-x64', 'plugins/stop/effects-vfx-sequencer-vfx-sequencer-x64'],
-  expectFail: '#1460',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "VFX Sequencer", kind: 'effects' });
   },

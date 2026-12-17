@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-plucked-plucked-x64',
   covers: ['plugins/generators/plucked-plucked-x64', 'plugins/window/generators-plucked-plucked-x64', 'plugins/param/generators-plucked-plucked-x64', 'plugins/audio/generators-plucked-plucked-x64', 'plugins/stop/generators-plucked-plucked-x64'],
-  expectFail: '#1474',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Plucked!", kind: 'generators' });
   },

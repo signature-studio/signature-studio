@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-fruity-multiband-compressor-fruity-multiband-compressor-x64',
   covers: ['plugins/window/effects-fruity-multiband-compressor-fruity-multiband-compressor-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1444',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Fruity Multiband Compressor");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

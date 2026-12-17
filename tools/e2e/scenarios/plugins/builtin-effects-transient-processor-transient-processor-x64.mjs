@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-transient-processor-transient-processor-x64',
   covers: ['plugins/effects/transient-processor-transient-processor-x64', 'plugins/window/effects-transient-processor-transient-processor-x64', 'plugins/param/effects-transient-processor-transient-processor-x64', 'plugins/audio/effects-transient-processor-transient-processor-x64', 'plugins/stop/effects-transient-processor-transient-processor-x64'],
-  expectFail: '#1457',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Transient Processor", kind: 'effects' });
   },

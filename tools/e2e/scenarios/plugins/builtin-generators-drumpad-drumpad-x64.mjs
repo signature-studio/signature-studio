@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-drumpad-drumpad-x64',
   covers: ['plugins/generators/drumpad-drumpad-x64', 'plugins/window/generators-drumpad-drumpad-x64', 'plugins/param/generators-drumpad-drumpad-x64', 'plugins/audio/generators-drumpad-drumpad-x64', 'plugins/stop/generators-drumpad-drumpad-x64'],
-  expectFail: '#1465',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Drumpad", kind: 'generators' });
   },

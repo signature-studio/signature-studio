@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-equo-equo-x64',
   covers: ['plugins/effects/equo-equo-x64', 'plugins/window/effects-equo-equo-x64', 'plugins/param/effects-equo-equo-x64', 'plugins/audio/effects-equo-equo-x64', 'plugins/stop/effects-equo-equo-x64'],
-  expectFail: '#1434',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "EQUO", kind: 'effects' });
   },

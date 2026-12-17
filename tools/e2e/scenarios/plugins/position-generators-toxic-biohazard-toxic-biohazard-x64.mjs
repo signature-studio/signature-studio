@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-generators-toxic-biohazard-toxic-biohazard-x64',
   covers: ['plugins/window/generators-toxic-biohazard-toxic-biohazard-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1476',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Toxic Biohazard");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

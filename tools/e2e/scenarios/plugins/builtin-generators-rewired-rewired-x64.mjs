@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-rewired-rewired-x64',
   covers: ['plugins/generators/rewired-rewired-x64', 'plugins/window/generators-rewired-rewired-x64', 'plugins/param/generators-rewired-rewired-x64', 'plugins/audio/generators-rewired-rewired-x64', 'plugins/stop/generators-rewired-rewired-x64'],
-  expectFail: '#1474',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "ReWired", kind: 'generators' });
   },

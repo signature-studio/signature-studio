@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-vfx-level-scaler-vfx-level-scaler-x64',
   covers: ['plugins/window/effects-vfx-level-scaler-vfx-level-scaler-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1460',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "VFX Level Scaler");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

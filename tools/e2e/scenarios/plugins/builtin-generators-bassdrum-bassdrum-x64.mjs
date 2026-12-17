@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-bassdrum-bassdrum-x64',
   covers: ['plugins/generators/bassdrum-bassdrum-x64', 'plugins/window/generators-bassdrum-bassdrum-x64', 'plugins/param/generators-bassdrum-bassdrum-x64', 'plugins/audio/generators-bassdrum-bassdrum-x64', 'plugins/stop/generators-bassdrum-bassdrum-x64'],
-  expectFail: '#1463',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "BassDrum", kind: 'generators' });
   },

@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-wasp-xt-wasp-xt-x64',
   covers: ['plugins/generators/wasp-xt-wasp-xt-x64', 'plugins/window/generators-wasp-xt-wasp-xt-x64', 'plugins/param/generators-wasp-xt-wasp-xt-x64', 'plugins/audio/generators-wasp-xt-wasp-xt-x64', 'plugins/stop/generators-wasp-xt-wasp-xt-x64'],
-  expectFail: '#1477',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Wasp XT", kind: 'generators' });
   },

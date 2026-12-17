@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-fruity-html-notebook-fruity-html-notebook-x64',
   covers: ['plugins/window/effects-fruity-html-notebook-fruity-html-notebook-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1442',
+  expectFail: '#1953',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Fruity HTML NoteBook");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

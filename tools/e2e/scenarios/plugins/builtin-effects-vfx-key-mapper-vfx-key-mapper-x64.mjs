@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-vfx-key-mapper-vfx-key-mapper-x64',
   covers: ['plugins/effects/vfx-key-mapper-vfx-key-mapper-x64', 'plugins/window/effects-vfx-key-mapper-vfx-key-mapper-x64', 'plugins/param/effects-vfx-key-mapper-vfx-key-mapper-x64', 'plugins/audio/effects-vfx-key-mapper-vfx-key-mapper-x64', 'plugins/stop/effects-vfx-key-mapper-vfx-key-mapper-x64'],
-  expectFail: '#1459',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "VFX Key Mapper", kind: 'effects' });
   },

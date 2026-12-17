@@ -218,8 +218,8 @@ export const GATING_ALLOWED_MARKS = Object.freeze({
   smoke: Object.freeze({}),
   regression: Object.freeze({
     'language-switch-all-7': Object.freeze({
-      expectFail: Object.freeze(['#1395', 'new']),
-      expectStop: Object.freeze(['#1395']),
+      expectFail: Object.freeze(['new']),
+      expectStop: Object.freeze([]),
     }),
   }),
   delivery: Object.freeze({}),
@@ -233,7 +233,7 @@ export const GATING_MARKED_FILES = Object.freeze({
   regression: Object.freeze({
     'language-switch-all-7': Object.freeze({
       file: 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs',
-      bodySha256: 'c7ecdac3c58a910f4f573f36e68d611279793956ced20ac4e1b504e41e72353e',
+      bodySha256: 'dead2078da8d0d81c635443109d1abd2b0cb0e54f573f9b457e26356030cb28e',
     }),
   }),
   delivery: Object.freeze({}),

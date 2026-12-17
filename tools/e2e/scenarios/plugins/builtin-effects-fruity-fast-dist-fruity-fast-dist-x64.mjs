@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-fast-dist-fruity-fast-dist-x64',
   covers: ['plugins/effects/fruity-fast-dist-fruity-fast-dist-x64', 'plugins/window/effects-fruity-fast-dist-fruity-fast-dist-x64', 'plugins/param/effects-fruity-fast-dist-fruity-fast-dist-x64', 'plugins/audio/effects-fruity-fast-dist-fruity-fast-dist-x64', 'plugins/stop/effects-fruity-fast-dist-fruity-fast-dist-x64'],
-  expectFail: '#1440',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Fast Dist", kind: 'effects' });
   },

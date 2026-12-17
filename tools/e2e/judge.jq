@@ -27,7 +27,7 @@ def allowed_gating_suppression:
     if ($ef | length) == 0 and ($es | length) == 0 then true
     elif ($es | length) > 0 and ($ef | length) == 0 then false
     elif .area == "regression" and (.name // .id) == "language-switch-all-7" then
-      (($ef | mark_subset(["#1395", "new"])) and ($es | mark_subset(["#1395"])))
+      (($ef | mark_subset(["new"])) and ($es | length) == 0)
     else false
     end
   end;

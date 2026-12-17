@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruity-slicer-fruity-slicer-x64',
   covers: ['plugins/generators/fruity-slicer-fruity-slicer-x64', 'plugins/window/generators-fruity-slicer-fruity-slicer-x64', 'plugins/param/generators-fruity-slicer-fruity-slicer-x64', 'plugins/audio/generators-fruity-slicer-fruity-slicer-x64', 'plugins/stop/generators-fruity-slicer-fruity-slicer-x64'],
-  expectFail: '#1470',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Slicer", kind: 'generators' });
   },

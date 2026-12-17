@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-waveshaper-fruity-waveshaper-x64',
   covers: ['plugins/effects/fruity-waveshaper-fruity-waveshaper-x64', 'plugins/window/effects-fruity-waveshaper-fruity-waveshaper-x64', 'plugins/param/effects-fruity-waveshaper-fruity-waveshaper-x64', 'plugins/audio/effects-fruity-waveshaper-fruity-waveshaper-x64', 'plugins/stop/effects-fruity-waveshaper-fruity-waveshaper-x64'],
-  expectFail: '#1450',
+  expectFail: '#1953',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity WaveShaper", kind: 'effects' });
   },
