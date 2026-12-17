@@ -1,13 +1,15 @@
 // Focused checks for S-05 smoke-dpr1 zero-weakening speedup helpers (orderRowItems, optionsProbeOrder, Guest.inputCount,
-// watchBeacon/beaconOf, pageFetchBatch, storedBodyProblemsAsync, closeNew initial snapshot, pictureProbe/crispNow).
+// watchBeacon/beaconOf, pageFetchBatch, storedBodyProblemsAsync, closeNew, waitProjectOpen, pictureProbe/crispNow).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { registerHooks } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { Guest } from '../lib/guest.mjs';
 import { closeNew } from '../lib/common.mjs';
-import { crispNow, pictureHash } from '../lib/page.mjs';
+import { MISSING_PLUGINS, waitProjectOpen } from '../lib/flow.mjs';
+import { crispNow, pictureHash, pictureProbe } from '../lib/page.mjs';
 import { beaconOf, pageFetchBatch, PERF_PATH, sha256Hex, storedBodyProblems, storedBodyProblemsAsync, watchBeacon } from '../lib/delivery-tests.mjs';
 import { optionsProbeOrder } from '../scenarios/smoke/plugin-manager-opens.mjs';
 
@@ -65,15 +67,18 @@ test('optionsProbeOrder tries Manage plugins (#6) first and covers 1..30 exactly
   assert.deepEqual([...order].sort((a, b) => a - b), Array.from({ length: 30 }, (_, i) => i + 1));
 });
 
-test('Guest.inputCount increments only for Input.* CDP events', async () => {
+test('Guest.inputCount counts both Guest.send and direct cdp.send Input.* calls via one shared counter', async () => {
   const cdp = { async send() { return {}; } };
-  const g = new Guest({}, cdp, 'http://127.0.0.1:1');
-  assert.equal(g.inputCount, 0);
-  await g.send('Page.captureScreenshot', {});
-  assert.equal(g.inputCount, 0);
-  await g.send('Input.dispatchMouseEvent', { type: 'mouseMoved' });
-  await g.send('Input.dispatchKeyEvent', { type: 'rawKeyDown' });
-  assert.equal(g.inputCount, 2);
+  const g1 = new Guest({}, cdp, 'http://127.0.0.1:1');
+  const g2 = new Guest({}, cdp, 'http://127.0.0.1:1');
+  assert.equal(g1.inputCount, 0);
+  await g1.send('Page.captureScreenshot', {});
+  await cdp.send('Runtime.evaluate', {});
+  assert.equal(g1.inputCount, 0);
+  await g1.send('Input.dispatchMouseEvent', { type: 'mouseMoved' });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown' });
+  assert.equal(g1.inputCount, 2);
+  assert.equal(g2.inputCount, 2);
 });
 
 test('watchBeacon captures first-idle POST /__perf immediately and detaches listeners for beaconOf', async () => {
@@ -134,7 +139,7 @@ test('storedBodyProblemsAsync matches storedBodyProblems on valid and broken bro
   assert.deepEqual(await storedBodyProblemsAsync(ref, nonBr, body), storedBodyProblems(ref, nonBr, body));
 });
 
-test('closeNew reuses initial window snapshot and avoids redundant trailing windows() poll', async () => {
+test('closeNew re-reads before first Escape and avoids redundant trailing windows() poll', async () => {
   let winCalls = 0;
   let open = true;
   const guest = {
@@ -147,22 +152,49 @@ test('closeNew reuses initial window snapshot and avoids redundant trailing wind
         : [{ lid: 1, cls: 'TFruityLoopsMainForm' }];
     },
   };
-  const left = await closeNew(guest, new Set([1]), { initial: { pops: [{ lid: 2, cls: 'TQuickPopupMenuWindow' }], others: [] } });
+  const left = await closeNew(guest, new Set([1]));
   assert.deepEqual(left, []);
-  assert.equal(winCalls, 1, 'should poll windows() once after Escape and stop immediately when 0 new windows remain');
+  assert.equal(winCalls, 2, 'should read once before Escape and once after Escape with no redundant trailing poll');
 });
 
-test('pictureHash and crispNow use in-browser pictureProbe without 44 MB deskDumpBase64 transfer', async () => {
-  const calls = [];
+test('waitProjectOpen polls state() before settleMs and reads guest.windows() once at settle check', async () => {
+  let winCalls = 0;
+  let stateCalls = 0;
   const guest = {
-    dumpRetries: 0,
-    async ev(expr) {
-      calls.push(expr);
-      assert.ok(!expr.includes('deskDumpBase64'), 'must not call deskDumpBase64');
-      assert.ok(expr.includes('readbackDesk') && expr.includes('deskDumpHash'));
-      return { width: 3840, height: 2160, sha256: 'deadbeef' };
+    async state() {
+      stateCalls++;
+      return { state: 'engine-idle', title: 'FL Studio 2026' };
+    },
+    async windows() {
+      winCalls++;
+      return [{ lid: 2, cls: MISSING_PLUGINS, title: 'Problems loading the project' }];
+    },
+    async findWindow(pred) {
+      return (await this.windows()).find(pred) ?? null;
     },
   };
+  const opened = await waitProjectOpen(guest, 'Welcome', 2000, { settleMs: 25, quietMs: 200, pollMs: 5 });
+  assert.equal(opened.opened, true);
+  assert.ok(stateCalls >= 4, 'must keep polling state() during settle window');
+  assert.equal(winCalls, 2, 'one entry Welcome check + one combined windows() check at settleMs');
+});
+
+test('pictureProbe uses readbackDesk(), preserves peek=true on non-WebGL fallback, and fails closed on WebGL readback errors', async () => {
+  const evalInWindow = (appApi) => ({
+    dumpRetries: 0,
+    async ev(expr) {
+      return vm.runInNewContext(expr, { window: { __app: appApi }, atob, Uint8Array, crypto: globalThis.crypto });
+    },
+  });
+
+  // 1. WebGL happy path: readbackDesk() directly (no deskDumpBase64 or deskDumpHash)
+  let dumpBase64Calls = 0;
+  let dumpHashCalls = 0;
+  const glGuest = evalInWindow({
+    async readbackDesk() { return { width: 3840, height: 2160, sha256: 'deadbeef' }; },
+    async deskDumpBase64() { dumpBase64Calls++; throw new Error('must not call deskDumpBase64 on WebGL'); },
+    async deskDumpHash() { dumpHashCalls++; throw new Error('must not call recomposing deskDumpHash'); },
+  });
   const page = {
     async evaluate() {
       return {
@@ -175,9 +207,33 @@ test('pictureHash and crispNow use in-browser pictureProbe without 44 MB deskDum
       };
     },
   };
-  assert.equal(await pictureHash(guest), 'deadbeef');
-  const crisp = await crispNow(guest, page);
+  assert.equal(await pictureHash(glGuest), 'deadbeef');
+  const crisp = await crispNow(glGuest, page);
   assert.equal(crisp.ok, true);
   assert.deepEqual(crisp.c.picture, [3840, 2160]);
-  assert.equal(calls.length, 2);
+  assert.equal(dumpBase64Calls, 0);
+  assert.equal(dumpHashCalls, 0);
+
+  // 2. Non-WebGL fallback: only when readbackDesk says "not shown with WebGL", hashes deskDumpBase64(true) peek in-page (never deskDumpHash)
+  const rawPixels = Buffer.from([10, 20, 30, 255, 40, 50, 60, 255]);
+  let peekArg = null;
+  const nonGlGuest = evalInWindow({
+    async readbackDesk() { throw new Error('the desktop is not shown with WebGL'); },
+    async deskDumpBase64(peek) {
+      peekArg = peek;
+      return { width: 2, height: 1, base64: rawPixels.toString('base64') };
+    },
+    async deskDumpHash() { throw new Error('must never call recomposing deskDumpHash'); },
+  });
+  const fallback = await pictureProbe(nonGlGuest);
+  assert.equal(peekArg, true, 'non-WebGL fallback must strictly keep peek=true');
+  assert.deepEqual(fallback, { width: 2, height: 1, sha256: sha256Hex(rawPixels) });
+
+  // 3. Fail-closed: any other WebGL readback error (e.g. presenter stalled / no scene drawn) propagates instead of falling back
+  const brokenGlGuest = evalInWindow({
+    async readbackDesk() { throw new Error('no scene has been drawn yet'); },
+    async deskDumpBase64() { throw new Error('must not mask WebGL readback failure'); },
+    async deskDumpHash() { throw new Error('must not mask WebGL readback failure'); },
+  });
+  await assert.rejects(() => pictureProbe(brokenGlGuest), /no scene has been drawn yet/);
 });

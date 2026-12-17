@@ -165,7 +165,12 @@ export async function beaconNow(page) {
   return { url: r.url(), body: r.postData() ?? '', headers: await r.allHeaders(), result };
 }
 
-/** reads the compositor's picture dimensions & SHA-256 directly in the browser (render-worker WebGL readback first, deskDumpHash fallback) without 44 MB base64 CDP transfers */
+/**
+ * Reads the presenter's actual picture dimensions & SHA-256 directly in the browser without 44 MB base64 CDP transfers:
+ * uses render-worker WebGL readback (`readbackDesk()`, same `presenter.readPixels()` as `deskDumpBase64(true)`),
+ * and only when the desktop is explicitly not shown with WebGL falls back to in-page SHA-256 over `deskDumpBase64(true)` (peek=true, never recomposing).
+ * Any other readback failure (e.g. "no scene has been drawn yet") propagates fail-closed.
+ */
 export async function pictureProbe(guest) {
   const t0 = Date.now();
   for (;;) {
@@ -173,9 +178,19 @@ export async function pictureProbe(guest) {
       return await guest.ev(`(async () => {
         const a = window.__app;
         if (a && typeof a.readbackDesk === 'function') {
-          try { return await a.readbackDesk(); } catch {}
+          try {
+            return await a.readbackDesk();
+          } catch (err) {
+            if (!/not shown with WebGL/i.test(String(err && err.message ? err.message : err))) throw err;
+          }
         }
-        return await a.deskDumpHash();
+        const d = await a.deskDumpBase64(true);
+        const bin = atob(d.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const hashBuf = await crypto.subtle.digest('SHA-256', bytes);
+        const sha256 = Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+        return { width: d.width, height: d.height, sha256 };
       })()`, 60000);
     } catch (e) {
       if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
@@ -260,7 +275,7 @@ export async function menuChangesPicture(guest, pictureHash) {
     opened = await newWindows(guest, base);
   }
   const shown = await pictureHash();
-  await closeNew(guest, base, { initial: opened });
+  await closeNew(guest, base);
   await sleep(400);
   return { pops: opened.pops.length, shown, after: await pictureHash() };
 }

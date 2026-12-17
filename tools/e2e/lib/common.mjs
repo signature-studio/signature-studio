@@ -100,9 +100,9 @@ export async function newWindows(guest, base) {
  * After each Escape the close is awaited (waitFewer), not a fixed wait: the Plugin list closes later than 400 ms, and an Escape sent while it is still closing
  * reaches the main form with nothing open, which hides the Channel rack (Issue #1510).
  */
-export async function closeNew(guest, base, { initial = null } = {}) {
+export async function closeNew(guest, base) {
   await guest.focusDesktop();
-  let cur = initial ?? await newWindows(guest, base);
+  let cur = await newWindows(guest, base);
   for (let i = 0; i < 8; i++) {
     const n = cur.pops.length + cur.others.length;
     if (n === 0) return [];

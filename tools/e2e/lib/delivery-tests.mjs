@@ -367,43 +367,47 @@ export function storedHeadProblems(ref, { status, headers }, onDiskSize) {
   return problems;
 }
 
+function storedBodyEnvelopeProblems(ref, { status, headers, buf }, disk) {
+  if (status !== 200) return { done: true, problems: [`status ${status}`] };
+  const problems = [];
+  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
+  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
+  if (headers['content-length'] !== String(buf.length)) problems.push(`Content-Length ${headers['content-length']} (body ${buf.length} B)`);
+  if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
+  return { done: false, problems };
+}
+
+function appendDecodedProblems(problems, ref, raw) {
+  if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
+  if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
+  return problems;
+}
+
 /**
  * What a GET of a stored brotli object says (through the Worker) against the reference: the status; then the headers as storedHeadProblems has them (Content-Type,
  * Content-Encoding br, and the Content-Length of the body); the body is the file on disk; and decoded it has the manifest's SHA-256 and size. Returns the problems.
  */
-export function storedBodyProblems(ref, { status, headers, buf }, disk) {
-  if (status !== 200) return [`status ${status}`];
-  const problems = [];
-  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
-  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
-  if (headers['content-length'] !== String(buf.length)) problems.push(`Content-Length ${headers['content-length']} (body ${buf.length} B)`);
-  if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
+export function storedBodyProblems(ref, res, disk) {
+  const { done, problems } = storedBodyEnvelopeProblems(ref, res, disk);
+  if (done) return problems;
   try {
-    const raw = brotliDecoded(buf);
-    if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
-    if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
+    return appendDecodedProblems(problems, ref, brotliDecoded(res.buf));
   } catch (e) {
     problems.push(`not brotli: ${String(e?.message ?? e).slice(0, 80)}`);
+    return problems;
   }
-  return problems;
 }
 
 /** Async equivalent of storedBodyProblems using brotliDecodedAsync across the libuv threadpool (identical validation rules). */
-export async function storedBodyProblemsAsync(ref, { status, headers, buf }, disk) {
-  if (status !== 200) return [`status ${status}`];
-  const problems = [];
-  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
-  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
-  if (headers['content-length'] !== String(buf.length)) problems.push(`Content-Length ${headers['content-length']} (body ${buf.length} B)`);
-  if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
+export async function storedBodyProblemsAsync(ref, res, disk) {
+  const { done, problems } = storedBodyEnvelopeProblems(ref, res, disk);
+  if (done) return problems;
   try {
-    const raw = await brotliDecodedAsync(buf);
-    if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
-    if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
+    return appendDecodedProblems(problems, ref, await brotliDecodedAsync(res.buf));
   } catch (e) {
     problems.push(`not brotli: ${String(e?.message ?? e).slice(0, 80)}`);
+    return problems;
   }
-  return problems;
 }
 
 /** the sha256 values of the bundle (boot and lazy), to tell a stored copy of this bundle from one of another version */

@@ -244,23 +244,13 @@ export async function waitProjectOpen(
         last = cur;
         const quiet = Date.now() - s0;
         if (quiet >= settleMs || quiet >= quietMs) {
-          if (typeof guest.windows === 'function') {
-            const wins = await guest.windows();
-            if (wins.some((x) => x.cls === WELCOME)) {
-              last = cur;
-              break;
-            }
-            if ((quiet >= settleMs && wins.some(isProblemsWindow)) || quiet >= quietMs) {
-              return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
-            }
-          } else {
-            if (await guest.findWindow((x) => x.cls === WELCOME)) {
-              last = cur;
-              break;
-            }
-            if ((quiet >= settleMs && (await guest.findWindow(isProblemsWindow))) || quiet >= quietMs) {
-              return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
-            }
+          const wins = await guest.windows();
+          if (wins.some((x) => x.cls === WELCOME)) {
+            last = cur;
+            break;
+          }
+          if ((quiet >= settleMs && wins.some(isProblemsWindow)) || quiet >= quietMs) {
+            return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
           }
         }
       }
