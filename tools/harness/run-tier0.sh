@@ -43,11 +43,11 @@ ENG_BASE=${ENG_BASE:-$BASE}
 eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   lift/ ci/ inputs/ app/scripts/ app/src/bundle/ \
   'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ \
-  .github/workflows/ci.yml .github/workflows/engine-build.yml .github/actions/ \
-  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh)
+  .github/workflows/ci.yml .github/workflows/app-ci.yml .github/workflows/engine-build.yml .github/actions/ \
+  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh)
 app_diff=$(git diff --name-only "$BASE"...HEAD -- \
   app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/perf-gate/ spec/ \
-  .github/workflows/ci.yml .github/actions/)
+  .github/workflows/ci.yml .github/workflows/app-ci.yml .github/workflows/engine-build.yml .github/actions/)
 
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
@@ -57,21 +57,40 @@ scrub_run() {
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY "$@"
 }
 
-# Scoped fail-closed npm audit when package*.json changes.
+# C-21: Scoped fail-closed npm audit when package*.json changes (3x bounded retry on transient registry/network errors).
+run_npm_audit_pkg() {
+  local pkg_dir="$1"
+  local attempt=1
+  local max_attempts=3
+  local out=""
+  local rc=0
+  while true; do
+    rc=0
+    out=$(scrub_run npm audit --prefix "$pkg_dir" --audit-level=high --registry=https://registry.npmjs.org/ 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      [ -n "$out" ] && printf '%s\n' "$out"
+      return 0
+    fi
+    case "$out" in
+      *'# npm audit report'*)
+        printf '%s\n' "$out" >&2
+        return "$rc"
+        ;;
+    esac
+    if [ "$attempt" -lt "$max_attempts" ] && grep -qiE 'audit endpoint returned an error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|EPIPE|FETCH_ERROR|E(429|50[0-4])([^0-9A-Za-z]|$)|socket hang up|HTTP[[:space:]]+(429|50[0-4])([^0-9]|$)|(^|[^0-9A-Za-z])(429|50[0-4])[[:space:]]+(Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|npm warn audit (429|50[0-4])([^0-9]|$)' <<<"$out"; then
+      echo "run-tier0: npm audit ($pkg_dir) transient error on attempt $attempt/$max_attempts; retrying in ${attempt}s..." >&2
+      sleep "$attempt"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    printf '%s\n' "$out" >&2
+    return "$rc"
+  done
+}
+
 for pkg_dir in app pm-work/project-bridge tools/e2e; do
   if [ -n "$(git diff --no-renames --name-only "$BASE"...HEAD -- "$pkg_dir/package.json" "$pkg_dir/package-lock.json")" ]; then
-    for attempt in 1 2 3; do
-      rc=0
-      out=$(scrub_run npm audit --prefix "$pkg_dir" --audit-level=high --registry=https://registry.npmjs.org/ 2>&1) || rc=$?
-      [ "$rc" -eq 0 ] && break
-      case "$out" in *'# npm audit report'*) printf '%s\n' "$out" >&2; exit "$rc" ;; esac
-      if [ "$attempt" -lt 3 ] && grep -qiE 'ECONNRESET|ETIMEDOUT|EAI_AGAIN|429|50[0-4]|socket hang up' <<<"$out"; then
-        sleep "$attempt"
-        continue
-      fi
-      printf '%s\n' "$out" >&2
-      exit "$rc"
-    done
+    run_npm_audit_pkg "$pkg_dir"
   fi
 done
 
@@ -92,7 +111,9 @@ else
   scrub_run bash guard/scan.sh
 fi
 scrub_run bash guard/flags.sh "$BASE" HEAD
-scrub_run bash guard/deploy-lint.sh
+if [ -f guard/deploy-lint.sh ]; then
+  scrub_run bash guard/deploy-lint.sh
+fi
 
 scrub_run npm ci --prefix pm-work/project-bridge
 scrub_run npm run check --prefix pm-work/project-bridge

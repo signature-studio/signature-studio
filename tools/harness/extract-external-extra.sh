@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # tools/harness/extract-external-extra.sh GROUP [OUT_ROOT] [MANIFEST] [LOCK]
 # tools/harness/extract-external-extra.sh --keys [MANIFEST] [LOCK] [SCRIPT]
-# Fetches one group (small | massive-xl | kilohearts | bundles | softube) of external plugin installers
-# with fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag).
+# Fetches one group (small | massive-xl | kilohearts | bundles | softube) of additional external plugin
+# installers from s3://signature-studio-artifacts/ using R2_ARTIFACT credentials (engine-build / ci only;
+# NEVER worker), enforces fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag) on every
+# installer (L-133c), and writes <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer.
+# With --keys, emits per-group SHA-256 digests scoped strictly to each group's manifest/lock rows + script.
 set -euo pipefail
 
 if [ "${1:-}" = "--keys" ]; then
@@ -50,7 +53,7 @@ if [ "${1:-}" = "--keys" ]; then
         exit (n == 0)
       }
     ' "$manifest" "$lock_file" | LC_ALL=C sort) || {
-      echo "extract-external-extra: missing or malformed entry for group '$g'" >&2
+      echo "extract-external-extra: missing or malformed entry for group '$g' in $manifest / $lock_file" >&2
       exit 1
     }
     out_key=${g//-/_}
@@ -67,20 +70,28 @@ bucket="signature-studio-artifacts"
 
 case "$group" in
   small|massive-xl|kilohearts|bundles|softube) ;;
-  *) echo "extract-external-extra: invalid group '$group'" >&2; exit 2 ;;
+  *)
+    echo "extract-external-extra: invalid group '$group' (expected small | massive-xl | kilohearts | bundles | softube)" >&2
+    exit 2
+    ;;
 esac
 
 if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
-  echo "extract-external-extra: R2_ARTIFACT credentials unavailable" >&2
+  echo "extract-external-extra: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2
   exit 1
 fi
+
 [ -f "$manifest" ] || { echo "extract-external-extra: missing manifest $manifest" >&2; exit 1; }
 [ -f "$lock_file" ] || { echo "extract-external-extra: missing lock $lock_file" >&2; exit 1; }
 
 group_dir="$out_root/$group"
 max_object_bytes=4294967296
 ok_exit=0
-cleanup_group_dir() { [ "$ok_exit" -eq 1 ] || rm -rf "$group_dir"; }
+cleanup_group_dir() {
+  if [ "$ok_exit" -ne 1 ]; then
+    rm -rf "$group_dir"
+  fi
+}
 trap cleanup_group_dir EXIT
 rm -rf "$group_dir"
 mkdir -p "$group_dir"
@@ -96,54 +107,93 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
   [ "$row_group" = "$group" ] || continue
 
   if [ -n "${extra:-}" ] || [ -z "${desc:-}" ]; then
-    echo "extract-external-extra: malformed manifest row for '$slug'" >&2
+    echo "extract-external-extra: malformed manifest row for slug '$slug' (expected 5 TAB-separated fields)" >&2
     exit 1
   fi
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "extract-external-extra: invalid slug '$slug'" >&2; exit 1; }
-  [[ "$key" == installers/* ]] && [[ "$key" != *".."* ]] && [[ "$key" != /* ]] && [[ "$key" != */ ]] || { echo "extract-external-extra: invalid key '$key'" >&2; exit 1; }
-  [[ "$expected_size" =~ ^[1-9][0-9]*$ ]] || { echo "extract-external-extra: invalid size '$expected_size'" >&2; exit 1; }
+  [[ "$key" == installers/* ]] && [[ "$key" != *".."* ]] && [[ "$key" != /* ]] && [[ "$key" != */ ]] || { echo "extract-external-extra: invalid R2 key '$key'" >&2; exit 1; }
+  [[ "$expected_size" =~ ^[1-9][0-9]*$ ]] || { echo "extract-external-extra: invalid size '$expected_size' for '$slug'" >&2; exit 1; }
 
   base=${key##*/}
-  [ -n "$base" ] && [ "$base" != "." ] && [ "$base" != ".." ] && [ -z "${seen_base[$base]:-}" ] || { echo "extract-external-extra: bad/dup basename '$base'" >&2; exit 1; }
+  [ -n "$base" ] && [ "$base" != "." ] && [ "$base" != ".." ] || { echo "extract-external-extra: invalid basename for '$key'" >&2; exit 1; }
+  if [ -n "${seen_base[$base]:-}" ]; then
+    echo "extract-external-extra: duplicate basename '$base' in group '$group'" >&2
+    exit 1
+  fi
   seen_base[$base]=1
 
   lock_row=$(awk -F'\t' -v k="$key" '{ sub(/\r$/, "") } !/^#/ && NF >= 4 && $1 == k { print $2 "\t" $3 "\t" $4; exit }' "$lock_file")
-  [ -n "$lock_row" ] || { echo "extract-external-extra: missing lock entry for $slug ($key)" >&2; exit 1; }
+  if [ -z "$lock_row" ]; then
+    echo "extract-external-extra: missing ci/artifacts.lock entry for $slug ($key); refusing unverified object" >&2
+    exit 1
+  fi
   IFS=$'\t' read -r lock_size lock_sha256 lock_etag <<<"$lock_row"
-  [[ "$lock_size" =~ ^[1-9][0-9]*$ ]] && [[ "$lock_sha256" =~ ^[0-9a-f]{64}$ ]] && [ -n "$lock_etag" ] && [ "$lock_size" = "$expected_size" ] || {
-    echo "extract-external-extra: malformed or mismatched lock entry for $slug" >&2
+  [[ "$lock_size" =~ ^[1-9][0-9]*$ ]] && [[ "$lock_sha256" =~ ^[0-9a-f]{64}$ ]] && [ -n "$lock_etag" ] || {
+    echo "extract-external-extra: malformed ci/artifacts.lock entry for $slug ($key)" >&2
     exit 1
   }
+  if [ "$lock_size" != "$expected_size" ]; then
+    echo "extract-external-extra: ci/artifacts.lock size mismatch for $slug ($key): lock=$lock_size manifest=$expected_size" >&2
+    exit 1
+  fi
 
   head_json=$(aws s3api head-object --bucket "$bucket" --key "$key" --output json)
   remote_size=$(jq -er '.ContentLength' <<<"$head_json")
   remote_etag=$(jq -er '.ETag | gsub("\""; "")' <<<"$head_json")
   meta_sha256=$(jq -r '.Metadata.sha256 // .Metadata["sha-256"] // ""' <<<"$head_json" | tr 'A-F' 'a-f')
 
-  [[ "$remote_size" =~ ^[1-9][0-9]*$ ]] && [ "$remote_size" -le "$max_object_bytes" ] && [[ "$remote_etag" =~ ^[0-9A-Za-z._-]+$ ]] || {
-    echo "extract-external-extra: invalid remote metadata for $slug" >&2
+  if ! [[ "$remote_size" =~ ^[1-9][0-9]*$ ]] || [ "$remote_size" -gt "$max_object_bytes" ]; then
+    echo "extract-external-extra: invalid or oversized remote ContentLength for $slug ($key): remote_size=$remote_size" >&2
     exit 1
-  }
-  [ -z "$meta_sha256" ] || [[ "$meta_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "extract-external-extra: invalid metadata sha256 for $slug" >&2; exit 1; }
+  fi
+  if ! [[ "$remote_etag" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "extract-external-extra: invalid remote ETag for $slug ($key)" >&2
+    exit 1
+  fi
+  if [ -n "$meta_sha256" ] && ! [[ "$meta_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "extract-external-extra: invalid R2 custom metadata sha256 for $slug ($key)" >&2
+    exit 1
+  fi
 
   dst="$group_dir/$base"
   aws s3 cp --only-show-errors "s3://$bucket/$key" "$dst"
   local_size=$(stat -c %s "$dst")
-  [ "$local_size" = "$remote_size" ] || { rm -f "$dst"; echo "extract-external-extra: downloaded size mismatch for $slug" >&2; exit 1; }
+  if [ "$local_size" != "$remote_size" ]; then
+    rm -f "$dst"
+    echo "extract-external-extra: downloaded size mismatch for $slug ($key): local=$local_size remote=$remote_size" >&2
+    exit 1
+  fi
 
   computed_sha256=$(sha256sum "$dst" | awk '{print $1}')
   if [ -n "$meta_sha256" ] && [ "$computed_sha256" != "$meta_sha256" ]; then
     rm -f "$dst"
-    echo "extract-external-extra: metadata sha256 mismatch for $slug" >&2
+    echo "extract-external-extra: R2 custom metadata sha256 mismatch for $slug: computed=$computed_sha256 metadata=$meta_sha256" >&2
     exit 1
   fi
-  if [ "$remote_size" != "$expected_size" ] || [ "$remote_etag" != "$lock_etag" ] || [ "$computed_sha256" != "$lock_sha256" ]; then
+
+  mismatch_reasons=()
+  if [ "$remote_size" != "$expected_size" ]; then
+    mismatch_reasons+=("size mismatch")
+  fi
+  if [ "$remote_etag" != "$lock_etag" ]; then
+    mismatch_reasons+=("ci/artifacts.lock ETag mismatch")
+  fi
+  if [ "$computed_sha256" != "$lock_sha256" ]; then
+    mismatch_reasons+=("ci/artifacts.lock sha256 mismatch")
+  fi
+  if [ "${#mismatch_reasons[@]}" -gt 0 ]; then
     rm -f "$dst"
-    echo "extract-external-extra: lock mismatch for $slug ($key)" >&2
+    reasons_str=$(printf '%s, ' "${mismatch_reasons[@]}")
+    reasons_str=${reasons_str%, }
+    echo "extract-external-extra: lock mismatch ($reasons_str) for $slug ($key): remote_size=$remote_size remote_etag=$remote_etag computed_sha256=$computed_sha256 (manifest_size=$expected_size lock_size=$lock_size lock_etag=$lock_etag lock_sha256=$lock_sha256)" >&2
     failed=1
     continue
   fi
-  [ "$failed" -eq 0 ] || { rm -f "$dst"; continue; }
+
+  if [ "$failed" -ne 0 ]; then
+    rm -f "$dst"
+    continue
+  fi
 
   cat > "$group_dir/$slug.meta.txt" <<EOF
 slug: $slug
@@ -156,10 +206,18 @@ sha256: $computed_sha256
 lock-verified: true
 description: $desc
 EOF
+
   echo "extract-external-extra: verified $slug ($expected_size B, sha256=$computed_sha256)"
   matched=$((matched + 1))
 done < "$manifest"
 
-[ "$failed" -eq 0 ] && [ "$matched" -gt 0 ] || { rm -rf "$group_dir"; exit 1; }
+if [ "$failed" -ne 0 ]; then
+  rm -rf "$group_dir"
+  exit 1
+fi
+if [ "$matched" -eq 0 ]; then
+  echo "extract-external-extra: no manifest entries matched group '$group' in $manifest" >&2
+  exit 1
+fi
 ok_exit=1
 echo "extract-external-extra: group '$group' ready ($matched installer(s))"
