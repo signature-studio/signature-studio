@@ -139,6 +139,9 @@ jobs:
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   deploy:
     name: Deploy Production Worker (app-only, skips 600 MB R2 upload)
+    permissions:
+      contents: read
+      actions: read
     needs:
       - tier0-fast
       - tier1-e2e

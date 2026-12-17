@@ -113,6 +113,8 @@ export const BRIDGE_CONFIG = {
   pmDecomposedPrefix: "<!-- harness-v2:pm-decomposed",
   restackConflictPrefix: "<!-- harness-v2:restack-conflict ",
   llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
+  circuitBreakerPrefix: "<!-- harness-v2:circuit-breaker ",
+  resetCircuitBreakerMarker: "<!-- harness-v2:reset-circuit-breaker -->",
   llmReviewCheckNames: ["LLM Code Review", "Submit LLM Review Verdict", "resolve"],
   nonBlockingCheckPrefixes: ["Deploy PR Worker Preview", "Auto-Merge Gate"],
   autoMergeRecheckPrefix: "<!-- project-bridge:auto-merge:recheck ",
@@ -182,6 +184,29 @@ const PM_DECOMPOSED_RE = new RegExp(`^${BRIDGE_CONFIG.pmDecomposedPrefix} prereq
 const RESTACK_CONFLICT_RE = /^<!-- harness-v2:restack-conflict pr=#([1-9]\d*) -->/;
 const PULL_HEAD_REF_RE = /^refs\/pull\/([1-9]\d*)\/(?:head|merge)$/;
 const LLM_REVIEW_PR_SHA_RE = /PR #(\d+) \(([0-9a-f]{7,40})\)/i;
+const LLM_REVIEW_CHANGES_REQUESTED_PREFIX = "<!-- harness-v2:llm-review:changes-requested";
+const ATTEMPT_STAGE_TOKEN_RE = /\bstage=([a-z0-9-]+)\b/i;
+const ATTEMPT_TIER_SLOW_RE = /\btier[= ]slow\b/i;
+const CIRCUIT_BREAKER_MARKER_RE =
+  /^<!--\s*harness-v2:circuit-breaker\s+reason=(identical-failure|max-failures|max-changes-requested)\s+count=([1-9]\d*)\s*-->/i;
+const PIPELINE_BLOCKED_PREFIX_RE = /^Pipeline blocked(?:\s*\([^)]{0,400}\))?\.?/i;
+const MOVED_IN_REVIEW_BOILERPLATE_RE =
+  /Moved to In review;\s*change Status to In progress or comment on this issue to send back\.?/gi;
+const RUN_URL_BOILERPLATE_RE = /\bRun:\s*https?:[^\s)]+/gi;
+const URL_TOKEN_RE = /\bhttps?:[^\s)]+/gi;
+const ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?\b/g;
+const CLOCK_TS_RE = /\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
+const RUN_ID_RE = /\b(?:runs?|jobs?)[#:/ ]+\d+\b/gi;
+const HEX_ADDR_RE = /\b0x[0-9a-f]+\b/gi;
+const SHA40_TOKEN_RE = /\b[0-9a-f]{40}\b/gi;
+const HEX_TOKEN_RE = /\b[0-9a-f]{7,40}\b/gi;
+const DURATION_TOKEN_RE = /\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi;
+const FILE_LINE_COL_RE = /:(\d+)(?::(\d+))?\b/g;
+const NOT_OK_NUM_RE = /\bnot ok \d+\b/gi;
+const TRUNC_DIAG_LINE_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
+const DIFF_REVIEW_PASS_LINE_RE = /^##\s*Harness V2 Independent Diff Review:\s*PASS\b/i;
+const PRIMARY_DIAG_LINE_RE =
+  /^(?:engine stop:|judge:|run:|\[err\]|##\[error\]|[×✖]\s|error(?:\[E\d+\])?:|FAIL\b|FAILED\b|BLOCKED\b|not ok\b|AssertionError|FATAL:|panicked at|SyntaxError:|TypeError:|ReferenceError:|RangeError:|ENOENT:|ECONNREFUSED)|\b(?:fatal\s+error:|error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|error TS\d+|FAIL|FAILED|BLOCKED|VIOLATION|AssertionError|timed out|not ok \d+|did not reach|Format issues found|Found [1-9]\d* (?:warnings?|errors?))/i;
 const LLM_REVIEW_CHECK_NAME_SET = new Set<string>(
   BRIDGE_CONFIG.llmReviewCheckNames.map((name) => name.toLowerCase()),
 );
@@ -221,6 +246,9 @@ const MAX_SCHEDULED_SUBREQUESTS = 40;
 const LAUNCH_HEADROOM_SUBREQUESTS = 4;
 const RESUME_RESERVED_SUBREQUESTS = 18;
 export const MAX_RESUME_TICKS = 10;
+export const MAX_IDENTICAL_FAILURES = 4;
+export const MAX_SUBSTANTIVE_FAILURES = 15;
+export const MAX_CHANGES_REQUESTED = 12;
 
 export const RULES: readonly Rule[] = [
   {
@@ -1208,6 +1236,14 @@ type PendingLlmReview = {
   shaPrefix: string | null;
 };
 
+export type CircuitBreakerReason = "identical-failure" | "max-failures" | "max-changes-requested";
+
+export type CircuitBreakerTrip = {
+  reason: CircuitBreakerReason;
+  count: number;
+  signature?: string;
+};
+
 type CommentHydrationMode =
   | "none"
   | "tail"
@@ -1251,6 +1287,16 @@ type CommentInspection = {
   hasUnhandledAttemptFailed: boolean;
   hasPendingRestackConflict: boolean;
   pendingRestackConflictPr: number | null;
+  circuitBreakerActive: boolean;
+  circuitBreakerResetPendingResume: boolean;
+  latestCircuitBreakerAtMs: number | null;
+  circuitBreakerReason: CircuitBreakerReason | null;
+  circuitBreakerCount: number;
+  substantiveFailureCount: number;
+  changesRequestedCount: number;
+  consecutiveFailureSignature: string | null;
+  consecutiveFailureCount: number;
+  slowAttemptSeen: boolean;
 };
 
 const PROJECT_ITEMS_NODE_SEL =
@@ -1365,6 +1411,164 @@ export const isTrustedIssueAuthor = (node: IssueDetailsNode): boolean => {
   return isWorkerBotGraphqlAuthor(author);
 };
 
+const extractAttemptFailedHeader = (body: string): { header: string; rest: string } | null => {
+  const trimmed = body.trimStart();
+  if (!trimmed.startsWith(BRIDGE_CONFIG.attemptFailedPrefix)) return null;
+  const closeIdx = trimmed.indexOf("-->");
+  if (closeIdx < 0) return null;
+  return {
+    header: trimmed.slice(0, closeIdx),
+    rest: trimmed.slice(closeIdx + 3),
+  };
+};
+
+const extractAttemptFailedStage = (body: string): string | null => {
+  const parsed = extractAttemptFailedHeader(body);
+  if (!parsed) return null;
+  const m = ATTEMPT_STAGE_TOKEN_RE.exec(parsed.header);
+  return m?.[1] ? m[1].toLowerCase() : null;
+};
+
+const isSlowAttemptHeader = (body: string): boolean => {
+  const trimmed = body.trimStart();
+  const closeIdx = trimmed.indexOf("-->");
+  const head = closeIdx >= 0 ? trimmed.slice(0, closeIdx) : trimmed.slice(0, 200);
+  return ATTEMPT_TIER_SLOW_RE.test(head);
+};
+
+const extractSectionLines = (body: string, heading: string): string[] => {
+  const lines = body.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let inSection = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("### ")) {
+      if (inSection) break;
+      if (trimmed.toLowerCase() === `### ${heading}`) {
+        inSection = true;
+      }
+      continue;
+    }
+    if (!inSection) continue;
+    if (trimmed.startsWith("```") || trimmed.length === 0) continue;
+    if (TRUNC_DIAG_LINE_RE.test(trimmed) || DIFF_REVIEW_PASS_LINE_RE.test(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
+};
+
+const normalizeDiagnosticLine = (line: string): string => {
+  const normalized = line
+    .replace(URL_TOKEN_RE, "<url>")
+    .replace(ISO_TS_RE, "")
+    .replace(CLOCK_TS_RE, "")
+    .replace(RUN_ID_RE, "")
+    .replace(HEX_ADDR_RE, "<hex>")
+    .replace(SHA40_TOKEN_RE, "<sha>")
+    .replace(HEX_TOKEN_RE, (token) => (/\d/.test(token) && /[a-f]/i.test(token) ? "<sha>" : token))
+    .replace(DURATION_TOKEN_RE, "<dur>")
+    .replace(FILE_LINE_COL_RE, ":<line>")
+    .replace(NOT_OK_NUM_RE, "not ok <n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .slice(0, 200);
+  return /[a-z0-9]{3,}/.test(normalized) ? normalized : "";
+};
+
+export const extractFailureSignature = (body: string): string => {
+  if (typeof body !== "string" || body.trim().length === 0) return "";
+  const parsedHeader = extractAttemptFailedHeader(body);
+  const stage = parsedHeader
+    ? (ATTEMPT_STAGE_TOKEN_RE.exec(parsedHeader.header)?.[1]?.toLowerCase() ?? null)
+    : null;
+  const judgeLines = extractSectionLines(body, "judge.txt");
+  const diffLines = extractSectionLines(body, "diff-review.md");
+  let candidates =
+    stage === "diff-review"
+      ? diffLines.length > 0
+        ? diffLines
+        : judgeLines
+      : judgeLines.length > 0
+        ? judgeLines
+        : diffLines;
+  if (candidates.length === 0) {
+    const rawRest = (parsedHeader ? parsedHeader.rest : body).replace(/\r\n?/g, "\n").trimStart();
+    const stripped = rawRest
+      .replace(PIPELINE_BLOCKED_PREFIX_RE, "")
+      .replace(MOVED_IN_REVIEW_BOILERPLATE_RE, "")
+      .replace(RUN_URL_BOILERPLATE_RE, "");
+    candidates = stripped
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          !line.startsWith("```") &&
+          !TRUNC_DIAG_LINE_RE.test(line) &&
+          !DIFF_REVIEW_PASS_LINE_RE.test(line),
+      );
+  }
+  if (candidates.length === 0) return "";
+  const primary = candidates.find((line) => PRIMARY_DIAG_LINE_RE.test(line)) ?? candidates[0];
+  return primary ? normalizeDiagnosticLine(primary) : "";
+};
+
+export const evaluateCircuitBreakerTrip = (
+  comments: Pick<
+    CommentInspection,
+    | "consecutiveFailureSignature"
+    | "consecutiveFailureCount"
+    | "substantiveFailureCount"
+    | "changesRequestedCount"
+    | "slowAttemptSeen"
+  >,
+): CircuitBreakerTrip | null => {
+  if (
+    comments.consecutiveFailureSignature !== null &&
+    comments.consecutiveFailureSignature.length > 0 &&
+    (comments.consecutiveFailureCount > MAX_IDENTICAL_FAILURES ||
+      (comments.consecutiveFailureCount >= MAX_IDENTICAL_FAILURES && comments.slowAttemptSeen))
+  ) {
+    return {
+      reason: "identical-failure",
+      count: comments.consecutiveFailureCount,
+      signature: comments.consecutiveFailureSignature,
+    };
+  }
+  if (comments.substantiveFailureCount >= MAX_SUBSTANTIVE_FAILURES) {
+    return {
+      reason: "max-failures",
+      count: comments.substantiveFailureCount,
+    };
+  }
+  if (comments.changesRequestedCount >= MAX_CHANGES_REQUESTED) {
+    return {
+      reason: "max-changes-requested",
+      count: comments.changesRequestedCount,
+    };
+  }
+  return null;
+};
+
+export const buildCircuitBreakerComment = (trip: CircuitBreakerTrip): string => {
+  const marker = `${BRIDGE_CONFIG.circuitBreakerPrefix}reason=${trip.reason} count=${trip.count} -->`;
+  const resetHint =
+    "Moved to Backlog. An unblock (`unblocked-retry`) or a trusted operator comment on this issue resets the circuit breaker.";
+  if (trip.reason === "identical-failure") {
+    const safeSig = (trip.signature ?? "")
+      .replace(/[<>`@\r\n[\]()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    return `${marker} Automatic retries halted after ${trip.count} consecutive identical failures${safeSig ? ` (\`${safeSig}\`)` : ""}. ${resetHint}`;
+  }
+  if (trip.reason === "max-changes-requested") {
+    return `${marker} Automatic retries halted after ${trip.count} LLM review CHANGES_REQUESTED cycles since the latest reset. ${resetHint}`;
+  }
+  return `${marker} Automatic retries halted after ${trip.count} substantive failures since the latest reset. ${resetHint}`;
+};
+
 export const inspectIssueComments = (
   node: IssueDetailsNode,
   nowMs = Date.now(),
@@ -1397,12 +1601,39 @@ export const inspectIssueComments = (
   let latestWorkerLifecycleKind: "started" | "finished" | null = null;
   let latestFinishedOutcomeKind: "failed" | "pr-opened" | null = null;
   let latestFinishedAtMs: number | null = null;
+  let circuitBreakerActive = false;
+  let circuitBreakerResetPendingResume = false;
+  let latestCircuitBreakerAtMs: number | null = null;
+  let circuitBreakerReason: CircuitBreakerReason | null = null;
+  let circuitBreakerCount = 0;
+  let substantiveFailureCount = 0;
+  let changesRequestedCount = 0;
+  let consecutiveFailureSignature: string | null = null;
+  let consecutiveFailureCount = 0;
+  let slowAttemptSeen = false;
+  let activeMergeConflict = false;
+  const seenChangesRequestedShas = new Set<string>();
   const retriedCiFailureShas = new Set<string>();
   const latestPrReviewRerunMs = new Map<string, number>();
   const latestAutoMergeRecheckMs = new Map<string, number>();
   const latestDequeuedAutoMergeRecheckMs = new Map<string, number>();
   const dequeuedAutoMergeRecheckCount = new Map<string, number>();
   const llmReviewChangesRequestedShas = new Set<string>();
+
+  const resetCircuitBreaker = (fromTrustedHuman: boolean): void => {
+    const wasActive = circuitBreakerActive;
+    circuitBreakerActive = false;
+    circuitBreakerResetPendingResume = fromTrustedHuman && wasActive;
+    circuitBreakerReason = null;
+    circuitBreakerCount = 0;
+    substantiveFailureCount = 0;
+    changesRequestedCount = 0;
+    consecutiveFailureSignature = null;
+    consecutiveFailureCount = 0;
+    slowAttemptSeen = false;
+    activeMergeConflict = false;
+    seenChangesRequestedShas.clear();
+  };
 
   for (const comment of nodes) {
     if (comment === null) {
@@ -1419,6 +1650,15 @@ export const inspectIssueComments = (
     const author = comment.author;
     const body = comment.body;
     if (
+      author?.__typename === "User" &&
+      typeof author.login === "string" &&
+      typeof body === "string" &&
+      (BRIDGE_CONFIG.trustedOperatorLogins as readonly string[]).includes(author.login)
+    ) {
+      resetCircuitBreaker(true);
+      continue;
+    }
+    if (
       author?.__typename !== "Bot" ||
       typeof author.login !== "string" ||
       typeof body !== "string"
@@ -1430,6 +1670,28 @@ export const inspectIssueComments = (
     const effectiveMs = Number.isNaN(parsedMs) ? nowMs : parsedMs;
 
     if (bot === BRIDGE_BOT_SHORT) {
+      if (trimmed.startsWith(BRIDGE_CONFIG.resetCircuitBreakerMarker)) {
+        resetCircuitBreaker(false);
+        continue;
+      }
+      if (body.startsWith(BRIDGE_CONFIG.circuitBreakerPrefix)) {
+        circuitBreakerActive = true;
+        circuitBreakerResetPendingResume = false;
+        leaseActive = false;
+        hasUnhandledAttemptFailed = false;
+        pendingLlmReview = null;
+        pendingLlmUnrelatedRun = false;
+        latestCircuitBreakerAtMs =
+          latestCircuitBreakerAtMs === null
+            ? effectiveMs
+            : Math.max(latestCircuitBreakerAtMs, effectiveMs);
+        const cbMatch = CIRCUIT_BREAKER_MARKER_RE.exec(trimmed);
+        if (cbMatch?.[1] && cbMatch[2]) {
+          circuitBreakerReason = cbMatch[1] as CircuitBreakerReason;
+          circuitBreakerCount = Number.parseInt(cbMatch[2], 10);
+        }
+        continue;
+      }
       if (body.startsWith(BRIDGE_CONFIG.requeueMarker)) {
         leaseActive = false;
         attemptLifecycleResolved = true;
@@ -1475,6 +1737,7 @@ export const inspectIssueComments = (
         hasAnyRunSignal = true;
         leaseActive = true;
         attemptLifecycleResolved = true;
+        circuitBreakerResetPendingResume = false;
         latestWorkerLifecycleKind = null;
         latestFinishedOutcomeKind = null;
         hasUnhandledAttemptFailed = false;
@@ -1525,6 +1788,7 @@ export const inspectIssueComments = (
           dequeuedAutoMergeRecheckCount.clear();
           latestMergeConflictMs = null;
           hasRetryAfterLatestFailed = false;
+          resetCircuitBreaker(false);
         }
         if (trimmed === BRIDGE_CONFIG.retryMarker) {
           latestRetryAtMs =
@@ -1534,10 +1798,13 @@ export const inspectIssueComments = (
           }
         }
         if (trimmed === BRIDGE_CONFIG.mergeConflictMarker) {
+          activeMergeConflict = true;
           latestMergeConflictMs =
             latestMergeConflictMs === null
               ? effectiveMs
               : Math.max(latestMergeConflictMs, effectiveMs);
+        } else {
+          activeMergeConflict = false;
         }
         if (ciSha !== null) {
           retriedCiFailureShas.add(ciSha);
@@ -1553,6 +1820,7 @@ export const inspectIssueComments = (
       if (body.startsWith(BRIDGE_CONFIG.startedMarker)) {
         leaseActive = true;
         attemptLifecycleResolved = true;
+        circuitBreakerResetPendingResume = false;
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
         if (!pendingLlmUnrelatedRun) {
@@ -1568,6 +1836,7 @@ export const inspectIssueComments = (
         pmDecomposedResolved = true;
       } else if (body.startsWith(BRIDGE_CONFIG.attemptPrefix)) {
         leaseActive = false;
+        circuitBreakerResetPendingResume = false;
         latestWorkerLifecycleKind = "finished";
         latestFinishedAtMs =
           latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
@@ -1576,12 +1845,43 @@ export const inspectIssueComments = (
           latestAttemptFailedAtMs = effectiveMs;
           hasRetryAfterLatestFailed = false;
           hasUnhandledAttemptFailed = true;
+          const stage = extractAttemptFailedStage(body);
+          const isInfra = stage === "infra" || stage === "open-pr";
+          const isMergeConflict = activeMergeConflict || stage === "merge-conflict";
+          activeMergeConflict = false;
+          if (!isInfra) {
+            if (isSlowAttemptHeader(body)) {
+              slowAttemptSeen = true;
+            }
+            if (!isMergeConflict) {
+              substantiveFailureCount++;
+            }
+            const sig = extractFailureSignature(body);
+            if (sig.length > 0) {
+              if (sig === consecutiveFailureSignature) {
+                consecutiveFailureCount++;
+              } else {
+                consecutiveFailureSignature = sig;
+                consecutiveFailureCount = 1;
+              }
+            } else {
+              consecutiveFailureSignature = null;
+              consecutiveFailureCount = 0;
+            }
+          }
         } else if (body.startsWith(BRIDGE_CONFIG.attemptPrOpenedPrefix)) {
+          if (isSlowAttemptHeader(body)) {
+            slowAttemptSeen = true;
+          }
           latestFinishedOutcomeKind = "pr-opened";
           hasUnhandledAttemptFailed = false;
+          activeMergeConflict = false;
+          consecutiveFailureSignature = null;
+          consecutiveFailureCount = 0;
         } else {
           latestFinishedOutcomeKind = null;
           hasUnhandledAttemptFailed = false;
+          activeMergeConflict = false;
         }
       } else {
         const restackMatch = RESTACK_CONFLICT_RE.exec(trimmed);
@@ -1594,16 +1894,26 @@ export const inspectIssueComments = (
     }
 
     if (bot === REVIEW_BOT_SHORT) {
-      if (body.startsWith(BRIDGE_CONFIG.llmReviewMarker)) {
+      if (body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_PREFIX)) {
         const shaMatch = LLM_REVIEW_PR_SHA_RE.exec(body);
-        if (shaMatch?.[2]) {
-          llmReviewChangesRequestedShas.add(shaMatch[2].toLowerCase());
+        const shaKey = shaMatch?.[2] ? shaMatch[2].toLowerCase() : null;
+        if (shaKey === null) {
+          changesRequestedCount++;
+        } else if (!seenChangesRequestedShas.has(shaKey)) {
+          seenChangesRequestedShas.add(shaKey);
+          changesRequestedCount++;
         }
-        pendingLlmReview = {
-          prNumber: shaMatch?.[1] ? Number.parseInt(shaMatch[1], 10) : null,
-          shaPrefix: shaMatch?.[2] ? shaMatch[2].toLowerCase() : null,
-        };
-        pendingLlmUnrelatedRun = false;
+        activeMergeConflict = false;
+        if (body.startsWith(BRIDGE_CONFIG.llmReviewMarker)) {
+          if (shaKey) {
+            llmReviewChangesRequestedShas.add(shaKey);
+          }
+          pendingLlmReview = {
+            prNumber: shaMatch?.[1] ? Number.parseInt(shaMatch[1], 10) : null,
+            shaPrefix: shaKey,
+          };
+          pendingLlmUnrelatedRun = false;
+        }
       }
     }
   }
@@ -1670,7 +1980,70 @@ export const inspectIssueComments = (
     hasUnhandledAttemptFailed,
     hasPendingRestackConflict,
     pendingRestackConflictPr,
+    circuitBreakerActive,
+    circuitBreakerResetPendingResume,
+    latestCircuitBreakerAtMs,
+    circuitBreakerReason,
+    circuitBreakerCount,
+    substantiveFailureCount,
+    changesRequestedCount,
+    consecutiveFailureSignature,
+    consecutiveFailureCount,
+    slowAttemptSeen,
   };
+};
+
+const inspectIssueCommentsWithWebhookTail = (
+  issue: IssueDetailsNode,
+  nowMs: number,
+  botLogin: string,
+  commentBody: unknown,
+  createdAt: unknown,
+): CommentInspection => {
+  if (typeof commentBody !== "string" || commentBody.trim().length === 0) {
+    return inspectIssueComments(issue, nowMs);
+  }
+  const existing = Array.isArray(issue.comments?.nodes) ? issue.comments.nodes : [];
+  const targetBot = stripBotSuffix(botLogin);
+  const targetTrimmed = commentBody.trim();
+  const webhookMs = typeof createdAt === "string" ? Date.parse(createdAt) : NaN;
+  const alreadyPresent = Number.isNaN(webhookMs)
+    ? (() => {
+        for (let i = existing.length - 1; i >= 0; i--) {
+          const c = existing[i];
+          if (c?.author?.__typename !== "Bot" || typeof c.author.login !== "string") continue;
+          if (stripBotSuffix(c.author.login) !== targetBot) continue;
+          return typeof c.body === "string" && c.body.trim() === targetTrimmed;
+        }
+        return false;
+      })()
+    : existing.some((c) => {
+        if (c?.author?.__typename !== "Bot" || typeof c.author.login !== "string") return false;
+        if (stripBotSuffix(c.author.login) !== targetBot) return false;
+        if (typeof c.body !== "string" || c.body.trim() !== targetTrimmed) return false;
+        const cMs = typeof c.createdAt === "string" ? Date.parse(c.createdAt) : NaN;
+        return !Number.isNaN(cMs) && Math.abs(cMs - webhookMs) <= 2000;
+      });
+  if (alreadyPresent) return inspectIssueComments(issue, nowMs);
+  const syntheticNode: IssueDetailsNode = {
+    ...issue,
+    comments: {
+      pageInfo: issue.comments?.pageInfo,
+      windowVerified: issue.comments?.windowVerified,
+      nodes: [
+        ...existing,
+        {
+          createdAt:
+            typeof createdAt === "string" && !Number.isNaN(webhookMs)
+              ? createdAt
+              : new Date(nowMs).toISOString(),
+          author: { __typename: "Bot", login: botLogin },
+          body: commentBody,
+        },
+      ],
+    },
+  };
+  return inspectIssueComments(syntheticNode, nowMs);
 };
 
 export const inspectRunSignal = (node: IssueDetailsNode): RunSignalStatus => {
@@ -2145,6 +2518,80 @@ const launchWithStatus = async (
     console.error(JSON.stringify(entry));
     return entry;
   }
+};
+
+const tripCircuitBreaker = async (
+  token: string,
+  kind: string,
+  issue: IssueDetailsNode & { id: string; number: number },
+  comments: CommentInspection,
+  trip: CircuitBreakerTrip | null,
+  extra?: Record<string, unknown>,
+  existingItemId?: string,
+  counter?: SubrequestCounter,
+  authoritativeOptionId?: string | null,
+  writtenStatuses?: Map<string, StatusName>,
+  retryVerifySinceMs?: number,
+  knownItemIds?: Map<string, string>,
+): Promise<Record<string, unknown>> => {
+  const resolvedTrip: CircuitBreakerTrip =
+    trip ??
+    (comments.circuitBreakerReason !== null && comments.circuitBreakerCount > 0
+      ? { reason: comments.circuitBreakerReason, count: comments.circuitBreakerCount }
+      : {
+          reason: "max-failures",
+          count: Math.max(comments.substantiveFailureCount, MAX_SUBSTANTIVE_FAILURES),
+        });
+  const writtenStatus = writtenStatuses?.get(issue.id);
+  const currentOptionId =
+    writtenStatus !== undefined
+      ? BRIDGE_CONFIG.statusOptions[writtenStatus]
+      : (getProjectItem(issue)?.fieldValueByName?.optionId ?? null);
+  let itemId = existingItemId;
+  if (currentOptionId !== BRIDGE_CONFIG.statusOptions.Backlog) {
+    itemId = await setProjectStatus(
+      token,
+      issue.id,
+      "Backlog",
+      existingItemId,
+      counter,
+      authoritativeOptionId,
+      knownItemIds,
+    );
+    writtenStatuses?.set(issue.id, "Backlog");
+  }
+  if (comments.circuitBreakerActive) {
+    return {
+      kind,
+      issue: issue.number,
+      status: "Backlog",
+      ...(itemId ? { itemId } : {}),
+      triggered: false,
+      circuitBreaker: true,
+      deduped: true,
+      reason: resolvedTrip.reason,
+      count: resolvedTrip.count,
+      ...extra,
+    };
+  }
+  await postComment(
+    token,
+    issue.number,
+    buildCircuitBreakerComment(resolvedTrip),
+    counter,
+    retryVerifySinceMs,
+  );
+  return {
+    kind,
+    issue: issue.number,
+    status: "Backlog",
+    ...(itemId ? { itemId } : {}),
+    triggered: false,
+    circuitBreaker: true,
+    reason: resolvedTrip.reason,
+    count: resolvedTrip.count,
+    ...extra,
+  };
 };
 
 type RecoveryCheck =
@@ -2631,12 +3078,27 @@ export const sweepUnblocked = async (
     status: string;
     existingItemId?: string;
   }> = [];
+  const circuitBreakerTrips: Array<{
+    issue: IssueDetailsNode & { id: string; number: number };
+    comments: CommentInspection;
+    trip: CircuitBreakerTrip | null;
+    existingItemId?: string;
+    authoritativeOptionId?: string | null;
+  }> = [];
   const errors: Array<{ issue: number; itemId?: string; error: string; rollbackError?: string }> =
     [];
 
   const sweepCommentMode = (rawNode: IssueDetailsNode): CommentHydrationMode => {
     const page1 = inspectIssueComments(rawNode, nowMs);
-    if (page1.inFlightLease || page1.leaseActive || page1.hasPmDecomposed) return "none";
+    const page1Status = getProjectItem(rawNode)?.fieldValueByName?.optionId ?? null;
+    if (
+      page1.inFlightLease ||
+      page1.leaseActive ||
+      page1.hasPmDecomposed ||
+      (page1.circuitBreakerActive && page1Status === BRIDGE_CONFIG.statusOptions.Backlog)
+    ) {
+      return "none";
+    }
     if (!isLeafTask(rawNode) || !isTrustedIssueAuthor(rawNode)) return "none";
     if (
       Array.isArray(rawNode.blockedBy?.nodes) &&
@@ -2766,6 +3228,21 @@ export const sweepUnblocked = async (
     if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) continue;
     if (inspectNeedsOwner(issue) !== "none") continue;
     if (!comments.pmDecomposedVerified || comments.hasPmDecomposed) continue;
+    const sweepTrip = evaluateCircuitBreakerTrip(comments);
+    if (comments.circuitBreakerActive || sweepTrip !== null) {
+      if (!comments.circuitBreakerActive || cand.status !== BRIDGE_CONFIG.statusOptions.Backlog) {
+        circuitBreakerTrips.push({
+          issue: { ...issue, id: issue.id, number: issue.number },
+          comments,
+          trip: sweepTrip,
+          ...(typeof latestItem.id === "string" && latestItem.id.length > 0
+            ? { existingItemId: latestItem.id }
+            : {}),
+          authoritativeOptionId: latestItem.fieldValueByName?.optionId ?? null,
+        });
+      }
+      continue;
+    }
     if (comments.leaseActive) {
       expiredReadyRuns.push(issue.number);
       continue;
@@ -2781,6 +3258,7 @@ export const sweepUnblocked = async (
   }
 
   eligible.sort((a, b) => a.number - b.number);
+  circuitBreakerTrips.sort((a, b) => a.issue.number - b.issue.number);
   unsetToBacklog.sort((a, b) => a.number - b.number);
   const launchLimit = Math.max(0, maxLaunchesPerSweep);
   const selected = eligible.slice(0, launchLimit);
@@ -2830,10 +3308,36 @@ export const sweepUnblocked = async (
         freshComments !== null &&
         freshComments.pmDecomposedVerified &&
         !freshComments.hasPmDecomposed &&
+        !freshComments.circuitBreakerActive &&
+        evaluateCircuitBreakerTrip(freshComments) === null &&
         !freshComments.leaseActive &&
         !freshComments.inFlightLease &&
         !openPr;
       if (!stillLaunchable) {
+        const freshTrip = freshComments !== null ? evaluateCircuitBreakerTrip(freshComments) : null;
+        if (
+          fresh !== null &&
+          fresh.id &&
+          typeof fresh.number === "number" &&
+          freshComments !== null &&
+          !freshComments.inFlightLease &&
+          (freshComments.circuitBreakerActive || freshTrip !== null)
+        ) {
+          const statusCalls = itemId ? 1 : 2;
+          if (counter) counter.used += statusCalls + (freshComments.circuitBreakerActive ? 0 : 1);
+          await tripCircuitBreaker(
+            token,
+            "sweep-unblocked",
+            { ...fresh, id: fresh.id, number: fresh.number },
+            freshComments,
+            freshTrip,
+            undefined,
+            itemId,
+            counter,
+            freshStatus,
+          );
+          return {};
+        }
         if (
           statusMutated &&
           !freshComments?.inFlightLease &&
@@ -2901,10 +3405,49 @@ export const sweepUnblocked = async (
   const promoted: number[] = [];
   const triggered: number[] = [];
   const repairedUnsetStatus: number[] = [];
+  const circuitBreakerHalted: number[] = [];
   for (const outcome of outcomes) {
     if (outcome.promoted !== undefined) promoted.push(outcome.promoted);
     if (outcome.triggered !== undefined) triggered.push(outcome.triggered);
     if (outcome.error !== undefined) errors.push(outcome.error);
+  }
+
+  let circuitBreakerTransient = false;
+  for (const entry of circuitBreakerTrips.slice(0, launchLimit)) {
+    const statusCalls = entry.existingItemId ? 1 : 2;
+    const commentCalls = entry.comments.circuitBreakerActive ? 0 : 1;
+    const needed = statusCalls + commentCalls;
+    if (
+      hasSubrequestReserve &&
+      (remainingSubrequests() <= minRemainingSubrequests ||
+        remainingSubrequests() - needed < minRemainingSubrequests)
+    ) {
+      break;
+    }
+    try {
+      if (counter) counter.used += needed;
+      await tripCircuitBreaker(
+        token,
+        "sweep-unblocked",
+        entry.issue,
+        entry.comments,
+        entry.trip,
+        undefined,
+        entry.existingItemId,
+        counter,
+        entry.authoritativeOptionId,
+      );
+      circuitBreakerHalted.push(entry.issue.number);
+    } catch (err) {
+      const errEntry = {
+        issue: entry.issue.number,
+        ...(entry.existingItemId ? { itemId: entry.existingItemId } : {}),
+        error: errorMessage(err),
+      };
+      console.error(JSON.stringify({ kind: "sweep-unblocked", ...errEntry }));
+      errors.push(errEntry);
+      if (isTransientGitHubError(err)) circuitBreakerTransient = true;
+    }
   }
 
   let unsetRepairTransient = false;
@@ -3002,6 +3545,7 @@ export const sweepUnblocked = async (
   inProgressIssues.sort((a, b) => a - b);
   expiredReadyRuns.sort((a, b) => a - b);
   repairedUnsetStatus.sort((a, b) => a - b);
+  circuitBreakerHalted.sort((a, b) => a - b);
   const out: Record<string, unknown> = {
     kind: "sweep-unblocked",
     openTasks,
@@ -3014,11 +3558,13 @@ export const sweepUnblocked = async (
     ...(inProgressIssues.length > 0 ? { inProgressIssues } : {}),
     ...(expiredReadyRuns.length > 0 ? { expiredReadyRuns } : {}),
     ...(repairedUnsetStatus.length > 0 ? { repairedUnsetStatus } : {}),
+    ...(circuitBreakerHalted.length > 0 ? { circuitBreakerHalted } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
   if (
     dependabotTransient ||
     unsetRepairTransient ||
+    circuitBreakerTransient ||
     outcomes.some((outcome) => outcome.transient === true)
   ) {
     markTransientErrorResult(out);
@@ -3039,6 +3585,14 @@ type ResumeEvaluation =
     }
   | { kind: "budget-exhausted" }
   | { kind: "transient-error"; issue: number; error: string }
+  | {
+      kind: "circuit-breaker";
+      issue: IssueDetailsNode & { id: string; number: number };
+      comments: CommentInspection;
+      trip: CircuitBreakerTrip | null;
+      existingItemId?: string;
+      authoritativeOptionId?: string | null;
+    }
   | {
       kind: "launch";
       issueId: string;
@@ -3387,6 +3941,20 @@ const evaluateResumeCandidate = async (
   const comments = inspectIssueComments(issue, nowMs);
   if (!comments.windowVerified || comments.inFlightLease) return { kind: "none" };
   const existingItemId = projectItem?.id ?? knownProject.existingItemId;
+  const resumeTrip = evaluateCircuitBreakerTrip(comments);
+  if (comments.circuitBreakerActive || resumeTrip !== null) {
+    if (comments.circuitBreakerActive && latestStatus === "Backlog") {
+      return { kind: "none" };
+    }
+    return {
+      kind: "circuit-breaker",
+      issue: { ...issue, id: issue.id, number: issue.number },
+      comments,
+      trip: resumeTrip,
+      ...(existingItemId ? { existingItemId } : {}),
+      authoritativeOptionId: projectItem?.fieldValueByName?.optionId ?? null,
+    };
+  }
 
   if (openPr !== undefined) {
     const prEval = await evaluateOpenAgentPrRecovery(
@@ -3709,7 +4277,49 @@ export const reconcileKillSwitchResume = async (
         remainingResumable++;
         continue;
       }
-      if (triggered.length >= launchLimit) {
+      if (evaluation.kind === "circuit-breaker") {
+        if (actions.length >= launchLimit) {
+          remainingResumable++;
+          break;
+        }
+        const statusCalls = evaluation.existingItemId ? 1 : 2;
+        const commentCalls = evaluation.comments.circuitBreakerActive ? 0 : 1;
+        const needed = statusCalls + commentCalls;
+        if (issueBudgetRemaining() < needed) {
+          remainingResumable++;
+          issueBudgetExhausted = true;
+          break;
+        }
+        counter.used += needed;
+        try {
+          await tripCircuitBreaker(
+            token,
+            "kill-switch-resume",
+            evaluation.issue,
+            evaluation.comments,
+            evaluation.trip,
+            undefined,
+            evaluation.existingItemId,
+            counter,
+            evaluation.authoritativeOptionId,
+          );
+          actions.push({
+            issue: evaluation.issue.number,
+            status: "Backlog",
+            reason: "circuit-breaker",
+            ...(evaluation.trip
+              ? { tripReason: evaluation.trip.reason, count: evaluation.trip.count }
+              : {}),
+          });
+        } catch (err) {
+          const entry = { issue: evaluation.issue.number, error: errorMessage(err) };
+          console.error(JSON.stringify({ kind: "kill-switch-resume", ...entry }));
+          errors.push(entry);
+          remainingResumable++;
+        }
+        continue;
+      }
+      if (actions.length >= launchLimit) {
         remainingResumable++;
         break;
       }
@@ -4087,7 +4697,9 @@ const canSkipDeadWorkerBeforeHydration = (
   if (statusName === "Ready") {
     if (openAnyPrIssues.has(rawNode.number)) return true;
     const tail = inspectIssueComments(rawNode, nowMs);
-    if (tail.hasNullNode || tail.hasPmDecomposed) return true;
+    if (tail.hasNullNode || tail.hasPmDecomposed || tail.circuitBreakerActive) {
+      return true;
+    }
     if (
       tail.latestDeadWorkerRecoveryMs !== null &&
       nowMs - tail.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
@@ -4110,7 +4722,9 @@ const canSkipDeadWorkerBeforeHydration = (
     return true;
   }
   const tail = inspectIssueComments(rawNode, nowMs);
-  if (tail.hasNullNode || tail.hasPmDecomposed) return true;
+  if (tail.hasNullNode || tail.hasPmDecomposed || tail.circuitBreakerActive) {
+    return true;
+  }
   if (
     tail.latestDeadWorkerRecoveryMs !== null &&
     nowMs - tail.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
@@ -4318,10 +4932,10 @@ export const recoverDeadInProgressWorkers = async (
     { list: inProgressCandidates, readyPass: false },
     { list: readyCandidates, readyPass: true },
   ]) {
-    if (recovered.length >= recoveryLimit || budgetExhausted) break;
+    if (actions.length >= recoveryLimit || budgetExhausted) break;
     const minBatchHeadroom = pass.readyPass ? 2 : LAUNCH_HEADROOM_SUBREQUESTS + 1;
     for (let i = 0; i < pass.list.length; i += RESUME_HYDRATE_BATCH_SIZE) {
-      if (recovered.length >= recoveryLimit) break;
+      if (actions.length >= recoveryLimit) break;
       if (budgetRemaining() < minBatchHeadroom) {
         budgetExhausted = true;
         break;
@@ -4374,7 +4988,7 @@ export const recoverDeadInProgressWorkers = async (
       }
 
       for (const pair of [...fastPairs, ...paginatedPairs]) {
-        if (recovered.length >= recoveryLimit) break;
+        if (actions.length >= recoveryLimit) break;
         const needsExtraHydration =
           pair.node.blockedBy?.pageInfo?.hasNextPage === true ||
           pair.node.projectItems?.pageInfo?.hasNextPage === true ||
@@ -4433,16 +5047,60 @@ export const recoverDeadInProgressWorkers = async (
           }
           continue;
         }
-        if (comments.hasPmDecomposed) continue;
+        if (comments.hasPmDecomposed || comments.circuitBreakerActive) {
+          continue;
+        }
         if (
           comments.latestDeadWorkerRecoveryMs !== null &&
           nowMs - comments.latestDeadWorkerRecoveryMs <= BRIDGE_CONFIG.deadWorkerStaleWindowMs
         ) {
           continue;
         }
+        const deadTrip = evaluateCircuitBreakerTrip(comments);
+        const resolvedIssue = issue as IssueDetailsNode & { id: string; number: number };
+        const existingItemId =
+          typeof latestItem.id === "string" && latestItem.id.length > 0
+            ? latestItem.id
+            : pair.cand.existingItemId;
+        const materializeDeadTrip = async (): Promise<"tripped" | "budget"> => {
+          const statusCalls = existingItemId ? 1 : 2;
+          if (budgetRemaining() < statusCalls + 1) {
+            budgetExhausted = true;
+            return "budget";
+          }
+          counter.used += statusCalls + 1;
+          try {
+            await tripCircuitBreaker(
+              token,
+              "dead-worker-recovery",
+              resolvedIssue,
+              comments,
+              deadTrip,
+              undefined,
+              existingItemId,
+              counter,
+              latestItem.fieldValueByName?.optionId ?? null,
+            );
+            actions.push({
+              issue: resolvedIssue.number,
+              status: "Backlog",
+              reason: "circuit-breaker",
+              ...(deadTrip ? { tripReason: deadTrip.reason, count: deadTrip.count } : {}),
+            });
+          } catch (err) {
+            const entry = { issue: resolvedIssue.number, error: errorMessage(err) };
+            console.error(JSON.stringify({ kind: "dead-worker-recovery", ...entry }));
+            errors.push(entry);
+          }
+          return "tripped";
+        };
         if (latestStatus === "Ready") {
           if (openAnyPrIssues.has(issue.number)) continue;
           if (!isStaleDeadReadyComments(comments, nowMs)) continue;
+          if (deadTrip !== null) {
+            if ((await materializeDeadTrip()) === "budget") break;
+            continue;
+          }
           if (budgetRemaining() < 1) {
             budgetExhausted = true;
             break;
@@ -4466,11 +5124,10 @@ export const recoverDeadInProgressWorkers = async (
         if (!isStaleDeadWorkerComments(comments, nowMs)) {
           continue;
         }
-
-        const existingItemId =
-          typeof latestItem.id === "string" && latestItem.id.length > 0
-            ? latestItem.id
-            : pair.cand.existingItemId;
+        if (deadTrip !== null) {
+          if ((await materializeDeadTrip()) === "budget") break;
+          continue;
+        }
         const openPr = openPrByIssue.get(issue.number);
         const hasAnyOpenPr = openAnyPrIssues.has(issue.number);
 
@@ -4573,6 +5230,7 @@ export const recoverDeadInProgressWorkers = async (
           }
           continue;
         }
+        if (evaluation.kind !== "launch") continue;
 
         const statusCalls = evaluation.existingItemId ? 1 : 2;
         if (budgetRemaining() < statusCalls + 1) {
@@ -5325,6 +5983,8 @@ const isStaleFinishEvent = (
       (comments.latestBridgeRunAt !== null && comments.latestBridgeRunAt > webhookCommentMs) ||
       (comments.latestFinishedAtMs !== null && comments.latestFinishedAtMs > webhookCommentMs) ||
       (comments.latestRequeueAtMs !== null && comments.latestRequeueAtMs >= webhookCommentMs) ||
+      (comments.latestCircuitBreakerAtMs !== null &&
+        comments.latestCircuitBreakerAtMs >= webhookCommentMs) ||
       (comments.inFlightLease &&
         ((comments.latestLeaseStartMs !== null &&
           comments.latestLeaseStartMs >= webhookCommentMs) ||
@@ -6495,6 +7155,28 @@ const runAction = async (
         if (comments.inFlightLease) {
           return skipAct(spec.kind, { issue: target.number, reason: "in-flight-lease" });
         }
+        const readyTrip = evaluateCircuitBreakerTrip(comments);
+        if (comments.circuitBreakerActive || readyTrip !== null) {
+          const readyItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+          return tripCircuitBreaker(
+            token,
+            spec.kind,
+            {
+              ...issue,
+              id: issue.id ?? target.nodeId,
+              number: issue.number ?? target.number,
+            },
+            comments,
+            readyTrip,
+            undefined,
+            readyItemRef.itemId,
+            counter,
+            readyItemRef.authoritativeOptionId,
+            writtenStatuses,
+            retryVerifySinceMs,
+            knownItemIds,
+          );
+        }
         if (await hasOpenAgentPr(token, target.number)) {
           return skipAct(spec.kind, { issue: target.number, reason: "open-agent-pr" });
         }
@@ -6649,6 +7331,13 @@ const runAction = async (
       }
       if (issue !== null && spec.status === "In review") {
         const comments = inspectIssueComments(issue, nowMs);
+        if (comments.circuitBreakerActive) {
+          return skipAct(spec.kind, {
+            issue: target.number,
+            status: spec.status,
+            reason: "circuit-breaker",
+          });
+        }
         const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
         const webhookCommentMs =
           typeof rawWebhookCreatedAt === "string" ? Date.parse(rawWebhookCreatedAt) : NaN;
@@ -6736,6 +7425,7 @@ const runAction = async (
       return skipAct(spec.kind, { issue: issue.number, reason: "stale-in-review" });
     }
     const pending = comments.pendingLlmReview;
+    const flushTrip = evaluateCircuitBreakerTrip(comments);
     if (pending) {
       if (pending.prNumber !== null && pending.shaPrefix !== null) {
         const pr = await ghRest<PullSummary>(
@@ -6749,6 +7439,22 @@ const runAction = async (
         }
       } else if (!(await hasOpenAgentPr(token, issue.number))) {
         return skipAct(spec.kind, { issue: issue.number, reason: "no-open-agent-pr" });
+      }
+      if (comments.circuitBreakerActive || flushTrip !== null) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          comments,
+          flushTrip,
+          undefined,
+          itemRef.itemId,
+          counter,
+          itemRef.authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
       }
       return launchWithStatus(
         token,
@@ -6768,6 +7474,22 @@ const runAction = async (
       );
     }
     const launchMergeConflict = (): Promise<Record<string, unknown>> => {
+      if (comments.circuitBreakerActive || flushTrip !== null) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          comments,
+          flushTrip,
+          undefined,
+          itemRef.itemId,
+          counter,
+          itemRef.authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
+      }
       if (
         comments.latestMergeConflictMs !== null &&
         nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
@@ -6850,6 +7572,22 @@ const runAction = async (
                 headSha,
               );
               if (!latestReview) {
+                if (comments.circuitBreakerActive || flushTrip !== null) {
+                  return tripCircuitBreaker(
+                    token,
+                    spec.kind,
+                    issue,
+                    comments,
+                    flushTrip,
+                    { pr: openPr.number, sha: headSha },
+                    itemRef.itemId,
+                    counter,
+                    itemRef.authoritativeOptionId,
+                    writtenStatuses,
+                    retryVerifySinceMs,
+                    knownItemIds,
+                  );
+                }
                 const lastRerunMs = comments.latestPrReviewRerunMs.get(
                   `${openPr.number}:${headSha}`,
                 );
@@ -6878,6 +7616,22 @@ const runAction = async (
                   (latestReview.submittedAtMs !== null &&
                     latestReview.submittedAtMs > comments.latestReviewSendbackAt))
               ) {
+                if (comments.circuitBreakerActive || flushTrip !== null) {
+                  return tripCircuitBreaker(
+                    token,
+                    spec.kind,
+                    issue,
+                    comments,
+                    flushTrip,
+                    { sha: headSha },
+                    itemRef.itemId,
+                    counter,
+                    itemRef.authoritativeOptionId,
+                    writtenStatuses,
+                    retryVerifySinceMs,
+                    knownItemIds,
+                  );
+                }
                 return launchWithStatus(
                   token,
                   spec.kind,
@@ -6897,6 +7651,22 @@ const runAction = async (
               }
             }
           } else if (nonReviewFailed.length > 0 && !comments.retriedCiFailureShas.has(headSha)) {
+            if (comments.circuitBreakerActive || flushTrip !== null) {
+              return tripCircuitBreaker(
+                token,
+                spec.kind,
+                issue,
+                comments,
+                flushTrip,
+                { sha: headSha },
+                itemRef.itemId,
+                counter,
+                itemRef.authoritativeOptionId,
+                writtenStatuses,
+                retryVerifySinceMs,
+                knownItemIds,
+              );
+            }
             return launchWithStatus(
               token,
               spec.kind,
@@ -6956,6 +7726,32 @@ const runAction = async (
         return skipAct(spec.kind, { issue: target.number, status: current });
       }
       previousStatus = optionIdToStatusName(current) ?? "In review";
+      const commentBody = getPath(payload, "comment.body");
+      const rawWebhookCreatedAt = getPath(payload, "comment.created_at");
+      const effectiveComments = inspectIssueCommentsWithWebhookTail(
+        issue,
+        nowMs,
+        BRIDGE_CONFIG.reviewBotLogin,
+        commentBody,
+        rawWebhookCreatedAt,
+      );
+      const reviewTrip = evaluateCircuitBreakerTrip(effectiveComments);
+      if (effectiveComments.circuitBreakerActive) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          effectiveComments,
+          reviewTrip,
+          undefined,
+          existingItemId,
+          counter,
+          authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
+      }
       if (comments.inFlightLease) {
         const sinceIso = new Date(nowMs - BRIDGE_CONFIG.leaseWindowMs - 60_000).toISOString();
         const restComments = await fetchIssueRestCommentsSince(token, target.number, sinceIso);
@@ -6966,7 +7762,6 @@ const runAction = async (
           return skipAct(spec.kind, { issue: target.number, reason: "in-flight-lease" });
         }
       }
-      const commentBody = getPath(payload, "comment.body");
       const prShaMatch =
         typeof commentBody === "string" ? LLM_REVIEW_PR_SHA_RE.exec(commentBody) : null;
       if (prShaMatch?.[1] && prShaMatch[2]) {
@@ -6982,6 +7777,22 @@ const runAction = async (
         ) {
           return skipAct(spec.kind, { issue: target.number, reason: "stale-review-sha" });
         }
+      }
+      if (reviewTrip !== null) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          effectiveComments,
+          reviewTrip,
+          undefined,
+          existingItemId,
+          counter,
+          authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
       }
     } else {
       const issue = await fetchIssueDetails(
@@ -7008,14 +7819,36 @@ const runAction = async (
           ? projectItem.id
           : undefined;
       const current = projectItem?.fieldValueByName?.optionId ?? null;
+      const comments = inspectIssueComments(issue, nowMs);
+      const isCircuitBreakerBacklogReset =
+        current === BRIDGE_CONFIG.statusOptions.Backlog &&
+        (comments.circuitBreakerActive || comments.circuitBreakerResetPendingResume);
       if (
         current !== BRIDGE_CONFIG.statusOptions["In review"] &&
-        current !== BRIDGE_CONFIG.statusOptions["In progress"]
+        current !== BRIDGE_CONFIG.statusOptions["In progress"] &&
+        !isCircuitBreakerBacklogReset
       ) {
         return { kind: spec.kind, issue: target.number, skipped: true, status: current };
       }
+      if (isCircuitBreakerBacklogReset) {
+        if (comments.hasPmDecomposed) {
+          return skipAct(spec.kind, { issue: target.number, reason: "pm-decomposed" });
+        }
+        if (!isIssueUnblocked(issue)) {
+          return skipAct(spec.kind, { issue: target.number, reason: "blocked" });
+        }
+        const needsOwner = inspectNeedsOwner(issue);
+        if (needsOwner !== "none") {
+          return skipAct(spec.kind, { issue: target.number, reason: needsOwner });
+        }
+        if (!comments.tailVerified) {
+          return skipAct(spec.kind, { issue: target.number, reason: "unverified-comments" });
+        }
+        if (comments.inFlightLease) {
+          return skipAct(spec.kind, { issue: target.number, reason: "in-flight-lease" });
+        }
+      }
       previousStatus = optionIdToStatusName(current) ?? "In review";
-      const comments = inspectIssueComments(issue, nowMs);
       if (current === BRIDGE_CONFIG.statusOptions["In progress"]) {
         if (!comments.tailVerified) {
           return skipAct(spec.kind, { issue: target.number, reason: "unverified-comments" });
@@ -7068,6 +7901,34 @@ const runAction = async (
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
     const itemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+    const incomingBody = getPath(payload, "comment.body");
+    const incomingStage =
+      typeof incomingBody === "string" ? extractAttemptFailedStage(incomingBody) : null;
+    const isIncomingInfra = incomingStage === "infra" || incomingStage === "open-pr";
+    const effectiveComments = inspectIssueCommentsWithWebhookTail(
+      issue,
+      nowMs,
+      BRIDGE_CONFIG.workerBotLogin,
+      incomingBody,
+      rawWebhookCreatedAt,
+    );
+    const failTrip = evaluateCircuitBreakerTrip(effectiveComments);
+    if (effectiveComments.circuitBreakerActive) {
+      return tripCircuitBreaker(
+        token,
+        spec.kind,
+        issue,
+        effectiveComments,
+        failTrip,
+        undefined,
+        itemRef.itemId,
+        counter,
+        itemRef.authoritativeOptionId,
+        writtenStatuses,
+        retryVerifySinceMs,
+        knownItemIds,
+      );
+    }
     const alreadyRetried = Number.isNaN(webhookCommentMs)
       ? comments.hasRetryAfterLatestFailed
       : comments.latestRetryAtMs !== null &&
@@ -7081,6 +7942,22 @@ const runAction = async (
         (comments.latestLeaseStartMs ?? -Infinity) > webhookCommentMs);
     if (hasNewerLease)
       return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
+    if (failTrip !== null && !(isIncomingInfra && failTrip.reason === "identical-failure")) {
+      return tripCircuitBreaker(
+        token,
+        spec.kind,
+        issue,
+        effectiveComments,
+        failTrip,
+        undefined,
+        itemRef.itemId,
+        counter,
+        itemRef.authoritativeOptionId,
+        writtenStatuses,
+        retryVerifySinceMs,
+        knownItemIds,
+      );
+    }
     return launchWithStatus(
       token,
       spec.kind,
@@ -7146,7 +8023,7 @@ const runAction = async (
             return { kind: "skip" };
           }
           const comments = inspectIssueComments(issue, nowMs);
-          const isDecomposedUnblock = comments.hasPmDecomposed;
+          const isDecomposedUnblock = comments.hasPmDecomposed || comments.circuitBreakerActive;
           if (!comments.pmDecomposedVerified || comments.inFlightLease) {
             return { kind: "skip" };
           }
@@ -7320,6 +8197,24 @@ const runAction = async (
         return skipAct(spec.kind, { issue: issue.number, reason: "unverified-comments" });
       if (comments.inFlightLease)
         return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
+      const reopenTrip = evaluateCircuitBreakerTrip(comments);
+      if (comments.circuitBreakerActive || reopenTrip !== null) {
+        const reopenItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          { ...issue, id: issue.id, number: issue.number },
+          comments,
+          reopenTrip,
+          undefined,
+          reopenItemRef.itemId,
+          counter,
+          reopenItemRef.authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
+      }
     } else {
       const runSignal = inspectRunSignal(issue);
       if (runSignal !== "none")
@@ -7531,7 +8426,26 @@ const runAction = async (
           );
         }
       }
-      const launchMergeConflict = (extra: Record<string, unknown> = {}) => {
+      const launchMergeConflict = async (extra: Record<string, unknown> = {}) => {
+        const mergeTrip = evaluateCircuitBreakerTrip(comments);
+        if (comments.circuitBreakerActive || mergeTrip !== null) {
+          const mergeItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+          const tripRes = await tripCircuitBreaker(
+            token,
+            spec.kind,
+            issue,
+            comments,
+            mergeTrip,
+            { pr: prNumber, ...extra },
+            mergeItemRef.itemId,
+            counter,
+            mergeItemRef.authoritativeOptionId,
+            writtenStatuses,
+            retryVerifySinceMs,
+            knownItemIds,
+          );
+          return withDependabotRelease(tripRes);
+        }
         if (
           comments.latestMergeConflictMs !== null &&
           nowMs - comments.latestMergeConflictMs < BRIDGE_CONFIG.mergeConflictCooldownMs
@@ -7762,6 +8676,24 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
+    const restackTrip = evaluateCircuitBreakerTrip(comments);
+    if (comments.circuitBreakerActive || restackTrip !== null) {
+      const restackItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+      return tripCircuitBreaker(
+        token,
+        spec.kind,
+        issue,
+        comments,
+        restackTrip,
+        undefined,
+        restackItemRef.itemId,
+        counter,
+        restackItemRef.authoritativeOptionId,
+        writtenStatuses,
+        retryVerifySinceMs,
+        knownItemIds,
+      );
+    }
     if (comments.inFlightLease)
       return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
     if (
@@ -7958,6 +8890,24 @@ const runAction = async (
     );
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
+    const requeueTrip = evaluateCircuitBreakerTrip(comments);
+    if (!killSwitch && (comments.circuitBreakerActive || requeueTrip !== null)) {
+      const requeueItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+      return tripCircuitBreaker(
+        token,
+        spec.kind,
+        issue,
+        comments,
+        requeueTrip,
+        undefined,
+        requeueItemRef.itemId,
+        counter,
+        requeueItemRef.authoritativeOptionId,
+        writtenStatuses,
+        retryVerifySinceMs,
+        knownItemIds,
+      );
+    }
     if (comments.inFlightLease)
       return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
     const currentStatus = getProjectItem(issue)?.fieldValueByName?.optionId ?? null;
@@ -8214,12 +9164,29 @@ const runAction = async (
     if (!checked.ok) return checked.result;
     const { issue, comments } = checked;
     const ciItemRef = extractProjectItemRef(issue, writtenStatuses, knownItemIds);
+    const ciTrip = evaluateCircuitBreakerTrip(comments);
     if (llmReviewOnlyFailure) {
       if ([...comments.llmReviewChangesRequestedShas].some((s) => lowerSha.startsWith(s))) {
         if (comments.pendingLlmReview === null) {
           return skipCi("llm-review-handled");
         }
         if (comments.inFlightLease) return skipCi("in-flight-lease");
+        if (comments.circuitBreakerActive || ciTrip !== null) {
+          return tripCircuitBreaker(
+            token,
+            spec.kind,
+            issue,
+            comments,
+            ciTrip,
+            { sha: lowerSha },
+            ciItemRef.itemId,
+            counter,
+            ciItemRef.authoritativeOptionId,
+            writtenStatuses,
+            retryVerifySinceMs,
+            knownItemIds,
+          );
+        }
         return launchWithStatus(
           token,
           spec.kind,
@@ -8250,6 +9217,22 @@ const runAction = async (
             comments.latestReviewSendbackAt >= latestReview.submittedAtMs);
         if (handledByLaterRun) return skipCi("llm-review-handled");
         if (comments.inFlightLease) return skipCi("in-flight-lease");
+        if (comments.circuitBreakerActive || ciTrip !== null) {
+          return tripCircuitBreaker(
+            token,
+            spec.kind,
+            issue,
+            comments,
+            ciTrip,
+            { sha: lowerSha },
+            ciItemRef.itemId,
+            counter,
+            ciItemRef.authoritativeOptionId,
+            writtenStatuses,
+            retryVerifySinceMs,
+            knownItemIds,
+          );
+        }
         return launchWithStatus(
           token,
           spec.kind,
@@ -8327,6 +9310,22 @@ const runAction = async (
         }
         return skipCi("llm-review-handled");
       }
+      if (comments.circuitBreakerActive || ciTrip !== null) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          comments,
+          ciTrip,
+          { pr: targetPr.number, sha: lowerSha },
+          ciItemRef.itemId,
+          counter,
+          ciItemRef.authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
+      }
       const rerunKey = `${targetPr.number}:${lowerSha}`;
       const lastRerunMs = comments.latestPrReviewRerunMs.get(rerunKey);
       if (
@@ -8350,6 +9349,22 @@ const runAction = async (
       if (comments.pendingLlmReview === null) {
         return skipCi("llm-review-handled");
       }
+      if (comments.circuitBreakerActive || ciTrip !== null) {
+        return tripCircuitBreaker(
+          token,
+          spec.kind,
+          issue,
+          comments,
+          ciTrip,
+          { sha: lowerSha },
+          ciItemRef.itemId,
+          counter,
+          ciItemRef.authoritativeOptionId,
+          writtenStatuses,
+          retryVerifySinceMs,
+          knownItemIds,
+        );
+      }
       return launchWithStatus(
         token,
         spec.kind,
@@ -8368,6 +9383,22 @@ const runAction = async (
       );
     }
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
+    if (comments.circuitBreakerActive || ciTrip !== null) {
+      return tripCircuitBreaker(
+        token,
+        spec.kind,
+        issue,
+        comments,
+        ciTrip,
+        { sha: lowerSha },
+        ciItemRef.itemId,
+        counter,
+        ciItemRef.authoritativeOptionId,
+        writtenStatuses,
+        retryVerifySinceMs,
+        knownItemIds,
+      );
+    }
     return launchWithStatus(
       token,
       spec.kind,

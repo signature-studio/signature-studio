@@ -298,6 +298,9 @@ jobs:
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   deploy:
     name: Deploy Production Engine Bundle + Worker
+    permissions:
+      contents: read
+      actions: read
     needs:
       - build-engine
       - e2e-tier1

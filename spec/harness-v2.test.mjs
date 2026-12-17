@@ -23951,7 +23951,7 @@ test('Wave 35a (C-03 + C-12): locked gating modifications blocked across diff-re
   }
 });
 
-test('Wave 35a (C-07): verify-deploy-head.sh passes on match or non-deploy-scope commits ahead and fails closed on deploy-scope/diverged/truncated/API failure', () => {
+test('Wave 35a (C-07) + GHS-06: verify-deploy-head.sh passes on match, non-prod-runtime commits, or undeployed prod-runtime commits ahead, and fails closed on already-deployed prod-runtime/diverged/truncated/API failure', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-w35-deploy-head-'));
   try {
     const binDir = path.join(tmp, 'bin');
@@ -23969,6 +23969,21 @@ case "\${2:-}" in
   */compare/*)
     if [ "\${FAKE_COMPARE_FAIL:-0}" = "1" ]; then exit 1; fi
     printf '%s\\n' "\${FAKE_COMPARE_JSON:-}"
+    ;;
+  */actions/workflows/engine-build.yml/runs*)
+    if [ "\${FAKE_RUNS_FAIL:-0}" = "1" ]; then exit 1; fi
+    def_runs='{"workflow_runs":[]}'
+    printf '%s\\n' "\${FAKE_ENGINE_RUNS_JSON:-\$def_runs}"
+    ;;
+  */actions/workflows/app-ci.yml/runs*)
+    if [ "\${FAKE_RUNS_FAIL:-0}" = "1" ]; then exit 1; fi
+    def_runs='{"workflow_runs":[]}'
+    printf '%s\\n' "\${FAKE_APP_RUNS_JSON:-\$def_runs}"
+    ;;
+  */actions/runs/*/jobs*)
+    if [ "\${FAKE_JOBS_FAIL:-0}" = "1" ]; then exit 1; fi
+    def_jobs='{"total_count":0,"jobs":[]}'
+    printf '%s\\n' "\${FAKE_JOBS_JSON:-\$def_jobs}"
     ;;
   *) exit 2 ;;
 esac
@@ -23994,9 +24009,10 @@ esac
     assert.equal(matchRes.status, 0, matchRes.stderr);
     assert.match(matchRes.stdout, /verified GITHUB_SHA=/);
 
-    // 2. Non-deploy-scope commits ahead (docs/, pm-work/, agent-v2.yml) allow deploy
-    const docsAheadRes = runVerify({
+    // 2. Non-prod-runtime commits ahead (docs/, pm-work/, spec/, guard/, tools/harness-v2/, .github/) allow deploy immediately without querying Actions runs
+    const nonRuntimeAheadRes = runVerify({
       FAKE_LIVE_SHA: shaB,
+      FAKE_RUNS_FAIL: '1',
       FAKE_COMPARE_JSON: JSON.stringify({
         status: 'ahead',
         ahead_by: 2,
@@ -24005,29 +24021,56 @@ esac
         files: [
           { filename: 'docs/HARNESS_V2.md' },
           { filename: 'pm-work/plan.md' },
-          { filename: '.github/workflows/agent-v2.yml' },
+          { filename: 'spec/harness-v2.test.mjs' },
+          { filename: 'guard/scan.sh' },
+          { filename: 'tools/harness-v2/verify-deploy-head.sh' },
+          { filename: '.github/workflows/pr-review.yml' },
         ],
       }),
     });
-    assert.equal(docsAheadRes.status, 0, docsAheadRes.stderr);
-    assert.match(docsAheadRes.stdout, /allowing deploy.*3 non-deploy-scope file\(s\)/);
+    assert.equal(nonRuntimeAheadRes.status, 0, nonRuntimeAheadRes.stderr);
+    assert.match(nonRuntimeAheadRes.stdout, /allowing deploy.*6 non-prod-runtime file\(s\)/);
 
-    // 3. Deploy-scope commit ahead (app/, lift/, tools/installer-*.mjs, or rename out of app/) refuses stale deploy
+    // 3. Prod-runtime commit ahead that ALREADY completed a successful production deploy refuses stale deploy (C-07)
+    const deployedRuns = JSON.stringify({ workflow_runs: [{ id: 901, head_sha: shaB, status: 'completed', conclusion: 'success' }] });
+    const deployedJobs = JSON.stringify({
+      total_count: 1,
+      jobs: [{ name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)', status: 'completed', conclusion: 'success' }],
+    });
     for (const [label, files] of [
-      ['app/', [{ filename: 'docs/a.md' }, { filename: 'app/src/main.ts' }]],
+      ['app/src/', [{ filename: 'docs/a.md' }, { filename: 'app/src/main.ts' }]],
       ['lift/', [{ filename: 'lift/runtime/foo.c' }]],
       ['tools/installer-*.mjs', [{ filename: 'tools/installer-files.mjs' }]],
       ['tools/place-plugin-dlls.mjs', [{ filename: 'tools/place-plugin-dlls.mjs' }]],
       ['.github/workflows/app-ci.yml', [{ filename: '.github/workflows/app-ci.yml' }]],
-      ['rename out of app/', [{ filename: 'docs/old.md', previous_filename: 'app/src/old.ts' }]],
+      ['rename out of app/src/', [{ filename: 'docs/old.md', previous_filename: 'app/src/old.ts' }]],
     ]) {
       const staleRes = runVerify({
         FAKE_LIVE_SHA: shaB,
-        FAKE_COMPARE_JSON: JSON.stringify({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, files }),
+        FAKE_COMPARE_JSON: JSON.stringify({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, commits: [{ sha: shaB }], files }),
+        FAKE_APP_RUNS_JSON: deployedRuns,
+        FAKE_JOBS_JSON: deployedJobs,
       });
-      assert.notEqual(staleRes.status, 0, `must block stale deploy when ${label} changed`);
-      assert.match(staleRes.stderr, /refusing stale production deploy.*in deploy scope/);
+      assert.notEqual(staleRes.status, 0, `must block stale deploy when ${label} already deployed`);
+      assert.match(staleRes.stderr, /refusing stale production deploy.*already-deployed commit/);
     }
+
+    // 3b. Prod-runtime commit ahead still building (no completed production deploy yet) allows deploy (GHS-06)
+    const inProgressRes = runVerify({
+      FAKE_LIVE_SHA: shaB,
+      FAKE_COMPARE_JSON: JSON.stringify({
+        status: 'ahead',
+        ahead_by: 1,
+        behind_by: 0,
+        total_commits: 1,
+        commits: [{ sha: shaB }],
+        files: [{ filename: 'lift/runtime/foo.c' }],
+      }),
+      FAKE_ENGINE_RUNS_JSON: JSON.stringify({ workflow_runs: [{ id: 902, head_sha: shaB, status: 'in_progress', conclusion: null }] }),
+      FAKE_JOBS_JSON: JSON.stringify({ total_count: 1, jobs: [{ name: 'Build Engine & Bundle (Zero-emsdk Cached)', status: 'in_progress', conclusion: null }] }),
+    });
+    assert.equal(inProgressRes.status, 0, inProgressRes.stderr);
+    assert.match(inProgressRes.stdout, /no newer commit has completed a production deploy yet/);
 
     // 4. Diverged history fails closed
     const divRes = runVerify({

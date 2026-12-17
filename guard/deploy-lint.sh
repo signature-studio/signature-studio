@@ -17,8 +17,8 @@ lint_file() {
   local f=$1 bn max fdir lock cand line ref base_ref allowed_oidc_job allowed_events
   bn=$(basename "$f")
   case "$bn" in
-    app-ci.yml) max=180 ;;
-    engine-build.yml) max=360 ;;
+    app-ci.yml) max=185 ;;
+    engine-build.yml) max=365 ;;
     agent-v2.yml) max=400 ;;
     pr-review.yml) max=150 ;;
     pm-triage.yml) max=160 ;;

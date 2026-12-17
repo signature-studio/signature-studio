@@ -942,8 +942,8 @@ for p in sorted(glob.glob(sys.argv[1] + "/*.json")):
 print(bad)
 ' "$T")" 0
 
-# 10. Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-triage/oc-bridge caps + zero retry-limit circuit-breaker halts + linked-issue recheck/rerun + L-117 ledger
-ok "Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-triage/oc-bridge caps + zero circuit-breaker halts + linked-issue recheck/rerun + L-117 ledger" "$(
+# 10. Wave 4 (L-117) + L-134: worker actions:read + failing job log excerpts + zero pm-triage/model-router caps + oc-bridge L-134 deadlock circuit breaker + linked-issue recheck/rerun + L-117/L-134 ledger
+ok "Wave 4 (L-117) + L-134: worker actions:read + failing job log excerpts + zero pm-triage/model-router caps + oc-bridge L-134 deadlock circuit breaker + linked-issue recheck/rerun + L-117/L-134 ledger" "$(
   pwb="$top/tools/harness-v2/prepare-worker-branch.sh"
   pmjs="$top/tools/harness-v2/pm-triage.mjs"
   mrjs="$top/tools/harness-v2/model-router.mjs"
@@ -952,8 +952,10 @@ ok "Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-tri
   dpjs="$top/tools/harness-v2/dependabot-pr.mjs"
   pbts="$top/pm-work/project-bridge/src/index.ts"
   ledger="$top/pm-work/ledger/instructions.tsv"
+  l134_nf=$(awk -F'\t' '$1 == "L-134" && $2 == "2026-12-17" { print NF }' "$ledger")
   jq_ok=$(jq -r '[.jobs.worker.permissions.actions == "read", (.jobs["select-and-route"].outputs.halted == null)] | all' "$T/agent-v2.yml.json")
   if [ "$jq_ok" = "true" ] &&
+    [ "$l134_nf" = "5" ] &&
     grep -qF 'select-failing-jobs' "$pwb" &&
     grep -qF 'actions/jobs/$job_id/logs' "$pwb" &&
     grep -qF '"$ci_job_logs_dir"' "$pwb" &&
@@ -964,12 +966,14 @@ ok "Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-tri
     ! grep -qF 'circuit-breaker' "$rwa" &&
     ! grep -qE 'CIRCUIT_BREAKER_MARKER|halt-rerun-crash' "$dpjs" &&
     ! grep -qF 'circuit-breaker' "$top/tools/select-targets.mjs" &&
-    ! grep -qE 'maxConcurrentWorkers|maxCiFailureRetries|maxUnmergedPrRequeues|maxUnfinishedStarts|breakerMarker|circuit-breaker' "$pbts" &&
+    ! grep -qE 'maxConcurrentWorkers|maxCiFailureRetries|maxUnmergedPrRequeues|maxUnfinishedStarts|breakerMarker' "$pbts" &&
+    grep -qF 'circuitBreakerPrefix' "$pbts" &&
     grep -qF 'maxLaunchesPerSweep' "$pbts" &&
     grep -qF 'prReviewRerunCooldownMs' "$pbts" &&
     grep -qF 'inspectCommitChecksForRecheck' "$pbts" &&
     grep -qF 'preserveBlockedBacklog' "$pbts" &&
-    grep -qE '^L-117	' "$ledger"; then
+    grep -qE '^L-117	' "$ledger" &&
+    grep -qE '^L-134	' "$ledger"; then
     echo true
   else
     echo false
@@ -1349,7 +1353,7 @@ ok "Wave 22 (L-119): edge-triggered kill-switch resume governance + N1-A/N2-B/N2
     const iClose = body.indexOf("closes|fixes|resolves");
     console.log(iBranch > 0 && iClose > iBranch);
   ' "$lrjs")
-  if [ "$ag_lines" -le 400 ] && [ "$eb_lines" -le 360 ] && [ "$jq_ok" = "true" ] && [ "$lr_order_ok" = "true" ] &&
+  if [ "$ag_lines" -le 400 ] && [ "$eb_lines" -le 365 ] && [ "$jq_ok" = "true" ] && [ "$lr_order_ok" = "true" ] &&
     bash -n "$mat" &&
     grep -qF 'export function isLlmReviewCheck' "$amg" &&
     grep -qF 'export function autoMergeExitCode' "$amg" &&
@@ -1471,7 +1475,7 @@ ok "Wave 25/29/L-133 (L-123/L-124/L-125/L-133): setup-external-extra & restore-e
   tsv_rows=$(awk -F'\t' 'NR==FNR { if (!/^#/ && NF>=4) lock[$1]=$2; next } !/^#/ && NF > 0 { if (NF != 5 || $2 !~ /^(small|massive-xl|kilohearts|bundles|softube)$/ || $3 !~ /^installers\// || substr($3, length($3), 1) == "/" || $4 !~ /^[1-9][0-9]*$/ || lock[$3] != $4) { err=1; exit 1 } c++ } END { if (err) exit 1; print c+0 }' "$top/ci/artifacts.lock" "$top/ci/external-extra.tsv" 2>/dev/null || echo 0)
   keys_out=$(cd "$top" && bash tools/harness-v2/extract-external-extra.sh --keys 2>/dev/null || true)
   keys_ok=$(printf '%s\n' "$keys_out" | awk -F= 'NF == 2 && $1 ~ /^(small|massive_xl|kilohearts|bundles|softube)$/ && length($2) == 64 && $2 ~ /^[0-9a-f]+$/ && !seen[$1]++ { c++ } END { print (NR == 5 && c == 5) ? "true" : "false" }')
-  if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 360 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 22 ] && [ "$keys_ok" = "true" ] &&
+  if [ "$see_lines" -le 120 ] && [ "$ree_lines" -le 120 ] && [ "$eb_lines" -le 365 ] && [ "$ag_lines" -le 400 ] && [ "$plan_chars" -le 40000 ] && [ "$jq_ok" = "true" ] && [ "$scan_rc" -eq 0 ] && [ "$tsv_rows" -eq 22 ] && [ "$keys_ok" = "true" ] &&
     ! grep -qE 'BOOTSTRAP|LOCK_ROW|lock-verified: false' "$top/tools/harness-v2/extract-external-extra.sh" &&
     grep -qF 'export function detectExternalGroups(' "$top/tools/harness-v2/model-router.mjs" &&
     grep -qF 'export function lockKeyForName(' "$top/tools/external-inputs/extract.mjs" &&
@@ -1681,7 +1685,7 @@ ok "Wave 30: prune-to-active-set (pack-assets, ss-wasmgen SHA-256 exe_sig + hyb-
       (($qr_pr_key | sub("^engine-bundle-pr-\\$\\{\\{ "; "") | sub(" \\}\\}$"; "")) == ($e2e_key | capture("(?<h>hashFiles\\([^)]+\\))").h))
     ] | all
   ' "$T/engine-build.yml.json" "$T/act-setup-engine-toolchain.json" "$T/act-setup-engine-assets.json" "$T/act-save-engine-caches.json" "$T/act-restore-engine-worker.json" "$T/act-setup-dependabot-engine.json" "$T/quarantine.yml.json" "$T/act-run-e2e.json")
-  if [ "$eb_lines" -le 360 ] && [ "$qr_lines" -le 100 ] && [ "$sea_lines" -le 120 ] && [ "$sec_lines" -le 120 ] && [ "$rew_lines" -le 120 ] && [ "$legacy_hits" -eq 0 ] && [ "$jq_ok" = "true" ] &&
+  if [ "$eb_lines" -le 365 ] && [ "$qr_lines" -le 100 ] && [ "$sea_lines" -le 120 ] && [ "$sec_lines" -le 120 ] && [ "$rew_lines" -le 120 ] && [ "$legacy_hits" -eq 0 ] && [ "$jq_ok" = "true" ] &&
     grep -qF 'function pruneCacheDir(' "$top/app/scripts/pack-assets.mjs" &&
     grep -qF 'fn exe_sig_for_path(' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
     grep -qF 'fn prune_hyb_cache(' "$top/lift/crates/ss-wasmgen/src/hybrid.rs" &&
@@ -1786,7 +1790,7 @@ ok "Wave 33 (L-127): Stage 1 Section-0 full extraction (--all + RESIDUALS.tsv), 
   fi
 )" true
 
-ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, Cargo merge_group isolation <=360 lines, 13 non-skipped statuses + externalRunsCache, 1-at-a-time sweep MQ drain, oc-bridge allowlist/unstarted handleScheduled sweep/neutral/non-halting source=dequeued, L-128 docs)" "$(
+ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, Cargo merge_group isolation <=365 lines, 13 non-skipped statuses + externalRunsCache, 1-at-a-time sweep MQ drain, oc-bridge allowlist/unstarted handleScheduled sweep/neutral/non-halting source=dequeued, L-128 docs)" "$(
   eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
   sde_lines=$(wc -l < "$ACT/setup-dependabot-engine/action.yml" | tr -d ' ')
   vde_lines=$(wc -l < "$ACT/verify-dependabot-engine/action.yml" | tr -d ' ')
@@ -1821,7 +1825,7 @@ ok "Wave 34 (L-128): End-to-End Dependabot auto-merge B1-B6 (3-way merge-tree, C
     ] | all
   ' "$T/engine-build.yml.json" "$T/act-setup-dependabot-engine.json" "$T/act-verify-dependabot-engine.json")
   dep_pre_gitc=$(grep -vE '^[[:space:]]*#' "$dep_pre" | grep -cE '\bgit[[:space:]]+-c\b' || true)
-  if [ "$eb_lines" -le 360 ] && [ "$sde_lines" -le 120 ] && [ "$vde_lines" -le 120 ] && [ "$jq_ok" = "true" ] &&
+  if [ "$eb_lines" -le 365 ] && [ "$sde_lines" -le 120 ] && [ "$vde_lines" -le 120 ] && [ "$jq_ok" = "true" ] &&
     [ "$dep_pre_gitc" -eq 0 ] &&
     grep -qF 'git merge-tree --write-tree "origin/$base_ref" FETCH_HEAD' "$dep_t0" &&
     grep -qF 'git rev-parse --is-shallow-repository' "$dep_pre" &&
@@ -1953,9 +1957,11 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
       # C-05: agent-v2 scrubs GITHUB_* around npm ci and scrubs untrusted NODE_OPTIONS while preserving explicit 12GB heap on judge
       ([$ag.jobs.worker.steps[] | select((.run // "") | contains("npm ci --prefix app") and contains("-u GITHUB_OUTPUT") and contains("-u GITHUB_ENV"))] | length == 1),
       ([$ag.jobs.worker.steps[] | select(.id == "judge") | (.run | contains("-u NODE_OPTIONS NODE_OPTIONS=\"--max-old-space-size=12288\""))] | length == 1),
-      # C-07: deploy-worker verifies deploy head is not superseded on main with GH_TOKEN (contents: read) before production deploy
+      # C-07 + GHS-06 / L-134: deploy-worker verifies deploy head on main with job-scoped deploy.permissions (contents: read, actions: read) and zero top-level actions: read
       ([$dw.runs.steps[] | select(((.run // "") | contains("tools/harness-v2/verify-deploy-head.sh")) and ((.if // "") | contains("inputs.preview-name == '\'''\''")) and ((.env.GH_TOKEN // "") | contains("github.token")))] | length == 1),
-      ($ac.permissions.contents == "read" and $eb.permissions.contents == "read"),
+      ($ac.permissions.contents == "read" and $eb.permissions.contents == "read" and $ac.permissions.actions == null and $eb.permissions.actions == null),
+      ($ac.jobs.deploy.permissions.contents == "read" and $ac.jobs.deploy.permissions.actions == "read" and $eb.jobs.deploy.permissions.contents == "read" and $eb.jobs.deploy.permissions.actions == "read"),
+      (($ac.jobs["deploy-preview"].permissions // {}).actions == null and ($eb.jobs["deploy-preview"].permissions // {}).actions == null),
       # C-08: agent-v2 open-pr & diff-review run per-issue via artifacts with fail-closed artifact download in diff-review and non-skipped default open-pr.json
       (($ag.jobs["open-pr"].if // "") | contains("needs.worker.result == '\''failure'\''")),
       (($ag.jobs["diff-review"].if // "") | contains("needs.open-pr.result == '\''failure'\''")),
@@ -1973,7 +1979,7 @@ ok "Wave 35a (#510, #536, C-01..C-05, C-07..C-09, C-11..C-14, C-18, C-19): stack
   ' "$T/engine-build.yml.json" "$T/app-ci.yml.json" "$T/agent-v2.yml.json" "$T/act-deploy-worker.json" \
     "$T/act-setup-engine-assets.json" "$T/act-setup-external-extra.json" "$T/act-setup-engine-toolchain.json" \
     "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T"/pr-review.yml.json "$T"/pm-triage.yml.json "$T"/quarantine.yml.json "$T"/act-setup-r2.json "$T"/act-setup-dependabot-engine.json "$T"/act-save-engine-caches.json "$T"/act-restore-engine-worker.json)
-  if [ "$eb_lines" -le 360 ] && [ "$ac_lines" -le 180 ] && [ "$ag_lines" -le 400 ] && [ "$qr_lines" -le 100 ] &&
+  if [ "$eb_lines" -le 365 ] && [ "$ac_lines" -le 185 ] && [ "$ag_lines" -le 400 ] && [ "$qr_lines" -le 100 ] &&
     [ "$jq_ok" = "true" ] &&
     [ ! -e "$top/ci/lib/common.sh" ] && [ ! -e "$top/ci/external-inputs.sha256" ] &&
     [ -x "$top/tools/harness-v2/verify-deploy-head.sh" ] &&

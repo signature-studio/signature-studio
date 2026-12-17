@@ -36,8 +36,8 @@ jobs:
       - uses: actions/checkout@$SHA_CO
       - run: git push origin HEAD:refs/heads/agent/issue-1
 Y
-pad "$L/good-app.yml" 169 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 180 lines passes" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 0
-pad "$L/good-app.yml" 170 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 181 lines fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+pad "$L/good-app.yml" 174 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 185 lines passes" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 0
+pad "$L/good-app.yml" 175 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 186 lines fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 awk '/^jobs:/ { print "  merge_group:\n    types:\n      - checks_requested" } { print }' "$L/good-app.yml" > "$L/w/app-ci.yml"; ok "deploy-lint: merge_group under on: in app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 0
 awk '/^jobs:/ { print "  merge_group:\n    types:\n      - checks_requested" } { print }' "$L/good-agent.yml" > "$L/a/agent-v2.yml"; ok "deploy-lint: merge_group under on: in non-CI workflow fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 { cat "$L/good-app.yml"; echo "      - run: echo '[skip ci]'"; } > "$L/w/app-ci.yml"; ok "deploy-lint: [skip ci] fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
