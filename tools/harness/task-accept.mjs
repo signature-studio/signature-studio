@@ -186,6 +186,11 @@ const ALLOWED_NPX_FLAGS = new Set([
   '--shard',
 ]);
 
+// Bounded local build subcommands for prebuilt ss-build (C-4 plugin Tasks per V2 PM contract).
+// Maintenance/cloud subcommands (`upload`, `prune`, `endpoint`) are strictly excluded.
+const ALLOWED_SS_BUILD_HEADS = new Set(['lift/target/release/ss-build', './lift/target/release/ss-build']);
+const ALLOWED_SS_BUILD_SUBCMDS = new Set(['engine', 'extract', 'external', 'tables', 'bundle']);
+
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body ?? '')
     .replace(/\r/g, '')
@@ -504,6 +509,14 @@ function validateCdSegment(tokens, seg, isClientError) {
   return { ok: true, isRealExec: false };
 }
 
+function validateSsBuildSegment(tokens, seg, isClientError) {
+  if (isClientError) return { ok: false, reason: `ss-build is not allowed in client-error accept: ${seg}` };
+  if (tokens.length !== 2 || !ALLOWED_SS_BUILD_SUBCMDS.has(tokens[1])) {
+    return { ok: false, reason: `ss-build subcommand/args not in strict allowlist: ${seg}` };
+  }
+  return { ok: true, isRealExec: true };
+}
+
 function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_REPO_ROOT } = {}) {
   if (seg.includes('..')) {
     return { ok: false, reason: `accept segment contains forbidden path traversal (".."): ${seg}` };
@@ -538,6 +551,7 @@ function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_
   if (head === 'bash') return validateBashSegment(tokens, seg, isClientError, repoRoot);
   if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError);
   if (head === 'cd') return validateCdSegment(tokens, seg, isClientError);
+  if (ALLOWED_SS_BUILD_HEADS.has(head)) return validateSsBuildSegment(tokens, seg, isClientError);
   return { ok: false, reason: `accept command binary "${head}" is not in strict verification allowlist` };
 }
 

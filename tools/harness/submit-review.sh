@@ -72,6 +72,42 @@ if [ "$submitted" -ne 1 ]; then
   exit 1
 fi
 
+# Mirror non-APPROVE verdict onto the linked Issue (read from review-in/linked.txt) with idempotent ?since= dedupe
+# so BridgeStateDO / PM workflows receive the changes-requested signal without relying on workflow failure (GHS-15).
+if [ "$verdict" != "APPROVE" ] && [ -f "$review_in/linked.txt" ]; then
+  linked=$(tr -d '[:space:]' < "$review_in/linked.txt" || true)
+  if [[ "$linked" =~ ^[1-9][0-9]*$ ]]; then
+    summary=$(jq -r '.summary // ""' "$verdict_json")
+    pr_ref="PR #$PR_NUMBER (${HEAD_SHA:0:12})"
+    cbody="<!-- harness-v3:llm-review:changes-requested --> Automated LLM Code Review requested changes on ${pr_ref}: ${summary}"
+    commented=0
+    for attempt in 1 2 3 4 5; do
+      if [ "$attempt" -gt 1 ]; then
+        if raw_cm=$(gh api --paginate "repos/$GH_REPO/issues/$linked/comments?since=${t0}&per_page=100" 2>/dev/null) \
+          && cm=$(jq -s '[.[][]]' <<<"$raw_cm" 2>/dev/null); then
+          if jq -e --arg p "$pr_ref" --arg t "$t0" '
+            any(.[]; .user.type == "Bot" and .user.login == "oc-pm-for-signature-studio[bot]" and ((.body // "") | startswith("<!-- harness-v3:llm-review:changes-requested -->") and contains($p)) and (.created_at // "") >= $t)
+          ' >/dev/null <<<"$cm"; then
+            commented=1
+            break
+          fi
+        fi
+      fi
+      if gh api -X POST "repos/$GH_REPO/issues/$linked/comments" -f body="$cbody" >/dev/null; then
+        commented=1
+        break
+      fi
+      if [ "$attempt" -lt 5 ]; then
+        sleep "${delays[$((attempt - 1))]:-0}"
+      fi
+    done
+    if [ "$commented" -ne 1 ]; then
+      echo "submit-review: failed to post linked-issue #$linked changes-requested comment after 5 attempts" >&2
+      exit 1
+    fi
+  fi
+fi
+
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'verdict=%s\nevent=%s\n' "$verdict" "$event" >> "$GITHUB_OUTPUT"
 fi

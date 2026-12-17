@@ -45,6 +45,7 @@ import { extractDependabotEventTrigger, validateDependabotPrPayload } from '../.
 import { PERF_BASELINE_PATH } from '../../tools/harness/diff-review.mjs';
 import {
   collectQueuePrNumbersUpToHead,
+  createReadFileAtRef,
   evaluateMergeGroupTrust,
   extractMergeGroupPrNumbers,
 } from '../../tools/harness/verify-merge-group.mjs';
@@ -674,7 +675,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     );
     assert.equal(matchesDependabotRunTitle(`unrelated comment #902 ${HEAD_SHA.slice(0, 12)}`, 902, HEAD_SHA), false);
 
-    // selectDependabotExternalRunJobs skips no-op recheck runs with skipped jobs & higher job IDs so earlier success survives
+    // selectDependabotExternalRunJobs skips BOTH completed AND in-progress no-op recheck runs whose jobs are all skipped
     const recheckTitle = `PR #902 <!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`;
     const runTitle = `PR #902 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`;
     const keptSuccessJobs = selectDependabotExternalRunJobs(
@@ -690,6 +691,35 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(keptSuccessJobs.length, 1);
     assert.equal(keptSuccessJobs[0].id, 1001);
     assert.equal(keptSuccessJobs[0].conclusion, 'success');
+
+    const keptAcrossInProgressNoop = selectDependabotExternalRunJobs(
+      [
+        { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
+        { id: 250, display_title: recheckTitle, status: 'in_progress', conclusion: null },
+      ],
+      (run) =>
+        run.id === 250
+          ? [{ id: 9050, name: CHECK_TIER0, status: 'completed', conclusion: 'skipped' }]
+          : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }],
+    );
+    assert.equal(keptAcrossInProgressNoop.length, 1);
+    assert.equal(keptAcrossInProgressNoop[0].id, 1001);
+    assert.equal(keptAcrossInProgressNoop[0].conclusion, 'success');
+
+    // Genuine in-progress recheck with a running job (conclusion: null) MUST NOT be skipped
+    const activeInProgressRecheck = selectDependabotExternalRunJobs(
+      [
+        { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
+        { id: 260, display_title: recheckTitle, status: 'in_progress', conclusion: null },
+      ],
+      (run) =>
+        run.id === 260
+          ? [{ id: 9060, name: CHECK_TIER0, status: 'in_progress', conclusion: null }]
+          : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }],
+    );
+    assert.equal(activeInProgressRecheck.length, 1);
+    assert.equal(activeInProgressRecheck[0].id, 9060);
+    assert.equal(activeInProgressRecheck[0].status, 'in_progress');
 
     // selectDependabotExternalRunJobs synthesizes a failing check when newest run fails with 0 failing job rows (e.g. startup_failure)
     const synthFailJobs = selectDependabotExternalRunJobs(
@@ -715,12 +745,66 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
 
     // Armed PR disarming: blocks, merge-conflicts, AND human-merge holds (do-not-merge, HRN-01, review-gate, non-worker tools/e2e, 3000-file cap)
     const armedBlockedPr = makeWorkerPr({ auto_merge: { enabled_at: '2026-12-17T00:00:00Z' }, mergeQueueEntry: null });
+    assert.equal(shouldDisarmArmedPr({ action: 'block', reason: 'failing check' }, armedBlockedPr, EMPTY_MQ), true);
+    // When MQ GraphQL lookup fails (mergeQueueEntry is undefined), an armed PR with a skip-hold decision MUST still be disarmed
+    const armedUnknownMqPr = makeWorkerPr({
+      labels: [{ name: 'do-not-merge' }],
+      auto_merge: { enabled_at: '2026-12-17T00:00:00Z' },
+    });
+    assert.equal(armedUnknownMqPr.mergeQueueEntry, undefined);
+    const holdDecision = evaluateAutoMerge({
+      pr: armedUnknownMqPr,
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: null,
+      mergeQueueLookupFailed: true,
+    });
+    assert.equal(holdDecision.action, 'skip');
+    assert.equal(holdDecision.hold, true);
+    assert.equal(shouldDisarmArmedPr(holdDecision, armedUnknownMqPr, null), true);
+    // Known non-null mergeQueueEntry (already in MQ) is NOT disarmed
     assert.equal(
-      shouldDisarmArmedPr({ action: 'block', reason: 'failing check' }, armedBlockedPr, EMPTY_MQ, {
-        hasMergeQueue: true,
-      }),
-      true,
+      shouldDisarmArmedPr(holdDecision, { ...armedUnknownMqPr, mergeQueueEntry: { id: 'MQE_1' } }, null),
+      false,
     );
+
+    // Live runCheckAndMerge disarms an armed PR with do-not-merge even when MQ GraphQL lookup fails
+    const outageDisarmCalls = [];
+    const outageRun = runCheckAndMerge({
+      repo: REPO,
+      prNum: 901,
+      headSha: HEAD_SHA,
+      sleepFn: () => {},
+      execGh: (args) => {
+        if (args[0] === 'pr' && args.includes('--disable-auto')) {
+          outageDisarmCalls.push(args);
+          return '';
+        }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          throw new Error('HTTP 502 mergeQueue outage');
+        }
+        const endpoint = args[args.length - 1];
+        if (endpoint === `repos/${REPO}/pulls/901`) return JSON.stringify(armedUnknownMqPr);
+        if (endpoint.startsWith(`repos/${REPO}/pulls/901/files`)) {
+          return JSON.stringify([[{ filename: 'app/src/ui/panel.ts', status: 'modified' }]]);
+        }
+        if (endpoint.startsWith(`repos/${REPO}/pulls/901/reviews`)) return JSON.stringify([[makeApproval()]]);
+        if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
+          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+        }
+        if (endpoint.startsWith(`repos/${REPO}/rules/branches/main`)) {
+          return JSON.stringify([[{ type: 'merge_queue' }]]);
+        }
+        throw new Error(`unexpected gh: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(outageRun.decision.action, 'skip');
+    assert.equal(outageRun.decision.hold, true);
+    assert.equal(outageRun.autoMergeDisarm?.disarmed, true);
+    assert.equal(outageDisarmCalls.length, 1);
+
     const holdCases = [
       {
         label: 'do-not-merge label',
@@ -764,12 +848,14 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       });
       assert.equal(dec.action, 'skip', `${hc.label} must evaluate to skip`);
       assert.equal(
-        shouldDisarmArmedPr(dec, { ...hc.pr, mergeQueueEntry: null }, EMPTY_MQ, { hasMergeQueue: true }),
+        shouldDisarmArmedPr(dec, { ...hc.pr, mergeQueueEntry: null }, EMPTY_MQ),
         true,
         `${hc.label} must disarm armed PR`,
       );
     }
-    // Non-worker human-armed PR without auto-merge label and without do-not-merge is NOT disarmed
+    // Intentionally matches V2 L1215: an operator-armed non-worker PR without the `auto-merge` label and without
+    // `do-not-merge` is outside harness auto-merge scope (skip without hold=true), so the harness leaves operator
+    // auto-merge untouched; adding `do-not-merge` or the `auto-merge` label brings it under hold disarm.
     const humanArmedPr = makeWorkerPr({
       user: { login: 'pycabbage', type: 'User' },
       head: { ref: 'v3/harness-scripts', sha: HEAD_SHA, repo: { full_name: REPO } },
@@ -786,7 +872,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       baseMergeQueue: EMPTY_MQ,
     });
     assert.equal(humanSkip.action, 'skip');
-    assert.equal(shouldDisarmArmedPr(humanSkip, humanArmedPr, EMPTY_MQ, { hasMergeQueue: true }), false);
+    assert.equal(shouldDisarmArmedPr(humanSkip, humanArmedPr, EMPTY_MQ), false);
     const disarmCalls = [];
     const disarmed = disarmStaleAutoMerge({
       repo: REPO,
@@ -1038,5 +1124,65 @@ describe('verify-merge-group: fail-closed trust gate', () => {
       readFileAtRef: (sha, file) => blobs.get(`${sha}:${file}`) ?? null,
     });
     assert.equal(okRes.ok, true);
+  });
+
+  it('createReadFileAtRef hardens git flags and falls back to GitHub git/trees + git/blobs API when PR commits are absent locally', () => {
+    const gitCalls = [];
+    const readerLocal = createReadFileAtRef({
+      repo: REPO,
+      execGit: (args) => {
+        gitCalls.push(args);
+        if (args.includes('ls-tree')) return '100644 blob abcdef\ttools/e2e/scenarios/regression/second.mjs\0';
+        return 'export default {};';
+      },
+      execGh: () => {
+        throw new Error('API fallback must not run when local git succeeds');
+      },
+    });
+    assert.deepEqual(readerLocal(HEAD_SHA, 'tools/e2e/scenarios/regression/second.mjs'), {
+      mode: '100644',
+      text: 'export default {};',
+    });
+    assert.equal(gitCalls.length, 2);
+    for (const args of gitCalls) {
+      assert.ok(args.includes('core.fsmonitor=false'), 'git call must disable fsmonitor');
+      assert.ok(args.includes('core.hooksPath=/dev/null'), 'git call must neutralize hooksPath');
+    }
+
+    // Fallback to GitHub git/trees?recursive=1 + git/blobs base64 when local git fails
+    const encoded = Buffer.from('export default { name: "api-fallback" };\n', 'utf8').toString('base64');
+    const readerApi = createReadFileAtRef({
+      repo: REPO,
+      execGit: () => {
+        throw new Error('fatal: bad object');
+      },
+      execGh: (args) => {
+        const ep = args[1];
+        if (ep === `repos/${REPO}/git/trees/${HEAD_SHA}?recursive=1`) {
+          return JSON.stringify({
+            truncated: false,
+            tree: [{ path: 'tools/e2e/scenarios/regression/second.mjs', mode: '100644', type: 'blob', sha: 'BLOB_1' }],
+          });
+        }
+        if (ep === `repos/${REPO}/git/blobs/BLOB_1`) {
+          return JSON.stringify({ encoding: 'base64', content: encoded });
+        }
+        throw new Error(`unexpected gh api: ${ep}`);
+      },
+    });
+    assert.deepEqual(readerApi(HEAD_SHA, 'tools/e2e/scenarios/regression/second.mjs'), {
+      mode: '100644',
+      text: 'export default { name: "api-fallback" };\n',
+    });
+
+    // Fail closed when git/trees response is truncated
+    const readerTrunc = createReadFileAtRef({
+      repo: REPO,
+      execGit: () => {
+        throw new Error('fatal: bad object');
+      },
+      execGh: () => JSON.stringify({ truncated: true, tree: [] }),
+    });
+    assert.equal(readerTrunc(HEAD_SHA, 'tools/e2e/scenarios/regression/second.mjs'), null);
   });
 });

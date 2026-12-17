@@ -39,8 +39,51 @@ function normalizePathScanLine(text = '') {
     .replace(FULLWIDTH_AND_DELIM_RE, ' ');
 }
 
-const PATH_TOKEN_RE =
-  /(?<![A-Za-z0-9_./-])((?:\.?\/)?(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/(?:[A-Za-z0-9_./*-]|\{[A-Za-z0-9_./*,{}-]+(?:,[ \t]*[A-Za-z0-9_./*,{}-]+)*\})+|(?:\.?\/)?AGENTS\.md|(?:\.?\/)?lefthook\.yml)(?=$|[^A-Za-z0-9_./*-])/gi;
+const PATH_PREFIX_RE =
+  /(?<![A-Za-z0-9_./-])(?:\.?\/)?(?:(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/|AGENTS\.md(?=$|[^A-Za-z0-9_./*-])|lefthook\.yml(?=$|[^A-Za-z0-9_./*-]))/gi;
+const PATH_CHAR_RE = /[A-Za-z0-9_./*-]/;
+
+function scanPathTokens(text = '', { includeBareDir = false } = {}) {
+  const s = String(text ?? '');
+  const tokens = [];
+  PATH_PREFIX_RE.lastIndex = 0;
+  let m;
+  while ((m = PATH_PREFIX_RE.exec(s)) !== null) {
+    const start = m.index;
+    const prefix = m[0];
+    if (!prefix.endsWith('/')) {
+      tokens.push({ token: prefix, start, end: start + prefix.length });
+      continue;
+    }
+    let idx = start + prefix.length;
+    let braceDepth = 0;
+    let lastBalancedEnd = idx;
+    while (idx < s.length) {
+      const ch = s[idx];
+      if (ch === '{') {
+        braceDepth += 1;
+        idx += 1;
+      } else if (ch === '}' && braceDepth > 0) {
+        braceDepth -= 1;
+        idx += 1;
+        if (braceDepth === 0) lastBalancedEnd = idx;
+      } else if (braceDepth > 0 && (ch === ',' || ch === ' ' || ch === '\t')) {
+        idx += 1;
+      } else if (PATH_CHAR_RE.test(ch)) {
+        idx += 1;
+        if (braceDepth === 0) lastBalancedEnd = idx;
+      } else {
+        break;
+      }
+    }
+    const end = braceDepth === 0 ? idx : lastBalancedEnd;
+    if (end > start + prefix.length || (includeBareDir && end === start + prefix.length)) {
+      tokens.push({ token: s.slice(start, end), start, end });
+      PATH_PREFIX_RE.lastIndex = end;
+    }
+  }
+  return tokens;
+}
 
 // Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without
 // any contrastive/exception conjunction or mutating/bypass action verb in the clause.
@@ -137,8 +180,8 @@ export function expandBracePath(token = '', maxExpanded = 64) {
 export function extractReferencedPaths(text = '') {
   const out = new Set();
   const norm = normalizePathScanLine(text);
-  for (const m of norm.matchAll(PATH_TOKEN_RE)) {
-    const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
+  for (const { token } of scanPathTokens(norm)) {
+    const cleaned = token.replace(/[.,;:)\]'"`/]+$/g, '');
     if (!cleaned) continue;
     for (const expanded of expandBracePath(cleaned)) {
       const item = expanded.replace(/[.,;:)\]'"`/]+$/g, '');
@@ -217,16 +260,16 @@ export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {})
   const forbidden = new Set();
   const scanLine = (line) => {
     const normalized = normalizePathScanLine(line);
-    for (const m of normalized.matchAll(PATH_TOKEN_RE)) {
-      const rawToken = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
+    for (const { token, start } of scanPathTokens(normalized, { includeBareDir: true })) {
+      const rawToken = token.replace(/[.,;:)\]'"`/]+$/g, '');
       if (!rawToken) continue;
       const expanded = expandBracePath(rawToken)
         .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, ''))
         .filter(Boolean);
       const lockedTargets = expanded.filter((p) => isLockedGatingTarget(p));
       if (lockedTargets.length === 0) continue;
-      const matchStart = (m.index ?? 0) + (m[0].length - m[1].length);
-      const matchEnd = matchStart + rawToken.length;
+      const matchStart = start;
+      const matchEnd = start + rawToken.length;
       if (isClauseExplicitProhibitionOnly(normalized, matchStart, matchEnd)) continue;
       for (const target of lockedTargets) forbidden.add(target);
     }

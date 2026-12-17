@@ -110,6 +110,12 @@ scrub_run bash guard/flags.sh "$BASE" HEAD
 if [ -f guard/deploy-lint.sh ]; then
   scrub_run bash guard/deploy-lint.sh
 fi
+if [ -f spec/guard.test.sh ]; then
+  scrub_run bash spec/guard.test.sh
+fi
+if [ -f spec/workflow.test.sh ]; then
+  scrub_run bash spec/workflow.test.sh --workflow-only
+fi
 
 scrub_run npm ci --prefix pm-work/project-bridge
 scrub_run npm run check --prefix pm-work/project-bridge
@@ -156,7 +162,7 @@ if [ "${#scrubbed_specs[@]}" -gt 0 ]; then
 fi
 
 test_files=()
-for pat in spec/bridge/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs; do
+for pat in spec/bridge/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do
   [ -f "$pat" ] || continue
   case "$pat" in
     spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)

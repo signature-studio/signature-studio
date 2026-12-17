@@ -464,7 +464,12 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
     const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
     const conclusion = String(run?.conclusion ?? '').toLowerCase();
     const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
-    if (isRecheck && isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion) && !hasExecutedJob) continue;
+    const isNoopRecheck =
+      isRecheck &&
+      !FAILING_CONCLUSIONS.has(conclusion) &&
+      !hasExecutedJob &&
+      (runJobs.length > 0 || (isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion)));
+    if (isNoopRecheck) continue;
     if (
       isCompleted &&
       FAILING_CONCLUSIONS.has(conclusion) &&
@@ -985,9 +990,23 @@ export function disarmStaleAutoMerge({ repo, prNum, execGh = gh } = {}) {
   }
 }
 
-export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null, { hasMergeQueue = false } = {}) {
+export function fetchEnforcedBranchChecks(repo, baseRef = 'main', { execGh = gh } = {}) {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const rules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`, null, execGh);
+      return extractEnforcedBranchChecks(rules);
+    } catch {
+      /* retry once on transient API error */
+    }
+  }
+  return null;
+}
+
+export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
   if (!pr || pr.auto_merge == null) return false;
-  if (hasMergeQueue ? pr.mergeQueueEntry !== null : pr.mergeQueueEntry != null) return false;
+  // Treat only a known non-null mergeQueueEntry as 'in queue' so a failed MQ lookup (undefined)
+  // still disarms armed PRs carrying do-not-merge, HRN-01 holds, blocks, or merge-conflicts.
+  if (pr.mergeQueueEntry != null) return false;
   if (decision?.action === 'block' || decision?.action === 'merge-conflict') return true;
   if (decision?.action === 'skip' && decision?.hold === true) return true;
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
@@ -1129,16 +1148,7 @@ export function evaluateLivePrAutoMerge({
 
   let resolvedEnforced = enforcedChecks;
   if (resolvedEnforced === undefined) {
-    resolvedEnforced = null;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        const rules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`, null, execGh);
-        resolvedEnforced = extractEnforcedBranchChecks(rules);
-        break;
-      } catch {
-        resolvedEnforced = null;
-      }
-    }
+    resolvedEnforced = fetchEnforcedBranchChecks(repo, baseRef, { execGh });
   }
 
   let baselineDiff = null;
@@ -1225,6 +1235,7 @@ export function reconcileStaleArmedPrs({
   rawMergeQueue = null,
   openPrs = null,
   openPrsTruncated = false,
+  baseMergeQueueForPr = null,
   execGh = gh,
   nowMs = Date.now(),
   maxCheck = MAX_ARMED_RECONCILE_PER_PASS,
@@ -1244,15 +1255,17 @@ export function reconcileStaleArmedPrs({
     if (!Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(headSha)) continue;
     try {
       const prefetchedBaseMergeQueue =
-        rawMergeQueue && Array.isArray(openPrs)
-          ? summarizeBaseMergeQueue(rawMergeQueue, {
-              baseRef: 'main',
-              repo: String(repo),
-              openPrs,
-              openPrsTruncated: Boolean(openPrsTruncated),
-              excludePrNumbers: new Set([num, ...disarmedNumbers]),
-            })
-          : undefined;
+        typeof baseMergeQueueForPr === 'function'
+          ? baseMergeQueueForPr(num, disarmedNumbers)
+          : rawMergeQueue && Array.isArray(openPrs)
+            ? summarizeBaseMergeQueue(rawMergeQueue, {
+                baseRef: 'main',
+                repo: String(repo),
+                openPrs,
+                openPrsTruncated: Boolean(openPrsTruncated),
+                excludePrNumbers: new Set([num, ...disarmedNumbers]),
+              })
+            : undefined;
       const evalRes = evaluateLivePrAutoMerge({
         repo,
         prNum: num,
@@ -1267,11 +1280,7 @@ export function reconcileStaleArmedPrs({
         disarmedNumbers.add(num);
         continue;
       }
-      if (
-        shouldDisarmArmedPr(evalRes.decision, evalRes.pr, evalRes.baseMergeQueue, {
-          hasMergeQueue: Boolean(enforcedChecks?.hasMergeQueue),
-        })
-      ) {
+      if (shouldDisarmArmedPr(evalRes.decision, evalRes.pr, evalRes.baseMergeQueue)) {
         const disarm = disarmStaleAutoMerge({ repo, prNum: num, execGh });
         if (disarm.disarmed) disarmedNumbers.add(num);
         if (evalRes.decision?.action === 'merge-conflict' && evalRes.decision.issueNumber) {
@@ -1640,11 +1649,10 @@ export function runCheckAndMerge({
   retryDelaysMs = DEFAULT_MERGE_RETRY_DELAYS_MS,
 } = {}) {
   const startedAt = nowFn();
-  const externalRunsCache = new Map();
   let polls = 0;
   let result;
   for (;;) {
-    result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache, execGh });
+    result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache: new Map(), execGh });
     if (!result.decision?.settleable) break;
     const elapsed = nowFn() - startedAt;
     if (elapsed >= maxSettleMs) break;
@@ -1667,7 +1675,7 @@ export function runCheckAndMerge({
         repo,
         armedPrs: blockingArmed,
         enforcedChecks: result.enforcedChecks,
-        externalRunsCache,
+        externalRunsCache: new Map(),
         rawMergeQueue: result.rawMergeQueue,
         openPrs: result.openPrs,
         openPrsTruncated: result.openPrsTruncated,
@@ -1675,7 +1683,7 @@ export function runCheckAndMerge({
         nowMs: nowFn(),
       });
       if (reconciledArmed.disarmedNumbers.size > 0) {
-        result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache, execGh });
+        result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache: new Map(), execGh });
         polls += 1;
       }
     }
@@ -1687,11 +1695,7 @@ export function runCheckAndMerge({
   let autoMergeDisarm = null;
   let releasedDeferredPrs = null;
 
-  if (
-    shouldDisarmArmedPr(result.decision, result.pr, result.baseMergeQueue, {
-      hasMergeQueue: Boolean(result.enforcedChecks?.hasMergeQueue),
-    })
-  ) {
+  if (shouldDisarmArmedPr(result.decision, result.pr, result.baseMergeQueue)) {
     autoMergeDisarm = disarmStaleAutoMerge({ repo, prNum, execGh });
     if (autoMergeDisarm?.disarmed && result.enforcedChecks?.hasMergeQueue) {
       releasedDeferredPrs = releaseDeferredPrsAfterDisarm({

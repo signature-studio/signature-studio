@@ -172,13 +172,24 @@ test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving
   // Modified file containing spoofed deleted-header strings inside hunk stays 100% verbatim
   assert.ok(collapsed.includes('y'.repeat(5000)));
 
-  // buildContextualDiff fits in single chunk when huge pure deletion collapses
+  // buildContextualDiff keeps >4KiB deleted file verbatim when the uncollapsed diff already fits within maxChars
+  const rawCombined = `${smallDel}${hugeDel}${modifiedWithSpoof}`;
+  const uncollapsedFits = buildContextualDiff('origin/main', 'FETCH_HEAD', {
+    maxChars: rawCombined.length + 500,
+    runGit: () => rawCombined,
+  });
+  assert.equal(uncollapsedFits.mode, 'function-context');
+  assert.equal(uncollapsedFits.withinSingleChunk, true);
+  assert.ok(uncollapsedFits.diff.includes('-deleted line 150'), 'must keep verbatim deleted body when diff fits limit');
+
+  // buildContextualDiff collapses >4KiB pure deletion ONLY when raw diff exceeds maxChars
   const built = buildContextualDiff('origin/main', 'FETCH_HEAD', {
     maxChars: 10000,
-    runGit: () => `${smallDel}${hugeDel}${modifiedWithSpoof}`,
+    runGit: () => rawCombined,
   });
   assert.equal(built.mode, 'function-context');
   assert.equal(built.withinSingleChunk, true);
+  assert.ok(built.diff.includes('pure deleted file body omitted: 200 lines'));
 });
 
 test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on REQUEST_CHANGES verdict', () => {
@@ -257,7 +268,9 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
     assert.match(outText, /parsed=true/);
     assert.match(outText, /verdict=REQUEST_CHANGES/);
 
-    // End-to-end test of submit-review.sh with fake gh verifying native REQUEST_CHANGES review exits 0
+    // End-to-end test of submit-review.sh with fake gh verifying native REQUEST_CHANGES review + linked-Issue
+    // marker comment both succeed AND script exits 0 (GHS-15)
+    writeFileSync(join(runnerTemp, 'review-out', 'linked.txt'), '42\n');
     const ghLog = join(work, 'gh-calls.log');
     const fakeGh = join(fakeBin, 'gh');
     writeFileSync(fakeGh, `#!/usr/bin/env bash\necho "$*" >> "${ghLog}"\nexit 0\n`);
@@ -283,7 +296,57 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
     });
     assert.equal(subRes.status, 0, `submit-review.sh must exit 0 on REQUEST_CHANGES: ${subRes.stderr}`);
     assert.match(readFileSync(submitOut, 'utf8'), /event=REQUEST_CHANGES/);
-    assert.match(readFileSync(ghLog, 'utf8'), /pulls\/7\/reviews/);
+    const ghLogText = readFileSync(ghLog, 'utf8');
+    assert.match(ghLogText, /pulls\/7\/reviews/);
+    assert.match(ghLogText, /issues\/42\/comments/);
+    assert.match(ghLogText, /<!-- harness-v3:llm-review:changes-requested -->/);
+
+    // Verify retry idempotency on linked-Issue comment: attempt 1 fails POST, attempt 2 finds comment via ?since= and exits 0 without double-posting
+    const retryLog = join(work, 'gh-retry.log');
+    const retryCountFile = join(work, 'comment-post-count.txt');
+    writeFileSync(retryCountFile, '0');
+    const fakeGhRetry = join(fakeBin, 'gh');
+    writeFileSync(
+      fakeGhRetry,
+      [
+        '#!/usr/bin/env bash',
+        `echo "$*" >> "${retryLog}"`,
+        'if [[ "$*" == *"issues/42/comments?since="* ]]; then',
+        `  printf '[{"user":{"type":"Bot","login":"oc-pm-for-signature-studio[bot]"},"body":"<!-- harness-v3:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #7 (${sha.slice(0, 12)}): Needs fix","created_at":"2099-01-01T00:00:00Z"}]\\n'`,
+        '  exit 0',
+        'fi',
+        'if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/42/comments"* ]]; then',
+        `  c=$(cat "${retryCountFile}"); c=$((c + 1)); echo "$c" > "${retryCountFile}"`,
+        '  exit 1',
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeGhRetry, 0o755);
+    const retryRes = spawnSync('bash', [SUBMIT_REVIEW_SH], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        GH_REPO: 'signature-studio/signature-studio',
+        PR_NUMBER: '7',
+        HEAD_SHA: sha,
+        RUNNER_TEMP: runnerTemp,
+        REVIEW_IN: join(runnerTemp, 'review-out'),
+        SKIP_MINT_APP_TOKEN: '1',
+        SUBMIT_REVIEW_RETRY_DELAYS: '0 0 0 0',
+        GITHUB_OUTPUT: submitOut,
+      },
+    });
+    assert.equal(retryRes.status, 0, `submit-review.sh retry idempotency failed: ${retryRes.stderr}`);
+    assert.equal(
+      readFileSync(retryCountFile, 'utf8').trim(),
+      '1',
+      'must NOT double-post after ?since= detects comment',
+    );
+    assert.match(readFileSync(retryLog, 'utf8'), /issues\/42\/comments\?since=/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

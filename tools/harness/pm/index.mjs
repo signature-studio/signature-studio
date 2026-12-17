@@ -12,7 +12,7 @@ import {
   collectClosedIssues,
   collectDecomposeTarget,
   collectOpenIssues,
-  collectOpenPrs,
+  collectOpenPrsPaginated,
 } from './collect.mjs';
 import {
   buildClientErrorPrompt,
@@ -50,7 +50,8 @@ function main(argv) {
   if (cmd === 'collect-open-prs') {
     const [repo] = rest;
     if (!repo) return 2;
-    process.stdout.write(`${JSON.stringify(collectOpenPrs(repo))}\n`);
+    // Emit { pullRequests, truncated } so JSON serialization preserves pagination truncation for fail-closed split validation.
+    process.stdout.write(`${JSON.stringify(collectOpenPrsPaginated(repo))}\n`);
     return 0;
   }
   if (cmd === 'collect-decompose') {

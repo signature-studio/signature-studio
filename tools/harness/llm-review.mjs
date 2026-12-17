@@ -73,7 +73,7 @@ function defaultRunGit(args) {
  * (`diff --git`, `deleted file mode`, `--- a/...`, `+++ /dev/null`) and line counts.
  * Small deleted files (<= maxDeletedChars) and all added/modified/renamed hunks stay 100% verbatim.
  * Note: deletion of protected tests, guards, or OPFS files is independently blocked by deterministic
- * gates (`diff-review.mjs` and `guard/flags.sh`), which inspect every deleted file path fail-closed.
+ * gates (`guard/flags.sh` and `guard/judge.sh`), which inspect every deleted file path fail-closed.
  */
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');
@@ -117,7 +117,7 @@ export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHAR
     { mode: 'u3', flag: '-U3' },
   ]) {
     const raw = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
-    const diff = collapseLargeDeletedFiles(raw);
+    const diff = raw.length > limit ? collapseLargeDeletedFiles(raw) : raw;
     collected.push({ mode, diff });
     if (diff.length <= limit) return selectDiffVariant(collected, limit);
   }

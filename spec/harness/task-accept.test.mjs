@@ -25,6 +25,8 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'cd app && npx tsc --noEmit',
     'npx playwright test',
     'node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
+    'lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
+    './lift/target/release/ss-build tables && cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
     'node tools/e2e/run.mjs --only page/canvas-fills-viewport --displays 4k-dpr1',
     'node tools/e2e/run.mjs --area page --only page/canvas-fills-viewport,page/title --displays 4k-dpr1,4k-dpr2',
     'node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1',
@@ -77,6 +79,11 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'bash /tmp/arbitrary.sh',
     'bash guard/../app/evil.sh',
     'cargo fmt --manifest-path lift/Cargo.toml',
+    'lift/target/release/ss-build upload',
+    'lift/target/release/ss-build prune',
+    'lift/target/release/ss-build endpoint',
+    'lift/target/release/ss-build bundle --extra',
+    'lift/target/debug/ss-build bundle',
     'npx arbitrary-pkg --yes',
     'npx evil-tool',
     'true',
@@ -145,6 +152,7 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
     'node tools/e2e/run.mjs --strict --json',
     'bash guard/scan.sh',
     'bash spec/workflow.test.sh --workflow-only',
+    'lift/target/release/ss-build bundle',
     'npx playwright test',
   ]) {
     const r = validateAcceptCommand(badCmd, { source: 'client-error' });

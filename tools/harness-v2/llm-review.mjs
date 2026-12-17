@@ -75,8 +75,9 @@ function defaultRunGit(args) {
   });
 }
 
-// Omits >4 KiB pure-deleted file bodies to prevent multi-chunk timeouts on bulk-deletion PRs;
-// deleted tests/guards/OPFS invariants remain enforced fail-closed by deterministic diff-review.mjs and guard/flags.sh.
+// Omits >4 KiB pure-deleted file bodies when the uncollapsed diff exceeds maxChars, preventing
+// multi-chunk timeouts on bulk-deletion PRs; deleted tests/guards/OPFS invariants remain enforced
+// fail-closed by deterministic guard/flags.sh and guard/judge.sh.
 export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
   const text = String(diffText ?? '');
   if (!text) return '';
@@ -119,7 +120,7 @@ export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHAR
   const collected = [];
   for (const { mode, flag } of modes) {
     const raw = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
-    const diff = collapseLargeDeletedFiles(raw);
+    const diff = raw.length > limit ? collapseLargeDeletedFiles(raw) : raw;
     collected.push({ mode, diff });
     if (diff.length <= limit) {
       return selectDiffVariant(collected, limit);
@@ -758,7 +759,7 @@ export function buildReviewPrompt({
     ? `## Unified Diff (Chunk ${chunkIndex} of ${chunkTotal})`
     : '## Unified Diff';
   const chunkNote = isChunked
-    ? `Note: This large PR diff is split into ${chunkTotal} complete chunks with zero omitted hunks. You are reviewing Chunk ${chunkIndex}/${chunkTotal}. Audit every hunk in this chunk thoroughly against AGENTS.md and the linked Issue; do NOT reject solely because other files listed in Diff Stat appear in other chunks.`
+    ? `Note: This large PR diff is split into ${chunkTotal} chunks covering all added/modified/renamed hunks (oversized >4 KiB pure-deleted file bodies may be summarized to headers and line counts when the uncollapsed diff exceeds the chunk limit). You are reviewing Chunk ${chunkIndex}/${chunkTotal}. Audit every hunk in this chunk thoroughly against AGENTS.md and the linked Issue; do NOT reject solely because other files listed in Diff Stat appear in other chunks.`
     : '';
   const issueSection = issue
     ? [

@@ -52,9 +52,16 @@ bash guard/flags.sh "origin/$base_ref" FETCH_HEAD
 if [ -f guard/deploy-lint.sh ]; then
   bash guard/deploy-lint.sh
 fi
+if [ -f spec/guard.test.sh ]; then
+  RUNNER_TEMP="$test_rt" bash spec/guard.test.sh
+fi
 npm ci --prefix pm-work/project-bridge
 npm run check --prefix pm-work/project-bridge
+if [ -f spec/workflow.test.sh ]; then
+  RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh --workflow-only
+fi
 
+# Runs modular V3 specs AND all remaining V2/pure-repo specs (including spec/harness-v2.test.mjs while present).
 dep_tier0_specs=()
 for _spec in spec/bridge/*.test.mjs spec/harness/*.test.mjs spec/ci/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do
   [ -f "$_spec" ] || continue

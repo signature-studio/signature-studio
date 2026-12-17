@@ -1,7 +1,9 @@
 // spec/harness/dependabot-pr.test.mjs
 // Behavioral tests for tools/harness/dependabot-pr.mjs (L-110 / L-128 fail-closed Dependabot & PR-review triggers).
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +22,7 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const DEPENDABOT_PR_CLI = path.join(REPO_ROOT, 'tools', 'harness', 'dependabot-pr.mjs');
+const DEPENDABOT_ENGINE_PRE_SH = path.join(REPO_ROOT, 'tools', 'harness', 'run-dependabot-engine-pre.sh');
 
 const REPO = 'signature-studio/signature-studio';
 const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -143,7 +146,10 @@ test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPaylo
 
   const okPayload = validateDependabotPrPayload({
     pr: makeDepPr({ changed_files: 2 }),
-    files: ['app/package.json', 'app/package-lock.json'],
+    files: [
+      { filename: 'app/package.json', status: 'modified' },
+      { filename: 'app/package-lock.json', status: 'modified' },
+    ],
     repo: REPO,
     expectedSha: HEAD_SHA,
     mode: 'run',
@@ -164,7 +170,10 @@ test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPaylo
   assert.equal(
     validateDependabotPrPayload({
       pr: makeDepPr(),
-      files: ['app/package.json', 'app/package-lock.json'],
+      files: [
+        { filename: 'app/package.json', status: 'modified' },
+        { filename: 'app/package-lock.json', status: 'modified' },
+      ],
       repo: REPO,
       expectedSha: HEAD_SHA,
       prAfter: { head: { sha: OTHER_SHA } },
@@ -174,7 +183,10 @@ test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPaylo
   assert.equal(
     validateDependabotPrPayload({
       pr: makeDepPr({ changed_files: 3 }),
-      files: ['app/package.json', 'app/package-lock.json'],
+      files: [
+        { filename: 'app/package.json', status: 'modified' },
+        { filename: 'app/package-lock.json', status: 'modified' },
+      ],
       repo: REPO,
       expectedSha: HEAD_SHA,
     }).ok,
@@ -183,7 +195,7 @@ test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPaylo
   assert.equal(
     validateDependabotPrPayload({
       pr: makeDepPr({ changed_files: 1 }),
-      files: ['.github/workflows/pr-review.yml'],
+      files: [{ filename: '.github/workflows/pr-review.yml', status: 'modified' }],
       repo: REPO,
       expectedSha: HEAD_SHA,
     }).ok,
@@ -287,4 +299,93 @@ test('dependabot-pr: parses and validates linked-issue auto-merge:recheck and pr
   );
   assert.equal(badFlags.status, 2);
   assert.match(badFlags.stderr, /--pr-review/);
+});
+
+test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way merge-tree, and verifies staged outputs', () => {
+  const work = mkdtempSync(path.join(tmpdir(), 'ss-v3-dep-eng-pre-'));
+  try {
+    const bareRepo = path.join(work, 'origin.git');
+    const seedRepo = path.join(work, 'seed');
+    const shallowClone = path.join(work, 'shallow');
+    const fakeBin = path.join(work, 'bin');
+    const runnerTemp = path.join(work, 'rt');
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(runnerTemp, { recursive: true });
+
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    };
+    const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
+
+    git(work, ['init', '--bare', bareRepo]);
+    git(work, ['clone', bareRepo, seedRepo]);
+    git(seedRepo, ['checkout', '-b', 'main']);
+    writeFileSync(path.join(seedRepo, 'base.txt'), 'v1\n');
+    git(seedRepo, ['add', 'base.txt']);
+    git(seedRepo, ['commit', '-m', 'base commit']);
+    // Create PR branch off base commit
+    git(seedRepo, ['checkout', '-b', 'dep-branch']);
+    writeFileSync(path.join(seedRepo, 'pr.txt'), 'from-pr\n');
+    git(seedRepo, ['add', 'pr.txt']);
+    git(seedRepo, ['commit', '-m', 'pr commit']);
+    const prSha = git(seedRepo, ['rev-parse', 'HEAD']);
+    git(seedRepo, ['push', 'origin', 'HEAD:refs/pull/77/head']);
+    // Advance main by 2 commits so a depth=1 shallow clone lacks the merge base
+    git(seedRepo, ['checkout', 'main']);
+    writeFileSync(path.join(seedRepo, 'main1.txt'), 'm1\n');
+    git(seedRepo, ['add', 'main1.txt']);
+    git(seedRepo, ['commit', '-m', 'main advance 1']);
+    writeFileSync(path.join(seedRepo, 'main2.txt'), 'm2\n');
+    git(seedRepo, ['add', 'main2.txt']);
+    git(seedRepo, ['commit', '-m', 'main advance 2']);
+    git(seedRepo, ['push', 'origin', 'main']);
+
+    // Shallow clone (--depth=1 via file:// URL so git creates a genuine shallow boundary)
+    git(work, ['clone', '--depth=1', '--branch', 'main', `file://${bareRepo}`, shallowClone]);
+    assert.equal(git(shallowClone, ['rev-parse', '--is-shallow-repository']), 'true');
+
+    // Fake rustup, npm, cargo that materialize expected release artifacts
+    for (const tool of ['rustup', 'npm']) {
+      const p = path.join(fakeBin, tool);
+      writeFileSync(p, '#!/usr/bin/env bash\nexit 0\n');
+      chmodSync(p, 0o755);
+    }
+    const fakeCargo = path.join(fakeBin, 'cargo');
+    writeFileSync(
+      fakeCargo,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'mkdir -p lift/target/release lift/target/wasm32-unknown-unknown/release lift/crates/ss-interp/target/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release',
+        'for f in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a lift/crates/ss-interp/target/wasm32-unknown-unknown/release/libss_interp.a .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release/libss_rt_rust.a .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release/libss_interp.a; do',
+        '  echo "stub-artifact" > "$f"',
+        'done',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeCargo, 0o755);
+
+    const res = spawnSync('bash', [DEPENDABOT_ENGINE_PRE_SH, '77', prSha, 'main'], {
+      cwd: shallowClone,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        RUNNER_TEMP: runnerTemp,
+      },
+    });
+    assert.equal(res.status, 0, `run-dependabot-engine-pre.sh failed: ${res.stderr}`);
+    assert.equal(git(shallowClone, ['rev-parse', '--is-shallow-repository']), 'false', 'must unshallow repository');
+    assert.equal(readFileSync(path.join(shallowClone, 'pr.txt'), 'utf8'), 'from-pr\n');
+    assert.equal(readFileSync(path.join(shallowClone, 'main2.txt'), 'utf8'), 'm2\n');
+    assert.equal(readFileSync(path.join(runnerTemp, 'dep-rust', 'bin', 'ss-build'), 'utf8'), 'stub-artifact\n');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });

@@ -281,13 +281,79 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
     },
   ];
   assert.deepEqual(selectFailingActionJobIds(runs), [{ id: '777', name: 'Tier-0 Fast Gate' }]);
-  const excerpt = extractFailureLogExcerpt(
-    '2026-12-18T00:00:00Z ok\n2026-12-18T00:00:01Z AssertionError: expected 1 === 2\n',
-  );
-  assert.match(excerpt, /AssertionError: expected 1 === 2/);
-  const formatted = formatFailingCheckRuns(runs, { prNum: 42, jobLogs: new Map([['777', 'AssertionError: boom\n']]) });
+
+  // Wave 16 parity: BOM + Actions meta-group/action-input filtering, rustfmt Diff in, oxfmt/oxlint, trailing exit tail, and custom groups
+  const wave16RealLog = [
+    '\uFEFF2026-12-06T18:49:47.157Z ##[group]Runner Image Provisioner',
+    '2026-12-06T18:49:47.158Z Hosted Compute Agent',
+    '2026-12-06T18:49:47.159Z ##[endgroup]',
+    '2026-12-06T18:49:55.402Z ##[group]Run runs-on/cache/restore@v5.0.7',
+    '2026-12-06T18:49:55.403Z with:',
+    '2026-12-06T18:49:55.406Z   fail-on-cache-miss: false',
+    '2026-12-06T18:49:55.410Z ##[endgroup]',
+    '2026-12-06T18:49:59.074Z ##[group]Run bash tools/harness/run-engine-pre.sh',
+    '2026-12-06T18:49:59.075Z bash tools/harness/run-engine-pre.sh || echo FAIL',
+    '2026-12-06T18:49:59.078Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}',
+    '2026-12-06T18:49:59.079Z ##[endgroup]',
+    '2026-12-06T18:50:03.549Z Diff in /home/runner/work/signature-studio/signature-studio/lift/crates/ss-wasmgen/src/hybrid.rs:815:',
+    '2026-12-06T18:50:03.550Z -            return Err(format!("bad {}", dst.display()));',
+    '2026-12-06T18:50:03.914Z ##[error]Process completed with exit code 1.',
+    '2026-12-06T18:50:03.915Z ##[end-action id=__self_2.__run;outcome=failure]',
+    '2026-12-06T18:50:03.931Z Post job cleanup.',
+    '2026-12-06T18:50:04.000Z post-cleanup noise',
+  ].join('\n');
+  const fmtExcerpt = extractFailureLogExcerpt(wave16RealLog);
+  assert.match(fmtExcerpt, /Diff in .*hybrid\.rs:815:/);
+  assert.match(fmtExcerpt, /Process completed with exit code 1\./);
+  assert.equal(fmtExcerpt.includes('fail-on-cache-miss'), false);
+  assert.equal(fmtExcerpt.includes('Hosted Compute Agent'), false);
+  assert.equal(fmtExcerpt.includes('##[end-action'), false);
+  assert.equal(fmtExcerpt.includes('post-cleanup noise'), false);
+
+  const oxfmtLog = [
+    '2026-12-06T18:49:55.000Z fail-on-cache-miss: false',
+    '2026-12-06T18:49:55.001Z fail_fast: false',
+    ...Array.from({ length: 20 }, (_, i) => `2026-12-06T18:49:56.${String(i).padStart(3, '0')}Z step progress ${i}`),
+    '2026-12-06T18:50:01.000Z Format issues found in above 2 files.',
+    '2026-12-06T18:50:01.001Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  const oxfmtExcerpt = extractFailureLogExcerpt(oxfmtLog);
+  assert.match(oxfmtExcerpt, /Format issues found in above 2 files\./);
+  assert.equal(oxfmtExcerpt.includes('fail-on-cache-miss'), false);
+
+  const oxlintLog = [
+    '2026-12-06T18:50:00.000Z ok step 1',
+    '2026-12-06T18:50:01.000Z × eslint(no-unused-vars): unused binding x',
+    '2026-12-06T18:50:01.001Z Found 1 warning and 0 errors.',
+    '2026-12-06T18:50:01.002Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  assert.match(extractFailureLogExcerpt(oxlintLog), /Found 1 warning and 0 errors\./);
+
+  // Earlier concrete failure MUST NOT drop trailing unrecognized failure + exit marker before Process completed with exit code 1
+  const staleHitThenRealTail = [
+    '2026-12-06T18:49:50.000Z FAIL  smoke/a.mjs',
+    ...Array.from({ length: 25 }, (_, i) => `2026-12-06T18:49:51.${String(i).padStart(3, '0')}Z compiling unit ${i}`),
+    '2026-12-06T18:50:02.000Z custom-verifier mismatch on manifest entry foo.wasm',
+    '2026-12-06T18:50:02.001Z expected sha256 deadbeef, got cafebabe',
+    '2026-12-06T18:50:02.002Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  const tailExcerpt = extractFailureLogExcerpt(staleHitThenRealTail, { maxLines: 14, maxChars: 950 });
+  assert.match(tailExcerpt, /custom-verifier mismatch on manifest entry foo\.wasm/);
+  assert.match(tailExcerpt, /expected sha256 deadbeef, got cafebabe/);
+  assert.match(tailExcerpt, /Process completed with exit code 1\./);
+
+  // Custom ##[group]Run ... without with:/shell: preserves real test output inside group
+  const customGroupLog = [
+    '2026-12-06T18:50:00.000Z ##[group]Run E2E custom suite',
+    '2026-12-06T18:50:01.000Z ok false smoke/custom 1200ms',
+    '2026-12-06T18:50:02.000Z ##[endgroup]',
+    '2026-12-06T18:50:03.000Z ##[error]Process completed with exit code 1.',
+  ].join('\n');
+  assert.match(extractFailureLogExcerpt(customGroupLog), /ok false smoke\/custom 1200ms/);
+
+  const formatted = formatFailingCheckRuns(runs, { prNum: 42, jobLogs: new Map([['777', 'SyntaxError: boom\n']]) });
   assert.match(formatted, /Tier-0 Fast Gate/);
-  assert.match(formatted, /AssertionError: boom/);
+  assert.match(formatted, /SyntaxError: boom/);
 
   // CLI verbs end-to-end check
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v3-handoff-cli-'));

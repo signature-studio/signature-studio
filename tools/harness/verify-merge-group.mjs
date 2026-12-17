@@ -26,8 +26,82 @@ function gh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
 }
 
-function ghApiJson(endpoint) {
-  return JSON.parse(gh(['api', endpoint]));
+function defaultExecGit(args, opts = {}) {
+  return execFileSync('git', args, opts);
+}
+
+function ghApiJson(endpoint, execGh = gh) {
+  return JSON.parse(execGh(['api', endpoint]));
+}
+
+export function createReadFileAtRef({ repo = '', execGit = defaultExecGit, execGh = gh } = {}) {
+  const treeCache = new Map();
+  return (sha, filePath) => {
+    const refSha = String(sha ?? '').trim();
+    if (!SHA_RE.test(refSha)) return null;
+    try {
+      const sgitEnv = {
+        ...process.env,
+        GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_ATTR_NOSYSTEM: '1',
+      };
+      const treeLine =
+        String(
+          execGit(
+            [
+              '-c',
+              'core.quotePath=false',
+              '-c',
+              'core.fsmonitor=false',
+              '-c',
+              'core.hooksPath=/dev/null',
+              'ls-tree',
+              '-z',
+              refSha,
+              '--',
+              filePath,
+            ],
+            { encoding: 'utf8', env: sgitEnv },
+          ) ?? '',
+        ).split('\0')[0] || '';
+      const mode = treeLine.split(/\s+/)[0] || '';
+      if (!mode) return null;
+      const text = execGit(
+        [
+          '-c',
+          'core.quotePath=false',
+          '-c',
+          'core.fsmonitor=false',
+          '-c',
+          'core.hooksPath=/dev/null',
+          'show',
+          `${refSha}:${filePath}`,
+        ],
+        { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, env: sgitEnv },
+      );
+      return { mode, text };
+    } catch {
+      if (!repo) return null;
+      try {
+        let treeRes = treeCache.get(refSha);
+        if (treeRes === undefined) {
+          treeRes = ghApiJson(`repos/${repo}/git/trees/${encodeURIComponent(refSha)}?recursive=1`, execGh);
+          treeCache.set(refSha, treeRes);
+        }
+        if (treeRes?.truncated === true || !Array.isArray(treeRes?.tree)) return null;
+        const entry = treeRes.tree.find((t) => t?.path === filePath);
+        if (!entry || typeof entry.mode !== 'string' || !entry.sha) return null;
+        if (entry.type !== 'blob') return { mode: entry.mode, text: '' };
+        const blobRes = ghApiJson(`repos/${repo}/git/blobs/${encodeURIComponent(entry.sha)}`, execGh);
+        if (blobRes?.encoding !== 'base64') return null;
+        return { mode: entry.mode, text: Buffer.from(String(blobRes.content ?? ''), 'base64').toString('utf8') };
+      } catch {
+        return null;
+      }
+    }
+  };
 }
 
 function ghApiPaginatedArray(endpoint) {
@@ -359,33 +433,7 @@ function main(argv) {
     }
   }
 
-  const readFileAtRef = (sha, filePath) => {
-    if (!SHA_RE.test(String(sha ?? ''))) return null;
-    try {
-      const sgitEnv = {
-        ...process.env,
-        GIT_NO_REPLACE_OBJECTS: '1',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_ATTR_NOSYSTEM: '1',
-      };
-      const treeLine =
-        execFileSync('git', ['-c', 'core.quotePath=false', 'ls-tree', '-z', sha, '--', filePath], {
-          encoding: 'utf8',
-          env: sgitEnv,
-        }).split('\0')[0] || '';
-      const mode = treeLine.split(/\s+/)[0] || '';
-      if (!mode) return null;
-      const text = execFileSync('git', ['-c', 'core.quotePath=false', 'show', `${sha}:${filePath}`], {
-        encoding: 'utf8',
-        maxBuffer: 10 * 1024 * 1024,
-        env: sgitEnv,
-      });
-      return { mode, text };
-    } catch {
-      return null;
-    }
-  };
+  const readFileAtRef = createReadFileAtRef({ repo });
 
   const verdict = evaluateMergeGroupTrust({
     repo,
