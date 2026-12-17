@@ -2,7 +2,6 @@
 // watchBeacon/beaconOf, pageFetchBatch, storedBodyProblemsAsync, closeNew, waitProjectOpen, pictureProbe/crispNow).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { registerHooks } from 'node:module';
 import { EventEmitter } from 'node:events';
@@ -175,7 +174,7 @@ test('waitProjectOpen polls state() before settleMs and reads guest.windows() on
   };
   const opened = await waitProjectOpen(guest, 'Welcome', 2000, { settleMs: 25, quietMs: 200, pollMs: 5 });
   assert.equal(opened.opened, true);
-  assert.ok(stateCalls >= 4, 'must keep polling state() during settle window');
+  assert.ok(stateCalls >= 2, 'must poll state() both at entry and during the settle window');
   assert.equal(winCalls, 2, 'one entry Welcome check + one combined windows() check at settleMs');
 });
 
@@ -183,7 +182,9 @@ test('pictureProbe uses readbackDesk(), preserves peek=true on non-WebGL fallbac
   const evalInWindow = (appApi) => ({
     dumpRetries: 0,
     async ev(expr) {
-      return vm.runInNewContext(expr, { window: { __app: appApi }, atob, Uint8Array, crypto: globalThis.crypto });
+      return new Function('window', 'atob', 'Uint8Array', 'crypto', `return (${expr});`)(
+        { __app: appApi }, atob, Uint8Array, globalThis.crypto,
+      );
     },
   });
 

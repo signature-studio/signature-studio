@@ -236,8 +236,8 @@ const isBeaconReq = (u, m) => m === 'POST' && new URL(u).pathname === PERF_PATH;
 
 /**
  * Passively watches the page's first measurement beacon (POST PERF_PATH) from navigation start so delivery/beacon-*
- * captures the real first-idle beacon immediately without waiting up to 30 s for the next periodic tick.
- * Listeners detach automatically once both request and response have been observed.
+ * (first-idle-form, known-keys, no-personal-field, post-accepted) all inspect the real startup/first-idle beacon
+ * immediately without waiting up to 30 s for the next periodic tick. Listeners detach automatically once captured.
  */
 export function watchBeacon(page) {
   if (captures.has(page) || watchers.has(page)) return;

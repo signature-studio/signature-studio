@@ -5,7 +5,6 @@
 // set for the test and the events are dispatched; the scenario's notes say so. Nothing here calls a product function to act.
 import { sleep } from './flow.mjs';
 import { picture, closeNew, menuBarRect, menuLabelPlace, newWindows, windowTable } from './common.mjs';
-import { regionHash } from './picture.mjs';
 import { absoluteRect, childrenOfClass } from './dump.mjs';
 
 export const CANVAS = '#desktop canvas[data-desk="1"]';
