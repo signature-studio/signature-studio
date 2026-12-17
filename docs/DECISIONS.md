@@ -59,7 +59,7 @@
 - **状態**: 実装済み（`L-133b`: PR `#2194`、`L-133c`: PR `#2200`、Valhalla 3 件追加: PR `#2155`）
 - **背景**: Wave 35a `C-01` により `setup-external-extra` が全 PR で `origin/main` 固定となっていたため、`L-133` の新規外部インストーラロック行をマージ前に GitHub Actions 上で検証するデータ専用フローが必要になった。
 - **決定（エージェント自律設計）**:
-  - `pull_request` 限定（`merge_group` は引き続きスキップ）とし、detached `origin/main` `$tm` 上の `tools/harness-v2/external-extra-mode.mjs` が検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR（`agent/issue-*`・`dependabot/*`・フォーク除外）および通常ファイル（非シンボリックリンク・`100644`）を検証した場合に限り、PR HEAD の `ci/external-extra.tsv` と `ci/artifacts.lock` を読み込む。
+  - 信頼済み運用者 PR 向けのデータ専用読込みは `pull_request` 限定とし（`push: main` では引き続き `HEAD` を読み込み、`merge_group` はスキップ）、detached `origin/main` `$tm` 上の `tools/harness-v2/external-extra-mode.mjs` が検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR（`agent/issue-*`・`dependabot/*`・フォーク除外）および通常ファイル（非シンボリックリンク・`100644`）を検証した場合に限り、PR HEAD の `ci/external-extra.tsv` と `ci/artifacts.lock` を読み込む。
   - 実行する抽出スクリプトは常に detached `origin/main` の `$tm/tools/harness-v2/extract-external-extra.sh` に固定し、サイズ・ETag・SHA-256 不一致時は観測値を stderr へ出力して `EXIT` trap で作業ディレクトリを削除し fail-closed 終了する（`L-133c`）。
   - 関連 5 ファイル（`setup-external-extra/action.yml`・`extract-external-extra.sh`・`external-extra-mode.mjs`・`ci/external-extra.tsv`・`ci/artifacts.lock`）を `REVIEW_GATE_FILES` へ追加し無条件の人間マージ必須とする。
 - **残余リスク**: `pull_request` ではワークフロー/アクション YAML 自体は PR マージコミットから読み込まれる（非運用者 `.github/` 編集は Rule 6・`verify-merge-group.mjs`・`REVIEW_GATE_FILES` で阻止）。また非運用者・`agent/issue-*` PR はマージ前検証の対象外となる。

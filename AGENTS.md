@@ -40,9 +40,9 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 
 ### 保護パスとゼロバイパス
 
-- 作業者ブランチ（`agent/issue-*`）による保護パス編集は機械的に拒否され、すべて人間マージ必須とする。
-  - `.github/workflows/`、`.github/actions/`、`guard/`、`tools/harness-v2/`、`.opencode/`、`spec/setup-opencode-bws.test.mjs`。
-  - E2E ランナー・判定・既存ゲートシナリオ（`tools/e2e/run.mjs`、`judge*.jq`、`lib/`、`scenarios/smoke/`、既存 `scenarios/regression/`、`tools/perf-gate/`、`tools/plugin-run/{run,flp}.mjs`）。
+- 作業者ブランチ（`agent/issue-*`）による保護パス編集は機械的に拒否され、すべて人間マージ必須とする（完全な一次定義は `tools/harness-v2/constants.mjs` の `LOCKED_GATING_PREFIXES`・`LOCKED_GATING_EXACT_FILES`・`LOCKED_HARNESS_SPEC_RE`）。
+  - ハーネス・CI・設定: `.github/workflows/`、`.github/actions/`、`guard/`、`tools/harness-v2/`、`.opencode/`、および `LOCKED_HARNESS_SPEC_RE` 該当テスト（`spec/guard.*`・`spec/workflow.*`・`spec/harness-v2.*`・`spec/setup-opencode-bws.*`・`spec/plugin-run.*`・`spec/project-bridge.*` 等）。
+  - E2E・スモーク・計測ゲート: `tools/perf-gate/`、`tools/boot-check/`、`tools/smoke/`、`tools/e2e/{run.mjs,judge*.jq,coverage.mjs,lib/,test/,scenarios/smoke/,scenarios/delivery/,scenarios/page/,scenarios/plugins/_generate.mjs}`、既存 `tools/e2e/scenarios/regression/`、`tools/plugin-run/{run,flp}.mjs`、`tools/p3-audio-probe/waveform.mjs`、`tools/select-targets.mjs`、`tools/place-plugin-dlls.mjs`、`tools/ab/gates.mjs`。
 - テストの弱体化、`expectFail` の無断追加・緩和、ゲート迂回は一切禁止する。
 - ワークフローとハーネスは必ずテストを通してから改善する（`L-025`）。
 
@@ -64,6 +64,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - `L-109`・`L-111`（最小権限 GitHub App）: `github.token` による書き込み系 GitHub 操作を禁止し、`tools/harness-v2/mint-app-token.mjs` 経由の GitHub App トークン（作成者 `oc-worker` とレビュー担当 `oc-pm` を分離）のみ使う。`oc-bridge` へ `Administration` 権限を付与しない。
 - `L-112`・`L-132`（OIDC と BSM 設定分離）: Actions の OpenCode 認証は OIDC 交換とし（旧静的認証シークレットは `main` マージ後の実 OIDC 動作確認後に削除する）、依頼者管理 `plugins` は `BWS_ACCESS_TOKEN` 経由で `.github/actions/setup-opencode/action.yml` から無改変で `OPENCODE_CONFIG_CONTENT` へ渡す（対象シークレット UUID は同 `action.yml` のみに一元管理）。**ローカルマシンで `bws` と `wrangler` を絶対に実行しない**。
 - `L-113`（モデル変数 2 変数固定）: モデル指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数のみとし、他変数・旧モデル名を置かない。
+- `L-117`（人工上限・再試行停止の廃止）: 作業者・ワークフロー・PM に人工的な同時実行上限や再試行回数上限による停止を追加しない（`oc-bridge` のスマートデッドロックサーキットブレーカーのみ `L-134` で狭く改定予定）。
 - `L-127`（FL 全データ同梱）: FL Studio のデータを未同梱 0 バイトとし、`FLVFSIX1` チャンク遅延 VFS と OPFS オンデマンドキャッシュ、および `RESIDUALS.tsv` 精査・CI 網羅性検証で全量配信する。
 - `L-129`（ブラウザエラー自動トリアージと遅いハードディスク原則）: 本番ブラウザエラーは Workers Service Binding 経由で自動起票・3 択トリアージする（Phase 1 PR `#1992`・Phase 2 `#2057` 実装済み）。FL 起動後の読込み中リソースに独自ローディング UI を設けず、ネイティブ FL から見て「遅いハードディスク」として振る舞わせる。
 - `L-134`（2026-12-17 監査対処・時限運用方針、運用セッション要約、`L-134a` PR `#2217` 記録）: 対話的な信頼済み運用者（`TRUSTED_OPERATOR_LOGINS`）セッション限定（`agent-v2` 作業者・自動 `pm-triage`・未信頼本文は対象外；Phase 1 PR `#2213`〜`#2216` マージ完了または `2026-12-24` JST で自動失効）で、`L-116` 一時緩和（キルスイッチ `off` のまま不整合チケット整理）および `L-122` 範囲内の極短時間切替停止を認可する。恒久方針として (1) `oc-bridge`（`pm-work/project-bridge/src/index.ts`）のスマートデッドロックサーキットブレーカーに限り `L-117` 無停止条項を部分改定（`HRN-02`/`GHS-01`/`GHS-02`）、(2) 本番 `deploy:` ジョブ単位 `permissions:`（`contents: read`・`actions: read` 明記）に限り `app-ci.yml` `185` 行・`engine-build.yml` `365` 行上限を認可（`GHS-06`）、(3) `pm-triage.yml` `issues:closed` 絞り込み（`HRN-03`、`oc-bridge[bot]` 未信頼維持）および `decompose-request` 1 サイクル上限 `3` 回（`GHS-12`）、ならびに Phase 1 保護強化（`HRN-01` 等）を後続 PR（`#2214`〜`#2216`）で実装する（詳細仕様は `docs/HARNESS_V2.md` §2）。
