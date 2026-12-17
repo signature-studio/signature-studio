@@ -18,6 +18,18 @@ export const FACE_ATTR = 'data-ss-webview2';
 export const FACE_ID_ATTR = 'data-ss-webview2-id';
 /** what the face shows where its document has no background: the desktop's colour (ss_desk.h SS_DESK_BACKGROUND) */
 export const FACE_BACKGROUND = '#05070a';
+/**
+ * the sandbox of an online page's frame (Issue A-01): without allow-same-origin the page has an opaque origin, so it cannot reach the app's
+ * DOM, window.__app, or OPFS. An opaque origin is the string 'null' (a MessageEvent's origin, and the only origin the bridge's messages carry).
+ * Its cost: the page's localStorage and sessionStorage throw SecurityError (the E2E smoke-dpr1 and smoke-dpr2 runs of PR #1932 show it).
+ */
+export const FACE_SANDBOX = 'allow-scripts allow-forms allow-popups';
+const OPAQUE_ORIGIN = 'null';
+
+/** a page may not open the app's own origin: a /_wv2/ path there would run as the app's top-level document (Issue A-01) */
+function isAppOrigin(url: string): boolean {
+  return typeof window !== 'undefined' && !!window.location?.origin && new URL(url).origin === window.location.origin;
+}
 
 export interface FaceBounds {
   left: number;
@@ -353,6 +365,8 @@ interface FaceInstance {
   initScripts: string[];
   pendingExecs: { seq: number; script: string }[];
   pendingPosts: string[];
+  /** the port to the loaded online page: the page's bridge takes it at load, and the app posts to the page through it only */
+  channel: MessagePort | null;
 }
 
 /** Manages isolated WebView2 face instances keyed by controller id (zero custom UI / zero offline cards). */
@@ -405,6 +419,7 @@ export class WebView2Face {
         initScripts: [],
         pendingExecs: [],
         pendingPosts: [],
+        channel: null,
       };
       this.faces.set(id, inst);
     }
@@ -483,6 +498,7 @@ export class WebView2Face {
     inst.listeners = [];
     inst.pendingExecs = [];
     inst.pendingPosts = [];
+    inst.channel = null;
     this.faces.delete(id);
     if (this.lastActiveId === id) {
       let next: number | null = null;
@@ -577,6 +593,7 @@ export class WebView2Face {
     const wasAwaiting = inst.awaitingLoad;
     inst.awaitingLoad = false;
     if (inst.isProxied) {
+      this.openChannel(inst);
       for (const initScript of inst.initScripts) {
         this.postToFrame(inst, { __wv2: 'exec', seq: 0, script: initScript });
       }
@@ -638,15 +655,25 @@ export class WebView2Face {
     s.height = `${r.height}px`;
   }
 
-  private postToFrame(inst: FaceInstance, msg: Record<string, unknown>): void {
+  /**
+   * The bridge of a loaded online page takes one port from the app (Issue A-01): an opaque-origin frame cannot be named by a targetOrigin,
+   * so the app's messages reach only the document that took the port, and a document that navigates away takes none of the later ones.
+   */
+  private openChannel(inst: FaceInstance): void {
+    inst.channel = null;
     const win = inst.frame?.contentWindow;
     if (!win || typeof win.postMessage !== 'function') return;
-    const targetOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '*';
-    win.postMessage(msg, targetOrigin);
+    const ch = new MessageChannel();
+    inst.channel = ch.port1;
+    win.postMessage({ __wv2: 'init' }, '*', [ch.port2]);
+  }
+
+  private postToFrame(inst: FaceInstance, msg: Record<string, unknown>): void {
+    inst.channel?.postMessage(msg);
   }
 
   private handleFrameMessage(ev: MessageEvent): void {
-    if (typeof window !== 'undefined' && window.location?.origin && ev.origin !== window.location.origin) return;
+    if (ev.origin !== OPAQUE_ORIGIN) return;
     const data = ev.data as {
       __wv2?: unknown;
       seq?: unknown;
@@ -673,7 +700,7 @@ export class WebView2Face {
       if (seq > 0) this.host.reply?.(owner.id, 'exec-result', seq, data.payload);
     } else if (data.__wv2 === 'new-window' && typeof data.url === 'string') {
       const safe = isSafeExternalUrl(data.url);
-      if (safe !== null) {
+      if (safe !== null && !isAppOrigin(safe)) {
         if (this.host.reply) this.host.reply(owner.id, 'new-window', 0, safe);
         else this.host.openExternal?.(safe);
       }
@@ -687,11 +714,14 @@ export class WebView2Face {
     this.ensure(inst);
     inst.navSeq++;
     this.revokeBlobs(inst);
+    this.discardQueued(inst);
     inst.isProxied = false;
+    inst.channel = null;
     const { markup, styles } = splitStyles(withoutCspBlocked(withoutScripts(html)));
     inst.styles = styles;
     inst.awaitingLoad = true;
     if (inst.frame) {
+      inst.frame.removeAttribute('sandbox');
       inst.frame.removeAttribute('src');
       inst.frame.srcdoc = withStrictDocCsp(markup);
     }
@@ -705,10 +735,13 @@ export class WebView2Face {
     const proxied = toWv2ProxyUrl(uri);
     if (proxied !== null) {
       this.revokeBlobs(inst);
+      this.discardQueued(inst);
       inst.styles = [];
       inst.isProxied = true;
+      inst.channel = null;
       inst.awaitingLoad = true;
       if (inst.frame) {
+        inst.frame.setAttribute('sandbox', FACE_SANDBOX);
         inst.frame.removeAttribute('srcdoc');
         inst.frame.src = proxied;
       }
@@ -725,6 +758,7 @@ export class WebView2Face {
     }
 
     // 3. Bundled local file:// FL installer asset (e.g. local HTML page inside resources/)
+    this.discardQueued(inst);
     const bytes = resource === null ? null : await this.host.resource(resource);
     if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) return;
     const newBlobs: string[] = [];
@@ -754,9 +788,24 @@ export class WebView2Face {
     inst.blobUrls = newBlobs;
     inst.styles = styles;
     inst.isProxied = false;
+    inst.channel = null;
     inst.awaitingLoad = true;
+    // a post that arrived while the bundled page was being read waited for the earlier online page: it is dropped here too
+    this.discardQueued(inst);
+    // the bundled page is script-stripped and reached from the app (install), so it keeps the app's origin: no sandbox
+    inst.frame.removeAttribute('sandbox');
     inst.frame.removeAttribute('src');
     inst.frame.srcdoc = withStrictDocCsp(markup);
+  }
+
+  /**
+   * A new navigation replaces the page that the queue waited for (Issue A-12): its posts are dropped, and each execution that waited is
+   * answered null, so that no caller hangs and no script of the earlier page runs on the new one.
+   */
+  private discardQueued(inst: FaceInstance): void {
+    inst.pendingPosts.splice(0);
+    const execs = inst.pendingExecs.splice(0);
+    for (const q of execs) if (q.seq > 0) this.host.reply?.(inst.id, 'exec-result', q.seq, 'null');
   }
 
   /** FL -> page: PostWebMessageAsJson / PostWebMessageAsString */

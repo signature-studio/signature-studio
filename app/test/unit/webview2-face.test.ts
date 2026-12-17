@@ -26,10 +26,14 @@ class FakeNode {
   title = '';
   src = '';
   srcdoc = '';
+  /** the messages the window received without a port (an online page takes its port at load, so none is expected here) */
   readonly posted: unknown[] = [];
+  /** the ports the window received (Issue A-01: the app's messages to an online page go through the port it took) */
+  readonly ports: MessagePort[] = [];
   readonly contentWindow = {
-    postMessage: (m: unknown) => {
-      this.posted.push(m);
+    postMessage: (m: unknown, _targetOrigin?: string, transfer?: MessagePort[]) => {
+      if (transfer) this.ports.push(...transfer);
+      else this.posted.push(m);
     },
   };
   private readonly listeners = new Map<string, (() => void)[]>();
@@ -66,6 +70,21 @@ class FakeNode {
   emit(type: string): void {
     for (const fn of this.listeners.get(type) ?? []) fn();
   }
+}
+
+/** the first `n` messages that `port` receives */
+function receive(port: MessagePort, n: number): Promise<unknown[]> {
+  return new Promise((resolve) => {
+    const got: unknown[] = [];
+    port.addEventListener('message', (e: MessageEvent) => {
+      got.push(e.data);
+      if (got.length === n) {
+        port.close();
+        resolve(got);
+      }
+    });
+    port.start();
+  });
 }
 
 describe('the WebView2 model lines the page needs (Issue #1362 & Multi-WebView2 isolation)', () => {
@@ -306,7 +325,7 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(root.children[0]!.children[0]!.style.width).toBe('320px');
   });
 
-  it('creates a bare iframe with ZERO synthetic offline card on bounds, queues exec/post until load, and toggles occlusion cleanly', () => {
+  it('creates a bare iframe with ZERO synthetic offline card on bounds, queues exec/post until load, and toggles occlusion cleanly', async () => {
     const root = new FakeNode('div');
     const loaded = vi.fn();
     const openExternal = vi.fn();
@@ -344,7 +363,8 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(frame.posted.length).toBe(0);
     frame.emit('load');
     expect(loaded).toHaveBeenCalledWith(2);
-    expect(frame.posted).toEqual([
+    expect(frame.posted).toEqual([]);
+    expect(await receive(frame.ports[0]!, 2)).toEqual([
       { __wv2: 'post', payload: '{"ready":true}' },
       { __wv2: 'exec', seq: 7, script: 'window.flHelper.onTokenExchange("tok")' },
     ]);
@@ -424,6 +444,209 @@ describe('multi-WebView2 per-controller isolation', () => {
     Object.assign(frame, { contentDocument: { addEventListener: vi.fn(), documentElement: { style: {} } } });
     frame.emit('load');
     expect(replaceSync.mock.calls.map(([css]) => css.trim())).toEqual(['body { color: #cdcdcd; }']);
+  });
+});
+
+describe('a navigation replaces the page that the queue waited for (Issue A-12)', () => {
+  const savedDoc = (globalThis as Record<string, unknown>).document;
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).document = { createElement: (tag: string) => new FakeNode(tag) };
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).document = savedDoc;
+  });
+
+  const faceWithReplies = (root: FakeNode, replies: unknown[][]): WebView2Face =>
+    new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded: () => {},
+      posted: () => {},
+      reply: (id, kind, seq, payload) => {
+        replies.push([id, kind, seq, payload]);
+      },
+      log: () => {},
+    });
+
+  it('drops the posts and the executions that waited for an earlier online page, and answers each waiting execution null', async () => {
+    const root = new FakeNode('div');
+    const replies: unknown[][] = [];
+    const face = faceWithReplies(root, replies);
+    face.handleOp({ id: 4, op: 'navigate', seq: 0, data: 'https://sounds.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    face.handleOp({ id: 4, op: 'post', seq: 0, data: '{"page":"a"}' });
+    face.handleOp({ id: 4, op: 'exec', seq: 9, data: 'window.pageA()' });
+    expect(replies).toEqual([]);
+
+    face.handleOp({ id: 4, op: 'navigate', seq: 0, data: 'https://www.image-line.com/b' });
+    expect(replies).toEqual([[4, 'exec-result', 9, 'null']]);
+    expect(frame.src).toBe('/_wv2/www.image-line.com/b');
+    frame.emit('load');
+    face.handleOp({ id: 4, op: 'post', seq: 0, data: '{"page":"b"}' });
+    expect(await receive(frame.ports[0]!, 1)).toEqual([{ __wv2: 'post', payload: '{"page":"b"}' }]);
+    expect(replies).toEqual([[4, 'exec-result', 9, 'null']]);
+  });
+
+  it('drops the queue of an earlier online page when a bundled page replaces it, so no later online page runs or receives it', async () => {
+    const root = new FakeNode('div');
+    const replies: unknown[][] = [];
+    const face = faceWithReplies(root, replies);
+    face.handleOp({ id: 5, op: 'navigate', seq: 0, data: 'https://sounds.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    face.handleOp({ id: 5, op: 'post', seq: 0, data: '{"page":"a"}' });
+    face.handleOp({ id: 5, op: 'exec', seq: 3, data: 'window.pageA()' });
+
+    face.handle({ t: 'webview2', id: 5, op: 'navigate', uri: 'file:///bundle/page.html', resource: 'page.html' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(replies).toEqual([[5, 'exec-result', 3, 'null']]);
+
+    face.handleOp({ id: 5, op: 'navigate', seq: 0, data: 'https://www.image-line.com/b' });
+    frame.emit('load');
+    face.handleOp({ id: 5, op: 'post', seq: 0, data: '{"page":"b"}' });
+    expect(await receive(frame.ports[0]!, 1)).toEqual([{ __wv2: 'post', payload: '{"page":"b"}' }]);
+    expect(replies).toEqual([[5, 'exec-result', 3, 'null']]);
+  });
+
+  it('drops a post that arrived while the bundled page was being read, so no later online page receives it', async () => {
+    const root = new FakeNode('div');
+    let release: (bytes: null) => void = () => {};
+    const gate = new Promise<null>((r) => {
+      release = r;
+    });
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: () => gate,
+      loaded: () => {},
+      posted: () => {},
+      log: () => {},
+    });
+    face.handleOp({ id: 6, op: 'navigate', seq: 0, data: 'https://sounds.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    face.handle({ t: 'webview2', id: 6, op: 'navigate', uri: 'file:///bundle/page.html', resource: 'page.html' });
+    face.handleOp({ id: 6, op: 'post', seq: 0, data: '{"late":true}' });
+    release(null);
+    await new Promise((r) => setTimeout(r, 10));
+    frame.emit('load');
+    face.handleOp({ id: 6, op: 'navigate', seq: 0, data: 'https://www.image-line.com/b' });
+    frame.emit('load');
+    face.handleOp({ id: 6, op: 'post', seq: 0, data: '{"after":true}' });
+    expect(await receive(frame.ports[0]!, 1)).toEqual([{ __wv2: 'post', payload: '{"after":true}' }]);
+  });
+});
+
+describe('an online page is an opaque-origin frame (Issue A-01)', () => {
+  const saved = {
+    document: (globalThis as Record<string, unknown>).document,
+    window: (globalThis as Record<string, unknown>).window,
+  };
+  let frameListeners: ((ev: unknown) => void)[] = [];
+  beforeEach(() => {
+    frameListeners = [];
+    (globalThis as Record<string, unknown>).document = { createElement: (tag: string) => new FakeNode(tag) };
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: 'https://app.example' },
+      addEventListener: (_type: string, fn: (ev: unknown) => void) => {
+        frameListeners.push(fn);
+      },
+      removeEventListener: () => {},
+    };
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).document = saved.document;
+    (globalThis as Record<string, unknown>).window = saved.window;
+  });
+
+  const faceFor = (root: FakeNode, posted: (json: string) => void = () => {}): WebView2Face =>
+    new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded: () => {},
+      posted,
+      log: () => {},
+    });
+
+  it('sandboxes an online page without allow-same-origin, and gives a bundled page no sandbox', async () => {
+    const root = new FakeNode('div');
+    const face = faceFor(root);
+    face.handleOp({ id: 8, op: 'navigate', seq: 0, data: 'https://www.image-line.com/b' });
+    const frame = root.children[0]!.children[0]!;
+    const sandbox = frame.attrs.get('sandbox') ?? '';
+    expect(sandbox.split(' ')).toEqual(['allow-scripts', 'allow-forms', 'allow-popups']);
+    expect(sandbox).not.toContain('allow-same-origin');
+    expect(sandbox).not.toContain('allow-top-navigation');
+    expect(frame.src).toMatch(/^\/_wv2\//);
+
+    frame.emit('load');
+    face.handle({ t: 'webview2', id: 8, op: 'navigate', uri: 'file:///bundle/page.html', resource: 'page.html' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(frame.attrs.has('sandbox')).toBe(false);
+    expect(frame.srcdoc).not.toBe('');
+  });
+
+  it('takes a message of an online page only from its own frame, and only when the origin is opaque', () => {
+    const root = new FakeNode('div');
+    const posted: string[] = [];
+    const face = faceFor(root, (json) => posted.push(json));
+    face.handleOp({ id: 9, op: 'navigate', seq: 0, data: 'https://www.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    frame.emit('load');
+    const deliver = (ev: unknown): void => {
+      for (const fn of frameListeners) fn(ev);
+    };
+    deliver({ origin: 'null', source: {}, data: { __wv2: 'message', payload: '{"from":"stranger"}' } });
+    deliver({
+      origin: 'https://app.example',
+      source: frame.contentWindow,
+      data: { __wv2: 'message', payload: '{"from":"app"}' },
+    });
+    deliver({ origin: 'null', source: frame.contentWindow, data: { __wv2: 'message', payload: '{"from":"page"}' } });
+    expect(posted).toEqual(['{"from":"page"}']);
+    face.close(9);
+  });
+
+  it('opens a link to another site, but never a link to the app origin (its /_wv2/ path would run as the app)', () => {
+    const root = new FakeNode('div');
+    const opened: string[] = [];
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded: () => {},
+      posted: () => {},
+      log: () => {},
+      openExternal: (url) => opened.push(url),
+    });
+    face.handleOp({ id: 12, op: 'navigate', seq: 0, data: 'https://www.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    frame.emit('load');
+    const deliver = (ev: unknown): void => {
+      for (const fn of frameListeners) fn(ev);
+    };
+    deliver({
+      origin: 'null',
+      source: frame.contentWindow,
+      data: { __wv2: 'new-window', url: 'https://app.example/_wv2/www.image-line.com/x' },
+    });
+    deliver({
+      origin: 'null',
+      source: frame.contentWindow,
+      data: { __wv2: 'new-window', url: 'https://www.image-line.com/x' },
+    });
+    expect(opened).toEqual(['https://www.image-line.com/x']);
+    face.close(12);
+  });
+
+  it('sends the messages of a new online page through the port that its own document took, not the earlier one', async () => {
+    const root = new FakeNode('div');
+    const face = faceFor(root);
+    face.handleOp({ id: 10, op: 'navigate', seq: 0, data: 'https://www.image-line.com/a' });
+    const frame = root.children[0]!.children[0]!;
+    frame.emit('load');
+    face.handleOp({ id: 10, op: 'navigate', seq: 0, data: 'https://www.image-line.com/b' });
+    face.handleOp({ id: 10, op: 'post', seq: 0, data: '{"to":"b"}' });
+    frame.emit('load');
+    expect(frame.ports.length).toBe(2);
+    expect(frame.posted).toEqual([]);
+    expect(await receive(frame.ports[1]!, 1)).toEqual([{ __wv2: 'post', payload: '{"to":"b"}' }]);
   });
 });
 

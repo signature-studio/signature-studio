@@ -2,7 +2,7 @@
 // the Cloudflare Worker (app/worker/index.ts) and the local Vite dev/preview server (app/vite.config.ts).
 // Every route runs behind Cloudflare Access in production and enforces a strict HTTPS host allowlist + SSRF block
 // + validated manual redirect loop so it can NEVER act as an open proxy.
-// Every /_wv2/ response carries COEP: require-corp + CORP: same-origin so the top-level app keeps SharedArrayBuffer.
+// Every /_wv2/ response carries COEP: require-corp + CORP: cross-origin (Issue A-01) so the top-level app keeps SharedArrayBuffer.
 
 import { ISOLATION_HEADERS, PRIVACY_HEADERS } from './headers.ts';
 
@@ -62,6 +62,22 @@ const STRIP_WV2_RESP_HEADERS = new Set([
   'set-cookie',
 ]);
 
+/**
+ * CORP of every /_wv2/ response (Issue A-01). An online page runs in a sandbox without allow-same-origin, so its own subresource loads are
+ * made from an opaque origin: `same-origin` would refuse them (the opaque origin is not the app's), and COEP require-corp needs a CORP
+ * that admits a cross-origin embedder. What this relies on (the cookie rules; not verified in a browser by this change):
+ * - an upstream cookie is rewritten to SameSite=Lax (rewriteSetCookie), and a cross-site subresource load does not carry a Lax cookie,
+ *   so a cross-site embedding of an upstream response carries no upstream session;
+ * - the Access cookie CF_Authorization carries the Access check. Its SameSite attribute is not verified here: if it is Lax, Access refuses
+ *   a cross-site subresource load at the edge; if it is None, such a load would reach the upstream with it, and that must be confirmed
+ *   before this CORP is relied on.
+ */
+const WV2_CORP = 'cross-origin';
+
+/** the Origin of a sandboxed frame without allow-same-origin (Issue A-01) */
+const OPAQUE_ORIGIN = 'null';
+
+// 'unsafe-eval' stays: the bridge runs the app's ExecuteScript with (0, eval) (the online page's exec op)
 const WV2_FRAME_CSP =
   "default-src 'self' data: blob:; " +
   "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
@@ -1003,6 +1019,8 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   var assetPrefix = (cs && cs.getAttribute('data-wv2-asset-prefix')) || '';
   var prefix = '/_wv2/';
   var allowed = ${JSON.stringify(ALLOWED_HOST_SUFFIXES)};
+  // the app's origin, from the document's URL: window.location.origin is 'null' in the opaque-origin frame (Issue A-01)
+  var appOrigin = new URL(window.location.href).origin;
 
   if (assetPrefix) {
     var cleanPrefix = assetPrefix.replace(/\\/+$/, '');
@@ -1056,7 +1074,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
 
   if (host && window.navigation && typeof window.navigation.addEventListener === 'function') {
     window.navigation.addEventListener('navigate', function (ev) {
-      if (inHistoryState > 0 || !ev || !ev.cancelable || ev.hashChange || ev.downloadRequest || ev.formData) return;
+      if (inHistoryState > 0 || !ev || !ev.cancelable || ev.hashChange || ev.downloadRequest) return;
       var dest = ev.destination && ev.destination.url;
       if (typeof dest !== 'string' || !dest) return;
       try {
@@ -1064,13 +1082,22 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
         var isHttp = u.protocol === 'https:' || u.protocol === 'http:';
         if (!isHttp) return;
         var target = null;
-        if (u.origin === window.location.origin) {
+        if (u.origin === appOrigin) {
           if (u.pathname.startsWith(prefix) || u.pathname === '/_wv2-bridge.js') return;
           target = prefix + host + u.pathname + u.search + u.hash;
         } else if (isAllowedHost(u.hostname)) {
           target = prefix + u.hostname.toLowerCase() + u.pathname + u.search + u.hash;
         }
-        if (!target) return;
+        if (!target) {
+          // a page may not move its own frame to another site (Issue A-01): the frame stays where it is. A link opens in a browser tab; a form
+          // submission is refused, since a GET of its action would send the wrong request
+          if (u.origin !== appOrigin) {
+            ev.preventDefault();
+            if (!ev.formData) window.parent.postMessage({ __wv2: 'new-window', url: dest }, '*');
+          }
+          return;
+        }
+        if (ev.formData) return;
         ev.preventDefault();
         if (ev.navigationType === 'replace' || ev.navigationType === 'reload') {
           window.location.replace(target);
@@ -1089,7 +1116,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     if (!/^https?:\\/\\//i.test(s)) return false;
     try {
       var u = new URL(s);
-      if (u.origin === window.location.origin) return false;
+      if (u.origin === appOrigin) return false;
       return !isAllowedHost(u.hostname);
     } catch (_) {
       return true;
@@ -1106,7 +1133,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     if (/^https?:\\/\\//i.test(s)) {
       try {
         var u = new URL(s);
-        if (u.origin === window.location.origin) {
+        if (u.origin === appOrigin) {
           if (u.pathname.startsWith(prefix) || u.pathname === '/_wv2-bridge.js') return raw;
           if (host) return prefix + host + u.pathname + u.search + u.hash;
         }
@@ -1639,13 +1666,13 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   function unwrapProxyUrl(u) {
     try {
       var parsed = new URL(u, window.location.href);
-      if (parsed.origin === window.location.origin && parsed.pathname.startsWith(prefix)) {
+      if (parsed.origin === appOrigin && parsed.pathname.startsWith(prefix)) {
         var rest = parsed.pathname.slice(prefix.length);
         var sl = rest.indexOf('/');
         var h = sl < 0 ? rest : rest.slice(0, sl);
         var p = sl < 0 ? '/' : rest.slice(sl);
         if (isAllowedHost(h)) return 'https://' + h + p + parsed.search + parsed.hash;
-      } else if (parsed.origin === window.location.origin && host && !parsed.pathname.startsWith(prefix)) {
+      } else if (parsed.origin === appOrigin && host && !parsed.pathname.startsWith(prefix)) {
         return 'https://' + host + parsed.pathname + parsed.search + parsed.hash;
       }
     } catch (_) {}
@@ -1658,7 +1685,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       var realUrl = unwrapProxyUrl(url);
       if (/^https?:\\/\\//i.test(realUrl)) {
         try {
-          window.parent.postMessage({ __wv2: 'new-window', url: realUrl }, window.location.origin);
+          window.parent.postMessage({ __wv2: 'new-window', url: realUrl }, '*');
           return null;
         } catch (_) {}
       }
@@ -1671,10 +1698,10 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     while (el && el.tagName !== 'A') el = el.parentElement;
     if (!el || !el.href) return;
     var rawHref = el.getAttribute('href') || '';
-    if (el.target === '_blank' || (/^https?:\\/\\//i.test(rawHref) && !rawHref.startsWith(window.location.origin))) {
+    if (el.target === '_blank' || (/^https?:\\/\\//i.test(rawHref) && !rawHref.startsWith(appOrigin))) {
       ev.preventDefault();
       try {
-        window.parent.postMessage({ __wv2: 'new-window', url: unwrapProxyUrl(el.href) }, window.location.origin);
+        window.parent.postMessage({ __wv2: 'new-window', url: unwrapProxyUrl(el.href) }, '*');
       } catch (_) {}
     }
   }, true);
@@ -1717,7 +1744,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
         return function () {
           var args = Array.prototype.slice.call(arguments).map(unwrapHostValue);
           try {
-            window.parent.postMessage({ __wv2: 'message', payload: JSON.stringify({ hostObject: hostName, method: String(prop), args: args }) }, window.location.origin);
+            window.parent.postMessage({ __wv2: 'message', payload: JSON.stringify({ hostObject: hostName, method: String(prop), args: args }) }, '*');
           } catch (_) {}
           return Promise.resolve(null);
         };
@@ -1725,7 +1752,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       set: function (_t, prop, value) {
         if (typeof prop === 'symbol') return true;
         try {
-          window.parent.postMessage({ __wv2: 'host-set', host: hostName, prop: String(prop), value: unwrapHostValue(value) }, window.location.origin);
+          window.parent.postMessage({ __wv2: 'host-set', host: hostName, prop: String(prop), value: unwrapHostValue(value) }, '*');
         } catch (_) {}
         return true;
       }
@@ -1744,7 +1771,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   window.chrome.webview = {
     postMessage: function (msg) {
       var payload = typeof msg === 'string' ? msg : JSON.stringify(msg);
-      window.parent.postMessage({ __wv2: 'message', payload: payload }, window.location.origin);
+      window.parent.postMessage({ __wv2: 'message', payload: payload }, '*');
     },
     addEventListener: function (type, fn) {
       if (type === 'message' && typeof fn === 'function') msgListeners.push(fn);
@@ -1756,9 +1783,17 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     hostObjects: hostProxy,
   };
 
+  // the browser's own context menu never shows on the page (Issue #1482): the app cannot reach this opaque-origin document to cancel it
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, true);
+  // the app takes this document's port once, at load (Issue A-01): an opaque-origin page cannot check the app's origin, so the port is the channel
+  var appPort = null;
   window.addEventListener('message', function (ev) {
-    if (ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object') return;
-    var d = ev.data;
+    if (appPort || ev.source !== window.parent || !ev.data || ev.data.__wv2 !== 'init' || !ev.ports || !ev.ports[0]) return;
+    appPort = ev.ports[0];
+    appPort.onmessage = function (e) { onAppMessage(e.data); };
+  });
+  function onAppMessage(d) {
+    if (!d || typeof d !== 'object') return;
     if (d.__wv2 === 'post') {
       var parsed = d.payload;
       try { parsed = JSON.parse(d.payload); } catch (_) {}
@@ -1773,14 +1808,15 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       } catch (err) {
         resJson = JSON.stringify({ error: String(err && err.message ? err.message : err) });
       }
-      window.parent.postMessage({ __wv2: 'exec-result', seq: d.seq | 0, payload: resJson }, window.location.origin);
+      window.parent.postMessage({ __wv2: 'exec-result', seq: d.seq | 0, payload: resJson }, '*');
     }
-  });
+  }
 })();
 `;
 
 export function handleWv2BridgeScript(): Response {
   const h = baseRelayHeaders();
+  h.set('Cross-Origin-Resource-Policy', WV2_CORP);
   h.set('Content-Type', 'text/javascript; charset=utf-8');
   h.set('Cache-Control', 'no-cache');
   return new Response(WV2_BRIDGE_SCRIPT, { status: 200, headers: h });
@@ -1795,14 +1831,42 @@ const WV2_RETRY_STATUS = new Set([502, 503, 504]);
  */
 const WV2_ATTEMPT_TIMEOUT_MS = 12000;
 
+/**
+ * The CORS preflight of a /_wv2/ request (Issue A-01). The worker answers it before the Access check, since a preflight carries no credentials:
+ * it grants the opaque origin of an online page the request's method and headers, and never credentials, and it refuses a target the proxy would refuse.
+ */
+export function handleWv2Preflight(request: Request): Response {
+  const reqUrl = new URL(request.url);
+  const headers = baseRelayHeaders();
+  headers.set('Cross-Origin-Resource-Policy', WV2_CORP);
+  headers.set('Vary', 'Origin, Access-Control-Request-Headers, Access-Control-Request-Method');
+  if (!parseWv2ProxyPath(reqUrl.pathname, reqUrl.search)) {
+    headers.set('Content-Type', 'text/plain; charset=utf-8');
+    return new Response('disallowed WebView2 proxy target', { status: 403, headers });
+  }
+  const requested = (request.headers.get('Access-Control-Request-Method') ?? '').toUpperCase();
+  if (!ALLOWED_METHODS.has(requested) || requested === 'OPTIONS') {
+    headers.set('Content-Type', 'text/plain; charset=utf-8');
+    return new Response('method not allowed', { status: 405, headers });
+  }
+  if (request.headers.get('Origin') === OPAQUE_ORIGIN) headers.set('Access-Control-Allow-Origin', OPAQUE_ORIGIN);
+  headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE');
+  const requestedHeaders = request.headers.get('Access-Control-Request-Headers');
+  if (requestedHeaders) headers.set('Access-Control-Allow-Headers', requestedHeaders);
+  headers.set('Access-Control-Max-Age', '600');
+  return new Response(null, { status: 204, headers });
+}
+
 /** Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). */
 export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetch): Promise<Response> {
+  const wv2Error = (status: number, message: string): Response =>
+    relayError(status, message, { 'Cross-Origin-Resource-Policy': WV2_CORP });
   const reqUrl = new URL(request.url);
   const parsed = parseWv2ProxyPath(reqUrl.pathname, reqUrl.search);
-  if (!parsed) return relayError(403, 'disallowed WebView2 proxy target');
+  if (!parsed) return wv2Error(403, 'disallowed WebView2 proxy target');
 
   const method = request.method.toUpperCase();
-  if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
+  if (!ALLOWED_METHODS.has(method)) return wv2Error(405, 'method not allowed');
 
   const upHeaders = new Headers();
   request.headers.forEach((v, k) => {
@@ -1825,7 +1889,7 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
   let bodyBytes: Uint8Array | null = null;
   if (method !== 'GET' && method !== 'HEAD') {
     bodyBytes = new Uint8Array(await request.arrayBuffer());
-    if (bodyBytes.byteLength > NET_MAX_REQ_BYTES) return relayError(413, 'request body too large');
+    if (bodyBytes.byteLength > NET_MAX_REQ_BYTES) return wv2Error(413, 'request body too large');
   }
 
   const attemptDelays = method === 'GET' || method === 'HEAD' ? WV2_ATTEMPT_DELAYS_MS : [0];
@@ -1859,7 +1923,7 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     if (upstream) break;
   }
   if (!upstream) {
-    return relayError(502, `upstream WebView2 fetch failed: ${String((failure as Error)?.message ?? failure)}`);
+    return wv2Error(502, `upstream WebView2 fetch failed: ${String((failure as Error)?.message ?? failure)}`);
   }
 
   const outHeaders = new Headers();
@@ -1893,9 +1957,17 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     if (rewritten) outHeaders.append('Set-Cookie', rewritten);
   }
 
-  // Mandatory COEP + CORP headers so parent top-level COOP/COEP + SharedArrayBuffer remain intact.
+  // Mandatory COEP + CORP headers so parent top-level COOP/COEP + SharedArrayBuffer remain intact (see WV2_CORP).
   outHeaders.set('Cross-Origin-Embedder-Policy', 'require-corp');
-  outHeaders.set('Cross-Origin-Resource-Policy', 'same-origin');
+  outHeaders.set('Cross-Origin-Resource-Policy', WV2_CORP);
+  // an online page's fetch and XHR come from its opaque origin, which is sent as 'null'. No credentials are granted (Issue A-01): an opaque
+  // origin is cross-origin to /_wv2/ on any site, so Access-Control-Allow-Credentials would let any such page read a credentialed response.
+  // The cost: such a page's authenticated requests carry no Access cookie, so behind Cloudflare Access they are refused. A credentialed path
+  // needs a design decision (a relay through the app's origin, or a separate proxy origin); it is not granted here.
+  if (request.headers.get('Origin') === OPAQUE_ORIGIN) {
+    outHeaders.set('Access-Control-Allow-Origin', OPAQUE_ORIGIN);
+    outHeaders.append('Vary', 'Origin');
+  }
   outHeaders.set('X-Robots-Tag', 'noindex, nofollow');
   outHeaders.set('X-Content-Type-Options', 'nosniff');
 
@@ -1969,7 +2041,7 @@ export function maybeRedirectEscapedWv2Iframe(request: Request, url: URL): Respo
   const h = new Headers();
   h.set('Location', target);
   h.set('Cross-Origin-Embedder-Policy', 'require-corp');
-  h.set('Cross-Origin-Resource-Policy', 'same-origin');
+  h.set('Cross-Origin-Resource-Policy', WV2_CORP);
   h.set('X-Robots-Tag', 'noindex, nofollow');
   h.set('X-Content-Type-Options', 'nosniff');
   h.set('Content-Security-Policy', WV2_FRAME_CSP);

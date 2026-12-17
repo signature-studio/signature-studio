@@ -248,13 +248,20 @@ export class DetachedDesktop {
         },
         [...this.views.values()].some((v) => v.kind === 'pip'),
       );
-      if (!opened || opened.win.closed) return;
+      // a refused or closed window is not open: the next gesture may open it again (Issue A-12)
+      if (!opened || opened.win.closed) {
+        this.attempted.delete(lid);
+        return;
+      }
       if (this.stopped || !this.infos.get(lid)?.visible) {
         opened.win.close();
+        this.attempted.delete(lid);
         return;
       }
       this.mount(info, opened.win, opened.kind);
+      if (!this.views.has(lid)) this.attempted.delete(lid);
     } catch (e) {
+      this.attempted.delete(lid);
       const view = this.views.get(lid);
       if (view) view.life.close();
       else opened?.win.close();

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   backingSize,
+  DetachedDesktop,
   DetachedSession,
   mountFullWindowCanvas,
   openDetachedWindow,
@@ -225,5 +226,54 @@ describe('DetachedSession: the life of one detached window', () => {
     expect(ended).toEqual(['unknown']);
     expect(s.open).toBe(false);
     expect(w.listenerCount).toBe(0);
+  });
+});
+
+describe('DetachedDesktop: a window that did not open is tried again on the next gesture (Issue A-12)', () => {
+  const trusted = { isTrusted: true } as Event;
+  const info = { lid: 1, hwnd: 7, x: 0, y: 0, w: 640, h: 480, visible: true };
+  const hooks = {
+    enabled: () => true,
+    attach: () => {},
+    remove: () => {},
+    send: () => {},
+    cursor: () => 'default',
+    warn: () => {},
+  };
+  const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 0));
+  const desktopWith = (open: () => Window | null): DetachedDesktop =>
+    new DetachedDesktop(
+      { navigator: { userActivation: { isActive: true } }, devicePixelRatio: 1, open } as unknown as Window,
+      hooks,
+    );
+
+  it('opens the window again after the browser refused the popup (null)', async () => {
+    let opens = 0;
+    const desktop = desktopWith(() => {
+      opens++;
+      return null;
+    });
+    desktop.report([info]);
+    desktop.gesture(trusted);
+    await settle();
+    expect(opens).toBe(1);
+    desktop.gesture(trusted);
+    await settle();
+    expect(opens).toBe(2);
+  });
+
+  it('opens the window again after opening it threw an error', async () => {
+    let opens = 0;
+    const desktop = desktopWith(() => {
+      opens++;
+      if (opens === 1) throw new Error('popup failed');
+      return null;
+    });
+    desktop.report([info]);
+    desktop.gesture(trusted);
+    await settle();
+    desktop.gesture(trusted);
+    await settle();
+    expect(opens).toBe(2);
   });
 });

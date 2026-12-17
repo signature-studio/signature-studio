@@ -6,6 +6,7 @@ import {
   WV2_HOST_COOKIE,
   handleNetRelay,
   handleWv2BridgeScript,
+  handleWv2Preflight,
   handleWv2Proxy,
   isAllowedUpstreamHost,
   maybeRedirectEscapedWv2Iframe,
@@ -342,13 +343,67 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(seenCookie).toBe('sid=abc');
     expect(res.headers.get('X-Frame-Options')).toBeNull();
     expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
-    expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
     expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
     const html = await res.text();
     expect(html).toContain(`<script src="${WV2_BRIDGE_PATH}" data-wv2-host="sounds.cloud.image-line.com"></script>`);
     expect(html).toContain('href="/_wv2/sounds.cloud.image-line.com/app.css"');
     expect(html).toContain('href="/_wv2/www.image-line.com/fl-studio/buy-now/"');
     expect(html).toContain('src="/_wv2/sounds.cloud.image-line.com/logo.png"');
+  });
+
+  it('lets the opaque-origin frame of an online page read a response without credentials, grants no CORS to another origin, and keeps CORP and COEP', async () => {
+    const fetcher = vi.fn(
+      async () => new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    const opaque = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/www.image-line.com/api/x', { headers: { Origin: 'null' } }),
+      fetcher,
+    );
+    expect(opaque.status).toBe(200);
+    expect(opaque.headers.get('Access-Control-Allow-Origin')).toBe('null');
+    // no credentials: an opaque origin on any site is cross-origin here, so a credentialed read would reach it (Issue A-01)
+    expect(opaque.headers.get('Access-Control-Allow-Credentials')).toBeNull();
+    expect(opaque.headers.get('Vary')).toBe('Origin');
+    expect(opaque.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
+    expect(opaque.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+
+    const other = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/www.image-line.com/api/x', { headers: { Origin: 'https://evil.example' } }),
+      fetcher,
+    );
+    expect(other.status).toBe(200);
+    expect(other.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(other.headers.get('Access-Control-Allow-Credentials')).toBeNull();
+    expect(other.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
+  });
+
+  it('answers the preflight of an opaque-origin request for an allowed target with the method and headers, never with credentials', () => {
+    const pre = handleWv2Preflight(
+      new Request('https://app.example/_wv2/www.image-line.com/api/x', {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'null',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type',
+        },
+      }),
+    );
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get('Access-Control-Allow-Origin')).toBe('null');
+    expect(pre.headers.get('Access-Control-Allow-Methods')).toContain('POST');
+    expect(pre.headers.get('Access-Control-Allow-Headers')).toBe('content-type');
+    expect(pre.headers.get('Access-Control-Allow-Credentials')).toBeNull();
+    expect(pre.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
+
+    const refused = handleWv2Preflight(
+      new Request('https://app.example/_wv2/169.254.169.254/latest', {
+        method: 'OPTIONS',
+        headers: { Origin: 'null', 'Access-Control-Request-Method': 'GET' },
+      }),
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 
   it('rewrites CSS url(...) references cleanly and serves bridge script with isolation headers', async () => {
@@ -364,8 +419,14 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     const bridgeRes = handleWv2BridgeScript();
     expect(bridgeRes.status).toBe(200);
     expect(bridgeRes.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(bridgeRes.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
     const bridgeJs = await bridgeRes.text();
     expect(bridgeJs).toContain('window.chrome.webview');
+    // the page is an opaque-origin frame (Issue A-01): it names the app only as window.parent, its origin is never a target
+    expect(bridgeJs).toContain('ev.source !== window.parent');
+    expect(bridgeJs).toContain('appPort.onmessage');
+    expect(bridgeJs).toContain("'contextmenu'");
+    expect(bridgeJs).not.toContain(', window.location.origin);');
     expect(bridgeJs).toContain('TURBOPACK_CHUNK_BASE_PATH');
     expect(bridgeJs).toContain('history.replaceState');
   });
@@ -673,7 +734,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(redir?.status).toBe(307);
     expect(redir?.headers.get('Location')).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid?tab=sounds');
     expect(redir?.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
-    expect(redir?.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(redir?.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
     expect(redir?.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
 
     // Same-origin /_wv2/<host>/ Referer takes precedence over cookie for multi-iframe isolation
@@ -749,6 +810,8 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     const windowListeners = new Map<string, ((ev: unknown) => void)[]>();
     let navigateHandler: ((ev: Record<string, unknown>) => void) | null = null;
     const fetchCalls: string[] = [];
+    const fetchCredentials: (RequestCredentials | undefined)[] = [];
+    const parentMessages: unknown[] = [];
     let fetchImpl: (url: string) => Promise<Response> = async (url) => {
       fetchCalls.push(url);
       return new Response('ok', { status: 200 });
@@ -790,7 +853,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     const mockHistory = new MockHistory();
     const docListeners = new Map<string, ((ev: unknown) => void)[]>();
     const sandboxLocation = {
-      origin: 'https://app.example',
+      origin: 'null',
       href: 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio?v=1',
       pathname: '/_wv2/sounds.cloud.image-line.com/fl-studio',
       search: '?v=1',
@@ -833,7 +896,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     }
     const sandboxWindow: Record<string, unknown> = {
       location: sandboxLocation,
-      parent: { postMessage: () => undefined },
+      parent: { postMessage: (m: unknown) => parentMessages.push(m) },
       History: MockHistory,
       history: mockHistory,
       Response: MockResponse,
@@ -848,8 +911,9 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
         list.push(fn);
         windowListeners.set(type, list);
       },
-      fetch: (input: string | URL | Request) => {
+      fetch: (input: string | URL | Request, init?: RequestInit) => {
         const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        fetchCredentials.push(init?.credentials);
         return fetchImpl(u);
       },
     };
@@ -947,7 +1011,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       { op: 'assign', url: '/_wv2/www.image-line.com/fl-studio/' },
     ]);
 
-    // 3. Already-proxied, hash-only, non-cancelable, POST formData, and disallowed cross-origin navigations are left alone
+    // 3. Already-proxied, hash-only, non-cancelable, POST formData, and non-http(s) navigations are left alone
     expect(
       fireNav({
         navigationType: 'push',
@@ -973,7 +1037,14 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
         destination: { url: 'blob:https://app.example/11111111-2222-3333-4444-555555555555' },
       }),
     ).toBe(false);
-    expect(fireNav({ navigationType: 'push', destination: { url: 'https://evil.example/out' } })).toBe(false);
+    // a navigation of the frame to another site is cancelled and handed to the app, which opens it in a browser tab (Issue A-01)
+    expect(fireNav({ navigationType: 'push', destination: { url: 'https://evil.example/out' } })).toBe(true);
+    expect(parentMessages).toEqual([{ __wv2: 'new-window', url: 'https://evil.example/out' }]);
+    // a form submitted to another site is cancelled too, and is not sent to the browser tab as a GET
+    expect(fireNav({ navigationType: 'push', formData: {}, destination: { url: 'https://evil.example/post' } })).toBe(
+      true,
+    );
+    expect(parentMessages).toHaveLength(1);
 
     // 4. Form submit rewrites root-relative action to /_wv2/<host>/...
     const mockForm = {
@@ -996,6 +1067,8 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       '/_wv2/image-line.com/api/time',
       '/_wv2/search.cloud.image-line.com/v2/sounds',
     ]);
+    // the opaque-origin page is cross-origin to /_wv2/: the bridge sends no credentials, so the request carries none (Issue A-01)
+    expect(fetchCredentials).toEqual([undefined, undefined, undefined]);
 
     // 6. Real fetch, Response.json(), and ReadableStreamDefaultReader.read() TypeErrors while alive MUST still reject
     fetchImpl = async () => {
@@ -1113,7 +1186,7 @@ describe('same-origin /_wv2/ bounded retry', () => {
       expect(res.status).toBe(502);
       expect(await res.text()).toContain('fetch failed');
       expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
-      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
     },
   );
 
@@ -1128,7 +1201,7 @@ describe('same-origin /_wv2/ bounded retry', () => {
       expect(res.status).toBe(status);
       expect(await res.text()).toBe('upstream');
       expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
-      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('cross-origin');
     },
   );
 

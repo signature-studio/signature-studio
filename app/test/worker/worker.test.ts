@@ -533,6 +533,28 @@ describe('Worker (dev mode): GET /__perf/summary', () => {
 });
 
 describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
+  it('answers the preflight of /_wv2/ before the Access check (no token), without credentials, and refuses a target the proxy would refuse', async () => {
+    const pre = await rawGetPath(
+      ACCESS,
+      '/_wv2/sounds.cloud.image-line.com/api',
+      { Origin: 'null', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' },
+      'OPTIONS',
+    );
+    expect(pre.status).toBe(204);
+    expect(pre.headers['access-control-allow-origin']).toBe('null');
+    expect(pre.headers['access-control-allow-credentials']).toBeUndefined();
+    expect(pre.headers['cross-origin-resource-policy']).toBe('cross-origin');
+    const refused = await rawGetPath(
+      ACCESS,
+      '/_wv2/169.254.169.254/latest',
+      { Origin: 'null', 'Access-Control-Request-Method': 'GET' },
+      'OPTIONS',
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.headers['access-control-allow-origin']).toBeUndefined();
+    expect((await rawGetPath(ACCESS, '/_wv2/sounds.cloud.image-line.com/', {}, 'GET')).status).toBe(403);
+  });
+
   it('blocks /_net, /_wv2/, and /_wv2-bridge.js behind Access without a valid token and rejects disallowed hosts', async () => {
     expect((await post(ACCESS, '{}', {}, 'POST', '/_net')).status).toBe(403);
     expect((await rawGetPath(ACCESS, '/_wv2/sounds.cloud.image-line.com/')).status).toBe(403);
@@ -558,7 +580,7 @@ describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
     const bridge = await rawGetPath(DEV, '/_wv2-bridge.js');
     expect(bridge.status).toBe(200);
     expect(bridge.headers['cross-origin-embedder-policy']).toBe('require-corp');
-    expect(bridge.headers['cross-origin-resource-policy']).toBe('same-origin');
+    expect(bridge.headers['cross-origin-resource-policy']).toBe('cross-origin');
     expect(bridge.body.toString()).toContain('window.chrome.webview');
   });
 });

@@ -47,6 +47,7 @@ import {
   WV2_PREFIX,
   handleNetRelay,
   handleWv2BridgeScript,
+  handleWv2Preflight,
   handleWv2Proxy,
   maybeRedirectEscapedWv2Iframe,
 } from '../shared/net-proxy.ts';
@@ -364,6 +365,9 @@ async function handlePerfSummary(request: Request, env: Env, url: URL): Promise<
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // a preflight carries no credentials, so it is answered before the Access check (Issue A-01); the request it precedes is still checked
+    if (request.method === 'OPTIONS' && new URL(request.url).pathname.startsWith(WV2_PREFIX))
+      return handleWv2Preflight(request);
     const access = await checkAccess(request, env);
     if (!access.ok) return text(access.status, access.reason);
     const url = new URL(request.url);
