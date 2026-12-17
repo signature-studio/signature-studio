@@ -1871,7 +1871,7 @@ ok "L-129 Phase 1: ClientErrorBridge RPC-only WorkerEntrypoint, Search dedup/Rul
       (.concurrency["cancel-in-progress"] == false),
       (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton"),
       (.jobs["pm-apply"].concurrency["cancel-in-progress"] == false),
-      ((.jobs["pm-plan"].if // "") | contains("github.event.action == '\''opened'\''") and contains("oc-bridge-for-signature-studio[bot]") and contains("<!-- harness-v2:client-error-triage -->") and contains("<!-- harness-v2:client-error-drain") and contains("github.event.issue.type.name != '\''Task'\''")),
+      ((.jobs["pm-plan"].if // "") | contains("github.event.action == '\''opened'\''") and contains("oc-bridge-for-signature-studio[bot]") and contains("<!-- harness-v2:client-error-triage -->") and contains("<!-- harness-v2:client-error-drain") and contains("github.event.issue.state_reason == '\''completed'\''") and contains("github.event.issue.type.name == '\''Task'\''")),
       ((.jobs["pm-plan"].if // "") | [scan("github\\.event_name == '\''issues'\''[^)|]*")] | (length == 2) and all(contains("github.event.action == "))),
       ([.jobs["pm-plan"].steps[] | select(.id == "precheck") | (.env.ISSUE_AUTHOR == "${{ github.event.issue.user.login }}")] | (length == 1) and all),
       ($pre_run | contains("no_untriaged=") and contains("(.targetIssues // []) | length == 0")),

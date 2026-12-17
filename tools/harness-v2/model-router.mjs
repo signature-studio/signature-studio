@@ -90,6 +90,8 @@ export function analyzeAttemptHistory(comments = []) {
   let activeMergeConflict = false;
   let mergeConflictCycle = false;
   let decomposeRequestedSeen = false;
+  let decomposeRequestCount = 0;
+  let awaitingPostProgressFailure = false;
   let pmDecomposedCount = 0;
   let pmDecomposedSinceUnblock = false;
   let substantiveFailuresSinceDecomposeRequest = 0;
@@ -118,6 +120,8 @@ export function analyzeAttemptHistory(comments = []) {
           activeMergeConflict = false;
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
+          decomposeRequestCount = 0;
+          awaitingPostProgressFailure = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
@@ -141,6 +145,8 @@ export function analyzeAttemptHistory(comments = []) {
           activeMergeConflict = false;
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
+          decomposeRequestCount = 0;
+          awaitingPostProgressFailure = false;
           pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
@@ -168,16 +174,22 @@ export function analyzeAttemptHistory(comments = []) {
       }
 
       if (login === WORKER_BOT_LOGIN) {
-        if (body.startsWith(DECOMPOSE_REQUEST_MARKER)) {
+        if (body.trimStart().startsWith(DECOMPOSE_REQUEST_MARKER)) {
           decomposeRequestedSeen = true;
+          decomposeRequestCount++;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
+          awaitingPostProgressFailure = false;
           pmDecomposedCount++;
           pmDecomposedSinceUnblock = true;
           substantiveFailuresSinceDecomposeRequest = 0;
+          continue;
+        }
+        if (body.includes('<!-- harness-v2:pm-unblocked')) {
+          awaitingPostProgressFailure = true;
           continue;
         }
         if (body.startsWith(STATUS_IN_PROGRESS_MARKER)) {
@@ -207,15 +219,18 @@ export function analyzeAttemptHistory(comments = []) {
           } else if (tier === 'slow') {
             slowFailures++;
             slowSubstantiveAttempts++;
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else if (activeMergeConflict) {
             conflictFailures++;
           } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
             postSlowPrimaryFailures++;
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else {
             primaryBuildFailures++;
             primaryTotalFailures++;
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           }
           lastAttemptTier = tier;
@@ -241,6 +256,7 @@ export function analyzeAttemptHistory(comments = []) {
           primaryReviewFailures++;
           primaryTotalFailures++;
         }
+        awaitingPostProgressFailure = false;
         if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
       }
     }
@@ -257,9 +273,11 @@ export function analyzeAttemptHistory(comments = []) {
     (slowUsedBeforeUnblock && primaryTotalFailures >= 1);
   const requestDecompose =
     !activeMergeConflict &&
+    !awaitingPostProgressFailure &&
     slowSubstantiveAttempts >= 1 &&
     hasPostSlowSubstantiveFailure &&
     pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE &&
+    decomposeRequestCount < MAX_DECOMPOSE_PER_ISSUE &&
     !pmDecomposedSinceUnblock &&
     (!decomposeRequestedSeen || substantiveFailuresSinceDecomposeRequest >= DECOMPOSE_RETRIGGER_INTERVAL);
 
@@ -281,6 +299,8 @@ export function analyzeAttemptHistory(comments = []) {
     activeMergeConflict,
     mergeConflictCycle,
     decomposeRequestedSeen,
+    decomposeRequestCount,
+    awaitingPostProgressFailure,
     pmDecomposedCount,
     pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest,
@@ -1076,6 +1096,7 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
+    decomposeRequestCount: history.decomposeRequestCount,
     pmDecomposedCount: history.pmDecomposedCount,
     pmDecomposedSinceUnblock: history.pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest: history.substantiveFailuresSinceDecomposeRequest,

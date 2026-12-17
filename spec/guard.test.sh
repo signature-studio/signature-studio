@@ -691,5 +691,53 @@ Y
   ( cd "$H" && export FAKE_T="$T" && ok "judge (C-03 + C-12): external tree rejects brand-new regression scenario carrying expect\\Fail" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
   git -C "$H" reset --hard -q HEAD~1
 
+  # HRN-09: scan.sh with no file args catches renamed+modified violations (--no-renames --diff-filter=ACMR)
+  printf 'int l1=1;\nint l2=2;\nint l3=3;\nint l4=4;\nint l5=5;\nint l6=6;\nint l7=7;\nint l8=8;\nint l9=9;\nint l10=10;\n' > "$R/lift/runtime/hrn09_old.c"
+  cm c-hrn09-base
+  git -C "$R" mv -q lift/runtime/hrn09_old.c lift/runtime/hrn09_new.c
+  printf 'const char *v = "%s%s";\n' "$v1" "$v2" >> "$R/lift/runtime/hrn09_new.c"
+  cm c-hrn09-rename-leak
+  ( cd "$R" && ok "scan (HRN-09): default git diff catches renamed+modified vendor violation" "$(BASE=HEAD~1 rc bash "$g/scan.sh")" 1 )
+  git -C "$R" reset --hard -q HEAD~2
+
+  # HRN-10: scan.sh L-008 Python ban covers tools/ (.py files and python/python3 invocations)
+  printf 'print("bad")\n' > "$T/tools/hrn10_bad.py"
+  ( cd "$T" && ok "scan (HRN-10): blocks .py file under tools/" "$(rc bash "$g/scan.sh" tools/hrn10_bad.py)" 1 )
+  printf 'execFileSync("python3", ["-c", "1"]);\n' > "$T/tools/hrn10_bad.mjs"
+  ( cd "$T" && ok "scan (HRN-10): blocks python3 invocation under tools/" "$(rc bash "$g/scan.sh" tools/hrn10_bad.mjs)" 1 )
+  printf 'export const clean = 1;\n' > "$T/tools/hrn10_ok.mjs"
+  ( cd "$T" && ok "scan (HRN-10): allows clean .mjs under tools/" "$(rc bash "$g/scan.sh" tools/hrn10_ok.mjs)" 0 )
+  mkdir -p "$T/tools/harness-v2" "$T/tools/verify-kit"
+  printf "const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set([\n  'curl',\n  'python',\n  'python3',\n  'perl',\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): allows narrow CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES entries in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 0 )
+  printf "execFileSync(\n  'python3',\n  ['-c', '1'],\n);\n" >> "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): blocks multi-line python3 call argument outside denylist in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
+  printf "const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set([\n  execFileSync(\n    'python3',\n    ['-c', '1'],\n  ),\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): blocks code smuggled inside CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
+  printf 'python3 -c "print(1)"\n' > "$T/tools/verify-kit/local.sh"
+  ( cd "$T" && ok "scan (HRN-10): blocks python3 in tools/verify-kit/*.sh" "$(rc bash "$g/scan.sh" tools/verify-kit/local.sh)" 1 )
+  printf 'print("bad")\n' > "$T/tools/verify-kit/bad.py"
+  ( cd "$T" && ok "scan (HRN-10): blocks new .py files under tools/verify-kit/" "$(rc bash "$g/scan.sh" tools/verify-kit/bad.py)" 1 )
+
+  # HRN-01: judge.sh (external tree) & flags.sh (deletion) protect AGENTS.md, ledger, project-bridge, task-accept.mjs, lefthook.yml, hrn specs
+  mkdir -p "$H/pm-work/ledger" "$H/pm-work/project-bridge/src"
+  printf '# rules\n' > "$H/AGENTS.md"
+  printf '# pm rules\n' > "$H/pm-work/AGENTS.md"
+  printf 'L-001\t2026-01-01\trule\n' > "$H/pm-work/ledger/instructions.tsv"
+  printf 'export default {};\n' > "$H/pm-work/project-bridge/src/index.ts"
+  printf 'export const a = 1;\n' > "$H/tools/task-accept.mjs"
+  printf 'pre-commit: {}\n' > "$H/lefthook.yml"
+  printf 'export const t = 1;\n' > "$H/spec/hrn01-hrn03.test.mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add hrn01 fixtures"
+  for hrn_locked in AGENTS.md pm-work/AGENTS.md pm-work/ledger/instructions.tsv pm-work/project-bridge/src/index.ts tools/task-accept.mjs lefthook.yml spec/hrn01-hrn03.test.mjs; do
+    printf '# tamper\n' >> "$H/$hrn_locked"
+    git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper $hrn_locked"
+    ( cd "$H" && export FAKE_T="$T" && ok "judge (HRN-01): external tree rejects edit to $hrn_locked" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+    git -C "$H" reset --hard -q HEAD~1
+    git -C "$H" rm -q "$hrn_locked" && git -C "$H" commit --no-gpg-sign -q -m "delete $hrn_locked"
+    ( cd "$H" && ok "flags (HRN-01): deleting $hrn_locked detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+    git -C "$H" reset --hard -q HEAD~1
+  done
+
 [ -e "$T/failed" ] && fail=1
 exit $fail

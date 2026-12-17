@@ -10333,7 +10333,7 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
   );
 
   const dupTitle = '内蔵エフェクト Frequency Splitter の間接呼び出しクラッシュを修正する';
-  const dupBody = 'app/src/main.ts と lift/plugins/sytrus/plugin.tsv を参考に修正する。\n```accept\nnpm --prefix app run build\n```';
+  const dupBody = 'app/src/main.ts と lift/plugins/sytrus/plugin.tsv を参考に修正する。\n```accept\nnpm --prefix app test\n```';
   const notPlannedVerbatimBlock = validatePmPlan(
     { action: 'apply', reason: 'verbatim rejected retry', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
     {
@@ -12392,7 +12392,7 @@ test('Wave 24 (L-121): canonical action=apply|noop, zero inferHotFileBlockers, t
       `## 対象\n- ${filePath}`,
       ...(extras.nonGoals ? [`## 非目標と不変条件\n- ${extras.nonGoals}`] : []),
       '```accept',
-      extras.accept ?? 'npm --prefix app run build',
+      extras.accept ?? 'npm --prefix app run e2e',
       '```',
     ].join('\n\n'),
   });
@@ -12418,7 +12418,7 @@ test('Wave 24 (L-121): canonical action=apply|noop, zero inferHotFileBlockers, t
     '外部 VST3 プラグイン Vital を Channel Rack へ統合し E2E で検証する',
     'inputs/external-plugins.tsv',
     'M',
-    { blocked_by: [], blocked_by_local: [0], accept: 'npm --prefix app run build' },
+    { blocked_by: [], blocked_by_local: [0], accept: 'npm --prefix app run e2e' },
   );
   const validSplitPlan = validatePmPlan(
     {
