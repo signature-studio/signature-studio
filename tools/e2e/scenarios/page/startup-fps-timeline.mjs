@@ -103,9 +103,16 @@ export default defineScenario({
   async run({ page, origin }) {
     const notes = [];
     await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    let recorderInstalled = false;
     for (let i = 0; i < 100; i++) {
-      if (await page.evaluate(RECORDER).catch(() => false)) break;
+      if (await page.evaluate(RECORDER).catch(() => false)) {
+        recorderInstalled = true;
+        break;
+      }
       await sleep(10);
+    }
+    if (!recorderInstalled) {
+      return { ok: false, engineState: null, notes: ['startup-fps-timeline recorder failed to install after commit'], results: { seconds: [], recorderInstalled: false } };
     }
     const waited = await Promise.race([
       page.evaluate(UNTIL_END).then(() => true, () => false),

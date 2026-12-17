@@ -8,7 +8,8 @@ import { sleep } from '../../lib/flow.mjs';
 
 const START_LIMIT_MS = 180000;
 const WINDOW_MS = 1000;
-const MIN_WINDOWS = 3;
+// Warm-OPFS engine startups can complete from first_pixel to engine-idle in <3 s (e.g. ~2.7 s); require >= 1 window while keeping the 80% splash-presentation gate strict.
+const MIN_WINDOWS = 1;
 /** the presents to the first idle, as a share of the composes that changed the picture (the judgement) */
 const PRESENTED_SHARE = 0.8;
 /** the virtual clock's start, in ms (ss_sys.h SS_CLOCK_START_MS) and its ticks per ms (SS_TICKS_PER_MS): the first idle's `now` is in ticks since the boot */

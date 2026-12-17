@@ -3,8 +3,9 @@ import { defineScenario } from '../../lib/scenario.mjs';
 import { beaconNow } from '../../lib/page.mjs';
 
 const FIELDS = ['v', 'seq', 'sid', 'reason', 'pageMs', 'visibility', 'browser', 'bundle', 'engine', 'error', 'timeline', 'startup', 'ui', 'input', 'audio', 'memory', 'client', 'display', 'hz', 'rafIntervalMsP95', 'guestScreen', 'warns', 'assets', 'desk', 'engineRun', 'uiWindows', 'files'];
-// Same-origin infra routing cookies (net-proxy __wv2_host and Access CF_Authorization) are ignored by worker/perf-store.ts; reject any other cookie or any cookie text in the body.
-const ALLOWED_INFRA_COOKIES = new Set(['__wv2_host', 'cf_authorization']);
+// Same-origin infra/WebView2 cookies ignored by worker/perf-store.ts (__wv2_host routing cookie, Access CF_Authorization, and third-party il-device-id set by Image-Line's proxied /_wv2/ Browser iframe).
+// Reject any other cookie AND reject any cookie value appearing inside the stored beacon JSON body.
+const ALLOWED_ORIGIN_COOKIES = new Set(['__wv2_host', 'cf_authorization', 'il-device-id']);
 
 export default defineScenario({
   id: 'page/beacon-no-personal-data',
@@ -21,13 +22,23 @@ export default defineScenario({
       .filter(([k]) => k.toLowerCase() === 'cookie')
       .map(([, v]) => String(v ?? ''))
       .join('; ');
-    const unexpectedCookies = rawCookieHeader
+    const cookiePairs = rawCookieHeader
       .split(';')
-      .map((p) => p.trim().split('=')[0].trim().toLowerCase())
-      .filter((name) => name && !ALLOWED_INFRA_COOKIES.has(name));
-    const cookie = /cookie/i.test(text) || unexpectedCookies.length > 0;
+      .map((p) => {
+        const eq = p.indexOf('=');
+        return eq < 0 ? [p.trim().toLowerCase(), ''] : [p.slice(0, eq).trim().toLowerCase(), p.slice(eq + 1).trim()];
+      })
+      .filter(([name]) => Boolean(name));
+    const unexpectedCookies = cookiePairs.map(([name]) => name).filter((name) => !ALLOWED_ORIGIN_COOKIES.has(name));
+    const leakedCookieValues = cookiePairs.filter(([, val]) => val.length >= 4 && text.includes(val)).map(([name]) => name);
+    const cookie = /cookie/i.test(text) || unexpectedCookies.length > 0 || leakedCookieValues.length > 0;
     const state = (await guest.state())?.state ?? null;
     const ok = extra.length === 0 && !ipv4 && !jwt && !local && !cookie;
-    return { ok, engineState: state, notes: [`fields outside the record: ${extra.length}; IPv4 ${ipv4}; a token ${jwt}; a local host ${local}; a cookie ${cookie}${unexpectedCookies.length ? ` (${unexpectedCookies.join(',')})` : ''}`], results: { extra, ipv4, jwt, local, cookie, unexpectedCookies } };
+    return {
+      ok,
+      engineState: state,
+      notes: [`fields outside the record: ${extra.length}; IPv4 ${ipv4}; a token ${jwt}; a local host ${local}; a cookie ${cookie}${unexpectedCookies.length ? ` (unexpected: ${unexpectedCookies.join(',')})` : ''}${leakedCookieValues.length ? ` (leaked in body: ${leakedCookieValues.join(',')})` : ''}`],
+      results: { extra, ipv4, jwt, local, cookie, unexpectedCookies, leakedCookieValues },
+    };
   },
 });
