@@ -182,7 +182,6 @@ export function analyzeAttemptHistory(comments = []) {
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
-          decomposeRequestCount = 0;
           awaitingPostProgressFailure = false;
           pmDecomposedCount++;
           pmDecomposedSinceUnblock = true;
@@ -190,10 +189,7 @@ export function analyzeAttemptHistory(comments = []) {
           continue;
         }
         if (body.includes('<!-- harness-v2:pm-unblocked')) {
-          decomposeRequestedSeen = false;
-          decomposeRequestCount = 0;
           awaitingPostProgressFailure = true;
-          substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.startsWith(STATUS_IN_PROGRESS_MARKER)) {

@@ -4328,7 +4328,7 @@ function formatSnapshotSummaries(snapshot = {}, { excludeOpenNumbers = null } = 
       .join('\n') || '(none)';
   const openPrSummary =
     (snapshot.openPrs ?? [])
-      .map((p) => `- PR #${p.number} (${p.headRefName ?? ''}): ${formatUntrustedTriggerMetadata(p.title)}`)
+      .map((p) => `- PR #${p.number}: ${formatUntrustedTriggerMetadata(`(${p.headRefName ?? ''}) ${p.title ?? ''}`)}`)
       .join('\n') || '(none)';
   const recentCommitsSummary = formatRecentMainCommits(snapshot.recentMainCommits);
   return { openSummary, backlogAuditSummary, closedSummary, openPrSummary, recentCommitsSummary };
