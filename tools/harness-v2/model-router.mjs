@@ -2,6 +2,7 @@
 // tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config | select-failing-jobs | format-check-runs
 // L-113/L-117 2-variable non-halting model routing (OPENCODE_MODEL primary; single-shot OPENCODE_MODEL_SLOW after 4/5/6 substantive failures;
 // unlimited post-slow OPENCODE_MODEL continuation + non-halting decompose-request; infra/open-pr/merge-conflict excluded).
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +74,10 @@ export function buildWorkerOpenCodeConfig(tier, models = {}) {
   };
 }
 
+function hashNormalizedSignature(text) {
+  return text ? createHash('sha256').update(text).digest('hex') : '';
+}
+
 export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
   const raw = String(body ?? '').replace(/\r/g, '').trim();
   if (!raw) return '';
@@ -85,11 +90,11 @@ export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
-    return afterMarker.slice(0, 400);
+    return hashNormalizedSignature(afterMarker);
   }
   const hasDiagSection = /^###\s+(?:judge\.txt|diff-review\.md)\s*$/im.test(raw);
   if (hasDiagSection) {
-    const excerpt = formatAttemptFailureExcerpt(raw, { maxLines: 16, maxChars: 1200 });
+    const excerpt = formatAttemptFailureExcerpt(raw, { maxLines: 40, maxChars: 6000 });
     const diagOnly = excerpt
       .replace(/^[\s\S]*?(?=^###\s+(?:judge\.txt|diff-review\.md)\b)/im, '')
       .replace(/https?:\/\/\S+/gi, '<url>')
@@ -98,7 +103,7 @@ export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
-    if (diagOnly) return diagOnly.slice(0, 400);
+    if (diagOnly) return hashNormalizedSignature(diagOnly);
   }
   const afterMarker = raw
     .replace(/^<!--\s*harness-v2:attempt:failed\b[^>]*-->\s*/i, '')
@@ -109,7 +114,7 @@ export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
-  return afterMarker.slice(0, 400);
+  return hashNormalizedSignature(afterMarker);
 }
 
 export function analyzeAttemptHistory(comments = []) {

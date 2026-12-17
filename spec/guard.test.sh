@@ -681,12 +681,16 @@ Y
   printf 'export const clean = 1;\n' > "$T/tools/hrn10_ok.mjs"
   ( cd "$T" && ok "scan (HRN-10): allows clean .mjs under tools/" "$(rc bash "$g/scan.sh" tools/hrn10_ok.mjs)" 0 )
   mkdir -p "$T/tools/harness-v2" "$T/tools/verify-kit"
-  printf "const DENY = new Set([\n  'python',\n  'python3',\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
-  ( cd "$T" && ok "scan (HRN-10): allows narrow denylist table entries in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 0 )
-  printf 'execFileSync("python3", ["-c", "1"]);\n' >> "$T/tools/harness-v2/pm-triage.mjs"
-  ( cd "$T" && ok "scan (HRN-10): blocks real python3 invocation inside tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
+  printf "const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set([\n  'curl',\n  'python',\n  'python3',\n  'perl',\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): allows narrow CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES entries in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 0 )
+  printf "execFileSync(\n  'python3',\n  ['-c', '1'],\n);\n" >> "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): blocks multi-line python3 call argument outside denylist in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
+  printf "const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set([\n  execFileSync(\n    'python3',\n    ['-c', '1'],\n  ),\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
+  ( cd "$T" && ok "scan (HRN-10): blocks code smuggled inside CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
   printf 'python3 -c "print(1)"\n' > "$T/tools/verify-kit/local.sh"
-  ( cd "$T" && ok "scan (HRN-10): exempts legacy non-CI tools/verify-kit/*" "$(rc bash "$g/scan.sh" tools/verify-kit/local.sh)" 0 )
+  ( cd "$T" && ok "scan (HRN-10): exempts legacy non-CI tools/verify-kit/*.sh" "$(rc bash "$g/scan.sh" tools/verify-kit/local.sh)" 0 )
+  printf 'print("bad")\n' > "$T/tools/verify-kit/bad.py"
+  ( cd "$T" && ok "scan (HRN-10): blocks new .py files under tools/verify-kit/" "$(rc bash "$g/scan.sh" tools/verify-kit/bad.py)" 1 )
 
   # HRN-01: judge.sh (external tree) & flags.sh (deletion) protect AGENTS.md, ledger, project-bridge, task-accept.mjs, lefthook.yml, hrn specs
   mkdir -p "$H/pm-work/ledger" "$H/pm-work/project-bridge/src"

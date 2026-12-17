@@ -86,12 +86,21 @@ for f in "${files[@]}"; do
           while read -r l; do rep zerocopy "$f:$l"; done < <(grep -nE -- "$zc_imgdata" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/\*|\*)' | cut -d: -f1) ;;
       esac ;;
   esac
-  # L-008 Python 禁止: tools/verify-kit/* は CI 外のローカル検証キット、pm-triage.mjs の禁止バイナリ一覧行('python'/'python3')のみ限定除外。
+  # L-008 Python 禁止: tools/verify-kit/{*.sh,tools/*.sh} は CI 外のローカル検証キット、
+  # pm-triage.mjs は先頭の CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES 集合リテラル内の 'python'/'python3' 要素のみ限定除外。
   # tools/boot-check/screen-observe.mjs は意図的に除外せず、今後編集時は Node 実装へ置き換える。
   case "$f" in
-    *.md|lift/crates/*/tests/*|tools/verify-kit/*) ;;
+    *.md|lift/crates/*/tests/*|tools/verify-kit/*.sh|tools/verify-kit/tools/*.sh) ;;
     tools/harness-v2/pm-triage.mjs)
-      while read -r l; do rep python "$f:$l"; done < <(grep -nE -- "$pyword" "$f" | grep -vE '^[0-9]+:[[:space:]]*(#|//|/\*|\*|<!--|--)' | grep -vE "^[0-9]+:[[:space:]]*['\"]python3?['\"],[[:space:]]*$" | cut -d: -f1) ;;
+      while read -r l; do rep python "$f:$l"; done < <(
+        awk '
+          !seen_set && /^const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set\(\[$/ { in_set=1; seen_set=1; print; next }
+          in_set && /^\]);$/ { in_set=0; print; next }
+          in_set && /^[[:space:]]*('\''python3?'\''|"python3?"),[[:space:]]*$/ { print ""; next }
+          in_set && !/^[[:space:]]*('\''[a-z0-9_-]+'\''|"[a-z0-9_-]+"),?[[:space:]]*$/ { in_set=0 }
+          { print }
+        ' "$f" | grep -nE -- "$pyword" | grep -vE '^[0-9]+:[[:space:]]*(#|//|/\*|\*|<!--|--)' | cut -d: -f1
+      ) ;;
     .github/*|ci/*|app/*|lift/*|driver/*|tools/*)
       case "$f" in *.py) rep python "$f:0" ;; esac
       while read -r l; do rep python "$f:$l"; done < <(grep -nE -- "$pyword" "$f" | grep -vE '^[0-9]+:[[:space:]]*(#|//|/\*|\*|<!--|--)' | grep -vE '^[0-9]+:#!.*(sh|bash|node)' | cut -d: -f1) ;;

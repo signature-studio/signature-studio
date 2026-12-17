@@ -118,12 +118,19 @@ test('HRN-01: rules, ledger, project-bridge, task-accept, lefthook, and hrn spec
 
   assert.equal(isLockedGatingTarget('pm-work/project-bridge'), true, 'bare directory pm-work/project-bridge must lock');
 
-  // Read-only prose mentioning AGENTS.md must still be allowed in worker tasks
+  // Read-only prose mentioning AGENTS.md (in body or title) must still be allowed in worker tasks
   const readOnlyAgents = validateWorkerAllowedTargetPaths({
-    title: 'Mixer ゲイン表示を修正する',
+    title: 'AGENTS.md に従ってミキサーのゲイン表示を修正する',
     body: '## 変更対象ファイル\n- `app/src/main.ts`\n## 背景\n- AGENTS.md (L-104) に従って修正する。\n',
   });
   assert.equal(readOnlyAgents.ok, true, `read-only AGENTS.md mention must be allowed, got: ${readOnlyAgents.reason}`);
+
+  // Direct Japanese edit title for AGENTS.md must still be rejected
+  const editAgentsJp = validateWorkerAllowedTargetPaths({
+    title: 'AGENTS.md のルールを書き換える',
+    body: '## 背景\n- `app/src/main.ts` の確認。\n',
+  });
+  assert.equal(editAgentsJp.ok, false, 'Japanese edit title targeting AGENTS.md must be rejected');
 });
 
 test('HRN-01: agent-v2.yml reads AGENTS.md from immutable MAIN_SHA (<=400 lines), fails closed on bad SHA, and ignores tampered branch copy', () => {
@@ -533,6 +540,25 @@ test('GHS-07: pm-triage validate rejects findings-only and ss-build-tables-only 
     'S',
   );
   assert.equal(okCargoRuntime.ok, true, `runtime cargo test accept must pass: ${okCargoRuntime.error ?? ''}`);
+
+  // Prompts must align with GHS-07 (requiring real runtime/test verification for plugin & E2E tasks, chaining plugin-run on C-4 tasks)
+  const pmPrompt = buildPmPrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: {} });
+  const decPrompt = buildDecomposePrompt({
+    agentsMd: '',
+    planMd: '',
+    instructionsTail: '',
+    snapshot: { decomposeTarget: { number: 1995, title: 'C-4 plugin', body: 'body', comments: [] } },
+  });
+  const retPrompt = buildRetryPrompt({ originalPrompt: pmPrompt, priorOutput: '{}', validationError: 'GHS-07' });
+  for (const [label, prompt] of [
+    ['buildPmPrompt', pmPrompt],
+    ['buildDecomposePrompt', decPrompt],
+    ['buildRetryPrompt', retPrompt],
+  ]) {
+    assert.match(prompt, /GHS-07/, `${label} must document GHS-07 runtime/test accept rule`);
+    assert.match(prompt, /tools\/plugin-run\/run\.mjs/, `${label} must instruct chaining tools/plugin-run/run.mjs for plugin tasks`);
+    assert.match(prompt, /--list/, `${label} must forbid --list-only placeholder accepts`);
+  }
 });
 
 test('GHS-12: model-router caps decompose-request at MAX_DECOMPOSE_PER_ISSUE and suppresses repeated identical failures', () => {
@@ -551,6 +577,13 @@ test('GHS-12: model-router caps decompose-request at MAX_DECOMPOSE_PER_ISSUE and
   const sigA = normalizeAttemptFailureSignature(realJudgeFail('slow', 1001, 'error: no effect plug-in named "Sylenth1"').body);
   const sigB = normalizeAttemptFailureSignature(realJudgeFail('primary', 1005, 'error: no effect plug-in named "Sylenth1"').body);
   assert.equal(sigA, sigB);
+  assert.match(sigA, /^[0-9a-f]{64}$/, 'normalized failure signature must be a full SHA-256 digest');
+
+  // Distinct failures sharing a >400-char prefix must NOT collapse into the same signature
+  const longSharedPrefix = 'shared diagnostic preamble '.repeat(22);
+  const sigLongA = normalizeAttemptFailureSignature(realJudgeFail('primary', 1010, `${longSharedPrefix}\nFAIL plugin alpha timeout`).body);
+  const sigLongB = normalizeAttemptFailureSignature(realJudgeFail('primary', 1011, `${longSharedPrefix}\nFAIL plugin beta missing symbol`).body);
+  assert.notEqual(sigLongA, sigLongB, 'distinct failures after >400-char shared prefix must not collide');
 
   const sameErrHistory = [
     ...f4,
