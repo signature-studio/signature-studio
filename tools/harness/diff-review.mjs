@@ -30,7 +30,8 @@ export function isLockedGatingFile(file = '') {
 }
 
 // TST-12: Anti-ratchet validator for tools/perf-gate/baseline.json.
-// Rejects any relaxation of upper bounds (absMax*, maxRatio), lower bounds (absMin*, minRatio),
+// Rejects any relaxation of calibration scaling (refMs decrease, minScale/maxScale increase, removal),
+// cpuScaled flag tampering, upper bounds (absMax*, maxRatio), lower bounds (absMin*, minRatio),
 // metric/bound removals, or baseline regressions (higher on lower-is-better, lower on higher-is-better).
 export function checkBaselineRatchet(baseObj, headObj) {
   const regressions = [];
@@ -40,6 +41,38 @@ export function checkBaselineRatchet(baseObj, headObj) {
   if (!baseObj || typeof baseObj !== 'object' || Array.isArray(baseObj)) {
     return { ok: true, regressions: [] };
   }
+
+  // Calibration controls cpuScale = clamp(calibMs / refMs, minScale, maxScale) applied to all cpuScaled metrics.
+  const baseCal = baseObj.calibration;
+  if (baseCal && typeof baseCal === 'object' && !Array.isArray(baseCal)) {
+    const headCal = headObj.calibration;
+    if (!headCal || typeof headCal !== 'object' || Array.isArray(headCal)) {
+      regressions.push('removed calibration section');
+    } else {
+      if (typeof baseCal.refMs === 'number') {
+        if (typeof headCal.refMs !== 'number' || !Number.isFinite(headCal.refMs) || headCal.refMs <= 0) {
+          regressions.push(`removed or invalid calibration.refMs (was ${baseCal.refMs})`);
+        } else if (headCal.refMs < baseCal.refMs) {
+          regressions.push(`lowered calibration.refMs (${baseCal.refMs} -> ${headCal.refMs}, inflates cpuScale)`);
+        }
+      }
+      if (typeof baseCal.maxScale === 'number') {
+        if (typeof headCal.maxScale !== 'number' || !Number.isFinite(headCal.maxScale)) {
+          regressions.push(`removed or invalid calibration.maxScale (was ${baseCal.maxScale})`);
+        } else if (headCal.maxScale > baseCal.maxScale) {
+          regressions.push(`raised calibration.maxScale (${baseCal.maxScale} -> ${headCal.maxScale})`);
+        }
+      }
+      if (typeof baseCal.minScale === 'number') {
+        if (typeof headCal.minScale !== 'number' || !Number.isFinite(headCal.minScale)) {
+          regressions.push(`removed or invalid calibration.minScale (was ${baseCal.minScale})`);
+        } else if (headCal.minScale > baseCal.minScale) {
+          regressions.push(`raised calibration.minScale (${baseCal.minScale} -> ${headCal.minScale})`);
+        }
+      }
+    }
+  }
+
   const upperKeys = ['absMax', 'absMaxGpu', 'absMaxSw', 'maxRatio'];
   const lowerKeys = ['absMin', 'absMinGpu', 'absMinSw', 'minRatio'];
   const baselineKeys = ['baseline', 'baselineGpu', 'baselineSw'];
@@ -58,6 +91,11 @@ export function checkBaselineRatchet(baseObj, headObj) {
       if (!headSpec || typeof headSpec !== 'object') {
         regressions.push(`removed perf metric "${group}.${metric}"`);
         continue;
+      }
+      if (Boolean(headSpec.cpuScaled) !== Boolean(baseSpec.cpuScaled)) {
+        regressions.push(
+          `changed ${group}.${metric}.cpuScaled (${Boolean(baseSpec.cpuScaled)} -> ${Boolean(headSpec.cpuScaled)})`,
+        );
       }
       const higherIsBetter = lowerKeys.some((k) => typeof baseSpec[k] === 'number');
       for (const k of upperKeys) {
@@ -470,7 +508,25 @@ const LEGACY_FL_SKIP_FILES = new Set([
   'tools/harness/diff-review.mjs',
 ]);
 
-const COMMENT_ONLY_ADDED_RE = /^\+\s*(?:\/\/|\/\*|\*)/;
+// Strip line/block comments from a single added diff line without skipping real code after a leading `/* ... */`.
+function stripAddedCodeComments(addedLine = '') {
+  let raw = String(addedLine ?? '').startsWith('+') ? String(addedLine).slice(1) : String(addedLine ?? '');
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith('//')) return '';
+  if (trimmed.startsWith('*')) {
+    const closeIdx = trimmed.indexOf('*/');
+    if (closeIdx >= 0) {
+      raw = trimmed.slice(closeIdx + 2);
+    } else if (trimmed.length === 1 || /\s/.test(trimmed[1])) {
+      return '';
+    }
+  }
+  const stripped = stripJsCommentsSafe(raw).trim();
+  return stripped ? `+${stripped}` : '';
+}
+
+const AUTHORIZED_GATE_EDIT_LINE_RE = /^\s*(?:<!--\s*allow-gate-edit\s*-->|allow-gate-edit)\s*$/im;
+const AUTHORIZED_NATIVE_PICKER_LINE_RE = /^\s*(?:<!--\s*allow-native-file-picker\s*-->|allow-native-file-picker)\s*$/im;
 const JARGON_SKIP_FILES = new Set([
   'tools/harness/diff-review.mjs',
   'tools/harness-v2/diff-review.mjs',
@@ -892,9 +948,8 @@ export function reviewDiff({
   const violations = [];
   const warnings = [];
   const sanitizedSpec = stripAcceptVerificationSection(specText);
-  const specLower = `${sanitizedSpec}\n${String(issueBody)}`.toLowerCase();
-  const allowsGateEdit = /\ballow-gate-edit\b/.test(specLower);
-  const allowsNativePicker = /allow-native-file-picker|showopenfilepicker/.test(specLower);
+  const allowsGateEdit = AUTHORIZED_GATE_EDIT_LINE_RE.test(sanitizedSpec);
+  const allowsNativePicker = AUTHORIZED_NATIVE_PICKER_LINE_RE.test(sanitizedSpec);
 
   const addedByFile = parseAddedLinesByFile(patchText);
   const removedByFile = parseRemovedLinesByFile(patchText);
@@ -1119,8 +1174,9 @@ export function reviewDiff({
           });
           continue;
         }
-        if (COMMENT_ONLY_ADDED_RE.test(l)) continue;
-        if (OFFLINE_MODE_RE.test(l)) {
+        const inspectLine = e.file === 'app/index.html' ? l : stripAddedCodeComments(l);
+        if (!inspectLine) continue;
+        if (OFFLINE_MODE_RE.test(inspectLine)) {
           violations.push({
             rule: 'no-unauthorized-custom-ui-or-offline-mode',
             file: e.file,
@@ -1128,8 +1184,10 @@ export function reviewDiff({
           });
         } else if (
           !isOpfsDialogFile &&
-          ((e.file === 'app/index.html' && UNAUTHORIZED_UI_HTML_RE.test(l) && !APPROVED_HTML_DIALOG_RE.test(l)) ||
-            UNAUTHORIZED_UI_TS_RE.test(l))
+          ((e.file === 'app/index.html' &&
+            UNAUTHORIZED_UI_HTML_RE.test(inspectLine) &&
+            !APPROVED_HTML_DIALOG_RE.test(inspectLine)) ||
+            UNAUTHORIZED_UI_TS_RE.test(inspectLine))
         ) {
           violations.push({
             rule: 'no-unauthorized-custom-ui-or-offline-mode',
@@ -1143,8 +1201,9 @@ export function reviewDiff({
     // 11. L-107: Zero-copy rendering invariant in app/src/
     if (e.kind !== 'D' && e.file.startsWith('app/src/')) {
       for (const l of addedByFile.get(e.file) ?? []) {
-        if (COMMENT_ONLY_ADDED_RE.test(l)) continue;
-        if (PIXEL_COPY_RE.test(l)) {
+        const inspectLine = stripAddedCodeComments(l);
+        if (!inspectLine) continue;
+        if (PIXEL_COPY_RE.test(inspectLine)) {
           violations.push({
             rule: 'no-pixel-copy-boundary',
             file: e.file,

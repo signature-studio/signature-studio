@@ -73,6 +73,8 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'bash /tmp/arbitrary.sh',
     'bash guard/../app/evil.sh',
     'cargo fmt --manifest-path lift/Cargo.toml',
+    'npx arbitrary-pkg --yes',
+    'npx evil-tool',
     'true',
     'echo ok',
   ];
@@ -115,7 +117,8 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
     'npm --prefix app test',
     'npm --prefix app run typecheck',
     'cargo test --locked --manifest-path lift/Cargo.toml -p ss-interp',
-    'node tools/e2e/run.mjs --scenarios smoke --dpr 1 --url http://127.0.0.1:4173',
+    'node tools/e2e/run.mjs --scenarios smoke --headless',
+    'node tools/boot-check/boot-bundle.mjs --url http://127.0.0.1:4173',
     'bash spec/guard.test.sh',
   ]) {
     const r = validateAcceptCommand(okCmd, { source: 'client-error' });
@@ -142,5 +145,57 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   ]) {
     const r = validateAcceptCommand(badCmd, { source: 'client-error' });
     assert.equal(r.ok, false, `expected client-error accept rejected: ${badCmd}`);
+  }
+});
+
+test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, or lacks accept: line', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tmp = mkdtempSync(join(tmpdir(), 'ss-v3-judge-accept-'));
+  try {
+    const specFile = join(tmp, 'spec.md');
+    const outDir = join(tmp, 'out');
+    writeFileSync(specFile, '# Task\n');
+
+    // 1. Missing TASK_ACCEPT_FILE
+    const missingRes = spawnSync(
+      'bash',
+      [
+        resolve('tools/harness/run-worker-judge.sh'),
+        'origin/main',
+        specFile,
+        join(tmp, 'missing.txt'),
+        outDir,
+        'agent/issue-42',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(missingRes.status, 1);
+    assert.match(missingRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
+
+    // 2. Empty TASK_ACCEPT_FILE
+    const emptyAccept = join(tmp, 'empty.txt');
+    writeFileSync(emptyAccept, '');
+    const emptyRes = spawnSync(
+      'bash',
+      [resolve('tools/harness/run-worker-judge.sh'), 'origin/main', specFile, emptyAccept, outDir, 'agent/issue-42'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(emptyRes.status, 1);
+    assert.match(emptyRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
+
+    // 3. Non-empty file without `accept: ` line
+    const noAcceptLine = join(tmp, 'no-line.txt');
+    writeFileSync(noAcceptLine, 'not an accept line\n');
+    const noLineRes = spawnSync(
+      'bash',
+      [resolve('tools/harness/run-worker-judge.sh'), 'origin/main', specFile, noAcceptLine, outDir, 'agent/issue-42'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(noLineRes.status, 1);
+    assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

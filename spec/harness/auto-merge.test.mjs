@@ -18,6 +18,7 @@ import {
   evaluateLivePrAutoMerge,
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
+  fetchDependabotExternalCheckRuns,
   isDependabotAllowedFiles,
   isDependabotPr,
   notifyMergeConflict,
@@ -100,6 +101,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       'pm-work/ledger/instructions.tsv',
       'pm-work/project-bridge/src/index.ts',
       'tools/harness/constants.mjs',
+      'tools/harness-v2/auto-merge-gate.mjs',
       'tools/task-accept.mjs',
       'tools/perf-gate/run.mjs',
       'lefthook.yml',
@@ -632,6 +634,24 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       baseMergeQueue: EMPTY_MQ,
     });
     assert.equal(depAllGreen.action, 'merge-now');
+
+    // Fail closed: per-status API errors in fetchDependabotExternalCheckRuns MUST propagate (never silently drop a failed/in_progress status)
+    assert.throws(
+      () =>
+        fetchDependabotExternalCheckRuns(
+          REPO,
+          makeDependabotPr(),
+          [{ filename: 'app/package-lock.json', status: 'modified' }],
+          902,
+          HEAD_SHA,
+          (args) => {
+            const url = args[args.length - 1];
+            if (url.includes('status=failure')) throw new Error('HTTP 502 Bad Gateway');
+            return JSON.stringify([{ workflow_runs: [] }]);
+          },
+        ),
+      /502 Bad Gateway/,
+    );
 
     // Armed PR disarming & stale armed reconciliation
     const armedBlockedPr = makeWorkerPr({ auto_merge: { enabled_at: '2026-12-17T00:00:00Z' }, mergeQueueEntry: null });

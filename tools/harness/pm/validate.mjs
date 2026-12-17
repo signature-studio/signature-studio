@@ -1,11 +1,12 @@
 // tools/harness/pm/validate.mjs
-// Harness V3 PM plan validator:
+// Harness V3 PM plan validator (strict canonical camelCase schema — zero legacy snake_case fallbacks per L-103/L-108):
 // - Unified HRN-04 / GHS-07 strict accept enforcement on ALL filed/split/promoted tasks
-// - HRN-01 locked target path rejection (posix-normalized paths, clause-bound read-only check, edit-verb deny)
+// - HRN-01 locked target path rejection (normalizes markdown emphasis & full-width punctuation; default-deny exemption)
+// - Reserved harness-v3 / project-bridge comment marker rejection (allowing only exact PM_MARKER in body)
 // - Trusted author + Task issueType enforcement for unblocks, splits, and decompose targets
 // - Split prerequisite inheritance, protected pm-decomposed prereq preservation, and fail-closed truncation checks
 // - Total creation budget cap across issues + splits[*].replacements (GHS-12)
-// - blocked_by_local index validation for same-plan prerequisite edges
+// - blockedByLocal index validation for same-plan prerequisite edges
 // - Strict entity/title n-gram dedup against open issues, closed issues, open PRs, and intra-plan duplicates
 // - L-104 legacy product naming rejection
 import { isLockedGatingTarget } from '../constants.mjs';
@@ -27,13 +28,35 @@ export const COMPOSITE_DUP_THRESHOLD = 0.7;
 export const MAX_GITHUB_ISSUE_BODY_CHARS = 65536;
 export const VALID_SIZES = Object.freeze(['S', 'M', 'L', 'XL']);
 
-// Matches repo paths even when prefixed with ./, /, or --flag= (normalized downstream by isLockedGatingTarget).
+const MARKDOWN_AND_PUNCT_NORM_RE = /[*_`~、，；：（）【】「」『』|]/g;
 const PATH_TOKEN_RE =
-  /(?:^|[\s(`'"[（【:：,=])((?:\.?\/)?(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/[A-Za-z0-9_./*{},-]+|(?:\.?\/)?AGENTS\.md|(?:\.?\/)?lefthook\.yml)(?=$|[^\w./-])/gi;
-const READONLY_LOCAL_RE =
-  /\b(?:read-?only|do not (?:edit|modify|touch)|never (?:edit|modify|touch)|reference only)\b|変更しない|触らない|編集禁止/i;
-const EDIT_VERB_RE =
-  /\b(?:edit|modify|update|change|add|fix|refactor|rewrite|delete|remove|patch|create|touch|replace|extend|harden|tighten|loosen|bump|drop|relax|disable|weaken|skip|bypass|soften|strip|override|unlock|revert|allow|permit|exempt)\b|変更(?:する|し|を)|修正(?:する|し|を)|編集(?:する|し|を)|追加(?:する|し|を)|削除(?:する|し|を)|書き換|緩和|無効化|スキップ|回避|解除/i;
+  /(?:^|[\s('"[,:=;])((?:\.?\/)?(?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/[A-Za-z0-9_./*{},-]+|(?:\.?\/)?AGENTS\.md|(?:\.?\/)?lefthook\.yml)(?=$|[^\w./-])/gi;
+
+// Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without any action verb.
+const EXPLICIT_PROHIBITION_RE =
+  /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|編集禁止/i;
+const ACTION_VERB_RE =
+  /\b(?:edit|modify|update|change|add|fix|refactor|rewrite|delete|remove|patch|create|touch|replace|extend|harden|tighten|loosen|bump|drop|relax|disable|weaken|skip|bypass|soften|strip|override|unlock|revert|allow|permit|exempt|strengthen|improve|implement|rename|write|move|enhance|introduce|simplify|restructure|migrate|port|split|merge|wire|hook|adjust|tune|enforce|expand|narrow|cover|sync|clean|format|lint)\b|変更(?:する|し|を)|修正(?:する|し|を)|編集(?:する|し|を)|追加(?:する|し|を)|削除(?:する|し|を)|書き換|強化|改善|実装|緩和|無効化|スキップ|回避|解除/i;
+
+const HARNESS_V3_MARKER_RE = /<!--\s*harness-v3:/i;
+const RESERVED_NESTED_MARKER_RE = /<!--[^>\n]{0,32}(?:harness-v3|project-bridge):/i;
+const REASON_RESERVED_MARKER_RE = /(?:<!--|\b(?:harness-v3|project-bridge):)/i;
+const PM_MARKER_EXACT_RE = /<!-- harness-v3:pm-triage -->/g;
+
+export function hasDisallowedHarnessMarker(text = '', { allowPmMarker = false } = {}) {
+  let stripped = String(text ?? '');
+  if (allowPmMarker) stripped = stripped.replace(PM_MARKER_EXACT_RE, '');
+  return HARNESS_V3_MARKER_RE.test(stripped) || RESERVED_NESTED_MARKER_RE.test(stripped);
+}
+
+function rejectLegacyKeys(obj, forbiddenKeys, label) {
+  for (const key of forbiddenKeys) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return `${label} uses disallowed legacy/alias key "${key}" (canonical camelCase schema only)`;
+    }
+  }
+  return '';
+}
 
 export function normalizeDedupText(text = '') {
   return String(text ?? '')
@@ -72,7 +95,8 @@ export function ngramDice(a = '', b = '') {
 
 export function extractReferencedPaths(text = '') {
   const out = new Set();
-  for (const m of String(text ?? '').matchAll(PATH_TOKEN_RE)) {
+  const norm = String(text ?? '').replace(MARKDOWN_AND_PUNCT_NORM_RE, ' ');
+  for (const m of norm.matchAll(PATH_TOKEN_RE)) {
     const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
     if (cleaned) out.add(cleaned);
   }
@@ -124,7 +148,7 @@ export function isDuplicateCandidate(candidate, existing) {
   return { dup: false, sim };
 }
 
-function isClauseReadOnlyForMatch(text, matchStart, matchEnd) {
+function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const beforeAll = text.slice(0, matchStart);
   const afterAll = text.slice(matchEnd);
   const clauseStart = Math.max(
@@ -136,22 +160,22 @@ function isClauseReadOnlyForMatch(text, matchStart, matchEnd) {
   const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
   const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
   const clause = text.slice(clauseStart, clauseEnd);
-  if (EDIT_VERB_RE.test(clause)) return false;
-  const winStart = Math.max(clauseStart, matchStart - 32);
-  const winEnd = Math.min(clauseEnd, matchEnd + 32);
-  return READONLY_LOCAL_RE.test(text.slice(winStart, winEnd));
+  // Default-deny: clause must contain an explicit non-modification prohibition AND zero action verbs outside the prohibition phrase.
+  if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
+  const strippedProhibition = clause.replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
+  return !ACTION_VERB_RE.test(strippedProhibition);
 }
 
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {
   const forbidden = new Set();
   const scanLine = (line) => {
-    const text = String(line ?? '');
-    for (const m of text.matchAll(PATH_TOKEN_RE)) {
+    const normalized = String(line ?? '').replace(MARKDOWN_AND_PUNCT_NORM_RE, ' ');
+    for (const m of normalized.matchAll(PATH_TOKEN_RE)) {
       const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
       if (!cleaned || !isLockedGatingTarget(cleaned)) continue;
       const matchStart = (m.index ?? 0) + (m[0].length - m[1].length);
       const matchEnd = matchStart + cleaned.length;
-      if (isClauseReadOnlyForMatch(text, matchStart, matchEnd)) continue;
+      if (isClauseExplicitProhibitionOnly(normalized, matchStart, matchEnd)) continue;
       forbidden.add(cleaned);
     }
   };
@@ -188,35 +212,27 @@ function isTrustedTaskIssue(issue) {
 }
 
 function getIssueOpenBlockers(issue) {
-  return [
-    ...new Set(
-      [...(issue?.blockedBy ?? []), ...(issue?.openBlockers ?? [])]
-        .map(Number)
-        .filter((n) => Number.isInteger(n) && n > 0),
-    ),
-  ].sort((a, b) => a - b);
+  return [...new Set((issue?.blockedBy ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort(
+    (a, b) => a - b,
+  );
 }
 
 function getIssueOpenDependents(issue) {
-  return [
-    ...new Set(
-      [...(issue?.openBlocking ?? []), ...(issue?.blocking ?? [])]
-        .map(Number)
-        .filter((n) => Number.isInteger(n) && n > 0),
-    ),
-  ].sort((a, b) => a - b);
+  return [...new Set((issue?.openBlocking ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort(
+    (a, b) => a - b,
+  );
 }
 
 function validateBlockedByLocal(rawList, ownIndex, label) {
   if (rawList == null) return { ok: true, indices: [] };
-  if (!Array.isArray(rawList)) return { ok: false, error: `${label} blocked_by_local must be an array` };
+  if (!Array.isArray(rawList)) return { ok: false, error: `${label} blockedByLocal must be an array` };
   const indices = [];
   for (const val of rawList) {
     const idx = Number(val);
     if (!Number.isInteger(idx) || idx < 0 || idx >= ownIndex) {
       return {
         ok: false,
-        error: `${label} blocked_by_local index ${JSON.stringify(val)} out of range (expected integer 0 <= j < ${ownIndex})`,
+        error: `${label} blockedByLocal index ${JSON.stringify(val)} out of range (expected integer 0 <= j < ${ownIndex})`,
       };
     }
     if (!indices.includes(idx)) indices.push(idx);
@@ -228,6 +244,8 @@ function validateTaskCandidate(item, label, { existingPool, seenNew, ownIndex = 
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
     return { ok: false, error: `${label} must be an object` };
   }
+  const legacyErr = rejectLegacyKeys(item, ['blocked_by', 'blocked_by_local'], label);
+  if (legacyErr) return { ok: false, error: legacyErr };
   const title = String(item.title ?? '').trim();
   const body = String(item.body ?? '').trim();
   if (!title || title.length < 6 || title.length > 256) {
@@ -235,6 +253,12 @@ function validateTaskCandidate(item, label, { existingPool, seenNew, ownIndex = 
   }
   if (!body || body.length < 20 || body.length > MAX_GITHUB_ISSUE_BODY_CHARS) {
     return { ok: false, error: `${label} "${title}" body out of bounds` };
+  }
+  if (hasDisallowedHarnessMarker(title) || hasDisallowedHarnessMarker(body, { allowPmMarker: true })) {
+    return {
+      ok: false,
+      error: `${label} "${title}" contains reserved harness-v3/project-bridge comment marker`,
+    };
   }
   if (LEGACY_FL_NAME_RE.test(title) || LEGACY_FL_NAME_RE.test(body)) {
     return { ok: false, error: `${label} "${title}" contains retired legacy product naming (L-104)` };
@@ -256,8 +280,8 @@ function validateTaskCandidate(item, label, { existingPool, seenNew, ownIndex = 
     return { ok: false, error: `${label} "${title}" rejected: ${targetCheck.reason}` };
   }
 
-  // Validate blocked_by_local indices (0 <= j < ownIndex).
-  const localCheck = validateBlockedByLocal(item.blockedByLocal ?? item.blocked_by_local, ownIndex, label);
+  // Validate blockedByLocal indices (0 <= j < ownIndex).
+  const localCheck = validateBlockedByLocal(item.blockedByLocal, ownIndex, label);
   if (!localCheck.ok) return localCheck;
 
   // Dedup against open issues, recently closed issues, open PRs, and intra-plan items.
@@ -275,9 +299,7 @@ function validateTaskCandidate(item, label, { existingPool, seenNew, ownIndex = 
     .trim()
     .toUpperCase();
   const size = VALID_SIZES.includes(sizeRaw) ? sizeRaw : 'M';
-  const blockedBy = [
-    ...new Set((item.blockedBy ?? item.blocked_by ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0)),
-  ];
+  const blockedBy = [...new Set((item.blockedBy ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
   const normalized = {
     title,
     body,
@@ -317,6 +339,9 @@ export function validatePmPlan(
   const reason = String(raw.reason ?? '').trim();
   if (!reason) {
     return { ok: false, error: 'PM plan requires non-empty reason' };
+  }
+  if (REASON_RESERVED_MARKER_RE.test(reason)) {
+    return { ok: false, error: 'PM plan reason must not contain reserved harness/bridge comment markers' };
   }
 
   const resolvedMode =
@@ -370,7 +395,7 @@ export function validatePmPlan(
       const v = ceRes.verdicts[idx];
       if (v.verdict === 'ready_for_fix') {
         const candRes = validateTaskCandidate(
-          { title: v.taskTitle, body: v.taskBody },
+          { title: v.taskTitle, body: v.taskBody, size: v.size },
           `client-error #${v.issueNumber} promoted task`,
           { existingPool, seenNew, ownIndex: 0, acceptSource: 'client-error' },
         );
@@ -440,16 +465,25 @@ export function validatePmPlan(
     }
   }
 
-  // Pass 1: validate split targets, truncation flags, and drop_target_blockers.
+  // Pass 1: validate split targets, canonical keys, truncation flags, and dropTargetBlockers.
   const splitTargetNums = new Set();
   const splitSpecs = [];
-  for (const s of rawSplits) {
-    const targetIssue = Number(s?.targetIssue ?? s?.target_issue);
-    const sReason = String(s?.reason ?? s?.rationale ?? '').trim();
-    const rawReps = Array.isArray(s?.replacements) ? s.replacements : [];
+  for (let si = 0; si < rawSplits.length; si += 1) {
+    const s = rawSplits[si];
+    if (!s || typeof s !== 'object' || Array.isArray(s)) {
+      return { ok: false, error: `splits[${si}] must be an object` };
+    }
+    const legacyErr = rejectLegacyKeys(s, ['target_issue', 'drop_target_blockers', 'rationale'], `splits[${si}]`);
+    if (legacyErr) return { ok: false, error: legacyErr };
+    const targetIssue = Number(s.targetIssue);
+    const sReason = String(s.reason ?? '').trim();
+    const rawReps = Array.isArray(s.replacements) ? s.replacements : [];
     const targetObj = openIssueMap.get(targetIssue);
     if (!targetObj || !sReason || rawReps.length < 2) {
       return { ok: false, error: `invalid split entry for #${targetIssue}` };
+    }
+    if (REASON_RESERVED_MARKER_RE.test(sReason)) {
+      return { ok: false, error: `split #${targetIssue} reason must not contain reserved comment markers` };
     }
     if (splitTargetNums.has(targetIssue)) {
       return { ok: false, error: `duplicate split target #${targetIssue}` };
@@ -469,8 +503,7 @@ export function validatePmPlan(
         error: `split target #${targetIssue} blocking dependents list is truncated (blockingTruncated=true); fail-closed to prevent unblocking dependents prematurely`,
       };
     }
-    const rawDrops = s?.dropTargetBlockers ?? s?.drop_target_blockers;
-    if (rawDrops !== undefined && !Array.isArray(rawDrops)) {
+    if (s.dropTargetBlockers !== undefined && !Array.isArray(s.dropTargetBlockers)) {
       return { ok: false, error: `split target #${targetIssue} dropTargetBlockers must be an array` };
     }
     const targetOpenBlockers = getIssueOpenBlockers(targetObj);
@@ -479,7 +512,7 @@ export function validatePmPlan(
       (targetObj.decomposedPrereqs ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0),
     );
     const dropSet = new Set();
-    for (const rawB of rawDrops ?? []) {
+    for (const rawB of s.dropTargetBlockers ?? []) {
       const b = Number(rawB);
       if (!Number.isInteger(b) || b <= 0 || b === targetIssue) {
         return {
@@ -513,16 +546,25 @@ export function validatePmPlan(
     });
   }
 
-  // Pass 2: validate unblocks and track detached edges for split dependent checks.
+  // Pass 2: validate unblocks (strict canonical camelCase keys) and track detached edges for split dependent checks.
   const unblocks = [];
   const unblockedByIssue = new Map();
-  for (const u of rawUnblocks) {
-    const issue = Number(u?.issue);
-    const removeBlocker = Number(u?.removeBlocker ?? u?.remove_blocker);
-    const uReason = String(u?.reason ?? u?.rationale ?? '').trim();
+  for (let ui = 0; ui < rawUnblocks.length; ui += 1) {
+    const u = rawUnblocks[ui];
+    if (!u || typeof u !== 'object' || Array.isArray(u)) {
+      return { ok: false, error: `unblocks[${ui}] must be an object` };
+    }
+    const legacyErr = rejectLegacyKeys(u, ['remove_blocker', 'remove_blockers', 'rationale'], `unblocks[${ui}]`);
+    if (legacyErr) return { ok: false, error: legacyErr };
+    const issue = Number(u.issue);
+    const removeBlocker = Number(u.removeBlocker);
+    const uReason = String(u.reason ?? '').trim();
     const targetObj = openIssueMap.get(issue);
     if (!targetObj || !Number.isInteger(removeBlocker) || removeBlocker <= 0 || !uReason) {
       return { ok: false, error: `invalid unblock entry: ${JSON.stringify(u)}` };
+    }
+    if (REASON_RESERVED_MARKER_RE.test(uReason)) {
+      return { ok: false, error: `unblock #${issue} reason must not contain reserved comment markers` };
     }
     if (splitTargetNums.has(issue)) {
       return { ok: false, error: `issue #${issue} cannot appear in both unblocks and splits` };

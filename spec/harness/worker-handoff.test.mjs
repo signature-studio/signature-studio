@@ -196,12 +196,23 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
       created_at: '2026-12-18T00:05:00Z',
       body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":42,"attempt":2,"pr":99} -->\nOpened PR #99',
     },
+    {
+      user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+      created_at: '2026-12-18T00:06:00Z',
+      body: 'Worker attempt #3 (tier=primary) failed at stage=`judge` without structured marker',
+    },
   ];
   const summaries = extractFailedSummaries(comments);
   assert.equal(summaries.length, 1);
   assert.match(summaries[0].excerpt, /engine stop: plugin "sytrus"/);
   assert.match(summaries[0].excerpt, /judge: FAIL expected audio output/);
   assert.doesNotMatch(summaries[0].excerpt, /Independent Diff Review: PASS/);
+
+  // V2 Independent Diff Review heading is NOT treated as redundant V3 PASS (L-103/L-108 zero legacy alias)
+  const v2Heading = formatAttemptFailureExcerpt(
+    'Failed\n\n### diff-review.md\n```text\n## Harness V' + '2 Independent Diff Review: PASS\n```',
+  );
+  assert.match(v2Heading, /### diff-review\.md/);
 
   const handoff = buildHandoffMarkdown({ issueNumber: 42, attempt: 2, tier: 'slow', comments });
   assert.match(handoff, /## Failure Summary from Previous Attempt[\s\S]*engine stop: plugin "sytrus"/);

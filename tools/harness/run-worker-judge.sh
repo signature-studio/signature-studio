@@ -47,17 +47,21 @@ main() {
     exit 1
   fi
 
-  # HRN-04: Validate non-empty accept command through unified strict allowlist before executing it.
-  if [ -s "$task_accept" ]; then
-    local accept_cmd
-    accept_cmd=$(grep -m1 '^accept: ' "$task_accept" | cut -c9- || true)
-    if [ -n "$accept_cmd" ]; then
-      node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || {
-        echo "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)" >&2
-        exit 1
-      }
-    fi
+  # HRN-04: Fail closed — every worker task MUST supply a non-empty, allowlisted accept command.
+  if [ ! -f "$task_accept" ] || [ ! -s "$task_accept" ]; then
+    echo "run-worker-judge: missing or empty TASK_ACCEPT_FILE ($task_accept) (HRN-04 fail-closed)" >&2
+    exit 1
   fi
+  local accept_cmd
+  accept_cmd=$(grep -m1 '^accept: ' "$task_accept" | cut -c9- || true)
+  if [ -z "$accept_cmd" ]; then
+    echo "run-worker-judge: TASK_ACCEPT_FILE lacks non-empty 'accept: <cmd>' line (HRN-04 fail-closed)" >&2
+    exit 1
+  fi
+  node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || {
+    echo "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)" >&2
+    exit 1
+  }
 
   rm -f "$out_dir/meta.json"
   printf '{"issue":%s,"stage":"judge"}\n' "$issue_num" > "$out_dir/meta.json"

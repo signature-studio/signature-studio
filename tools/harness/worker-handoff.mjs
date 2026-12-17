@@ -18,7 +18,6 @@ import { REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants
 
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v3:llm-review:changes-requested -->';
 const WORKER_REPORT_MARKER_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->\s*/;
-const WORKER_FAILED_TEXT_RE = /^Worker attempt #[1-9]\d*\b.*\bfailed at stage=/i;
 
 const OPENCODE_POLICY_TEMPLATE_URL = new URL('./opencode-v3.jsonc', import.meta.url);
 const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
@@ -64,7 +63,7 @@ const JUDGE_ENGINE_STOP_STOP_RE = /\bstop\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_ENGINE_STOP_RET_RE = /\breturnAddress\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_REGS_KEY_RE = /^\[err\]\s+fle:\s*regs\b/i;
 const JUDGE_ACT1_NET_RE = /^\[err\]\s+fle:\s+act1-net\b/i;
-const DIFF_REVIEW_PASS_RE = /##\s*Harness V[23] Independent Diff Review:\s*PASS\b/i;
+const DIFF_REVIEW_PASS_RE = /##\s*Harness V3 Independent Diff Review:\s*PASS\b/i;
 const DIFF_REVIEW_NON_PASS_RE = /\b(?:BLOCKED|FAIL|VIOLATION)\b/i;
 
 function act1NetDedupeKey(trimmed) {
@@ -417,15 +416,13 @@ export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars
 
 function isFailedWorkerComment(body = '') {
   const m = WORKER_REPORT_MARKER_RE.exec(body);
-  if (m) {
-    try {
-      const parsed = JSON.parse(m[1]);
-      return parsed?.event === 'worker.failed';
-    } catch {
-      return false;
-    }
+  if (!m) return false;
+  try {
+    const parsed = JSON.parse(m[1]);
+    return parsed?.event === 'worker.failed';
+  } catch {
+    return false;
   }
-  return WORKER_FAILED_TEXT_RE.test(body.trim());
 }
 
 /** Extracts up to the 3 most recent failed worker attempt summaries from Issue comments (model-router.mjs:981-995). */

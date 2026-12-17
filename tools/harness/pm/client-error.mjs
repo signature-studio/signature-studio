@@ -1,7 +1,6 @@
 // tools/harness/pm/client-error.mjs
-// Harness V3 client-error triage parser, verdict validator (with unified HRN-04/GHS-07 accept check),
+// Harness V3 client-error triage parser, strict canonical camelCase verdict validator (zero alias fallbacks per L-103/L-108),
 // promoted task body builder, and redrive/rearm helper (L-129).
-// Uses strictly V3 markers (zero V2 compatibility fallbacks per L-103/L-108).
 import { execFileSync } from 'node:child_process';
 import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from '../constants.mjs';
 import { parseAndValidateTaskAccept, validateAcceptCommand } from '../task-accept.mjs';
@@ -38,6 +37,18 @@ export const NEVER_NOT_PLANNED_KINDS = new Set([
   'opfs_corruption',
   'boot_failure',
 ]);
+
+const FORBIDDEN_VERDICT_ALIAS_KEYS = ['issue', 'title', 'body', 'reason'];
+const FORBIDDEN_HANDOFF_ALIAS_KEYS = ['issue', 'reason'];
+
+function checkForbiddenAliasKeys(obj, forbidden, label) {
+  for (const key of forbidden) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return `${label} uses disallowed alias key "${key}" (canonical camelCase schema only)`;
+    }
+  }
+  return '';
+}
 
 export function hasClientErrorTriageMarker(body = '') {
   return String(body ?? '').includes(CLIENT_ERROR_TRIAGE_MARKER);
@@ -97,9 +108,14 @@ export function validateClientErrorActions({
   const validatedVerdicts = [];
   const validatedHandoffs = [];
 
-  for (const v of verdicts ?? []) {
-    if (!v || typeof v !== 'object') return { ok: false, error: 'clientErrorVerdicts entry must be an object' };
-    const issueNum = Number(v.issueNumber ?? v.issue);
+  for (let idx = 0; idx < (verdicts ?? []).length; idx += 1) {
+    const v = verdicts[idx];
+    if (!v || typeof v !== 'object' || Array.isArray(v)) {
+      return { ok: false, error: 'clientErrorVerdicts entry must be an object' };
+    }
+    const aliasErr = checkForbiddenAliasKeys(v, FORBIDDEN_VERDICT_ALIAS_KEYS, `clientErrorVerdicts[${idx}]`);
+    if (aliasErr) return { ok: false, error: aliasErr };
+    const issueNum = Number(v.issueNumber);
     if (!targetMap.has(issueNum)) {
       return { ok: false, error: `clientErrorVerdict references unknown/non-target issue #${issueNum}` };
     }
@@ -111,7 +127,7 @@ export function validateClientErrorActions({
     if (!VALID_CLIENT_ERROR_VERDICTS.includes(verdict)) {
       return { ok: false, error: `invalid client-error verdict '${verdict}' for #${issueNum}` };
     }
-    const rationale = String(v.rationale ?? v.reason ?? '').trim();
+    const rationale = String(v.rationale ?? '').trim();
     if (!rationale) {
       return { ok: false, error: `client-error verdict for #${issueNum} requires rationale` };
     }
@@ -142,8 +158,8 @@ export function validateClientErrorActions({
       }
       validatedVerdicts.push({ issueNumber: issueNum, verdict, linkedIssues: linked, rationale });
     } else if (verdict === 'ready_for_fix') {
-      const taskTitle = String(v.taskTitle ?? v.title ?? '').trim();
-      const taskBody = String(v.taskBody ?? v.body ?? '').trim();
+      const taskTitle = String(v.taskTitle ?? '').trim();
+      const taskBody = String(v.taskBody ?? '').trim();
       const acceptCmd = String(v.accept ?? '').trim();
       if (!taskTitle || !taskBody) {
         return { ok: false, error: `ready_for_fix for #${issueNum} requires taskTitle and taskBody` };
@@ -170,6 +186,10 @@ export function validateClientErrorActions({
       } else {
         finalTaskBody = `${taskBody}\n\n\`\`\`accept\n${acceptCmd}\n\`\`\``;
       }
+      const sizeRaw = String(v.size ?? 'M')
+        .trim()
+        .toUpperCase();
+      const size = ['S', 'M', 'L', 'XL'].includes(sizeRaw) ? sizeRaw : 'M';
       validatedVerdicts.push({
         issueNumber: issueNum,
         verdict,
@@ -177,14 +197,20 @@ export function validateClientErrorActions({
         taskTitle,
         taskBody: finalTaskBody,
         accept: acceptCmd,
+        size,
         fingerprint: parsedBody.fingerprint,
       });
     }
   }
 
-  for (const h of handoffs ?? []) {
-    if (!h || typeof h !== 'object') return { ok: false, error: 'clientErrorHandoffs entry must be an object' };
-    const issueNum = Number(h.issueNumber ?? h.issue);
+  for (let idx = 0; idx < (handoffs ?? []).length; idx += 1) {
+    const h = handoffs[idx];
+    if (!h || typeof h !== 'object' || Array.isArray(h)) {
+      return { ok: false, error: 'clientErrorHandoffs entry must be an object' };
+    }
+    const aliasErr = checkForbiddenAliasKeys(h, FORBIDDEN_HANDOFF_ALIAS_KEYS, `clientErrorHandoffs[${idx}]`);
+    if (aliasErr) return { ok: false, error: aliasErr };
+    const issueNum = Number(h.issueNumber);
     if (!targetMap.has(issueNum)) {
       return { ok: false, error: `clientErrorHandoff references unknown target #${issueNum}` };
     }
@@ -192,7 +218,7 @@ export function validateClientErrorActions({
       return { ok: false, error: `duplicate client-error action for issue #${issueNum}` };
     }
     seen.add(issueNum);
-    const rationale = String(h.rationale ?? h.reason ?? '').trim();
+    const rationale = String(h.rationale ?? '').trim();
     if (!rationale) return { ok: false, error: `clientErrorHandoff for #${issueNum} requires rationale` };
     validatedHandoffs.push({ issueNumber: issueNum, rationale });
   }

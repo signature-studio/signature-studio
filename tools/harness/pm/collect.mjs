@@ -16,22 +16,49 @@ export const CLOSED_DEDUP_WINDOW = 100;
 
 export const PM_DECOMPOSED_MARKER_RE = /<!--\s*harness-v3:pm-decomposed\b/i;
 const PM_DECOMPOSED_PREREQ_RE = /<!--\s*harness-v3:pm-decomposed\s+prereq=#([1-9][0-9]*)\s*-->/gi;
-const WORKER_BOT_SHORT = WORKER_BOT_LOGIN.replace(/\[bot\]$/i, '');
+
+/** Normalizes GraphQL actor objects (`{ __typename: 'Bot', login: 'foo' }`) to REST-shaped `{ type, login }` with `[bot]` suffix. */
+export function normalizeGraphqlIssueAuthor(author) {
+  if (!author || typeof author !== 'object') return null;
+  const rawLogin = String(author.login ?? '').trim();
+  if (!rawLogin) return null;
+  const typename = String(author.__typename ?? author.type ?? '');
+  if (typename === 'Bot') {
+    const login = rawLogin.endsWith('[bot]') ? rawLogin : `${rawLogin}[bot]`;
+    return { type: 'Bot', login };
+  }
+  if (typename === 'User') {
+    return { type: 'User', login: rawLogin };
+  }
+  return { type: typename, login: rawLogin };
+}
 
 export function isTrustedIssueAuthor(user) {
-  const login = String(user?.login ?? user ?? '').trim();
+  if (typeof user === 'string') {
+    const login = user.trim();
+    return TRUSTED_OPERATOR_LOGINS.has(login) || login === WORKER_BOT_LOGIN;
+  }
+  if (!user || typeof user !== 'object') return false;
+  const normalized = user.__typename ? normalizeGraphqlIssueAuthor(user) : user;
+  const login = String(normalized?.login ?? '').trim();
+  if (!login) return false;
+  const actorType = String(normalized?.type ?? '');
+  if (actorType === 'User') return TRUSTED_OPERATOR_LOGINS.has(login);
+  if (actorType === 'Bot') return login === WORKER_BOT_LOGIN;
   return TRUSTED_OPERATOR_LOGINS.has(login) || login === WORKER_BOT_LOGIN;
 }
 
-function isWorkerBotLogin(login = '') {
-  const s = String(login ?? '').trim();
-  return s === WORKER_BOT_LOGIN || s === WORKER_BOT_SHORT;
+function isWorkerCommentAuthor(comment) {
+  const actor = comment?.user ?? normalizeGraphqlIssueAuthor(comment?.author);
+  if (!actor) return false;
+  if (actor.type && actor.type !== 'Bot') return false;
+  return String(actor.login ?? '').trim() === WORKER_BOT_LOGIN;
 }
 
 export function countPmDecomposedComments(comments = []) {
   let count = 0;
   for (const c of comments ?? []) {
-    if (!isWorkerBotLogin(c?.user?.login ?? c?.author?.login ?? '')) continue;
+    if (!isWorkerCommentAuthor(c)) continue;
     if (PM_DECOMPOSED_MARKER_RE.test(String(c?.body ?? ''))) count += 1;
   }
   return count;
@@ -40,7 +67,7 @@ export function countPmDecomposedComments(comments = []) {
 export function extractDecomposedPrereqs(comments = []) {
   const prereqs = new Set();
   for (const c of comments ?? []) {
-    if (!isWorkerBotLogin(c?.user?.login ?? c?.author?.login ?? '')) continue;
+    if (!isWorkerCommentAuthor(c)) continue;
     for (const m of String(c?.body ?? '').matchAll(PM_DECOMPOSED_PREREQ_RE)) {
       const n = Number(m[1]);
       if (Number.isInteger(n) && n > 0) prereqs.add(n);
@@ -95,12 +122,12 @@ query($owner: String!, $name: String!, $cursor: String) {
         title
         body
         createdAt
-        author { login }
+        author { __typename login }
         issueType { name }
         labels(first: 20) { nodes { name } }
         blockedBy(first: 20) { pageInfo { hasNextPage } nodes { number state } }
         blocking(first: 20) { pageInfo { hasNextPage } nodes { number state } }
-        comments(last: 50) { totalCount nodes { author { login } body } }
+        comments(last: 50) { totalCount nodes { author { __typename login } body } }
       }
     }
   }
@@ -115,7 +142,7 @@ query($owner: String!, $name: String!) {
         title
         stateReason
         closedAt
-        author { login }
+        author { __typename login }
       }
     }
   }
@@ -131,14 +158,14 @@ query($owner: String!, $name: String!) {
         headRefName
         baseRefName
         isDraft
-        author { login }
+        author { __typename login }
       }
     }
   }
 }`;
 
 export function mapOpenIssueNode(node) {
-  const login = String(node?.author?.login ?? '');
+  const normalizedAuthor = normalizeGraphqlIssueAuthor(node?.author);
   const openBlockers = (node?.blockedBy?.nodes ?? [])
     .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
     .map((b) => Number(b.number))
@@ -152,12 +179,11 @@ export function mapOpenIssueNode(node) {
     number: Number(node.number),
     title: String(node.title ?? ''),
     body: String(node.body ?? ''),
-    authorLogin: login,
-    trustedAuthor: isTrustedIssueAuthor(login),
+    authorLogin: normalizedAuthor?.login ?? '',
+    trustedAuthor: isTrustedIssueAuthor(normalizedAuthor),
     issueType: String(node?.issueType?.name ?? ''),
     labels: (node?.labels?.nodes ?? []).map((l) => String(l?.name ?? '')).filter(Boolean),
     blockedBy: openBlockers,
-    openBlockers,
     openBlocking,
     blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
     blockingTruncated: Boolean(node?.blocking?.pageInfo?.hasNextPage),
@@ -185,27 +211,33 @@ export function collectOpenIssues(repo, deps = {}) {
 export function collectClosedIssues(repo, deps = {}) {
   const [owner, name] = String(repo).split('/');
   const data = ghGql(Q_CLOSED_ISSUES, { owner, name }, deps);
-  return (data?.repository?.issues?.nodes ?? []).slice(0, CLOSED_DEDUP_WINDOW).map((n) => ({
-    number: Number(n.number),
-    title: String(n.title ?? ''),
-    stateReason: String(n.stateReason ?? ''),
-    closedAt: String(n.closedAt ?? ''),
-    authorLogin: String(n?.author?.login ?? ''),
-    trustedAuthor: isTrustedIssueAuthor(n?.author?.login ?? ''),
-  }));
+  return (data?.repository?.issues?.nodes ?? []).slice(0, CLOSED_DEDUP_WINDOW).map((n) => {
+    const normalizedAuthor = normalizeGraphqlIssueAuthor(n?.author);
+    return {
+      number: Number(n.number),
+      title: String(n.title ?? ''),
+      stateReason: String(n.stateReason ?? ''),
+      closedAt: String(n.closedAt ?? ''),
+      authorLogin: normalizedAuthor?.login ?? '',
+      trustedAuthor: isTrustedIssueAuthor(normalizedAuthor),
+    };
+  });
 }
 
 export function collectOpenPrs(repo, deps = {}) {
   const [owner, name] = String(repo).split('/');
   const data = ghGql(Q_OPEN_PRS, { owner, name }, deps);
-  return (data?.repository?.pullRequests?.nodes ?? []).map((p) => ({
-    number: Number(p.number),
-    title: String(p.title ?? ''),
-    headRefName: String(p.headRefName ?? ''),
-    baseRefName: String(p.baseRefName ?? ''),
-    isDraft: Boolean(p.isDraft),
-    authorLogin: String(p?.author?.login ?? ''),
-  }));
+  return (data?.repository?.pullRequests?.nodes ?? []).map((p) => {
+    const normalizedAuthor = normalizeGraphqlIssueAuthor(p?.author);
+    return {
+      number: Number(p.number),
+      title: String(p.title ?? ''),
+      headRefName: String(p.headRefName ?? ''),
+      baseRefName: String(p.baseRefName ?? ''),
+      isDraft: Boolean(p.isDraft),
+      authorLogin: normalizedAuthor?.login ?? '',
+    };
+  });
 }
 
 export function collectDecomposeTarget(repo, issueNum, { execGh = defaultGh } = {}) {
@@ -222,7 +254,7 @@ export function collectDecomposeTarget(repo, issueNum, { execGh = defaultGh } = 
     state: String(issue.state ?? ''),
     issueType: String(issue?.type?.name ?? ''),
     authorLogin: String(issue?.user?.login ?? ''),
-    trustedAuthor: isTrustedIssueAuthor(issue?.user?.login ?? ''),
+    trustedAuthor: isTrustedIssueAuthor(issue?.user),
     pmDecomposedCount,
     comments: comments.slice(-12).map((c) => ({
       author: String(c?.user?.login ?? ''),

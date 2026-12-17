@@ -787,16 +787,11 @@ export function fetchDependabotExternalCheckRuns(
     if (!workflowRuns) {
       const byId = new Map();
       for (const status of DEPENDABOT_EXTERNAL_RUN_QUERY_STATUSES) {
-        let pageRuns = [];
-        try {
-          pageRuns = ghApiPaginateArray(
-            `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}&status=${status}`,
-            'workflow_runs',
-            execGh,
-          );
-        } catch {
-          continue;
-        }
+        const pageRuns = ghApiPaginateArray(
+          `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}&status=${status}`,
+          'workflow_runs',
+          execGh,
+        );
         for (const r of pageRuns) {
           if (r?.id != null) {
             const prev = byId.get(r.id);

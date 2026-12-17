@@ -24,6 +24,7 @@ test('HRN-01 locked paths cover governance, harness, bridge, perf-gate, and modu
     '.opencode/opencode.jsonc',
     'guard/scan.sh',
     'tools/harness/constants.mjs',
+    'tools/harness-v2/auto-merge-gate.mjs',
     'tools/perf-gate/baseline.json',
     'tools/boot-check/boot-bundle.mjs',
     'tools/smoke/welcome-flow.mjs',
@@ -93,16 +94,72 @@ test('diff-review blocks L-106 hidden DOM, HTML comments, offline fallback, and 
   });
   assert.equal(offlineRes.pass, false);
   assert.ok(offlineRes.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
+
+  // Leading block comment followed by code MUST NOT bypass L-106
+  const commentPrefixOffline = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],
+    patchText:
+      'diff --git a/app/src/main.ts b/app/src/main.ts\n+++ b/app/src/main.ts\n@@ -1 +1 @@\n+/* note */ const msg = "offline fallback active";\n',
+  });
+  assert.equal(commentPrefixOffline.pass, false);
+  assert.ok(commentPrefixOffline.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
 });
 
-test('diff-review blocks L-107 pixel-copy APIs in app/src/', () => {
-  const res = reviewDiff({
+test('diff-review blocks L-107 pixel-copy APIs in app/src/ even after leading block comments', () => {
+  for (const line of [
+    '+const img = ctx.getImageData(0, 0, 100, 100);',
+    '+/* note */ ctx.getImageData(0, 0, 100, 100);',
+    '+* note */ ctx.getImageData(0, 0, 100, 100);',
+  ]) {
+    const res = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],
+      patchText: `diff --git a/app/src/ui/canvas.ts b/app/src/ui/canvas.ts\n+++ b/app/src/ui/canvas.ts\n@@ -1 +1 @@\n${line}\n`,
+    });
+    assert.equal(res.pass, false, `expected L-107 violation for: ${line}`);
+    assert.ok(res.violations.some((v) => v.rule === 'no-pixel-copy-boundary'));
+  }
+
+  // Pure comments remain allowed
+  const pureComment = reviewDiff({
     entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],
     patchText:
-      'diff --git a/app/src/ui/canvas.ts b/app/src/ui/canvas.ts\n+++ b/app/src/ui/canvas.ts\n@@ -1 +1 @@\n+const img = ctx.getImageData(0, 0, 100, 100);\n',
+      'diff --git a/app/src/ui/canvas.ts b/app/src/ui/canvas.ts\n+++ b/app/src/ui/canvas.ts\n@@ -1 +1 @@\n+// Never call ctx.getImageData(0, 0, w, h)\n+/* Pure block comment mentioning ctx.getImageData(0, 0, w, h) */\n',
   });
-  assert.equal(res.pass, false);
-  assert.ok(res.violations.some((v) => v.rule === 'no-pixel-copy-boundary'));
+  assert.equal(pureComment.pass, true);
+});
+
+test('diff-review requires explicit standalone directive lines for allow-native-file-picker and allow-gate-edit', () => {
+  const pickerPatch =
+    'diff --git a/app/src/ui/filedlg.ts b/app/src/ui/filedlg.ts\n+++ b/app/src/ui/filedlg.ts\n@@ -1 +1 @@\n+const h = await window.showOpenFilePicker();\n';
+  // Mentioning showOpenFilePicker in prose or issue body MUST NOT disable OPFS invariant
+  const proseMention = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/filedlg.ts' }],
+    patchText: pickerPatch,
+    specText: 'Fix OPFS dialog.',
+    issueBody: 'Constraint: showOpenFilePicker は使わないこと。',
+  });
+  assert.equal(proseMention.pass, false);
+  assert.ok(proseMention.violations.some((v) => v.rule === 'opfs-file-open-invariant'));
+
+  // Standalone directive line in PR spec authorizes it
+  const explicitDirective = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/filedlg.ts' }],
+    patchText: pickerPatch,
+    specText: 'Allow native picker explicitly.\n<!-- allow-native-file-picker -->\n',
+  });
+  assert.equal(explicitDirective.pass, true);
+
+  // Prose mentioning allow-gate-edit MUST NOT bypass TST-12 ratchet
+  const base = { p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 8000, maxRatio: 1.4 } } };
+  const loosened = { p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 9500, maxRatio: 1.4 } } };
+  const proseGateMention = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: PERF_BASELINE_PATH }],
+    patchText: `diff --git a/${PERF_BASELINE_PATH} b/${PERF_BASELINE_PATH}\n+++ b/${PERF_BASELINE_PATH}\n@@ -1 +1 @@\n+"absMaxGpu": 9500\n`,
+    specText: 'Do not use allow-gate-edit on this PR.',
+    baselineContents: { baseText: JSON.stringify(base), headText: JSON.stringify(loosened) },
+  });
+  assert.equal(proseGateMention.pass, false);
+  assert.ok(proseGateMention.violations.some((v) => v.rule === 'perf-baseline-anti-ratchet'));
 });
 
 test('diff-review blocks L-104 legacy product names while accepting clean product edits', () => {
@@ -123,24 +180,49 @@ test('diff-review blocks L-104 legacy product names while accepting clean produc
   assert.equal(cleanRes.pass, true);
 });
 
-test('diff-review enforces TST-12 perf-gate baseline.json anti-ratchet', () => {
+test('diff-review enforces TST-12 perf-gate baseline.json anti-ratchet including calibration and cpuScaled', () => {
   const base = {
-    p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 8000, maxRatio: 1.4 } },
+    calibration: { refMs: 14, minScale: 0.85, maxScale: 1.8 },
+    p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 8000, maxRatio: 1.4, cpuScaled: true } },
     p2: { playlistPresentFps: { baselineGpu: 30, absMinGpu: 16, minRatio: 0.65 } },
   };
   const tightened = {
-    p1: { firstPixelMs: { baselineGpu: 4200, absMaxGpu: 7500, maxRatio: 1.3 } },
+    calibration: { refMs: 16, minScale: 0.8, maxScale: 1.6 },
+    p1: { firstPixelMs: { baselineGpu: 4200, absMaxGpu: 7500, maxRatio: 1.3, cpuScaled: true } },
     p2: { playlistPresentFps: { baselineGpu: 32, absMinGpu: 18, minRatio: 0.7 } },
   };
   assert.equal(checkBaselineRatchet(base, tightened).ok, true);
 
   const loosened = {
-    p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 9500, maxRatio: 1.4 } },
+    calibration: { refMs: 14, minScale: 0.85, maxScale: 1.8 },
+    p1: { firstPixelMs: { baselineGpu: 4500, absMaxGpu: 9500, maxRatio: 1.4, cpuScaled: true } },
     p2: { playlistPresentFps: { baselineGpu: 30, absMinGpu: 12, minRatio: 0.65 } },
   };
   const ratchet = checkBaselineRatchet(base, loosened);
   assert.equal(ratchet.ok, false);
   assert.equal(ratchet.regressions.length, 2);
+
+  // Calibration & cpuScaled loosening must also be rejected
+  assert.equal(
+    checkBaselineRatchet(base, { ...base, calibration: { refMs: 10, minScale: 0.85, maxScale: 1.8 } }).ok,
+    false,
+  );
+  assert.equal(
+    checkBaselineRatchet(base, { ...base, calibration: { refMs: 14, minScale: 0.85, maxScale: 2.5 } }).ok,
+    false,
+  );
+  assert.equal(
+    checkBaselineRatchet(base, { ...base, calibration: { refMs: 14, minScale: 1.1, maxScale: 1.8 } }).ok,
+    false,
+  );
+  assert.equal(checkBaselineRatchet(base, { p1: base.p1, p2: base.p2 }).ok, false);
+  assert.equal(
+    checkBaselineRatchet(base, {
+      ...base,
+      p1: { firstPixelMs: { ...base.p1.firstPixelMs, cpuScaled: false } },
+    }).ok,
+    false,
+  );
 
   const res = reviewDiff({
     entries: [{ status: 'M', kind: 'M', file: PERF_BASELINE_PATH }],

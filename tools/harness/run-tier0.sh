@@ -128,21 +128,49 @@ if [ "${#lint_targets[@]}" -gt 0 ]; then
   scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}"
 fi
 
-# Run modular V3 behavioral specs plus pure-repo root specs.
+# Run modular V3 behavioral specs (including guard & workflow-policy suites) and pure-repo root specs.
+# Run harness/CI specs under the scrubbed worker-judge environment (GITHUB_EVENT_NAME=issue_comment, JUDGE_IN_SPEC=1,
+# isolated git config) so ambient runner/git state regressions fail fast in Tier-0.
+if [ -d spec/ci ]; then
+  [ -f spec/ci/guard.test.mjs ] || { echo "run-tier0: missing required spec/ci/guard.test.mjs" >&2; exit 1; }
+  [ -f spec/ci/workflow-policy.test.mjs ] || { echo "run-tier0: missing required spec/ci/workflow-policy.test.mjs" >&2; exit 1; }
+fi
+
+scrubbed_specs=()
+for pat in spec/ci/*.test.mjs spec/harness/*.test.mjs spec/harness-v2.test.mjs; do
+  [ -f "$pat" ] || continue
+  scrubbed_specs+=("$pat")
+done
+if [ "${#scrubbed_specs[@]}" -gt 0 ]; then
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+    -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
+    -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    GITHUB_EVENT_NAME=issue_comment \
+    JUDGE_IN_SPEC=1 \
+    GIT_NO_REPLACE_OBJECTS=1 \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_ATTR_NOSYSTEM=1 \
+    GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'" \
+    node --test "${scrubbed_specs[@]}"
+fi
+
 test_files=()
-for pat in spec/bridge/*.test.mjs spec/harness/*.test.mjs spec/ci/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs; do
+for pat in spec/bridge/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs; do
   [ -f "$pat" ] || continue
   case "$pat" in
-    spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
+    spec/harness-v2.test.mjs|spec/external-extract.test.mjs|spec/external-inno-legacy.test.mjs|spec/external-inno-small.test.mjs)
       continue
       ;;
   esac
   test_files+=("$pat")
 done
-[ "${#test_files[@]}" -gt 0 ] || { echo "run-tier0: no test specs found" >&2; exit 1; }
-env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
-  -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
-  node --test "${test_files[@]}"
+[ "${#scrubbed_specs[@]}" -gt 0 ] || [ "${#test_files[@]}" -gt 0 ] || { echo "run-tier0: no test specs found" >&2; exit 1; }
+if [ "${#test_files[@]}" -gt 0 ]; then
+  env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+    -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    node --test "${test_files[@]}"
+fi
 
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
   pr_spec="${RUNNER_TEMP:-/tmp}/pr-spec.md"

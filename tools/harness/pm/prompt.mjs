@@ -66,7 +66,7 @@ function formatRecentMainCommits(raw = '') {
 const ACCEPT_CONTRACT_NOTE = [
   '### Strict `accept` Command Contract (HRN-04 / GHS-07)',
   '- Every filed or split task MUST contain exactly ONE fenced ```accept code block with ONE command line.',
-  '- ONLY `&&`-chained allowlisted commands are permitted: `npm [--prefix app|pm-work/project-bridge|tools/e2e] test|run <script>`, `cargo test|check|build|clippy|fmt --check ...`, `node [--test] <allowlisted-script>`, `bash <guard|spec|tools/harness>/<script>.sh`.',
+  '- ONLY `&&`-chained allowlisted commands are permitted: `npm [--prefix app|pm-work/project-bridge|tools/e2e] test|run <script>`, `cargo test|check|build|clippy|fmt --check ...`, `node [--test] <allowlisted-script>`, `bash <guard|spec>/<script>.sh`.',
   '- FORBIDDEN: pipes (`|`), redirects (`>`, `<`), subshells (`$()`, backticks), `;`, `||`, `&`, `pm-work/findings/*.md` checks, `cargo test --no-run`, `--list`, `curl`, `eval`, or non-allowlisted commands.',
   '- Workers CANNOT edit HRN-01 locked paths (`AGENTS.md`, `docs/DECISIONS.md`, `docs/HARNESS_V3.md`, `pm-work/ledger/instructions.tsv`, `pm-work/project-bridge/`, `tools/harness/`, `tools/perf-gate/`, `guard/`, `.github/`, `.opencode/`, `spec/{bridge,harness,ci}/`).',
 ].join('\n');
