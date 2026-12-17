@@ -2436,7 +2436,97 @@ const PLUGIN_INTEGRATION_TAIL_RE =
   /(?:統合(?!後|時|済)|1\s*wasm|[:：]\s*(?:Plugin\s+database|Mixer\s+FX|Channel\s+Rack))[^\n]*$/i;
 const PLUGIN_DB_EXTERNAL_TAIL_RE = /を\s*Plugin\s+database\s*の外部[^\n]*$/i;
 const HOST_BOILERPLATE_PHRASE_RE = /\b(?:plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
+// Matches Stage-1 external plugin loader clauses:
+// 1. "<Plugin> の [共有コアと] (VST[23]?|SSX|共有コア) を wrp1 [の ... 境界] で 読み込/ロード" (requires wrp1)
+// 2. "<Plugin> を wrp1 [の ... 境界] で 読み込/ロード" (requires wrp1)
+// 3. "<Plugin> の SSX [本体|ローダー|プラグイン] を 読み込/ロード" (Softube SSX loader, e.g. #2191)
+// Trailing `(?!後|時|済)` keeps post-load defect follow-ups ("読み込み後に crash") outside loader staging.
+const WRP1_BRIDGE_SRC = 'wrp1(?:\\s*の\\s*(?:VST[23]?|ホスト)?\\s*境界)?\\s*(?:経由)?[でへ]\\s*';
+const LOADER_VERB_SRC = '(?:読み込(?:み|む|め)|ロード(?:し|す|でき))(?!後|時|済)';
+const EXTERNAL_LOADER_BRIDGE_SRC = `(?:の\\s*(?:(?:共有コア(?:と|・)\\s*)?(?:VST[23]?|SSX)(?:\\s*(?:本体|ローダー|プラグイン))?|共有コア)\\s*を\\s*${WRP1_BRIDGE_SRC}|を\\s*${WRP1_BRIDGE_SRC}|の\\s*SSX(?:\\s*(?:本体|ローダー|プラグイン))?\\s*を\\s*)${LOADER_VERB_SRC}`;
+const PLUGIN_LOADER_TAIL_RE = new RegExp(`${EXTERNAL_LOADER_BRIDGE_SRC}[^\\n]*$`, 'i');
+const LOADER_BOILERPLATE_PHRASE_RE =
+  /\b(?:wrp1|ssx|getpluginfactory|vstpluginmain|plugin\s+database|mixer\s+fx|channel\s+rack)\b/gi;
+const NON_PLUGIN_LOADER_ENTITY_TOKENS = new Set([
+  'wrp1', 'wrapper', 'fruity', 'host', 'runtime', 'loader', 'boundary', 'pe', 'ssx', 'core', 'guest',
+]);
+const INFRA_SNAKE_SYMBOL_RE = /^(?:wrp\d*|ss)_[a-z0-9_]+$/;
+const SOURCE_FILE_ENTITY_RE = /\.(?:c|h|rs|ts|tsx|js|mjs|sh|tsv|json|md|yml|yaml|txt)$/i;
 const VERSION_UNIT_AFTER_RE = /^\s*(?:件|段|波|弾|回|秒|分|%|hz|fps|ms|px|mb|gb|kb|プラグイン|wasm)(?![A-Za-z0-9_])/i;
+
+function isPathLikeSubjectToken(raw) {
+  if (/^(?:lift|app|tools|spec|guard|docs|ci|inputs|pm-work)\//i.test(raw)) return true;
+  if (/\.(?:c|h|rs|ts|tsx|js|mjs|sh|tsv|json|jsonc|md|yml|yaml|txt|css|html|wasm|dll|exe|vst3?|ssx|fst|flp|zip)$/i.test(raw)) {
+    return true;
+  }
+  return /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9.-]+)+$/.test(raw);
+}
+
+function tokenizeSubjectText(nfkc) {
+  const splitCamel = (s) =>
+    s
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+  const expandSegment = (seg) => {
+    const segLower = seg.toLowerCase();
+    const brandAlias = BRAND_CANONICAL_ALIASES.get(segLower);
+    if (brandAlias) return [brandAlias];
+    const khsPrefixed = /^khs[_-](.+)$/i.exec(seg);
+    if (khsPrefixed) return ['kilohearts', ...splitCamel(khsPrefixed[1])];
+    return splitCamel(seg);
+  };
+  const matches = [...nfkc.matchAll(/[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*/g)];
+  const out = [];
+  for (let i = 0; i < matches.length; i++) {
+    const raw = matches[i][0];
+    if (!/[A-Za-z]/.test(raw)) continue;
+    const start = matches[i].index ?? 0;
+    const end = start + raw.length;
+    const rawLower = raw.toLowerCase();
+    const parts = raw.includes('/')
+      ? isPathLikeSubjectToken(raw)
+        ? [rawLower]
+        : raw.split('/').flatMap(expandSegment)
+      : expandSegment(raw);
+    const keptParts = parts.filter((p) => /[a-z]/.test(p) && !GENERIC_TITLE_SUBJECT_TOKENS.has(p));
+    if (keptParts.length === 0) continue;
+    const lastPart = keptParts[keptParts.length - 1];
+    const next = matches[i + 1];
+    const verMatch = next && !/^v[12]$/i.test(next[0]) ? /^(v)?(\d{1,2}(?:\.\d{1,3})*)$/i.exec(next[0]) : null;
+    if (verMatch && !SHARED_BRAND_PREFIX_TOKENS.has(lastPart)) {
+      const between = nfkc.slice(end, next.index ?? end);
+      const afterNext = nfkc.slice((next.index ?? 0) + next[0].length);
+      if (/^[ \t]+$/.test(between)) {
+        if (!VERSION_UNIT_AFTER_RE.test(afterNext)) {
+          const normVer = verMatch[2].replace(/(?:\.0)+$/, '');
+          if (/^\d+(?:\.\d+)*$/.test(normVer)) {
+            keptParts[keptParts.length - 1] = `${lastPart}:${normVer}`;
+            if (verMatch[1]) i++;
+          }
+        } else if (verMatch[1]) {
+          i++;
+        }
+      }
+    }
+    for (const p of keptParts) out.push(p);
+  }
+  return new Set(out);
+}
+
+function isValidExternalLoaderEntityPrefix(prefix) {
+  const trimmed = String(prefix ?? '').trim();
+  if (!trimmed || SOURCE_FILE_ENTITY_RE.test(trimmed)) return false;
+  const tokens = tokenizeSubjectText(trimmed);
+  if (tokens.size === 0) return false;
+  if ([...tokens].some((t) => t.includes('/'))) return false;
+  return ![...tokens].every((t) => {
+    const stem = t.replace(/:\d+(?:\.\d+)*$/, '');
+    return NON_PLUGIN_LOADER_ENTITY_TOKENS.has(stem) || INFRA_SNAKE_SYMBOL_RE.test(stem);
+  });
+}
 
 function stripPluginHostBoilerplate(nfkc) {
   let out = nfkc;
@@ -2445,6 +2535,10 @@ function stripPluginHostBoilerplate(nfkc) {
   }
   if (PLUGIN_INTEGRATION_TITLE_HINT_RE.test(out)) {
     out = out.replace(PLUGIN_INTEGRATION_TAIL_RE, (tail) => tail.replace(HOST_BOILERPLATE_PHRASE_RE, ' '));
+  }
+  const loaderMatch = PLUGIN_LOADER_TAIL_RE.exec(out);
+  if (loaderMatch && isValidExternalLoaderEntityPrefix(out.slice(0, loaderMatch.index).trim())) {
+    out = `${out.slice(0, loaderMatch.index)}${loaderMatch[0].replace(LOADER_BOILERPLATE_PHRASE_RE, ' ')}`;
   }
   return out;
 }
@@ -2456,47 +2550,7 @@ export function extractTitleSubjectTokens(title = '') {
       .replace(WAVE_ORDINAL_RE, ' ')
       .replace(/\b(?:[Cc]-\d+|[Pp][123]|[Ll]-\d+)\b/g, ' '),
   );
-  const splitCamel = (s) =>
-    s
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-  const matches = [...nfkc.matchAll(/[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*/g)];
-  const out = [];
-  for (let i = 0; i < matches.length; i++) {
-    const raw = matches[i][0];
-    if (!/[A-Za-z]/.test(raw)) continue;
-    const start = matches[i].index ?? 0;
-    const end = start + raw.length;
-    const rawLower = raw.toLowerCase();
-    const brandAlias = BRAND_CANONICAL_ALIASES.get(rawLower);
-    const khsPrefixed = !brandAlias ? /^khs[_-](.+)$/i.exec(raw) : null;
-    const parts = brandAlias
-      ? [brandAlias]
-      : khsPrefixed
-        ? ['kilohearts', ...splitCamel(khsPrefixed[1])]
-        : raw.includes('/')
-          ? [rawLower]
-          : splitCamel(raw);
-    const keptParts = parts.filter((p) => /[a-z]/.test(p) && !GENERIC_TITLE_SUBJECT_TOKENS.has(p));
-    if (keptParts.length === 0) continue;
-    const lastPart = keptParts[keptParts.length - 1];
-    const next = matches[i + 1];
-    if (next && /^\d{1,2}(?:\.\d{1,3})*$/.test(next[0]) && !SHARED_BRAND_PREFIX_TOKENS.has(lastPart)) {
-      const between = nfkc.slice(end, next.index ?? end);
-      const afterNext = nfkc.slice((next.index ?? 0) + next[0].length);
-      if (/^[ \t]+$/.test(between) && !VERSION_UNIT_AFTER_RE.test(afterNext)) {
-        const normVer = next[0].replace(/(?:\.0)+$/, '');
-        if (/^\d+(?:\.\d+)*$/.test(normVer)) {
-          keptParts[keptParts.length - 1] = `${lastPart}:${normVer}`;
-        }
-      }
-    }
-    for (const p of keptParts) out.push(p);
-  }
-  return new Set(out);
+  return tokenizeSubjectText(nfkc);
 }
 
 function compactEntityKey(tokens, { sorted = false } = {}) {
@@ -2541,11 +2595,27 @@ const TEMPLATE_SUBSET_PRODUCT_TOKENS = new Set([
   'comb', 'formant', 'ladder', 'nonlinear', 'phase', 'table', 'transient', 'trance', 'g2', 'g3',
 ]);
 
-const SINGLE_PLUGIN_TEMPLATE_RES = [
-  /^(?:(?:内蔵(?:エフェクト|インストゥルメント|ジェネレーター?)|外部(?:プラグイン|VST[23]?))\s+)?(.+?)\s+を[、,]?\s*1\s*プラグイン\s*1\s*wasm\b/i,
-  /^([^\n]+?)\s+を\s*Plugin\s+database\s*の外部/i,
-  /^(?:外部\s*(?:プラグイン|VST[23]?)\s+)?([^\n]+?)(?:\s*を\s*|\s*の\s*|\s+)外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
-  /^外部\s*(?:プラグイン|VST[23]?)\s+([^\n]+?)\s+を\s*(?:単体で|個別に|独立して)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+const SINGLE_PLUGIN_TEMPLATE_SPECS = [
+  {
+    stage: 'integration',
+    re: /^(?:(?:内蔵(?:エフェクト|インストゥルメント|ジェネレーター?)|外部(?:プラグイン|VST[23]?))\s+)?(.+?)\s+を[、,]?\s*1\s*プラグイン\s*1\s*wasm\b/i,
+  },
+  {
+    stage: 'integration',
+    re: /^([^\n]+?)\s+を\s*Plugin\s+database\s*の外部/i,
+  },
+  {
+    stage: 'integration',
+    re: /^(?:外部\s*(?:プラグイン|VST[23]?)\s+)?([^\n]+?)(?:\s*を\s*|\s*の\s*|\s+)外部\s*(?:VST[23]?|プラグイン)\s*(?:の|を|として|で)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+  },
+  {
+    stage: 'integration',
+    re: /^外部\s*(?:プラグイン|VST[23]?)\s+([^\n]+?)\s+を\s*(?:単体で|個別に|独立して)?\s*(?:統合|実装|登録|導入)(?!後|時|済)/i,
+  },
+  {
+    stage: 'loader',
+    re: new RegExp(`^(?:外部\\s*(?:プラグイン|VST[23]?)\\s+)?([^\\n]+?)\\s*${EXTERNAL_LOADER_BRIDGE_SRC}`, 'i'),
+  },
 ];
 const MULTI_PLUGIN_ENTITY_SEP_RE =
   /(?:[・〜~／/+]|、|,|\band\b|\d+\s*[:：]|(?<=[A-Za-z0-9])\s*と\s*(?=[A-Za-z0-9]))/i;
@@ -2553,17 +2623,20 @@ const MULTI_PLUGIN_ENTITY_SEP_RE =
 function extractSingleTemplatePluginEntity(title = '') {
   const nfkc = String(title ?? '').normalize('NFKC').trim();
   let rawEntity = '';
-  for (const re of SINGLE_PLUGIN_TEMPLATE_RES) {
-    const m = re.exec(nfkc);
+  let stage = '';
+  for (const spec of SINGLE_PLUGIN_TEMPLATE_SPECS) {
+    const m = spec.re.exec(nfkc);
     if (m) {
       rawEntity = m[1].trim();
+      stage = spec.stage;
       break;
     }
   }
   if (!rawEntity || MULTI_PLUGIN_ENTITY_SEP_RE.test(rawEntity)) return null;
+  if (stage === 'loader' && !isValidExternalLoaderEntityPrefix(rawEntity)) return null;
   const tokens = extractTitleSubjectTokens(rawEntity);
   if (tokens.size === 0) return null;
-  return { rawEntity, tokens };
+  return { rawEntity, tokens, stage };
 }
 
 // Advisory heuristic extracting external plugin binary stems (.vst3, .vst3_64, .vst, .ssx) from
@@ -2639,7 +2712,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
       (tokenMajor(tplOnlyA[0]) === null || tokenMajor(tplOnlyB[0]) === null);
     const isBuiltinA = /^内蔵/.test(String(titleA ?? '').trim());
     const isBuiltinB = /^内蔵/.test(String(titleB ?? '').trim());
-    const samePluginCategory = isBuiltinA === isBuiltinB;
+    const samePluginCategory = isBuiltinA === isBuiltinB && tplA.stage === tplB.stage;
     const isProperSubset = tplOnlyA.length === 0 || tplOnlyB.length === 0;
     const isBrandPrefixOnlyExtra = (tokens) => {
       const stems = new Set(tokens.map(tokenStem));
@@ -2687,9 +2760,15 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
   const mb = new Set([...sb].map(toMajorToken));
   const onlyA = [...ma].filter((t) => !mb.has(t));
   const onlyB = [...mb].filter((t) => !ma.has(t));
+  const stemsAAll = new Set([...ma].map(tokenStem));
+  const stemsBAll = new Set([...mb].map(tokenStem));
+  const wholeTitleSameStemUnversioned =
+    onlyA.length === 1 &&
+    onlyB.length === 1 &&
+    tokenStem(onlyA[0]) === tokenStem(onlyB[0]) &&
+    !sharesDistinctUnversionedBrand(stemsAAll, stemsBAll) &&
+    (tokenMajor(onlyA[0]) === null || tokenMajor(onlyB[0]) === null);
   const isWholeTitleSameEntityOrEdition = (() => {
-    const stemsAAll = new Set([...ma].map(tokenStem));
-    const stemsBAll = new Set([...mb].map(tokenStem));
     const isBrandOrEditionExtra = (tokens) => {
       const stems = new Set(tokens.map(tokenStem));
       return [...stems].every(
@@ -2709,15 +2788,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
     ) {
       return true;
     }
-    if (
-      onlyA.length === 1 &&
-      onlyB.length === 1 &&
-      tokenStem(onlyA[0]) === tokenStem(onlyB[0]) &&
-      !sharesDistinctUnversionedBrand(stemsAAll, stemsBAll) &&
-      (tokenMajor(onlyA[0]) === null || tokenMajor(onlyB[0]) === null)
-    ) {
-      return true;
-    }
+    if (wholeTitleSameStemUnversioned) return true;
     return isBrandOrEditionExtra([...onlyA, ...onlyB]);
   })();
   if (sameTemplateEntity && !isWholeTitleSameEntityOrEdition) {
@@ -2726,6 +2797,7 @@ function analyzeTitleSubjects(titleA = '', titleB = '') {
   if (
     onlyA.length === 0 ||
     onlyB.length === 0 ||
+    wholeTitleSameStemUnversioned ||
     compactEntityKey(onlyA) === compactEntityKey(onlyB) ||
     compactEntityKey(onlyA, { sorted: true }) === compactEntityKey(onlyB, { sorted: true })
   ) {
