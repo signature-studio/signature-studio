@@ -6182,3 +6182,526 @@ fn imagehlp_answers_the_pe_header_of_a_mapped_view() {
         String::from_utf8_lossy(&run.stderr),
     );
 }
+
+/// The virtual ASIO driver (ss_asio.c) reports the output latency the host compensates with. A block written at a callback
+/// is audible after the lead minus its own block: the write cursor holds `lead` frames ahead of the play cursor, and the block
+/// the host writes is the last `bs` of them. GetLatencies is queried before Start, while Start may run the playing thread on an
+/// OS Web Worker or, when the runtime cannot start one, on a cooperative thread. The lead is the same on both paths, so the
+/// reported value is checked before and after Start on each of them. The harness drives the IASIO vtable through ss_asio_try_slot,
+/// as the guest does. The guest's buffer switch writes a marker to the output buffers, Out 1 left and Out 2 right, so the block
+/// handover is checked with content: the marker is in the ring at the frame the reported output latency names.
+///
+/// Scope: this checks the driver's reported latency (the PDC the host sees) and the block handover of the ring, and nothing else.
+/// Multi-send and sidechain routing are not fixed here and are not in the C runtime. Evidence on HEAD: lift/runtime/ss_asio.c fixes the
+/// driver at ASIO_NUM_IN = 2 inputs and ASIO_NUM_OUT = 2 outputs, with no send or sidechain bus; lift/runtime/ss_thread.c
+/// (asio_thread_kind) matches the lifted FL thread TMixerThread_ASIO and promotes it to an OS Web Worker, so the send and sidechain
+/// graph runs in the lifted mixer code; tools/e2e/scenarios/audio/route-insert-output.mjs drives that routing through the engine UI.
+/// No harness here runs that mixer, so a defect on those routes needs its own Issue (a split from #2141).
+const C_ASIO_LATENCY_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_asio.h"
+#include "ss_audio_ring.h"
+#include "ss_callback.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define SLOT_START          7u
+#define SLOT_STOP           8u
+#define SLOT_GET_LATENCIES  10u
+#define SLOT_CREATE_BUFFERS 19u
+#define SLOT_DISPOSE        20u
+
+#define CB_BUFFER_SWITCH    UINT64_C(0x5000)
+
+uint64_t R[16];
+static uint64_t g_stack[16];
+static uint8_t g_infos[4 * 24];
+static uint32_t g_callbacks;
+static float g_marker;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+uint64_t ss_sys_clock_ticks(void)
+{
+    return 0;
+}
+
+uint64_t ss_sys_clock_sample_ticks(void)
+{
+    return 0;
+}
+
+/* The guest's bufferSwitch: call n writes the marker 1000 + n to frame 0 of the buffer it is given, Out 1 to the left channel and Out 2 to the
+ * right one (the output entries of g_infos are 2 and 3). check_handover reads the marker back from the ring. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t left = 0, right = 0;
+    float *l, *r;
+
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    CHECK(va == CB_BUFFER_SWITCH);
+    CHECK(rcx < 2u);
+    g_callbacks++;
+    g_marker = 1000.0f + (float)g_callbacks;
+    memcpy(&left, g_infos + 2u * 24u + 8u + 8u * rcx, 8);
+    memcpy(&right, g_infos + 3u * 24u + 8u + 8u * rcx, 8);
+    l = (float *)(uintptr_t)left;
+    r = (float *)(uintptr_t)right;
+    l[0] = g_marker;
+    r[0] = -g_marker;
+    return 0;
+}
+
+/* The path the next Start takes: is_os 1 is an OS Web Worker, is_os 0 the cooperative fallback. The spawn only records the body:
+ * check_handover runs it on this thread, with ss_is_os_worker set to the path, and reads back the blocks it writes. */
+static int g_spawn_is_os;
+static void (*g_body)(uint64_t);
+static uint64_t g_body_arg;
+
+uint64_t ss_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out)
+{
+    g_body = body;
+    g_body_arg = arg;
+    if (is_os_out) *is_os_out = g_spawn_is_os;
+    return 0x1000u;
+}
+
+static const uint8_t CLSID_ASIO[16] = {
+    0xD0, 0x57, 0x6A, 0x51, 0x31, 0x7E, 0x8F, 0x4B, 0x9A, 0x12, 0x55, 0x54, 0x55, 0x44, 0x49, 0x4F
+};
+static const uint8_t IID_UNKNOWN[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+
+/* One IASIO method call: the arguments in the registers, the fifth one on the guest stack (ss_arg(5)). */
+static uint64_t call_slot(unsigned slot, uint64_t drv, uint64_t r2, uint64_t r8, uint64_t r9, uint64_t arg5)
+{
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = arg5;
+    R[1] = drv;
+    R[2] = r2;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = r8;
+    R[9] = r9;
+    CHECK(ss_asio_try_slot(SS_ASIO_SLOT_BASE + SS_ASIO_SLOT_STEP * (uint64_t)slot));
+    return R[0];
+}
+
+static uint64_t create_driver(void)
+{
+    uint64_t ppv = 0;
+    uint32_t hr = 1u;
+
+    CHECK(ss_asio_cocreate((uint64_t)(uintptr_t)CLSID_ASIO, 0, 0, (uint64_t)(uintptr_t)IID_UNKNOWN, (uint64_t)(uintptr_t)&ppv, &hr) == 1);
+    CHECK(hr == 0u);
+    CHECK(ppv != 0u);
+    return ppv;
+}
+
+/* two inputs and two outputs, mono buffers of bs frames; the buffer switch is the guest callback CB_BUFFER_SWITCH */
+static void create_buffers(uint64_t drv, uint32_t bs)
+{
+    uint64_t cbs[4] = { CB_BUFFER_SWITCH, 0, 0, 0 };
+    unsigned i;
+
+    memset(g_infos, 0, sizeof g_infos);
+    for (i = 0; i < 4u; i++) {
+        uint32_t is_in = i < 2u ? 1u : 0u;
+        uint32_t ch = i % 2u;
+
+        memcpy(g_infos + i * 24u, &is_in, 4);
+        memcpy(g_infos + i * 24u + 4u, &ch, 4);
+    }
+    CHECK(call_slot(SLOT_CREATE_BUFFERS, drv, (uint64_t)(uintptr_t)g_infos, 4u, bs, (uint64_t)(uintptr_t)cbs) == 0u);
+}
+
+static void latencies(uint64_t drv, uint32_t *in_lat, uint32_t *out_lat)
+{
+    *in_lat = 0xFFFFFFFFu;
+    *out_lat = 0xFFFFFFFFu;
+    CHECK(call_slot(SLOT_GET_LATENCIES, drv, (uint64_t)(uintptr_t)in_lat, (uint64_t)(uintptr_t)out_lat, 0u, 0u) == 0u);
+}
+
+/* The write cursor holds `lead` frames ahead of the play cursor, and the block the host writes at a callback is the last `bs` of them.
+ * With the play cursor frozen at 0 (the harness clock reads 0), the first frame of that block is the latency the driver reports.
+ * The ring outlives the driver, so its cursors are reset first. Each body call fills at most 8 blocks (the burst limit), so the
+ * body is called until the lead is filled, on both paths and for every block size. */
+static void check_handover(uint64_t drv, uint32_t bs, uint32_t want_lead, uint32_t want_out, int is_os)
+{
+    ss_audio_ring_t *r = ss_audio_ring_get();
+    const ss_audio_block *last;
+    uint32_t in_lat, out_lat, n;
+
+    r->write_frames = 0;
+    r->read_frames = 0;
+    g_spawn_is_os = is_os;
+    ss_is_os_worker = is_os;
+    g_body = NULL;
+    CHECK(call_slot(SLOT_START, drv, 0u, 0u, 0u, 0u) == 0u);
+    CHECK(g_body != NULL);
+    for (n = 0; n < 64u && r->write_frames < want_lead; n++) g_body(g_body_arg);
+    CHECK(r->write_frames == want_lead);
+    CHECK(r->lead_frames == want_lead);
+    last = &r->blocks[(r->blocks_total - 1u) % SS_AUDIO_BLOCK_LOG];
+    CHECK(last->frames == bs);
+    CHECK(last->first_frame == want_lead - bs);
+    CHECK(ss_audio_consumed() == 0u);
+    latencies(drv, &in_lat, &out_lat);
+    CHECK(in_lat == bs);
+    CHECK(out_lat == want_out);
+    CHECK(in_lat + out_lat == want_lead);
+    CHECK(out_lat == last->first_frame - ss_audio_consumed());
+    /* The guest's last callback wrote its marker to frame 0 of the block it filled. The output plays that frame after out_lat frames: Out 1 on the left,
+     * Out 2 on the right, and the frame after it is silence. */
+    {
+        const float *frames = ss_audio_ring_data();
+        uint64_t at = out_lat % SS_AUDIO_RING_FRAMES;
+
+        CHECK(frames[at * 2u] == g_marker);
+        CHECK(frames[at * 2u + 1u] == -g_marker);
+        CHECK(frames[at * 2u + 2u] == 0.0f);
+        CHECK(frames[at * 2u + 3u] == 0.0f);
+    }
+    CHECK(call_slot(SLOT_STOP, drv, 0u, 0u, 0u, 0u) == 0u);
+    ss_is_os_worker = 0;
+}
+
+static void check_output_latency(uint64_t drv, uint32_t bs, uint32_t want_out)
+{
+    uint32_t in_lat, out_lat;
+    uint32_t want_lead = want_out + bs;
+
+    create_buffers(drv, bs);
+    latencies(drv, &in_lat, &out_lat);
+    CHECK(in_lat == bs);
+    CHECK(out_lat == want_out);
+    CHECK(in_lat + out_lat == want_lead);
+
+    /* Start on the OS Web Worker path, then on the cooperative fallback: the reported value stays the lead the thread keeps. */
+    for (g_spawn_is_os = 1; g_spawn_is_os >= 0; g_spawn_is_os--) {
+        CHECK(call_slot(SLOT_START, drv, 0u, 0u, 0u, 0u) == 0u);
+        latencies(drv, &in_lat, &out_lat);
+        CHECK(in_lat == bs);
+        CHECK(out_lat == want_out);
+        CHECK(in_lat + out_lat == want_lead);
+        CHECK(call_slot(SLOT_STOP, drv, 0u, 0u, 0u, 0u) == 0u);
+    }
+
+    /* The block handover and the reported value are checked after Start on both paths, for every block size. */
+    check_handover(drv, bs, want_lead, want_out, 1);
+    check_handover(drv, bs, want_lead, want_out, 0);
+
+    CHECK(call_slot(SLOT_DISPOSE, drv, 0u, 0u, 0u, 0u) == 0u);
+}
+
+/* A Stop leaves the frames written before it in the ring: an external consumer that stopped reading keeps its play cursor, and the write
+ * cursor stays ahead of it. Here the play cursor is 0 and the write cursor starts half a lead ahead (1792 frames at 512-frame blocks). Start
+ * must begin the blocks at the play cursor on both thread paths; otherwise the blocks fill the lead from the stale position, the
+ * write cursor ends past the lead, and the last block is not audible at the reported output latency. */
+static void check_restart_after_stop(uint64_t drv, uint32_t bs, uint32_t want_out)
+{
+    ss_audio_ring_t *r = ss_audio_ring_get();
+    uint32_t want_lead = want_out + bs;
+    uint32_t n;
+    const ss_audio_block *last;
+    int is_os;
+
+    create_buffers(drv, bs);
+    for (is_os = 1; is_os >= 0; is_os--) {
+        r->write_frames = want_lead / 2u;
+        r->read_frames = 0;
+        g_spawn_is_os = is_os;
+        ss_is_os_worker = is_os;
+        g_body = NULL;
+        CHECK(call_slot(SLOT_START, drv, 0u, 0u, 0u, 0u) == 0u);
+        CHECK(g_body != NULL);
+        for (n = 0; n < 64u && r->write_frames < want_lead; n++) g_body(g_body_arg);
+        CHECK(r->write_frames == want_lead);
+        last = &r->blocks[(r->blocks_total - 1u) % SS_AUDIO_BLOCK_LOG];
+        CHECK(last->frames == bs);
+        CHECK(last->first_frame == want_lead - bs);
+        CHECK(ss_audio_consumed() == 0u);
+        CHECK(last->first_frame - ss_audio_consumed() == want_out);
+        CHECK(call_slot(SLOT_STOP, drv, 0u, 0u, 0u, 0u) == 0u);
+    }
+    CHECK(call_slot(SLOT_DISPOSE, drv, 0u, 0u, 0u, 0u) == 0u);
+}
+
+int main(void)
+{
+    uint64_t drv = create_driver();
+
+    /* 44.1 kHz: the lead is 75 ms of blocks on a cooperative thread, or 6x512 / 3x1024 blocks on an OS Web Worker, whichever is larger. */
+    /* 512-frame blocks: the lead is 7 blocks = 3584 frames; the first frame of a block is audible after lead - bs = 3072 frames
+     * (69.7 ms), not after one block. */
+    check_output_latency(drv, 512u, 3072u);
+    /* 1024-frame blocks: the lead is 4 blocks = 4096 frames, so the output latency is 3072 frames. */
+    check_output_latency(drv, 1024u, 3072u);
+    /* 2048-frame blocks: the lead is 3 blocks = 6144 frames (the OS Web Worker floor), so the output latency is 4096 frames. */
+    check_output_latency(drv, 2048u, 4096u);
+    /* 128-frame blocks: the lead is 26 blocks = 3328 frames. */
+    check_output_latency(drv, 128u, 3200u);
+    /* A restart after a Stop that left the write cursor half a lead ahead (1792 frames): 512-frame blocks, output latency 3072 frames. */
+    check_restart_after_stop(drv, 512u, 3072u);
+
+    return 0;
+}
+"#;
+
+/// A single output route: the driver is created with one output channel only. Out 1 alone is published on both channels (a mono
+/// route is mirrored to the right), Out 2 alone is published on the right channel only and the left stays silent. The guest's
+/// marker is checked at the reported output latency, as in C_ASIO_LATENCY_HARNESS, so a block sent to the wrong route fails here.
+const C_ASIO_ROUTE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_asio.h"
+#include "ss_audio_ring.h"
+#include "ss_callback.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define SLOT_START          7u
+#define SLOT_STOP           8u
+#define SLOT_GET_LATENCIES  10u
+#define SLOT_CREATE_BUFFERS 19u
+#define SLOT_DISPOSE        20u
+
+#define CB_BUFFER_SWITCH    UINT64_C(0x5000)
+
+uint64_t R[16];
+static uint64_t g_stack[16];
+static uint8_t g_info[24];
+static uint32_t g_callbacks;
+static float g_marker;
+static float g_sign;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+uint64_t ss_sys_clock_ticks(void)
+{
+    return 0;
+}
+
+uint64_t ss_sys_clock_sample_ticks(void)
+{
+    return 0;
+}
+
+/* The guest's bufferSwitch writes the marker to frame 0 of the one output buffer it was given: +marker for Out 1, -marker for Out 2. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t buf = 0;
+    float *f;
+
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    CHECK(va == CB_BUFFER_SWITCH);
+    CHECK(rcx < 2u);
+    g_callbacks++;
+    g_marker = 1000.0f + (float)g_callbacks;
+    memcpy(&buf, g_info + 8u + 8u * rcx, 8);
+    f = (float *)(uintptr_t)buf;
+    f[0] = g_sign * g_marker;
+    return 0;
+}
+
+static void (*g_body)(uint64_t);
+static uint64_t g_body_arg;
+
+uint64_t ss_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out)
+{
+    g_body = body;
+    g_body_arg = arg;
+    if (is_os_out) *is_os_out = 0;
+    return 0x1000u;
+}
+
+static const uint8_t CLSID_ASIO[16] = {
+    0xD0, 0x57, 0x6A, 0x51, 0x31, 0x7E, 0x8F, 0x4B, 0x9A, 0x12, 0x55, 0x54, 0x55, 0x44, 0x49, 0x4F
+};
+static const uint8_t IID_UNKNOWN[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+
+static uint64_t call_slot(unsigned slot, uint64_t drv, uint64_t r2, uint64_t r8, uint64_t r9, uint64_t arg5)
+{
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = arg5;
+    R[1] = drv;
+    R[2] = r2;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = r8;
+    R[9] = r9;
+    CHECK(ss_asio_try_slot(SS_ASIO_SLOT_BASE + SS_ASIO_SLOT_STEP * (uint64_t)slot));
+    return R[0];
+}
+
+static uint64_t create_driver(void)
+{
+    uint64_t ppv = 0;
+    uint32_t hr = 1u;
+
+    CHECK(ss_asio_cocreate((uint64_t)(uintptr_t)CLSID_ASIO, 0, 0, (uint64_t)(uintptr_t)IID_UNKNOWN, (uint64_t)(uintptr_t)&ppv, &hr) == 1);
+    CHECK(hr == 0u);
+    CHECK(ppv != 0u);
+    return ppv;
+}
+
+static void check_route(uint64_t drv, uint32_t bs, uint32_t ch, uint32_t want_out)
+{
+    uint64_t cbs[4] = { CB_BUFFER_SWITCH, 0, 0, 0 };
+    ss_audio_ring_t *r = ss_audio_ring_get();
+    uint32_t is_in = 0u, chan = ch, want_lead = want_out + bs, in_lat, out_lat, n;
+    const float *frames;
+
+    memset(g_info, 0, sizeof g_info);
+    memcpy(g_info + 0u, &is_in, 4);
+    memcpy(g_info + 4u, &chan, 4);
+    g_sign = ch == 0u ? 1.0f : -1.0f;
+    CHECK(call_slot(SLOT_CREATE_BUFFERS, drv, (uint64_t)(uintptr_t)g_info, 1u, bs, (uint64_t)(uintptr_t)cbs) == 0u);
+
+    in_lat = 0xFFFFFFFFu;
+    out_lat = 0xFFFFFFFFu;
+    CHECK(call_slot(SLOT_GET_LATENCIES, drv, (uint64_t)(uintptr_t)&in_lat, (uint64_t)(uintptr_t)&out_lat, 0u, 0u) == 0u);
+    CHECK(out_lat == want_out);
+
+    r->write_frames = 0;
+    r->read_frames = 0;
+    g_body = NULL;
+    CHECK(call_slot(SLOT_START, drv, 0u, 0u, 0u, 0u) == 0u);
+    CHECK(g_body != NULL);
+    for (n = 0; n < 64u && r->write_frames < want_lead; n++) g_body(g_body_arg);
+    CHECK(r->write_frames == want_lead);
+
+    frames = ss_audio_ring_data();
+    if (ch == 0u) {
+        CHECK(frames[want_out * 2u] == g_marker);
+        CHECK(frames[want_out * 2u + 1u] == g_marker);
+    } else {
+        CHECK(frames[want_out * 2u] == 0.0f);
+        CHECK(frames[want_out * 2u + 1u] == -g_marker);
+    }
+    CHECK(frames[want_out * 2u + 2u] == 0.0f);
+    CHECK(frames[want_out * 2u + 3u] == 0.0f);
+
+    CHECK(call_slot(SLOT_STOP, drv, 0u, 0u, 0u, 0u) == 0u);
+    CHECK(call_slot(SLOT_DISPOSE, drv, 0u, 0u, 0u, 0u) == 0u);
+}
+
+int main(void)
+{
+    uint64_t drv = create_driver();
+
+    /* 512-frame blocks: the output latency is 3072 frames, as in the two-channel test. */
+    check_route(drv, 512u, 0u, 3072u);
+    check_route(drv, 512u, 1u, 3072u);
+    /* 128-frame blocks: the output latency is 3200 frames. */
+    check_route(drv, 128u, 1u, 3200u);
+    return 0;
+}
+"#;
+
+fn run_asio_harness(name: &str, source: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_asio_{name}_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, source).expect("write C ASIO harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_asio.c"))
+        .arg(runtime_dir.join("ss_audio_ring.c"))
+        .arg(runtime_dir.join("ss_audio_transport.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the ASIO harness");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled ASIO harness");
+
+    assert!(
+        run.status.success(),
+        "ASIO harness {name} failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn asio_output_latency_is_the_ring_lead_less_one_block() {
+    run_asio_harness("latency", C_ASIO_LATENCY_HARNESS);
+}
+
+/// Guards the reported output latency on the single-output routes of asio_publish_block, which this change moves from one block to
+/// the lead less one block (it fails on the base ss_asio.c). It also characterizes the existing fallbacks on those routes, which
+/// this change does not touch: a left-only output is mirrored to the right, and a right-only output leaves the left channel on the
+/// silence buffer.
+#[test]
+fn asio_single_output_is_mirrored_or_silenced_at_the_reported_latency() {
+    run_asio_harness("route", C_ASIO_ROUTE_HARNESS);
+}

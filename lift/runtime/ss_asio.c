@@ -317,16 +317,18 @@ static uint32_t asio_target_lead(const asio_drv *d)
 {
     uint32_t bs = d && d->buf_size ? d->buf_size : ASIO_PREF_BUF;
     uint32_t rate = d && d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : 44100u;
-    uint32_t blocks, lead;
+    uint32_t want = (uint32_t)(((uint64_t)rate * ASIO_LEAD_TARGET_MS) / 1000u);
+    /* One lead for every thread path, so the output latency GetLatencies reports before Start is the one the playing thread keeps,
+     * whichever thread Start makes. The lead is the larger of the two paths' needs: ASIO_LEAD_TARGET_MS of blocks on the cooperative
+     * thread, and 6 blocks of 512 or 3 of 1024 on an OS Web Worker (absorbs multi-track DSP / JIT / GC spikes). The OS floor applies on
+     * both paths: 2048-frame blocks get 3 blocks (6144 frames) everywhere, 2048 frames (46 ms) more than the cooperative path alone needs.
+     * On an OS Web Worker the shared lead is the latency cost of that single value: 512-frame blocks get 3584 frames (81 ms at 44.1 kHz)
+     * and 128-frame blocks 3328 frames (75 ms). That latency is accepted for P3 (Song Mode without dropouts), the top priority in AGENTS.md. */
+    uint32_t coop_blocks = (want + bs - 1u) / bs;
+    uint32_t os_blocks = (bs >= 1024u) ? 3u : 6u;
+    uint32_t blocks = coop_blocks > os_blocks ? coop_blocks : os_blocks;
+    uint32_t lead;
 
-    if (d && (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) || ss_is_os_worker)) {
-        /* Dedicated OS Web Worker pthread: 6x512 (69.7 ms) or 3x1024 (69.7 ms) absorbs multi-track DSP / JIT / GC spikes without underruns. */
-        blocks = (bs >= 1024u) ? 3u : 6u;
-    } else {
-        uint32_t want = (uint32_t)(((uint64_t)rate * ASIO_LEAD_TARGET_MS) / 1000u);
-        blocks = (want + bs - 1u) / bs;
-        if (blocks < 2u) blocks = 2u;
-    }
     lead = blocks * bs;
     if (lead > SS_AUDIO_RING_FRAMES / 2u) lead = (SS_AUDIO_RING_FRAMES / 2u / bs) * bs;
     if (lead < bs * 2u) lead = bs * 2u;
@@ -422,12 +424,6 @@ static void asio_thread_body(uint64_t arg)
             ps->prio = ASIO_TIME_CRITICAL;
             if (ss_thread_note_priority) ss_thread_note_priority(ASIO_PSEUDO_CUR_THREAD, ASIO_TIME_CRITICAL);
         }
-    }
-
-    if (is_os) {
-        ss_audio_ring_t *r0 = ss_audio_ring_get();
-        ss_audio_ring_sync_consumer();
-        r0->write_frames = r0->read_frames;
     }
 
     while (__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) && __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE) == my_gen) {
@@ -695,7 +691,9 @@ static void m_start(void)
     ss_audio_clock_start();
     ss_audio_ring_sync_consumer();
     r = ss_audio_ring_get();
-    if (r->write_frames < r->read_frames) r->write_frames = r->read_frames;
+    /* Both thread paths write from the play cursor: a Stop can leave the write cursor ahead of it, and a path that kept that position
+     * would put its first block behind the output latency GetLatencies reports. */
+    r->write_frames = r->read_frames;
     __atomic_store_n(&d->os_worker, 0, __ATOMIC_RELEASE);
     r->lead_frames = asio_target_lead(d);
 
@@ -726,9 +724,7 @@ static void m_start(void)
         return;
     }
     __atomic_store_n(&d->os_worker, is_os, __ATOMIC_RELEASE);
-    if (is_os) {
-        r->lead_frames = asio_target_lead(d);
-    } else {
+    if (!is_os) {
         ss_audio_ring_set_state(SS_AUDIO_PLAYING);
     }
     d->thr_handle = h;
@@ -759,13 +755,25 @@ static void m_get_channels(void)
     R[0] = ASE_OK;
 }
 
+/* The output latency the host compensates with (PDC). A block written at a callback is audible after lead - bs frames: the write cursor holds
+ * `lead` frames ahead of the play cursor and the block is the last bs of them (asio_thread_body). The input latency stays bs (one captured
+ * block), so the round trip the host sees is bs + (lead - bs) = lead. That input side is a stated condition, not one the driver enforces: the
+ * capture (ss_js_capture_planar in app/src/engine/wasm-runtime.ts) reads the oldest unread frames, so when the input backlog grows the input
+ * latency exceeds bs and the real round trip exceeds lead. */
+static uint32_t asio_output_latency(const asio_drv *d)
+{
+    uint32_t bs = d->buf_size ? d->buf_size : ASIO_PREF_BUF;
+
+    return asio_target_lead(d) - bs;
+}
+
 static void m_get_latencies(void)
 {
     asio_drv *d = this_drv();
     uint32_t bs = d->buf_size ? d->buf_size : ASIO_PREF_BUF;
 
     if (R[2]) ss_st(R[2], 4, bs);
-    if (R[8]) ss_st(R[8], 4, bs);
+    if (R[8]) ss_st(R[8], 4, asio_output_latency(d));
     R[0] = ASE_OK;
 }
 
