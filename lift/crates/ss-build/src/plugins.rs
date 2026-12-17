@@ -6,6 +6,8 @@
 //! The lists of the direct functions of a plugin DLL are not stored: the `lists` stage finds them by running ss-wasmgen on the DLL
 //! rebased at its base (PluginList), and the hook points of the DLL and its `omit` RVAs (the C part keeps those) are left out of them.
 
+use ss_decode::seh::DelphiHandler;
+use ss_pe::Pe;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -675,6 +677,113 @@ fn size_of_image(host_rel: &str) -> Result<u64, String> {
     pe_image(&data)
         .map(|(_, size)| size)
         .map_err(|e| format!("{path}: {e}"))
+}
+
+/// The pins of the derived `--seh-handler` (Issue #1726), by key. A pin checks the derivation and puts no RVA in the args. `Some(rva)`: the
+/// derivation must give that RVA (plugin-manager's is derived now; control-creator's row still writes its RVA by hand, see `check_hand_written`).
+/// `None`: the DLL has no Delphi
+/// handler (two or more handlers, none reads as a scope table), as read by its handlers: each table is not a Delphi one (a scope count above
+/// 4096, a scope outside the function, an `on` table of more than 256 entries, a landing or finally funclet outside its function); such a row
+/// gets no --seh-handler, as it did before the derivation.
+const SEH_HANDLER_PINS: [(&str, Option<u32>); 10] = [
+    ("plugin-manager.pluginmanager.dll", Some(0x10530)),
+    ("control-creator.controlcreator.dll", Some(0x10b20)),
+    ("effects.frequency-splitter.engine_x64.dll", None),
+    ("effects.fruity-multiband-compressor.comp_eng_x64.dll", None),
+    ("effects.hardcore.hardcore_x64.dll", None),
+    ("effects.hyper-chorus.engine_x64.dll", None),
+    ("generators.3x-osc.engine_x64.dll", None),
+    ("ilsvg_x64.dll", None),
+    ("lameenc_x64.dll", None),
+    ("reverb_x64.dll", None),
+];
+
+/// The `--seh-handler` of a plugin DLL (Issue #1726): the Delphi handler that its `.pdata` names (`ss_decode::seh::delphi_handler`), checked
+/// against SEH_HANDLER_PINS. `host` is the host tree that holds the DLL. A row without `--seh-handler` takes the derived one; a row that
+/// writes one by hand keeps it, and the derivation must give the same RVA (`check_hand_written`). Two or more readers stop, and so does no
+/// reader unless the DLL is pinned to having none; the stop is the generation's error (the build stops and reports).
+fn derive_seh_handler(d: &mut Dll, host: &str) -> Result<(), String> {
+    let path = format!("{host}/{}", d.host_file());
+    let data = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let pe = Pe::parse(&data).map_err(|e| format!("{path}: {e}"))?;
+    let found = ss_decode::seh::delphi_handler(&pe)
+        .map_err(|e| format!("plugin {} ({}): {path}: {e}; stop", d.plugin, d.key))?;
+    check_seh_pin(d, &found)?;
+    match hand_written_seh_handler(d)? {
+        Some(hand) => check_hand_written(d, hand, &found)?,
+        None => set_seh_handler(d, &found),
+    }
+    Ok(())
+}
+
+/// The RVA that a row writes after `--seh-handler` by hand, if it does.
+fn hand_written_seh_handler(d: &Dll) -> Result<Option<u64>, String> {
+    match d.args.iter().position(|a| a == "--seh-handler") {
+        None => Ok(None),
+        Some(i) => match d.args.get(i + 1) {
+            Some(value) => hex(value)
+                .map(Some)
+                .map_err(|e| format!("plugin {} ({}): --seh-handler: {e}", d.plugin, d.key)),
+            None => Err(format!("plugin {} ({}): --seh-handler has no RVA", d.plugin, d.key)),
+        },
+    }
+}
+
+/// A hand-written `--seh-handler` stays in its row (Issue #1726: the row is outside the Issue's allow-list, so it is not edited), and it is
+/// checked: the derivation must give the same RVA, or the build stops. It adds no second `--seh-handler` to the args.
+fn check_hand_written(d: &Dll, hand: u64, found: &DelphiHandler) -> Result<(), String> {
+    match found {
+        DelphiHandler::Only(rva) | DelphiHandler::Reader(rva) if u64::from(*rva) == hand => Ok(()),
+        _ => Err(format!(
+            "plugin {} ({}): the row writes --seh-handler 0x{hand:x} by hand, and the derivation gives {}; stop",
+            d.plugin,
+            d.key,
+            match found {
+                DelphiHandler::Only(rva) | DelphiHandler::Reader(rva) => format!("0x{rva:x}"),
+                DelphiHandler::NoHandler | DelphiHandler::NoReader => "no handler".to_string(),
+            }
+        )),
+    }
+}
+
+/// Checks the derived handler of the row against its pin (SEH_HANDLER_PINS, Issue #1726). A row without a pin takes any derivation but no
+/// reader: a DLL with no Delphi handler is known only by a pin. The check changes no row.
+fn check_seh_pin(d: &Dll, found: &DelphiHandler) -> Result<(), String> {
+    let derived = match found {
+        DelphiHandler::Only(rva) | DelphiHandler::Reader(rva) => Some(*rva),
+        DelphiHandler::NoHandler | DelphiHandler::NoReader => None,
+    };
+    let show = |rva: Option<u32>| rva.map_or_else(|| "none".to_string(), |rva| format!("0x{rva:x}"));
+    match SEH_HANDLER_PINS.iter().find(|(key, _)| *key == d.key) {
+        Some((_, pin)) if derived != *pin => Err(format!(
+            "plugin {} ({}): the derived --seh-handler is {}, not the pinned {} (Issue #1726); the row is left as it is; stop",
+            d.plugin,
+            d.key,
+            show(derived),
+            show(*pin)
+        )),
+        None if *found == DelphiHandler::NoReader => Err(format!(
+            "plugin {} ({}): no handler of its UNWIND_INFOs reads as a Delphi scope table, and the DLL is not pinned to having none (SEH_HANDLER_PINS, Issue #1726); stop",
+            d.plugin, d.key
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Puts the derived handler in the args of the row (Issue #1726). No handler leaves the args as they are, and so does a pinned DLL with no reader.
+fn set_seh_handler(d: &mut Dll, found: &DelphiHandler) {
+    match found {
+        DelphiHandler::NoHandler => {}
+        DelphiHandler::NoReader => println!(
+            "seh: {} gets no --seh-handler (no Delphi handler, pinned: Issue #1726)",
+            d.key
+        ),
+        DelphiHandler::Only(rva) | DelphiHandler::Reader(rva) => {
+            d.args.push("--seh-handler".into());
+            d.args.push(format!("0x{rva:x}"));
+            println!("seh: {} gets --seh-handler 0x{rva:x}", d.key);
+        }
+    }
 }
 
 fn read_text(path: &str) -> Result<String, String> {
@@ -1452,6 +1561,9 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     write(&format!("{OUT_DIR}/vfs-seed-idle1.tsv"), &idle1)?;
     seed_copies(HOST_DIR, &dlls)?;
+    for d in dlls.iter_mut() {
+        derive_seh_handler(d, HOST_DIR)?;
+    }
 
     let fixed = fixed_rows(FIXED_MODULES)?;
     let (fe_base, fe_size) =
@@ -1612,6 +1724,89 @@ mod tests {
         }
         let err = validate(&parse_plugin("x", &row(&key(256))).unwrap()).unwrap_err();
         assert!(err.contains("the key is 255 characters at most"), "{err}");
+    }
+
+    fn row_with_args(args: &str) -> Dll {
+        row_keyed("x.dll", args)
+    }
+
+    fn row_keyed(key: &str, args: &str) -> Dll {
+        let text = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t{args}\t-\n",
+            "a".repeat(64)
+        );
+        parse_plugin("x", &text).unwrap().remove(0)
+    }
+
+    /// The derived handler goes into the args by its kind (Issue #1726): one handler and one reader are put there; no handler, and no
+    /// reader, leave the args as they are.
+    #[test]
+    fn the_derived_handler_is_put_in_the_args_by_its_kind() {
+        for (found, want) in [
+            (DelphiHandler::Only(0x10530), Some("0x10530")),
+            (DelphiHandler::Reader(0x10b20), Some("0x10b20")),
+            (DelphiHandler::NoHandler, None),
+            (DelphiHandler::NoReader, None),
+        ] {
+            let mut d = row_with_args("--pdata");
+            set_seh_handler(&mut d, &found);
+            match want {
+                Some(rva) => assert_eq!(d.args, ["--pdata", "--seh-handler", rva], "{found:?}"),
+                None => assert_eq!(d.args, ["--pdata"], "{found:?}"),
+            }
+        }
+    }
+
+    /// A hand-written `--seh-handler` stays as it is and must be the derived RVA: the same one passes (no second arg is added), any other
+    /// derivation, and no handler, stop. A row without one has none to read.
+    #[test]
+    fn a_hand_written_seh_handler_must_be_the_derived_one() {
+        let d = row_with_args("--pdata --seh-handler 0x10b20");
+        assert_eq!(hand_written_seh_handler(&d).unwrap(), Some(0x10b20));
+        assert!(check_hand_written(&d, 0x10b20, &DelphiHandler::Only(0x10b20)).is_ok());
+        assert!(check_hand_written(&d, 0x10b20, &DelphiHandler::Reader(0x10b20)).is_ok());
+        let err = check_hand_written(&d, 0x10b20, &DelphiHandler::Only(0x10530)).unwrap_err();
+        assert!(
+            err.contains("writes --seh-handler 0x10b20 by hand") && err.contains("0x10530"),
+            "{err}"
+        );
+        let err = check_hand_written(&d, 0x10b20, &DelphiHandler::NoReader).unwrap_err();
+        assert!(err.contains("no handler"), "{err}");
+        assert_eq!(d.args, ["--pdata", "--seh-handler", "0x10b20"]);
+        assert_eq!(hand_written_seh_handler(&row_with_args("--pdata")).unwrap(), None);
+        assert!(hand_written_seh_handler(&row_with_args("--pdata --seh-handler")).is_err());
+        assert!(hand_written_seh_handler(&row_with_args("--pdata --seh-handler zz")).is_err());
+    }
+
+    /// The pins (Issue #1726) check the derivation and change no row. A pinned RVA passes only when the derivation gives it. A DLL pinned to
+    /// having no Delphi handler passes with no reader or none, and stops with a handler. An unpinned DLL passes with any derivation but no
+    /// reader, which stops.
+    #[test]
+    fn the_pins_check_the_derivation_and_change_no_row() {
+        let pinned = row_keyed("plugin-manager.pluginmanager.dll", "--pdata");
+        assert!(check_seh_pin(&pinned, &DelphiHandler::Only(0x10530)).is_ok());
+        assert!(check_seh_pin(&pinned, &DelphiHandler::Reader(0x10530)).is_ok());
+        for found in [
+            DelphiHandler::Only(0x10b20),
+            DelphiHandler::Reader(0x10b20),
+            DelphiHandler::NoHandler,
+            DelphiHandler::NoReader,
+        ] {
+            let err = check_seh_pin(&pinned, &found).unwrap_err();
+            assert!(err.contains("not the pinned 0x10530"), "{err}");
+        }
+        let none = row_keyed("reverb_x64.dll", "--pdata");
+        assert!(check_seh_pin(&none, &DelphiHandler::NoReader).is_ok());
+        assert!(check_seh_pin(&none, &DelphiHandler::NoHandler).is_ok());
+        let err = check_seh_pin(&none, &DelphiHandler::Only(0x5000)).unwrap_err();
+        assert!(err.contains("not the pinned none"), "{err}");
+        let other = row_keyed("x.dll", "--pdata");
+        assert!(check_seh_pin(&other, &DelphiHandler::Only(0x10b20)).is_ok());
+        assert!(check_seh_pin(&other, &DelphiHandler::Reader(0x10b20)).is_ok());
+        assert!(check_seh_pin(&other, &DelphiHandler::NoHandler).is_ok());
+        let err = check_seh_pin(&other, &DelphiHandler::NoReader).unwrap_err();
+        assert!(err.contains("not pinned to having none"), "{err}");
+        assert_eq!(other.args, ["--pdata"]);
     }
 
     #[test]

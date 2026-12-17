@@ -307,6 +307,28 @@ fn function_starts_are_sorted_and_deduplicated() {
 }
 
 #[test]
+fn exception_handlers_are_the_distinct_handler_rvas_of_the_unwind_infos() {
+    // 0x2010 names 0x1234 (twice), 0x2030 names 0x4321, 0x2000 and the chained 0x2040 name none
+    let img = build(5, |b| {
+        set_pdata(
+            b,
+            &[
+                (0x1000, 0x1010, 0x2010),
+                (0x1100, 0x1180, 0x2000),
+                (0x1500, 0x1520, 0x2040),
+                (0x1600, 0x1620, 0x2030),
+                (0x1700, 0x1720, 0x2010),
+            ],
+        )
+    });
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.exception_handler_rvas().unwrap(), vec![0x1234, 0x4321]);
+    let empty = build(0, |_| {});
+    let none = Pe::parse(&empty).unwrap();
+    assert!(none.exception_handler_rvas().unwrap().is_empty());
+}
+
+#[test]
 fn function_entry_is_chained_only_with_a_parent() {
     let f = r(0x10, 0x20, 0x30);
     let e = FunctionEntry {

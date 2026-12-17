@@ -10,8 +10,8 @@
 //!   f2 >  2   try..except on ... : f2 = the RVA of  u32 count; count x { u32 type-cell RVA, u32 landing RVA }
 //! ```
 //! This module lists the landings (f2 == 2 and the `on` tables) of the functions whose UNWIND_INFO names a given handler RVA. The caller
-//! gives the handler RVAs: nothing here decides that a handler is the Delphi one. Every range is checked (`begin < end` inside the
-//! function, a landing inside the function and inside its scope's function); one that fails is an error, not a guess.
+//! gives the handler RVAs to `delphi_landings`, or leaves the choice to `delphi_handler` (Issue #1726). Every range is checked
+//! (`begin < end` inside the function, a landing inside the function and inside its scope's function); one that fails is an error, not a guess.
 
 use ss_pe::Pe;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,6 +155,52 @@ pub fn delphi_landings(pe: &Pe<'_>, handlers: &[u32]) -> Result<SehLandings, Str
         v.sort_unstable();
     }
     Ok(out)
+}
+
+/// What `delphi_handler` finds in the `.pdata` of a DLL (Issue #1726).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelphiHandler {
+    /// No UNWIND_INFO names a handler.
+    NoHandler,
+    /// The one handler that the UNWIND_INFOs name. It is taken as it is: `delphi_landings` checks its table when the lift reads it.
+    Only(u32),
+    /// Of two or more handlers, the one that reads as a Delphi scope table.
+    Reader(u32),
+    /// Of two or more handlers, none reads as a Delphi scope table: the DLL has no Delphi handler as far as the reading goes.
+    NoReader,
+}
+
+/// The Delphi handler of a DLL (Issue #1726), from the distinct handler RVAs that its UNWIND_INFOs name. One handler is taken as it is
+/// (`Only`). Of two or more, a handler reads when `delphi_landings` returns `Ok` for it: exactly one reader is taken (`Reader`), none
+/// reading is `NoReader` (the caller decides), and two or more readers stop as `Err` with the RVAs and the readers: nothing is guessed.
+pub fn delphi_handler(pe: &Pe<'_>) -> Result<DelphiHandler, String> {
+    let handlers = pe.exception_handler_rvas().map_err(|e| format!(".pdata: {e}"))?;
+    match handlers.as_slice() {
+        [] => Ok(DelphiHandler::NoHandler),
+        [one] => Ok(DelphiHandler::Only(*one)),
+        _ => {
+            let readers: Vec<u32> = handlers
+                .iter()
+                .copied()
+                .filter(|h| delphi_landings(pe, &[*h]).is_ok())
+                .collect();
+            match readers.as_slice() {
+                [] => Ok(DelphiHandler::NoReader),
+                [one] => Ok(DelphiHandler::Reader(*one)),
+                _ => Err(format!(
+                    "{} of the {} handler RVAs read as a Delphi scope table, and exactly one is wanted (handlers: {}; read: {}); nothing is guessed",
+                    readers.len(),
+                    handlers.len(),
+                    rva_list(&handlers),
+                    rva_list(&readers)
+                )),
+            }
+        }
+    }
+}
+
+fn rva_list(rvas: &[u32]) -> String {
+    rvas.iter().map(|h| format!("{h:#x}")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
