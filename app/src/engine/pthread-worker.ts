@@ -9,10 +9,16 @@ import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { releaseThreadJoin } from './thread-done.ts';
-import { installXmod, XmodLoader, type XmodModuleMessage, type XmodSyncDescriptor } from './xmod.ts';
+import {
+  installXmod,
+  XmodLoader,
+  type XmodModuleMessage,
+  type XmodReleasedMessage,
+  type XmodSyncDescriptor,
+} from './xmod.ts';
 
 interface PthreadWorkerScope {
-  onmessage: ((ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage>) => void) | null;
+  onmessage: ((ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodReleasedMessage>) => void) | null;
   postMessage(message: unknown): void;
   close(): void;
 }
@@ -90,11 +96,12 @@ function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
 
 let activeXmod: XmodLoader | null = null;
 
-self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage>) => {
+self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodReleasedMessage>) => {
   const msg = ev.data;
   // runPthread sets activeXmod before its first await, and the init message is always the first one this worker gets
   if ('t' in msg) {
-    activeXmod?.receiveCompiledModule(msg.lazyIdx, msg.module);
+    if (msg.t === 'xmod-released') activeXmod?.wake();
+    else activeXmod?.receiveCompiledModule(msg.lazyIdx, msg.module);
     return;
   }
   // a failure before the guest runs is reported to the page as the guest's own errors are (runPthread's try), so the page is never left waiting for this thread
@@ -169,8 +176,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     () => memory,
     xmodDesc.syncSab,
     xmodDesc.compiledModules,
+    xmodDesc.owner,
   );
   xmodLoader.onModuleCompiled = (lazyIdx, module) => self.postMessage({ t: 'xmod-module', lazyIdx, module });
+  xmodLoader.onClaimFailed = () => self.postMessage({ t: 'xmod-released' });
   activeXmod = xmodLoader;
 
   const env: Record<string, unknown> = {
@@ -191,13 +200,16 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     },
     ss_js_xmod_pending: (): number => xmodLoader.hasPendingSync(),
     // called only while a plugin published by another worker is still on its way (ss_xmod_sync checks ss_js_xmod_pending first),
-    // so the guest suspends on a dispatch miss only; the event loop then delivers the module. Without JSPI the module is compiled here instead.
+    // so the guest suspends on a dispatch miss only; the event loop then delivers the module. Without JSPI the modules still missing are compiled here by the sync that follows.
     ss_js_xmod_wait: hasJspi()
       ? wrapSuspending(async (): Promise<number> => {
           await xmodLoader.waitForPendingModules();
           return 0;
         })
-      : (): number => 0,
+      : (): number => {
+          xmodLoader.forceMissing();
+          return 0;
+        },
     ss_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
     ss_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
 

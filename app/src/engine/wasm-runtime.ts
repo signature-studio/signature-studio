@@ -4,11 +4,11 @@
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
-import { wrapPromising, wrapSuspending } from './jspi.ts';
+import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
-import { installXmod, type XmodLoader, type XmodModuleMessage } from './xmod.ts';
+import { installXmod, type XmodLoader, type XmodModuleMessage, type XmodReleasedMessage } from './xmod.ts';
 
 export type WebView2OpKind = 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
 export interface WebView2EngineOp {
@@ -282,6 +282,8 @@ export class WasmRuntime {
   // Dedicated OS Web Worker pthread pool (M3-B)
   private compiledModule: WebAssembly.Module | null = null;
   private readonly osWorkers = new Map<number, Worker>();
+  /** the xmod owner id each OS worker was given, so that its compile claims are released when it ends */
+  private readonly osWorkerOwners = new Map<Worker, number>();
   private osWorkerSpawns = 0;
 
   // Non-blocking WinINet /_net HTTP relay state (L-106)
@@ -295,6 +297,7 @@ export class WasmRuntime {
   constructor(opts: WasmRuntimeOptions) {
     this.opts = opts;
     opts.xmod.onModuleCompiled = (lazyIdx, module) => this.shareXmodModule(lazyIdx, module);
+    opts.xmod.onClaimFailed = () => this.postToOsWorkers({ t: 'xmod-released' });
     this.initialPages = opts.memoryOptions?.initial ?? DEFAULT_INITIAL_PAGES;
     this.maxPages = opts.memoryOptions?.maximum ?? DEFAULT_MAX_PAGES;
     this.sharedMemory = opts.memoryOptions?.shared ?? true;
@@ -559,6 +562,7 @@ export class WasmRuntime {
       }
     }
     this.osWorkers.clear();
+    this.osWorkerOwners.clear();
     if (this.thrCh) {
       this.thrCh.port1.onmessage = null;
       this.thrCh.port1.close();
@@ -645,6 +649,10 @@ export class WasmRuntime {
         ) {
           this.shareXmodModule(m.lazyIdx, m.module, w);
         }
+      } else if (m.t === 'xmod-released') {
+        // a compile of this worker failed: the waiters, here and in the pool, check again and take the file over
+        this.opts.xmod.wake();
+        this.postToOsWorkers({ t: 'xmod-released' }, w);
       } else if (m.t === 'stdout' && typeof m.line === 'string') {
         this.opts.stdout(m.line);
       } else if (m.t === 'stderr' && typeof m.line === 'string') {
@@ -668,6 +676,8 @@ export class WasmRuntime {
     };
     this.osWorkers.set(tid, w);
     this.osWorkerSpawns++;
+    const xmod = this.opts.xmod.getSyncDescriptor();
+    this.osWorkerOwners.set(w, xmod.owner);
     const initMsg: PthreadWorkerInit = {
       module: this.compiledModule,
       memory: this.memory,
@@ -678,7 +688,7 @@ export class WasmRuntime {
       doneFutexPtr,
       maxPages: this.maxPages,
       audioSab,
-      xmod: this.opts.xmod.getSyncDescriptor(),
+      xmod,
     };
     w.postMessage(initMsg);
     return 1;
@@ -687,8 +697,12 @@ export class WasmRuntime {
   /** Gives a compiled plugin module to every live OS worker except `from`, the worker it came from. A worker in guest code receives it when that code next waits for a plugin (ss_js_xmod_wait), so it need not compile the plugin itself. */
   private shareXmodModule(lazyIdx: number, module: WebAssembly.Module, from?: Worker): void {
     const msg: XmodModuleMessage = { t: 'xmod-module', lazyIdx, module };
+    this.postToOsWorkers(msg, from);
+  }
+
+  private postToOsWorkers(msg: XmodModuleMessage | XmodReleasedMessage, except?: Worker): void {
     for (const w of this.osWorkers.values()) {
-      if (w === from) continue;
+      if (w === except) continue;
       try {
         w.postMessage(msg);
       } catch {
@@ -700,6 +714,12 @@ export class WasmRuntime {
   /** Drops the pool's reference to an OS worker that finished, failed, or was replaced, and terminates it (a worker that already closed itself ignores it). */
   private releaseOsWorker(tid: number, w: Worker): void {
     if (this.osWorkers.get(tid) === w) this.osWorkers.delete(tid);
+    const owner = this.osWorkerOwners.get(w);
+    if (owner !== undefined) {
+      this.osWorkerOwners.delete(w);
+      // a plugin this worker was compiling is free again: the workers waiting for it take it over
+      if (this.opts.xmod.releaseOwner(owner) > 0) this.postToOsWorkers({ t: 'xmod-released' });
+    }
     try {
       w.terminate();
     } catch {
@@ -871,6 +891,19 @@ export class WasmRuntime {
       },
     );
 
+    // called only while a plugin another worker compiled is still on its way (ss_xmod_sync checks ss_js_xmod_pending first):
+    // the guest suspends here so that the event loop can deliver the module instead of compiling it again
+    // without JSPI the guest cannot wait here, so the modules still missing are compiled by the sync that follows
+    const fleXmodWait = hasJspi()
+      ? wrapSuspending(async (): Promise<number> => {
+          await this.opts.xmod.waitForPendingModules();
+          return 0;
+        })
+      : (): number => {
+          this.opts.xmod.forceMissing();
+          return 0;
+        };
+
     const fleIdleWait = wrapSuspending((nowTicks: number, nextTicks: number): Promise<number> =>
       this.enterIdle(nowTicks, nextTicks),
     );
@@ -1018,7 +1051,7 @@ export class WasmRuntime {
       },
       ss_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
       ss_js_xmod_pending: (): number => this.opts.xmod.hasPendingSync(),
-      ss_js_xmod_wait: (): number => 0,
+      ss_js_xmod_wait: fleXmodWait,
       ss_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
       ss_js_reg_put: (buf: number, len: number): void => {
         if (!this.opts.regPut) return;
