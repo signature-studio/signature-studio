@@ -253,7 +253,7 @@ const RUNTIME_TELEMETRY = `(() => {
   return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle, timeOrigin };
 })()`;
 
-/** Computes shared-page presentation & audio late-write telemetry, handling both in-place reloads and zero-dirty-frame read-only checks on an already-presenting canvas. */
+/** Computes shared-page presentation & audio late-write telemetry, handling in-place reloads while strictly preserving zero-delta presentFps failure. */
 export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reloaded = false } = {}) {
   const sec = Math.max(0.001, Number(elapsedSec) || 0.001);
   const isReloaded =
@@ -266,7 +266,7 @@ export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reload
   if (typeof telAfter?.presents === 'number' && (isReloaded || typeof telBefore?.presents === 'number')) {
     const dp = isReloaded ? Math.max(0, telAfter.presents) : Math.max(0, telAfter.presents - telBefore.presents);
     canvasPresentedFrames = dp;
-    if (dp > 0 || telAfter.presents === 0) presentFps = round2(dp / sec);
+    presentFps = round2(dp / sec);
   }
   const engineLateWriteLost = isReloaded
     ? Math.max(0, telAfter?.postIdleLateWriteLost ?? 0)
@@ -274,7 +274,8 @@ export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reload
   return { reloaded: isReloaded, canvasPresentedFrames, presentFps, engineLateWriteLost };
 }
 
-/** Orders row items as atStartup -> legacy fresh-page -> shared/ownPage area scenarios so two Chromium/WASM instances never overlap. */
+/** Orders row items as atStartup -> legacy fresh-page -> shared/ownPage area scenarios so legacy fresh-page checks never overlap with the shared page
+ *  (delivery/network-* scenarios intentionally open a throttled/offline child context via delivery-tests.mjs ownPage()). */
 export function orderRowItems(items) {
   return [
     ...items.filter(({ sc }) => sc.atStartup),
@@ -556,7 +557,24 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   } catch (e) {
     out.error = String(e?.stack ?? e).slice(0, 800);
   }
-  const telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
+  let telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
+  // Fast non-UI shared probes (e.g. <100ms delivery HTTP checks) can finish between ~0.8 Hz idle desktop presents.
+  // Poll briefly (up to 5 s) for a real presenter tick so live canvases prove dp > 0 while stalled canvases still fail closed with presentFps: 0.
+  if (
+    typeof telAfter.presents === 'number' &&
+    typeof telBefore.presents === 'number' &&
+    telAfter.timeOrigin === telBefore.timeOrigin &&
+    telAfter.presents === telBefore.presents &&
+    !sh.crashed &&
+    !sh.pg.page.isClosed()
+  ) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !sh.crashed && !sh.pg.page.isClosed()) {
+      await sleep(150);
+      telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => telAfter);
+      if (typeof telAfter.presents !== 'number' || telAfter.presents !== telBefore.presents || telAfter.timeOrigin !== telBefore.timeOrigin) break;
+    }
+  }
   const elapsedSec = Math.max(0.001, (Date.now() - t0) / 1000);
   const sharedTel = computeSharedTelemetry(telBefore, telAfter, elapsedSec);
   const reloaded = sharedTel.reloaded;
@@ -634,7 +652,7 @@ async function runRow(d, items, env, served, budget) {
   let index = 0;
   let recreate = false;
   try {
-    // Run startup and legacy fresh-page checks before opening the shard's shared page so two full Chromium/WASM instances never compete for CPU/RAM.
+    // Run startup and legacy fresh-page checks before opening the shard's shared page so legacy smoke runs never compete with a background shared page.
     const ordered = orderRowItems(items);
     for (const { sc, repeat } of ordered) {
       if (!budget.canStart(sc.needsMs)) {

@@ -210,7 +210,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     },
   });
   const { computeSharedTelemetry, loadArea, loadLegacySet, orderRowItems } = await import('../run.mjs');
-  // S-05: runRow orders atStartup -> legacy -> area scenarios; shared telemetry handles reloads and idle read-only probes while failing closed on 0 total presents
+  // S-05: runRow orders atStartup -> legacy -> area scenarios; shared telemetry strictly fails closed on 0-delta presents (presentFps: 0) and handles reloads
   const ord = orderRowItems([
     { sc: { id: 'delivery/a', kind: 'scenario', atStartup: false } },
     { sc: { id: 'opfs-file-open', kind: 'legacy', atStartup: false } },
@@ -218,8 +218,10 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     { sc: { id: 'page/b', kind: 'scenario', atStartup: false } },
   ]);
   assert.deepEqual(ord.map((x) => x.sc.id), ['windows/start', 'opfs-file-open', 'delivery/a', 'page/b']);
-  const idleProbe = computeSharedTelemetry({ presents: 120, lateWriteLost: 2, timeOrigin: 1000 }, { presents: 120, lateWriteLost: 2, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 0.05);
-  assert.deepEqual(idleProbe, { reloaded: false, canvasPresentedFrames: 0, presentFps: null, engineLateWriteLost: 0 });
+  const zeroDelta = computeSharedTelemetry({ presents: 120, lateWriteLost: 2, timeOrigin: 1000 }, { presents: 120, lateWriteLost: 2, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 0.05);
+  assert.deepEqual(zeroDelta, { reloaded: false, canvasPresentedFrames: 0, presentFps: 0, engineLateWriteLost: 0 });
+  const liveDelta = computeSharedTelemetry({ presents: 120, lateWriteLost: 2, timeOrigin: 1000 }, { presents: 121, lateWriteLost: 2, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 0.5);
+  assert.deepEqual(liveDelta, { reloaded: false, canvasPresentedFrames: 1, presentFps: 2, engineLateWriteLost: 0 });
   const neverPresented = computeSharedTelemetry({ presents: 0, lateWriteLost: 0, timeOrigin: 1000 }, { presents: 0, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: 1000 }, 1);
   assert.equal(neverPresented.presentFps, 0);
   const reloadedOk = computeSharedTelemetry({ presents: 500, lateWriteLost: 0, timeOrigin: 1000 }, { presents: 80, lateWriteLost: 3, postIdleLateWriteLost: 0, timeOrigin: 2000 }, 40);

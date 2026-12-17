@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
 import { sleep } from '../../lib/flow.mjs';
+import { baseOf, restoreBase } from '../../lib/page.mjs';
 
 const START_LIMIT_MS = 180000;
 const SAMPLE_MS = 200;
@@ -137,9 +138,11 @@ export default defineScenario({
   displays: ['4k-dpr1', '4k-dpr2', '4k-random'],
   async run({ guest, page, cdp, origin, log }) {
     const notes = [];
+    const base = await baseOf(page);
     const shots = guest.shots ? path.join(guest.shots, 'startup') : null;
     if (shots) fs.mkdirSync(shots, { recursive: true });
-    await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    try {
+      await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
     for (let i = 0; i < 100; i++) { if (await page.evaluate(RECORDER).catch(() => false)) break; await sleep(10); }
 
     let firstPaint = null, finalView = null, preIdle = null, preShots = 0;
@@ -254,5 +257,9 @@ export default defineScenario({
         checks: { a, b, c, d, e, f },
       },
     };
+    } finally {
+      // Page.captureScreenshot with clip.scale resets Chromium's deviceScaleFactor on HiDPI pages; restore original viewport/DPR for following shared scenarios.
+      await restoreBase(cdp, base).catch(() => {});
+    }
   },
 });
