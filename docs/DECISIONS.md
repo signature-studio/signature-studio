@@ -1,0 +1,84 @@
+# docs/DECISIONS.md — エージェント自律設計の運用 ADR
+
+このドキュメントは、Signature Studio の運用・ハーネス・アーキテクチャにおいて、エージェントが自律的に決定した技術設計（ADR: Architecture Decision Record）をまとめたものです。
+
+## 依頼者指示（`instructions.tsv`）との境界
+
+- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-135`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
+- **エージェント自律設計（本書）**: `L-025`・`L-130`・`L-131` の自律運用原則に基づき、テストと保護パス境界（人間マージ必須）を通じてエージェントが設計・実装した具体的な閾値、セキュリティ境界、統合方式を記録します。**依頼者による個別承認は未取得**であり、依頼者の不変指示と混同しないよう本書へ分離して管理します。
+- ワークフローや `oc-bridge` の実装詳細・履歴は `docs/HARNESS_V2.md`、製品ロードマップと実測分母は `pm-work/plan.md` を参照します。
+
+---
+
+## ADR-001: `L-129` 本番ブラウザエラーの信頼境界と 5 段階機械検証ゲート
+
+- **状態**: 実装済み（Phase 1: PR `#1992`、Phase 2: `#2057`）
+- **背景**: 依頼者指示 `L-129` により、本番ブラウザエラーを Workers Service Binding 経由で `oc-bridge` へ転送し、重複統合のうえ自動起票・3 択トリアージ（`not_planned` / `will_fix_at_other_issues` / `ready_for_fix`）を行う仕組みが求められた。
+- **決定（エージェント自律設計）**:
+  - `oc-bridge` 側は非 HTTPS の内部 RPC `ClientErrorBridge.reportClientError` のみを公開し、`app/wrangler.jsonc` の `previews.services` は未定義のまま維持する。
+  - `L-111` の信頼境界を変更せず、`oc-bridge[bot]` はすべての処理で未信頼作成者のまま維持する（`isTrustedIssueAuthor` / `isTrustedIssueUser` 非含有）。
+  - `ready_for_fix` から `oc-worker[bot]` 作成 `Task` への昇格は、ペイロード上限（24 KB）・PII/パス/ファイル名サニタイズ・`<untrusted_browser_error_report>` 隔離に加え、5 つの機械検証ゲートで保護する: (1) リポジトリ実在パス検証、(2) 作業者禁止パス拒否（保護パスは人間への引き継ぎ）、(3) 線形 O(n) かつ `$` 全面禁止の固定プレフィックス `accept` 検証、(4) `L-104` / `guard/scan.sh`、(5) `L-037` / `L-118` 粒度・サイズ検証。
+  - KV バースト上限（10 分あたり目安 10 件、KV 障害時 fail-closed）および POST 直後の GitHub Search 双方向重複調整は結果整合性下のベストエフォートとして運用する。
+- **残余リスク**: 同時到達時の GitHub Search 双方ミスによる孤立重複は自動回収されない。昇格済み `Task` 本文も未信頼入力として扱い、隔離作業者 VM・`diff-review --strict`・独立 `oc-pm` レビュー・Merge Queue で多層防御する。
+
+## ADR-002: `L-130` 孤立作業者の 180 分超過自動復旧（Layer 4b / 4c / 4d）
+
+- **状態**: 実装済み（Layer 4b: PR `#2078`、Layer 4c・Layer 4d 拡張済み）
+- **背景**: 依頼者指示 `L-130` により、Layers 1〜3 の恒久耐障害性（`#1906`・`#2031`・`#2034`・`#2049`・`#2058`）の上で、1 回限りの手動復旧ではない狭い恒久的な自動復旧例外を設ける方針が示された。
+- **決定（エージェント自律設計）**:
+  - `oc-bridge` の `scheduled()`（`*/2 * * * *`）内で `agent_kill_switch === "off"` 時のみ動作し、`L-111` を維持して `actions: read` 権限を一切追加しない。
+  - タイムアウト閾値を **180 分（3 時間）厳密超過** とする（`agent-v2.yml` の直列ジョブ上限合計 `10+135+10+10+10 = 175 分` を厳密に超過する数学的根拠に基づく）。
+  - 2 パス実行: Pass 1 で孤立 `In progress`（未終了リースまたは結果 Webhook 欠損）を優先処理し、残余予算で Pass 2（Layer 4d: 0 オープン検証済み worker PR かつ未開始の `Ready` 起動トリガー消失）を処理する。
+  - 1 tick 上限は `maxDeadWorkerRecoveriesPerTick = 8`、Workers サブリクエスト上限は `MAX_SCHEDULED_SUBREQUESTS = 40` とし、180 分以上の欠損なしコメント履歴検証と 180 分以内の復旧マーカー未投稿を必須とする。
+  - `In review`・`Backlog`・`Done`・`pm-decomposed`・`needs-owner`・180 分以内の稼働中タスクには触れない。
+- **残余リスク**: 180 分超の極端な Actions キュー待ちでも、`agent-v2-<N>` 非キャンセル直列化と `select-targets.mjs` の `isTriggerSuperseded` / `openAgentPrs > 0` により重複実行を抑止する。
+
+## ADR-003: `C-03` Trusted-Operator HEAD E2E 検証フロー
+
+- **状態**: 実装済み（PR `#2105`）
+- **背景（設計根拠）**: `C-03` により全 E2E 実行を detached `origin/main` へ固定する構成では、`main` 上の E2E が破損した際に修正 PR 自身が `origin/main` の失敗中テストで落ち続けるブートストラップデッドロックが生じ得るため、運用者 PR に限った安全な解除手段を設計した。
+- **決定（エージェント自律設計）**:
+  - `pull_request` および `merge_group` において、`run-perf-gate` および全 `agent/issue-*`・`dependabot/*`・フォーク・`tools/e2e/` 非変更実行は引き続き detached `origin/main` `$tm` へ 100% 固定する。
+  - 検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR のみが `tools/e2e/` を変更し、スコープ内の非運用者 PR が `tools/e2e/` に一切触れていない場合に限り、`run-e2e` で PR HEAD の `tools/e2e/` を実行する（`use_head=true`）。
+  - `use_head=true` 時も `tools/e2e/judge.jq` は無条件に `origin/main:tools/e2e/judge.jq` へ fail-closed 固定する。
+  - `auto-merge-gate.mjs` で 7 ファイルの `REVIEW_GATE_FILES` および全非作業者 `tools/e2e/` PR を `auto-merge` ラベル有無にかかわらず無条件の人間マージ必須とする。
+- **残余リスク**: `judge.jq` は出力 JSONL のみを採点し必須シナリオ集合を検証しないため、`use_head=true` 時は HEAD の `tools/e2e/` が自己評価と `merge_group` 累積採点を行う。`oc-pm` LLM レビューは助言的チェックであり、機械的防御は `REVIEW_GATE_FILES` と非作業者 `tools/e2e/` の無条件人間マージ必須に依存する。
+
+## ADR-004: `L-132` Bitwarden Secrets Manager `OPENCODE_CONFIG_CONTENT` 境界設計
+
+- **状態**: 実装済み（PR `#2152`）
+- **背景**: 依頼者指示 `L-132` により、`plugins` は Bitwarden Secrets Manager（`BWS_ACCESS_TOKEN`）で依頼者が管理し、コンテキスト・`agents`・`model`・`policies` はリポジトリ側で管理する責務分離を導入した。また依頼者からの明示追記により、`.github/actions/setup-opencode/action.yml` に限定した無改変 JSONC 全体 `::add-mask::$mask_val` の狭い `L-031` 例外が認可された。
+- **決定（エージェント自律設計）**:
+  - 独立 Composite Action を増やさず既存の `.github/actions/setup-opencode/action.yml` へ SHA-256 固定 `bws` CLI 取得（最大 10 回指数バックオフ＋ジッター、`EXIT` 時バイナリ削除）を統合し、対象シークレット UUID を同 `action.yml` のみに一元化する（ドキュメントへの重複記載を廃止）。
+  - 全 3 OpenCode ワークフローで非 `opencode` `run:` ステップを `exec env -u OPENCODE_CONFIG_CONTENT` で隔離し、`opencode` ステップの `EXIT` trap で `GITHUB_ENV` を消去する。
+  - `tools/harness-v2/opencode-v2.jsonc` と `llm-review.mjs` は `OPENCODE_CONFIG_CONTENT` を解析せず、ローカル/ファイルシステム系 `plugin.use`（`/*`・`file://*`・`./*`・`../*`）および `shell:bws*`・`.opencode/*` 編集を拒否し、`.opencode/**` と `spec/setup-opencode-bws.test.mjs` を保護パス化する。
+- **残余リスク**: 読み込まれた npm プラグインは `opencode` プロセス内で `OPENCODE_API_KEY` と同一空間で動作し、BSM 指定の npm パッケージにはリポジトリ側ハッシュ固定が及ばない。安全境界はローカルプラグイン拒否、依頼者管理の BSM 内容整合性、および npm レジストリ/公開者信頼境界を含む。
+
+## ADR-005: `L-133b` / `L-133c` Trusted-Operator Data-Only `setup-external-extra`
+
+- **状態**: 実装済み（`L-133b`: PR `#2194`、`L-133c`: PR `#2200`、Valhalla 3 件追加: PR `#2155`）
+- **背景**: Wave 35a `C-01` により `setup-external-extra` が全 PR で `origin/main` 固定となっていたため、`L-133` の新規外部インストーラロック行をマージ前に GitHub Actions 上で検証するデータ専用フローが必要になった。
+- **決定（エージェント自律設計）**:
+  - 信頼済み運用者 PR 向けのデータ専用読込みは `pull_request` 限定とし（`push: main` では引き続き `HEAD` を読み込み、`merge_group` はスキップ）、detached `origin/main` `$tm` 上の `tools/harness-v2/external-extra-mode.mjs` が検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR（`agent/issue-*`・`dependabot/*`・フォーク除外）および通常ファイル（非シンボリックリンク・`100644`）を検証した場合に限り、PR HEAD の `ci/external-extra.tsv` と `ci/artifacts.lock` を読み込む。
+  - 実行する抽出スクリプトは常に detached `origin/main` の `$tm/tools/harness-v2/extract-external-extra.sh` に固定し、サイズ・ETag・SHA-256 不一致時は観測値を stderr へ出力して `EXIT` trap で作業ディレクトリを削除し fail-closed 終了する（`L-133c`）。
+  - 関連 5 ファイル（`setup-external-extra/action.yml`・`extract-external-extra.sh`・`external-extra-mode.mjs`・`ci/external-extra.tsv`・`ci/artifacts.lock`）を `REVIEW_GATE_FILES` へ追加し無条件の人間マージ必須とする。
+- **残余リスク**: `pull_request` ではワークフロー/アクション YAML 自体は PR マージコミットから読み込まれる（非運用者 `.github/` 編集は Rule 6・`verify-merge-group.mjs`・`REVIEW_GATE_FILES` で阻止）。また非運用者・`agent/issue-*` PR はマージ前検証の対象外となる。
+
+## ADR-006: モデルエスカレーション・再分解・再試行制御の実装閾値
+
+- **状態**: 現行運用中（`L-113`・`L-117`・`L-119`・`L-126` 実装パラメータ）
+- **決定（エージェント自律設計）**:
+  - `OPENCODE_MODEL_SLOW` 単発起動閾値: 作業/判定/diff-review 実質失敗 4 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 5 回、または実質失敗合計 6 回（インフラ・`open-pr`・マージコンフリクト再試行は除外）。
+  - 前提分解（`pm-triage`）: Issue 単位最大 `MAX_DECOMPOSE_PER_ISSUE = 3`（1 回 1 件）、再分解要求間隔 `DECOMPOSE_RETRIGGER_INTERVAL = 3`。
+  - 停滞 `In progress` モノリス分割閾値: `MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS = 3`（0 オープン PR・非分割子のみ）。
+  - `oc-bridge` 制御上限: 1 スイープ最大起動 `maxLaunchesPerSweep = 20`、キルスイッチ再開最大 tick `MAX_RESUME_TICKS = 10`（1 tick 最大 40 サブリクエスト）、`pr-review:rerun` / `auto-merge:recheck` クールダウン 120 秒、Merge Queue 同一 SHA 退去再確認上限 `MAX_MQ_RECHECK_PER_SHA = 1`（2 回目以降は `merge-conflict` 復旧へ昇格）。
+- **注記**: 依頼者指示 `L-134`（`L-134a` PR `#2217` 記録）により、`oc-bridge` のスマートデッドロックサーキットブレーカー（`HRN-02`/`GHS-01`/`GHS-02`、後続 PR `#2216`）および 1 サイクル `decompose-request` 上限 `3` 回（`GHS-12`、後続 PR `#2215`）の部分改定が認可されている。具体的な数値閾値・診断正規化・リセット境界の実装パラメータは、各実装 PR と同時に本 ADR へ追記する。
+
+## ADR-007: 外部プラグイン統合方式の確定 — 案 B（ゲスト内 Fruity Wrapper 一本化、`PEX-01`）
+
+- **状態**: 決定済み（2026-12-17、`pm-work/plan.md` C-5 と同期）
+- **背景**: 外部 VST3/VST2 統合において、案 A（別 Worker 単体ホスト: `app/src/plugins/`・`lift/harness/web/mt1/plugin-worker/`・`lift/harness/vst3a/`）と案 B（ゲスト内 `Fruity Wrapper` 経由の `LoadLibrary` + 共有ランタイム）が未決のまま並立し、双方が FL ミキサー/チャンネルへ未接続（到達 0 / 25 製品）の状態が続いていた。案 A は 1 インスタンスあたり初期線形メモリ 640 MiB 消費（`lift/harness/web/mt1/plugin-worker/build.sh:18,235` の `INITMEM=$((0x28000000))`）、UI ウィンドウ未接続（`IPlugView` 不在）、状態保存不可（読取専用 `IBStream`）、共有コア/複数モジュール不可、VST2 非対応という構造的制約を持つ。
+- **決定（エージェント自律設計）**:
+  - 外部プラグイン統合は **案 B（ゲスト内 `Fruity Wrapper` 経由の `LoadLibrary` + エンジン共有ランタイム）** に一本化する。
+  - 実行時に未接続となっている案 A の単体 Worker ホスト実装（`app/src/plugins/`・`lift/harness/web/mt1/plugin-worker/`・`lift/harness/vst3a/`、および `lift/crates/ss-build/src/main.rs` が遅延バンドルへ含めている `plugins/{ott,serum2,vital}.wasm` の配信）は、関連テスト・計測スクリプト（`app/test/unit/plugins-ott.test.ts`・`app/test/unit/plugins-protocol.test.ts`・`tools/plugin-run/measure.mjs`・`lift/harness/web/mt1/plugin-worker/build.sh`）と同一コミットで削除する独立した `L-103` / Rule 9 整理タスクとして廃止する。
+  - 残り 24 製品へ展開する前に、(1) `external-extra` の製品ビルド接続（`PEX-20`）、(2) Fruity Wrapper 未応答 33 import 解消と E2E 4 本合格（`PEX-04`/`PEX-18`）、(3) 代表 1 製品を FL の中で UI 表示・音声出力・`.flp` 状態保存・P3 音切れ 0・各 DPR 描画確認・E2E 合格まで一貫して通すこと、を前提ゲートとして完了させる。
