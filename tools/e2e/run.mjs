@@ -613,8 +613,9 @@ async function runShared(sc, repeat, d, env, sh, index, budget, nextSharedSc = n
     out.error = String(e?.stack ?? e).slice(0, 800);
   }
   let telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0, timeOrigin: null }));
-  // Fast non-UI shared probes (e.g. <100ms delivery HTTP checks) can finish between ~0.8 Hz idle desktop presents.
-  // Poll briefly (up to 5 s) for a real presenter tick so live canvases prove dp > 0 while stalled canvases still fail closed with presentFps: 0.
+  // Fast non-UI shared probes (e.g. <100ms delivery HTTP checks) can finish between idle desktop presents,
+  // whose quiet interval can briefly stretch past 5 s while background startLazy() decompression runs on 4-vCPU runners.
+  // Poll (up to 15 s, exiting immediately on the first real tick) so live canvases prove dp > 0 while stalled canvases still fail closed with presentFps: 0.
   if (
     typeof telAfter.presents === 'number' &&
     typeof telBefore.presents === 'number' &&
@@ -623,7 +624,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget, nextSharedSc = n
     !sh.crashed &&
     !sh.pg.page.isClosed()
   ) {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline && !sh.crashed && !sh.pg.page.isClosed()) {
       await sleep(150);
       telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => telAfter);
