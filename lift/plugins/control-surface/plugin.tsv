@@ -1,0 +1,3 @@
+# Control Surface（Effects）。hook: inputs/plugin-hooks.tsv の 3 点（0x1c730・0x3c8d0・0x3c8f0、確信 高）。omit: -（setjmp の入口は自動検出、#1370）。
+key	guest	role	sha256	size	hook	args	omit
+effects.control-surface.control_surface_x64.dll	Plugins\Fruity\Effects\Control Surface\Control Surface_x64.dll	本体	2b577cc05ae081ef56821748684e19d9cd5561d2c07e6b7a4c507d0ff6fd7e6c	5689344	rva:0x1c730,0x3c8d0,0x3c8f0	--pdata	-
