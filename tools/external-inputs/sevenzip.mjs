@@ -9,9 +9,25 @@ const MAX_BUFFER = 1 << 30;
  */
 export function sevenZipList(file) {
   const out = execFileSync('7z', ['l', '-slt', '-bd', '--', file], { encoding: 'utf8', maxBuffer: MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
+  const lines = out.split(/\r?\n/);
+  const sep = lines.indexOf('----------');
+  const head = sep >= 0 ? lines.slice(0, sep) : lines;
+  const body = sep >= 0 ? lines.slice(sep + 1) : [];
+  const entries = [];
+  let cur = null;
+  for (const ln of body) {
+    if (ln.startsWith('Path = ')) {
+      cur = { path: ln.slice('Path = '.length), folder: false };
+      entries.push(cur);
+    } else if (cur && ln === 'Folder = +') {
+      cur.folder = true;
+    }
+  }
   return {
-    nsis: out.split('\n').includes('Type = Nsis'),
-    paths: out.split('\n').filter((ln) => ln.startsWith('Path = ')).map((ln) => ln.slice('Path = '.length)),
+    nsis: lines.includes('Type = Nsis'),
+    zip: head.includes('Type = zip'),
+    paths: lines.filter((ln) => ln.startsWith('Path = ')).map((ln) => ln.slice('Path = '.length)),
+    files: entries.filter((e) => !e.folder).map((e) => e.path),
   };
 }
 

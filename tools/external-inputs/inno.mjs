@@ -1,11 +1,12 @@
 // Reads the files of an Inno Setup installer in place (no program is run): the offset table in the loader, the setup data (the header and the file entries in the first
 // compressed block, the file locations in the second), and the file data in the embedded slice, decoded and checked by the hash of each file.
-// Six layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
+// Seven layouts are read. Inno Setup 6.7.0: 64-bit offsets, SHA-256 per file, LZMA2 file data (Projects/Src/Shared.Struct.pas, Setup.MainFunc.pas,
 // Compression.Base.pas and Setup.FileExtractor.pas at tag is-6_7_0). Inno Setup 6.4.2: 32-bit offsets, 33 header strings, SHA-256 per file (tag is-6_4_2).
 // Inno Setup 6.4.2-xxhash: 64-bit offset table (56 bytes, Version = 1) and 4096-byte block chunks checked by XXH32, 33 header strings with a 64-byte KDF salt
 // (161-byte fixed header), reordered CompressMethod (cmFastLZMA2=0, cmLZMA=1, cmLZMA2=2, cmZip=3, cmBzip=4, cmStored=5), and 71-byte file locations checked by
-// little-endian XXH3-128. Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas at tag is-6_4_0). Inno Setup 6.1.0: 32-bit offsets,
-// SHA-1 per file (Projects/Struct.pas at tag is-6_1_0, and the header order of innoextract 1.9's setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1
+// little-endian XXH3-128. Inno Setup 6.4.0.1: 32-bit offsets, SHA-256 per file (Projects/Src/Shared.Struct.pas at tag is-6_4_0). Inno Setup 6.1.0 and 6.0.0 (u):
+// 32-bit offsets, SHA-1 per file, LZMA1 or LZMA2 file data (Projects/Struct.pas at tags is-6_1_0 and is-6_0_0..is-6_0_5 share identical header, file entry, and
+// location layouts; and the header order of innoextract 1.9's setup/header.cpp). Inno Setup 5.5.7 (u): 32-bit offsets, SHA-1
 // per file, stored, LZMA1 or LZMA2 file data (Projects/Struct.pas at tag is-5_5_7). All keep the CALL/JMP transform of Compression.Base.pas.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,6 +23,7 @@ const SETUP_DATA = [
   { id: 'Inno Setup Setup Data (6.4.2)', table: '1-xxh', version: '6.4.2-xxhash' },
   { id: 'Inno Setup Setup Data (6.4.0.1)', table: 1, version: '6.4.0.1' },
   { id: 'Inno Setup Setup Data (6.1.0) (u)', table: 1, version: '6.1.0' },
+  { id: 'Inno Setup Setup Data (6.0.0) (u)', table: 1, version: '6.0.0' },
   { id: 'Inno Setup Setup Data (5.5.7) (u)', table: 1, version: '5.5.7' },
 ];
 const ZLIB_ID = Buffer.from('zlb\x1a', 'latin1');
@@ -34,19 +36,22 @@ const FLAG_CALL_INSTRUCTION_OPTIMIZED_PRE67 = 16;
 const FLAG_CHUNK_COMPRESSED_PRE67 = 128;
 const FLAG_CHUNK_ENCRYPTED_PRE67 = 64;
 
+const LAYOUT_60_61 = {
+  checksum: 'crc32',
+  methods: { 3: 'lzma1', 4: 'lzma2' },
+  header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
+  location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
+};
+
 /**
- * The layouts before 6.7.0: 6.1.0 (Projects/Struct.pas at is-6_1_0), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0), 6.4.2 (is-6_4_2), 6.4.2-xxhash (the
- * XXH32/XXH3-128 variant), and 5.5.7 (Projects/Struct.pas at is-5_5_7). All have no encryption header and 4-byte block sizes, and their file entries are the same;
- * they differ in the header, the file locations, the block checksum (crc32 or xxh32), and the CompressMethod numbering (methods maps the byte to 'stored', 'lzma1'
- * or 'lzma2').
+ * The layouts before 6.7.0: 6.0.0 / 6.1.0 (Projects/Struct.pas at is-6_0_0 / is-6_1_0), 6.4.0.1 (Projects/Src/Shared.Struct.pas at is-6_4_0), 6.4.2 (is-6_4_2),
+ * 6.4.2-xxhash (the XXH32/XXH3-128 variant), and 5.5.7 (Projects/Struct.pas at is-5_5_7). All have no encryption header and 4-byte block sizes, and their file entries
+ * are the same; they differ in the header, the file locations, the block checksum (crc32 or xxh32), and the CompressMethod numbering (methods maps the byte to 'stored',
+ * 'lzma1' or 'lzma2').
  */
 const PRE_67 = {
-  '6.1.0': {
-    checksum: 'crc32',
-    methods: { 3: 'lzma1', 4: 'lzma2' },
-    header: { strings: 30, compressMethod: 84, fixed: 103, options: 97, encryption: 36 },
-    location: { size: 74, hash: 'sha1', hashBytes: 20, flagsAt: 72, flagBytes: 1 },
-  },
+  '6.0.0': LAYOUT_60_61,
+  '6.1.0': LAYOUT_60_61,
   '6.4.0.1': {
     checksum: 'crc32',
     methods: { 3: 'lzma1', 4: 'lzma2' },
@@ -314,7 +319,7 @@ function setupVersion(buf, table) {
   return known.version;
 }
 
-/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.2', '6.4.2-xxhash', '6.4.0.1', '6.1.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
+/** the version of the Inno Setup installer `buf` ('6.7.0', '6.4.2', '6.4.2-xxhash', '6.4.0.1', '6.1.0', '6.0.0' or '5.5.7'), by its offset table and its setup data ID. Throws for any other version. */
 export function innoVersion(buf) {
   return setupVersion(buf, findOffsetTable(buf));
 }
@@ -391,7 +396,7 @@ function setupDataPre67(buf, offset0, version) {
 
 /**
  * The files of the Inno Setup installer `buf`: [{ dest, data }], dest as the installer names it (with its {constant} prefix), data checked by the hash of
- * the file entry (SHA-256 in 6.7.0, 6.4.2 and 6.4.0.1, XXH3-128 LE in 6.4.2-xxhash, SHA-1 in 6.1.0 and 5.5.7). `want(dest)` picks the files to decode (all by
+ * the file entry (SHA-256 in 6.7.0, 6.4.2 and 6.4.0.1, XXH3-128 LE in 6.4.2-xxhash, SHA-1 in 6.1.0, 6.0.0 and 5.5.7). `want(dest)` picks the files to decode (all by
  * default); the others are not decoded. Throws when the installer is none of the layouts, is encrypted, uses a slice file, or fails a check.
  */
 export function innoFiles(buf, want = () => true) {
