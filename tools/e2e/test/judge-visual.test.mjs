@@ -298,12 +298,12 @@ test('S-03 plan.mjs & judge.jq: fail closed on stale expectFail marks (expectFai
     name: 'language-switch-all-7',
     area: 'regression',
     ok: true,
-    expectFail: ['#1395', 'new'],
-    expectStop: '#1395',
+    expectFail: 'new',
+    expectStop: null,
   });
   assert.equal(scenarioPasses(staleReg), false);
   assert.equal(rowPasses(mkRow(staleReg), 1), false);
-  assert.match(formatFailureDiagnostics(staleReg).join('\n'), /unexpected-pass expectFail=\["#1395","new"\]/);
+  assert.match(formatFailureDiagnostics(staleReg).join('\n'), /unexpected-pass expectFail="new"/);
   const staleRegRes = runJudge(staleReg);
   assert.notEqual(staleRegRes.status, 0);
   assert.match(staleRegRes.stderr, /language-switch-all-7.*stale expectFail/);

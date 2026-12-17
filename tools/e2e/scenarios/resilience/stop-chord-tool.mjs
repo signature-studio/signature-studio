@@ -23,7 +23,7 @@ export default defineScenario({
   id: 'resilience/stop-chord-tool',
   covers: ['resilience/stop/state-shown', 'resilience/stop/reload-recovers'],
   displays: ['4k-dpr1'],
-  expectFail: '#1635',
+  expectFail: 'new',
   async run({ guest, page, cdp, repo, log }) {
     await startIfStopped(guest, page, log);
     const notes = [];

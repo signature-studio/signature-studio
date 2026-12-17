@@ -257,13 +257,41 @@ export function wasmReadRe(stem) {
 /** an engine line that is a failure of the play: a thread that failed, a suspend error, or the engine's stop (Issue #1371) */
 export const isPlayFailure = (line) => /fle thread \d+ failed|SuspendError|stopped here/.test(line);
 
-/** whether a main DLL key (`effects.*` or `generators.*`) is a generator/instrument or an effect */
-export const pluginKindOf = (key) => (String(key ?? '').startsWith('generators.') ? 'generator' : 'effect');
+/** whether a main DLL target or key (`effects.*` or `generators.*`) is a generator/instrument or an effect */
+export const pluginKindOf = (t) =>
+  typeof t === 'string'
+    ? (t.startsWith('generators.') ? 'generator' : 'effect')
+    : (t.key.startsWith('generators.') ? 'generator' : 'effect');
 
-/** whether non-silent audio output (`nonSilentQuanta > 0`) is required for row `r`: true for generators by default (GHS-08/PIN-05) or when `requireAudio` / `r.audioRequired` is set, unless `allowSilent` (or `r.audioRequired === false`) opts out (for non-audio utilities such as MIDI Out / Dashboard / Fruity Dance) */
+/** non-audio utility/controller/host plugins permitted to use --allow-silent (GHS-08/PIN-05: real audio instruments cannot bypass audio verification) */
+export const SILENT_UTILITY_PLUGINS = new Set([
+  'controlsurface',
+  'dashboard',
+  'fruitydance',
+  'fruityenvelopecontroller',
+  'fruityhtmlnotebook',
+  'fruitykeyboardcontroller',
+  'fruitynotebook',
+  'fruitynotebook2',
+  'fruityvideoplayer',
+  'fruityvoltagecontroller',
+  'fruitywrapper',
+  'midiout',
+  'patcher',
+  'rewired',
+]);
+
+/** whether `name` is an allowlisted non-audio utility plugin permitted to opt out of audio output via `--allow-silent` */
+export const isSilentUtilityPlugin = (name) => SILENT_UTILITY_PLUGINS.has(keyOf(name ?? ''));
+
+/** whether non-silent audio output (`nonSilentQuanta > 0`) is required for row `r`: true for generators by default (GHS-08/PIN-05) or when `requireAudio` / `r.audioRequired` is set; `allowSilent` opts out ONLY for allowlisted non-audio utilities (`SILENT_UTILITY_PLUGINS`) */
 export const requiresAudioFor = (r, { requireAudio, allowSilent } = {}) => {
-  if (allowSilent === true) return false;
   if (requireAudio === true) return true;
+  if (allowSilent === true) {
+    if (r?.pluginKind !== 'generator' && r?.audioRequired !== true) return false;
+    if (isSilentUtilityPlugin(r?.plugin)) return false;
+    return true;
+  }
   if (typeof r?.audioRequired === 'boolean') return r.audioRequired;
   return r?.pluginKind === 'generator';
 };
@@ -358,7 +386,7 @@ export function selectFailEngineLogLines(rawLines, limit = 40) {
 }
 
 /** a result line with nothing measured (the fields of the JSON line, in their order) */
-const blankRow = (plugin, error, pluginKind = null, audioRequired = null) => ({ plugin, pluginKind, ...(audioRequired === null ? {} : { audioRequired }), instantiated: false, processed: false, error, elapsedMs: null, playFailures: [], outputRms: null, nonSilentQuanta: null, quantaWhilePlaying: null, engineStop: null });
+const blankRow = (plugin, error, pluginKind = null, audioRequired = null) => ({ plugin, pluginKind, audioRequired, instantiated: false, processed: false, error, elapsedMs: null, playFailures: [], outputRms: null, nonSilentQuanta: null, quantaWhilePlaying: null, engineStop: null });
 
 const timed = (p, ms, what) => {
   let t;
@@ -850,6 +878,7 @@ export function emitFailCapture(capture, { stderr = (s) => process.stderr.write(
 export async function selectTargetAttempt({
   pluginName,
   pluginKind = null,
+  audioRequired = null,
   candidates,
   scene,
   formatSceneFile = (p) => p,
@@ -860,16 +889,31 @@ export async function selectTargetAttempt({
   const withScene = (r, sceneKind, sceneFile, candidatesTried) => ({ ...r, sceneKind, sceneFile, candidatesTried });
   if (scene === 'd') return (await attemptFallback(0)).row;
   let pendingFail = null;
+  const needAudible = audioRequired === true;
+  const accept = needAudible
+    ? (r) => Boolean(r?.instantiated && typeof r.nonSilentQuanta === 'number' && Number.isFinite(r.nonSilentQuanta) && r.nonSilentQuanta > 0)
+    : (r) => Boolean(r?.instantiated);
+  const deferredByCand = new Map();
+  let triedCount = 0;
   const { index, row, last } = await firstAsking(candidates, (p) => {
+    triedCount++;
     pendingFail = null;
     return attemptCandidate(p, {
       deferNonStopFail: true,
-      onDeferredFail: (cap) => { pendingFail = cap; },
+      onDeferredFail: (cap) => {
+        pendingFail = cap;
+        deferredByCand.set(p, cap);
+      },
     });
-  });
-  if (index >= 0) return withScene(row, 'c', formatSceneFile(candidates[index]), index + 1);
+  }, { accept });
+  if (index >= 0) {
+    if (needAudible && !(typeof row.nonSilentQuanta === 'number' && Number.isFinite(row.nonSilentQuanta) && row.nonSilentQuanta > 0)) {
+      emitCapture(deferredByCand.get(candidates[index]) ?? null);
+    }
+    return withScene(row, 'c', formatSceneFile(candidates[index]), triedCount);
+  }
   if (scene === 'c') {
-    if (last === null) return withScene(blankRow(pluginName, `no .flp names ${pluginName} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`, pluginKind), null, null, 0);
+    if (last === null) return withScene(blankRow(pluginName, `no .flp names ${pluginName} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`, pluginKind, audioRequired), null, null, 0);
     emitCapture(pendingFail);
     return withScene({ ...last, error: `${last.error}; scene (c) tried ${candidates.length} candidate(s)` }, null, null, candidates.length);
   }
@@ -882,8 +926,8 @@ export async function selectTargetAttempt({
 
 /** one launch: the plug-in's DLL named by `target`, in the scene given ({kind:'c' or 'd', projectPath}), from the navigation to the end of the scene; returns the JSON line's object */
 async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = false, onDeferredFail = null, requireAudio = false, allowSilent = false } = {}) {
-  const pluginKind = pluginKindOf(target.key);
-  const needAudio = requiresAudioFor({ pluginKind }, { requireAudio, allowSilent });
+  const pluginKind = pluginKindOf(target);
+  const needAudio = requiresAudioFor({ plugin: target.name, pluginKind }, { requireAudio, allowSilent });
   const out = blankRow(target.name, null, pluginKind, needAudio);
   const wasmRe = wasmReadRe(target.stem);
   const root = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
@@ -952,10 +996,13 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
     fs.rmSync(root, { recursive: true, force: true });
   }
   const runLine = `run: ${target.name} (${target.key}) scene (${scene.kind}) ${out.error === null ? 'scene ok' : 'scene error'}, instantiated ${out.instantiated}, processed ${out.processed}, elapsedMs ${out.elapsedMs}\n`;
-  if (deferNonStopFail && !out.instantiated && out.engineStop === null) {
+  const silentRetryable = needAudio && out.instantiated && out.error === null && out.engineStop === null && !(typeof out.nonSilentQuanta === 'number' && Number.isFinite(out.nonSilentQuanta) && out.nonSilentQuanta > 0);
+  if (deferNonStopFail && out.engineStop === null && (!out.instantiated || silentRetryable)) {
     const deferred = failCapture ? { ...failCapture, runLine } : { png: null, shotPath: null, logLines: null, runLine };
     onDeferredFail?.(deferred);
-    process.stderr.write(`scene (${scene.kind}) candidate skipped (${target.name}): did not ask for plugin\n`);
+    process.stderr.write(silentRetryable
+      ? `scene (${scene.kind}) candidate silent (${target.name}): nonSilentQuanta=${out.nonSilentQuanta ?? 'null'}, trying next candidate\n`
+      : `scene (${scene.kind}) candidate skipped (${target.name}): did not ask for plugin\n`);
   } else {
     if (failCapture) emitFailCapture(failCapture);
     process.stderr.write(runLine);
@@ -963,40 +1010,49 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
   return out;
 }
 
-/** the loop of scene (c) (Issue #1524): one attempt per candidate, in order; the first attempt that asks for the plug-in ends it. Returns the index of that candidate (-1 when none asked), its row, and the last row (null with no candidate) */
-export async function firstAsking(candidates, attempt) {
+/** the loop of scene (c) (Issue #1524; GHS-08/PIN-05): one attempt per candidate, in order; ends at the first candidate accepted by `accept` (default: `r.instantiated`), falling back to the first instantiated candidate if none matched `accept`. */
+export async function firstAsking(candidates, attempt, { accept = (r) => Boolean(r?.instantiated) } = {}) {
   let last = null;
+  let firstInst = null;
   for (let i = 0; i < candidates.length; i++) {
     const r = await attempt(candidates[i]);
-    if (r.instantiated) return { index: i, row: r, last: r };
+    if (r?.instantiated) {
+      if (accept(r)) return { index: i, row: r, last: r };
+      if (!firstInst) firstInst = { index: i, row: r };
+    }
     last = r;
   }
+  if (firstInst) return { index: firstInst.index, row: firstInst.row, last: last ?? firstInst.row };
   return { index: -1, row: null, last };
 }
 
 /** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; returns { ran, row } */
 async function measureSceneD(port, t, roots, workDir, tried, audioOpts = {}) {
-  const kind = t.key.startsWith('generators.') ? 'generator' : 'effect';
+  const kind = pluginKindOf(t);
   const slotLabel = kind === 'generator' ? 'channel rack generator plug-in' : 'mixer insert plug-in';
   const made = sceneProjectFor(t.name, roots, workDir, { kind });
   if (!made) {
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
-    return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`, kind, requiresAudioFor({ pluginKind: kind }, audioOpts)), sceneKind: null, sceneFile: null, candidatesTried: tried } };
+    const audioRequired = requiresAudioFor({ plugin: t.name, pluginKind: kind }, audioOpts);
+    return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`, kind, audioRequired), sceneKind: null, sceneFile: null, candidatesTried: tried } };
   }
   process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo, audioOpts);
   return { ran: true, row: { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried } };
 }
 
-/** one plug-in's line (Issue #1524): scene (c) over the candidates (the first that asks for the plug-in is kept), then scene (d) when the scene is auto and no candidate asks */
+/** one plug-in's line (Issue #1524): scene (c) over the candidates (the first that asks for the plug-in is kept, retrying later candidates when audio is required and earlier ones are silent), then scene (d) when the scene is auto and no candidate asks */
 async function measureTarget(port, t, roots, scene, workDir, audioOpts = {}) {
+  const pluginKind = pluginKindOf(t);
+  const audioRequired = requiresAudioFor({ plugin: t.name, pluginKind }, audioOpts);
   const cands = scene === 'd' ? [] : candidatesFor(t.name, roots, MAX_CANDIDATES);
   if (scene !== 'd') {
     process.stderr.write(`scene (c) for ${t.name}: ${cands.length ? cands.map((p) => path.relative(repo, p)).join(' | ') : 'no .flp names it (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources'}\n`);
   }
   return selectTargetAttempt({
     pluginName: t.name,
-    pluginKind: pluginKindOf(t.key),
+    pluginKind,
+    audioRequired,
     candidates: cands,
     scene,
     formatSceneFile: (p) => path.relative(repo, p),
@@ -1050,6 +1106,13 @@ async function main() {
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exit(1);
+  }
+  if (cli.allowSilent) {
+    const disallowed = targets.filter((t) => pluginKindOf(t) === 'generator' && !isSilentUtilityPlugin(t.name));
+    if (disallowed.length > 0) {
+      process.stderr.write(`--allow-silent is restricted to non-audio utility plugins; ${disallowed.map((t) => JSON.stringify(t.name)).join(', ')} must produce audio\n`);
+      process.exit(64);
+    }
   }
   const audioOpts = { requireAudio: cli.requireAudio, allowSilent: cli.allowSilent };
   const bundleDir = path.resolve(cli.bundleArg);

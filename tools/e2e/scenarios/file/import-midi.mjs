@@ -15,7 +15,7 @@ const MIDI = Buffer.from([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
 export default defineScenario({
   id: 'file/import-midi',
   covers: ['file/import/midi'],
-  expectFail: '#1527',
+  expectFail: 'new',
   async run(ctx) {
     const { guest, cdp, repo } = ctx;
     const dir = path.join(repo, '.tmp-e2e-import');

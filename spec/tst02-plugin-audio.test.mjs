@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  isSilentUtilityPlugin,
   parseCliArgs,
   passes,
   playFailuresOf,
@@ -13,7 +14,12 @@ import {
   requiresAudioFor,
 } from '../tools/plugin-run/run.mjs';
 import { CLOSED_ISSUES, EXTERNAL_MARK, INSERT_MARK } from '../tools/e2e/scenarios/plugins/_generate.mjs';
-import { scanExpectFailMarks, summarizeExpectFailMarks } from '../tools/e2e/audit-expect-fail.mjs';
+import { GATING_ALLOWED_MARKS } from '../tools/e2e/lib/scenario.mjs';
+import {
+  queryGithubIssueStates,
+  scanExpectFailMarks,
+  summarizeExpectFailMarks,
+} from '../tools/e2e/audit-expect-fail.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -28,9 +34,11 @@ test('TST-02: CI pre-build scripts and guard/judge.sh wire cargo test -p ss-wasm
   assert.match(judge, /\^lift\/crates\/ss-wasmgen\//);
 });
 
-test('PIN-05 / GHS-08: tools/plugin-run/run.mjs enforces nonSilentQuanta > 0 for generators by default', () => {
+test('PIN-05 / GHS-08: tools/plugin-run/run.mjs enforces nonSilentQuanta > 0 for generators and restricts --allow-silent to non-audio utilities', () => {
   assert.equal(pluginKindOf('generators.sytrus.sytrus_x64.dll'), 'generator');
   assert.equal(pluginKindOf('effects.fruity-balance.fruity_balance_x64.dll'), 'effect');
+  assert.equal(isSilentUtilityPlugin('MIDI Out'), true);
+  assert.equal(isSilentUtilityPlugin('Sytrus'), false);
 
   const silentGen = {
     plugin: 'Sytrus',
@@ -42,11 +50,16 @@ test('PIN-05 / GHS-08: tools/plugin-run/run.mjs enforces nonSilentQuanta > 0 for
     engineStop: null,
     nonSilentQuanta: 0,
   };
+  const silentUtility = { ...silentGen, plugin: 'MIDI Out' };
   assert.equal(requiresAudioFor(silentGen), true);
+  assert.equal(requiresAudioFor(silentGen, { allowSilent: true }), true);
+  assert.equal(requiresAudioFor(silentUtility, { allowSilent: true }), false);
   assert.equal(passes(silentGen), false);
+  assert.equal(passes(silentGen, { allowSilent: true }), false);
   assert.equal(passes({ ...silentGen, nonSilentQuanta: null }), false);
   assert.equal(passes({ ...silentGen, nonSilentQuanta: 48 }), true);
-  assert.equal(passes(silentGen, { allowSilent: true }), true);
+  assert.equal(passes(silentUtility), false);
+  assert.equal(passes(silentUtility, { allowSilent: true }), true);
 
   const silentFx = { ...silentGen, plugin: 'Fruity Balance', pluginKind: 'effect' };
   assert.equal(requiresAudioFor(silentFx), false);
@@ -69,13 +82,9 @@ test('PIN-05 / GHS-08: tools/plugin-run/run.mjs enforces nonSilentQuanta > 0 for
   assert.ok(parseCliArgs(['/bundle', 'Sytrus', '--require-audio', '--allow-silent']).error);
 });
 
-test('E2E-04: zero expectFail/expectStop marks reference CLOSED_ISSUES (including retired plugin batches #1434..#1477)', () => {
+test('E2E-04: zero expectFail/expectStop marks reference ANY closed Issue in CLOSED_ISSUES and Tier-1 regression forbids closed #1395 and expectStop', () => {
   const scan = scanExpectFailMarks(path.join(ROOT, 'tools/e2e/scenarios'));
-  const knownClosedPending = ['#1395', '#1527', '#1529', '#1569'];
-  const summary = summarizeExpectFailMarks(scan, {
-    closedIssues: CLOSED_ISSUES,
-    knownClosedPending,
-  });
+  const summary = summarizeExpectFailMarks(scan, { closedIssues: CLOSED_ISSUES });
 
   assert.ok(scan.totalFiles > 1900, `expected >1900 scenario files, got ${scan.totalFiles}`);
   assert.deepEqual(
@@ -84,16 +93,47 @@ test('E2E-04: zero expectFail/expectStop marks reference CLOSED_ISSUES (includin
     `scenarios still reference CLOSED_ISSUES: ${JSON.stringify(summary.closedGuardViolations)}`,
   );
 
-  // Every retired built-in plugin batch Issue (#1434..#1477) must be in CLOSED_ISSUES and absent from scenarios.
+  // All 44 retired plugin batch Issues (#1434..#1477) plus closed E2E trackers (#1395, #1527, #1529, #1569, #1635) must be blocked.
   for (let n = 1434; n <= 1477; n++) {
     assert.ok(CLOSED_ISSUES.includes(`#${n}`), `expected #${n} in CLOSED_ISSUES`);
   }
+  for (const closed of ['#1395', '#1527', '#1529', '#1569', '#1635']) {
+    assert.ok(CLOSED_ISSUES.includes(closed), `expected ${closed} in CLOSED_ISSUES`);
+  }
+
+  // Tier-1 gating regression allowlist forbids closed #1395 and permits zero expectStop exemptions.
+  assert.deepEqual(GATING_ALLOWED_MARKS.regression['language-switch-all-7'], {
+    expectFail: ['new'],
+    expectStop: [],
+  });
+
   const byMark = new Map(scan.entries.map((e) => [e.mark, e]));
   assert.equal(byMark.get(INSERT_MARK)?.count, 286, 'all 142 built-in plugins x2 (builtin + position) + 2 presets use INSERT_MARK');
   assert.equal(byMark.get(EXTERNAL_MARK)?.count, 7, 'all 3 external plugins x2 (external + position) + 1 preset use EXTERNAL_MARK');
-
-  // Verify remaining closed-pending marks are explicitly tracked (21 total across #1395/#1527/#1529/#1569; down from 283).
-  const pendingTotal = summary.pendingClosed.reduce((acc, e) => acc + e.count, 0);
-  assert.equal(pendingTotal, 21, `expected 21 remaining known-closed-pending marks, got ${pendingTotal}`);
+  assert.deepEqual(
+    summary.issueMarks.map((e) => e.mark).sort(),
+    [INSERT_MARK, EXTERNAL_MARK, '#2074'].sort(),
+    'only active non-closed tracking marks remain in scenarios',
+  );
   assert.ok(summary.newScenarios > 0, 'untracked new marks should be counted');
+});
+
+test('E2E-04: audit-expect-fail queryGithubIssueStates handles GraphQL errors and missing issues as UNKNOWN without throwing', () => {
+  const warnings = [];
+  const partialErr = Object.assign(new Error('gh graphql error: Could not resolve to an Issue'), {
+    stdout: JSON.stringify({ data: { repository: { i2074: { number: 2074, state: 'OPEN', stateReason: null }, i999999: null } } }),
+  });
+  const resPartial = queryGithubIssueStates(['#2074', '#999999'], {
+    runGh: () => { throw partialErr; },
+    onWarn: (m) => warnings.push(m),
+  });
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(resPartial.get('#2074'), { state: 'OPEN', stateReason: null });
+  assert.deepEqual(resPartial.get('#999999'), { state: 'UNKNOWN', stateReason: null });
+
+  const resHardErr = queryGithubIssueStates(['#2074'], {
+    runGh: () => { throw new Error('network down'); },
+    onWarn: () => {},
+  });
+  assert.deepEqual(resHardErr.get('#2074'), { state: 'UNKNOWN', stateReason: null });
 });

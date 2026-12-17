@@ -53,48 +53,59 @@ export function scanExpectFailMarks(scenariosDir = defaultScenariosDir) {
   return { totalFiles: files.length, markedFiles, uniqueMarks: entries.length, entries };
 }
 
-/** Classifies scanned marks offline against known closed-issue lists. */
-export function summarizeExpectFailMarks(scan, { closedIssues = CLOSED_ISSUES, knownClosedPending = [] } = {}) {
+/** Classifies scanned marks offline against CLOSED_ISSUES (zero allowlisting of closed Issues). */
+export function summarizeExpectFailMarks(scan, { closedIssues = CLOSED_ISSUES } = {}) {
   const closedSet = new Set(closedIssues);
-  const pendingSet = new Set(knownClosedPending);
   const closedGuardViolations = [];
-  const pendingClosed = [];
   const issueMarks = [];
   let newScenarios = 0;
   for (const e of scan.entries) {
-    if (e.mark === 'new') {
-      newScenarios += e.count;
-    } else if (closedSet.has(e.mark)) {
-      closedGuardViolations.push(e);
-    } else if (pendingSet.has(e.mark)) {
-      pendingClosed.push(e);
-    } else {
-      issueMarks.push(e);
-    }
+    if (e.mark === 'new') newScenarios += e.count;
+    else if (closedSet.has(e.mark)) closedGuardViolations.push(e);
+    else issueMarks.push(e);
   }
   return {
     totalFiles: scan.totalFiles,
     markedFiles: scan.markedFiles,
     closedGuardViolations,
-    pendingClosed,
     issueMarks,
     newScenarios,
   };
 }
 
-function queryGithubIssueStates(issueMarks, repoSlug = 'signature-studio/signature-studio') {
+/** Queries live GitHub open/closed states for `#<N>` marks; maps missing issues or GraphQL errors cleanly to UNKNOWN. */
+export function queryGithubIssueStates(
+  issueMarks,
+  {
+    repoSlug = 'signature-studio/signature-studio',
+    runGh = (args) => execFileSync('gh', args, { encoding: 'utf8' }),
+    onWarn = (msg) => process.stderr.write(`${msg}\n`),
+  } = {},
+) {
   const [owner, name] = repoSlug.split('/');
   const nums = issueMarks
     .map((m) => Number(/^#(\d+)$/.exec(m)?.[1] ?? NaN))
     .filter((n) => Number.isInteger(n) && n > 0);
-  if (nums.length === 0) return new Map();
+  const map = new Map(nums.map((n) => [`#${n}`, { state: 'UNKNOWN', stateReason: null }]));
+  if (nums.length === 0) return map;
   const fields = nums.map((n) => `i${n}: issue(number: ${n}) { number state stateReason }`).join('\n');
   const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${fields} } }`;
-  const raw = JSON.parse(execFileSync('gh', ['api', 'graphql', '-f', `query=${query}`], { encoding: 'utf8' }));
-  const map = new Map();
-  for (const n of nums) {
-    const it = raw?.data?.repository?.[`i${n}`];
-    if (it) map.set(`#${n}`, { state: it.state, stateReason: it.stateReason ?? null });
+  let rawText = '';
+  try {
+    rawText = runGh(['api', 'graphql', '-f', `query=${query}`]);
+  } catch (err) {
+    rawText = typeof err?.stdout === 'string' ? err.stdout : '';
+    onWarn(`audit-expect-fail: gh graphql error (${String(err?.message ?? err).split('\n')[0]}); mapping unresolved issues to UNKNOWN`);
+  }
+  if (!rawText) return map;
+  try {
+    const raw = JSON.parse(rawText);
+    for (const n of nums) {
+      const it = raw?.data?.repository?.[`i${n}`];
+      if (it?.state) map.set(`#${n}`, { state: it.state, stateReason: it.stateReason ?? null });
+    }
+  } catch (err) {
+    onWarn(`audit-expect-fail: invalid gh graphql JSON (${String(err?.message ?? err).split('\n')[0]}); mapping unresolved issues to UNKNOWN`);
   }
   return map;
 }
@@ -110,20 +121,25 @@ function main(argv) {
     const states = queryGithubIssueStates(scan.entries.map((e) => e.mark).filter((m) => m.startsWith('#')));
     const open = [];
     const closed = [];
+    const unknown = [];
     for (const e of scan.entries) {
       if (!e.mark.startsWith('#')) continue;
       const st = states.get(e.mark) ?? { state: 'UNKNOWN', stateReason: null };
       const item = { mark: e.mark, count: e.count, areas: e.areas, ...st };
       if (st.state === 'OPEN') open.push(item);
-      else closed.push(item);
+      else if (st.state === 'CLOSED') closed.push(item);
+      else unknown.push(item);
     }
     live = {
       openIssues: open.length,
       openScenarios: open.reduce((a, b) => a + b.count, 0),
       closedIssues: closed.length,
       closedScenarios: closed.reduce((a, b) => a + b.count, 0),
+      unknownIssues: unknown.length,
+      unknownScenarios: unknown.reduce((a, b) => a + b.count, 0),
       open,
       closed,
+      unknown,
     };
   }
   if (asJson) {
@@ -132,12 +148,18 @@ function main(argv) {
     process.stdout.write(`scenarios: ${scan.totalFiles} total, ${scan.markedFiles} marked, ${scan.uniqueMarks} unique marks\n`);
     for (const e of scan.entries) {
       const ghTag = live
-        ? (live.open.find((x) => x.mark === e.mark) ? ' [OPEN]' : live.closed.find((x) => x.mark === e.mark) ? ' [CLOSED]' : '')
+        ? (live.open.find((x) => x.mark === e.mark)
+          ? ' [OPEN]'
+          : live.closed.find((x) => x.mark === e.mark)
+            ? ' [CLOSED]'
+            : live.unknown.find((x) => x.mark === e.mark)
+              ? ' [UNKNOWN]'
+              : '')
         : '';
       process.stdout.write(`  ${e.mark.padEnd(7)} ${String(e.count).padStart(4)}  areas=[${e.areas.join(',')}]${ghTag}\n`);
     }
     if (live) {
-      process.stdout.write(`live GitHub: open=${live.openIssues} issues (${live.openScenarios} scenarios), closed=${live.closedIssues} issues (${live.closedScenarios} scenarios)\n`);
+      process.stdout.write(`live GitHub: open=${live.openIssues} issues (${live.openScenarios} scenarios), closed=${live.closedIssues} issues (${live.closedScenarios} scenarios), unknown=${live.unknownIssues} issues (${live.unknownScenarios} scenarios)\n`);
     }
   }
   if (summary.closedGuardViolations.length > 0) return 1;

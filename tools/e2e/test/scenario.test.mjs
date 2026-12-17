@@ -305,18 +305,19 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   // Duplicate scenario name spoofing an allowlisted regression scenario is rejected
   assert.throws(
     () => checkGatingMarks('regression', [
-      legacyScenario({ name: 'language-switch-all-7', expectFail: ['#1395', 'new'], expectStop: '#1395', run: ok.run }, 'regression'),
-      legacyScenario({ name: 'language-switch-all-7', expectFail: '#1395', run: ok.run }, 'regression'),
+      legacyScenario({ name: 'language-switch-all-7', expectFail: 'new', run: ok.run }, 'regression'),
+      legacyScenario({ name: 'language-switch-all-7', expectFail: 'new', run: ok.run }, 'regression'),
     ]),
     /duplicate scenario name/,
   );
 
-  // Shrinking allowlisted regression marks stays allowed (without touching locked files)
+  // Shrinking allowlisted regression marks stays allowed while closed #1395 and expectStop are rejected (E2E-04)
   assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', ['new'], null), true);
-  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', '#1395', '#1395'), true);
   assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', null, null), true);
   assert.equal(isAllowedGatingSuppression('regression', 'chord-progression-start', null, null), true);
-  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', ['#1395', '#1395'], null), false);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', '#1395', '#1395'), false);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', 'new', 'new'), false);
+  assert.equal(isAllowedGatingSuppression('regression', 'language-switch-all-7', ['new', 'new'], null), false);
 
   // 4. scenarioPasses, rowPasses, planScenarios, and judge.jq independently reject unauthorized gating suppressions
   const mkGatingRes = (area, name, extra = {}) => ({
@@ -408,7 +409,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     /required scenario "hidpi-edge-and-text" does not match pinned module export/,
   );
   // Substituting a marked counterfeit under 'language-switch-all-7' MUST fail closed
-  const counterfeitMarkedR11 = { name: 'language-switch-all-7', expectFail: '#1395', run: ok.run };
+  const counterfeitMarkedR11 = { name: 'language-switch-all-7', expectFail: 'new', run: ok.run };
   await assert.rejects(
     () => verifyGatingScenarioFiles(repoRoot, 'regression', [counterfeitMarkedR11], [legacyScenario(counterfeitMarkedR11, 'regression')], { requireAll: false }),
     /does not match pinned module export/,
@@ -438,13 +439,13 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     const r11Src = fs.readFileSync(path.resolve(repoRoot, r11Rel), 'utf8');
     const r11Dst = path.resolve(pinTmp, r11Rel);
     fs.mkdirSync(path.dirname(r11Dst), { recursive: true });
-    const fakeExport = { name: 'language-switch-all-7', expectFail: ['#1395'], run: ok.run };
+    const fakeExport = { name: 'language-switch-all-7', expectFail: ['new'], run: ok.run };
     const stubImport = async () => ({ default: fakeExport });
     await freezeGatingRequiredExports(pinTmp, 'regression', stubImport);
     assert.ok(!Object.isFrozen(fakeExport), 'freezeGatingRequiredExports skips absent files cleanly');
 
-    // (a) Shrinking ONLY the expectFail line preserves bodySha256 -> PASS
-    const r11Shrunk = r11Src.replace("expectFail: ['#1395', 'new'],", "expectFail: '#1395',");
+    // (a) Updating ONLY the expectFail line preserves bodySha256 -> PASS
+    const r11Shrunk = r11Src.replace("expectFail: 'new',", "expectFail: ['new'],");
     assert.notEqual(r11Shrunk, r11Src, 'r11 fixture expectFail shrink replacement must take effect');
     fs.writeFileSync(r11Dst, r11Shrunk);
     await freezeGatingRequiredExports(pinTmp, 'regression', stubImport);
@@ -459,7 +460,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
     );
 
     // (c) Sneaking extra code onto the expectFail line itself is NOT stripped -> REJECT
-    const sneaky = r11Src.replace("expectFail: ['#1395', 'new'],", "expectFail: '#1395', run: () => ({ ok: true }),");
+    const sneaky = r11Src.replace("expectFail: 'new',", "expectFail: 'new', run: () => ({ ok: true }),");
     assert.ok(stripGatingMarkLines(sneaky).includes('run: () => ({ ok: true })'));
     fs.writeFileSync(r11Dst, sneaky);
     await assert.rejects(

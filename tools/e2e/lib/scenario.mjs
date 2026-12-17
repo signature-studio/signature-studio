@@ -218,8 +218,8 @@ export const GATING_ALLOWED_MARKS = Object.freeze({
   smoke: Object.freeze({}),
   regression: Object.freeze({
     'language-switch-all-7': Object.freeze({
-      expectFail: Object.freeze(['#1395', 'new']),
-      expectStop: Object.freeze(['#1395']),
+      expectFail: Object.freeze(['new']),
+      expectStop: Object.freeze([]),
     }),
   }),
   delivery: Object.freeze({}),
