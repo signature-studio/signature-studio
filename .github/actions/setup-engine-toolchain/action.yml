@@ -46,7 +46,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: |
         if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
-          git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
+          git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
           sha=$(git rev-parse --verify origin/main^{commit})
         else
           sha=$(git rev-parse --verify HEAD^{commit})

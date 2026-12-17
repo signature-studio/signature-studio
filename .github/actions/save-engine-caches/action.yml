@@ -20,7 +20,7 @@ runs:
     - id: lock-keys
       if: inputs.save-mutable == 'true'
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-save-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
+      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-save-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - if: inputs.save-mutable == 'true' && env.HIT_RUST != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:
