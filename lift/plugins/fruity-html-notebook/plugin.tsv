@@ -1,0 +1,3 @@
+# Fruity HTML NoteBook（Effects）。hook: inputs/plugin-hooks.tsv の 3 点（0x17bc0・0x32130・0x32150、確信 高）を指定する。omit: -（setjmp の入口は自動検出で除外、#1370）。
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-html-notebook.fruity_html_notebook_x64.dll	Plugins\Fruity\Effects\Fruity HTML NoteBook\Fruity HTML NoteBook_x64.dll	本体	4351f24e2b4c55ab188c29ae40d096d84ae081b35c9208f43bf54b7fc46a9689	3927040	rva:0x17bc0,0x32130,0x32150	--pdata	-
