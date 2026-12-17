@@ -288,7 +288,7 @@ export async function beaconOf(page, ms = 45000) {
   } finally {
     detach();
   }
-  captures.set(page, got);
+  if (got.text !== null && got.status !== null) captures.set(page, got);
   return got;
 }
 

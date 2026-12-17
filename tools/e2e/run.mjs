@@ -283,23 +283,36 @@ export function computeSharedTelemetry(telBefore, telAfter, elapsedSec, { reload
   return { reloaded: isReloaded, canvasPresentedFrames, presentFps, engineLateWriteLost };
 }
 
-const DEFERRED_LAZY_IDS = Object.freeze(['delivery/lazy-all-in-engine', 'delivery/lazy-all-sha256']);
+const EARLY_BEACON_IDS = new Set([
+  'page/beacon-first-idle',
+  'page/beacon-accepted',
+  'page/beacon-display-meter',
+  'page/beacon-own-origin',
+  'page/beacon-periodic',
+  'page/beacon-shape',
+  'page/beacon-size-limit',
+]);
+const DEFERRED_LAZY_IDS = Object.freeze(['delivery/lazy-all-in-engine', 'delivery/stored-copy-current', 'delivery/lazy-all-sha256']);
 const SHARED_RELOAD_IDS = new Set(['page/persist-reload-starts-again', 'page/reload-picture-after']);
 const SHARED_FRESH_NAV_IDS = new Set(['page/startup-fps-timeline', 'page/startup-sequence', 'page/startup-splash-fps']);
 
-/** Orders row items as atStartup -> legacy fresh-page -> normal shared -> deferred lazy verification -> page reloads -> fresh-navigation startup probes.
- *  Running delivery/lazy-all-in-engine after non-reloading shared scenarios lets background startLazy() complete during normal checks instead of blocking ~2 min;
+/** Orders row items as atStartup -> legacy fresh-page -> early page/beacon-* -> normal shared -> deferred lazy/OPFS verification -> page reloads -> fresh-navigation startup probes.
+ *  Running page/beacon-* right after openShared() guarantees BEACON_MAX_PERIODIC=20 (10m cap) never exhausts and isolates beacon checks from delivery/network-* ownPage traffic;
+ *  running delivery/lazy-all-in-engine -> delivery/stored-copy-current after normal shared scenarios lets startLazy() complete and close all OPFS .crswap temp files without blocking ~2 min;
  *  putting fresh-navigation probes at the tail eliminates dead post-reload startProject() recovery runs. */
 export function orderRowItems(items) {
   const startup = items.filter(({ sc }) => sc.atStartup);
   const legacy = items.filter(({ sc }) => !sc.atStartup && sc.kind === 'legacy');
   const shared = items.filter(({ sc }) => !sc.atStartup && sc.kind !== 'legacy');
   const lazySet = new Set(DEFERRED_LAZY_IDS);
-  const normal = shared.filter(({ sc }) => !lazySet.has(sc.id) && !SHARED_RELOAD_IDS.has(sc.id) && !SHARED_FRESH_NAV_IDS.has(sc.id));
+  const earlyBeacons = shared.filter(({ sc }) => EARLY_BEACON_IDS.has(sc.id));
+  const normal = shared.filter(
+    ({ sc }) => !EARLY_BEACON_IDS.has(sc.id) && !lazySet.has(sc.id) && !SHARED_RELOAD_IDS.has(sc.id) && !SHARED_FRESH_NAV_IDS.has(sc.id),
+  );
   const deferredLazy = DEFERRED_LAZY_IDS.flatMap((id) => shared.filter(({ sc }) => sc.id === id));
   const reloads = shared.filter(({ sc }) => SHARED_RELOAD_IDS.has(sc.id));
   const freshNavs = shared.filter(({ sc }) => SHARED_FRESH_NAV_IDS.has(sc.id));
-  return [...startup, ...legacy, ...normal, ...deferredLazy, ...reloads, ...freshNavs];
+  return [...startup, ...legacy, ...earlyBeacons, ...normal, ...deferredLazy, ...reloads, ...freshNavs];
 }
 
 /** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */

@@ -2,6 +2,7 @@
 // watchBeacon/beaconOf, pageFetchBatch, storedBodyProblemsAsync, closeNew, waitProjectOpen, pictureProbe/crispNow).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import zlib from 'node:zlib';
 import { registerHooks } from 'node:module';
 import { EventEmitter } from 'node:events';
@@ -9,6 +10,7 @@ import { Guest } from '../lib/guest.mjs';
 import { closeNew } from '../lib/common.mjs';
 import { MISSING_PLUGINS, waitProjectOpen } from '../lib/flow.mjs';
 import { crispNow, pictureHash, pictureProbe } from '../lib/page.mjs';
+import { startProxy } from '../lib/proxy.mjs';
 import { beaconOf, pageFetchBatch, PERF_PATH, sha256Hex, storedBodyProblems, storedBodyProblemsAsync, watchBeacon } from '../lib/delivery-tests.mjs';
 import { optionsProbeOrder } from '../scenarios/smoke/plugin-manager-opens.mjs';
 
@@ -25,18 +27,22 @@ registerHooks({
   },
 });
 
-test('orderRowItems defers lazy-all checks before page reloads and fresh-navigation probes while preserving repeats', async () => {
+test('orderRowItems runs page/beacon-* early and defers lazy-all + stored-copy-current before page reloads and fresh-nav probes', async () => {
   const { orderRowItems } = await import('../run.mjs');
   const mk = (id, extra = {}) => ({ sc: { id, kind: 'scenario', atStartup: false, ...extra }, repeat: extra.repeat ?? 1 });
   const ord = orderRowItems([
     mk('page/startup-sequence'),
     mk('delivery/lazy-all-sha256'),
+    mk('delivery/stored-copy-current'),
     mk('delivery/access-valid-token'),
+    mk('delivery/network-offline-after-start'),
     mk('opfs-file-open', { kind: 'legacy' }),
     mk('page/persist-reload-starts-again'),
     mk('delivery/lazy-all-in-engine', { repeat: 1 }),
     mk('delivery/lazy-all-in-engine', { repeat: 2 }),
+    mk('page/beacon-periodic'),
     mk('page/canvas-fills-viewport'),
+    mk('page/beacon-accepted'),
     mk('page/startup-fps-timeline'),
     mk('page/reload-picture-after'),
     mk('windows/start', { atStartup: true }),
@@ -46,10 +52,14 @@ test('orderRowItems defers lazy-all checks before page reloads and fresh-navigat
     [
       'windows/start#1',
       'opfs-file-open#1',
+      'page/beacon-periodic#1',
+      'page/beacon-accepted#1',
       'delivery/access-valid-token#1',
+      'delivery/network-offline-after-start#1',
       'page/canvas-fills-viewport#1',
       'delivery/lazy-all-in-engine#1',
       'delivery/lazy-all-in-engine#2',
+      'delivery/stored-copy-current#1',
       'delivery/lazy-all-sha256#1',
       'page/persist-reload-starts-again#1',
       'page/reload-picture-after#1',
@@ -59,9 +69,9 @@ test('orderRowItems defers lazy-all checks before page reloads and fresh-navigat
   );
 });
 
-test('optionsProbeOrder tries Manage plugins (#6) first and covers 1..30 exactly once', () => {
-  const order = optionsProbeOrder(30, 6);
-  assert.equal(order[0], 6);
+test('optionsProbeOrder tries Manage plugins slots (#6, #30) first and covers 1..30 exactly once', () => {
+  const order = optionsProbeOrder(30);
+  assert.deepEqual(order.slice(0, 2), [6, 30]);
   assert.equal(order.length, 30);
   assert.deepEqual([...order].sort((a, b) => a - b), Array.from({ length: 30 }, (_, i) => i + 1));
 });
@@ -109,6 +119,74 @@ test('watchBeacon captures first-idle POST /__perf immediately and detaches list
   assert.equal(got.text, '{"v":1,"reason":"first-idle"}');
   assert.equal(got.status, 204);
   assert.equal(got.stored, 'yes');
+
+  // Timeout miss must NOT poison captures cache with { text: null, status: null }
+  const p2 = new EventEmitter();
+  const miss = await beaconOf(p2, 20);
+  assert.equal(miss.text, null);
+  assert.equal(miss.status, null);
+  watchBeacon(p2);
+  p2.emit('request', req);
+  p2.emit('response', res);
+  const hitAfterMiss = await beaconOf(p2, 100);
+  assert.equal(hitAfterMiss.status, 204);
+});
+
+test('startProxy retries once on transient pre-header upstream socket reset and passes real HTTP statuses unchanged', async () => {
+  let reqCount = 0;
+  let real502Calls = 0;
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/__perf') {
+      reqCount++;
+      if (reqCount === 1) {
+        req.socket.destroy();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(204, { 'x-perf-stored': 'yes', 'x-body-len': String(Buffer.concat(chunks).length) });
+        res.end();
+      });
+      return;
+    }
+    if (req.url === '/real-502') {
+      real502Calls++;
+      res.writeHead(502);
+      res.end('upstream-502');
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const proxy = await startProxy({ origin, token: 'test-token' });
+  const sendViaProxy = (method, urlPath, body = '') =>
+    new Promise((resolve, reject) => {
+      const buf = Buffer.from(body);
+      const headers = buf.length > 0 ? { 'content-type': 'application/json', 'content-length': String(buf.length) } : {};
+      const r = http.request({ host: '127.0.0.1', port: proxy.port, method, path: `${origin}${urlPath}`, headers }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+      });
+      r.on('error', reject);
+      if (buf.length > 0) r.write(buf);
+      r.end();
+    });
+  try {
+    const r1 = await sendViaProxy('POST', '/__perf', '{"v":1}');
+    assert.equal(r1.status, 204);
+    assert.equal(r1.headers['x-body-len'], '7');
+    assert.equal(reqCount, 2, 'must retry buffered POST once after pre-header socket reset');
+
+    const r2 = await sendViaProxy('GET', '/real-502');
+    assert.equal(r2.status, 502);
+    assert.equal(real502Calls, 1, 'real upstream HTTP 502 must NOT be retried');
+  } finally {
+    await proxy.close();
+    await new Promise((r) => upstream.close(() => r()));
+  }
 });
 
 test('pageFetchBatch executes batched fetches in order with bounded concurrency', async () => {
