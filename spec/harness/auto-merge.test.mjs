@@ -9,6 +9,7 @@ import {
   buildMergeCommandArgs,
   detectPrScope,
   evaluateAutoMerge,
+  evaluateLivePrAutoMerge,
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
   isDependabotAllowedFiles,
@@ -73,6 +74,7 @@ function greenChecks(names) {
 }
 
 const ENFORCED_BASE = { hasCodeScanningCodeQl: false, hasMergeQueue: true, requiredContexts: new Set() };
+const EMPTY_MQ = { totalCount: 0, armedCount: 0, hasDependabot: false, hasArmedDependabot: false, truncated: false };
 
 describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
   it('holds any PR touching HRN-01 locked governance/gating/harness paths for human merge', () => {
@@ -206,9 +208,105 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       reviews: [makeApproval()],
       checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS, 'CodeQL']),
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
+      baseMergeQueue: EMPTY_MQ,
     });
     assert.equal(res.action, 'merge-now');
     assert.equal(res.hasMergeQueue, true);
+  });
+
+  it('fails closed when Merge Queue state lookup fails or PR hits 3000-file API cap', () => {
+    const mqFail = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: null,
+      mergeQueueLookupFailed: true,
+    });
+    assert.equal(mqFail.action, 'wait');
+    assert.equal(mqFail.waitKind, 'lookup');
+    assert.equal(autoMergeExitCode(mqFail), 1);
+
+    const capped = evaluateAutoMerge({
+      pr: makeWorkerPr({ changed_files: 3000 }),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(capped.action, 'skip');
+    assert.match(capped.reason, /3000/);
+  });
+
+  it('evaluateLivePrAutoMerge wires GraphQL Merge Queue lookup and live TST-12 baseline diff from API', () => {
+    const mockGh = (args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({
+          data: {
+            repository: {
+              mergeQueue: {
+                entries: {
+                  totalCount: 1,
+                  nodes: [
+                    {
+                      pullRequest: {
+                        number: 999,
+                        baseRefName: 'main',
+                        headRefName: 'dependabot/npm_and_yarn/app/vite-6',
+                        author: { __typename: 'Bot', login: 'dependabot' },
+                        headRepository: { nameWithOwner: REPO },
+                        baseRepository: { nameWithOwner: REPO },
+                      },
+                    },
+                  ],
+                },
+              },
+              pullRequest: { mergeQueueEntry: null },
+              pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            },
+          },
+        });
+      }
+      const endpoint = args[args.length - 1];
+      if (endpoint === `repos/${REPO}/pulls/901`) return JSON.stringify(makeWorkerPr());
+      if (endpoint.startsWith(`repos/${REPO}/pulls/901/files`)) {
+        return JSON.stringify([[{ filename: 'app/src/ui/panel.ts', status: 'modified' }]]);
+      }
+      if (endpoint.startsWith(`repos/${REPO}/pulls/901/reviews`)) return JSON.stringify([[makeApproval()]]);
+      if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
+        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+      }
+      if (endpoint.startsWith(`repos/${REPO}/rules/branches/main`)) {
+        return JSON.stringify([[{ type: 'merge_queue' }]]);
+      }
+      throw new Error(`unexpected gh api: ${args.join(' ')}`);
+    };
+
+    const liveMq = evaluateLivePrAutoMerge({ repo: REPO, prNum: 901, headSha: HEAD_SHA, execGh: mockGh });
+    assert.equal(liveMq.decision.action, 'wait');
+    assert.equal(liveMq.decision.waitKind, 'mq-busy');
+
+    // Baseline diff wiring: loosened baseline.json blocks via live fetch
+    const mockGhBaseline = (args) => {
+      const endpoint = args[args.length - 1];
+      if (endpoint.startsWith(`repos/${REPO}/pulls/901/files`)) {
+        return JSON.stringify([[{ filename: PERF_BASELINE_PATH, status: 'modified' }]]);
+      }
+      if (endpoint.startsWith(`repos/${REPO}/contents/${PERF_BASELINE_PATH}?ref=${OLD_SHA}`)) {
+        const b64 = Buffer.from(JSON.stringify({ p1: { bootMs: { absMax: 4000 } } })).toString('base64');
+        return JSON.stringify({ encoding: 'base64', content: b64 });
+      }
+      if (endpoint.startsWith(`repos/${REPO}/contents/${PERF_BASELINE_PATH}?ref=${HEAD_SHA}`)) {
+        const b64 = Buffer.from(JSON.stringify({ p1: { bootMs: { absMax: 9000 } } })).toString('base64');
+        return JSON.stringify({ encoding: 'base64', content: b64 });
+      }
+      return mockGh(args);
+    };
+    const liveRatchet = evaluateLivePrAutoMerge({ repo: REPO, prNum: 901, headSha: HEAD_SHA, execGh: mockGhBaseline });
+    assert.equal(liveRatchet.decision.action, 'block');
+    assert.match(liveRatchet.decision.reason, /TST-12/);
   });
 
   it('requires Build Engine & Bundle when lift/ changes', () => {
@@ -237,6 +335,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
         { id: 99, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
       ],
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
+      baseMergeQueue: EMPTY_MQ,
     });
     assert.equal(res.action, 'arm-auto');
   });

@@ -87,8 +87,9 @@ if ! jq -e '(.files | type) == "array" and (.files | length) > 0 and (.files | l
   exit 1
 fi
 
-# Narrow production runtime scope (GHS-06): strictly paths affecting deployed Worker, static assets, or engine bundle.
-PROD_RUNTIME_SCOPE_RE='^(app/(src|worker|shared|public|scripts)/|app/(index\.html|package\.json|package-lock\.json|vite\.config\.ts|wrangler\.jsonc|cloudflare\.config\.ts|tsconfig[^/]*\.json)$|lift/|ci/|inputs/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|tools/harness-v2/((run-engine-|extract-).*\.sh)$|\.github/workflows/(ci|engine-build|app-ci)\.yml$|\.github/actions/(setup-engine-[^/]+|setup-external-extra|deploy-worker|setup-r2)/action\.yml$)'
+# Production build & runtime scope (GHS-06 / C-07): covers every file that affects deployed Worker, app/dist, or engine bundle,
+# including app/ (incl. app/tools/* imported by vite.config.ts), lift/, ci/, inputs/, build/engine helpers, and workflows/actions.
+PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|tools/harness-v2/|\.github/workflows/(ci|engine-build|app-ci)\.yml$|\.github/actions/)'
 
 in_scope=$(jq -r --arg re "$PROD_RUNTIME_SCOPE_RE" '
   [.files[] | (.filename, (.previous_filename // empty)) | select(test($re))] | unique | .[]

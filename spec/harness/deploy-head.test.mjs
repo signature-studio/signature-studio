@@ -7,6 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
+import { findStackedChildPrs } from '../../tools/harness/restack-open-prs.mjs';
+import {
+  buildWorkerOpenCodeConfig,
+  extractJudgeDiagnostics,
+  formatFailingCheckRuns,
+} from '../../tools/harness/worker-handoff.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -297,20 +304,38 @@ describe('bundle-cache-key.sh (HRN-14 single-source cache key)', () => {
 });
 
 describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
-  it('warns and exits 0 cleanly when PROD_URL or Access credentials are absent', () => {
-    const noUrl = spawnSync('bash', [POST_DEPLOY_CHECK], {
+  it('fails closed when PROD_URL or Access credentials are absent, and skips only with --allow-skip-unconfigured', () => {
+    const noUrlFail = spawnSync('bash', [POST_DEPLOY_CHECK], {
       encoding: 'utf8',
       env: { ...process.env, PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
     });
-    assert.equal(noUrl.status, 0);
-    assert.match(noUrl.stderr, /PROD_URL is unset/);
+    assert.equal(noUrlFail.status, 1);
+    assert.match(noUrlFail.stderr, /PROD_URL is required/);
 
-    const noCreds = spawnSync('bash', [POST_DEPLOY_CHECK, '--url', 'http://127.0.0.1:9'], {
+    const noCredsFail = spawnSync('bash', [POST_DEPLOY_CHECK, '--url', 'http://127.0.0.1:9'], {
       encoding: 'utf8',
       env: { ...process.env, CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
     });
-    assert.equal(noCreds.status, 0);
-    assert.match(noCreds.stderr, /CF_ACCESS_CLIENT_ID/);
+    assert.equal(noCredsFail.status, 1);
+    assert.match(noCredsFail.stderr, /CF_ACCESS_CLIENT_ID/);
+
+    const noUrlSkip = spawnSync('bash', [POST_DEPLOY_CHECK, '--allow-skip-unconfigured'], {
+      encoding: 'utf8',
+      env: { ...process.env, PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+    });
+    assert.equal(noUrlSkip.status, 0);
+    assert.match(noUrlSkip.stderr, /PROD_URL is unset/);
+
+    const noCredsSkip = spawnSync(
+      'bash',
+      [POST_DEPLOY_CHECK, '--url', 'http://127.0.0.1:9', '--allow-skip-unconfigured'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+      },
+    );
+    assert.equal(noCredsSkip.status, 0);
+    assert.match(noCredsSkip.stderr, /CF_ACCESS_CLIENT_ID/);
   });
 
   it('verifies headers, CF Access token transmission, and manifest integrity against a live HTTP server', async () => {
@@ -584,5 +609,66 @@ echo "worker report ok"
       assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
       assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
     });
+  });
+
+  it('worker-handoff.mjs enforces full Tier-2 policies, fail-closed slow tier, and full output redactions', () => {
+    const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'provider/primary-model' });
+    assert.equal(cfg.model, 'provider/primary-model');
+    assert.ok(cfg.policies.length >= 30, `expected full Tier-2 deny policy set (got ${cfg.policies.length})`);
+    assert.ok(cfg.policies.some((p) => p.resource === 'shell:bws*' && p.effect === 'deny'));
+    assert.ok(cfg.policies.some((p) => p.resource === 'shell:git push*main*' && p.effect === 'deny'));
+    assert.ok(cfg.agents.worker.permissions.some((p) => p.action === 'question' && p.effect === 'deny'));
+
+    // Fail-closed on slow tier missing OPENCODE_MODEL_SLOW or invalid tier (L-113)
+    assert.throws(() => buildWorkerOpenCodeConfig('slow', { primary: 'provider/p', slow: '' }), /OPENCODE_MODEL_SLOW/);
+    assert.throws(() => buildWorkerOpenCodeConfig('turbo', { primary: 'provider/p' }), /invalid worker model tier/);
+
+    // Output redaction: </details, AWS AKIA, JWT, and 32-hex edge URLs
+    const fakeHex = '0123456789abcdef'.repeat(2);
+    const fakeAws = `AKIA${'1234567890ABCDEF'}`;
+    const fakeJwt = `eyJ${'a'.repeat(12)}.eyJ${'b'.repeat(12)}.${'c'.repeat(12)}`;
+    const diag = extractJudgeDiagnostics(`boom </details> ${fakeAws} ${fakeJwt} https://${fakeHex}.example.com/x\n`);
+    assert.doesNotMatch(diag, /<\/details>/i);
+    assert.doesNotMatch(diag, /AKIA/);
+    assert.doesNotMatch(diag, /eyJ/);
+    assert.doesNotMatch(diag, new RegExp(fakeHex));
+    assert.match(diag, /\[REDACTED_TOKEN\]/);
+    assert.match(diag, /\[REDACTED_URL\]/);
+
+    // formatFailingCheckRuns excludes Auto-Merge Gate & Preview, validates details_url
+    const runsOut = formatFailingCheckRuns(
+      [
+        { id: 1, name: 'Auto-Merge Gate (app-ci)', status: 'completed', conclusion: 'failure' },
+        { id: 2, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' },
+        {
+          id: 3,
+          name: 'Tier-0 Fast Gate',
+          status: 'completed',
+          conclusion: 'failure',
+          details_url: 'https://evil.example/x',
+          output: { title: `Failed </details> ${fakeAws}` },
+        },
+      ],
+      { prNum: 12, headSha: SHA_TARGET },
+    );
+    assert.doesNotMatch(runsOut, /Auto-Merge Gate/);
+    assert.doesNotMatch(runsOut, /Deploy PR Worker Preview/);
+    assert.doesNotMatch(runsOut, /evil\.example/);
+    assert.doesNotMatch(runsOut, /AKIA/);
+    assert.match(runsOut, /Tier-0 Fast Gate/);
+  });
+
+  it('restack-open-prs.mjs fails closed and retargets zero PRs when mergedBranches is empty', () => {
+    const openPrs = [
+      {
+        number: 500,
+        draft: false,
+        user: { login: WORKER_BOT_LOGIN },
+        head: { ref: 'agent/issue-20', sha: SHA_TARGET },
+        base: { ref: 'agent/issue-19' },
+      },
+    ];
+    assert.deepEqual(findStackedChildPrs(openPrs, new Set()), []);
+    assert.equal(findStackedChildPrs(openPrs, new Set(['agent/issue-19'])).length, 1);
   });
 });

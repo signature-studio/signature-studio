@@ -26,8 +26,10 @@ export const VALID_SIZES = Object.freeze(['S', 'M', 'L', 'XL']);
 
 const PATH_TOKEN_RE =
   /(?:^|[\s(`'"[（【:：,])((?:\.github|\.opencode|app|lift|ci|inputs|guard|tools|spec|docs|pm-work)\/[A-Za-z0-9_./*{},-]+|AGENTS\.md|lefthook\.yml)(?=$|[^\w./-])/gi;
-const READONLY_LINE_RE =
-  /\b(?:read-?only|do not (?:edit|modify|touch)|never (?:edit|modify|touch)|without modifying|keep intact|reference only|変更しない|触らない|編集禁止)\b/i;
+const READONLY_LOCAL_RE =
+  /\b(?:read-?only|do not (?:edit|modify|touch)|never (?:edit|modify|touch)|reference only)\b|変更しない|触らない|編集禁止/i;
+const EDIT_VERB_RE =
+  /\b(?:edit|modify|update|change|add|fix|refactor|rewrite|delete|remove|patch|create|touch|replace|extend|harden|tighten|loosen|bump|drop)\b|変更(?:する|し|を)|修正(?:する|し|を)|編集(?:する|し|を)|追加(?:する|し|を)|削除(?:する|し|を)|書き換/i;
 
 export function normalizeDedupText(text = '') {
   return String(text ?? '')
@@ -121,10 +123,18 @@ export function isDuplicateCandidate(candidate, existing) {
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {
   const forbidden = new Set();
   const scanLine = (line) => {
-    if (READONLY_LINE_RE.test(line)) return;
-    // Ignore fenced accept command lines (allowlisted verification scripts like bash guard/scan.sh are read-only runs).
-    for (const p of extractReferencedPaths(line)) {
-      if (isLockedGatingTarget(p)) forbidden.add(p);
+    const text = String(line ?? '');
+    const hasEditVerb = EDIT_VERB_RE.test(text);
+    for (const m of text.matchAll(PATH_TOKEN_RE)) {
+      const cleaned = m[1].replace(/[.,;:)\]'"`/]+$/g, '');
+      if (!cleaned || !isLockedGatingTarget(cleaned)) continue;
+      if (!hasEditVerb) {
+        const start = Math.max(0, (m.index ?? 0) - 40);
+        const end = Math.min(text.length, (m.index ?? 0) + m[0].length + 40);
+        const localWindow = text.slice(start, end);
+        if (READONLY_LOCAL_RE.test(localWindow)) continue;
+      }
+      forbidden.add(cleaned);
     }
   };
   scanLine(String(title ?? ''));

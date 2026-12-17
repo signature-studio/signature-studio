@@ -3,7 +3,7 @@
 // and deterministic precheck budget evaluator.
 import { execFileSync } from 'node:child_process';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from '../constants.mjs';
-import { MAX_CLIENT_ERROR_BATCH, hasClientErrorTriageMarker, hasExistingClientErrorVerdict } from './client-error.mjs';
+import { CLIENT_ERROR_BATCH_SIZE, hasClientErrorTriageMarker, hasExistingClientErrorVerdict } from './client-error.mjs';
 
 export const PROJECT_ORG = 'signature-studio';
 export const PROJECT_NUMBER = 3;
@@ -14,11 +14,11 @@ export const MAX_ISSUES_PER_DECOMPOSE = 1;
 export const MAX_DECOMPOSE_PER_ISSUE = 3;
 export const CLOSED_DEDUP_WINDOW = 100;
 
-export const PM_DECOMPOSED_MARKER_RE = /<!--\s*harness-v[23]:pm-decomposed\b/i;
+export const PM_DECOMPOSED_MARKER_RE = /<!--\s*harness-v3:pm-decomposed\b/i;
 
 export function isTrustedIssueAuthor(user) {
   const login = String(user?.login ?? user ?? '').trim();
-  return TRUSTED_OPERATOR_LOGINS.has(login) || login === WORKER_BOT_LOGIN || login === BRIDGE_BOT_LOGIN;
+  return TRUSTED_OPERATOR_LOGINS.has(login) || login === WORKER_BOT_LOGIN;
 }
 
 export function countPmDecomposedComments(comments = []) {
@@ -206,7 +206,7 @@ export function collectClientErrorTargets(repo, triggerIssueNum = null, { execGh
   );
   const targets = [];
   for (const issue of candidates) {
-    if (targets.length >= MAX_CLIENT_ERROR_BATCH) break;
+    if (targets.length >= CLIENT_ERROR_BATCH_SIZE) break;
     const comments = JSON.parse(execGh(['api', `repos/${repo}/issues/${issue.number}/comments?per_page=100`]));
     if (hasExistingClientErrorVerdict(comments)) continue;
     targets.push({

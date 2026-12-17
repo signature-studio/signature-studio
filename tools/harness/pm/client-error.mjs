@@ -1,24 +1,22 @@
 // tools/harness/pm/client-error.mjs
 // Harness V3 client-error triage parser, verdict validator (with unified HRN-04/GHS-07 accept check),
 // promoted task body builder, and redrive/rearm helper (L-129).
+// Uses strictly V3 markers (zero V2 compatibility fallbacks per L-103/L-108).
 import { execFileSync } from 'node:child_process';
 import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from '../constants.mjs';
-import { validateAcceptCommand } from '../task-accept.mjs';
+import { parseAndValidateTaskAccept, validateAcceptCommand } from '../task-accept.mjs';
 
-export const CLIENT_ERROR_TRIAGE_MARKER = '<!-- harness-v2:client-error-triage -->';
-export const CLIENT_ERROR_TRIAGE_V3_MARKER = '<!-- harness-v3:client-error-triage -->';
+export const CLIENT_ERROR_TRIAGE_MARKER = '<!-- harness-v3:client-error-triage -->';
 export const CLIENT_ERROR_VERDICT_MARKER_PREFIX = '<!-- harness-v3:client-error:verdict=';
 export const CLIENT_ERROR_LINKED_MARKER_PREFIX = '<!-- harness-v3:client-error:linked';
 export const CLIENT_ERROR_PROMOTED_FROM_PREFIX = '<!-- harness-v3:client-error:promoted-from=';
 export const CLIENT_ERROR_HANDOFF_MARKER = '<!-- harness-v3:client-error:handoff=harness -->';
 export const CLIENT_ERROR_DRAIN_MARKER = '<!-- harness-v3:client-error-drain -->';
 export const CLIENT_ERROR_REARM_MARKER = '<!-- harness-v3:client-error-drain rearm -->';
-export const MAX_CLIENT_ERROR_BATCH = 10;
-export const MAX_CLIENT_ERROR_DRAIN_PER_ISSUE = 3;
-export const MAX_CLIENT_ERROR_REARM_PER_ISSUE = 10;
+export const CLIENT_ERROR_BATCH_SIZE = 10;
 
 export const CLIENT_ERROR_VERDICT_RE =
-  /<!--\s*harness-v[23]:client-error:verdict=(not_planned|will_fix_at_other_issues|ready_for_fix)\b[^>]*-->/;
+  /<!--\s*harness-v3:client-error:verdict=(not_planned|will_fix_at_other_issues|ready_for_fix)\b[^>]*-->/;
 export const CLIENT_ERROR_FINGERPRINT_RE = /<!--\s*project-bridge:client-error\s+fp=([0-9a-f]{16,64})\s*-->/i;
 
 export const VALID_CLIENT_ERROR_VERDICTS = Object.freeze(['not_planned', 'will_fix_at_other_issues', 'ready_for_fix']);
@@ -42,8 +40,7 @@ export const NEVER_NOT_PLANNED_KINDS = new Set([
 ]);
 
 export function hasClientErrorTriageMarker(body = '') {
-  const s = String(body ?? '');
-  return s.includes(CLIENT_ERROR_TRIAGE_MARKER) || s.includes(CLIENT_ERROR_TRIAGE_V3_MARKER);
+  return String(body ?? '').includes(CLIENT_ERROR_TRIAGE_MARKER);
 }
 
 export function parseClientErrorIssueBody(body = '') {
@@ -137,6 +134,12 @@ export function validateClientErrorActions({
       if (linked.length === 0 || linked.some((n) => !openIssueNumbers.has(n))) {
         return { ok: false, error: `will_fix_at_other_issues for #${issueNum} must reference open issue(s)` };
       }
+      if (linked.some((n) => n === issueNum || targetMap.has(n))) {
+        return {
+          ok: false,
+          error: `will_fix_at_other_issues for #${issueNum} cannot reference itself or another untriaged client-error batch target`,
+        };
+      }
       validatedVerdicts.push({ issueNumber: issueNum, verdict, linkedIssues: linked, rationale });
     } else if (verdict === 'ready_for_fix') {
       const taskTitle = String(v.taskTitle ?? v.title ?? '').trim();
@@ -149,12 +152,30 @@ export function validateClientErrorActions({
       if (!acceptCheck.ok) {
         return { ok: false, error: `ready_for_fix for #${issueNum} accept rejected: ${acceptCheck.reason}` };
       }
+      let finalTaskBody = taskBody;
+      if (/^```accept[ \t]*$/m.test(taskBody) || taskBody.includes('```accept')) {
+        const embedded = parseAndValidateTaskAccept(taskBody);
+        if (!embedded.ok) {
+          return {
+            ok: false,
+            error: `ready_for_fix for #${issueNum} embedded taskBody accept rejected: ${embedded.reason}`,
+          };
+        }
+        if (embedded.cmd !== acceptCmd) {
+          return {
+            ok: false,
+            error: `ready_for_fix for #${issueNum} taskBody accept block does not match validated accept field`,
+          };
+        }
+      } else {
+        finalTaskBody = `${taskBody}\n\n\`\`\`accept\n${acceptCmd}\n\`\`\``;
+      }
       validatedVerdicts.push({
         issueNumber: issueNum,
         verdict,
         rationale,
         taskTitle,
-        taskBody: taskBody.includes('```accept') ? taskBody : `${taskBody}\n\n\`\`\`accept\n${acceptCmd}\n\`\`\``,
+        taskBody: finalTaskBody,
         accept: acceptCmd,
         fingerprint: parsedBody.fingerprint,
       });
@@ -206,15 +227,10 @@ export function redriveClientErrorReports(
     const comments = JSON.parse(execGh(['api', `repos/${repo}/issues/${issue.number}/comments?per_page=100`]));
     if (hasExistingClientErrorVerdict(comments)) continue;
     const marker = rearm ? CLIENT_ERROR_REARM_MARKER : CLIENT_ERROR_DRAIN_MARKER;
-    const cap = rearm ? MAX_CLIENT_ERROR_REARM_PER_ISSUE : MAX_CLIENT_ERROR_DRAIN_PER_ISSUE;
-    const priorCount = comments.filter(
-      (c) => String(c?.user?.login ?? '') === WORKER_BOT_LOGIN && String(c?.body ?? '').includes(marker),
-    ).length;
-    if (priorCount >= cap) continue;
     const detail = reason ? ` (${String(reason).trim().slice(0, 200)})` : '';
-    const body = `${marker} Scheduling client-error triage ${rearm ? 're-arm' : 'redrive'} (${priorCount + 1}/${cap})${detail}.`;
+    const body = `${marker} Scheduling client-error triage ${rearm ? 're-arm' : 'redrive'}${detail}.`;
     execGh(['api', '-X', 'POST', `repos/${repo}/issues/${issue.number}/comments`, '-f', `body=${body}`]);
-    return { redriven: true, issueNumber: issue.number, mode: rearm ? 'rearm' : 'redrive', attempt: priorCount + 1 };
+    return { redriven: true, issueNumber: issue.number, mode: rearm ? 'rearm' : 'redrive' };
   }
   return { redriven: false, issueNumber: null, mode: rearm ? 'rearm' : 'redrive', reason: 'no-eligible-target' };
 }

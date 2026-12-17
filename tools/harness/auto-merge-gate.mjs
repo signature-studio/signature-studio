@@ -3,7 +3,8 @@
 // Deterministic Harness V3 auto-merge gate:
 // Enforces HRN-01 locked path hold (human merge required), TST-12 perf-gate baseline anti-ratchet,
 // native oc-pm[bot] APPROVED review on exact HEAD SHA, scope-matched CI/E2E/Perf checks,
-// CodeQL arm-auto, Dependabot same-repo allowlist, and bidirectional Merge Queue isolation.
+// CodeQL arm-auto, Dependabot same-repo allowlist (L-110), GitHub 3000-file cap fail-closed guard,
+// and fail-closed bidirectional Merge Queue isolation via GraphQL lookup.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,8 +40,9 @@ const FAILING_CONCLUSIONS = new Set([
   'startup_failure',
 ]);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+// Strictly L-110 dependency manifest/lockfile allowlist (never includes HRN-01 locked pm-work/project-bridge/).
 const DEPENDABOT_ALLOWED_FILE_RE =
-  /^(?:(?:app|pm-work\/project-bridge)\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
+  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
 
 export const FAST_SETTLING_CHECKS = new Set([
   'Merge Gate (app-ci)',
@@ -56,6 +58,10 @@ export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
 const ALREADY_MERGED_RE = /already merged/i;
 const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
 const STALE_PR_RE = /not open|head branch was modified|(?:head|commit)[^.\n]*does not match/i;
+const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
+
+const PR_MERGE_QUEUE_STATE_QUERY =
+  'query($owner:String!,$name:String!,$number:Int!,$baseRef:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$baseRef){entries(first:50){totalCount nodes{pullRequest{number baseRefName headRefName author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner}}}}} pullRequest(number:$number){mergeQueueEntry{id state position}} pullRequests(states:OPEN,baseRefName:$baseRef,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName headRefName headRefOid author{__typename login} headRepository{nameWithOwner} baseRepository{nameWithOwner} mergeQueueEntry{id} autoMergeRequest{enabledAt}}}}}';
 
 function fileNames(f) {
   if (typeof f === 'string') return [f];
@@ -101,6 +107,7 @@ export function detectPrScope(files = []) {
       p.startsWith('tools/external-inputs/') ||
       p.startsWith('tools/plugin-layout/') ||
       p === '.github/workflows/ci.yml' ||
+      p === '.github/workflows/app-ci.yml' ||
       p === '.github/workflows/engine-build.yml' ||
       p.startsWith('.github/actions/') ||
       /^tools\/harness\/(?:run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh$/.test(p),
@@ -115,6 +122,8 @@ export function detectPrScope(files = []) {
       p.startsWith('tools/perf-gate/') ||
       p.startsWith('spec/') ||
       p === '.github/workflows/ci.yml' ||
+      p === '.github/workflows/app-ci.yml' ||
+      p === '.github/workflows/engine-build.yml' ||
       p.startsWith('.github/actions/'),
   );
   return { engineChanged, appOrHarnessChanged };
@@ -212,6 +221,66 @@ export function extractEnforcedBranchChecks(branchRules = []) {
   return { hasCodeScanningCodeQl, hasMergeQueue, requiredContexts };
 }
 
+export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) {
+  if (!pr || typeof pr !== 'object') return false;
+  if (String(pr.baseRefName ?? '') !== baseRef) return false;
+  if (!String(pr.headRefName ?? '').startsWith('dependabot/')) return false;
+  const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+  const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+  if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) return false;
+  if (pr.author?.__typename !== 'Bot') return false;
+  return String(pr.author?.login ?? '').replace(/\[bot\]$/i, '') === DEPENDABOT_SHORT;
+}
+
+export function summarizeBaseMergeQueue(
+  mergeQueue,
+  { baseRef = 'main', repo = '', openPrs = null, openPrsTruncated = false, excludePrNumber = null } = {},
+) {
+  const entries = mergeQueue?.entries;
+  const totalCount = typeof entries?.totalCount === 'number' ? entries.totalCount : Number.NaN;
+  const nodes = entries?.nodes;
+  if (!Number.isInteger(totalCount) || totalCount < 0 || !Array.isArray(nodes)) {
+    throw new Error(`mergeQueue entries unavailable for ${repo || 'repository'}@${baseRef}`);
+  }
+  if (!Array.isArray(openPrs)) {
+    throw new Error(`open pullRequests unavailable for ${repo || 'repository'}@${baseRef}`);
+  }
+  let hasDependabot = false;
+  let hasUnknownEntry = false;
+  for (const node of nodes) {
+    const pr = node?.pullRequest;
+    if (!pr) {
+      hasUnknownEntry = true;
+      continue;
+    }
+    if (isGraphqlDependabotPr(pr, { baseRef, repo })) hasDependabot = true;
+  }
+  const excludeNum = Number(excludePrNumber);
+  let armedCount = 0;
+  let hasArmedDependabot = false;
+  for (const pr of openPrs) {
+    if (!pr || typeof pr !== 'object') {
+      hasUnknownEntry = true;
+      continue;
+    }
+    if (Number.isInteger(excludeNum) && excludeNum > 0 && Number(pr.number) === excludeNum) continue;
+    if (pr.autoMergeRequest == null) continue;
+    if (String(pr.baseRefName ?? '') !== baseRef) continue;
+    const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+    const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+    if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) continue;
+    armedCount += 1;
+    if (isGraphqlDependabotPr(pr, { baseRef, repo })) hasArmedDependabot = true;
+  }
+  return {
+    totalCount,
+    hasDependabot,
+    armedCount,
+    hasArmedDependabot,
+    truncated: totalCount > nodes.length || hasUnknownEntry || Boolean(openPrsTruncated),
+  };
+}
+
 export function isConflictingPr(pr = {}) {
   return (
     pr?.mergeable === false ||
@@ -247,6 +316,7 @@ export function evaluateAutoMerge({
   selfCheckName = '',
   enforcedChecks = null,
   baseMergeQueue = null,
+  mergeQueueLookupFailed = false,
   baselineDiff = null,
 }) {
   const state = String(pr.state ?? '').toLowerCase();
@@ -270,9 +340,29 @@ export function evaluateAutoMerge({
     return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
   }
 
+  // Fail closed on GitHub's 3000-file REST pagination cap so locked files beyond page 30 cannot slip past HRN-01.
+  if (!Array.isArray(files) || files.length === 0 || files.length >= 3000) {
+    return {
+      action: 'skip',
+      reason: `PR file list unavailable or reached GitHub 3000-file cap (${Array.isArray(files) ? files.length : 0}); requires human merge`,
+    };
+  }
+  if (Number.isInteger(pr.changed_files) && pr.changed_files >= 3000) {
+    return {
+      action: 'skip',
+      reason: `PR changed_files=${pr.changed_files} exceeds 3000-file API cap; requires human merge`,
+    };
+  }
+
   // TST-12: Explicit anti-ratchet block on tools/perf-gate/baseline.json threshold regressions.
   const touchesBaseline = files.some((f) => fileNames(f).includes(PERF_BASELINE_PATH));
-  if (touchesBaseline && baselineDiff) {
+  if (touchesBaseline) {
+    if (!baselineDiff || baselineDiff.error) {
+      return {
+        action: 'block',
+        reason: `perf-baseline-anti-ratchet (TST-12): unable to load base/head ${PERF_BASELINE_PATH} (${baselineDiff?.error ?? 'missing diff'})`,
+      };
+    }
     const ratchet = checkBaselineRatchet(baselineDiff.base, baselineDiff.head);
     if (!ratchet.ok) {
       return {
@@ -376,7 +466,15 @@ export function evaluateAutoMerge({
   }
 
   const hasMergeQueue = Boolean(enforcedChecks.hasMergeQueue);
-  if (hasMergeQueue && baseMergeQueue) {
+  if (hasMergeQueue) {
+    if (mergeQueueLookupFailed || !baseMergeQueue) {
+      return {
+        action: 'wait',
+        reason: 'waiting: Merge Queue state lookup failed or unavailable (fail-closed)',
+        waitKind: 'lookup',
+        settleable: true,
+      };
+    }
     if (dependabotPr && (baseMergeQueue.totalCount > 0 || baseMergeQueue.armedCount > 0 || baseMergeQueue.truncated)) {
       return {
         action: 'wait',
@@ -441,6 +539,153 @@ function ghApiPaginateArray(path, field = null, execGh = gh) {
   return pages.flatMap((p) => (Array.isArray(p) ? p : [p]));
 }
 
+export function fetchPrMergeQueueState(repo, prNum, baseRef = 'main', execGh = gh) {
+  const [owner, name] = String(repo).split('/');
+  if (!owner || !name) throw new Error(`invalid repository for mergeQueue lookup: ${repo}`);
+  const resolvedBaseRef = String(baseRef || 'main');
+  let mergeQueueEntry = null;
+  let rawMergeQueue = null;
+  const openPrs = [];
+  let openPrsTruncated = false;
+  let cursor = null;
+  for (let page = 0; page < 10; page += 1) {
+    const args = [
+      'api',
+      'graphql',
+      '-F',
+      `owner=${owner}`,
+      '-F',
+      `name=${name}`,
+      '-F',
+      `number=${Number(prNum)}`,
+      '-F',
+      `baseRef=${resolvedBaseRef}`,
+      '-f',
+      `query=${PR_MERGE_QUEUE_STATE_QUERY}`,
+    ];
+    if (cursor) args.push('-F', `cursor=${cursor}`);
+    const parsed = JSON.parse(execGh(args));
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      throw new Error(`mergeQueue GraphQL error: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+    }
+    const repoNode = parsed?.data?.repository;
+    if (!repoNode || typeof repoNode !== 'object') {
+      throw new Error(`mergeQueue repository data unavailable for ${repo}`);
+    }
+    if (page === 0) {
+      mergeQueueEntry = repoNode.pullRequest?.mergeQueueEntry ?? null;
+      rawMergeQueue = repoNode.mergeQueue;
+    }
+    const conn = repoNode.pullRequests;
+    if (!conn || !Array.isArray(conn.nodes)) {
+      throw new Error(`open pullRequests unavailable for ${repo}@${resolvedBaseRef}`);
+    }
+    openPrs.push(...conn.nodes);
+    if (!conn.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo?.endCursor || page === 9) {
+      openPrsTruncated = true;
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
+  }
+  return {
+    mergeQueueEntry,
+    baseMergeQueue: summarizeBaseMergeQueue(rawMergeQueue, {
+      baseRef: resolvedBaseRef,
+      repo: String(repo),
+      openPrs,
+      openPrsTruncated,
+      excludePrNumber: Number(prNum),
+    }),
+  };
+}
+
+export function fetchBaselineDiff(repo, baseSha, headSha, execGh = gh) {
+  const fetchJsonAtRef = (ref) => {
+    const resp = ghApiJson(`repos/${repo}/contents/${PERF_BASELINE_PATH}?ref=${encodeURIComponent(ref)}`, execGh);
+    if (resp?.encoding === 'base64' && typeof resp?.content === 'string') {
+      return JSON.parse(Buffer.from(resp.content.replace(/\s+/g, ''), 'base64').toString('utf8'));
+    }
+    if (typeof resp?.content === 'string') return JSON.parse(resp.content);
+    return resp;
+  };
+  try {
+    const base = fetchJsonAtRef(baseSha);
+    const head = fetchJsonAtRef(headSha);
+    return { base, head, error: null };
+  } catch (err) {
+    return { base: null, head: null, error: String(err?.message ?? err) };
+  }
+}
+
+export function evaluateLivePrAutoMerge({ repo, prNum, headSha, selfCheckName = '', execGh = gh }) {
+  const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`, execGh);
+  if (pr.head?.sha !== headSha) {
+    return { decision: { action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` }, mergeArgs: null };
+  }
+  const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`, null, execGh);
+  const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`, null, execGh);
+  const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs', execGh);
+  const baseRef = String(pr.base?.ref || 'main');
+
+  let enforcedChecks = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const rules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`, null, execGh);
+      enforcedChecks = extractEnforcedBranchChecks(rules);
+      break;
+    } catch {
+      enforcedChecks = null;
+    }
+  }
+
+  let baselineDiff = null;
+  if (files.some((f) => fileNames(f).includes(PERF_BASELINE_PATH))) {
+    const baseSha = String(pr.base?.sha || baseRef);
+    baselineDiff = fetchBaselineDiff(repo, baseSha, headSha, execGh);
+  }
+
+  let baseMergeQueue = null;
+  let mergeQueueLookupFailed = false;
+  if (enforcedChecks?.hasMergeQueue && baseRef === 'main') {
+    let fetched = false;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const mqState = fetchPrMergeQueueState(repo, prNum, baseRef, execGh);
+        pr.mergeQueueEntry = mqState.mergeQueueEntry;
+        baseMergeQueue = mqState.baseMergeQueue;
+        fetched = true;
+        break;
+      } catch (err) {
+        process.stderr.write(
+          `auto-merge-gate: failed to read mergeQueue state for PR #${prNum} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
+        );
+      }
+    }
+    if (!fetched) mergeQueueLookupFailed = true;
+  }
+
+  const decision = evaluateAutoMerge({
+    pr,
+    files,
+    reviews,
+    checkRuns,
+    selfCheckName,
+    enforcedChecks,
+    baseMergeQueue,
+    mergeQueueLookupFailed,
+    baselineDiff,
+  });
+  const mergeArgs = buildMergeCommandArgs({
+    prNum,
+    repo,
+    headSha,
+    action: decision.action,
+    hasMergeQueue: Boolean(decision.hasMergeQueue),
+  });
+  return { decision, mergeArgs };
+}
+
 function sleepSync(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return;
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
@@ -487,34 +732,17 @@ function main(argv) {
     return 2;
   }
 
+  const maxSettleMs = Number.isFinite(Number(process.env.AUTO_MERGE_MAX_SETTLE_MS))
+    ? Number(process.env.AUTO_MERGE_MAX_SETTLE_MS)
+    : DEFAULT_MAX_SETTLE_MS;
   const startedAt = Date.now();
   let decision;
   let mergeArgs = null;
   for (let poll = 0; ; poll += 1) {
-    const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`);
-    if (pr.head?.sha !== headSha) {
-      decision = { action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` };
-      break;
-    }
-    const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`);
-    const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`);
-    const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
-    let enforcedChecks = null;
-    try {
-      const rules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(pr.base?.ref || 'main')}`);
-      enforcedChecks = extractEnforcedBranchChecks(rules);
-    } catch {
-      enforcedChecks = null;
-    }
-    decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName, enforcedChecks });
-    mergeArgs = buildMergeCommandArgs({
-      prNum,
-      repo,
-      headSha,
-      action: decision.action,
-      hasMergeQueue: Boolean(decision.hasMergeQueue),
-    });
-    if (!decision.settleable || Date.now() - startedAt >= DEFAULT_MAX_SETTLE_MS) break;
+    const res = evaluateLivePrAutoMerge({ repo, prNum, headSha, selfCheckName });
+    decision = res.decision;
+    mergeArgs = res.mergeArgs;
+    if (!decision.settleable || Date.now() - startedAt >= maxSettleMs) break;
     const delayMs = DEFAULT_SETTLE_POLL_DELAYS_MS[Math.min(poll, DEFAULT_SETTLE_POLL_DELAYS_MS.length - 1)];
     sleepSync(delayMs);
   }

@@ -39,8 +39,8 @@ ENG_BASE=${ENG_BASE:-$BASE}
 eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   lift/ ci/ inputs/ app/scripts/ app/src/bundle/ \
   'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ \
-  .github/workflows/ci.yml .github/workflows/engine-build.yml .github/actions/ \
-  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh)
+  .github/workflows/ci.yml .github/workflows/app-ci.yml .github/workflows/engine-build.yml .github/actions/ \
+  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh)
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 echo "detect-engine-scope: event=${GITHUB_EVENT_NAME:-local} base=$BASE eng_base=$ENG_BASE engine_changed=$eng"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then

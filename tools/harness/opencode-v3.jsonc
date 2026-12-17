@@ -1,0 +1,88 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Signature Studio — Harness V3 OpenCode configuration template (L-113 strict 2-variable model policy).
+  // ONLY OPENCODE_MODEL and OPENCODE_MODEL_SLOW are permitted as model variables.
+  "model": "{env:OPENCODE_MODEL}",
+  "default_agent": "worker",
+
+  // Mechanical Tier-2 deny boundaries (enforced alongside GitHub Workflow Policy, SHA pinning & branch protection).
+  "policies": [
+    // ---- Never override commit identity (L-023)
+    { "action": "tool.use", "resource": "shell:git config*user.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -C * config*user.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git*--author*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_AUTHOR*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_COMMITTER*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_CONFIG*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -c *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -C * -c *", "effect": "deny" },
+
+    // ---- Never push directly to main, force-push main, or create tags (PR branches only)
+    { "action": "tool.use", "resource": "shell:git push*main*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push*--tags*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git tag*", "effect": "deny" },
+
+    // ---- Never touch Cloudflare CLI, credentials, auth exports, or portal tools (L-010, L-011, L-132)
+    { "action": "tool.use", "resource": "shell:wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:npx wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:bunx wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:cf *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:bws*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:.opencode/*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "/*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "file://*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "./*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "../*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*opencode*auth*export*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*opencode*auth*import*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh secret*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh auth *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh repo delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "portal_*", "effect": "deny" },
+    { "action": "mcp.use", "resource": "portal", "effect": "deny" },
+
+    // ---- Never manually trigger/rerun workflows or touch unrelated opencode sessions (L-014, L-021)
+    { "action": "tool.use", "resource": "shell:gh workflow run*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh workflow enable*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh run rerun*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh api *dispatches*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:opencode api *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*localhost:4096*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*127.0.0.1:4096*", "effect": "deny" },
+  ],
+
+  "permissions": [],
+
+  "agents": {
+    "worker": {
+      "description": "Primary coding worker (OPENCODE_MODEL) implementing scoped changes on PR branch agent/issue-N with autonomous Tier-1 defaults. Enforces L-103/L-108, L-105, L-106, L-107, and L-113.",
+      "mode": "all",
+      "model": "{env:OPENCODE_MODEL}",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
+      ],
+    },
+    "worker-slow": {
+      "description": "Last-resort single-shot recovery worker (OPENCODE_MODEL_SLOW) invoked ONLY after OPENCODE_MODEL fails (never default; never twice in a row).",
+      "mode": "all",
+      "model": "{env:OPENCODE_MODEL_SLOW}",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
+      ],
+    },
+    "reviewer": {
+      "description": "Stateless read-only PR auditor (OPENCODE_MODEL).",
+      "mode": "primary",
+      "model": "{env:OPENCODE_MODEL}",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+      ],
+    },
+    "title": { "model": "{env:OPENCODE_MODEL}" },
+    "summary": { "model": "{env:OPENCODE_MODEL}" },
+  },
+}

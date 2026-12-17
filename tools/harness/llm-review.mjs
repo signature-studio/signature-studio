@@ -95,7 +95,7 @@ function sanitizePriorReviewBody(rawBody = '') {
     .replace(/\r\n/g, '\n')
     // oxlint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
-    .replace(/^<!--\s*harness-v[23]:llm-review:[^\n>]*-->\s*/, '')
+    .replace(/^<!--\s*harness-v3:llm-review:[^\n>]*-->\s*/, '')
     .trim();
   const nitsIdx = body.indexOf('\n### Non-Blocking Notes');
   if (nitsIdx !== -1) body = body.slice(0, nitsIdx).trimEnd();

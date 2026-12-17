@@ -50,11 +50,13 @@ list_input_files() {
       tools/installer-*.mjs \
       tools/place-plugin-dlls.mjs \
       .github/workflows/ci.yml \
+      .github/workflows/app-ci.yml \
       .github/workflows/engine-build.yml \
       .github/actions/setup-engine-*/action.yml \
       tools/harness/run-engine-*.sh \
       tools/harness/extract-*.sh \
-      tools/harness/bundle-cache-key.sh; do
+      tools/harness/bundle-cache-key.sh \
+      tools/harness/verify-engine-bundle.sh; do
       [ -f "$f" ] && printf '%s\n' "$f"
     done
   ) | LC_ALL=C sort -u

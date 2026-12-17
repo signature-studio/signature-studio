@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# tools/harness/post-deploy-check.sh [--url URL] [--manifest-path PATH] [--expected-version VER] [--no-access-auth]
+# tools/harness/post-deploy-check.sh [--url URL] [--manifest-path PATH] [--expected-version VER] [--no-access-auth] [--allow-skip-unconfigured]
 # Post-deploy live production verification (LIVE-01):
 # Verifies HTTP 200, cross-origin isolation & security headers (COOP/COEP/CORP, CSP, nosniff, X-Robots-Tag),
-# and live manifest JSON integrity. Uses CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET when configured,
-# warning and skipping gracefully ONLY if PROD_URL or Access Service Token credentials are absent.
+# and live manifest JSON integrity. Fail-closed by default when PROD_URL or CF_ACCESS_* secrets are unset;
+# pass --allow-skip-unconfigured explicitly to warn and exit 0 when live verification credentials are absent.
 set -euo pipefail
 
 prod_url="${PROD_URL:-}"
 manifest_path="${MANIFEST_PATH:-/assets/manifest.json}"
 expected_version="${EXPECTED_BUNDLE_VERSION:-}"
 no_access_auth=0
+allow_skip_unconfigured=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -29,22 +30,34 @@ while [ "$#" -gt 0 ]; do
       no_access_auth=1
       shift
       ;;
+    --allow-skip-unconfigured)
+      allow_skip_unconfigured=1
+      shift
+      ;;
     *)
-      echo "usage: post-deploy-check.sh [--url URL] [--manifest-path PATH] [--expected-version VER] [--no-access-auth]" >&2
+      echo "usage: post-deploy-check.sh [--url URL] [--manifest-path PATH] [--expected-version VER] [--no-access-auth] [--allow-skip-unconfigured]" >&2
       exit 2
       ;;
   esac
 done
 
 if [ -z "$prod_url" ]; then
-  echo "::warning::post-deploy-check: PROD_URL is unset; skipping post-deploy live check" >&2
-  exit 0
+  if [ "$allow_skip_unconfigured" -eq 1 ]; then
+    echo "::warning::post-deploy-check: PROD_URL is unset; skipping post-deploy live check (--allow-skip-unconfigured)" >&2
+    exit 0
+  fi
+  echo "::error::post-deploy-check: PROD_URL is required (fail-closed; pass --allow-skip-unconfigured to opt out)" >&2
+  exit 1
 fi
 
 if [ "$no_access_auth" -eq 0 ]; then
   if [ -z "${CF_ACCESS_CLIENT_ID:-}" ] || [ -z "${CF_ACCESS_CLIENT_SECRET:-}" ]; then
-    echo "::warning::post-deploy-check: CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET not configured; skipping authenticated live check" >&2
-    exit 0
+    if [ "$allow_skip_unconfigured" -eq 1 ]; then
+      echo "::warning::post-deploy-check: CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET not configured; skipping authenticated live check (--allow-skip-unconfigured)" >&2
+      exit 0
+    fi
+    echo "::error::post-deploy-check: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are required (fail-closed; pass --allow-skip-unconfigured to opt out)" >&2
+    exit 1
   fi
 fi
 

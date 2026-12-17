@@ -26,8 +26,6 @@ const FORBIDDEN_ANYWHERE_BINARIES = new Set([
   'eval',
   'exec',
   'source',
-  'py' + 'thon',
-  'py' + 'thon3',
   'perl',
   'ruby',
   'php',

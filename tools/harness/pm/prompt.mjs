@@ -52,6 +52,17 @@ function formatOpenPrsSummary(openPrs = []) {
     .join('\n');
 }
 
+function formatRecentMainCommits(raw = '') {
+  const lines = String(raw ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+  if (lines.length === 0) return '(none)';
+  return lines.map((line) => `- ${wrapUntrustedData(line, 200)}`).join('\n');
+}
+
 const ACCEPT_CONTRACT_NOTE = [
   '### Strict `accept` Command Contract (HRN-04 / GHS-07)',
   '- Every filed or split task MUST contain exactly ONE fenced ```accept code block with ONE command line.',
@@ -113,7 +124,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     formatOpenPrsSummary(snapshot.openPrs),
     '',
     '## Recent Main Commits',
-    String(snapshot.recentMainCommits ?? '(none)').slice(0, 4000),
+    formatRecentMainCommits(snapshot.recentMainCommits),
     '',
   ].join('\n');
 }
