@@ -10,7 +10,7 @@ export default defineScenario({
   async run() {
     const refs = bundle().all.map((r) => r.ref);
     const bad = refs.filter((r) => !new RegExp(`\\.${r.sha256.slice(0, 12)}\\.[a-z0-9]+$`).test(r.url)).map((r) => r.url);
-    // Identical bytes at multiple guest paths intentionally deduplicate to one content-addressed URL; reject any URL mapped to two different SHA-256 hashes.
+    // app/scripts/pack-assets.mjs:91,136,403 keys lazy files by path.basename(p, ext) + sha.slice(0, 12), so distinct guest paths with identical basename and bytes share one content-addressed URL; reject any URL mapped to two different SHA-256 hashes.
     const byUrl = new Map();
     const collisions = [];
     for (const r of refs) {

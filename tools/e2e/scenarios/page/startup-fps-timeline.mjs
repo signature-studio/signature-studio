@@ -103,6 +103,7 @@ export default defineScenario({
   async run({ page, origin }) {
     const notes = [];
     await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    // Install RECORDER immediately post-commit (matching page/startup-splash-fps.mjs) instead of page.addInitScript so sandboxed WebView2 iframes do not trigger blocked-script errors; the brief pre-commit interval (<100 ms) has no engine presents (engine_start occurs >1 s after navigation).
     let recorderInstalled = false;
     for (let i = 0; i < 100; i++) {
       if (await page.evaluate(RECORDER).catch(() => false)) {

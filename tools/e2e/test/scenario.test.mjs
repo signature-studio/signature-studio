@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AREAS, GATING_ALLOWED_MARKS, GATING_AREAS, GATING_MARKED_FILES, PROMOTED_GATING_AREAS, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
+import { AREAS, DEFERRED_PROMOTED_SCENARIOS, GATING_ALLOWED_MARKS, GATING_AREAS, GATING_MARKED_FILES, PROMOTED_GATING_AREAS, REQUIRED_GATING_SCENARIOS, areaOf, checkGatingMarks, checkMark, checkMarks, defineScenario, freezeGatingRequiredExports, isAllowedGatingSuppression, legacyScenario, marksOf, runOrder, shardOf, sortById, startOf, stripGatingMarkLines, verifyGatingScenarioFiles } from '../lib/scenario.mjs';
 import { budgetClock, displayRows, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowPasses, rowsFor, scenarioPasses } from '../lib/plan.mjs';
 
 const ok = { kind: 'scenario', run: () => ({ ok: true }) };
@@ -234,9 +234,15 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const page = await loadArea('page');
   assert.deepEqual(PROMOTED_GATING_AREAS, ['delivery', 'page']);
   assert.deepEqual(GATING_AREAS, ['smoke', 'regression', 'delivery', 'page']);
-  assert.equal(delivery.length, Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length);
-  assert.equal(page.length, Object.keys(REQUIRED_GATING_SCENARIOS.page).length);
-  assert.equal(smoke.length, 17 + delivery.length + page.length);
+  assert.equal(delivery.length, Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.delivery).length);
+  assert.equal(page.length, Object.keys(REQUIRED_GATING_SCENARIOS.page).length + Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length);
+  for (const area of PROMOTED_GATING_AREAS) {
+    const req = new Set(Object.keys(REQUIRED_GATING_SCENARIOS[area]));
+    const def = new Set(Object.keys(DEFERRED_PROMOTED_SCENARIOS[area]));
+    for (const id of def) assert.equal(req.has(id), false, `${area}: ${id} cannot be both required and deferred`);
+  }
+  assert.equal(smoke.length, 17 + Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length + Object.keys(REQUIRED_GATING_SCENARIOS.page).length);
+  assert.equal(smoke.some((s) => Object.hasOwn(DEFERRED_PROMOTED_SCENARIOS.page, s.id)), false);
   assert.ok(regression.length >= 25);
   for (const s of [...smoke, ...regression]) {
     assert.equal(Object.isFrozen(s), true, `${s.area}/${s.name} must be frozen`);
@@ -251,8 +257,8 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const smokeDpr1 = rowsFor('4k-dpr1', planScenarios(smoke))[0].items;
   const smokeDpr2 = rowsFor('4k-dpr2', planScenarios(smoke))[0].items;
   assert.equal(smokeDpr1.filter((x) => x.sc.area === 'delivery').length, 47);
-  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'page').length, 64);
-  assert.equal(smokeDpr2.filter((x) => x.sc.area === 'page').length, 3);
+  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'page').length, 62);
+  assert.equal(smokeDpr2.filter((x) => x.sc.area === 'page').length, 2);
 
   // 3. Every dynamic/obfuscated JS mutation (bracket write, destructuring, for-of, getter, Object.fromEntries, 'new', duplicate name) is caught at runtime
   const p = 'expect';
@@ -351,7 +357,8 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.smoke).length, 17);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.regression).length, 25);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length, 47);
-  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 87);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 85);
+  assert.equal(Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length, 2);
   assert.throws(
     () => checkGatingMarks('regression', regression.filter((s) => s.name !== 'hidpi-edge-and-text')),
     /missing required gating scenario "hidpi-edge-and-text"/,

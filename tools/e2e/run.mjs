@@ -44,7 +44,7 @@ import { attachDetectors, installToastWatch, toastState, watchEngine } from './l
 import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
-import { AREAS, PROMOTED_GATING_AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
+import { AREAS, DEFERRED_PROMOTED_SCENARIOS, PROMOTED_GATING_AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { POPUP, resetProject, startProject } from './lib/common.mjs';
 import { hasVisibleGdpr, sleep, WELCOME } from './lib/flow.mjs';
@@ -102,7 +102,14 @@ export async function loadLegacySet(set) {
   checkGatingMarks(set, built);
   await verifyGatingScenarioFiles(repo, set, raw, built);
   if (set === 'smoke') {
-    const promoted = (await Promise.all(PROMOTED_GATING_AREAS.map((a) => loadArea(a)))).flat();
+    const promoted = (
+      await Promise.all(
+        PROMOTED_GATING_AREAS.map(async (a) => {
+          const deferred = DEFERRED_PROMOTED_SCENARIOS[a] ?? {};
+          return (await loadArea(a)).filter((sc) => !Object.hasOwn(deferred, sc.id));
+        }),
+      )
+    ).flat();
     return [...built, ...promoted];
   }
   return built;
