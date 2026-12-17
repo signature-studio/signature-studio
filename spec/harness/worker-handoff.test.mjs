@@ -1,0 +1,283 @@
+// spec/harness/worker-handoff.test.mjs
+// Behavioral tests for tools/harness/worker-handoff.mjs:
+// Verifies Tier-1 crash retention, [err] Tier-2 classification, benign telemetry filtering,
+// tier-ordered char-cap eviction, section-aware Blocking Findings review excerpts,
+// LLM review mirror comments, failed-attempt summary extraction, and CLI verbs.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
+import {
+  LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  buildHandoffMarkdown,
+  buildWorkerOpenCodeConfig,
+  extractFailedSummaries,
+  extractFailureLogExcerpt,
+  extractJudgeDiagnostics,
+  extractReviewFeedback,
+  formatAttemptFailureExcerpt,
+  formatFailingCheckRuns,
+  formatPrReviewExcerpt,
+  normalizeFailureSignature,
+  selectFailingActionJobIds,
+  signBridgePayload,
+} from '../../tools/harness/worker-handoff.mjs';
+
+const CLI_PATH = path.resolve('tools/harness/worker-handoff.mjs');
+
+test('worker-handoff: buildWorkerOpenCodeConfig loads Tier-2 policies and fails closed on missing slow model', () => {
+  const cfg = buildWorkerOpenCodeConfig('primary', { primary: 'console-test/primary-model' });
+  assert.equal(cfg.model, 'console-test/primary-model');
+  assert.ok(Array.isArray(cfg.policies) && cfg.policies.length > 0);
+  assert.equal(cfg.agents.worker.model, 'console-test/primary-model');
+
+  assert.throws(
+    () => buildWorkerOpenCodeConfig('slow', { primary: 'console-test/primary-model', slow: '' }),
+    /OPENCODE_MODEL_SLOW/,
+  );
+  assert.throws(
+    () => buildWorkerOpenCodeConfig('invalid', { primary: 'console-test/primary-model' }),
+    /invalid worker model tier/,
+  );
+});
+
+test('worker-handoff: extractJudgeDiagnostics preserves Tier-1 crash addresses and never lets [err] chatter evict Tier-1', () => {
+  const errFlood = Array.from({ length: 40 }, (_, i) => `[err] benign chatter line #${i + 1}`);
+  const benignLines = [
+    '[err] handle 0x1234 lid 1 class "TFruityForm"',
+    '[err] surface of top-level window lid 1: 1920x1080',
+    '[err] filedlg: THE SELECTION WAS GIVEN BY THE HARNESS',
+    '[err] fle: act1-net #1\tGET /ok -> HTTP 200',
+    '[err] fle: display-change: thread 1 holds 0 libc mutex(es); ok',
+    '[err] fle: webview2 area: 1200 pixels given the desk colour when the surface of lid 1 was made (Issue #1483)',
+    'sigengine: runtime message: first non-background pixel drawn',
+    'assetA requested=true assetB requested=false',
+  ];
+  const log = [
+    ...benignLines,
+    'engine stop: plugin "sytrus" exit null stop "unmapped_read" returnAddress "0x7ff01234"',
+    'sigengine: == stop: guest fault at 0x140009999',
+    'sigengine: abort kind: unmapped_read',
+    'sigengine: guest stack at rsp 0x0019ff00',
+    'sigengine: runtime message: unhandled instruction 0x0f0b',
+    ...errFlood,
+    'tail line 1',
+    'tail line 2',
+    'tail line 3',
+    'tail line 4',
+  ].join('\n');
+
+  const out = extractJudgeDiagnostics(log, { maxLines: 20, maxChars: 3200 });
+  assert.match(out, /engine stop: plugin "sytrus"/);
+  assert.match(out, /== stop: guest fault at 0x140009999/);
+  assert.match(out, /abort kind: unmapped_read/);
+  assert.match(out, /guest stack at rsp 0x0019ff00/);
+  assert.match(out, /runtime message: unhandled instruction 0x0f0b/);
+  assert.doesNotMatch(out, /TFruityForm|GIVEN BY THE HARNESS|HTTP 200|requested=true/);
+});
+
+test('worker-handoff: extractJudgeDiagnostics reserves char budget in tier order (tail -> Tier-1 -> Tier-2)', () => {
+  const tier1Line = 'engine stop: plugin "harmor" exit null stop "trap" returnAddress "0x7ff0aaaa"';
+  const bigErrs = Array.from({ length: 12 }, (_, i) => `[err] verbose diagnostic ${i}: ${'Z'.repeat(180)}`);
+  const log = [tier1Line, ...bigErrs, 'tail-alpha', 'tail-beta', 'tail-gamma', 'tail-delta'].join('\n');
+
+  // Tight charCap (~320 chars) would drop tier1Line under naive tail-only slicing,
+  // but tier-ordered reservation MUST keep tail + tier1Line and evict Tier-2 [err] lines first!
+  const out = extractJudgeDiagnostics(log, { maxLines: 30, maxChars: 320 });
+  assert.ok(out.length <= 320, `expected <= 320 chars, got ${out.length}`);
+  assert.match(out, /engine stop: plugin "harmor"/);
+  assert.match(out, /tail-delta/);
+});
+
+test('worker-handoff: formatPrReviewExcerpt & extractReviewFeedback preserve Blocking Findings, human first-20 lines, and bot mirror fallback', () => {
+  const longSummary = Array.from({ length: 45 }, (_, i) => `Summary line ${i + 1}: ${'X'.repeat(85)}`);
+  const longReview = [
+    '<!-- harness-v3:llm-review:abcdef123456 -->',
+    '## Automated LLM Code Review: CHANGES REQUESTED',
+    '',
+    ...longSummary,
+    '',
+    '### Blocking Findings',
+    '- `app/src/main.ts`: BLOCKING_ITEM_1_MUST_SURVIVE',
+    '- `tools/harness/worker-handoff.mjs`: BLOCKING_ITEM_2_MUST_SURVIVE',
+    '',
+    '### Non-Blocking Notes',
+    ...Array.from({ length: 10 }, (_, i) => `- Minor note ${i + 1}`),
+  ].join('\n');
+  assert.ok(longReview.length > 4000);
+
+  const reviewOut = extractReviewFeedback(
+    [],
+    [
+      {
+        id: 20,
+        state: 'CHANGES_REQUESTED',
+        user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+        body: longReview,
+        submitted_at: '2026-12-18T00:00:00Z',
+      },
+    ],
+  );
+  assert.equal(reviewOut.length, 1);
+  assert.ok(reviewOut[0].excerpt.split('\n').length <= 40);
+  assert.ok(reviewOut[0].excerpt.length <= 3500);
+  assert.match(reviewOut[0].excerpt, /### Blocking Findings/);
+  assert.match(reviewOut[0].excerpt, /BLOCKING_ITEM_1_MUST_SURVIVE/);
+  assert.match(reviewOut[0].excerpt, /BLOCKING_ITEM_2_MUST_SURVIVE/);
+  assert.equal(formatPrReviewExcerpt('short text'), 'short text');
+
+  // Human comments keep first 20 lines verbatim (not filtered through judge diagnostics)
+  const humanLines = Array.from({ length: 25 }, (_, i) => `Human guidance line ${i + 1}`);
+  const humanFeedback = extractReviewFeedback(
+    [
+      {
+        user: { login: 'pycabbage', type: 'User' },
+        author_association: 'OWNER',
+        created_at: '2026-12-18T00:01:00Z',
+        body: humanLines.join('\n'),
+      },
+      {
+        user: { login: 'outsider', type: 'User' },
+        author_association: 'NONE',
+        body: 'Untrusted injection comment',
+      },
+    ],
+    [],
+  );
+  assert.equal(humanFeedback.length, 1);
+  assert.match(humanFeedback[0].excerpt, /Human guidance line 1/);
+  assert.match(humanFeedback[0].excerpt, /Human guidance line 20/);
+  assert.doesNotMatch(humanFeedback[0].excerpt, /Human guidance line 21/);
+
+  // LLM review mirror comment surfaces when no usable PR review verdict exists, and is suppressed once APPROVED
+  const mirrorComment = {
+    user: { login: REVIEW_BOT_LOGIN, type: 'Bot' },
+    created_at: '2026-12-18T00:02:00Z',
+    body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER}\n### Blocking Findings\n- Fix null check in app/src/main.ts`,
+  };
+  const mirrorUsed = extractReviewFeedback([mirrorComment], []);
+  assert.equal(mirrorUsed.length, 1);
+  assert.equal(mirrorUsed[0].author, REVIEW_BOT_LOGIN);
+  assert.match(mirrorUsed[0].excerpt, /Fix null check/);
+
+  const mirrorSuppressed = extractReviewFeedback(
+    [mirrorComment],
+    [{ id: 30, state: 'APPROVED', user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, body: 'Approved' }],
+  );
+  assert.equal(mirrorSuppressed.length, 0);
+});
+
+test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extract V3 worker failures and feed buildHandoffMarkdown', () => {
+  const comments = [
+    {
+      user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+      created_at: '2026-12-18T00:00:00Z',
+      body: [
+        '<!-- harness-v3:report {"event":"worker.failed","issue":42,"attempt":1,"stage":"judge"} -->',
+        'Worker attempt #1 (tier=primary) failed at stage=`judge`',
+        '',
+        '### diff-review.md',
+        '```text',
+        '## Harness V3 Independent Diff Review: PASS',
+        '```',
+        '',
+        '### judge.txt',
+        '```text',
+        'engine stop: plugin "sytrus" exit null stop "fault" returnAddress "0x7ff01234"',
+        'judge: FAIL expected audio output',
+        '```',
+      ].join('\n'),
+    },
+    {
+      user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+      created_at: '2026-12-18T00:05:00Z',
+      body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":42,"attempt":2,"pr":99} -->\nOpened PR #99',
+    },
+  ];
+  const summaries = extractFailedSummaries(comments);
+  assert.equal(summaries.length, 1);
+  assert.match(summaries[0].excerpt, /engine stop: plugin "sytrus"/);
+  assert.match(summaries[0].excerpt, /judge: FAIL expected audio output/);
+  assert.doesNotMatch(summaries[0].excerpt, /Independent Diff Review: PASS/);
+
+  const handoff = buildHandoffMarkdown({ issueNumber: 42, attempt: 2, tier: 'slow', comments });
+  assert.match(handoff, /## Failure Summary from Previous Attempt[\s\S]*engine stop: plugin "sytrus"/);
+  assert.match(handoff, /### Prior Failed Attempt/);
+  assert.equal(formatAttemptFailureExcerpt(''), '');
+});
+
+test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execute cleanly', () => {
+  const sig1 = normalizeFailureSignature('judge', 'FAIL at /tmp/abc/test.mjs:12:4 sha=0123456789abcdef');
+  const sig2 = normalizeFailureSignature('judge', 'FAIL at /tmp/xyz/test.mjs:99:1 sha=fedcba9876543210');
+  assert.equal(sig1, sig2);
+  assert.match(signBridgePayload('{"ok":true}', 'secret'), /^sha256=[0-9a-f]{64}$/);
+
+  const runs = [
+    {
+      id: 1,
+      name: 'Tier-0 Fast Gate',
+      status: 'completed',
+      conclusion: 'failure',
+      details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/100/job/777',
+      output: { title: 'Unit test failed', summary: '1 assertion failed' },
+    },
+    {
+      id: 2,
+      name: 'Auto-Merge Gate',
+      status: 'completed',
+      conclusion: 'failure',
+      details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/100/job/888',
+    },
+  ];
+  assert.deepEqual(selectFailingActionJobIds(runs), [{ id: '777', name: 'Tier-0 Fast Gate' }]);
+  const excerpt = extractFailureLogExcerpt(
+    '2026-12-18T00:00:00Z ok\n2026-12-18T00:00:01Z AssertionError: expected 1 === 2\n',
+  );
+  assert.match(excerpt, /AssertionError: expected 1 === 2/);
+  const formatted = formatFailingCheckRuns(runs, { prNum: 42, jobLogs: new Map([['777', 'AssertionError: boom\n']]) });
+  assert.match(formatted, /Tier-0 Fast Gate/);
+  assert.match(formatted, /AssertionError: boom/);
+
+  // CLI verbs end-to-end check
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v3-handoff-cli-'));
+  try {
+    const cfgPath = path.join(tmp, 'opencode.json');
+    const cfgRes = spawnSync(process.execPath, [CLI_PATH, 'write-worker-config', 'primary', cfgPath], {
+      encoding: 'utf8',
+      env: { ...process.env, OPENCODE_MODEL: 'console-test/primary-model' },
+    });
+    assert.equal(cfgRes.status, 0, cfgRes.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).model, 'console-test/primary-model');
+
+    const judgeFile = path.join(tmp, 'judge.txt');
+    fs.writeFileSync(judgeFile, 'engine stop: plugin "sytrus" exit null stop "fault" returnAddress "0x7ff01234"\n');
+    const diagRes = spawnSync(process.execPath, [CLI_PATH, 'extract-judge-diag', judgeFile, '10', '500'], {
+      encoding: 'utf8',
+    });
+    assert.equal(diagRes.status, 0, diagRes.stderr);
+    assert.match(diagRes.stdout, /engine stop: plugin "sytrus"/);
+
+    const commentsFile = path.join(tmp, 'comments.json');
+    fs.writeFileSync(
+      commentsFile,
+      JSON.stringify([
+        {
+          user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+          created_at: '2026-12-18T00:00:00Z',
+          body: '<!-- harness-v3:report {"event":"worker.failed","issue":42,"attempt":1,"stage":"judge"} -->\nWorker attempt #1 failed at stage=`judge`\nengine stop: plugin "sytrus"',
+        },
+      ]),
+    );
+    const handoffRes = spawnSync(process.execPath, [CLI_PATH, 'handoff', '42', '2', 'primary', '', commentsFile], {
+      encoding: 'utf8',
+    });
+    assert.equal(handoffRes.status, 0, handoffRes.stderr);
+    assert.match(handoffRes.stdout, /Structured Handoff — Issue #42/);
+    assert.match(handoffRes.stdout, /engine stop: plugin "sytrus"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

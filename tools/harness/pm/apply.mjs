@@ -1,7 +1,7 @@
 // tools/harness/pm/apply.mjs
 // Idempotent GitHub GraphQL/REST applier for validated Harness V3 PM plans.
-// Supports same-plan blocked_by_local prerequisite resolution and fail-closed compensation
-// (close as not_planned + pm-create-aborted marker + Project #3 Done sync) on half-created issues.
+// Fail-closed Project #3 / Status / Task issueType validation before first mutation,
+// same-plan blocked_by_local resolution, split prerequisite inheritance, and half-created issue compensation.
 import { execFileSync } from 'node:child_process';
 import {
   CLIENT_ERROR_HANDOFF_MARKER,
@@ -42,7 +42,7 @@ query($owner: String!, $name: String!, $org: String!, $projNum: Int!) {
 }`;
 
 const M_CREATE_ISSUE = `
-mutation($repoId: ID!, $title: String!, $body: String!, $typeId: ID) {
+mutation($repoId: ID!, $title: String!, $body: String!, $typeId: ID!) {
   createIssue(input: { repositoryId: $repoId, title: $title, body: $body, issueTypeId: $typeId }) {
     issue { id number url }
   }
@@ -139,6 +139,23 @@ export function compensateCreatedIssue(repo, { number, body = '', itemId = null 
   return { compensated: true, error: null };
 }
 
+function validateProjectMeta(repo, meta) {
+  if (!meta?.repoId) {
+    throw new Error(`apply: repository ${repo} ID unavailable`);
+  }
+  if (!meta.taskTypeId) {
+    throw new Error(`apply: repository ${repo} missing required "Task" issueType (fail-closed)`);
+  }
+  if (!meta.projectId) {
+    throw new Error(`apply: Project ${PROJECT_ORG}/${PROJECT_NUMBER} not accessible (fail-closed)`);
+  }
+  if (!meta.statusFieldId || !meta.statusOptions?.get('Ready') || !meta.statusOptions?.get('Backlog')) {
+    throw new Error(
+      `apply: Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing required Ready/Backlog options (fail-closed)`,
+    );
+  }
+}
+
 function resolveLocalBlockerIds(blockedByLocal, priorCreated, label) {
   const ids = [];
   for (const rawIdx of blockedByLocal ?? []) {
@@ -153,6 +170,7 @@ function resolveLocalBlockerIds(blockedByLocal, priorCreated, label) {
 }
 
 function createTaskIssue(repo, meta, { title, body, blockedBy = [], localBlockerIds = [] }, deps) {
+  validateProjectMeta(repo, meta);
   const [owner, name] = repo.split('/');
   const fullBody = body.includes(PM_MARKER) ? body : `${PM_MARKER}\n${body}`;
   const created = ghGql(M_CREATE_ISSUE, { repoId: meta.repoId, title, body: fullBody, typeId: meta.taskTypeId }, deps)
@@ -172,7 +190,7 @@ function createTaskIssue(repo, meta, { title, body, blockedBy = [], localBlocker
       liveBlockers += 1;
     }
     for (const bNum of blockedBy) {
-      const bNode = ghGql(Q_ISSUE_NODE, { owner, name, number: bNum }, deps)?.repository?.issue;
+      const bNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(bNum) }, deps)?.repository?.issue;
       if (bNode?.id && String(bNode.state).toUpperCase() === 'OPEN' && !attachedIds.has(bNode.id)) {
         ghGql(M_ADD_BLOCKED_BY, { issueId: created.id, blockingIssueId: bNode.id }, deps);
         attachedIds.add(bNode.id);
@@ -180,16 +198,18 @@ function createTaskIssue(repo, meta, { title, body, blockedBy = [], localBlocker
       }
     }
 
-    if (meta.projectId) {
-      itemId =
-        ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: created.id }, deps)?.addProjectV2ItemById
-          ?.item?.id ?? null;
-      const statusName = liveBlockers > 0 ? 'Backlog' : 'Ready';
-      const optionId = meta.statusOptions.get(statusName);
-      if (itemId && meta.statusFieldId && optionId) {
-        ghGql(M_SET_PROJECT_STATUS, { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId }, deps);
-      }
+    itemId =
+      ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: created.id }, deps)?.addProjectV2ItemById?.item
+        ?.id ?? null;
+    if (!itemId) {
+      throw new Error(`apply: failed to add issue #${created.number} to Project ${PROJECT_ORG}/${PROJECT_NUMBER}`);
     }
+    const statusName = liveBlockers > 0 ? 'Backlog' : 'Ready';
+    const optionId = meta.statusOptions.get(statusName);
+    if (!optionId) {
+      throw new Error(`apply: Project ${PROJECT_ORG}/${PROJECT_NUMBER} missing Status option ${statusName}`);
+    }
+    ghGql(M_SET_PROJECT_STATUS, { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId }, deps);
     return { number: Number(created.number), id: created.id, url: created.url, itemId, liveBlockers };
   } catch (err) {
     const reason = String(err?.message ?? err).slice(0, 200);
@@ -215,12 +235,14 @@ export function applyPlan(repo, plan, deps = {}) {
   const taskType = (repoNode?.issueTypes?.nodes ?? []).find((t) => t?.name === 'Task');
   const statusOptions = new Map((projNode?.field?.options ?? []).map((o) => [String(o.name), String(o.id)]));
   const meta = {
-    repoId: repoNode?.id,
+    repoId: repoNode?.id ?? null,
     taskTypeId: taskType?.id ?? null,
     projectId: projNode?.id ?? null,
     statusFieldId: projNode?.field?.id ?? null,
     statusOptions,
   };
+  // Fail closed BEFORE the first mutation when repository Task type or Project #3 Status metadata is unavailable.
+  validateProjectMeta(repo, meta);
 
   const createdIssues = [];
   const topLevelCreated = [];
@@ -235,8 +257,8 @@ export function applyPlan(repo, plan, deps = {}) {
     topLevelCreated.push(created);
     createdIssues.push({ ...created, title: spec.title });
     if (plan.mode === 'decompose' && plan.decomposeTargetNumber) {
-      const targetNode = ghGql(Q_ISSUE_NODE, { owner, name, number: plan.decomposeTargetNumber }, gqlDeps)?.repository
-        ?.issue;
+      const targetNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(plan.decomposeTargetNumber) }, gqlDeps)
+        ?.repository?.issue;
       if (targetNode?.id) {
         ghGql(M_ADD_BLOCKED_BY, { issueId: targetNode.id, blockingIssueId: created.id }, gqlDeps);
       }
@@ -254,8 +276,9 @@ export function applyPlan(repo, plan, deps = {}) {
 
   const appliedUnblocks = [];
   for (const u of plan.unblocks ?? []) {
-    const issueNode = ghGql(Q_ISSUE_NODE, { owner, name, number: u.issue }, gqlDeps)?.repository?.issue;
-    const blockerNode = ghGql(Q_ISSUE_NODE, { owner, name, number: u.removeBlocker }, gqlDeps)?.repository?.issue;
+    const issueNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(u.issue) }, gqlDeps)?.repository?.issue;
+    const blockerNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(u.removeBlocker) }, gqlDeps)?.repository
+      ?.issue;
     if (issueNode?.id && blockerNode?.id) {
       ghGql(M_REMOVE_BLOCKED_BY, { issueId: issueNode.id, blockingIssueId: blockerNode.id }, gqlDeps);
       appliedUnblocks.push(u);
@@ -264,6 +287,7 @@ export function applyPlan(repo, plan, deps = {}) {
 
   const appliedSplits = [];
   for (const s of plan.splits ?? []) {
+    const inheritedBlockers = Array.isArray(s.inheritedBlockers) ? s.inheritedBlockers : [];
     const repNums = [];
     const splitCreated = [];
     for (let r = 0; r < (s.replacements ?? []).length; r += 1) {
@@ -273,7 +297,10 @@ export function applyPlan(repo, plan, deps = {}) {
         splitCreated,
         `split #${s.targetIssue} replacement[${r}]`,
       );
-      const created = createTaskIssue(repo, meta, { ...rep, localBlockerIds }, gqlDeps);
+      const mergedBlockedBy = [...new Set([...(rep.blockedBy ?? rep.blocked_by ?? []), ...inheritedBlockers])].sort(
+        (a, b) => a - b,
+      );
+      const created = createTaskIssue(repo, meta, { ...rep, blockedBy: mergedBlockedBy, localBlockerIds }, gqlDeps);
       splitCreated.push(created);
       repNums.push(created.number);
       createdIssues.push({ ...created, title: rep.title });

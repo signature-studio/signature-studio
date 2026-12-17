@@ -12,12 +12,11 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
   const validCmds = [
     'npm --prefix app test',
     'npm test --prefix app',
-    'npm --prefix app run type-check',
+    'npm --prefix app run typecheck',
     'npm --prefix app run fmt:check && npm --prefix app run lint && npm --prefix app run build && npm --prefix app test',
     'npm --prefix pm-work/project-bridge run check',
     'cargo test --locked --manifest-path lift/Cargo.toml -p ss-wasmgen',
     'cargo --manifest-path lift/Cargo.toml test',
-    'cargo run --manifest-path lift/Cargo.toml -p ss-build -- --help',
     'cargo fmt --manifest-path lift/Cargo.toml --all -- --check && cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings',
     'cd app && npx tsc --noEmit',
     'npx playwright test',
@@ -27,7 +26,9 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1',
     'node --test spec/harness/task-accept.test.mjs',
     'node tools/e2e/run.mjs --url http://127.0.0.1:4173 --scenarios smoke',
-    'bash guard/scan.sh --all',
+    'bash guard/scan.sh',
+    'bash guard/scan.sh app/package.json',
+    'bash spec/workflow.test.sh --workflow-only',
   ];
   for (const cmd of validCmds) {
     const res = validateAcceptCommand(cmd);
@@ -35,13 +36,18 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
   }
 });
 
-test('rejects pm-work/findings/*.md checks, cargo --no-run, --list, shell pipes, and injection primitives', () => {
+test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op args, shell pipes, and injection primitives', () => {
   const pyBin = `py${'thon'}3`;
   const rejectedCmds = [
     'test -f pm-work/findings/audit.md',
     'node tools/e2e/run.mjs pm-work/findings/report.md',
     'cargo test --manifest-path lift/Cargo.toml --no-run',
     'cargo test --manifest-path lift/Cargo.toml --list',
+    'cargo run --manifest-path lift/Cargo.toml -p ss-build -- --help',
+    'npm --prefix app run type-check',
+    'bash guard/scan.sh --all',
+    'bash guard/scan.sh --redact app/package.json',
+    'bash guard/scan.sh does-not-exist/file.ts',
     'node tools/e2e/run.mjs --list',
     'node tools/e2e/run.mjs --area audio',
     'node tools/e2e/run.mjs --area plugins --only',
@@ -76,7 +82,7 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run, --list, shell pipes,
   }
 });
 
-test('parses markdown ```accept blocks strictly and enforces unified validator in CLI mode', () => {
+test('parses markdown ```accept blocks strictly and enforces V2-narrow client-error profile', () => {
   const goodBody =
     '# Task\nFix audio ring.\n\n```accept\nnpm --prefix app test && cargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```\n';
   const parsed = parseAndValidateTaskAccept(goodBody);
@@ -104,17 +110,37 @@ test('parses markdown ```accept blocks strictly and enforces unified validator i
   assert.equal(cliBad.status, 1);
   assert.match(cliBad.stderr, /task-accept:/);
 
-  // Stricter client-error profile rejects non-app npm prefixes, clippy, guard/*.sh, and npx
-  assert.equal(validateAcceptCommand('npm --prefix app test', { source: 'client-error' }).ok, true);
-  assert.equal(validateAcceptCommand('bash spec/guard.test.sh', { source: 'client-error' }).ok, true);
-  assert.equal(
-    validateAcceptCommand('npm --prefix pm-work/project-bridge run check', { source: 'client-error' }).ok,
-    false,
-  );
-  assert.equal(
-    validateAcceptCommand('cargo clippy --manifest-path lift/Cargo.toml', { source: 'client-error' }).ok,
-    false,
-  );
-  assert.equal(validateAcceptCommand('bash guard/scan.sh', { source: 'client-error' }).ok, false);
-  assert.equal(validateAcceptCommand('npx playwright test', { source: 'client-error' }).ok, false);
+  // V2-narrow client-error profile: allows narrow browser-originated verification subset only.
+  for (const okCmd of [
+    'npm --prefix app test',
+    'npm --prefix app run typecheck',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-interp',
+    'node tools/e2e/run.mjs --scenarios smoke --dpr 1 --url http://127.0.0.1:4173',
+    'bash spec/guard.test.sh',
+  ]) {
+    const r = validateAcceptCommand(okCmd, { source: 'client-error' });
+    assert.equal(r.ok, true, `expected client-error accept valid: ${okCmd} (got: ${r.reason})`);
+  }
+
+  for (const badCmd of [
+    'npm --prefix pm-work/project-bridge run check',
+    'npm --prefix app run check',
+    'npm --prefix app run e2e',
+    'cargo clippy --manifest-path lift/Cargo.toml',
+    'cargo test --manifest-path lift/Cargo.toml --bin ss-build',
+    'cargo test --manifest-path lift/Cargo.toml --target wasm32-unknown-unknown',
+    'cargo test --manifest-path lift/Cargo.toml --no-fail-fast',
+    'cargo test --manifest-path lift/Cargo.toml --all',
+    'node tools/e2e/run.mjs --area page --only page/title',
+    'node tools/e2e/run.mjs --only page/title',
+    'node tools/e2e/run.mjs --root /tmp/x',
+    'node tools/plugin-run/run.mjs --plugin sytrus',
+    'node tools/e2e/run.mjs --strict --json',
+    'bash guard/scan.sh',
+    'bash spec/workflow.test.sh --workflow-only',
+    'npx playwright test',
+  ]) {
+    const r = validateAcceptCommand(badCmd, { source: 'client-error' });
+    assert.equal(r.ok, false, `expected client-error accept rejected: ${badCmd}`);
+  }
 });

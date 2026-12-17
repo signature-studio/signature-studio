@@ -11,6 +11,7 @@ import {
   TIER1_CHECKS,
   autoMergeExitCode,
   buildMergeCommandArgs,
+  closeOrphanPrIfIssueClosed,
   detectPrScope,
   disarmStaleAutoMerge,
   evaluateAutoMerge,
@@ -19,11 +20,16 @@ import {
   extractEnforcedBranchChecks,
   isDependabotAllowedFiles,
   isDependabotPr,
+  notifyMergeConflict,
   reconcileStaleArmedPrs,
+  releaseDeferredPrsAfterDisarm,
   requiredChecksForScope,
+  runCheckAndMerge,
+  selectBlockingArmedPrs,
   shouldDisarmArmedPr,
   summarizeReviews,
   touchesProtectedHarness,
+  touchesReviewGateFiles,
 } from '../../tools/harness/auto-merge-gate.mjs';
 import {
   BRIDGE_BOT_LOGIN,
@@ -156,6 +162,227 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
     });
     assert.equal(res.action, 'skip');
     assert.match(res.reason, /HRN-01/);
+  });
+
+  it('holds V2 REVIEW_GATE_FILES (ci/external-extra.tsv, ci/artifacts.lock) and non-worker tools/e2e/ even with auto-merge label', () => {
+    for (const filename of [
+      'ci/external-extra.tsv',
+      'ci/artifacts.lock',
+      '.github/workflows/pr-review.yml',
+      'tools/harness/mint-app-token.sh',
+      'tools/harness/external-extra-mode.mjs',
+      'tools/e2e/run.mjs',
+      'tools/e2e/judge.jq',
+    ]) {
+      assert.equal(touchesReviewGateFiles([{ filename }]), true, `expected review-gate file: ${filename}`);
+      const res = evaluateAutoMerge({
+        pr: makeWorkerPr({
+          user: { login: 'pycabbage', type: 'User' },
+          head: { ref: 'feat/data', sha: HEAD_SHA, repo: { full_name: REPO } },
+          labels: [{ name: 'auto-merge' }],
+        }),
+        files: [{ filename, status: 'modified' }],
+        reviews: [makeApproval()],
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, CHECK_BUILD_ENGINE, ...TIER1_CHECKS]),
+        enforcedChecks: ENFORCED_BASE,
+        baseMergeQueue: EMPTY_MQ,
+      });
+      assert.equal(res.action, 'skip', `${filename} must skip auto-merge even with auto-merge label`);
+      assert.match(res.reason, /human merge/i);
+    }
+
+    // Non-worker PR modifying ANY file under tools/e2e/ (even non-locked scenarios/plugins/*) requires human merge
+    const nonWorkerE2e = evaluateAutoMerge({
+      pr: makeWorkerPr({
+        user: { login: 'pycabbage', type: 'User' },
+        head: { ref: 'feat/e2e-plugin', sha: HEAD_SHA, repo: { full_name: REPO } },
+        labels: [{ name: 'auto-merge' }],
+      }),
+      files: [{ filename: 'tools/e2e/scenarios/plugins/sytrus.mjs', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(nonWorkerE2e.action, 'skip');
+    assert.match(nonWorkerE2e.reason, /non-worker PR modifies tools\/e2e\//);
+  });
+});
+
+describe('auto-merge-gate: selective armed reconcile, release-after-disarm, and merge-conflict recovery', () => {
+  it('selectBlockingArmedPrs preserves healthy armed worker PRs while Dependabot is in MQ', () => {
+    const armed = [
+      { number: 901, headSha: HEAD_SHA, isDependabot: false },
+      { number: 902, headSha: HEAD_SHA, isDependabot: true },
+    ];
+    // Worker waiting while Dependabot is actively in MQ -> blockingArmed is EMPTY (healthy armed workers stay armed)
+    assert.deepEqual(
+      selectBlockingArmedPrs(
+        makeWorkerPr({ number: 903 }),
+        { totalCount: 1, armedCount: 1, hasDependabot: true, hasArmedDependabot: false, truncated: false },
+        armed,
+      ),
+      [],
+    );
+    // Worker waiting while NO Dependabot is in MQ, only an armed Dependabot -> reconcile ONLY the armed Dependabot
+    assert.deepEqual(
+      selectBlockingArmedPrs(
+        makeWorkerPr({ number: 903 }),
+        { totalCount: 0, armedCount: 2, hasDependabot: false, hasArmedDependabot: true, truncated: false },
+        armed,
+      ),
+      [{ number: 902, headSha: HEAD_SHA, isDependabot: true }],
+    );
+  });
+
+  it('releaseDeferredPrsAfterDisarm re-enqueues waiting ready worker PR after Dependabot disarm', () => {
+    const mergeCalls = [];
+    const mockGh = (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        mergeCalls.push(args);
+        return '';
+      }
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        const q = args.find((a) => a.startsWith('query=')) || '';
+        if (q.includes('pullRequests(')) {
+          return JSON.stringify({
+            data: {
+              repository: {
+                mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+                pullRequest: { mergeQueueEntry: null },
+                pullRequests: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      number: 910,
+                      isDraft: false,
+                      baseRefName: 'main',
+                      headRefName: 'agent/issue-42',
+                      headRefOid: HEAD_SHA,
+                      author: { __typename: 'Bot', login: WORKER_BOT_LOGIN.replace(/\[bot\]$/, '') },
+                      headRepository: { nameWithOwner: REPO },
+                      baseRepository: { nameWithOwner: REPO },
+                      labels: { nodes: [] },
+                      latestReviews: { nodes: [] },
+                      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+                      mergeQueueEntry: null,
+                      autoMergeRequest: null,
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      const endpoint = args[args.length - 1];
+      if (endpoint === `repos/${REPO}/pulls/910`) return JSON.stringify(makeWorkerPr({ number: 910 }));
+      if (endpoint === `repos/${REPO}/issues/42`) return JSON.stringify({ number: 42, state: 'open' });
+      if (endpoint.startsWith(`repos/${REPO}/pulls/910/files`)) {
+        return JSON.stringify([[{ filename: 'app/src/ui/panel.ts', status: 'modified' }]]);
+      }
+      if (endpoint.startsWith(`repos/${REPO}/pulls/910/reviews`)) return JSON.stringify([[makeApproval()]]);
+      if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
+        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+      }
+      throw new Error(`unexpected gh: ${args.join(' ')}`);
+    };
+
+    const rel = releaseDeferredPrsAfterDisarm({
+      repo: REPO,
+      disarmedPrNum: 902,
+      disarmedIsDependabot: true,
+      enforcedChecks: ENFORCED_BASE,
+      execGh: mockGh,
+      sleepFn: () => {},
+      retryDelaysMs: [0],
+    });
+    assert.equal(rel.attempted, true);
+    assert.deepEqual(rel.released, [910]);
+    assert.equal(mergeCalls.length, 1);
+    assert.ok(mergeCalls[0].includes('910') && mergeCalls[0].includes('--auto'));
+  });
+
+  it('handles worker merge-conflict via notification (deduped) and closes orphan PR when linked issue is closed', () => {
+    const conflictDecision = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable: false, mergeable_state: 'dirty' }),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [],
+      checkRuns: [],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(conflictDecision.action, 'merge-conflict');
+    assert.equal(conflictDecision.issueNumber, 42);
+
+    // 1. Open issue -> posts restack-conflict comment via runCheckAndMerge
+    const ghCalls = [];
+    const runConflict = runCheckAndMerge({
+      repo: REPO,
+      prNum: 901,
+      headSha: HEAD_SHA,
+      evaluate: () => ({
+        decision: conflictDecision,
+        mergeArgs: null,
+        pr: makeWorkerPr({ mergeable: false, mergeable_state: 'dirty' }),
+        baseMergeQueue: EMPTY_MQ,
+        armedPrs: [],
+        enforcedChecks: ENFORCED_BASE,
+      }),
+      execGh: (args) => {
+        ghCalls.push(args);
+        const last = args[args.length - 1];
+        if (last === `repos/${REPO}/issues/42`) return JSON.stringify({ number: 42, state: 'open' });
+        if (last.startsWith(`repos/${REPO}/issues/42/comments`)) return JSON.stringify([[]]);
+        return '';
+      },
+      sleepFn: () => {},
+    });
+    assert.equal(runConflict.conflictNotification?.notified, true);
+    assert.ok(ghCalls.some((a) => a[0] === 'issue' && a[1] === 'comment' && a[2] === '42'));
+
+    // 2. Dedupe when identical conflict marker was recently posted
+    const now = Date.parse('2026-12-18T00:00:00Z');
+    const deduped = notifyMergeConflict({
+      repo: REPO,
+      issueNumber: 42,
+      prNum: 901,
+      headSha: HEAD_SHA,
+      nowMs: now,
+      issueState: 'open',
+      execGh: (args) => {
+        if (args[args.length - 1].startsWith(`repos/${REPO}/issues/42/comments`)) {
+          return JSON.stringify([
+            [
+              {
+                user: { type: 'Bot', login: WORKER_BOT_LOGIN },
+                created_at: '2026-12-17T23:50:00Z',
+                body: `<!-- harness-v3:restack-conflict pr=#901 --> head \`${HEAD_SHA.slice(0, 12)}\``,
+              },
+            ],
+          ]);
+        }
+        throw new Error(`should not post duplicate comment: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(deduped.notified, false);
+    assert.equal(deduped.reason, 'recent-conflict-notified');
+
+    // 3. Closed linked issue -> closes orphan PR cleanly
+    const closeCalls = [];
+    const orphan = closeOrphanPrIfIssueClosed({
+      repo: REPO,
+      issueNumber: 42,
+      prNum: 901,
+      execGh: (args) => {
+        closeCalls.push(args);
+        if (args[0] === 'api') return JSON.stringify({ number: 42, state: 'closed' });
+        return '';
+      },
+    });
+    assert.equal(orphan.closed, true);
+    assert.ok(closeCalls.some((a) => a[0] === 'pr' && a[1] === 'close' && a[2] === '901'));
   });
 });
 

@@ -119,7 +119,11 @@ lint_targets=()
 for d in tools/harness spec/bridge spec/harness spec/ci; do
   [ -d "$d" ] && lint_targets+=("$d")
 done
-if [ "${#lint_targets[@]}" -gt 0 ] && [ -x app/node_modules/.bin/oxlint ] && [ -x app/node_modules/.bin/oxfmt ]; then
+if [ "${#lint_targets[@]}" -gt 0 ]; then
+  if [ ! -x app/node_modules/.bin/oxlint ] || [ ! -x app/node_modules/.bin/oxfmt ]; then
+    echo "run-tier0: missing required pinned app/node_modules/.bin/{oxlint,oxfmt} binaries (fail-closed)" >&2
+    exit 1
+  fi
   scrub_run app/node_modules/.bin/oxlint --deny-warnings "${lint_targets[@]}"
   scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}"
 fi

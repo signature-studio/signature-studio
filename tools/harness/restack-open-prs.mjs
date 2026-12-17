@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/harness/restack-open-prs.mjs [BEFORE_SHA] [AFTER_SHA]
 // Invoked on push: main to retarget stacked child agent/issue-* PRs ONLY when their exact parent branch
-// is verified as merged into main (fail-closed: an empty mergedBranches set produces zero targets).
+// is verified as merged into main and open PR pagination completes without truncation (fail-closed).
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,25 +9,114 @@ import { WORKER_BOT_LOGIN } from './constants.mjs';
 
 const AGENT_BRANCH_RE = /^agent\/issue-([1-9][0-9]*)$/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
+const WORKER_BOT_SHORT = WORKER_BOT_LOGIN.replace(/\[bot\]$/i, '');
+export const MAX_OPEN_PR_PAGES = 10;
+
+const OPEN_PRS_QUERY =
+  'query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName headRefName headRefOid author{__typename login}}}}}';
 
 function gh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+}
+
+function isWorkerAuthor(pr) {
+  if (pr?.user?.login) {
+    return String(pr.user.login) === WORKER_BOT_LOGIN;
+  }
+  if (pr?.author) {
+    const login = String(pr.author.login ?? '').replace(/\[bot\]$/i, '');
+    if (pr.author.__typename && pr.author.__typename !== 'Bot') return false;
+    return login === WORKER_BOT_SHORT;
+  }
+  return false;
 }
 
 export function findStackedChildPrs(openPrs = [], mergedBranches = new Set()) {
   if (!(mergedBranches instanceof Set) || mergedBranches.size === 0) return [];
   const out = [];
   for (const pr of openPrs ?? []) {
-    if (!pr || pr.draft) continue;
+    if (!pr || pr.draft || pr.isDraft) continue;
     const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
     const baseRef = String(pr.base?.ref ?? pr.baseRefName ?? '');
-    const author = String(pr.user?.login ?? pr.author?.login ?? '');
-    if (author !== WORKER_BOT_LOGIN) continue;
+    if (!isWorkerAuthor(pr)) continue;
     if (!AGENT_BRANCH_RE.test(headRef) || !AGENT_BRANCH_RE.test(baseRef)) continue;
     if (!mergedBranches.has(baseRef)) continue;
     out.push({ number: Number(pr.number), headRef, baseRef, headSha: String(pr.head?.sha ?? pr.headRefOid ?? '') });
   }
   return out;
+}
+
+export function fetchOpenPrsPaginated(repo, { execGh = gh, maxPages = MAX_OPEN_PR_PAGES } = {}) {
+  const [owner, name] = String(repo ?? '').split('/');
+  if (!owner || !name) {
+    throw new Error(`invalid repository for open PR lookup: ${repo}`);
+  }
+  const nodes = [];
+  let cursor = null;
+  let truncated = false;
+  let truncationReason = '';
+  const limit = Math.max(1, Number(maxPages) || MAX_OPEN_PR_PAGES);
+
+  for (let page = 0; page < limit; page += 1) {
+    const args = ['api', 'graphql', '-f', `owner=${owner}`, '-f', `name=${name}`, '-f', `query=${OPEN_PRS_QUERY}`];
+    if (cursor) args.push('-f', `cursor=${cursor}`);
+    let raw;
+    try {
+      raw = execGh(args);
+    } catch (err) {
+      if (page > 0) {
+        truncated = true;
+        truncationReason = `graphql-error-page-${page + 1}`;
+        process.stderr.write(
+          `restack-open-prs: GraphQL error on page ${page + 1} (${String(err?.message ?? err).slice(0, 200)}); failing closed and skipping retargeting\n`,
+        );
+        break;
+      }
+      throw err;
+    }
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      const msg = parsed.errors.map((e) => e?.message ?? String(e)).join('; ');
+      if (page === 0 && !parsed?.data?.repository?.pullRequests) {
+        throw new Error(`openPrs GraphQL error: ${msg}`);
+      }
+      truncated = true;
+      truncationReason = `graphql-partial-error-page-${page + 1}`;
+      process.stderr.write(
+        `restack-open-prs: GraphQL partial error on page ${page + 1} (${msg}); failing closed and skipping retargeting\n`,
+      );
+      break;
+    }
+    const conn = parsed?.data?.repository?.pullRequests;
+    if (!conn || !Array.isArray(conn.nodes)) {
+      truncated = true;
+      truncationReason = `missing-connection-page-${page + 1}`;
+      process.stderr.write(
+        `restack-open-prs: open PR pagination missing pullRequests connection on page ${page + 1}; failing closed and skipping retargeting\n`,
+      );
+      break;
+    }
+    nodes.push(...conn.nodes);
+    if (!conn.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo?.endCursor) {
+      truncated = true;
+      truncationReason = `missing-end-cursor-page-${page + 1}`;
+      process.stderr.write(
+        `restack-open-prs: open PR pagination missing endCursor on page ${page + 1} (${nodes.length} PRs fetched); failing closed and skipping retargeting\n`,
+      );
+      break;
+    }
+    if (page === limit - 1) {
+      truncated = true;
+      truncationReason = `pagination-cap-reached-${limit}`;
+      process.stderr.write(
+        `restack-open-prs: open PR pagination cap reached at page ${page + 1} (${nodes.length} PRs fetched); failing closed and skipping retargeting\n`,
+      );
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
+  }
+  return { nodes, truncated, truncationReason };
 }
 
 export function collectMergedAgentBranches({
@@ -76,26 +165,29 @@ export function collectMergedAgentBranches({
   return mergedBranches;
 }
 
-function main(argv) {
-  const [beforeSha = '', afterSha = ''] = argv;
-  const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || '';
-  if (!repo) {
-    process.stderr.write('restack-open-prs: GH_REPO or GITHUB_REPOSITORY required\n');
-    return 2;
-  }
-  const mergedBranches = collectMergedAgentBranches({ repo, beforeSha, afterSha });
+export function runRestack({
+  repo = '',
+  beforeSha = '',
+  afterSha = '',
+  execGh = gh,
+  execGit = null,
+  maxPages = MAX_OPEN_PR_PAGES,
+} = {}) {
+  const mergedBranches = collectMergedAgentBranches({ repo, beforeSha, afterSha, execGh, execGit });
   if (mergedBranches.size === 0) {
-    process.stdout.write(`${JSON.stringify({ retargeted: [], skipped: 'no-merged-agent-parents' }, null, 2)}\n`);
-    return 0;
+    return { retargeted: [], skipped: 'no-merged-agent-parents' };
   }
-  const openPrs = JSON.parse(gh(['api', `repos/${repo}/pulls?state=open&per_page=100`]));
-  const targets = findStackedChildPrs(openPrs, mergedBranches);
+  const { nodes, truncated, truncationReason } = fetchOpenPrsPaginated(repo, { execGh, maxPages });
+  if (truncated) {
+    return { retargeted: [], skipped: 'open-prs-truncated', reason: truncationReason };
+  }
+  const targets = findStackedChildPrs(nodes, mergedBranches);
   const results = [];
   for (const t of targets) {
     try {
-      gh(['api', '-X', 'PATCH', `repos/${repo}/pulls/${t.number}`, '-f', 'base=main']);
+      execGh(['api', '-X', 'PATCH', `repos/${repo}/pulls/${t.number}`, '-f', 'base=main']);
       try {
-        gh([
+        execGh([
           'api',
           '-X',
           'PUT',
@@ -111,7 +203,18 @@ function main(argv) {
       results.push({ pr: t.number, status: 'retarget-failed', error: String(err?.message ?? err).slice(0, 200) });
     }
   }
-  process.stdout.write(`${JSON.stringify({ retargeted: results }, null, 2)}\n`);
+  return { retargeted: results };
+}
+
+function main(argv) {
+  const [beforeSha = '', afterSha = ''] = argv;
+  const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || '';
+  if (!repo) {
+    process.stderr.write('restack-open-prs: GH_REPO or GITHUB_REPOSITORY required\n');
+    return 2;
+  }
+  const out = runRestack({ repo, beforeSha, afterSha });
+  process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   return 0;
 }
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // tools/harness/worker-handoff.mjs
 // Harness V3 helper for worker OpenCode config generation (loading full Tier-2 policies from opencode-v3.jsonc),
-// failure signature normalization, tiered judge diagnostic extraction, sanitized CI check/job-log summaries,
-// trusted human + oc-pm review feedback extraction, structured .handoff.md generation, and HMAC report signing.
+// failure signature normalization, V2-faithful tiered judge diagnostic extraction (tier-ordered char budget eviction,
+// benign boot/window/asset filtering, crash/act1-net/regs dedup), section-aware PR review & mirror comment feedback,
+// failed-attempt summary extraction, sanitized CI check/job-log summaries, .handoff.md generation, and HMAC signing.
 import { createHash, createHmac } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   isAutoMergeCheck,
@@ -13,22 +14,77 @@ import {
   isTrustedHumanActor,
   latestCheckRunsByName,
 } from './auto-merge-gate.mjs';
-import { REVIEW_BOT_LOGIN, isValidModelRef } from './constants.mjs';
+import { REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
+
+export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v3:llm-review:changes-requested -->';
+const WORKER_REPORT_MARKER_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->\s*/;
+const WORKER_FAILED_TEXT_RE = /^Worker attempt #[1-9]\d*\b.*\bfailed at stage=/i;
 
 const OPENCODE_POLICY_TEMPLATE_URL = new URL('./opencode-v3.jsonc', import.meta.url);
 const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
 const MERGE_GATE_CHECK_RE = /^Merge Gate\b/i;
 const LOG_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+/;
 const LOG_CONCRETE_FAIL_RE =
-  /(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ERR_ASSERTION|FAIL\s+|✖|panic|panicked at|error\[E\d+\]|judge:|diff-review:|scan:|flags:|engineStop|stopped here|SuspendError)/i;
+  /(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ERR_ASSERTION|FAIL\s+|✖|panic|panicked at|error\[E\d+\]|judge:|diff-review:|scan:|flags:|engine stop:|== stop:|abort kind:|guest stack at rsp\b|SuspendError)/i;
 const LOG_EXIT_ERR_RE = /^##\[error\]|Process completed with exit code [1-9]\d*/i;
+
+// V2-faithful benign window & boot telemetry filters (model-router.mjs:706-722).
+const JUDGE_BENIGN_WINDOW_BODY =
+  String.raw`handle 0x[0-9a-f]+\s+lid \d+\s+class "|` +
+  String.raw`surface of top-level window lid \d+:|` +
+  String.raw`first non-background pixel on a drawing surface\b|` +
+  String.raw`window table:\s+\d+ entries\b`;
+const JUDGE_BENIGN_BOOT_TELEMETRY_BODY =
+  String.raw`filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|` +
+  String.raw`fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)|` +
+  String.raw`first drawing call discarded because its window is not visible \(decision 0126, S-draw-hidden\):|` +
+  String.raw`input:\s+WM_DISPLAYCHANGE\s+\d+x\d+\s+dpi\s+\d+\s+to\s+\d+\s+top-level windows\b|` +
+  String.raw`fle:\s+display-change:\s+thread\s+\d+\s+holds\s+0\s+libc mutex\(es\);|` +
+  String.raw`fle:\s+webview2 area:\s+\d+\s+pixels given the desk colour (?:when the surface of lid \d+ was made|after a write to lid \d+) \(Issue #1483\)`;
+const JUDGE_NOISE_WINDOW_RE = new RegExp(
+  String.raw`^\s*(?:\[err\]\s+)?(?:${JUDGE_BENIGN_WINDOW_BODY})|^\s*\[err\]\s+(?:${JUDGE_BENIGN_BOOT_TELEMETRY_BODY})|^(?:sigengine:\s+)?runtime message:\s+first non-background pixel\b|^sigengine:\s+the host object is at\b`,
+  'i',
+);
+const JUDGE_NOISE_ASSET_LIST_RE = /\brequested=(?:true|false)\b.*\brequested=(?:true|false)\b/i;
+const JUDGE_TRUNC_MARKER_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
+
+// V2-faithful Tier-1 structural crash/failure classifier (model-router.mjs:724-725):
+// Explicitly covers per-plugin crash addresses (engine stop:, == stop:, abort kind:, guest stack at rsp, runtime message:)
+// and NEVER classifies generic `[err]` chatter as Tier-1 (generic `[err]` stays Tier-2 in JUDGE_DIAG_FAIL_RE).
 const JUDGE_TIER1_FAIL_RE =
-  /^(?:judge:|diff-review:|scan:|flags:|error\[E\d+\]|FAIL\b|✖|AssertionError|panic|panicked at|.*(?:engineStop|stopped here|SuspendError|thread \d+ failed|\[err\]))/i;
-const JUDGE_DIAG_FAIL_RE =
-  /(?:error|fail|failed|violation|blocked|mismatch|missing|exception|panic|assert|exit code [1-9]|rejected|denied|timeout|timed out)/i;
-const JUDGE_NOISE_WINDOW_RE =
-  /(?:handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|window table:\s+\d+ entries\b)/i;
-const JUDGE_NOISE_ASSET_LIST_RE = /^(?:copying|unpacking|staged|loaded)\s+\d+\s+(?:files|assets|entries)\b/i;
+  /(?:^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+const JUDGE_DIAG_FAIL_RE = new RegExp(
+  String.raw`(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:|${JUDGE_BENIGN_WINDOW_BODY}|${JUDGE_BENIGN_BOOT_TELEMETRY_BODY})|${JUDGE_TIER1_FAIL_RE.source})`,
+  'i',
+);
+const JUDGE_ENGINE_STOP_RE = /^engine stop:/i;
+const JUDGE_ENGINE_STOP_PLUGIN_RE = /\bplugin\s+("(?:[^"\\]|\\.)*")/;
+const JUDGE_ENGINE_STOP_EXIT_RE = /\bexit\s+(null|\{[^}]*\})/;
+const JUDGE_ENGINE_STOP_STOP_RE = /\bstop\s+("(?:[^"\\]|\\.)*")/;
+const JUDGE_ENGINE_STOP_RET_RE = /\breturnAddress\s+("(?:[^"\\]|\\.)*")/;
+const JUDGE_REGS_KEY_RE = /^\[err\]\s+fle:\s*regs\b/i;
+const JUDGE_ACT1_NET_RE = /^\[err\]\s+fle:\s+act1-net\b/i;
+const DIFF_REVIEW_PASS_RE = /##\s*Harness V[23] Independent Diff Review:\s*PASS\b/i;
+const DIFF_REVIEW_NON_PASS_RE = /\b(?:BLOCKED|FAIL|VIOLATION)\b/i;
+
+function act1NetDedupeKey(trimmed) {
+  if (!JUDGE_ACT1_NET_RE.test(trimmed)) return null;
+  return trimmed
+    .replace(/\s+#\d+\s+/, '\t')
+    .replace(/\?<\d+>/g, '?<len>')
+    .replace(/\(\d+ bytes\)/g, '(<bytes>)')
+    .replace(/\b0x[0-9a-f]+\b/gi, '0xHEX');
+}
+
+function engineStopDedupeKey(trimmed) {
+  if (!JUDGE_ENGINE_STOP_RE.test(trimmed)) return null;
+  const plugin = JUDGE_ENGINE_STOP_PLUGIN_RE.exec(trimmed)?.[1] ?? '';
+  const exit = JUDGE_ENGINE_STOP_EXIT_RE.exec(trimmed)?.[1] ?? '';
+  const stop = JUDGE_ENGINE_STOP_STOP_RE.exec(trimmed)?.[1] ?? '';
+  const ret = JUDGE_ENGINE_STOP_RET_RE.exec(trimmed)?.[1] ?? '';
+  if (!plugin && !exit && !stop && !ret) return null;
+  return `engine stop:${plugin}|${exit}|${stop}|${ret}`;
+}
 
 export function loadTier2Policies() {
   const raw = readFileSync(OPENCODE_POLICY_TEMPLATE_URL, 'utf8');
@@ -132,54 +188,263 @@ export function sanitizeCheckText(raw = '', maxLen = 220) {
   return sanitizeDiagLine(raw, 0).replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
-/** Tiered judge diagnostic extractor: filters benign noise and retains earlier high-signal failure lines + tail. */
+/**
+ * V2-faithful tiered judge diagnostic extractor (model-router.mjs:782-890):
+ * - Filters benign window/boot telemetry and multi-requested asset lists.
+ * - Deduplicates repeated engine stop / act1-net / regs lines (keeping latest occurrence).
+ * - Prioritizes tail (tier 0) -> structural crash/failure lines (tier 1) -> supporting [err] lines (tier 2)
+ *   for BOTH line cap AND character cap eviction, then restores chronological order.
+ */
 export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars = 3200 } = {}) {
   const text = String(rawText ?? '');
   if (!text.trim()) return '';
   const filtered = [];
+  let anyLineClipped = false;
   for (const rawLine of text.split(/\r?\n/)) {
-    const clean = sanitizeDiagLine(rawLine, 300);
-    if (!clean.trim()) continue;
-    if (JUDGE_NOISE_WINDOW_RE.test(clean) || JUDGE_NOISE_ASSET_LIST_RE.test(clean)) continue;
-    filtered.push(clean);
+    const cleanFull = sanitizeDiagLine(rawLine, 0);
+    if (!cleanFull.trim()) continue;
+    if (JUDGE_TRUNC_MARKER_RE.test(cleanFull.trim())) continue;
+    if (JUDGE_NOISE_WINDOW_RE.test(cleanFull)) continue;
+    if (JUDGE_NOISE_ASSET_LIST_RE.test(cleanFull)) continue;
+    let line = cleanFull;
+    if (line.length > 300) {
+      line = `${Array.from(line).slice(0, 297).join('')}...`;
+      anyLineClipped = true;
+    }
+    filtered.push(line);
   }
   if (filtered.length === 0) return '';
 
   const lineCap = Math.max(1, Number(maxLines) || 35);
   const charCap = Math.max(120, Number(maxChars) || 3200);
-  let selected = [];
+
+  let selectedEntries = [];
   if (filtered.length <= lineCap) {
-    selected = filtered;
+    selectedEntries = filtered.map((line, idx) => ({
+      idx,
+      line,
+      tier: JUDGE_TIER1_FAIL_RE.test(line.trimStart()) ? 1 : 2,
+    }));
   } else {
     const tailCount = Math.min(filtered.length, Math.max(4, Math.floor(lineCap / 6)));
     const tailStart = filtered.length - tailCount;
-    const tier1Idx = [];
-    const tier2Idx = [];
-    const seenLine = new Set();
+    const lastFailByKey = new Map();
     for (let i = 0; i < tailStart; i += 1) {
       const l = filtered[i];
-      if (seenLine.has(l)) continue;
-      if (JUDGE_TIER1_FAIL_RE.test(l.trimStart())) {
-        seenLine.add(l);
-        tier1Idx.push(i);
-      } else if (JUDGE_DIAG_FAIL_RE.test(l)) {
-        seenLine.add(l);
-        tier2Idx.push(i);
+      const trimmed = l.trimStart();
+      if (JUDGE_DIAG_FAIL_RE.test(trimmed)) {
+        const stopKey = engineStopDedupeKey(trimmed);
+        const key = stopKey ?? act1NetDedupeKey(trimmed) ?? (JUDGE_REGS_KEY_RE.test(trimmed) ? '[err] fle: regs' : l);
+        lastFailByKey.set(key, i);
       }
     }
-    const maxFail = Math.max(0, lineCap - tailCount);
-    const kept1 = tier1Idx.slice(-maxFail);
-    const rem = Math.max(0, maxFail - kept1.length);
-    const kept2 = rem > 0 ? tier2Idx.slice(-rem) : [];
-    const keptIdx = [...kept1, ...kept2].sort((a, b) => a - b);
-    selected = [...keptIdx.map((i) => filtered[i]), ...filtered.slice(tailStart)];
+    const tier1Indices = [];
+    const tier2Indices = [];
+    for (const idx of lastFailByKey.values()) {
+      if (JUDGE_TIER1_FAIL_RE.test(filtered[idx].trimStart())) tier1Indices.push(idx);
+      else tier2Indices.push(idx);
+    }
+    tier1Indices.sort((a, b) => a - b);
+    tier2Indices.sort((a, b) => a - b);
+    const maxFailBeforeTail = Math.max(0, lineCap - tailCount);
+    const keptTier1 = tier1Indices.length > maxFailBeforeTail ? tier1Indices.slice(-maxFailBeforeTail) : tier1Indices;
+    const rem = Math.max(0, maxFailBeforeTail - keptTier1.length);
+    const keptTier2 = rem === 0 ? [] : tier2Indices.length > rem ? tier2Indices.slice(-rem) : tier2Indices;
+    const keptFailEntries = [
+      ...keptTier1.map((idx) => ({ idx, line: filtered[idx], tier: 1 })),
+      ...keptTier2.map((idx) => ({ idx, line: filtered[idx], tier: 2 })),
+    ].sort((a, b) => a.idx - b.idx);
+    selectedEntries = [
+      ...keptFailEntries,
+      ...Array.from({ length: filtered.length - tailStart }, (_, off) => {
+        const idx = tailStart + off;
+        return { idx, line: filtered[idx], tier: 0 };
+      }),
+    ];
   }
 
-  const truncated = selected.length < filtered.length;
-  const prefix = truncated ? '... (earlier output truncated)\n' : '';
-  const joined = selected.join('\n');
-  if (prefix.length + joined.length <= charCap) return `${prefix}${joined}`;
-  return `... (truncated)\n${joined.slice(-(charCap - 20))}`;
+  let truncated = anyLineClipped || selectedEntries.length < filtered.length;
+  const prefix = '... (earlier output truncated)\n';
+  const joined = selectedEntries.map((e) => e.line).join('\n');
+  if (joined.length + (truncated ? prefix.length : 0) <= charCap) {
+    return truncated ? `${prefix}${joined}` : joined;
+  }
+  const budget = Math.max(80, charCap - prefix.length);
+  const keptEntries = [];
+  let used = 0;
+  // Reserve char budget in strict priority order: tail (0) -> Tier-1 crash/failure (1) -> Tier-2 [err] (2), newest first.
+  for (const tier of [0, 1, 2]) {
+    for (let i = selectedEntries.length - 1; i >= 0; i -= 1) {
+      const entry = selectedEntries[i];
+      if (entry.tier !== tier) continue;
+      const add = keptEntries.length === 0 ? entry.line.length : entry.line.length + 1;
+      if (used + add > budget) {
+        truncated = true;
+        continue;
+      }
+      keptEntries.push(entry);
+      used += add;
+    }
+  }
+  if (keptEntries.length === 0 && selectedEntries.length > 0) {
+    const last = selectedEntries[selectedEntries.length - 1];
+    keptEntries.push({ idx: last.idx, line: Array.from(last.line).slice(-budget).join(''), tier: last.tier });
+    truncated = true;
+  }
+  keptEntries.sort((a, b) => a.idx - b.idx);
+  return `${prefix}${keptEntries.map((e) => e.line).join('\n')}`;
+}
+
+function stripCodeFence(text = '') {
+  const lines = String(text ?? '')
+    .replace(/\r/g, '')
+    .trim()
+    .split('\n');
+  if (lines.length >= 2 && lines[0].trim().startsWith('```') && /^```\s*$/.test(lines[lines.length - 1].trim())) {
+    return lines.slice(1, -1).join('\n');
+  }
+  return lines.join('\n');
+}
+
+/** Section-aware PR review excerpt preserving `### Blocking Findings` even after long summaries (model-router.mjs:614-635). */
+export function formatPrReviewExcerpt(cleanedBody, maxLines = 40, maxChars = 3500) {
+  const text = String(cleanedBody ?? '').trim();
+  if (!text) return '';
+  const allLines = text.split('\n');
+  if (allLines.length <= maxLines && text.length <= maxChars) return text;
+  const m = /^###\s+Blocking Findings\b/m.exec(text);
+  if (!m) return allLines.slice(0, maxLines).join('\n').slice(0, maxChars);
+
+  const headPart = text.slice(0, m.index).trim();
+  const rest = text.slice(m.index);
+  const afterHeading = rest.slice(m[0].length);
+  const nextSection = /\n(?:###\s+|<sub>)/m.exec(afterHeading);
+  const blockingSection = (nextSection ? rest.slice(0, m[0].length + nextSection.index) : rest).trim();
+  const blockingExcerpt = blockingSection.split('\n').slice(0, maxLines).join('\n').slice(0, maxChars);
+  const remLines = maxLines - blockingExcerpt.split('\n').length - 1;
+  const remChars = maxChars - blockingExcerpt.length - 2;
+  if (headPart && remLines > 0 && remChars > 40) {
+    const headClipped = headPart.split('\n').slice(0, remLines).join('\n').slice(0, remChars).trimEnd();
+    if (headClipped) return `${headClipped}\n\n${blockingExcerpt}`;
+  }
+  return blockingExcerpt;
+}
+
+/** Section-aware attempt failure excerpt preserving header, `### judge.txt`, and non-PASS `### diff-review.md` (model-router.mjs:900-979). */
+export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars = 2400 } = {}) {
+  const raw = String(body ?? '')
+    .replace(/\r/g, '')
+    .trim();
+  if (!raw) return '';
+  const lineCap = Math.max(4, Number(maxLines) || 28);
+  const charCap = Math.max(200, Number(maxChars) || 2400);
+
+  if (/^Failing CI check runs\b/i.test(raw)) {
+    const lines = raw.split('\n').slice(0, lineCap).join('\n');
+    return lines.length <= charCap ? lines : `${lines.slice(0, charCap - 16)}\n... [truncated]`;
+  }
+
+  const lines = raw.split('\n');
+  const sections = new Map();
+  const headerLines = [];
+  let curSection = null;
+  let curBuf = [];
+  for (const line of lines) {
+    const secMatch = /^###\s+(judge\.txt|diff-review\.md)\s*$/i.exec(line.trim());
+    if (secMatch) {
+      if (curSection) sections.set(curSection, curBuf.join('\n'));
+      curSection = secMatch[1].toLowerCase();
+      curBuf = [];
+    } else if (curSection) {
+      curBuf.push(line);
+    } else {
+      headerLines.push(line);
+    }
+  }
+  if (curSection) sections.set(curSection, curBuf.join('\n'));
+
+  if (sections.size === 0) {
+    const nonEmpty = lines.map((l) => l.trimEnd()).filter((l) => l.trim());
+    if (nonEmpty.length === 0) return '';
+    const first = nonEmpty[0].slice(0, Math.min(500, charCap));
+    if (nonEmpty.length === 1) return first;
+    const restDiag = extractJudgeDiagnostics(nonEmpty.slice(1).join('\n'), {
+      maxLines: Math.max(1, lineCap - 1),
+      maxChars: Math.max(120, charCap - first.length - 2),
+    });
+    const combined = restDiag ? `${first}\n${restDiag}` : first;
+    return combined.length <= charCap ? combined : combined.slice(0, charCap);
+  }
+
+  const header = headerLines
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim())
+    .slice(0, 3)
+    .join('\n')
+    .slice(0, 500);
+
+  let diffBlock = '';
+  const rawDiff = sections.get('diff-review.md');
+  if (rawDiff) {
+    const innerDiff = stripCodeFence(rawDiff).trim();
+    const isRedundantPass = DIFF_REVIEW_PASS_RE.test(innerDiff) && !DIFF_REVIEW_NON_PASS_RE.test(innerDiff);
+    if (innerDiff && !isRedundantPass) {
+      const diffDiag = extractJudgeDiagnostics(innerDiff, {
+        maxLines: Math.min(12, Math.max(4, Math.floor(lineCap / 3))),
+        maxChars: Math.min(900, Math.floor(charCap * 0.4)),
+      });
+      if (diffDiag) diffBlock = `### diff-review.md\n\`\`\`text\n${diffDiag}\n\`\`\``;
+    }
+  }
+
+  let judgeBlock = '';
+  const rawJudge = sections.get('judge.txt');
+  if (rawJudge) {
+    const innerJudge = stripCodeFence(rawJudge);
+    const usedLines = (header ? header.split('\n').length : 0) + (diffBlock ? diffBlock.split('\n').length + 1 : 0) + 4;
+    const usedChars = header.length + (diffBlock ? diffBlock.length + 2 : 0) + 28;
+    const judgeMaxLines = Math.max(6, lineCap - usedLines);
+    const judgeMaxChars = Math.max(200, charCap - usedChars);
+    const judgeDiag = extractJudgeDiagnostics(innerJudge, {
+      maxLines: judgeMaxLines,
+      maxChars: judgeMaxChars,
+    });
+    if (judgeDiag) judgeBlock = `### judge.txt\n\`\`\`text\n${judgeDiag}\n\`\`\``;
+  }
+
+  return [header, judgeBlock, diffBlock].filter(Boolean).join('\n\n');
+}
+
+function isFailedWorkerComment(body = '') {
+  const m = WORKER_REPORT_MARKER_RE.exec(body);
+  if (m) {
+    try {
+      const parsed = JSON.parse(m[1]);
+      return parsed?.event === 'worker.failed';
+    } catch {
+      return false;
+    }
+  }
+  return WORKER_FAILED_TEXT_RE.test(body.trim());
+}
+
+/** Extracts up to the 3 most recent failed worker attempt summaries from Issue comments (model-router.mjs:981-995). */
+export function extractFailedSummaries(comments = []) {
+  if (!Array.isArray(comments)) return [];
+  const out = [];
+  for (const c of comments) {
+    const body = typeof c?.body === 'string' ? c.body.trim() : '';
+    const login = String(c?.user?.login ?? '');
+    if (login !== WORKER_BOT_LOGIN || !isFailedWorkerComment(body)) continue;
+    const cleaned = body.replace(WORKER_REPORT_MARKER_RE, '').trim();
+    const excerpt = formatAttemptFailureExcerpt(cleaned);
+    if (!excerpt) continue;
+    out.push({
+      createdAt: String(c?.created_at ?? ''),
+      excerpt,
+    });
+  }
+  return out.slice(-3);
 }
 
 const FAILING_CONCLUSIONS = new Set([
@@ -315,8 +580,13 @@ export function formatFailingCheckRuns(
   return joined.length > maxChars ? `${joined.slice(0, maxChars - 16)}\n... [truncated]` : joined;
 }
 
+/**
+ * Extracts trusted PR review feedback (using section-aware formatPrReviewExcerpt so ### Blocking Findings survives),
+ * first-20-line excerpts of trusted human comments, and REVIEW_BOT_LOGIN issue-comment mirrors when no usable PR verdict exists.
+ */
 export function extractReviewFeedback(comments = [], prReviews = []) {
   let latestPrFeedback = null;
+  let latestPrVerdictState = null;
   if (Array.isArray(prReviews) && prReviews.length > 0) {
     let latestVerdict = null;
     for (const r of prReviews) {
@@ -326,29 +596,41 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
       if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) latestVerdict = r;
     }
-    if (latestVerdict && String(latestVerdict.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') {
-      const cleanedBody = String(latestVerdict.body ?? '')
-        .replace(/^<!--\s*harness-v3:llm-review:[^>]*-->\s*/, '')
-        .trim();
-      if (cleanedBody) {
-        latestPrFeedback = {
-          author: String(latestVerdict?.user?.login ?? 'pr-reviewer'),
-          createdAt: String(latestVerdict?.submitted_at ?? ''),
-          excerpt: extractJudgeDiagnostics(cleanedBody, { maxLines: 40, maxChars: 3500 }),
-        };
+    if (latestVerdict) {
+      latestPrVerdictState = String(latestVerdict.state ?? '').toUpperCase();
+      if (latestPrVerdictState === 'CHANGES_REQUESTED') {
+        const cleanedBody = String(latestVerdict.body ?? '')
+          .replace(/^<!--\s*harness-v3:llm-review:[^>]*-->\s*/, '')
+          .trim();
+        if (cleanedBody) {
+          latestPrFeedback = {
+            author: String(latestVerdict?.user?.login ?? 'pr-reviewer'),
+            createdAt: String(latestVerdict?.submitted_at ?? ''),
+            excerpt: formatPrReviewExcerpt(cleanedBody),
+          };
+        }
       }
     }
   }
   const out = [];
   for (const c of Array.isArray(comments) ? comments : []) {
-    const body = String(c?.body ?? '').trim();
+    const body = typeof c?.body === 'string' ? c.body.trim() : '';
     if (!body) continue;
-    if (!isTrustedHumanActor(c?.user, c?.author_association)) continue;
-    if (body.startsWith('<!-- project-bridge:') || body.startsWith('<!-- harness-v3:')) continue;
+    const login = String(c?.user?.login ?? '');
+    const isLlmChangesRequested = login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
+    if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
+    if (!isLlmChangesRequested && !isTrustedHumanActor(c?.user, c?.author_association)) continue;
+    if (!isLlmChangesRequested && (body.startsWith('<!-- project-bridge:') || body.startsWith('<!-- harness-v3:'))) {
+      continue;
+    }
+    const cleanedBody = isLlmChangesRequested ? body.slice(LLM_REVIEW_CHANGES_REQUESTED_MARKER.length).trim() : body;
+    if (!cleanedBody) continue;
     out.push({
-      author: String(c?.user?.login ?? 'reviewer'),
+      author: login || 'reviewer',
       createdAt: String(c?.created_at ?? ''),
-      excerpt: extractJudgeDiagnostics(body, { maxLines: 20, maxChars: 1500 }),
+      excerpt: isLlmChangesRequested
+        ? formatPrReviewExcerpt(cleanedBody, 20, 1500)
+        : cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
     });
   }
   if (latestPrFeedback) out.push(latestPrFeedback);
@@ -368,10 +650,21 @@ export function buildHandoffMarkdown({
   allowUnchangedPrDiff = false,
 } = {}) {
   const feedback = extractReviewFeedback(comments, prReviews);
+  const failedSummaries = extractFailedSummaries(comments);
   const feedbackBlocks = feedback.map(
     (f) => `### Feedback from @${f.author}${f.createdAt ? ` (${f.createdAt})` : ''}\n${f.excerpt}`,
   );
-  const priorNotes = [priorSummary ? String(priorSummary).trim() : '', ...feedbackBlocks].filter(Boolean).join('\n\n');
+  const failedBlocks = failedSummaries.map(
+    (f) => `### Prior Failed Attempt${f.createdAt ? ` (${f.createdAt})` : ''}\n${f.excerpt}`,
+  );
+  const effectiveFailureSummary = failReason
+    ? formatAttemptFailureExcerpt(failReason, { maxLines: 45, maxChars: 5500 })
+    : failedSummaries.length > 0
+      ? failedSummaries[failedSummaries.length - 1].excerpt
+      : '(none recorded)';
+  const priorNotes = [priorSummary ? String(priorSummary).trim() : '', ...feedbackBlocks, ...failedBlocks]
+    .filter(Boolean)
+    .join('\n\n');
 
   const lines = [
     `# Structured Handoff — Issue #${issueNumber} (Attempt ${attempt}, tier: ${tier})`,
@@ -381,7 +674,7 @@ export function buildHandoffMarkdown({
     ...(reason ? [`- Dispatch reason: \`${sanitizeCheckText(reason, 120)}\``] : []),
     '',
     '## Failure Summary from Previous Attempt',
-    failReason ? extractJudgeDiagnostics(failReason, { maxLines: 45, maxChars: 5500 }) : '(none recorded)',
+    effectiveFailureSummary,
     '',
     '## Prior Diff Stat on Branch',
     '```text',
@@ -410,7 +703,7 @@ function loadJobLogsFromDir(dirPath, checkRuns) {
   if (!dirPath || !existsSync(dirPath)) return null;
   const map = new Map();
   for (const item of selectFailingActionJobIds(checkRuns, 10)) {
-    const file = join(dirPath, `${item.id}.log`);
+    const file = resolve(dirPath, `${item.id}.log`);
     if (existsSync(file)) map.set(item.id, readFileSync(file, 'utf8'));
   }
   return map.size > 0 ? map : null;

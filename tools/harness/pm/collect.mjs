@@ -15,19 +15,38 @@ export const MAX_DECOMPOSE_PER_ISSUE = 3;
 export const CLOSED_DEDUP_WINDOW = 100;
 
 export const PM_DECOMPOSED_MARKER_RE = /<!--\s*harness-v3:pm-decomposed\b/i;
+const PM_DECOMPOSED_PREREQ_RE = /<!--\s*harness-v3:pm-decomposed\s+prereq=#([1-9][0-9]*)\s*-->/gi;
+const WORKER_BOT_SHORT = WORKER_BOT_LOGIN.replace(/\[bot\]$/i, '');
 
 export function isTrustedIssueAuthor(user) {
   const login = String(user?.login ?? user ?? '').trim();
   return TRUSTED_OPERATOR_LOGINS.has(login) || login === WORKER_BOT_LOGIN;
 }
 
+function isWorkerBotLogin(login = '') {
+  const s = String(login ?? '').trim();
+  return s === WORKER_BOT_LOGIN || s === WORKER_BOT_SHORT;
+}
+
 export function countPmDecomposedComments(comments = []) {
   let count = 0;
   for (const c of comments ?? []) {
-    if (String(c?.user?.login ?? '') !== WORKER_BOT_LOGIN) continue;
+    if (!isWorkerBotLogin(c?.user?.login ?? c?.author?.login ?? '')) continue;
     if (PM_DECOMPOSED_MARKER_RE.test(String(c?.body ?? ''))) count += 1;
   }
   return count;
+}
+
+export function extractDecomposedPrereqs(comments = []) {
+  const prereqs = new Set();
+  for (const c of comments ?? []) {
+    if (!isWorkerBotLogin(c?.user?.login ?? c?.author?.login ?? '')) continue;
+    for (const m of String(c?.body ?? '').matchAll(PM_DECOMPOSED_PREREQ_RE)) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) prereqs.add(n);
+    }
+  }
+  return [...prereqs].sort((a, b) => a - b);
 }
 
 export function isTransientGqlError(err) {
@@ -43,7 +62,10 @@ export function ghGql(query, variables = {}, { execGh = defaultGh } = {}) {
   const args = ['api', 'graphql', '-f', `query=${query}`];
   for (const [k, v] of Object.entries(variables)) {
     if (v === undefined || v === null) continue;
-    args.push('-F', `${k}=${v}`);
+    // Pass string variables via `-f` (raw string) so leading `@` never reads local files
+    // and numeric/boolean-looking strings are never coerced; use `-F` only for typed non-strings (Int/Boolean).
+    const flag = typeof v === 'string' ? '-f' : '-F';
+    args.push(flag, `${k}=${v}`);
   }
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -76,8 +98,9 @@ query($owner: String!, $name: String!, $cursor: String) {
         author { login }
         issueType { name }
         labels(first: 20) { nodes { name } }
-        blockedBy(first: 20) { nodes { number state } }
-        comments { totalCount }
+        blockedBy(first: 20) { pageInfo { hasNextPage } nodes { number state } }
+        blocking(first: 20) { pageInfo { hasNextPage } nodes { number state } }
+        comments(last: 50) { totalCount nodes { author { login } body } }
       }
     }
   }
@@ -116,6 +139,15 @@ query($owner: String!, $name: String!) {
 
 export function mapOpenIssueNode(node) {
   const login = String(node?.author?.login ?? '');
+  const openBlockers = (node?.blockedBy?.nodes ?? [])
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const openBlocking = (node?.blocking?.nodes ?? [])
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const commentNodes = Array.isArray(node?.comments?.nodes) ? node.comments.nodes : [];
   return {
     number: Number(node.number),
     title: String(node.title ?? ''),
@@ -124,10 +156,12 @@ export function mapOpenIssueNode(node) {
     trustedAuthor: isTrustedIssueAuthor(login),
     issueType: String(node?.issueType?.name ?? ''),
     labels: (node?.labels?.nodes ?? []).map((l) => String(l?.name ?? '')).filter(Boolean),
-    blockedBy: (node?.blockedBy?.nodes ?? [])
-      .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
-      .map((b) => Number(b.number))
-      .filter((n) => Number.isInteger(n) && n > 0),
+    blockedBy: openBlockers,
+    openBlockers,
+    openBlocking,
+    blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
+    blockingTruncated: Boolean(node?.blocking?.pageInfo?.hasNextPage),
+    decomposedPrereqs: extractDecomposedPrereqs(commentNodes),
     commentsCount: Number(node?.comments?.totalCount ?? 0),
     createdAt: String(node.createdAt ?? ''),
   };
@@ -186,6 +220,7 @@ export function collectDecomposeTarget(repo, issueNum, { execGh = defaultGh } = 
     title: String(issue.title ?? ''),
     body: String(issue.body ?? ''),
     state: String(issue.state ?? ''),
+    issueType: String(issue?.type?.name ?? ''),
     authorLogin: String(issue?.user?.login ?? ''),
     trustedAuthor: isTrustedIssueAuthor(issue?.user?.login ?? ''),
     pmDecomposedCount,

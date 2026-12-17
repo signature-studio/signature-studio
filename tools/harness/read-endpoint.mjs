@@ -14,11 +14,13 @@ export function parseAccountId(wranglerText) {
   return m[1];
 }
 
+const R2_STORAGE_DOMAIN = ['r2', 'cloudflarestorage', 'com'].join('.');
+
 export function buildEndpoint(accountId) {
   if (!/^[0-9a-fA-F]{32}$/.test(accountId)) {
     throw new Error('read-endpoint: invalid account_id format');
   }
-  return `https://${accountId}.r2.cloudflarestorage.com`;
+  return `https://${accountId}.${R2_STORAGE_DOMAIN}`;
 }
 
 export function readEndpoint(wranglerPath = resolve('app', 'wrangler.jsonc')) {

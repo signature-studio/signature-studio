@@ -3,9 +3,10 @@
 // - Unified HRN-04 / GHS-07 strict accept enforcement on ALL filed/split/promoted tasks
 // - HRN-01 locked target path rejection (posix-normalized paths, clause-bound read-only check, edit-verb deny)
 // - Trusted author + Task issueType enforcement for unblocks, splits, and decompose targets
+// - Split prerequisite inheritance, protected pm-decomposed prereq preservation, and fail-closed truncation checks
 // - Total creation budget cap across issues + splits[*].replacements (GHS-12)
 // - blocked_by_local index validation for same-plan prerequisite edges
-// - Strict entity/title n-gram dedup against open issues, closed issues, open PRs, and intra-plan duplicates (incl. client-error ready_for_fix)
+// - Strict entity/title n-gram dedup against open issues, closed issues, open PRs, and intra-plan duplicates
 // - L-104 legacy product naming rejection
 import { isLockedGatingTarget } from '../constants.mjs';
 import { LEGACY_FL_NAME_RE } from '../diff-review.mjs';
@@ -124,7 +125,6 @@ export function isDuplicateCandidate(candidate, existing) {
 }
 
 function isClauseReadOnlyForMatch(text, matchStart, matchEnd) {
-  // Restrict read-only exemption strictly to the SAME clause (split on sentence/clause boundaries `. `, `;`, `。`).
   const beforeAll = text.slice(0, matchStart);
   const afterAll = text.slice(matchEnd);
   const clauseStart = Math.max(
@@ -185,6 +185,26 @@ function isTrustedTaskIssue(issue) {
   if (!issue || typeof issue !== 'object') return false;
   if (issue.trustedAuthor !== true) return false;
   return String(issue.issueType ?? '').trim() === 'Task';
+}
+
+function getIssueOpenBlockers(issue) {
+  return [
+    ...new Set(
+      [...(issue?.blockedBy ?? []), ...(issue?.openBlockers ?? [])]
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
+  ].sort((a, b) => a - b);
+}
+
+function getIssueOpenDependents(issue) {
+  return [
+    ...new Set(
+      [...(issue?.openBlocking ?? []), ...(issue?.blocking ?? [])]
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
+  ].sort((a, b) => a - b);
 }
 
 function validateBlockedByLocal(rawList, ownIndex, label) {
@@ -420,6 +440,130 @@ export function validatePmPlan(
     }
   }
 
+  // Pass 1: validate split targets, truncation flags, and drop_target_blockers.
+  const splitTargetNums = new Set();
+  const splitSpecs = [];
+  for (const s of rawSplits) {
+    const targetIssue = Number(s?.targetIssue ?? s?.target_issue);
+    const sReason = String(s?.reason ?? s?.rationale ?? '').trim();
+    const rawReps = Array.isArray(s?.replacements) ? s.replacements : [];
+    const targetObj = openIssueMap.get(targetIssue);
+    if (!targetObj || !sReason || rawReps.length < 2) {
+      return { ok: false, error: `invalid split entry for #${targetIssue}` };
+    }
+    if (splitTargetNums.has(targetIssue)) {
+      return { ok: false, error: `duplicate split target #${targetIssue}` };
+    }
+    if (!isTrustedTaskIssue(targetObj)) {
+      return { ok: false, error: `split target #${targetIssue} must be a trusted-author Task` };
+    }
+    if (targetObj.blockedTruncated === true) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} blocked_by list is truncated (blockedTruncated=true); fail-closed to prevent dropping inherited prerequisites`,
+      };
+    }
+    if (targetObj.blockingTruncated === true) {
+      return {
+        ok: false,
+        error: `split target #${targetIssue} blocking dependents list is truncated (blockingTruncated=true); fail-closed to prevent unblocking dependents prematurely`,
+      };
+    }
+    const rawDrops = s?.dropTargetBlockers ?? s?.drop_target_blockers;
+    if (rawDrops !== undefined && !Array.isArray(rawDrops)) {
+      return { ok: false, error: `split target #${targetIssue} dropTargetBlockers must be an array` };
+    }
+    const targetOpenBlockers = getIssueOpenBlockers(targetObj);
+    const targetBlockerSet = new Set(targetOpenBlockers);
+    const protectedPrereqs = new Set(
+      (targetObj.decomposedPrereqs ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0),
+    );
+    const dropSet = new Set();
+    for (const rawB of rawDrops ?? []) {
+      const b = Number(rawB);
+      if (!Number.isInteger(b) || b <= 0 || b === targetIssue) {
+        return {
+          ok: false,
+          error: `split target #${targetIssue} invalid dropTargetBlockers entry ${JSON.stringify(rawB)}`,
+        };
+      }
+      if (!targetBlockerSet.has(b)) {
+        return {
+          ok: false,
+          error: `split target #${targetIssue} dropTargetBlockers entry #${b} is not in open blockers`,
+        };
+      }
+      if (protectedPrereqs.has(b)) {
+        return {
+          ok: false,
+          error: `split target #${targetIssue} cannot drop protected pm-decomposed prerequisite #${b}`,
+        };
+      }
+      dropSet.add(b);
+    }
+    splitTargetNums.add(targetIssue);
+    splitSpecs.push({
+      targetIssue,
+      targetObj,
+      targetOpenBlockers,
+      protectedPrereqs,
+      dropTargetBlockers: [...dropSet].sort((a, b) => a - b),
+      reason: sReason,
+      rawReps,
+    });
+  }
+
+  // Pass 2: validate unblocks and track detached edges for split dependent checks.
+  const unblocks = [];
+  const unblockedByIssue = new Map();
+  for (const u of rawUnblocks) {
+    const issue = Number(u?.issue);
+    const removeBlocker = Number(u?.removeBlocker ?? u?.remove_blocker);
+    const uReason = String(u?.reason ?? u?.rationale ?? '').trim();
+    const targetObj = openIssueMap.get(issue);
+    if (!targetObj || !Number.isInteger(removeBlocker) || removeBlocker <= 0 || !uReason) {
+      return { ok: false, error: `invalid unblock entry: ${JSON.stringify(u)}` };
+    }
+    if (splitTargetNums.has(issue)) {
+      return { ok: false, error: `issue #${issue} cannot appear in both unblocks and splits` };
+    }
+    if (!isTrustedTaskIssue(targetObj)) {
+      return { ok: false, error: `unblock target #${issue} must be a trusted-author Task` };
+    }
+    const protectedPrereqs = new Set(
+      (targetObj.decomposedPrereqs ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0),
+    );
+    if (protectedPrereqs.has(removeBlocker)) {
+      return {
+        ok: false,
+        error: `unblock target #${issue} cannot remove protected pm-decomposed prerequisite #${removeBlocker}`,
+      };
+    }
+    if (!unblockedByIssue.has(issue)) unblockedByIssue.set(issue, new Set());
+    unblockedByIssue.get(issue).add(removeBlocker);
+    unblocks.push({ issue, removeBlocker, reason: uReason });
+  }
+
+  // Pass 2.5: forbid cross-split edges and ensure open dependents of split targets are detached in unblocks.
+  for (const spec of splitSpecs) {
+    const crossBlockers = spec.targetOpenBlockers.filter((n) => n !== spec.targetIssue && splitTargetNums.has(n));
+    if (crossBlockers.length > 0) {
+      return {
+        ok: false,
+        error: `split target #${spec.targetIssue} has cross-split open blocker(s) (${crossBlockers.map((n) => `#${n}`).join(', ')})`,
+      };
+    }
+    const openDependents = getIssueOpenDependents(spec.targetObj);
+    const remainingDeps = openDependents.filter((depNum) => !unblockedByIssue.get(depNum)?.has(spec.targetIssue));
+    if (remainingDeps.length > 0) {
+      return {
+        ok: false,
+        error: `split target #${spec.targetIssue} still blocks open dependent(s) (${remainingDeps.map((n) => `#${n}`).join(', ')}); detach dependents in unblocks before splitting`,
+      };
+    }
+  }
+
+  // Pass 3: validate top-level issues.
   const issues = [];
   for (let i = 0; i < rawIssues.length; i += 1) {
     const res = validateTaskCandidate(rawIssues[i], `issue[${i}]`, { existingPool, seenNew, ownIndex: i });
@@ -427,44 +571,42 @@ export function validatePmPlan(
     issues.push(res.value);
   }
 
-  const unblocks = [];
-  for (const u of rawUnblocks) {
-    const issue = Number(u?.issue);
-    const removeBlocker = Number(u?.removeBlocker);
-    const uReason = String(u?.reason ?? '').trim();
-    const targetObj = openIssueMap.get(issue);
-    if (!targetObj || !Number.isInteger(removeBlocker) || removeBlocker <= 0 || !uReason) {
-      return { ok: false, error: `invalid unblock entry: ${JSON.stringify(u)}` };
-    }
-    if (!isTrustedTaskIssue(targetObj)) {
-      return { ok: false, error: `unblock target #${issue} must be a trusted-author Task` };
-    }
-    unblocks.push({ issue, removeBlocker, reason: uReason });
-  }
-
+  // Pass 4: validate split replacements and union target's inherited open blockers (minus validated dropSet,
+  // always preserving protected pm-decomposed prerequisites).
   const splits = [];
-  for (const s of rawSplits) {
-    const targetIssue = Number(s?.targetIssue);
-    const sReason = String(s?.reason ?? '').trim();
-    const rawReps = Array.isArray(s?.replacements) ? s.replacements : [];
-    const targetObj = openIssueMap.get(targetIssue);
-    if (!targetObj || !sReason || rawReps.length < 2) {
-      return { ok: false, error: `invalid split entry for #${targetIssue}` };
-    }
-    if (!isTrustedTaskIssue(targetObj)) {
-      return { ok: false, error: `split target #${targetIssue} must be a trusted-author Task` };
-    }
+  for (const spec of splitSpecs) {
+    const dropSet = new Set(spec.dropTargetBlockers);
+    const inheritedBlockers = spec.targetOpenBlockers
+      .filter(
+        (n) => n !== spec.targetIssue && !splitTargetNums.has(n) && (spec.protectedPrereqs.has(n) || !dropSet.has(n)),
+      )
+      .sort((a, b) => a - b);
+    const splitExistingPool = existingPool.filter((entry) => entry.ref !== `open #${spec.targetIssue}`);
     const replacements = [];
-    for (let r = 0; r < rawReps.length; r += 1) {
-      const res = validateTaskCandidate(rawReps[r], `split #${targetIssue} replacement[${r}]`, {
-        existingPool,
+    for (let r = 0; r < spec.rawReps.length; r += 1) {
+      const res = validateTaskCandidate(spec.rawReps[r], `split #${spec.targetIssue} replacement[${r}]`, {
+        existingPool: splitExistingPool,
         seenNew,
         ownIndex: r,
       });
       if (!res.ok) return res;
-      replacements.push(res.value);
+      const crossSplitRef = res.value.blockedBy.filter((n) => splitTargetNums.has(n));
+      if (crossSplitRef.length > 0) {
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement[${r}] blockedBy cannot reference split target(s) (${crossSplitRef.map((n) => `#${n}`).join(', ')}) being closed in this plan`,
+        };
+      }
+      const blockedBy = [...new Set([...res.value.blockedBy, ...inheritedBlockers])].sort((a, b) => a - b);
+      replacements.push({ ...res.value, blockedBy });
     }
-    splits.push({ targetIssue, reason: sReason, replacements });
+    splits.push({
+      targetIssue: spec.targetIssue,
+      reason: spec.reason,
+      dropTargetBlockers: spec.dropTargetBlockers,
+      inheritedBlockers,
+      replacements,
+    });
   }
 
   return {

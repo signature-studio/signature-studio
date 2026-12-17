@@ -11,8 +11,11 @@ import {
   buildPmPrompt,
   buildRetryPrompt,
   checkBudget,
+  collectDecomposeTarget,
+  ghGql,
   hasClientErrorTriageMarker,
   isTrustedIssueAuthor,
+  mapOpenIssueNode,
   validatePmPlan,
   wrapUntrustedData,
 } from '../../tools/harness/pm/index.mjs';
@@ -469,4 +472,274 @@ test('applyPlan resolves blocked_by_local edges and compensates half-created iss
   );
   assert.ok(restCalls.some((a) => a.includes('PATCH') && a.includes('state_reason=not_planned')));
   assert.ok(restCalls.some((a) => a.includes('POST') && a.some((x) => x.includes(PM_CREATE_ABORTED_MARKER))));
+});
+
+test('ghGql uses -f for string variables (preventing @file read & numeric coercion) and -F only for typed ints', () => {
+  let capturedArgs = null;
+  ghGql(
+    'mutation($title: String!, $body: String!, $number: Int!) { ok }',
+    { title: '@/etc/passwd', body: '12345', number: 42 },
+    {
+      execGh: (args) => {
+        capturedArgs = args;
+        return JSON.stringify({ data: { ok: true } });
+      },
+    },
+  );
+  assert.ok(capturedArgs);
+  const titleIdx = capturedArgs.indexOf('title=@/etc/passwd');
+  assert.equal(capturedArgs[titleIdx - 1], '-f');
+  const bodyIdx = capturedArgs.indexOf('body=12345');
+  assert.equal(capturedArgs[bodyIdx - 1], '-f');
+  const numIdx = capturedArgs.indexOf('number=42');
+  assert.equal(capturedArgs[numIdx - 1], '-F');
+});
+
+test('collectDecomposeTarget populates issueType from REST issue.type.name so decompose mode validates cleanly', () => {
+  const target = collectDecomposeTarget('signature-studio/signature-studio', 250, {
+    execGh: (args) => {
+      const endpoint = args[args.length - 1];
+      if (endpoint.endsWith('/issues/250')) {
+        return JSON.stringify({
+          number: 250,
+          title: 'Complex audio thread bug',
+          body: 'Fix audio buffer underrun',
+          state: 'open',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+        });
+      }
+      return JSON.stringify([[]]);
+    },
+  });
+  assert.equal(target.issueType, 'Task');
+  assert.equal(target.trustedAuthor, true);
+
+  const plan = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'decompose prereq',
+      issues: [
+        {
+          title: 'Add ss_audio ring buffer bounds check in app/src/audio/ring.ts',
+          body: 'Check bounds.\n\n```accept\nnpm --prefix app test\n```',
+        },
+      ],
+    },
+    { mode: 'decompose', decomposeTarget: target },
+  );
+  assert.equal(plan.ok, true, plan.error);
+  assert.equal(plan.decomposeTargetNumber, 250);
+});
+
+test('applyPlan fails closed before first mutation when Project #3, Status options, or Task issueType are missing', () => {
+  const validPlan = validatePmPlan({
+    action: 'apply',
+    reason: 'create task',
+    issues: [
+      {
+        title: 'Add ss_midi channel filter in app/src/audio/midi.ts',
+        body: 'Filter channels.\n\n```accept\nnpm --prefix app test\n```',
+      },
+    ],
+  });
+  assert.equal(validPlan.ok, true);
+
+  const badMetas = [
+    {
+      label: 'missing projectV2',
+      data: {
+        repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+        organization: { projectV2: null },
+      },
+      re: /Project .* not accessible/,
+    },
+    {
+      label: 'missing Ready/Backlog options',
+      data: {
+        repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+        organization: { projectV2: { id: 'P1', field: { id: 'F1', options: [{ id: 'O1', name: 'Ready' }] } } },
+      },
+      re: /Status field missing/,
+    },
+    {
+      label: 'missing Task issueType',
+      data: {
+        repository: { id: 'R1', issueTypes: { nodes: [{ id: 'B1', name: 'Bug' }] } },
+        organization: {
+          projectV2: {
+            id: 'P1',
+            field: {
+              id: 'F1',
+              options: [
+                { id: 'O1', name: 'Ready' },
+                { id: 'O2', name: 'Backlog' },
+              ],
+            },
+          },
+        },
+      },
+      re: /missing required "Task" issueType/,
+    },
+  ];
+
+  for (const tc of badMetas) {
+    let createCalls = 0;
+    assert.throws(
+      () =>
+        applyPlan('signature-studio/signature-studio', validPlan, {
+          execGh: (args) => {
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('createIssue')) createCalls += 1;
+            return JSON.stringify({ data: tc.data });
+          },
+        }),
+      tc.re,
+      tc.label,
+    );
+    assert.equal(createCalls, 0, `${tc.label}: must throw before creating any issue`);
+  }
+});
+
+test('splits inherit target open blockers, protect pm-decomposed prereqs, and fail closed on truncation or undetached dependents', () => {
+  const mapped = mapOpenIssueNode({
+    number: 80,
+    title: 'Large multi-part task',
+    body: 'Body',
+    createdAt: '2026-12-17T00:00:00Z',
+    author: { login: 'pycabbage' },
+    issueType: { name: 'Task' },
+    labels: { nodes: [] },
+    blockedBy: {
+      pageInfo: { hasNextPage: false },
+      nodes: [
+        { number: 10, state: 'OPEN' },
+        { number: 11, state: 'OPEN' },
+        { number: 12, state: 'CLOSED' },
+      ],
+    },
+    blocking: { pageInfo: { hasNextPage: false }, nodes: [{ number: 90, state: 'OPEN' }] },
+    comments: {
+      totalCount: 1,
+      nodes: [
+        {
+          author: { login: 'oc-worker-for-signature-studio' },
+          body: '<!-- harness-v3:pm-decomposed prereq=#10 --> Filed prerequisite',
+        },
+      ],
+    },
+  });
+  assert.deepEqual(mapped.blockedBy, [10, 11]);
+  assert.deepEqual(mapped.openBlocking, [90]);
+  assert.deepEqual(mapped.decomposedPrereqs, [10]);
+  assert.equal(mapped.blockedTruncated, false);
+
+  const makeSplitPlan = (
+    extraSplit = {},
+    unblocks = [{ issue: 90, removeBlocker: 80, reason: 'detach before split' }],
+  ) => ({
+    action: 'apply',
+    reason: 'split oversized task',
+    unblocks,
+    splits: [
+      {
+        targetIssue: 80,
+        reason: 'too large',
+        replacements: [
+          {
+            title: 'Implement ss_audio_part_a in app/src/audio/a.ts',
+            body: 'Part A.\n\n```accept\nnpm --prefix app test\n```',
+          },
+          {
+            title: 'Implement ss_video_part_b in app/src/video/b.ts',
+            body: 'Part B.\n\n```accept\nnpm --prefix app test\n```',
+          },
+        ],
+        ...extraSplit,
+      },
+    ],
+  });
+  const openIssues = [
+    mapped,
+    { number: 10, title: 'Prereq 10', body: '', trustedAuthor: true, issueType: 'Task', blockedBy: [] },
+    { number: 11, title: 'Prereq 11', body: '', trustedAuthor: true, issueType: 'Task', blockedBy: [] },
+    { number: 90, title: 'Dependent 90', body: '', trustedAuthor: true, issueType: 'Task', blockedBy: [80] },
+  ];
+
+  // 1. Fail closed when blockedTruncated=true
+  const truncBlocked = validatePmPlan(makeSplitPlan(), {
+    openIssues: [{ ...mapped, blockedTruncated: true }, ...openIssues.slice(1)],
+  });
+  assert.equal(truncBlocked.ok, false);
+  assert.match(truncBlocked.error, /blockedTruncated=true/);
+
+  // 2. Fail closed when open dependent #90 is not detached in unblocks
+  const undetached = validatePmPlan(makeSplitPlan({}, []), { openIssues });
+  assert.equal(undetached.ok, false);
+  assert.match(undetached.error, /still blocks open dependent/);
+
+  // 3. Cannot drop protected pm-decomposed prereq #10
+  const dropProtected = validatePmPlan(makeSplitPlan({ dropTargetBlockers: [10] }), { openIssues });
+  assert.equal(dropProtected.ok, false);
+  assert.match(dropProtected.error, /protected pm-decomposed prerequisite #10/);
+
+  // 4. Valid split inherits #10 when #11 is explicitly dropped, and applyPlan attaches #10 to both replacements
+  const validSplit = validatePmPlan(makeSplitPlan({ dropTargetBlockers: [11] }), { openIssues });
+  assert.equal(validSplit.ok, true, validSplit.error);
+  assert.deepEqual(validSplit.splits[0].replacements[0].blockedBy, [10]);
+  assert.deepEqual(validSplit.splits[0].replacements[1].blockedBy, [10]);
+
+  const blockedByMutations = [];
+  let nextNum = 800;
+  const applied = applyPlan('signature-studio/signature-studio', validSplit, {
+    execGh: (args) => {
+      if (args[1] === '-X') return '{}';
+      const q = args.find((a) => a.startsWith('query=')) || '';
+      if (q.includes('projectV2')) {
+        return JSON.stringify({
+          data: {
+            repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+            organization: {
+              projectV2: {
+                id: 'P1',
+                field: {
+                  id: 'F1',
+                  options: [
+                    { id: 'O_READY', name: 'Ready' },
+                    { id: 'O_BACKLOG', name: 'Backlog' },
+                    { id: 'O_DONE', name: 'Done' },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (q.includes('createIssue')) {
+        nextNum += 1;
+        return JSON.stringify({
+          data: { createIssue: { issue: { id: `I_${nextNum}`, number: nextNum, url: `https://example/${nextNum}` } } },
+        });
+      }
+      if (q.includes('issue(number:')) {
+        const numArg = args.find((a) => a.startsWith('number=')) || '';
+        const n = numArg.split('=')[1];
+        return JSON.stringify({ data: { repository: { issue: { id: `NODE_${n}`, state: 'OPEN' } } } });
+      }
+      if (q.includes('addBlockedBy')) {
+        blockedByMutations.push(args);
+        return JSON.stringify({ data: { addBlockedBy: { issue: { id: 'ok' } } } });
+      }
+      if (q.includes('removeBlockedBy')) return JSON.stringify({ data: { removeBlockedBy: { issue: { id: 'ok' } } } });
+      if (q.includes('addProjectV2ItemById'))
+        return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT1' } } } });
+      if (q.includes('updateProjectV2ItemFieldValue')) {
+        return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+      }
+      return JSON.stringify({ data: {} });
+    },
+  });
+  assert.equal(applied.applied, true);
+  assert.equal(blockedByMutations.length, 2);
+  assert.ok(blockedByMutations.every((a) => a.includes('blockingIssueId=NODE_10')));
 });
