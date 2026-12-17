@@ -8,9 +8,6 @@ on:
       - created
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
-  AWS_REGION: auto
-  RUNS_ON_S3_BUCKET_CACHE: signature-studio-cache
-  RUNS_ON_S3_FORCE_PATH_STYLE: "true"
   LEFTHOOK: "0"
 permissions:
   contents: read
@@ -73,8 +70,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
-        with:
-          cache-dependency-path: app/package-lock.json
       - name: Resolve task metadata, base branch & accept spec (on origin/main)
         id: prep
         env:
@@ -127,6 +122,11 @@ jobs:
         with:
           path: lift/out-app/bundle
           key: engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
+      - uses: $/.github/actions/setup-worker-e2e
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          main-sha: ${{ steps.prep.outputs.main_sha }}
       - name: Install app dependencies (cached)
         run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm ci --prefix app
       - if: steps.branch.outputs.clean_merge != 'true'
