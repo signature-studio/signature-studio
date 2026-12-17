@@ -9,24 +9,24 @@ const MENU_BAR = 'TNewMenu';
 // the bar's places of the Options label (tools/crash-hunt/hunt.mjs LABELS and LABEL_FY)
 const OPTIONS_FX = 0.666, LABEL_FY = 0.45;
 const MAX_ITEMS = 30;
-const PREFERRED_ITEMS = [6, 30]; // Options > #6 ("Manage plugins"), plus wrap-around slot #30 observed across Tier-1 runs
+const PREFERRED_ITEMS = [30]; // Wrap-around Manage plugins slot (#30 = 24 + 6) observed across Tier-1 runs; falls back to full 1..30 scan on miss
 const IDLE_MS = 10000;
 const PLUGIN_MANAGER_FILE = /PluginManager\.exe/;
 const PLUGIN_MANAGER_WINDOW = /plugin ?manager/i;
 const DETAIL = '(async () => (await window.__app.deskDumpBase64(false)).windows)()';
 
-/** Options menu probe order: try known Manage plugins slots first, then scan remaining 1..maxItems as fallback. */
+/** Options menu probe order: try preferred fast-path slot(s) first, then fall back to full 1..maxItems scan if none hit. */
 export function optionsProbeOrder(maxItems = MAX_ITEMS, preferred = PREFERRED_ITEMS) {
   const prefList = Array.isArray(preferred) ? preferred : [preferred];
-  const seen = new Set();
   const out = [];
+  const prefSeen = new Set();
   for (const k of prefList) {
-    if (k >= 1 && k <= maxItems && !seen.has(k)) {
-      seen.add(k);
+    if (k >= 1 && k <= maxItems && !prefSeen.has(k)) {
+      prefSeen.add(k);
       out.push(k);
     }
   }
-  for (let k = 1; k <= maxItems; k++) if (!seen.has(k)) out.push(k);
+  for (let k = 1; k <= maxItems; k++) out.push(k);
   return out;
 }
 
@@ -90,6 +90,18 @@ export default {
     await dismissProblems(guest);
     const label = await optionsLabel(guest);
     if (!label) return { ok: false, engineState: end.state, notes: [...notes, 'the menu bar (TNewMenu) is not in the window table'] };
+    // Warm-open Options once and close it (matching plugins/plugin-manager-opens.mjs) so the first probe does not race cold popup initialization.
+    await guest.focusDesktop();
+    await guest.click(label.x, label.y);
+    for (let t = 0; t < 15; t++) {
+      await sleep(200);
+      if ((await detail(guest)).some((w) => !w.child && w.cls === 'TQuickPopupMenuWindow')) break;
+    }
+    for (let e = 0; e < 3; e++) {
+      if (!(await detail(guest)).some((w) => !w.child && w.cls === 'TQuickPopupMenuWindow')) break;
+      await guest.escape();
+      await sleep(300);
+    }
     let hit = null;
     for (const k of optionsProbeOrder()) {
       if (hit) break;
@@ -97,8 +109,6 @@ export default {
       const before = new Set((await detail(guest)).map((w) => w.lid));
       await guest.focusDesktop();
       await guest.click(label.x, label.y);
-      // Wait for the Options drop-down (TQuickPopupMenuWindow) to actually appear before pressing ArrowDown:
-      // the very first open of Options on a fresh boot can take >600 ms, which otherwise swallows Down x 6 + Enter.
       const menuDeadline = Date.now() + 3000;
       let menuOpened = false;
       while (Date.now() < menuDeadline) {
@@ -113,16 +123,29 @@ export default {
       for (let j = 0; j < k; j++) { await guest.key('ArrowDown', 'ArrowDown', 40); await sleep(120); }
       await guest.key('Enter', 'Enter', 13);
       await sleep(1500);
-      const lines = await guest.ev(`window.__app.engineLog().slice(${from})`);
-      const fresh = (await detail(guest)).filter((w) => !before.has(w.lid) && !w.child);
-      const named = lines.filter((l) => PLUGIN_MANAGER_FILE.test(l));
+      let lines = await guest.ev(`window.__app.engineLog().slice(${from})`);
+      let fresh = (await detail(guest)).filter((w) => !before.has(w.lid) && !w.child);
+      let named = lines.filter((l) => PLUGIN_MANAGER_FILE.test(l));
+      // Cold-boot lazy PluginManager.exe materialization + WASM compile can take >1.5 s (matching control-creator-opens.mjs 10 s log poll).
+      if (named.length === 0 && k === 30 && !fresh.some((w) => w.cls === 'TMIDIForm' || w.cls === 'TCloudAccountsForm')) {
+        for (let t = 0; t < 17 && named.length === 0; t++) {
+          await sleep(500);
+          lines = await guest.ev(`window.__app.engineLog().slice(${from})`);
+          named = lines.filter((l) => PLUGIN_MANAGER_FILE.test(l));
+        }
+        if (named.length > 0) fresh = (await detail(guest)).filter((w) => !before.has(w.lid) && !w.child);
+      }
       if (named.length > 0) hit = { k, named, fresh };
       else if (lines.length > 0 || fresh.length > 0) notes.push(`Options item ${k}: ${lines.length} new engine line(s), ${fresh.length} new window(s) ${fresh.map((w) => `${w.cls} "${w.text}"`).join(', ')}`);
       await guest.escape();
       await sleep(300);
       if (!hit && fresh.some((w) => w.cls === 'TQuickPopupMenuWindow')) {
-        await guest.escape();
-        await sleep(300);
+        for (let e = 0; e < 3; e++) {
+          if (!(await detail(guest)).some((w) => !w.child && w.cls === 'TQuickPopupMenuWindow')) break;
+          await guest.focusDesktop();
+          await guest.escape();
+          await sleep(400);
+        }
       }
     }
     if (!hit) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: [...notes, `none of the first ${MAX_ITEMS} Options items named PluginManager.exe`] };

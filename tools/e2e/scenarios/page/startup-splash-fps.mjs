@@ -63,7 +63,12 @@ export default defineScenario({
   displays: ['4k-dpr1', '4k-dpr2', '4k-random'],
   async run({ page, origin, log }) {
     const notes = [];
-    await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
+    const target = `${origin}/`;
+    if (typeof page.url === 'function' && page.url() === target) {
+      await page.reload({ waitUntil: 'commit', timeout: 120000 });
+    } else {
+      await page.goto(target, { waitUntil: 'commit', timeout: 120000 });
+    }
     for (let i = 0; i < 100; i++) { if (await page.evaluate(RECORDER).catch(() => false)) break; await sleep(10); }
     const t0 = Date.now();
     let last = null;

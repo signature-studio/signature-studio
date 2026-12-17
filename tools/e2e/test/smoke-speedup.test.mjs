@@ -69,11 +69,10 @@ test('orderRowItems runs page/beacon-* early and defers lazy-all + stored-copy-c
   );
 });
 
-test('optionsProbeOrder tries Manage plugins slots (#6, #30) first and covers 1..30 exactly once', () => {
+test('optionsProbeOrder tries wrap-around Manage plugins slot (#30) first and falls back to full 1..30 scan', () => {
   const order = optionsProbeOrder(30);
-  assert.deepEqual(order.slice(0, 2), [6, 30]);
-  assert.equal(order.length, 30);
-  assert.deepEqual([...order].sort((a, b) => a - b), Array.from({ length: 30 }, (_, i) => i + 1));
+  assert.equal(order[0], 30);
+  assert.deepEqual(order.slice(1), Array.from({ length: 30 }, (_, i) => i + 1));
 });
 
 test('Guest.inputCount counts both Guest.send and direct cdp.send Input.* calls via one shared counter', async () => {
