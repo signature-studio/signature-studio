@@ -1667,9 +1667,6 @@ function lineTargetsWorkerForbiddenEdit(line, rawPath) {
     const bridge = WORKER_JP_TARGET_BRIDGE_RE.exec(after);
     if (bridge) {
       const rest = after.slice(bridge[0].length);
-      if (bridge[0].endsWith('に') && /^(?:従い|従って|基づき|基づいて|準拠|則り|沿って|沿い)/.test(rest)) {
-        continue;
-      }
       if (
         /^[^。\n]{0,60}?(?:追加する|追記する|足す|直す|修正する|変更する|更新する|書き換える|編集する|削除する|除去する|拡張する|広げる|緩和する|揃える|導入する)/.test(
           rest,

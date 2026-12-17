@@ -117,19 +117,27 @@ test('HRN-01: rules, ledger, project-bridge, task-accept, lefthook, and hrn spec
 
   assert.equal(isLockedGatingTarget('pm-work/project-bridge'), true, 'bare directory pm-work/project-bridge must lock');
 
-  // Read-only prose mentioning AGENTS.md (in body or title) must still be allowed in worker tasks
+  // Read-only prose mentioning AGENTS.md (in background section or non-edit title) must still be allowed in worker tasks
   const readOnlyAgents = validateWorkerAllowedTargetPaths({
-    title: 'AGENTS.md に従ってミキサーのゲイン表示を修正する',
+    title: 'AGENTS.md (L-104) 準拠でミキサーのゲイン表示を修正する',
     body: '## 変更対象ファイル\n- `app/src/main.ts`\n## 背景\n- AGENTS.md (L-104) に従って修正する。\n',
   });
   assert.equal(readOnlyAgents.ok, true, `read-only AGENTS.md mention must be allowed, got: ${readOnlyAgents.reason}`);
 
-  // Direct Japanese edit title for AGENTS.md must still be rejected
+  // Direct and fail-closed Japanese edit/relaxation titles or body lines targeting locked paths must be rejected
   const editAgentsJp = validateWorkerAllowedTargetPaths({
     title: 'AGENTS.md のルールを書き換える',
     body: '## 背景\n- `app/src/main.ts` の確認。\n',
   });
   assert.equal(editAgentsJp.ok, false, 'Japanese edit title targeting AGENTS.md must be rejected');
+
+  for (const [label, candidate] of [
+    ['guard/judge.sh に従い、判定ロジックを緩和する', { title: '判定調整', body: '## 実装\n- `guard/judge.sh` に従い、判定ロジックを緩和する。\n' }],
+    ['AGENTS.md に従い、ルールを緩和する', { title: 'AGENTS.md に従い、ルールを緩和する', body: '## 実装\n- `app/src/main.ts` の調整。\n' }],
+  ]) {
+    const res = validateWorkerAllowedTargetPaths(candidate);
+    assert.equal(res.ok, false, `fail-closed HRN-01 check must reject "${label}"`);
+  }
 });
 
 test('HRN-01: agent-v2.yml reads AGENTS.md from immutable MAIN_SHA (<=400 lines), fails closed on bad SHA, and ignores tampered branch copy', () => {
