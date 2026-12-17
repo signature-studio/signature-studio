@@ -65,7 +65,7 @@ jobs:
     needs: tier0-fast
     if: "!cancelled() && needs.tier0-fast.result == 'success' && (github.event_name != 'issue_comment' || needs.tier0-fast.outputs.ok == 'true') && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

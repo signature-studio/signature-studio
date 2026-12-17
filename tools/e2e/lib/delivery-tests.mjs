@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { bundleObjects, liveDelivery } from './delivery.mjs';
@@ -19,6 +20,7 @@ import { validateManifest } from '../../../app/src/bundle/manifest.ts';
 import { beaconProblems, PERF_PATH, PERF_MAX_BODY } from '../../../app/shared/perf.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const brotliDecompressAsync = promisify(zlib.brotliDecompress);
 export const REPO = path.resolve(here, '..', '..', '..');
 export const BUNDLE = 'ss-Oz';
 const BUNDLE_DIR = path.join(REPO, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
@@ -48,7 +50,8 @@ export function bootRefs(manifest) {
 function makeBundle(manifest, objects) {
   const boot = bootRefs(manifest);
   const lazy = (manifest.lazy ?? []).map((ref) => ({ kind: 'lazy', name: ref.path, ref }));
-  return { manifest, objects, boot, lazy, all: [...boot, ...lazy] };
+  const byKey = new Map(objects.map((o) => [o.key, o]));
+  return { manifest, objects, byKey, boot, lazy, all: [...boot, ...lazy] };
 }
 
 /** the bundle of the run: the manifest, the bucket's objects, and the references */
@@ -69,21 +72,24 @@ export function useBundle(manifest, objects) {
 export const keyOf = (ref) => decodeURIComponent(ref.url.slice('/assets/'.length));
 /** the stored (brotli) file of a reference: the file of its bucket object in the bundle's objects */
 export function brFileOf(ref) {
-  const o = bundle().objects.find((x) => x.key === keyOf(ref));
+  const o = bundle().byKey.get(keyOf(ref));
   if (!o) throw new Error(`no stored object for ${ref.url}`);
   return o.file;
 }
 export const rawManifestPath = () => path.join(BUNDLE_DIR, 'manifest.json');
 
+const bucketCache = new WeakMap();
 /** the bucket of the Worker's R2 interface over the bundle's objects, read from disk (the same shape as lib/served.mjs) */
 function diskBucket(objects) {
+  const hit = bucketCache.get(objects);
+  if (hit) return hit;
   const byKey = new Map(objects.map((o) => [o.key, o]));
   const meta = (o) => {
     const bytes = fs.readFileSync(o.file);
     const etag = crypto.createHash('md5').update(bytes).digest('hex');
     return { key: o.key, size: bytes.length, etag, httpEtag: `"${etag}"`, httpMetadata: o.httpMetadata ?? {}, bytes };
   };
-  return {
+  const bucket = {
     async head(key) { const o = byKey.get(key); if (!o) return null; const { bytes, ...m } = meta(o); return m; },
     async get(key, opts = {}) {
       const o = byKey.get(key); if (!o) return null;
@@ -94,6 +100,8 @@ function diskBucket(objects) {
       return { ...rest, body: new Response(buf).body, arrayBuffer: async () => buf };
     },
   };
+  bucketCache.set(objects, bucket);
+  return bucket;
 }
 
 /** the delivery of this run, or a throw (the scenarios need it: liveDelivery is set by startDelivery) */
@@ -132,6 +140,25 @@ export async function pageFetch(page, p, method = 'GET') {
     if (m === 'GET') await r.arrayBuffer();
     return { status: r.status, headers: Object.fromEntries([...r.headers]) };
   }, { u: p, m: method });
+}
+
+/** batched fetches in the page with bounded concurrency (same browser/proxy path as pageFetch, avoiding N sequential CDP roundtrips) */
+export async function pageFetchBatch(page, urls, method = 'HEAD', concurrency = 8) {
+  const lanes = Math.max(1, Math.min(Number(concurrency) || 8, urls.length || 1));
+  return page.evaluate(async ({ list, m, n }) => {
+    const out = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const i = next++;
+        const r = await fetch(list[i], { method: m, cache: 'no-store' });
+        if (m === 'GET') await r.arrayBuffer();
+        out[i] = { status: r.status, headers: Object.fromEntries([...r.headers]) };
+      }
+    };
+    await Promise.all(Array.from({ length: n }, () => worker()));
+    return out;
+  }, { list: urls, m: method, n: lanes });
 }
 
 /** the directives of a Cache-Control value, lower case */
@@ -204,24 +231,62 @@ export async function ownPage(page, { viewport } = {}) {
 export const sizeOf = (refs) => refs.reduce((a, r) => a + r.ref.size, 0);
 
 const captures = new WeakMap();
+const watchers = new WeakMap();
+const isBeaconReq = (u, m) => m === 'POST' && new URL(u).pathname === PERF_PATH;
+
+/**
+ * Passively watches the page's first measurement beacon (POST PERF_PATH) from navigation start so delivery/beacon-*
+ * captures the real first-idle beacon immediately without waiting up to 30 s for the next periodic tick.
+ * Listeners detach automatically once both request and response have been observed.
+ */
+export function watchBeacon(page) {
+  if (captures.has(page) || watchers.has(page)) return;
+  const got = { text: null, reqHeaders: null, status: null, stored: null };
+  const detach = () => {
+    page.off('request', onReq);
+    page.off('response', onRes);
+    watchers.delete(page);
+  };
+  const maybeDone = () => {
+    if (got.text !== null && got.status !== null) {
+      captures.set(page, got);
+      detach();
+    }
+  };
+  const onReq = (r) => {
+    if (got.text === null && isBeaconReq(r.url(), r.method())) {
+      got.text = r.postData() ?? '';
+      got.reqHeaders = r.headers();
+      maybeDone();
+    }
+  };
+  const onRes = (res) => {
+    if (got.status === null && isBeaconReq(res.url(), res.request().method())) {
+      got.status = res.status();
+      got.stored = res.headers()['x-perf-stored'] ?? null;
+      maybeDone();
+    }
+  };
+  page.on('request', onReq);
+  page.on('response', onRes);
+  watchers.set(page, { got, detach });
+}
+
 /**
  * the first measurement beacon the page sends after this call (POST PERF_PATH): its body, its request headers and the answer's status and X-Perf-Stored.
- * The page sends one at its first idle and every 30 s while it runs; a capture waits for the next one (up to `ms`). The result is kept per page.
+ * The page sends one at its first idle and every 30 s while it runs; if watchBeacon(page) was installed at load it reuses that capture, else waits up to `ms`.
  */
 export async function beaconOf(page, ms = 45000) {
   if (captures.has(page)) return captures.get(page);
-  const got = { text: null, reqHeaders: null, status: null, stored: null };
-  const isBeacon = (u, m) => m === 'POST' && new URL(u).pathname === PERF_PATH;
-  const onReq = (r) => { if (got.text === null && isBeacon(r.url(), r.method())) { got.text = r.postData() ?? ''; got.reqHeaders = r.headers(); } };
-  const onRes = (res) => { if (got.status === null && isBeacon(res.url(), res.request().method())) { got.status = res.status(); got.stored = res.headers()['x-perf-stored'] ?? null; } };
-  page.on('request', onReq);
-  page.on('response', onRes);
+  if (!watchers.has(page)) watchBeacon(page);
+  const w = watchers.get(page);
+  if (!w) return captures.get(page);
+  const { got, detach } = w;
   try {
     const t0 = Date.now();
     while ((got.text === null || got.status === null) && Date.now() - t0 < ms) await sleep(300);
   } finally {
-    page.off('request', onReq);
-    page.off('response', onRes);
+    detach();
   }
   captures.set(page, got);
   return got;
@@ -272,6 +337,12 @@ export function brotliDecoded(buf) {
   return { sha256: sha256Hex(out), size: out.length };
 }
 
+/** async brotli decode using Node's libuv threadpool so bulk verification (delivery/br-decodes-to-raw) uses all CPU cores */
+export async function brotliDecodedAsync(buf) {
+  const out = await brotliDecompressAsync(buf);
+  return { sha256: sha256Hex(out), size: out.length };
+}
+
 /** the Worker's response for one reference: the stored bytes (what is on disk), read through the Worker in this process */
 export async function storedBytesOf(ref) {
   const res = await workerFetch(ref.url);
@@ -309,6 +380,24 @@ export function storedBodyProblems(ref, { status, headers, buf }, disk) {
   if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
   try {
     const raw = brotliDecoded(buf);
+    if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
+    if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
+  } catch (e) {
+    problems.push(`not brotli: ${String(e?.message ?? e).slice(0, 80)}`);
+  }
+  return problems;
+}
+
+/** Async equivalent of storedBodyProblems using brotliDecodedAsync across the libuv threadpool (identical validation rules). */
+export async function storedBodyProblemsAsync(ref, { status, headers, buf }, disk) {
+  if (status !== 200) return [`status ${status}`];
+  const problems = [];
+  if (headers['content-type'] !== contentTypeOf(ref)) problems.push(`Content-Type ${headers['content-type']} (want ${contentTypeOf(ref)})`);
+  if (headers['content-encoding'] !== 'br') problems.push(`Content-Encoding ${headers['content-encoding']}`);
+  if (headers['content-length'] !== String(buf.length)) problems.push(`Content-Length ${headers['content-length']} (body ${buf.length} B)`);
+  if (sha256Hex(buf) !== sha256Hex(disk)) problems.push('the body is not the stored file');
+  try {
+    const raw = await brotliDecodedAsync(buf);
     if (raw.sha256 !== ref.sha256) problems.push(`decoded sha256 ${raw.sha256} (manifest ${ref.sha256})`);
     if (raw.size !== ref.size) problems.push(`decoded ${raw.size} B (manifest ${ref.size})`);
   } catch (e) {

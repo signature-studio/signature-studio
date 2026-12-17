@@ -9,10 +9,19 @@ const MENU_BAR = 'TNewMenu';
 // the bar's places of the Options label (tools/crash-hunt/hunt.mjs LABELS and LABEL_FY)
 const OPTIONS_FX = 0.666, LABEL_FY = 0.45;
 const MAX_ITEMS = 30;
+const PREFERRED_ITEM = 6; // Options > #6 ("Manage plugins")
 const IDLE_MS = 10000;
 const PLUGIN_MANAGER_FILE = /PluginManager\.exe/;
 const PLUGIN_MANAGER_WINDOW = /plugin ?manager/i;
-const DETAIL = '(async () => (await window.__app.deskDumpBase64(true)).windows)()';
+const DETAIL = '(async () => (await window.__app.deskDumpBase64(false)).windows)()';
+
+/** Options menu probe order: try the known Manage plugins slot first, then scan 1..maxItems as fallback. */
+export function optionsProbeOrder(maxItems = MAX_ITEMS, preferred = PREFERRED_ITEM) {
+  const out = [];
+  if (preferred >= 1 && preferred <= maxItems) out.push(preferred);
+  for (let k = 1; k <= maxItems; k++) if (k !== preferred) out.push(k);
+  return out;
+}
 
 /** the detailed window table (children included, as tools/crash-hunt/hunt.mjs reads it); a child's x, y are relative to its parent */
 export function parseDetail(text) {
@@ -75,7 +84,8 @@ export default {
     const label = await optionsLabel(guest);
     if (!label) return { ok: false, engineState: end.state, notes: [...notes, 'the menu bar (TNewMenu) is not in the window table'] };
     let hit = null;
-    for (let k = 1; k <= MAX_ITEMS && !hit; k++) {
+    for (const k of optionsProbeOrder()) {
+      if (hit) break;
       const from = await guest.ev('window.__app.engineLog().length');
       const before = new Set((await detail(guest)).map((w) => w.lid));
       await guest.click(label.x, label.y);

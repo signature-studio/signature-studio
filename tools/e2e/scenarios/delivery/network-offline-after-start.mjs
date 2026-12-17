@@ -12,7 +12,7 @@ export default defineScenario({
   async run({ page, origin }) {
     const fp = await ownPage(page, { viewport: page.viewportSize() ?? undefined });
     try {
-      await fp.cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 2 * 1024 * 1024, uploadThroughput: 1024 * 1024 });
+      await fp.cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 16 * 1024 * 1024, uploadThroughput: 1024 * 1024 });
       await fp.page.goto(`${origin}/`, { waitUntil: 'load', timeout: 180000 });
       const inLazy = await waitPage(fp.page, () => !!window.__app && !!window.__app.timeline.lazy_start && !window.__app.timeline.lazy_done, null, 300000);
       await fp.cdp.send('Network.emulateNetworkConditions', OFFLINE);

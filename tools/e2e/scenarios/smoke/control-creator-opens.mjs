@@ -10,7 +10,7 @@ const TOOLS_ITEM = ['Tools', '#6'];
 const IDLE_MS = 10000;
 const CONTROL_CREATOR_FILE = /ControlCreator\.exe/;
 const CONTROL_CREATOR_WINDOW = /control creator/i;
-const DETAIL = '(async () => (await window.__app.deskDumpBase64(true)).windows)()';
+const DETAIL = '(async () => (await window.__app.deskDumpBase64(false)).windows)()';
 
 function absolutePosition(list, win) {
   let x = win.x, y = win.y, cur = win;

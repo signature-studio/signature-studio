@@ -29,8 +29,12 @@ export class Guest {
     this.cdp = cdp;
     this.origin = origin;
     this.dumpRetries = 0;
+    this.inputCount = 0;
   }
-  send(method, params = {}) { return timed(this.cdp.send(method, params), method); }
+  send(method, params = {}) {
+    if (String(method).startsWith('Input.')) this.inputCount++;
+    return timed(this.cdp.send(method, params), method);
+  }
   async ev(expression, limitMs = CDP_LIMIT_MS) {
     const r = await timed(this.page.evaluate(expression), 'evaluate', limitMs).catch((e) => { throw new Error(`evaluate: ${String(e?.message ?? e).slice(0, 300)}`); });
     return r;

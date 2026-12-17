@@ -48,7 +48,7 @@ export async function hasVisibleGdpr(guest) {
   const t0 = Date.now();
   for (;;) {
     try {
-      const d = await guest.ev('window.__app.deskDumpBase64(false)', 60000);
+      const d = await guest.ev('window.__app.deskDumpBase64(false).then((x) => x.windows)', 60000);
       const dump = parseDump(typeof d === 'string' ? d : d?.windows ?? '');
       return childrenOfClass(dump, [GDPR]).some((c) => c.vis);
     } catch (e) {
@@ -237,14 +237,31 @@ export async function waitProjectOpen(
         if (cur && (cur.state === 'error' || cur.state === 'exited')) {
           return { ...cur, opened: false, waitedMs: Date.now() - t0, dismissedProblems };
         }
-        if (!cur || cur.state !== 'engine-idle' || cur.title === titleBefore || (await guest.findWindow((x) => x.cls === WELCOME))) {
+        if (!cur || cur.state !== 'engine-idle' || cur.title === titleBefore) {
           last = cur ?? last;
           break;
         }
         last = cur;
         const quiet = Date.now() - s0;
-        if ((quiet >= settleMs && (await guest.findWindow(isProblemsWindow))) || quiet >= quietMs) {
-          return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
+        if (quiet >= settleMs || quiet >= quietMs) {
+          if (typeof guest.windows === 'function') {
+            const wins = await guest.windows();
+            if (wins.some((x) => x.cls === WELCOME)) {
+              last = cur;
+              break;
+            }
+            if ((quiet >= settleMs && wins.some(isProblemsWindow)) || quiet >= quietMs) {
+              return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
+            }
+          } else {
+            if (await guest.findWindow((x) => x.cls === WELCOME)) {
+              last = cur;
+              break;
+            }
+            if ((quiet >= settleMs && (await guest.findWindow(isProblemsWindow))) || quiet >= quietMs) {
+              return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
+            }
+          }
         }
       }
     }
