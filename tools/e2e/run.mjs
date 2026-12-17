@@ -47,7 +47,7 @@ import { stopOf } from './lib/stop.mjs';
 import { AREAS, DEFERRED_PROMOTED_SCENARIOS, PROMOTED_GATING_AREAS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
 import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { POPUP, resetProject, startProject } from './lib/common.mjs';
-import { hasVisibleGdpr, sleep, WELCOME } from './lib/flow.mjs';
+import { clearProblems, hasVisibleGdpr, sleep, WELCOME } from './lib/flow.mjs';
 import { readFeatures } from './coverage.mjs';
 
 export { displayRows, rowPasses } from './lib/plan.mjs';
@@ -535,7 +535,8 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   let mark = { n: 0, t: null };
   try {
     mark = await logMark(sh.guest);
-    // delivery and page scenarios do not mutate FL Studio project state (recreated pages still run resetProject to uphold Issue #1528; page still dismisses stray popups),
+    // delivery and page scenarios do not mutate FL Studio project state (recreated pages still run resetProject to uphold Issue #1528;
+    // non-recreated delivery/page still clear any leftover Problems dialog and page dismisses stray popups),
     // avoiding ~8 minutes of redundant Ctrl+N roundtrips across promoted Tier-1 suites.
     if (sh.recreated || (sc.area !== 'delivery' && sc.area !== 'page')) {
       // the menus' scenarios (about 50 in a shard's 35 minutes) wait less for a late box (500 ms of quiet, not 2 s): each wait is about 5 s of the shard's budget
@@ -548,10 +549,13 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
         sh.recreated = false;
         out.notes.push('the page was made again: File > New made a new project');
       }
-    } else if (sc.area === 'page') {
-      for (let i = 0; i < 4 && (await sh.guest.windows().catch(() => [])).some((x) => x.cls === POPUP); i++) {
-        await sh.guest.escape();
-        await sleep(300);
+    } else {
+      await clearProblems(sh.guest, { settleMs: 0 });
+      if (sc.area === 'page') {
+        for (let i = 0; i < 4 && (await sh.guest.windows().catch(() => [])).some((x) => x.cls === POPUP); i++) {
+          await sh.guest.escape();
+          await sleep(300);
+        }
       }
     }
     await checkDpr(sh.pg.page, d, out);

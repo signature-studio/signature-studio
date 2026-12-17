@@ -257,7 +257,7 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   const smokeDpr1 = rowsFor('4k-dpr1', planScenarios(smoke))[0].items;
   const smokeDpr2 = rowsFor('4k-dpr2', planScenarios(smoke))[0].items;
   assert.equal(smokeDpr1.filter((x) => x.sc.area === 'delivery').length, 47);
-  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'page').length, 62);
+  assert.equal(smokeDpr1.filter((x) => x.sc.area === 'page').length, 61);
   assert.equal(smokeDpr2.filter((x) => x.sc.area === 'page').length, 2);
 
   // 3. Every dynamic/obfuscated JS mutation (bracket write, destructuring, for-of, getter, Object.fromEntries, 'new', duplicate name) is caught at runtime
@@ -357,8 +357,8 @@ test('Wave 35a (C-03): runtime freezing & locked GATING_ALLOWED_MARKS enforce sm
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.smoke).length, 17);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.regression).length, 25);
   assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.delivery).length, 47);
-  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 85);
-  assert.equal(Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length, 2);
+  assert.equal(Object.keys(REQUIRED_GATING_SCENARIOS.page).length, 84);
+  assert.equal(Object.keys(DEFERRED_PROMOTED_SCENARIOS.page).length, 3);
   assert.throws(
     () => checkGatingMarks('regression', regression.filter((s) => s.name !== 'hidpi-edge-and-text')),
     /missing required gating scenario "hidpi-edge-and-text"/,
