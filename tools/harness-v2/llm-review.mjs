@@ -11,6 +11,7 @@ import { DEPENDABOT_LOGIN, MODEL_REF_RE, REVIEW_BOT_LOGIN, isValidModelRef } fro
 export { MODEL_REF_RE, isValidModelRef };
 export const REVIEW_MARKER_PREFIX = '<!-- harness-v2:llm-review:';
 export const MAX_DIFF_CHARS = 160000;
+export const MAX_DELETED_FILE_DIFF_CHARS = 4096;
 export const MAX_ISSUE_CHARS = 6000;
 export const MAX_DISPLAY_FINDINGS = 20;
 export const MAX_FINDING_MESSAGE_CHARS = 2000;
@@ -74,6 +75,31 @@ function defaultRunGit(args) {
   });
 }
 
+export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
+  const text = String(diffText ?? '');
+  if (!text) return '';
+  const limit = Math.max(0, Number(maxDeletedChars) || MAX_DELETED_FILE_DIFF_CHARS);
+  const sections = text.split(/(?=^diff --git )/m);
+  let changed = false;
+  const out = sections.map((section) => {
+    if (section.length <= limit) return section;
+    const firstHunkIdx = section.indexOf('\n@@ ');
+    if (firstHunkIdx === -1) return section;
+    const header = section.slice(0, firstHunkIdx);
+    if (!/^deleted file mode \d+/m.test(header) || !/^\+\+\+ \/dev\/null$/m.test(header)) {
+      return section;
+    }
+    const body = section.slice(firstHunkIdx + 1);
+    let deletedLines = 0;
+    for (const line of body.split('\n')) {
+      if (line.startsWith('-')) deletedLines += 1;
+    }
+    changed = true;
+    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; see diff-stat.txt]\n`;
+  });
+  return changed ? out.join('') : text;
+}
+
 export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHARS, runGit = defaultRunGit } = {}) {
   const base = String(baseRef ?? '').trim();
   const head = String(headRef ?? '').trim();
@@ -90,7 +116,8 @@ export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHAR
   ];
   const collected = [];
   for (const { mode, flag } of modes) {
-    const diff = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
+    const raw = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
+    const diff = collapseLargeDeletedFiles(raw);
     collected.push({ mode, diff });
     if (diff.length <= limit) {
       return selectDiffVariant(collected, limit);

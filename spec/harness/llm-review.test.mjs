@@ -10,6 +10,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { REVIEW_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
+  buildContextualDiff,
+  collapseLargeDeletedFiles,
   extractPriorBlockingReviews,
   mergeChunkVerdicts,
   splitDiffChunks,
@@ -93,7 +95,7 @@ test('extractPriorBlockingReviews keeps prior oc-pm CHANGES_REQUESTED and resets
       commit_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       state: 'CHANGES_REQUESTED',
       submitted_at: '2026-12-17T01:00:00Z',
-      body: '<!-- harness-v2:llm-review:aaaaaaaaaaaa -->\nOld issue',
+      body: '<!-- harness-v3:llm-review:aaaaaaaaaaaa -->\nOld issue',
     },
     {
       user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
@@ -117,6 +119,59 @@ test('extractPriorBlockingReviews keeps prior oc-pm CHANGES_REQUESTED and resets
   assert.equal(prior[0].commitId, 'cccccccccccccccccccccccccccccccccccccccc');
   assert.ok(prior[0].body.includes('Latest blocker'));
   assert.ok(!prior[0].body.includes('ignore nit'));
+});
+
+test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving headers, small deletions, and modified hunks', () => {
+  const smallDel = [
+    'diff --git a/small.ts b/small.ts',
+    'deleted file mode 100644',
+    'index 1111111..0000000',
+    '--- a/small.ts',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-export const a = 1;',
+    '-export const b = 2;',
+    '',
+  ].join('\n');
+  const hugeLines = Array.from({ length: 200 }, (_, i) => `-deleted line ${i} ${'x'.repeat(30)}`).join('\n');
+  const hugeDel = [
+    'diff --git a/pm-work/findings/huge.md b/pm-work/findings/huge.md',
+    'deleted file mode 100644',
+    'index 2222222..0000000',
+    '--- a/pm-work/findings/huge.md',
+    '+++ /dev/null',
+    '@@ -1,200 +0,0 @@',
+    hugeLines,
+    '',
+  ].join('\n');
+  const modifiedWithSpoof = [
+    'diff --git a/app/src/a.ts b/app/src/a.ts',
+    'index 3333333..4444444 100644',
+    '--- a/app/src/a.ts',
+    '+++ b/app/src/a.ts',
+    '@@ -1,3 +1,4 @@',
+    `+const s = "deleted file mode 100644\\n+++ /dev/null\\n${'y'.repeat(5000)}";`,
+    '',
+  ].join('\n');
+
+  const collapsed = collapseLargeDeletedFiles(`${smallDel}${hugeDel}${modifiedWithSpoof}`);
+  // Small deleted file stays verbatim
+  assert.ok(collapsed.includes('-export const a = 1;'));
+  // Oversized pure deleted file keeps header + omission marker, drops 200-line body
+  assert.ok(collapsed.includes('diff --git a/pm-work/findings/huge.md b/pm-work/findings/huge.md'));
+  assert.ok(collapsed.includes('deleted file mode 100644'));
+  assert.ok(collapsed.includes('pure deleted file body omitted: 200 lines'));
+  assert.ok(!collapsed.includes('-deleted line 150'));
+  // Modified file containing spoofed deleted-header strings inside hunk stays 100% verbatim
+  assert.ok(collapsed.includes('y'.repeat(5000)));
+
+  // buildContextualDiff fits in single chunk when huge pure deletion collapses
+  const built = buildContextualDiff('origin/main', 'FETCH_HEAD', {
+    maxChars: 10000,
+    runGit: () => `${smallDel}${hugeDel}${modifiedWithSpoof}`,
+  });
+  assert.equal(built.mode, 'function-context');
+  assert.equal(built.withinSingleChunk, true);
 });
 
 test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on REQUEST_CHANGES verdict', () => {
