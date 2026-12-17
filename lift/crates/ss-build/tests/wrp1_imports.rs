@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,15 +26,22 @@ fn runtime_source() -> String {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "c") {
             text.push_str(&fs::read_to_string(&path).unwrap());
+            text.push('\n');
         }
     }
     text
 }
 
+/// The C sources that every engine build links: the runtime and the VST3 glue of harness/two/wrp1_vst3_imp.c (harness/two/harness-inputs.txt).
+fn engine_source() -> String {
+    let glue = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two/wrp1_vst3_imp.c");
+    runtime_source() + &fs::read_to_string(glue).unwrap()
+}
+
 #[test]
 fn wrp1_rows_name_defined_runtime_functions() {
     let rows = rows_of("wrp1-imports.txt");
-    let source = runtime_source();
+    let source = engine_source();
     let mut pairs = BTreeSet::new();
     for row in &rows {
         assert_eq!(row.len(), 3, "a row is <dll> <API> <runtime function>: {row:?}");
@@ -121,8 +128,8 @@ fn the_fruity_wrapper_walls_are_wired_in_the_shipping_list() {
     }
 }
 
-/// Each held pair is unwired (no row of a wiring table), and its status agrees with the runtime: row-missing has a wall (a defined ss_imp_<API>),
-/// direct and no-direct-call have none. A pair that a table starts to answer must leave the list, and a wall that is removed must leave it too.
+/// Each held pair is unwired (no row of a wiring table), and its status agrees with the engine link: row-missing has a wall (a defined ss_imp_<API>
+/// in the runtime or in the VST3 glue), direct and no-direct-call have none. A pair that a table starts to answer must leave the list, and a wall that is removed must leave it too.
 #[test]
 fn the_held_pairs_are_unwired_and_their_status_matches_the_runtime() {
     let text = fs::read_to_string(seed_path("wrp1-held-imports.txt")).unwrap();
@@ -131,7 +138,7 @@ fn the_held_pairs_are_unwired_and_their_status_matches_the_runtime() {
         wired.contains(&("gdi32.dll".to_string(), "ExtTextOutW".to_string())),
         "the TABLE rows are not read"
     );
-    let source = runtime_source();
+    let source = engine_source();
     for row in &split_rows(&text) {
         let (dll, api) = (row[0].to_lowercase(), row[1].clone());
         assert!(
@@ -149,4 +156,29 @@ fn the_held_pairs_are_unwired_and_their_status_matches_the_runtime() {
             ),
         }
     }
+}
+
+/// A wall is defined once in the engine link: a second definition in the runtime or in the VST3 glue is a duplicate symbol at wasm-ld (Issue #2163).
+#[test]
+fn each_engine_wall_is_defined_once() {
+    let mut definitions: BTreeMap<String, usize> = BTreeMap::new();
+    for line in engine_source().lines() {
+        let Some(rest) = line.strip_prefix("void ss_imp_") else {
+            continue;
+        };
+        let Some((name, after)) = rest.split_once("(void)") else {
+            continue;
+        };
+        let after = after.trim();
+        if !(after.is_empty() || after.starts_with('{')) {
+            continue;
+        }
+        *definitions.entry(name.to_string()).or_insert(0) += 1;
+    }
+    let twice: Vec<&String> = definitions
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(name, _)| name)
+        .collect();
+    assert!(twice.is_empty(), "defined more than once in the engine link: {twice:?}");
 }

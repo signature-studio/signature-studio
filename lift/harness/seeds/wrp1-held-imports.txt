@@ -4,11 +4,13 @@
 # Format: <dll> <API> <status>, '#' starts a comment. Status: row-missing = a wall exists and no row answers it; direct = a direct call and no wall (the call stops at the import thunk);
 # no-direct-call = no wall and no direct call (a call through a function pointer is not measured). A direct wall is not added for the 22 pairs of status direct: a row for a name without a wall
 # would make GetProcAddress answer a stub (not NULL) for every plugin module, and the stub would stop by name.
+# A pair is listed once even when several bodies import it (the two Fruity Wrapper bodies, and Fresh Air.vst3 and its shared core <コア名>.core_64 of Issue #2163): its status is the union over those bodies,
+# direct if any of them calls it directly. GetOpenFileNameW, GetSaveFileNameW and RtlUnwind are no-direct-call for the Fruity bodies (2026-12-08) and direct for the Issue #2163 bodies.
 # Method (measured 2026-12-08): objdump -d over the whole image (the disassembly's addresses are the IAT's VA + 0x400000). The rows of the wiring tables and the definitions are checked by
 # lift/crates/ss-build/tests/wrp1_imports.rs. A pair leaves this list when its row is in ship6-imports.txt (or TABLE) and its wall exists.
 # Hook points: inputs/plugin-hooks.tsv has them for both bodies (RVA 0x1b700, 0x39630, 0x39650, confidence 高).
-comdlg32.dll GetOpenFileNameW no-direct-call
-comdlg32.dll GetSaveFileNameW no-direct-call
+comdlg32.dll GetOpenFileNameW direct
+comdlg32.dll GetSaveFileNameW direct
 gdi32.dll CreateDCW no-direct-call
 gdi32.dll CreateICW no-direct-call
 gdi32.dll EndDoc direct
@@ -22,7 +24,7 @@ imagehlp.dll ImageRvaToVa direct
 kernel32.dll AddVectoredExceptionHandler direct
 kernel32.dll EnumCalendarInfoW direct
 kernel32.dll GetCPInfoExW direct
-kernel32.dll RtlUnwind no-direct-call
+kernel32.dll RtlUnwind direct
 shell32.dll SHAppBarMessage direct
 shell32.dll Shell_NotifyIconW direct
 user32.dll DefFrameProcW direct
@@ -40,3 +42,38 @@ winspool.drv DocumentPropertiesW direct
 winspool.drv EnumPrintersW direct
 winspool.drv GetDefaultPrinterW direct
 winspool.drv OpenPrinterW direct
+# Issue #2163 (Fresh Air.vst3 and its shared core SlateCore.core_64, inputs/external-plugins.tsv rows 99 and 103; Fresh Air.Win.zip sha256 5a370f02...):
+# The remaining unwired (dll, API) pairs of the two files are below, in addition to GetOpenFileNameW, GetSaveFileNameW and RtlUnwind above.
+# Measured 2026-12-17 by objdump -p (the import directory) and objdump -d (every call or jmp to the IAT slot; image base 0x180000000 for both files). Direct calls of the VST3 module:
+# WaitForSingleObjectEx 1, PeekNamedPipe 1, RtlUnwind 1. Direct calls of the core: CreateSemaphoreA 8, CreateEventA 4, WaitForSingleObjectEx 12, GetWindowLongW 14, OpenEventA 2,
+# NormalizeString 2, AreFileApisANSI 2, DeviceIoControl 2, DebugBreak 2, SetWaitableTimer 1 jmp (a tail call to the thunk: direct); each other pair below has 1 direct call in one of the two files.
+# A pair with a wall is row-missing: AreFileApisANSI, FreeLibraryAndExitThread and WaitForSingleObjectEx have their rows in wrp1-vst3-imports.txt (the Serum2 build only), not in ship6-imports.txt;
+# NormalizeString (runtime/ss_locale.c) has no row in any seed list.
+# CoCreateGuid has a wall only in harness/vst3a (not linked into the engine): direct.
+# RtlUnwind, GetOpenFileNameW and GetSaveFileNameW have no wall (a call through the IAT slot): direct.
+kernel32.dll AreFileApisANSI row-missing
+kernel32.dll FreeLibraryAndExitThread row-missing
+kernel32.dll NormalizeString row-missing
+kernel32.dll WaitForSingleObjectEx row-missing
+kernel32.dll CreateEventA direct
+kernel32.dll CreateSemaphoreA direct
+kernel32.dll PeekNamedPipe direct
+kernel32.dll DeviceIoControl direct
+kernel32.dll CreateDirectoryExW direct
+kernel32.dll OpenEventA direct
+kernel32.dll SetWaitableTimer direct
+kernel32.dll CreateWaitableTimerW direct
+kernel32.dll GetTimeFormatW direct
+kernel32.dll CreateFileMappingA direct
+kernel32.dll GetProcessTimes direct
+kernel32.dll WaitNamedPipeA direct
+kernel32.dll DebugBreak direct
+kernel32.dll FormatMessageA direct
+user32.dll GetWindowLongW direct
+user32.dll SetRectEmpty direct
+user32.dll TrackMouseEvent direct
+shell32.dll CommandLineToArgvW direct
+shell32.dll SHFileOperationW direct
+shell32.dll SHBrowseForFolderW direct
+shell32.dll SHGetSpecialFolderPathA direct
+ole32.dll CoCreateGuid direct
