@@ -148,7 +148,7 @@ const EXPLICIT_FAIL_RE = /^(?:false|exit\s+(?:[1-9]\d*|\$\?))(?:\s|$)/;
 const REAL_VERIFY_SEGMENT_RE =
   /^(?:node\s+--test\b|(?:node|bash|sh)\s+(?:\.\/)?(?:tools|guard|spec)\/\S+|(?:\.\/)?(?:tools|guard|spec)\/\S+|npm\s+(?:(?:--prefix\s+\S+|-C\s+\S+)\s+)*(?:test\b|run\s+(?:test|build|lint|fmt|check|typecheck|type-check|e2e)(?:[:._-][A-Za-z0-9._-]+)?\b)|cargo\s+(?:(?:--manifest-path(?:=|\s+)\S+|--locked|--release|--offline|--frozen|--quiet|-q|--verbose|-v|-p\s+\S+|--package(?:=|\s+)\S+)\s+)*(?:test|build|check|clippy|fmt|run)\b|(?:(?:\.\/)?lift\/target\/(?:release|debug)\/)?ss-build\s+[a-z]|(?:(?:npx\s+(?:(?:--no-install|--yes|-y|--prefix\s+\S+)\s+)*|(?:\.\/)?node_modules\/\.bin\/))?(?:vitest|tsc|oxlint|oxfmt|playwright)\b)/;
 const REAL_RUNTIME_OR_TEST_SEGMENT_RE =
-  /^(?:node\s+--test\b|(?:node|bash|sh)\s+(?:\.\/)?(?:tools\/(?:plugin-run\/run\.mjs|boot-check\/\S+|smoke\/\S+)|spec\/\S+)|(?:\.\/)?(?:tools\/(?:plugin-run\/run\.mjs|boot-check\/\S+|smoke\/\S+)|spec\/\S+)|npm\s+(?:(?:--prefix\s+\S+|-C\s+\S+)\s+)*(?:test\b|run\s+(?:test|e2e)(?:[:._-][A-Za-z0-9._-]+)?\b)|cargo\s+(?:(?:--manifest-path(?:=|\s+)\S+|--locked|--release|--offline|--frozen|--quiet|-q|--verbose|-v|-p\s+\S+|--package(?:=|\s+)\S+)\s+)*test\b|(?:(?:npx\s+(?:(?:--no-install|--yes|-y|--prefix\s+\S+)\s+)*|(?:\.\/)?node_modules\/\.bin\/))?(?:vitest|playwright)\b)/;
+  /^(?:node\s+--test\b|(?:node|bash|sh)\s+(?:\.\/)?(?:tools\/(?:plugin-run\/(?:run|flp|measure)\.mjs|boot-check\/\S+|smoke\/\S+)|spec\/\S+)|(?:\.\/)?(?:tools\/(?:plugin-run\/(?:run|flp|measure)\.mjs|boot-check\/\S+|smoke\/\S+)|spec\/\S+)|npm\s+(?:(?:--prefix\s+\S+|-C\s+\S+)\s+)*(?:test\b|run\s+(?:test|e2e)(?:[:._-][A-Za-z0-9._-]+)?\b)|cargo\s+(?:(?:--manifest-path(?:=|\s+)\S+|--locked|--release|--offline|--frozen|--quiet|-q|--verbose|-v|-p\s+\S+|--package(?:=|\s+)\S+)\s+)*test\b|(?:(?:npx\s+(?:(?:--no-install|--yes|-y|--prefix\s+\S+)\s+)*|(?:\.\/)?node_modules\/\.bin\/))?(?:vitest|playwright)\b)/;
 const FINDINGS_MD_ACCEPT_RE = /\bpm-work\/findings\/[^\s"'`&|;]*\.md\b/i;
 const PLUGIN_FEATURE_TASK_RE =
   /(?:1\s*プラグイン\s*1\s*wasm|内蔵(?:プラグイン|エフェクト|インストゥルメント)|外部(?:プラグイン|\s*VST[23]?)|\bbuilt-?in\s+plugin\b|\bexternal\s+(?:vst[23]?|plugin)\b|\bvst[23]\b|lift\/plugins\/[a-z0-9][a-z0-9-]*\/plugin\.tsv)/i;
@@ -4291,7 +4291,9 @@ function formatSnapshotSummaries(snapshot = {}, { excludeOpenNumbers = null } = 
           const pPart = linkedPrs.length > 0 ? `, open_prs=[${linkedPrs.map((n) => `#${n}`).join(', ')}]` : '';
           auditLines.push(`- #${i.number} [${alerts.join(', ')}]: ${i.title} (comments=${commentsCount}${fPart}${bPart}${dPart}${pPart})`);
         }
-        const displayTitle = i.trustedAuthor === false ? formatUntrustedTriggerMetadata(i.title) : i.title;
+        const isUntrustedTitle =
+          i.trustedAuthor === false || (i.trustedAuthor !== true && Boolean(i.authorLogin ?? i.user?.login));
+        const displayTitle = isUntrustedTitle ? formatUntrustedTriggerMetadata(i.title) : i.title;
         return `- #${i.number}: ${displayTitle}${hint}${stateTag}${prTag}${blockingTag}${commentsTag}${failedTag}${alertTag}`;
       })
       .join('\n') || '(none)';
@@ -4318,13 +4320,15 @@ function formatSnapshotSummaries(snapshot = {}, { excludeOpenNumbers = null } = 
         if (isUntrustedClientErrorIssue(i)) {
           return `- #${i.number}${tag}: [untrusted client-error report]`;
         }
-        const displayTitle = i.trustedAuthor === false ? formatUntrustedTriggerMetadata(i.title) : i.title;
+        const isUntrustedTitle =
+          i.trustedAuthor === false || (i.trustedAuthor !== true && Boolean(i.authorLogin ?? i.user?.login));
+        const displayTitle = isUntrustedTitle ? formatUntrustedTriggerMetadata(i.title) : i.title;
         return `- #${i.number}${tag}: ${displayTitle}`;
       })
       .join('\n') || '(none)';
   const openPrSummary =
     (snapshot.openPrs ?? [])
-      .map((p) => `- PR #${p.number} (${p.headRefName ?? ''}): ${p.title}`)
+      .map((p) => `- PR #${p.number} (${p.headRefName ?? ''}): ${formatUntrustedTriggerMetadata(p.title)}`)
       .join('\n') || '(none)';
   const recentCommitsSummary = formatRecentMainCommits(snapshot.recentMainCommits);
   return { openSummary, backlogAuditSummary, closedSummary, openPrSummary, recentCommitsSummary };

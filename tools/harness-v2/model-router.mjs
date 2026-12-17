@@ -91,7 +91,6 @@ export function analyzeAttemptHistory(comments = []) {
   let mergeConflictCycle = false;
   let decomposeRequestedSeen = false;
   let decomposeRequestCount = 0;
-  let totalDecomposeRequests = 0;
   let awaitingPostProgressFailure = false;
   let pmDecomposedCount = 0;
   let pmDecomposedSinceUnblock = false;
@@ -178,7 +177,6 @@ export function analyzeAttemptHistory(comments = []) {
         if (body.trimStart().startsWith(DECOMPOSE_REQUEST_MARKER)) {
           decomposeRequestedSeen = true;
           decomposeRequestCount++;
-          totalDecomposeRequests++;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
@@ -195,7 +193,6 @@ export function analyzeAttemptHistory(comments = []) {
           decomposeRequestedSeen = false;
           decomposeRequestCount = 0;
           awaitingPostProgressFailure = true;
-          pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
@@ -307,7 +304,6 @@ export function analyzeAttemptHistory(comments = []) {
     mergeConflictCycle,
     decomposeRequestedSeen,
     decomposeRequestCount,
-    totalDecomposeRequests,
     awaitingPostProgressFailure,
     pmDecomposedCount,
     pmDecomposedSinceUnblock,
@@ -1105,8 +1101,6 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
     decomposeRequestCount: history.decomposeRequestCount,
-    totalDecomposeRequests: history.totalDecomposeRequests,
-    sameUnresolvedFailure: history.sameUnresolvedFailure,
     pmDecomposedCount: history.pmDecomposedCount,
     pmDecomposedSinceUnblock: history.pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest: history.substantiveFailuresSinceDecomposeRequest,
