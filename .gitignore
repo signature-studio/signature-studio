@@ -90,3 +90,7 @@ lift/harness/draw1/lifted_*.c
 ci-work/
 app/wrangler.deploy.json
 ci/agents/out/
+
+# user-placed temporary local documents (e.g. ad-hoc audit reports; not application code or required dev data)
+/local-docs/*
+!/local-docs/README.md
