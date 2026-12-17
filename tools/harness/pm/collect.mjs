@@ -196,6 +196,19 @@ export function mapOpenIssueNode(node) {
     typeof projItem?.fieldValueByName?.name === 'string' && projItem.fieldValueByName.name.trim()
       ? projItem.fieldValueByName.name.trim()
       : null;
+  let recentFailedWindowCount = 0;
+  for (const c of commentNodes) {
+    const cAuthor = normalizeGraphqlIssueAuthor(c?.author);
+    if (cAuthor?.login !== WORKER_BOT_LOGIN) continue;
+    const m = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->/.exec(String(c?.body ?? ''));
+    if (!m) continue;
+    try {
+      const payload = JSON.parse(m[1]);
+      if (payload?.event === 'worker.failed' && payload?.stage !== 'infra') recentFailedWindowCount += 1;
+    } catch {
+      /* ignore malformed marker */
+    }
+  }
   return {
     number: Number(node.number),
     title: String(node.title ?? ''),
@@ -211,6 +224,8 @@ export function mapOpenIssueNode(node) {
     blockingTruncated: Boolean(node?.blocking?.pageInfo?.hasNextPage),
     decomposedPrereqs: extractDecomposedPrereqs(commentNodes),
     decomposedPrereqsTruncated: commentsCount > commentNodes.length,
+    recentFailedWindowCount,
+    recentFailedWindowTruncated: commentsCount > commentNodes.length,
     commentsCount,
     createdAt: String(node.createdAt ?? ''),
   };

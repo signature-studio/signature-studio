@@ -137,7 +137,6 @@ export function parseClientErrorIssueBody(body = '') {
   const reportKind = typeof report?.kind === 'string' ? report.kind.trim() : '';
   return {
     fingerprint,
-    hasMarker: hasTriageMarker,
     hasTriageMarker,
     statsBlock,
     report,

@@ -133,6 +133,7 @@ test('diff-review blocks L-107 pixel-copy APIs across leading +, *, and block-co
     '+  * ctx.getImageData(0, 0, 100, 100);',
     '+/*\n+ * comment\n+ */ ctx.getImageData(0, 0, 100, 100);',
     '+<p>https://x</p>{ctx.getImageData(0,0,1,1)}',
+    '+const s = `\n+/*\n+`;\n+ctx.getImageData(0, 0, 1, 1);',
   ]) {
     const res = reviewDiff({
       entries: [{ status: 'M', kind: 'M', file: 'app/src/ui/canvas.ts' }],

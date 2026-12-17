@@ -358,7 +358,8 @@ function validateCargoSegment(tokens, seg, isClientError) {
         reason: `cargo run restricted to ss-build <engine|extract|external|tables|bundle>: ${seg}`,
       };
     }
-    return { ok: true, isRealExec: true };
+    // GHS-07: `ss-build tables` is build-prep only and MUST be chained with a real runtime/test verification command.
+    return { ok: true, isRealExec: postArgs[0] !== 'tables' };
   }
   if (!sub || !allowedSubcmds.has(sub)) {
     return { ok: false, reason: `cargo subcommand not allowed: ${seg}` };
@@ -476,7 +477,8 @@ function validateNodeSegment(tokens, seg, isClientError) {
   if (isE2eRunner && sawArea && !sawValidOnly) {
     return { ok: false, reason: `tools/e2e/run.mjs --area requires --only <id[,id]>: ${seg}` };
   }
-  return { ok: true, isRealExec: true };
+  // GHS-07: C-4 staging helper `place-plugin-dlls.mjs` cannot stand alone as an accept command without a real runtime/test check.
+  return { ok: true, isRealExec: !isAllowedC4Script };
 }
 
 function validateBashSegment(tokens, seg, isClientError, repoRoot) {
@@ -563,7 +565,8 @@ function validateSsBuildSegment(tokens, seg, isClientError) {
   if (tokens.length !== 2 || !ALLOWED_SS_BUILD_SUBCMDS.has(tokens[1])) {
     return { ok: false, reason: `ss-build subcommand/args not in strict allowlist: ${seg}` };
   }
-  return { ok: true, isRealExec: true };
+  // GHS-07: `ss-build tables` alone is non-executing table generation; must be chained with a real test/runtime check.
+  return { ok: true, isRealExec: tokens[1] !== 'tables' };
 }
 
 function validateRmCleanSegment(tokens, seg, isClientError) {

@@ -22,14 +22,22 @@ worker_res="${WORKER_RES:-failure}"
 pr_res="${PR_RES:-skipped}"
 review_res="${REVIEW_RES:-skipped}"
 art_dir="${ARTIFACT_DIR:-$RUNNER_TEMP/artifacts}"
+pr_art_dir="${PR_ARTIFACT_DIR:-$art_dir/agent-v3-pr-${ISSUE}}"
+review_art_dir="${REVIEW_ARTIFACT_DIR:-$art_dir/agent-v3-review-${ISSUE}}"
 outcome_file="${OUTCOME_FILE:-$RUNNER_TEMP/outcome.json}"
 
 [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || attempt=1
 [[ "$run_id" =~ ^[0-9]+$ ]] || run_id=0
 
+# Trust-boundary isolation: worker-produced meta.json comes from $art_dir (or $art_dir/agent-v3-$ISSUE),
+# while trusted open-pr.json and diff-review.json are read ONLY from their isolated stage directories
+# (never from the worker-writable root $art_dir, preventing worker artifact forgery).
 meta_file="$art_dir/meta.json"
-pr_file="$art_dir/open-pr.json"
-rev_file="$art_dir/diff-review.json"
+if [ ! -f "$meta_file" ] && [ -f "$art_dir/agent-v3-${ISSUE}/meta.json" ]; then
+  meta_file="$art_dir/agent-v3-${ISSUE}/meta.json"
+fi
+pr_file="$pr_art_dir/open-pr.json"
+rev_file="$review_art_dir/diff-review.json"
 
 worker_stage="infra"
 export_ok="false"

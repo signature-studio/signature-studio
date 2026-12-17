@@ -523,14 +523,16 @@ const LEGACY_FL_SKIP_FILES = new Set([
 function stripAddedCodeLines(diffLines = [], { isCss = false } = {}) {
   const out = [];
   let inBlock = false;
+  let inTemplate = false;
   for (const diffLine of diffLines) {
     if (diffLine === null) {
       inBlock = false;
+      inTemplate = false;
       continue;
     }
     const raw = String(diffLine ?? '').startsWith('+') ? String(diffLine).slice(1) : String(diffLine ?? '');
     let code = '';
-    let quote = '';
+    let quote = inTemplate ? '`' : '';
     let lastCode = '';
     for (let i = 0; i < raw.length; i += 1) {
       const ch = raw[i];
@@ -550,6 +552,7 @@ function stripAddedCodeLines(diffLines = [], { isCss = false } = {}) {
           continue;
         }
         if (ch === quote) {
+          if (quote === '`') inTemplate = false;
           quote = '';
           lastCode = ch;
         }
@@ -588,10 +591,12 @@ function stripAddedCodeLines(diffLines = [], { isCss = false } = {}) {
       code += ch;
       if (ch === "'" || ch === '"' || ch === '`') {
         quote = ch;
+        if (ch === '`') inTemplate = true;
       } else if (!/\s/.test(ch)) {
         lastCode = ch;
       }
     }
+    if (quote !== '`') inTemplate = false;
     const trimmed = code.trim();
     if (trimmed) out.push({ original: diffLine, stripped: `+${trimmed}` });
   }

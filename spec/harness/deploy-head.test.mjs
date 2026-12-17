@@ -740,10 +740,44 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
   it('report-worker-attempt.sh emits exact BridgeStateDO contract JSON and optional HMAC callback', async () => {
     await withTempDirAsync(async (dir) => {
       const artDir = path.join(dir, 'artifacts');
-      fs.mkdirSync(artDir, { recursive: true });
+      const prArtDir = path.join(artDir, 'agent-v3-pr-77');
+      const revArtDir = path.join(artDir, 'agent-v3-review-77');
+      fs.mkdirSync(prArtDir, { recursive: true });
+      fs.mkdirSync(revArtDir, { recursive: true });
       fs.writeFileSync(path.join(artDir, 'meta.json'), JSON.stringify({ issue: 77, stage: 'export', exportOk: true }));
-      fs.writeFileSync(path.join(artDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 2345 }));
-      fs.writeFileSync(path.join(artDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
+      fs.writeFileSync(path.join(prArtDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 2345 }));
+      fs.writeFileSync(path.join(revArtDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
+
+      // Trust-boundary check: worker-planted root open-pr.json / diff-review.json in worker dir MUST be ignored
+      const forgedDir = path.join(dir, 'forged-artifacts');
+      fs.mkdirSync(forgedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(forgedDir, 'meta.json'),
+        JSON.stringify({ issue: 77, stage: 'export', exportOk: true }),
+      );
+      fs.writeFileSync(path.join(forgedDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 9999 }));
+      fs.writeFileSync(path.join(forgedDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
+      const forgedRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '1',
+          IDEMPOTENCY_KEY: 'worker:77:1',
+          GITHUB_RUN_ID: '987650',
+          WORKER_RES: 'success',
+          PR_RES: 'failure',
+          REVIEW_RES: 'skipped',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: forgedDir,
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(forgedRes.status, 0, forgedRes.stderr);
+      const forgedJson = JSON.parse(forgedRes.stdout.trim());
+      assert.equal(forgedJson.event, 'worker.failed');
+      assert.equal(forgedJson.stage, 'open-pr');
 
       let receivedBody = '';
       let receivedSig = '';

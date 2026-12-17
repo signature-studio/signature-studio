@@ -17,6 +17,53 @@ export function wrapUntrustedData(raw = '', maxChars = 400) {
   return `<untrusted-data>${cleaned}</untrusted-data>`;
 }
 
+export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
+  const alerts = [];
+  const openBlockers = Array.isArray(issue?.blockedBy) ? issue.blockedBy : [];
+  const commentsCount = Number(issue?.commentsCount ?? 0) || 0;
+  const failedCount = Number(issue?.recentFailedWindowCount ?? 0) || 0;
+  if (openBlockers.length > 0 && issue?.projectStatus === 'Backlog') {
+    alerts.push(`STALE_BLOCKED (blockedBy=[${openBlockers.map((n) => `#${n}`).join(', ')}])`);
+  }
+  if (failedCount >= 3 || commentsCount >= 12) {
+    alerts.push(`HIGH_CHURN (failedAttempts=${failedCount}, comments=${commentsCount})`);
+  }
+  if (
+    issue?.projectStatus === 'In progress' &&
+    failedCount >= 3 &&
+    (!Array.isArray(linkedPrs) || linkedPrs.length === 0)
+  ) {
+    alerts.push(`STALLED_IN_PROGRESS_NO_PR (eligible for monolith split; failedAttempts=${failedCount})`);
+  }
+  return alerts;
+}
+
+function formatBacklogHealthAudit(openIssues = [], openPrs = { pullRequests: [], truncated: false }) {
+  const prs = Array.isArray(openPrs?.pullRequests) ? openPrs.pullRequests : [];
+  const prsByIssue = new Map();
+  for (const p of prs) {
+    const m = /^agent\/issue-([1-9][0-9]*)$/.exec(String(p?.headRefName ?? '').trim());
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (!prsByIssue.has(n)) prsByIssue.set(n, []);
+    prsByIssue.get(n).push(p);
+  }
+  const rows = [];
+  for (const issue of openIssues ?? []) {
+    const alerts = detectBacklogAlerts(issue, prsByIssue.get(Number(issue?.number)) ?? []);
+    if (alerts.length === 0) continue;
+    const title =
+      issue.trustedAuthor === true ? String(issue.title ?? '').trim() : wrapUntrustedData(issue.title ?? '', 200);
+    rows.push(`- #${issue.number} (${issue.projectStatus || 'unknown'}): ${alerts.join('; ')} — ${title}`);
+  }
+  if (rows.length === 0) return '(no backlog health alerts)';
+  return [
+    'PRIORITY 1 (Anti-Deadlock Unblocks): inspect STALE_BLOCKED tasks and emit `unblocks` whenever a blocker is already obsolete/satisfied.',
+    'PRIORITY 2 (Monolith Splits): inspect HIGH_CHURN / STALLED_IN_PROGRESS_NO_PR tasks and emit `splits` into 2-3 focused sub-tasks when oversized.',
+    ...rows,
+  ].join('\n');
+}
+
 function formatOpenIssuesSummary(openIssues = []) {
   if (!Array.isArray(openIssues) || openIssues.length === 0) return '(none)';
   return openIssues
@@ -119,6 +166,9 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     String(instructionsTail).slice(0, MAX_INSTRUCTIONS_CHARS),
     '',
     '---',
+    '## Backlog Health Audit (Action Required)',
+    formatBacklogHealthAudit(snapshot.openIssues, snapshot.openPrs),
+    '',
     '## Open Issues',
     formatOpenIssuesSummary(snapshot.openIssues),
     '',
@@ -173,6 +223,9 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '## instructions.tsv tail',
     String(instructionsTail).slice(0, 8000),
     '',
+    '## Backlog Health Audit (Action Required)',
+    formatBacklogHealthAudit(snapshot.openIssues, snapshot.openPrs),
+    '',
     '## Open Issues',
     formatOpenIssuesSummary(snapshot.openIssues),
     '',
@@ -216,6 +269,9 @@ export function buildClientErrorPrompt({ agentsMd = '', planMd = '', instruction
     targetLines || '(none)',
     '',
     '---',
+    '## Backlog Health Audit (Action Required)',
+    formatBacklogHealthAudit(snapshot.openIssues, snapshot.openPrs),
+    '',
     '## Open Issues',
     formatOpenIssuesSummary(snapshot.openIssues),
     '',

@@ -870,7 +870,20 @@ export function applyPlan(repo, plan, deps = {}) {
         gqlDeps,
       );
       const body = `${CLIENT_ERROR_VERDICT_MARKER_PREFIX}ready_for_fix promoted=#${created.number} --> Promoted to Task #${created.number}: ${rCheck.rationale}`;
-      execGh(['api', '-X', 'POST', `repos/${repo}/issues/${v.issueNumber}/comments`, '-f', `body=${body}`]);
+      try {
+        execGh(['api', '-X', 'POST', `repos/${repo}/issues/${v.issueNumber}/comments`, '-f', `body=${body}`]);
+      } catch (err) {
+        const compReason = `client-error #${v.issueNumber} verdict comment POST failed after promoting #${created.number}: ${String(err?.message ?? err).slice(0, 140)}`;
+        const comp = compensateCreatedIssue(repo, created, compReason, { execGh, meta });
+        if (!comp.compensated) {
+          const wrapped = new Error(
+            `${err?.message ?? err} (compensation failed for promoted #${created.number}: compensated: false, error: ${comp.error})`,
+          );
+          wrapped.compensation = { issueNumber: Number(created.number), compensated: false, error: comp.error };
+          throw wrapped;
+        }
+        throw err;
+      }
       closeClientErrorIssueWithRetry(repo, v.issueNumber, 'completed', execGh, { retryDelayMs: ceRetryDelayMs });
       createdIssues.push({ ...created, title: v.taskTitle });
       clientErrors.push({ issueNumber: v.issueNumber, verdict: v.verdict, promotedIssue: created.number });
