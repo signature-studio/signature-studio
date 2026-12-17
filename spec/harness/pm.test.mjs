@@ -808,21 +808,137 @@ test('applyPlan fails closed before first mutation when Project #3, Status optio
   ];
 
   for (const tc of badMetas) {
-    let createCalls = 0;
+    let mutationCalls = 0;
     assert.throws(
       () =>
         applyPlan('signature-studio/signature-studio', validPlan, {
           execGh: (args) => {
             const q = args.find((a) => a.startsWith('query=')) || '';
-            if (q.includes('createIssue')) createCalls += 1;
+            if (args.includes('-X') || /^\s*query=mutation\b/.test(q)) mutationCalls += 1;
             return JSON.stringify({ data: tc.data });
           },
         }),
       tc.re,
       tc.label,
     );
-    assert.equal(createCalls, 0, `${tc.label}: must throw before creating any issue`);
+    assert.equal(mutationCalls, 0, `${tc.label}: must throw before issuing any mutation`);
   }
+});
+
+test('applyPlan decompose moves non-In-progress target to Backlog (and preserves In progress target status)', () => {
+  const projectMetaResp = JSON.stringify({
+    data: {
+      repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T1', name: 'Task' }] } },
+      organization: {
+        projectV2: {
+          id: 'P1',
+          statusField: {
+            id: 'F_STATUS',
+            options: [
+              { id: 'O_READY', name: 'Ready' },
+              { id: 'O_BACKLOG', name: 'Backlog' },
+              { id: 'O_INPROG', name: 'In progress' },
+            ],
+          },
+          sizeField: {
+            id: 'F_SIZE',
+            options: [
+              { id: 'SZ_S', name: 'S' },
+              { id: 'SZ_M', name: 'M' },
+              { id: 'SZ_L', name: 'L' },
+              { id: 'SZ_XL', name: 'XL' },
+            ],
+          },
+        },
+      },
+    },
+  });
+  const runDecomposeCase = (targetStatus) => {
+    const statusUpdates = [];
+    const commentsPosted = [];
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        mode: 'decompose',
+        decomposeTargetNumber: 250,
+        issues: [
+          {
+            title: 'Add ss_audio bounds helper in app/src/audio/ring.ts',
+            body: 'Step 1.\n\n```accept\nnpm --prefix app test\n```',
+            size: 'S',
+            blockedBy: [],
+            blockedByLocal: [],
+          },
+        ],
+        unblocks: [],
+        splits: [],
+      },
+      {
+        execGh: (args) => {
+          if (args[1] === '-X' && args[2] === 'POST') {
+            commentsPosted.push(args.find((a) => a.startsWith('body=')) || '');
+            return '{}';
+          }
+          const q = args.find((a) => a.startsWith('query=')) || '';
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            statusUpdates.push(args);
+            return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PI_250' } } } });
+          }
+          if (q.includes('projectV2(')) return projectMetaResp;
+          if (q.includes('createIssue')) {
+            return JSON.stringify({
+              data: { createIssue: { issue: { id: 'I_701', number: 701, url: 'https://example/701' } } },
+            });
+          }
+          if (q.includes('issue(number:')) {
+            return JSON.stringify({
+              data: {
+                repository: {
+                  issue: {
+                    id: 'NODE_250',
+                    number: 250,
+                    state: 'OPEN',
+                    author: { __typename: 'User', login: 'pycabbage' },
+                    issueType: { name: 'Task' },
+                    projectItems: {
+                      nodes: [{ id: 'PI_250', project: { number: 3 }, fieldValueByName: { name: targetStatus } }],
+                    },
+                    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'PI_701' } } } });
+          }
+          return JSON.stringify({ data: {} });
+        },
+      },
+    );
+    return { statusUpdates, commentsPosted };
+  };
+
+  // Ready target MUST move to Backlog and include "moved to Backlog until #701 closes" in comment
+  const readyCase = runDecomposeCase('Ready');
+  assert.ok(
+    readyCase.statusUpdates.some(
+      (a) => a.includes('itemId=PI_250') && a.includes('fieldId=F_STATUS') && a.includes('optionId=O_BACKLOG'),
+    ),
+    'Ready decompose target must be moved to Backlog',
+  );
+  assert.match(readyCase.commentsPosted[0], /moved to Backlog until #701 closes/);
+
+  // In progress target MUST keep In progress status (not moved to Backlog)
+  const inProgCase = runDecomposeCase('In progress');
+  assert.equal(
+    inProgCase.statusUpdates.some((a) => a.includes('itemId=PI_250') && a.includes('optionId=O_BACKLOG')),
+    false,
+    'In progress decompose target must NOT be moved to Backlog',
+  );
+  assert.doesNotMatch(inProgCase.commentsPosted[0], /moved to Backlog/);
 });
 
 test('splits normalize GraphQL bot authors, inherit blockers, apply atomically with rollback, and defer coupled unblocks until after target close', () => {

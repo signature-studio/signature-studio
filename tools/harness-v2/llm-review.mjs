@@ -100,7 +100,7 @@ export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_D
       if (line.startsWith('-')) deletedLines += 1;
     }
     changed = true;
-    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; see diff-stat.txt]\n`;
+    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; inspect in base workspace]\n`;
   });
   return changed ? out.join('') : text;
 }

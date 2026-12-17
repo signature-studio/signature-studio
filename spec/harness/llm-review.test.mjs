@@ -240,13 +240,14 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
     const parsed = JSON.parse(parseRes.stdout);
     assert.equal(parsed.verdict, 'REQUEST_CHANGES');
 
-    // Malformed output must STILL fail closed (exit 1)
+    // Malformed output must STILL fail closed (exit 1) with diagnostic summary
     const badFile = join(work, 'bad.txt');
     writeFileSync(badFile, 'not valid json at all');
     const badRes = spawnSync(process.execPath, [LLM_REVIEW_MJS, 'parse', badFile, sha, 'provider/model'], {
       encoding: 'utf8',
     });
     assert.equal(badRes.status, 1);
+    assert.match(badRes.stderr, /raw bytes=/);
 
     // End-to-end test of run-llm-review.sh with fake opencode returning REQUEST_CHANGES
     const runnerTemp = join(work, 'rt');
@@ -315,6 +316,7 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
       encoding: 'utf8',
       env: {
         ...process.env,
+        GITHUB_ACTIONS: '',
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: '7',
@@ -361,6 +363,7 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
       encoding: 'utf8',
       env: {
         ...process.env,
+        GITHUB_ACTIONS: '',
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: '7',

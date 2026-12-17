@@ -58,7 +58,6 @@ export const APP_E2E_CHECKS = Object.freeze([
   'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
   'Tier-1 Perf Gate (L-105, Cached WASM)',
 ]);
-export const TIER1_CHECKS = APP_E2E_CHECKS;
 
 const FAILING_CONCLUSIONS = new Set([
   'failure',

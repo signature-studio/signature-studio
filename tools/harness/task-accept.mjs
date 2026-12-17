@@ -149,9 +149,6 @@ const ALLOWED_NODE_FLAGS = new Set([
   '--timeout',
   '--bundle',
   '--url',
-  '--filter',
-  '--grep',
-  '--test-name-pattern',
   '--plugin',
   '--plugins',
   '--strict',
@@ -168,9 +165,6 @@ const CLIENT_ERROR_NODE_FLAGS = new Set([
   '--timeout',
   '--bundle',
   '--url',
-  '--filter',
-  '--grep',
-  '--test-name-pattern',
 ]);
 const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:\/[A-Za-z0-9._/-]*)?$/i;
 

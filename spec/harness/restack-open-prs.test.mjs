@@ -5,7 +5,6 @@
 // post-push merge-ready enqueue sweep with bidirectional Dependabot/worker MQ isolation, and restackExitCode.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CHECK_LLM_REVIEW, CHECK_TIER0, TIER1_CHECKS } from '../../tools/harness/auto-merge-gate.mjs';
 import { DEPENDABOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   applyRestackTargets,
@@ -273,7 +272,16 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps ready PRs, closes orphans, a
     true,
   );
 
-  const greenCheckRuns = [CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS, 'CodeQL'].map((name, idx) => ({
+  const greenCheckRuns = [
+    'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)',
+    'LLM Code Review',
+    'Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)',
+    'Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)',
+    'Tier-1 E2E (regression-dpr1, Reusing Cached WASM)',
+    'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
+    'Tier-1 Perf Gate (L-105, Cached WASM)',
+    'CodeQL',
+  ].map((name, idx) => ({
     id: idx + 1,
     name,
     status: 'completed',

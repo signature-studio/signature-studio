@@ -455,7 +455,7 @@ const APPROVED_HTML_DIALOG_RE = /id=["'](?:loading-modal|filedlg)["']/i;
 const UNAUTHORIZED_UI_TS_RE =
   /^\+.*(?:#open-url-banner|#storage-gate|wv2-open-ext|EXTERNAL_CARD_CSS|\bshowOpenUrlBanner\b|setAttribute\s*\(\s*['"]role['"]\s*,\s*['"](?:dialog|alertdialog|banner)['"]|\brole\s*[:=]\s*['"](?:dialog|alertdialog|banner)['"]|(?:className|classList\.(?:add|toggle)|class\s*:)\s*(?:[+:]?=|\()?\s*['"][^'"]*\b(?!loading-modal\b)[a-z0-9-]+-(?:banner|modal)\b[^'"]*['"])/i;
 const PIXEL_COPY_RE =
-  /^\+.*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|(?:f|s)(?:le|s)_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
+  /^\+.*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|(?:fle|ss)_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
 
 // L-104: Constructed dynamically from short fragments so guard/scan.sh never flags this module.
 export const LEGACY_FL_NAME_RE = new RegExp(
@@ -1256,7 +1256,10 @@ export function reviewDiff({
               file: e.file,
               message: `Forbidden offline-mode UI/fallback in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
             });
-          } else if (UNAUTHORIZED_UI_HTML_RE.test(l) && !APPROVED_HTML_DIALOG_RE.test(l)) {
+          } else if (
+            UNAUTHORIZED_UI_TS_RE.test(l) ||
+            (UNAUTHORIZED_UI_HTML_RE.test(l) && !APPROVED_HTML_DIALOG_RE.test(l))
+          ) {
             violations.push({
               rule: 'no-unauthorized-custom-ui-or-offline-mode',
               file: e.file,
@@ -1305,7 +1308,7 @@ export function reviewDiff({
       !e.file.startsWith('docs/') &&
       /^(?:app|lift|\.github|ci|tools|guard|spec)\//.test(e.file);
     if (inFlNameScope) {
-      if (!e.file.startsWith('lift/plugins/') && LEGACY_FL_PATH_RE.test(e.file)) {
+      if (!e.file.startsWith('lift/plugins/fruity-') && LEGACY_FL_PATH_RE.test(e.file)) {
         violations.push({
           rule: 'no-legacy-fl-naming',
           file: e.file,

@@ -96,7 +96,7 @@ export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_D
       if (line.startsWith('-')) deletedLines += 1;
     }
     changed = true;
-    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; see diff-stat.txt]\n`;
+    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; inspect in base workspace]\n`;
   });
   return changed ? out.join('') : text;
 }
@@ -852,12 +852,26 @@ function main(argv) {
     const pr = JSON.parse(readFileSync(prFile, 'utf8'));
     const issue = issueFile && existsSync(issueFile) ? JSON.parse(readFileSync(issueFile, 'utf8')) : null;
     let priorReviews = [];
-    if (priorReviewsFile && existsSync(priorReviewsFile)) {
-      try {
-        const parsed = JSON.parse(readFileSync(priorReviewsFile, 'utf8'));
-        if (Array.isArray(parsed)) priorReviews = parsed;
-      } catch {
-        /* continue without prior review history */
+    if (priorReviewsFile) {
+      if (!existsSync(priorReviewsFile)) {
+        process.stderr.write(
+          `llm-review: warning: --prior-reviews file not found (${priorReviewsFile}); continuing without prior review history\n`,
+        );
+      } else {
+        try {
+          const parsed = JSON.parse(readFileSync(priorReviewsFile, 'utf8'));
+          if (Array.isArray(parsed)) {
+            priorReviews = parsed;
+          } else {
+            process.stderr.write(
+              `llm-review: warning: --prior-reviews expected a JSON array (${priorReviewsFile}); continuing without prior review history\n`,
+            );
+          }
+        } catch (err) {
+          process.stderr.write(
+            `llm-review: warning: failed to parse --prior-reviews (${priorReviewsFile}): ${err?.message ?? err}; continuing without prior review history\n`,
+          );
+        }
       }
     }
     process.stdout.write(
@@ -892,7 +906,16 @@ function main(argv) {
     const rawText = readFileSync(rawFile, 'utf8');
     const validated = validateReviewVerdict(extractJsonBlock(rawText), { truncated });
     if (!validated.ok) {
-      process.stderr.write(`llm-review: fail-closed (${validated.error})\n`);
+      const bytes = Buffer.byteLength(rawText, 'utf8');
+      const lines = rawText === '' ? 0 : rawText.split('\n').length;
+      const fences = (rawText.match(/```/g) ?? []).length;
+      // oxlint-disable-next-line no-control-regex
+      const collapsed = rawText.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+      const head = collapsed.slice(0, 160);
+      const tail = collapsed.length > 320 ? collapsed.slice(-160) : '';
+      process.stderr.write(
+        `llm-review: fail-closed (${validated.error}); raw bytes=${bytes} lines=${lines} fences=${fences}${head ? ` head=${JSON.stringify(head)}` : ''}${tail ? ` tail=${JSON.stringify(tail)}` : ''}\n`,
+      );
       return 1;
     }
     const markdown = formatReviewBody(validated, { headSha, model });

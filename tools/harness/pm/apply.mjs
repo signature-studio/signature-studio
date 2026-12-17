@@ -356,9 +356,7 @@ function fetchOpenWorkerPrsForIssue(repo, owner, issueNum, execGh) {
     `repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${targetBranch}`)}&per_page=10`,
   ]);
   const parsed = JSON.parse(raw || '[]');
-  return (Array.isArray(parsed) ? parsed : []).filter(
-    (p) => String(p?.head?.ref ?? p?.headRefName ?? '') === targetBranch,
-  );
+  return (Array.isArray(parsed) ? parsed : []).filter((p) => String(p?.head?.ref ?? '') === targetBranch);
 }
 
 function applyUnblockEdge(repo, owner, name, u, meta, gqlDeps) {
@@ -513,19 +511,45 @@ export function applyPlan(repo, plan, deps = {}) {
     topLevelCreated.push(created);
     createdIssues.push({ ...created, title: spec.title });
     if (plan.mode === 'decompose' && plan.decomposeTargetNumber) {
-      const targetNode = ghGql(Q_ISSUE_NODE, { owner, name, number: Number(plan.decomposeTargetNumber) }, gqlDeps)
-        ?.repository?.issue;
-      if (targetNode?.id) {
-        ghGql(M_ADD_BLOCKED_BY, { issueId: targetNode.id, blockingIssueId: created.id }, gqlDeps);
+      const targetNum = Number(plan.decomposeTargetNumber);
+      const liveTarget = fetchLiveIssueState(owner, name, targetNum, gqlDeps);
+      let movedToBacklog = false;
+      if (liveTarget?.id) {
+        ghGql(M_ADD_BLOCKED_BY, { issueId: liveTarget.id, blockingIssueId: created.id }, gqlDeps);
+        if (liveTarget.projectStatus !== 'In progress') {
+          const backlogOptionId = meta.statusOptions.get('Backlog');
+          if (!backlogOptionId) {
+            throw new Error(`apply: Project ${PROJECT_ORG}/${PROJECT_NUMBER} missing Status option Backlog`);
+          }
+          const targetItemId =
+            liveTarget.projectItemId ??
+            ghGql(M_ADD_PROJECT_ITEM, { projectId: meta.projectId, contentId: liveTarget.id }, gqlDeps)
+              ?.addProjectV2ItemById?.item?.id ??
+            null;
+          if (targetItemId) {
+            ghGql(
+              M_SET_PROJECT_FIELD,
+              {
+                projectId: meta.projectId,
+                itemId: targetItemId,
+                fieldId: meta.statusFieldId,
+                optionId: backlogOptionId,
+              },
+              gqlDeps,
+            );
+            movedToBacklog = true;
+          }
+        }
       }
       const marker = `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${created.number} -->`;
+      const statusNote = movedToBacklog ? `; moved to Backlog until #${created.number} closes` : '';
       execGh([
         'api',
         '-X',
         'POST',
-        `repos/${repo}/issues/${plan.decomposeTargetNumber}/comments`,
+        `repos/${repo}/issues/${targetNum}/comments`,
         '-f',
-        `body=${marker} Filed prerequisite task #${created.number}: ${spec.title}`,
+        `body=${marker} Filed prerequisite task #${created.number}: ${spec.title}${statusNote}`,
       ]);
     }
   }

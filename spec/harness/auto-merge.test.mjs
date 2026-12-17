@@ -13,7 +13,6 @@ import {
   CHECK_TIER0,
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
-  TIER1_CHECKS,
   autoMergeExitCode,
   buildMergeCommandArgs,
   closeOrphanPrIfIssueClosed,
@@ -132,7 +131,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
         pr: makeWorkerPr(),
         files: [{ filename, status: 'modified' }],
         reviews: [makeApproval()],
-        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
         enforcedChecks: ENFORCED_BASE,
       });
       assert.equal(res.action, 'skip', `locked path ${filename} must skip auto-merge`);
@@ -155,7 +154,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       pr: makeWorkerPr(),
       files: [{ filename: PERF_BASELINE_PATH, status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baselineDiff: { base, head: loosened },
     });
@@ -170,7 +169,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       pr: makeWorkerPr(),
       files: [{ filename: PERF_BASELINE_PATH, status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baselineDiff: { base, head: tightened },
     });
@@ -197,7 +196,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
         }),
         files: [{ filename, status: 'modified' }],
         reviews: [makeApproval()],
-        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, CHECK_BUILD_ENGINE, ...TIER1_CHECKS]),
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, CHECK_BUILD_ENGINE, ...APP_E2E_CHECKS]),
         enforcedChecks: ENFORCED_BASE,
         baseMergeQueue: EMPTY_MQ,
       });
@@ -214,7 +213,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       }),
       files: [{ filename: 'tools/e2e/scenarios/plugins/sytrus.mjs', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
     });
@@ -298,7 +297,7 @@ describe('auto-merge-gate: selective armed reconcile, release-after-disarm, and 
       }
       if (endpoint.startsWith(`repos/${REPO}/pulls/910/reviews`)) return JSON.stringify([[makeApproval()]]);
       if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
-        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]) }]);
       }
       throw new Error(`unexpected gh: ${args.join(' ')}`);
     };
@@ -406,7 +405,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [{ id: 1, state: 'APPROVED', commit_id: HEAD_SHA, user: { login: 'pycabbage', type: 'User' } }],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
     });
     assert.equal(noReview.action, 'wait');
@@ -416,7 +415,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval(OLD_SHA)],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
     });
     assert.equal(staleReview.action, 'wait');
@@ -428,7 +427,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval(HEAD_SHA, REVIEW_BOT_LOGIN, 'CHANGES_REQUESTED', 20)],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
     });
     assert.equal(res.action, 'block');
@@ -456,7 +455,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS, 'CodeQL']),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS, 'CodeQL']),
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
       baseMergeQueue: EMPTY_MQ,
     });
@@ -469,7 +468,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: null,
       mergeQueueLookupFailed: true,
@@ -482,7 +481,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr({ changed_files: 3000 }),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
     });
@@ -526,7 +525,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       }
       if (endpoint.startsWith(`repos/${REPO}/pulls/901/reviews`)) return JSON.stringify([[makeApproval()]]);
       if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
-        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+        return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]) }]);
       }
       if (endpoint.startsWith(`repos/${REPO}/rules/branches/main`)) {
         return JSON.stringify([[{ type: 'merge_queue' }]]);
@@ -568,7 +567,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'lift/crates/ss-interp/src/lib.rs', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
     });
     assert.equal(waiting.action, 'wait');
@@ -581,7 +580,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
       checkRuns: [
-        ...greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+        ...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
         { id: 99, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
       ],
       enforcedChecks: { hasCodeScanningCodeQl: true, hasMergeQueue: true, requiredContexts: new Set() },
@@ -595,7 +594,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
       checkRuns: [
-        ...greenChecks([CHECK_TIER0, ...TIER1_CHECKS]),
+        ...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]),
         { id: 99, name: 'Analyze (javascript-typescript)', status: 'in_progress', conclusion: null },
       ],
       enforcedChecks: ENFORCED_BASE,
@@ -724,7 +723,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: [...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]), placeholderRun],
+      checkRuns: [...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]), placeholderRun],
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
     });
@@ -735,7 +734,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
       checkRuns: [
-        ...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        ...greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
         { id: 122, name: 'Extra Check', status: 'completed', conclusion: 'cancelled' },
       ],
       enforcedChecks: ENFORCED_BASE,
@@ -759,7 +758,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(isDependabotAllowedFiles([{ filename: 'app/src/main.ts', status: 'modified' }]), false);
 
     // Dependabot waits when MQ has non-dependabot traffic
-    const depChecks = [CHECK_TIER0, ...TIER1_CHECKS];
+    const depChecks = [CHECK_TIER0, ...APP_E2E_CHECKS];
     const depWait = evaluateAutoMerge({
       pr: makeDependabotPr(),
       files: [{ filename: 'app/package-lock.json', status: 'modified' }],
@@ -783,7 +782,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeDependabotPr(),
       files: [{ filename: 'lift/Cargo.lock', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_BUILD_ENGINE, ...TIER1_CHECKS, 'CodeQL']),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_BUILD_ENGINE, ...APP_E2E_CHECKS, 'CodeQL']),
       externalCheckRuns: [],
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
@@ -946,7 +945,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: armedUnknownMqPr,
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: null,
       mergeQueueLookupFailed: true,
@@ -982,7 +981,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
         }
         if (endpoint.startsWith(`repos/${REPO}/pulls/901/reviews`)) return JSON.stringify([[makeApproval()]]);
         if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
-          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]) }]);
+          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]) }]);
         }
         if (endpoint.startsWith(`repos/${REPO}/rules/branches/main`)) {
           return JSON.stringify([[{ type: 'merge_queue' }]]);
@@ -1032,7 +1031,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
         pr: hc.pr,
         files: hc.files,
         reviews: [makeApproval()],
-        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
         enforcedChecks: ENFORCED_BASE,
         baseMergeQueue: EMPTY_MQ,
       });
@@ -1057,7 +1056,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: humanArmedPr,
       files: [{ filename: 'tools/harness/constants.mjs', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_CHECKS]),
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: EMPTY_MQ,
     });
@@ -1099,7 +1098,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
           return JSON.stringify([[makeApproval(HEAD_SHA, REVIEW_BOT_LOGIN, 'CHANGES_REQUESTED', 50)]]);
         }
         if (endpoint.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
-          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, ...TIER1_CHECKS]) }]);
+          return JSON.stringify([{ check_runs: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]) }]);
         }
         throw new Error(`unexpected gh: ${args.join(' ')}`);
       },
@@ -1137,7 +1136,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       pr: makeWorkerPr(),
       files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
       reviews: [makeApproval()],
-      checkRuns: greenChecks([CHECK_TIER0, ...TIER1_CHECKS, 'CodeQL']),
+      checkRuns: greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS, 'CodeQL']),
       enforcedChecks: ENFORCED_BASE,
       baseMergeQueue: {
         totalCount: 1,

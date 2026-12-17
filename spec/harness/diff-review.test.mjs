@@ -95,13 +95,15 @@ test('diff-review blocks L-106 hidden DOM, HTML comments, offline fallback, and 
   assert.equal(offlineRes.pass, false);
   assert.ok(offlineRes.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
 
-  // Leading block comment, unary `+`, and custom TS dialog/banner MUST NOT bypass L-106
+  // Leading block comment, unary `+`, custom TS dialog/banner, and app/index.html inline TS/CSS refs MUST NOT bypass L-106
   for (const [file, line] of [
     ['app/src/main.ts', '+/* note */ const msg = "offline fallback active";'],
     ['app/src/main.ts', '+  + "offline fallback active";'],
     ['app/src/ui/custom.ts', '+el.setAttribute("role", "dialog");'],
     ['app/src/ui/custom.ts', '+el.classList.add("promo-banner");'],
     ['app/src/ui/custom.ts', '+el.className = "upsell-modal";'],
+    ['app/index.html', '+<script>showOpenUrlBanner("x");</script>'],
+    ['app/index.html', '+<style>#storage-gate { display: block; }</style>'],
   ]) {
     const res = reviewDiff({
       entries: [{ status: 'M', kind: 'M', file }],
@@ -220,6 +222,24 @@ test('diff-review blocks L-104 legacy product names while accepting clean produc
     assert.equal(badRes.pass, false, `expected L-104 rejection for: ${badToken}`);
     assert.ok(badRes.violations.some((v) => v.rule === 'no-legacy-fl-naming'));
   }
+
+  // Non-fruity legacy paths under lift/plugins/ MUST be blocked; lift/plugins/fruity-* remains exempt
+  for (const badPath of [
+    `lift/plugins/${['fl', 'installer'].join('-')}/plugin.tsv`,
+    `lift/plugins/${['fe', 'build'].join('-')}/x.rs`,
+  ]) {
+    const pathRes = reviewDiff({
+      entries: [{ status: 'A', kind: 'A', file: badPath }],
+      patchText: `diff --git a/${badPath} b/${badPath}\n+++ b/${badPath}\n@@ -0,0 +1 @@\n+ok\n`,
+    });
+    assert.equal(pathRes.pass, false, `expected L-104 path rejection for: ${badPath}`);
+    assert.ok(pathRes.violations.some((v) => v.rule === 'no-legacy-fl-naming'));
+  }
+  const fruityOk = reviewDiff({
+    entries: [{ status: 'A', kind: 'A', file: `lift/plugins/${['fru', 'ity'].join('')}-limiter/plugin.tsv` }],
+    patchText: `diff --git a/lift/plugins/${['fru', 'ity'].join('')}-limiter/plugin.tsv b/lift/plugins/${['fru', 'ity'].join('')}-limiter/plugin.tsv\n+++ b/lift/plugins/${['fru', 'ity'].join('')}-limiter/plugin.tsv\n@@ -0,0 +1 @@\n+ok\n`,
+  });
+  assert.equal(fruityOk.pass, true);
 
   const cleanRes = reviewDiff({
     entries: [{ status: 'M', kind: 'M', file: 'app/src/main.ts' }],

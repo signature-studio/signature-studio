@@ -3,6 +3,8 @@
 // Verifies account_id parsing, domain resolution via --endpoint-domain / R2_ENDPOINT_DOMAIN / ss-build template,
 // and fail-closed errors without embedding vendor host or 32-hex ID literals in harness specs.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -28,4 +30,34 @@ test('read-endpoint: parses account_id, validates domain, and resolves canonical
 
   const explicitDomain = resolveEndpointDomain({ domain: 's3.example.test' });
   assert.equal(explicitDomain, 's3.example.test');
+
+  // Template fallback resolves domain from custom ss-build template file, and fails closed when no domain is configured
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v3-read-ep-'));
+  const prevEnv = process.env.R2_ENDPOINT_DOMAIN;
+  try {
+    delete process.env.R2_ENDPOINT_DOMAIN;
+    const fakeBuildRs = path.join(tmp, 'main.rs');
+    fs.writeFileSync(fakeBuildRs, 'const EP: &str = "https://{account}.storage.example.test";\n');
+    assert.equal(
+      resolveEndpointDomain({ wranglerPath: path.join(tmp, 'w.jsonc'), ssBuildPath: fakeBuildRs }),
+      'storage.example.test',
+    );
+
+    // Run from /tmp with empty template so neither relative fallback nor env resolves a domain
+    const emptyBuildRs = path.join(tmp, 'empty.rs');
+    fs.writeFileSync(emptyBuildRs, 'fn main() {}\n');
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(tmp);
+      assert.throws(
+        () => resolveEndpointDomain({ wranglerPath: path.join(tmp, 'w.jsonc'), ssBuildPath: emptyBuildRs }),
+        /unable to resolve endpoint domain/,
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+  } finally {
+    if (prevEnv !== undefined) process.env.R2_ENDPOINT_DOMAIN = prevEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -168,8 +168,16 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           body: {
             total_count: 2,
             jobs: [
-              { name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'success' },
-              { name: 'Deploy Production', status: 'in_progress', conclusion: null },
+              {
+                name: 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)',
+                status: 'completed',
+                conclusion: 'success',
+              },
+              {
+                name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)',
+                status: 'in_progress',
+                conclusion: null,
+              },
             ],
           },
         },
@@ -212,7 +220,13 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
         'repos/org/repo/actions/runs/6001/jobs?per_page=100': {
           body: {
             total_count: 1,
-            jobs: [{ name: 'Deploy Production (Cloudflare)', status: 'completed', conclusion: 'success' }],
+            jobs: [
+              {
+                name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ],
           },
         },
       });
@@ -232,11 +246,16 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
     });
   });
 
-  it('classifies all prod-runtime path categories (lift/, ci/, inputs/, .github/actions/, build/engine helpers) and refuses rollback', () => {
+  it('classifies all prod-runtime & gate scope categories (lift/, ci/, inputs/, guard/, spec/, tools/e2e/, tools/ab/, tools/perf-gate/, .github/actions/, build/engine helpers) and refuses rollback', () => {
     const prodRuntimeSamples = [
       'lift/crates/ss-interp/src/lib.rs',
       'ci/artifacts.lock',
       'inputs/manifest.json',
+      'guard/scan.sh',
+      'spec/guard.test.sh',
+      'tools/e2e/run.mjs',
+      'tools/ab/run.mjs',
+      'tools/perf-gate/baseline.json',
       '.github/actions/setup-r2/action.yml',
       'tools/harness/run-engine-assets.sh',
       'tools/harness/extract-resources.sh',
@@ -267,7 +286,13 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
           'repos/org/repo/actions/runs/7001/jobs?per_page=100': {
             body: {
               total_count: 1,
-              jobs: [{ name: 'Deploy Production', status: 'completed', conclusion: 'success' }],
+              jobs: [
+                {
+                  name: 'Deploy Production Engine Bundle + Worker',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
             },
           },
         });
@@ -359,7 +384,13 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
         'repos/org/repo/actions/runs/8001/jobs?per_page=100': {
           body: {
             total_count: 1,
-            jobs: [{ name: 'Deploy Production', status: 'completed', conclusion: 'success' }],
+            jobs: [
+              {
+                name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ],
           },
         },
       });
@@ -376,37 +407,41 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       assert.match(res.stderr, /refusing rollback production deploy.*app-ci\.yml/);
     });
 
-    // 1b. HTTP 404 on ANY configured deploy workflow MUST fail closed (never silently skip a renamed/removed workflow)
-    withTempDir((dir) => {
-      const binDir = makeMockGh(dir, {
-        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
-        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
-          body: {
-            status: 'ahead',
-            ahead_by: 1,
-            behind_by: 0,
-            total_commits: 1,
-            files: [{ filename: 'app/src/main.ts' }],
-            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+    // 1b. HTTP 404 on ANY configured deploy workflow (app-ci.yml OR engine-build.yml) MUST fail closed
+    for (const [missingWf, presentWf] of [
+      ['app-ci.yml', 'engine-build.yml'],
+      ['engine-build.yml', 'app-ci.yml'],
+    ]) {
+      withTempDir((dir) => {
+        const binDir = makeMockGh(dir, {
+          'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+          [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+            body: {
+              status: 'ahead',
+              ahead_by: 1,
+              behind_by: 0,
+              total_commits: 1,
+              files: [{ filename: 'app/src/main.ts' }],
+              commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
+            },
           },
-        },
-        'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
-          body: { workflow_runs: [] },
-        },
-        // app-ci.yml missing -> mockGh returns HTTP 404 Not Found
+          [`repos/org/repo/actions/workflows/${presentWf}/runs?branch=main&event=push&per_page=100&page=1`]: {
+            body: { workflow_runs: [] },
+          },
+        });
+        const env = {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'org/repo',
+          GITHUB_SHA: SHA_TARGET,
+          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+        };
+        delete env.VERIFY_DEPLOY_WORKFLOWS;
+        const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
+        assert.equal(res.status, 1, `expected HTTP 404 on ${missingWf} to fail closed`);
+        assert.match(res.stderr, new RegExp(`failed to list main-push runs for ${missingWf.replace('.', '\\.')}`));
       });
-      const env = {
-        ...process.env,
-        PATH: `${binDir}:${process.env.PATH}`,
-        GH_REPO: 'org/repo',
-        GITHUB_SHA: SHA_TARGET,
-        VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
-      };
-      delete env.VERIFY_DEPLOY_WORKFLOWS;
-      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
-      assert.equal(res.status, 1);
-      assert.match(res.stderr, /failed to list main-push runs for app-ci\.yml/);
-    });
+    }
 
     // 2. HTTP 500 on Actions workflow runs lookup fails closed
     withTempDir((dir) => {
@@ -729,6 +764,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
         const okRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
           env: {
             ...process.env,
+            GITHUB_ACTIONS: '',
             GH_REPO: 'signature-studio/signature-studio',
             ISSUE: '77',
             ATTEMPT: '2',
@@ -767,6 +803,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
         const failRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
           env: {
             ...process.env,
+            GITHUB_ACTIONS: '',
             GH_REPO: 'signature-studio/signature-studio',
             ISSUE: '77',
             ATTEMPT: '3',
@@ -783,6 +820,63 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
         assert.equal(failJson.event, 'worker.failed');
         assert.equal(failJson.stage, 'judge');
         assert.match(failJson.signature, /^[0-9a-f]{16}$/);
+
+        // Rate-limit-aware retry (HTTP 429) + idempotent ?since= lookup prevents duplicate comment posts on retry
+        const ghBinDir = path.join(dir, 'gh-bin');
+        fs.mkdirSync(ghBinDir, { recursive: true });
+        const postCountFile = path.join(dir, 'post-count.txt');
+        const rlLogFile = path.join(dir, 'rl-calls.log');
+        fs.writeFileSync(postCountFile, '0');
+        fs.writeFileSync(
+          path.join(ghBinDir, 'gh'),
+          `#!/usr/bin/env bash
+echo "$*" >> ${JSON.stringify(rlLogFile)}
+if [[ "$*" == *"issues/77/comments?since="* ]]; then
+  printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'
+  cat <<'EOF'
+[{"user":{"type":"Bot","login":"oc-worker-for-signature-studio[bot]"},"body":"<!-- harness-v3:report {\\"idempotency_key\\":\\"worker:77:4\\"} --> already posted"}]
+EOF
+  exit 0
+fi
+if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/comments"* ]]; then
+  c=$(cat ${JSON.stringify(postCountFile)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(postCountFile)}
+  printf 'HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 0\\r\\n\\r\\n'
+  cat <<'EOF'
+{"message":"You have exceeded a secondary rate limit"}
+EOF
+  echo "gh: You have exceeded a secondary rate limit (HTTP 429)" >&2
+  exit 1
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        );
+        const rlRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+          env: {
+            ...process.env,
+            PATH: `${ghBinDir}:${process.env.PATH}`,
+            GITHUB_ACTIONS: '',
+            GH_REPO: 'signature-studio/signature-studio',
+            ISSUE: '77',
+            ATTEMPT: '4',
+            IDEMPOTENCY_KEY: 'worker:77:4',
+            GITHUB_RUN_ID: '987656',
+            WORKER_RES: 'failure',
+            RUNNER_TEMP: dir,
+            ARTIFACT_DIR: artDir,
+            SKIP_MINT_APP_TOKEN: '1',
+            REPORT_RETRY_DELAYS: '0 0 0',
+            REPORT_MAX_RETRY_DELAY: '0',
+          },
+        });
+        assert.equal(rlRes.status, 0, rlRes.stderr);
+        assert.match(rlRes.stderr, /rate-limited HTTP 429/);
+        assert.equal(
+          fs.readFileSync(postCountFile, 'utf8').trim(),
+          '1',
+          'must NOT double-post when ?since= finds idempotency_key',
+        );
+        assert.match(fs.readFileSync(rlLogFile, 'utf8'), /issues\/77\/comments\?since=/);
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }

@@ -18,7 +18,8 @@ body_file="$review_in/review-body.md"
 [ -f "$verdict_json" ] || { echo "submit-review: missing $verdict_json" >&2; exit 1; }
 [ -f "$body_file" ] || { echo "submit-review: missing $body_file" >&2; exit 1; }
 
-if [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
+# Always mint fresh oc-pm App token in GitHub Actions (SKIP_MINT_APP_TOKEN is ignored when GITHUB_ACTIONS=true).
+if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
   # shellcheck source=mint-app-token.sh
   . "$script_dir/mint-app-token.sh" --no-git-identity
 fi
