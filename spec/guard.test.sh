@@ -688,7 +688,7 @@ Y
   printf "const CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES = new Set([\n  execFileSync(\n    'python3',\n    ['-c', '1'],\n  ),\n]);\n" > "$T/tools/harness-v2/pm-triage.mjs"
   ( cd "$T" && ok "scan (HRN-10): blocks code smuggled inside CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES in tools/harness-v2/pm-triage.mjs" "$(rc bash "$g/scan.sh" tools/harness-v2/pm-triage.mjs)" 1 )
   printf 'python3 -c "print(1)"\n' > "$T/tools/verify-kit/local.sh"
-  ( cd "$T" && ok "scan (HRN-10): exempts legacy non-CI tools/verify-kit/*.sh" "$(rc bash "$g/scan.sh" tools/verify-kit/local.sh)" 0 )
+  ( cd "$T" && ok "scan (HRN-10): blocks python3 in tools/verify-kit/*.sh" "$(rc bash "$g/scan.sh" tools/verify-kit/local.sh)" 1 )
   printf 'print("bad")\n' > "$T/tools/verify-kit/bad.py"
   ( cd "$T" && ok "scan (HRN-10): blocks new .py files under tools/verify-kit/" "$(rc bash "$g/scan.sh" tools/verify-kit/bad.py)" 1 )
 

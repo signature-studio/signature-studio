@@ -86,11 +86,10 @@ for f in "${files[@]}"; do
           while read -r l; do rep zerocopy "$f:$l"; done < <(grep -nE -- "$zc_imgdata" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/\*|\*)' | cut -d: -f1) ;;
       esac ;;
   esac
-  # L-008 Python 禁止: tools/verify-kit/{*.sh,tools/*.sh} は CI 外のローカル検証キット、
-  # pm-triage.mjs は先頭の CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES 集合リテラル内の 'python'/'python3' 要素のみ限定除外。
-  # tools/boot-check/screen-observe.mjs は意図的に除外せず、今後編集時は Node 実装へ置き換える。
+  # L-008 Python 禁止: tools/ も全面対象とし、pm-triage.mjs の先頭 CLIENT_ERROR_ACCEPT_FORBIDDEN_BINARIES 集合リテラル内の 'python'/'python3' 要素のみ限定除外。
+  # 既存のローカルスクリプト(tools/verify-kit/*.sh, tools/boot-check/screen-observe.mjs)は除外せず、今後編集時は Node 実装へ置き換える。
   case "$f" in
-    *.md|lift/crates/*/tests/*|tools/verify-kit/*.sh|tools/verify-kit/tools/*.sh) ;;
+    *.md|lift/crates/*/tests/*) ;;
     tools/harness-v2/pm-triage.mjs)
       while read -r l; do rep python "$f:$l"; done < <(
         awk '

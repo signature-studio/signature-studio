@@ -2,7 +2,6 @@
 // tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config | select-failing-jobs | format-check-runs
 // L-113/L-117 2-variable non-halting model routing (OPENCODE_MODEL primary; single-shot OPENCODE_MODEL_SLOW after 4/5/6 substantive failures;
 // unlimited post-slow OPENCODE_MODEL continuation + non-halting decompose-request; infra/open-pr/merge-conflict excluded).
-import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,49 +73,6 @@ export function buildWorkerOpenCodeConfig(tier, models = {}) {
   };
 }
 
-function hashNormalizedSignature(text) {
-  return text ? createHash('sha256').update(text).digest('hex') : '';
-}
-
-export function normalizeAttemptFailureSignature(body = '', kind = 'attempt') {
-  const raw = String(body ?? '').replace(/\r/g, '').trim();
-  if (!raw) return '';
-  if (kind === 'review') {
-    const afterMarker = raw
-      .replace(/^<!--\s*harness-v2:llm-review:changes-requested\s*-->\s*/i, '')
-      .replace(/\bPR\s+#\d+\s*\([0-9a-f]{7,40}\)\s*:?\s*/gi, '')
-      .replace(/https?:\/\/\S+/gi, '<url>')
-      .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-    return hashNormalizedSignature(afterMarker);
-  }
-  const hasDiagSection = /^###\s+(?:judge\.txt|diff-review\.md)\s*$/im.test(raw);
-  if (hasDiagSection) {
-    const excerpt = formatAttemptFailureExcerpt(raw, { maxLines: 40, maxChars: 6000 });
-    const diagOnly = excerpt
-      .replace(/^[\s\S]*?(?=^###\s+(?:judge\.txt|diff-review\.md)\b)/im, '')
-      .replace(/https?:\/\/\S+/gi, '<url>')
-      .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
-      .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-    if (diagOnly) return hashNormalizedSignature(diagOnly);
-  }
-  const afterMarker = raw
-    .replace(/^<!--\s*harness-v2:attempt:failed\b[^>]*-->\s*/i, '')
-    .replace(/\btier=(?:primary|slow)\b/gi, 'tier=<tier>')
-    .replace(/\bRun:\s*https?:\/\/\S+/gi, '')
-    .replace(/https?:\/\/\S+/gi, '<url>')
-    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-  return hashNormalizedSignature(afterMarker);
-}
-
 export function analyzeAttemptHistory(comments = []) {
   let primaryBuildFailures = 0;
   let primaryReviewFailures = 0;
@@ -136,8 +92,7 @@ export function analyzeAttemptHistory(comments = []) {
   let decomposeRequestedSeen = false;
   let decomposeRequestCount = 0;
   let totalDecomposeRequests = 0;
-  let lastSubstantiveFailureSig = '';
-  let decomposeRequestFailureSig = '';
+  let awaitingPostProgressFailure = false;
   let pmDecomposedCount = 0;
   let pmDecomposedSinceUnblock = false;
   let substantiveFailuresSinceDecomposeRequest = 0;
@@ -167,8 +122,7 @@ export function analyzeAttemptHistory(comments = []) {
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
           decomposeRequestCount = 0;
-          lastSubstantiveFailureSig = '';
-          decomposeRequestFailureSig = '';
+          awaitingPostProgressFailure = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
@@ -193,8 +147,7 @@ export function analyzeAttemptHistory(comments = []) {
           mergeConflictCycle = false;
           decomposeRequestedSeen = false;
           decomposeRequestCount = 0;
-          lastSubstantiveFailureSig = '';
-          decomposeRequestFailureSig = '';
+          awaitingPostProgressFailure = false;
           pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
@@ -226,14 +179,13 @@ export function analyzeAttemptHistory(comments = []) {
           decomposeRequestedSeen = true;
           decomposeRequestCount++;
           totalDecomposeRequests++;
-          decomposeRequestFailureSig = lastSubstantiveFailureSig;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
           decomposeRequestCount = 0;
-          decomposeRequestFailureSig = '';
+          awaitingPostProgressFailure = false;
           pmDecomposedCount++;
           pmDecomposedSinceUnblock = true;
           substantiveFailuresSinceDecomposeRequest = 0;
@@ -242,7 +194,7 @@ export function analyzeAttemptHistory(comments = []) {
         if (body.includes('<!-- harness-v2:pm-unblocked')) {
           decomposeRequestedSeen = false;
           decomposeRequestCount = 0;
-          decomposeRequestFailureSig = '';
+          awaitingPostProgressFailure = true;
           pmDecomposedSinceUnblock = false;
           substantiveFailuresSinceDecomposeRequest = 0;
           continue;
@@ -274,18 +226,18 @@ export function analyzeAttemptHistory(comments = []) {
           } else if (tier === 'slow') {
             slowFailures++;
             slowSubstantiveAttempts++;
-            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else if (activeMergeConflict) {
             conflictFailures++;
           } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
             postSlowPrimaryFailures++;
-            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else {
             primaryBuildFailures++;
             primaryTotalFailures++;
-            lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'attempt');
+            awaitingPostProgressFailure = false;
             if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           }
           lastAttemptTier = tier;
@@ -311,7 +263,7 @@ export function analyzeAttemptHistory(comments = []) {
           primaryReviewFailures++;
           primaryTotalFailures++;
         }
-        lastSubstantiveFailureSig = normalizeAttemptFailureSignature(body, 'review');
+        awaitingPostProgressFailure = false;
         if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
       }
     }
@@ -326,18 +278,14 @@ export function analyzeAttemptHistory(comments = []) {
     slowFailures >= 1 ||
     postSlowPrimaryFailures >= 1 ||
     (slowUsedBeforeUnblock && primaryTotalFailures >= 1);
-  const sameUnresolvedFailure =
-    decomposeRequestedSeen &&
-    Boolean(decomposeRequestFailureSig) &&
-    lastSubstantiveFailureSig === decomposeRequestFailureSig;
   const requestDecompose =
     !activeMergeConflict &&
+    !awaitingPostProgressFailure &&
     slowSubstantiveAttempts >= 1 &&
     hasPostSlowSubstantiveFailure &&
     pmDecomposedCount < MAX_DECOMPOSE_PER_ISSUE &&
     decomposeRequestCount < MAX_DECOMPOSE_PER_ISSUE &&
     !pmDecomposedSinceUnblock &&
-    !sameUnresolvedFailure &&
     (!decomposeRequestedSeen || substantiveFailuresSinceDecomposeRequest >= DECOMPOSE_RETRIGGER_INTERVAL);
 
   return {
@@ -360,7 +308,7 @@ export function analyzeAttemptHistory(comments = []) {
     decomposeRequestedSeen,
     decomposeRequestCount,
     totalDecomposeRequests,
-    sameUnresolvedFailure,
+    awaitingPostProgressFailure,
     pmDecomposedCount,
     pmDecomposedSinceUnblock,
     substantiveFailuresSinceDecomposeRequest,
