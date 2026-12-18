@@ -565,6 +565,23 @@ static int sizing_ht(const ss_win_iview *v, int32_t x, int32_t y)
     return 0;
 }
 
+/* S-setcursor-sizing (a choice): a sizing border (the codes of sizing_ht) shows the sizing cursor of its direction, as DefWindowProc does on Windows. The page gives the arrow only for a point outside the
+ * client area and names no cursor for a border. Returns the handle of the cursor (ss_cursor.h), or 0 for any other code. */
+static uint64_t sizing_cursor(uint32_t ht)
+{
+    switch (ht) {
+    case SS_HTLEFT:
+    case SS_HTRIGHT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZEWE);
+    case SS_HTTOP:
+    case SS_HTBOTTOM: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENS);
+    case SS_HTTOPLEFT:
+    case SS_HTBOTTOMRIGHT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENWSE);
+    case SS_HTTOPRIGHT:
+    case SS_HTBOTTOMLEFT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENESW);
+    default: return 0;
+    }
+}
+
 /* The thread the head event is for. */
 static int ev_thread(const hwev *e, unsigned *thread)
 {
@@ -1208,13 +1225,13 @@ int ss_input_defproc(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, 
          * also uses this message to set the cursor to an arrow if it is not in the client area, or to the registered class cursor if it is in the client area." The page gives no result for the default processing:
          * S-setcursor-result: TRUE when the cursor was set, FALSE when not. */
         uint32_t ht = (uint32_t)(lp & 0xFFFFu);
-        uint64_t arrow = SS_CURSOR_HANDLE_BASE + 4u, cur;
+        uint64_t arrow = SS_CURSOR_HANDLE_BASE + 4u, sizing = sizing_cursor(ht), cur;
 
         if (v.parent && ss_win_input_send(api, v.parent, SS_WM_SETCURSOR, wp, lp)) {
             *result = 1;
             return 1;
         }
-        cur = ht == (uint32_t)SS_HTCLIENT ? v.hcursor : arrow;
+        cur = ht == (uint32_t)SS_HTCLIENT ? v.hcursor : sizing ? sizing : arrow;
         if (cur && ss_imp_SetCursor) {
             uint64_t sv[2] = { R[0], R[1] };
 
