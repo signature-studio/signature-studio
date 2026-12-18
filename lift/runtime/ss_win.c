@@ -2007,11 +2007,14 @@ void ss_imp_SetWindowTextW(void)
  * an application that processes it "should return TRUE to continue"; WM_CREATE: "should return zero to continue"; WM_NCCALCSIZE:
  * "should return zero" when wParam is FALSE): the results below are PROVISIONAL (decision 0071), chosen so that the default
  * processing never stops the creation of a window.
- * Answered: a live window of this table and one of the three messages CreateWindowExW sends, with a non-NULL lParam:
- *   WM_NCCREATE (0x81) -> 1; WM_CREATE (0x01) -> 0; WM_NCCALCSIZE (0x83) with wParam FALSE -> 0 and the RECT left as it is (a pop-up
- *   window of this table has no frame, so its client rectangle is its window rectangle; the one form the table holds).
- * Any other message, WM_NCCALCSIZE with wParam TRUE (NCCALCSIZE_PARAMS), a NULL lParam, or a window that is not of this table stops
- * by name. wParam of WM_NCCREATE and WM_CREATE is not used (Learn) and is not looked at. The last error is not touched. */
+ * Answered: a live window of this table and one of the three messages CreateWindowExW sends:
+ *   WM_NCCREATE (0x81) -> 1; WM_CREATE (0x01) -> 0. Neither answer reads lParam (the CREATESTRUCT the page names), so a NULL lParam
+ *   is answered too and does not stop the creation (Issue #2295: a stop here ended the start of the internal effect Edison).
+ *   wParam of these two is not used (Learn) and is not looked at.
+ *   WM_NCCALCSIZE (0x83) with wParam FALSE and a non-NULL lParam -> 0 and the RECT left as it is (a pop-up window of this table has no
+ *   frame, so its client rectangle is its window rectangle; the one form the table holds).
+ * Any other message, WM_NCCALCSIZE with wParam TRUE (NCCALCSIZE_PARAMS) or a NULL lParam, or a window that is not of this table stops
+ * by name. The last error is not touched. */
 static void get_min_max_info(const char *api, int64_t i, int32_t out[8]);
 static uint64_t def_erase_background(const char *api, int64_t wi, uint64_t dc);
 static void erase_now_one(const char *api, int64_t i);
@@ -2029,11 +2032,9 @@ void ss_imp_DefWindowProcW(void)
     wi = need_window(api, h);
     switch (msg) {
     case SS_WM_NCCREATE:
-        if (lp == 0) ss_stop(api, "WM_NCCREATE with a NULL lParam: the page says lParam points to the CREATESTRUCT");
         R[0] = 1;
         return;
     case SS_WM_CREATE:
-        if (lp == 0) ss_stop(api, "WM_CREATE with a NULL lParam: the page says lParam points to the CREATESTRUCT");
         R[0] = 0;
         return;
     case SS_WM_NCCALCSIZE:

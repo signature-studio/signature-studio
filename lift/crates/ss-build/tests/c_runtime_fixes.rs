@@ -6282,6 +6282,214 @@ fn getsystemmenu_with_ws_sysmenu_keeps_its_answer() {
     run_sysmenu_suite("sysmenu");
 }
 
+/// Issue #2295: user32!DefWindowProcW answers WM_NCCREATE (1) and WM_CREATE (0) with a NULL lParam too (ss_win.c, decision 0071,
+/// PROVISIONAL). Before, a NULL lParam stopped the run, and the internal effect Edison did not start (exit=134). The harness links
+/// ss_win.c and ss_class.c, as the window menu harness above does.
+const C_DEFWNDPROC_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint16_t class_name[] = { 'S', 'Y', 'S', 0 };
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The guest's window procedure: WM_NCCREATE answers TRUE, the others 0 (rdx is the message). */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+/* ss_class.c needs the ASCII case folding and the comparison of ss_env.c (copied, as in the window menu harness above). */
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+static void register_sys_class(void)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)class_name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+/* user32!CreateWindowExW: dwExStyle 0, the class, no name, dwStyle `style`; x, y, nWidth, nHeight 0, no parent, no menu, the lifted DLL, no creation parameter.
+ * The arguments from the fifth on are on the guest stack at sp + 0x28 + 8 * (n - 5). */
+static uint64_t create_window(uint32_t style)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+/* WM_NCCREATE and WM_CREATE answer 1 and 0 with a NULL lParam: the answers do not read it, so the default processing does not stop. */
+static void suite_nullparam(void)
+{
+    uint64_t h;
+
+    register_sys_class();
+    h = create_window(0x80000000u);
+
+    R[1] = h;
+    R[2] = 0x0081u;
+    R[8] = 0;
+    R[9] = 0;
+    ss_imp_DefWindowProcW();
+    CHECK(R[0] == 1u);
+
+    R[1] = h;
+    R[2] = 0x0001u;
+    R[8] = 0;
+    R[9] = 0;
+    ss_imp_DefWindowProcW();
+    CHECK(R[0] == 0u);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "nullparam") == 0) suite_nullparam();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_defwndproc_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_defwndproc_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_DEFWNDPROC_HARNESS).expect("write C DefWindowProcW harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
+            "-Wno-sign-compare",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile DefWindowProcW test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled DefWindowProcW test");
+    assert!(
+        run.status.success(),
+        "DefWindowProcW `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn defwindowproc_answers_wm_nccreate_and_wm_create_with_a_null_lparam() {
+    run_defwndproc_suite("nullparam");
+}
+
 /// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
 /// loader and the module table only. The module loads, and again to the same handle; it has no export row, so GetProcAddress
 /// gives NULL and 127. propsys.dll stays absent.
