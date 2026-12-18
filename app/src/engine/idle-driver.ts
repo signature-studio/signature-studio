@@ -11,9 +11,16 @@
 //     the engine is then resumed with that deadline in ticks (> 0 = "move the clock there");
 //   - an input that arrives while the engine is idle is given at once and cancels the timer.
 // Input that arrives before the first idle is DROPPED and counted (S-input-before-idle: what the user pointed at was the start-up picture, not the screen the click would reach a minute later).
-// Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves of one target merged (S-move-merge, like the engine's own S-mousemove-coalesce; a detached window's moves merge per window), at most `maxQueue`.
+// Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves of one target merged (S-move-merge, like the engine's own S-mousemove-coalesce; a detached window's moves merge per window), at most `maxQueue` (a relative motion under Pointer Lock is never dropped: it may go past the bound, see enqueue).
 // Nothing here touches the DOM or the wasm module: the engine's exports and the clock are passed in, so the state machine is tested without a browser (test/unit/idle-driver.test.ts).
-import { sameMoveTarget, type DetachedRaw, type RawInput, type TextRaw } from '../input/events.ts';
+import {
+  isRelativeMove,
+  sameMoveTarget,
+  sumRelativeMoves,
+  type DetachedRaw,
+  type RawInput,
+  type TextRaw,
+} from '../input/events.ts';
 
 export const TICKS_PER_MS = 10000;
 /** why the engine was resumed: an input, its deadline, the end of the session, or a page change (Issue #1362: a WebView2 page has loaded) */
@@ -206,7 +213,7 @@ export class IdleDriver {
     this.hooks.dropped?.(seq, 'the engine has not reached its first idle: input is dropped');
   }
 
-  /** input that the engine is busy with waits here (its own order; a move of the same target as the last one replaces it) */
+  /** input that the engine is busy with waits here (its own order; a move of the same target as the last one replaces it; relative motions add up, so none is lost) */
   private enqueue(ev: RawInput, seq: number, tPage: number): 'queued' | 'dropped' {
     const last = this.queue[this.queue.length - 1];
     if (last && sameMoveTarget(last.ev, ev)) {
@@ -215,7 +222,14 @@ export class IdleDriver {
       this.queue[this.queue.length - 1] = { ev, seq, tPage };
       return 'queued';
     }
-    if (this.queue.length >= this.maxQueue) {
+    if (last && isRelativeMove(last.ev) && isRelativeMove(ev)) {
+      this.hooks.dropped?.(last.seq, 'merged into a later move');
+      this.stats.merged++;
+      this.queue[this.queue.length - 1] = { ev: sumRelativeMoves(last.ev, ev), seq, tPage };
+      return 'queued';
+    }
+    // a relative motion is never dropped: the guest would miss its distance. At the bound it is queued past it (a later one merges into it above); it is not merged into an earlier one across a button or a wheel, whose point is the page's point after the motion
+    if (this.queue.length >= this.maxQueue && !isRelativeMove(ev)) {
       this.stats.dropped++;
       this.stats.overflow++;
       this.hooks.dropped?.(seq, `the input queue is full (${this.maxQueue})`);

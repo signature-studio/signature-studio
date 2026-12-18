@@ -20,12 +20,14 @@
 
 /* ---- what the host feeds in ---- */
 enum { SS_IN_MOVE = 1, SS_IN_BDOWN = 2, SS_IN_BUP = 3, SS_IN_WHEEL = 4, SS_IN_KDOWN = 5, SS_IN_KUP = 6, SS_IN_DISPLAY = 7, SS_IN_SYSCMD = 8,
-       SS_IN_DETACHED_SIZE = 9, SS_IN_DETACHED_CLOSE = 10, SS_IN_DETACHED_HOST = 11, SS_IN_TEXT = 12, SS_IN_HWHEEL = 13 };
+       SS_IN_DETACHED_SIZE = 9, SS_IN_DETACHED_CLOSE = 10, SS_IN_DETACHED_HOST = 11, SS_IN_TEXT = 12, SS_IN_HWHEEL = 13, SS_IN_MOVE_REL = 14 };
 #define SS_IN_BTN_L 0u
 #define SS_IN_BTN_R 1u
 #define SS_IN_BTN_M 2u
 /* A mouse event at the screen point (x, y) of the virtual screen (0..1919, 0..1079; a point outside is clamped). kind MOVE; BDOWN / BUP with data = SS_IN_BTN_*; WHEEL with data = the signed delta (a multiple
- * of WHEEL_DELTA = 120); HWHEEL (Issue #2324) with data = the signed delta of the horizontal wheel, the same unit, positive = tilted to the right (Learn WM_MOUSEHWHEEL). Returns 1 when queued, 0 when the event queue is full or the kind is unknown. The pointer position and the button state of GetCursorPos / GetAsyncKeyState change at once. */
+ * of WHEEL_DELTA = 120); HWHEEL (Issue #2324) with data = the signed delta of the horizontal wheel, the same unit, positive = tilted to the right (Learn WM_MOUSEHWHEEL). Returns 1 when queued, 0 when the event queue is full or the kind is unknown. The pointer position and the button state of GetCursorPos / GetAsyncKeyState change at once.
+ * Issue #2252 (PROVISIONAL): kind MOVE_REL is a motion, not a point: x and y are the change of the pointer since the last report (the browser's movementX / movementY under pointer lock). The guest position
+ * and the host's last point move by it, each clamped to the screen (ss_win_pointer_rel); the page then sends its own point (the one the lock moved) for a button event, which adds no motion. */
 int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data);
 /* A key event: kind KDOWN / KUP, the virtual-key code, the scan code (0 = from the US table), extended = bit 0: bit 24 of lParam (the extended key); bit 1 (Issue #1947): the key an IME took, which the
  * window that holds the IME composition gets no message for (ss_input.c translate_key; the other windows get the key); bit 2 / bit 3: CapsLock / NumLock on, taken when bit 4 is set (the page knows the lock state);
@@ -117,6 +119,7 @@ int ss_win_host_timer(uint64_t hwnd, uint64_t id, uint32_t ms);   /* a timer for
 void ss_win_pointer_set(int32_t x, int32_t y);
 void ss_win_pointer_get(int32_t *x, int32_t *y);
 void ss_win_host_pointer_set(int32_t x, int32_t y);
+void ss_win_pointer_rel(int32_t dx, int32_t dy);
 void ss_win_pointer_reclamp(void);
 uint64_t ss_class_hcursor_of(uint16_t atom);                     /* ss_class.c */
 

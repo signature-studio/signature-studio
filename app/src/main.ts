@@ -860,6 +860,7 @@ attachDesktopInput($('desktop'), {
   onRaw: sendRaw,
   rect: () => view.rect(),
   screen: () => view.screenSize,
+  guestCursorHidden: () => guestCursor?.cursorShown === false,
 });
 
 function renderStatus(): void {
@@ -1224,7 +1225,7 @@ function recordCursor(c: CursorChoice): void {
 }
 
 /** the guest's cursor as the last osstate named it (applied again when the device pixel ratio changes: the image-set's resolution is the ratio, #1480) */
-let guestCursor: Pick<AppView, 'cursor' | 'cursorIdc' | 'cursorShared' | 'cursorMade'> | null = null;
+let guestCursor: Pick<AppView, 'cursor' | 'cursorIdc' | 'cursorShared' | 'cursorMade' | 'cursorShown'> | null = null;
 /** Issue #1481: the CSS of a cursor picture is a data: URL (the picture's PNG in Base64). The desktop gets the CSS; the page's state, its text and the tests' JSON name only its kind and length */
 function applyGuestCursor(): CursorChoice {
   const c = cursorCss(
@@ -1249,7 +1250,13 @@ const client = new EngineClient({
     });
   },
   osstate(m) {
-    guestCursor = { cursor: m.cursor, cursorIdc: m.cursorIdc, cursorShared: m.cursorShared, cursorMade: m.cursorMade };
+    guestCursor = {
+      cursor: m.cursor,
+      cursorIdc: m.cursorIdc,
+      cursorShared: m.cursorShared,
+      cursorMade: m.cursorMade,
+      cursorShown: m.cursorShown,
+    };
     recordCursor(applyGuestCursor());
     osTitle = m.title;
     syncPageTitle();

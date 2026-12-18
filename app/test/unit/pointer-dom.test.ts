@@ -40,15 +40,16 @@ afterEach(() => {
 });
 
 const rect = { left: 100, top: 50, width: 960, height: 540 };
-function make(enabled = true, sendTab = false) {
+function make(enabled = true, sendTab = false, guestHidden = false) {
   const el = new FakeEl();
   const raws: [RawInput, string][] = [];
-  const on = { enabled, sendTab };
+  const on = { enabled, sendTab, guestHidden };
   const h = attachDesktopInput(el as unknown as HTMLElement, {
     enabled: () => on.enabled,
     sendTab: () => on.sendTab,
     onRaw: (r, from) => raws.push([r, from]),
     rect: () => rect,
+    guestCursorHidden: () => on.guestHidden,
   });
   return { el, raws, h, on };
 }
@@ -304,6 +305,279 @@ describe('attachDesktopInput', () => {
     m.h.detach();
     m.el.dispatchEvent(key('keydown', 'KeyA'));
     expect(m.raws).toHaveLength(0);
+  });
+});
+
+// Issue #2252: a drag at the edge of the desktop view goes on under Pointer Lock while the guest hides its cursor (a knob drag); the motion under the lock is relative (MOVE_REL), and the lock is left with the button
+describe('attachDesktopInput: a drag at the edge continues under Pointer Lock (issue #2252)', () => {
+  type LockDoc = { pointerLockElement: unknown; exitPointerLock(): void };
+  const lockable = (el: FakeEl, asked: { n: number }): void => {
+    (el as unknown as { requestPointerLock: () => void }).requestPointerLock = (): void => {
+      asked.n++;
+    };
+  };
+  it('the edge asks for the lock; under it the motion is relative and the button up carries the engine point; the up leaves the lock', () => {
+    const { el, raws } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    const asked = { n: 0 };
+    lockable(el, asked);
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 })); // the right edge of the view
+    expect(asked.n).toBe(1);
+    doc.pointerLockElement = el; // the browser grants the lock; its position is held at the edge, its motion is not
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 30, movementY: -10 }),
+    );
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -100, movementY: 0 }),
+    );
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    expect(raws.map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 958, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.BDOWN, x: 958, y: 598, data: BTN.L },
+      { k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: 0, y: -20, data: 0 }, // the 60 px to the right are past the edge: not sent
+      { k: 'mouse', kind: IN.MOVE_REL, x: -200, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.BUP, x: 1719, y: 578, data: BTN.L },
+    ]);
+    expect(asked.n).toBe(1); // the lock is asked once, not per move
+    expect(doc.pointerLockElement).toBeNull(); // the button up left the lock
+  });
+  it('a drag at the edge with the guest cursor shown asks for no lock (a window move or a selection keeps the absolute path)', () => {
+    const { el, raws } = make(true, false, false);
+    const asked = { n: 0 };
+    lockable(el, asked);
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 30 }));
+    expect(asked.n).toBe(0);
+    expect(raws.at(-1)?.[0]).toEqual({ k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 });
+  });
+  it('a lock granted after the button is up is given back at once', () => {
+    const { el } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    let exited = 0;
+    lockable(el, { n: 0 });
+    doc.exitPointerLock = (): void => {
+      exited++;
+      doc.pointerLockElement = null;
+    };
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    doc.pointerLockElement = el; // the request resolves after the release
+    docT.dispatchEvent(new Event('pointerlockchange'));
+    expect(exited).toBe(1);
+    expect(doc.pointerLockElement).toBeNull();
+  });
+  it('the browser leaves the lock while the button is down (Escape): the press asks for it again at the edge', () => {
+    const { el } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    const asked = { n: 0 };
+    lockable(el, asked);
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    expect(asked.n).toBe(1);
+    doc.pointerLockElement = el;
+    doc.pointerLockElement = null; // the browser's own release
+    docT.dispatchEvent(new Event('pointerlockchange'));
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 0, movementY: 0 }),
+    );
+    expect(asked.n).toBe(2);
+  });
+  it('the browser releases the lock mid-drag: the motion stays relative from the engine point until the button is up', () => {
+    const { el, raws } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    lockable(el, { n: 0 });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -20, movementY: 0 }),
+    );
+    doc.pointerLockElement = null; // Escape: the browser releases it with the button still down
+    docT.dispatchEvent(new Event('pointerlockchange'));
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -20, movementY: 0 }),
+    );
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    expect(raws.slice(2).map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: -40, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: -40, y: 0, data: 0 }, // not the absolute 1919 the browser's position would give
+      { k: 'mouse', kind: IN.BUP, x: 1839, y: 598, data: BTN.L },
+    ]);
+  });
+  it('a disabled engine gives the lock back: a press that ends while it is stopped leaves no lock behind, and a detach leaves none either', () => {
+    const { el, on } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    let exited = 0;
+    lockable(el, { n: 0 });
+    doc.exitPointerLock = (): void => {
+      exited++;
+      doc.pointerLockElement = null;
+    };
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    on.enabled = false;
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    expect(exited).toBe(1);
+    expect(doc.pointerLockElement).toBeNull();
+    const again = make(true, false, true);
+    lockable(again.el, { n: 0 });
+    again.el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    again.el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = again.el;
+    again.h.detach();
+    expect(exited).toBe(2);
+    expect(doc.pointerLockElement).toBeNull();
+  });
+  it('the guest shows its cursor again during the lock: the lock is left and the absolute path goes on', () => {
+    const { el, raws, on } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    lockable(el, { n: 0 });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    on.guestHidden = false;
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 96, clientY: 50 + 54, buttons: 1, movementX: 30 }));
+    expect(doc.pointerLockElement).toBeNull();
+    expect(raws.slice(2).map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.MOVE, x: 192, y: 108, data: 0 },
+    ]);
+  });
+  it('a refused lock (a rejected request, or none at all) leaves the absolute path as it was', async () => {
+    const doc = docT as unknown as LockDoc;
+    const { el, raws } = make(true, false, true);
+    (el as unknown as { requestPointerLock: () => Promise<void> }).requestPointerLock = (): Promise<void> =>
+      Promise.reject(new Error('refused'));
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 30 }));
+    await new Promise((r) => setTimeout(r, 0));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 96, clientY: 50 + 54, buttons: 1, movementX: 30 }));
+    expect(doc.pointerLockElement).toBeUndefined();
+    expect(raws.slice(2).map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.MOVE, x: 192, y: 108, data: 0 },
+    ]);
+    const bare = make(true, false, true); // a desktop that cannot ask for a lock at all
+    bare.el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    bare.el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 30 }));
+    expect(bare.raws.map(([r]) => r).at(-1)).toEqual({ k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 });
+  });
+  it('a motion under the lock keeps the part of a pixel it is short of for the next one', () => {
+    const el = new FakeEl();
+    const raws: RawInput[] = [];
+    const doc = docT as unknown as LockDoc;
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    lockable(el, { n: 0 });
+    attachDesktopInput(el as unknown as HTMLElement, {
+      enabled: () => true,
+      onRaw: (r) => raws.push(r),
+      rect: () => rect,
+      screen: () => ({ width: 1000, height: 540 }), // 1 pixel of the view is 1000 / 960 of the screen's
+      guestCursorHidden: () => true,
+    });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    for (let k = 0; k < 24; k++)
+      el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -1 }));
+    const moved = raws.filter((r) => r.k === 'mouse' && r.kind === IN.MOVE_REL);
+    expect(moved.reduce((n, r) => n + (r.k === 'mouse' ? r.x : 0), 0)).toBe(-25);
+  });
+  it('the motion under the lock is clamped to the screen the engine has now (decision 0212), not to 1920 x 1080: a point past 1919 stays where the engine puts it', () => {
+    const el = new FakeEl();
+    const raws: RawInput[] = [];
+    const doc = docT as unknown as LockDoc;
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    lockable(el, { n: 0 });
+    attachDesktopInput(el as unknown as HTMLElement, {
+      enabled: () => true,
+      onRaw: (r) => raws.push(r),
+      rect: () => rect,
+      screen: () => ({ width: 2560, height: 1440 }),
+      guestCursorHidden: () => true,
+    });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: 100, movementY: 0 }),
+    );
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -100, movementY: 0 }),
+    );
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    expect(raws).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 1277, y: 797, data: 0 },
+      { k: 'mouse', kind: IN.BDOWN, x: 1277, y: 797, data: BTN.L },
+      { k: 'mouse', kind: IN.MOVE, x: 2559, y: 797, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: -267, y: 0, data: 0 }, // the 267 px to the right were past the edge: not sent
+      { k: 'mouse', kind: IN.BUP, x: 2292, y: 797, data: BTN.L },
+    ]);
+  });
+  it('a second button pressed during the lock is sent at the engine point, and the lock is left only when the last button is up', () => {
+    const { el, raws } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    lockable(el, { n: 0 });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 }));
+    doc.pointerLockElement = el;
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 3, movementX: -30, movementY: 0 }),
+    );
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 2 }));
+    expect(doc.pointerLockElement).toBe(el); // the right button is still down
+    el.dispatchEvent(ptr('pointerup', { clientX: 100 + 960, clientY: 50 + 299, buttons: 0 }));
+    expect(raws.slice(2).map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 1919, y: 598, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: -60, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.BDOWN, x: 1859, y: 598, data: BTN.R },
+      { k: 'mouse', kind: IN.BUP, x: 1859, y: 598, data: BTN.L },
+      { k: 'mouse', kind: IN.BUP, x: 1859, y: 598, data: BTN.R },
+    ]);
+    expect(doc.pointerLockElement).toBeNull();
+  });
+  it('a wheel under the lock goes to the engine point, not to the edge the browser holds the pointer at (no jump back to the edge)', () => {
+    const { el, raws } = make(true, false, true);
+    const doc = docT as unknown as LockDoc;
+    doc.exitPointerLock = (): void => {
+      doc.pointerLockElement = null;
+    };
+    lockable(el, { n: 0 });
+    el.dispatchEvent(ptr('pointerdown', { clientX: 100 + 479, clientY: 50 + 299, buttons: 1 }));
+    el.dispatchEvent(ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1 })); // the right edge of the view
+    doc.pointerLockElement = el;
+    el.dispatchEvent(
+      ptr('pointermove', { clientX: 100 + 960, clientY: 50 + 299, buttons: 1, movementX: -100, movementY: 0 }),
+    );
+    const w = Object.assign(new Event('wheel', { cancelable: true }), {
+      clientX: 100 + 960,
+      clientY: 50 + 299,
+      deltaY: 100,
+      deltaMode: 0,
+    });
+    el.dispatchEvent(w);
+    expect(raws.slice(3).map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE_REL, x: -200, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.WHEEL, x: 1719, y: 598, data: -120 },
+    ]);
   });
 });
 

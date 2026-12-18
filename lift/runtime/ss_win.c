@@ -6934,6 +6934,21 @@ void ss_win_pointer_reclamp(void)
     ptr_x = clamp_x(ptr_x);
     ptr_y = clamp_y(ptr_y);
 }
+/* Issue #2252 (S-pointer-rel): a relative motion (pointer lock) moves the guest position and the host's last point by the same change, each clamped to the screen. The point the page then reports
+ * for a button event is that host point, so the event adds no motion of its own (ss_win_host_pointer_set would apply the change again while the cursor is hidden). */
+static int32_t clamp_moved(int32_t v, int32_t d, int32_t max)
+{
+    int64_t n = (int64_t)v + d;
+
+    return n < 0 ? 0 : n > max ? max : (int32_t)n;
+}
+void ss_win_pointer_rel(int32_t dx, int32_t dy)
+{
+    ptr_x = clamp_moved(ptr_x, dx, SS_GDC_HORZRES - 1);
+    ptr_y = clamp_moved(ptr_y, dy, SS_GDC_VERTRES - 1);
+    host_ptr_x = clamp_moved(host_ptr_x, dx, SS_GDC_HORZRES - 1);
+    host_ptr_y = clamp_moved(host_ptr_y, dy, SS_GDC_VERTRES - 1);
+}
 
 void ss_win_pointer_get(int32_t *x, int32_t *y)
 {

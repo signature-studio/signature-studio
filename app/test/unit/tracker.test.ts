@@ -106,6 +106,32 @@ describe('InputTracker: pointer', () => {
   });
 });
 
+describe('InputTracker: a relative motion under Pointer Lock is the change of the clamped point (issue #2252)', () => {
+  const screen = { width: 1920, height: 1080 };
+  it('a run that reaches the edge sends only the part the point moved; the sum of the sent motions is the point, so the up does not jump', () => {
+    const { out, t } = rig();
+    t.pointer({ x: 1900, y: 500, buttons: 1 });
+    out.length = 0;
+    t.relative(30, 0, screen); // clamped to 1919: 19 sent
+    t.relative(-50, 0, screen); // 1869
+    t.relative(50, 0, screen); // 1919 again: 50 sent
+    t.relative(60, 0, screen); // at the edge: nothing sent
+    expect(out).toEqual([M(IN.MOVE_REL, 19, 0), M(IN.MOVE_REL, -50, 0), M(IN.MOVE_REL, 50, 0)]);
+    expect(t.point).toEqual({ x: 1919, y: 500 });
+    out.length = 0;
+    t.pointer({ x: t.point.x, y: t.point.y, buttons: 0 });
+    expect(out).toEqual([M(IN.BUP, 1919, 500, BTN.L)]);
+  });
+  it('a motion with no change of the point sends nothing', () => {
+    const { out, t } = rig();
+    t.pointer({ x: 0, y: 0, buttons: 1 });
+    out.length = 0;
+    t.relative(-5, 0, screen);
+    t.relative(0, 0, screen);
+    expect(out).toEqual([]);
+  });
+});
+
 describe('InputTracker: keys', () => {
   it('Space down and up: the virtual key 0x20, the scan code 0x39', () => {
     const { out, t } = rig();

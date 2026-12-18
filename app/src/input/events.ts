@@ -13,6 +13,8 @@ export const IN = {
   DETACHED_CLOSE: 10,
   DETACHED_HOST: 11,
   TEXT: 12,
+  /** Issue #2252: a motion by (x, y) from the last point, under Pointer Lock (lift/runtime/ss_input.c SS_IN_MOVE_REL): the guest position moves by it, clamped to the screen, with no host point */
+  MOVE_REL: 14,
 } as const;
 /** the system commands the page may send (Learn WM_SYSCOMMAND; lift/runtime/ss_input.h ss_input_host_syscommand accepts SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060 and SC_RESTORE 0xF120) */
 export const SC = { CLOSE: 0xf060, RESTORE: 0xf120 } as const;
@@ -24,7 +26,7 @@ export const SCREEN = { width: 1920, height: 1080 } as const;
 
 export type MouseRaw = {
   k: 'mouse';
-  kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL;
+  kind: typeof IN.MOVE | typeof IN.MOVE_REL | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL;
   x: number;
   y: number;
   data: number;
@@ -50,6 +52,7 @@ export const describeRaw = (r: RawInput): string => {
   if (r.k === 'syscmd') return `system command 0x${r.cmd.toString(16)} for window ${r.lid}`;
   if (r.k === 'key')
     return `${r.kind === IN.KDOWN ? 'key down' : 'key up'} vk 0x${r.vk.toString(16)} scan 0x${r.scan.toString(16)}${r.ext ? ' ext' : ''}`;
+  if (r.kind === IN.MOVE_REL) return `relative move by (${r.x}, ${r.y})`;
   const name =
     r.kind === IN.MOVE
       ? 'move'
@@ -70,3 +73,13 @@ export const sameMoveTarget = (first: RawInput, later: RawInput): boolean =>
   isPointerMove(first) &&
   isPointerMove(later) &&
   (first.k === 'mouse' ? later.k === 'mouse' : later.k === 'detached' && later.hwnd === first.hwnd);
+
+/** Issue #2252: a relative motion of the desktop (MOVE_REL, under Pointer Lock) */
+export const isRelativeMove = (ev: RawInput): ev is MouseRaw => ev.k === 'mouse' && ev.kind === IN.MOVE_REL;
+
+/** Issue #2252: two relative motions one after the other, as one motion by the sum (never dropped: the guest would miss the distance). The page sends the change of its clamped point (tracker.ts relative), so the sum is the change of the point, and the engine's clamp of it changes nothing */
+export const sumRelativeMoves = (first: MouseRaw, later: MouseRaw): MouseRaw => ({
+  ...first,
+  x: first.x + later.x,
+  y: first.y + later.y,
+});

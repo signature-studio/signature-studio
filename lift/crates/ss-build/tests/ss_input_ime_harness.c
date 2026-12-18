@@ -72,6 +72,7 @@ unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles
 void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
 void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = 0; *y = 0; }
 void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy) { (void)dx; (void)dy; }
 void ss_win_pointer_reclamp(void) { }
 
 ss_tqueue *ss_thread_queue(unsigned idx, int create) { (void)idx; (void)create; return NULL; }

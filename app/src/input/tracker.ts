@@ -101,6 +101,22 @@ export class InputTracker {
     this.pointer({ x: Math.max(0, this.lastX), y: Math.max(0, this.lastY), buttons: 0 });
   }
 
+  /** the last position the engine was told (clamped to the screen as the engine clamps it): the point of a button event sent while the pointer is locked, where the engine's own position is */
+  get point(): { x: number; y: number } {
+    return { x: Math.max(0, this.lastX), y: Math.max(0, this.lastY) };
+  }
+
+  /** Issue #2252: a motion under Pointer Lock by (dx, dy) screen pixels. The point is clamped to the screen the engine has now (decision 0212), and the MOVE_REL sent is the change of that clamped point (none when it is 0), so the engine's position, which adds up what it gets, is this point again: a run of motions that crosses the edge never leaves the two apart */
+  relative(dx: number, dy: number, screen: { width: number; height: number } = SCREEN): void {
+    const p = this.point;
+    const x = Math.max(0, Math.min(screen.width - 1, p.x + dx));
+    const y = Math.max(0, Math.min(screen.height - 1, p.y + dy));
+    this.lastX = x;
+    this.lastY = y;
+    if (x === p.x && y === p.y) return;
+    this.emit({ k: 'mouse', kind: IN.MOVE_REL, x: x - p.x, y: y - p.y, data: 0 });
+  }
+
   wheel(x: number, y: number, delta: number): void {
     if (delta === 0) return;
     this.move(x, y);

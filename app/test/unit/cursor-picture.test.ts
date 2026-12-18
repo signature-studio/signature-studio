@@ -195,6 +195,7 @@ describe('OsStateSync (A-14: the sync of the osstate sends an image that changed
     cursorIdc: 32512,
     cursorShared: true,
     cursorMade: false,
+    cursorShown: true,
     pointerX: 0,
     pointerY: 0,
     pendingEvents: 0,

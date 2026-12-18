@@ -2,7 +2,7 @@
 // The structure is filled by the exported C function ss_av_poll() and read from the engine's linear memory as little-endian words. The layout below is pinned by test/unit/appview.test.ts to the C header.
 export const AV_MAGIC = 0x50414c46; // bytes 'F' 'L' 'A' 'P'
 export const AV_VERSION = 1;
-export const AV_HEADER_BYTES = 68; // 17 words: magic, version, entry_size, max_windows, seq, cursor, cursor_idc, cursor_shared, pointer_x, pointer_y, pending_events, n_windows, screen_w, screen_h (decision 0212), cursor_made (#1390), reserved[2]
+export const AV_HEADER_BYTES = 68; // 17 words: magic, version, entry_size, max_windows, seq, cursor, cursor_idc, cursor_shared, pointer_x, pointer_y, pending_events, n_windows, screen_w, screen_h (decision 0212), cursor_made (#1390), cursor_shown (#2252), reserved[1]
 export const AV_WINDOW_BYTES = 208;
 export const AV_CLASS_BYTES = 32;
 export const AV_TITLE_BYTES = 128;
@@ -49,6 +49,8 @@ export interface AppView {
   cursorShared: boolean;
   /** #1390: the cursor is an icon or a cursor the guest made itself (CreateIconIndirect), not a standard one nor a module's */
   cursorMade: boolean;
+  /** Issue #2252: the guest's cursor is displayed (ShowCursor's count is 0 or more); false while a drag hides it */
+  cursorShown: boolean;
   pointerX: number;
   pointerY: number;
   pendingEvents: number;
@@ -135,6 +137,7 @@ export function readAppView(buffer: ArrayBufferLike, ptr: number, sinceSeq?: num
     cursorIdc: dv.getUint32(24, true),
     cursorShared: dv.getUint32(28, true) !== 0,
     cursorMade: dv.getUint32(56, true) !== 0,
+    cursorShown: dv.getUint32(60, true) !== 0,
     pointerX: dv.getInt32(32, true),
     pointerY: dv.getInt32(36, true),
     pendingEvents: dv.getUint32(40, true),

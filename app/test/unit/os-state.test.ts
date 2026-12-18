@@ -30,6 +30,7 @@ const view = (windows: AvWindow[], o: Partial<AppView> = {}): AppView => ({
   cursorIdc: 0,
   cursorShared: false,
   cursorMade: false,
+  cursorShown: true,
   pointerX: 0,
   pointerY: 0,
   pendingEvents: 0,
@@ -86,6 +87,7 @@ describe('the operating-system state the Worker reports (decision 0223)', () => 
       cursorIdc: 32649,
       cursorShared: true,
       cursorMade: false,
+      cursorShown: true,
       title: '',
       screenW: 2060,
       screenH: 1264,
@@ -112,9 +114,10 @@ describe('the operating-system state the Worker reports (decision 0223)', () => 
       { title: 'B' },
       { screenW: 1921 },
       { screenH: 1081 },
+      { cursorShown: false },
     ])
       keys.add(osStateKey({ ...base, ...o }));
-    expect(keys.size).toBe(7);
+    expect(keys.size).toBe(8);
     expect(osStateKey({ ...base, screenW: 1, screenH: 23 })).not.toBe(osStateKey({ ...base, screenW: 12, screenH: 3 }));
   });
 });

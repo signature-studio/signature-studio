@@ -40,7 +40,8 @@ typedef struct {
     uint32_t n_windows;
     uint32_t screen_w, screen_h;       /* decision 0212: the size of the virtual screen the guest is told (ss_screen.h); 0 in a build older than this field: the page then takes 1920 x 1080 */
     uint32_t cursor_made;              /* #1390: 1 when the handle is an icon or a cursor the guest made itself (CreateIconIndirect, ss_gdi.c: SS_GDI_KIND_ICONCUR), else 0 */
-    uint32_t reserved[2];
+    uint32_t cursor_shown;             /* Issue #2252: 1 when the guest's cursor is displayed (the display count of ShowCursor is 0 or more), 0 when it is hidden (a drag such as FL's knob drag) */
+    uint32_t reserved[1];
     ss_av_window windows[SS_AV_MAX_WINDOWS];
 } ss_av_state;
 
