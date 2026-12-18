@@ -63,10 +63,11 @@ int ss_sys_region_at(uint64_t addr, ss_sys_region_view *out);
 void ss_sys_set_protection(uint64_t from, uint64_t to, uint32_t win_prot);
 
 #ifdef SS_VMEM_ARENA
-/* The arena of decision 0045 (wasm; ss_host.h): ranges of one linear-memory block, used instead of the host's mmap by
- * VirtualAlloc (ss_sys.c) and by the file-mapping objects (ss_vmap.c). reserve claims `size` bytes (a multiple of the
- * page size) at `want`, or, with want 0, at a SS_ALLOC_GRANULARITY aligned place; it returns the base or 0. The memory
- * is not zeroed. release gives back the range that starts at `base`. */
+/* The arena of decision 0045 (wasm; ss_host.h): one host block of the linear memory per reservation, used instead of the
+ * host's mmap by VirtualAlloc (ss_sys.c) and by the file-mapping objects (ss_vmap.c). reserve takes `size` bytes (a
+ * multiple of the page size) from the host heap at a SS_ALLOC_GRANULARITY aligned place; it returns the base or 0. A
+ * fixed address (want != 0) is refused with 0 (Issue #1818 requirement 1). The memory is not zeroed. release gives back
+ * the block that starts at `base` (free); an unknown base is ignored. */
 uint64_t ss_sys_host_reserve(uint64_t want, uint64_t size);
 void ss_sys_host_release(uint64_t base);
 #endif

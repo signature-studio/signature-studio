@@ -889,7 +889,7 @@ void ss_imp_GetSystemInfo(void)
 }
 
 /* ---- VirtualAlloc, VirtualFree ----
- * (With SS_VMEM_ARENA, wasm, a reservation is a range of the arena and the host protection calls are not made; see
+ * (With SS_VMEM_ARENA, wasm, a reservation is a host block of the linear memory and the host protection calls are not made; see
  * "Arena" above and decision 0045. What follows describes the native build.)
  * A reservation is a host mapping made PROT_NONE and MAP_NORESERVE; a commit is mprotect on pages
  * inside a reservation; a decommit is madvise(DONTNEED) (so the next commit reads zero, MSDN:
@@ -943,88 +943,39 @@ static void ss_mem_init(void)
 #ifdef SS_VMEM_ARENA
 /* ---- Arena (decision 0045): the host's mmap, mprotect and madvise are not used ----
  * The guest page is SS_PAGE_SIZE (4096) whatever the host page size is (emscripten reports 65536, and its mprotect
- * and madvise do nothing). One block of SS_VMEM_ARENA_BYTES is taken from the host heap at first use; a reservation
- * is a range of it (claimed in a table sorted by address, aligned to SS_ALLOC_GRANULARITY). Page states and
- * protections stay in the region tables below and are the only record of them: the host does not enforce them, so an
- * access to a reserved, decommitted, read-only or PAGE_NOACCESS page does not fault (native: SIGSEGV). A page that
- * becomes committed is zeroed here (a commit reads zero, MSDN VirtualAlloc, MEM_COMMIT). An address given by the
- * guest is honoured only inside the arena; any other fixed address fails like an address that is in use. */
-#define SS_VMEM_ARENA_BYTES (UINT64_C(512) << 20)
-
-static uint64_t ss_up(uint64_t v, uint64_t a);
-static uint64_t ss_down(uint64_t v, uint64_t a);
-
+ * and madvise do nothing). A reservation is one block taken from the host heap when it is made, aligned to
+ * SS_ALLOC_GRANULARITY, and given back to the host heap by ss_sys_host_release. Nothing is taken ahead of need: the
+ * linear memory grows with the reservations. Page states and protections stay in the region tables below and are the
+ * only record of them: the host does not enforce them, so an access to a reserved, decommitted, read-only or
+ * PAGE_NOACCESS page does not fault (native: SIGSEGV). A page that becomes committed is zeroed here (a commit reads
+ * zero, MSDN VirtualAlloc, MEM_COMMIT). The host heap places every block, so an address given by the guest is not
+ * honoured: it fails like an address that is in use. */
 typedef struct {
     uint64_t base;
     uint64_t size;
 } ss_span;
 
-static uint64_t ss_arena_base, ss_arena_end;
 static ss_span *ss_spans;
 static uint64_t ss_span_n, ss_span_cap;
 static uint32_t ss_span_lock;
 
-static int ss_arena_init(void)
-{
-    void *p;
-
-    if (ss_arena_base) return 1;
-    p = aligned_alloc((size_t)SS_ALLOC_GRANULARITY, (size_t)SS_VMEM_ARENA_BYTES);
-    if (!p) return 0;
-    ss_arena_base = (uint64_t)(uintptr_t)p;
-    ss_arena_end = ss_arena_base + SS_VMEM_ARENA_BYTES;
-    return 1;
-}
-
-/* Claims [base, base + size) (size is a multiple of the page size) at `want`, else (want 0) at the first free place, or
- * with `top` (MEM_TOP_DOWN, decision 0052) at the highest free place: the end of the arena, or the start of the lowest
- * claimed span above, whichever leaves room, with the start rounded down to SS_ALLOC_GRANULARITY. Returns the base or 0. */
+/* Takes a block of `size` bytes (a multiple of the page size) from the host heap, aligned to SS_ALLOC_GRANULARITY, and
+ * records it in ss_spans until ss_sys_host_release gives it back. The host heap picks the place of the block, so a fixed
+ * address (`want`) is refused with 0 (the caller reports ERROR_INVALID_ADDRESS). Honouring it needs a window of linear
+ * memory at that fixed address. The refusal is part of the #1818 dynamic-allocation contract (requirement 1), and
+ * MEM_TOP_DOWN is a no-op here as in ss_map_reserve. Returns the base or 0. */
 static uint64_t ss_host_claim(uint64_t want, uint64_t size, int top)
 {
-    uint64_t cand, i, at, limit;
+    void *p = NULL;
+    ss_span *n;
 
+    (void)top;
+    if (want || size == 0 || !ss_host_size_fits(size)) return 0;
     ss_spin_lock(&ss_span_lock);
-    if (!ss_arena_init() || size == 0 || size > SS_VMEM_ARENA_BYTES) {
-        ss_spin_unlock(&ss_span_lock);
-        return 0;
-    }
-    if (want) {
-        if (want < ss_arena_base || want > ss_arena_end || size > ss_arena_end - want) {
-            ss_spin_unlock(&ss_span_lock);
-            return 0;
-        }
-        cand = want;
-        for (i = 0; i < ss_span_n; i++)
-            if (cand < ss_spans[i].base + ss_spans[i].size && ss_spans[i].base < cand + size) {
-                ss_spin_unlock(&ss_span_lock);
-                return 0;
-            }
-    } else if (top) {
-        limit = ss_arena_end;
-        for (i = ss_span_n;; i--) {
-            if (size > limit - ss_arena_base) {
-                ss_spin_unlock(&ss_span_lock);
-                return 0;
-            }
-            cand = ss_down(limit - size, SS_ALLOC_GRANULARITY);
-            if (i == 0 || ss_spans[i - 1].base + ss_spans[i - 1].size <= cand) break;
-            limit = ss_spans[i - 1].base;
-        }
-    } else {
-        cand = ss_arena_base;
-        for (i = 0; i < ss_span_n; i++) {
-            if (cand + size <= ss_spans[i].base) break;
-            if (ss_spans[i].base + ss_spans[i].size > cand) cand = ss_up(ss_spans[i].base + ss_spans[i].size, SS_ALLOC_GRANULARITY);
-        }
-        if (cand > ss_arena_end || size > ss_arena_end - cand) {
-            ss_spin_unlock(&ss_span_lock);
-            return 0;
-        }
-    }
     if (ss_span_n == ss_span_cap) {
         uint64_t cap = ss_span_cap ? ss_span_cap * 2 : 64;
-        ss_span *n = realloc(ss_spans, cap * sizeof *n);
 
+        n = realloc(ss_spans, cap * sizeof *n);
         if (!n) {
             ss_spin_unlock(&ss_span_lock);
             return 0;
@@ -1032,13 +983,15 @@ static uint64_t ss_host_claim(uint64_t want, uint64_t size, int top)
         ss_spans = n;
         ss_span_cap = cap;
     }
-    for (at = 0; at < ss_span_n && ss_spans[at].base < cand; at++) {}
-    memmove(&ss_spans[at + 1], &ss_spans[at], (ss_span_n - at) * sizeof *ss_spans);
-    ss_spans[at].base = cand;
-    ss_spans[at].size = size;
+    if (posix_memalign(&p, (size_t)SS_ALLOC_GRANULARITY, (size_t)size) != 0) {
+        ss_spin_unlock(&ss_span_lock);
+        return 0;
+    }
+    ss_spans[ss_span_n].base = (uint64_t)(uintptr_t)p;
+    ss_spans[ss_span_n].size = size;
     ss_span_n++;
     ss_spin_unlock(&ss_span_lock);
-    return cand;
+    return (uint64_t)(uintptr_t)p;
 }
 
 uint64_t ss_sys_host_reserve(uint64_t want, uint64_t size)
@@ -1053,10 +1006,9 @@ void ss_sys_host_release(uint64_t base)
     ss_spin_lock(&ss_span_lock);
     for (i = 0; i < ss_span_n; i++) {
         if (ss_spans[i].base == base) {
-            memmove(&ss_spans[i], &ss_spans[i + 1], (ss_span_n - i - 1) * sizeof *ss_spans);
-            ss_span_n--;
-            ss_spin_unlock(&ss_span_lock);
-            return;
+            ss_spans[i] = ss_spans[--ss_span_n];
+            free((void *)(uintptr_t)base);
+            break;
         }
     }
     ss_spin_unlock(&ss_span_lock);
@@ -1101,8 +1053,8 @@ static int ss_host_prot(uint32_t p)
 }
 
 /* Maps `size` bytes PROT_NONE. With `want` it must land exactly there (free address space, else 0);
- * without, the base is SS_ALLOC_GRANULARITY aligned. `top` (MEM_TOP_DOWN, only without `want`): arena, the highest free
- * place; native, not enforced (the host picks the place, decision 0052). Returns the base or 0. */
+ * without, the base is SS_ALLOC_GRANULARITY aligned. `top` (MEM_TOP_DOWN, only without `want`) is not enforced on either
+ * host: the host picks the place (decision 0052). Returns the base or 0. */
 #ifdef SS_VMEM_ARENA
 static uint64_t ss_map_reserve(uint64_t want, uint64_t size, int top)
 {
