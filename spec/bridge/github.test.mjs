@@ -66,11 +66,17 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
       },
     );
 
-    // GraphQL failure MUST propagate (never fail-open as [])
+    // GraphQL failure or missing blockedBy connection MUST propagate (never fail-open as [])
     await withMockFetch(
       async () => Response.json({ errors: [{ message: 'API rate limit exceeded' }] }),
       async () => {
         await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /GraphQL error/);
+      },
+    );
+    await withMockFetch(
+      async () => Response.json({ data: { repository: { issue: null } } }),
+      async () => {
+        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /blockedBy connection missing/);
       },
     );
 

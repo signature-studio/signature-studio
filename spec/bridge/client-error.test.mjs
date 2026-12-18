@@ -122,6 +122,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     const requests = [];
     let nextIssue = 700;
     const bodies = new Map();
+    const closedSet = new Set();
 
     await withMockFetch(
       async (url, init) => {
@@ -143,7 +144,12 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         }
         if (method === 'GET' && /\/issues\/\d+$/.test(u)) {
           const num = Number(u.split('/').pop());
-          return Response.json({ number: num, state: 'open', body: bodies.get(num) ?? '' });
+          return Response.json({
+            number: num,
+            state: closedSet.has(num) ? 'closed' : 'open',
+            state_reason: closedSet.has(num) ? 'not_planned' : null,
+            body: bodies.get(num) ?? '',
+          });
         }
         if (method === 'PATCH' && /\/issues\/\d+$/.test(u)) {
           const num = Number(u.split('/').pop());
@@ -196,7 +202,10 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         assert.equal(r3.action, 'updated-stats');
         assert.equal(bodies.get(700)?.includes('| Occurrences | 3 |'), true);
 
-        // 4. Close issue with not_planned verdict -> suppressed on next hit
+        // 4. Close issue with not_planned verdict -> suppressed on next hit (live open issue is skipped as reopened!)
+        const reopenedSkip = await syncClosedClientErrorToKv('ghs_test', env, r1.fingerprint, 700, 'not_planned', T0);
+        assert.deepEqual(reopenedSkip, { ok: true, synced: false, skipped: 'issue-reopened' });
+        closedSet.add(700);
         const synced = await syncClosedClientErrorToKv('ghs_test', env, r1.fingerprint, 700, 'not_planned', T0);
         assert.deepEqual(synced, { ok: true, synced: true });
         const sup = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 1000 });
@@ -380,10 +389,25 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
       },
     );
 
-    // 2. Paginated comments (>100): verdict on page 2 is still parsed by syncClosedClientErrorToKv
+    // 2. Paginated comments (>100): verdict on page 2 is still parsed by syncClosedClientErrorToKv (with live GET + stats fallback)
     await withMockFetch(
       async (url) => {
         const u = String(url);
+        if (u.endsWith('/issues/801')) {
+          return Response.json({
+            number: 801,
+            state: 'closed',
+            state_reason: 'completed',
+            body: updateClientErrorStatsBlock(`${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->`, {
+              fingerprint: fp,
+              count: 7,
+              firstSeen: new Date(T0 - 60_000).toISOString(),
+              lastSeen: new Date(T0).toISOString(),
+              latestBuild: '2026.12.17-1',
+              seenBuilds: ['2026.12.17-1'],
+            }),
+          });
+        }
         if (u.includes('/issues/801/comments?per_page=100&page=1')) {
           return Response.json(
             Array.from({ length: 100 }, (_, i) => ({

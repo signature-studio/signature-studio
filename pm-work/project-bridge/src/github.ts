@@ -313,12 +313,15 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
       { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: issueNumber, cursor },
     );
     const conn = data.repository?.issue?.blockedBy;
-    for (const node of conn?.nodes ?? []) {
+    if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error(`blockedBy connection missing for issue #${issueNumber}`);
+    }
+    for (const node of conn.nodes) {
       if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
         blockers.add(node.number);
       }
     }
-    if (!conn?.pageInfo?.hasNextPage) {
+    if (!conn.pageInfo.hasNextPage) {
       truncated = false;
       break;
     }

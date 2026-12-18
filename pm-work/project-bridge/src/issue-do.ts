@@ -51,6 +51,34 @@ export interface ClosedClientErrorRetryEntry {
   nextAttemptAt: number;
 }
 
+const parseClosedClientErrorRetry = (raw: unknown): ClosedClientErrorRetryEntry | null => {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ClosedClientErrorRetryEntry>;
+    if (
+      typeof parsed.fingerprint === "string" &&
+      parsed.fingerprint.length > 0 &&
+      typeof parsed.issueNumber === "number" &&
+      Number.isInteger(parsed.issueNumber) &&
+      parsed.issueNumber > 0 &&
+      typeof parsed.nextAttemptAt === "number" &&
+      Number.isFinite(parsed.nextAttemptAt)
+    ) {
+      return {
+        fingerprint: parsed.fingerprint,
+        issueNumber: parsed.issueNumber,
+        stateReason: typeof parsed.stateReason === "string" ? parsed.stateReason : null,
+        closedAt: typeof parsed.closedAt === "string" ? parsed.closedAt : null,
+        attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
+        nextAttemptAt: parsed.nextAttemptAt,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
 export const OUTBOX_INFLIGHT_LEASE_MS = 60_000;
 
 export class SeedValidationError extends Error {}
@@ -401,19 +429,16 @@ export class BridgeSqlStore {
       }
     }
     const ceRows = this.#sql
-      .exec("SELECT v FROM kv_meta WHERE k LIKE 'ce_close_retry:%'")
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'ce_close_retry:%'")
       .toArray();
     for (const row of ceRows) {
-      if (typeof row.v !== "string") continue;
-      try {
-        const parsed = JSON.parse(row.v) as { nextAttemptAt?: number };
-        if (typeof parsed.nextAttemptAt === "number" && Number.isFinite(parsed.nextAttemptAt)) {
-          earliest =
-            earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
-        }
-      } catch {
-        /* ignore corrupt retry row */
+      const parsed = parseClosedClientErrorRetry(row.v);
+      if (!parsed) {
+        this.deleteMeta(String(row.k));
+        continue;
       }
+      earliest =
+        earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
     }
     return earliest;
   }
@@ -427,12 +452,20 @@ export class BridgeSqlStore {
     },
     now: number,
   ): number {
+    if (
+      typeof input.fingerprint !== "string" ||
+      input.fingerprint.length === 0 ||
+      !Number.isInteger(input.issueNumber) ||
+      input.issueNumber <= 0
+    ) {
+      throw new SeedValidationError("Invalid closed client-error retry payload");
+    }
     const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs;
     const entry: ClosedClientErrorRetryEntry = {
       fingerprint: input.fingerprint,
       issueNumber: input.issueNumber,
-      stateReason: input.stateReason,
-      closedAt: input.closedAt,
+      stateReason: typeof input.stateReason === "string" ? input.stateReason : null,
+      closedAt: typeof input.closedAt === "string" ? input.closedAt : null,
       attempts: 0,
       nextAttemptAt,
     };
@@ -446,26 +479,13 @@ export class BridgeSqlStore {
       .toArray();
     const out: ClosedClientErrorRetryEntry[] = [];
     for (const row of rows) {
-      if (typeof row.v !== "string") continue;
-      try {
-        const parsed = JSON.parse(row.v) as Partial<ClosedClientErrorRetryEntry>;
-        if (
-          typeof parsed.fingerprint === "string" &&
-          typeof parsed.issueNumber === "number" &&
-          typeof parsed.nextAttemptAt === "number" &&
-          parsed.nextAttemptAt <= now
-        ) {
-          out.push({
-            fingerprint: parsed.fingerprint,
-            issueNumber: parsed.issueNumber,
-            stateReason: typeof parsed.stateReason === "string" ? parsed.stateReason : null,
-            closedAt: typeof parsed.closedAt === "string" ? parsed.closedAt : null,
-            attempts: typeof parsed.attempts === "number" ? parsed.attempts : 0,
-            nextAttemptAt: parsed.nextAttemptAt,
-          });
-        }
-      } catch {
+      const parsed = parseClosedClientErrorRetry(row.v);
+      if (!parsed) {
         this.deleteMeta(String(row.k));
+        continue;
+      }
+      if (parsed.nextAttemptAt <= now) {
+        out.push(parsed);
       }
     }
     return out.slice(0, limit);
@@ -946,11 +966,9 @@ export class BridgeSqlStore {
   seedIssues(
     inputs: readonly SeedIssueInput[],
     now: number,
-    force = false,
-  ): { inserted: number; updated: number; skipped: number } {
+  ): { inserted: number; skipped: number } {
     return this.#inTransaction(() => {
       let inserted = 0;
-      let updated = 0;
       let skipped = 0;
       for (const item of inputs) {
         if (!Number.isInteger(item.issueNumber) || item.issueNumber <= 0) {
@@ -987,7 +1005,7 @@ export class BridgeSqlStore {
           }
         }
         const existing = this.getIssue(item.issueNumber);
-        if (existing && !force) {
+        if (existing) {
           skipped++;
           continue;
         }
@@ -1011,10 +1029,9 @@ export class BridgeSqlStore {
           haltedReason: item.haltedReason ?? null,
         };
         this.upsertIssue(record);
-        if (existing) updated++;
-        else inserted++;
+        inserted++;
       }
-      return { inserted, updated, skipped };
+      return { inserted, skipped };
     });
   }
 
@@ -1158,9 +1175,16 @@ export class BridgeStateDO extends DurableObject<Env> {
         now?: number;
       };
       const ts = body.now ?? now;
-      const nextAttemptAt = this.#store.enqueueClosedClientErrorRetry(body, ts);
-      await this.#scheduleEarliestAlarm(nextAttemptAt);
-      return Response.json({ ok: true, nextAttemptAt });
+      try {
+        const nextAttemptAt = this.#store.enqueueClosedClientErrorRetry(body, ts);
+        await this.#scheduleEarliestAlarm(nextAttemptAt);
+        return Response.json({ ok: true, nextAttemptAt });
+      } catch (err) {
+        if (err instanceof SeedValidationError) {
+          return Response.json({ ok: false, error: err.message }, { status: 400 });
+        }
+        throw err;
+      }
     }
 
     if (request.method === "POST" && url.pathname === "/mq-recheck/get") {
@@ -1184,7 +1208,23 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/cron/drain-ready") {
-      const body = (await request.json()) as { limit?: number; now?: number; minAgeMs?: number };
+      const body = (await request.json()) as {
+        limit?: number;
+        now?: number;
+        minAgeMs?: number;
+        killSwitch?: boolean;
+      };
+      const ks =
+        body.killSwitch ?? (this.env.KILL_SWITCH_KV ? await isKillSwitchEnabled(this.env) : false);
+      if (ks) {
+        return Response.json({
+          launched: [],
+          rechecked: [],
+          remaining: 0,
+          effects: [],
+          outboxId: null,
+        });
+      }
       const drained = this.#store.drainReadyIssues(body.now ?? now, body.limit, body.minAgeMs ?? 0);
       if (drained.outboxId) {
         await this.#scheduleEarliestAlarm((body.now ?? now) + OUTBOX_INFLIGHT_LEASE_MS);
@@ -1193,7 +1233,16 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/cron/recover-stale") {
-      const body = (await request.json()) as { limit?: number; now?: number };
+      const body = (await request.json()) as {
+        limit?: number;
+        now?: number;
+        killSwitch?: boolean;
+      };
+      const ks =
+        body.killSwitch ?? (this.env.KILL_SWITCH_KV ? await isKillSwitchEnabled(this.env) : false);
+      if (ks) {
+        return Response.json({ recovered: [], effects: [], outboxId: null });
+      }
       this.#store.pruneIdempotencyKeys(body.now ?? now);
       const recovered = this.#store.recoverExpiredLeases(body.now ?? now, body.limit);
       if (recovered.outboxId) {
@@ -1205,11 +1254,10 @@ export class BridgeStateDO extends DurableObject<Env> {
     if (request.method === "POST" && url.pathname === "/seed") {
       const body = (await request.json()) as {
         issues: SeedIssueInput[];
-        force?: boolean;
         now?: number;
       };
       try {
-        return Response.json(this.#store.seedIssues(body.issues, body.now ?? now, body.force));
+        return Response.json(this.#store.seedIssues(body.issues, body.now ?? now));
       } catch (err) {
         if (err instanceof SeedValidationError) {
           return Response.json({ ok: false, error: err.message }, { status: 400 });

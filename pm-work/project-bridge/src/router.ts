@@ -406,17 +406,22 @@ app.post("/webhook", async (c) => {
             : FSM_THRESHOLDS.mergeConflictCooldownMs,
         );
     // Always deliver pr.dequeued to the FSM; cooldown suppresses immediate dispatch only.
-    const result = await applyDoEvent(doStub, normalized.issueNumber, {
-      type: "pr.dequeued",
-      reason: normalized.reason,
-      headSha: normalized.headSha,
-      dirty: normalized.dirty,
-      allRequiredGreen: gate.allRequiredGreen,
-      pmApproved: gate.pmApproved,
-      priorMqRecheckCount,
-      suppressDispatch: !cooldownAllowed,
-      killSwitch,
-    });
+    const result = await applyDoEvent(
+      doStub,
+      normalized.issueNumber,
+      {
+        type: "pr.dequeued",
+        reason: normalized.reason,
+        headSha: normalized.headSha,
+        dirty: normalized.dirty,
+        allRequiredGreen: gate.allRequiredGreen,
+        pmApproved: gate.pmApproved,
+        priorMqRecheckCount,
+        suppressDispatch: !cooldownAllowed,
+        killSwitch,
+      },
+      normalized.idempotencyKey,
+    );
     if (result.effects.some((e) => e.kind === "dispatch-review")) {
       await recordCooldown(doStub, recheckKey);
     } else if (result.effects.some((e) => e.kind === "dispatch-worker")) {
@@ -613,19 +618,19 @@ app.post("/internal/seed", async (c) => {
   const doStub = getBridgeDoStub(c.env);
   if (!doStub) return c.json({ ok: false, error: "do-binding-missing" }, 503);
 
-  let body: { issues?: SeedIssueInput[]; force?: boolean };
+  let body: { issues?: SeedIssueInput[] };
   try {
-    body = JSON.parse(rawBody) as { issues?: SeedIssueInput[]; force?: boolean };
+    body = JSON.parse(rawBody) as { issues?: SeedIssueInput[] };
   } catch {
     return c.json({ ok: false, error: "invalid json" }, 400);
   }
   if (!Array.isArray(body.issues))
     return c.json({ ok: false, error: "issues array required" }, 400);
 
-  // Insert-only operator reconciliation (force is always false over HTTP so live FSM state is never overwritten).
+  // Strictly insert-only operator reconciliation (never overwrites existing FSM state or counters).
   const res = await doStub.fetch("https://do/seed", {
     method: "POST",
-    body: JSON.stringify({ issues: body.issues, force: false }),
+    body: JSON.stringify({ issues: body.issues }),
   });
   const seedPayload = (await res.json()) as Record<string, unknown>;
   if (!res.ok) return c.json({ ok: false, ...seedPayload }, 400);

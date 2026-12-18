@@ -693,6 +693,29 @@ export const syncClosedClientErrorToKv = async (
   if (existing && existing.issueNumber !== issueNumber) {
     return { ok: true, synced: false, skipped: "issue-mismatch" };
   }
+  let liveIssue: RestIssue | null = null;
+  try {
+    liveIssue = await ghRest<RestIssue>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
+    );
+  } catch (err) {
+    if (isMissingIssueError(err)) {
+      return { ok: true, synced: false, skipped: "issue-missing" };
+    }
+    if (isTransientGitHubError(err)) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+    throw err;
+  }
+  if (!liveIssue || liveIssue.pull_request || liveIssue.state?.toLowerCase() !== "closed") {
+    return { ok: true, synced: false, skipped: "issue-reopened" };
+  }
   let commentsResp: { items: RestIssueComment[]; truncated: boolean };
   try {
     commentsResp = await fetchAllIssueComments(token, issueNumber);
@@ -709,30 +732,34 @@ export const syncClosedClientErrorToKv = async (
   if (findBridgeDuplicateTarget(commentsResp.items) !== null) {
     return { ok: true, synced: false, skipped: "duplicate-issue" };
   }
+  const nowIso = new Date(nowMs).toISOString();
   const parsed = parseClientErrorVerdict(commentsResp.items);
-  const stateReason = parseStateReason(stateReasonRaw);
+  const stateReason = parseStateReason(liveIssue.state_reason ?? stateReasonRaw);
   const verdict: ClientErrorVerdictKind =
     parsed.verdict ??
     (commentsResp.truncated
-      ? null
+      ? (existing?.verdict ?? null)
       : stateReason === "completed"
         ? "ready_for_fix"
         : stateReason === "not_planned"
           ? "not_planned"
           : null);
-  const nowIso = new Date(nowMs).toISOString();
-  const closedAtMs = parseClosedAtMs(closedAtRaw, nowMs);
+  const bodyStats = parseStatsFromIssueBody(liveIssue.body ?? "", liveIssue.created_at ?? nowIso);
+  const closedAtMs = parseClosedAtMs(liveIssue.closed_at ?? closedAtRaw, nowMs);
   const wrote = await writeKv(env, {
     fingerprint: fp,
     issueNumber,
     issueState: "closed",
     stateReason,
-    count: existing?.count ?? 1,
-    firstSeen: existing?.firstSeen ?? nowIso,
-    lastSeen: existing?.lastSeen ?? nowIso,
+    count: existing ? Math.max(existing.count, bodyStats.count) : bodyStats.count,
+    firstSeen: existing?.firstSeen ?? bodyStats.firstSeen,
+    lastSeen: existing?.lastSeen ?? bodyStats.lastSeen,
     lastGitHubSyncAt: nowIso,
-    lastBuildVersion: existing?.lastBuildVersion ?? null,
-    seenBuildVersions: existing?.seenBuildVersions ?? [],
+    lastBuildVersion: existing?.lastBuildVersion ?? bodyStats.lastBuildVersion,
+    seenBuildVersions:
+      existing && existing.seenBuildVersions.length > 0
+        ? existing.seenBuildVersions
+        : bodyStats.seenBuildVersions,
     verdict,
     targetIssue: parsed.targetIssue ?? existing?.targetIssue ?? null,
     suppressedUntil:

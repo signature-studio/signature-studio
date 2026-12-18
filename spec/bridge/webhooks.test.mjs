@@ -303,6 +303,26 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     assert.equal(depPass.kind, 'dependabot');
     assert.equal(depPass.mode, 'recheck');
 
+    // issues typed on a closed issue is ignored (base open-issue guard)
+    const closedTyped = normalizeWebhook(
+      'issues',
+      {
+        action: 'typed',
+        repository: REPO,
+        issue: {
+          number: 79,
+          state: 'closed',
+          node_id: 'I_79',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+          body: 'Closed task',
+        },
+      },
+      false,
+    );
+    assert.equal(closedTyped.kind, 'ignore');
+    assert.equal(closedTyped.reason, 'issue-not-open');
+
     // issues reopened autostart obeys same trust gates
     const reopened = normalizeWebhook(
       'issues',
@@ -409,7 +429,9 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       if (u.includes('/graphql')) {
         const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
         if (q.includes('blockedBy'))
-          return Response.json({ data: { repository: { issue: { blockedBy: { nodes: [] } } } } });
+          return Response.json({
+            data: { repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
         if (q.includes('addProjectV2ItemById'))
           return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
         return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
@@ -641,7 +663,6 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
 
     const existingIssueSeedBody = JSON.stringify({
       issues: [{ issueNumber: 88, state: 'Done', authorTrusted: false }],
-      force: true,
     });
     const existingSeedResp = await app.fetch(
       new Request('https://bridge/internal/seed', {
@@ -720,6 +741,9 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       }
       if (method === 'GET' && u.endsWith('/issues/77')) {
         return Response.json({ number: 77, state: 'closed', state_reason: 'completed', node_id: 'I_77' });
+      }
+      if (method === 'GET' && u.endsWith('/issues/952')) {
+        return Response.json({ number: 952, state: 'closed', state_reason: 'not_planned', body: '' });
       }
       if (method === 'GET' && u.includes('/comments')) return Response.json([]);
       if (method === 'POST' && u.endsWith('/issues/950/comments')) {
@@ -871,6 +895,24 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       const deqJson = await deqResp.json();
       assert.equal(deqJson.ok, true);
       assert.equal(deqJson.effects, 1);
+
+      // Redelivering the exact same pull_request dequeued delivery ID is strictly idempotent (never escalates to merge-conflict)
+      const deqDupResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', deqBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-deq-1',
+          },
+          body: deqBody,
+        }),
+        env,
+      );
+      const deqDupJson = await deqDupResp.json();
+      assert.equal(deqDupJson.ok, true);
+      assert.equal(deqDupJson.state, 'InReview');
+      assert.equal(deqDupJson.effects, 0);
 
       // Transient KV failure during closed client-error sync enqueues durable DO alarm retry (since GitHub never retries 503)
       const alarmsBeforeCe = doStorage.alarms.length;

@@ -5,12 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import {
-  BRIDGE_BOT_LOGIN,
-  DEPENDABOT_LOGIN,
-  REVIEW_BOT_LOGIN,
-  WORKER_BOT_LOGIN,
-} from '../tools/harness/constants.mjs';
+import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../tools/harness/constants.mjs';
 import { isWorkerAgentPull } from '../tools/select-targets.mjs';
 import { isWorkerBotPullAuthor, resolveBaseBranch } from '../tools/harness/resolve-base-branch.mjs';
 
@@ -116,6 +111,35 @@ esac
     const genuineRes = runSelect([mkPr()]);
     assert.equal(genuineRes.status, 0, genuineRes.stderr);
     assert.deepEqual(JSON.parse(genuineRes.stdout).targets, []);
+
+    // Operator reset (e.g. after cr_pingpong halt) with open worker PR MUST allow resuming agent/issue-1604
+    const resetDispatch =
+      '<!-- harness-v3:dispatch {"target":"worker","issue":1604,"attempt":1,"model_tier":"primary","reason":"operator-reset","idempotency_key":"worker:1604:2"} -->';
+    const resetEventPath = path.join(tmp, 'event-reset.json');
+    fs.writeFileSync(
+      resetEventPath,
+      JSON.stringify({
+        issue: { number: 1604 },
+        comment: {
+          id: 501,
+          created_at: '2026-12-15T10:05:00Z',
+          user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
+          body: resetDispatch,
+        },
+      }),
+    );
+    const resetRes = spawnSync(process.execPath, [path.join(repoRoot, 'tools/select-targets.mjs'), 'select'], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_REPO: REPO,
+        GITHUB_EVENT_NAME: 'issue_comment',
+        GITHUB_EVENT_PATH: resetEventPath,
+        MOCK_PULLS_JSON: JSON.stringify([mkPr()]),
+      },
+    });
+    assert.equal(resetRes.status, 0, resetRes.stderr);
+    assert.deepEqual(JSON.parse(resetRes.stdout).targets, [1604]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

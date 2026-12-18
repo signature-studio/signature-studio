@@ -9,18 +9,7 @@ import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './h
 
 const BRIDGE_DISPATCH_MARKER_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]*\}) -->/;
 const WORKER_REPORT_MARKER_PREFIX = '<!-- harness-v3:report ';
-const FRESH_LAUNCH_REASONS = new Set([
-  '',
-  'opened',
-  'typed',
-  'reopened',
-  'unblocked',
-  'dispatch-launch',
-  'moved-to-ready',
-  'operator-reset',
-  'stale-lease-recovery',
-  'stale-lease-slow',
-]);
+const FRESH_LAUNCH_REASONS = new Set(['', 'opened', 'typed', 'reopened', 'unblocked', 'dispatch-launch']);
 
 const maxBuffer = 256 * 1024 * 1024;
 export const DEFAULT_GH_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 45000, 60000];
@@ -35,7 +24,12 @@ const readErrStream = (v) => (Buffer.isBuffer(v) ? v.toString('utf8') : typeof v
 
 export function isTransientGhError(err) {
   if (!err) return false;
-  const text = [readErrStream(err.stderr), readErrStream(err.stdout), String(err.message ?? ''), String(err.code ?? '')].join('\n');
+  const text = [
+    readErrStream(err.stderr),
+    readErrStream(err.stdout),
+    String(err.message ?? ''),
+    String(err.code ?? ''),
+  ].join('\n');
   return TRANSIENT_GH_ERROR_RE.test(text);
 }
 
@@ -57,7 +51,9 @@ export function execGhWithRetry(
       const stderr = readErrStream(err?.stderr);
       if (isTransientGhError(err) && attempt < retryDelaysMs.length) {
         const delayMs = retryDelaysMs[attempt];
-        logFn(`gh ${args[0] ?? ''} transient failure (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms`);
+        logFn(
+          `gh ${args[0] ?? ''} transient failure (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms`,
+        );
         sleepFn(delayMs);
         continue;
       }
@@ -114,9 +110,15 @@ export function isWorkerAgentPull(pr, repo, issueNumber) {
   const num = Number(issueNumber);
   if (!Number.isInteger(num) || num <= 0) return false;
   if (String(pr.head?.ref ?? '') !== `agent/issue-${num}`) return false;
-  const repoLower = String(repo ?? '').trim().toLowerCase();
-  const headRepo = String(pr.head?.repo?.full_name ?? '').trim().toLowerCase();
-  const baseRepo = String(pr.base?.repo?.full_name ?? '').trim().toLowerCase();
+  const repoLower = String(repo ?? '')
+    .trim()
+    .toLowerCase();
+  const headRepo = String(pr.head?.repo?.full_name ?? '')
+    .trim()
+    .toLowerCase();
+  const baseRepo = String(pr.base?.repo?.full_name ?? '')
+    .trim()
+    .toLowerCase();
   return Boolean(repoLower && headRepo === repoLower && baseRepo === repoLower);
 }
 
@@ -165,7 +167,10 @@ function readEventContext() {
 }
 
 function state(repo, n, ctx = {}) {
-  const issue = api(`repos/${repo}/issues/${n}`, '{number, state, pull_request, type, user: (.user // null | if . == null then null else {login, type} end), labels: [.labels[]? | {name}]}');
+  const issue = api(
+    `repos/${repo}/issues/${n}`,
+    '{number, state, pull_request, type, user: (.user // null | if . == null then null else {login, type} end), labels: [.labels[]? | {name}]}',
+  );
   const sendback = Boolean(ctx.sendback);
   if (issue.pull_request || issue.state !== 'open' || issue.type?.name !== 'Task' || !isTrustedIssueUser(issue.user)) {
     return { issue, openBlockers: 0, subIssues: 0, openAgentPrs: 0, superseded: false, sendback };
@@ -175,20 +180,23 @@ function state(repo, n, ctx = {}) {
   const commentsPath = ctx.triggerSinceIso
     ? `repos/${repo}/issues/${n}/comments?since=${encodeURIComponent(ctx.triggerSinceIso)}&per_page=100`
     : `repos/${repo}/issues/${n}/comments?per_page=100`;
-  const comments = ctx.triggerCommentId
-    ? JSON.parse(gh('api', '--paginate', '--slurp', commentsPath)).flat()
-    : [];
+  const comments = ctx.triggerCommentId ? JSON.parse(gh('api', '--paginate', '--slurp', commentsPath)).flat() : [];
   const superseded = isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback });
   let openAgentPrs = 0;
   if (!sendback) {
     const owner = String(repo).split('/')[0];
     const ref = `agent/issue-${n}`;
     const pulls = api(`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${ref}`)}&per_page=10`);
-    openAgentPrs = Array.isArray(pulls)
-      ? pulls.filter((p) => isWorkerAgentPull(p, repo, n)).length
-      : 0;
+    openAgentPrs = Array.isArray(pulls) ? pulls.filter((p) => isWorkerAgentPull(p, repo, n)).length : 0;
   }
-  return { issue, openBlockers: blocked.filter((b) => b.state === 'open').length, subIssues: subs.length, openAgentPrs, superseded, sendback };
+  return {
+    issue,
+    openBlockers: blocked.filter((b) => b.state === 'open').length,
+    subIssues: subs.length,
+    openAgentPrs,
+    superseded,
+    sendback,
+  };
 }
 
 export function candidates(eventName, event) {

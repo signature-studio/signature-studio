@@ -124,16 +124,15 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.deepEqual(r.recovered, [20]);
     assert.equal(store.getIssue(20)?.substantiveFailures, 1);
 
-    // Seed idempotency: force=false skips existing, force=true updates; authorTrusted defaults false (L-111)
+    // Seed idempotency: strictly insert-only (skips existing); authorTrusted defaults false (L-111)
     const s1 = store.seedIssues(
       [
         { issueNumber: 20, state: 'Backlog' },
         { issueNumber: 30, state: 'Ready' },
       ],
       T0 + 5000,
-      false,
     );
-    assert.deepEqual(s1, { inserted: 1, updated: 0, skipped: 1 });
+    assert.deepEqual(s1, { inserted: 1, skipped: 1 });
     assert.equal(store.getIssue(20)?.state, 'Running');
     assert.equal(store.getIssue(30)?.authorTrusted, false);
     assert.throws(() => store.seedIssues([{ issueNumber: -5, state: 'Ready' }], T0), /Invalid issueNumber/);
@@ -141,9 +140,9 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.throws(() => store.seedIssues([{ issueNumber: 32, state: 'InReview' }], T0), /activePrNumber/);
     store.seedIssues([{ issueNumber: 33, state: 'Running', isTask: true, authorTrusted: true }], T0 + 5500);
     assert.equal(store.getIssue(33)?.leaseExpiresAt, T0 + 5500 + FSM_THRESHOLDS.leaseMs);
-    const s2 = store.seedIssues([{ issueNumber: 20, state: 'Backlog' }], T0 + 6000, true);
-    assert.deepEqual(s2, { inserted: 0, updated: 1, skipped: 0 });
-    assert.equal(store.getIssue(20)?.state, 'Backlog');
+    const s2 = store.seedIssues([{ issueNumber: 20, state: 'Backlog' }], T0 + 6000);
+    assert.deepEqual(s2, { inserted: 0, skipped: 1 });
+    assert.equal(store.getIssue(20)?.state, 'Running');
   });
 
   it('persists dependabot_prs, enforces cooldowns, and serves BridgeStateDO HTTP endpoints', async () => {
@@ -460,5 +459,17 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(store.listDueClosedClientErrorRetries(nextCe).length, 1);
     store.ackClosedClientErrorRetry(901);
     assert.equal(store.listDueClosedClientErrorRetries(nextCe + 1000).length, 0);
+
+    // Malformed ce_close_retry row is purged by getNextAlarmTime() instead of pinning alarm at 1 Hz
+    if (drained.outboxId) store.ackOutbox(drained.outboxId);
+    if (afterCooldown.outboxId) store.ackOutbox(afterCooldown.outboxId);
+    store.setMeta('ce_close_retry:bad', JSON.stringify({ nextAttemptAt: T0 - 1000 }));
+    assert.equal(store.getNextAlarmTime(), null);
+    assert.equal(store.getMeta('ce_close_retry:bad'), null);
+    assert.throws(
+      () =>
+        store.enqueueClosedClientErrorRetry({ fingerprint: '', issueNumber: 0, stateReason: null, closedAt: null }, T0),
+      /Invalid closed client-error retry payload/,
+    );
   });
 });

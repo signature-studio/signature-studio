@@ -59,6 +59,7 @@ export type NormalizedWebhook =
       headSha: string;
       reason: string | null;
       dirty: boolean;
+      idempotencyKey?: string;
       killSwitch: boolean;
     }
   | {
@@ -250,6 +251,10 @@ export const normalizeWebhook = (
       const body = asStr(issue.body) ?? "";
 
       if (action === "opened" || action === "typed" || action === "reopened") {
+        const issueState = asStr(issue.state);
+        if (issueState !== null && issueState.toLowerCase() !== "open") {
+          return { kind: "ignore", reason: "issue-not-open" };
+        }
         return {
           kind: "issue-event",
           issueNumber,
@@ -422,6 +427,7 @@ export const normalizeWebhook = (
           headSha,
           reason: asStr(payload.reason),
           dirty,
+          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
           killSwitch,
         };
       }
