@@ -22,8 +22,23 @@ worker_res="${WORKER_RES:-failure}"
 pr_res="${PR_RES:-skipped}"
 review_res="${REVIEW_RES:-skipped}"
 art_dir="${ARTIFACT_DIR:-$RUNNER_TEMP/artifacts}"
-pr_art_dir="${PR_ARTIFACT_DIR:-$art_dir/agent-v3-pr-${ISSUE}}"
-review_art_dir="${REVIEW_ARTIFACT_DIR:-$art_dir/agent-v3-review-${ISSUE}}"
+# Trust-boundary isolation (#1316/#1317): when flat single-artifact extraction places worker-writable
+# meta.json directly at $art_dir root, never descend into $art_dir/agent-v3-{pr,review}-$ISSUE
+# unless explicit PR_ARTIFACT_DIR / REVIEW_ARTIFACT_DIR were passed by the caller.
+if [ -n "${PR_ARTIFACT_DIR+x}" ]; then
+  pr_art_dir="$PR_ARTIFACT_DIR"
+elif [ -e "$art_dir/meta.json" ] || [ -L "$art_dir/meta.json" ]; then
+  pr_art_dir=""
+else
+  pr_art_dir="$art_dir/agent-v3-pr-${ISSUE}"
+fi
+if [ -n "${REVIEW_ARTIFACT_DIR+x}" ]; then
+  review_art_dir="$REVIEW_ARTIFACT_DIR"
+elif [ -e "$art_dir/meta.json" ] || [ -L "$art_dir/meta.json" ]; then
+  review_art_dir=""
+else
+  review_art_dir="$art_dir/agent-v3-review-${ISSUE}"
+fi
 outcome_file="${OUTCOME_FILE:-$RUNNER_TEMP/outcome.json}"
 
 [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || attempt=1

@@ -16,7 +16,7 @@ sha=${GITHUB_SHA:-}
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "verify-deploy-head: invalid GITHUB_SHA: $sha" >&2; exit 1; }
 
 read -r -a delays <<< "${VERIFY_DEPLOY_RETRY_DELAYS:-2 4 8}"
-read -r -a workflows <<< "${VERIFY_DEPLOY_WORKFLOWS:-engine-build.yml app-ci.yml}"
+read -r -a workflows <<< "${VERIFY_DEPLOY_WORKFLOWS:-ci.yml}"
 
 # Returns: 0 with valid JSON on stdout; 1 on any API/HTTP error (including 404, fail-closed).
 gh_api_json() {
@@ -81,7 +81,7 @@ fi
 # Production build, gate & runtime scope (GHS-06 / C-07): exact union of app_diff and eng_diff so no
 # failed/deployed gate, guard, spec, E2E, perf-gate, app, engine, or workflow commit is bypassed while
 # preserving rollback-safe non-starving deploy semantics (allowing ahead commits not yet deployed to prod).
-PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|guard/|spec/|tools/e2e/|tools/ab/|tools/perf-gate/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|tools/harness-v2/|\.github/workflows/(engine-build|app-ci)\.yml$|\.github/actions/)'
+PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|guard/|spec/|tools/e2e/|tools/ab/|tools/perf-gate/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|\.github/workflows/ci\.yml$|\.github/actions/)'
 
 in_scope=$(jq -r --arg re "$PROD_RUNTIME_SCOPE_RE" '
   [.files[] | (.filename, (.previous_filename // empty)) | select(test($re))] | unique | .[]

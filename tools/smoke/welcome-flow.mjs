@@ -151,7 +151,7 @@ async function untilIdle(sess, cond, ms) {
   }
 }
 
-/** a flow result passes (matching tools/harness-v2/verify-engine-bundle.sh plus standIn === false) */
+/** a flow result passes (matching tools/harness/verify-engine-bundle.sh plus standIn === false) */
 export const flowPasses = (r) =>
   r !== null && typeof r === 'object' &&
   r.error === null &&

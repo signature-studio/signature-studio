@@ -19,11 +19,6 @@ import {
   splitDiffChunks,
   validateReviewVerdict,
 } from '../../tools/harness/llm-review.mjs';
-import {
-  buildContextualDiff as buildContextualDiffV2,
-  buildReviewPrompt as buildReviewPromptV2,
-  collapseLargeDeletedFiles as collapseLargeDeletedFilesV2,
-} from '../../tools/harness-v2/llm-review.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
@@ -198,16 +193,7 @@ test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving
   assert.equal(built.mode, 'function-context');
   assert.equal(built.withinSingleChunk, true);
   assert.ok(built.diff.includes('pure deleted file body omitted: 200 lines'));
-
-  // Parity coverage on the live V2 llm-review.mjs copy (collapseLargeDeletedFiles + buildContextualDiff + chunk note)
-  const v2Collapsed = collapseLargeDeletedFilesV2(rawCombined);
-  assert.equal(v2Collapsed, collapsed);
-  const v2Built = buildContextualDiffV2('origin/main', 'FETCH_HEAD', {
-    maxChars: 10000,
-    runGit: () => rawCombined,
-  });
-  assert.equal(v2Built.diff, built.diff);
-  const v2Prompt = buildReviewPromptV2({
+  const v3Prompt = buildReviewPrompt({
     agentsMd: '# AGENTS',
     pr: {
       number: 1,
@@ -217,11 +203,11 @@ test('collapseLargeDeletedFiles omits >4KiB pure-deleted bodies while preserving
       base: { ref: 'main' },
     },
     diffStat: 'pm-work/findings/huge.md | 200 ---',
-    diffPatch: v2Built.diff,
+    diffPatch: built.diff,
     chunkIndex: 1,
     chunkTotal: 2,
   });
-  assert.match(v2Prompt, /pure-deleted file bodies may be summarized to headers and line counts/);
+  assert.match(v3Prompt, /pure-deleted file bodies may be summarized to headers and line counts/);
 });
 
 test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on REQUEST_CHANGES verdict', () => {

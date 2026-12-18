@@ -1,0 +1,776 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..');
+const WF_DIR = path.join(REPO, '.github', 'workflows');
+const ACT_DIR = path.join(REPO, '.github', 'actions');
+
+/**
+ * Minimal real YAML parser covering the full subset used by GitHub Actions workflows, composite
+ * actions, Dependabot configs, and actions.lock (block mappings/sequences, quoted scalars,
+ * literal/folded block scalars, inline flow sequences/maps, comments, and line metadata).
+ */
+export function parseYaml(text) {
+  const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+
+  function stripComment(s) {
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && s[i + 1] === "'") {
+          i += 1;
+        } else {
+          inSingle = !inSingle;
+        }
+      } else if (ch === '"' && !inSingle) {
+        if (inDouble && ch === '"' && s[i - 1] === '\\') continue;
+        inDouble = !inDouble;
+      } else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(s[i - 1]))) {
+        return s.slice(0, i).trimEnd();
+      }
+    }
+    return s.trimEnd();
+  }
+
+  function parseScalar(raw) {
+    const s = stripComment(raw).trim();
+    if (s === '' || s === 'null' || s === '~') return null;
+    if (s === 'true') return true;
+    if (s === 'false') return false;
+    if (s === '{}') return {};
+    if (s === '[]') return [];
+    if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+      return s.slice(1, -1).replace(/''/g, "'");
+    }
+    if (s.startsWith('[') && s.endsWith(']')) {
+      const inner = s.slice(1, -1).trim();
+      if (!inner) return [];
+      return splitFlow(inner).map((item) => parseScalar(item));
+    }
+    if (s.startsWith('{') && s.endsWith('}')) {
+      const inner = s.slice(1, -1).trim();
+      if (!inner) return {};
+      const out = {};
+      for (const pair of splitFlow(inner)) {
+        const idx = findColon(pair);
+        if (idx === -1) throw new Error(`Invalid flow map entry: ${pair}`);
+        const k = String(parseScalar(pair.slice(0, idx)));
+        out[k] = parseScalar(pair.slice(idx + 1));
+      }
+      return out;
+    }
+    if (/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(s)) return Number(s);
+    return s;
+  }
+
+  function splitFlow(str) {
+    const parts = [];
+    let cur = '';
+    let inS = false;
+    let inD = false;
+    let depth = 0;
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      if (ch === "'" && !inD) inS = !inS;
+      else if (ch === '"' && !inS && str[i - 1] !== '\\') inD = !inD;
+      else if (!inS && !inD) {
+        if (ch === '[' || ch === '{') depth += 1;
+        else if (ch === ']' || ch === '}') depth -= 1;
+        else if (ch === ',' && depth === 0) {
+          parts.push(cur);
+          cur = '';
+          continue;
+        }
+      }
+      cur += ch;
+    }
+    if (cur.trim() !== '') parts.push(cur);
+    return parts;
+  }
+
+  function findColon(s) {
+    let inS = false;
+    let inD = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (ch === "'" && !inD) inS = !inS;
+      else if (ch === '"' && !inS && s[i - 1] !== '\\') inD = !inD;
+      else if (ch === ':' && !inS && !inD && (i + 1 === s.length || /\s/.test(s[i + 1]))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function nextNonEmpty(from) {
+    for (let i = from; i < rawLines.length; i += 1) {
+      const trimmed = rawLines[i].trim();
+      if (trimmed !== '' && !trimmed.startsWith('#')) return i;
+    }
+    return rawLines.length;
+  }
+
+  function indentOf(i) {
+    const m = /^ */.exec(rawLines[i]);
+    return m ? m[0].length : 0;
+  }
+
+  function parseBlockScalar(startLine, parentIndent, indicator) {
+    const folded = indicator.startsWith('>');
+    const chompStrip = indicator.includes('-');
+    const lines = [];
+    let blockIndent = null;
+    let i = startLine;
+    while (i < rawLines.length) {
+      const line = rawLines[i];
+      if (line.trim() === '') {
+        lines.push('');
+        i += 1;
+        continue;
+      }
+      const ind = indentOf(i);
+      if (ind <= parentIndent) break;
+      if (blockIndent === null) blockIndent = ind;
+      lines.push(line.slice(Math.min(blockIndent, ind)));
+      i += 1;
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    const joined = folded ? lines.join(' ').trim() : lines.join('\n') + (chompStrip ? '' : '\n');
+    return { value: joined, next: i };
+  }
+
+  function parseNode(start, minIndent) {
+    const idx = nextNonEmpty(start);
+    if (idx >= rawLines.length) return { value: null, next: rawLines.length };
+    const ind = indentOf(idx);
+    if (ind < minIndent) return { value: null, next: idx };
+    const trimmed = rawLines[idx].slice(ind);
+    if (trimmed === '-' || trimmed.startsWith('- ')) {
+      return parseSequence(idx, ind);
+    }
+    return parseMapping(idx, ind);
+  }
+
+  function parseSequence(start, seqIndent) {
+    const arr = [];
+    let i = start;
+    while (i < rawLines.length) {
+      i = nextNonEmpty(i);
+      if (i >= rawLines.length) break;
+      const ind = indentOf(i);
+      if (ind < seqIndent) break;
+      if (ind > seqIndent) throw new Error(`Unexpected sequence indentation at line ${i + 1}`);
+      const rest = rawLines[i].slice(ind);
+      if (rest !== '-' && !rest.startsWith('- ')) break;
+      const afterDash = rest.slice(1).trimStart();
+      if (afterDash === '' || afterDash.startsWith('#')) {
+        const child = parseNode(i + 1, seqIndent + 1);
+        arr.push(child.value);
+        i = child.next;
+        continue;
+      }
+      const colonIdx = findColon(afterDash);
+      if (colonIdx !== -1) {
+        const itemIndent = ind + 2;
+        const obj = {};
+        const key = String(parseScalar(afterDash.slice(0, colonIdx)));
+        const valRaw = afterDash.slice(colonIdx + 1).trim();
+        const valNoComment = stripComment(valRaw).trim();
+        if (/^[|>][-+0-9]*$/.test(valNoComment)) {
+          const b = parseBlockScalar(i + 1, itemIndent, valNoComment);
+          obj[key] = b.value;
+          i = b.next;
+        } else if (valNoComment === '') {
+          const nextIdx = nextNonEmpty(i + 1);
+          if (nextIdx < rawLines.length && indentOf(nextIdx) > itemIndent) {
+            const child = parseNode(nextIdx, itemIndent + 1);
+            obj[key] = child.value;
+            i = child.next;
+          } else {
+            obj[key] = null;
+            i += 1;
+          }
+        } else {
+          obj[key] = parseScalar(valRaw);
+          i += 1;
+        }
+        const more = parseMapping(i, itemIndent, obj);
+        arr.push(more.value);
+        i = more.next;
+      } else {
+        arr.push(parseScalar(afterDash));
+        i += 1;
+      }
+    }
+    return { value: arr, next: i };
+  }
+
+  function parseMapping(start, mapIndent, target = {}) {
+    let i = start;
+    while (i < rawLines.length) {
+      i = nextNonEmpty(i);
+      if (i >= rawLines.length) break;
+      const ind = indentOf(i);
+      if (ind < mapIndent) break;
+      if (ind > mapIndent) throw new Error(`Unexpected mapping indentation at line ${i + 1}`);
+      const content = rawLines[i].slice(ind);
+      if (content === '-' || content.startsWith('- ')) break;
+      const colonIdx = findColon(content);
+      if (colonIdx === -1) throw new Error(`Expected key: value at line ${i + 1}: ${content}`);
+      const key = String(parseScalar(content.slice(0, colonIdx)));
+      const valRaw = content.slice(colonIdx + 1).trim();
+      const valNoComment = stripComment(valRaw).trim();
+      if (/^[|>][-+0-9]*$/.test(valNoComment)) {
+        const b = parseBlockScalar(i + 1, mapIndent, valNoComment);
+        target[key] = b.value;
+        i = b.next;
+      } else if (valNoComment === '') {
+        const nextIdx = nextNonEmpty(i + 1);
+        if (nextIdx < rawLines.length && indentOf(nextIdx) > mapIndent) {
+          const child = parseNode(nextIdx, mapIndent + 1);
+          target[key] = child.value;
+          i = child.next;
+        } else if (
+          nextIdx < rawLines.length &&
+          indentOf(nextIdx) === mapIndent &&
+          (rawLines[nextIdx].slice(mapIndent) === '-' || rawLines[nextIdx].slice(mapIndent).startsWith('- '))
+        ) {
+          const child = parseSequence(nextIdx, mapIndent);
+          target[key] = child.value;
+          i = child.next;
+        } else {
+          target[key] = null;
+          i += 1;
+        }
+      } else {
+        target[key] = parseScalar(valRaw);
+        i += 1;
+      }
+    }
+    return { value: target, next: i };
+  }
+
+  const parsed = parseNode(0, 0);
+  return parsed.value ?? {};
+}
+
+function collectWorkflowFiles() {
+  return fs
+    .readdirSync(WF_DIR)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .sort();
+}
+
+function collectActionFiles() {
+  return fs
+    .readdirSync(ACT_DIR)
+    .map((d) => path.join(ACT_DIR, d, 'action.yml'))
+    .filter((p) => fs.existsSync(p))
+    .sort();
+}
+
+function iterSteps(doc) {
+  const steps = [];
+  if (doc?.jobs && typeof doc.jobs === 'object') {
+    for (const [jobId, job] of Object.entries(doc.jobs)) {
+      if (job?.uses) steps.push({ scope: `job:${jobId}`, uses: job.uses, jobLevel: true });
+      for (const step of job?.steps ?? []) {
+        steps.push({ scope: `job:${jobId}`, ...step, jobLevel: false });
+      }
+    }
+  }
+  for (const step of doc?.runs?.steps ?? []) {
+    steps.push({ scope: 'composite', ...step, jobLevel: false });
+  }
+  return steps;
+}
+
+describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed YAML)', () => {
+  const wfFiles = collectWorkflowFiles();
+  const actionFiles = collectActionFiles();
+  const lockText = fs.readFileSync(path.join(WF_DIR, 'actions.lock'), 'utf8');
+  const lockDoc = parseYaml(lockText);
+
+  it('contains the exact 6 V3 workflows and zero retired V2 workflows', () => {
+    assert.deepEqual(wfFiles, ['ci.yml', 'dispatch.yml', 'pm.yml', 'quarantine.yml', 'review.yml', 'worker.yml']);
+    for (const retired of ['app-ci.yml', 'engine-build.yml', 'agent-v2.yml', 'pr-review.yml', 'pm-triage.yml']) {
+      assert.equal(fs.existsSync(path.join(WF_DIR, retired)), false, `retired workflow still present: ${retired}`);
+    }
+    assert.equal(fs.existsSync(path.join(REPO, 'tools', 'harness-v2')), false, 'tools/harness-v2 must be deleted');
+  });
+
+  it('enforces Path B trigger topology (sole issue_comment = dispatch.yml; zero HRN-03 issue triggers)', () => {
+    const expectedTriggers = {
+      'ci.yml': ['merge_group', 'pull_request', 'push', 'workflow_call'],
+      'dispatch.yml': ['issue_comment'],
+      'pm.yml': ['workflow_call'],
+      'quarantine.yml': ['pull_request', 'workflow_dispatch'],
+      'review.yml': ['pull_request', 'workflow_call'],
+      'worker.yml': ['workflow_call'],
+    };
+
+    for (const file of wfFiles) {
+      const raw = fs.readFileSync(path.join(WF_DIR, file), 'utf8');
+      const doc = parseYaml(raw);
+      assert.equal(typeof doc.on, 'object', `${file}: on must be a block mapping`);
+      const events = Object.keys(doc.on).sort();
+      assert.deepEqual(events, expectedTriggers[file], `${file}: unexpected on: triggers`);
+      for (const forbidden of ['workflow_run', 'schedule', 'pull_request_target']) {
+        assert.equal(Object.hasOwn(doc.on, forbidden), false, `${file}: forbidden trigger ${forbidden}`);
+      }
+      // L-101 block-style YAML check
+      assert.equal(/^(?:on|jobs):\s*[[{]/m.test(raw), false, `${file}: flow-style on:/jobs: forbidden (L-101)`);
+    }
+
+    const dispatchDoc = parseYaml(fs.readFileSync(path.join(WF_DIR, 'dispatch.yml'), 'utf8'));
+    assert.match(
+      String(dispatchDoc.jobs?.parse?.if ?? ''),
+      /oc-bridge-for-signature-studio\[bot\]/,
+      'dispatch.yml parse job must gate on oc-bridge bot login',
+    );
+    assert.match(
+      String(dispatchDoc.jobs?.parse?.if ?? ''),
+      /<!-- harness-v3:dispatch /,
+      'dispatch.yml parse job must gate on harness-v3:dispatch marker',
+    );
+    assert.deepEqual(Object.keys(dispatchDoc.permissions ?? {}), [], 'dispatch.yml top-level permissions must be {}');
+  });
+
+  it('ci.yml emits exact ruleset #28476868 required check names and hardened deploy-prod', () => {
+    const ci = parseYaml(fs.readFileSync(path.join(WF_DIR, 'ci.yml'), 'utf8'));
+    const jobNames = Object.values(ci.jobs).map((j) => j.name);
+    assert.ok(jobNames.includes('Merge Gate (app-ci)'), 'ci.yml must emit exact job name "Merge Gate (app-ci)"');
+    assert.ok(
+      jobNames.includes('Merge Gate (engine-build)'),
+      'ci.yml must emit exact job name "Merge Gate (engine-build)"',
+    );
+    assert.deepEqual(ci.jobs['deploy-prod'].permissions, { contents: 'read', actions: 'read' });
+    const deployRuns = (ci.jobs['deploy-prod'].steps ?? []).map((s) => s.run ?? '');
+    assert.ok(
+      deployRuns.some((r) => r.includes('tools/harness/post-deploy-check.sh')),
+      'deploy-prod must run tools/harness/post-deploy-check.sh (LIVE-01)',
+    );
+    const deployAction = parseYaml(fs.readFileSync(path.join(ACT_DIR, 'deploy-worker', 'action.yml'), 'utf8'));
+    const actionRuns = (deployAction.runs?.steps ?? []).map((s) => s.run ?? '');
+    assert.ok(actionRuns.some((r) => r.includes('tools/harness/verify-deploy-head.sh')));
+    assert.ok(actionRuns.some((r) => r.includes('ss-build upload --no-prune')));
+  });
+
+  it('locks 100% of external uses: to immutable 40-char SHAs + owner/repo IDs in actions.lock and unifies download-artifact v8.0.2 (DLV-06)', () => {
+    assert.equal(lockDoc.version, 'v0.0.3', 'actions.lock must use v0.0.3 schema');
+    const lockedDeps = lockDoc.dependencies ?? {};
+    const depKeys = Object.keys(lockedDeps);
+    assert.ok(depKeys.length >= 6, 'actions.lock must list pinned dependencies');
+    for (const [depKey, meta] of Object.entries(lockedDeps)) {
+      assert.match(String(meta?.commit ?? ''), /^sha1-[0-9a-f]{40}$/, `actions.lock ${depKey}: missing 40-char sha1`);
+      assert.ok(Number.isInteger(meta?.owner_id) && meta.owner_id > 0, `actions.lock ${depKey}: missing owner_id`);
+      assert.ok(Number.isInteger(meta?.repo_id) && meta.repo_id > 0, `actions.lock ${depKey}: missing repo_id`);
+      assert.doesNotMatch(
+        String(meta?.ref ?? ''),
+        /^(main|master|HEAD)$/,
+        `actions.lock ${depKey}: branch ref forbidden`,
+      );
+    }
+
+    const lockedWorkflows = lockDoc.workflows ?? {};
+    assert.deepEqual(
+      Object.keys(lockedWorkflows).sort(),
+      wfFiles.map((f) => `.github/workflows/${f}`).sort(),
+      'actions.lock workflows map must match the exact 6 V3 workflows',
+    );
+
+    const normalizeDep = (ref) => ref.replace(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/[^@]+(@.+)$/, '$1$2');
+    const actionDeps = new Map();
+    for (const fullPath of actionFiles) {
+      const rel = path.relative(REPO, fullPath);
+      const doc = parseYaml(fs.readFileSync(fullPath, 'utf8'));
+      const deps = new Set();
+      for (const step of iterSteps(doc)) {
+        if (!step.uses) continue;
+        const ref = String(step.uses).trim();
+        assert.doesNotMatch(
+          ref,
+          /@[0-9a-f]{40}$/,
+          `${rel}: bare SHA conflicts with actions.lock (causes startup_failure)`,
+        );
+        const base = normalizeDep(ref);
+        assert.ok(
+          Object.hasOwn(lockedDeps, base),
+          `${rel} (${step.scope}): external action ${ref} not locked in actions.lock`,
+        );
+        if (base.startsWith('actions/download-artifact@')) {
+          assert.equal(base, 'actions/download-artifact@v8.0.2', `${rel}: download-artifact must be unified on v8.0.2`);
+        }
+        deps.add(base);
+      }
+      actionDeps.set(path.basename(path.dirname(fullPath)), deps);
+    }
+
+    for (const file of wfFiles) {
+      const fullPath = path.join(WF_DIR, file);
+      const rel = path.relative(REPO, fullPath);
+      const doc = parseYaml(fs.readFileSync(fullPath, 'utf8'));
+      const expected = new Set();
+      for (const step of iterSteps(doc)) {
+        if (!step.uses) continue;
+        const ref = String(step.uses).trim();
+        if (ref.startsWith('$/')) {
+          assert.match(ref, /^\$\/\.github\/actions\/[A-Za-z0-9_.-]+$/, `${rel}: invalid local action ${ref}`);
+          const actName = ref.slice('$/'.length + '.github/actions/'.length);
+          assert.ok(actionDeps.has(actName), `${rel}: local action missing on disk: ${ref}`);
+          for (const d of actionDeps.get(actName)) expected.add(d);
+          continue;
+        }
+        if (ref.startsWith('./.github/workflows/')) {
+          assert.equal(file, 'dispatch.yml', `${rel}: reusable workflow call only allowed in dispatch.yml`);
+          assert.ok(fs.existsSync(path.join(REPO, ref.slice(2))), `${rel}: target workflow missing: ${ref}`);
+          continue;
+        }
+        assert.doesNotMatch(
+          ref,
+          /@[0-9a-f]{40}$/,
+          `${rel}: bare SHA conflicts with actions.lock (causes startup_failure)`,
+        );
+        const base = normalizeDep(ref);
+        assert.ok(
+          Object.hasOwn(lockedDeps, base),
+          `${rel} (${step.scope}): external action ${ref} not locked in actions.lock`,
+        );
+        if (base.startsWith('actions/download-artifact@')) {
+          assert.equal(base, 'actions/download-artifact@v8.0.2', `${rel}: download-artifact must be unified on v8.0.2`);
+        }
+        expected.add(base);
+      }
+      assert.deepEqual(
+        [...(lockedWorkflows[rel] ?? [])].sort(),
+        [...expected].sort(),
+        `actions.lock workflow entry for ${rel} must match exact direct + transitive external uses`,
+      );
+    }
+  });
+
+  it('enforces least privilege (zero github.token write, job-scoped OIDC only) and short script-backed run: steps (HRN-14/15/25)', () => {
+    const allowedOidc = {
+      'worker.yml': new Set(['worker']),
+      'review.yml': new Set(['llm-review']),
+      'pm.yml': new Set(['pm-plan']),
+      'dispatch.yml': new Set(['worker', 'pm', 'review-recheck']),
+    };
+
+    const allFiles = [...wfFiles.map((f) => path.join(WF_DIR, f)), ...actionFiles];
+    for (const fullPath of allFiles) {
+      const rel = path.relative(REPO, fullPath);
+      const bn = path.basename(fullPath);
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const doc = parseYaml(raw);
+
+      assert.equal(raw.includes('tools/harness-v2/'), false, `${rel}: stale tools/harness-v2/ reference`);
+      assert.equal(
+        /hashFiles\([^)]*'lift\/\*\*'\s*,\s*'ci\/\*\*'/.test(raw),
+        false,
+        `${rel}: duplicated engine-bundle hashFiles(...) must use tools/harness/bundle-cache-key.sh (HRN-14)`,
+      );
+
+      // Permissions check
+      if (doc.permissions && typeof doc.permissions === 'object') {
+        for (const [scope, level] of Object.entries(doc.permissions)) {
+          assert.notEqual(level, 'write', `${rel}: top-level ${scope}: write forbidden`);
+        }
+      }
+      for (const [jobId, job] of Object.entries(doc.jobs ?? {})) {
+        for (const [scope, level] of Object.entries(job?.permissions ?? {})) {
+          if (scope === 'id-token' && level === 'write') {
+            assert.ok(allowedOidc[bn]?.has(jobId), `${rel}: id-token: write not allowed on job ${jobId}`);
+          } else {
+            assert.notEqual(level, 'write', `${rel}: job ${jobId} ${scope}: write forbidden (L-109)`);
+          }
+        }
+      }
+
+      // Inline run: structural limits
+      for (const step of iterSteps(doc)) {
+        if (typeof step.run !== 'string') continue;
+        const lines = step.run.replace(/\n$/, '').split('\n');
+        assert.ok(lines.length <= 15, `${rel} (${step.scope}): run: exceeds 15 lines (${lines.length})`);
+        for (const l of lines) {
+          assert.ok(l.length <= 220, `${rel} (${step.scope}): run: line exceeds 220 chars (${l.length})`);
+          assert.equal(
+            l.includes('${{'),
+            false,
+            `${rel} (${step.scope}): direct \${{ }} inside run: forbidden (HRN-25)`,
+          );
+        }
+      }
+    }
+  });
+
+  it('dependabot.yml includes /pm-work/project-bridge npm and guard/deploy-lint.sh exits 0', () => {
+    const dep = parseYaml(fs.readFileSync(path.join(REPO, '.github', 'dependabot.yml'), 'utf8'));
+    const dirs = (dep.updates ?? []).map((u) => `${u['package-ecosystem']}:${u.directory}`);
+    assert.ok(dirs.includes('github-actions:/'));
+    assert.ok(dirs.includes('cargo:/lift'));
+    assert.ok(dirs.includes('npm:/app'));
+    assert.ok(dirs.includes('npm:/pm-work/project-bridge'));
+
+    const res = spawnSync('bash', [path.join(REPO, 'guard', 'deploy-lint.sh')], {
+      cwd: REPO,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+  });
+
+  it('composite actions declare using: composite with zero nested $/ calls and shallow fetches use forced + refspecs', () => {
+    for (const fullPath of actionFiles) {
+      const rel = path.relative(REPO, fullPath);
+      const doc = parseYaml(fs.readFileSync(fullPath, 'utf8'));
+      assert.equal(doc?.runs?.using, 'composite', `${rel}: must declare runs.using: composite`);
+      for (const step of doc?.runs?.steps ?? []) {
+        if (step.uses) {
+          assert.equal(String(step.uses).startsWith('$/'), false, `${rel}: nested $/ composite call forbidden`);
+        }
+      }
+    }
+    const fetchFiles = [
+      ...wfFiles.map((f) => path.join(WF_DIR, f)),
+      ...actionFiles,
+      ...fs
+        .readdirSync(path.join(REPO, 'tools', 'harness'))
+        .filter((f) => f.endsWith('.sh'))
+        .map((f) => path.join(REPO, 'tools', 'harness', f)),
+    ];
+    for (const fullPath of fetchFiles) {
+      const rel = path.relative(REPO, fullPath);
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      for (const line of raw.split('\n')) {
+        if (!line.includes('git') || !line.includes('fetch') || !line.includes('--depth=1')) continue;
+        if (line.trim().startsWith('#')) continue;
+        if (line.includes('refs/heads/main:refs/remotes/origin/main')) {
+          assert.ok(
+            line.includes('+refs/heads/main:refs/remotes/origin/main'),
+            `${rel}: shallow --depth=1 main fetch must use forced + refspec`,
+          );
+        }
+      }
+    }
+  });
+});
+
+describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan, merge-gate, quarantine-matrix)', () => {
+  it('dispatch.mjs validates all 4 Path B targets and fails closed on untrusted/malformed comments', async () => {
+    const { parseDispatch } = await import('../../tools/harness/dispatch.mjs');
+    const sha = 'a'.repeat(40);
+    const bot = { login: 'oc-bridge-for-signature-studio[bot]', type: 'Bot' };
+    const mk = (payload, { num = 42, isPr = false, user = bot, extra = '\nHuman summary' } = {}) => ({
+      action: 'created',
+      issue: isPr ? { number: num, pull_request: { url: 'https://x' } } : { number: num },
+      comment: { user, body: `<!-- harness-v3:dispatch ${JSON.stringify(payload)} -->${extra}` },
+    });
+
+    const w = parseDispatch(
+      mk({
+        target: 'worker',
+        issue: 42,
+        attempt: 2,
+        model_tier: 'slow',
+        reason: 'retry-after-fail',
+        idempotency_key: 'worker:42:2',
+      }),
+    );
+    assert.equal(w.ok, true);
+    assert.equal(w.outputs.target, 'worker');
+    assert.equal(w.outputs.model_tier, 'slow');
+
+    const p = parseDispatch(mk({ target: 'pm', issue: 42, mode: 'decompose', idempotency_key: 'pm:42:1' }));
+    assert.equal(p.ok, true);
+    assert.equal(p.outputs.mode, 'decompose');
+
+    const d = parseDispatch(
+      mk({ target: 'dependabot-ci', pr: 99, head_sha: sha, idempotency_key: 'dep:99:1' }, { num: 99, isPr: true }),
+    );
+    assert.equal(d.ok, true);
+    assert.equal(d.outputs.head_sha, sha);
+
+    const r = parseDispatch(
+      mk(
+        {
+          target: 'review-recheck',
+          pr: 99,
+          head_sha: sha,
+          mode: 'auto-merge',
+          idempotency_key: 'rev:99:1',
+        },
+        { num: 99, isPr: true },
+      ),
+    );
+    assert.equal(r.ok, true);
+    assert.equal(r.outputs.mode, 'auto-merge');
+
+    // Negative fail-closed cases
+    assert.equal(
+      parseDispatch(
+        mk(
+          { target: 'worker', issue: 42, attempt: 1, model_tier: 'primary', idempotency_key: 'k' },
+          { user: { login: 'pycabbage', type: 'User' } },
+        ),
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseDispatch(
+        mk({ target: 'worker', issue: 99, attempt: 1, model_tier: 'primary', idempotency_key: 'k' }, { num: 42 }),
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseDispatch(
+        mk({ target: 'dependabot-ci', pr: 42, head_sha: sha, idempotency_key: 'k' }, { num: 42, isPr: false }),
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseDispatch(
+        mk({
+          target: 'worker',
+          issue: 42,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'k',
+          extraKey: 1,
+        }),
+      ).ok,
+      false,
+    );
+    assert.equal(parseDispatch(mk({ target: 'pm', issue: 42, mode: 'evil', idempotency_key: 'k' })).ok, false);
+  });
+
+  it('resolve-review-pr.mjs validates open same-repo non-dependabot PRs and maps modes cleanly', async () => {
+    const { validateReviewPr } = await import('../../tools/harness/resolve-review-pr.mjs');
+    const sha = 'b'.repeat(40);
+    const pr = {
+      number: 77,
+      state: 'open',
+      draft: false,
+      user: { login: 'oc-worker-for-signature-studio[bot]' },
+      head: { sha, repo: { full_name: 'signature-studio/signature-studio' } },
+      base: { ref: 'main', repo: { full_name: 'signature-studio/signature-studio' } },
+    };
+    const r1 = validateReviewPr({
+      pr,
+      repo: 'signature-studio/signature-studio',
+      expectedSha: sha,
+      mode: 'review',
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.mode, 'run');
+
+    const r2 = validateReviewPr({
+      pr,
+      repo: 'signature-studio/signature-studio',
+      expectedSha: sha,
+      mode: 'auto-merge',
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.mode, 'recheck');
+
+    assert.equal(
+      validateReviewPr({
+        pr: { ...pr, draft: true },
+        repo: 'signature-studio/signature-studio',
+        expectedSha: sha,
+        mode: 'review',
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateReviewPr({
+        pr: { ...pr, user: { login: 'dependabot[bot]' } },
+        repo: 'signature-studio/signature-studio',
+        expectedSha: sha,
+        mode: 'review',
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateReviewPr({
+        pr,
+        repo: 'signature-studio/signature-studio',
+        expectedSha: 'c'.repeat(40),
+        mode: 'review',
+      }).ok,
+      false,
+    );
+  });
+
+  it('merge-gate.sh and ci-plan.sh enforce exact gate & Tier-1 mode transitions', () => {
+    const mg = path.join(REPO, 'tools', 'harness', 'merge-gate.sh');
+    assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'success', 'success']).status, 0);
+    assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'skipped', 'success']).status, 1);
+    assert.equal(spawnSync('bash', [mg, 'app-ci', 'false', 'success', 'skipped', 'skipped']).status, 0);
+    assert.equal(spawnSync('bash', [mg, 'app-ci', 'false', 'failure', 'skipped', 'skipped']).status, 1);
+
+    const plan = path.join(REPO, 'tools', 'harness', 'ci-plan.sh');
+    const sha = 'd'.repeat(40);
+    const appMode = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'pull_request',
+        DEPENDABOT_PR: 'false',
+        T0_RESULT: 'success',
+        T0_ENGINE: 'false',
+        T0_APP: 'true',
+        T0_SHA: sha,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(appMode.status, 0, appMode.stderr);
+    assert.match(appMode.stdout, /^mode=app$/m);
+    assert.match(appMode.stdout, new RegExp(`^app_dist=app-dist-${sha}$`, 'm'));
+
+    const depPr = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'pull_request',
+        DEPENDABOT_PR: 'true',
+        T0_RESULT: 'success',
+        T0_ENGINE: 'false',
+        T0_APP: 'true',
+        T0_SHA: sha,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(depPr.status, 0);
+    assert.match(depPr.stdout, /^mode=none$/m);
+  });
+
+  it('quarantine-matrix.mjs shards heavy areas and validates display axes (E2E-03/11)', async () => {
+    const { buildQuarantineMatrix, DEFAULT_DISPLAYS } = await import('../../tools/harness/quarantine-matrix.mjs');
+    const full = buildQuarantineMatrix();
+    assert.equal(full.include.length, 22);
+    assert.equal(full.include.filter((x) => x.area === 'menus').length, 4);
+    assert.equal(full.include.filter((x) => x.area === 'plugins').length, 3);
+    assert.equal(full.include[0].displays, DEFAULT_DISPLAYS);
+
+    const sub = buildQuarantineMatrix({ areas: 'menus,audio', displays: '4k-dpr1,dpr:1.25' });
+    assert.equal(sub.include.length, 5);
+    assert.throws(() => buildQuarantineMatrix({ areas: 'unknown-area' }));
+    assert.throws(() => buildQuarantineMatrix({ displays: '4k-dpr1;rm -rf /' }));
+  });
+});

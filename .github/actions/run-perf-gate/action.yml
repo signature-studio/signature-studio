@@ -1,5 +1,7 @@
 name: Run Tier-1 Performance Regression Gate (L-105)
-description: Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs from detached origin/main worktree on pull_request & merge_group (full C-03 transitive lock), posts Markdown summary, and uploads perf-gate JSON artifact.
+description: >-
+  Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs from detached origin/main worktree on pull_request & merge_group
+  (full C-03 transitive lock), posts Markdown summary, and uploads perf-gate JSON artifact.
 inputs:
   bundle-key:
     description: Optional R2 cache key for engine bundle (defaults to complete exact engine-bundle hash)
@@ -20,6 +22,11 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Compute default engine-bundle cache key (HRN-14 single source)
+      id: bundle-key
+      if: inputs.bundle-key == ''
+      shell: bash
+      run: bash tools/harness/bundle-cache-key.sh --github-output key
     - name: Restore engine bundle from R2 cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -27,10 +34,10 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/bundle
-        key: ${{ inputs.bundle-key || format('engine-bundle-{0}', hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh')) }}
+        key: ${{ inputs.bundle-key || steps.bundle-key.outputs.key }}
         fail-on-cache-miss: true
     - name: Overlay freshly built app/dist artifact
-      uses: actions/download-artifact@v7.0.0
+      uses: actions/download-artifact@v8.0.2
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
@@ -39,10 +46,17 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-      run: git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+      run: |
+        git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+          fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
     - id: lock-keys
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
+      run: |
+        tm="$RUNNER_TEMP/trusted-main-keys"
+        trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+        bash tools/harness/setup-trusted-ref.sh create "$tm" >/dev/null
+        bash "$tm/tools/harness/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" \
+          ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - name: Restore demo projects from R2 cache
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -50,7 +64,9 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
+        key: >-
+          demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs',
+          'tools/harness/extract-resources.sh', 'tools/harness/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
         fail-on-cache-miss: true
     - name: Stage demo projects
       shell: bash
@@ -77,32 +93,9 @@ runs:
         key: playwright-chromium-${{ hashFiles('tools/e2e/package-lock.json') }}
     - name: Execute always-on L-105 performance regression gate
       shell: bash
-      run: |
-        if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
-          git rev-parse --verify origin/main^{commit} >/dev/null
-          tm="$RUNNER_TEMP/trusted-perf"
-          trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT
-          GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" origin/main
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix "$tm/app"
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix "$tm/tools/e2e"
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npx --prefix "$tm/tools/e2e" playwright install chromium
-          fi
-          mkdir -p "$tm/lift/out-app"
-          rm -rf "$tm/app/dist" "$tm/app/worker" "$tm/lift/out-app/bundle" "$tm/lift/out-app/host"
-          ln -s "$PWD/app/dist" "$tm/app/dist"
-          ln -s "$PWD/app/worker" "$tm/app/worker"
-          ln -s "$PWD/lift/out-app/bundle" "$tm/lift/out-app/bundle"
-          ln -s "$PWD/lift/out-app/host" "$tm/lift/out-app/host"
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node "$tm/tools/perf-gate/run.mjs" --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
-        else
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix app
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npm ci --prefix tools/e2e
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY npx --prefix tools/e2e playwright install chromium
-          fi
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node tools/perf-gate/run.mjs --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
-        fi
+      env:
+        PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
+      run: bash "$GITHUB_ACTION_PATH/run-gate.sh"
     - name: Upload perf-gate report artifact
       if: always()
       uses: actions/upload-artifact@v7.0.2

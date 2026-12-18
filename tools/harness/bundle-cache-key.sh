@@ -49,8 +49,9 @@ list_input_files() {
     for f in \
       tools/installer-*.mjs \
       tools/place-plugin-dlls.mjs \
-      .github/workflows/engine-build.yml \
+      .github/workflows/ci.yml \
       .github/actions/setup-engine-*/action.yml \
+      .github/actions/setup-engine-*/*.sh \
       tools/harness/run-engine-*.sh \
       tools/harness/extract-*.sh \
       tools/harness/bundle-cache-key.sh \

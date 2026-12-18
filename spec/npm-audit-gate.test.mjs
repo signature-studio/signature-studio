@@ -50,11 +50,12 @@ function createTier0Fixture(tmp) {
 
   for (const d of [
     'app/src',
+    'app/node_modules/.bin',
     'pm-work/project-bridge/src',
     'tools/e2e/test',
-    'tools/harness-v2',
+    'tools/harness',
     'guard',
-    'spec',
+    'spec/ci',
     'lift',
   ]) {
     fs.mkdirSync(path.join(workRepo, d), { recursive: true });
@@ -69,16 +70,16 @@ function createTier0Fixture(tmp) {
   fs.writeFileSync(path.join(workRepo, 'tools/e2e/run.mjs'), 'export const z = 1;\n');
   fs.writeFileSync(path.join(workRepo, 'lift/Cargo.lock'), 'version = 4\n');
 
-  for (const rel of ['tools/harness-v2/run-tier0.sh', 'tools/harness-v2/run-dependabot-tier0.sh']) {
+  for (const rel of ['tools/harness/run-tier0.sh', 'tools/harness/run-dependabot-tier0.sh']) {
     fs.copyFileSync(path.join(repo, rel), path.join(workRepo, rel));
   }
-  for (const sh of ['guard/scan.sh', 'guard/flags.sh', 'spec/guard.test.sh', 'spec/workflow.test.sh']) {
+  for (const sh of ['guard/scan.sh', 'guard/flags.sh', 'guard/deploy-lint.sh', 'app/node_modules/.bin/oxlint', 'app/node_modules/.bin/oxfmt']) {
     fs.writeFileSync(path.join(workRepo, sh), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
   }
-  for (const mj of ['spec/harness-v2.test.mjs', 'spec/stub.test.mjs']) {
+  for (const mj of ['spec/ci/guard.test.mjs', 'spec/ci/workflows.test.mjs', 'spec/ci/ledger.test.mjs', 'spec/stub.test.mjs']) {
     fs.writeFileSync(path.join(workRepo, mj), "import test from 'node:test';\ntest('ok', () => {});\n");
   }
-  fs.writeFileSync(path.join(workRepo, 'tools/harness-v2/diff-review.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(workRepo, 'tools/harness/diff-review.mjs'), 'process.exit(0);\n');
 
   runGit(workRepo, 'add', '-A');
   runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'base');
@@ -136,7 +137,7 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
       fs.rmSync(auditCallsLog, { force: true });
       fs.rmSync(auditEnvLog, { force: true });
       fs.writeFileSync(ghOut, '');
-      return spawnSync('bash', ['tools/harness-v2/run-tier0.sh'], {
+      return spawnSync('bash', ['tools/harness/run-tier0.sh'], {
         cwd: workRepo,
         encoding: 'utf8',
         env: {
@@ -268,7 +269,7 @@ test('C-21: run-tier0.sh fails immediately on vulnerabilities/deterministic erro
       fs.rmSync(auditEnvLog, { force: true });
       fs.rmSync(countFile, { force: true });
       fs.writeFileSync(ghOut, '');
-      return spawnSync('bash', ['tools/harness-v2/run-tier0.sh'], {
+      return spawnSync('bash', ['tools/harness/run-tier0.sh'], {
         cwd: workRepo,
         encoding: 'utf8',
         env: {
@@ -380,7 +381,7 @@ test('C-21: run-dependabot-tier0.sh skips Cargo-only PRs, audits 3-way merged de
       fs.rmSync(auditEnvLog, { force: true });
       fs.rmSync(countFile, { force: true });
       fs.writeFileSync(path.join(rt, 'resolve.json'), JSON.stringify(resolvePayload));
-      return spawnSync('bash', ['tools/harness-v2/run-dependabot-tier0.sh'], {
+      return spawnSync('bash', ['tools/harness/run-dependabot-tier0.sh'], {
         cwd: workRepo,
         encoding: 'utf8',
         env: {

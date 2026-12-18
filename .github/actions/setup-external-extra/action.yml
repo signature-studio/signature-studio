@@ -1,5 +1,7 @@
 name: Setup External Extra Installer Caches
-description: Warms grouped R2 caches for additional external plugin installers on cache miss only (skipped on merge_group; lookup-only fast-path; L-133b trusted-operator data-only pull_request mode).
+description: >-
+  Warms grouped R2 caches for additional external plugin installers on cache miss only
+  (skipped on merge_group; lookup-only fast-path; L-133b trusted-operator data-only pull_request mode).
 inputs:
   r2-key-id:
     required: true
@@ -17,7 +19,7 @@ runs:
     - id: extra-keys
       if: github.event_name != 'merge_group'
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-ext-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; data_dir="$tm"; if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && mode=$(env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node "$tm/tools/harness-v2/external-extra-mode.mjs") && [ "$mode" = "use_head=true" ]; then data_dir="$PWD"; fi; bash "$tm/tools/harness-v2/extract-external-extra.sh" --keys "$data_dir/ci/external-extra.tsv" "$data_dir/ci/artifacts.lock" "$tm/tools/harness-v2/extract-external-extra.sh" >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/extra-keys.sh"
     - id: ext-small
       if: github.event_name != 'merge_group'
       uses: runs-on/cache/restore@v5.0.7
@@ -68,12 +70,21 @@ runs:
         path: lift/out-app/external-extra/softube
         key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
         lookup-only: true
-    - if: github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive.outputs.cache-hit != 'true' || steps.ext-kilohearts.outputs.cache-hit != 'true' || steps.ext-bundles.outputs.cache-hit != 'true' || steps.ext-softube.outputs.cache-hit != 'true')
+    - name: Extract missing external-extra groups from R2_ARTIFACT
+      if: >-
+        github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive.outputs.cache-hit != 'true'
+        || steps.ext-kilohearts.outputs.cache-hit != 'true' || steps.ext-bundles.outputs.cache-hit != 'true'
+        || steps.ext-softube.outputs.cache-hit != 'true')
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-ext"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; data_dir="$tm"; if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && mode=$(env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY node "$tm/tools/harness-v2/external-extra-mode.mjs") && [ "$mode" = "use_head=true" ]; then data_dir="$PWD"; fi; for p in "small:${{ steps.ext-small.outputs.cache-hit }}" "massive-xl:${{ steps.ext-massive.outputs.cache-hit }}" "kilohearts:${{ steps.ext-kilohearts.outputs.cache-hit }}" "bundles:${{ steps.ext-bundles.outputs.cache-hit }}" "softube:${{ steps.ext-softube.outputs.cache-hit }}"; do [ "${p#*:}" = "true" ] || bash "$tm/tools/harness-v2/extract-external-extra.sh" "${p%%:*}" lift/out-app/external-extra "$data_dir/ci/external-extra.tsv" "$data_dir/ci/artifacts.lock"; done
+        HIT_SMALL: ${{ steps.ext-small.outputs.cache-hit }}
+        HIT_MASSIVE_XL: ${{ steps.ext-massive.outputs.cache-hit }}
+        HIT_KILOHEARTS: ${{ steps.ext-kilohearts.outputs.cache-hit }}
+        HIT_BUNDLES: ${{ steps.ext-bundles.outputs.cache-hit }}
+        HIT_SOFTUBE: ${{ steps.ext-softube.outputs.cache-hit }}
+      run: bash "$GITHUB_ACTION_PATH/warm-missing.sh"
     - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:

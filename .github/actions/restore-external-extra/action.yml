@@ -15,7 +15,7 @@ runs:
   steps:
     - id: extra-keys
       shell: bash
-      run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash tools/harness-v2/extract-external-extra.sh --keys >> "$GITHUB_OUTPUT"
+      run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash tools/harness/extract-external-extra.sh --keys >> "$GITHUB_OUTPUT"
     - if: contains(format(',{0},', inputs.groups), ',small,')
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -58,9 +58,12 @@ runs:
         key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
     - name: Verify requested external-extra caches restored (fail-closed)
       shell: bash
+      env:
+        REQ_GROUPS: ${{ inputs.groups }}
       run: |
-        [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
-        IFS=',' read -r -a req_groups <<< "${{ inputs.groups }}"
+        [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] \
+          || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
+        IFS=',' read -r -a req_groups <<< "$REQ_GROUPS"
         for g in "${req_groups[@]}"; do
           [ -n "$g" ] || continue
           d="lift/out-app/external-extra/$g"

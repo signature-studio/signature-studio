@@ -4,7 +4,7 @@
 // No real Chrome is started: the CDP cases run tools/boot-check/cdp.mjs with a fake google-chrome on PATH that exits at once. The runtime counterpart of the verify-kit
 // predicates is spec/verify-kit.test.mjs; this file pins the source-level rules that are cheap to read.
 // The stdoutFile and devShm options of the old verify-kit helper are not merged into tools/boot-check/cdp.mjs: no caller passed them (see the last describe block).
-// tools/boot-check/ is a locked gating prefix (tools/harness-v2/constants.mjs LOCKED_GATING_PREFIXES): an agent/issue-* branch cannot edit those files, so the rules below
+// tools/boot-check/ is a locked gating prefix (tools/harness/constants.mjs LOCKED_GATING_PREFIXES): an agent/issue-* branch cannot edit those files, so the rules below
 // are the ones that landed through the harness PR (#2149, 4619170c).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { LOCKED_GATING_PREFIXES, isLockedGatingPath } from '../tools/harness-v2/constants.mjs';
+import { LOCKED_GATING_PREFIXES, isLockedGatingPath } from '../tools/harness/constants.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -179,10 +179,10 @@ describe('tools/boot-check/*: one verdict rule on every runner, and the helper o
   it('tools/boot-check/ stays a locked prefix, so an agent/issue-* branch cannot edit those four files (diff-review Rule 6, run with --strict by the worker judge)', () => {
     assert.ok(LOCKED_GATING_PREFIXES.includes('tools/boot-check/'));
     for (const f of bootCheckFiles) assert.equal(isLockedGatingPath(f), true, f);
-    const review = read('tools/harness-v2/diff-review.mjs');
+    const review = read('tools/harness/diff-review.mjs');
     assert.match(review, /rule: 'no-self-grading-guard-edit'/);
     assert.match(review, /agentBranch \|\| \(touchesProduct && !allowsGateEdit\)/);
-    const workerJudge = read('tools/harness-v2/run-worker-judge.sh');
+    const workerJudge = read('tools/harness/run-worker-judge.sh');
     assert.match(workerJudge, /--strict/);
   });
 

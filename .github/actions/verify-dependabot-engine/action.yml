@@ -13,18 +13,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@v7.0.0
+    - uses: actions/download-artifact@v8.0.2
       with:
         name: dependabot-bundle-unverified-dependabot-bundle-${{ inputs.head-sha }}-${{ github.run_id }}
         path: lift/out-app/bundle
-    - uses: actions/download-artifact@v7.0.0
+    - uses: actions/download-artifact@v8.0.2
       with:
         name: app-dist-engine-${{ inputs.head-sha }}
         path: app/dist
-    - shell: bash
-      run: |
-        env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION -u AWS_ENDPOINT_URL -u RUNS_ON_S3_BUCKET_CACHE -u RUNS_ON_S3_BUCKET_ENDPOINT -u RUNS_ON_S3_FORCE_PATH_STYLE -u R2_CACHE_ASSETS_ACCESS_KEY_ID -u R2_CACHE_ASSETS_SECRET_ACCESS_KEY -u R2_ARTIFACT_ACCESS_KEY_ID -u R2_ARTIFACT_SECRET_ACCESS_KEY -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID npm ci --prefix app
-        env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION -u AWS_ENDPOINT_URL -u RUNS_ON_S3_BUCKET_CACHE -u RUNS_ON_S3_BUCKET_ENDPOINT -u RUNS_ON_S3_FORCE_PATH_STYLE -u R2_CACHE_ASSETS_ACCESS_KEY_ID -u R2_CACHE_ASSETS_SECRET_ACCESS_KEY -u R2_ARTIFACT_ACCESS_KEY_ID -u R2_ARTIFACT_SECRET_ACCESS_KEY -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID bash tools/harness-v2/run-dependabot-bundle-verify.sh
+    - name: Verify untrusted Dependabot bundle & app dist fail-closed (zero credentials)
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/verify-bundle.sh"
     - uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}

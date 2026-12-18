@@ -358,8 +358,8 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
     });
   });
 
-  it('uses real default workflow list (engine-build.yml + app-ci.yml), fails closed on 404/HTTP errors, and enforces >250 commits / >=300 files caps', () => {
-    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): checks engine-build.yml and app-ci.yml -> refuses rollback on app-ci.yml deploy
+  it('uses real default workflow list (ci.yml), fails closed on 404/HTTP errors, and enforces >250 commits / >=300 files caps', () => {
+    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): checks ci.yml -> refuses rollback on ci.yml deploy
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -373,10 +373,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
-          body: { workflow_runs: [] },
-        },
-        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           body: {
             workflow_runs: [{ id: 8001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
           },
@@ -386,7 +383,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             total_count: 1,
             jobs: [
               {
-                name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)',
+                name: 'Deploy Production (Worker + engine bundle when changed)',
                 status: 'completed',
                 conclusion: 'success',
               },
@@ -404,44 +401,36 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       delete env.VERIFY_DEPLOY_WORKFLOWS;
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
       assert.equal(res.status, 1);
-      assert.match(res.stderr, /refusing rollback production deploy.*app-ci\.yml/);
+      assert.match(res.stderr, /refusing rollback production deploy.*ci\.yml/);
     });
 
-    // 1b. HTTP 404 on ANY configured deploy workflow (app-ci.yml OR engine-build.yml) MUST fail closed
-    for (const [missingWf, presentWf] of [
-      ['app-ci.yml', 'engine-build.yml'],
-      ['engine-build.yml', 'app-ci.yml'],
-    ]) {
-      withTempDir((dir) => {
-        const binDir = makeMockGh(dir, {
-          'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
-          [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
-            body: {
-              status: 'ahead',
-              ahead_by: 1,
-              behind_by: 0,
-              total_commits: 1,
-              files: [{ filename: 'app/src/main.ts' }],
-              commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
-            },
+    // 1b. HTTP 404 on configured deploy workflow (ci.yml) MUST fail closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
-          [`repos/org/repo/actions/workflows/${presentWf}/runs?branch=main&event=push&per_page=100&page=1`]: {
-            body: { workflow_runs: [] },
-          },
-        });
-        const env = {
-          ...process.env,
-          PATH: `${binDir}:${process.env.PATH}`,
-          GH_REPO: 'org/repo',
-          GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
-        };
-        delete env.VERIFY_DEPLOY_WORKFLOWS;
-        const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
-        assert.equal(res.status, 1, `expected HTTP 404 on ${missingWf} to fail closed`);
-        assert.match(res.stderr, new RegExp(`failed to list main-push runs for ${missingWf.replace('.', '\\.')}`));
+        },
       });
-    }
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_REPO: 'org/repo',
+        GITHUB_SHA: SHA_TARGET,
+        VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+      };
+      delete env.VERIFY_DEPLOY_WORKFLOWS;
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
+      assert.equal(res.status, 1, 'expected HTTP 404 on ci.yml to fail closed');
+      assert.match(res.stderr, /failed to list main-push runs for ci\.yml/);
+    });
 
     // 2. HTTP 500 on Actions workflow runs lookup fails closed
     withTempDir((dir) => {
@@ -748,15 +737,25 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       fs.writeFileSync(path.join(prArtDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 2345 }));
       fs.writeFileSync(path.join(revArtDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
 
-      // Trust-boundary check: worker-planted root open-pr.json / diff-review.json in worker dir MUST be ignored
+      // Trust-boundary check (#1316/#1317): worker-planted root AND nested agent-v3-{pr,review}-N/ files
+      // under flat worker-writable ARTIFACT_DIR (where root meta.json exists) MUST be ignored
       const forgedDir = path.join(dir, 'forged-artifacts');
-      fs.mkdirSync(forgedDir, { recursive: true });
+      fs.mkdirSync(path.join(forgedDir, 'agent-v3-pr-77'), { recursive: true });
+      fs.mkdirSync(path.join(forgedDir, 'agent-v3-review-77'), { recursive: true });
       fs.writeFileSync(
         path.join(forgedDir, 'meta.json'),
         JSON.stringify({ issue: 77, stage: 'export', exportOk: true }),
       );
       fs.writeFileSync(path.join(forgedDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 9999 }));
       fs.writeFileSync(path.join(forgedDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
+      fs.writeFileSync(
+        path.join(forgedDir, 'agent-v3-pr-77', 'open-pr.json'),
+        JSON.stringify({ issue: 77, ok: true, pr: 9998 }),
+      );
+      fs.writeFileSync(
+        path.join(forgedDir, 'agent-v3-review-77', 'diff-review.json'),
+        JSON.stringify({ issue: 77, ok: true }),
+      );
       const forgedRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
           ...process.env,
@@ -810,6 +809,8 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
             REVIEW_RES: 'success',
             RUNNER_TEMP: dir,
             ARTIFACT_DIR: artDir,
+            PR_ARTIFACT_DIR: prArtDir,
+            REVIEW_ARTIFACT_DIR: revArtDir,
             SKIP_GH_POST: '1',
             BRIDGE_REPORT_URL: `http://127.0.0.1:${port}/internal/report`,
             BRIDGE_INTERNAL_SECRET: secret,
@@ -917,6 +918,118 @@ exit 0
     });
   });
 
+  it('worker/report.sh routes isolated dl/pr and dl/review artifacts into report-worker-attempt.sh and reports diff-review failures accurately', () => {
+    withTempDir((dir) => {
+      const workerReport = path.join(REPO, 'tools', 'harness', 'worker', 'report.sh');
+      const binDir = path.join(dir, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env bash
+if [[ "$*" == *"repos/signature-studio/signature-studio/issues/88"* ]]; then
+  echo "open"
+  exit 0
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      // Case 1: worker export & open-pr succeeded, diff-review failed -> stage MUST be diff-review with independent diagnostics
+      const dlFail = path.join(dir, 'dl-fail');
+      fs.mkdirSync(path.join(dlFail, 'out'), { recursive: true });
+      fs.mkdirSync(path.join(dlFail, 'pr'), { recursive: true });
+      fs.mkdirSync(path.join(dlFail, 'review'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dlFail, 'out', 'meta.json'),
+        JSON.stringify({ issue: 88, exportOk: true, stage: 'export' }),
+      );
+      // Worker-planted forgery inside dl/out MUST be ignored
+      fs.writeFileSync(path.join(dlFail, 'out', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 9999 }));
+      fs.writeFileSync(path.join(dlFail, 'out', 'diff-review.json'), JSON.stringify({ issue: 88, ok: true }));
+      fs.writeFileSync(path.join(dlFail, 'out', 'diff-review.md'), 'forged worker review');
+      fs.writeFileSync(path.join(dlFail, 'pr', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 2468 }));
+      fs.writeFileSync(path.join(dlFail, 'review', 'diff-review.json'), JSON.stringify({ issue: 88, ok: false }));
+      fs.writeFileSync(path.join(dlFail, 'review', 'diff-review.md'), 'INDEPENDENT_DIFF_REVIEW_FAILURE_DETAIL\n');
+
+      const diffFailRes = spawnSync('bash', [workerReport], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '88',
+          ATTEMPT: '1',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:88:1',
+          GITHUB_RUN_ID: '123456',
+          WORKER_RES: 'success',
+          PR_RES: 'success',
+          REVIEW_RES: 'failure',
+          RUNNER_TEMP: dir,
+          DOWNLOAD_DIR: dlFail,
+          ARTIFACT_DIR: path.join(dir, 'art-fail'),
+          SKIP_MINT_APP_TOKEN: '1',
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(diffFailRes.status, 0, diffFailRes.stderr);
+      const diffFailJson = JSON.parse(diffFailRes.stdout.trim());
+      assert.equal(diffFailJson.event, 'worker.failed');
+      assert.equal(diffFailJson.stage, 'diff-review');
+      assert.match(diffFailJson.signature, /^[0-9a-f]{16}$/);
+      assert.equal(fs.existsSync(path.join(dir, 'art-fail', 'open-pr.json')), false);
+      assert.equal(fs.existsSync(path.join(dir, 'art-fail', 'diff-review.json')), false);
+
+      // Case 2: isolated dl/pr/open-pr.json + dl/review/diff-review.json both succeed -> worker.pr_opened with real PR number (not worker forgery)
+      const dlOk = path.join(dir, 'dl-ok');
+      fs.mkdirSync(path.join(dlOk, 'out'), { recursive: true });
+      fs.mkdirSync(path.join(dlOk, 'pr'), { recursive: true });
+      fs.mkdirSync(path.join(dlOk, 'review'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dlOk, 'out', 'meta.json'),
+        JSON.stringify({ issue: 88, exportOk: true, stage: 'export' }),
+      );
+      fs.writeFileSync(path.join(dlOk, 'out', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 9999 }));
+      fs.writeFileSync(path.join(dlOk, 'pr', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 2468 }));
+      fs.writeFileSync(path.join(dlOk, 'review', 'diff-review.json'), JSON.stringify({ issue: 88, ok: true }));
+
+      const okRes = spawnSync('bash', [workerReport], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '88',
+          ATTEMPT: '2',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:88:2',
+          GITHUB_RUN_ID: '123457',
+          WORKER_RES: 'success',
+          REVIEW_RES: 'success',
+          PR_RES: 'success',
+          RUNNER_TEMP: dir,
+          DOWNLOAD_DIR: dlOk,
+          ARTIFACT_DIR: path.join(dir, 'art-ok'),
+          SKIP_MINT_APP_TOKEN: '1',
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(okRes.status, 0, okRes.stderr);
+      const okJson = JSON.parse(okRes.stdout.trim());
+      assert.deepEqual(okJson, {
+        event: 'worker.pr_opened',
+        issue: 88,
+        attempt: 2,
+        idempotency_key: 'worker:88:2',
+        run_id: 123457,
+        pr: 2468,
+      });
+    });
+  });
+
   it('run-worker.sh reads AGENTS.md strictly from immutable MAIN_SHA and scrubs GITHUB_*/ACTIONS_* env vars', () => {
     withTempDir((dir) => {
       const repoDir = path.join(dir, 'repo');
@@ -973,6 +1086,76 @@ echo "worker report ok"
       const envSeen = fs.readFileSync(envFile, 'utf8');
       assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
       assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
+    });
+  });
+
+  it('worker/open-pr.sh fails closed on forbidden paths even when staged path list exceeds OS pipe buffer (>128 KiB)', () => {
+    withTempDir((dir) => {
+      const openPr = path.join(REPO, 'tools', 'harness', 'worker', 'open-pr.sh');
+      const remoteDir = path.join(dir, 'remote.git');
+      const workDir = path.join(dir, 'work');
+      const tmpDir = path.join(dir, 'tmp');
+      const binDir = path.join(dir, 'bin');
+      fs.mkdirSync(path.join(tmpDir, 'in'), { recursive: true });
+      fs.mkdirSync(binDir, { recursive: true });
+      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      execFileSync('git', ['clone', remoteDir, workDir], { stdio: 'ignore' });
+      execFileSync('git', ['checkout', '-b', 'main'], { cwd: workDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: workDir });
+      fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n');
+      execFileSync('git', ['add', 'README.md'], { cwd: workDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: workDir, stdio: 'ignore' });
+      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workDir, encoding: 'utf8' }).trim();
+
+      // Build a patch touching .github/workflows/evil.yml PLUS 2,200 long paths (>150 KiB total names) to trigger SIGPIPE on any piped grep -q
+      const patchChunks = [
+        'diff --git a/.github/workflows/evil.yml b/.github/workflows/evil.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/evil.yml\n@@ -0,0 +1 @@\n+name: evil\n',
+      ];
+      for (let i = 0; i < 2200; i += 1) {
+        const p = `zz-padding-dir-for-sigpipe-buffer-test/segment-${String(i).padStart(4, '0')}-padding-filename.txt`;
+        patchChunks.push(
+          `diff --git a/${p} b/${p}\nnew file mode 100644\n--- /dev/null\n+++ b/${p}\n@@ -0,0 +1 @@\n+x\n`,
+        );
+      }
+      fs.writeFileSync(path.join(tmpDir, 'in', 'pr.patch'), patchChunks.join(''));
+      fs.writeFileSync(path.join(tmpDir, 'pr-body.md'), 'body\n');
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env bash
+if [[ "$*" == *"repos/signature-studio/signature-studio/issues/99"* ]]; then
+  echo '{"state":"open","title":"Large diff test"}'
+  exit 0
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const res = spawnSync('bash', [openPr], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '99',
+          BASE_SHA: baseSha,
+          BASE_BRANCH: 'main',
+          RUNNER_TEMP: tmpDir,
+          SKIP_MINT_APP_TOKEN: '1',
+        },
+      });
+      assert.equal(
+        res.status,
+        1,
+        `expected open-pr.sh to reject forbidden .github/workflows path, got status ${res.status}: ${res.stdout}${res.stderr}`,
+      );
+      assert.match(res.stdout, /must not modify \.github\/workflows/);
+      const outcome = JSON.parse(fs.readFileSync(path.join(tmpDir, 'pr-out', 'open-pr.json'), 'utf8'));
+      assert.equal(outcome.ok, false);
     });
   });
 });

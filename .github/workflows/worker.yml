@@ -1,0 +1,403 @@
+# Harness V3 Autonomous Worker Workflow (docs/HARNESS_V3.md, ADR-008)
+# Reusable workflow_call-only worker invoked by dispatch.yml (single issue, BridgeStateDO owns selection/routing/attempt counting).
+# Security: isolated worker VM has zero GH_APP_* / R2_ARTIFACT_* credentials, scrubs OIDC/runtime env,
+# hardens .git, and executes AGENTS.md / write-config / run-worker / judge / export / redact strictly from immutable $MAIN_SHA.
+name: worker
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: Target GitHub Issue number
+        type: number
+        required: true
+      attempt:
+        description: Worker attempt counter (1..99)
+        type: number
+        required: true
+      model_tier:
+        description: Routed model tier (primary | slow)
+        type: string
+        required: true
+      reason:
+        description: Bridge dispatch reason
+        type: string
+        required: false
+        default: ""
+      idempotency_key:
+        description: Bridge dispatch idempotency key echoed in report comment
+        type: string
+        required: true
+env:
+  NODE_OPTIONS: "--max-old-space-size=12288"
+  LEFTHOOK: "0"
+permissions:
+  contents: read
+concurrency:
+  group: worker-${{ inputs.issue }}
+  cancel-in-progress: false
+jobs:
+  worker:
+    name: Worker #${{ inputs.issue }} (Isolated, Zero Push Credentials)
+    runs-on: ubuntu-latest
+    timeout-minutes: 135
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      id-token: write
+    env:
+      ISSUE: ${{ inputs.issue }}
+      ATTEMPT: ${{ inputs.attempt }}
+      MODEL_TIER: ${{ inputs.model_tier }}
+      DISPATCH_REASON: ${{ inputs.reason }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: $/.github/actions/setup-r2
+      - name: Resolve task metadata, base branch & accept spec (on origin/main)
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash tools/harness/worker/prep.sh
+      - if: steps.prep.outputs.layer == 'engine' && steps.prep.outputs.external_groups != ''
+        uses: $/.github/actions/restore-external-extra
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          groups: ${{ steps.prep.outputs.external_groups }}
+      - name: Restore read-only engine caches & wasm-tc (for engine tasks, on origin/main)
+        if: steps.prep.outputs.layer == 'engine'
+        uses: $/.github/actions/restore-engine-worker
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+      - name: Prepare PR branch & structured .handoff.md (immutable main helper, conflict-preserving)
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          BASE_BRANCH: ${{ steps.prep.outputs.base_branch }}
+          ROUTED_TIER: ${{ steps.prep.outputs.tier }}
+          FAILED_ATTEMPTS: ${{ steps.prep.outputs.failed_attempts }}
+          LAYER: ${{ steps.prep.outputs.layer }}
+        run: |
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          tm="$RUNNER_TEMP/trusted-main-prep"
+          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
+          trap cleanup EXIT; cleanup
+          HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
+          bash "$tm/tools/harness/worker/prepare-branch.sh"
+      - name: Compute engine bundle cache key (HRN-14, immutable main helper)
+        id: bundle-key
+        if: steps.prep.outputs.layer != 'engine'
+        env:
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+        run: |
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          tm="$RUNNER_TEMP/trusted-main-bkey"
+          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
+          trap cleanup EXIT; cleanup
+          HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            bash "$tm/tools/harness/bundle-cache-key.sh" --root "$PWD" --github-output key
+      - name: Restore prebuilt canonical engine bundle (non-engine branches; misses non-fatally on engine diffs)
+        if: steps.prep.outputs.layer != 'engine'
+        uses: runs-on/cache/restore@v5.0.7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: lift/out-app/bundle
+          key: ${{ steps.bundle-key.outputs.key }}
+      - uses: $/.github/actions/setup-worker-e2e
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          main-sha: ${{ steps.prep.outputs.main_sha }}
+      - name: Install app dependencies (cached, scrubbed env)
+        run: |
+          exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 \
+            -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+            -u GH_TOKEN -u GITHUB_TOKEN npm ci --prefix app
+      - if: steps.branch.outputs.clean_merge != 'true'
+        uses: $/.github/actions/setup-opencode
+        with:
+          client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
+          bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
+      - name: Configure routed model tier (L-113, immutable main helper)
+        if: steps.branch.outputs.clean_merge != 'true'
+        env:
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          ROUTED_TIER: ${{ steps.prep.outputs.tier }}
+          OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+          OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
+        run: |
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          tm="$RUNNER_TEMP/trusted-main-cfg"
+          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
+          trap cleanup EXIT; cleanup
+          HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
+          env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u NODE_OPTIONS \
+            node "$tm/tools/harness/worker-handoff.mjs" write-worker-config "$ROUTED_TIER" .opencode/opencode.jsonc
+      - name: Run worker agent (immutable main script, scrubbed env, zero secrets on disk)
+        id: agent
+        timeout-minutes: 70
+        if: steps.branch.outputs.clean_merge != 'true'
+        env:
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          ROUTED_TIER: ${{ steps.prep.outputs.tier }}
+          BUDGET_NOTE: ${{ steps.prep.outputs.budget }}
+          ALLOW_UNCHANGED_PR_DIFF: ${{ steps.branch.outputs.allow_unchanged_pr_diff }}
+        run: |
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          script=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 \
+            GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
+            show "${MAIN_SHA}:tools/harness/run-worker.sh")
+          exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 \
+            bash --noprofile --norc -euo pipefail -c "$script"
+      - name: Mechanical post-OpenCode accept, guard & diff-review (immutable main)
+        id: judge
+        timeout-minutes: 45
+        env:
+          BASH_ENV: ""
+          BASE_SHA: ${{ steps.branch.outputs.base_sha }}
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          ACCEPT_B64: ${{ steps.prep.outputs.accept_b64 }}
+          NODE_BIN: ${{ steps.prep.outputs.node_bin }}
+          NODE_SHA: ${{ steps.prep.outputs.node_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          orig_path=${ACCEPT_PATH:-$PATH}; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ] || exit 1
+          rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
+            .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
+          printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
+          tm="$RUNNER_TEMP/trusted-main"; rm -rf "$tm"
+          sgit() { HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"; }
+          sgit worktree prune 2>/dev/null || true
+          sgit worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
+          exec env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u NODE_OPTIONS ACCEPT_PATH="$orig_path" TRUSTED_MAIN="$tm" \
+            bash --noprofile --norc -euo pipefail "$tm/tools/harness/worker/run-judge.sh"
+      - name: Export clean PR patch artifact (immutable main helper)
+        id: export
+        env:
+          BASH_ENV: ""
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          BASE_BRANCH: ${{ steps.prep.outputs.base_branch }}
+          BASE_SHA: ${{ steps.branch.outputs.base_sha }}
+        run: |
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ] || exit 1
+          rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
+            .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
+          printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
+          script=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
+            show "${MAIN_SHA}:tools/harness/worker/export-patch.sh")
+          exec env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u NODE_OPTIONS bash --noprofile --norc -euo pipefail -c "$script"
+      - name: Redact report & accept output before artifact upload (immutable main)
+        if: always()
+        env:
+          BASH_ENV: ""
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          JUDGE_OUTCOME: ${{ steps.judge.outcome }}
+          EXPORT_OUTCOME: ${{ steps.export.outcome }}
+        run: |
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+          ref="origin/main"; [[ "${MAIN_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && ref="$MAIN_SHA"
+          if [ -d .git ] && [ ! -L .git ]; then
+            rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
+              .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
+            printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
+          fi
+          script=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
+            show "${ref}:tools/harness/worker/redact-output.sh" 2>/dev/null) || exit 0
+          exec env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u NODE_OPTIONS bash --noprofile --norc -euo pipefail -c "$script"
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: worker-${{ inputs.issue }}-out
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+          if-no-files-found: ignore
+
+  open-pr:
+    name: Open/Update PR #${{ inputs.issue }} (Isolated App Token, Branch Only)
+    needs:
+      - worker
+    if: always() && !cancelled() && (needs.worker.result == 'success' || needs.worker.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ISSUE: ${{ inputs.issue }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: worker-${{ inputs.issue }}-out
+          path: ${{ runner.temp }}/in
+      - name: Validate base metadata & format PR body (immutable main, zero secrets)
+        id: meta
+        run: bash tools/harness/worker/validate-pr-meta.sh
+      - name: Mint isolated App token (pull_requests:write), push agent/issue-N & open PR (NEVER main)
+        if: steps.meta.outputs.ready == 'true'
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+          BASE_SHA: ${{ steps.meta.outputs.base }}
+          BASE_BRANCH: ${{ steps.meta.outputs.base_branch }}
+        run: bash tools/harness/worker/open-pr.sh
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: worker-${{ inputs.issue }}-pr
+          path: ${{ runner.temp }}/pr-out
+          retention-days: 7
+
+  diff-review:
+    name: Independent Diff-Reviewer #${{ inputs.issue }} (Immutable main rules)
+    needs:
+      - open-pr
+    if: always() && !cancelled() && (needs.open-pr.result == 'success' || needs.open-pr.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    env:
+      ISSUE: ${{ inputs.issue }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: worker-${{ inputs.issue }}-pr
+          path: ${{ runner.temp }}/pr-in
+      - name: Run immutable main diff-review.mjs (zero App secrets)
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/harness/worker/run-diff-review.sh
+      - name: Run conditional Japanese doc-lint (zero tokens, --ignore-scripts)
+        if: steps.review.outputs.ran == 'true' && steps.review.outputs.has_docs == 'true'
+        env:
+          BASE_BRANCH: ${{ steps.review.outputs.base_branch }}
+        run: bash tools/harness/worker/run-doc-lint.sh
+      - if: always() && steps.review.outputs.ran == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: worker-${{ inputs.issue }}-review
+          path: ${{ runner.temp }}/review-out
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Post diff-review comment via App token & enforce verdict
+        if: steps.review.outputs.ran == 'true'
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+          REVIEW_RC: ${{ steps.review.outputs.rc }}
+        run: bash tools/harness/worker/post-diff-review.sh
+
+  report:
+    name: Report V3 Worker Outcome #${{ inputs.issue }}
+    needs:
+      - worker
+      - open-pr
+      - diff-review
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ISSUE: ${{ inputs.issue }}
+      ATTEMPT: ${{ inputs.attempt }}
+      ROUTED_TIER: ${{ inputs.model_tier }}
+      IDEMPOTENCY_KEY: ${{ inputs.idempotency_key }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      WORKER_RES: ${{ needs.worker.result }}
+      PR_RES: ${{ needs.open-pr.result }}
+      REVIEW_RES: ${{ needs.diff-review.result }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: worker-${{ inputs.issue }}-out
+          path: ${{ runner.temp }}/dl/out
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: worker-${{ inputs.issue }}-pr
+          path: ${{ runner.temp }}/dl/pr
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: worker-${{ inputs.issue }}-review
+          path: ${{ runner.temp }}/dl/review
+      - name: Post harness-v3:report outcome comment as oc-worker
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness/worker/report.sh
