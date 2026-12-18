@@ -44,6 +44,8 @@ export const W = {
   ASIO_WAKE: 28,
   /** target ring fill (frames) for dedicated OS Web Worker ASIO wakeups (0 = disabled) */
   ASIO_LEAD: 29,
+  /** frames the engine's side filled with silence because they were not published in time (the gap), cumulative; written by both the main Worker and the OS Worker */
+  GAP_FRAMES: 30,
 } as const;
 export const MAGIC_VALUE = 0x52414c46;
 export const VERSION_VALUE = 1;

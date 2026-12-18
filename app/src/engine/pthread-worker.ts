@@ -5,6 +5,14 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
+import {
+  capturePlanar,
+  consumedFrames,
+  makeAudioSabState,
+  publishInterleaved,
+  publishPlanar,
+  rdAgeMs,
+} from '../audio/transport-sab.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
@@ -53,47 +61,6 @@ export interface PthreadWorkerInit {
   xmod: XmodSyncDescriptor;
 }
 
-interface WorkerAudioState {
-  h: Int32Array;
-  d: Float32Array;
-  cap: number;
-  mask: number;
-  rdHi: number;
-  rdPrev: number;
-  rdAt: number;
-  wr: number;
-  ih: Int32Array | null;
-  inL: Float32Array | null;
-  inR: Float32Array | null;
-  inCap: number;
-  inMask: number;
-  inRd: number;
-}
-
-function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
-  if (!g) return null;
-  const h = new Int32Array(g.sab, 0, 32);
-  const hasIn =
-    g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number';
-  const ih = hasIn ? new Int32Array(g.inSab!, 0, 16) : null;
-  return {
-    h,
-    d: new Float32Array(g.sab, g.dataOffset, g.cap * 2),
-    cap: g.cap,
-    mask: g.cap - 1,
-    rdHi: 0,
-    rdPrev: Atomics.load(h, W.RD) >>> 0,
-    rdAt: 0,
-    wr: Atomics.load(h, W.WR) >>> 0,
-    ih,
-    inL: hasIn ? new Float32Array(g.inSab!, g.inDataOffset!, g.inCap!) : null,
-    inR: hasIn ? new Float32Array(g.inSab!, g.inDataOffset! + g.inCap! * 4, g.inCap!) : null,
-    inCap: hasIn ? g.inCap! : 0,
-    inMask: hasIn ? g.inCap! - 1 : 0,
-    inRd: ih ? Atomics.load(ih, 0) >>> 0 : 0,
-  };
-}
-
 let activeXmod: XmodLoader | null = null;
 
 self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodReleasedMessage>) => {
@@ -115,7 +82,7 @@ self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodR
 
 async function runPthread(init: PthreadWorkerInit): Promise<void> {
   const { module, memory, tid, cStackTop, tlsPtr, pthreadPtr, doneFutexPtr, maxPages, audioSab, xmod: xmodDesc } = init;
-  const aud = makeAudioState(audioSab);
+  const aud = audioSab ? makeAudioSabState(audioSab) : null;
   const decOut = new TextDecoder();
   const decErr = new TextDecoder();
   const decUtf8 = new TextDecoder();
@@ -396,171 +363,16 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- Direct SharedArrayBuffer audio transport (zero-hop OS Worker <-> AudioWorklet) ----
     ss_js_init: (): number => (aud ? 1 : 0),
-    ss_js_consumed: (): number => {
-      if (!aud) return 0;
-      const lo = Atomics.load(aud.h, W.RD) >>> 0;
-      if (lo < aud.rdPrev) aud.rdHi += 4294967296;
-      if (lo !== aud.rdPrev) aud.rdAt = performance.now();
-      aud.rdPrev = lo;
-      return aud.rdHi + lo;
-    },
-    ss_js_rd_age_ms: (): number => {
-      if (!aud || !aud.rdAt) return 0;
-      const d = performance.now() - aud.rdAt;
-      return d < 0 ? 0 : d > 2.6 ? 2.6 : d;
-    },
+    ss_js_consumed: (): number => (aud ? consumedFrames(aud) : 0),
+    ss_js_rd_age_ms: (): number => (aud ? rdAgeMs(aud) : 0),
     ss_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
-      if (!aud) return;
-      const n = nRaw >>> 0;
-      const src = new Float32Array(views().buf, p >>> 0, n * 2);
-      const rdLo = Atomics.load(aud.h, W.RD) >>> 0;
-      const rd = aud.rdHi + rdLo;
-      const wrLo = Atomics.load(aud.h, W.WR) >>> 0;
-      const sharedWr =
-        wrLo < rdLo && rdLo - wrLo > 0x80000000
-          ? aud.rdHi + 4294967296 + wrLo
-          : wrLo > rdLo && wrLo - rdLo > 0x80000000
-            ? Math.max(0, aud.rdHi - 4294967296 + wrLo)
-            : aud.rdHi + wrLo;
-      if (sharedWr > aud.wr) aud.wr = sharedWr;
-      let at = first;
-      let k0 = 0;
-      if (first + n <= rd) {
-        Atomics.add(aud.h, W.SKIPPED_FRAMES, n);
-        return;
-      }
-      if (first < rd) {
-        const late = rd - first;
-        k0 = late;
-        at = rd;
-        Atomics.add(aud.h, W.SKIPPED_FRAMES, late);
-      }
-      if (Atomics.load(aud.h, W.STATE) !== 2 && at > aud.wr) aud.wr = at;
-      if (at > aud.wr) {
-        let g = at - aud.wr;
-        if (g > aud.cap) g = aud.cap;
-        const gStart = (at - g) & aud.mask;
-        const gFirst = Math.min(g, aud.cap - gStart);
-        aud.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
-        if (gFirst < g) aud.d.fill(0, 0, (g - gFirst) * 2);
-      }
-      const cnt = n - k0;
-      if (cnt > 0) {
-        const dst = (first + k0) & aud.mask;
-        const c1 = Math.min(cnt, aud.cap - dst);
-        aud.d.set(src.subarray(k0 * 2, (k0 + c1) * 2), dst * 2);
-        if (c1 < cnt) aud.d.set(src.subarray((k0 + c1) * 2, n * 2), 0);
-      }
-      aud.wr = first + n;
-      Atomics.store(aud.h, W.WR, aud.wr | 0);
-      Atomics.add(aud.h, W.PUBLISHES, 1);
-      Atomics.add(aud.h, W.PUBLISHED_FRAMES, cnt);
+      if (aud) publishInterleaved(aud, views().buf, p, nRaw, first);
     },
     ss_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
-      if (!aud) return;
-      const n = nRaw >>> 0;
-      if (n === 0) return;
-      const { buf } = views();
-      const srcL = new Float32Array(buf, pL >>> 0, n);
-      const srcR = new Float32Array(buf, pR >>> 0, n);
-      const rdLo = Atomics.load(aud.h, W.RD) >>> 0;
-      const rd = aud.rdHi + rdLo;
-      const wrLo = Atomics.load(aud.h, W.WR) >>> 0;
-      const sharedWr =
-        wrLo < rdLo && rdLo - wrLo > 0x80000000
-          ? aud.rdHi + 4294967296 + wrLo
-          : wrLo > rdLo && wrLo - rdLo > 0x80000000
-            ? Math.max(0, aud.rdHi - 4294967296 + wrLo)
-            : aud.rdHi + wrLo;
-      if (sharedWr > aud.wr) aud.wr = sharedWr;
-      let at = first;
-      let k0 = 0;
-      if (first + n <= rd) {
-        Atomics.add(aud.h, W.SKIPPED_FRAMES, n);
-        return;
-      }
-      if (first < rd) {
-        const late = rd - first;
-        k0 = late;
-        at = rd;
-        Atomics.add(aud.h, W.SKIPPED_FRAMES, late);
-      }
-      if (Atomics.load(aud.h, W.STATE) !== 2 && at > aud.wr) aud.wr = at;
-      if (at > aud.wr) {
-        let g = at - aud.wr;
-        if (g > aud.cap) g = aud.cap;
-        const gStart = (at - g) & aud.mask;
-        const gFirst = Math.min(g, aud.cap - gStart);
-        aud.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
-        if (gFirst < g) aud.d.fill(0, 0, (g - gFirst) * 2);
-      }
-      const cnt = n - k0;
-      if (cnt > 0) {
-        const dst = aud.d;
-        const mask = aud.mask;
-        for (let k = k0; k < n; k++) {
-          const p = ((first + k) & mask) * 2;
-          dst[p] = srcL[k]!;
-          dst[p + 1] = srcR[k]!;
-        }
-      }
-      aud.wr = first + n;
-      Atomics.store(aud.h, W.WR, aud.wr | 0);
-      Atomics.add(aud.h, W.PUBLISHES, 1);
-      Atomics.add(aud.h, W.PUBLISHED_FRAMES, cnt);
+      if (aud) publishPlanar(aud, views().buf, pL, pR, nRaw, first);
     },
     ss_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
-      const n = nRaw >>> 0;
-      if (n === 0) return;
-      const { buf } = views();
-      const ptrL = pL >>> 0;
-      const ptrR = pR >>> 0;
-      const dstL = ptrL !== 0 ? new Float32Array(buf, ptrL, n) : null;
-      const dstR = ptrR !== 0 ? new Float32Array(buf, ptrR, n) : null;
-      if (!aud || !aud.ih || !aud.inL || !aud.inR || Atomics.load(aud.ih, 2) === 0) {
-        dstL?.fill(0);
-        dstR?.fill(0);
-        return;
-      }
-      const wr = Atomics.load(aud.ih, 1) >>> 0;
-      let avail = (wr - aud.inRd) >>> 0;
-      if (avail > aud.inCap) {
-        aud.inRd = (wr - n) >>> 0;
-        avail = n;
-        Atomics.add(aud.ih, 7, 1);
-      }
-      if (avail >= n) {
-        const src = aud.inRd & aud.inMask;
-        const c1 = Math.min(n, aud.inCap - src);
-        if (dstL) {
-          dstL.set(aud.inL.subarray(src, src + c1), 0);
-          if (c1 < n) dstL.set(aud.inL.subarray(0, n - c1), c1);
-        }
-        if (dstR) {
-          dstR.set(aud.inR.subarray(src, src + c1), 0);
-          if (c1 < n) dstR.set(aud.inR.subarray(0, n - c1), c1);
-        }
-        aud.inRd = (aud.inRd + n) >>> 0;
-        Atomics.store(aud.ih, 0, aud.inRd | 0);
-      } else {
-        const pad = n - avail;
-        dstL?.fill(0, 0, pad);
-        dstR?.fill(0, 0, pad);
-        if (avail > 0) {
-          const src = aud.inRd & aud.inMask;
-          const c1 = Math.min(avail, aud.inCap - src);
-          if (dstL) {
-            dstL.set(aud.inL.subarray(src, src + c1), pad);
-            if (c1 < avail) dstL.set(aud.inL.subarray(0, avail - c1), pad + c1);
-          }
-          if (dstR) {
-            dstR.set(aud.inR.subarray(src, src + c1), pad);
-            if (c1 < avail) dstR.set(aud.inR.subarray(0, avail - c1), pad + c1);
-          }
-          aud.inRd = wr;
-          Atomics.store(aud.ih, 0, aud.inRd | 0);
-        }
-      }
+      capturePlanar(aud, views().buf, pL, pR, nRaw);
     },
     ss_js_rewrite: (): void => {},
     ss_js_state: (state: number, rate: number): void => {

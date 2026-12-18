@@ -13,6 +13,7 @@ import {
   STATE_PLAYING,
 } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
+import { makeAudioSabState, publishPlanar } from '../../src/audio/transport-sab.ts';
 
 // The real AudioWorkletProcessor source (src/audio/ss-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
 // what it checks is what the worklet counts.
@@ -109,7 +110,30 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
       W.PUBLISHED_FRAMES,
       W.SKIPPED_FRAMES,
     ]).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    expect([W.ASIO_LEAD, W.GAP_FRAMES]).toEqual([29, 30]);
     expect(() => makeRingBuffer(1000, RATE)).toThrow();
+  });
+
+  it('a block the engine published after a gap: the gap is silence the output plays (no underrun), and it is counted in GAP_FRAMES', () => {
+    const t = makeProc();
+    set(t, STATE_PLAYING);
+    const mem = new ArrayBuffer(0x4000);
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const publishAt = (first: number, n: number, v: number): void => {
+      new Float32Array(mem, 0x1000, n).fill(v);
+      new Float32Array(mem, 0x2000, n).fill(-v);
+      publishPlanar(tx, mem, 0x1000, 0x2000, n, first);
+    };
+    publishAt(0, 256, 0.25);
+    quantum(t);
+    quantum(t);
+    publishAt(512, 128, 0.5); // frames 256..511 were not published in time
+    expect(Atomics.load(t.h, W.GAP_FRAMES)).toBe(256);
+    expect(quantum(t).L[0]).toBe(0);
+    expect(quantum(t).R[127]).toBe(0);
+    expect(quantum(t).L[0]).toBe(0.5);
+    const c = readCounters(t.h);
+    expect([c.rd, c.urQuanta, c.playing]).toEqual([640, 0, 5]);
   });
 
   it('while the device is not playing the output is silence, RD does not move and nothing is counted as an underrun', () => {
