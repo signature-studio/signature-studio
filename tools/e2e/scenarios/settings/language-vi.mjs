@@ -1,15 +1,15 @@
-// settings/language-vi: settings/language/vi (languageRun). item of the drop-down, DPR 1.
+// settings/language-vi: settings/language/vi (languageChoose). item of the drop-down, DPR 1.
 import { defineScenario } from '../../lib/scenario.mjs';
-import * as S from '../../lib/settings.mjs';
+import { languageChoose } from './_language.mjs';
 
 export default defineScenario({
   id: 'settings/language-vi',
   covers: ["settings/language/vi"],
   displays: ["4k-dpr1"],
-  expectFail: "new",
-  expectStop: "new",
+  expectFail: null,
+  expectStop: null,
   ownPage: true,
   run(ctx) {
-    return S.languageRun(ctx, 6);
+    return languageChoose(ctx, 6);
   },
 });
