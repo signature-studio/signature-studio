@@ -28,7 +28,22 @@ export interface ApplyEventResult {
   record: IssueRecord;
   effects: TransitionEffect[];
   unblockedIssues: number[];
+  outboxId: string | null;
 }
+
+export interface OutboxEntry {
+  id: string;
+  effects: TransitionEffect[];
+  attempts: number;
+  nextAttemptAt: number;
+  createdAt: number;
+}
+
+export const hasGitHubEffects = (effects: readonly TransitionEffect[]): boolean =>
+  effects.some((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
+
+const githubEffectsOnly = (effects: readonly TransitionEffect[]): TransitionEffect[] =>
+  effects.filter((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
 
 export interface SeedIssueInput {
   issueNumber: number;
@@ -128,12 +143,154 @@ const rowToPr = (row: Record<string, unknown>): PrRecord => ({
 
 export class BridgeSqlStore {
   readonly #sql: SqlLike;
+  readonly #runInTransaction?: <T>(fn: () => T) => T;
+  #txDepth = 0;
+  #outboxSeq = 0;
 
-  constructor(sql: SqlLike) {
+  constructor(sql: SqlLike, runInTransaction?: <T>(fn: () => T) => T) {
     this.#sql = sql;
+    this.#runInTransaction = runInTransaction;
     for (const ddl of SCHEMA_STATEMENTS) {
       this.#sql.exec(ddl);
     }
+  }
+
+  #inTransaction<T>(fn: () => T): T {
+    if (this.#txDepth > 0) return fn();
+    if (this.#runInTransaction) {
+      this.#txDepth++;
+      try {
+        return this.#runInTransaction(fn);
+      } finally {
+        this.#txDepth--;
+      }
+    }
+    this.#txDepth++;
+    this.#sql.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#sql.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.#sql.exec("ROLLBACK");
+      } catch {
+        /* ignore rollback failure when already rolled back */
+      }
+      throw err;
+    } finally {
+      this.#txDepth--;
+    }
+  }
+
+  #enqueueOutbox(effects: readonly TransitionEffect[], now: number): string | null {
+    const gh = githubEffectsOnly(effects);
+    if (gh.length === 0) return null;
+    this.#outboxSeq++;
+    const id = `${now}:${String(this.#outboxSeq).padStart(6, "0")}`;
+    const entry: OutboxEntry = {
+      id,
+      effects: gh,
+      attempts: 0,
+      nextAttemptAt: now,
+      createdAt: now,
+    };
+    this.setMeta(`outbox:${id}`, JSON.stringify(entry));
+    return id;
+  }
+
+  ackOutbox(id: string): void {
+    this.deleteMeta(`outbox:${id}`);
+  }
+
+  markOutboxAttemptFailed(
+    id: string,
+    now: number,
+  ): { deadLettered: boolean; nextAttemptAt: number | null } {
+    return this.#inTransaction(() => {
+      const raw = this.getMeta(`outbox:${id}`);
+      if (!raw) return { deadLettered: false, nextAttemptAt: null };
+      let entry: OutboxEntry;
+      try {
+        entry = JSON.parse(raw) as OutboxEntry;
+      } catch {
+        this.deleteMeta(`outbox:${id}`);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const nextAttempts = (entry.attempts ?? 0) + 1;
+      if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        this.deleteMeta(`outbox:${id}`);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
+      const nextAttemptAt = now + delayMs;
+      this.setMeta(
+        `outbox:${id}`,
+        JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }),
+      );
+      return { deadLettered: false, nextAttemptAt };
+    });
+  }
+
+  listOutbox(): OutboxEntry[] {
+    const rows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'outbox:%' ORDER BY k ASC")
+      .toArray();
+    const out: OutboxEntry[] = [];
+    for (const row of rows) {
+      if (typeof row.v !== "string") continue;
+      try {
+        const parsed = JSON.parse(row.v) as OutboxEntry;
+        if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.effects)) {
+          out.push(parsed);
+        }
+      } catch {
+        /* ignore corrupt outbox row */
+      }
+    }
+    return out;
+  }
+
+  listDueOutbox(now: number, limit = 10): OutboxEntry[] {
+    return this.listOutbox()
+      .filter((e) => e.nextAttemptAt <= now)
+      .slice(0, limit);
+  }
+
+  getMqRecheckCount(prNumber: number, headSha: string): number {
+    const raw = this.getMeta(`mq_recheck:${prNumber}:${headSha.toLowerCase()}`);
+    const parsed = raw ? Number.parseInt(raw, 10) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  incrementMqRecheckCount(prNumber: number, headSha: string): number {
+    return this.#inTransaction(() => {
+      const next = this.getMqRecheckCount(prNumber, headSha) + 1;
+      this.setMeta(`mq_recheck:${prNumber}:${headSha.toLowerCase()}`, String(next));
+      return next;
+    });
+  }
+
+  listActiveDependabotPrs(limit = 5): PrRecord[] {
+    const rows = this.#sql
+      .exec(
+        "SELECT * FROM dependabot_prs WHERE state NOT IN ('Disarmed', 'Merged') ORDER BY updated_at ASC LIMIT ?",
+        limit,
+      )
+      .toArray();
+    return rows.map(rowToPr);
+  }
+
+  listInReviewIssues(limit = 5): IssueRecord[] {
+    const rows = this.#sql
+      .exec(
+        `SELECT * FROM issues
+         WHERE state = 'InReview' AND active_pr_number IS NOT NULL AND active_pr_sha IS NOT NULL
+         ORDER BY updated_at ASC LIMIT ?`,
+        limit,
+      )
+      .toArray();
+    return rows.map(rowToIssue);
   }
 
   getIssue(issueNumber: number): IssueRecord | null {
@@ -253,54 +410,64 @@ export class BridgeSqlStore {
     now: number,
     idempotencyKey?: string,
   ): ApplyEventResult {
-    const existing = this.getIssue(issueNumber);
-    if (idempotencyKey && !this.claimIdempotencyKey(idempotencyKey, now)) {
-      return {
-        duplicate: true,
-        record: existing ?? createInitialIssueRecord(issueNumber, {}, now),
-        effects: [],
-        unblockedIssues: [],
-      };
-    }
-
-    const res = transition(existing, issueNumber, event, now);
-    this.upsertIssue(res.next);
-
-    const allEffects: TransitionEffect[] = [];
-    const unblockedIssues: number[] = [];
-
-    for (const effect of res.effects) {
-      if (effect.kind === "schedule-retry-alarm") {
-        this.setMeta(`alarm:retry:${effect.issueNumber}`, String(effect.runAt));
-        allEffects.push(effect);
-        continue;
+    return this.#inTransaction(() => {
+      const existing = this.getIssue(issueNumber);
+      if (idempotencyKey && !this.claimIdempotencyKey(idempotencyKey, now)) {
+        return {
+          duplicate: true,
+          record: existing ?? createInitialIssueRecord(issueNumber, {}, now),
+          effects: [],
+          unblockedIssues: [],
+          outboxId: null,
+        };
       }
-      if (effect.kind === "unblock-dependents") {
-        const killSwitch = "killSwitch" in event ? event.killSwitch : false;
-        const dependents = this.#sql
-          .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
-          .toArray()
-          .map(rowToIssue)
-          .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
-        for (const dep of dependents) {
-          const depRes = transition(
-            dep,
-            dep.issueNumber,
-            { type: "blocker.closed", blockerNumber: effect.closedIssue, killSwitch },
-            now,
-          );
-          this.upsertIssue(depRes.next);
-          if (dep.blockedBy.length > 0 && depRes.next.blockedBy.length === 0) {
-            unblockedIssues.push(dep.issueNumber);
-          }
-          allEffects.push(...depRes.effects);
+
+      const res = transition(existing, issueNumber, event, now);
+      this.upsertIssue(res.next);
+
+      const allEffects: TransitionEffect[] = [];
+      const unblockedIssues: number[] = [];
+
+      for (const effect of res.effects) {
+        if (effect.kind === "schedule-retry-alarm") {
+          this.setMeta(`alarm:retry:${effect.issueNumber}`, String(effect.runAt));
+          allEffects.push(effect);
+          continue;
         }
-        continue;
+        if (effect.kind === "unblock-dependents") {
+          const killSwitch = "killSwitch" in event ? event.killSwitch : false;
+          const dependents = this.#sql
+            .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
+            .toArray()
+            .map(rowToIssue)
+            .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
+          for (const dep of dependents) {
+            const depRes = transition(
+              dep,
+              dep.issueNumber,
+              { type: "blocker.closed", blockerNumber: effect.closedIssue, killSwitch },
+              now,
+            );
+            this.upsertIssue(depRes.next);
+            if (dep.blockedBy.length > 0 && depRes.next.blockedBy.length === 0) {
+              unblockedIssues.push(dep.issueNumber);
+            }
+            allEffects.push(...depRes.effects);
+          }
+          continue;
+        }
+        allEffects.push(effect);
       }
-      allEffects.push(effect);
-    }
 
-    return { duplicate: false, record: res.next, effects: allEffects, unblockedIssues };
+      const outboxId = this.#enqueueOutbox(allEffects, now);
+      return {
+        duplicate: false,
+        record: res.next,
+        effects: allEffects,
+        unblockedIssues,
+        outboxId,
+      };
+    });
   }
 
   findExpiredLeases(
@@ -324,53 +491,69 @@ export class BridgeSqlStore {
   recoverExpiredLeases(
     now: number,
     limit: number = CRON_LIMITS.maxDeadRecoveriesPerTick,
-  ): { recovered: number[]; effects: TransitionEffect[] } {
-    const expired = this.findExpiredLeases(now, limit);
-    const recovered: number[] = [];
-    const effects: TransitionEffect[] = [];
-    for (const issue of expired) {
-      const res = transition(
-        issue,
-        issue.issueNumber,
-        { type: "cron.lease_expired", killSwitch: false },
-        now,
-      );
-      if (res.effects.length > 0 || res.next.state !== issue.state) {
-        this.upsertIssue(res.next);
-        recovered.push(issue.issueNumber);
-        effects.push(...res.effects);
+  ): { recovered: number[]; effects: TransitionEffect[]; outboxId: string | null } {
+    return this.#inTransaction(() => {
+      const expired = this.findExpiredLeases(now, limit);
+      const recovered: number[] = [];
+      const effects: TransitionEffect[] = [];
+      for (const issue of expired) {
+        const res = transition(
+          issue,
+          issue.issueNumber,
+          { type: "cron.lease_expired", killSwitch: false },
+          now,
+        );
+        if (res.effects.length > 0 || res.next.state !== issue.state) {
+          this.upsertIssue(res.next);
+          recovered.push(issue.issueNumber);
+          effects.push(...res.effects);
+        }
       }
-    }
-    return { recovered, effects };
+      const outboxId = this.#enqueueOutbox(effects, now);
+      return { recovered, effects, outboxId };
+    });
   }
 
   drainReadyIssues(
     now: number,
     limit: number = CRON_LIMITS.maxLaunchesPerSweep,
-  ): { launched: number[]; remaining: number; effects: TransitionEffect[] } {
-    const readyRows = this.#sql
-      .exec(
-        `SELECT * FROM issues
-         WHERE state = 'Ready' AND is_task = 1 AND author_trusted = 1 AND blocked_by = '[]'
-         ORDER BY issue_number ASC`,
-      )
-      .toArray()
-      .map(rowToIssue);
-    const batch = readyRows.slice(0, limit);
-    const launched: number[] = [];
-    const effects: TransitionEffect[] = [];
-    for (const issue of batch) {
-      const res = transition(
-        issue,
-        issue.issueNumber,
-        { type: "dispatch.launch", killSwitch: false },
-        now,
-      );
-      this.upsertIssue(res.next);
-      launched.push(issue.issueNumber);
-      effects.push(...res.effects);
-    }
-    return { launched, remaining: Math.max(0, readyRows.length - batch.length), effects };
+  ): {
+    launched: number[];
+    remaining: number;
+    effects: TransitionEffect[];
+    outboxId: string | null;
+  } {
+    return this.#inTransaction(() => {
+      const readyRows = this.#sql
+        .exec(
+          `SELECT * FROM issues
+           WHERE state = 'Ready' AND is_task = 1 AND author_trusted = 1 AND blocked_by = '[]'
+           ORDER BY issue_number ASC`,
+        )
+        .toArray()
+        .map(rowToIssue);
+      const batch = readyRows.slice(0, limit);
+      const launched: number[] = [];
+      const effects: TransitionEffect[] = [];
+      for (const issue of batch) {
+        const res = transition(
+          issue,
+          issue.issueNumber,
+          { type: "dispatch.launch", killSwitch: false },
+          now,
+        );
+        this.upsertIssue(res.next);
+        launched.push(issue.issueNumber);
+        effects.push(...res.effects);
+      }
+      const outboxId = this.#enqueueOutbox(effects, now);
+      return {
+        launched,
+        remaining: Math.max(0, readyRows.length - batch.length),
+        effects,
+        outboxId,
+      };
+    });
   }
 
   collectDueRetryAlarms(now: number): number[] {
@@ -392,37 +575,39 @@ export class BridgeSqlStore {
     now: number,
     force = false,
   ): { inserted: number; updated: number; skipped: number } {
-    let inserted = 0;
-    let updated = 0;
-    let skipped = 0;
-    for (const item of inputs) {
-      const existing = this.getIssue(item.issueNumber);
-      if (existing && !force) {
-        skipped++;
-        continue;
+    return this.#inTransaction(() => {
+      let inserted = 0;
+      let updated = 0;
+      let skipped = 0;
+      for (const item of inputs) {
+        const existing = this.getIssue(item.issueNumber);
+        if (existing && !force) {
+          skipped++;
+          continue;
+        }
+        const base = createInitialIssueRecord(
+          item.issueNumber,
+          {
+            isTask: item.isTask ?? true,
+            authorTrusted: item.authorTrusted ?? true,
+            blockedBy: item.blockedBy ?? [],
+            nodeId: item.nodeId ?? null,
+          },
+          now,
+        );
+        const record: IssueRecord = {
+          ...base,
+          state: item.state ?? (base.blockedBy.length > 0 ? "Backlog" : "Ready"),
+          activePrNumber: item.activePrNumber ?? null,
+          activePrSha: item.activePrSha ?? null,
+          haltedReason: item.haltedReason ?? null,
+        };
+        this.upsertIssue(record);
+        if (existing) updated++;
+        else inserted++;
       }
-      const base = createInitialIssueRecord(
-        item.issueNumber,
-        {
-          isTask: item.isTask ?? true,
-          authorTrusted: item.authorTrusted ?? true,
-          blockedBy: item.blockedBy ?? [],
-          nodeId: item.nodeId ?? null,
-        },
-        now,
-      );
-      const record: IssueRecord = {
-        ...base,
-        state: item.state ?? (base.blockedBy.length > 0 ? "Backlog" : "Ready"),
-        activePrNumber: item.activePrNumber ?? null,
-        activePrSha: item.activePrSha ?? null,
-        haltedReason: item.haltedReason ?? null,
-      };
-      this.upsertIssue(record);
-      if (existing) updated++;
-      else inserted++;
-    }
-    return { inserted, updated, skipped };
+      return { inserted, updated, skipped };
+    });
   }
 
   getDependabotPr(prNumber: number): PrRecord | null {
@@ -458,7 +643,16 @@ export class BridgeStateDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.#store = new BridgeSqlStore(ctx.storage.sql as unknown as SqlLike);
+    this.#store = new BridgeSqlStore(ctx.storage.sql as unknown as SqlLike, (fn) =>
+      ctx.storage.transactionSync(fn),
+    );
+  }
+
+  async #scheduleEarliestAlarm(runAt: number): Promise<void> {
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || runAt < existing) {
+      await this.ctx.storage.setAlarm(runAt);
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -480,9 +674,50 @@ export class BridgeStateDO extends DurableObject<Env> {
       );
       const nextAlarm = result.effects.find((e) => e.kind === "schedule-retry-alarm");
       if (nextAlarm && nextAlarm.kind === "schedule-retry-alarm") {
-        await this.ctx.storage.setAlarm(nextAlarm.runAt);
+        await this.#scheduleEarliestAlarm(nextAlarm.runAt);
       }
       return Response.json(result);
+    }
+
+    if (request.method === "POST" && url.pathname === "/outbox/ack") {
+      const body = (await request.json()) as { outboxId?: string };
+      if (body.outboxId) this.#store.ackOutbox(body.outboxId);
+      return Response.json({ ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/outbox/fail") {
+      const body = (await request.json()) as { outboxId?: string; now?: number };
+      if (!body.outboxId) return Response.json({ ok: false, deadLettered: false });
+      const res = this.#store.markOutboxAttemptFailed(body.outboxId, body.now ?? now);
+      if (res.nextAttemptAt !== null) {
+        await this.#scheduleEarliestAlarm(res.nextAttemptAt);
+      }
+      return Response.json({ ok: true, ...res });
+    }
+
+    if (request.method === "POST" && url.pathname === "/outbox/due") {
+      const body = (await request.json()) as { now?: number; limit?: number };
+      return Response.json({ entries: this.#store.listDueOutbox(body.now ?? now, body.limit) });
+    }
+
+    if (request.method === "POST" && url.pathname === "/mq-recheck/get") {
+      const body = (await request.json()) as { prNumber: number; headSha: string };
+      return Response.json({ count: this.#store.getMqRecheckCount(body.prNumber, body.headSha) });
+    }
+
+    if (request.method === "POST" && url.pathname === "/mq-recheck/inc") {
+      const body = (await request.json()) as { prNumber: number; headSha: string };
+      return Response.json({
+        count: this.#store.incrementMqRecheckCount(body.prNumber, body.headSha),
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/dependabot/active") {
+      return Response.json({ prs: this.#store.listActiveDependabotPrs() });
+    }
+
+    if (request.method === "GET" && url.pathname === "/issues/in-review") {
+      return Response.json({ issues: this.#store.listInReviewIssues() });
     }
 
     if (request.method === "POST" && url.pathname === "/cron/drain-ready") {
@@ -540,20 +775,27 @@ export class BridgeStateDO extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const now = Date.now();
     if (await isKillSwitchEnabled(this.env)) return;
+
     const dueIssues = this.#store.collectDueRetryAlarms(now);
-    if (dueIssues.length === 0) return;
-    const allEffects: TransitionEffect[] = [];
     for (const issueNumber of dueIssues) {
-      const res = this.#store.applyEvent(
-        issueNumber,
-        { type: "dispatch.launch", killSwitch: false },
-        now,
-      );
-      allEffects.push(...res.effects);
+      this.#store.applyEvent(issueNumber, { type: "dispatch.launch", killSwitch: false }, now);
     }
-    if (allEffects.length > 0) {
-      const token = await mintInstallationToken(this.env, now);
-      await executeEffects(token, this.env, allEffects);
+
+    const dueOutbox = this.#store.listDueOutbox(now);
+    if (dueOutbox.length === 0) return;
+
+    let token: string | null = null;
+    for (const entry of dueOutbox) {
+      try {
+        token ??= await mintInstallationToken(this.env, now);
+        await executeEffects(token, this.env, entry.effects);
+        this.#store.ackOutbox(entry.id);
+      } catch {
+        const failed = this.#store.markOutboxAttemptFailed(entry.id, now);
+        if (failed.nextAttemptAt !== null) {
+          await this.#scheduleEarliestAlarm(failed.nextAttemptAt);
+        }
+      }
     }
   }
 }

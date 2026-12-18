@@ -1,5 +1,6 @@
 import { BRIDGE_CONFIG, CRON_LIMITS } from "./config.ts";
 import { executeEffects, mintInstallationToken } from "./github.ts";
+import type { OutboxEntry } from "./issue-do.ts";
 import type { Env, KillSwitchResumeState, TransitionEffect } from "./types.ts";
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
@@ -86,6 +87,7 @@ export interface CronResult {
     maxResumeTicksReached?: boolean;
   };
   staleRecovery?: { recovered: number[] };
+  outboxFlushed?: number;
 }
 
 /**
@@ -116,14 +118,34 @@ export const handleScheduled = async (
   }
 
   let cachedToken: string | null = null;
-  const dispatchEffects = async (effects: readonly TransitionEffect[]): Promise<void> => {
-    if (effects.length === 0) return;
-    if (options?.runEffects) {
-      await options.runEffects(effects);
-      return;
+  const dispatchEffects = async (
+    effects: readonly TransitionEffect[],
+    outboxId?: string | null,
+  ): Promise<boolean> => {
+    if (effects.length === 0) return true;
+    try {
+      if (options?.runEffects) {
+        await options.runEffects(effects);
+      } else {
+        cachedToken ??= await mintInstallationToken(env, nowMs);
+        await executeEffects(cachedToken, env, effects);
+      }
+      if (outboxId) {
+        await doStub.fetch("https://do/outbox/ack", {
+          method: "POST",
+          body: JSON.stringify({ outboxId }),
+        });
+      }
+      return true;
+    } catch {
+      if (outboxId) {
+        await doStub.fetch("https://do/outbox/fail", {
+          method: "POST",
+          body: JSON.stringify({ outboxId, now: nowMs }),
+        });
+      }
+      return false;
     }
-    cachedToken ??= await mintInstallationToken(env, nowMs);
-    await executeEffects(cachedToken, env, effects);
   };
 
   let resume: CronResult["resume"];
@@ -138,8 +160,9 @@ export const handleScheduled = async (
       launched: number[];
       remaining: number;
       effects: TransitionEffect[];
+      outboxId?: string | null;
     };
-    await dispatchEffects(drained.effects);
+    await dispatchEffects(drained.effects, drained.outboxId);
     const hitCap = drained.remaining > 0 && nextTicks >= CRON_LIMITS.maxResumeTicks;
     const cleared = drained.remaining === 0 || hitCap;
     await writeKillSwitchResumeState(env, {
@@ -165,8 +188,22 @@ export const handleScheduled = async (
   const recovered = (await recoverRes.json()) as {
     recovered: number[];
     effects: TransitionEffect[];
+    outboxId?: string | null;
   };
-  await dispatchEffects(recovered.effects);
+  await dispatchEffects(recovered.effects, recovered.outboxId);
+
+  let outboxFlushed = 0;
+  const dueRes = await doStub.fetch("https://do/outbox/due", {
+    method: "POST",
+    body: JSON.stringify({ now: nowMs, limit: CRON_LIMITS.maxDeadRecoveriesPerTick }),
+  });
+  if (dueRes.ok) {
+    const dueBody = (await dueRes.json()) as { entries?: OutboxEntry[] };
+    for (const entry of dueBody.entries ?? []) {
+      const ok = await dispatchEffects(entry.effects, entry.id);
+      if (ok) outboxFlushed++;
+    }
+  }
 
   return {
     scheduled: true,
@@ -174,5 +211,6 @@ export const handleScheduled = async (
     killSwitch: false,
     ...(resume ? { resume } : {}),
     staleRecovery: { recovered: recovered.recovered },
+    ...(outboxFlushed > 0 ? { outboxFlushed } : {}),
   };
 };

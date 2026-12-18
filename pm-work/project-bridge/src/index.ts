@@ -1,16 +1,28 @@
 import { Hono } from "hono";
-import { BOT_LOGINS, BRIDGE_CONFIG, BRIDGE_VERSION, resolveDispatchMode } from "./config.ts";
+import { BRIDGE_CONFIG, BRIDGE_VERSION, FSM_THRESHOLDS, resolveDispatchMode } from "./config.ts";
 import { ClientErrorBridge, syncClosedClientErrorToKv } from "./client-error.ts";
 import { handleScheduled, isKillSwitchEnabled, markKillSwitchResumePending } from "./cron.ts";
-import { processDependabotWebhook } from "./dependabot.ts";
+import {
+  processDependabotWebhook,
+  releaseDeferredAgentPrsAfterDependabot,
+  releaseDeferredDependabotAfterAgent,
+} from "./dependabot.ts";
 import {
   executeEffects,
+  fetchCommitCheckRuns,
   fetchOpenBlockedBy,
-  ghRest,
+  fetchPullReviews,
+  hasOcPmApproval,
+  inspectCommitChecks,
   mintInstallationToken,
   resolveProjectContentNode,
 } from "./github.ts";
-import { BridgeStateDO, type ApplyEventResult, type SeedIssueInput } from "./issue-do.ts";
+import {
+  BridgeStateDO,
+  hasGitHubEffects,
+  type ApplyEventResult,
+  type SeedIssueInput,
+} from "./issue-do.ts";
 import type { Env, TransitionEvent } from "./types.ts";
 import {
   normalizeWebhook,
@@ -27,9 +39,6 @@ const getBridgeDoStub = (env: Env): DurableObjectStub | null => {
   return ns.get(ns.idFromName(BRIDGE_CONFIG.doSingletonName));
 };
 
-const hasGitHubEffects = (effects: readonly { kind: string }[]): boolean =>
-  effects.some((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
-
 const applyDoEvent = async (
   doStub: DurableObjectStub,
   issueNumber: number,
@@ -41,6 +50,49 @@ const applyDoEvent = async (
     body: JSON.stringify({ issueNumber, event, idempotencyKey }),
   });
   return (await res.json()) as ApplyEventResult;
+};
+
+const executeWithOutbox = async (
+  doStub: DurableObjectStub,
+  token: string,
+  env: Env,
+  result: ApplyEventResult,
+): Promise<void> => {
+  if (!hasGitHubEffects(result.effects)) return;
+  try {
+    await executeEffects(token, env, result.effects);
+    if (result.outboxId) {
+      await doStub.fetch("https://do/outbox/ack", {
+        method: "POST",
+        body: JSON.stringify({ outboxId: result.outboxId }),
+      });
+    }
+  } catch (err) {
+    if (result.outboxId) {
+      await doStub
+        .fetch("https://do/outbox/fail", {
+          method: "POST",
+          body: JSON.stringify({ outboxId: result.outboxId }),
+        })
+        .catch(() => {
+          /* preserve original error if fail-schedule itself fails */
+        });
+    }
+    throw err;
+  }
+};
+
+const inspectAgentPrGate = async (token: string, prNumber: number, headSha: string) => {
+  const [runsResp, reviewsResp] = await Promise.all([
+    fetchCommitCheckRuns(token, headSha),
+    fetchPullReviews(token, prNumber),
+  ]);
+  const pmApproved = hasOcPmApproval(reviewsResp.reviews, headSha, reviewsResp.truncated);
+  const checks = inspectCommitChecks(runsResp.runs, {
+    truncated: runsResp.truncated,
+    pmApproved,
+  });
+  return { pmApproved, checks, allRequiredGreen: checks.state === "ready" };
 };
 
 const checkCooldown = async (
@@ -115,7 +167,16 @@ app.post("/webhook", async (c) => {
       normalized.headSha,
       doStub,
     );
-    return c.json({ ok: true, kind: "dependabot", reason: decision.reason });
+    let releasedAgents: number[] = [];
+    if (!killSwitch && (normalized.mode === "disarm" || normalized.mode === "dequeued")) {
+      releasedAgents = await releaseDeferredAgentPrsAfterDependabot(token, c.env, doStub);
+    }
+    return c.json({
+      ok: true,
+      kind: "dependabot",
+      reason: decision.reason,
+      ...(releasedAgents.length > 0 ? { releasedAgents } : {}),
+    });
   }
 
   if (normalized.kind === "project-event") {
@@ -131,7 +192,7 @@ app.post("/webhook", async (c) => {
       ev,
       delivery ? `webhook:${delivery}` : undefined,
     );
-    await executeEffects(token, c.env, result.effects);
+    await executeWithOutbox(doStub, token, c.env, result);
     return c.json({
       ok: true,
       issue: resolved.issueNumber,
@@ -141,46 +202,28 @@ app.post("/webhook", async (c) => {
   }
 
   if (normalized.kind === "check-suite-agent") {
-    const checks = await ghRest<{
-      check_runs?: Array<{ name?: string; conclusion?: string | null }>;
-    }>(
-      token,
-      "GET",
-      `/repos/${BRIDGE_CONFIG.repoFull}/commits/${normalized.headSha}/check-runs?per_page=100`,
-    );
-    const runs = checks.check_runs ?? [];
-    const failed = runs.find(
-      (r) =>
-        r.conclusion === "failure" ||
-        r.conclusion === "timed_out" ||
-        r.conclusion === "startup_failure",
-    );
+    const gate = await inspectAgentPrGate(token, normalized.prNumber, normalized.headSha);
     let ev: TransitionEvent;
-    if (failed && failed.name) {
-      ev = { type: "ci.failed", headSha: normalized.headSha, checkName: failed.name, killSwitch };
-    } else if (normalized.conclusion === "success") {
-      const reviews = await ghRest<
-        Array<{ user?: { login?: string }; state?: string; commit_id?: string }>
-      >(
-        token,
-        "GET",
-        `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${normalized.prNumber}/reviews?per_page=100`,
-      );
-      const pmApproved = reviews.some(
-        (r) =>
-          r.user?.login === BOT_LOGINS.review &&
-          r.state?.toUpperCase() === "APPROVED" &&
-          r.commit_id === normalized.headSha,
-      );
+    if (gate.checks.state === "failing" && gate.checks.failedCheckName) {
+      ev = {
+        type: "ci.failed",
+        headSha: normalized.headSha,
+        checkName: gate.checks.failedCheckName,
+        killSwitch,
+      };
+    } else if (gate.allRequiredGreen && gate.pmApproved) {
       ev = {
         type: "check_suite.succeeded",
         headSha: normalized.headSha,
         allRequiredGreen: true,
-        pmApproved,
+        pmApproved: true,
         killSwitch,
       };
     } else {
-      return c.json({ ok: true, ignored: `check-suite:${normalized.conclusion}` });
+      return c.json({
+        ok: true,
+        ignored: `check-suite:${gate.checks.state}:pm=${gate.pmApproved}`,
+      });
     }
     const result = await applyDoEvent(
       doStub,
@@ -188,12 +231,122 @@ app.post("/webhook", async (c) => {
       ev,
       `check-suite:${normalized.prNumber}:${normalized.headSha}:${ev.type}`,
     );
-    await executeEffects(token, c.env, result.effects);
+    await executeWithOutbox(doStub, token, c.env, result);
     return c.json({
       ok: true,
       issue: normalized.issueNumber,
       state: result.record.state,
       effects: result.effects.length,
+    });
+  }
+
+  if (normalized.kind === "review-approved-agent") {
+    const allowed = await checkCooldown(
+      doStub,
+      `auto-merge:${normalized.issueNumber}:${normalized.headSha}`,
+      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+    );
+    if (!allowed) return c.json({ ok: true, skipped: "cooldown" });
+    const gate = await inspectAgentPrGate(token, normalized.prNumber, normalized.headSha);
+    if (!gate.allRequiredGreen) {
+      return c.json({ ok: true, ignored: `review-approved:checks-${gate.checks.state}` });
+    }
+    const result = await applyDoEvent(
+      doStub,
+      normalized.issueNumber,
+      {
+        type: "review.approved",
+        headSha: normalized.headSha,
+        allRequiredGreen: true,
+        killSwitch,
+      },
+      `review-approved:${normalized.prNumber}:${normalized.headSha}`,
+    );
+    await executeWithOutbox(doStub, token, c.env, result);
+    return c.json({
+      ok: true,
+      issue: normalized.issueNumber,
+      state: result.record.state,
+      effects: result.effects.length,
+    });
+  }
+
+  if (normalized.kind === "agent-pr-dequeued") {
+    let releasedDependabot: number[] = [];
+    if (!killSwitch) {
+      releasedDependabot = await releaseDeferredDependabotAfterAgent(token, c.env, doStub);
+    }
+    if (normalized.reason?.toUpperCase() === "MANUAL") {
+      return c.json({
+        ok: true,
+        ignored: "agent-pr-dequeued:manual",
+        ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
+      });
+    }
+    const recheckCountRes = await doStub.fetch("https://do/mq-recheck/get", {
+      method: "POST",
+      body: JSON.stringify({ prNumber: normalized.prNumber, headSha: normalized.headSha }),
+    });
+    const { count: priorMqRecheckCount } = (await recheckCountRes.json()) as { count: number };
+    const gate =
+      !normalized.dirty && !killSwitch && priorMqRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha
+        ? await inspectAgentPrGate(token, normalized.prNumber, normalized.headSha)
+        : { pmApproved: false, allRequiredGreen: false };
+    const willRecheck =
+      !normalized.dirty &&
+      gate.allRequiredGreen &&
+      gate.pmApproved &&
+      priorMqRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha;
+    const cooldownAllowed = await checkCooldown(
+      doStub,
+      willRecheck
+        ? `auto-merge:${normalized.issueNumber}:${normalized.headSha}`
+        : `conflict:${normalized.issueNumber}`,
+      willRecheck
+        ? FSM_THRESHOLDS.autoMergeRecheckCooldownMs
+        : FSM_THRESHOLDS.mergeConflictCooldownMs,
+    );
+    if (!cooldownAllowed) {
+      return c.json({
+        ok: true,
+        skipped: "cooldown",
+        ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
+      });
+    }
+    const result = await applyDoEvent(doStub, normalized.issueNumber, {
+      type: "pr.dequeued",
+      reason: normalized.reason,
+      headSha: normalized.headSha,
+      dirty: normalized.dirty,
+      allRequiredGreen: gate.allRequiredGreen,
+      pmApproved: gate.pmApproved,
+      priorMqRecheckCount,
+      killSwitch,
+    });
+    if (result.effects.some((e) => e.kind === "dispatch-review")) {
+      await doStub.fetch("https://do/mq-recheck/inc", {
+        method: "POST",
+        body: JSON.stringify({ prNumber: normalized.prNumber, headSha: normalized.headSha }),
+      });
+    }
+    await executeWithOutbox(doStub, token, c.env, result);
+    return c.json({
+      ok: true,
+      issue: normalized.issueNumber,
+      state: result.record.state,
+      effects: result.effects.length,
+      ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
+    });
+  }
+
+  if (normalized.kind === "agent-pr-merged") {
+    const releasedDependabot = killSwitch
+      ? []
+      : await releaseDeferredDependabotAfterAgent(token, c.env, doStub);
+    return c.json({
+      ok: true,
+      kind: "agent-pr-merged",
+      ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
     });
   }
 
@@ -209,6 +362,8 @@ app.post("/webhook", async (c) => {
       normalized.closedClientError.fingerprint,
       normalized.closedClientError.issueNumber,
       normalized.closedClientError.stateReason,
+      Date.now(),
+      normalized.closedClientError.closedAt,
     );
   }
 
@@ -229,7 +384,7 @@ app.post("/webhook", async (c) => {
     issueEvent,
     normalized.idempotencyKey,
   );
-  await executeEffects(token, c.env, result.effects);
+  await executeWithOutbox(doStub, token, c.env, result);
   return c.json({
     ok: true,
     duplicate: result.duplicate,
@@ -284,7 +439,7 @@ app.post("/internal/report", async (c) => {
   );
   if (hasGitHubEffects(result.effects)) {
     const token = await mintInstallationToken(c.env);
-    await executeEffects(token, c.env, result.effects);
+    await executeWithOutbox(doStub, token, c.env, result);
   }
   return c.json({
     ok: true,

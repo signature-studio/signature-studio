@@ -1,4 +1,10 @@
-import { BRIDGE_CONFIG, resolveDispatchMode, WORKFLOW_FILES } from "./config.ts";
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  isNonBlockingCheckName,
+  resolveDispatchMode,
+  WORKFLOW_FILES,
+} from "./config.ts";
 import type { DispatchMode, Env, ProjectStatus, TransitionEffect } from "./types.ts";
 
 const PKCS8_RSA_PREFIX = new Uint8Array([
@@ -219,27 +225,228 @@ export const setProjectStatus = async (
   return itemId;
 };
 
+const MAX_GRAPHQL_PAGES = 10;
+const MAX_REST_PAGES = 10;
+const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+export interface RestIssueComment {
+  id?: number;
+  body?: string | null;
+  created_at?: string;
+  user?: { login?: string; type?: string } | null;
+}
+
+export interface CheckRunSummary {
+  id?: number;
+  name?: string;
+  status?: string | null;
+  conclusion?: string | null;
+  completed_at?: string | null;
+  started_at?: string | null;
+}
+
+export interface PullReviewSummary {
+  id?: number;
+  state?: string | null;
+  commit_id?: string | null;
+  user?: { login?: string; type?: string } | null;
+}
+
 export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Promise<number[]> => {
-  try {
-    const data = await ghGraphql<{
+  const blockers = new Set<number>();
+  let cursor: string | null = null;
+  let truncated = false;
+  for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
+    const data: {
       repository?: {
-        issue?: { blockedBy?: { nodes?: Array<{ number?: number; state?: string }> } };
+        issue?: {
+          blockedBy?: {
+            pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+            nodes?: Array<{ number?: number; state?: string } | null>;
+          };
+        };
       };
-    }>(
+    } = await ghGraphql(
       token,
-      "query($owner: String!, $repo: String!, $num: Int!) { repository(owner: $owner, name: $repo) { issue(number: $num) { blockedBy(first: 20) { nodes { number state } } } } }",
-      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: issueNumber },
+      `query($owner: String!, $repo: String!, $num: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          issue(number: $num) {
+            blockedBy(first: 50, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes { number state }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: issueNumber, cursor },
     );
-    const nodes = data.repository?.issue?.blockedBy?.nodes ?? [];
-    return nodes
-      .filter(
-        (n): n is { number: number; state: string } =>
-          typeof n.number === "number" && n.state === "OPEN",
-      )
-      .map((n) => n.number);
-  } catch {
-    return [];
+    const conn = data.repository?.issue?.blockedBy;
+    for (const node of conn?.nodes ?? []) {
+      if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
+        blockers.add(node.number);
+      }
+    }
+    if (!conn?.pageInfo?.hasNextPage) {
+      truncated = false;
+      break;
+    }
+    if (!conn.pageInfo.endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
+      truncated = true;
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
   }
+  if (truncated) {
+    throw new Error(`blockedBy pagination truncated for issue #${issueNumber}`);
+  }
+  return [...blockers].sort((a, b) => a - b);
+};
+
+export const fetchAllIssueComments = async (
+  token: string,
+  issueNumber: number,
+  maxPages = MAX_REST_PAGES,
+): Promise<{ items: RestIssueComment[]; truncated: boolean }> => {
+  const items: RestIssueComment[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const batch = await ghRest<RestIssueComment[]>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments?per_page=100&page=${page}`,
+    );
+    if (!Array.isArray(batch) || batch.length === 0) {
+      return { items, truncated: false };
+    }
+    items.push(...batch);
+    if (batch.length < 100) {
+      return { items, truncated: false };
+    }
+  }
+  return { items, truncated: true };
+};
+
+export const fetchCommitCheckRuns = async (
+  token: string,
+  headSha: string,
+  maxPages = MAX_REST_PAGES,
+): Promise<{ runs: CheckRunSummary[]; truncated: boolean }> => {
+  const runs: CheckRunSummary[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const resp = await ghRest<{ total_count?: number; check_runs?: CheckRunSummary[] }>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
+    );
+    const batch = Array.isArray(resp.check_runs) ? resp.check_runs : [];
+    runs.push(...batch);
+    if (batch.length < 100) {
+      const truncated = typeof resp.total_count === "number" && runs.length < resp.total_count;
+      return { runs, truncated };
+    }
+  }
+  return { runs, truncated: true };
+};
+
+export const fetchPullReviews = async (
+  token: string,
+  prNumber: number,
+  maxPages = MAX_REST_PAGES,
+): Promise<{ reviews: PullReviewSummary[]; truncated: boolean }> => {
+  const reviews: PullReviewSummary[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const batch = await ghRest<PullReviewSummary[]>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}/reviews?per_page=100&page=${page}`,
+    );
+    if (!Array.isArray(batch) || batch.length === 0) {
+      return { reviews, truncated: false };
+    }
+    reviews.push(...batch);
+    if (batch.length < 100) {
+      return { reviews, truncated: false };
+    }
+  }
+  return { reviews, truncated: true };
+};
+
+export const hasOcPmApproval = (
+  reviews: readonly PullReviewSummary[],
+  headSha: string,
+  truncated = false,
+): boolean => {
+  if (truncated || !headSha) return false;
+  const targetSha = headSha.toLowerCase();
+  let latest: PullReviewSummary | null = null;
+  for (const r of reviews) {
+    if (r.user?.login !== BOT_LOGINS.review) continue;
+    const state = r.state?.toUpperCase();
+    if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+    if (!latest || (r.id ?? 0) >= (latest.id ?? 0)) latest = r;
+  }
+  return (
+    latest?.state?.toUpperCase() === "APPROVED" && latest.commit_id?.toLowerCase() === targetSha
+  );
+};
+
+const latestCheckRunsByName = (runs: readonly CheckRunSummary[]): CheckRunSummary[] => {
+  const byName = new Map<string, CheckRunSummary>();
+  const unnamed: CheckRunSummary[] = [];
+  for (const run of runs) {
+    if (!run.name) {
+      unnamed.push(run);
+      continue;
+    }
+    const prev = byName.get(run.name);
+    if (!prev || (run.id ?? 0) >= (prev.id ?? 0)) {
+      byName.set(run.name, run);
+    }
+  }
+  return [...byName.values(), ...unnamed];
+};
+
+export const inspectCommitChecks = (
+  runs: readonly CheckRunSummary[],
+  options?: { truncated?: boolean; pmApproved?: boolean },
+): { state: "ready" | "pending" | "failing"; failedCheckName: string | null } => {
+  if (options?.truncated) return { state: "pending", failedCheckName: null };
+  const pmApproved = options?.pmApproved === true;
+  const deduped = latestCheckRunsByName(runs);
+
+  if (
+    deduped.some(
+      (r) =>
+        typeof r.name === "string" &&
+        r.name.startsWith("Auto-Merge Gate") &&
+        r.status?.toLowerCase() !== "completed",
+    )
+  ) {
+    return { state: "pending", failedCheckName: null };
+  }
+
+  const relevant = deduped.filter((r) => !isNonBlockingCheckName(r.name));
+  if (relevant.length === 0) return { state: "pending", failedCheckName: null };
+
+  for (const r of relevant) {
+    if (r.status?.toLowerCase() !== "completed" || typeof r.conclusion !== "string") {
+      return { state: "pending", failedCheckName: null };
+    }
+  }
+
+  for (const r of relevant) {
+    const conclusion = r.conclusion!.toLowerCase();
+    if (!PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
+      if (pmApproved && r.name === BRIDGE_CONFIG.llmReviewCheckName) continue;
+      return { state: "failing", failedCheckName: r.name ?? "unknown-check" };
+    }
+  }
+
+  const tier0 = relevant.find((r) => r.name === BRIDGE_CONFIG.requiredTier0CheckName);
+  if (!tier0 || tier0.conclusion?.toLowerCase() !== "success") {
+    return { state: "pending", failedCheckName: null };
+  }
+
+  return { state: "ready", failedCheckName: null };
 };
 
 export const resolveProjectContentNode = async (
@@ -278,18 +485,21 @@ export type DispatchPayload =
       pr: number;
       head_sha: string;
       mode: "review" | "auto-merge";
+      reason?: string;
       idempotency_key: string;
     }
   | {
       target: "pm";
       issue: number;
       mode: "replenish" | "decompose" | "client-error";
+      reason?: string;
       idempotency_key: string;
     }
   | {
       target: "dependabot-ci";
       pr: number;
       head_sha: string;
+      reason?: string;
       idempotency_key: string;
     };
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
-import { createMemorySql, installCloudflareShim } from './_helpers.mjs';
+import { createMemoryKv, createMemorySql, createMockDoStorage, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
 const { BridgeSqlStore, BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
@@ -140,17 +140,8 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
   });
 
   it('persists dependabot_prs, enforces cooldowns, and serves BridgeStateDO HTTP endpoints', async () => {
-    const sql = createMemorySql();
-    const alarms = [];
-    const ctx = {
-      storage: {
-        sql,
-        async setAlarm(ts) {
-          alarms.push(ts);
-        },
-      },
-    };
-    const doInst = new BridgeStateDO(ctx, {});
+    const storage = createMockDoStorage();
+    const doInst = new BridgeStateDO({ storage }, {});
 
     const seedRes = await doInst.fetch(
       new Request('https://do/seed', {
@@ -175,7 +166,8 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     );
     const failJson = await failRes.json();
     assert.equal(failJson.record.state, 'Ready');
-    assert.equal(alarms.length, 1);
+    assert.equal(failJson.outboxId, null);
+    assert.equal(storage.alarms.length, 1);
 
     const cd1 = await (
       await doInst.fetch(
@@ -206,5 +198,126 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     const stats = await (await doInst.fetch(new Request('https://do/stats'))).json();
     assert.equal(stats.total, 1);
     assert.equal(stats.byState.Ready, 1);
+  });
+
+  it('rolls back entire SQLite transaction atomically on mid-unblock error (zero partial state or claimed key)', () => {
+    const baseSql = createMemorySql();
+    let failOnDependent = false;
+    let upsertCalls = 0;
+    const faultingSql = {
+      exec(query, ...bindings) {
+        if (failOnDependent && query.includes('INSERT INTO issues')) {
+          upsertCalls++;
+          if (upsertCalls === 2) throw new Error('simulated sqlite disk I/O error');
+        }
+        return baseSql.exec(query, ...bindings);
+      },
+    };
+    const store = new BridgeSqlStore(faultingSql);
+    store.seedIssues(
+      [
+        { issueNumber: 1, state: 'Running', isTask: true, authorTrusted: true, blockedBy: [] },
+        { issueNumber: 2, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [1] },
+      ],
+      T0,
+    );
+
+    failOnDependent = true;
+    assert.throws(() => {
+      store.applyEvent(
+        1,
+        { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+        T0 + 500,
+        'webhook:atomic-close-1',
+      );
+    }, /simulated sqlite disk I\/O error/);
+
+    // Verify full rollback: #1 still Running, #2 still blocked by [1], idempotency key NOT claimed, outbox empty
+    failOnDependent = false;
+    assert.equal(store.getIssue(1)?.state, 'Running');
+    assert.equal(store.getIssue(2)?.state, 'Backlog');
+    assert.deepEqual(store.getIssue(2)?.blockedBy, [1]);
+    assert.equal(store.hasIdempotencyKey('webhook:atomic-close-1'), false);
+    assert.equal(store.listOutbox().length, 0);
+  });
+
+  it('persists durable outbox atomically, schedules alarm backoff on failure, and flushes via DO alarm()', async () => {
+    const storage = createMockDoStorage();
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const doInst = new BridgeStateDO({ storage }, { KILL_SWITCH_KV: ksKv });
+
+    const openedRes = await (
+      await doInst.fetch(
+        new Request('https://do/event', {
+          method: 'POST',
+          body: JSON.stringify({
+            issueNumber: 77,
+            event: {
+              type: 'issue.opened',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [],
+              nodeId: 'I_77',
+              killSwitch: false,
+            },
+            idempotencyKey: 'webhook:open-77',
+            now: T0,
+          }),
+        }),
+      )
+    ).json();
+    assert.ok(openedRes.outboxId, 'expected outboxId persisted atomically');
+
+    // Simulate transient GitHub failure -> marks outbox failed & schedules alarm
+    const fail1 = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/fail', {
+          method: 'POST',
+          body: JSON.stringify({ outboxId: openedRes.outboxId, now: T0 }),
+        }),
+      )
+    ).json();
+    assert.equal(fail1.deadLettered, false);
+    assert.equal(fail1.nextAttemptAt, T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.equal(storage.alarms.at(-1), T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
+
+    // Before backoff expires -> not due; after backoff expires -> due
+    const dueEarly = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/due', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + 1000 }),
+        }),
+      )
+    ).json();
+    assert.equal(dueEarly.entries.length, 0);
+
+    const dueReady = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/due', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + FSM_THRESHOLDS.outboxBaseRetryMs + 1 }),
+        }),
+      )
+    ).json();
+    assert.equal(dueReady.entries.length, 1);
+    assert.equal(dueReady.entries[0].id, openedRes.outboxId);
+
+    // Ack removes entry
+    await doInst.fetch(
+      new Request('https://do/outbox/ack', {
+        method: 'POST',
+        body: JSON.stringify({ outboxId: openedRes.outboxId }),
+      }),
+    );
+    const afterAck = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/due', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + 999_999 }),
+        }),
+      )
+    ).json();
+    assert.equal(afterAck.entries.length, 0);
   });
 });

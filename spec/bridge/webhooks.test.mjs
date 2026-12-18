@@ -6,10 +6,11 @@ import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS } from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import { dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
-import { createMemoryKv, createMemorySql, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
+import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
 
 installCloudflareShim();
-const { normalizeWebhook, verifyHmacSha256 } = await import('../../pm-work/project-bridge/src/webhooks.ts');
+const { normalizeWebhook, parseStructuredReport, verifyHmacSha256 } =
+  await import('../../pm-work/project-bridge/src/webhooks.ts');
 const { handleScheduled, isKillSwitchEnabled } = await import('../../pm-work/project-bridge/src/cron.ts');
 const { BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
 const { app } = await import('../../pm-work/project-bridge/src/index.ts');
@@ -116,6 +117,62 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     );
     assert.equal(spoofed.kind, 'ignore');
 
+    // Spoofed nested TransitionEvent passthrough with self-asserted trust/killSwitch is strictly REJECTED
+    assert.equal(
+      parseStructuredReport(
+        {
+          issueNumber: 77,
+          event: { type: 'operator.reset', senderTrusted: true },
+        },
+        77,
+        true,
+      ),
+      null,
+    );
+    assert.equal(
+      parseStructuredReport(
+        {
+          issue: 77,
+          event: { type: 'review.approved', headSha: SHA40, allRequiredGreen: true },
+        },
+        77,
+        true,
+      ),
+      null,
+    );
+    // Server-read killSwitch ALWAYS overrides report payload
+    const reportWithKs = parseStructuredReport(
+      {
+        event: 'worker.failed',
+        issue: 77,
+        stage: 'agent',
+        signature: '0123456789abcdef',
+        killSwitch: false,
+      },
+      77,
+      true,
+    );
+    assert.equal(reportWithKs?.event.type, 'worker.failed');
+    assert.equal(reportWithKs?.event.killSwitch, true);
+
+    // pull_request_review approved returns review-approved-agent (never hardcodes allRequiredGreen: true)
+    const approved = normalizeWebhook(
+      'pull_request_review',
+      {
+        action: 'submitted',
+        repository: REPO,
+        review: {
+          user: { login: BOT_LOGINS.review },
+          state: 'APPROVED',
+          commit_id: SHA40,
+        },
+        pull_request: { number: 901, head: { ref: 'agent/issue-77', sha: SHA40 } },
+      },
+      false,
+    );
+    assert.equal(approved.kind, 'review-approved-agent');
+    assert.equal(approved.prNumber, 901);
+
     // oc-pm review changes_requested
     const cr = normalizeWebhook(
       'pull_request_review',
@@ -205,7 +262,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
 
     const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
     const stateKv = createMemoryKv();
-    const doInst = new BridgeStateDO({ storage: { sql: createMemorySql(), async setAlarm() {} } }, {});
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
     const doStub = wrapDoStub(doInst);
     const env = { KILL_SWITCH_KV: ksKv, BRIDGE_STATE_KV: stateKv };
 
@@ -330,7 +387,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     assert.equal(badSig.status, 401);
 
     // /internal/report accepts report-worker-attempt.sh flat outcome.json when HMAC-signed
-    const doInst = new BridgeStateDO({ storage: { sql: createMemorySql(), async setAlarm() {} } }, {});
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
     const stub = wrapDoStub(doInst);
     await stub.fetch('https://do/seed', {
       method: 'POST',
@@ -338,6 +395,24 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         issues: [{ issueNumber: 88, state: 'Running', isTask: true, authorTrusted: true }],
       }),
     });
+    const spoofedBody = JSON.stringify({
+      issueNumber: 88,
+      event: { type: 'operator.reset', senderTrusted: true, killSwitch: false },
+    });
+    const spoofedResp = await app.fetch(
+      new Request('https://bridge/internal/report', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', spoofedBody) },
+        body: spoofedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(spoofedResp.status, 400);
+
     const reportBody = JSON.stringify({
       event: 'worker.failed',
       issue: 88,

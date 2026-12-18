@@ -5,13 +5,24 @@ import {
   FSM_THRESHOLDS,
   resolveDispatchMode,
 } from "./config.ts";
-import { dispatchWorkflow, ghRest } from "./github.ts";
-import type { Env, PrRecord } from "./types.ts";
+import {
+  dispatchWorkflow,
+  fetchCommitCheckRuns,
+  fetchPullReviews,
+  ghRest,
+  hasOcPmApproval,
+  inspectCommitChecks,
+} from "./github.ts";
+import type { Env, IssueRecord, PrRecord } from "./types.ts";
+
+const MAX_PULL_FILE_PAGES = 30;
+const MAX_PULL_FILES = 3000;
 
 export interface DependabotPullSummary {
   number?: number;
   state?: string;
   draft?: boolean;
+  changed_files?: number;
   user?: { login?: string } | null;
   head?: { ref?: string; sha?: string; repo?: { full_name?: string } | null } | null;
   base?: { ref?: string; repo?: { full_name?: string } | null } | null;
@@ -48,8 +59,19 @@ export const isSameRepoDependabotPr = (
   pr.head.repo?.full_name === BRIDGE_CONFIG.repoFull &&
   pr.base.repo?.full_name === BRIDGE_CONFIG.repoFull;
 
-export const isDependabotAllowedFiles = (files: readonly PullFileEntry[]): boolean => {
-  if (files.length === 0 || files.length >= 3000) return false;
+export const isDependabotAllowedFiles = (
+  files: readonly PullFileEntry[],
+  options?: { truncated?: boolean; expectedCount?: number },
+): boolean => {
+  if (options?.truncated) return false;
+  if (files.length === 0 || files.length >= MAX_PULL_FILES) return false;
+  if (
+    typeof options?.expectedCount === "number" &&
+    Number.isInteger(options.expectedCount) &&
+    files.length !== options.expectedCount
+  ) {
+    return false;
+  }
   return files.every((f) => {
     if (typeof f.status === "string" && f.status.toLowerCase() === "removed") return false;
     if (typeof f.filename !== "string" || !DEPENDABOT_ALLOWED_FILE_RE.test(f.filename)) {
@@ -66,6 +88,32 @@ export const isDependabotAllowedFiles = (files: readonly PullFileEntry[]): boole
   });
 };
 
+export const fetchAllPullFiles = async (
+  token: string,
+  prNumber: number,
+  maxPages = MAX_PULL_FILE_PAGES,
+): Promise<{ files: PullFileEntry[]; truncated: boolean }> => {
+  const files: PullFileEntry[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const batch = await ghRest<PullFileEntry[]>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+    );
+    if (!Array.isArray(batch) || batch.length === 0) {
+      return { files, truncated: false };
+    }
+    files.push(...batch);
+    if (files.length >= MAX_PULL_FILES) {
+      return { files, truncated: true };
+    }
+    if (batch.length < 100) {
+      return { files, truncated: false };
+    }
+  }
+  return { files, truncated: true };
+};
+
 export const decideDependabotAction = (
   mode: DependabotMode,
   pr: DependabotPullSummary,
@@ -73,6 +121,7 @@ export const decideDependabotAction = (
   existing: PrRecord | null,
   now: number,
   expectedSha?: string,
+  filesTruncated = false,
 ): DependabotDecision => {
   const prNumber = pr.number ?? existing?.prNumber ?? 0;
   const headSha = pr.head?.sha ?? expectedSha ?? existing?.headSha ?? "";
@@ -101,7 +150,12 @@ export const decideDependabotAction = (
     };
   }
 
-  if (!isDependabotAllowedFiles(files)) {
+  if (
+    !isDependabotAllowedFiles(files, {
+      truncated: filesTruncated,
+      expectedCount: pr.changed_files,
+    })
+  ) {
     return {
       next: { ...base, headSha, state: "Disarmed", updatedAt: now },
       dispatch: null,
@@ -152,20 +206,27 @@ export const processDependabotWebhook = async (
 
   let pull: DependabotPullSummary = { number: prNumber, head: { sha: headSha } };
   let files: PullFileEntry[] = [];
+  let filesTruncated = false;
   if (mode !== "disarm") {
     pull = await ghRest<DependabotPullSummary>(
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`,
     );
-    files = await ghRest<PullFileEntry[]>(
-      token,
-      "GET",
-      `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}/files?per_page=100`,
-    );
+    const paged = await fetchAllPullFiles(token, prNumber);
+    files = paged.files;
+    filesTruncated = paged.truncated;
   }
 
-  const decision = decideDependabotAction(mode, pull, files, existing, now, headSha);
+  const decision = decideDependabotAction(
+    mode,
+    pull,
+    files,
+    existing,
+    now,
+    headSha,
+    filesTruncated,
+  );
   await doStub.fetch("https://do/dependabot", {
     method: "POST",
     body: JSON.stringify(decision.next),
@@ -177,17 +238,141 @@ export const processDependabotWebhook = async (
       target: "dependabot-ci",
       pr: prNumber,
       head_sha: headSha,
+      reason: "dependabot-run",
       idempotency_key: `dependabot:ci:${prNumber}:${headSha}`,
     });
   } else if (decision.dispatch === "recheck") {
+    // Dependabot PRs MUST route through target=dependabot-ci (resolve-review-pr rejects dependabot[bot]).
     await dispatchWorkflow(token, dispatchMode, {
-      target: "review-recheck",
+      target: "dependabot-ci",
       pr: prNumber,
       head_sha: headSha,
-      mode: "auto-merge",
+      reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
       idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
     });
   }
 
   return decision;
+};
+
+const checkDoCooldown = async (
+  doStub: DurableObjectStub,
+  key: string,
+  cooldownMs: number,
+  now: number,
+): Promise<boolean> => {
+  const res = await doStub.fetch("https://do/cooldown", {
+    method: "POST",
+    body: JSON.stringify({ key, cooldownMs, now }),
+  });
+  const data = (await res.json()) as { allowed?: boolean };
+  return data.allowed === true;
+};
+
+/**
+ * Releases InReview agent PRs that waited on mq-busy while a Dependabot PR occupied the Merge Queue.
+ */
+export const releaseDeferredAgentPrsAfterDependabot = async (
+  token: string,
+  env: Pick<Env, "DISPATCH_MODE">,
+  doStub: DurableObjectStub,
+  now = Date.now(),
+): Promise<number[]> => {
+  const res = await doStub.fetch("https://do/issues/in-review");
+  if (!res.ok) return [];
+  const { issues } = (await res.json()) as { issues?: IssueRecord[] };
+  const released: number[] = [];
+  const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
+
+  for (const issue of issues ?? []) {
+    if (!issue.activePrNumber || !issue.activePrSha) continue;
+    const prNum = issue.activePrNumber;
+    const sha = issue.activePrSha;
+    const allowed = await checkDoCooldown(
+      doStub,
+      `mq-release:agent:${prNum}:${sha}`,
+      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+      now,
+    );
+    if (!allowed) continue;
+    try {
+      const [runsResp, reviewsResp] = await Promise.all([
+        fetchCommitCheckRuns(token, sha),
+        fetchPullReviews(token, prNum),
+      ]);
+      const pmApproved = hasOcPmApproval(reviewsResp.reviews, sha, reviewsResp.truncated);
+      const checkStatus = inspectCommitChecks(runsResp.runs, {
+        truncated: runsResp.truncated,
+        pmApproved,
+      });
+      if (!pmApproved || checkStatus.state !== "ready") continue;
+      await dispatchWorkflow(token, dispatchMode, {
+        target: "review-recheck",
+        pr: prNum,
+        head_sha: sha,
+        mode: "auto-merge",
+        reason: "dequeued-release",
+        idempotency_key: `review:recheck:rel:${prNum}:${sha}:${now}`,
+      });
+      released.push(prNum);
+    } catch {
+      /* continue releasing other waiting agent PRs */
+    }
+  }
+  return released;
+};
+
+/**
+ * Releases active Dependabot PRs that waited on mq-busy while a worker PR occupied the Merge Queue.
+ */
+export const releaseDeferredDependabotAfterAgent = async (
+  token: string,
+  env: Pick<Env, "DISPATCH_MODE">,
+  doStub: DurableObjectStub,
+  now = Date.now(),
+): Promise<number[]> => {
+  const res = await doStub.fetch("https://do/dependabot/active");
+  if (!res.ok) return [];
+  const { prs } = (await res.json()) as { prs?: PrRecord[] };
+  const released: number[] = [];
+  const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
+
+  for (const pr of prs ?? []) {
+    if (!pr.headSha) continue;
+    const allowed = await checkDoCooldown(
+      doStub,
+      `mq-release:dependabot:${pr.prNumber}:${pr.headSha}`,
+      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+      now,
+    );
+    if (!allowed) continue;
+    try {
+      const pull = await ghRest<DependabotPullSummary>(
+        token,
+        "GET",
+        `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${pr.prNumber}`,
+      );
+      const paged = await fetchAllPullFiles(token, pr.prNumber);
+      if (
+        !isSameRepoDependabotPr(pull, pr.headSha) ||
+        !isDependabotAllowedFiles(paged.files, {
+          truncated: paged.truncated,
+          expectedCount: pull.changed_files,
+        })
+      ) {
+        continue;
+      }
+      await dispatchWorkflow(token, dispatchMode, {
+        target: "dependabot-ci",
+        pr: pr.prNumber,
+        head_sha: pr.headSha,
+        reason: "dequeued-release",
+        idempotency_key: `dependabot:rel:${pr.prNumber}:${pr.headSha}:${now}`,
+      });
+      released.push(pr.prNumber);
+    } catch {
+      /* continue releasing other waiting Dependabot PRs */
+    }
+  }
+  return released;
 };

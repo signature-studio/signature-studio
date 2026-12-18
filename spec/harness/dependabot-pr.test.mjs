@@ -17,16 +17,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isDependabotAllowedFiles, isDependabotPr } from '../../tools/harness/auto-merge-gate.mjs';
-import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
-import {
-  DEPENDABOT_RUN_RE,
-  extractDependabotEventTrigger,
-  extractPrReviewEventTrigger,
-  parseDependabotTriggerComment,
-  parsePrReviewTriggerComment,
-  validateDependabotPrPayload,
-  validatePrReviewCommentPayload,
-} from '../../tools/harness/dependabot-pr.mjs';
+import { DEPENDABOT_LOGIN } from '../../tools/harness/constants.mjs';
+import { validateDependabotPrPayload } from '../../tools/harness/dependabot-pr.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -56,19 +48,7 @@ function makeDepPr(overrides = {}) {
   };
 }
 
-function makeWorkerPr(overrides = {}) {
-  return {
-    number: 1601,
-    state: 'open',
-    draft: false,
-    user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
-    head: { ref: 'agent/issue-420', sha: HEAD_SHA, repo: { full_name: REPO } },
-    base: { ref: 'main', repo: { full_name: REPO } },
-    ...overrides,
-  };
-}
-
-test('dependabot-pr: enforces Dependabot identity, path allowlist, and signed bridge marker parsing', () => {
+test('dependabot-pr: enforces Dependabot identity, path allowlist, and fail-closed payload validation', () => {
   const depPr = makeDepPr();
   assert.equal(isDependabotPr(depPr), true);
   assert.equal(isDependabotPr({ ...depPr, head: { ...depPr.head, repo: { full_name: 'fork/repo' } } }), false);
@@ -100,59 +80,6 @@ test('dependabot-pr: enforces Dependabot identity, path allowlist, and signed br
   ]) {
     assert.equal(isDependabotAllowedFiles(badFiles), false, `expected rejected files: ${JSON.stringify(badFiles)}`);
   }
-
-  assert.match(`<!-- project-bridge:dependabot:run ${HEAD_SHA} -->`, DEPENDABOT_RUN_RE);
-  assert.deepEqual(
-    parseDependabotTriggerComment({
-      user: { login: BRIDGE_BOT_LOGIN },
-      body: `  <!-- project-bridge:dependabot:run ${HEAD_SHA.toUpperCase()} -->\n`,
-    }),
-    { ok: true, mode: 'run', headSha: HEAD_SHA },
-  );
-  assert.deepEqual(
-    parseDependabotTriggerComment({
-      user: { login: BRIDGE_BOT_LOGIN },
-      body: `<!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`,
-    }),
-    { ok: true, mode: 'recheck', headSha: HEAD_SHA },
-  );
-  assert.equal(
-    parseDependabotTriggerComment({
-      user: { login: 'pycabbage' },
-      body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->`,
-    }).ok,
-    false,
-  );
-});
-
-test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPayload fail closed', () => {
-  const okEv = extractDependabotEventTrigger('issue_comment', {
-    action: 'created',
-    issue: { number: 1584, pull_request: { url: 'https://api.github.com/repos/o/r/pulls/1584' } },
-    comment: { user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:recheck ${HEAD_SHA} -->` },
-  });
-  assert.deepEqual(okEv, { ok: true, mode: 'recheck', prNumber: 1584, expectedSha: HEAD_SHA });
-
-  assert.equal(
-    extractDependabotEventTrigger('pull_request', { action: 'opened', pull_request: makeDepPr() }).ok,
-    false,
-  );
-  assert.equal(
-    extractDependabotEventTrigger('issue_comment', {
-      action: 'edited',
-      issue: { number: 1584, pull_request: {} },
-      comment: { user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
-    }).ok,
-    false,
-  );
-  assert.equal(
-    extractDependabotEventTrigger('issue_comment', {
-      action: 'created',
-      issue: { number: 1584 },
-      comment: { user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
-    }).ok,
-    false,
-  );
 
   const okPayload = validateDependabotPrPayload({
     pr: makeDepPr({ changed_files: 2 }),
@@ -211,104 +138,15 @@ test('dependabot-pr: extractDependabotEventTrigger and validateDependabotPrPaylo
     }).ok,
     false,
   );
-});
 
-test('dependabot-pr: parses and validates linked-issue auto-merge:recheck and pr-review:rerun triggers', () => {
-  const recheckComment = {
-    user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
-    body: `<!-- project-bridge:auto-merge:recheck pr=#1601 sha=${HEAD_SHA} source=dequeued -->`,
-  };
-  assert.deepEqual(parsePrReviewTriggerComment(recheckComment), {
-    ok: true,
-    kind: 'auto-merge-recheck',
-    mode: 'recheck',
-    prNumber: 1601,
-    headSha: HEAD_SHA,
-  });
-  assert.equal(
-    parsePrReviewTriggerComment({ ...recheckComment, user: { login: BRIDGE_BOT_LOGIN, type: 'User' } }).ok,
-    false,
-  );
-
-  const recheckEv = extractPrReviewEventTrigger('issue_comment', {
-    action: 'created',
-    issue: { number: 420 },
-    comment: recheckComment,
-  });
-  assert.deepEqual(recheckEv, {
-    ok: true,
-    kind: 'auto-merge-recheck',
-    mode: 'recheck',
-    issueNumber: 420,
-    prNumber: 1601,
-    expectedSha: HEAD_SHA,
-  });
-
-  // Reject when PR number equals linked issue number or when comment is on PR instead of linked issue
-  assert.equal(
-    extractPrReviewEventTrigger('issue_comment', {
-      action: 'created',
-      issue: { number: 1601 },
-      comment: recheckComment,
-    }).ok,
-    false,
-  );
-  assert.equal(
-    extractPrReviewEventTrigger('issue_comment', {
-      action: 'created',
-      issue: { number: 420, pull_request: {} },
-      comment: recheckComment,
-    }).ok,
-    false,
-  );
-
-  const validRecheck = validatePrReviewCommentPayload({
-    pr: makeWorkerPr(),
-    repo: REPO,
-    expectedSha: HEAD_SHA,
-    expectedIssueNumber: 420,
-    expectedPrNumber: 1601,
-    mode: 'recheck',
-    kind: 'auto-merge-recheck',
-  });
-  assert.equal(validRecheck.ok, true);
-  assert.equal(validRecheck.prNumber, 1601);
-
-  // Stacked base ref allowed for pr-review-rerun but rejected for auto-merge-recheck
-  const stackedPr = makeWorkerPr({ base: { ref: 'agent/issue-419', repo: { full_name: REPO } } });
-  assert.equal(
-    validatePrReviewCommentPayload({
-      pr: stackedPr,
-      repo: REPO,
-      expectedSha: HEAD_SHA,
-      expectedIssueNumber: 420,
-      expectedPrNumber: 1601,
-      mode: 'run',
-      kind: 'pr-review-rerun',
-    }).ok,
-    true,
-  );
-  assert.equal(
-    validatePrReviewCommentPayload({
-      pr: stackedPr,
-      repo: REPO,
-      expectedSha: HEAD_SHA,
-      expectedIssueNumber: 420,
-      expectedPrNumber: 1601,
-      mode: 'recheck',
-      kind: 'auto-merge-recheck',
-    }).ok,
-    false,
-  );
-
-  // CLI rejects incompatible --pr/--head-sha + --pr-review combination fail-closed (exit 2)
+  // CLI rejects retired legacy flags (e.g. --pr-review) fail-closed (exit 2)
   const badFlags = spawnSync(
     process.execPath,
     [DEPENDABOT_PR_CLI, 'resolve', '--pr', '1601', '--head-sha', HEAD_SHA, '--pr-review'],
     { encoding: 'utf8', env: { ...process.env, GH_REPO: REPO } },
   );
   assert.equal(badFlags.status, 2);
-  assert.match(badFlags.stderr, /--pr-review/);
+  assert.match(badFlags.stderr, /unsupported argument/);
 });
 
 test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way merge-tree, and verifies staged outputs', () => {

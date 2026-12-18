@@ -310,13 +310,16 @@ export const transition = (
     }
 
     case "operator.sendback": {
-      if (!event.senderTrusted || base.state === "Done") return { next: base, effects: [] };
-      return launchWorker(
-        { ...base, haltedReason: null, updatedAt: now },
-        "operator-sendback",
-        now,
-        event.killSwitch,
-      );
+      if (
+        !event.senderTrusted ||
+        (base.state !== "InReview" && base.state !== "Running") ||
+        base.blockedBy.length > 0 ||
+        !base.isTask ||
+        !base.authorTrusted
+      ) {
+        return { next: base, effects: [] };
+      }
+      return launchWorker({ ...base, updatedAt: now }, "operator-sendback", now, event.killSwitch);
     }
 
     case "dispatch.launch": {
@@ -454,11 +457,39 @@ export const transition = (
       );
     }
 
-    case "pr.dequeued":
+    case "pr.dequeued": {
+      if (base.state !== "InReview") return { next: base, effects: [] };
+      if (event.reason?.toUpperCase() === "MANUAL") return { next: base, effects: [] };
+      const headSha = event.headSha ?? base.activePrSha;
+      const priorRechecks = event.priorMqRecheckCount ?? 0;
+      if (
+        !event.killSwitch &&
+        !event.dirty &&
+        event.allRequiredGreen === true &&
+        event.pmApproved === true &&
+        base.activePrNumber &&
+        headSha &&
+        base.activePrSha === headSha &&
+        priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha
+      ) {
+        return {
+          next: { ...base, updatedAt: now },
+          effects: [
+            {
+              kind: "dispatch-review",
+              prNumber: base.activePrNumber,
+              headSha,
+              mode: "auto-merge-recheck",
+              idempotencyKey: `review:recheck:deq:${base.activePrNumber}:${headSha}:${priorRechecks + 1}`,
+            },
+          ],
+        };
+      }
+      return launchWorker(base, "merge-conflict", now, event.killSwitch);
+    }
+
     case "pr.conflict": {
       if (base.state !== "InReview") return { next: base, effects: [] };
-      if (event.type === "pr.dequeued" && event.reason?.toUpperCase() === "MANUAL")
-        return { next: base, effects: [] };
       return launchWorker(base, "merge-conflict", now, event.killSwitch);
     }
 

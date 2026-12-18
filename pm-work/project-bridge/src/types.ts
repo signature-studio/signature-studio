@@ -76,7 +76,16 @@ export type TransitionEvent =
   | { type: "cron.lease_expired"; killSwitch: boolean }
   | { type: "review.changes_requested"; headSha: string; killSwitch: boolean }
   | { type: "ci.failed"; headSha: string; checkName: string; killSwitch: boolean }
-  | { type: "pr.dequeued"; reason: string | null; headSha?: string | null; killSwitch: boolean }
+  | {
+      type: "pr.dequeued";
+      reason: string | null;
+      headSha?: string | null;
+      dirty?: boolean;
+      allRequiredGreen?: boolean;
+      pmApproved?: boolean;
+      priorMqRecheckCount?: number;
+      killSwitch: boolean;
+    }
   | { type: "pr.conflict"; headSha?: string | null; killSwitch: boolean }
   | {
       type: "check_suite.succeeded";

@@ -17,13 +17,39 @@ import {
 import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
 
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v3:llm-review:changes-requested -->';
-export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
-export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
-export const RETRY_MARKER = '<!-- project-bridge:run:retry -->';
-export const MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
-export const UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
-export const CI_FAILURE_MARKER_RE = /<!--\s*project-bridge:run:ci-failure\s+sha=([0-9a-f]{40})\s*-->/i;
+const BRIDGE_DISPATCH_MARKER_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]*\}) -->/;
 const WORKER_REPORT_MARKER_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->\s*/;
+
+const MERGE_CONFLICT_RESET_REASONS = new Set([
+  'operator-sendback',
+  'unblocked',
+  'unblocked-retry',
+  'operator-reset',
+  'moved-to-ready',
+]);
+const MERGE_CONFLICT_RETRY_PREFIXES = ['worker-', 'stale-lease-', 'pm-failed'];
+
+export function parseBridgeWorkerDispatch(body = '') {
+  const firstLine = String(body ?? '')
+    .split('\n', 1)[0]
+    .replace(/\r$/, '')
+    .trimStart();
+  const m = BRIDGE_DISPATCH_MARKER_RE.exec(firstLine);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(m[1]);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.target !== 'worker') return null;
+    return {
+      issue: typeof parsed.issue === 'number' ? parsed.issue : null,
+      attempt: typeof parsed.attempt === 'number' ? parsed.attempt : null,
+      modelTier: typeof parsed.model_tier === 'string' ? parsed.model_tier : null,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+      idempotencyKey: typeof parsed.idempotency_key === 'string' ? parsed.idempotency_key : '',
+    };
+  } catch {
+    return null;
+  }
+}
 
 const OPENCODE_POLICY_TEMPLATE_URL = new URL('./opencode-v3.jsonc', import.meta.url);
 const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
@@ -451,28 +477,35 @@ export function analyzeMergeConflictHistory(comments = []) {
       const body = typeof c?.body === 'string' ? c.body : '';
       const login = String(c?.user?.login ?? '');
       if (login === BRIDGE_BOT_LOGIN) {
-        if (body.includes(SENDBACK_MARKER) || body.includes(UNBLOCKED_RETRY_MARKER)) {
+        const dispatch = parseBridgeWorkerDispatch(body);
+        if (!dispatch) continue;
+        const { reason } = dispatch;
+        if (MERGE_CONFLICT_RESET_REASONS.has(reason)) {
           conflictRetries = 0;
           activeMergeConflict = false;
           mergeConflictCycle = false;
           continue;
         }
-        if (body.includes(MERGE_CONFLICT_MARKER)) {
+        if (reason === 'merge-conflict') {
           conflictRetries += 1;
           activeMergeConflict = true;
           mergeConflictCycle = true;
           continue;
         }
-        if (CI_FAILURE_MARKER_RE.test(body)) {
+        if (
+          reason === 'ci-failure' ||
+          reason === 'ci-failure-slow' ||
+          reason === 'review-sendback' ||
+          reason === 'review-sendback-slow'
+        ) {
           activeMergeConflict = false;
           mergeConflictCycle = false;
           continue;
         }
-        if (body.includes(LLM_SENDBACK_MARKER) || body.includes('<!-- project-bridge:run')) {
-          activeMergeConflict = false;
-          if (!body.includes(RETRY_MARKER)) mergeConflictCycle = false;
-          continue;
-        }
+        activeMergeConflict = false;
+        const preservesCycle = MERGE_CONFLICT_RETRY_PREFIXES.some((p) => reason.startsWith(p));
+        if (!preservesCycle) mergeConflictCycle = false;
+        continue;
       }
       if (login === WORKER_BOT_LOGIN) {
         const ev = parseWorkerReportEvent(body);

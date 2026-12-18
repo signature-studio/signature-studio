@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
+import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import {
   decideDependabotAction,
   isDependabotAllowedFiles,
   isSameRepoDependabotPr,
+  processDependabotWebhook,
+  releaseDeferredAgentPrsAfterDependabot,
+  releaseDeferredDependabotAfterAgent,
 } from '../../pm-work/project-bridge/src/dependabot.ts';
+import { createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
+
+installCloudflareShim();
+const { BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
 
 const T0 = 1_765_000_000_000;
 const SHA1 = '1'.repeat(40);
@@ -133,5 +141,131 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
     assert.equal(badFile.dispatch, null);
     assert.equal(badFile.next.state, 'Disarmed');
     assert.equal(badFile.reason, 'disallowed-files');
+
+    // Truncated or changed_files mismatch fails closed
+    assert.equal(
+      isDependabotAllowedFiles([{ filename: 'app/package.json', status: 'modified' }], { truncated: true }),
+      false,
+    );
+    assert.equal(
+      isDependabotAllowedFiles([{ filename: 'app/package.json', status: 'modified' }], { expectedCount: 2 }),
+      false,
+    );
+  });
+
+  it('paginates >100 PR files fail-closed, dispatches dependabot-ci on recheck, and releases deferred MQ peers', async () => {
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const doStub = wrapDoStub(doInst);
+
+    const postedComments = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && u.endsWith('/pulls/42')) {
+        return Response.json(validPr({ number: 42, changed_files: 101 }));
+      }
+      if (method === 'GET' && u.includes('/pulls/42/files?per_page=100&page=1')) {
+        return Response.json(
+          Array.from({ length: 100 }, (_, i) => ({
+            filename: `lift/crates/c${i}/Cargo.toml`,
+            status: 'modified',
+          })),
+        );
+      }
+      if (method === 'GET' && u.includes('/pulls/42/files?per_page=100&page=2')) {
+        // Page 2 has disallowed workflow file -> MUST fail closed and disarm!
+        return Response.json([{ filename: '.github/workflows/ci.yml', status: 'modified' }]);
+      }
+      if (method === 'GET' && u.endsWith('/pulls/43')) {
+        return Response.json(validPr({ number: 43, changed_files: 1 }));
+      }
+      if (method === 'GET' && u.includes('/pulls/43/files?per_page=100&page=1')) {
+        return Response.json([{ filename: 'app/package-lock.json', status: 'modified' }]);
+      }
+      if (method === 'GET' && u.includes(`/commits/${SHA1}/check-runs`)) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        });
+      }
+      if (method === 'GET' && u.includes('/pulls/500/reviews')) {
+        return Response.json([
+          {
+            id: 10,
+            user: { login: BOT_LOGINS.review, type: 'Bot' },
+            state: 'APPROVED',
+            commit_id: SHA1,
+          },
+        ]);
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        postedComments.push({ u, body: JSON.parse(String(init.body)).body });
+        return Response.json({ id: 1 });
+      }
+      return Response.json({});
+    };
+    try {
+      // 1. Disallowed file on page 2 (>100 files) is caught and disarms PR #42
+      const d42 = await processDependabotWebhook('tok', {}, 'run', 42, SHA1, doStub, T0);
+      assert.equal(d42.reason, 'disallowed-files');
+      assert.equal(d42.next.state, 'Disarmed');
+      assert.equal(postedComments.length, 0);
+
+      // 2. Valid PR #43 recheck dispatches target=dependabot-ci (accepted by tools/harness/dispatch.mjs!)
+      const d43 = await processDependabotWebhook('tok', {}, 'dequeued', 43, SHA1, doStub, T0);
+      assert.equal(d43.dispatch, 'recheck');
+      assert.equal(postedComments.length, 1);
+      const parsedDep = parseDispatch({
+        action: 'created',
+        issue: { number: 43, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: postedComments[0].body },
+      });
+      assert.equal(parsedDep.ok, true, parsedDep.reason);
+      assert.equal(parsedDep.outputs.target, 'dependabot-ci');
+      assert.equal(parsedDep.outputs.reason, 'dequeued-recheck');
+
+      // 3. Bidirectional MQ dequeue release: Dependabot -> InReview agent PR #500
+      await doStub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            {
+              issueNumber: 88,
+              state: 'InReview',
+              isTask: true,
+              authorTrusted: true,
+              activePrNumber: 500,
+              activePrSha: SHA1,
+            },
+          ],
+          now: T0,
+        }),
+      });
+      const releasedAgents = await releaseDeferredAgentPrsAfterDependabot('tok', {}, doStub, T0 + 1000);
+      assert.deepEqual(releasedAgents, [500]);
+      const agentComment = postedComments.at(-1);
+      const parsedAgent = parseDispatch({
+        action: 'created',
+        issue: { number: 500, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: agentComment.body },
+      });
+      assert.equal(parsedAgent.ok, true, parsedAgent.reason);
+      assert.equal(parsedAgent.outputs.target, 'review-recheck');
+      assert.equal(parsedAgent.outputs.mode, 'auto-merge');
+
+      // 4. Bidirectional MQ dequeue release: Agent -> active Dependabot PR #43
+      const releasedDep = await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0 + 2000);
+      assert.deepEqual(releasedDep, [43]);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });

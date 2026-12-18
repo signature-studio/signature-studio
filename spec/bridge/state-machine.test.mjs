@@ -496,11 +496,57 @@ describe('FSM state-machine.ts', () => {
     assert.equal(realCi.next.state, 'Running');
     assert.equal(realCi.next.substantiveFailures, 1);
 
-    // Manual dequeue ignored; conflict dequeue launches worker
+    // Manual dequeue ignored; 1st clean+green+approved dequeue emits auto-merge-recheck (MAX_MQ_RECHECK_PER_SHA=1);
+    // 2nd dequeue on same SHA or dirty conflict escalates to merge-conflict worker launch
     const manualDq = transition(inReview, 400, { type: 'pr.dequeued', reason: 'MANUAL', killSwitch: false }, T0);
     assert.equal(manualDq.effects.length, 0);
-    const autoDq = transition(inReview, 400, { type: 'pr.dequeued', reason: 'MERGE_CONFLICT', killSwitch: false }, T0);
-    assert.equal(autoDq.next.state, 'Running');
+    const firstCleanDq = transition(
+      inReview,
+      400,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(1),
+        dirty: false,
+        allRequiredGreen: true,
+        pmApproved: true,
+        priorMqRecheckCount: 0,
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(firstCleanDq.next.state, 'InReview');
+    assert.equal(
+      firstCleanDq.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge-recheck'),
+      true,
+    );
+    const secondDq = transition(
+      inReview,
+      400,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(1),
+        dirty: false,
+        allRequiredGreen: true,
+        pmApproved: true,
+        priorMqRecheckCount: 1,
+        killSwitch: false,
+      },
+      T0,
+    );
+    assert.equal(secondDq.next.state, 'Running');
+    assert.equal(
+      secondDq.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+    const dirtyDq = transition(
+      inReview,
+      400,
+      { type: 'pr.dequeued', reason: 'MERGE_CONFLICT', headSha: SHA(1), dirty: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(dirtyDq.next.state, 'Running');
 
     // review.approved emits auto-merge-recheck
     const approved = transition(
@@ -524,5 +570,89 @@ describe('FSM state-machine.ts', () => {
     assert.equal(dec.next.state, 'Backlog');
     assert.deepEqual(dec.next.blockedBy, [401, 402]);
     assert.equal(dec.next.pmDecomposedCount, 1);
+  });
+
+  it('operator.sendback strictly obeys HARNESS_V3 §2/§3 (InReview/Running only; never wakes Backlog or Halted)', () => {
+    const blockedBacklog = createInitialIssueRecord(501, { isTask: true, authorTrusted: true, blockedBy: [10] }, T0);
+    const rBlocked = transition(
+      blockedBacklog,
+      501,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(rBlocked.next.state, 'Backlog');
+    assert.equal(rBlocked.effects.length, 0);
+
+    const haltedNeedsOwner = {
+      ...createInitialIssueRecord(502, { isTask: true, authorTrusted: true }, T0),
+      state: 'Halted',
+      haltedReason: 'needs_owner',
+    };
+    const rHalted = transition(
+      haltedNeedsOwner,
+      502,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(rHalted.next.state, 'Halted');
+    assert.equal(rHalted.next.haltedReason, 'needs_owner');
+    assert.equal(rHalted.effects.length, 0);
+
+    const readyUnblocked = {
+      ...createInitialIssueRecord(503, { isTask: true, authorTrusted: true }, T0),
+      state: 'Ready',
+    };
+    const rReady = transition(
+      readyUnblocked,
+      503,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(rReady.next.state, 'Ready');
+    assert.equal(rReady.effects.length, 0);
+
+    const inReview = {
+      ...createInitialIssueRecord(504, { isTask: true, authorTrusted: true }, T0),
+      state: 'InReview',
+      activePrNumber: 905,
+      activePrSha: SHA(2),
+    };
+    const rInReview = transition(
+      inReview,
+      504,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(rInReview.next.state, 'Running');
+    assert.equal(
+      rInReview.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+    );
+
+    const running = {
+      ...createInitialIssueRecord(505, { isTask: true, authorTrusted: true }, T0),
+      state: 'Running',
+    };
+    const rRunning = transition(
+      running,
+      505,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0,
+    );
+    assert.equal(rRunning.next.state, 'Running');
+    assert.equal(
+      rRunning.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+    );
+
+    // Untrusted sender rejected even in InReview
+    const rUntrusted = transition(
+      inReview,
+      504,
+      { type: 'operator.sendback', senderTrusted: false, killSwitch: false },
+      T0,
+    );
+    assert.equal(rUntrusted.next.state, 'InReview');
+    assert.equal(rUntrusted.effects.length, 0);
   });
 });

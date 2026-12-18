@@ -50,6 +50,45 @@ export const createMemorySql = () => {
   };
 };
 
+export const createMockDoStorage = (sql = createMemorySql()) => {
+  let alarm = null;
+  const alarms = [];
+  let txDepth = 0;
+  return {
+    sql,
+    alarms,
+    transactionSync(fn) {
+      if (txDepth > 0) return fn();
+      txDepth++;
+      sql.exec('BEGIN IMMEDIATE');
+      try {
+        const res = fn();
+        sql.exec('COMMIT');
+        return res;
+      } catch (err) {
+        try {
+          sql.exec('ROLLBACK');
+        } catch {
+          /* ignore */
+        }
+        throw err;
+      } finally {
+        txDepth--;
+      }
+    },
+    async getAlarm() {
+      return alarm;
+    },
+    async setAlarm(ts) {
+      alarm = ts;
+      alarms.push(ts);
+    },
+    async deleteAlarm() {
+      alarm = null;
+    },
+  };
+};
+
 export const wrapDoStub = (doInst) => ({
   fetch: (input, init) => doInst.fetch(input instanceof Request ? input : new Request(input, init)),
 });

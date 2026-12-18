@@ -29,7 +29,10 @@ export const FSM_THRESHOLDS = {
   infraRetryBackoffMs: 60_000,
   mergeConflictCooldownMs: 5 * 60_000,
   autoMergeRecheckCooldownMs: 120_000,
+  maxMqRecheckPerSha: 1,
   idempotencyRetentionMs: 7 * 24 * 60 * 60_000,
+  outboxMaxAttempts: 5,
+  outboxBaseRetryMs: 15_000,
 } as const;
 
 export const CRON_LIMITS = {
@@ -67,7 +70,7 @@ export const BRIDGE_CONFIG = {
   clientErrorKvPrefix: "client_error_fp_v1:",
   clientErrorWindowPrefix: "client_error_window_v1:",
   clientErrorMarkerPrefix: "<!-- project-bridge:client-error ",
-  clientErrorTriageMarker: "<!-- harness-v2:client-error-triage -->",
+  clientErrorTriageMarker: "<!-- harness-v3:client-error-triage -->",
   clientErrorStatsStart: "<!-- project-bridge:client-error-stats:start -->",
   clientErrorStatsEnd: "<!-- project-bridge:client-error-stats:end -->",
   clientErrorMergedPrefix: "<!-- project-bridge:client-error-merged ",
@@ -77,6 +80,8 @@ export const BRIDGE_CONFIG = {
   agentBranchPrefix: "agent/issue-",
   dependabotBranchPrefix: "dependabot/",
   needsOwnerLabel: "needs-owner",
+  requiredTier0CheckName: "Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)",
+  llmReviewCheckName: "LLM Code Review",
   nonBlockingCheckPrefixes: ["Deploy PR Worker Preview", "Auto-Merge Gate"],
 } as const;
 

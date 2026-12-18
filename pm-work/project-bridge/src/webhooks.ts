@@ -23,6 +23,7 @@ export type NormalizedWebhook =
         issueNumber: number;
         body: string;
         stateReason: string | null;
+        closedAt: string | null;
       };
     }
   | {
@@ -38,6 +39,29 @@ export type NormalizedWebhook =
       prNumber: number;
       headSha: string;
       conclusion: string;
+      killSwitch: boolean;
+    }
+  | {
+      kind: "review-approved-agent";
+      issueNumber: number;
+      prNumber: number;
+      headSha: string;
+      killSwitch: boolean;
+    }
+  | {
+      kind: "agent-pr-dequeued";
+      issueNumber: number;
+      prNumber: number;
+      headSha: string;
+      reason: string | null;
+      dirty: boolean;
+      killSwitch: boolean;
+    }
+  | {
+      kind: "agent-pr-merged";
+      issueNumber: number;
+      prNumber: number;
+      headSha: string;
       killSwitch: boolean;
     }
   | {
@@ -80,7 +104,7 @@ export const parseBlockedByFromBody = (body: unknown): number[] => {
   if (typeof body !== "string" || !body) return [];
   const found = new Set<number>();
   for (const match of body.matchAll(
-    /(?:blocked\s+by|depends\s+on)\s*[:\s]+((?:#[1-9]\d*[\s,]*)+)/gi,
+    /(?:blocked[ \t]+by|depends[ \t]+on)[ \t]*:?[ \t]*(#[1-9]\d*(?:[ \t,]+#[1-9]\d*)*)/gi,
   )) {
     const chunk = match[1] ?? "";
     for (const numMatch of chunk.matchAll(/#([1-9]\d*)/g)) {
@@ -97,29 +121,27 @@ const isResetCommand = (body: string): boolean =>
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
 
+/**
+ * Strictly parses the single canonical Harness V3 report contract (#1264, docs/HARNESS_V3.md §5).
+ * Never accepts raw TransitionEvent objects or caller-supplied trust/killSwitch flags.
+ */
 export const parseStructuredReport = (
   raw: unknown,
   fallbackIssue: number | null,
   killSwitch: boolean,
 ): { issueNumber: number; event: TransitionEvent; idempotencyKey?: string } | null => {
   if (!isRecord(raw)) return null;
-  const reportedIssue = asNum(raw.issue) ?? asNum(raw.issueNumber);
+  const reportedIssue = asNum(raw.issue);
   if (fallbackIssue !== null && reportedIssue !== null && reportedIssue !== fallbackIssue) {
     return null;
   }
   const issueNumber = reportedIssue ?? fallbackIssue;
   if (!issueNumber) return null;
 
-  // Support both direct { issueNumber, event: TransitionEvent } and flat #1264 outcome.json shape
-  if (isRecord(raw.event) && typeof raw.event.type === "string") {
-    const ev = raw.event as unknown as TransitionEvent;
-    const withKs = "killSwitch" in ev ? ({ ...ev, killSwitch } as TransitionEvent) : ev;
-    const key = asStr(raw.idempotencyKey) ?? asStr(raw.idempotency_key) ?? undefined;
-    return { issueNumber, event: withKs, idempotencyKey: key };
-  }
+  const idempotencyKey = asStr(raw.idempotency_key) ?? undefined;
+  const kind = asStr(raw.event);
+  if (!kind) return null;
 
-  const idempotencyKey = asStr(raw.idempotency_key) ?? asStr(raw.idempotencyKey) ?? undefined;
-  const kind = asStr(raw.event) ?? asStr(raw.type);
   if (kind === "worker.failed") {
     const stage = asStr(raw.stage);
     const summary = asStr(raw.signature) ?? asStr(raw.summary);
@@ -230,13 +252,16 @@ export const normalizeWebhook = (
       }
       if (action === "closed") {
         const stateReason = asStr(issue.state_reason);
+        const closedAt = asStr(issue.closed_at);
         const fp = authorLogin === BOT_LOGINS.bridge ? extractClientErrorFingerprint(body) : null;
         return {
           kind: "issue-event",
           issueNumber,
           idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
           event: { type: "issue.closed", stateReason, killSwitch },
-          ...(fp ? { closedClientError: { fingerprint: fp, issueNumber, body, stateReason } } : {}),
+          ...(fp
+            ? { closedClientError: { fingerprint: fp, issueNumber, body, stateReason, closedAt } }
+            : {}),
         };
       }
       return { kind: "ignore", reason: `issues:${action ?? "none"}` };
@@ -352,15 +377,20 @@ export const normalizeWebhook = (
         };
       }
       if (action === "dequeued") {
+        const dirty =
+          pr.mergeable === false || asStr(pr.mergeable_state)?.toLowerCase() === "dirty";
         return {
-          kind: "issue-event",
+          kind: "agent-pr-dequeued",
           issueNumber,
-          cooldown: {
-            key: `conflict:${issueNumber}`,
-            ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
-          },
-          event: { type: "pr.dequeued", reason: asStr(payload.reason), headSha, killSwitch },
+          prNumber,
+          headSha,
+          reason: asStr(payload.reason),
+          dirty,
+          killSwitch,
         };
+      }
+      if (action === "closed" && pr.merged === true) {
+        return { kind: "agent-pr-merged", issueNumber, prNumber, headSha, killSwitch };
       }
       if (action === "closed" && pr.merged === false) {
         return {
@@ -395,14 +425,14 @@ export const normalizeWebhook = (
         };
       }
       if (reviewState === "approved") {
+        const prNumber = pr ? asNum(pr.number) : null;
+        if (!prNumber) return { kind: "ignore", reason: "review-missing-pr-number" };
         return {
-          kind: "issue-event",
+          kind: "review-approved-agent",
           issueNumber,
-          cooldown: {
-            key: `auto-merge:${issueNumber}:${headSha}`,
-            ms: FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
-          },
-          event: { type: "review.approved", headSha, allRequiredGreen: true, killSwitch },
+          prNumber,
+          headSha,
+          killSwitch,
         };
       }
       return { kind: "ignore", reason: `review:${reviewState ?? "none"}` };

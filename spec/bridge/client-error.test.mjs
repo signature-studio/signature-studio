@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { BOT_LOGINS } from '../../pm-work/project-bridge/src/config.ts';
+import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
 import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
+import { hasClientErrorTriageMarker, parseClientErrorIssueBody } from '../../tools/harness/pm/client-error.mjs';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
@@ -143,11 +144,11 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
           bodies.set(num, JSON.parse(String(init.body)).body);
           return Response.json({ number: num });
         }
-        if (u.endsWith('/comments?per_page=100')) {
+        if (u.includes('/comments?per_page=100&page=1')) {
           return Response.json([
             {
               user: { login: BOT_LOGINS.worker, type: 'Bot' },
-              body: '<!-- harness-v2:client-error:verdict=not-planned category=env -->',
+              body: '<!-- harness-v3:client-error:verdict=not_planned category=invalid_probe --> Closing',
             },
           ]);
         }
@@ -155,12 +156,16 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
       },
       async () => {
         const T0 = 1_765_000_000_000;
-        // 1. RPC entrypoint creates issue #700 and dispatches pm (mode=client-error)
+        // 1. RPC entrypoint creates issue #700 with canonical V3 triage marker (verified by PM parser!)
         const rpc = new ClientErrorBridge({}, env);
         const r1 = await rpc.reportClientError(basePayload());
         assert.equal(r1.ok, true);
         assert.equal(r1.action, 'created');
         assert.equal(r1.issueNumber, 700);
+        const createdBody = bodies.get(700) ?? '';
+        assert.equal(hasClientErrorTriageMarker(createdBody), true);
+        assert.equal(createdBody.includes('harness-v2:'), false);
+        assert.equal(parseClientErrorIssueBody(createdBody).fingerprint, r1.fingerprint);
         assert.equal(
           requests.some((req) => req.method === 'POST' && req.u.endsWith('/issues/700/comments')),
           true,
@@ -210,7 +215,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     );
   });
 
-  it('updates stats block and parses trusted verdicts only', () => {
+  it('updates stats block and parses canonical V3 verdicts only (rejects legacy v2)', () => {
     const updated = updateClientErrorStatsBlock('hello', {
       fingerprint: 'a'.repeat(24),
       count: 5,
@@ -222,16 +227,208 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     assert.equal(updated.includes('| Occurrences | 5 |'), true);
     assert.equal(updated.includes('`v1, v2`'), true);
 
-    const parsed = parseClientErrorVerdict([
+    // Legacy v2 verdict markers are strictly ignored (L-103/L-108)
+    assert.deepEqual(
+      parseClientErrorVerdict([
+        {
+          user: { login: BOT_LOGINS.worker, type: 'Bot' },
+          body: '<!-- harness-v2:client-error:verdict=will-fix-at-other target=#888 -->',
+        },
+      ]),
+      { verdict: null, targetIssue: null },
+    );
+
+    // Canonical V3 will_fix_at_other_issues with linked issues comment (tools/harness/pm/apply.mjs)
+    const parsedLinked = parseClientErrorVerdict([
       {
         user: { login: 'untrusted', type: 'User' },
-        body: '<!-- harness-v2:client-error:verdict=not-planned -->',
+        body: '<!-- harness-v3:client-error:verdict=not_planned category=invalid_probe -->',
       },
       {
         user: { login: BOT_LOGINS.worker, type: 'Bot' },
-        body: '<!-- harness-v2:client-error:verdict=will-fix-at-other target=#888 -->',
+        body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues --> <!-- harness-v3:client-error:linked issues=#888, #889 --> Tracked',
       },
     ]);
-    assert.deepEqual(parsed, { verdict: 'will_fix_at_other_issues', targetIssue: 888 });
+    assert.deepEqual(parsedLinked, { verdict: 'will_fix_at_other_issues', targetIssue: 888 });
+
+    // Canonical V3 ready_for_fix with promoted=#N
+    const parsedPromoted = parseClientErrorVerdict([
+      {
+        user: { login: BOT_LOGINS.worker, type: 'Bot' },
+        body: '<!-- harness-v3:client-error:verdict=ready_for_fix promoted=#912 --> Promoted',
+      },
+    ]);
+    assert.deepEqual(parsedPromoted, { verdict: 'ready_for_fix', targetIssue: 912 });
+  });
+
+  it('reconciles post-create duplicate races (ADR-001), writes merged-target notes, paginates >100 comments, and fails closed on not_planned', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv();
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: stateKv,
+    };
+
+    const T0 = 1_765_000_000_000;
+    const payload = basePayload({ message: 'race-test unique crash' });
+    const sanitized = sanitizeClientErrorPayload(payload).payload;
+    const fp = await computeClientErrorFingerprint(sanitized);
+
+    // 1. Post-create duplicate race: newly created #802 discovers lower open #801 -> closes #802 with duplicate marker
+    const closedIssues = [];
+    const dupComments = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_race', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          // 1st search (before create) misses; 2nd search (post-create) returns #801 and #802
+          const items =
+            dupComments.length === 0 && closedIssues.length === 0 && stateKv.writes.length === 1
+              ? [
+                  {
+                    number: 801,
+                    state: 'open',
+                    user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+                    body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->\n| Occurrences | 2 |`,
+                    created_at: new Date(T0 - 5000).toISOString(),
+                    updated_at: new Date(T0 - 5000).toISOString(),
+                  },
+                ]
+              : [];
+          return Response.json({ items });
+        }
+        if (method === 'POST' && u.endsWith('/issues')) return Response.json({ number: 802 });
+        if (method === 'GET' && u.endsWith('/issues/801')) {
+          return Response.json({
+            number: 801,
+            state: 'open',
+            body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->\n| Occurrences | 2 |`,
+            created_at: new Date(T0 - 5000).toISOString(),
+            updated_at: new Date(T0 - 5000).toISOString(),
+          });
+        }
+        if (method === 'POST' && u.endsWith('/issues/802/comments')) {
+          dupComments.push(JSON.parse(String(init.body)).body);
+          return Response.json({ id: 99 });
+        }
+        if (method === 'PATCH' && u.endsWith('/issues/802')) {
+          closedIssues.push(JSON.parse(String(init.body)));
+          return Response.json({ number: 802 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const res = await handleClientErrorReport(payload, env, { nowMs: T0 });
+        assert.equal(res.ok, true);
+        assert.equal(res.action, 'deduped-race');
+        assert.equal(res.issueNumber, 801);
+        assert.equal(res.closedDuplicate, 802);
+        assert.equal(closedIssues.length, 1);
+        assert.equal(closedIssues[0].state, 'closed');
+        assert.equal(closedIssues[0].state_reason, 'not_planned');
+        assert.match(dupComments[0], /project-bridge:client-error-duplicate target=#801/);
+      },
+    );
+
+    // 2. Paginated comments (>100): verdict on page 2 is still parsed by syncClosedClientErrorToKv
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        if (u.includes('/issues/801/comments?per_page=100&page=1')) {
+          return Response.json(
+            Array.from({ length: 100 }, (_, i) => ({
+              id: i + 1,
+              user: { login: 'someone', type: 'User' },
+              body: `comment ${i}`,
+            })),
+          );
+        }
+        if (u.includes('/issues/801/comments?per_page=100&page=2')) {
+          return Response.json([
+            {
+              id: 101,
+              user: { login: BOT_LOGINS.worker, type: 'Bot' },
+              body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues --> <!-- harness-v3:client-error:linked issues=#950 --> Linked',
+            },
+          ]);
+        }
+        return Response.json([]);
+      },
+      async () => {
+        const ok = await syncClosedClientErrorToKv('tok', env, fp, 801, 'completed', T0 + 10_000);
+        assert.equal(ok, true);
+        const saved = JSON.parse(stateKv.store.get(`client_error_fp_v1:${fp}`));
+        assert.equal(saved.verdict, 'will_fix_at_other_issues');
+        assert.equal(saved.targetIssue, 950);
+      },
+    );
+
+    // 3. Merged-target occurrence note is posted on open target #950 after throttle expires
+    const mergedPosts = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_merge', expires_at: new Date(T0 + 7200_000).toISOString() });
+        }
+        if (method === 'GET' && u.endsWith('/issues/950')) {
+          return Response.json({ number: 950, state: 'open' });
+        }
+        if (method === 'GET' && u.includes('/issues/950/comments')) {
+          return Response.json([]);
+        }
+        if (method === 'POST' && u.endsWith('/issues/950/comments')) {
+          mergedPosts.push(JSON.parse(String(init.body)).body);
+          return Response.json({ id: 500 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const merged = await handleClientErrorReport(payload, env, { nowMs: T0 + 2 * 60 * 60_000 });
+        assert.equal(merged.ok, true);
+        assert.equal(merged.action, 'merged-target-updated');
+        assert.equal(merged.targetIssue, 950);
+        assert.equal(mergedPosts.length, 1);
+        assert.match(mergedPosts[0], new RegExp(`project-bridge:client-error-merged fingerprint=${fp} from=#801`));
+      },
+    );
+
+    // 4. not_planned fail-closed suppression when suppressedUntil is missing (must NOT immediately refile on 1st new build)
+    stateKv.store.set(
+      `client_error_fp_v1:${fp}`,
+      JSON.stringify({
+        fingerprint: fp,
+        issueNumber: 801,
+        issueState: 'closed',
+        stateReason: 'not_planned',
+        count: 5,
+        firstSeen: new Date(T0).toISOString(),
+        lastSeen: new Date(T0).toISOString(),
+        lastGitHubSyncAt: new Date(T0).toISOString(),
+        lastBuildVersion: '2026.12.17-1',
+        seenBuildVersions: ['2026.12.17-1'],
+        verdict: 'not_planned',
+        targetIssue: null,
+        suppressedUntil: null,
+        newBuildVersion: null,
+        newBuildHits: 0,
+      }),
+    );
+    const newBuildRes = await handleClientErrorReport(
+      basePayload({ message: 'race-test unique crash', bundle: { version: '2026.12.18-9', sha: 'fedcba9876543' } }),
+      env,
+      { nowMs: T0 + 3 * 60 * 60_000 },
+    );
+    assert.equal(newBuildRes.ok, true);
+    assert.equal(newBuildRes.action, 'suppressed-not-planned');
   });
 });
