@@ -1,6 +1,12 @@
 import { BRIDGE_CONFIG, CRON_LIMITS } from "./config.ts";
 import {
+  isSameRepoDependabotPr,
+  processDependabotWebhook,
+  type DependabotPullSummary,
+} from "./dependabot.ts";
+import {
   executeEffects,
+  ghRest,
   mintInstallationToken,
   SubrequestBudgetError,
   type SubrequestBudget,
@@ -99,6 +105,7 @@ export interface CronResult {
   };
   staleRecovery?: { recovered: number[] };
   outboxFlushed?: number;
+  dependabotSweep?: { dispatched: number[]; disarmed: number[] };
   subrequestsUsed?: number;
   budgetExhausted?: boolean;
 }
@@ -114,6 +121,7 @@ export const STEADY_READY_SWEEP_MIN_AGE_MS = 5 * 60_000;
  *      or, on steady-state ticks, a bounded Ready-start sweep for unblocked Ready issues aged >5m.
  *   2. Recovery of Running leases expired >180m (max 8/tick, incrementing substantiveFailures).
  *   3. Flushing due durable outbox entries already committed by webhook/cron transitions (atomic claim).
+ *   4. Bounded rescue sweep for open same-repo dependabot/* -> main non-draft PRs with auto_merge == null.
  * Never scans GitHub comments and never relaunches Halted or Backlog issues.
  */
 export const handleScheduled = async (
@@ -164,6 +172,13 @@ export const handleScheduled = async (
   }
 
   let cachedToken: string | null = null;
+  const ensureToken = async (): Promise<string> => {
+    if (!cachedToken) {
+      if (!hasWorkBudget(1)) throw new SubrequestBudgetError(budget.used + 1, budget.limit);
+      cachedToken = await mintInstallationToken(env, nowMs, budget);
+    }
+    return cachedToken;
+  };
   const dispatchEffects = async (
     rawEffects: readonly TransitionEffect[],
     outboxId?: string | null,
@@ -220,11 +235,8 @@ export const handleScheduled = async (
           onEffectDone,
         });
       } else {
-        if (!cachedToken) {
-          if (!hasWorkBudget(1)) throw new SubrequestBudgetError(budget.used + 1, budget.limit);
-          cachedToken = await mintInstallationToken(env, nowMs, budget);
-        }
-        await executeEffects(cachedToken, env, effects, {
+        const token = await ensureToken();
+        await executeEffects(token, env, effects, {
           startIndex,
           budget,
           onEffectDone,
@@ -377,6 +389,59 @@ export const handleScheduled = async (
     }
   }
 
+  const canSweepDependabot =
+    !options?.runEffects &&
+    Boolean(env.GITHUB_APP_ID && env.GITHUB_APP_INSTALLATION_ID && env.GITHUB_APP_PRIVATE_KEY);
+  const dependabotDispatched: number[] = [];
+  const dependabotDisarmed: number[] = [];
+  if (canSweepDependabot && hasWorkBudget(7)) {
+    try {
+      const token = await ensureToken();
+      const openPrs = await ghRest<DependabotPullSummary[]>(
+        token,
+        "GET",
+        `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
+        undefined,
+        true,
+        budget,
+      );
+      let handled = 0;
+      for (const pr of Array.isArray(openPrs) ? openPrs : []) {
+        if (!isSameRepoDependabotPr(pr) || pr.auto_merge) continue;
+        if (handled >= CRON_LIMITS.maxDependabotSweepPerTick || !hasWorkBudget(6)) break;
+        try {
+          const decision = await processDependabotWebhook(
+            token,
+            env,
+            "run",
+            pr.number,
+            pr.head.sha,
+            doStub,
+            nowMs,
+            { budget },
+          );
+          if (decision.dispatch === "ci") {
+            dependabotDispatched.push(pr.number);
+            handled++;
+          } else if (
+            decision.reason === "disallowed-files" ||
+            decision.reason === "invalid-dependabot-pr"
+          ) {
+            dependabotDisarmed.push(pr.number);
+            handled++;
+          }
+        } catch (err) {
+          if (err instanceof SubrequestBudgetError) {
+            budgetExhausted = true;
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof SubrequestBudgetError) budgetExhausted = true;
+    }
+  }
+
   return {
     scheduled: true,
     cron,
@@ -385,6 +450,9 @@ export const handleScheduled = async (
     ...(steadySweep ? { steadySweep } : {}),
     staleRecovery: { recovered: recoveredList },
     ...(outboxFlushed > 0 ? { outboxFlushed } : {}),
+    ...(dependabotDispatched.length > 0 || dependabotDisarmed.length > 0
+      ? { dependabotSweep: { dispatched: dependabotDispatched, disarmed: dependabotDisarmed } }
+      : {}),
     subrequestsUsed: budget.used,
     ...(budgetExhausted ? { budgetExhausted: true } : {}),
   };

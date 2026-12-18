@@ -164,7 +164,7 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
         }
         return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
       }
-      if (u.endsWith('/issues/310')) return Response.json({ node_id: 'I_310' });
+      if (u.endsWith('/issues/310')) return Response.json({ node_id: 'I_310', state: 'open' });
       return Response.json({ ok: true });
     };
 
@@ -442,5 +442,99 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
     // 2 KV reads (KILL_SWITCH_KV + BRIDGE_STATE_KV) + actual DO fetches + effect work <= 40
     assert.ok(fullFlush.subrequestsUsed <= CRON_LIMITS.maxScheduledSubrequests);
     assert.ok(doFetchCount + 2 <= CRON_LIMITS.maxScheduledSubrequests);
+  });
+
+  it('rescues open same-repo dependabot/* PRs with auto_merge=null within subrequest budget and skips already-tracked PRs', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv();
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-dep',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: stateKv,
+    };
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, env);
+    const doStub = wrapDoStub(doInst);
+    const repo = { full_name: BRIDGE_CONFIG.repoFull };
+    const mkDepPr = (num, overrides = {}) => ({
+      number: num,
+      state: 'open',
+      draft: false,
+      changed_files: 1,
+      auto_merge: null,
+      user: { login: 'dependabot[bot]' },
+      head: { ref: `dependabot/npm_and_yarn/app/pkg-${num}`, sha: String(num).padStart(40, '0'), repo },
+      base: { ref: 'main', repo },
+      ...overrides,
+    });
+
+    const commentsPosted = [];
+    let perPrFetches = 0;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_dep_sweep', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.includes('/pulls?state=open&base=main')) {
+        return Response.json([
+          mkDepPr(2221), // allowed app/package.json -> dispatch
+          mkDepPr(2222), // disallowed pm-work/project-bridge/package.json -> disarm
+          mkDepPr(2223, { auto_merge: { enabled_by: { login: 'oc-pm' } } }), // already auto-merge -> skip
+          mkDepPr(2224, { draft: true }), // draft -> skip
+          mkDepPr(2225), // allowed -> dispatch (#3 handled, hits maxDependabotSweepPerTick=3)
+          mkDepPr(2226), // allowed -> deferred to next tick!
+        ]);
+      }
+      const prMatch = /\/pulls\/(\d+)$/.exec(u);
+      if (method === 'GET' && prMatch) {
+        perPrFetches++;
+        return Response.json(mkDepPr(Number(prMatch[1])));
+      }
+      const filesMatch = /\/pulls\/(\d+)\/files\?/.exec(u);
+      if (method === 'GET' && filesMatch) {
+        perPrFetches++;
+        const n = Number(filesMatch[1]);
+        return Response.json([
+          {
+            filename: n === 2222 ? 'pm-work/project-bridge/package.json' : 'app/package.json',
+            status: 'modified',
+          },
+        ]);
+      }
+      if (method === 'POST' && /\/issues\/(\d+)\/comments$/.test(u)) {
+        commentsPosted.push({ u, body: JSON.parse(String(init.body)).body });
+        return Response.json({ id: 1 });
+      }
+      return Response.json({});
+    };
+
+    try {
+      // Tick 1: handles strictly maxDependabotSweepPerTick=3 (#2221 dispatched, #2222 disarmed, #2225 dispatched), defers #2226
+      const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, { nowMs: T0 });
+      assert.deepEqual(tick1.dependabotSweep, { dispatched: [2221, 2225], disarmed: [2222] });
+      assert.ok((tick1.subrequestsUsed ?? 0) <= CRON_LIMITS.maxScheduledSubrequests);
+      assert.equal(commentsPosted.length, 2);
+
+      // Tick 2: skips already-dispatched #2221/#2225 and already-disarmed #2222 in DO with zero GH PR fetches, rescues #2226!
+      perPrFetches = 0;
+      const tick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, { nowMs: T0 + 120_000 });
+      assert.deepEqual(tick2.dependabotSweep, { dispatched: [2226], disarmed: [] });
+      assert.equal(perPrFetches, 2); // strictly GET /pulls/2226 + GET /pulls/2226/files
+      assert.ok((tick2.subrequestsUsed ?? 0) <= CRON_LIMITS.maxScheduledSubrequests);
+
+      // Tick 3: all open PRs already tracked -> zero per-PR GitHub calls and no sweep actions
+      perPrFetches = 0;
+      const tick3 = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, { nowMs: T0 + 240_000 });
+      assert.equal(tick3.dependabotSweep, undefined);
+      assert.equal(perPrFetches, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
   });
 });

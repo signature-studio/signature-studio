@@ -435,6 +435,46 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         assert.equal(saved.verdict, 'will_fix_at_other_issues');
         assert.equal(saved.targetIssue, 950);
 
+        // Transient KV read failure MUST fail safe (distinct from clean null miss) without calling GitHub or overwriting KV
+        let ghCallsOnKvReadErr = 0;
+        let kvPutsOnKvReadErr = 0;
+        const throwingGetEnv = {
+          ...env,
+          BRIDGE_STATE_KV: {
+            async get() {
+              throw new Error('kv read outage');
+            },
+            async put() {
+              kvPutsOnKvReadErr++;
+            },
+          },
+        };
+        await withMockFetch(
+          async () => {
+            ghCallsOnKvReadErr++;
+            return Response.json({});
+          },
+          async () => {
+            const syncReadFail = await syncClosedClientErrorToKv(
+              'tok',
+              throwingGetEnv,
+              fp,
+              801,
+              'completed',
+              T0 + 11_500,
+            );
+            assert.equal(syncReadFail.ok, false);
+            assert.equal(syncReadFail.retryable, true);
+            assert.match(syncReadFail.reason, /kv-read-failed/);
+            const reportReadFail = await handleClientErrorReport(payload, throwingGetEnv, { nowMs: T0 + 11_600 });
+            assert.equal(reportReadFail.ok, false);
+            assert.equal(reportReadFail.action, 'kv-unavailable');
+            assert.equal(reportReadFail.retryable, true);
+          },
+        );
+        assert.equal(ghCallsOnKvReadErr, 0);
+        assert.equal(kvPutsOnKvReadErr, 0);
+
         // Transient KV write failure surfaces retryable error so webhook returns 503
         const kvFail = await syncClosedClientErrorToKv(
           'tok',

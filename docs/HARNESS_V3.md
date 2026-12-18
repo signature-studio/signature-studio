@@ -84,10 +84,11 @@ Validation (any violation → reject, no dispatch):
 
 ## 6. Cron allowlist (`HRN-19`, `L-115`)
 
-`scheduled()` runs at `*/2 * * * *`, enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + all DO ack/fail/KV calls with a 10-subrequest reserve), and runs only these three bounded tasks while `agent_kill_switch == "off"`:
+`scheduled()` runs at `*/2 * * * *`, enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + all DO ack/fail/KV calls with a 10-subrequest reserve), and runs only these four bounded tasks while `agent_kill_switch == "off"`:
 1. Drain kill-switch resume (`v3:kill_switch_resume`, ≤ 10 ticks, `L-119`: launches unblocked trusted `Ready` issues + deferred `InReview` auto-merge rechecks), or on steady-state ticks sweep unblocked trusted `Ready` issues aged > 5m (missed webhooks, `L-119`/`L-130`).
 2. Recover `Running` rows whose lease expired > 50m ago (> 180m total, `L-130`, max 8/tick) via `cron.lease_expired` (`ADR-002`/`ADR-008`).
 3. Flush due durable outbox entries (max 8/tick, atomic 60s in-flight claim lease).
+4. Sweep open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3/tick) via `dependabot.ts`.
 
 Cron never restarts `Halted`, `Backlog`, or non-deferred `InReview` issues. Adding a task requires amending this list and `spec/bridge/cron.test.mjs`.
 

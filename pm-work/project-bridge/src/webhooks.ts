@@ -159,7 +159,7 @@ export const parseStructuredReport = (
 
   if (kind === "worker.failed") {
     const stage = asStr(raw.stage);
-    const summary = asStr(raw.signature) ?? asStr(raw.summary);
+    const summary = asStr(raw.signature);
     if (!stage || !WORKER_FAILURE_STAGES.has(stage) || !summary) return null;
     return {
       issueNumber,
@@ -439,7 +439,7 @@ export const normalizeWebhook = (
           kind: "issue-event",
           issueNumber,
           idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "pr.closed_unmerged", issueOpen: true, killSwitch },
+          event: { type: "pr.closed_unmerged", issueOpen: false, killSwitch },
         };
       }
       return { kind: "ignore", reason: `agent-pr:${action ?? "none"}` };

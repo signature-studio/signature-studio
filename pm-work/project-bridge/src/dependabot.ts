@@ -13,7 +13,10 @@ import {
   ghRest,
   hasOcPmApproval,
   inspectCommitChecks,
+  isCancelledMatrixPlaceholder,
+  SubrequestBudgetError,
   type CheckRunSummary,
+  type SubrequestBudget,
 } from "./github.ts";
 import type { Env, IssueRecord, PrRecord } from "./types.ts";
 
@@ -25,6 +28,7 @@ export interface DependabotPullSummary {
   state?: string;
   draft?: boolean;
   changed_files?: number;
+  auto_merge?: unknown;
   user?: { login?: string } | null;
   head?: { ref?: string; sha?: string; repo?: { full_name?: string } | null } | null;
   base?: { ref?: string; repo?: { full_name?: string } | null } | null;
@@ -118,6 +122,7 @@ export const fetchAllPullFiles = async (
   token: string,
   prNumber: number,
   maxPages = MAX_PULL_FILE_PAGES,
+  budget?: SubrequestBudget,
 ): Promise<{ files: PullFileEntry[]; truncated: boolean }> => {
   const files: PullFileEntry[] = [];
   for (let page = 1; page <= maxPages; page++) {
@@ -125,6 +130,9 @@ export const fetchAllPullFiles = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+      undefined,
+      true,
+      budget,
     );
     if (!Array.isArray(batch) || batch.length === 0) {
       return { files, truncated: false };
@@ -239,8 +247,15 @@ export const processDependabotWebhook = async (
   headSha: string,
   doStub: DurableObjectStub,
   now = Date.now(),
-  options?: { fromCheckSuite?: boolean },
+  options?: { fromCheckSuite?: boolean; budget?: SubrequestBudget },
 ): Promise<DependabotDecision> => {
+  const budget = options?.budget;
+  if (budget) {
+    if (budget.used + 1 > budget.limit) {
+      throw new SubrequestBudgetError(budget.used + 1, budget.limit);
+    }
+    budget.used++;
+  }
   const existingRes = await doStub.fetch(`https://do/dependabot/${prNumber}`);
   const { pr: existing } = (await existingRes.json()) as { pr: PrRecord | null };
 
@@ -282,13 +297,7 @@ export const processDependabotWebhook = async (
       };
     }
     const blocking = latestRunsForVerify(commitRuns.runs).filter(
-      (r) =>
-        !isNonBlockingCheckName(r.name) &&
-        !(
-          r.status?.toLowerCase() === "completed" &&
-          r.conclusion?.toLowerCase() === "cancelled" &&
-          !r.started_at
-        ),
+      (r) => !isNonBlockingCheckName(r.name) && !isCancelledMatrixPlaceholder(r),
     );
     if (
       blocking.some(
@@ -316,6 +325,17 @@ export const processDependabotWebhook = async (
     effectiveMode = "disarm";
   }
 
+  // Fast-path idempotent skip for already-dispatched or already-disarmed same-SHA PRs on "run"
+  // so cron sweeps and duplicate webhooks avoid redundant GitHub PR/files lookups.
+  if (effectiveMode === "run" && existing) {
+    if (existing.state === "Disarmed" && existing.headSha === headSha) {
+      return { next: existing, dispatch: null, reason: "already-disarmed", skipPersist: true };
+    }
+    if (existing.dispatchedSha === headSha && existing.state !== "Disarmed") {
+      return { next: existing, dispatch: null, reason: "already-dispatched", skipPersist: true };
+    }
+  }
+
   let files: PullFileEntry[] = [];
   let filesTruncated = false;
   if (effectiveMode !== "disarm") {
@@ -323,8 +343,11 @@ export const processDependabotWebhook = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`,
+      undefined,
+      true,
+      budget,
     );
-    const paged = await fetchAllPullFiles(token, prNumber);
+    const paged = await fetchAllPullFiles(token, prNumber, MAX_PULL_FILE_PAGES, budget);
     files = paged.files;
     filesTruncated = paged.truncated;
   }
@@ -346,24 +369,35 @@ export const processDependabotWebhook = async (
   // never marks the SHA as already-dispatched and drops the CI run on redelivery.
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
   if (decision.dispatch === "ci") {
-    await dispatchWorkflow(token, dispatchMode, {
-      target: "dependabot-ci",
-      pr: prNumber,
-      head_sha: headSha,
-      reason: "dependabot-run",
-      idempotency_key: `dependabot:ci:${prNumber}:${headSha}`,
-    });
+    await dispatchWorkflow(
+      token,
+      dispatchMode,
+      {
+        target: "dependabot-ci",
+        pr: prNumber,
+        head_sha: headSha,
+        reason: "dependabot-run",
+        idempotency_key: `dependabot:ci:${prNumber}:${headSha}`,
+      },
+      budget,
+    );
   } else if (decision.dispatch === "recheck") {
     // Dependabot PRs MUST route through target=dependabot-ci (resolve-review-pr rejects dependabot[bot]).
-    await dispatchWorkflow(token, dispatchMode, {
-      target: "dependabot-ci",
-      pr: prNumber,
-      head_sha: headSha,
-      reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
-      idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
-    });
+    await dispatchWorkflow(
+      token,
+      dispatchMode,
+      {
+        target: "dependabot-ci",
+        pr: prNumber,
+        head_sha: headSha,
+        reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
+        idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
+      },
+      budget,
+    );
   }
 
+  if (budget) budget.used++;
   await doStub.fetch("https://do/dependabot", {
     method: "POST",
     body: JSON.stringify(decision.next),

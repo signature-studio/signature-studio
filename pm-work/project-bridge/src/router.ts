@@ -16,6 +16,7 @@ import {
   ghRest,
   hasOcPmApproval,
   inspectCommitChecks,
+  isMissingIssueError,
   mintInstallationToken,
   resolveProjectContentNode,
 } from "./github.ts";
@@ -424,16 +425,15 @@ app.post("/webhook", async (c) => {
     );
     if (result.effects.some((e) => e.kind === "dispatch-review")) {
       await recordCooldown(doStub, recheckKey);
-    } else if (result.effects.some((e) => e.kind === "dispatch-worker")) {
-      await recordCooldown(doStub, conflictKey);
-    }
-    await executeWithOutbox(doStub, getToken, c.env, result);
-    if (result.effects.some((e) => e.kind === "dispatch-review")) {
+      // Increment BEFORE executeWithOutbox so transient GitHub errors (outbox-retried) never bypass MAX_MQ_RECHECK_PER_SHA.
       await doStub.fetch("https://do/mq-recheck/inc", {
         method: "POST",
         body: JSON.stringify({ prNumber: normalized.prNumber, headSha: normalized.headSha }),
       });
+    } else if (result.effects.some((e) => e.kind === "dispatch-worker")) {
+      await recordCooldown(doStub, conflictKey);
     }
+    await executeWithOutbox(doStub, getToken, c.env, result);
     return c.json({
       ok: true,
       issue: normalized.issueNumber,
@@ -519,6 +519,20 @@ app.post("/webhook", async (c) => {
     if (!allowed) {
       issueEvent = { ...issueEvent, suppressDispatch: true };
     }
+  }
+  if (issueEvent.type === "pr.closed_unmerged") {
+    let issueOpen = false;
+    try {
+      const liveIssue = await ghRest<{ state?: string; pull_request?: unknown }>(
+        await getToken(),
+        "GET",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${normalized.issueNumber}`,
+      );
+      issueOpen = !liveIssue.pull_request && liveIssue.state?.toLowerCase() === "open";
+    } catch (err) {
+      if (!isMissingIssueError(err)) throw err;
+    }
+    issueEvent = { ...issueEvent, issueOpen };
   }
   if (
     issueEvent.type === "issue.opened" ||

@@ -80,6 +80,28 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
       },
     );
 
+    // Null or malformed blocker node MUST fail closed (never silently dropped as unblocked)
+    for (const badNodes of [[null], [{ state: 'OPEN' }]]) {
+      await withMockFetch(
+        async () =>
+          Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blockedBy: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: badNodes,
+                  },
+                },
+              },
+            },
+          }),
+        async () => {
+          await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /unreadable node/);
+        },
+      );
+    }
+
     // Truncated pagination (>maxPages) MUST fail closed
     await withMockFetch(
       async () =>
@@ -140,6 +162,37 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
     assert.equal(inspectCommitChecks([tier0Ok, e2eFailOld, e2eOk]).state, 'ready');
     // Blocking check failure reports check name
     assert.deepEqual(inspectCommitChecks([tier0Ok, e2eFailOld]), {
+      state: 'failing',
+      failedCheckName: 'Tier-1 E2E (smoke-dpr1)',
+    });
+    // Cancelled unexpanded matrix placeholder is ignored, but unstarted non-matrix or expanded cancelled runs MUST fail
+    const matrixPlaceholderCancelled = {
+      id: 20,
+      name: 'Tier-1 E2E (${{ matrix.shard }})',
+      status: 'completed',
+      conclusion: 'cancelled',
+      started_at: null,
+    };
+    assert.equal(inspectCommitChecks([tier0Ok, e2eOk, matrixPlaceholderCancelled]).state, 'ready');
+    const nonMatrixUnstartedCancelled = {
+      id: 21,
+      name: 'Tier-1 Perf Gate',
+      status: 'completed',
+      conclusion: 'cancelled',
+      started_at: null,
+    };
+    assert.deepEqual(inspectCommitChecks([tier0Ok, e2eOk, nonMatrixUnstartedCancelled]), {
+      state: 'failing',
+      failedCheckName: 'Tier-1 Perf Gate',
+    });
+    const expandedMatrixCancelled = {
+      id: 22,
+      name: 'Tier-1 E2E (smoke-dpr1)',
+      status: 'completed',
+      conclusion: 'cancelled',
+      started_at: null,
+    };
+    assert.deepEqual(inspectCommitChecks([tier0Ok, expandedMatrixCancelled]), {
       state: 'failing',
       failedCheckName: 'Tier-1 E2E (smoke-dpr1)',
     });

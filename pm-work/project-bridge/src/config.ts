@@ -39,6 +39,7 @@ export const CRON_LIMITS = {
   maxResumeTicks: 10,
   maxLaunchesPerSweep: 20,
   maxDeadRecoveriesPerTick: 8,
+  maxDependabotSweepPerTick: 3,
   maxScheduledSubrequests: 40,
 } as const;
 
