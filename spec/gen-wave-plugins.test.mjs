@@ -14,7 +14,7 @@ const TASK_ACCEPT = path.join(ROOT, 'tools/task-accept.mjs');
 const REAL = {
   classes: path.join(ROOT, 'inputs/plugin-classes.tsv'),
   deferred: path.join(ROOT, 'inputs/vfx-deferred.tsv'),
-  template: path.join(ROOT, 'pm-work/issue-drafts/wave2-template.md'),
+  template: path.join(ROOT, 'pm-work/tools/wave2-template.md'),
 };
 const TODO = 'TODO(#1315 の結果で確定)';
 const MILESTONE = 'M5 内蔵のエフェクトとインストゥルメント';

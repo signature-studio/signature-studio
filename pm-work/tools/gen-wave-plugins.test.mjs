@@ -1,5 +1,5 @@
 // pm-work/tools/gen-wave-plugins.test.mjs : the structure of the second-wave drafts that gen-wave-plugins.mjs writes (node --test pm-work/tools/).
-// It runs the generator into a directory of its own (under .tmp-*, removed after the test), so pm-work/issue-drafts/wave2/ is not touched.
+// It runs the generator into a directory of its own (under .tmp-*, removed after the test), so the repository tree is not modified.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';

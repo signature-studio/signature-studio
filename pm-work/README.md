@@ -15,13 +15,13 @@ PM（計画・運用規律・状態管理ブリッジ・指示台帳）の資料
 
 以下のディレクトリ・ファイルは過去の調査・移行時の記録アーカイブです。現在の `HEAD` の実コードと照合せずに仕様・ファイルパス・旧識別子（`L-104` で廃止された旧称等）を引用・コピーしてはなりません。
 
+- `pm-work/findings/`・`pm-work/issue-drafts/`・`pm-work/old-tasks/` は現行の作業ツリーから削除済みです（過去の履歴は本削除コミット以前の git 履歴に永続保存されています。`gen-wave-plugins.mjs` が使用するテンプレートは `pm-work/tools/wave2-template.md` へ移動済み）。
+
 | パス | 内容 |
 |---|---|
-| `issue-drafts/` | 過去の Issue 下書きアーカイブ |
-| `findings/` | 過去の実測・調査ログ（`survey-c1`〜`c6` 等） |
-| `old-tasks/` | 旧タスク本文アーカイブ（`queue-tasks/`・`queue-done/`・`ci-tasks/`） |
 | `inputs/` | 過去調査時の静的分類表アーカイブ |
 | `milestones.md` | 過去マイルストーン整理メモ |
+| `tools/` | 一括起票（`create-issues.mjs`）・Wave 2 プラグイン下書き生成スクリプト（`gen-wave-plugins.mjs`）とテンプレート（`wave2-template.md`） |
 
 ## 運用ルール
 - マイルストーンは GitHub Milestones、タスクは GitHub Issues（Type: `Task`）および GitHub Project `#3` で管理し、各 Issue 本文に受け入れコマンド（単一行の ` ```accept ` ブロック）を含む全情報を記載する。
