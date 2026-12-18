@@ -24,8 +24,10 @@ branch="agent/issue-$ISSUE"
 mkdir -p "$RUNNER_TEMP/pr-out"
 printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
 
-# shellcheck source=../mint-app-token.sh
-. "$harness_dir/mint-app-token.sh"
+if [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
+  # shellcheck source=../mint-app-token.sh
+  . "$harness_dir/mint-app-token.sh"
+fi
 
 issue_json=$(gh api "repos/$GH_REPO/issues/$ISSUE")
 issue_state=$(jq -r '.state // ""' <<<"$issue_json")
@@ -53,15 +55,17 @@ title=$(jq -r '.title // ""' <<<"$issue_json" | tr '\r\n' '  ' | sed -E 's/\[(sk
 git checkout -B "$branch" "$BASE_SHA"
 git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
 
-if git diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/'; then
+staged_list="$RUNNER_TEMP/open-pr-staged-paths.z"
+git diff --cached --no-renames --name-only -z > "$staged_list"
+if grep -zqE '^\.github/(workflows|actions)/' "$staged_list"; then
   echo "::error::worker PRs must not modify .github/workflows or .github/actions"
   exit 1
 fi
-if git diff --cached --no-renames --name-only -z | grep -zqE '^\.opencode/'; then
+if grep -zqE '^\.opencode/' "$staged_list"; then
   echo "::error::worker PRs must not modify .opencode/"
   exit 1
 fi
-if git diff --cached --no-renames --name-only -z | grep -zqE '^(tools/harness|guard)/'; then
+if grep -zqE '^(tools/harness|guard)/' "$staged_list"; then
   echo "::error::worker PRs must not modify tools/harness/ or guard/"
   exit 1
 fi

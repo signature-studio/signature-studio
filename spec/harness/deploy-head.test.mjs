@@ -1088,4 +1088,74 @@ echo "worker report ok"
       assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
     });
   });
+
+  it('worker/open-pr.sh fails closed on forbidden paths even when staged path list exceeds OS pipe buffer (>128 KiB)', () => {
+    withTempDir((dir) => {
+      const openPr = path.join(REPO, 'tools', 'harness', 'worker', 'open-pr.sh');
+      const remoteDir = path.join(dir, 'remote.git');
+      const workDir = path.join(dir, 'work');
+      const tmpDir = path.join(dir, 'tmp');
+      const binDir = path.join(dir, 'bin');
+      fs.mkdirSync(path.join(tmpDir, 'in'), { recursive: true });
+      fs.mkdirSync(binDir, { recursive: true });
+      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      execFileSync('git', ['clone', remoteDir, workDir], { stdio: 'ignore' });
+      execFileSync('git', ['checkout', '-b', 'main'], { cwd: workDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: workDir });
+      fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n');
+      execFileSync('git', ['add', 'README.md'], { cwd: workDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: workDir, stdio: 'ignore' });
+      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workDir, encoding: 'utf8' }).trim();
+
+      // Build a patch touching .github/workflows/evil.yml PLUS 2,200 long paths (>150 KiB total names) to trigger SIGPIPE on any piped grep -q
+      const patchChunks = [
+        'diff --git a/.github/workflows/evil.yml b/.github/workflows/evil.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/evil.yml\n@@ -0,0 +1 @@\n+name: evil\n',
+      ];
+      for (let i = 0; i < 2200; i += 1) {
+        const p = `zz-padding-dir-for-sigpipe-buffer-test/segment-${String(i).padStart(4, '0')}-padding-filename.txt`;
+        patchChunks.push(
+          `diff --git a/${p} b/${p}\nnew file mode 100644\n--- /dev/null\n+++ b/${p}\n@@ -0,0 +1 @@\n+x\n`,
+        );
+      }
+      fs.writeFileSync(path.join(tmpDir, 'in', 'pr.patch'), patchChunks.join(''));
+      fs.writeFileSync(path.join(tmpDir, 'pr-body.md'), 'body\n');
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env bash
+if [[ "$*" == *"repos/signature-studio/signature-studio/issues/99"* ]]; then
+  echo '{"state":"open","title":"Large diff test"}'
+  exit 0
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const res = spawnSync('bash', [openPr], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '99',
+          BASE_SHA: baseSha,
+          BASE_BRANCH: 'main',
+          RUNNER_TEMP: tmpDir,
+          SKIP_MINT_APP_TOKEN: '1',
+        },
+      });
+      assert.equal(
+        res.status,
+        1,
+        `expected open-pr.sh to reject forbidden .github/workflows path, got status ${res.status}: ${res.stdout}${res.stderr}`,
+      );
+      assert.match(res.stdout, /must not modify \.github\/workflows/);
+      const outcome = JSON.parse(fs.readFileSync(path.join(tmpDir, 'pr-out', 'open-pr.json'), 'utf8'));
+      assert.equal(outcome.ok, false);
+    });
+  });
 });
