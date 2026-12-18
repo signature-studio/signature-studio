@@ -2151,7 +2151,6 @@ int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_r
                          ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
 {
     size_t n = 0, i = 0, k;
-    (void)wild;
     *out_n = 0;
     *out_trail = 0;
     *out_wild = 0;
@@ -2179,7 +2178,11 @@ int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_r
             if (cl > 255u) return 1;
             for (c = 0; c < cl; c++) {
                 uint16_t ch = s[i + c];
-                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':' || ch == '*' || ch == '?') return 1;
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') return 1;
+                if (ch == '*' || ch == '?') {
+                    if (!wild || j != len) return 1;
+                    *out_wild = 1;
+                }
             }
             if (ss_rt_is_windows_device(s + i, cl)) return 1;
             if (n >= out_cap) return -1;
@@ -2194,14 +2197,28 @@ int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_r
     return 0;
 }
 
+static int wild_match16(const uint16_t *p, size_t pl, const uint16_t *s, size_t sl)
+{
+    while (pl > 0) {
+        if (p[0] == '*') {
+            size_t k;
+            for (k = 0; k <= sl; k++)
+                if (wild_match16(p + 1, pl - 1, s + k, sl - k)) return 1;
+            return 0;
+        }
+        if (sl == 0) return 0;
+        if (p[0] != '?' && ss_w_fold(p[0]) != ss_w_fold(s[0])) return 0;
+        p++;
+        pl--;
+        s++;
+        sl--;
+    }
+    return sl == 0;
+}
+
 int32_t ss_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen)
 {
-    (void)pat;
-    (void)plen;
-    (void)name;
-    (void)nlen;
-    ss_stop("ss_rt_wild_match", "not used by this test");
-    return 0;
+    return wild_match16(pat, plen, name, nlen);
 }
 
 /* The records the page would journal, in order (the save). */
@@ -2446,17 +2463,74 @@ static void test_vfs_save_and_replay(void)
     CHECK(opens == 0);
 }
 
-int main(void)
+static void make_dirs(const char *path)
 {
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_make_dirs(w) == 0);
+}
+
+static void make_file_in(const char *dir, const char *name)
+{
+    char path[512];
+    uint64_t h;
+    snprintf(path, sizeof path, "%s\\%s", dir, name);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+}
+
+static void list_folder(const char *dir)
+{
+    uint8_t data[SS_FIND_DATA_SIZE];
+    uint16_t w[260];
+    char pattern[512];
+    snprintf(pattern, sizeof pattern, "%s\\*.*", dir);
+    to_utf16(pattern, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = (uint64_t)(uintptr_t)data;
+    ss_imp_FindFirstFileW();
+    CHECK(R[0] != 0xFFFFFFFFFFFFFFFFu);
+}
+
+/* Issue #2253: a listing under Plugin database\Installed writes its names sorted (enum-dir-entries), though they are created in another order. */
+static void test_listing_entries(void)
+{
+    static const char proj[] = "C:\\Users\\user\\Projects";
+    static const char fx[] = "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\Fruity";
+    static const char gen[] = "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Generators\\Fruity";
+
+    make_dirs(fx);
+    make_dirs(gen);
+    make_dirs(proj);
+    make_file_in(fx, "Sytrus.nfo");
+    make_file_in(fx, "Fruity Filter.nfo");
+    make_file_in(fx, "fruity Balance.nfo");
+    make_file_in(gen, "Sampler.nfo");
+    make_file_in(gen, "Audio Clip.nfo");
+    make_file_in(gen, "Layer.nfo");
+    make_file_in(proj, "take.wav");
+    list_folder(fx);
+    list_folder(gen);
+    list_folder(proj);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "listing") == 0) {
+        test_listing_entries();
+        return 0;
+    }
     test_vfs_save_and_replay();
     return 0;
 }
 "#;
 
-fn run_vfs_persist_suite() {
+/// Compiles ss_vfs.c with C_VFS_PERSIST_HARNESS and runs its suite (`persist` or `listing`); returns the suite's stderr.
+fn run_vfs_suite(suite: &str) -> String {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_vfs_persist_{pid}"));
+    let base = env::temp_dir().join(format!("ss_vfs_{suite}_{pid}"));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
@@ -2491,24 +2565,46 @@ fn run_vfs_persist_suite() {
     );
 
     let run = Command::new(&bin_path)
+        .arg(suite)
         .env_remove("SS_MONITOR_W")
         .env_remove("SS_MONITOR_H")
         .env_remove("SS_MONITOR_DPR")
         .output()
-        .expect("run compiled vfs persist test");
+        .expect("run compiled vfs test");
 
     assert!(
         run.status.success(),
-        "vfs persist test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        "vfs `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+    String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
 #[test]
 fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
-    run_vfs_persist_suite();
+    run_vfs_suite("persist");
+}
+
+/// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and
+/// the names, sorted); the Installed folders' names are sorted, though they were created in another order, and a folder outside it writes no names.
+#[test]
+fn vfs_listing_writes_the_sorted_names_of_the_installed_plugin_database() {
+    let stderr = run_vfs_suite("listing");
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("enum-dir")).collect();
+    let fx = r"C:\Users\user\Documents\Image-Line\FL Studio\Presets\Plugin database\Installed\Effects\Fruity";
+    let gen = r"C:\Users\user\Documents\Image-Line\FL Studio\Presets\Plugin database\Installed\Generators\Fruity";
+    assert_eq!(
+        lines,
+        vec![
+            format!(r#"enum-dir: 3 "{fx}\*.*""#),
+            r#"enum-dir-entries: 3 "fruity Balance.nfo" "Fruity Filter.nfo" "Sytrus.nfo""#.to_string(),
+            format!(r#"enum-dir: 3 "{gen}\*.*""#),
+            r#"enum-dir-entries: 3 "Audio Clip.nfo" "Layer.nfo" "Sampler.nfo""#.to_string(),
+            r#"enum-dir: 1 "C:\Users\user\Projects\*.*""#.to_string(),
+        ]
+    );
 }
 
 const C_GDI_TEXT_HARNESS: &str = r#"

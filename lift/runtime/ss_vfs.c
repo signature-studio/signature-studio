@@ -527,14 +527,6 @@ static void note_missing(const char *api, uint32_t err, const vpath *v)
     ss_vfs_note_missing(api, err, v->own, v->olen);
 }
 
-/* #1345: the line for a listing (FindFirstFileW with a wildcard): the number of names it returns (. and .. not counted) and the request as the guest wrote it. One line for every listing. */
-static void note_listing(const vpath *v, size_t count)
-{
-    char out[6 * MAX_PATH_UNITS + 1];
-    quoted_units(out, sizeof out, v->own, v->olen);
-    fprintf(stderr, "enum-dir: %zu \"%s\"\n", count, out);
-}
-
 static int is_device(const uint16_t *c, size_t cl)
 {
     return ss_rt_is_windows_device(c, cl) != 0;
@@ -1242,6 +1234,59 @@ static void item_push(find_item **items, size_t *n, size_t *cap, const ss_node *
     item_from(&(*items)[(*n)++], node, name, nl);
 }
 
+static int is_dot_entry(const find_item *it)
+{
+    return (it->nlen == 1 && it->name[0] == '.') || (it->nlen == 2 && it->name[0] == '.' && it->name[1] == '.');
+}
+
+/* the request names a folder under `Plugin database\Installed\` (the case is folded, / is a separator too) */
+static int under_installed(const uint16_t *w, size_t n)
+{
+    static const char want[] = "\\plugin database\\installed\\";
+    size_t m = sizeof want - 1u, i, k;
+    for (i = 0; i + m <= n; i++) {
+        for (k = 0; k < m; k++) {
+            uint16_t c = w[i + k];
+            int same = want[k] == '\\' ? is_sep(c) : ss_w_fold(c) == (uint16_t)(unsigned char)want[k];
+            if (!same) break;
+        }
+        if (k == m) return 1;
+    }
+    return 0;
+}
+
+static int cmp_entry(const void *a, const void *b)
+{
+    const find_item *x = *(const find_item *const *)a;
+    const find_item *y = *(const find_item *const *)b;
+    return ss_w_icmp(x->name, x->nlen, y->name, y->nlen);
+}
+
+/* #1345: the line for a listing (FindFirstFileW with a wildcard): the number of names it returns (. and .. not counted) and the request as the guest wrote it. One line for every listing.
+ * #2253: a listing under Plugin database\Installed also writes `enum-dir-entries: <count> "<name>" ...` after it: the names, sorted by ss_w_icmp (the case is folded), so that
+ * a name's place in the list is known without the picture. The enumeration order (items, the handle's) is not changed: the sort is of an index array. */
+static void note_listing(const vpath *v, const find_item *items, size_t cnt, size_t count)
+{
+    char out[6 * MAX_PATH_UNITS + 1];
+    const find_item **sorted;
+    size_t i, m = 0;
+    quoted_units(out, sizeof out, v->own, v->olen);
+    fprintf(stderr, "enum-dir: %zu \"%s\"\n", count, out);
+    if (!under_installed(v->own, v->olen)) return;
+    sorted = malloc((cnt + 1u) * sizeof *sorted);
+    if (!sorted) ss_stop("FindFirstFileW", "out of memory");
+    for (i = 0; i < cnt; i++)
+        if (!is_dot_entry(&items[i])) sorted[m++] = &items[i];
+    qsort(sorted, m, sizeof *sorted, cmp_entry);
+    fprintf(stderr, "enum-dir-entries: %zu", m);
+    for (i = 0; i < m; i++) {
+        quoted_units(out, sizeof out, sorted[i]->name, sorted[i]->nlen);
+        fprintf(stderr, " \"%s\"", out);
+    }
+    fputc('\n', stderr);
+    free(sorted);
+}
+
 /* kernel32!FindFirstFileW (MSDN: FindFirstFileW, WIN32_FIND_DATAW). lpFileName rcx, lpFindFileData rdx.
  * A name without wildcards returns the entry for that file or directory itself. A name whose last component
  * has * or ? lists the matching entries of that directory (order: "." and ".." first, then creation order;
@@ -1306,7 +1351,7 @@ void ss_imp_FindFirstFileW(void)
         st = lookup(api, &v, &n, &par);
         if (st == 0) item_push(&items, &cnt, &cap, n, n->name, n->nlen);
     }
-    if (v.wild) note_listing(&v, nk);
+    if (v.wild) note_listing(&v, items, cnt, nk);
     if (cnt == 0) {
         free(items);
         note_missing(api, st == 3 ? 3u : 2u, &v);
