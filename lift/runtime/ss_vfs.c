@@ -3382,8 +3382,9 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
     return 0;
 }
 
-/* The state of a file of the volume, by its UTF-16 guest path: 1 and the size, the number of open handles, the last-write time (FILETIME ticks) and the bytes (valid until the next write; NULL for size 0); 0 when
- * the path is not a file or does not exist. The path comes from the caller's own record (a path the engine was handed), so a malformed one stops by name as everywhere else in this file. */
+/* The state of a file of the volume, by its UTF-16 guest path: 1 and the size, the number of open handles, the last-write time (FILETIME ticks) and the bytes (valid until the next write; NULL for size 0, and for a lazy
+ * file over the 256 MiB limit, whose bytes stay on the host and are not copied); 0 when the path is not a file or does not exist. The path comes from the caller's own record (a path the engine was handed), so a malformed
+ * one stops by name as everywhere else in this file. */
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data)
 {
     static const char api[] = "ss_vfs_file_state";
@@ -3398,11 +3399,11 @@ int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, ui
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;
-    node_materialize(api, n);
+    if (!n->lazy || n->size <= MAX_FILE_BYTES) node_materialize(api, n);
     *size = n->size;
     *opens = n->opens;
     *wt = n->wt;
-    *data = n->data;
+    *data = n->lazy ? NULL : n->data;
     return 1;
 }
 
