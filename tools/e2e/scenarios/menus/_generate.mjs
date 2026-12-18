@@ -33,8 +33,8 @@ const NO_OK = new Set(['add-1', 'file-9-8', 'view-8']);
 /** the items with a submenu, and its number of items (the crash-hunt) */
 const SUBMENU = { 'file-2': 5, 'file-8': 1, 'file-9': 13, 'file-9-9': 2, 'file-9-10': 2, 'add-5': 5, 'view-11': 18, 'view-19': 7 };
 
-/** the stops, marked 'new' (a stop seen in a run with no open Issue yet: tools-4, the riff machine window; #1429 is the same window with another address, so not the same defect as far as the run shows). The crash-hunt's stops of add-14, file-9-11 and view-11-1 carry no mark: their Issues are closed, so a stop of them shows as a failure of its scenario. add-14 has a DPR 1.7 choice without the mark */
-const STOP = { 'tools-4': 'new' };
+/** the stops, marked 'new' or '#<Issue>' (a stop seen in a run with no open Issue yet). None now. tools-4 (Tools > #4: the riff machine window) was marked 'new' (b4ccd23f, a stop of the shard 1/8 run, before the Reverb fix). Its stop report is not kept in the repository, so its cause is not established by a stop text. The same window's stop of #1429 (the riff machine's Sytrus calls an address that is 0 while Reverb_x64.dll does not load) is fixed on main by f69482dd and lift/plugins/reverb/seeds.tsv: the probable cause, not a proven one. On HEAD (#2319) two runs of menus/tools-4-choose pass with no stop (engineStops 0); the engine log of the first has no `fle:` line except the act1-net ones (no `MessageBoxW NOT SHOWN` of wall ia2-W28), loads reverb_x64.dll before the riff machine's preset folders are read, so the mark is removed. The crash-hunt's stops of add-14, file-9-11 and view-11-1 carry no mark: their Issues are closed, so a stop of them shows as a failure of its scenario. add-14 has a DPR 1.7 choice without the mark */
+const STOP = {};
 
 /** the items whose effect is seen at DPR 1.7 only (the crash-hunt saw none at DPR 1): their scenarios run on the random display */
 const randomOnly = (slug) => ['view-12', 'view-13', 'view-14'].includes(slug) || slug.startsWith('view-19');
