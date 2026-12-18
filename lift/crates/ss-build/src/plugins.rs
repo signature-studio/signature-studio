@@ -2961,6 +2961,35 @@ mod tests {
         }
     }
 
+    /// Issue #2253: a built-in preset agrees with its Installed descriptor for each category: a generator's preset has the generator bit (0x10) and
+    /// the file type 2 (a Channel Rack takes it), an effect's has neither and the file type 1 (a Mixer FX slot takes it).
+    #[test]
+    fn built_in_fst_flags_agree_with_the_installed_nfo_of_its_category() {
+        for (category, is_gen) in [("Effects", false), ("Generators", true)] {
+            let bytes = build_fruity_fst("Fruity Center", category);
+            let at = bytes
+                .windows(2)
+                .position(|w| w == [0xd4, 0x34])
+                .expect("an EV_NEW_PLUGIN event of 52 bytes");
+            let flags = u32::from_le_bytes(bytes[at + 2 + 16..at + 2 + 20].try_into().unwrap());
+            assert_eq!(flags & 0x10 != 0, is_gen, "{category}: the generator bit of the flags");
+            let nfo = format_installed_nfo(
+                "Fruity Center",
+                category,
+                "Fruity",
+                "%FLPath%Plugins\\Fruity\\Fruity Center\\Fruity Center_x64.dll",
+                1,
+                "Image-Line",
+                "Misc",
+            );
+            let file_type = if is_gen { 2 } else { 1 };
+            assert!(
+                nfo.contains(&format!("ps_file_type_0={file_type}\r\n")),
+                "{category}: the file type"
+            );
+        }
+    }
+
     /// Issue #1847: `Plugin database (simple)` of the resources extraction (`host_extra_dir`, CI) is indexed and its presets are staged under the host
     /// tree, so that the seed pack reads them; the host tree's own file is used when it has one.
     #[test]
