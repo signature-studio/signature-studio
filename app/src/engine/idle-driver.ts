@@ -68,6 +68,8 @@ export interface DriverStats {
   merged: number;
   overflow: number;
   idleCount: number;
+  /** the busy stretch of every idle but the first (ms: from the resume before it to the idle), summed; the Worker's report throttle does not thin it (busyMs is the stretch of one idle) */
+  busyTotalMs: number;
   /** deadlines delivered (any way) */
   deadlineWakes: number;
   clockMovedTicks: number;
@@ -90,6 +92,7 @@ export const newDriverStats = (): DriverStats => ({
   merged: 0,
   overflow: 0,
   idleCount: 0,
+  busyTotalMs: 0,
   deadlineWakes: 0,
   clockMovedTicks: 0,
   chained: 0,
@@ -261,7 +264,9 @@ export class IdleDriver {
       this.applied = [];
       this.awaiting = [];
     }
-    this.hooks.idle?.(n, nowTicks, nextTicks, this.lastResumeAt === null ? null : at - this.lastResumeAt, at);
+    const busyMs = this.lastResumeAt === null ? null : at - this.lastResumeAt;
+    if (busyMs !== null) this.stats.busyTotalMs += busyMs;
+    this.hooks.idle?.(n, nowTicks, nextTicks, busyMs, at);
     if (this.pendingEnd) {
       this.pendingEnd = false;
       this.resume(-1, 'end');

@@ -242,6 +242,23 @@ describe("IdleDriver: the engine's idle in wall-clock mode", () => {
     expect(r.idles).toEqual([null, 370]);
   });
 
+  it('busyTotalMs sums the busy stretch of every idle after the first (resumed by a deadline or by input), whatever the Worker reports', () => {
+    const r = rig();
+    r.idle(1, 0, 10 * TICKS_PER_MS); // the first idle: no stretch before it
+    expect(r.d.stats.busyTotalMs).toBe(0);
+    r.advance(10);
+    r.live()[0]?.fn(); // resumed by its deadline
+    r.advance(4);
+    r.idle(2, 10 * TICKS_PER_MS, 0); // busy 4 ms
+    expect(r.d.stats.busyTotalMs).toBe(4);
+    r.d.submit(kd, 1, 0); // resumed by input
+    r.advance(7);
+    r.idle(3, 10 * TICKS_PER_MS, 0); // busy 7 ms
+    expect(r.idles).toEqual([null, 4, 7]);
+    expect(r.d.stats.busyTotalMs).toBe(11);
+    expect(r.d.stats.busyTotalMs).toBe(r.idles.reduce<number>((s, b) => s + (b ?? 0), 0));
+  });
+
   it('events the engine refuses (its queue is full) are counted as rejected and not reported as processed; the engine is not resumed for them', () => {
     const r = rig({ mouseResult: 0 });
     r.idle(1, 0, 50 * TICKS_PER_MS);
