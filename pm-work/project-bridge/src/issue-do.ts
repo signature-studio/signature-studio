@@ -257,6 +257,26 @@ export class BridgeSqlStore {
       .slice(0, limit);
   }
 
+  getNextAlarmTime(): number | null {
+    let earliest: number | null = null;
+    for (const entry of this.listOutbox()) {
+      if (Number.isFinite(entry.nextAttemptAt)) {
+        earliest =
+          earliest === null ? entry.nextAttemptAt : Math.min(earliest, entry.nextAttemptAt);
+      }
+    }
+    const retryRows = this.#sql
+      .exec("SELECT v FROM kv_meta WHERE k LIKE 'alarm:retry:%'")
+      .toArray();
+    for (const row of retryRows) {
+      const ts = Number(row.v);
+      if (Number.isFinite(ts)) {
+        earliest = earliest === null ? ts : Math.min(earliest, ts);
+      }
+    }
+    return earliest;
+  }
+
   getMqRecheckCount(prNumber: number, headSha: string): number {
     const raw = this.getMeta(`mq_recheck:${prNumber}:${headSha.toLowerCase()}`);
     const parsed = raw ? Number.parseInt(raw, 10) : 0;
@@ -676,6 +696,10 @@ export class BridgeStateDO extends DurableObject<Env> {
       if (nextAlarm && nextAlarm.kind === "schedule-retry-alarm") {
         await this.#scheduleEarliestAlarm(nextAlarm.runAt);
       }
+      if (result.outboxId) {
+        // Safety alarm covers any crash/throw between DO commit and inline executeWithOutbox().
+        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+      }
       return Response.json(result);
     }
 
@@ -722,13 +746,21 @@ export class BridgeStateDO extends DurableObject<Env> {
 
     if (request.method === "POST" && url.pathname === "/cron/drain-ready") {
       const body = (await request.json()) as { limit?: number; now?: number };
-      return Response.json(this.#store.drainReadyIssues(body.now ?? now, body.limit));
+      const drained = this.#store.drainReadyIssues(body.now ?? now, body.limit);
+      if (drained.outboxId) {
+        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+      }
+      return Response.json(drained);
     }
 
     if (request.method === "POST" && url.pathname === "/cron/recover-stale") {
       const body = (await request.json()) as { limit?: number; now?: number };
       this.#store.pruneIdempotencyKeys(body.now ?? now);
-      return Response.json(this.#store.recoverExpiredLeases(body.now ?? now, body.limit));
+      const recovered = this.#store.recoverExpiredLeases(body.now ?? now, body.limit);
+      if (recovered.outboxId) {
+        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+      }
+      return Response.json(recovered);
     }
 
     if (request.method === "POST" && url.pathname === "/seed") {
@@ -774,7 +806,12 @@ export class BridgeStateDO extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
-    if (await isKillSwitchEnabled(this.env)) return;
+    if (await isKillSwitchEnabled(this.env)) {
+      if (this.#store.getNextAlarmTime() !== null) {
+        await this.ctx.storage.setAlarm(now + FSM_THRESHOLDS.infraRetryBackoffMs);
+      }
+      return;
+    }
 
     const dueIssues = this.#store.collectDueRetryAlarms(now);
     for (const issueNumber of dueIssues) {
@@ -782,20 +819,21 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     const dueOutbox = this.#store.listDueOutbox(now);
-    if (dueOutbox.length === 0) return;
-
     let token: string | null = null;
     for (const entry of dueOutbox) {
       try {
-        token ??= await mintInstallationToken(this.env, now);
+        token ??= await mintInstallationToken(this.env);
         await executeEffects(token, this.env, entry.effects);
         this.#store.ackOutbox(entry.id);
       } catch {
-        const failed = this.#store.markOutboxAttemptFailed(entry.id, now);
-        if (failed.nextAttemptAt !== null) {
-          await this.#scheduleEarliestAlarm(failed.nextAttemptAt);
-        }
+        this.#store.markOutboxAttemptFailed(entry.id, now);
       }
+    }
+
+    // Re-arm the earliest remaining wake-up (staggered retries, future alarm:retry:*, or >10 queued outbox rows).
+    const nextWake = this.#store.getNextAlarmTime();
+    if (nextWake !== null) {
+      await this.ctx.storage.setAlarm(Math.max(nextWake, Date.now() + 1_000));
     }
   }
 }

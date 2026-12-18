@@ -251,10 +251,30 @@ export const transition = (
 
   switch (event.type) {
     case "issue.opened":
-    case "issue.typed": {
+    case "issue.typed":
+    case "issue.reopened": {
+      if (existing) {
+        if (event.type === "issue.reopened") {
+          if (
+            existing.state !== "Done" &&
+            existing.state !== "Backlog" &&
+            existing.state !== "Ready"
+          ) {
+            return { next: base, effects: [] };
+          }
+        } else if (existing.state !== "Backlog" && existing.state !== "Ready") {
+          // Never relaunch Running/InReview/Done/Halted issues or force them back to Backlog
+          // on late issue.opened / issue.typed events (HARNESS_V3 §2/§3).
+          return { next: base, effects: [] };
+        }
+      }
       const blockedBy = uniqueSorted(event.blockedBy);
+      const resetBase =
+        event.type === "issue.reopened" && existing?.state === "Done"
+          ? resetCycleCounters(base)
+          : base;
       const nextBase: IssueRecord = {
-        ...base,
+        ...resetBase,
         nodeId: event.nodeId ?? base.nodeId,
         isTask: event.isTask,
         authorTrusted: event.authorTrusted,
@@ -263,18 +283,17 @@ export const transition = (
       };
       if (!nextBase.isTask || !nextBase.authorTrusted)
         return { next: { ...nextBase, state: "Backlog" }, effects: [] };
-      if (existing && (existing.state === "Running" || existing.state === "InReview"))
-        return { next: nextBase, effects: [] };
       if (blockedBy.length > 0) {
         const next: IssueRecord = { ...nextBase, state: "Backlog", leaseExpiresAt: null };
         return { next, effects: [statusFx(next, "Backlog")] };
       }
-      return launchWorker(
-        nextBase,
-        event.type === "issue.opened" ? "opened" : "typed",
-        now,
-        event.killSwitch,
-      );
+      const reason =
+        event.type === "issue.opened"
+          ? "opened"
+          : event.type === "issue.reopened"
+            ? "reopened"
+            : "typed";
+      return launchWorker(nextBase, reason, now, event.killSwitch);
     }
 
     case "blocker.closed": {
@@ -595,12 +614,7 @@ export const transition = (
         base.authorTrusted &&
         base.blockedBy.length === 0
       ) {
-        return launchWorker(
-          base,
-          "pm-noop-retry",
-          now,
-          event.type === "pm.done" ? event.killSwitch : false,
-        );
+        return launchWorker(base, "pm-noop-retry", now, event.killSwitch);
       }
       return { next: { ...base, updatedAt: now }, effects: [] };
     }

@@ -3,7 +3,12 @@ import { createHmac } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS } from '../../pm-work/project-bridge/src/config.ts';
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  CRON_LIMITS,
+  resolveDispatchMode,
+} from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import { dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
 import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
@@ -190,6 +195,114 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     );
     assert.equal(cr.kind, 'issue-event');
     assert.equal(cr.event.type, 'review.changes_requested');
+
+    // Stacked agent PR (base = agent/issue-76) emits lifecycle events; Dependabot non-main base is ignored
+    const stackedPr = normalizeWebhook(
+      'pull_request',
+      {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 902,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'agent/issue-76', repo: REPO },
+        },
+      },
+      false,
+    );
+    assert.equal(stackedPr.kind, 'issue-event');
+    assert.equal(stackedPr.event.type, 'worker.pr_opened');
+    assert.equal(stackedPr.event.prNumber, 902);
+
+    const depNonMain = normalizeWebhook(
+      'pull_request',
+      {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 903,
+          draft: false,
+          user: { login: BOT_LOGINS.dependabot },
+          head: { ref: 'dependabot/npm/hono', sha: SHA40, repo: REPO },
+          base: { ref: 'agent/issue-76', repo: REPO },
+        },
+      },
+      false,
+    );
+    assert.equal(depNonMain.kind, 'ignore');
+
+    // restack-conflict marker from oc-worker[bot] triggers merge-conflict recovery
+    const restackConflict = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '<!-- harness-v3:restack-conflict pr=#902 --> Stacked child PR hit conflict.' },
+      },
+      false,
+    );
+    assert.equal(restackConflict.kind, 'issue-event');
+    assert.equal(restackConflict.event.type, 'pr.conflict');
+
+    // Dependabot check_suite conclusions: failure -> disarm, success -> recheck, skipped -> ignore
+    for (const badConclusion of ['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled', 'stale']) {
+      const depFail = normalizeWebhook(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            head_branch: 'dependabot/npm/hono',
+            conclusion: badConclusion,
+            pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+          },
+        },
+        false,
+      );
+      assert.equal(depFail.kind, 'dependabot');
+      assert.equal(depFail.mode, 'disarm');
+    }
+    const depPass = normalizeWebhook(
+      'check_suite',
+      {
+        action: 'completed',
+        repository: REPO,
+        check_suite: {
+          head_sha: SHA40,
+          head_branch: 'dependabot/npm/hono',
+          conclusion: 'success',
+          pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+        },
+      },
+      false,
+    );
+    assert.equal(depPass.kind, 'dependabot');
+    assert.equal(depPass.mode, 'recheck');
+
+    // issues reopened autostart obeys same trust gates
+    const reopened = normalizeWebhook(
+      'issues',
+      {
+        action: 'reopened',
+        repository: REPO,
+        issue: {
+          number: 78,
+          node_id: 'I_78',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+          body: 'Reopened task',
+        },
+      },
+      false,
+    );
+    assert.equal(reopened.kind, 'issue-event');
+    assert.equal(reopened.event.type, 'issue.reopened');
+    assert.equal(reopened.event.authorTrusted, true);
   });
 
   it('emits exact Path B #1264 dispatch comment contract verified by tools/harness/dispatch.mjs', () => {
@@ -253,7 +366,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
   it('enforces L-111 (zero /collaborators/) and strictly read-only KILL_SWITCH_KV', async () => {
     const srcDir = join(process.cwd(), 'pm-work/project-bridge/src');
     const files = readdirSync(srcDir).filter((f) => f.endsWith('.ts'));
-    assert.equal(files.length, 10);
+    assert.equal(files.length, 11);
     for (const f of files) {
       const text = readFileSync(join(srcDir, f), 'utf8');
       assert.equal(/\/collaborators\//i.test(text), false, `L-111 violation in ${f}`);
@@ -319,7 +432,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     assert.equal(capped.resume?.remaining, 5);
   });
 
-  it('supports Path B comment-router default and Path A workflow-dispatch toggle', async () => {
+  it('dispatches strictly via Path B comment-router and rejects unconfigured workflow-dispatch fail-closed', async () => {
     const calls = [];
     const prev = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -339,16 +452,15 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         reason: 'opened',
         idempotency_key: 'worker:99:1',
       };
-      await dispatchWorkflow('tok', 'comment-router', payload);
-      await dispatchWorkflow('tok', 'workflow-dispatch', payload);
+      await dispatchWorkflow('tok', resolveDispatchMode(undefined), payload);
+      assert.throws(() => resolveDispatchMode('workflow-dispatch'), /Unsupported DISPATCH_MODE/);
+      await assert.rejects(() => dispatchWorkflow('tok', 'workflow-dispatch', payload), /Unsupported DISPATCH_MODE/);
     } finally {
       globalThis.fetch = prev;
     }
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/issues\/99\/comments$/);
     assert.match(calls[0].body.body, /^<!-- harness-v3:dispatch \{.*\} -->\n/);
-    assert.match(calls[1].url, /\/actions\/workflows\/worker\.yml\/dispatches$/);
-    assert.equal(calls[1].body.inputs.issue_number, '99');
   });
 
   it('enforces DLV-21 strict HTTP routes (404 everywhere else, fail-closed internal auth)', async () => {

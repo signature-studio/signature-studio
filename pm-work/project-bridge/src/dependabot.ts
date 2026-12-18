@@ -40,6 +40,7 @@ export interface DependabotDecision {
   next: PrRecord;
   dispatch: "ci" | "recheck" | null;
   reason: string;
+  skipPersist?: boolean;
 }
 
 export const isSameRepoDependabotPr = (
@@ -142,11 +143,22 @@ export const decideDependabotAction = (
     };
   }
 
-  if (!isSameRepoDependabotPr(pr, expectedSha)) {
+  // Separate structural PR validation from stale-SHA race detection so a force-push / stale webhook
+  // is a benign no-op instead of permanently disarming the Dependabot PR.
+  if (!isSameRepoDependabotPr(pr)) {
     return {
       next: { ...base, headSha, state: "Disarmed", updatedAt: now },
       dispatch: null,
       reason: "invalid-dependabot-pr",
+    };
+  }
+
+  if (expectedSha && pr.head.sha !== expectedSha) {
+    return {
+      next: base,
+      dispatch: null,
+      reason: "stale-sha",
+      skipPersist: true,
     };
   }
 
@@ -163,12 +175,14 @@ export const decideDependabotAction = (
     };
   }
 
-  if (existing?.state === "Disarmed") {
+  // A previously Disarmed PR stays disarmed for the same SHA, but a new commit (new headSha)
+  // that now passes structural + file-allowlist checks is re-evaluated cleanly instead of stranded.
+  if (existing?.state === "Disarmed" && existing.headSha === headSha) {
     return { next: { ...base, updatedAt: now }, dispatch: null, reason: "already-disarmed" };
   }
 
   if (mode === "run") {
-    if (base.dispatchedSha === headSha) {
+    if (base.dispatchedSha === headSha && existing?.state !== "Disarmed") {
       return { next: base, dispatch: null, reason: "already-dispatched" };
     }
     return {
@@ -186,7 +200,7 @@ export const decideDependabotAction = (
     return { next: base, dispatch: null, reason: "recheck-cooldown" };
   }
   return {
-    next: { ...base, headSha, lastRecheckAt: now, updatedAt: now },
+    next: { ...base, headSha, state: "Running", lastRecheckAt: now, updatedAt: now },
     dispatch: "recheck",
     reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
   };
@@ -227,11 +241,12 @@ export const processDependabotWebhook = async (
     headSha,
     filesTruncated,
   );
-  await doStub.fetch("https://do/dependabot", {
-    method: "POST",
-    body: JSON.stringify(decision.next),
-  });
+  if (decision.skipPersist) {
+    return decision;
+  }
 
+  // Dispatch BEFORE persisting dispatchedSha / lastRecheckAt so a transient GitHub failure
+  // never marks the SHA as already-dispatched and drops the CI run on redelivery.
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
   if (decision.dispatch === "ci") {
     await dispatchWorkflow(token, dispatchMode, {
@@ -251,6 +266,11 @@ export const processDependabotWebhook = async (
       idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
     });
   }
+
+  await doStub.fetch("https://do/dependabot", {
+    method: "POST",
+    body: JSON.stringify(decision.next),
+  });
 
   return decision;
 };

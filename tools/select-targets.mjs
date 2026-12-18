@@ -1,21 +1,26 @@
 #!/usr/bin/env node
-// tools/select-targets.mjs select | claim TARGETS : 作業フロー(.github/workflows/agent-v2.yml)が起動する Issue を決める。
-// チケット・エージェントの状態は全て GitHub Project #3 と pm-work/project-bridge で管理する(ready/pm-hold/running/failed ラベルや /retry は廃止)。
-// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:dead-worker-recovery --> / <!-- project-bridge:run:sendback --> / <!-- project-bridge:run:llm-sendback --> / <!-- project-bridge:run:retry --> / <!-- project-bridge:run:merge-conflict --> / <!-- project-bridge:run:unblocked-retry --> / <!-- project-bridge:run:ci-failure sha=<40hex> --> コメントのみ。
+// tools/select-targets.mjs select | claim TARGETS : Harness V3 helper for worker PR identity and issue eligibility checks.
+// Parses canonical V3 Path B dispatch comments (`<!-- harness-v3:dispatch {json} -->`) from oc-bridge[bot].
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './harness/constants.mjs';
 
-export const BRIDGE_RUN_MARKER = '<!-- project-bridge:run -->';
-export const BRIDGE_DEAD_WORKER_RECOVERY_MARKER = '<!-- project-bridge:run:dead-worker-recovery -->';
-export const BRIDGE_SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
-export const BRIDGE_LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
-export const BRIDGE_RETRY_MARKER = '<!-- project-bridge:run:retry -->';
-export const BRIDGE_MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
-export const BRIDGE_UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
-export const BRIDGE_CI_FAILURE_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
+const BRIDGE_DISPATCH_MARKER_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]*\}) -->/;
+const WORKER_REPORT_MARKER_PREFIX = '<!-- harness-v3:report ';
+const FRESH_LAUNCH_REASONS = new Set([
+  '',
+  'opened',
+  'typed',
+  'reopened',
+  'unblocked',
+  'dispatch-launch',
+  'moved-to-ready',
+  'operator-reset',
+  'stale-lease-recovery',
+  'stale-lease-slow',
+]);
 
 const maxBuffer = 256 * 1024 * 1024;
 export const DEFAULT_GH_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 45000, 60000];
@@ -79,21 +84,22 @@ export function parseTriggerComment(comment) {
   if (!comment || comment.user?.type !== 'Bot' || comment.user?.login !== BRIDGE_BOT_LOGIN) {
     return { ok: false, sendback: false };
   }
-  const body = String(comment.body ?? '').trim();
-  if (body === BRIDGE_RUN_MARKER || body === BRIDGE_DEAD_WORKER_RECOVERY_MARKER) {
-    return { ok: true, sendback: false };
+  const firstLine = String(comment.body ?? '')
+    .split('\n', 1)[0]
+    .replace(/\r$/, '')
+    .trim();
+  const match = BRIDGE_DISPATCH_MARKER_RE.exec(firstLine);
+  if (!match) return { ok: false, sendback: false };
+  try {
+    const payload = JSON.parse(match[1]);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.target !== 'worker') {
+      return { ok: false, sendback: false };
+    }
+    const reason = typeof payload.reason === 'string' ? payload.reason : '';
+    return { ok: true, sendback: !FRESH_LAUNCH_REASONS.has(reason) };
+  } catch {
+    return { ok: false, sendback: false };
   }
-  if (
-    body === BRIDGE_SENDBACK_MARKER ||
-    body === BRIDGE_LLM_SENDBACK_MARKER ||
-    body === BRIDGE_RETRY_MARKER ||
-    body === BRIDGE_MERGE_CONFLICT_MARKER ||
-    body === BRIDGE_UNBLOCKED_RETRY_MARKER ||
-    BRIDGE_CI_FAILURE_RE.test(body)
-  ) {
-    return { ok: true, sendback: true };
-  }
-  return { ok: false, sendback: false };
 }
 
 export function isTrustedIssueUser(user) {
@@ -128,7 +134,7 @@ export function isTriggerSuperseded(comments, triggerCommentId, { sendback = fal
         return true;
       }
     }
-    if (login === WORKER_BOT_LOGIN && body.startsWith('<!-- harness-v2:status:in-progress')) {
+    if (login === WORKER_BOT_LOGIN && body.startsWith(WORKER_REPORT_MARKER_PREFIX)) {
       return true;
     }
   }

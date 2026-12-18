@@ -113,10 +113,21 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
     );
     assert.equal(r3.dispatch, 'recheck');
 
-    // Disarm prevents any future dispatch
+    // Disarm keeps same SHA disarmed, but a new commit (SHA2) with allowed files is re-evaluated cleanly
     const disarmed = decideDependabotAction('disarm', validPr(), allowedFiles, r3.next, T0 + 200_000, SHA1);
     assert.equal(disarmed.next.state, 'Disarmed');
-    const afterDisarm = decideDependabotAction(
+    const sameShaAfterDisarm = decideDependabotAction(
+      'run',
+      validPr(),
+      allowedFiles,
+      disarmed.next,
+      T0 + 210_000,
+      SHA1,
+    );
+    assert.equal(sameShaAfterDisarm.dispatch, null);
+    assert.equal(sameShaAfterDisarm.reason, 'already-disarmed');
+
+    const newShaAfterDisarm = decideDependabotAction(
       'run',
       validPr({
         head: { ref: 'dependabot/x', sha: SHA2, repo: { full_name: BRIDGE_CONFIG.repoFull } },
@@ -126,8 +137,25 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       T0 + 300_000,
       SHA2,
     );
-    assert.equal(afterDisarm.dispatch, null);
-    assert.equal(afterDisarm.next.state, 'Disarmed');
+    assert.equal(newShaAfterDisarm.dispatch, 'ci');
+    assert.equal(newShaAfterDisarm.next.state, 'Running');
+    assert.equal(newShaAfterDisarm.next.dispatchedSha, SHA2);
+
+    // Stale SHA race returns benign no-op (skipPersist=true) and does NOT disarm!
+    const staleSha = decideDependabotAction(
+      'run',
+      validPr({
+        head: { ref: 'dependabot/x', sha: SHA2, repo: { full_name: BRIDGE_CONFIG.repoFull } },
+      }),
+      allowedFiles,
+      d1.next,
+      T0 + 310_000,
+      SHA1,
+    );
+    assert.equal(staleSha.dispatch, null);
+    assert.equal(staleSha.reason, 'stale-sha');
+    assert.equal(staleSha.skipPersist, true);
+    assert.equal(staleSha.next.state, 'Running');
 
     // Disallowed file auto-disarms
     const badFile = decideDependabotAction(
@@ -264,6 +292,46 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       // 4. Bidirectional MQ dequeue release: Agent -> active Dependabot PR #43
       const releasedDep = await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0 + 2000);
       assert.deepEqual(releasedDep, [43]);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('does not persist dispatchedSha when dispatchWorkflow fails transiently so retry dispatches CI', async () => {
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const doStub = wrapDoStub(doInst);
+
+    let failCommentOnce = true;
+    let commentPosts = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && u.endsWith('/pulls/44')) {
+        return Response.json(validPr({ number: 44, changed_files: 1 }));
+      }
+      if (method === 'GET' && u.includes('/pulls/44/files')) {
+        return Response.json([{ filename: 'app/package.json', status: 'modified' }]);
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        commentPosts++;
+        if (failCommentOnce) {
+          failCommentOnce = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return Response.json({ id: 77 });
+      }
+      return Response.json({});
+    };
+    try {
+      await assert.rejects(() => processDependabotWebhook('tok', {}, 'run', 44, SHA1, doStub, T0), /502/);
+      const storedAfterFail = await (await doStub.fetch('https://do/dependabot/44')).json();
+      assert.equal(storedAfterFail.pr, null);
+
+      const retried = await processDependabotWebhook('tok', {}, 'run', 44, SHA1, doStub, T0 + 5000);
+      assert.equal(retried.dispatch, 'ci');
+      assert.equal(retried.next.dispatchedSha, SHA1);
+      assert.equal(commentPosts, 2);
     } finally {
       globalThis.fetch = prevFetch;
     }

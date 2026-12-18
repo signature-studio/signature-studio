@@ -11,7 +11,7 @@ export type HaltedReason =
   | "needs_owner"
   | null;
 
-export type DispatchMode = "comment-router" | "workflow-dispatch";
+export type DispatchMode = "comment-router";
 
 export type DependabotState = "Pending" | "Running" | "Approved" | "Disarmed" | "Merged";
 
@@ -51,7 +51,7 @@ export type WorkerFailureStage = "infra" | "agent" | "judge" | "diff-review" | "
 
 export type TransitionEvent =
   | {
-      type: "issue.opened" | "issue.typed";
+      type: "issue.opened" | "issue.typed" | "issue.reopened";
       isTask: boolean;
       authorTrusted: boolean;
       blockedBy: number[];
@@ -97,7 +97,7 @@ export type TransitionEvent =
   | { type: "review.approved"; headSha: string; allRequiredGreen: boolean; killSwitch: boolean }
   | { type: "pr.closed_unmerged"; issueOpen: boolean; killSwitch: boolean }
   | { type: "issue.closed"; stateReason: string | null; killSwitch: boolean }
-  | { type: "pm.decomposed"; prereqNumbers: number[] };
+  | { type: "pm.decomposed"; prereqNumbers: number[]; killSwitch: boolean };
 
 export type TransitionEffect =
   | {

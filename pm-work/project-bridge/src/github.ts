@@ -3,7 +3,6 @@ import {
   BRIDGE_CONFIG,
   isNonBlockingCheckName,
   resolveDispatchMode,
-  WORKFLOW_FILES,
 } from "./config.ts";
 import type { DispatchMode, Env, ProjectStatus, TransitionEffect } from "./types.ts";
 
@@ -517,63 +516,15 @@ const dispatchTargetNumber = (payload: DispatchPayload): number => {
   }
 };
 
-const workflowFileFor = (target: DispatchPayload["target"]): string => {
-  switch (target) {
-    case "worker":
-      return WORKFLOW_FILES.worker;
-    case "pm":
-      return WORKFLOW_FILES.pm;
-    case "review-recheck":
-      return WORKFLOW_FILES.review;
-    case "dependabot-ci":
-      return WORKFLOW_FILES.ci;
-  }
-};
-
-const toWorkflowInputs = (payload: DispatchPayload): Record<string, string> => {
-  switch (payload.target) {
-    case "worker":
-      return {
-        issue_number: String(payload.issue),
-        attempt: String(payload.attempt),
-        model_tier: payload.model_tier,
-        reason: payload.reason,
-        idempotency_key: payload.idempotency_key,
-      };
-    case "review-recheck":
-      return {
-        pr_number: String(payload.pr),
-        head_sha: payload.head_sha,
-        mode: payload.mode,
-      };
-    case "pm":
-      return {
-        mode: payload.mode,
-        trigger_issue: String(payload.issue),
-      };
-    case "dependabot-ci":
-      return {
-        dependabot_pr: String(payload.pr),
-        head_sha: payload.head_sha,
-      };
-  }
-};
-
 export const dispatchWorkflow = async (
   token: string,
   mode: DispatchMode,
   payload: DispatchPayload,
 ): Promise<void> => {
-  if (mode === "workflow-dispatch") {
-    const file = workflowFileFor(payload.target);
-    await ghRest<void>(
-      token,
-      "POST",
-      `/repos/${BRIDGE_CONFIG.repoFull}/actions/workflows/${file}/dispatches`,
-      { ref: "main", inputs: toWorkflowInputs(payload) },
-      false,
+  if (mode !== "comment-router") {
+    throw new Error(
+      `Unsupported DISPATCH_MODE "${String(mode)}": Harness V3 workflows use Path B comment-router exclusively (ADR-008/ADR-011)`,
     );
-    return;
   }
   const targetNum = dispatchTargetNumber(payload);
   await ghRest<unknown>(

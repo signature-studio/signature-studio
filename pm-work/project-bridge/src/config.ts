@@ -41,13 +41,6 @@ export const CRON_LIMITS = {
   maxDeadRecoveriesPerTick: 8,
 } as const;
 
-export const WORKFLOW_FILES = {
-  worker: "worker.yml",
-  review: "review.yml",
-  pm: "pm.yml",
-  ci: "ci.yml",
-} as const;
-
 export const DEFAULT_DISPATCH_MODE: DispatchMode = "comment-router";
 
 export const BRIDGE_CONFIG = {
@@ -105,5 +98,12 @@ export const parseAgentIssueNumber = (ref: unknown): number | null => {
   return /^[1-9]\d*$/.test(suffix) ? Number.parseInt(suffix, 10) : null;
 };
 
-export const resolveDispatchMode = (raw: unknown): DispatchMode =>
-  raw === "workflow-dispatch" ? "workflow-dispatch" : DEFAULT_DISPATCH_MODE;
+export const resolveDispatchMode = (raw: unknown): DispatchMode => {
+  if (raw === undefined || raw === null || raw === "" || raw === "comment-router") {
+    return DEFAULT_DISPATCH_MODE;
+  }
+  const label = typeof raw === "string" ? raw : JSON.stringify(raw);
+  throw new Error(
+    `Unsupported DISPATCH_MODE "${label}": Harness V3 workflows support only "comment-router" (ADR-008/ADR-011)`,
+  );
+};

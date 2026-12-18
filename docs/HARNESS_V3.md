@@ -132,7 +132,7 @@ Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256).
 | Repo secrets | `R2_CACHE_ASSETS_ACCESS_KEY_ID`, `R2_CACHE_ASSETS_SECRET_ACCESS_KEY`, `R2_ARTIFACT_ACCESS_KEY_ID`, `R2_ARTIFACT_SECRET_ACCESS_KEY`, `CLOUDFLARE_API_TOKEN`, `GH_APP_CLIENT_ID`, `GH_APP_PEM`, `GH_REVIEW_APP_CLIENT_ID`, `GH_REVIEW_APP_PEM`, `BWS_ACCESS_TOKEN`; optional `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` (post-deploy check warns and skips when absent) |
 | Repo variables | `OPENCODE_MODEL`, `OPENCODE_MODEL_SLOW`, `OPENCODE_OIDC_CLIENT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `GH_APP_INSTALLATION_ID`, `GH_REVIEW_APP_INSTALLATION_ID` |
 | Bridge Worker secrets | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, optional `BRIDGE_INTERNAL_SECRET` |
-| Bridge Worker vars/bindings | `DISPATCH_MODE` (`comment-router` default; `workflow-dispatch` = Path A), `BRIDGE_STATE_DO`, `KILL_SWITCH_KV` (read-only in code), `BRIDGE_STATE_KV` |
+| Bridge Worker vars/bindings | `DISPATCH_MODE` (`comment-router` only; Path A requires adding `workflow_dispatch` triggers + `actions: write` per ADR-008), `BRIDGE_STATE_DO`, `KILL_SWITCH_KV` (read-only in code), `BRIDGE_STATE_KV` |
 
 Bitwarden secret identifiers live only in `.github/actions/setup-opencode/action.yml` (`L-132`).
 

@@ -267,6 +267,15 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       )
     ).json();
     assert.ok(openedRes.outboxId, 'expected outboxId persisted atomically');
+    // Safety alarm is armed immediately on DO commit so a crash before executeWithOutbox never strands the entry
+    assert.equal(storage.alarms.at(-1), T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
+
+    // When kill switch is ON during alarm(), pending outbox entries re-arm the alarm instead of stranding
+    ksKv.store.set('agent_kill_switch', 'on');
+    const alarmsBeforeKs = storage.alarms.length;
+    await doInst.alarm();
+    assert.equal(storage.alarms.length, alarmsBeforeKs + 1);
+    ksKv.store.set('agent_kill_switch', 'off');
 
     // Simulate transient GitHub failure -> marks outbox failed & schedules alarm
     const fail1 = await (

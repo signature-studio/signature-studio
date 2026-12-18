@@ -565,11 +565,84 @@ describe('FSM state-machine.ts', () => {
     assert.equal(closedPr.next.activePrNumber, null);
     assert.equal(closedPr.next.state, 'Running');
 
-    // pm.decomposed moves to Backlog with prereqs
-    const dec = transition(inReview, 400, { type: 'pm.decomposed', prereqNumbers: [401, 402] }, T0);
+    // pm.decomposed moves to Backlog with prereqs; with empty prereqs obeys killSwitch
+    const dec = transition(inReview, 400, { type: 'pm.decomposed', prereqNumbers: [401, 402], killSwitch: false }, T0);
     assert.equal(dec.next.state, 'Backlog');
     assert.deepEqual(dec.next.blockedBy, [401, 402]);
     assert.equal(dec.next.pmDecomposedCount, 1);
+
+    const runningForPm = {
+      ...createInitialIssueRecord(401, { isTask: true, authorTrusted: true }, T0),
+      state: 'Running',
+    };
+    const decPaused = transition(
+      runningForPm,
+      401,
+      { type: 'pm.decomposed', prereqNumbers: [], killSwitch: true },
+      T0 + 10,
+    );
+    assert.equal(decPaused.next.state, 'Ready');
+    assert.equal(
+      decPaused.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+  });
+
+  it('issue.typed never relaunches Done/Halted or downgrades active issues; issue.reopened restarts Done cleanly', () => {
+    const doneRec = {
+      ...createInitialIssueRecord(601, { isTask: true, authorTrusted: true }, T0),
+      state: 'Done',
+      substantiveFailures: 5,
+    };
+    const typedDone = transition(
+      doneRec,
+      601,
+      { type: 'issue.typed', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0 + 100,
+    );
+    assert.equal(typedDone.next.state, 'Done');
+    assert.equal(typedDone.effects.length, 0);
+
+    const haltedRec = {
+      ...createInitialIssueRecord(602, { isTask: true, authorTrusted: true }, T0),
+      state: 'Halted',
+      haltedReason: 'needs_owner',
+    };
+    const typedHalted = transition(
+      haltedRec,
+      602,
+      { type: 'issue.typed', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0 + 100,
+    );
+    assert.equal(typedHalted.next.state, 'Halted');
+    assert.equal(typedHalted.effects.length, 0);
+
+    const runningRec = {
+      ...createInitialIssueRecord(603, { isTask: true, authorTrusted: true }, T0),
+      state: 'Running',
+    };
+    const nonTaskTypedRunning = transition(
+      runningRec,
+      603,
+      { type: 'issue.typed', isTask: false, authorTrusted: false, blockedBy: [], killSwitch: false },
+      T0 + 100,
+    );
+    assert.equal(nonTaskTypedRunning.next.state, 'Running');
+    assert.equal(nonTaskTypedRunning.effects.length, 0);
+
+    // Reopening a Done issue resets cycle counters and relaunches when trusted & unblocked
+    const reopenedDone = transition(
+      doneRec,
+      601,
+      { type: 'issue.reopened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0 + 200,
+    );
+    assert.equal(reopenedDone.next.state, 'Running');
+    assert.equal(reopenedDone.next.substantiveFailures, 0);
+    assert.equal(
+      reopenedDone.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'reopened'),
+      true,
+    );
   });
 
   it('operator.sendback strictly obeys HARNESS_V3 §2/§3 (InReview/Running only; never wakes Backlog or Halted)', () => {

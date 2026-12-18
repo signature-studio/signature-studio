@@ -69,6 +69,7 @@ export type NormalizedWebhook =
       mode: "run" | "recheck" | "dequeued" | "disarm";
       prNumber: number;
       headSha: string;
+      conclusion?: string;
     }
   | { kind: "push-main"; headSha: string }
   | { kind: "ignore"; reason: string };
@@ -119,7 +120,17 @@ const isResetCommand = (body: string): boolean =>
   /(?:^|\s)@oc-bridge\s+reset(?:\s|$)/i.test(body.trim());
 
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
+const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
+const DEPENDABOT_FAILURE_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "action_required",
+  "startup_failure",
+  "cancelled",
+  "stale",
+]);
+const DEPENDABOT_RECHECK_CONCLUSIONS = new Set(["success", "neutral"]);
 
 /**
  * Strictly parses the single canonical Harness V3 report contract (#1264, docs/HARNESS_V3.md §5).
@@ -179,7 +190,7 @@ export const parseStructuredReport = (
       idempotencyKey: idempotencyKey ? `report:${idempotencyKey}:pm-done` : undefined,
       event:
         kind === "pm.decomposed"
-          ? { type: "pm.decomposed", prereqNumbers: prereqs }
+          ? { type: "pm.decomposed", prereqNumbers: prereqs, killSwitch }
           : { type: "pm.done", prereqNumbers: prereqs, killSwitch },
     };
   }
@@ -235,13 +246,18 @@ export const normalizeWebhook = (
       const nodeId = asStr(issue.node_id);
       const body = asStr(issue.body) ?? "";
 
-      if (action === "opened" || action === "typed") {
+      if (action === "opened" || action === "typed" || action === "reopened") {
         return {
           kind: "issue-event",
           issueNumber,
           idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
           event: {
-            type: action === "opened" ? "issue.opened" : "issue.typed",
+            type:
+              action === "opened"
+                ? "issue.opened"
+                : action === "reopened"
+                  ? "issue.reopened"
+                  : "issue.typed",
             isTask: issueType === "Task",
             authorTrusted: isTrustedTaskAuthor(authorLogin),
             blockedBy: parseBlockedByFromBody(body),
@@ -278,6 +294,17 @@ export const normalizeWebhook = (
       }
       const senderType = isRecord(payload.sender) ? asStr(payload.sender.type) : null;
       if (senderLogin === BOT_LOGINS.worker && (senderType === null || senderType === "Bot")) {
+        if (RESTACK_CONFLICT_RE.test(body.trimStart())) {
+          return {
+            kind: "issue-event",
+            issueNumber,
+            cooldown: {
+              key: `conflict:${issueNumber}`,
+              ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
+            },
+            event: { type: "pr.conflict", headSha: null, killSwitch },
+          };
+        }
         const parsed = parseWorkerReportComment(body, issueNumber, killSwitch);
         if (!parsed) return { kind: "ignore", reason: "worker-comment-non-report" };
         return {
@@ -318,7 +345,7 @@ export const normalizeWebhook = (
       const headRepo = head && isRecord(head.repo) ? asStr(head.repo.full_name) : null;
       const baseRepo = base && isRecord(base.repo) ? asStr(base.repo.full_name) : null;
       const prAuthor = pr && isRecord(pr.user) ? asStr(pr.user.login) : null;
-      if (!pr || !prNumber || !headRef || !headSha || baseRef !== "main") {
+      if (!pr || !prNumber || !headRef || !headSha || !baseRef) {
         return { kind: "ignore", reason: "pr-ineligible" };
       }
       const sameRepo = headRepo === BRIDGE_CONFIG.repoFull && baseRepo === BRIDGE_CONFIG.repoFull;
@@ -328,6 +355,7 @@ export const normalizeWebhook = (
         prAuthor === BOT_LOGINS.dependabot &&
         headRef.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix)
       ) {
+        if (baseRef !== "main") return { kind: "ignore", reason: "dependabot-non-main-base" };
         if (action === "closed") return { kind: "dependabot", mode: "disarm", prNumber, headSha };
         if (action === "dequeued") {
           const reason = asStr(payload.reason);
@@ -348,7 +376,8 @@ export const normalizeWebhook = (
       }
 
       const issueNumber = parseAgentIssueNumber(headRef);
-      if (!issueNumber || prAuthor !== BOT_LOGINS.worker) {
+      const validAgentBase = baseRef === "main" || parseAgentIssueNumber(baseRef) !== null;
+      if (!issueNumber || prAuthor !== BOT_LOGINS.worker || !validAgentBase) {
         return { kind: "ignore", reason: "non-agent-pr" };
       }
       if (
@@ -453,7 +482,26 @@ export const normalizeWebhook = (
         return { kind: "ignore", reason: "check-suite-missing-pr" };
       }
       if (headBranch.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix)) {
-        return { kind: "dependabot", mode: "recheck", prNumber, headSha };
+        const lowerConclusion = conclusion.toLowerCase();
+        if (DEPENDABOT_FAILURE_CONCLUSIONS.has(lowerConclusion)) {
+          return {
+            kind: "dependabot",
+            mode: "disarm",
+            prNumber,
+            headSha,
+            conclusion: lowerConclusion,
+          };
+        }
+        if (DEPENDABOT_RECHECK_CONCLUSIONS.has(lowerConclusion)) {
+          return {
+            kind: "dependabot",
+            mode: "recheck",
+            prNumber,
+            headSha,
+            conclusion: lowerConclusion,
+          };
+        }
+        return { kind: "ignore", reason: `dependabot-check-suite:${lowerConclusion}` };
       }
       const issueNumber = parseAgentIssueNumber(headBranch);
       if (!issueNumber) return { kind: "ignore", reason: "check-suite-non-agent" };

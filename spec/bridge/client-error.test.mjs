@@ -3,7 +3,11 @@ import { generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
 import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
-import { hasClientErrorTriageMarker, parseClientErrorIssueBody } from '../../tools/harness/pm/client-error.mjs';
+import {
+  hasClientErrorTriageMarker,
+  parseClientErrorIssueBody,
+  validateNotPlannedClientError,
+} from '../../tools/harness/pm/client-error.mjs';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
@@ -165,7 +169,10 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         const createdBody = bodies.get(700) ?? '';
         assert.equal(hasClientErrorTriageMarker(createdBody), true);
         assert.equal(createdBody.includes('harness-v2:'), false);
-        assert.equal(parseClientErrorIssueBody(createdBody).fingerprint, r1.fingerprint);
+        const parsedBody = parseClientErrorIssueBody(createdBody);
+        assert.equal(parsedBody.fingerprint, r1.fingerprint);
+        assert.equal(parsedBody.bodyKind, 'engine-trap');
+        assert.equal(parsedBody.kind, 'engine-trap');
         assert.equal(
           requests.some((req) => req.method === 'POST' && req.u.endsWith('/issues/700/comments')),
           true,
@@ -430,5 +437,49 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     );
     assert.equal(newBuildRes.ok, true);
     assert.equal(newBuildRes.action, 'suppressed-not-planned');
+
+    // 5. Round-trip bridge-created page-error issue body through PM validateNotPlannedClientError (no kind mismatch!)
+    let probeBody = '';
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_probe', expires_at: new Date(T0 + 7200_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) return Response.json({ items: [] });
+        if (method === 'POST' && u.endsWith('/issues')) {
+          probeBody = JSON.parse(String(init.body)).body;
+          return Response.json({ number: 990 });
+        }
+        return Response.json({ id: 1 });
+      },
+      async () => {
+        const createdProbe = await handleClientErrorReport(
+          {
+            v: 1,
+            kind: 'page-error',
+            message: 'Script error.',
+            stack: [],
+            bundle: { version: '2026.12.18-1', sha: '1234567' },
+          },
+          env,
+          { nowMs: T0 + 4 * 60 * 60_000 },
+        );
+        assert.equal(createdProbe.ok, true);
+        assert.equal(createdProbe.action, 'created');
+        const parsedProbe = parseClientErrorIssueBody(probeBody);
+        assert.equal(parsedProbe.bodyKind, 'page-error');
+        assert.equal(parsedProbe.kind, 'page-error');
+        const npCheck = validateNotPlannedClientError({
+          verdictObj: {
+            category: 'invalid_probe',
+            rationale: 'Opaque cross-origin Script error with zero stack frames or engine signals.',
+          },
+          target: { title: '[client-error] page-error: Script error.', body: probeBody },
+        });
+        assert.equal(npCheck.ok, true, npCheck.error);
+      },
+    );
   });
 });

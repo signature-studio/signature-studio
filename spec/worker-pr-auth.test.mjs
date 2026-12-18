@@ -60,6 +60,8 @@ test('H-07 select-targets: isWorkerAgentPull and CLI enforce verified worker bot
     fs.mkdirSync(binDir, { recursive: true });
     const mockGh = path.join(binDir, 'gh');
     const eventPath = path.join(tmp, 'event.json');
+    const v3Dispatch =
+      '<!-- harness-v3:dispatch {"target":"worker","issue":1604,"attempt":1,"model_tier":"primary","reason":"opened","idempotency_key":"worker:1604:1"} -->';
     fs.writeFileSync(
       eventPath,
       JSON.stringify({
@@ -68,7 +70,7 @@ test('H-07 select-targets: isWorkerAgentPull and CLI enforce verified worker bot
           id: 500,
           created_at: '2026-12-15T10:00:00Z',
           user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
-          body: '<!-- project-bridge:run -->',
+          body: v3Dispatch,
         },
       }),
     );
@@ -80,7 +82,7 @@ case "$*" in
   *"/issues/1604 "*) printf '{"number":1604,"state":"open","pull_request":null,"type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}\\n' ;;
   *"dependencies/blocked_by"*) printf '[]\\n' ;;
   *"/sub_issues"*) printf '[]\\n' ;;
-  *"/issues/1604/comments"*) printf '[[{"id":500,"user":{"login":"${BRIDGE_BOT_LOGIN}","type":"Bot"},"body":"<!-- project-bridge:run -->"}]]\\n' ;;
+  *"/issues/1604/comments"*) printf '[[{"id":500,"user":{"login":"${BRIDGE_BOT_LOGIN}","type":"Bot"},"body":%s}]]\\n' '${JSON.stringify(v3Dispatch)}' ;;
   *"/pulls?state=open"*) printf '%s\\n' "$MOCK_PULLS_JSON" ;;
   *) printf '[]\\n' ;;
 esac

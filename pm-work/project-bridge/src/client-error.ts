@@ -577,7 +577,8 @@ const buildIssueBody = (
     BRIDGE_CONFIG.clientErrorTriageMarker,
     "",
     "## Client Error Summary",
-    `- Kind: \`${payload.kind}\` (category: \`${categoryOf(payload.kind)}\`)`,
+    `- Kind: \`${payload.kind}\``,
+    `- Category: \`${categoryOf(payload.kind)}\``,
     `- Message: ${payload.message}`,
   ];
   if (payload.plugin) lines.push(`- Plugin: \`${payload.plugin}\``);

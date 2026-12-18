@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BRIDGE_CONFIG, CRON_LIMITS, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
+import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
 import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
 
 installCloudflareShim();
 const { handleScheduled, isKillSwitchEnabled } = await import('../../pm-work/project-bridge/src/cron.ts');
 const { BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
+const { app } = await import('../../pm-work/project-bridge/src/index.ts');
+
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+const sign = (secret, body) => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
 
 const T0 = 1_765_000_000_000;
 
@@ -131,5 +138,107 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
     assert.equal(ksKv.writes.length, 0);
     const savedResume = JSON.parse(stateKv.store.get(BRIDGE_CONFIG.killSwitchResumeStateKey));
     assert.equal(savedResume.resumePending, true);
+  });
+
+  it('L-119 end-to-end: non-passive webhook received while kill-switch is ON is queued Ready and resumed once OFF', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
+    const stateKv = createMemoryKv();
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const doStub = wrapDoStub(doInst);
+
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_ks', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (String(body.query).includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      if (u.endsWith('/issues/310')) return Response.json({ node_id: 'I_310' });
+      return Response.json({ ok: true });
+    };
+
+    try {
+      const webhookBody = JSON.stringify({
+        action: 'closed',
+        repository: { full_name: BRIDGE_CONFIG.repoFull },
+        pull_request: {
+          number: 700,
+          merged: false,
+          user: { login: 'oc-worker-for-signature-studio[bot]' },
+          head: { ref: 'agent/issue-310', sha: 'a'.repeat(40), repo: { full_name: BRIDGE_CONFIG.repoFull } },
+          base: { ref: 'main', repo: { full_name: BRIDGE_CONFIG.repoFull } },
+        },
+      });
+      await doStub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            {
+              issueNumber: 310,
+              nodeId: 'I_310',
+              state: 'InReview',
+              isTask: true,
+              authorTrusted: true,
+              activePrNumber: 700,
+              activePrSha: 'a'.repeat(40),
+            },
+          ],
+          now: T0,
+        }),
+      });
+      const env = {
+        GITHUB_APP_ID: '123',
+        GITHUB_APP_INSTALLATION_ID: '456',
+        GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+        GITHUB_WEBHOOK_SECRET: 'ks-sec',
+        KILL_SWITCH_KV: ksKv,
+        BRIDGE_STATE_KV: stateKv,
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
+      };
+
+      // 1. Webhook arrives while kill-switch is ON: parks in Ready and marks resumePending=true in BRIDGE_STATE_KV
+      const resp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('ks-sec', webhookBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-ks-310',
+          },
+          body: webhookBody,
+        }),
+        env,
+      );
+      assert.equal(resp.status, 200);
+      const bodyJson = await resp.json();
+      assert.equal(bodyJson.state, 'Ready');
+      assert.equal(JSON.parse(stateKv.store.get(BRIDGE_CONFIG.killSwitchResumeStateKey)).resumePending, true);
+
+      // 2. Flip kill-switch OFF and trigger scheduled() -> drains Ready #310 into Running and dispatches worker!
+      ksKv.store.set('agent_kill_switch', 'off');
+      const dispatched = [];
+      const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+        nowMs: T0 + 120_000,
+        runEffects: async (fx) => {
+          dispatched.push(...fx);
+        },
+      });
+      assert.deepEqual(resumed.resume?.launched, [310]);
+      assert.equal(resumed.resume?.resumePending, false);
+      assert.equal(
+        dispatched.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 310),
+        true,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
   });
 });

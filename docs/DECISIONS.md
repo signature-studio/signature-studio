@@ -89,7 +89,7 @@
 - **決定（エージェント自律設計）**:
   - `issue_comment` を受けるのは `.github/workflows/dispatch.yml` 1 本だけとする。ジョブ単位で作成者 `oc-bridge-for-signature-studio[bot]` と 1 行目のマーカー `<!-- harness-v3:dispatch {json} -->` を検証し、`workflow_call` で `worker.yml`・`pm.yml`・`ci.yml`（Dependabot）・`review.yml`（再確認）へ振り分ける。JSON 契約と検証規則は `docs/HARNESS_V3.md` §5 を一次定義とする。
   - 作業結果の報告は `oc-worker-for-signature-studio[bot]` が Issue へ投稿する `<!-- harness-v3:report {json} -->` コメントだけで行う。Actions からは `POST /internal/report` を呼ばない（新しいリポジトリシークレットが必要になるため）。
-  - `oc-bridge` の `DISPATCH_MODE` は既定 `comment-router`（Path B）とする。将来 `actions: write` が付与された場合は、`workflow-dispatch`（Path A）へ設定だけで切り替えられる構造にしておく。切り替える場合は `guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` のトリガー規則も同時に改定する。
+  - `oc-bridge` の `DISPATCH_MODE` は現行 `comment-router`（Path B）のみを実装し、未実装の `workflow-dispatch` が指定された場合は fail-closed で拒否する。将来 `actions: write` が付与されて Path A へ移行する場合は、`worker.yml`・`pm.yml`・`review.yml`・`ci.yml` の `workflow_dispatch` トリガー追加、`guard/deploy-lint.sh`、`spec/ci/workflows.test.mjs`、`oc-bridge` のディスパッチ実装を同一コミットで改定する。
 - **残余リスク**: 人間のコメントでも `dispatch.yml` は起動して `skipped` になる（1,000 run あたり約 100〜150）。また、マーカーを偽装したコメントは作成者フィルタだけで拒否している。
 
 ## ADR-009: 本番 R2 アセットの世代保持（D3）
