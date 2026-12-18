@@ -9,7 +9,7 @@ file/save/ctrl-s	save	Save (Ctrl+S)	the engine writes the project and the page l
 file/save/save-as	save	Save as	the engine's Save dialog opens; Cancel closes it; the engine idle	File > #5; Cancel (#fx-close)
 file/save/new-version	save	Save new version	the engine writes a new version: the page lists the file (size > 0)	File > #6; wait for window.__app.saved
 file/save/as-template	save	Save as template	the engine asks for a template (a window or the dialog); the engine idle, no stop	File > #7
-file/import/midi	import	Import: MIDI file	the .mid is given to the box; the box closes; the engine idle, no stop	File > #8 > #0, the .mid to the box
+file/import/midi	import	Import: MIDI file	the .mid is given to the box; the box closes; the engine idle, no stop	Startup project: File > Import > MIDI file (#8 > #0); Import follows the save commands and precedes Export. Down skips disabled items, so the index depends on the project.
 file/export/wav	export	Export: Wave file	the engine renders and the page lists a .wav with size > 0	File > #9 > #0; wait for window.__app.saved
 file/export/mp3	export	Export: MP3 file	the page lists a .mp3 with size > 0	File > #9 > #1
 file/export/ogg	export	Export: OGG file	the page lists a .ogg with size > 0	File > #9 > #2
