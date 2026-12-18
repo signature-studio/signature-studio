@@ -123,6 +123,11 @@ int ss_win_menu_items(uint64_t hwnd);
 void ss_imp_CreateWindowExW(void);
 void ss_imp_SetWindowLongPtrW(void);
 void ss_imp_DefWindowProcW(void);
+/* Issue #2240 (wrp1): user32!FindWindowExW (HWND f(HWND hWndParent rcx, HWND hWndChildAfter rdx, LPCWSTR lpszClass r8, LPCWSTR lpszWindow r9)), user32!GetDlgItem (HWND f(HWND hDlg rcx, int nIDDlgItem rdx)),
+ * user32!DefFrameProcW (LRESULT f(HWND rcx, HWND rdx, UINT r8, WPARAM r9, LPARAM [rsp+0x28])). The children are the windows of the table whose parent is the given window (ss_win.c). */
+void ss_imp_FindWindowExW(void);
+void ss_imp_GetDlgItem(void);
+void ss_imp_DefFrameProcW(void);
 
 /* Decision 0119 (PROVISIONAL), wall 9: user32!SendMessageW: LRESULT f(HWND hWnd rcx, UINT Msg rdx, WPARAM wParam r8, LPARAM lParam r9) and
  * user32!SetClassLongPtrW: ULONG_PTR f(HWND hWnd rcx, int nIndex rdx, LONG_PTR dwNewLong r8). A hWnd that is not a live window of this table

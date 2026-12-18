@@ -13,6 +13,29 @@ void ss_imp_CreateJobObjectW(void);
 void ss_imp_SetInformationJobObject(void);
 void ss_imp_AssignProcessToJobObject(void);
 
+/* Issue #2240 (wrp1): the rest of the direct calls of the Fruity Wrapper (status direct in harness/seeds/wrp1-held-imports.txt). Each has its row in harness/seeds/ship6-imports.txt.
+ * kernel32!AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER); dbghelp (imagehlp) ImageRvaToVa(NtHeaders, Base, Rva, LastRvaSection) and ImageDirectoryEntryToData(Base,
+ * MappedAsImage, DirectoryEntry, Size); gdi32 EnumFontsW(hdc, lpszFace, lpFontFunc, lParam), StartDocW(hdc, DOCINFOW*), EndDoc(hdc), StartPage(hdc), EndPage(hdc), SetAbortProc(hdc, proc);
+ * user32 TranslateMDISysAccel(hWndClient, lpMsg); shell32 SHAppBarMessage(dwMessage, pData), Shell_NotifyIconW(dwMessage, lpData); winspool.drv OpenPrinterW(name, phPrinter, defaults),
+ * ClosePrinter(hPrinter), DocumentPropertiesW(hWnd, hPrinter, name, out, in, mode), EnumPrintersW(flags, name, level, buf, cbBuf, pcbNeeded, pcReturned), GetDefaultPrinterW(buf, pcch). */
+void ss_imp_AddVectoredExceptionHandler(void);
+void ss_imp_ImageRvaToVa(void);
+void ss_imp_ImageDirectoryEntryToData(void);
+void ss_imp_EnumFontsW(void);
+void ss_imp_StartDocW(void);
+void ss_imp_EndDoc(void);
+void ss_imp_StartPage(void);
+void ss_imp_EndPage(void);
+void ss_imp_SetAbortProc(void);
+void ss_imp_TranslateMDISysAccel(void);
+void ss_imp_SHAppBarMessage(void);
+void ss_imp_Shell_NotifyIconW(void);
+void ss_imp_OpenPrinterW(void);
+void ss_imp_ClosePrinter(void);
+void ss_imp_DocumentPropertiesW(void);
+void ss_imp_EnumPrintersW(void);
+void ss_imp_GetDefaultPrinterW(void);
+
 /* Number of live job objects (for tests). */
 unsigned ss_job_live(void);
 

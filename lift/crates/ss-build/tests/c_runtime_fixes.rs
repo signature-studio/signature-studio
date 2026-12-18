@@ -7467,3 +7467,772 @@ fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
 fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
 }
+
+/// Issue #2240: the walls of ss_wall_wrp1.c that the Fruity Wrapper's direct calls reach (AddVectoredExceptionHandler, the imagehlp PE walls, EnumFontsW, the printing,
+/// app bar, tray and winspool walls). The guest memory is host memory here; a PE image is built in a buffer (NT headers at 0x80, one section .rsrc at 0x2000 with its
+/// bytes at file offset 0x300), and the stack arguments (fifth and later) are read from a fake stack (R[4]).
+const C_WRP1_DIRECT_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_vfs.h"
+#include "ss_gdi.h"
+#include "ss_wall_wrp1.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_error;
+static uint64_t g_stack[16];
+static uint64_t g_cb_proc, g_cb_calls, g_cb_ret, g_cb_param;
+static uint8_t g_arena[0x1000];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+/* The callback of the EnumFontsW test: it checks the LOGFONTW and the TEXTMETRICW that the wall writes (the face Segoe UI, weight 400) and returns g_cb_ret. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    static const char face[] = "Segoe UI";
+    unsigned i;
+
+    CHECK(va == g_cb_proc && r8 == SS_GDI_TRUETYPE_FONTTYPE);
+    g_cb_calls++;
+    g_cb_param = r9;
+    CHECK(ss_ld(rcx + SS_GDI_LF_WEIGHT, 4) == 400u && ss_ld(rdx + 28u, 4) == 400u);
+    for (i = 0; i < sizeof face; i++) CHECK(ss_ld(rcx + SS_GDI_LF_FACENAME + 2u * i, 2) == (uint64_t)(uint8_t)face[i]);
+    return g_cb_ret;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_error = code;
+}
+
+void ss_vfs_add_close_hook(int (*hook)(uint64_t h))
+{
+    (void)hook;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    (void)api;
+    (void)guest;
+    (void)maxlen;
+    (void)len;
+    abort();
+}
+
+static void put(uint8_t *img, size_t off, uint64_t v, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) img[off + i] = (uint8_t)(v >> (8 * i));
+}
+
+static void test_handlers_and_printing(void)
+{
+    uint64_t hp = 0xDEADu, handle1, handle2;
+
+    R[1] = 1u;
+    R[2] = 0u;
+    ss_imp_AddVectoredExceptionHandler();
+    CHECK(R[0] == 0u && g_last_error == 87u);
+    R[1] = 1u;
+    R[2] = 0x401000u;
+    ss_imp_AddVectoredExceptionHandler();
+    handle1 = R[0];
+    R[1] = 0u;
+    R[2] = 0x402000u;
+    ss_imp_AddVectoredExceptionHandler();
+    handle2 = R[0];
+    CHECK(handle1 != 0u && handle2 != 0u && handle1 != handle2);
+    for (unsigned n = 2u; n < 64u; n++) {
+        R[1] = 1u;
+        R[2] = 0x401000u;
+        ss_imp_AddVectoredExceptionHandler();
+        CHECK(R[0] != 0u);
+    }
+    ss_imp_AddVectoredExceptionHandler();
+    CHECK(R[0] == 0u && g_last_error == 8u);
+
+    ss_imp_StartDocW();
+    CHECK((int32_t)(uint32_t)R[0] == -1 && g_last_error == 50u);
+    ss_imp_EndDoc();
+    CHECK((int32_t)(uint32_t)R[0] == -1);
+    ss_imp_StartPage();
+    CHECK((int32_t)(uint32_t)R[0] == -1);
+    ss_imp_EndPage();
+    CHECK((int32_t)(uint32_t)R[0] == -1);
+    ss_imp_SetAbortProc();
+    CHECK((int32_t)(uint32_t)R[0] == -1);
+
+    ss_imp_SHAppBarMessage();
+    CHECK(R[0] == 0u);
+    ss_imp_Shell_NotifyIconW();
+    CHECK(R[0] == 0u && g_last_error == 50u);
+    ss_imp_TranslateMDISysAccel();
+    CHECK(R[0] == 0u);
+
+    R[1] = 0x1234u;
+    ss_imp_ClosePrinter();
+    CHECK(R[0] == 0u && g_last_error == 6u);
+    R[1] = 0u;
+    R[2] = (uint64_t)(uintptr_t)&hp;
+    ss_imp_OpenPrinterW();
+    CHECK(R[0] == 0u && g_last_error == 1801u && hp == 0u);
+    ss_imp_DocumentPropertiesW();
+    CHECK((int32_t)(uint32_t)R[0] == -1);
+}
+
+static void test_enum_fonts(void)
+{
+    static const uint16_t segoe_lower[] = { 's', 'e', 'g', 'o', 'e', ' ', 'u', 'i', 0 };
+    static const uint16_t arial[] = { 'A', 'r', 'i', 'a', 'l', 0 };
+    uint64_t sp = (uint64_t)(uintptr_t)(g_arena + 0x800u);
+
+    R[4] = sp;
+    g_cb_proc = 0x403000u;
+    R[1] = 0x1234u;
+    R[2] = 0u;
+    R[8] = 0u;
+    R[9] = 0x55u;
+    g_last_error = 0u;
+    ss_imp_EnumFontsW();
+    CHECK(R[0] == 0u && g_last_error == 87u && g_cb_calls == 0u);
+
+    R[8] = g_cb_proc;
+    g_cb_ret = 1u;
+    ss_imp_EnumFontsW();
+    CHECK(R[0] == 1u && g_cb_calls == 1u && g_cb_param == 0x55u && R[4] == sp);
+
+    g_cb_ret = 0u;
+    ss_imp_EnumFontsW();
+    CHECK(R[0] == 0u && g_cb_calls == 2u && R[4] == sp);
+
+    g_cb_ret = 7u;
+    R[2] = (uint64_t)(uintptr_t)segoe_lower;
+    ss_imp_EnumFontsW();
+    CHECK(R[0] == 7u && g_cb_calls == 3u && R[4] == sp);
+
+    R[2] = (uint64_t)(uintptr_t)arial;
+    ss_imp_EnumFontsW();
+    CHECK(R[0] == 1u && g_cb_calls == 3u && R[4] == sp);
+}
+
+static void test_enum_and_default_printer(void)
+{
+    uint32_t needed = 7u, returned = 7u, cch = 5u;
+
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[6] = (uint64_t)(uintptr_t)&needed;
+    g_stack[7] = (uint64_t)(uintptr_t)&returned;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 4u;
+    ss_imp_EnumPrintersW();
+    CHECK(R[0] == 1u && needed == 0u && returned == 0u);
+    R[8] = 3u;
+    ss_imp_EnumPrintersW();
+    CHECK(R[0] == 0u && g_last_error == 124u);
+
+    R[2] = 0u;
+    ss_imp_GetDefaultPrinterW();
+    CHECK(R[0] == 0u && g_last_error == 87u);
+    R[2] = (uint64_t)(uintptr_t)&cch;
+    ss_imp_GetDefaultPrinterW();
+    CHECK(R[0] == 0u && g_last_error == 2u && cch == 0u);
+}
+
+static void test_pe_directories(void)
+{
+    static uint8_t img[0x400];
+    uint64_t base = (uint64_t)(uintptr_t)img, sz = 0, sec = 0;
+
+    memset(img, 0, sizeof img);
+    R[1] = base;
+    R[2] = 1u;
+    R[8] = 2u;
+    R[9] = (uint64_t)(uintptr_t)&sz;
+    ss_imp_ImageDirectoryEntryToData();
+    CHECK(R[0] == 0u && sz == 0u);
+
+    img[0] = 'M';
+    img[1] = 'Z';
+    put(img, 0x3Cu, 0x80u, 4u);
+    put(img, 0x80u, 0x00004550u, 4u);
+    put(img, 0x86u, 1u, 2u);
+    put(img, 0x94u, 0xF0u, 2u);
+    put(img, 0x98u, 0x20Bu, 2u);
+    put(img, 0x98u + 60u, 0x200u, 4u);
+    put(img, 0x98u + 108u, 16u, 4u);
+    put(img, 0x108u + 2u * 8u, 0x2000u, 4u);
+    put(img, 0x108u + 2u * 8u + 4u, 0x80u, 4u);
+    put(img, 0x188u + 8u, 0x100u, 4u);
+    put(img, 0x188u + 12u, 0x2000u, 4u);
+    put(img, 0x188u + 16u, 0x200u, 4u);
+    put(img, 0x188u + 20u, 0x300u, 4u);
+
+    R[1] = base;
+    R[2] = 1u;
+    R[8] = 2u;
+    R[9] = (uint64_t)(uintptr_t)&sz;
+    ss_imp_ImageDirectoryEntryToData();
+    CHECK(R[0] == base + 0x2000u && sz == 0x80u);
+
+    R[2] = 0u;
+    ss_imp_ImageDirectoryEntryToData();
+    CHECK(R[0] == base + 0x300u && sz == 0x80u);
+
+    R[8] = 15u;
+    sz = 9u;
+    ss_imp_ImageDirectoryEntryToData();
+    CHECK(R[0] == 0u && sz == 0u);
+
+    R[1] = base + 0x80u;
+    R[2] = base;
+    R[8] = 0x2010u;
+    R[9] = (uint64_t)(uintptr_t)&sec;
+    ss_imp_ImageRvaToVa();
+    CHECK(R[0] == base + 0x310u && sec == base + 0x188u);
+
+    R[8] = 0x100u;
+    R[9] = (uint64_t)(uintptr_t)&sec;
+    ss_imp_ImageRvaToVa();
+    CHECK(R[0] == base + 0x100u && sec == 0u);
+
+    R[8] = 0x5000u;
+    ss_imp_ImageRvaToVa();
+    CHECK(R[0] == 0u);
+
+    memset(img, 0, sizeof img);
+    R[1] = base;
+    R[2] = 1u;
+    R[8] = 2u;
+    R[9] = (uint64_t)(uintptr_t)&sz;
+    ss_imp_ImageDirectoryEntryToData();
+    CHECK(R[0] == 0u && sz == 0u);
+}
+
+int main(void)
+{
+    test_handlers_and_printing();
+    test_enum_fonts();
+    test_enum_and_default_printer();
+    test_pe_directories();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn wrp1_direct_walls_answer_as_the_pages_and_the_pe_helpers_read_the_image() {
+    run_linked_c_harness("wrp1_direct", C_WRP1_DIRECT_HARNESS, &["ss_wall_wrp1.c"], "-O2");
+}
+
+/// Issue #2240: user32!FindWindowExW, user32!GetDlgItem and user32!DefFrameProcW (ss_win.c), and user32!FindWindowW, which FindWindowExW
+/// shares with (the window table of ss_win.c; the classes of ss_class.c). The guest memory is host memory here; the fifth argument of
+/// DefFrameProcW is read from the fake stack (R[4] + 0x28).
+const C_WRP1_WINDOW_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint32_t g_last_error;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_error = code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The guest's window procedure: WM_NCCREATE answers TRUE, the others 0 (rdx is the message). */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+/* ss_class.c needs the ASCII case folding and the comparison of ss_env.c (copied, as in the window menu harness above). */
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+static uint64_t ptr(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+/* RegisterClassW of the class `name` (the module SS_EXE_HANDLE, the wndproc 0x405000): returns the atom. */
+static uint64_t register_class(const uint16_t *name)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = ptr(name);
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = ptr(wc);
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+/* user32!CreateWindowExW: dwExStyle 0, the class `cls` (a name or an atom), the window name `name` (0: none), the parent `parent` (0: none), the
+ * identifier `id` (hMenu: the GWLP_ID of a child window), dwStyle `style`. The arguments from the fifth on are on the guest stack at sp + 0x28 + 8 * (n - 5). */
+static uint64_t create_window(uint64_t cls, const uint16_t *name, uint64_t parent, uint64_t id, uint32_t style)
+{
+    uint64_t sp = ptr(&gstack[256]);
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[9] = parent;
+    a[10] = id;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = cls;
+    R[4] = sp;
+    R[8] = ptr(name);
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static uint64_t find_window_ex(uint64_t parent, uint64_t after, uint64_t cls, uint64_t name)
+{
+    R[1] = parent;
+    R[2] = after;
+    R[8] = cls;
+    R[9] = name;
+    ss_imp_FindWindowExW();
+    return R[0];
+}
+
+/* The matches of FindWindowExW in turn, from `parent` with the class `cls` and the name `name` (0: any): the handles in `out`, their count. */
+static uint32_t collect(uint64_t parent, uint64_t cls, uint64_t name, uint64_t *out, uint32_t cap)
+{
+    uint32_t n = 0;
+    uint64_t after = 0, h;
+
+    for (;;) {
+        h = find_window_ex(parent, after, cls, name);
+        if (h == 0u) return n;
+        CHECK(n < cap);
+        out[n++] = h;
+        after = h;
+    }
+}
+
+static int has(const uint64_t *v, uint32_t n, uint64_t x)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        if (v[i] == x) return 1;
+    }
+    return 0;
+}
+
+/* FindWindowExW: the top-level windows (hWndParent NULL) and the children of a window, in turn; a class or a name that matches; a hWndChildAfter
+ * that is not a child of hWndParent; a hWndParent that is not a window of the table (ERROR_INVALID_WINDOW_HANDLE). FindWindowW searches the
+ * top-level windows only. */
+static void suite_findexw(void)
+{
+    static const uint16_t cls_frame[] = { 'S', 'S', 'F', 'X', '1', 0 };
+    static const uint16_t cls_edit[] = { 'S', 'S', 'F', 'X', '2', 0 };
+    static const uint16_t name_field[] = { 'F', 'i', 'e', 'l', 'd', 0 };
+    static const uint16_t name_target[] = { 'T', 'a', 'r', 'g', 'e', 't', 0 };
+    static const uint16_t name_missing[] = { 'M', 'i', 's', 's', 0 };
+    uint64_t atom_edit, t1, t2, t3, p, c1, c2, c3, g, out[8];
+    uint32_t n;
+
+    register_class(cls_frame);
+    atom_edit = register_class(cls_edit);
+    t1 = create_window(ptr(cls_frame), NULL, 0, 0, SS_WS_POPUP);
+    t2 = create_window(ptr(cls_frame), name_target, 0, 0, SS_WS_POPUP);
+    p = create_window(ptr(cls_frame), NULL, 0, 0, SS_WS_POPUP);
+    t3 = create_window(ptr(cls_edit), NULL, 0, 0, SS_WS_POPUP);
+
+    n = collect(0, ptr(cls_frame), 0, out, 8);
+    CHECK(n == 3 && has(out, n, t1) && has(out, n, t2) && has(out, n, p));
+    n = collect(0, atom_edit, 0, out, 8);
+    CHECK(n == 1 && out[0] == t3);
+    CHECK(find_window_ex(0, 0, ptr(cls_edit), 0) == t3);
+    CHECK(find_window_ex(0, 0, atom_edit, 0) == t3);
+    CHECK(find_window_ex(0, t3, atom_edit, 0) == 0u);
+    CHECK(find_window_ex(0, 0, ptr(cls_frame), ptr(name_target)) == t2);
+    CHECK(find_window_ex(0, 0, ptr(cls_frame), ptr(name_missing)) == 0u);
+    CHECK(find_window_ex(0, 0, ptr(cls_edit), ptr(name_target)) == 0u);
+    CHECK(find_window_ex(0, 0, 0, ptr(name_target)) == t2);
+
+    c1 = create_window(ptr(cls_edit), NULL, p, 101, SS_WS_CHILD);
+    c2 = create_window(ptr(cls_frame), NULL, p, 102, SS_WS_CHILD);
+    c3 = create_window(ptr(cls_edit), name_field, p, 103, SS_WS_CHILD);
+    g = create_window(ptr(cls_edit), NULL, c1, 555, SS_WS_CHILD);
+
+    n = collect(p, 0, 0, out, 8);
+    CHECK(n == 3 && has(out, n, c1) && has(out, n, c2) && has(out, n, c3) && !has(out, n, g));
+    n = collect(p, ptr(cls_edit), 0, out, 8);
+    CHECK(n == 2 && has(out, n, c1) && has(out, n, c3));
+    n = collect(p, atom_edit, 0, out, 8);
+    CHECK(n == 2 && has(out, n, c1) && has(out, n, c3));
+    n = collect(p, ptr(cls_frame), 0, out, 8);
+    CHECK(n == 1 && out[0] == c2);
+    CHECK(find_window_ex(p, 0, ptr(cls_edit), ptr(name_field)) == c3);
+    CHECK(find_window_ex(p, 0, 0, ptr(name_missing)) == 0u);
+    CHECK(find_window_ex(p, 0, ptr(cls_frame), ptr(name_field)) == 0u);
+    CHECK(find_window_ex(p, t1, 0, 0) == 0u);
+    CHECK(find_window_ex(p, g, 0, 0) == 0u);
+    CHECK(find_window_ex(p, 0x1234u, 0, 0) == 0u);
+
+    g_last_error = 0u;
+    CHECK(find_window_ex(0x1234u, 0, 0, 0) == 0u && g_last_error == SS_ERROR_INVALID_WINDOW_HANDLE_W);
+
+    R[1] = ptr(cls_edit);
+    R[2] = ptr(name_field);
+    ss_imp_FindWindowW();
+    CHECK(R[0] == 0u);
+    R[1] = ptr(cls_frame);
+    R[2] = ptr(name_target);
+    ss_imp_FindWindowW();
+    CHECK(R[0] == t2);
+}
+
+static uint64_t get_dlg_item(uint64_t dlg, uint64_t id)
+{
+    R[1] = dlg;
+    R[2] = id;
+    ss_imp_GetDlgItem();
+    return R[0];
+}
+
+/* GetDlgItem: the direct child of hDlg with the identifier (GWLP_ID); NULL for no such child (a grandchild is not searched) and, for a hDlg that is not a window
+ * of the table, NULL and ERROR_INVALID_WINDOW_HANDLE. */
+static void suite_getdlgitem(void)
+{
+    static const uint16_t cls_dlg[] = { 'S', 'S', 'D', 'L', 'G', 0 };
+    static const uint16_t cls_ctl[] = { 'S', 'S', 'C', 'T', 'L', 0 };
+    uint64_t d, c1, c2, g, t;
+
+    register_class(cls_dlg);
+    register_class(cls_ctl);
+    d = create_window(ptr(cls_dlg), NULL, 0, 0, SS_WS_POPUP);
+    c1 = create_window(ptr(cls_ctl), NULL, d, 101, SS_WS_CHILD);
+    c2 = create_window(ptr(cls_ctl), NULL, d, 102, SS_WS_CHILD);
+    g = create_window(ptr(cls_ctl), NULL, c1, 555, SS_WS_CHILD);
+    t = create_window(ptr(cls_dlg), NULL, 0, 0, SS_WS_POPUP);
+
+    CHECK(get_dlg_item(d, 101) == c1);
+    CHECK(get_dlg_item(d, 102) == c2);
+    CHECK(get_dlg_item(c1, 555) == g);
+    CHECK(get_dlg_item(d, 555) == 0u);
+    CHECK(get_dlg_item(d, 999) == 0u);
+    CHECK(get_dlg_item(t, 101) == 0u);
+    g_last_error = 0u;
+    CHECK(get_dlg_item(0x1234u, 101) == 0u && g_last_error == SS_ERROR_INVALID_WINDOW_HANDLE_W);
+}
+
+static uint64_t def_frame(uint64_t frame, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    uint64_t sp = ptr(&gstack[256]);
+
+    ((uint64_t *)(uintptr_t)sp)[5] = lp;
+    R[1] = frame;
+    R[2] = 0;
+    R[4] = sp;
+    R[8] = msg;
+    R[9] = wp;
+    ss_imp_DefFrameProcW();
+    return R[0];
+}
+
+/* DefFrameProcW forwards the message, wParam and the fifth argument (lParam) to DefWindowProcW: WM_SETICON keeps the big and the small icon
+ * in two slots, so a second call returns the lParam of the first one. */
+static void suite_defframeproc(void)
+{
+    static const uint16_t cls_frame[] = { 'S', 'S', 'F', 'R', 'M', 0 };
+    uint64_t f;
+
+    register_class(cls_frame);
+    f = create_window(ptr(cls_frame), NULL, 0, 0, SS_WS_POPUP);
+
+    CHECK(def_frame(f, SS_WM_SETICON, SS_ICON_BIG, 0x1111u) == 0u);
+    CHECK(def_frame(f, SS_WM_SETICON, SS_ICON_BIG, 0x2222u) == 0x1111u);
+    CHECK(def_frame(f, SS_WM_SETICON, SS_ICON_SMALL, 0x3333u) == 0u);
+    CHECK(def_frame(f, SS_WM_SETICON, SS_ICON_BIG, 0x4444u) == 0x2222u);
+    CHECK(def_frame(f, SS_WM_SETICON, SS_ICON_SMALL, 0u) == 0x3333u);
+    CHECK(def_frame(f, SS_WM_NCCREATE, 0u, 0u) == 1u);
+}
+
+int main(void)
+{
+    suite_findexw();
+    suite_getdlgitem();
+    suite_defframeproc();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+fn run_win_linked_c_harness(tag: &str, harness: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, harness).expect("write C harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
+            "-Wno-sign-compare",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the C harness");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled C harness");
+
+    assert!(
+        run.status.success(),
+        "C harness `{tag}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn wrp1_window_walls_search_the_child_windows_and_forward_the_frame_lparam() {
+    run_win_linked_c_harness("wrp1_window", C_WRP1_WINDOW_HARNESS);
+}
+
+/// Issue #2240: kernel32!GetCPInfoExW and kernel32!EnumCalendarInfoW (ss_locale.c). The CPINFOEXW of GetCPInfoExW is host memory here: the
+/// names (CodePageName, UTF-16 at 24) are the Windows names of the code pages of this runtime; EnumCalendarInfoW answers FALSE with
+/// ERROR_NOT_SUPPORTED for the emulated locale (no calendar value is modelled), and ERROR_INVALID_PARAMETER for a NULL callback, another locale or calendar.
+const C_WRP1_LOCALE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_locale.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define LCID_EN_US 0x0409u
+#define LCID_DE_DE 0x0407u
+#define LCID_USER_DEFAULT 0x0400u
+#define LCID_SYSTEM_DEFAULT 0x0800u
+#define CAL_GREGORIAN 1u
+#define CAL_JAPAN 3u
+#define ERR_INVALID_PARAMETER 87u
+#define ERR_NOT_SUPPORTED 50u
+
+uint64_t R[16];
+static uint32_t g_last_error;
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_error = code;
+}
+
+uint32_t *ss_thread_slot_lcid(void)
+{
+    return NULL;
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* CodePageName: the UTF-16 units from offset 24 are `name` (ASCII) and a NUL. */
+static int name_is(const uint8_t *info, const char *name)
+{
+    size_t i;
+
+    for (i = 0; name[i] != 0; i++) {
+        if (info[24u + 2u * i] != (uint8_t)name[i] || info[25u + 2u * i] != 0) return 0;
+    }
+    return info[24u + 2u * i] == 0 && info[25u + 2u * i] == 0;
+}
+
+static uint32_t cp_info_ex(uint32_t cp, uint8_t *out)
+{
+    R[1] = cp;
+    R[2] = 0;
+    R[8] = (uint64_t)(uintptr_t)out;
+    ss_imp_GetCPInfoExW();
+    return (uint32_t)R[0];
+}
+
+static uint32_t enum_calendar(uint64_t proc, uint32_t lcid, uint32_t cal)
+{
+    R[1] = proc;
+    R[2] = lcid;
+    R[8] = cal;
+    R[9] = 0;
+    ss_imp_EnumCalendarInfoW();
+    return (uint32_t)R[0];
+}
+
+static void suite_cpinfoex(void)
+{
+    uint8_t out[544];
+
+    memset(out, 0, sizeof out);
+    CHECK(cp_info_ex(1252, out) == 1u);
+    CHECK(out[0] == 1 && out[4] == '?' && out[18] == '?' && out[19] == 0);
+    CHECK(get32(out + 20) == 1252u && name_is(out, "Western European (Windows)"));
+
+    memset(out, 0, sizeof out);
+    CHECK(cp_info_ex(437, out) == 1u);
+    CHECK(get32(out + 20) == 437u && name_is(out, "OEM United States"));
+
+    memset(out, 0, sizeof out);
+    CHECK(cp_info_ex(65001, out) == 1u);
+    CHECK(out[0] == 4 && out[18] == '?' && get32(out + 20) == 65001u && name_is(out, "Unicode (UTF-8)"));
+
+    memset(out, 0, sizeof out);
+    CHECK(cp_info_ex(0, out) == 1u);
+    CHECK(get32(out + 20) == 1252u && name_is(out, "Western European (Windows)"));
+
+    memset(out, 0, sizeof out);
+    g_last_error = 0u;
+    CHECK(cp_info_ex(12345, out) == 0u && g_last_error == ERR_INVALID_PARAMETER);
+    CHECK(get32(out + 20) == 0u && out[18] == 0 && name_is(out, ""));
+
+    g_last_error = 0u;
+    CHECK(cp_info_ex(1252, NULL) == 0u && g_last_error == ERR_INVALID_PARAMETER);
+}
+
+static void suite_calendar(void)
+{
+    static const uint64_t proc = 0x403000u;
+
+    g_last_error = 0u;
+    CHECK(enum_calendar(0, LCID_EN_US, CAL_GREGORIAN) == 0u && g_last_error == ERR_INVALID_PARAMETER);
+    g_last_error = 0u;
+    CHECK(enum_calendar(proc, LCID_DE_DE, CAL_GREGORIAN) == 0u && g_last_error == ERR_INVALID_PARAMETER);
+    g_last_error = 0u;
+    CHECK(enum_calendar(proc, LCID_EN_US, CAL_JAPAN) == 0u && g_last_error == ERR_INVALID_PARAMETER);
+    g_last_error = 0u;
+    CHECK(enum_calendar(proc, LCID_EN_US, CAL_GREGORIAN) == 0u && g_last_error == ERR_NOT_SUPPORTED);
+    g_last_error = 0u;
+    CHECK(enum_calendar(proc, LCID_USER_DEFAULT, CAL_GREGORIAN) == 0u && g_last_error == ERR_NOT_SUPPORTED);
+    g_last_error = 0u;
+    CHECK(enum_calendar(proc, LCID_SYSTEM_DEFAULT, CAL_GREGORIAN) == 0u && g_last_error == ERR_NOT_SUPPORTED);
+}
+
+int main(void)
+{
+    suite_cpinfoex();
+    suite_calendar();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn wrp1_locale_walls_answer_the_code_page_names_and_the_calendar_check() {
+    run_linked_c_harness("wrp1_locale", C_WRP1_LOCALE_HARNESS, &["ss_locale.c"], "-O2");
+}
