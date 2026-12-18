@@ -1,6 +1,6 @@
 [package]
 name = "ss-wasmgen"
-description = "Prototype (decision 0157): x86-64 to WebAssembly, directly, over the ss-decode closure. Registers and status flags are wasm locals chosen per function; the C path (fe-lift) is not touched"
+description = "Product compiler that lifts x86-64 code to WebAssembly directly over the ss-decode closure (registers and status flags become per-function wasm locals)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
