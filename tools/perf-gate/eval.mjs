@@ -275,6 +275,7 @@ export function extractAudioMetrics({ tel0, tel1, busy } = {}) {
     p3: {
       underrunQuanta: delta('underrunQuanta'),
       gapFrames: delta('engineGapFrames'),
+      engineSkippedFrames: delta('engineSkippedFrames'),
       engineLateWriteLost: delta('engineLateWriteLost'),
       nonSilentQuanta: delta('nonSilentQuanta'),
       asioCpuPctAvg: finiteNum(a1?.asioCpuPctAvg),
@@ -443,7 +444,7 @@ function hasCeiling(spec) {
 export const PRODUCT_TARGETS = Object.freeze({
   p1: Object.freeze({ engineIdleMsMax: 10_000 }),
   p2: Object.freeze({ minInteractiveRate: 120 }),
-  p3: Object.freeze({ underrunQuantaMax: 0, gapFramesMax: 0, engineLateWriteLostMax: 0 }),
+  p3: Object.freeze({ underrunQuantaMax: 0, gapFramesMax: 0, engineSkippedFramesMax: 0, engineLateWriteLostMax: 0 }),
 });
 
 /** Evaluates explicit P1/P2/P3 product target achievement independently from CI runner regression budgets. */
@@ -461,12 +462,15 @@ export function evaluateProductTargets(measured = {}) {
 
   const ur = finiteNum(measured.p3?.underrunQuanta);
   const gap = finiteNum(measured.p3?.gapFrames);
+  const skipped = finiteNum(measured.p3?.engineSkippedFrames);
   const late = finiteNum(measured.p3?.engineLateWriteLost);
   const p3Achieved =
     ur !== null &&
     ur <= PRODUCT_TARGETS.p3.underrunQuantaMax &&
     gap !== null &&
     gap <= PRODUCT_TARGETS.p3.gapFramesMax &&
+    skipped !== null &&
+    skipped <= PRODUCT_TARGETS.p3.engineSkippedFramesMax &&
     late !== null &&
     late <= PRODUCT_TARGETS.p3.engineLateWriteLostMax;
 
@@ -487,6 +491,7 @@ export function evaluateProductTargets(measured = {}) {
       achieved: p3Achieved,
       underrunQuanta: round2(ur),
       gapFrames: round2(gap),
+      engineSkippedFrames: round2(skipped),
       engineLateWriteLost: round2(late),
     },
   };

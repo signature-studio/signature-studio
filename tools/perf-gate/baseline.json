@@ -247,6 +247,10 @@
       "absMax": 0,
       "unit": "frames"
     },
+    "engineSkippedFrames": {
+      "absMax": 0,
+      "unit": "frames"
+    },
     "engineLateWriteLost": {
       "absMax": 0,
       "unit": "frames"
