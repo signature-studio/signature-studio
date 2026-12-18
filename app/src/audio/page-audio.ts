@@ -172,6 +172,10 @@ export class PageAudio {
   node: AudioWorkletNode | null = null;
   micActive = false;
   micError: string | null = null;
+  /** the guest's input request as the page last acted on it; a refused request is not asked again until the guest withdraws it and raises it again */
+  private micWanted = false;
+  /** bumped by disableMicInput: a getUserMedia that resolves after that is let go at once */
+  private micEpoch = 0;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   state: 'idle' | 'starting' | 'running' | 'suspended' | 'error' = 'idle';
@@ -301,6 +305,7 @@ export class PageAudio {
       this.sink.tick(performance.now());
     }, 10);
     this.telemTimer = setInterval(() => {
+      this.pollInputRequest();
       this.pollTelemetry(performance.now());
     }, 250);
     try {
@@ -600,7 +605,17 @@ export class PageAudio {
     return (Atomics.load(this.header, W.WR) - Atomics.load(this.header, W.RD)) | 0;
   }
 
-  /** Opt-in live microphone capture into the planar Float32 input ring (never called automatically on boot). */
+  /** the guest's input request (IN_W.REQUEST, written by ss_js_asio_input): the microphone is opened while the guest's ASIO input stream runs and let go when it stops. Nothing is asked before the first request, so a boot or a plain playback never shows the permission prompt. */
+  private pollInputRequest(): void {
+    if (!this.node) return;
+    const want = Atomics.load(this.inHeader, IN_W.REQUEST) !== 0;
+    if (want === this.micWanted) return;
+    this.micWanted = want;
+    if (want) void this.enableMicInput();
+    else this.disableMicInput();
+  }
+
+  /** Live microphone capture into the planar Float32 input ring, on the guest's request (pollInputRequest). A refused permission or a missing device leaves the ring silent (IN_W.ACTIVE stays 0): the engine keeps running and micError says why. */
   async enableMicInput(): Promise<boolean> {
     if (this.micActive) return true;
     const ctx = this.ctx;
@@ -614,10 +629,15 @@ export class PageAudio {
       this.micError = 'getUserMedia unavailable';
       return false;
     }
+    const epoch = this.micEpoch;
     try {
       const stream = await md.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
       });
+      if (epoch !== this.micEpoch) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return false;
+      }
       const src = ctx.createMediaStreamSource(stream);
       src.connect(node);
       this.micStream = stream;
@@ -635,6 +655,7 @@ export class PageAudio {
   }
 
   disableMicInput(): void {
+    this.micEpoch++;
     try {
       this.micSource?.disconnect();
     } catch {

@@ -1129,6 +1129,12 @@ audio?.onChange(() => {
     stage: 'audio',
   });
 });
+let loggedMicError: string | null = null;
+audio?.onChange(() => {
+  if (!audio.micError || audio.micError === loggedMicError) return;
+  loggedMicError = audio.micError;
+  addLog('warn', `microphone input: ${audio.micError}; the guest's input stays silent`);
+});
 app.perf = {
   recorder: perfRecorder,
   snapshot: (reason = 'periodic') => makeBeacon(reason, beaconSeq),

@@ -43,11 +43,14 @@ __attribute__((import_module("env"), import_name("ss_js_asio_wait")))
 extern void ss_js_asio_wait(unsigned lead, unsigned timeout_ms);
 __attribute__((import_module("env"), import_name("ss_js_asio_wake")))
 extern void ss_js_asio_wake(unsigned lead);
+__attribute__((import_module("env"), import_name("ss_js_asio_input")))
+extern void ss_js_asio_input(unsigned on);
 int ss_tp_can_wait(void) { return 1; }
 uint32_t ss_tp_quantum_frames(void) { return ss_audio_external() ? 128u : 1u; }
 double ss_tp_rd_age_ms(void) { return ss_audio_external() ? ss_js_rd_age_ms() : 0.0; }
 void ss_tp_asio_wait(uint32_t lead, uint32_t timeout_ms) { if (ss_audio_external()) ss_js_asio_wait(lead, timeout_ms); }
 void ss_tp_asio_wake(uint32_t lead) { if (ss_audio_external()) ss_js_asio_wake(lead); }
+void ss_tp_asio_input(uint32_t on) { if (ss_audio_external()) ss_js_asio_input(on); }
 static _Thread_local int ext_cached = -1;
 int ss_audio_external(void)
 {
@@ -144,5 +147,6 @@ void ss_audio_idle_begin(unsigned from) { (void)from; }
 void ss_audio_idle_note(void) {}
 void ss_tp_asio_wait(uint32_t lead, uint32_t timeout_ms) { (void)lead; (void)timeout_ms; }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
+void ss_tp_asio_input(uint32_t on) { (void)on; }
 #endif
 

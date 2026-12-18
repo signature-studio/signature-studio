@@ -4,7 +4,7 @@
 // from AudioWorklet Atomics.notify on W.ASIO_WAKE with zero UI-thread involvement.
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
-import { W } from '../audio/ring-layout.ts';
+import { IN_W, W } from '../audio/ring-layout.ts';
 import {
   capturePlanar,
   consumedFrames,
@@ -401,6 +401,9 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       const wr = Atomics.load(aud.h, W.WR) >>> 0;
       if (((wr - rd) | 0) < (lead | 0)) return;
       Atomics.wait(aud.h, W.ASIO_WAKE, seen, timeoutMs);
+    },
+    ss_js_asio_input: (on: number): void => {
+      if (aud?.ih) Atomics.store(aud.ih, IN_W.REQUEST, on ? 1 : 0);
     },
     ss_js_asio_wake: (leadRaw: number): void => {
       if (!aud) return;

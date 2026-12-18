@@ -175,6 +175,22 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     expect(a.marks['first-idle']?.c.urQuanta).toBe(700);
   });
 
+  it('the page does not ask for the microphone at boot: no guest request means no getUserMedia, whatever the input poll sees', () => {
+    const getUserMedia = vi.fn();
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    try {
+      const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      const scope: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
+      onAudioMessage(a.initMessage(), scope as never);
+      a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
+      (a as unknown as { pollInputRequest(): void }).pollInputRequest();
+      expect(a.micActive).toBe(false);
+      expect(getUserMedia).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('close() (A-04: the engine has ended) closes the AudioContext and clears the output timers', () => {
     const a = new PageAudio({ capFrames: 8192, workletUrl: '/w.js', workerReportMs: 500 });
     const closed = vi.fn(() => Promise.resolve());

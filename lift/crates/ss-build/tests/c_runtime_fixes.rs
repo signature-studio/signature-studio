@@ -2378,6 +2378,7 @@ void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double fir
 void ss_tp_capture_planar(float *l, float *r, uint32_t n) { (void)l; (void)r; (void)n; abort(); }
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; abort(); }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
+void ss_tp_asio_input(uint32_t on) { (void)on; }
 
 /* The input path (ss_input.c) without a window: the stubs answer "no window, no pointer change, no queue". */
 void ss_imp_SetCursor(void) { }
@@ -2443,15 +2444,14 @@ int main(void)
 }
 "#;
 
-#[test]
-fn asio_block_timestamps_match_parameter_input_clock() {
+fn run_asio_c_harness(tag: &str, source: &str) {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let runtime_dir = crate_dir.join("../../runtime");
-    let base = crate_dir.join(format!("../../../.tmp-asio-clock-{}", std::process::id()));
+    let base = crate_dir.join(format!("../../../.tmp-asio-{tag}-{}", std::process::id()));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
-    fs::write(&c_path, C_ASIO_CLOCK_HARNESS).expect("write ASIO clock C harness");
+    fs::write(&c_path, source).expect("write ASIO C harness");
     let compile = Command::new("cc")
         .args([
             "-std=gnu11",
@@ -2467,15 +2467,130 @@ fn asio_block_timestamps_match_parameter_input_clock() {
         .arg("-o")
         .arg(&bin_path)
         .output()
-        .expect("compile ASIO clock harness");
+        .expect("compile ASIO C harness");
     assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
-    let run = Command::new(&bin_path).output().expect("run ASIO clock harness");
+    let run = Command::new(&bin_path).output().expect("run ASIO C harness");
     assert!(
         run.status.success(),
-        "ASIO clock harness {}: {}",
+        "ASIO C harness {}: {}",
         run.status,
         String::from_utf8_lossy(&run.stderr)
     );
+}
+
+#[test]
+fn asio_block_timestamps_match_parameter_input_clock() {
+    run_asio_c_harness("clock", C_ASIO_CLOCK_HARNESS);
+}
+
+const C_ASIO_INPUT_HARNESS: &str = r#"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static asio_drv driver;
+static ss_audio_ring_t ring;
+static float silence[128];
+static float inbuf[2][2][128];
+static unsigned mic_calls;
+static unsigned guest_calls;
+static unsigned input_calls;
+static uint32_t input_last[4];
+
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+int ss_audio_external(void) { return 1; }
+double ss_tp_now(void) { return 0.0; }
+double ss_audio_now_ms(void) { return 0.0; }
+ss_audio_ring_t *ss_audio_ring_get(void) { return &ring; }
+float *ss_audio_ring_data(void) { static float unused[1]; return unused; }
+void ss_audio_ring_sync_consumer(void) { }
+void ss_audio_ring_open(uint32_t rate) { (void)rate; }
+void ss_audio_clock_start(void) { }
+void ss_audio_ring_set_state(uint32_t state) { ring.state = state; }
+uint64_t ss_audio_consumed(void) { return ring.read_frames; }
+void ss_audio_unlock_note(double first, uint32_t n) { (void)first; (void)n; }
+void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate) { (void)l; (void)r; (void)n; (void)first; (void)rate; }
+/* the host hands over a non-silent stereo block per quantum: block k carries (k + 1) / 8 on the left and its negative on the right */
+void ss_tp_capture_planar(float *l, float *r, uint32_t n)
+{
+    float v = (float)(mic_calls + 1u) * 0.125f;
+    unsigned i;
+
+    mic_calls++;
+    for (i = 0; i < n; i++) { l[i] = v; r[i] = -v; }
+}
+void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; }
+void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
+void ss_tp_asio_input(uint32_t on) { CHECK(input_calls < 4u); input_last[input_calls++] = on; }
+uint64_t ss_thread_spawn(void (*body)(uint64_t), uint64_t arg) { (void)body; (void)arg; return 0; }
+uint64_t ss_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out) { (void)body; (void)arg; *is_os_out = 0; return 0x77u; }
+unsigned ss_thread_current(void) { return 0u; }
+ss_thread_pstate *ss_thread_pstate_of(uint64_t handle, int *ok) { (void)handle; *ok = 0; return NULL; }
+void ss_thread_note_priority(uint64_t handle, int32_t level) { (void)handle; (void)level; }
+
+/* the guest's callback reads the input buffers of the block it is given: both channels hold the block's capture */
+uint64_t ss_call_guest(uint64_t va, uint64_t index, uint64_t direct, uint64_t r8, uint64_t r9)
+{
+    unsigned k = guest_calls;
+    unsigned ch, i;
+    uint32_t idx = (uint32_t)index;
+
+    (void)r8; (void)r9;
+    CHECK(va == 1 && direct == 1 && idx == (k & 1u));
+    for (ch = 0; ch < 2; ch++) {
+        const float *b = driver.in_buf[ch][idx];
+        float want = (float)(k + 1u) * 0.125f * (ch ? -1.0f : 1.0f);
+
+        CHECK(b != NULL);
+        for (i = 0; i < 128; i++) CHECK(b[i] == want);
+    }
+    guest_calls++;
+    if (guest_calls == 2) {
+        R[1] = (uintptr_t)&driver;
+        m_stop();
+    }
+    return 0;
+}
+
+int main(void)
+{
+    driver.bufs_created = 1;
+    driver.buf_size = 128;
+    driver.sample_rate = 44100;
+    driver.silence_buf = silence;
+    driver.cb_buffer_switch = 1;
+    ss_is_os_worker = 1;
+
+    R[1] = (uintptr_t)&driver;
+    m_start();
+    CHECK(R[0] == ASE_OK && driver.running == 1);
+    CHECK(input_calls == 0);
+    m_stop();
+    CHECK(driver.running == 0 && input_calls == 0);
+
+    driver.in_active[0] = 1;
+    driver.in_active[1] = 1;
+    driver.in_buf[0][0] = inbuf[0][0];
+    driver.in_buf[0][1] = inbuf[0][1];
+    driver.in_buf[1][0] = inbuf[1][0];
+    driver.in_buf[1][1] = inbuf[1][1];
+    R[1] = (uintptr_t)&driver;
+    m_start();
+    CHECK(R[0] == ASE_OK && input_calls == 1 && input_last[0] == 1);
+
+    asio_thread_body((uintptr_t)&driver);
+    CHECK(mic_calls == 2 && guest_calls == 2);
+    CHECK(driver.sample_pos == 128);
+    CHECK(driver.running == 0 && input_calls == 2 && input_last[1] == 0);
+    return 0;
+}
+"#;
+
+#[test]
+fn asio_input_stream_requests_the_microphone_and_delivers_captured_pcm() {
+    run_asio_c_harness("input", C_ASIO_INPUT_HARNESS);
 }
 
 fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {

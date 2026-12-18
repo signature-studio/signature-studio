@@ -531,6 +531,16 @@ static void asio_thread_body(uint64_t arg)
 }
 
 /* ---- Internal lifecycle helpers ---- */
+/* The page opens the microphone while the guest's input stream runs: the host hears about a change only (ss_tp_asio_input) */
+static int input_requested;
+
+static void asio_set_input_request(int on)
+{
+    if (on == input_requested) return;
+    input_requested = on;
+    ss_tp_asio_input((uint32_t)on);
+}
+
 static void asio_stop_internal(asio_drv *d)
 {
     uint64_t th;
@@ -540,6 +550,7 @@ static void asio_stop_internal(asio_drv *d)
         ss_audio_ring_set_state(SS_AUDIO_OPEN);
     }
     __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+    asio_set_input_request(0);
     __atomic_fetch_add(&d->gen, UINT64_C(1), __ATOMIC_RELEASE);
     if (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) && ss_audio_external()) {
         ss_tp_asio_wake(0u);
@@ -740,6 +751,7 @@ static void m_start(void)
             if (ss_thread_note_priority) ss_thread_note_priority(h, ASIO_TIME_CRITICAL);
         }
     }
+    asio_set_input_request(d->in_active[0] || d->in_active[1]);
     R[0] = ASE_OK;
 }
 

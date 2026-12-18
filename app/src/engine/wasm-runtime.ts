@@ -2,7 +2,7 @@
 // Directly instantiates engine.wasm with strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory.
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
-import { W } from '../audio/ring-layout.ts';
+import { IN_W, W } from '../audio/ring-layout.ts';
 import {
   capturePlanar,
   consumedFrames,
@@ -1476,6 +1476,10 @@ export class WasmRuntime {
         const wr = Atomics.load(A.h, W.WR) >>> 0;
         if (((wr - rd) | 0) < (lead | 0)) return;
         Atomics.wait(A.h, W.ASIO_WAKE, seen, timeoutMs);
+      },
+      ss_js_asio_input: (on: number): void => {
+        const A = this.audState;
+        if (A?.ih) Atomics.store(A.ih, IN_W.REQUEST, on ? 1 : 0);
       },
       ss_js_asio_wake: (leadRaw: number): void => {
         const A = this.audState;
