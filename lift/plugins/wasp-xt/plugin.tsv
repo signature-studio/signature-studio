@@ -1,3 +1,4 @@
 # Wasp XT（Generators）。hook: inputs/plugin-hooks.tsv の Delphi 系の hook 点 3 点（0x17bd0・0x31d80・0x31da0、確信 高）。omit: -（setjmp の入口は自動検出、#1370）。
+# 本体の DLL は lift/plugins/wasp の行と同一（sha256 561fd51a…）。ss-build の images が 1 つの像として lift し、base・.wasm・--lazy-dll を共有する（Issue #2243、PIN-27）。
 key	guest	role	sha256	size	hook	args	omit
 generators.wasp-xt.wasp_xt_x64.dll	Plugins\Fruity\Generators\Wasp XT\Wasp XT_x64.dll	本体	561fd51a85f390c6e4753e92fe556894b91073b32d2f6194e6fb2bca26d79e5d	3597312	rva:0x17bd0,0x31d80,0x31da0	--pdata	-

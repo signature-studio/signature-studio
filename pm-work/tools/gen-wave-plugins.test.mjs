@@ -27,21 +27,22 @@ function parse(file) {
   return { fm, body, accepts, tsv };
 }
 
-test('the dry-run gives 130 folders, 159 DLLs and 44 bundles (Effects 29, Generators 15)', () => {
+test('the dry-run gives 43 bundles (Effects 28, Generators 15) after the deferred folders (VFX and d3d11.dll/mscoree.dll imports) are left out', () => {
   const r = gen(['--dry-run']);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /DLL: Effects 112 件、Generators 70 件/);
-  assert.match(r.stdout, /残り: Effects 85 フォルダ\(本体 \d+ 件\)、Generators 45 フォルダ/);
-  assert.match(r.stdout, /Effects 29 束、Generators 15 束。計 44 束。下書き番号 041〜084/);
+  assert.match(r.stdout, /除く: 後回し\(VFX・d3d11\.dll・mscoree\.dll の import\) 10 フォルダ\(DLL 23 件\)/);
+  assert.match(r.stdout, /残り: Effects 84 フォルダ\(本体 \d+ 件\)、Generators 43 フォルダ/);
+  assert.match(r.stdout, /Effects 28 束、Generators 15 束。計 43 束。下書き番号 041〜083/);
 });
 
-test('the generator writes 44 drafts, numbered 041 to 084, and no others', () => {
+test('the generator writes 43 drafts, numbered 041 to 083, and no others', () => {
   const r = gen(['--out', out]);
   assert.equal(r.status, 0, r.stderr);
   const files = readdirSync(out).sort();
-  assert.equal(files.length, 44);
+  assert.equal(files.length, 43);
   assert.equal(files[0], '041-effects-01.md');
-  assert.equal(files.at(-1), '084-generators-15.md');
+  assert.equal(files.at(-1), '083-generators-15.md');
 });
 
 test('each draft has the front matter of the wave: Task, M5, parent, High, project, one size', () => {
@@ -71,7 +72,7 @@ test('the blocked_by follow the stages: stage 1 waits for 126 and 127; stage 2 a
   }
 });
 
-test('a bundle with Data declares each folder in its data.tsv: the acceptance checks the file and the row count, and the Data missing count is 0 (19 bundles)', () => {
+test('a bundle with Data declares each folder in its data.tsv: the acceptance checks the file and the row count, and the Data missing count is 0 (18 bundles)', () => {
   let bundles = 0;
   for (const f of readdirSync(out)) {
     const { body, accepts } = parse(f);
@@ -88,7 +89,7 @@ test('a bundle with Data declares each folder in its data.tsv: the acceptance ch
     }
     assert.ok(a.includes('r.missingInInventory===0'), f);
   }
-  assert.equal(bundles, 19);
+  assert.equal(bundles, 18);
 });
 
 test('each body has one accept line that runs the plugin tool on its own folders, and keeps the other files as they are', () => {
@@ -108,7 +109,7 @@ test('each body has one accept line that runs the plugin tool on its own folders
   }
 });
 
-test('the plugin rows are 8 fields, the keys follow <kind>.<dir>.<dll>, and the tables of the body hold all 159 DLLs', () => {
+test('the plugin rows are 8 fields, the keys follow <kind>.<dir>.<dll>, and the tables of the body hold all 155 DLLs', () => {
   let rows = 0, bodies = 0;
   const keys = new Set();
   for (const f of readdirSync(out)) {
@@ -135,8 +136,8 @@ test('the plugin rows are 8 fields, the keys follow <kind>.<dir>.<dll>, and the 
       }
     }
   }
-  assert.equal(rows, 159);
-  assert.equal(bodies, 131);
+  assert.equal(rows, 155);
+  assert.equal(bodies, 128);
   assert.ok(![...keys].some((k) => k.startsWith('generators.sytrus.')), 'Sytrus is not in the second wave');
 });
 

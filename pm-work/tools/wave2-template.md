@@ -7,7 +7,7 @@
 - 対象は@@KIND@@の @@FOLDERS@@ フォルダ。単位はプラグインのフォルダ(`Plugins\Fruity\<種別>\<フォルダ>\`)で、本体の DLL と、その補助の DLL(本体が使う。入口を持たない)は同じフォルダに在る。
 - この束の DLL は、本体 @@BODIES@@・補助 @@AUX@@(計 @@DLLS@@)。下の表(各フォルダの `plugin.tsv` の全文)が、この束の入力そのもの。大きさ・SHA-256・export・import・hook の値は、分類の表(`inputs/plugin-classes.tsv`)と hook 点の表(`inputs/plugin-hooks.tsv`)から写した。
 - 範囲に入れない物: Data(`Plugins\...\Data\` の下のファイル)。生成の段は Data を seed に載せる仕組みを持たず、seed の表は共有のファイルで、並行の束が衝突する。Data が要る停止が出たら、報告に書いて止まる。
-- 範囲に入れない物: OpenGL を使う VFX 系の DLL(`inputs/vfx-deferred.tsv`)。
+- 範囲に入れない物: 後回しの DLL(`inputs/vfx-deferred.tsv`)。OpenGL を使う VFX 系の DLL と、d3d11.dll・mscoree.dll を import する DLL。
 - 親: @@PARENT_REF@@(@@PARENT_LABEL@@)の子。
 - 依存: @@DEPENDS@@
 

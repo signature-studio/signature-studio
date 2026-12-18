@@ -33,24 +33,24 @@ const field = (text, key) => (text.match(new RegExp(`^${key}: (.*)$`, 'm')) ?? [
 const countDrafts = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.md')).length : 0);
 
 try {
-  // 実物: テンプレートに TODO は無く、生成は 44 バッチを一時の場所に書く(repo の下書きには書かない)
+  // 実物: テンプレートに TODO は無く、生成は 43 バッチを一時の場所に書く(repo の下書きには書かない)
   ok('実物のテンプレートに TODO が無い(手順は #1342 の結果で確定した)', fs.readFileSync(REAL.template, 'utf8').includes(TODO), false);
   const outReal = path.join(tmp, 'real-out');
   const real = gen(['--classes', REAL.classes, '--deferred', REAL.deferred, '--template', REAL.template, '--out', outReal]);
-  ok('実物の生成は 0 で終わり、44 束を書く', [real.status, countDrafts(outReal)], [0, 44]);
+  ok('実物の生成は 0 で終わり、43 束を書く', [real.status, countDrafts(outReal)], [0, 43]);
   const outRealDry = path.join(tmp, 'real-dry');
   const realDry = gen(['--dry-run', '--classes', REAL.classes, '--deferred', REAL.deferred, '--template', REAL.template, '--out', outRealDry]);
   const rd = realDry.stdout;
   ok('実物の --dry-run は 0 で、何も書かない', [realDry.status, fs.existsSync(outRealDry)], [0, false]);
   ok('実物の --dry-run: DLL と フォルダの数(Effects 112・Generators 70。フォルダ 90・51)', [/DLL: Effects 112 件、Generators 70 件\(計 182 件\)/.test(rd), /フォルダ: Effects 90、Generators 51\(計 141\)/.test(rd)], [true, true]);
-  ok('実物の --dry-run: 除く(VFX 系 7 フォルダ・DLL 19 件。lift/plugins/ に在る 4 フォルダ・DLL 4 件)', [/除く: VFX 系 7 フォルダ\(DLL 19 件\)、lift\/plugins\/ に在る 4 フォルダ\(DLL 4 件\)/.test(rd)], [true]);
-  ok('実物の --dry-run: 残りと束(Effects 85 フォルダ・Generators 45 フォルダ。29 束・15 束。041〜084)', [/残り: Effects 85 フォルダ\(本体 86 件\)、Generators 45 フォルダ\(本体 45 件\)/.test(rd), /束\(3 フォルダずつ\): Effects 29 束、Generators 15 束。計 44 束。下書き番号 041〜084/.test(rd)], [true, true]);
+  ok('実物の --dry-run: 除く(後回し 10 フォルダ・DLL 23 件。VFX 7 フォルダと、d3d11.dll・mscoree.dll の 3 フォルダ。lift/plugins/ に在る 4 フォルダ・DLL 4 件)', [/除く: 後回し\(VFX・d3d11\.dll・mscoree\.dll の import\) 10 フォルダ\(DLL 23 件\)、lift\/plugins\/ に在る 4 フォルダ\(DLL 4 件\)/.test(rd)], [true]);
+  ok('実物の --dry-run: 残りと束(Effects 84 フォルダ・Generators 43 フォルダ。28 束・15 束。041〜083)', [/残り: Effects 84 フォルダ\(本体 85 件\)、Generators 43 フォルダ\(本体 43 件\)/.test(rd), /束\(3 フォルダずつ\): Effects 28 束、Generators 15 束。計 43 束。下書き番号 041〜083/.test(rd)], [true, true]);
   // 作業ツリーに無いバッチの DLL は、受け入れの前に置く(tools/place-plugin-dlls.mjs)。accept では ss-build engine の直前に 1 回在り、本文の「1 プラグインの入れ方」に、その手順の 1 行が在る
   const PLACE = 'node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine';
   const PLACE_NOTE = '- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、この束の DLL(と Data)を、';
   const realBodies = fs.readdirSync(outReal).filter((f) => f.endsWith('.md')).map((f) => fs.readFileSync(path.join(outReal, f), 'utf8'));
-  ok('実物の 44 束の accept: node tools/place-plugin-dlls.mjs が ss-build engine の直前に 1 回在り、ss-build engine は 1 回だけ', realBodies.map((b) => spawnSync(process.execPath, [TASK_ACCEPT], { input: b, encoding: 'utf8' }).stdout).filter((a) => a.split(PLACE).length === 2 && a.split('ss-build engine').length === 2).length, 44);
-  ok('実物の 44 束の本文: 手順の 1 行が「1 プラグインの入れ方」の節に 1 つ在り、停止の型より前にある', realBodies.filter((b) => b.split(PLACE_NOTE).length === 2 && b.indexOf('## 1 プラグインの入れ方') < b.indexOf(PLACE_NOTE) && b.indexOf(PLACE_NOTE) < b.indexOf('## 停止が出たときの型')).length, 44);
+  ok('実物の 43 束の accept: node tools/place-plugin-dlls.mjs が ss-build engine の直前に 1 回在り、ss-build engine は 1 回だけ', realBodies.map((b) => spawnSync(process.execPath, [TASK_ACCEPT], { input: b, encoding: 'utf8' }).stdout).filter((a) => a.split(PLACE).length === 2 && a.split('ss-build engine').length === 2).length, 43);
+  ok('実物の 43 束の本文: 手順の 1 行が「1 プラグインの入れ方」の節に 1 つ在り、停止の型より前にある', realBodies.filter((b) => b.split(PLACE_NOTE).length === 2 && b.indexOf('## 1 プラグインの入れ方') < b.indexOf(PLACE_NOTE) && b.indexOf(PLACE_NOTE) < b.indexOf('## 停止が出たときの型')).length, 43);
 
   // ダミーの分類の表: フォルダ単位。Effects は 9 フォルダ(lift/plugins/ に在る 3・VFX 1 を除き 5)、Generators は 4 フォルダ(lift/plugins/ に在る Sytrus 1・VFX 1 を除き 2)
   const P = 'Plugins\\Fruity\\';
@@ -93,7 +93,7 @@ try {
   ok('偽の表の --dry-run: DLL・フォルダ・除く・残り・束', [
     /DLL: Effects 12 件、Generators 5 件\(計 17 件\)/.test(dry.stdout),
     /フォルダ: Effects 9、Generators 4\(計 13\)/.test(dry.stdout),
-    /除く: VFX 系 2 フォルダ\(DLL 4 件\)、lift\/plugins\/ に在る 4 フォルダ\(DLL 4 件\)/.test(dry.stdout),
+    /除く: 後回し\(VFX・d3d11\.dll・mscoree\.dll の import\) 2 フォルダ\(DLL 4 件\)、lift\/plugins\/ に在る 4 フォルダ\(DLL 4 件\)/.test(dry.stdout),
     /残り: Effects 5 フォルダ\(本体 6 件\)、Generators 2 フォルダ\(本体 2 件\)/.test(dry.stdout),
     /束\(3 フォルダずつ\): Effects 2 束、Generators 1 束。計 3 束。下書き番号 041〜043/.test(dry.stdout),
   ], [true, true, true, true, true]);
@@ -175,6 +175,20 @@ try {
   const outMis = path.join(tmp, 'fix-mis');
   const mis = gen(['--classes', fixCls, '--hooks', fixHk, '--deferred', defMismatch, '--template', fixTpl, '--out', outMis]);
   ok('後回しの一覧と VFX が yes の DLL が違えば、1 で止まり、何も書かない', [mis.status, mis.stderr.includes('違う'), countDrafts(outMis)], [1, true, 0]);
+  // VFX でない後回しは、d3d11.dll・mscoree.dll を import する DLL だけ(Issue #2243)。他の DLL を後回しにすれば 1 で止まる
+  const fakeD = `${P}Effects\\Fake D\\Fake D_x64.dll`;
+  const defNoReason = path.join(tmp, 'deferred-noreason.tsv');
+  fs.writeFileSync(defNoReason, [...fs.readFileSync(fixDef, 'utf8').split('\n').filter(Boolean), `${fakeD}\tx\tkernel32.dll;user32.dll`, ''].join('\n'));
+  const outNoReason = path.join(tmp, 'fix-noreason');
+  const nr = gen(['--classes', fixCls, '--hooks', fixHk, '--deferred', defNoReason, '--template', fixTpl, '--out', outNoReason]);
+  ok('後回しの VFX でない DLL が d3d11.dll・mscoree.dll を import しなければ、1 で止まり、何も書かない', [nr.status, nr.stderr.includes('違う'), countDrafts(outNoReason)], [1, true, 0]);
+  const classesD3d = path.join(tmp, 'classes-d3d.tsv');
+  fs.writeFileSync(classesD3d, fs.readFileSync(fixCls, 'utf8').split('\n').map((l) => (l.startsWith(fakeD) ? l.replace('kernel32.dll;user32.dll', 'kernel32.dll;user32.dll;d3d11.dll') : l)).join('\n'));
+  const defD3d = path.join(tmp, 'deferred-d3d.tsv');
+  fs.writeFileSync(defD3d, [...fs.readFileSync(fixDef, 'utf8').split('\n').filter(Boolean), `${fakeD}\tx\tkernel32.dll;user32.dll;d3d11.dll`, ''].join('\n'));
+  const outD3d = path.join(tmp, 'fix-d3d');
+  const ok3 = gen(['--classes', classesD3d, '--hooks', fixHk, '--deferred', defD3d, '--template', fixTpl, '--out', outD3d]);
+  ok('後回しの VFX でない DLL が d3d11.dll を import すれば、0 で終わり、そのフォルダは下書きに入らない', [ok3.status, countDrafts(outD3d), fs.readdirSync(outD3d).some((f) => fs.readFileSync(path.join(outD3d, f), 'utf8').includes('Fake D\\'))], [0, 3, false]);
   const defUnknown = path.join(tmp, 'deferred-bad.tsv');
   fs.writeFileSync(defUnknown, ['guest\treason\timports', `${P}Generators\\Nothing\\Nothing_x64.dll\tx\t`, ''].join('\n'));
   const outDef = path.join(tmp, 'fix-def');
