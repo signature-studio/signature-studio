@@ -186,7 +186,8 @@ export type FromWorker =
       presents: number;
       restart?: boolean;
     }
-  | { t: 'error'; phase: string; message: string }
+  /** `fatal`: the run cannot go on (the page ends the engine and shows the error). `fatal: false`: the engine goes on past it (a write to the storage that did not happen; the page only records it) */
+  | { t: 'error'; phase: string; message: string; fatal: boolean }
   /** L-129: a guest thread (an operating system pthread Worker) failed; the engine goes on without it */
   | { t: 'thread-error'; tid: number; message: string }
   /** L-129: the desktop's WebGL context was lost again, or was not restored within 5 s (render Worker) */

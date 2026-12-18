@@ -301,7 +301,7 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
       break;
     case 'readback':
       void readback(m.key).catch((e: unknown) =>
-        post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e) }),
+        post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e), fatal: true }),
       );
       break;
     case 'desk-gl-read':
@@ -447,7 +447,12 @@ function startDesk(scene: boolean): void {
   try {
     presenter = makeDeskPresenter(scene);
   } catch (e) {
-    post({ t: 'error', phase: 'desk', message: `desktop not shown: ${String((e as Error)?.message ?? e)}` });
+    post({
+      t: 'error',
+      phase: 'desk',
+      message: `desktop not shown: ${String((e as Error)?.message ?? e)}`,
+      fatal: true,
+    });
     return;
   }
   // Issue #1520: the engine composes while it runs (its scheduler's points), and only for a presenter that exists: the mode is told through the shared block

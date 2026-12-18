@@ -57,6 +57,8 @@ const post = (m: FromWorker, transfer: Transferable[] = []): void => self.postMe
 const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 'log', level, text });
 const mark = (name: string, detail?: Record<string, unknown>): void =>
   post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
+/** WEB-07: a registry write the store could not make is told to the page; not fatal (the engine goes on, and the change is not kept) */
+const storageFault = (message: string): void => post({ t: 'error', phase: 'registry', message, fatal: false });
 
 /** Issue #1314: how long a read of a lazy file waits for its bytes before it fails (lazy-file.ts) */
 const LAZY_TIMEOUT_MS = 120000;
@@ -99,7 +101,9 @@ const curMemory = (): WebAssembly.Memory | null => fruity?.memory ?? null;
 
 self.onmessage = (ev: MessageEvent<ToWorker>) => {
   const m = ev.data;
-  void handle(m).catch((e: unknown) => post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e) }));
+  void handle(m).catch((e: unknown) =>
+    post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e), fatal: true }),
+  );
 };
 
 async function handle(m: ToWorker): Promise<void> {
@@ -189,7 +193,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   const envHz = Number(m.manifest.engine.env?.SS_DWM_HZ);
   if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
   if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
-  regState = await openRegState(log);
+  regState = await openRegState(log, storageFault);
   mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
   recentList = recentListOf(regState.registry);
   const host: EngineHost = {

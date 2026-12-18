@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EngineClient, type ExitInfo, STOP_GRACE_MS } from '../../src/engine/client.ts';
+import { EngineClient, engineFaultPlan, type ExitInfo, STOP_GRACE_MS } from '../../src/engine/client.ts';
 import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { ToRender, ToWorker } from '../../src/engine/protocol.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { RingReader } from '../../src/input/ring.ts';
+import { isUnexpectedEngineStop } from '../../src/perf/client-error-reporter.ts';
 
 // the page -> Worker init messages (decision 0223, C-2: the render Worker is handed the desktop canvas; the engine Worker the input ring and the link to the render Worker). Both Workers post to `sent` in the order they were created.
 const sent: (ToWorker | ToRender)[] = [];
@@ -166,8 +167,25 @@ describe('EngineClient: a Worker that fails or ends (A-03, A-04)', () => {
     g.Worker = FakeWorker;
     const { c } = make();
     const started = c.init(manifest, assets);
-    made[0]!.onmessage?.({ data: { t: 'error', phase: 'init', message: 'the registry could not be opened' } });
+    made[0]!.onmessage?.({
+      data: { t: 'error', phase: 'init', message: 'the registry could not be opened', fatal: true },
+    });
     await expect(started).rejects.toThrow('the registry could not be opened');
+  });
+
+  it('a non-fatal error the engine reports before it is ready does not fail the start (WEB-07)', async () => {
+    g.Worker = FakeWorker;
+    const errors: { phase: string; message: string; fatal: boolean }[] = [];
+    const c = new EngineClient({
+      ...events,
+      error: (phase: string, message: string, fatal: boolean) => errors.push({ phase, message, fatal }),
+      ...canvasOf(),
+    });
+    const started = c.init(manifest, assets);
+    made[0]!.onmessage?.({ data: { t: 'error', phase: 'registry', message: 'the disk is full', fatal: false } });
+    made[0]!.onmessage?.({ data: { t: 'ready', kind: 'test' } });
+    await expect(started).resolves.toBeUndefined();
+    expect(errors).toEqual([{ phase: 'registry', message: 'the disk is full', fatal: false }]);
   });
 
   it('a render Worker that cannot be read before the engine is ready rejects init too', async () => {
@@ -255,7 +273,9 @@ describe('EngineClient: a Worker that fails or ends (A-03, A-04)', () => {
     const errors: string[] = [];
     const c = new EngineClient({ ...events, error: (_p: string, m: string) => errors.push(m), ...canvasOf() });
     const started = c.init(manifest, assets);
-    made[1]!.onmessage?.({ data: { t: 'error', phase: 'desk', message: 'desktop not shown: no WebGL2' } });
+    made[1]!.onmessage?.({
+      data: { t: 'error', phase: 'desk', message: 'desktop not shown: no WebGL2', fatal: true },
+    });
     ready(made[0]!);
     await expect(started).resolves.toBeUndefined();
     expect(errors).toEqual(['desktop not shown: no WebGL2']);
@@ -317,5 +337,135 @@ describe('EngineClient: a Worker that fails or ends (A-03, A-04)', () => {
     const pending = c.readback('desk');
     engine.onmessage?.({ data: { t: 'exit', reason: 'trap', code: -1, message: 'trap', presents: 0 } });
     await expect(pending).rejects.toThrow('the engine has ended');
+  });
+});
+
+describe('EngineClient: an error the engine reports after its start (WEB-10)', () => {
+  const make = () => {
+    const errors: { phase: string; message: string; fatal: boolean }[] = [];
+    const exits: ExitInfo[] = [];
+    const c = new EngineClient({
+      ...events,
+      exit: (i: ExitInfo) => exits.push(i),
+      error: (phase: string, message: string, fatal: boolean) => errors.push({ phase, message, fatal }),
+      ...canvasOf(),
+    });
+    return { c, errors, exits };
+  };
+  const started = async (c: EngineClient): Promise<FakeWorker> => {
+    const init = c.init(manifest, assets);
+    const engine = made[0]!;
+    engine.onmessage?.({ data: { t: 'ready', kind: 'test' } });
+    await init;
+    return engine;
+  };
+
+  it('a fatal error is reported as fatal, and the page can still stop the engine (it is terminated)', async () => {
+    g.Worker = FakeWorker;
+    const { c, errors, exits } = make();
+    const engine = await started(c);
+    engine.onmessage?.({ data: { t: 'error', phase: 'handle', message: 'wasm trap', fatal: true } });
+    expect(errors).toEqual([{ phase: 'handle', message: 'wasm trap', fatal: true }]);
+    expect(exits).toEqual([]);
+    c.stop();
+    expect(exits.map((i) => i.reason)).toEqual(['stopped']);
+    expect(engine.terminated).toBe(1);
+  });
+
+  it('a non-fatal error is reported as non-fatal and the engine goes on: nothing is ended, and its own end is still told', async () => {
+    g.Worker = FakeWorker;
+    const { c, errors, exits } = make();
+    const engine = await started(c);
+    engine.onmessage?.({ data: { t: 'error', phase: 'registry', message: 'the disk is full', fatal: false } });
+    expect(errors).toEqual([{ phase: 'registry', message: 'the disk is full', fatal: false }]);
+    expect(exits).toEqual([]);
+    expect(engine.terminated).toBe(0);
+    expect(made[1]!.terminated).toBe(0);
+    engine.onmessage?.({ data: { t: 'idle' } });
+    engine.onmessage?.({
+      data: { t: 'exit', reason: 'finished', code: 0, message: 'the engine exited with code 0', presents: 1 },
+    });
+    expect(exits.map((i) => i.reason)).toEqual(['finished']);
+  });
+
+  it('a Worker that crashes while the engine runs is a trap, even though the page stops the engine in its error report (as main.ts does): the error is told first, then the trap', async () => {
+    g.Worker = FakeWorker;
+    const order: string[] = [];
+    const exits: ExitInfo[] = [];
+    const c: EngineClient = new EngineClient({
+      ...events,
+      exit: (i: ExitInfo) => {
+        order.push(`exit:${i.reason}`);
+        exits.push(i);
+      },
+      error: (_phase: string, _message: string, fatal: boolean) => {
+        order.push(fatal ? 'error:fatal' : 'error');
+        if (fatal) c.stop();
+      },
+      ...canvasOf(),
+    });
+    const engine = await started(c);
+    const ended = c.whenExited();
+    engine.onerror?.({ message: 'out of memory', filename: 'worker.js', lineno: 9 });
+    await expect(ended).resolves.toMatchObject({ reason: 'trap', message: expect.stringContaining('out of memory') });
+    expect(exits.map((i) => i.reason)).toEqual(['trap']);
+    expect(order).toEqual(['error:fatal', 'exit:trap']);
+    expect(engine.terminated).toBe(1);
+  });
+
+  it('a render Worker that crashes while the engine runs is a trap when the page stops the engine in its error report too', async () => {
+    g.Worker = FakeWorker;
+    const exits: ExitInfo[] = [];
+    const c: EngineClient = new EngineClient({
+      ...events,
+      exit: (i: ExitInfo) => exits.push(i),
+      error: (_phase: string, _message: string, fatal: boolean) => {
+        if (fatal) c.stop();
+      },
+      ...canvasOf(),
+    });
+    const engine = await started(c);
+    const ended = c.whenExited();
+    made[1]!.onerror?.({ message: 'the desktop frame loop failed', filename: 'render-worker.js', lineno: 4 });
+    await expect(ended).resolves.toMatchObject({ reason: 'trap' });
+    expect(exits.map((i) => i.reason)).toEqual(['trap']);
+    expect(engine.terminated).toBe(1);
+  });
+
+  it('a fatal error from the desktop (render Worker) after the start reaches the page as fatal, and the page can end the engine', async () => {
+    g.Worker = FakeWorker;
+    const { c, errors, exits } = make();
+    const engine = await started(c);
+    made[1]!.onmessage?.({ data: { t: 'error', phase: 'desk', message: 'desktop not shown: no WebGL2', fatal: true } });
+    expect(errors).toEqual([{ phase: 'desk', message: 'desktop not shown: no WebGL2', fatal: true }]);
+    expect(exits).toEqual([]);
+    c.stop();
+    expect(exits.map((i) => i.reason)).toEqual(['stopped']);
+    expect(engine.terminated).toBe(1);
+  });
+});
+
+describe('engineFaultPlan: what the page does with an error the engine reports (WEB-07, WEB-10)', () => {
+  it('a non-fatal error is only recorded: it shows nothing and ends nothing, before or after the start', () => {
+    expect(engineFaultPlan(false, true)).toEqual({ showsError: false, endsEngine: false });
+    expect(engineFaultPlan(false, false)).toEqual({ showsError: false, endsEngine: false });
+  });
+
+  it('a fatal error after the start shows the error and ends the engine', () => {
+    expect(engineFaultPlan(true, true)).toEqual({ showsError: true, endsEngine: true });
+  });
+
+  it('a fatal error before the start shows the error; the start itself ends in boot', () => {
+    expect(engineFaultPlan(true, false)).toEqual({ showsError: true, endsEngine: false });
+  });
+
+  it('the stop the page makes after a fatal error is its own, so it is not reported as an unexpected stop (L-129)', () => {
+    const plan = engineFaultPlan(true, true);
+    expect(
+      isUnexpectedEngineStop('stopped', { endRequested: plan.endsEngine, exitRequested: false, pageLeft: false }),
+    ).toBe(false);
+    expect(isUnexpectedEngineStop('stopped', { endRequested: false, exitRequested: false, pageLeft: false })).toBe(
+      true,
+    );
   });
 });
