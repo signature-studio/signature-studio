@@ -214,13 +214,32 @@ describe('attachDesktopInput', () => {
     expect(raws).toHaveLength(0);
     expect(f5.defaultPrevented).toBe(false);
   });
-  it('Tab is forwarded when asked for', () => {
+  it.each([false, true])('with sendTab on, the desk forwards Tab down and up (Shift held: %s)', (shiftKey) => {
     const { el, raws } = make(true, true);
-    const tab = key('keydown', 'Tab');
-    el.dispatchEvent(tab);
-    expect(raws).toHaveLength(1);
-    expect(tab.defaultPrevented).toBe(true);
+    const down = key('keydown', 'Tab', { key: 'Tab', shiftKey });
+    const up = key('keyup', 'Tab', { key: 'Tab', shiftKey });
+    el.dispatchEvent(down);
+    el.dispatchEvent(up);
+    expect(down.defaultPrevented).toBe(true);
+    expect(up.defaultPrevented).toBe(true);
+    expect(raws).toEqual([
+      [{ k: 'key', kind: IN.KDOWN, vk: 0x09, scan: 0x0f, ext: 0 }, 'keydown'],
+      [{ k: 'key', kind: IN.KUP, vk: 0x09, scan: 0x0f, ext: 0 }, 'keyup'],
+    ]);
   });
+  it.each([false, true])(
+    'with sendTab off (the desktop, main.ts), the desk leaves Tab to the browser (Shift held: %s)',
+    (shiftKey) => {
+      const { el, raws } = make(true, false);
+      const down = key('keydown', 'Tab', { key: 'Tab', shiftKey });
+      const up = key('keyup', 'Tab', { key: 'Tab', shiftKey });
+      el.dispatchEvent(down);
+      el.dispatchEvent(up);
+      expect(down.defaultPrevented).toBe(false);
+      expect(up.defaultPrevented).toBe(false);
+      expect(raws).toEqual([]);
+    },
+  );
   it('blur of the desktop, of the window, and a hidden tab release the held keys and buttons', () => {
     for (const trigger of [
       (m: ReturnType<typeof make>) => m.el.dispatchEvent(new Event('blur')),

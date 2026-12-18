@@ -13,10 +13,12 @@ impl Drop for TempFiles {
     }
 }
 
-/// Issue #1947: an IME's text (SS_TXT_*) reaches the focus window only when that window is a text field (ss_input.c text_window): a button gets no
-/// WM_CHAR and no take-away Backspace, a text field gets the units and the take-away, and a key an IME took reaches a button as its key but a text field as nothing.
+/// Issue #2251 (generic path of #1947): an IME's text (SS_TXT_*) reaches the focus window whatever its class: each unit is a WM_CHAR, a replaced or ended composition
+/// takes its units away with a VK_BACK each, and a focus change leaves the old composition where it was typed. A key an IME took is withheld from the window that
+/// holds the composition only; the other windows get it as a key, and TranslateMessage makes no letter from it (Space, Enter and Escape keep theirs).
+/// DefWindowProcW answers the composition messages with 0.
 #[test]
-fn ime_text_reaches_only_a_text_field_and_ime_keys_reach_other_windows() {
+fn ime_composition_reaches_the_focus_window_and_ime_keys_wait_for_it() {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ss_input_ime_harness.c");
     let bin_path = env::temp_dir().join(format!("ss_input_ime_{}.bin", std::process::id()));

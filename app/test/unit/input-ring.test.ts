@@ -31,6 +31,17 @@ describe('the input ring', () => {
     expect(got[0]?.tPage).toBe(1.7e12 + 0.25);
     expect(r.pending).toBe(0);
   });
+  it('carries the character a key types and the lock state in its ext word, unchanged', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const ext = (0xff00 << 8) + 16 + 4; // the unit U+FF00 (a fullwidth form) typed at bits 8-23; CapsLock on; the lock state known (keymap.ts KEY_FLAG)
+    const ev: RawInput = { k: 'key', kind: IN.KDOWN, vk: 0x32, scan: 0x03, ext };
+    expect(w.push(1, 2.5, ev)).toBe(true);
+    const got: RingRecord[] = [];
+    r.drain((x) => got.push(x));
+    expect(got).toEqual([{ seq: 1, tPage: 2.5, ev }]);
+  });
   it('carries a display change (decision 0212) like the other events', () => {
     const sab = newRingBuffer(),
       w = new RingWriter(sab),

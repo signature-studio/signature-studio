@@ -110,7 +110,9 @@ typedef struct {
     int32_t data;           /* button / wheel delta */
     uint32_t vk, scan;
     int ext, repeat;
-    int ime;                /* Issue #1947: a key an IME took (ss_input.h): a text field gets it only as the composition */
+    int ime;                /* Issue #1947: a key an IME took (ss_input.h): the window that holds the composition gets no message for it */
+    uint32_t unit;          /* the UTF-16 code unit the page says the key types (ss_input.h SS_IN_KEY_UNIT_SHIFT); 0 = none */
+    int locks, caps, num;   /* the page's CapsLock / NumLock state for this event (ss_input.h SS_IN_KEY_LOCKS) */
     uint32_t mk;            /* MK_* flags at the event (the keys and buttons the host held when it fed the event in) */
     uint64_t hwnd;          /* taskbar target or detached presentation root (0 for desktop hardware input) */
     uint64_t ticks;
@@ -119,9 +121,14 @@ typedef struct {
 static hwev evq[EV_MAX];
 static unsigned ev_head, ev_n;
 static unsigned last_consumer = (unsigned)-1;   /* decision 0280, L1c: the thread that last took a host event out of the queue or retrieved a message made of one */
-/* Issue #1947: the composition shown in the window ime_hwnd, in UTF-16 units (the units that the next SS_TXT_COMPOSE / SS_TXT_COMMIT / SS_TXT_CANCEL with first takes away) */
+/* Issue #1947 / #2251: the composition shown in the window ime_hwnd, in UTF-16 units (the units that the next SS_TXT_COMPOSE / SS_TXT_COMMIT / SS_TXT_CANCEL with first takes away). ime_hwnd is 0 when no
+ * composition is open; a commit or a cancel closes it, and only an open composition withholds the IME keys from its window (translate_key) */
 static uint64_t ime_hwnd;
 static unsigned ime_len;
+/* Issue #2251: the unit the page typed with the key-down of each virtual key, while the key is down (hwev.unit, translate_key); ss_input_translate makes the WM_CHAR from it. Only one key message is made at a time
+ * (ss_input_synth takes the next event when the queue of messages is empty), so the entry is the key's own when its TranslateMessage runs. kdown_ime: the key-down was one an IME took (its text comes as text records) */
+static uint32_t kdown_unit[256];
+static uint8_t kdown_ime[256];
 
 #define OUT_MAX 128u   /* Issue #1947: one text event takes away a composition of ime_len units (one WM_KEYDOWN VK_BACK each) and then posts its unit. Known limit: a take-away of more than 127 units
                         * overflows this queue and out_push drops the rest (a rename box's composition is a few units; the messages are not chunked across calls) */
@@ -218,8 +225,12 @@ static int host_key(uint64_t hwnd, int kind, uint32_t vk, uint32_t scan, int ext
     ss_win_pointer_get(&e->x, &e->y);
     e->vk = vk;
     e->scan = scan;
-    e->ext = (extended & 1) != 0;
-    e->ime = (extended & 2) != 0;
+    e->ext = (extended & SS_IN_KEY_EXT) != 0;
+    e->ime = (extended & SS_IN_KEY_IME) != 0;
+    e->locks = (extended & SS_IN_KEY_LOCKS) != 0;
+    e->caps = (extended & SS_IN_KEY_CAPS) != 0;
+    e->num = (extended & SS_IN_KEY_NUM) != 0;
+    e->unit = ((uint32_t)extended >> SS_IN_KEY_UNIT_SHIFT) & 0xFFFFu;
     e->repeat = kind == SS_IN_KDOWN && (key_async[vk] & 0x80) != 0;     /* a key that is down and goes down again: auto-repeat */
     e->ticks = clk();
     set_key(key_async, vk, kind == SS_IN_KDOWN);
@@ -851,8 +862,6 @@ static void translate_wheel(const hwev *e)
     out_push(v.owner, w, SS_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 
-static int text_window(uint64_t w);
-
 static void translate_key(const hwev *e)
 {
     unsigned tt = 0;
@@ -863,6 +872,8 @@ static void translate_key(const hwev *e)
     char what[48];
 
     snprintf(what, sizeof what, "key %s vk=%#x", down ? "down" : "up", (unsigned)e->vk);
+    kdown_unit[e->vk & 0xFFu] = down ? e->unit : 0u;   /* before the early return: a key whose window is gone must not leave its unit for a later key message */
+    kdown_ime[e->vk & 0xFFu] = down && e->ime;
     if (!w || !ss_win_input_view(w, &v)) {
         ss_win_input_note(what, 0);
         return;
@@ -881,31 +892,22 @@ static void translate_key(const hwev *e)
     if (alt && (msg == SS_WM_SYSKEYDOWN || msg == SS_WM_SYSKEYUP) && e->vk != VK_F10_) lp |= 1u << 29;
     if (prev) lp |= 1u << 30;
     if (!down) lp |= (1u << 30) | (1u << 31);
-    /* the key state follows the key whatever window gets the message (GetKeyState), so a key-up in another window still clears it; Issue #1947: an IME key in a text field gets no message (translate_text gives the character) */
+    /* the key state follows the key whatever window gets the message (GetKeyState), so a key-up in another window still clears it; Issue #2251: an IME key gets no message in the window that holds the composition (translate_text gives its text) */
     set_key(key_sync, e->vk, down);
-    if (e->ime && text_window(w)) return;
+    /* the toggles follow the page's keyboard (set_key toggles them on a key-down by its own count; the page's state is the truth when it sends one) */
+    if (e->locks) {
+        key_sync[VK_CAPITAL_] = (uint8_t)((key_sync[VK_CAPITAL_] & ~1u) | (e->caps ? 1u : 0u));
+        key_sync[VK_NUMLOCK_] = (uint8_t)((key_sync[VK_NUMLOCK_] & ~1u) | (e->num ? 1u : 0u));
+    }
+    if (e->ime && ime_hwnd == w) return;
     out_push(v.owner, w, msg, vk, lp, e->ticks, e->x, e->y);
     ss_win_input_note(what, v.lid);
 }
 
-/* Issue #1947: the text of a composition goes to a text field only. The fields are the ones FL shows in its name boxes (TNameEditForm holds a TQuickEdit; the class names are the guest's, a choice of this model,
- * S-text-class). Any other window gets no unit and no take-away: a take-away is a Backspace press, which an arranger or a piano roll would act on (it deletes their selection).
- * Known limit (#1947): another edit control gets the keys an IME took as plain keys (translate_key), so it shows ASCII letters and no composition. The class list is kept here only. */
-static int text_window(uint64_t w)
-{
-    static const char *const cls[] = { "TQuickEdit", "TNameEditForm" };
-    ss_win_iview v;
-    size_t k;
-
-    if (!ss_win_input_view(w, &v)) return 0;
-    for (k = 0; k < sizeof cls / sizeof cls[0]; k++)
-        if (!strcmp(v.cls, cls[k])) return 1;
-    return 0;
-}
-
-/* Issue #1947: a text unit becomes WM_CHAR for the focus window when that window is a text field (text_window), one per UTF-16 code unit. The composition shown in the window (ime_len units) is taken away first when an operation starts (ext = first):
- * a composition is replaced at each update and taken away by its cancel or its commit. The take-away is one Backspace press per unit as the keyboard makes it: a WM_KEYDOWN VK_BACK only, whose
- * WM_CHAR 0x08 the guest's TranslateMessage makes (translate_key does the same for a real Backspace), so each unit deletes once. A focus window that changed starts a new count (the old composition is left where it was typed). */
+/* Issue #1947 / #2251: a text unit becomes WM_CHAR for the focus window, one per UTF-16 code unit, whatever the window's class (the two-class text field restriction of #1947 is gone: the composition
+ * goes to the window that has the focus). The composition shown in the window (ime_len units) is taken away first when an operation starts (ext = first): a composition is replaced at each update and taken away by its
+ * cancel or its commit. The take-away is one Backspace press per unit as the keyboard makes it: a WM_KEYDOWN VK_BACK only, whose WM_CHAR 0x08 the guest's TranslateMessage makes (translate_key does the same for a real
+ * Backspace), so each unit deletes once. A focus window that changed starts a new count (the old composition is left where it was typed). */
 static void translate_text(const hwev *e)
 {
     unsigned tt = 0;
@@ -913,7 +915,7 @@ static void translate_text(const hwev *e)
     ss_win_iview v;
     unsigned k;
 
-    if (!w || !ss_win_input_view(w, &v) || !text_window(w)) {
+    if (!w || !ss_win_input_view(w, &v)) {
         ime_len = 0;
         ime_hwnd = 0;
         return;
@@ -925,9 +927,14 @@ static void translate_text(const hwev *e)
         ime_len = 0;
         ime_hwnd = w;
     }
-    if (e->data == SS_TXT_CANCEL) return;
+    if (e->data == SS_TXT_CANCEL) {
+        ime_hwnd = 0;
+        return;
+    }
     /* only a unit that is made counts: the take-away of the next operation then deletes no more than the guest holds */
     if (out_push(v.owner, w, SS_WM_CHAR, e->vk, 1u, e->ticks, e->x, e->y) && e->data == SS_TXT_COMPOSE) ime_len++;
+    /* a commit ends the composition: from here the window gets the IME keys again (translate_key), so ime_hwnd names a composition that is open and nothing else */
+    if (e->data == SS_TXT_COMMIT) ime_hwnd = 0;
 }
 
 static void translate_one(const hwev *e)
@@ -1281,6 +1288,14 @@ int ss_input_defproc(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, 
         if (v.parent) contextmenu_send(api, v.parent, wp, sx16(lp), sx16(lp >> 16));
         *result = 0;
         return 1;
+    case SS_WM_IME_STARTCOMPOSITION:
+    case SS_WM_IME_COMPOSITION:
+    case SS_WM_IME_ENDCOMPOSITION:
+        /* Learn WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION and WM_IME_ENDCOMPOSITION: "This message has no return value"; DefWindowProc "processes the message by passing it to the default IME window". The
+         * default IME window draws the composition window, and this model draws no IME window: the composition comes as WM_CHAR units (translate_text). The default processing therefore does nothing and answers 0,
+         * so a window whose procedure forwards these messages keeps running (Issue #2251). */
+        *result = 0;
+        return 1;
     default:
         break;
     }
@@ -1336,14 +1351,18 @@ static uint32_t vk_to_char(uint32_t vk, int shift, int ctrl, int caps)
 int ss_input_translate(const char *api, uint64_t pmsg)
 {
     uint64_t h = ss_ld(pmsg + SS_MSG_OFF_HWND, 8), wp = ss_ld(pmsg + SS_MSG_OFF_WPARAM, 8), lp = ss_ld(pmsg + SS_MSG_OFF_LPARAM, 8);
-    uint32_t msg = (uint32_t)ss_ld(pmsg + SS_MSG_OFF_MESSAGE, 4), c;
+    uint32_t msg = (uint32_t)ss_ld(pmsg + SS_MSG_OFF_MESSAGE, 4), c, vk = (uint32_t)wp & 0xFFu;
     int shift = (key_sync[VK_SHIFT_] & 0x80) != 0, ctrl = (key_sync[VK_CONTROL_] & 0x80) != 0, caps = (key_sync[VK_CAPITAL_] & 1) != 0;
     ss_win_iview v;
 
     (void)api;
     if (msg != SS_WM_KEYDOWN && msg != SS_WM_SYSKEYDOWN) return 0;
     if (!h || !ss_win_input_view(h, &v)) return 0;
-    c = vk_to_char((uint32_t)wp, shift, ctrl, caps);
+    /* the character the page says the key typed (translate_key) is the one made; a key that typed none gets the US layout's character of its virtual key. An IME key makes none of a letter, a digit or a symbol
+     * (its text comes as text records, translate_text; the US letter would be typed on top of the composed text, and the first key of a composition comes before its composition does). Space, Enter, Escape and
+     * Backspace keep theirs in a window with no composition (they confirm, cancel or delete there; the window that holds the composition gets no message for an IME key: translate_key) */
+    c = kdown_unit[vk];
+    if (c == 0 && (!kdown_ime[vk] || vk == 0x20u || vk == 0x0Du || vk == 0x1Bu || vk == 0x08u)) c = vk_to_char(vk, shift, ctrl, caps);
     if (c == 0) return 0;
     (void)ss_thread_post(v.owner, h, msg == SS_WM_KEYDOWN ? SS_WM_CHAR : SS_WM_SYSCHAR, c, lp & 0x7FFFFFFFu);
     return 1;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BTN, IN, type RawInput } from '../../src/input/events.ts';
+import { KEY_FLAG } from '../../src/input/keymap.ts';
 import { clientToScreen, InputTracker, WheelAccumulator } from '../../src/input/tracker.ts';
 
 const rig = () => {
@@ -167,6 +168,32 @@ describe('InputTracker: keys', () => {
     out.length = 0;
     t.releaseAll();
     expect(out).toHaveLength(0); // nothing held: nothing sent
+  });
+});
+
+describe('InputTracker: the character and the lock state of a key (keymap.ts keyTyped)', () => {
+  const keys = (out: RawInput[]) => out.filter((e): e is Extract<RawInput, { k: 'key' }> => e.k === 'key');
+  it('a key-down carries the unit it types and the lock state in the ext word; a key-up types nothing', () => {
+    const { out, t } = rig();
+    t.keyDown('Digit2', false, { unit: 0x22, locks: { caps: true, num: false } });
+    t.keyUp('Digit2', false, { unit: 0x22, locks: { caps: true, num: false } });
+    expect(keys(out).map((e) => [e.kind, e.vk, e.ext])).toEqual([
+      [IN.KDOWN, 0x32, 0x22 * 256 + KEY_FLAG.LOCKS + KEY_FLAG.CAPS],
+      [IN.KUP, 0x32, KEY_FLAG.LOCKS + KEY_FLAG.CAPS],
+    ]);
+  });
+  it('a key with no character and no lock state (the default) keeps the ext word of before', () => {
+    const { out, t } = rig();
+    t.keyDown('KeyA');
+    t.keyDown('ArrowLeft', true);
+    expect(keys(out).map((e) => e.ext)).toEqual([0, 3]);
+  });
+  it('the release of the desktop sends the key up without the lock state (the page does not know it then)', () => {
+    const { out, t } = rig();
+    t.keyDown('KeyB', false, { unit: 0x62, locks: { caps: false, num: true } });
+    out.length = 0;
+    t.releaseAll();
+    expect(keys(out)).toEqual([{ k: 'key', kind: IN.KUP, vk: 0x42, scan: 0x30, ext: 0 }]);
   });
 });
 
