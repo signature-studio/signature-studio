@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -333,6 +334,183 @@ test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, build
     });
     assert.equal(symRes.status, 1);
     assert.match(symRes.stderr, /symlink or non-regular entry rejected/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('run-dependabot-tier0.sh unshallows, runs guard/flags.sh against merge-base, and still fails closed on real deletions/flags/orphan heads', () => {
+  const work = mkdtempSync(path.join(tmpdir(), 'ss-v3-dep-flags-base-'));
+  try {
+    const bareRepo = path.join(work, 'origin.git');
+    const seedRepo = path.join(work, 'seed');
+    const shallowClone = path.join(work, 'shallow');
+    const fakeBin = path.join(work, 'bin');
+    const runnerTemp = path.join(work, 'rt');
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(runnerTemp, { recursive: true });
+
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    };
+    const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
+    const writeFile = (root, rel, body, mode) => {
+      const full = path.join(root, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body, mode ? { mode } : undefined);
+    };
+
+    git(work, ['init', '--bare', bareRepo]);
+    git(bareRepo, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    git(work, ['clone', bareRepo, seedRepo]);
+    git(seedRepo, ['checkout', '-b', 'main']);
+
+    // Seed base main commit with real run-dependabot-tier0.sh, guard/{flags,scan}.sh, and diff-review.mjs
+    for (const rel of [
+      'tools/harness/run-dependabot-tier0.sh',
+      'tools/harness/diff-review.mjs',
+      'tools/harness/constants.mjs',
+      'guard/flags.sh',
+      'guard/scan.sh',
+    ]) {
+      const dst = path.join(seedRepo, rel);
+      mkdirSync(path.dirname(dst), { recursive: true });
+      copyFileSync(path.join(REPO_ROOT, rel), dst);
+    }
+    writeFile(seedRepo, 'guard/deploy-lint.sh', '#!/usr/bin/env bash\nexit 0\n', 0o755);
+    for (const spec of ['spec/ci/guard.test.mjs', 'spec/ci/workflows.test.mjs', 'spec/ci/ledger.test.mjs']) {
+      writeFile(seedRepo, spec, "import test from 'node:test';\ntest('ok', () => {});\n");
+    }
+    writeFile(seedRepo, 'app/package.json', '{"name":"app","version":"1.0.0"}\n');
+    writeFile(seedRepo, 'app/package-lock.json', '{"lockfileVersion":3,"rev":1}\n');
+    writeFile(seedRepo, 'app/src/cfg.ts', 'export const oldFlag = process.env.SS_OLD_OPT;\n');
+    writeFile(seedRepo, 'pm-work/project-bridge/src/existing.ts', 'export const existing = 1;\n');
+    git(seedRepo, ['add', '-A']);
+    git(seedRepo, ['commit', '-m', 'base commit']);
+    const baseSha = git(seedRepo, ['rev-parse', 'HEAD']);
+
+    // PR #101: clean Dependabot PR rooted at older base commit
+    git(seedRepo, ['checkout', '-b', 'dependabot/npm_and_yarn/app/vite-1.0.1', baseSha]);
+    writeFile(seedRepo, 'app/package-lock.json', '{"lockfileVersion":3,"rev":2}\n');
+    git(seedRepo, ['add', 'app/package-lock.json']);
+    git(seedRepo, ['commit', '-m', 'bump app lockfile']);
+    const cleanPrSha = git(seedRepo, ['rev-parse', 'HEAD']);
+    git(seedRepo, ['push', 'origin', 'HEAD:refs/pull/101/head']);
+
+    // PR #102: genuinely deletes an existing protected file relative to merge-base
+    git(seedRepo, ['checkout', '-b', 'dependabot/delete-protected', baseSha]);
+    git(seedRepo, ['rm', 'pm-work/project-bridge/src/existing.ts']);
+    git(seedRepo, ['commit', '-m', 'delete protected file']);
+    const delPrSha = git(seedRepo, ['rev-parse', 'HEAD']);
+    git(seedRepo, ['push', 'origin', 'HEAD:refs/pull/102/head']);
+
+    // PR #103: genuinely modifies app/src to add a net-new flag relative to merge-base
+    git(seedRepo, ['checkout', '-b', 'dependabot/add-flag', baseSha]);
+    writeFile(
+      seedRepo,
+      'app/src/cfg.ts',
+      'export const oldFlag = process.env.SS_OLD_OPT;\nexport const bad = process.env.SS_NEW_OPT;\n',
+    );
+    git(seedRepo, ['add', 'app/src/cfg.ts']);
+    git(seedRepo, ['commit', '-m', 'add net-new flag']);
+    const flagPrSha = git(seedRepo, ['rev-parse', 'HEAD']);
+    git(seedRepo, ['push', 'origin', 'HEAD:refs/pull/103/head']);
+
+    // PR #104: orphan commit with no common ancestor with origin/main
+    git(seedRepo, ['checkout', '--orphan', 'dependabot/orphan']);
+    git(seedRepo, ['rm', '-rf', '.']);
+    writeFile(seedRepo, 'app/package-lock.json', '{"lockfileVersion":3,"rev":99}\n');
+    git(seedRepo, ['add', 'app/package-lock.json']);
+    git(seedRepo, ['commit', '-m', 'orphan commit']);
+    const orphanPrSha = git(seedRepo, ['rev-parse', 'HEAD']);
+    git(seedRepo, ['push', 'origin', 'HEAD:refs/pull/104/head']);
+
+    // Advance main by 2 commits after PRs branched: add new protected files and remove old flag
+    git(seedRepo, ['checkout', 'main']);
+    writeFile(seedRepo, 'pm-work/project-bridge/cloudflare.config.ts', 'export default {};\n');
+    writeFile(seedRepo, 'pm-work/project-bridge/src/new-module.ts', 'export const added = 1;\n');
+    writeFile(seedRepo, 'spec/bridge/new.test.mjs', "import test from 'node:test';\ntest('bridge', () => {});\n");
+    git(seedRepo, ['add', '-A']);
+    git(seedRepo, ['commit', '-m', 'add new protected bridge files on main']);
+    writeFile(seedRepo, 'app/src/cfg.ts', 'export const oldFlag = true;\n');
+    git(seedRepo, ['add', 'app/src/cfg.ts']);
+    git(seedRepo, ['commit', '-m', 'remove old flag on main']);
+    git(seedRepo, ['push', 'origin', 'main']);
+
+    // Shallow clone (--depth=1 via file:// URL so git creates a genuine shallow boundary)
+    git(work, ['clone', '--depth=1', '--branch', 'main', `file://${bareRepo}`, shallowClone]);
+    assert.equal(git(shallowClone, ['rev-parse', '--is-shallow-repository']), 'true');
+
+    const fakeNpm = path.join(fakeBin, 'npm');
+    writeFileSync(fakeNpm, '#!/usr/bin/env bash\nexit 0\n');
+    chmodSync(fakeNpm, 0o755);
+
+    const runDepTier0 = (prNumber, headSha, appOrHarnessChanged = true) => {
+      writeFileSync(
+        path.join(runnerTemp, 'resolve.json'),
+        JSON.stringify({
+          ok: true,
+          allowedFiles: true,
+          prNumber,
+          headSha,
+          baseRef: 'main',
+          engineChanged: false,
+          appOrHarnessChanged,
+        }),
+      );
+      return spawnSync('bash', ['tools/harness/run-dependabot-tier0.sh'], {
+        cwd: shallowClone,
+        encoding: 'utf8',
+        env: {
+          ...gitEnv,
+          PATH: `${fakeBin}:${process.env.PATH}`,
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_WORKSPACE: shallowClone,
+          GITHUB_OUTPUT: path.join(work, 'gh.out'),
+          GITHUB_STEP_SUMMARY: path.join(work, 'summary.md'),
+        },
+      });
+    };
+
+    // 1. Clean Dependabot PR behind main passes guard/flags.sh without false-positive deleted_protected or newflag
+    const okRes = runDepTier0(101, cleanPrSha, true);
+    assert.equal(
+      okRes.status,
+      0,
+      `expected clean behind-main PR to pass:\nSTDOUT:\n${okRes.stdout}\nSTDERR:\n${okRes.stderr}`,
+    );
+    assert.equal(git(shallowClone, ['rev-parse', '--is-shallow-repository']), 'false', 'must unshallow repository');
+    assert.equal(
+      readFileSync(path.join(runnerTemp, 'dep-app', 'app', 'package-lock.json'), 'utf8'),
+      '{"lockfileVersion":3,"rev":2}\n',
+    );
+    assert.equal(
+      existsSync(path.join(runnerTemp, 'dep-app', 'pm-work', 'project-bridge', 'cloudflare.config.ts')),
+      true,
+    );
+
+    // 2. Genuine protected file deletion relative to merge-base still fails closed
+    const delRes = runDepTier0(102, delPrSha, false);
+    assert.equal(delRes.status, 1, 'expected genuine protected deletion to fail closed');
+    assert.match(delRes.stdout, /^deleted_protected\tpm-work\/project-bridge\/src\/existing\.ts$/m);
+    assert.doesNotMatch(delRes.stdout, /cloudflare\.config\.ts|spec\/bridge\/new\.test\.mjs/);
+
+    // 3. Genuine net-new flag in modified protected source relative to merge-base still fails closed
+    const flagRes = runDepTier0(103, flagPrSha, true);
+    assert.equal(flagRes.status, 1, 'expected genuine new flag relative to merge-base to fail closed');
+    assert.match(flagRes.stdout, /^newflag\tapp\/src\/cfg\.ts:/m);
+
+    // 4. Orphan PR head with no common ancestor fails closed with clear merge-base error
+    const orphanRes = runDepTier0(104, orphanPrSha, false);
+    assert.equal(orphanRes.status, 1, 'expected orphan PR head without merge-base to fail closed');
+    assert.match(orphanRes.stderr, /failed to compute merge-base/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
