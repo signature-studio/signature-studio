@@ -4,6 +4,7 @@ Shared\beat_tracker.dll
 Shared\DelZip64.dll
 Shared\DirectWaveCtEngine_x64.dll
 Shared\EasyFLAC_x64.dll
+Shared\elastique_x64.dll
 Shared\ildsp_x64.dll
 Shared\Python\python312.dll
 Shared\REX Shared Library_x64.dll
