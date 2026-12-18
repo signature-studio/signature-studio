@@ -12,7 +12,7 @@ audio/output/resume-after-stop	output	停止の後の開始で、また音が出
 audio/transport/play	transport	Space で再生が始まる	再生のクォンタム(playing)が増える	quantaWhilePlaying の差
 audio/transport/stop	transport	Space で停止し、再生のクォンタムが止まる	停止の後の playing の差が 0	quantaWhilePlaying の差
 audio/transport/pause-resume	transport	停止して、もう一度開始すると再開する	停止中は playing が増えず、再開後は増える	quantaWhilePlaying の差
-audio/transport/record-toggle	transport	録音ボタンで録音の待機が切り替わる	録音ボタンの画素が一度目の操作で変わる(二度目で戻らない: マーク new)	pixelHashRegion(録音のボタン)
+audio/transport/record-toggle	transport	録音ボタンで録音の待機が切り替わる	一度目のクリックでハッシュと画素が変わり、二度目で全画素が初期状態の RGB 各成分 ±1 以内に戻る	regionHash と RGB の最大差分(録音ボタン)
 audio/transport/record-play	transport	録音を待機にして Space を押すと再生が始まる	再生のクォンタムが増える	quantaWhilePlaying の差
 audio/transport/count-in-toggle	transport	カウントインのボタンで状態が変わる	ボタンの画素が変わり、二回目で戻る	pixelHashRegion(カウントインのボタン)
 audio/transport/count-in-clicks	transport	カウントイン(録音の前の拍)が音になる	録音待機で Space の後、4 秒以内に非無音になる	nonSilentQuanta の増え

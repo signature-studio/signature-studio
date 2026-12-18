@@ -7,3 +7,5 @@ HKCU\Software\Image-Line\Shared\Paths	Shared data	REG_SZ	C:\Users\user\Documents
 HKCU\Software\Image-Line\FL Studio 26\General\MIDIForm	AnimRefreshRateCombo	REG_SZ	2
 HKCU\Software\Image-Line\FL Studio 26\General\MIDIForm	PollBox	REG_SZ	0
 HKCU\Software\Image-Line\FL Studio 26\General\MIDIForm	PBTrackingModeBox	REG_SZ	1
+# 録音ボタンで直接アームを切り替える。1 は録音方式ダイアログの「今後表示しない」を選ぶとゲストが保存する値。
+HKCU\Software\Image-Line\FL Studio 26\RMC	PopupRec	REG_SZ	1
