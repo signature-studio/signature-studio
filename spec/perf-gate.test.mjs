@@ -82,6 +82,7 @@ const healthyMeasured = (sw = false) => ({
   p3: {
     underrunQuanta: 0,
     gapFrames: 0,
+    engineSkippedFrames: 0,
     engineLateWriteLost: 0,
     nonSilentQuanta: 1200,
     asioCpuPctAvg: 12,
@@ -129,6 +130,7 @@ test('perf-gate: healthy GPU & software-CI reports pass all checks and render su
   assert.match(md, /Tier-1 Performance Regression Gate \(L-105\): PASS/);
   assert.match(md, /NewStuff\.flp/);
   assert.match(md, /`underrunQuanta`/);
+  assert.match(md, /`engineSkippedFrames`/);
   assert.match(md, /`rssMb`/);
   assert.match(md, /`engineMemoryBytes`/);
   assert.match(md, /`osWorkerCount`/);
@@ -520,19 +522,20 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   assert.equal(dragNoDesk.edgeDiffShare, null);
   assert.equal(dragNoDesk.exposedBlank, null);
 
-  // 6. Audio metrics emit null (never 0) on missing counters, counter resets, ASIO CPU, UI busy, or interpStats; reads engineGapFrames directly
+  // 6. Audio metrics emit null (never 0) on missing counters, counter resets, ASIO CPU, UI busy, or interpStats; reads engineGapFrames & engineSkippedFrames directly
   const audioHealthy = extractAudioMetrics({
     tel0: {
-      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioOver100: 0 },
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineSkippedFrames: 128, engineLateWriteLost: 0, nonSilentQuanta: 100, asioOver100: 0 },
       interp: { calls: 1, insns: 100, top: [] },
     },
     tel1: {
-      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 4300, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 1 },
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineSkippedFrames: 128, engineLateWriteLost: 0, nonSilentQuanta: 4300, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 1 },
       interp: { calls: 1, insns: 100, top: [] },
     },
     busy: { pct: 1.11, idles: 120 },
   });
   assert.equal(audioHealthy.p3.gapFrames, 0);
+  assert.equal(audioHealthy.p3.engineSkippedFrames, 0, 'benign boot-time engineSkippedFrames before tel0 cancel out in window delta');
   assert.equal(audioHealthy.p3.underrunQuanta, 0);
   assert.equal(audioHealthy.p3.asioCpuPctAvg, 7.2);
   assert.equal(audioHealthy.p3.uiBusyPct, 1.11);
@@ -540,17 +543,18 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
 
   const audioReset = extractAudioMetrics({
     tel0: {
-      audio: { underrunQuanta: 5, engineGapFrames: 10, engineLateWriteLost: 2, nonSilentQuanta: 500, asioOver100: 3 },
+      audio: { underrunQuanta: 5, engineGapFrames: 10, engineSkippedFrames: 64, engineLateWriteLost: 2, nonSilentQuanta: 500, asioOver100: 3 },
       interp: { calls: 10, insns: 500, top: [] },
     },
     tel1: {
-      audio: { underrunQuanta: 0, engineGapFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 0 },
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineSkippedFrames: 0, engineLateWriteLost: 0, nonSilentQuanta: 100, asioCpuPctAvg: 7.2, asioCpuPctP95: 31.1, asioOver100: 0 },
       interp: { calls: 1, insns: 10, top: [] },
     },
     busy: { pct: 1.11, idles: 120 },
   });
   assert.equal(audioReset.p3.underrunQuanta, null);
   assert.equal(audioReset.p3.gapFrames, null);
+  assert.equal(audioReset.p3.engineSkippedFrames, null);
   assert.equal(audioReset.p3.engineLateWriteLost, null);
   assert.equal(audioReset.p3.asioOver100, null);
   assert.equal(audioReset.p3.audioInterpInsns, null);
@@ -563,6 +567,7 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
   for (const key of [
     'underrunQuanta',
     'gapFrames',
+    'engineSkippedFrames',
     'engineLateWriteLost',
     'nonSilentQuanta',
     'asioCpuPctAvg',
@@ -598,6 +603,7 @@ test('perf-gate (T-06): missing interpStats, latency, counters, and build-stats 
     'menuInterpInsns',
     'underrunQuanta',
     'gapFrames',
+    'engineSkippedFrames',
     'engineLateWriteLost',
     'asioCpuPctAvg',
     'asioCpuPctP95',
@@ -673,6 +679,37 @@ test('perf-gate (T-07): splits software-runner regression pass from explicit P1/
   assert.equal(ta.p1.achieved, true);
   assert.equal(ta.p2.achieved, true);
   assert.equal(ta.p3.achieved, true);
+});
+
+test('perf-gate (AUD-05): engineSkippedFrames fails P3 gate and product targets even when worklet underruns are 0', () => {
+  assert.equal(baseline.p3.engineSkippedFrames.absMax, 0);
+  assert.equal(PRODUCT_TARGETS.p3.engineSkippedFramesMax, 0);
+
+  const extracted = extractAudioMetrics({
+    tel0: {
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineSkippedFrames: 64, engineLateWriteLost: 0, nonSilentQuanta: 100, asioOver100: 0 },
+      interp: { calls: 1, insns: 100, top: [] },
+    },
+    tel1: {
+      audio: { underrunQuanta: 0, engineGapFrames: 0, engineSkippedFrames: 192, engineLateWriteLost: 0, nonSilentQuanta: 4300, asioCpuPctAvg: 7.2, asioCpuPctP95: 25.0, asioOver100: 0 },
+      interp: { calls: 1, insns: 100, top: [] },
+    },
+    busy: { pct: 2.5, idles: 100 },
+  });
+  assert.equal(extracted.p3.engineSkippedFrames, 128);
+
+  for (const sw of [false, true]) {
+    const measured = healthyMeasured(sw);
+    measured.p3.engineSkippedFrames = extracted.p3.engineSkippedFrames;
+    const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.8 });
+    assert.equal(res.pass, false, `engineSkippedFrames > 0 must fail P3 gate (software=${sw})`);
+    const f = res.failures.find((x) => x.group === 'p3' && x.name === 'engineSkippedFrames');
+    assert.ok(f, `expected p3.engineSkippedFrames failure (software=${sw})`);
+    assert.match(f.reason, /exceeded hard ceiling/);
+    assert.equal(res.targetAchievement.p3.achieved, false);
+    assert.equal(res.targetAchievement.p3.engineSkippedFrames, 128);
+    assert.equal(res.targetAchievement.allAchieved, false);
+  }
 });
 
 test('e2e/lib/perf.mjs (T-07): removes silent sameRunBase self-comparison fallback and shares PRODUCT_TARGETS from eval.mjs', (t) => {
