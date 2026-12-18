@@ -6278,3 +6278,268 @@ fn imagehlp_answers_the_pe_header_of_a_mapped_view() {
         String::from_utf8_lossy(&run.stderr),
     );
 }
+
+/// PIN-04: a module file that the volume holds and this build cannot run (native code that was not lifted) answers as a module that is
+/// not there: NULL and ERROR_MOD_NOT_FOUND, logged as load-isolated, and the run goes on. A path with no file gets the same answer.
+const C_LOAD_ISOLATED_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static int g_peek_calls;
+
+static const char unlifted_path[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Effects\\Unlifted.dll";
+static const char missing_path[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Effects\\Missing.dll";
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    R[0] = 1u;
+}
+
+/* the volume holds one file: the unlifted DLL, which is not a module this build can run */
+int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+{
+    static const uint8_t image[2] = { 'M', 'Z' };
+    size_t i;
+    g_peek_calls++;
+    for (i = 0; unlifted_path[i]; i++)
+        if (wpath[i] != (uint8_t)unlifted_path[i]) return 0;
+    if (wpath[i] != 0) return 0;
+    *data = image;
+    *size = sizeof image;
+    return 1;
+}
+
+static void to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+}
+
+int main(void)
+{
+    uint16_t wpath[300];
+
+    to_utf16(unlifted_path, wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    R[0] = 99u;
+    ss_imp_LoadLibraryW();
+    CHECK(g_peek_calls > 0);
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 126u);
+
+    to_utf16(missing_path, wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    g_last_err = 0u;
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 126u);
+    return 0;
+}
+"#;
+
+/// PIN-04: a real module whose image the link cannot map (ss_realmod_map_image answers -1, as when its separate module fails to load) answers
+/// LoadLibrary with NULL and ERROR_MOD_NOT_FOUND. The module stays not loaded, keeps no reference, and a later request tries again.
+const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static int g_map_calls;
+
+const ss_realmod_entry ss_realmod_table[] = { { "unlifted_plugin.dll", UINT64_C(0x10000000) } };
+const uint64_t ss_realmod_count = 1;
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    (void)idx;
+    g_map_calls++;
+    return -1;
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    fprintf(stderr, "UNEXPECTED ss_call_guest: DllMain ran for an image that did not map\n");
+    abort();
+}
+
+int main(void)
+{
+    CHECK(ss_realmod_find("unlifted_plugin.dll") == 0);
+    CHECK(ss_realmod_loaded(0) == 0);
+
+    g_last_err = 0u;
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == 0);
+    CHECK(g_map_calls == 1);
+    CHECK(g_last_err == 126u);
+    CHECK(ss_realmod_loaded(0) == 0);
+    CHECK(ss_realmod_image_mapped(0) == 0);
+
+    g_last_err = 0u;
+    CHECK(ss_realmod_load("LoadLibraryExW", 0) == 0);
+    CHECK(g_map_calls == 2);
+    CHECK(g_last_err == 126u);
+    CHECK(ss_realmod_loaded(0) == 0);
+    return 0;
+}
+"#;
+
+fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, harness).expect("write C harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            opt,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .args(units.iter().map(|unit| runtime_dir.join(unit)))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the C harness");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled C harness");
+
+    assert!(
+        run.status.success(),
+        "C harness `{tag}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
+    run_linked_c_harness(
+        "load_isolated",
+        C_LOAD_ISOLATED_HARNESS,
+        &["ss_load.c", "ss_modules.c"],
+        "-O2",
+    );
+}
+
+// ss_realmod.c's weak table and count are const with a default initializer. gcc at -O2 folds its reads of them to the default, so
+// the harness's table is not seen there; the harness is therefore built at -O0.
+#[test]
+fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
+    run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
+}

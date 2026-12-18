@@ -102,6 +102,9 @@ export class LazyFileError extends Error {
   }
 }
 
+/** a read of a lazy file whose download failed (its state is FAILED once its asks are used up): the file is missing for the engine */
+export class LazyDownloadError extends LazyFileError {}
+
 /** the page's end: sets the state of one lazy file once its bytes are in the stored copy (or the download failed) */
 export class LazyFileFeed {
   private readonly states: Int32Array;
@@ -326,7 +329,7 @@ export class LazyFileSource implements ByteSource {
     }
     if (waited) this.onWait?.(this.path, performance.now() - t0);
     if (this.client.state(slot) !== LAZY_READY)
-      throw new LazyFileError(`${this.path}: the download failed (${lazyFailText(this.client.failure(slot))})`);
+      throw new LazyDownloadError(`${this.path}: the download failed (${lazyFailText(this.client.failure(slot))})`);
     if (at < 0 || at >= this.length || dst.length === 0) return 0;
     const total = Math.min(dst.length, this.length - at);
     let done = 0;

@@ -30,7 +30,7 @@
  *  2b. an API set contract name ("api-" / "ext-" prefix; decision 0238, api_set_load below): the loader's redirection to the host DLL of the schema (ss_apiset_resolve): the host's handle and one more reference when the host is a virtual module;
  *     a contract that the schema maps to no host fails (NULL, ERROR_MOD_NOT_FOUND); a host that is not a virtual module of this environment stops by name; a contract that the schema lacks goes on like any other bare name (3.);
  *  3. anything else (the DLLs of FLEngine's own plug-ins and tools and any name nobody has measured): the standard search over the virtual volume (decision 0233, search_volume below). No handle is ever
- *     invented: a file of the volume that cannot run stops by name; a search that finds nothing fails like the pages say (NULL, ERROR_MOD_NOT_FOUND). (Before decision 0233 this case stopped, and decision
+ *     invented: a file of the volume that cannot run fails like a search that finds nothing (NULL, ERROR_MOD_NOT_FOUND; the load is isolated, PIN-04); a search that finds nothing fails like the pages say. (Before decision 0233 this case stopped, and decision
  *     0209's soft stop or decision 0178's SS_LOADLIB_MISSING answered it in an exploration.)
  * A name with a path ('\\', '/' or ':') is load_with_path() below (decision 0233): the search of a full path, or of a relative path appended to
  * the directories of the search order, ends without a module when the virtual volume holds no file there. A name longer than
@@ -189,7 +189,7 @@ static void read_ansi_name(const char *api, uint64_t p, uint16_t *buf, size_t *n
  * c0000135 to ERROR_MOD_NOT_FOUND; S-load1-code). What is searched is the virtual volume (decision 0018), which holds no module file unless a build puts one there:
  *  1. the link's path table (decision 0183, opt-in) maps the path to a real module: the file must be on the volume, else NULL / 126; on the volume the real module loads (DllMain runs before this returns);
  *  2. a file of the volume at the full path (or at the relative path under a directory of the search order) is a module file that this run cannot load: native code that was not lifted into the build does not run, and no
- *     handle is invented for it: stop by name (the boundary (b) of decision 0233);
+ *     handle is invented for it: NULL and ERROR_MOD_NOT_FOUND, logged as load-isolated (the boundary (b) of decision 0233; PIN-04: the run goes on);
  *  3. the base name is a virtual module (kernel32.dll ...): the module has no path in this environment (ss_modules.c), so neither a handle nor a failure is true: stop by name;
  *  4. otherwise the search ends without a module: NULL, ERROR_MOD_NOT_FOUND (the boundary (a)). A full path on another drive than C: ends the same way (the volume has the drive C: only, decision 0018).
  * Forms that the volume does not model stop by name as they did: a UNC or device prefix, a drive-relative name (C:name), a ':' elsewhere. */
@@ -297,15 +297,6 @@ static int search_volume(const char *api, const uint16_t *rel, size_t rn, int fu
     return hit(api, rel, rn, own, found);
 }
 
-/* the volume holds a module file that this build cannot run (the boundary (b)) */
-static void stop_file_not_a_module(const char *api, const char *shown)
-{
-    char why[LOAD_PATH_MAX + 240];
-    snprintf(why, sizeof why,
-             "the virtual volume holds a file at \"%s\" but it is not a module of this build (native code that was not lifted does not run; no handle and no failure is invented for it; decision 0233)", shown);
-    ss_stop(api, why);
-}
-
 extern void ss_vfs_note_missing(const char *api, uint32_t err, const uint16_t *w, size_t n) __attribute__((weak));   /* C-3 (#1316): a link without ss_vfs.c writes no line */
 
 /* C-3 (#1316): a module that is not found gives NULL and ERROR_MOD_NOT_FOUND (as before), and its name is written to the engine's log (ss_vfs_note_missing). */
@@ -314,6 +305,14 @@ static void not_found(const char *api, const uint16_t *u, size_t n)
     if (ss_vfs_note_missing) ss_vfs_note_missing(api, SS_ERROR_MOD_NOT_FOUND, u, n);
     ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
     R[0] = 0;
+}
+
+/* the volume holds a module file that this build cannot run (the boundary (b) of decision 0233: native code that was not lifted does not run, and no handle is invented for it). The load is isolated
+ * (PIN-04): the call answers as for a module that is not there (NULL and ERROR_MOD_NOT_FOUND) and the run goes on, so one plug-in that cannot run does not end the whole session. */
+static void unlifted_not_found(const char *api, const char *shown, const uint16_t *u, size_t n)
+{
+    fprintf(stderr, "load-isolated: unlifted module \"%s\" -> ERROR_MOD_NOT_FOUND\n", shown);
+    not_found(api, u, n);
 }
 
 /* 1 when the folder part of u (the units before `base`, the position after the last separator) is C:\Windows, C:\Windows\System32 or C:\Windows\SysWOW64 (the folders where a Windows installation keeps its DLLs; without case, '/' as '\') */
@@ -378,7 +377,8 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
     }
     if (!rooted_other && search_volume(api, u, n, full, 0, found)) {   /* 2. */
         ascii_of(found, shown, sizeof shown);
-        stop_file_not_a_module(api, shown);
+        unlifted_not_found(api, shown, u, n);
+        return;
     }
     {   /* 3. the base name is a virtual module or a DLL on the roster, in a folder where Windows keeps its DLLs */
         size_t bn = n - base;
@@ -470,7 +470,7 @@ static size_t bare_rel(const uint16_t *u, size_t n, uint16_t *rel)
 }
 
 /* LoadLibrary after the arguments are read: table name -> handle and one more reference; absent name -> NULL and
- * 126; a name with a path -> load_with_path; any other name: the search of the volume (decision 0233), which fails with NULL and 126 or, for a file that is there but cannot run, stops by name. */
+ * 126; a name with a path -> load_with_path; any other name: the search of the volume (decision 0233), which fails with NULL and 126, also for a file that is there but cannot run (load-isolated). */
 static void load_by_name(const char *api, const uint16_t *u, size_t n)
 {
     char name[LOAD_NAME_MAX + 8];
@@ -524,7 +524,7 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
                  name);
         ss_stop(api, why);
     }
-    {   /* decision 0233: no module of the build claims the bare name, so "the function uses a standard search strategy" over the volume (search_volume): a file of the volume that this run cannot load stops by name,
+    {   /* decision 0233: no module of the build claims the bare name, so "the function uses a standard search strategy" over the volume (search_volume): a file of the volume that this run cannot load fails as a missing one (PIN-04),
          * and a search that ends without a module fails ("If the function cannot find the module, the function fails"; NULL and ERROR_MOD_NOT_FOUND). Replaces decision 0178's exploration switch SS_LOADLIB_MISSING and the
          * soft stop of decision 0209 at this place: the failure is the page's, not an exploration. */
         uint16_t rel[LOAD_NAME_MAX + 8], found[LOAD_PATH_MAX + 1];
@@ -533,7 +533,8 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
 
         if (search_volume(api, rel, rn, 0, 0, found)) {
             ascii_of(found, shown, sizeof shown);
-            stop_file_not_a_module(api, shown);
+            unlifted_not_found(api, shown, u, n);
+            return;
         }
         not_found(api, u, n);
     }
