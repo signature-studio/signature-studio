@@ -11,6 +11,7 @@ import { DEPENDABOT_LOGIN, MODEL_REF_RE, REVIEW_BOT_LOGIN, isValidModelRef } fro
 export { MODEL_REF_RE, isValidModelRef };
 export const REVIEW_MARKER_PREFIX = '<!-- harness-v2:llm-review:';
 export const MAX_DIFF_CHARS = 160000;
+export const MAX_DELETED_FILE_DIFF_CHARS = 4096;
 export const MAX_ISSUE_CHARS = 6000;
 export const MAX_DISPLAY_FINDINGS = 20;
 export const MAX_FINDING_MESSAGE_CHARS = 2000;
@@ -74,6 +75,36 @@ function defaultRunGit(args) {
   });
 }
 
+// Omits >4 KiB pure-deleted file bodies when the uncollapsed diff exceeds maxChars, preventing
+// multi-chunk timeouts on bulk-deletion PRs while keeping all added/modified/renamed hunks 100% verbatim
+// (intentionally does NOT set truncated=true so demolition PRs remain approvable; protected-path deletions
+// are enforced fail-closed by guard/flags.sh --diff-filter=D and guard/judge.sh git diff --quiet, and
+// collapsed bodies remain directly readable in the base workspace).
+export function collapseLargeDeletedFiles(diffText = '', maxDeletedChars = MAX_DELETED_FILE_DIFF_CHARS) {
+  const text = String(diffText ?? '');
+  if (!text) return '';
+  const limit = Math.max(0, Number(maxDeletedChars) || MAX_DELETED_FILE_DIFF_CHARS);
+  const sections = text.split(/(?=^diff --git )/m);
+  let changed = false;
+  const out = sections.map((section) => {
+    if (section.length <= limit) return section;
+    const firstHunkIdx = section.indexOf('\n@@ ');
+    if (firstHunkIdx === -1) return section;
+    const header = section.slice(0, firstHunkIdx);
+    if (!/^deleted file mode \d+/m.test(header) || !/^\+\+\+ \/dev\/null$/m.test(header)) {
+      return section;
+    }
+    const body = section.slice(firstHunkIdx + 1);
+    let deletedLines = 0;
+    for (const line of body.split('\n')) {
+      if (line.startsWith('-')) deletedLines += 1;
+    }
+    changed = true;
+    return `${header}\n@@ -1,${deletedLines} +0,0 @@ [pure deleted file body omitted: ${deletedLines} lines, ${body.length} chars; inspect in base workspace]\n`;
+  });
+  return changed ? out.join('') : text;
+}
+
 export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHARS, runGit = defaultRunGit } = {}) {
   const base = String(baseRef ?? '').trim();
   const head = String(headRef ?? '').trim();
@@ -90,7 +121,8 @@ export function buildContextualDiff(baseRef, headRef, { maxChars = MAX_DIFF_CHAR
   ];
   const collected = [];
   for (const { mode, flag } of modes) {
-    const diff = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
+    const raw = String(runGit(['diff', '--no-renames', flag, range, '--']) ?? '');
+    const diff = raw.length > limit ? collapseLargeDeletedFiles(raw) : raw;
     collected.push({ mode, diff });
     if (diff.length <= limit) {
       return selectDiffVariant(collected, limit);
@@ -729,7 +761,7 @@ export function buildReviewPrompt({
     ? `## Unified Diff (Chunk ${chunkIndex} of ${chunkTotal})`
     : '## Unified Diff';
   const chunkNote = isChunked
-    ? `Note: This large PR diff is split into ${chunkTotal} complete chunks with zero omitted hunks. You are reviewing Chunk ${chunkIndex}/${chunkTotal}. Audit every hunk in this chunk thoroughly against AGENTS.md and the linked Issue; do NOT reject solely because other files listed in Diff Stat appear in other chunks.`
+    ? `Note: This large PR diff is split into ${chunkTotal} chunks covering all added/modified/renamed hunks (oversized >4 KiB pure-deleted file bodies may be summarized to headers and line counts when the uncollapsed diff exceeds the chunk limit). You are reviewing Chunk ${chunkIndex}/${chunkTotal}. Audit every hunk in this chunk thoroughly against AGENTS.md and the linked Issue; do NOT reject solely because other files listed in Diff Stat appear in other chunks.`
     : '';
   const issueSection = issue
     ? [
