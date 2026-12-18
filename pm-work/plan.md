@@ -67,7 +67,7 @@
 従来の C-1〜C-6 から欠落していた DAW 必須機能・信頼境界・検証強化であり、優先度順に Actions タスクとして直接起票・実装する。
 
 1. **信頼境界 P0（最優先）**
-   - `DLV-01`・`WEB-09`（`app/worker/index.ts`・`app/src/ui/`）: `/_wv2/` 内蔵ブラウザ（WebView2 プロキシ）を別オリジンおよび `sandbox` 属性付き iframe へ隔離し、第三者ページからアプリ OPFS や `/api/client-error` へ到達するリスクを遮断する。
+   - `DLV-01`・`DLV-11`・`WEB-09`（`app/worker/index.ts`・`app/shared/net-proxy.ts`・`app/src/ui/`、ADR-012 の 2 段階分離）: 同一ホスト `/_wv2/` iframe への `allow-same-origin` なし `sandbox` 付与は Cloudflare Access `checkAccess()`・`navigator.serviceWorker`・`maybeRedirectEscapedWv2Iframe()`・上流セッションと物理的に両立しないため、Stage 1（`#2234`）で同一ホスト防御強化（`checkAccess()` fail-closed 維持、16 MiB HTML/CSS 書換え上限、`Sec-Fetch-Site`/CSRF 検証、`WV2_FRAME_CSP` 強化＋トップレベル文書遮断、親ページ `pageerror` 隔離）を先行実装し、第三者ページをアプリ OPFS・`/api/client-error` からオリジン分離する真の別オリジン隔離（`wv2.<domain>` 専用ルート＋Access ポリシー）は Stage 2 運用者インフラマイルストーンとして分離する。
    - `WEB-18`（`app/src/main.ts`）: 本番配信からテスト専用の `window.__app` 公開と常設画素読出し口を除去する。
 2. **Win32 Import 分母 CI（`IMP-01`）**
    - `lift/crates/ss-wasmgen/src/gen_tables.rs`・`lift/runtime/ss_runtime.h` の未登録 import サイレントスキップを解消するため、ゲスト全モジュールが要求する静的・遅延・序数 import の全量を機械列挙しランタイム応答表と照合する検査を CI へ追加する。
@@ -195,7 +195,7 @@
 ## 6. `pm-triage` 起票ガードレールと優先順位（`L-037`・`L-118`・`L-121`・`L-126`）
 
 - **最優先トラック**:
-  1. Category C 信頼境界 P0（`DLV-01`/`WEB-09` `/_wv2/` 隔離、`WEB-18` `window.__app` 本番除去）
+  1. Category C 信頼境界 P0（ADR-012 Stage 1 `/_wv2/` 同一ホスト防御強化 `DLV-11`/`WEB-09`、真の別オリジン `DLV-01` は Stage 2 運用者インフラマイルストーン、`WEB-18` `window.__app` 本番除去）
   2. C-3 `L-127` 全データ同梱 4 タスク DAG（`#2018`→`#2020`→`#2021`→`#2022`）
   3. C-5 案 B 段階的基盤（Stage 1: Gate 1 `PEX-20` + 案 A 廃止 Issue → Gate 2 Fruity Wrapper E2E 4 本 → Gate 3 代表 1 製品の一貫動作確認）完了後に Stage 2（残り 24 製品の並列個別統合）へ展開
   4. C-4 構造基盤（`PIN-02`/`PIN-03` アドレス空間脱却、`PIN-14` 一括定義生成、`PIN-04` 障害隔離、`PIN-05`〜`PIN-07` 実動検証と E2E 復帰、および GPU/CLR 10 件向けの WebGL2-OpenGL・D3D11/CLR 基盤先行タスク）
