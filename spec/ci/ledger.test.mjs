@@ -13,14 +13,8 @@ const LEDGER = 'pm-work/ledger/instructions.tsv';
 const HEADER = ['id', 'date_jst', 'source', 'text', 'enforcement'];
 const WORKFLOWS = new Set(['ci.yml', 'worker.yml', 'review.yml', 'pm.yml', 'quarantine.yml', 'dispatch.yml']);
 
-// Targets that land in sibling Harness V3 PR-V3-4 (bridge Durable Object cutover).
-// Remove each entry once the file exists on main; existing files are always checked for real.
-const PENDING = new Set([
-  'spec/bridge/state-machine.test.mjs',
-  'spec/bridge/dependabot.test.mjs',
-  'spec/bridge/webhooks.test.mjs',
-  'spec/bridge/client-error.test.mjs',
-]);
+// All Harness V3 targets now exist on disk; keep strict zero-pending verification.
+const PENDING = new Set();
 
 const TOKEN_RES = [
   ['manual', /^manual$/],

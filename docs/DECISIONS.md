@@ -23,15 +23,14 @@
 
 ## ADR-002: `L-130` 孤立作業者の 180 分超過自動復旧（Layer 4b / 4c / 4d）
 
-- **状態**: 実装済み（Layer 4b: PR `#2078`、Layer 4c・Layer 4d 拡張済み）
+- **状態**: Harness V3（ADR-011）へ置換済み（旧実装: Layer 4b PR `#2078`・Layer 4c/4d 拡張）
 - **背景**: 依頼者指示 `L-130` により、Layers 1〜3 の恒久耐障害性（`#1906`・`#2031`・`#2034`・`#2049`・`#2058`）の上で、1 回限りの手動復旧ではない狭い恒久的な自動復旧例外を設ける方針が示された。
 - **決定（エージェント自律設計）**:
   - `oc-bridge` の `scheduled()`（`*/2 * * * *`）内で `agent_kill_switch === "off"` 時のみ動作し、`L-111` を維持して `actions: read` 権限を一切追加しない。
   - タイムアウト閾値を **180 分（3 時間）厳密超過** とする（`agent-v2.yml` の直列ジョブ上限合計 `10+135+10+10+10 = 175 分` を厳密に超過する数学的根拠に基づく）。
-  - 2 パス実行: Pass 1 で孤立 `In progress`（未終了リースまたは結果 Webhook 欠損）を優先処理し、残余予算で Pass 2（Layer 4d: 0 オープン検証済み worker PR かつ未開始の `Ready` 起動トリガー消失）を処理する。
-  - 1 tick 上限は `maxDeadWorkerRecoveriesPerTick = 8`、Workers サブリクエスト上限は `MAX_SCHEDULED_SUBREQUESTS = 40` とし、180 分以上の欠損なしコメント履歴検証と 180 分以内の復旧マーカー未投稿を必須とする。
-  - `In review`・`Backlog`・`Done`・`pm-decomposed`・`needs-owner`・180 分以内の稼働中タスクには触れない。
-- **残余リスク**: 180 分超の極端な Actions キュー待ちでも、`agent-v2-<N>` 非キャンセル直列化と `select-targets.mjs` の `isTriggerSuperseded` / `openAgentPrs > 0` により重複実行を抑止する。
+  - Harness V3（ADR-008・ADR-011・`docs/HARNESS_V3.md` §6）では、旧コメント履歴走査に基づく 2 パス復旧（Layer 4b/4c/4d）を廃止し、**1 tick 最大 40 サブリクエスト（`MAX_SCHEDULED_SUBREQUESTS = 40`、`ghRest` リトライおよび全 DO ack/fail/KV 呼び出しを計測する 10 予備枠を含む。`spec/bridge/cron.test.mjs` で検証）** の枠内で、SQLite Durable Object `BridgeStateDO` の (1) キルスイッチ再開ドレイン（`Ready` 起動＋保留中 `InReview` 自動マージ再確認）／定常 `Ready` 起動スイープ（経過 > 5 分）、(2) `Running` リース超過（`> 180m`、1 tick 上限 `maxDeadRecoveriesPerTick = 8`）による `cron.lease_expired` 復旧、(3) 単一 SQLite トランザクション内の永続 Outbox（60 秒 in-flight リース付き）＋ `alarm()` 再送、を実行する。これにより起動トリガー欠損（旧 Layer 4d）を構造的に防止し、コメント履歴の走査を不要にしている。
+  - `InReview`・`Backlog`・`Done`・`Halted`（`needs-owner`）・180 分以内の稼働中タスクには触れない。
+- **残余リスク**: 180 分超の極端な Actions キュー待ちでも、`dispatch.yml` の `dispatch-worker-<N>` 非キャンセル直列化と `idempotency_key` により重複実行を抑止する。
 
 ## ADR-003: `C-03` Trusted-Operator HEAD E2E 検証フロー
 
@@ -66,13 +65,13 @@
 
 ## ADR-006: モデルエスカレーション・再分解・再試行制御の実装閾値
 
-- **状態**: 現行運用中（`L-113`・`L-117`・`L-119`・`L-126` 実装パラメータ）
+- **状態**: Harness V3（ADR-011）へ一部置換済み（`L-113`・`L-117`・`L-119`・`L-126`・`L-134` 実装パラメータ）
 - **決定（エージェント自律設計）**:
-  - `OPENCODE_MODEL_SLOW` 単発起動閾値: 作業/判定/diff-review 実質失敗 4 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 5 回、または実質失敗合計 6 回（インフラ・`open-pr`・マージコンフリクト再試行は除外）。
-  - 前提分解（`pm-triage`）: Issue 単位最大 `MAX_DECOMPOSE_PER_ISSUE = 3`（1 回 1 件）、再分解要求間隔 `DECOMPOSE_RETRIGGER_INTERVAL = 3`。
-  - 停滞 `In progress` モノリス分割閾値: `MIN_STALLED_IN_PROGRESS_FAILED_ATTEMPTS = 3`（0 オープン PR・非分割子のみ）。
-  - `oc-bridge` 制御上限: 1 スイープ最大起動 `maxLaunchesPerSweep = 20`、キルスイッチ再開最大 tick `MAX_RESUME_TICKS = 10`（1 tick 最大 40 サブリクエスト）、`pr-review:rerun` / `auto-merge:recheck` クールダウン 120 秒、Merge Queue 同一 SHA 退去再確認上限 `MAX_MQ_RECHECK_PER_SHA = 1`（2 回目以降は `merge-conflict` 復旧へ昇格）。
-- **注記**: 依頼者指示 `L-134`（`L-134a` PR `#2217` 記録）により、`oc-bridge` のスマートデッドロックサーキットブレーカー（`HRN-02`/`GHS-01`/`GHS-02`、後続 PR `#2216`）および 1 サイクル `decompose-request` 上限 `3` 回（`GHS-12`、後続 PR `#2215`）の部分改定が認可されている。具体的な数値閾値・診断正規化・リセット境界の実装パラメータは、各実装 PR と同時に本 ADR へ追記する。
+  - `OPENCODE_MODEL_SLOW` 単発起動および自動停止閾値は ADR-011 により Harness V3 の値（同一失敗 4 回、実質失敗 12 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 10 回、単発 `OPENCODE_MODEL_SLOW` 後に `Halted` へ遷移、`stage=infra` は除外）へ置き換えた（`docs/HARNESS_V3.md` §3）。
+  - 前提分解（`pm` `mode=decompose`）: Issue 単位最大 `maxDecomposeRequests = 3` / `maxPmDecomposed = 3`（1 回 1 件、`MAX_ISSUES_PER_DECOMPOSE = 1`、`L-126`）、実質失敗 3 回ごと（`decomposeCadence = 3`）。
+  - `oc-bridge` 制御上限: 1 tick 最大 40 サブリクエスト（`MAX_SCHEDULED_SUBREQUESTS = 40`、`ghRest` リトライおよび全 DO ack/fail/KV 呼び出しを含む 10 予備枠、`spec/bridge/cron.test.mjs` で検証）、1 スイープ最大起動 `maxLaunchesPerSweep = 20`、キルスイッチ再開最大 tick `maxResumeTicks = 10`、`auto-merge` 再確認クールダウン 120 秒、Merge Queue 同一 SHA 退去再確認上限 `maxMqRecheckPerSha = 1`（初回かつチェック緑・承認済み・非 dirty なら `review-recheck` `auto-merge` を 1 回のみ再送し、2 回目以降または競合時は `merge-conflict` 復旧へ昇格）。
+  - Merge Queue の双方向退去・マージ後解放（Dependabot ↔ agent PR）は `BridgeStateDO` の SQLite テーブル（`issues` / `dependabot_prs`）とクールダウン制御で実装し、Path B の統一マーカー `<!-- harness-v3:dispatch {json} -->`（`target=review-recheck` / `target=dependabot-ci`、`reason=dequeued-release`）で起動する。旧 `<!-- project-bridge:* source=dequeued -->` マーカーと `dependabot-pr.mjs` の旧コメント解析は `L-103` に従い撤去した。
+- **注記**: 依頼者指示 `L-134` に基づくスマートデッドロックサーキットブレーカーと `decompose` 上限 `3` 回の確定パラメータは本 ADR および ADR-011・`docs/HARNESS_V3.md` §3 に一元管理する。
 
 ## ADR-007: 外部プラグイン統合方式の確定 — 案 B（ゲスト内 Fruity Wrapper 一本化、`PEX-01`）
 
@@ -90,7 +89,7 @@
 - **決定（エージェント自律設計）**:
   - `issue_comment` を受けるのは `.github/workflows/dispatch.yml` 1 本だけとする。ジョブ単位で作成者 `oc-bridge-for-signature-studio[bot]` と 1 行目のマーカー `<!-- harness-v3:dispatch {json} -->` を検証し、`workflow_call` で `worker.yml`・`pm.yml`・`ci.yml`（Dependabot）・`review.yml`（再確認）へ振り分ける。JSON 契約と検証規則は `docs/HARNESS_V3.md` §5 を一次定義とする。
   - 作業結果の報告は `oc-worker-for-signature-studio[bot]` が Issue へ投稿する `<!-- harness-v3:report {json} -->` コメントだけで行う。Actions からは `POST /internal/report` を呼ばない（新しいリポジトリシークレットが必要になるため）。
-  - `oc-bridge` の `DISPATCH_MODE` は既定 `comment-router`（Path B）とする。将来 `actions: write` が付与された場合は、`workflow-dispatch`（Path A）へ設定だけで切り替えられる構造にしておく。切り替える場合は `guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` のトリガー規則も同時に改定する。
+  - `oc-bridge` の `DISPATCH_MODE` は現行 `comment-router`（Path B）のみを実装し、未実装の `workflow-dispatch` が指定された場合は fail-closed で拒否する。将来 `actions: write` が付与されて Path A へ移行する場合は、`worker.yml`・`pm.yml`・`review.yml`・`ci.yml` の `workflow_dispatch` トリガー追加、`guard/deploy-lint.sh`、`spec/ci/workflows.test.mjs`、`oc-bridge` のディスパッチ実装を同一コミットで改定する。
 - **残余リスク**: 人間のコメントでも `dispatch.yml` は起動して `skipped` になる（1,000 run あたり約 100〜150）。また、マーカーを偽装したコメントは作成者フィルタだけで拒否している。
 
 ## ADR-009: 本番 R2 アセットの世代保持（D3）
@@ -119,7 +118,7 @@
 - **決定（エージェント自律設計）**:
   - ワークフローは `ci.yml`・`worker.yml`・`review.yml`・`pm.yml`・`quarantine.yml`・`dispatch.yml` の 6 本とする。`workflow_call` は再利用ワークフローに限り、`workflow_dispatch` は `quarantine.yml` に限る。`L-039` のトリガー条項（`agent.yml` 前提）は `L-136` によって置き換えられたものとして扱い、台帳 5 列目に `superseded:L-136;adr:ADR-011` と記録する。
   - 必須チェック名 `Merge Gate (app-ci)`・`Merge Gate (engine-build)` は `ci.yml` から出し、ruleset は変更しない。外部 `uses:` はすべて 40 桁 SHA で固定する。ジョブ単位の `permissions:`、インライン `run:` 15 行以下、処理本体を `tools/harness/` に置くことは、`guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` が構造的に検査する。旧来の YAML 行数上限は廃止する。
-  - `oc-bridge` は SQLite Durable Object `BridgeStateDO` と純粋な状態機械へ置き換える。停止閾値は同一失敗 4 回、実質失敗 12 回、CHANGES_REQUESTED 10 回とし、`OPENCODE_MODEL_SLOW` への切替は 1 回に限る（`L-113`・`L-134`）。これにより ADR-006 の閾値は置き換えられる。
+  - `oc-bridge` は SQLite Durable Object `BridgeStateDO` と純粋な状態機械へ置き換える。停止閾値は同一失敗 4 回、実質失敗 12 回、CHANGES_REQUESTED 10 回とし、`OPENCODE_MODEL_SLOW` への切替は 1 回に限る（`L-113`・`L-134`）。これにより ADR-006 の閾値は置き換えられる。KV キーは `L-103` に従い V3 専用名前空間（`v3:client_error_fp:`・`v3:client_error_window:`・`v3:kill_switch_resume`）へ分離し、旧 V2 キーの読込経路を一切置かず、切替後に旧 KV キーを明示削除する。`pm-work/project-bridge/wrangler.jsonc` の廃止（`cf` CLI `cloudflare.config.ts` 移行、`L-103`）に限り `guard/flags.sh` に単一ファイル除外を置く（`spec/ci/guard.test.mjs` で保護維持を検証）。DO SQLite には外部からの直接書込経路がないため、空 DO の初回初期化・障害復旧用の恒久的な運用者ルート `POST /internal/seed`（`BRIDGE_INTERNAL_SECRET` HMAC 必須・insert-only・`authorTrusted` 既定 `false`・`InReview` は `activePrNumber`/`activePrSha` 必須・`Running` はリース自動設定）を備える。
   - ハーネス用スクリプトは `tools/harness-v2/` から `tools/harness/` へ移し、保護パスの一次定義は `tools/harness/constants.mjs` に一本化する。`L-025` に従い CODEOWNERS は置かない。
   - 仕様テストは `spec/ci/`・`spec/harness/`・`spec/bridge/` の振る舞いテストへ置き換える。台帳 5 列目は構造化された値（`guard:`・`test:`・`ruleset:`・`workflow:`・`manual`・`superseded:`・`adr:`）とし、`spec/ci/ledger.test.mjs` が参照先の実在を検査する（`HRN-18`）。
   - ドキュメントは `AGENTS.md`（作業者契約、10,240 バイト未満）、`pm-work/ledger/instructions.tsv`、本書、`docs/HARNESS_V3.md`（15,000 バイト未満）の 4 つに分ける。`docs/HARNESS_V2.md` と `pm-work/AGENTS.md` は削除する。

@@ -14,7 +14,6 @@ import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN } from '../../tool
 import { readEndpoint } from '../../tools/harness/read-endpoint.mjs';
 import {
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
-  MERGE_CONFLICT_MARKER,
   analyzeMergeConflictHistory,
   buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
@@ -30,6 +29,7 @@ import {
   isCleanMergeEligible,
   isUpToDateMergeConflictRecovery,
   normalizeFailureSignature,
+  parseBridgeWorkerDispatch,
   selectFailingActionJobIds,
   shouldGenerateHandoff,
   signBridgePayload,
@@ -497,10 +497,14 @@ test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execut
   }
 });
 
-test('worker-handoff & prepare-worker-branch.sh: fail-closed metadata gating and V2 merge-recovery predicates', () => {
+test('worker-handoff & prepare-worker-branch.sh: fail-closed metadata gating and V3 merge-recovery predicates', () => {
   const HEAD_SHA = 'a'.repeat(40);
   const OTHER_SHA = 'b'.repeat(40);
-  const conflictComment = { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body: MERGE_CONFLICT_MARKER };
+  const makeDispatchComment = (reason, attempt = 1) => ({
+    user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
+    body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 42, attempt, model_tier: 'primary', reason, idempotency_key: `worker:42:${attempt}` })} -->\nBridge V3 dispatch.`,
+  });
+  const conflictComment = makeDispatchComment('merge-conflict', 2);
   const changesReqReview = {
     id: 10,
     state: 'CHANGES_REQUESTED',
@@ -517,11 +521,39 @@ test('worker-handoff & prepare-worker-branch.sh: fail-closed metadata gating and
   };
   const failingCheck = [{ id: 1, name: 'Tier-0 Fast Gate', status: 'completed', conclusion: 'failure' }];
 
-  // Predicate unit tests
+  // Predicate unit tests (V3 harness-v3:dispatch contract; legacy project-bridge:run* ignored per L-103)
+  assert.equal(parseBridgeWorkerDispatch(conflictComment.body)?.reason, 'merge-conflict');
+  assert.equal(parseBridgeWorkerDispatch('<!-- project-bridge:run:merge-conflict -->'), null);
+  assert.deepEqual(
+    analyzeMergeConflictHistory([
+      { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body: '<!-- project-bridge:run:merge-conflict -->' },
+    ]),
+    { conflictRetries: 0, activeMergeConflict: false, mergeConflictCycle: false },
+  );
   assert.deepEqual(analyzeMergeConflictHistory([conflictComment]), {
     conflictRetries: 1,
     activeMergeConflict: true,
     mergeConflictCycle: true,
+  });
+  assert.deepEqual(analyzeMergeConflictHistory([conflictComment, makeDispatchComment('worker-agent', 3)]), {
+    conflictRetries: 1,
+    activeMergeConflict: false,
+    mergeConflictCycle: true,
+  });
+  assert.deepEqual(analyzeMergeConflictHistory([conflictComment, makeDispatchComment('operator-sendback', 3)]), {
+    conflictRetries: 0,
+    activeMergeConflict: false,
+    mergeConflictCycle: false,
+  });
+  assert.deepEqual(analyzeMergeConflictHistory([conflictComment, makeDispatchComment('ci-failure', 3)]), {
+    conflictRetries: 1,
+    activeMergeConflict: false,
+    mergeConflictCycle: false,
+  });
+  assert.deepEqual(analyzeMergeConflictHistory([conflictComment, makeDispatchComment('review-sendback', 3)]), {
+    conflictRetries: 1,
+    activeMergeConflict: false,
+    mergeConflictCycle: false,
   });
   assert.equal(isCleanMergeEligible([conflictComment], [], []), true);
   assert.equal(isCleanMergeEligible([conflictComment, conflictComment], [], []), false);

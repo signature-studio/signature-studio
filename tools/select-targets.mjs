@@ -1,21 +1,15 @@
 #!/usr/bin/env node
-// tools/select-targets.mjs select | claim TARGETS : 作業フロー(.github/workflows/agent-v2.yml)が起動する Issue を決める。
-// チケット・エージェントの状態は全て GitHub Project #3 と pm-work/project-bridge で管理する(ready/pm-hold/running/failed ラベルや /retry は廃止)。
-// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:dead-worker-recovery --> / <!-- project-bridge:run:sendback --> / <!-- project-bridge:run:llm-sendback --> / <!-- project-bridge:run:retry --> / <!-- project-bridge:run:merge-conflict --> / <!-- project-bridge:run:unblocked-retry --> / <!-- project-bridge:run:ci-failure sha=<40hex> --> コメントのみ。
+// tools/select-targets.mjs select | claim TARGETS : Harness V3 helper for worker PR identity and issue eligibility checks.
+// Parses canonical V3 Path B dispatch comments (`<!-- harness-v3:dispatch {json} -->`) from oc-bridge[bot].
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './harness/constants.mjs';
 
-export const BRIDGE_RUN_MARKER = '<!-- project-bridge:run -->';
-export const BRIDGE_DEAD_WORKER_RECOVERY_MARKER = '<!-- project-bridge:run:dead-worker-recovery -->';
-export const BRIDGE_SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
-export const BRIDGE_LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
-export const BRIDGE_RETRY_MARKER = '<!-- project-bridge:run:retry -->';
-export const BRIDGE_MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
-export const BRIDGE_UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
-export const BRIDGE_CI_FAILURE_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
+const BRIDGE_DISPATCH_MARKER_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]*\}) -->/;
+const WORKER_REPORT_MARKER_PREFIX = '<!-- harness-v3:report ';
+const FRESH_LAUNCH_REASONS = new Set(['', 'opened', 'typed', 'reopened', 'unblocked', 'dispatch-launch']);
 
 const maxBuffer = 256 * 1024 * 1024;
 export const DEFAULT_GH_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 45000, 60000];
@@ -30,7 +24,12 @@ const readErrStream = (v) => (Buffer.isBuffer(v) ? v.toString('utf8') : typeof v
 
 export function isTransientGhError(err) {
   if (!err) return false;
-  const text = [readErrStream(err.stderr), readErrStream(err.stdout), String(err.message ?? ''), String(err.code ?? '')].join('\n');
+  const text = [
+    readErrStream(err.stderr),
+    readErrStream(err.stdout),
+    String(err.message ?? ''),
+    String(err.code ?? ''),
+  ].join('\n');
   return TRANSIENT_GH_ERROR_RE.test(text);
 }
 
@@ -52,7 +51,9 @@ export function execGhWithRetry(
       const stderr = readErrStream(err?.stderr);
       if (isTransientGhError(err) && attempt < retryDelaysMs.length) {
         const delayMs = retryDelaysMs[attempt];
-        logFn(`gh ${args[0] ?? ''} transient failure (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms`);
+        logFn(
+          `gh ${args[0] ?? ''} transient failure (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms`,
+        );
         sleepFn(delayMs);
         continue;
       }
@@ -79,21 +80,22 @@ export function parseTriggerComment(comment) {
   if (!comment || comment.user?.type !== 'Bot' || comment.user?.login !== BRIDGE_BOT_LOGIN) {
     return { ok: false, sendback: false };
   }
-  const body = String(comment.body ?? '').trim();
-  if (body === BRIDGE_RUN_MARKER || body === BRIDGE_DEAD_WORKER_RECOVERY_MARKER) {
-    return { ok: true, sendback: false };
+  const firstLine = String(comment.body ?? '')
+    .split('\n', 1)[0]
+    .replace(/\r$/, '')
+    .trim();
+  const match = BRIDGE_DISPATCH_MARKER_RE.exec(firstLine);
+  if (!match) return { ok: false, sendback: false };
+  try {
+    const payload = JSON.parse(match[1]);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.target !== 'worker') {
+      return { ok: false, sendback: false };
+    }
+    const reason = typeof payload.reason === 'string' ? payload.reason : '';
+    return { ok: true, sendback: !FRESH_LAUNCH_REASONS.has(reason) };
+  } catch {
+    return { ok: false, sendback: false };
   }
-  if (
-    body === BRIDGE_SENDBACK_MARKER ||
-    body === BRIDGE_LLM_SENDBACK_MARKER ||
-    body === BRIDGE_RETRY_MARKER ||
-    body === BRIDGE_MERGE_CONFLICT_MARKER ||
-    body === BRIDGE_UNBLOCKED_RETRY_MARKER ||
-    BRIDGE_CI_FAILURE_RE.test(body)
-  ) {
-    return { ok: true, sendback: true };
-  }
-  return { ok: false, sendback: false };
 }
 
 export function isTrustedIssueUser(user) {
@@ -108,9 +110,15 @@ export function isWorkerAgentPull(pr, repo, issueNumber) {
   const num = Number(issueNumber);
   if (!Number.isInteger(num) || num <= 0) return false;
   if (String(pr.head?.ref ?? '') !== `agent/issue-${num}`) return false;
-  const repoLower = String(repo ?? '').trim().toLowerCase();
-  const headRepo = String(pr.head?.repo?.full_name ?? '').trim().toLowerCase();
-  const baseRepo = String(pr.base?.repo?.full_name ?? '').trim().toLowerCase();
+  const repoLower = String(repo ?? '')
+    .trim()
+    .toLowerCase();
+  const headRepo = String(pr.head?.repo?.full_name ?? '')
+    .trim()
+    .toLowerCase();
+  const baseRepo = String(pr.base?.repo?.full_name ?? '')
+    .trim()
+    .toLowerCase();
   return Boolean(repoLower && headRepo === repoLower && baseRepo === repoLower);
 }
 
@@ -128,7 +136,7 @@ export function isTriggerSuperseded(comments, triggerCommentId, { sendback = fal
         return true;
       }
     }
-    if (login === WORKER_BOT_LOGIN && body.startsWith('<!-- harness-v2:status:in-progress')) {
+    if (login === WORKER_BOT_LOGIN && body.startsWith(WORKER_REPORT_MARKER_PREFIX)) {
       return true;
     }
   }
@@ -159,7 +167,10 @@ function readEventContext() {
 }
 
 function state(repo, n, ctx = {}) {
-  const issue = api(`repos/${repo}/issues/${n}`, '{number, state, pull_request, type, user: (.user // null | if . == null then null else {login, type} end), labels: [.labels[]? | {name}]}');
+  const issue = api(
+    `repos/${repo}/issues/${n}`,
+    '{number, state, pull_request, type, user: (.user // null | if . == null then null else {login, type} end), labels: [.labels[]? | {name}]}',
+  );
   const sendback = Boolean(ctx.sendback);
   if (issue.pull_request || issue.state !== 'open' || issue.type?.name !== 'Task' || !isTrustedIssueUser(issue.user)) {
     return { issue, openBlockers: 0, subIssues: 0, openAgentPrs: 0, superseded: false, sendback };
@@ -169,20 +180,23 @@ function state(repo, n, ctx = {}) {
   const commentsPath = ctx.triggerSinceIso
     ? `repos/${repo}/issues/${n}/comments?since=${encodeURIComponent(ctx.triggerSinceIso)}&per_page=100`
     : `repos/${repo}/issues/${n}/comments?per_page=100`;
-  const comments = ctx.triggerCommentId
-    ? JSON.parse(gh('api', '--paginate', '--slurp', commentsPath)).flat()
-    : [];
+  const comments = ctx.triggerCommentId ? JSON.parse(gh('api', '--paginate', '--slurp', commentsPath)).flat() : [];
   const superseded = isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback });
   let openAgentPrs = 0;
   if (!sendback) {
     const owner = String(repo).split('/')[0];
     const ref = `agent/issue-${n}`;
     const pulls = api(`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${ref}`)}&per_page=10`);
-    openAgentPrs = Array.isArray(pulls)
-      ? pulls.filter((p) => isWorkerAgentPull(p, repo, n)).length
-      : 0;
+    openAgentPrs = Array.isArray(pulls) ? pulls.filter((p) => isWorkerAgentPull(p, repo, n)).length : 0;
   }
-  return { issue, openBlockers: blocked.filter((b) => b.state === 'open').length, subIssues: subs.length, openAgentPrs, superseded, sendback };
+  return {
+    issue,
+    openBlockers: blocked.filter((b) => b.state === 'open').length,
+    subIssues: subs.length,
+    openAgentPrs,
+    superseded,
+    sendback,
+  };
 }
 
 export function candidates(eventName, event) {

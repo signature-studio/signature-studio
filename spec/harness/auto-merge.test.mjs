@@ -43,13 +43,12 @@ import {
   touchesReviewGateFiles,
 } from '../../tools/harness/auto-merge-gate.mjs';
 import {
-  BRIDGE_BOT_LOGIN,
   DEPENDABOT_LOGIN,
   REGRESSION_INDEX_FILE,
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
 } from '../../tools/harness/constants.mjs';
-import { extractDependabotEventTrigger, validateDependabotPrPayload } from '../../tools/harness/dependabot-pr.mjs';
+import { validateDependabotPrPayload } from '../../tools/harness/dependabot-pr.mjs';
 import { PERF_BASELINE_PATH } from '../../tools/harness/diff-review.mjs';
 import {
   collectQueuePrNumbersUpToHead,
@@ -1099,21 +1098,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(rec.disarmedNumbers.has(901), true);
     assert.equal(recDisarms.length, 1);
 
-    // dependabot-pr.mjs issue_comment event parsing (fail-closed)
-    const goodEv = extractDependabotEventTrigger('issue_comment', {
-      action: 'created',
-      issue: { number: 902, pull_request: { url: 'https://api.github.com/repos/o/r/pulls/902' } },
-      comment: { user: { login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
-    });
-    assert.deepEqual(goodEv, { ok: true, mode: 'run', prNumber: 902, expectedSha: HEAD_SHA });
-    assert.equal(
-      extractDependabotEventTrigger('issue_comment', {
-        action: 'created',
-        issue: { number: 902, pull_request: {} },
-        comment: { user: { login: 'outsider' }, body: `<!-- project-bridge:dependabot:run ${HEAD_SHA} -->` },
-      }).ok,
-      false,
-    );
+    // dependabot-pr.mjs V3 payload validation (dispatch.mjs validates the issue_comment marker)
     const depPayloadOk = validateDependabotPrPayload({
       pr: makeDependabotPr({ changed_files: 1 }),
       files: [{ filename: 'app/package-lock.json', status: 'modified' }],

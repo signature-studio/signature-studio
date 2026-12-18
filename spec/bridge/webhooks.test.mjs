@@ -1,0 +1,955 @@
+import assert from 'node:assert/strict';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { describe, it } from 'node:test';
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  CRON_LIMITS,
+  resolveDispatchMode,
+} from '../../pm-work/project-bridge/src/config.ts';
+import { parseDispatch } from '../../tools/harness/dispatch.mjs';
+import { clearTokenCache, dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
+import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
+
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+installCloudflareShim();
+const { normalizeWebhook, parseStructuredReport, verifyHmacSha256 } =
+  await import('../../pm-work/project-bridge/src/webhooks.ts');
+const { handleScheduled, isKillSwitchEnabled } = await import('../../pm-work/project-bridge/src/cron.ts');
+const { BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
+const { app } = await import('../../pm-work/project-bridge/src/index.ts');
+
+const sign = (secret, body) => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+const SHA40 = 'a'.repeat(40);
+const REPO = { full_name: BRIDGE_CONFIG.repoFull };
+
+describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
+  it('verifies HMAC-SHA256 signatures strictly and rejects tampering', async () => {
+    const secret = 'top-secret-webhook-key';
+    const body = JSON.stringify({ ok: true });
+    const sig = sign(secret, body);
+    assert.equal(await verifyHmacSha256(secret, body, sig), true);
+    assert.equal(await verifyHmacSha256(secret, `${body} `, sig), false);
+    assert.equal(await verifyHmacSha256('wrong', body, sig), false);
+    assert.equal(await verifyHmacSha256(secret, body, 'sha1=deadbeef'), false);
+    assert.equal(await verifyHmacSha256(undefined, body, sig), false);
+  });
+
+  it('normalizes GitHub webhooks and enforces trusted-operator & Path B #1264 report contracts', () => {
+    // Issue opened with blockers
+    const opened = normalizeWebhook(
+      'issues',
+      {
+        action: 'opened',
+        repository: REPO,
+        issue: {
+          number: 77,
+          node_id: 'I_77',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+          body: 'Blocked by #12, #34\nDo work.',
+        },
+      },
+      false,
+      'del-77',
+    );
+    assert.equal(opened.kind, 'issue-event');
+    assert.equal(opened.event.type, 'issue.opened');
+    assert.equal(opened.event.authorTrusted, true);
+    assert.deepEqual(opened.event.blockedBy, [12, 34]);
+
+    // Trusted operator @oc-bridge reset vs untrusted user
+    const resetOk = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'pycabbage' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '@oc-bridge reset' },
+      },
+      false,
+    );
+    assert.equal(resetOk.kind, 'issue-event');
+    assert.equal(resetOk.event.type, 'operator.reset');
+
+    const untrusted = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'random-outsider' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '@oc-bridge reset' },
+      },
+      false,
+    );
+    assert.equal(untrusted.kind, 'ignore');
+
+    // Path B #1264 structured report comment from oc-worker[bot]
+    const workerFail = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker },
+        issue: { number: 77, state: 'open' },
+        comment: {
+          body: `<!-- harness-v3:report {"event":"worker.failed","issue":77,"attempt":2,"idempotency_key":"worker:77:2","run_id":999,"stage":"judge","signature":"0123456789abcdef"} -->\nHuman log`,
+        },
+      },
+      false,
+    );
+    assert.equal(workerFail.kind, 'issue-event');
+    assert.equal(workerFail.event.type, 'worker.failed');
+    assert.equal(workerFail.event.stage, 'judge');
+    assert.equal(workerFail.event.summary, '0123456789abcdef');
+
+    // Spoofed cross-issue report rejected
+    const spoofed = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker },
+        issue: { number: 77, state: 'open' },
+        comment: {
+          body: `<!-- harness-v3:report {"event":"worker.failed","issue":88,"stage":"agent","signature":"0123456789abcdef"} -->`,
+        },
+      },
+      false,
+    );
+    assert.equal(spoofed.kind, 'ignore');
+
+    // Spoofed nested TransitionEvent passthrough with self-asserted trust/killSwitch is strictly REJECTED
+    assert.equal(
+      parseStructuredReport(
+        {
+          issueNumber: 77,
+          event: { type: 'operator.reset', senderTrusted: true },
+        },
+        77,
+        true,
+      ),
+      null,
+    );
+    assert.equal(
+      parseStructuredReport(
+        {
+          issue: 77,
+          event: { type: 'review.approved', headSha: SHA40, allRequiredGreen: true },
+        },
+        77,
+        true,
+      ),
+      null,
+    );
+    // Server-read killSwitch ALWAYS overrides report payload
+    const reportWithKs = parseStructuredReport(
+      {
+        event: 'worker.failed',
+        issue: 77,
+        stage: 'agent',
+        signature: '0123456789abcdef',
+        killSwitch: false,
+      },
+      77,
+      true,
+    );
+    assert.equal(reportWithKs?.event.type, 'worker.failed');
+    assert.equal(reportWithKs?.event.killSwitch, true);
+
+    // pull_request_review approved returns review-approved-agent (never hardcodes allRequiredGreen: true)
+    const approved = normalizeWebhook(
+      'pull_request_review',
+      {
+        action: 'submitted',
+        repository: REPO,
+        review: {
+          user: { login: BOT_LOGINS.review },
+          state: 'APPROVED',
+          commit_id: SHA40,
+        },
+        pull_request: { number: 901, head: { ref: 'agent/issue-77', sha: SHA40 } },
+      },
+      false,
+    );
+    assert.equal(approved.kind, 'review-approved-agent');
+    assert.equal(approved.prNumber, 901);
+
+    // oc-pm review changes_requested
+    const cr = normalizeWebhook(
+      'pull_request_review',
+      {
+        action: 'submitted',
+        repository: REPO,
+        review: {
+          user: { login: BOT_LOGINS.review },
+          state: 'CHANGES_REQUESTED',
+          commit_id: SHA40,
+        },
+        pull_request: { head: { ref: 'agent/issue-77', sha: SHA40 } },
+      },
+      false,
+    );
+    assert.equal(cr.kind, 'issue-event');
+    assert.equal(cr.event.type, 'review.changes_requested');
+
+    // Stacked agent PR (base = agent/issue-76) emits lifecycle events; Dependabot non-main base is ignored
+    const stackedPr = normalizeWebhook(
+      'pull_request',
+      {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 902,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'agent/issue-76', repo: REPO },
+        },
+      },
+      false,
+    );
+    assert.equal(stackedPr.kind, 'issue-event');
+    assert.equal(stackedPr.event.type, 'worker.pr_opened');
+    assert.equal(stackedPr.event.prNumber, 902);
+
+    const depNonMain = normalizeWebhook(
+      'pull_request',
+      {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 903,
+          draft: false,
+          user: { login: BOT_LOGINS.dependabot },
+          head: { ref: 'dependabot/npm/hono', sha: SHA40, repo: REPO },
+          base: { ref: 'agent/issue-76', repo: REPO },
+        },
+      },
+      false,
+    );
+    assert.equal(depNonMain.kind, 'ignore');
+
+    // restack-conflict marker from oc-worker[bot] triggers merge-conflict recovery
+    const restackConflict = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '<!-- harness-v3:restack-conflict pr=#902 --> Stacked child PR hit conflict.' },
+      },
+      false,
+    );
+    assert.equal(restackConflict.kind, 'issue-event');
+    assert.equal(restackConflict.event.type, 'pr.conflict');
+
+    // Dependabot check_suite conclusions: fatal -> disarm, cancelled/stale -> verify-failure, success -> recheck
+    for (const fatalConclusion of ['failure', 'timed_out', 'action_required', 'startup_failure']) {
+      const depFail = normalizeWebhook(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            head_branch: 'dependabot/npm/hono',
+            conclusion: fatalConclusion,
+            pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+          },
+        },
+        false,
+      );
+      assert.equal(depFail.kind, 'dependabot');
+      assert.equal(depFail.mode, 'disarm');
+    }
+    for (const verifyConclusion of ['cancelled', 'stale']) {
+      const depVerify = normalizeWebhook(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            head_branch: 'dependabot/npm/hono',
+            conclusion: verifyConclusion,
+            pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+          },
+        },
+        false,
+      );
+      assert.equal(depVerify.kind, 'dependabot');
+      assert.equal(depVerify.mode, 'verify-failure');
+    }
+    const depPass = normalizeWebhook(
+      'check_suite',
+      {
+        action: 'completed',
+        repository: REPO,
+        check_suite: {
+          head_sha: SHA40,
+          head_branch: 'dependabot/npm/hono',
+          conclusion: 'success',
+          pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+        },
+      },
+      false,
+    );
+    assert.equal(depPass.kind, 'dependabot');
+    assert.equal(depPass.mode, 'recheck');
+
+    // issues typed on a closed issue is ignored (base open-issue guard)
+    const closedTyped = normalizeWebhook(
+      'issues',
+      {
+        action: 'typed',
+        repository: REPO,
+        issue: {
+          number: 79,
+          state: 'closed',
+          node_id: 'I_79',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+          body: 'Closed task',
+        },
+      },
+      false,
+    );
+    assert.equal(closedTyped.kind, 'ignore');
+    assert.equal(closedTyped.reason, 'issue-not-open');
+
+    // issues reopened autostart obeys same trust gates
+    const reopened = normalizeWebhook(
+      'issues',
+      {
+        action: 'reopened',
+        repository: REPO,
+        issue: {
+          number: 78,
+          node_id: 'I_78',
+          type: { name: 'Task' },
+          user: { login: 'pycabbage' },
+          body: 'Reopened task',
+        },
+      },
+      false,
+    );
+    assert.equal(reopened.kind, 'issue-event');
+    assert.equal(reopened.event.type, 'issue.reopened');
+    assert.equal(reopened.event.authorTrusted, true);
+  });
+
+  it('emits exact Path B #1264 dispatch comment contract verified by tools/harness/dispatch.mjs', () => {
+    const cases = [
+      {
+        payload: {
+          target: 'worker',
+          issue: 123,
+          attempt: 3,
+          model_tier: 'slow',
+          reason: 'worker-judge-slow',
+          idempotency_key: 'worker:123:3',
+        },
+        issue: { number: 123 },
+      },
+      {
+        payload: {
+          target: 'pm',
+          issue: 124,
+          mode: 'client-error',
+          idempotency_key: 'pm:client-error:124',
+        },
+        issue: { number: 124 },
+      },
+      {
+        payload: {
+          target: 'dependabot-ci',
+          pr: 45,
+          head_sha: SHA40,
+          idempotency_key: `dependabot:ci:45:${SHA40}`,
+        },
+        issue: { number: 45, pull_request: {} },
+      },
+      {
+        payload: {
+          target: 'review-recheck',
+          pr: 46,
+          head_sha: SHA40,
+          mode: 'auto-merge',
+          idempotency_key: `review:recheck:46:${SHA40}`,
+        },
+        issue: { number: 46, pull_request: {} },
+      },
+    ];
+    for (const c of cases) {
+      const comment = formatDispatchComment(c.payload);
+      const parsed = parseDispatch({
+        action: 'created',
+        issue: c.issue,
+        comment: {
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          body: comment,
+        },
+      });
+      assert.equal(parsed.ok, true, `dispatch.mjs rejected ${c.payload.target}: ${parsed.reason}`);
+      assert.equal(parsed.outputs.target, c.payload.target);
+      assert.equal(parsed.outputs.idempotency_key, c.payload.idempotency_key);
+    }
+  });
+
+  it('enforces L-111 (zero /collaborators/ fetches) and strictly read-only KILL_SWITCH_KV behaviorally', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
+    const stateKv = createMemoryKv();
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const doStub = wrapDoStub(doInst);
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-l111',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: stateKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
+    };
+
+    const seenUrls = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_l111', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blockedBy'))
+          return Response.json({
+            data: { repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        if (q.includes('addProjectV2ItemById'))
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    try {
+      // Kill switch ON -> cron skips & marks resumePending in BRIDGE_STATE_KV (never writes KILL_SWITCH_KV!)
+      assert.equal(await isKillSwitchEnabled(env), true);
+      const skipped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub);
+      assert.equal(skipped.killSwitch, true);
+      assert.equal(skipped.skipped, true);
+      assert.equal(ksKv.writes.length, 0);
+      assert.equal(ksKv.deletes.length, 0);
+
+      // Kill switch OFF -> open trusted Task via webhook + run cron resume -> zero /collaborators/ fetches!
+      ksKv.store.set('agent_kill_switch', 'off');
+      assert.equal(await isKillSwitchEnabled(env), false);
+      const openBody = JSON.stringify({
+        action: 'opened',
+        repository: REPO,
+        issue: { number: 401, node_id: 'I_401', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: 'Task' },
+      });
+      const openResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-l111', openBody),
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-l111-401',
+          },
+          body: openBody,
+        }),
+        env,
+      );
+      assert.equal(openResp.status, 200);
+      assert.equal(seenUrls.length > 0, true);
+      assert.equal(
+        seenUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+        `L-111 violation: unexpected /collaborators/ URL in ${JSON.stringify(seenUrls)}`,
+      );
+
+      const dispatched = [];
+      const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+        runEffects: async (fx) => {
+          dispatched.push(...fx);
+        },
+      });
+      assert.equal(resumed.killSwitch, false);
+      assert.equal(resumed.resume?.resumePending, false);
+      assert.equal(resumed.resume?.resumeTicks, 1);
+      assert.equal(ksKv.writes.length, 0);
+      assert.equal(CRON_LIMITS.maxResumeTicks, 10);
+
+      // Bounded resume cap: 10th tick clears resumePending even when ready queue still has remaining items
+      await doStub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: Array.from({ length: 25 }, (_, i) => ({
+            issueNumber: 1000 + i,
+            state: 'Ready',
+            isTask: true,
+            authorTrusted: true,
+          })),
+        }),
+      });
+      stateKv.store.set(
+        BRIDGE_CONFIG.killSwitchResumeStateKey,
+        JSON.stringify({
+          lastSeen: 'off',
+          resumePending: true,
+          resumeTicks: 9,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      const capped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+        maxSubrequests: 80,
+        runEffects: async () => {},
+      });
+      assert.equal(capped.resume?.resumeTicks, 10);
+      assert.equal(capped.resume?.maxResumeTicksReached, true);
+      assert.equal(capped.resume?.resumePending, false);
+      assert.equal(capped.resume?.remaining, 5);
+      assert.equal(
+        seenUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('dispatches strictly via Path B comment-router and rejects unconfigured workflow-dispatch fail-closed', async () => {
+    const calls = [];
+    const prev = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      calls.push({
+        url: String(url),
+        method: init?.method,
+        body: JSON.parse(String(init?.body ?? '{}')),
+      });
+      return new Response(null, { status: 204 });
+    };
+    try {
+      const payload = {
+        target: 'worker',
+        issue: 99,
+        attempt: 1,
+        model_tier: 'primary',
+        reason: 'opened',
+        idempotency_key: 'worker:99:1',
+      };
+      await dispatchWorkflow('tok', resolveDispatchMode(undefined), payload);
+      assert.throws(() => resolveDispatchMode('workflow-dispatch'), /Unsupported DISPATCH_MODE/);
+      await assert.rejects(() => dispatchWorkflow('tok', 'workflow-dispatch', payload), /Unsupported DISPATCH_MODE/);
+    } finally {
+      globalThis.fetch = prev;
+    }
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /\/issues\/99\/comments$/);
+    assert.match(calls[0].body.body, /^<!-- harness-v3:dispatch \{.*\} -->\n/);
+  });
+
+  it('enforces DLV-21 strict HTTP routes (404 everywhere else, fail-closed internal auth)', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_WEBHOOK_SECRET: 'wh-sec',
+      KILL_SWITCH_KV: ksKv,
+    };
+
+    const health = await app.fetch(new Request('https://bridge/health'), env);
+    assert.equal(health.status, 200);
+    const hJson = await health.json();
+    assert.equal(hJson.ok, true);
+    assert.equal(hJson.version, 'v3');
+    assert.equal(hJson.do, 'BridgeStateDO');
+
+    const ks = await app.fetch(new Request('https://bridge/kill-switch'), env);
+    assert.equal(ks.status, 200);
+    assert.deepEqual(await ks.json(), { enabled: false });
+
+    const notFound = await app.fetch(new Request('https://bridge/admin/debug'), env);
+    assert.equal(notFound.status, 404);
+
+    // /internal/report fails closed when secret unset or signature bad
+    const unconf = await app.fetch(new Request('https://bridge/internal/report', { method: 'POST', body: '{}' }), env);
+    assert.equal(unconf.status, 503);
+
+    const badSig = await app.fetch(
+      new Request('https://bridge/internal/report', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': 'sha256=' + '0'.repeat(64) },
+        body: '{}',
+      }),
+      { ...env, BRIDGE_INTERNAL_SECRET: 'int-sec' },
+    );
+    assert.equal(badSig.status, 401);
+
+    // /internal/report accepts report-worker-attempt.sh flat outcome.json when HMAC-signed
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const stub = wrapDoStub(doInst);
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [{ issueNumber: 88, state: 'Running', isTask: true, authorTrusted: true }],
+      }),
+    });
+    const spoofedBody = JSON.stringify({
+      issueNumber: 88,
+      event: { type: 'operator.reset', senderTrusted: true, killSwitch: false },
+    });
+    const spoofedResp = await app.fetch(
+      new Request('https://bridge/internal/report', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', spoofedBody) },
+        body: spoofedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(spoofedResp.status, 400);
+
+    const reportBody = JSON.stringify({
+      event: 'worker.failed',
+      issue: 88,
+      attempt: 1,
+      idempotency_key: 'worker:88:1',
+      run_id: 555,
+      stage: 'infra',
+      signature: '0123456789abcdef',
+    });
+    const goodReport = await app.fetch(
+      new Request('https://bridge/internal/report', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', reportBody) },
+        body: reportBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(goodReport.status, 200);
+    const repJson = await goodReport.json();
+    assert.equal(repJson.ok, true);
+    assert.equal(repJson.state, 'Ready');
+
+    const badSeedBody = JSON.stringify({ issues: [{ issueNumber: 0, state: 'Ready' }] });
+    const badSeedResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', badSeedBody) },
+        body: badSeedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(badSeedResp.status, 400);
+
+    const existingIssueSeedBody = JSON.stringify({
+      issues: [{ issueNumber: 88, state: 'Done', authorTrusted: false }],
+    });
+    const existingSeedResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', existingIssueSeedBody) },
+        body: existingIssueSeedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(existingSeedResp.status, 200);
+    assert.equal((await existingSeedResp.json()).skipped, 1);
+
+    // /internal/seed rejects InReview without activePrNumber + activePrSha
+    const badInReviewSeed = JSON.stringify({ issues: [{ issueNumber: 89, state: 'InReview' }] });
+    const badInReviewResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', badInReviewSeed) },
+        body: badInReviewSeed,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(badInReviewResp.status, 400);
+  });
+
+  it('L-126 closes orphan agent PR (passing killSwitch), isolates review-approved vs dequeued cooldowns, and durably retries failed closed client-error KV sync', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const doStorage = createMockDoStorage();
+    const doInst = new BridgeStateDO({ storage: doStorage }, { KILL_SWITCH_KV: ksKv });
+    const stub = wrapDoStub(doInst);
+    // Seed dependent #78 blocked by #77 so L-126 orphan-PR close proves killSwitch=false unblocks & launches #78
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [{ issueNumber: 78, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [77] }],
+      }),
+    });
+    const failingKv = {
+      async get() {
+        return null;
+      },
+      async put() {
+        throw new Error('kv write failed');
+      },
+    };
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-orphan',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: failingKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    const closedPrs = [];
+    const prComments = [];
+    const fetchedUrls = [];
+    let checksPending = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      const method = init?.method ?? 'GET';
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_l126', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.endsWith('/issues/77')) {
+        return Response.json({ number: 77, state: 'closed', state_reason: 'completed', node_id: 'I_77' });
+      }
+      if (method === 'GET' && u.endsWith('/issues/952')) {
+        return Response.json({ number: 952, state: 'closed', state_reason: 'not_planned', body: '' });
+      }
+      if (method === 'GET' && u.includes('/comments')) return Response.json([]);
+      if (method === 'POST' && u.endsWith('/issues/950/comments')) {
+        prComments.push(JSON.parse(String(init.body)).body);
+        return Response.json({ id: 1 });
+      }
+      if (method === 'PATCH' && u.endsWith('/pulls/950')) {
+        closedPrs.push(JSON.parse(String(init.body)));
+        return Response.json({ number: 950, state: 'closed' });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_77' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_77' } } } });
+      }
+      if (method === 'GET' && u.includes('/check-runs')) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: checksPending ? 'in_progress' : 'completed',
+              conclusion: checksPending ? null : 'success',
+            },
+          ],
+        });
+      }
+      if (method === 'GET' && u.includes('/reviews')) {
+        return Response.json([{ id: 10, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 }]);
+      }
+      return Response.json({ id: 1 });
+    };
+
+    try {
+      const orphanBody = JSON.stringify({
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 950,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const orphanResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', orphanBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-orphan-950',
+          },
+          body: orphanBody,
+        }),
+        env,
+      );
+      assert.equal(orphanResp.status, 200);
+      assert.equal((await orphanResp.json()).orphanPrClosed, 950);
+      assert.equal(closedPrs.length, 1);
+      assert.equal(closedPrs[0].state, 'closed');
+      assert.match(prComments[0], /harness-v3:orphan-pr-closed issue=#77/);
+      // Dependent #78 was unblocked and launched (Running) because live killSwitch=false was forwarded
+      const dep78 = (await (await stub.fetch('https://do/issue/78')).json()).issue;
+      assert.equal(dep78.state, 'Running');
+      assert.deepEqual(dep78.blockedBy, []);
+
+      await stub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            {
+              issueNumber: 80,
+              state: 'InReview',
+              isTask: true,
+              authorTrusted: true,
+              activePrNumber: 951,
+              activePrSha: SHA40,
+            },
+          ],
+        }),
+      });
+      const revBody = JSON.stringify({
+        action: 'submitted',
+        repository: REPO,
+        review: { user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 },
+        pull_request: { number: 951, head: { ref: 'agent/issue-80', sha: SHA40 } },
+      });
+      const pendingRev = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', revBody),
+            'x-github-event': 'pull_request_review',
+            'x-github-delivery': 'del-rev-1',
+          },
+          body: revBody,
+        }),
+        env,
+      );
+      assert.match((await pendingRev.json()).ignored, /checks-pending/);
+
+      checksPending = false;
+      const greenRev = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', revBody),
+            'x-github-event': 'pull_request_review',
+            'x-github-delivery': 'del-rev-2',
+          },
+          body: revBody,
+        }),
+        env,
+      );
+      const greenJson = await greenRev.json();
+      assert.equal(greenJson.ok, true);
+      assert.equal(greenJson.effects, 1);
+
+      // Immediately following agent-pr-dequeued MUST NOT be swallowed by review-approved cooldown!
+      const deqBody = JSON.stringify({
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: REPO,
+        pull_request: {
+          number: 951,
+          mergeable: true,
+          mergeable_state: 'clean',
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-80', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const deqResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', deqBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-deq-1',
+          },
+          body: deqBody,
+        }),
+        env,
+      );
+      const deqJson = await deqResp.json();
+      assert.equal(deqJson.ok, true);
+      assert.equal(deqJson.effects, 1);
+
+      // Redelivering the exact same pull_request dequeued delivery ID is strictly idempotent (never escalates to merge-conflict)
+      const deqDupResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', deqBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-deq-1',
+          },
+          body: deqBody,
+        }),
+        env,
+      );
+      const deqDupJson = await deqDupResp.json();
+      assert.equal(deqDupJson.ok, true);
+      assert.equal(deqDupJson.state, 'InReview');
+      assert.equal(deqDupJson.effects, 0);
+
+      // Transient KV failure during closed client-error sync enqueues durable DO alarm retry (since GitHub never retries 503)
+      const alarmsBeforeCe = doStorage.alarms.length;
+      const ceCloseBody = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        issue: {
+          number: 952,
+          state_reason: 'not_planned',
+          user: { login: BOT_LOGINS.bridge },
+          body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${'f'.repeat(24)} -->\nBody`,
+        },
+      });
+      const ceCloseResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', ceCloseBody),
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-ce-retry',
+          },
+          body: ceCloseBody,
+        }),
+        env,
+      );
+      assert.equal(ceCloseResp.status, 200);
+      assert.equal((await ceCloseResp.json()).clientErrorSyncDeferred, true);
+      assert.ok(doStorage.alarms.length > alarmsBeforeCe);
+
+      // Behavioral L-111 check across all executed flows: zero /collaborators/ fetches
+      assert.equal(
+        fetchedUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+});
