@@ -633,13 +633,113 @@ pub fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
-/// The bases of the plugin DLLs in the order of `sizes`: each one is the next 64 KiB after the one before (the first after `static_end`).
-pub fn assign_bases(static_end: u64, sizes: &[u64]) -> Result<Vec<u64>, String> {
-    let mut cur = align_up(static_end, ALIGN);
+/// The base table of the plugin images (Issue #2244, PIN-03): one row per image, under its lead's key, in the order of the bases. It is
+/// append-only: a row is not changed or removed, so an image that is added gets its base after the table's end and no recorded base moves.
+pub const BASES_TABLE: &str = "inputs/plugin-bases.tsv";
+const BASES_COLUMNS: [&str; 4] = ["content_key", "base_hex", "aligned_size", "guest"];
+
+/// A row of BASES_TABLE: the image's base (64 KiB aligned), its size (SizeOfImage, 64 KiB aligned) and the lead's guest path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseRow {
+    pub content_key: String,
+    pub base: u64,
+    pub aligned_size: u64,
+    pub guest: String,
+}
+
+/// `inputs/plugin-bases.tsv`: the header, then one row per image in the order of the bases. A row is stopped (fail-closed) when its base or its size
+/// is not 64 KiB aligned, when it overlaps the row before it, when its content_key is in the table twice, or when it ends past GLOBAL_BASE.
+pub fn parse_bases(text: &str) -> Result<Vec<BaseRow>, String> {
+    let mut out: Vec<BaseRow> = Vec::new();
+    let mut header = false;
+    for (n, line) in text.lines().enumerate() {
+        let at = |m: &str| format!("{BASES_TABLE} line {}: {m}", n + 1);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if !header {
+            if f.as_slice() != BASES_COLUMNS {
+                return Err(at(
+                    "the header must be content_key, base_hex, aligned_size, guest (TAB separated)",
+                ));
+            }
+            header = true;
+            continue;
+        }
+        if f.len() != 4 {
+            return Err(at(&format!("{} fields, want 4", f.len())));
+        }
+        let base = hex(f[1]).map_err(|e| at(&e))?;
+        let aligned_size = f[2]
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| at("aligned_size must be a positive integer"))?;
+        if f[0].is_empty() || f[3].is_empty() {
+            return Err(at("content_key and guest are not empty"));
+        }
+        if base % ALIGN != 0 || aligned_size % ALIGN != 0 {
+            return Err(at("base_hex and aligned_size are multiples of 64 KiB"));
+        }
+        if out.iter().any(|r| r.content_key == f[0]) {
+            return Err(at(&format!("content_key {} is in the table twice", f[0])));
+        }
+        if let Some(prev) = out.last() {
+            if base < prev.base + prev.aligned_size {
+                return Err(at(
+                    "the row overlaps the row before it (the rows are in base order and do not overlap)",
+                ));
+            }
+        }
+        if base + aligned_size > GLOBAL_BASE {
+            return Err(at(&format!("the image ends past GLOBAL_BASE {GLOBAL_BASE:#x}")));
+        }
+        out.push(BaseRow {
+            content_key: f[0].to_string(),
+            base,
+            aligned_size,
+            guest: f[3].to_string(),
+        });
+    }
+    if !header {
+        return Err(format!("{BASES_TABLE}: no header"));
+    }
+    Ok(out)
+}
+
+pub fn read_bases() -> Result<Vec<BaseRow>, String> {
+    parse_bases(&read_text(BASES_TABLE)?)
+}
+
+/// The bases of the images in the order of `images` (the lead's key and SizeOfImage of each), packed after the fixed modules' end (`static_end`).
+/// An image that the table has is at its row's base; its size must be the row's, because a changed image needs a row of its own. An image that the
+/// table does not have is appended after the table's end, one after the other, so no base of the table moves when it is added.
+pub fn assign_bases(static_end: u64, table: &[BaseRow], images: &[(String, u64)]) -> Result<Vec<u64>, String> {
+    let fixed_end = align_up(static_end, ALIGN);
+    if let Some(row) = table.iter().find(|r| r.base < fixed_end) {
+        return Err(format!(
+            "{}: the base {:#x} is below the fixed modules' end {fixed_end:#x}",
+            row.content_key, row.base
+        ));
+    }
+    let mut cur = table.last().map_or(fixed_end, |r| r.base + r.aligned_size);
     let mut out = Vec::new();
-    for size in sizes {
-        out.push(cur);
-        cur += align_up(*size, ALIGN);
+    for (key, size) in images {
+        let aligned = align_up(*size, ALIGN);
+        match table.iter().find(|r| &r.content_key == key) {
+            Some(row) if row.aligned_size != aligned => {
+                return Err(format!(
+                    "{key}: the image is {aligned} B (64 KiB aligned), the table has {} B: a changed image needs a row of its own, so give it a new content_key (the key comes from lift/plugins) and append its row",
+                    row.aligned_size
+                ));
+            }
+            Some(row) => out.push(row.base),
+            None => {
+                out.push(cur);
+                cur += aligned;
+            }
+        }
     }
     if cur > GLOBAL_BASE {
         return Err(format!(
@@ -1522,7 +1622,17 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         .iter()
         .map(|&i| size_of_image(&dlls[i].host_file()))
         .collect::<Result<Vec<u64>, String>>()?;
-    let bases = assign_bases(static_end, &sizes)?;
+    let table = read_bases()?;
+    let named: Vec<(String, u64)> = leads
+        .iter()
+        .zip(&sizes)
+        .map(|(&i, &size)| (dlls[i].key.clone(), size))
+        .collect();
+    let bases = assign_bases(static_end, &table, &named)?;
+    write(
+        &format!("{OUT_DIR}/plugin-bases.tsv"),
+        &bases_text(&table, &dlls, &leads, &sizes, &bases),
+    )?;
     for d in &dlls {
         if fixed_names.contains(&d.name()) {
             return Err(format!(
@@ -1615,6 +1725,29 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         bases.iter().map(|b| format!("0x{b:x}")).collect::<Vec<_>>().join(" ")
     );
     Ok(())
+}
+
+/// The whole table after this build: the rows of BASES_TABLE, then one row for each image it does not have yet (the rows to append to it).
+fn bases_text(table: &[BaseRow], dlls: &[Dll], leads: &[usize], sizes: &[u64], bases: &[u64]) -> String {
+    let mut text = format!("{}\n", BASES_COLUMNS.join("\t"));
+    for r in table {
+        text.push_str(&format!(
+            "{}\t0x{:x}\t{}\t{}\n",
+            r.content_key, r.base, r.aligned_size, r.guest
+        ));
+    }
+    for ((&i, &size), &base) in leads.iter().zip(sizes).zip(bases) {
+        if !table.iter().any(|r| r.content_key == dlls[i].key) {
+            text.push_str(&format!(
+                "{}\t0x{:x}\t{}\t{}\n",
+                dlls[i].key,
+                base,
+                align_up(size, ALIGN),
+                dlls[i].guest
+            ));
+        }
+    }
+    text
 }
 
 fn limit_of(path: &str, needle: &str) -> Result<usize, String> {
@@ -2128,8 +2261,106 @@ mod tests {
         assert_eq!(dlls[2].omit, vec![0x5000]);
         assert!(dlls[0].omit.is_empty());
         assert_eq!(dlls[0].hook, Hook::None);
-        let bases = assign_bases(0x7B8F200, &[0x3A1000, 0x10001, 0x20000]).unwrap();
+        let images = [("a", 0x3A1000), ("b", 0x10001), ("c", 0x20000)].map(|(k, s)| (k.to_string(), s));
+        let bases = assign_bases(0x7B8F200, &[], &images).unwrap();
         assert_eq!(bases, vec![0x7B90000, 0x7F40000, 0x7F60000]);
+    }
+
+    /// Issue #2244 (PIN-03): the table is read as it is in inputs/plugin-bases.tsv; a row that is not 64 KiB aligned, that overlaps the row before,
+    /// that repeats a key, that ends past GLOBAL_BASE, or that has another header is refused.
+    #[test]
+    fn the_bases_table_is_fail_closed_on_a_bad_row() {
+        let head = "content_key\tbase_hex\taligned_size\tguest\n";
+        let row =
+            |k: &str, base: &str, size: &str| format!("{k}\t{base}\t{size}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\n");
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "65536"))).is_ok());
+        assert!(parse_bases("key\tbase\tsize\tguest\n").is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0001", "65536"))).is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "65537"))).is_err());
+        assert!(parse_bases(&format!(
+            "{head}{}{}",
+            row("a.a", "0xc1d0000", "131072"),
+            row("b.b", "0xc1e0000", "65536")
+        ))
+        .is_err());
+        assert!(parse_bases(&format!(
+            "{head}{}{}",
+            row("a.a", "0xc1d0000", "65536"),
+            row("a.a", "0xc1e0000", "65536")
+        ))
+        .is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x47ff0000", "131072"))).is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "0"))).is_err());
+    }
+
+    /// Issue #2244 (PIN-03): an image that the table records keeps its base whatever is added after it: the recorded images of the real table
+    /// keep their bases when an effect that sorts before the generators is added, and the new effect goes after the table's end.
+    #[test]
+    fn the_recorded_bases_do_not_move_when_an_effect_is_added() {
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let images: Vec<(String, u64)> = table.iter().map(|r| (r.content_key.clone(), r.aligned_size)).collect();
+        let recorded: Vec<u64> = table.iter().map(|r| r.base).collect();
+        assert_eq!(assign_bases(0xC1CF000, &table, &images).unwrap(), recorded);
+        let end = table.last().map(|r| r.base + r.aligned_size).unwrap();
+        let first_generator = images.iter().position(|(k, _)| k.starts_with("generators.")).unwrap();
+        let mut added = images.clone();
+        added.insert(first_generator, ("effects.zz-new.zz_x64.dll".to_string(), 0x10001));
+        let bases = assign_bases(0xC1CF000, &table, &added).unwrap();
+        for ((key, _), base) in added.iter().zip(&bases) {
+            match table.iter().find(|r| &r.content_key == key) {
+                Some(row) => assert_eq!(*base, row.base, "{key} moved"),
+                None => assert_eq!(*base, end, "{key} is not after the table's end"),
+            }
+        }
+        let generators: Vec<&BaseRow> = table
+            .iter()
+            .filter(|r| r.content_key.starts_with("generators."))
+            .collect();
+        assert!(!generators.is_empty());
+        assert!(generators
+            .iter()
+            .all(|r| bases[added.iter().position(|(k, _)| *k == r.content_key).unwrap()] == r.base));
+    }
+
+    /// Issue #2244 (PIN-03): a recorded image whose SizeOfImage changed is refused: a changed image needs a row of its own.
+    #[test]
+    fn a_changed_size_of_a_recorded_image_is_refused() {
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let first = table[0].clone();
+        let same = vec![(first.content_key.clone(), first.aligned_size)];
+        assert_eq!(assign_bases(0xC1CF000, &table, &same).unwrap(), vec![first.base]);
+        let grown = vec![(first.content_key.clone(), first.aligned_size + 1)];
+        assert!(assign_bases(0xC1CF000, &table, &grown)
+            .unwrap_err()
+            .contains("needs a row of its own"));
+    }
+
+    /// Issue #2244 (PIN-03): every image of lift/plugins has a row of the table with its SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256),
+    /// so assigning the bases of the real plugins gives the table's bases and appends nothing. A new plugin is added with its row in the same change.
+    #[test]
+    fn every_plugin_image_is_recorded_in_the_bases_table() {
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let dlls = read_plugins_from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")).unwrap();
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let images = images(&dlls);
+        let named: Vec<(String, u64)> = images
+            .iter()
+            .map(|g| {
+                let lead = &dlls[g[0]];
+                let line = sizes_text
+                    .lines()
+                    .find(|l| l.split('\t').next() == Some(lead.sha256.as_str()))
+                    .unwrap_or_else(|| panic!("{}: no SizeOfImage row", lead.key));
+                (lead.key.clone(), line.split('\t').nth(2).unwrap().parse().unwrap())
+            })
+            .collect();
+        let bases = assign_bases(0xC1CF000, &table, &named).unwrap();
+        for ((key, _), base) in named.iter().zip(&bases) {
+            let row = table.iter().find(|r| &r.content_key == key).unwrap_or_else(|| {
+                panic!("{key}: no row in {BASES_TABLE}; append the row of the build's plugin-bases.tsv")
+            });
+            assert_eq!(*base, row.base, "{key}");
+        }
     }
 
     #[test]
@@ -2231,15 +2462,16 @@ mod tests {
 
     /// Issue #1559: the linear memory above GLOBAL_BASE after the welcome flows A to D is 1,778,057,216 B on the runner (1,773,600,768 B at the first idle), so
     /// the data and heap are at most 788,398,080 B. Issue #1573: with GLOBAL_BASE 0x48000000 the linear memory after the flows is 2,007,564,288 B, so they are at
-    /// most 799,604,736 B. Engine addresses above 2 GiB read as negative in the page (worker.ts reads the input ring with `>>`), so a
-    /// GLOBAL_BASE that puts the end past 2 GiB needs that audit first.
+    /// most 799,604,736 B. Issue #2244: the page reads the engine's addresses as unsigned up to 4 GiB (`>>> 0`, `>>> 2`: worker.ts, the
+    /// wasm runtime, the OS pthread worker, sig-engine.ts), and the link's --max-memory is 4 GiB, so the end must stay below 4 GiB.
     #[test]
-    fn start_up_the_measured_data_and_heap_end_below_2_gib() {
+    fn start_up_the_measured_data_and_heap_end_below_4_gib() {
         const MEASURED_DATA_AND_HEAP: u64 = 799_604_736;
+        const FOUR_GIB: u64 = 0x1_0000_0000;
         const {
             assert!(
-                GLOBAL_BASE + MEASURED_DATA_AND_HEAP < 0x8000_0000,
-                "GLOBAL_BASE + the measured data and heap is past 2 GiB: audit the page's signed reads (app/src/engine/worker.ts) first"
+                GLOBAL_BASE + MEASURED_DATA_AND_HEAP < FOUR_GIB,
+                "GLOBAL_BASE + the measured data and heap is past 4 GiB, the linear memory's maximum (link.rsp --max-memory)"
             );
         }
     }
@@ -2517,7 +2749,8 @@ mod tests {
                 "{plugins}: the table's DLLs and the first wave's rows of the copy, each once"
             );
             let sizes: Vec<u64> = dlls.iter().map(image_of).collect();
-            let bases = assign_bases(0xC1CF000, &sizes).expect("the images fit below GLOBAL_BASE");
+            let named: Vec<(String, u64)> = dlls.iter().map(|d| d.key.clone()).zip(sizes.iter().copied()).collect();
+            let bases = assign_bases(0xC1CF000, &[], &named).expect("the images fit below GLOBAL_BASE");
             assert_eq!(bases[0], 0xC1D0000);
             assert!(bases.iter().all(|b| b % ALIGN == 0));
             for pair in bases.windows(2).zip(sizes.iter()) {

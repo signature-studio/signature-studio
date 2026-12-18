@@ -267,6 +267,62 @@ try {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// Issue #2244 (PIN-03): inputs/plugin-bases.tsv is the append-only base table of the plugin images. Its rows are in base order, 64 KiB aligned, not
+// overlapping, below GLOBAL_BASE (0x48000000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
+const ALIGN64K = 0x10000;
+const baseRows = fs
+  .readFileSync(path.join(ROOT, 'inputs/plugin-bases.tsv'), 'utf8')
+  .split('\n')
+  .slice(1)
+  .filter(Boolean)
+  .map((l) => {
+    const [key, baseHex, aligned, guest] = l.split('\t');
+    return { key, base: parseInt(baseHex, 16), aligned: Number(aligned), guest };
+  });
+ok('基底表: 見出しは content_key, base_hex, aligned_size, guest', fs.readFileSync(path.join(ROOT, 'inputs/plugin-bases.tsv'), 'utf8').split('\n')[0], 'content_key\tbase_hex\taligned_size\tguest');
+ok('基底表: 基底と大きさは 64 KiB の倍数', baseRows.filter((r) => r.base % ALIGN64K !== 0 || r.aligned % ALIGN64K !== 0 || r.aligned <= 0).map((r) => r.key), []);
+ok('基底表: 行は基底の順に、重ならず並ぶ', baseRows.filter((r, i) => i > 0 && r.base < baseRows[i - 1].base + baseRows[i - 1].aligned).map((r) => r.key), []);
+ok('基底表: 同じ content_key は無い', baseRows.length - new Set(baseRows.map((r) => r.key)).size, 0);
+ok('基底表: どの行も GLOBAL_BASE (0x48000000) の内側に収まる', baseRows.filter((r) => r.base + r.aligned > 0x48000000).map((r) => r.key), []);
+const shaOfKey = new Map();
+for (const folder of fs.readdirSync(path.join(ROOT, 'lift/plugins'))) {
+  const tsv = path.join(ROOT, 'lift/plugins', folder, 'plugin.tsv');
+  if (!fs.existsSync(tsv)) continue;
+  const rows = fs
+    .readFileSync(tsv, 'utf8')
+    .split('\n')
+    .filter((l) => l.trim() && !l.startsWith('#'))
+    .slice(1);
+  for (const l of rows) {
+    const [key, , , sha] = l.split('\t');
+    shaOfKey.set(key, sha);
+  }
+}
+const soiOfSha = new Map(
+  fs
+    .readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.tsv'), 'utf8')
+    .split('\n')
+    .slice(1)
+    .filter(Boolean)
+    .map((l) => {
+      const c = l.split('\t');
+      return [c[0], Number(c[2])];
+    }),
+);
+ok(
+  '基底表: 各行の大きさは、その DLL の SizeOfImage を 64 KiB に揃えたもの',
+  baseRows
+    .filter((r) => !shaOfKey.has(r.key) || Math.ceil(soiOfSha.get(shaOfKey.get(r.key)) / ALIGN64K) * ALIGN64K !== r.aligned)
+    .map((r) => r.key),
+  [],
+);
+const tableShas = new Set(baseRows.map((r) => shaOfKey.get(r.key)).filter(Boolean));
+ok(
+  '基底表: lift/plugins の DLL は、どれも表の行か表の行と同じ DLL (エイリアス) で、表に無い新規の DLL は無い',
+  [...shaOfKey].filter(([key, sha]) => !baseRows.some((r) => r.key === key) && !tableShas.has(sha)).map(([key]) => key),
+  [],
+);
+
 if (failed) {
   console.log(`FAIL ${failed} 件`);
   process.exit(1);

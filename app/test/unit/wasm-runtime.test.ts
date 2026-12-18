@@ -108,6 +108,23 @@ function makeSharedMemModule(): WebAssembly.Module {
   );
 }
 
+// A module that only imports env.memory with the given page limits: the engine's memory past 2 GiB needs a maximum past 2 GiB
+function makeWideMemModule(minPages: number, maxPages: number): WebAssembly.Module {
+  return new WebAssembly.Module(
+    new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(2, [1, ...str('env'), ...str('memory'), 0x02, 0x03, ...u32(minPages), ...u32(maxPages)]),
+    ]),
+  );
+}
+
 function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime>[0]> = {}) {
   const out: string[] = [];
   const err: string[] = [];
@@ -766,5 +783,78 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(rt.deliverIdle(77)).toBe(true);
     expect(await p).toBe(77);
     expect(rt.isIdleWaiting()).toBe(false);
+  });
+
+  // PIN-02: the engine's addresses from 2 GiB to 3.75 GiB read as negative i32 in the page; every import must take them back as unsigned (>>> 0)
+  it('takes the guest addresses from 2 GiB to 3.75 GiB back as unsigned in the imports (reg, normalize, collate, clipboard)', async () => {
+    const top = 0xf000_0000;
+    const hi = 0x8000_0000;
+    const puts: number[][] = [];
+    const clips: string[] = [];
+    const { rt, attachRefs } = makeRuntime({
+      memoryOptions: { initial: top / 65536 + 1, maximum: 65536, shared: true },
+      regSaved: () => savedOf(new Uint8Array([7, 8, 9])),
+      regPut: (r) => puts.push([...r]),
+      clipWrite: (t) => clips.push(t),
+    });
+    const { memory } = await attachRefs(makeWideMemModule(top / 65536 + 1, 65536));
+    const u8 = new Uint8Array(memory.buffer);
+    const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+    // the guest's i32 for an address above 2 GiB: 0x8000_0000 arrives as -2147483648
+    const i32 = (addr: number): number => addr | 0;
+    const putUtf16 = (addr: number, s: string) => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        u8[addr + i * 2] = c & 0xff;
+        u8[addr + i * 2 + 1] = c >>> 8;
+      }
+    };
+
+    u8.set([1, 2, 3, 4], hi);
+    env.ss_js_reg_put!(i32(hi), 4);
+    expect(puts).toEqual([[1, 2, 3, 4]]);
+
+    expect(env.ss_js_reg_saved!(i32(0xc000_0000), 16)).toBe(3);
+    expect([...u8.subarray(0xc000_0000, 0xc000_0003)]).toEqual([7, 8, 9]);
+
+    putUtf16(hi + 0x100, 'e\u0301');
+    expect(env.ss_js_normalize!(1, i32(hi + 0x100), 2, i32(top - 0x100), 8)).toBe(1);
+    expect(u8[top - 0x100]! | (u8[top - 0x100 + 1]! << 8)).toBe(0x00e9);
+
+    putUtf16(hi + 0x200, 'track 2');
+    putUtf16(top - 0x200, 'track 10');
+    expect(env.ss_js_collate!(8, i32(hi + 0x200), 7, i32(top - 0x200), 8)).toBe(1);
+
+    putUtf16(hi + 0x300, 'ab');
+    env.ss_clip_host_write!(i32(hi + 0x300), 4);
+    expect(clips).toEqual(['ab']);
+  });
+
+  it('publishes the audio that the guest writes above 2 GiB (ss_js_publish reads its frames unsigned)', async () => {
+    const g = globalThis as unknown as {
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+    };
+    const prev = g.ssAudioSab;
+    const cap = 64;
+    const dataOffset = 128;
+    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
+    g.ssAudioSab = { sab, cap, dataOffset };
+    try {
+      const top = 0xf000_0000;
+      const { rt, attachRefs } = makeRuntime({
+        memoryOptions: { initial: top / 65536 + 1, maximum: 65536, shared: true },
+      });
+      const { memory } = await attachRefs(makeWideMemModule(top / 65536 + 1, 65536));
+      const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+      expect(env.ss_js_init!()).toBe(1);
+      env.ss_js_state!(1, 48000);
+      const hdr = new Int32Array(sab, 0, 32);
+      new Float32Array(memory.buffer, 0x8000_0000, 4).set([0.25, -0.25, 0.5, -0.5]);
+      env.ss_js_publish!(0x8000_0000 | 0, 2, 0, 48000);
+      expect(Atomics.load(hdr, 1)).toBe(2);
+      expect([...new Float32Array(sab, dataOffset, 4)]).toEqual([0.25, -0.25, 0.5, -0.5]);
+    } finally {
+      g.ssAudioSab = prev;
+    }
   });
 });
