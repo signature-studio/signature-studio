@@ -29,8 +29,22 @@ head_sha=$(jq -er '.headSha' "$resolve_json")
 base_ref=$(jq -er '.baseRef' "$resolve_json")
 app_changed=$(jq -r '.appOrHarnessChanged // false' "$resolve_json")
 
-GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c http.https://github.com/.extraheader= fetch --no-tags origin "refs/pull/$pr/head"
-test "$(git rev-parse FETCH_HEAD)" = "$head_sha"
+if [ "$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git rev-parse --is-shallow-repository)" = "true" ]; then
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+    git -c credential.helper= -c http.https://github.com/.extraheader= fetch --no-tags --unshallow origin "+refs/heads/$base_ref:refs/remotes/origin/$base_ref"
+fi
+test "$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git rev-parse --is-shallow-repository)" = "false"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+  git -c credential.helper= -c http.https://github.com/.extraheader= fetch --no-tags origin "refs/pull/$pr/head"
+test "$(GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git rev-parse FETCH_HEAD)" = "$head_sha"
+merge_base=$(GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git merge-base "origin/$base_ref" FETCH_HEAD) || {
+  echo "run-dependabot-tier0: failed to compute merge-base between origin/$base_ref and FETCH_HEAD ($head_sha)" >&2
+  exit 1
+}
+[[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || {
+  echo "run-dependabot-tier0: unexpected merge-base output: $merge_base" >&2
+  exit 1
+}
 
 wt="$RUNNER_TEMP/pr-head"
 test_rt=$(mktemp -d "$RUNNER_TEMP/test-rt.XXXXXX")
@@ -48,7 +62,7 @@ if [ "${#am_files[@]}" -gt 0 ]; then
   (cd "$wt" && bash "${GITHUB_WORKSPACE:-$PWD}/guard/scan.sh" "${am_files[@]}")
 fi
 
-bash guard/flags.sh "origin/$base_ref" FETCH_HEAD
+bash guard/flags.sh "$merge_base" FETCH_HEAD
 [ -f guard/deploy-lint.sh ] || { echo "run-dependabot-tier0: missing required guard/deploy-lint.sh" >&2; exit 1; }
 bash guard/deploy-lint.sh
 npm ci --prefix pm-work/project-bridge
