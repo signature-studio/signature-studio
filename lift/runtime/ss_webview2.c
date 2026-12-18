@@ -29,7 +29,7 @@
  * model does not answer returns E_NOTIMPL. A QueryInterface for an IID other than IUnknown returns E_NOINTERFACE (the IID is in the log). The objects live as long
  * as the run; the strings are CoTaskMemAlloc blocks (ss_ole.c's task memory) that the guest frees with CoTaskMemFree, as the docs say.
  * The vtables of the request headers and of their iterator follow the go-webview2 package's (wailsapp/go-webview2, pkg/edge); the vtables of the event arguments of
- * NavigationStarting, SourceChanged and ContentLoading follow the IDL order as the author recalls it (unconfirmed: pm-work/findings/webview2-calls-1355.md).
+ * NavigationStarting, SourceChanged and ContentLoading follow the IDL order as the author recalls it (unconfirmed; Issue #1355).
  *
  * Plain C: the guest memory is the only host state the model reads and writes (ss_ld / ss_st). */
 #include <stdarg.h>

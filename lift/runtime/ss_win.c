@@ -6384,7 +6384,7 @@ void ss_imp_InvalidateRect(void)
     }
     /* decision 0319 (#1384): the uncovered area of the last ScrollWindowEx (the bits that moved away) is invalidated by the caller: the window and its visible descendants are then painted again as a whole (erased and
      * painted, as the forced redraw does). A paint over the pixels that the bits left there is not the same picture: the guest draws its text again over its own pixels, and the antialiased edges drift by a colour level
-     * (pm-work/findings/settings-scroll-1384.md). The picture of a full paint does not depend on the way the window came to need it. */
+     * (Issue #1384). The picture of a full paint does not depend on the way the window came to need it. */
     if (tab[i].scroll_unc_set) {
         int covered = l <= tab[i].scroll_unc[0] && t2 <= tab[i].scroll_unc[1] && r >= tab[i].scroll_unc[2] && b >= tab[i].scroll_unc[3];
 

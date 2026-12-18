@@ -1,4 +1,2 @@
-# 並列で追加される関数一覧は、両方の行を残してマージする（作業ジョブが同じ一覧に行を追加するため）
-lift/harness/hyb/lists/*.txt merge=union
 # E2E の README は、担当領域の作業者が並列にセクションを追加するため、両方の行を残してマージする
 tools/e2e/README.md merge=union

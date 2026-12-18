@@ -95,7 +95,7 @@ void ss_imp_DecodePointer(void);
 /* shcore!GetProcessDpiAwareness: HRESULT f(HANDLE hprocess, PROCESS_DPI_AWARENESS *value). rcx, rdx. Decision 0099 (provisional): the current process
  * (NULL or the GetCurrentProcess pseudo handle) is answered as PROCESS_DPI_PER_MONITOR_AWARE (2); a NULL pointer or any other handle is E_INVALIDARG.
  * Issue #1347: the process is DPI-aware, so the DPI it is told is the DPI of the display (ss_screen.h) and it draws at the physical pixels. This is an inference from the
- * guest's own branch (it asks for "== 2"); the awareness that FL.exe declares in its manifest is not read here (pm-work/findings/hidpi-fl-scaling.md). */
+ * guest's own branch (it asks for "== 2"); the awareness that FL.exe declares in its manifest is not read here. */
 #define SS_PROCESS_DPI_UNAWARE 0u
 #define SS_PROCESS_DPI_PER_MONITOR_AWARE 2u
 void ss_imp_GetProcessDpiAwareness(void);

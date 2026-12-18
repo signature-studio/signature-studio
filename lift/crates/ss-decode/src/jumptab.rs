@@ -37,7 +37,7 @@
 //! starts at B (`table_load_rel`, `read_rel_targets`); the guard on a slot in memory, `cmp dword [M],N; ja; ...; movsxd I,[M]`, whose
 //! index is reloaded from the same slot (`index_reload`, `mem_key`); and the base proof through `mov B,S` copies (`prove_value`,
 //! with a copy cycle assumed for a pair (register, site) already on the stack). The repository has no decision log, so 0430 is not
-//! registered anywhere: the number only labels the change in these comments and in pm-work/findings/switch-tables.md.
+//! registered anywhere: the number only labels the change in these comments.
 
 use crate::{Decoded, Text};
 use iced_x86::{ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
