@@ -1,0 +1,94 @@
+content_key	base_hex	aligned_size	guest
+control-creator.controlcreator.dll	0xc1d0000	6684672	System\Tools\Control Creator\ControlCreator.exe
+effects.distructor.distructor_x64.dll	0xc830000	4128768	Plugins\Fruity\Effects\Distructor\Distructor_x64.dll
+effects.distructor.module_x64.dll	0xcc20000	4849664	Plugins\Fruity\Effects\Distructor\module\Module_x64.dll
+effects.equo.equo_x64.dll	0xd0c0000	3932160	Plugins\Fruity\Effects\EQUO\EQUO_x64.dll
+effects.frequency-splitter.engine_x64.dll	0xd480000	3407872	Plugins\Fruity\Effects\Frequency Splitter\engine_x64.dll
+effects.frequency-splitter.frequency_splitter_x64.dll	0xd7c0000	4521984	Plugins\Fruity\Effects\Frequency Splitter\Frequency Splitter_x64.dll
+effects.fruity-7-band-eq.fruity_7_band_eq_x64.dll	0xdc10000	3801088	Plugins\Fruity\Effects\Fruity 7 Band EQ\Fruity 7 Band EQ_x64.dll
+effects.fruity-balance.fruity_balance_x64.dll	0xdfb0000	3866624	Plugins\Fruity\Effects\Fruity Balance\Fruity Balance_x64.dll
+effects.fruity-bass-boost.fruity_bass_boost_x64.dll	0xe360000	3866624	Plugins\Fruity\Effects\Fruity Bass Boost\Fruity Bass Boost_x64.dll
+effects.fruity-blood-overdrive.fruity_blood_overdrive_x64.dll	0xe710000	3866624	Plugins\Fruity\Effects\Fruity Blood Overdrive\Fruity Blood Overdrive_x64.dll
+effects.fruity-center.fruity_center_x64.dll	0xeac0000	3735552	Plugins\Fruity\Effects\Fruity Center\Fruity Center_x64.dll
+effects.fruity-chorus.fruity_chorus_x64.dll	0xee50000	3866624	Plugins\Fruity\Effects\Fruity Chorus\Fruity Chorus_x64.dll
+effects.fruity-compressor.fruity_compressor_x64.dll	0xf200000	3866624	Plugins\Fruity\Effects\Fruity Compressor\Fruity Compressor_x64.dll
+effects.fruity-convolver.fruity_convolver_x64.dll	0xf5b0000	6356992	Plugins\Fruity\Effects\Fruity Convolver\Fruity Convolver_x64.dll
+effects.fruity-db-meter.fruity_db_meter_x64.dll	0xfbc0000	3801088	Plugins\Fruity\Effects\Fruity dB Meter\Fruity dB meter_x64.dll
+effects.fruity-delay-3.fruity_delay_3_x64.dll	0xff60000	4063232	Plugins\Fruity\Effects\Fruity Delay 3\Fruity Delay 3_x64.dll
+effects.fruity-delay-bank.fruity_delay_bank_x64.dll	0x10340000	4063232	Plugins\Fruity\Effects\Fruity Delay Bank\Fruity Delay Bank_x64.dll
+effects.fruity-delay.fruity_delay_x64.dll	0x10720000	3866624	Plugins\Fruity\Effects\Fruity Delay\Fruity Delay_x64.dll
+effects.fruity-fast-dist.fruity_fast_dist_x64.dll	0x10ad0000	3801088	Plugins\Fruity\Effects\Fruity Fast Dist\Fruity Fast Dist_x64.dll
+effects.fruity-fast-lp.fruity_fast_lp_x64.dll	0x10e70000	3866624	Plugins\Fruity\Effects\Fruity Fast LP\Fruity Fast LP_x64.dll
+effects.fruity-filter.fruity_filter_x64.dll	0x11220000	3932160	Plugins\Fruity\Effects\Fruity Filter\Fruity Filter_x64.dll
+effects.fruity-flanger.fruity_flanger_x64.dll	0x115e0000	3866624	Plugins\Fruity\Effects\Fruity Flanger\Fruity Flanger_x64.dll
+effects.fruity-flangus.fruity_flangus_x64.dll	0x11990000	3801088	Plugins\Fruity\Effects\Fruity Flangus\Fruity Flangus_x64.dll
+effects.fruity-formula-controller.fruity_formula_controller_x64.dll	0x11d30000	3997696	Plugins\Fruity\Effects\Fruity Formula Controller\Fruity Formula Controller_x64.dll
+effects.fruity-free-filter.fruity_free_filter_x64.dll	0x12100000	3932160	Plugins\Fruity\Effects\Fruity Free Filter\Fruity Free Filter_x64.dll
+effects.fruity-limiter.fruity_limiter_x64.dll	0x124c0000	3997696	Plugins\Fruity\Effects\Fruity Limiter\Fruity Limiter_x64.dll
+effects.fruity-love-philter.fruity_love_philter_x64.dll	0x12890000	6094848	Plugins\Fruity\Effects\Fruity Love Philter\Fruity Love Philter_x64.dll
+effects.fruity-lsd.fruity_lsd_x64.dll	0x12e60000	4653056	Plugins\Fruity\Effects\Fruity LSD\Fruity LSD_x64.dll
+effects.fruity-multiband-compressor.comp_eng_x64.dll	0x132d0000	589824	Plugins\Fruity\Effects\Fruity Multiband Compressor\comp_eng_x64.dll
+effects.fruity-multiband-compressor.fruity_multiband_compressor_x64.dll	0x13360000	3997696	Plugins\Fruity\Effects\Fruity Multiband Compressor\Fruity Multiband Compressor_x64.dll
+effects.fruity-mute-2.fruity_mute_2_x64.dll	0x13730000	3801088	Plugins\Fruity\Effects\Fruity Mute 2\Fruity Mute 2_x64.dll
+effects.fruity-notebook-2.fruity_notebook_2_x64.dll	0x13ad0000	3735552	Plugins\Fruity\Effects\Fruity NoteBook 2\Fruity NoteBook 2_x64.dll
+effects.fruity-panomatic.fruity_panomatic_x64.dll	0x13e60000	3866624	Plugins\Fruity\Effects\Fruity PanOMatic\Fruity PanOMatic_x64.dll
+effects.fruity-parametric-eq.fruity_parametric_eq_x64.dll	0x14210000	3932160	Plugins\Fruity\Effects\Fruity Parametric EQ\Fruity Parametric EQ_x64.dll
+effects.fruity-phase-inverter.fruity_phase_inverter_x64.dll	0x145d0000	3801088	Plugins\Fruity\Effects\Fruity Phase Inverter\Fruity Phase Inverter_x64.dll
+effects.fruity-phaser.fruity_phaser_x64.dll	0x14970000	3801088	Plugins\Fruity\Effects\Fruity Phaser\Fruity Phaser_x64.dll
+effects.fruity-reeverb-2.fruity_reeverb_2_x64.dll	0x14d10000	3932160	Plugins\Fruity\Effects\Fruity Reeverb 2\Fruity Reeverb 2_x64.dll
+effects.fruity-reeverb.fruity_reeverb_x64.dll	0x150d0000	3866624	Plugins\Fruity\Effects\Fruity Reeverb\Fruity Reeverb_x64.dll
+effects.fruity-send.fruity_send_x64.dll	0x15480000	3801088	Plugins\Fruity\Effects\Fruity Send\Fruity Send_x64.dll
+effects.fruity-soft-clipper.fruity_soft_clipper_x64.dll	0x15820000	3866624	Plugins\Fruity\Effects\Fruity Soft Clipper\Fruity Soft Clipper_x64.dll
+effects.fruity-spectroman.fruity_spectroman_x64.dll	0x15bd0000	3866624	Plugins\Fruity\Effects\Fruity Spectroman\Fruity Spectroman_x64.dll
+effects.fruity-squeeze.fruity_squeeze_x64.dll	0x15f80000	3932160	Plugins\Fruity\Effects\Fruity Squeeze\Fruity Squeeze_x64.dll
+effects.fruity-stereo-enhancer.fruity_stereo_enhancer_x64.dll	0x16340000	3866624	Plugins\Fruity\Effects\Fruity Stereo Enhancer\Fruity Stereo Enhancer_x64.dll
+effects.fruity-stereo-shaper.fruity_stereo_shaper_x64.dll	0x166f0000	3932160	Plugins\Fruity\Effects\Fruity Stereo Shaper\Fruity Stereo Shaper_x64.dll
+effects.fruity-vocoder.fruity_vocoder_x64.dll	0x16ab0000	3932160	Plugins\Fruity\Effects\Fruity Vocoder\Fruity Vocoder_x64.dll
+effects.fruity-waveshaper.fruity_waveshaper_x64.dll	0x16e70000	5898240	Plugins\Fruity\Effects\Fruity WaveShaper\Fruity WaveShaper_x64.dll
+effects.fruity-wrapper-effects.fruity_wrapper_x64.dll	0x17410000	6094848	Plugins\Fruity\Effects\Fruity Wrapper\Fruity Wrapper_x64.dll
+effects.fruity-x-y-controller.fruity_x_y_controller_x64.dll	0x179e0000	3866624	Plugins\Fruity\Effects\Fruity X-Y Controller\Fruity X-Y Controller_x64.dll
+effects.hardcore.hardcore_x64.dll	0x17d90000	786432	Plugins\Fruity\Effects\Hardcore\Hardcore_x64.dll
+effects.hyper-chorus.engine_x64.dll	0x17e50000	327680	Plugins\Fruity\Effects\Hyper Chorus\Engine_x64.dll
+effects.hyper-chorus.hyper_chorus_x64.dll	0x17ea0000	4063232	Plugins\Fruity\Effects\Hyper Chorus\Hyper Chorus_x64.dll
+effects.low-lifter.low_lifter_x64.dll	0x18280000	3932160	Plugins\Fruity\Effects\Low Lifter\Low Lifter_x64.dll
+effects.luxeverb.luxeverb_x64.dll	0x18640000	4456448	Plugins\Fruity\Effects\Luxeverb\LuxeVerb_x64.dll
+effects.patcher.patcher_x64.dll	0x18a80000	7929856	Plugins\Fruity\Effects\Patcher\Patcher_x64.dll
+effects.razer-chroma.razer_chroma_x64.dll	0x19210000	4194304	Plugins\Fruity\Effects\Razer Chroma\Razer Chroma_x64.dll
+effects.transmitter.transmitter_x64.dll	0x19610000	4325376	Plugins\Fruity\Effects\Transmitter\Transmitter_x64.dll
+effects.transporter.transporter_x64.dll	0x19a30000	4259840	Plugins\Fruity\Effects\Transporter\Transporter_x64.dll
+effects.tuner.tuner_x64.dll	0x19e40000	3932160	Plugins\Fruity\Effects\Tuner\Tuner_x64.dll
+effects.vfx-color-mapper.vfx_color_mapper_x64.dll	0x1a200000	4063232	Plugins\Fruity\Effects\VFX Color Mapper\VFX Color Mapper_x64.dll
+effects.vfx-envelope.vfx_envelope_x64.dll	0x1a5e0000	5898240	Plugins\Fruity\Effects\VFX Envelope\VFX Envelope_x64.dll
+effects.vfx-key-mapper.vfx_key_mapper_x64.dll	0x1ab80000	4128768	Plugins\Fruity\Effects\VFX Key Mapper\VFX Key Mapper_x64.dll
+effects.vfx-keyboard-splitter.vfx_keyboard_splitter_x64.dll	0x1af70000	5832704	Plugins\Fruity\Effects\VFX Keyboard Splitter\VFX Keyboard Splitter_x64.dll
+effects.vfx-level-scaler.vfx_level_scaler_x64.dll	0x1b500000	4194304	Plugins\Fruity\Effects\VFX Level Scaler\VFX Level Scaler_x64.dll
+effects.vintage-chorus.vintage_chorus_x64.dll	0x1b900000	4063232	Plugins\Fruity\Effects\Vintage Chorus\Vintage Chorus_x64.dll
+effects.vocodex.sytrus_x64.dll	0x1bce0000	6422528	Plugins\Fruity\Effects\Vocodex\Synthesizer\Sytrus_x64.dll
+effects.vocodex.vocodex_x64.dll	0x1c300000	6160384	Plugins\Fruity\Effects\Vocodex\Vocodex_x64.dll
+effects.wave-candy.wave_candy_x64.dll	0x1c8e0000	4456448	Plugins\Fruity\Effects\Wave Candy\Wave Candy_x64.dll
+generators.3x-osc.3x_osc_x64.dll	0x1cd20000	4849664	Plugins\Fruity\Generators\3x Osc\3x Osc_x64.dll
+generators.3x-osc.engine_x64.dll	0x1d1c0000	262144	Plugins\Fruity\Generators\3x Osc\engine_x64.dll
+generators.beepmap.beepmap_x64.dll	0x1d200000	4784128	Plugins\Fruity\Generators\BeepMap\BeepMap_x64.dll
+generators.dashboard.dashboard_x64.dll	0x1d690000	5177344	Plugins\Fruity\Generators\Dashboard\Dashboard_x64.dll
+generators.fl-keys.fl_keys_x64.dll	0x1db80000	4325376	Plugins\Fruity\Generators\FL Keys\FL Keys_x64.dll
+generators.fpc.fpc_x64.dll	0x1dfa0000	6225920	Plugins\Fruity\Generators\FPC\FPC_x64.dll
+generators.fruit-kick.fruit_kick_x64.dll	0x1e590000	4784128	Plugins\Fruity\Generators\Fruit Kick\Fruit Kick_x64.dll
+generators.fruity-dx10.fruity_dx10_x64.dll	0x1ea20000	4849664	Plugins\Fruity\Generators\Fruity DX10\Fruity DX10_x64.dll
+generators.fruity-granulizer.fruity_granulizer_x64.dll	0x1eec0000	4980736	Plugins\Fruity\Generators\Fruity Granulizer\Fruity Granulizer_x64.dll
+generators.fruity-keyboard-controller.fruity_keyboard_controller_x64.dll	0x1f380000	4128768	Plugins\Fruity\Generators\Fruity Keyboard Controller\Fruity Keyboard Controller_x64.dll
+generators.fruity-video-player.fruity_video_player_x64.dll	0x1f770000	4390912	Plugins\Fruity\Generators\Fruity Video Player\Fruity Video Player_x64.dll
+generators.fruity-voltage-controller.fruity_voltage_controller_x64.dll	0x1fba0000	4194304	Plugins\Fruity\Generators\Fruity Voltage Controller\Fruity Voltage Controller_x64.dll
+generators.fruity-wrapper-generators.fruity_wrapper_x64.dll	0x1ffa0000	6094848	Plugins\Fruity\Generators\Fruity Wrapper\Fruity Wrapper_x64.dll
+generators.harmless.harmless_x64.dll	0x20570000	4980736	Plugins\Fruity\Generators\Harmless\Harmless_x64.dll
+generators.patcher.patcher_x64.dll	0x20a30000	7929856	Plugins\Fruity\Generators\Patcher\Patcher_x64.dll
+generators.plucked.plucked__x64.dll	0x211c0000	3801088	Plugins\Fruity\Generators\Plucked!\Plucked!_x64.dll
+generators.rewired.rewired_x64.dll	0x21560000	4128768	Plugins\Fruity\Generators\ReWired\ReWired_x64.dll
+generators.soundfont-player.soundfont_player_x64.dll	0x21950000	4653056	Plugins\Fruity\Generators\Soundfont Player\Soundfont Player_x64.dll
+generators.sytrus.sytrus_x64.dll	0x21dc0000	6422528	Plugins\Fruity\Generators\Sytrus\Sytrus_x64.dll
+generators.wasp-xt.wasp_xt_x64.dll	0x223e0000	3735552	Plugins\Fruity\Generators\Wasp XT\Wasp XT_x64.dll
+generators.wave-traveller.wave_traveller_x64.dll	0x22770000	4587520	Plugins\Fruity\Generators\Wave Traveller\Wave Traveller_x64.dll
+ilsvg_x64.dll	0x22bd0000	1572864	Shared\ILSvg_x64.dll
+lameenc_x64.dll	0x22d50000	720896	Shared\LAMEenc_x64.dll
+plugin-manager.pluginmanager.dll	0x22e00000	7340032	System\Tools\Plugin Manager\PluginManager.exe
+reverb_x64.dll	0x23500000	524288	Shared\Reverb_x64.dll
+sg_x64.dll	0x23580000	6029312	Shared\SG_x64.dll
