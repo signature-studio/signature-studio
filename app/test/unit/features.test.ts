@@ -1,13 +1,36 @@
 import { describe, expect, it } from 'vitest';
-import { blockingMissing, describeMissing, detectFeatures, type FeatureEnv } from '../../src/engine/features.ts';
+import {
+  blockingMissing,
+  describeMissing,
+  detectFeatures,
+  SHARED_MEMORY_FEATURE,
+  type FeatureEnv,
+} from '../../src/engine/features.ts';
 
 const fn = () => undefined;
+/** a WebGL2 context whose largest texture is `maxTexture` texels */
+const gl = (maxTexture = 16384) => ({
+  MAX_TEXTURE_SIZE: 0x0d33,
+  RENDERER: 0x1f01,
+  getParameter: (p: number) => (p === 0x0d33 ? maxTexture : ''),
+  getExtension: () => null,
+});
+/** a document whose canvases give `context` for 'webgl2' (null: no WebGL2) */
+const canvasWith = (context: unknown): FeatureEnv['document'] => ({
+  createElement: () =>
+    ({ getContext: (kind: string) => (kind === 'webgl2' ? context : null) }) as unknown as HTMLCanvasElement,
+});
 const full = (): FeatureEnv => ({
   WebAssembly: { Suspending: fn, promising: fn, compileStreaming: fn, validate: () => true, Tag: fn },
   Worker: fn,
   OffscreenCanvas: fn,
   Atomics: { waitAsync: fn },
   HTMLCanvasElement: { prototype: { transferControlToOffscreen: fn } },
+  SharedArrayBuffer: fn,
+  crossOriginIsolated: true,
+  FileSystemFileHandle: fn,
+  navigator: { locks: { request: fn } },
+  document: canvasWith(gl()),
 });
 
 describe('detectFeatures', () => {
@@ -84,6 +107,52 @@ describe('detectFeatures', () => {
   it('a browser without the canvas class at all is named by both new checks', () => {
     const r = detectFeatures({ ...full(), HTMLCanvasElement: undefined, Atomics: undefined });
     expect(r.missing.map((f) => f.name)).toEqual(['Atomics.waitAsync', 'HTMLCanvasElement.transferControlToOffscreen']);
+  });
+
+  it('blocks a page that is not cross-origin isolated, and says why (WEB-04)', () => {
+    const env = full();
+    env.crossOriginIsolated = false;
+    const r = detectFeatures(env);
+    expect(r.missing.map((f) => f.name)).toEqual([SHARED_MEMORY_FEATURE]);
+    expect(r.missing[0]!.detail).toContain('the page is not cross-origin isolated');
+    expect(describeMissing(blockingMissing(r)).what).toContain(SHARED_MEMORY_FEATURE);
+  });
+
+  it('blocks a browser without SharedArrayBuffer, by name (WEB-04)', () => {
+    const env = full();
+    delete env.SharedArrayBuffer;
+    const r = detectFeatures(env);
+    expect(r.missing.map((f) => f.name)).toEqual([SHARED_MEMORY_FEATURE]);
+    expect(r.missing[0]!.detail).toContain('SharedArrayBuffer is not defined');
+  });
+
+  it('blocks a browser whose WebGL2 context cannot be made, by name (WEB-04)', () => {
+    const r = detectFeatures({ ...full(), document: canvasWith(null) });
+    expect(r.missing.map((f) => f.name)).toEqual(['WebGL2']);
+    expect(describeMissing(blockingMissing(r)).what).toContain('WebGL2 - missing');
+  });
+
+  it('blocks a WebGL2 whose largest texture is under what the desktop needs (WEB-04)', () => {
+    const r = detectFeatures({ ...full(), document: canvasWith(gl(4096)) });
+    expect(r.missing.map((f) => f.name)).toEqual(['WebGL2']);
+    expect(r.missing[0]!.detail).toContain('under 8192 texels');
+  });
+
+  it('blocks a page without a document to probe WebGL2 on (WEB-04)', () => {
+    const r = detectFeatures({ ...full(), document: undefined });
+    expect(r.missing.map((f) => f.name)).toEqual(['WebGL2']);
+  });
+
+  it('blocks a browser without OPFS FileSystemFileHandle, before the downloads (WEB-04)', () => {
+    const env = full();
+    delete env.FileSystemFileHandle;
+    expect(detectFeatures(env).missing.map((f) => f.name)).toEqual(['OPFS (FileSystemFileHandle)']);
+  });
+
+  it('blocks a browser without Web Locks, before the downloads (WEB-06)', () => {
+    const env = full();
+    delete env.navigator;
+    expect(detectFeatures(env).missing.map((f) => f.name)).toEqual(['Web Locks (navigator.locks)']);
   });
 
   it('the error says what is missing and where', () => {

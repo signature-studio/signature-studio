@@ -5,7 +5,15 @@
 //  - Worker + OffscreenCanvas: the engine runs in a module Worker and shows the desktop on an OffscreenCanvas there (decisions 0223 and desk2: the only display method of the real engine; the page draws nothing).
 //  - Atomics.waitAsync (A-14): the input ring and the engine's deadline waits (input/ring.ts, engine/deadline-wait.ts) wait on it without blocking the page.
 //  - HTMLCanvasElement.transferControlToOffscreen (A-14): the desktop canvas is handed to the render Worker with it (engine/client.ts).
+//  - SharedArrayBuffer on a cross-origin isolated page (WEB-04): the input ring is a SharedArrayBuffer (engine/client.ts).
+//  - WebGL2 with the texture size the desktop needs (WEB-04): the desktop is presented with it (desk-gl.ts); no 2D picture stands in for it.
+//  - OPFS FileSystemFileHandle (WEB-04): the engine keeps its files there. createSyncAccessHandle exists only in a Worker, so the page cannot check it and the engine Worker is where it is used.
+//  - Web Locks, navigator.locks (WEB-06): the session lock that keeps a second tab from running the engine on the same files (start-state.ts).
 // The function takes the global object as a parameter so that the unit tests can describe a browser that lacks one of them.
+import { GL_MIN_TEXTURE_SIZE, webgl2Probe } from './desk-gl.ts';
+
+/** the name of the feature that a page without SharedArrayBuffer (or not cross-origin isolated) lacks: the boot reports that failure with its own kind */
+export const SHARED_MEMORY_FEATURE = 'SharedArrayBuffer (cross-origin isolated page)';
 
 export interface Feature {
   name: string;
@@ -24,6 +32,11 @@ export interface FeatureEnv {
   OffscreenCanvas?: unknown;
   Atomics?: Partial<Record<'waitAsync', unknown>>;
   HTMLCanvasElement?: { prototype?: Partial<Record<'transferControlToOffscreen', unknown>> };
+  SharedArrayBuffer?: unknown;
+  crossOriginIsolated?: boolean;
+  FileSystemFileHandle?: unknown;
+  navigator?: { locks?: { request?: unknown } };
+  document?: { createElement?: (tag: 'canvas') => { getContext(id: string): unknown } };
 }
 
 // (module (func try catch_all end)) in the legacy exception encoding: magic, version, type section (func () -> ()), function section, code section with `try (0x06) 0x40 catch_all (0x19) end end`
@@ -33,6 +46,25 @@ const LEGACY_EH_PROBE = new Uint8Array([
 
 function has(v: unknown): boolean {
   return typeof v === 'function';
+}
+
+/** WEB-04: the WebGL2 context of a canvas, with the largest texture the desktop needs (the probe of desk-gl.ts) */
+function webgl2Feature(doc: FeatureEnv['document']): Feature {
+  const createElement = doc?.createElement;
+  if (typeof createElement !== 'function')
+    return {
+      name: 'WebGL2',
+      ok: false,
+      detail: 'document.createElement is missing, so no canvas can be probed for WebGL2',
+    };
+  const usable = webgl2Probe(() => createElement.call(doc, 'canvas') as HTMLCanvasElement).usable;
+  return {
+    name: 'WebGL2',
+    ok: usable,
+    detail: usable
+      ? `a WebGL2 context with textures of at least ${GL_MIN_TEXTURE_SIZE} texels`
+      : `missing, or its largest texture is under ${GL_MIN_TEXTURE_SIZE} texels; the desktop is presented with WebGL2 and no other picture is drawn`,
+  };
 }
 
 export function detectFeatures(env: FeatureEnv = globalThis as unknown as FeatureEnv): FeatureReport {
@@ -58,6 +90,13 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
   }
   const waitAsync = has(env.Atomics?.waitAsync);
   const transfer = has(env.HTMLCanvasElement?.prototype?.transferControlToOffscreen);
+  const sharedMemory = has(env.SharedArrayBuffer) && env.crossOriginIsolated === true;
+  const sharedMemoryWhy = [
+    has(env.SharedArrayBuffer) ? '' : 'SharedArrayBuffer is not defined',
+    env.crossOriginIsolated === true ? '' : 'the page is not cross-origin isolated',
+  ]
+    .filter(Boolean)
+    .join(' and ');
   const features: Feature[] = [
     {
       name: 'JSPI (WebAssembly JavaScript Promise Integration)',
@@ -89,6 +128,28 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
       name: 'HTMLCanvasElement.transferControlToOffscreen',
       ok: transfer,
       detail: transfer ? 'present' : 'missing; the desktop canvas cannot be handed to the render Worker without it',
+    },
+    {
+      name: SHARED_MEMORY_FEATURE,
+      ok: sharedMemory,
+      detail: sharedMemory
+        ? 'present, and the page is cross-origin isolated'
+        : `missing: ${sharedMemoryWhy}; the engine takes its input through a SharedArrayBuffer`,
+    },
+    webgl2Feature(env.document),
+    {
+      name: 'OPFS (FileSystemFileHandle)',
+      ok: has(env.FileSystemFileHandle),
+      detail: has(env.FileSystemFileHandle)
+        ? 'present; createSyncAccessHandle exists only in a Worker, where the engine opens its files'
+        : 'missing; the engine keeps its files in OPFS and cannot start without them',
+    },
+    {
+      name: 'Web Locks (navigator.locks)',
+      ok: has(env.navigator?.locks?.request),
+      detail: has(env.navigator?.locks?.request)
+        ? 'present'
+        : 'missing; this page cannot tell whether another tab runs the engine on the same files',
     },
   ];
   const missing = features.filter((f) => !f.ok);

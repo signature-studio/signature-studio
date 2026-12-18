@@ -50,7 +50,7 @@ export interface CapabilityEnv extends FeatureEnv {
   crossOriginIsolated?: boolean;
   isSecureContext?: boolean;
   SharedArrayBuffer?: unknown;
-  navigator?: { storage?: { getDirectory?: unknown } };
+  navigator?: { storage?: { getDirectory?: unknown }; locks?: { request?: unknown } };
   document?: { createElement(tag: 'canvas'): { getContext(id: string): unknown } };
   OffscreenCanvas?: unknown;
 }
