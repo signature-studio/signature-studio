@@ -158,7 +158,6 @@ describe('the unit tests of the local files run on every machine (no skipIf on a
   for (const f of [
     'app/test/unit/lazy-tree.test.ts',
     'app/test/unit/files-zip-read.test.ts',
-    'app/test/unit/plugins-ott.test.ts',
   ]) {
     it(`${path.basename(f)} has no skipIf and no reference to a developer's local path`, () => {
       const src = read(f);

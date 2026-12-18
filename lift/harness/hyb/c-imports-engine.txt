@@ -1,6 +1,6 @@
 acmMetrics
-AcquireSRWLockExclusive=__wrap_ss_imp_AcquireSRWLockExclusive
-AcquireSRWLockShared=__wrap_ss_imp_AcquireSRWLockShared
+AcquireSRWLockExclusive
+AcquireSRWLockShared
 AddAtomW
 AdjustWindowRectEx
 AngleArc
@@ -379,7 +379,7 @@ LocalAlloc
 LocaleNameToLCID
 LocalFileTimeToFileTime
 LocalFree
-LockResource=__wrap_ss_imp_LockResource
+LockResource
 LockWindowUpdate
 LPtoDP
 lstrlenW
@@ -467,8 +467,8 @@ RegQueryValueExW
 RegSetValueExW
 ReleaseCapture
 ReleaseDC
-ReleaseSRWLockExclusive=__wrap_ss_imp_ReleaseSRWLockExclusive
-ReleaseSRWLockShared=__wrap_ss_imp_ReleaseSRWLockShared
+ReleaseSRWLockExclusive
+ReleaseSRWLockShared
 RemoveDirectoryW
 RemovePropW
 ResetEvent

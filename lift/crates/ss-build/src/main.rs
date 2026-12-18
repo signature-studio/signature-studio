@@ -26,10 +26,8 @@ const OFFLINE_PAGE_PATH: &str = "resources/System/Internet/error-offline.html";
 const R2_BUCKET: &str = "s3://signature-studio-assets/";
 const R2_BUCKET_NAME: &str = "signature-studio-assets";
 const ARTIFACT_BUCKET: &str = "s3://signature-studio-artifacts/";
-/// The external plugins' wasm (the lazy files of pack.args whose source is here) is built from the installers (external_present).
-const PLUGINS_DIR: &str = "lift/out-app/plugins/";
-/// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes, one per line: the three that plugin_steps builds from. The other rows of
-/// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
+/// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes, one per line. The other rows of the lock are not taken here.
+/// tools/external-inputs/check.mjs and the external steps of agent.yml read the same file.
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
 const INSTALLER: &str = "s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
 const RUST_RT_LIB: &str = "lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a";
@@ -110,8 +108,8 @@ enum Step {
     BuildInterp,
     /// the arguments are the command's, then one argument per line of the file (read when the step runs: the file is generated)
     RunLines(Vec<String>, String),
-    /// the arguments are the command's, then the lines of pack.args (read when the step runs; without the external plugins, their lazy files are left out)
-    RunPack(Vec<String>, bool),
+    /// the arguments are the command's, then the lines of pack.args (read when the step runs)
+    RunPack(Vec<String>),
     /// the arguments are the command's, with stdin read from the file (e.g. `patch -p1 < file.patch`)
     RunStdin(Vec<String>, String),
     RemoveFile(String),
@@ -146,7 +144,7 @@ impl Step {
             Step::Link(argv, exports_rsp) => format!("{} @exports {exports_rsp} {RUST_RT_LIB} {INTERP_LIB}", argv.join(" ")),
             Step::BuildInterp => format!("cargo build --release --locked --target wasm32-unknown-unknown --manifest-path lift/crates/ss-interp/Cargo.toml -> {INTERP_LIB}"),
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
-            Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
+            Step::RunPack(argv) => format!("{} @lines {}/pack.args", argv.join(" "), plugins::OUT_DIR),
             Step::RunStdin(argv, stdin_file) => format!("{} < {stdin_file}", argv.join(" ")),
             Step::RemoveFile(path) => format!("rm -f {path}"),
             Step::RemoveDir(dir) => format!("rm -rf {dir}"),
@@ -891,9 +889,9 @@ fn run_with_cache(step: &Step, active_obj: Option<&Mutex<BTreeSet<String>>>) -> 
             all.extend(lines(file)?);
             exec(Command::new(&all[0]).args(&all[1..]), &all[0])
         }
-        Step::RunPack(argv, external) => {
+        Step::RunPack(argv) => {
             let mut all = argv.clone();
-            all.extend(pack_args(*external)?);
+            all.extend(lines(&format!("{}/pack.args", plugins::OUT_DIR))?);
             exec(Command::new(&all[0]).args(&all[1..]), &all[0])
         }
         Step::RunStdin(argv, stdin_file) => {
@@ -930,10 +928,6 @@ fn run_with_cache(step: &Step, active_obj: Option<&Mutex<BTreeSet<String>>>) -> 
         Step::WriteBuildStats => write_build_stats(),
         Step::PruneR2Assets => prune_stale_r2_assets(),
     }
-}
-
-fn run_parallel(steps: &[Step]) -> Result<(), String> {
-    run_parallel_with_cache(steps, None)
 }
 
 fn run_parallel_with_cache(steps: &[Step], active_obj: Option<&Mutex<BTreeSet<String>>>) -> Result<(), String> {
@@ -1111,53 +1105,20 @@ fn seed_step() -> Step {
     )
 }
 
-/// The arguments of pack.args (one per line; plugins::generate writes it). Without the external plugins' installers (`external` false),
-/// the --lazy-file of a plugin's wasm (its source under lift/out-app/plugins/) is left out, and each one is said on stderr.
-fn pack_args(external: bool) -> Result<Vec<String>, String> {
-    Ok(keep_lazies(
-        &lines(&format!("{}/pack.args", plugins::OUT_DIR))?,
-        external,
-    ))
-}
-
-fn keep_lazies(args: &[String], external: bool) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let plugin = args[i] == "--lazy-file" && args.get(i + 1).is_some_and(|v| v.starts_with(PLUGINS_DIR));
-        if plugin && !external {
-            eprintln!(
-                "ss-build: 外部プラグインのインストーラが無いので、省く: {}",
-                args[i + 1]
-            );
-            i += 2;
-        } else {
-            kept.push(args[i].clone());
-            i += 1;
-        }
-    }
-    kept
-}
-
 /// The pack step for the engine with the sha256 `sha` (its first 12 digits name the version). Its lazy files are the lines of pack.args,
 /// read when the step runs (the offline page is one of them when it is there).
-fn pack_step_for(sha: &str, external: bool) -> Step {
-    Step::RunPack(
-        vec![
-            "node".into(),
-            "app/scripts/pack-assets.mjs".into(),
-            "--version".into(),
-            sha[..12].into(),
-        ],
-        external,
-    )
+fn pack_step_for(sha: &str) -> Step {
+    Step::RunPack(vec![
+        "node".into(),
+        "app/scripts/pack-assets.mjs".into(),
+        "--version".into(),
+        sha[..12].into(),
+    ])
 }
 
 #[cfg(test)]
-fn bundle_plan_steps(sha: &str, external: bool) -> Vec<Step> {
-    let mut steps = if external { plugin_steps() } else { Vec::new() };
-    steps.extend([seed_step(), pack_step_for(sha, external), Step::WriteBuildStats]);
-    steps
+fn bundle_plan_steps(sha: &str) -> Vec<Step> {
+    vec![seed_step(), pack_step_for(sha), Step::WriteBuildStats]
 }
 
 /// Counts `(aot_functions, total_functions)` across every `n-*.tsv` report written by `ss-wasmgen` in `dir`.
@@ -1298,15 +1259,11 @@ fn write_build_stats() -> Result<(), String> {
     fs::write(&stats_file, stats_json).map_err(|e| format!("{stats_file}: {e}"))
 }
 
-/// The bundle. The external plugins' wasm is in it only when their installers are there (external_present).
+/// The bundle.
 fn bundle() -> Result<(), String> {
-    let external = external_present()?;
-    if external {
-        run_parallel(&plugin_steps())?;
-    }
     run(&seed_step())?;
     let sha = sha256_hex(&format!("{OUT_APP_DIR}/web/engine.wasm"))?;
-    run(&pack_step_for(&sha, external))?;
+    run(&pack_step_for(&sha))?;
     run(&Step::WriteBuildStats)
 }
 
@@ -1364,12 +1321,7 @@ fn external_names() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Whether the external plugins' installers are in lift/out-app/external (`external` puts them there).
-fn external_present() -> Result<bool, String> {
-    external_in(&format!("{OUT_APP_DIR}/external"), &external_names()?)
-}
-
-/// Whether the installers `names` are in `dir`. None of them: false, and the bundle leaves the plugins out. Some of them, or a
+/// Whether the installers `names` are in `dir`. None of them: false. Some of them, or a
 /// file that does not match ci/artifacts.lock: an error (the same check as `external`'s).
 fn external_in(dir: &str, names: &[String]) -> Result<bool, String> {
     if !names.iter().any(|name| Path::new(dir).join(name).is_file()) {
@@ -1381,24 +1333,6 @@ fn external_in(dir: &str, names: &[String]) -> Result<bool, String> {
         dir.into(),
     ]))?;
     Ok(true)
-}
-
-/// The external plugins' wasms (#1337 OTT, #1336 Serum 2, #1338 Vital): build.sh reads the installers that `external` put in lift/out-app/external and writes
-/// lift/out-app/plugins/<name>/vst-ext.wasm, the lazy files of the bundle (pack.args). The same builds as the work chain's.
-/// The bundle runs them only when the installers are there (external_present).
-fn plugin_steps() -> Vec<Step> {
-    ["ott", "serum2", "vital"]
-        .iter()
-        .map(|name| {
-            Step::Run(vec![
-                "bash".into(),
-                format!("{HARNESS_DIR}/web/mt1/plugin-worker/build.sh"),
-                name.to_string(),
-                format!("{OUT_APP_DIR}/external"),
-                format!("{OUT_APP_DIR}/plugins/{name}"),
-            ])
-        })
-        .collect()
 }
 
 fn aws_step(args: &[&str]) -> Step {
@@ -1836,9 +1770,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extra_modules_step, extract_json_string_field, extract_steps, keep_lazies, lines,
-        maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step,
-        stage_lines, stale_r2_keys, upload_steps, Maintenance, Step, EXTRA_GROUPS,
+        external_steps, extra_modules_step, extract_json_string_field, extract_steps, lines, maintenance_command,
+        manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step, stage_lines, stale_r2_keys,
+        upload_steps, Maintenance, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -1915,7 +1849,7 @@ mod tests {
 
     /// The plans of the engine, bundle, extract and external commands equal the texts recorded before the `--plan` flag was removed
     /// (tests/plan/*.txt). The engine's binary directory is written as `<bin>`. The upload plan is tested by upload_plan_matches_recorded_text.
-    /// The bundle has two plans: with the external plugins' installers (bundle.txt) and without them (bundle-no-external.txt).
+    /// The bundle's plan is recorded in bundle.txt.
     #[test]
     fn plans_match_recorded_texts() {
         at_root();
@@ -1926,15 +1860,10 @@ mod tests {
             .collect();
         let engine = engine_plan_lines("<bin>", &dummies).expect("engine plan");
         assert_eq!(engine.join("\n") + "\n", include_str!("../tests/plan/engine.txt"));
-        let bundle = bundle_plan_steps(SHA, true);
+        let bundle = bundle_plan_steps(SHA);
         assert_eq!(
             stage_lines("bundle", &bundle).join("\n") + "\n",
             include_str!("../tests/plan/bundle.txt")
-        );
-        let bundle = bundle_plan_steps(SHA, false);
-        assert_eq!(
-            stage_lines("bundle", &bundle).join("\n") + "\n",
-            include_str!("../tests/plan/bundle-no-external.txt")
         );
         assert_eq!(
             stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS)).join("\n") + "\n",
@@ -1971,21 +1900,6 @@ mod tests {
     }
 
     #[test]
-    fn external_lazy_files_are_left_out_without_their_installers() {
-        let lazy = |v: &str| [String::from("--lazy-file"), v.to_string()];
-        let args: Vec<String> = [
-            lazy("lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm"),
-            lazy("lift/out-app/xmod/a.wasm=a.wasm"),
-        ]
-        .concat();
-        assert_eq!(keep_lazies(&args, true), args);
-        assert_eq!(
-            keep_lazies(&args, false),
-            lazy("lift/out-app/xmod/a.wasm=a.wasm").to_vec()
-        );
-    }
-
-    #[test]
     fn external_extra_modules_step_takes_each_group_into_the_external_folder() {
         for group in EXTRA_GROUPS {
             let Step::Run(argv) = extra_modules_step(group) else {
@@ -2005,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn external_absent_leaves_the_plugins_out() {
+    fn external_absent_is_false() {
         at_root();
         let dir = Scratch::new("external-absent");
         assert_eq!(

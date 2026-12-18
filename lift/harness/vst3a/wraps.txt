@@ -1,6 +1,0 @@
--Wl,--wrap=ss_imp_VirtualProtect
--Wl,--wrap=ss_imp_RtlPcToFileHeader
--Wl,--wrap=ss_imp_AcquireSRWLockExclusive -Wl,--wrap=ss_imp_ReleaseSRWLockExclusive -Wl,--wrap=ss_imp_AcquireSRWLockShared -Wl,--wrap=ss_imp_ReleaseSRWLockShared
--Wl,--wrap=ss_mxcsr_load
--Wl,--wrap=ss_imp_WakeConditionVariable -Wl,--wrap=ss_imp_WakeAllConditionVariable -Wl,--wrap=ss_imp_SleepConditionVariableSRW
--Wl,--wrap=ss_seh_raise

@@ -52,12 +52,7 @@ stack-size=8388608
 --wrap=abort
 --wrap=pthread_mutex_lock
 --wrap=pthread_mutex_unlock
---wrap=ss_imp_LockResource
 --wrap=ss_imp_FormatMessageW
---wrap=ss_imp_AcquireSRWLockExclusive
---wrap=ss_imp_ReleaseSRWLockExclusive
---wrap=ss_imp_AcquireSRWLockShared
---wrap=ss_imp_ReleaseSRWLockShared
 --wrap=ss_imp_GetModuleHandleExW
 -u
 ss_interp_exec

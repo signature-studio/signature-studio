@@ -109,17 +109,6 @@ void ss_imp_SHCreateDirectoryExW(void)
     R[0] = err;
 }
 
-/* kernel32!TryAcquireSRWLockExclusive(PSRWLOCK rcx): BOOLEAN. See the SRW wrappers in vst_env3a.c (S-vst3a-srw-try). */
-int vst3a_srw_is_held(uint64_t a);
-void ss_imp_AcquireSRWLockExclusive(void);
-void ss_imp_TryAcquireSRWLockExclusive(void)
-{
-    vst3a_note("TryAcquireSRWLockExclusive");
-    if (vst3a_srw_is_held(R[1])) { R[0] = 0; return; }
-    ss_imp_AcquireSRWLockExclusive();
-    R[0] = 1;
-}
-
 /* kernel32!WaitForSingleObjectEx(HANDLE rcx, DWORD ms edx, BOOL bAlertable r8d): DWORD. Learn: as WaitForSingleObject, and with bAlertable TRUE the thread also returns WAIT_IO_COMPLETION when an APC runs.
  * No APC is queued by anything here, so bAlertable only has to be accepted: the call is the runtime's WaitForSingleObject (thread-aware: it waits for a thread handle while the other threads run).
  * (S-vst3a-waitex; Serum 2 joins its worker thread at ExitDll.) */
@@ -141,94 +130,9 @@ void ss_imp_FreeLibraryAndExitThread(void)
     ss_imp_ExitThread();
 }
 
-/* ---- ported from harness/vst3a/vst_env3a.c (decision 0165) ---- */
-int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
-
-/* S-vst3a-srw-try: TryAcquireSRWLockExclusive must answer FALSE for a held lock (Learn); the runtime stops by name when a held lock is acquired. The four Acquire/Release functions are wrapped to keep a copy of
- * "address -> mode, count"; TryAcquire answers 0 when the copy says held, otherwise it takes the lock through the runtime and answers 1. */
-#include "ss_futex.h"
-void __real_ss_imp_AcquireSRWLockExclusive(void);
-void __real_ss_imp_ReleaseSRWLockExclusive(void);
-void __real_ss_imp_AcquireSRWLockShared(void);
-void __real_ss_imp_ReleaseSRWLockShared(void);
-static struct { uint64_t addr; int ex; unsigned sh; } srw_held[256];
-static int srw_n;
-static uint32_t srw_wrap_lock;
-static int srw_find(uint64_t a) { for (int i = 0; i < srw_n; i++) if (srw_held[i].addr == a && (srw_held[i].ex || srw_held[i].sh)) return i; return -1; }
-static int srw_slot(uint64_t a)
-{
-    int i = srw_find(a);
-    if (i >= 0) return i;
-    for (i = 0; i < srw_n; i++) if (!srw_held[i].ex && !srw_held[i].sh) { srw_held[i].addr = a; return i; }
-    if (srw_n >= 256) vst3a_stop("SRW", "more than 256 SRW locks held at once");
-    srw_held[srw_n].addr = a; srw_held[srw_n].ex = 0; srw_held[srw_n].sh = 0;
-    return srw_n++;
-}
-void __wrap_ss_imp_AcquireSRWLockExclusive(void) { uint64_t a = R[1]; __real_ss_imp_AcquireSRWLockExclusive(); ss_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].ex = 1; ss_spin_unlock(&srw_wrap_lock); }
-void __wrap_ss_imp_ReleaseSRWLockExclusive(void) { uint64_t a = R[1]; ss_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0) srw_held[i].ex = 0; } ss_spin_unlock(&srw_wrap_lock); __real_ss_imp_ReleaseSRWLockExclusive(); }
-void __wrap_ss_imp_AcquireSRWLockShared(void) { uint64_t a = R[1]; __real_ss_imp_AcquireSRWLockShared(); ss_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].sh++; ss_spin_unlock(&srw_wrap_lock); }
-void __wrap_ss_imp_ReleaseSRWLockShared(void) { uint64_t a = R[1]; ss_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0 && srw_held[i].sh) srw_held[i].sh--; } ss_spin_unlock(&srw_wrap_lock); __real_ss_imp_ReleaseSRWLockShared(); }
-int vst3a_srw_is_held(uint64_t a) { int r; ss_spin_lock(&srw_wrap_lock); r = srw_find(a) >= 0; ss_spin_unlock(&srw_wrap_lock); return r; }
-
-/* ---- LoadLibrary* in the VST3 build (ported from harness/vst3a/vst_env3a.c; S-vst-apiset, S-vst-gfx-absent, S-vst3a-loadlib-path) ----
- * Called from the --wrap of ss_imp_LoadLibraryW / ExW / A (tools/wrp1_wraps.c) with R[1] = the name; kind 0 = W, 1 = ExW, 2 = A. Returns 1 when it answered (R[0], last error set).
- *  - the API-set contract names (api-ms-win-*, ext-ms-win-*) that the static UCRT of the plug-in passes to LoadLibraryExW answer the handle of the virtual DLL that has the same functions
- *    (ntuser -> user32, -security- -> advapi32, everything else -> kernel32): a CHOICE without a source (S-vst-apiset);
- *  - d2d1 / dcomp (the graphics libraries JUCE probes) fail as a missing file, NULL + ERROR_MOD_NOT_FOUND (126): a CHOICE (S-vst-gfx-absent);
- *  - a name WITH a path that the link's path table does not map to a real module names a file the virtual volume does not hold as a module (Serum 2 looks for ...\MTS-ESP\LIBMTS.dll): NULL + 126
- *    (S-vst3a-loadlib-path). A path that the table maps is passed on to the runtime (ss_load.c, which also checks that the file is in the volume). */
+/* S-vst-getmodulehandleex: GetModuleHandleExW(dwFlags ecx, lpModuleName rdx, phModule r8). FROM_ADDRESS (4) with an address inside a registered VST3 image -> its base; a name -> what GetModuleHandleW answers; any other address fails with 126. */
 #include "ss_modules.h"
-#include "ss_realmod.h"
-static int ieq_prefix(const uint16_t *u, const char *p)
-{
-    for (; *p; p++, u++) {
-        uint16_t c = *u;
-        if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
-        if (c != (uint16_t)(unsigned char)*p) return 0;
-    }
-    return 1;
-}
-int wrp1_vst3_loadlib(int kind)
-{
-    uint16_t u[300];
-    size_t n;
-    char nm[300];
-    const char *dll = NULL;
-    uint64_t p = R[1], i;
-    if (p == 0) return 0;
-    for (n = 0; n < 299; n++) {
-        u[n] = kind == 2 ? (uint16_t)(uint8_t)ss_ld(p + n, 1) : (uint16_t)ss_ld(p + 2u * n, 2);
-        if (u[n] == 0) break;
-    }
-    if (n == 299) return 0;
-    u[n] = 0;
-    for (i = 0; i < n; i++) nm[i] = u[i] < 0x80 ? (u[i] >= 'A' && u[i] <= 'Z' ? (char)(u[i] + 32) : (char)u[i]) : '?';
-    nm[n] = 0;
-    if (kind != 2 && (ieq_prefix(u, "api-ms-win-") || ieq_prefix(u, "ext-ms-win-"))) {
-        dll = strstr(nm, "ntuser") ? "user32.dll" : strstr(nm, "-security-") ? "advapi32.dll" : "kernel32.dll";
-        for (i = 0; i < ss_module_count(); i++)
-            if (strcmp(ss_module_name(i), dll) == 0) { R[0] = ss_module_handle(i); return 1; }
-        return 0;
-    }
-    if (strchr(nm, '\\') || strchr(nm, '/') || strchr(nm, ':')) {
-        if (kind != 2 && ss_realmod_find_path(u, n) >= 0) return 0;
-        fprintf(stdout, "wrp1: LoadLibrary of a path that no real module serves: \"%s\" -> NULL, ERROR_MOD_NOT_FOUND\n", nm);
-        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
-        R[0] = 0;
-        return 1;
-    }
-    if (!strcmp(nm, "d2d1.dll") || !strcmp(nm, "d2d1") || !strcmp(nm, "dcomp.dll") || !strcmp(nm, "dcomp")) {
-        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
-        R[0] = 0;
-        return 1;
-    }
-    return 0;
-}
-
-/* ---- more environment answers ported from harness/vst3a/vst_env3a.c (decisions 0156, 0165) ---- */
-#include "ss_vfs.h"
-
-/* S-vst-getmodulehandleex: GetModuleHandleExW(dwFlags ecx, lpModuleName rdx, phModule r8). FROM_ADDRESS (4) with an address inside the plug-in's image -> its base; a name -> what GetModuleHandleW answers; any other address fails with 126. */
+int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
 void ss_imp_GetModuleHandleW(void);
 void __wrap_ss_imp_GetModuleHandleExW(void)
 {
@@ -246,33 +150,6 @@ void __wrap_ss_imp_GetModuleHandleExW(void)
     ss_imp_GetModuleHandleW();
     ss_st(ph, 8, R[0]);
     R[0] = R[0] ? 1 : 0;
-}
-
-/* S-vst3a-createfile-empty and S-vst3a-dirwatch-fail (called from the CreateFileW wrap of tools/wrp1_wraps.c; 1 = answered): an empty name (Serum 2 opens "" with BACKUP_SEMANTICS|OVERLAPPED: a directory watcher of
- * a content folder it could not find) -> INVALID_HANDLE_VALUE + ERROR_PATH_NOT_FOUND (3: my recollection; Learn's CreateFile page lists no code for it); a directory opened for change notification
- * (BACKUP_SEMANTICS 0x02000000 | OVERLAPPED 0x40000000) -> INVALID_HANDLE_VALUE + ERROR_ACCESS_DENIED (5: my choice; the virtual volume has no directory handles). */
-int wrp1_vst3_createfile(void)
-{
-    /* S-wrp1-sa-default (S-vst-secattr of decision 0156): a SECURITY_ATTRIBUTES with nLength 24 and a NULL lpSecurityDescriptor is the default security descriptor (Learn, SECURITY_ATTRIBUTES: "If this member is NULL, the object gets a
-     * default security descriptor"); bInheritHandle only matters to child processes, of which there are none. The call goes on as with a NULL pointer; a real descriptor (or another size) still stops in the runtime. */
-    if (R[9] != 0 && (uint32_t)ss_ld(R[9], 4) == 24u && ss_ld(R[9] + 8, 8) == 0) R[9] = 0;
-    if (R[1] && ss_ld(R[1], 2) == 0) {
-        printf("wrp1: CreateFileW(\"\", access %#x, share %#x, flags %#x) -> INVALID_HANDLE_VALUE, ERROR_PATH_NOT_FOUND\n", (unsigned)R[2], (unsigned)R[8], (unsigned)ss_arg(6));
-        ss_set_last_error(3);
-        R[0] = UINT64_C(0xffffffffffffffff);
-        return 1;
-    }
-    if ((ss_arg(6) & 0x42000000u) == 0x42000000u) {
-        char nm[200];
-        size_t i;
-        for (i = 0; i + 1 < sizeof nm; i++) { uint16_t c = (uint16_t)ss_ld(R[1] + 2 * i, 2); if (!c) break; nm[i] = c < 0x80 ? (char)c : '?'; }
-        nm[i] = 0;
-        printf("wrp1: CreateFileW(\"%s\", flags %#x: directory change notification) -> INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED\n", nm, (unsigned)ss_arg(6));
-        ss_set_last_error(5);
-        R[0] = UINT64_C(0xffffffffffffffff);
-        return 1;
-    }
-    return 0;
 }
 
 /* S-wrp1-csidl-personal: SHGetSpecialFolderLocation / SHGetPathFromIDListW for the CSIDLs that SHGetFolderPathW (ss_env.c) already answers (0x05 PERSONAL asked for by the wrapper after Serum 2 hashed the embedded data of the state in r13; 0x23 COMMON_APPDATA right after in r14; the others added together). Learn (CSIDL): "CSIDL_PERSONAL: The virtual folder that represents
