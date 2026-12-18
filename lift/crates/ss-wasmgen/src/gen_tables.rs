@@ -99,6 +99,10 @@ struct ModMeta {
     swaps: Vec<(u64, String)>,
     hles: Vec<(u64, String)>,
     iat_rows: Vec<(u64, String)>,
+    /// Static imports with no IAT row: the name has no row in the table, or the import is by ordinal (never looked up).
+    skipped_imports: usize,
+    /// Delay-loaded imports; gen-tables emits no IAT row for them.
+    delay_imports: usize,
 }
 
 fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModMeta, String> {
@@ -122,18 +126,33 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
         hles.extend(ss_wasmgen::hooks::parse_named_entries(&t, base).map_err(|e| format!("{pe_filename} ({p}): {e}"))?);
     }
     let mut iat_rows = Vec::new();
-    if let Ok(imps) = pe.imports() {
-        for imp in imps {
-            for ent in imp.entries {
-                if let ss_pe::ImportSymbol::Name { name, .. } = ent.symbol {
-                    let full = format!("{}!{}", imp.dll, name);
-                    if let Some((fn_name, _)) = ss_wasmgen::imports_table::lookup(&full) {
-                        iat_rows.push((ent.iat_va, fn_name.to_string()));
+    let mut skipped_imports = 0usize;
+    match pe.imports() {
+        Ok(imps) => {
+            for imp in imps {
+                for ent in imp.entries {
+                    let found = match &ent.symbol {
+                        ss_pe::ImportSymbol::Name { name, .. } => {
+                            ss_wasmgen::imports_table::lookup(&format!("{}!{}", imp.dll, name))
+                        }
+                        ss_pe::ImportSymbol::Ordinal(_) => None,
+                    };
+                    match found {
+                        Some((fn_name, _)) => iat_rows.push((ent.iat_va, fn_name.to_string())),
+                        None => skipped_imports += 1,
                     }
                 }
             }
         }
+        Err(e) => eprintln!("warning: {pe_filename}: static imports not read ({e}); no IAT rows for this image"),
     }
+    let delay_imports = match pe.delay_imports() {
+        Ok(dl) => dl.iter().map(|imp| imp.entries.len()).sum(),
+        Err(e) => {
+            eprintln!("warning: {pe_filename}: delay-loaded imports not read ({e})");
+            0
+        }
+    };
     Ok(ModMeta {
         pe_filename,
         base,
@@ -142,6 +161,8 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
         swaps,
         hles,
         iat_rows,
+        skipped_imports,
+        delay_imports,
     })
 }
 
@@ -260,6 +281,12 @@ fn run(argv: &[String]) -> Result<(), String> {
         .into_iter()
         .map(|m| m.ok_or_else(|| "missing module metadata".to_string()))
         .collect::<Result<_, _>>()?;
+
+    let skipped: usize = metas.iter().map(|m| m.skipped_imports).sum();
+    let delayed: usize = metas.iter().map(|m| m.delay_imports).sum();
+    eprintln!(
+        "gen-tables: {skipped} static imports without an IAT row (no table row by name, or by ordinal), {delayed} delay-loaded imports without an IAT row; `ss-wasmgen audit-imports` lists them"
+    );
 
     // Collect dispatch table rows: swap entries + extra rows + response table pseudo-VAs.
     let mut rows: BTreeMap<u64, String> = BTreeMap::new();

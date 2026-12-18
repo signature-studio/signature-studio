@@ -3262,10 +3262,11 @@ fn before_comment(raw: &str) -> &str {
     &raw[..cut]
 }
 
-/// Parses an extra-imports file: one row per line, `<dll> <API> <runtime function>` (e.g. `kernel32.dll InitializeCriticalSectionEx ss_imp_InitializeCriticalSectionEx`),
+/// Parses an extra-imports file without installing it: the rows as `(dll, API, runtime function)`, in file order.
+/// One row per line, `<dll> <API> <runtime function>` (e.g. `kernel32.dll InitializeCriticalSectionEx ss_imp_InitializeCriticalSectionEx`),
 /// `#` starts a comment (see before_comment). A row that is already in `TABLE` or repeated in the file is an error (it would change the meaning of an existing row).
-pub fn set_extra(text: &str) -> Result<usize, String> {
-    let mut v: Vec<ExtraRow> = Vec::new();
+pub fn parse_extra(text: &str) -> Result<Vec<(String, String, String)>, String> {
+    let mut v: Vec<(String, String, String)> = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = before_comment(raw).trim();
         if line.is_empty() {
@@ -3278,20 +3279,73 @@ pub fn set_extra(text: &str) -> Result<usize, String> {
         let dup = TABLE
             .iter()
             .any(|(d, a, _, _)| d.eq_ignore_ascii_case(f[0]) && *a == f[1])
-            || v.iter().any(|(d, a, _, _)| d.eq_ignore_ascii_case(f[0]) && a == f[1]);
+            || v.iter().any(|(d, a, _)| d.eq_ignore_ascii_case(f[0]) && a == f[1]);
         if dup {
             return Err(format!("line {}: {}!{} already has a row", n + 1, f[0], f[1]));
         }
-        v.push((
-            f[0].to_string(),
-            f[1].to_string(),
-            &*Box::leak(f[2].to_string().into_boxed_str()),
-            &*Box::leak(format!("jmp_imp:{}", f[1]).into_boxed_str()),
-        ));
+        v.push((f[0].to_string(), f[1].to_string(), f[2].to_string()));
     }
+    Ok(v)
+}
+
+/// Parses an extra-imports file (see `parse_extra`) and installs its rows for the rest of the process.
+pub fn set_extra(text: &str) -> Result<usize, String> {
+    let v: Vec<ExtraRow> = parse_extra(text)?
+        .into_iter()
+        .map(|(d, a, f)| {
+            let handler = format!("jmp_imp:{a}");
+            (
+                d,
+                a,
+                &*Box::leak(f.into_boxed_str()),
+                &*Box::leak(handler.into_boxed_str()),
+            )
+        })
+        .collect();
     let n = v.len();
     EXTRA.set(v).map_err(|_| "extra imports already set".to_string())?;
     Ok(n)
+}
+
+/// One row of the wiring table with owned strings (see `rows_with_extra`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub dll: String,
+    pub api: String,
+    /// The runtime function, `ss_imp_<name>`.
+    pub func: String,
+    /// The handler name in `Stats::handled`, `jmp_imp:<API>`.
+    pub handler: String,
+}
+
+/// The rows that `lookup` would search with `extra_text` installed: `TABLE` first, then the rows of the file in order.
+/// Nothing is installed, so this can be called any number of times (the audit uses it; `set_extra` installs once per process).
+pub fn rows_with_extra(extra_text: &str) -> Result<Vec<Row>, String> {
+    let mut out: Vec<Row> = TABLE
+        .iter()
+        .map(|&(d, a, f, h)| Row {
+            dll: d.to_string(),
+            api: a.to_string(),
+            func: f.to_string(),
+            handler: h.to_string(),
+        })
+        .collect();
+    for (d, a, f) in parse_extra(extra_text)? {
+        let handler = format!("jmp_imp:{a}");
+        out.push(Row {
+            dll: d,
+            api: a,
+            func: f,
+            handler,
+        });
+    }
+    Ok(out)
+}
+
+/// The first row of `rows` that answers `import` (`dll!name`), compared the way `lookup` compares it (the DLL name without case).
+pub fn find_row<'a>(rows: &'a [Row], import: &str) -> Option<&'a Row> {
+    let (dll, name) = import.rsplit_once('!')?;
+    rows.iter().find(|r| r.dll.eq_ignore_ascii_case(dll) && r.api == name)
 }
 
 fn extra() -> &'static [ExtraRow] {

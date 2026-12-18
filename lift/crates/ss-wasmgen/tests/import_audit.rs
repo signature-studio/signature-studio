@@ -1,0 +1,314 @@
+use ss_pe::{ImportSymbol, Pe};
+use ss_wasmgen::audit::{audit, check_max_unresolved, Kind, Report};
+use ss_wasmgen::imports_table::{find_row, rows_with_extra};
+use std::collections::BTreeSet;
+
+const SHIP6: &str = include_str!("../../../harness/seeds/ship6-imports.txt");
+const IMAGE_BASE: u64 = 0x1_4000_0000;
+const LFANEW: u32 = 0x80;
+const SECTION_RVA: u32 = 0x1000;
+const SECTION_RAW: usize = 0x400;
+const SECTION_LEN: usize = 0x1000;
+const DIRS_AT: usize = 0x98 + 112;
+
+enum Sym {
+    Name(&'static str),
+    Ordinal(u16),
+}
+
+struct Module {
+    dll: &'static str,
+    syms: Vec<Sym>,
+}
+
+struct Table {
+    name: u32,
+    int: u32,
+    iat: u32,
+}
+
+fn w16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn w32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn w64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn at(rva: u32) -> usize {
+    SECTION_RAW + (rva - SECTION_RVA) as usize
+}
+fn alloc(next: &mut u32, len: u32) -> u32 {
+    let r = *next;
+    *next += (len + 7) & !7;
+    r
+}
+
+fn write_module(b: &mut [u8], next: &mut u32, m: &Module) -> Table {
+    let name = alloc(next, m.dll.len() as u32 + 1);
+    b[at(name)..at(name) + m.dll.len()].copy_from_slice(m.dll.as_bytes());
+    let n = m.syms.len() as u32;
+    let int = alloc(next, 8 * (n + 1));
+    let iat = alloc(next, 8 * (n + 1));
+    for (k, sym) in m.syms.iter().enumerate() {
+        let v = match sym {
+            Sym::Name(api) => {
+                let hn = alloc(next, 2 + api.len() as u32 + 1);
+                w16(b, at(hn), k as u16);
+                b[at(hn) + 2..at(hn) + 2 + api.len()].copy_from_slice(api.as_bytes());
+                hn as u64
+            }
+            Sym::Ordinal(o) => (1u64 << 63) | *o as u64,
+        };
+        w64(b, at(int) + 8 * k, v);
+        w64(b, at(iat) + 8 * k, v);
+    }
+    Table { name, int, iat }
+}
+
+/// A PE32+ image with one section (RVA 0x1000, file bytes 0x400..0x1400). It holds the static import descriptors
+/// (data directory 1) and the delay-load descriptors (data directory 13, Attributes 1, RVA form) of the modules,
+/// with their name tables, IAT arrays and hint/name entries.
+fn image(statics: &[Module], delays: &[Module]) -> Vec<u8> {
+    let mut b = vec![0u8; SECTION_RAW + SECTION_LEN];
+    let mut next = SECTION_RVA;
+    let static_dir = alloc(&mut next, 20 * (statics.len() as u32 + 1));
+    let delay_dir = alloc(&mut next, 32 * (delays.len() as u32 + 1));
+    let static_tables: Vec<Table> = statics.iter().map(|m| write_module(&mut b, &mut next, m)).collect();
+    for (i, t) in static_tables.iter().enumerate() {
+        let d = at(static_dir) + 20 * i;
+        w32(&mut b, d, t.int);
+        w32(&mut b, d + 12, t.name);
+        w32(&mut b, d + 16, t.iat);
+    }
+    for (i, m) in delays.iter().enumerate() {
+        let t = write_module(&mut b, &mut next, m);
+        let d = at(delay_dir) + 32 * i;
+        w32(&mut b, d, 1);
+        w32(&mut b, d + 4, t.name);
+        w32(&mut b, d + 12, t.iat);
+        w32(&mut b, d + 16, t.int);
+    }
+    let mut dirs = [(0u32, 0u32); 16];
+    if !statics.is_empty() {
+        dirs[1] = (static_dir, 20 * (statics.len() as u32 + 1));
+    }
+    if !delays.is_empty() {
+        dirs[13] = (delay_dir, 32 * (delays.len() as u32 + 1));
+    }
+    header(&mut b, &dirs);
+    b
+}
+
+fn header(b: &mut [u8], dirs: &[(u32, u32)]) {
+    b[0..2].copy_from_slice(b"MZ");
+    w32(b, 0x3c, LFANEW);
+    w32(b, LFANEW as usize, 0x4550);
+    let f = LFANEW as usize + 4;
+    w16(b, f, 0x8664);
+    w16(b, f + 2, 1);
+    w16(b, f + 16, 240);
+    w16(b, f + 18, 0x2022);
+    let o = f + 20;
+    w16(b, o, 0x20b);
+    w32(b, o + 16, SECTION_RVA);
+    w32(b, o + 20, SECTION_RVA);
+    w64(b, o + 24, IMAGE_BASE);
+    w32(b, o + 32, 0x1000);
+    w32(b, o + 36, 0x200);
+    w32(b, o + 56, 0x2000);
+    w32(b, o + 60, 0x400);
+    w16(b, o + 68, 3);
+    w32(b, o + 108, 16);
+    for (i, (rva, size)) in dirs.iter().enumerate() {
+        w32(b, o + 112 + 8 * i, *rva);
+        w32(b, o + 116 + 8 * i, *size);
+    }
+    let s = o + 240;
+    b[s..s + 6].copy_from_slice(b".idata");
+    w32(b, s + 8, SECTION_LEN as u32);
+    w32(b, s + 12, SECTION_RVA);
+    w32(b, s + 16, SECTION_LEN as u32);
+    w32(b, s + 20, SECTION_RAW as u32);
+    w32(b, s + 36, 0xc000_0040);
+}
+
+/// Two static modules (one DLL named in another letter case, so it has to be merged) and two delay-loaded modules.
+/// Distinct imports: 6 (7 occurrences); the table (TABLE and SHIP6) answers kernel32!Sleep and dwmapi!DwmGetCompositionTimingInfo.
+fn sample_image() -> Vec<u8> {
+    image(
+        &[
+            Module {
+                dll: "kernel32.dll",
+                syms: vec![Sym::Name("Sleep"), Sym::Ordinal(16)],
+            },
+            Module {
+                dll: "GDI32.dll",
+                syms: vec![Sym::Name("NoSuchApi")],
+            },
+            Module {
+                dll: "KERNEL32.dll",
+                syms: vec![Sym::Name("Sleep")],
+            },
+        ],
+        &[
+            Module {
+                dll: "dwmapi.dll",
+                syms: vec![Sym::Name("DwmGetCompositionTimingInfo"), Sym::Ordinal(3)],
+            },
+            Module {
+                dll: "nosuch.dll",
+                syms: vec![Sym::Name("Foo")],
+            },
+        ],
+    )
+}
+
+fn audit_one(img: &[u8], extra: &str) -> Result<Report, String> {
+    let rows = rows_with_extra(extra)?;
+    audit(&[("sample.dll", img)], &rows)
+}
+
+const SAMPLE_TSV: &[&str] = &[
+    "dll\tsymbol\tkind\tresolved\thandler",
+    "dwmapi.dll\tDwmGetCompositionTimingInfo\tdelay-name\tyes\tjmp_imp:DwmGetCompositionTimingInfo",
+    "dwmapi.dll\t#3\tdelay-ordinal\tno\t-",
+    "gdi32.dll\tNoSuchApi\tstatic-name\tno\t-",
+    "kernel32.dll\tSleep\tstatic-name\tyes\tjmp_imp:Sleep",
+    "kernel32.dll\t#16\tstatic-ordinal\tno\t-",
+    "nosuch.dll\tFoo\tdelay-name\tno\t-",
+    "#summary\tkind\ttotal\tresolved\tunresolved",
+    "#summary\tstatic-name\t2\t1\t1",
+    "#summary\tstatic-ordinal\t1\t0\t1",
+    "#summary\tdelay-name\t2\t1\t1",
+    "#summary\tdelay-ordinal\t1\t0\t1",
+    "#summary\tall\t6\t2\t4",
+];
+
+#[test]
+fn tsv_lists_every_distinct_import_once_with_its_resolution() {
+    let report = audit_one(&sample_image(), SHIP6).unwrap();
+    assert_eq!(report.to_tsv(), SAMPLE_TSV.join("\n") + "\n");
+}
+
+#[test]
+fn every_import_of_the_image_is_listed_none_is_dropped() {
+    let img = sample_image();
+    let pe = Pe::parse(&img).unwrap();
+    let mut expected = BTreeSet::new();
+    for (imports, delayed) in [(pe.imports().unwrap(), false), (pe.delay_imports().unwrap(), true)] {
+        for imp in imports {
+            for ent in imp.entries {
+                let (kind, symbol) = match ent.symbol {
+                    ImportSymbol::Name { name, .. } => (if delayed { Kind::DelayName } else { Kind::StaticName }, name),
+                    ImportSymbol::Ordinal(o) => (
+                        if delayed {
+                            Kind::DelayOrdinal
+                        } else {
+                            Kind::StaticOrdinal
+                        },
+                        format!("#{o}"),
+                    ),
+                };
+                expected.insert((imp.dll.to_lowercase(), kind, symbol));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 6);
+    let report = audit_one(&img, SHIP6).unwrap();
+    let listed: BTreeSet<_> = report
+        .entries()
+        .map(|e| (e.dll.clone(), e.kind, e.symbol.clone()))
+        .collect();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn the_extra_file_is_the_only_source_of_the_delay_row() {
+    let img = sample_image();
+    assert_eq!(audit_one(&img, "").unwrap().unresolved(), 5);
+    assert_eq!(audit_one(&img, SHIP6).unwrap().unresolved(), 4);
+}
+
+#[test]
+fn an_ordinal_row_answers_an_ordinal_import() {
+    let img = sample_image();
+    let report = audit_one(&img, "dwmapi.dll #3 ss_imp_DwmOrdinal3").unwrap();
+    let e = report
+        .entries()
+        .find(|e| e.dll == "dwmapi.dll" && e.symbol == "#3")
+        .unwrap();
+    assert_eq!(e.kind, Kind::DelayOrdinal);
+    assert_eq!(e.handler.as_deref(), Some("jmp_imp:#3"));
+}
+
+#[test]
+fn unresolved_count_over_the_limit_fails_closed() {
+    let report = audit_one(&sample_image(), SHIP6).unwrap();
+    assert_eq!(report.unresolved(), 4);
+    let err = check_max_unresolved(&report, 3).unwrap_err();
+    assert!(err.contains("4 unresolved"), "{err}");
+    assert!(check_max_unresolved(&report, 4).is_ok());
+    assert!(check_max_unresolved(&report, 0).is_err());
+}
+
+#[test]
+fn the_report_does_not_depend_on_the_order_of_the_images() {
+    let a = sample_image();
+    let b = image(
+        &[Module {
+            dll: "user32.dll",
+            syms: vec![Sym::Name("MessageBoxW"), Sym::Name("Sleep")],
+        }],
+        &[],
+    );
+    let rows = rows_with_extra(SHIP6).unwrap();
+    let ab = audit(&[("a", &a), ("b", &b)], &rows).unwrap().to_tsv();
+    let ba = audit(&[("b", &b), ("a", &a)], &rows).unwrap().to_tsv();
+    assert_eq!(ab, ba);
+}
+
+#[test]
+fn a_broken_import_directory_fails_closed() {
+    let mut img = sample_image();
+    w32(&mut img, DIRS_AT + 8 * 13, 0x9000);
+    let err = audit_one(&img, SHIP6).unwrap_err();
+    assert!(err.contains("delay-loaded imports"), "{err}");
+
+    let mut img = sample_image();
+    w32(&mut img, DIRS_AT + 8, 0x9000);
+    let err = audit_one(&img, SHIP6).unwrap_err();
+    assert!(err.contains("static imports"), "{err}");
+}
+
+#[test]
+fn an_image_without_import_directories_is_an_empty_report() {
+    let report = audit_one(&image(&[], &[]), SHIP6).unwrap();
+    assert_eq!(report.count(None), (0, 0));
+    assert_eq!(report.unresolved(), 0);
+    assert!(report.to_tsv().ends_with("#summary\tall\t0\t0\t0\n"));
+}
+
+#[test]
+fn the_shipping_extra_file_parses_without_duplicates() {
+    let base = rows_with_extra("").unwrap();
+    let full = rows_with_extra(SHIP6).unwrap();
+    let file_rows = SHIP6
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .count();
+    assert_eq!(full.len() - base.len(), file_rows);
+    assert!(find_row(&base, "dwmapi.dll!DwmGetCompositionTimingInfo").is_none());
+    assert!(find_row(&full, "DWMAPI.DLL!DwmGetCompositionTimingInfo").is_some());
+    let wall = find_row(&full, "gdi32.dll!TextOutW").unwrap();
+    assert_eq!(wall.func, "ss_imp_TextOutW");
+    assert_eq!(wall.handler, "jmp_imp:TextOutW");
+}
+
+#[test]
+fn an_extra_row_that_repeats_the_table_or_a_row_is_rejected() {
+    assert!(rows_with_extra("kernel32.dll Sleep ss_imp_Sleep").is_err());
+    assert!(rows_with_extra("x.dll A ss_imp_A\nX.DLL A ss_imp_A2").is_err());
+    assert!(rows_with_extra("x.dll A not_a_runtime_function").is_err());
+}
