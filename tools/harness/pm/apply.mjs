@@ -61,9 +61,16 @@ query($owner: String!, $name: String!, $org: String!, $projNum: Int!) {
 }`;
 
 const M_CREATE_ISSUE = `
-mutation($repoId: ID!, $title: String!, $body: String!, $typeId: ID!) {
-  createIssue(input: { repositoryId: $repoId, title: $title, body: $body, issueTypeId: $typeId }) {
+mutation($repoId: ID!, $title: String!, $body: String!) {
+  createIssue(input: { repositoryId: $repoId, title: $title, body: $body }) {
     issue { id number url }
+  }
+}`;
+
+const M_SET_ISSUE_TYPE = `
+mutation($issueId: ID!, $typeId: ID!) {
+  updateIssueIssueType(input: { issueId: $issueId, issueTypeId: $typeId }) {
+    issue { id }
   }
 }`;
 
@@ -75,7 +82,7 @@ mutation($projectId: ID!, $contentId: ID!) {
 }`;
 
 const M_SET_PROJECT_FIELD = `
-mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: ID!) {
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
   updateProjectV2ItemFieldValue(
     input: { projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: { singleSelectOptionId: $optionId } }
   ) {
@@ -230,8 +237,7 @@ function createTaskIssue(repo, meta, { title, body, size = 'M', blockedBy = [], 
   }
   const [owner, name] = repo.split('/');
   const fullBody = body.includes(PM_MARKER) ? body : `${PM_MARKER}\n${body}`;
-  const created = ghGql(M_CREATE_ISSUE, { repoId: meta.repoId, title, body: fullBody, typeId: meta.taskTypeId }, deps)
-    ?.createIssue?.issue;
+  const created = ghGql(M_CREATE_ISSUE, { repoId: meta.repoId, title, body: fullBody }, deps)?.createIssue?.issue;
   if (!created?.id || !created?.number) {
     throw new Error(`apply: failed to create issue "${title}"`);
   }
@@ -276,6 +282,13 @@ function createTaskIssue(repo, meta, { title, body, size = 'M', blockedBy = [], 
       { projectId: meta.projectId, itemId, fieldId: meta.statusFieldId, optionId: statusOptionId },
       deps,
     );
+    // L-111: Set issueType=Task strictly LAST after blocked_by and Project #3 Size/Status succeed,
+    // so oc-bridge never catches issues.opened/typed on an unconfigured or aborted Issue.
+    const typedId = ghGql(M_SET_ISSUE_TYPE, { issueId: created.id, typeId: meta.taskTypeId }, deps)
+      ?.updateIssueIssueType?.issue?.id;
+    if (!typedId) {
+      throw new Error(`apply: failed to set Task issueType on issue #${created.number}`);
+    }
     return {
       number: Number(created.number),
       id: created.id,

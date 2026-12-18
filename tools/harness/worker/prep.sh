@@ -25,6 +25,11 @@ case "$MODEL_TIER" in primary|slow) ;; *) echo "prep: invalid MODEL_TIER: $MODEL
 
 mkdir -p "$RUNNER_TEMP/out"
 gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
+issue_state=$(jq -r '(.state // "") | ascii_downcase' "$RUNNER_TEMP/issue.json")
+if [ "$issue_state" != "open" ]; then
+  echo "prep: issue #$ISSUE is ${issue_state:-unknown} (not open); failing fast before setup" >&2
+  exit 1
+fi
 jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
 
 node "$script_dir/route.mjs" "$RUNNER_TEMP/issue.json" --github-output >/dev/null

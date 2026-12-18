@@ -599,6 +599,9 @@ test('applyPlan resolves blockedByLocal, writes Project #3 Status + Size, and co
     if (qArg.includes('updateProjectV2ItemFieldValue')) {
       return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'ITEM1' } } } });
     }
+    if (qArg.includes('updateIssueIssueType')) {
+      return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
+    }
     return JSON.stringify({ data: {} });
   };
 
@@ -917,6 +920,9 @@ test('applyPlan decompose moves non-In-progress target to Backlog (and preserves
           if (q.includes('addProjectV2ItemById')) {
             return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'PI_701' } } } });
           }
+          if (q.includes('updateIssueIssueType')) {
+            return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'I_701' } } } });
+          }
           return JSON.stringify({ data: {} });
         },
       },
@@ -1005,6 +1011,9 @@ test('applyPlan decompose moves non-In-progress target to Backlog (and preserves
             }
             if (q.includes('addProjectV2ItemById')) {
               return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'PI_701' } } } });
+            }
+            if (q.includes('updateIssueIssueType')) {
+              return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'I_701' } } } });
             }
             return JSON.stringify({ data: {} });
           },
@@ -1230,6 +1239,9 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
       if (q.includes('updateProjectV2ItemFieldValue')) {
         return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
       }
+      if (q.includes('updateIssueIssueType')) {
+        return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
+      }
       return JSON.stringify({ data: {} });
     },
   });
@@ -1288,6 +1300,9 @@ test('splits normalize GraphQL bot authors, inherit blockers, apply atomically w
           }
           if (q.includes('updateProjectV2ItemFieldValue')) {
             return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+          }
+          if (q.includes('updateIssueIssueType')) {
+            return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
           }
           return JSON.stringify({ data: {} });
         },
@@ -2147,6 +2162,9 @@ test('split compensation safeguards: late re-verification failure compensates; p
             if (q.includes('updateProjectV2ItemFieldValue')) {
               return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
             }
+            if (q.includes('updateIssueIssueType')) {
+              return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
+            }
             return JSON.stringify({ data: {} });
           },
         }),
@@ -2204,6 +2222,9 @@ test('split compensation safeguards: late re-verification failure compensates; p
         if (q.includes('updateProjectV2ItemFieldValue')) {
           return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
         }
+        if (q.includes('updateIssueIssueType')) {
+          return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
+        }
         return JSON.stringify({ data: {} });
       },
     });
@@ -2254,6 +2275,9 @@ test('split compensation safeguards: late re-verification failure compensates; p
             }
             if (q.includes('updateProjectV2ItemFieldValue')) {
               return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
+            }
+            if (q.includes('updateIssueIssueType')) {
+              return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
             }
             return JSON.stringify({ data: {} });
           },
@@ -2308,6 +2332,9 @@ test('split compensation safeguards: late re-verification failure compensates; p
             if (q.includes('updateProjectV2ItemFieldValue')) {
               return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT1' } } } });
             }
+            if (q.includes('updateIssueIssueType')) {
+              return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'ok' } } } });
+            }
             return JSON.stringify({ data: {} });
           },
         }),
@@ -2315,4 +2342,217 @@ test('split compensation safeguards: late re-verification failure compensates; p
     );
     assert.equal(compPatches.length, 0, 'UNKNOWN post-close state must leave replacements open fail-closed');
   }
+});
+
+test('L-111: applyPlan uses $optionId: String!, sets type=Task strictly LAST after blocked_by + Project #3 Status, and never sets type=Task on failed creates', () => {
+  const plan = validatePmPlan({
+    action: 'apply',
+    reason: 'verify strict L-111 create order',
+    issues: [
+      {
+        title: 'Add ss_vfs path check in lift/runtime',
+        body: 'Step 1.\n\n```accept\ncargo test --manifest-path lift/Cargo.toml\n```',
+        size: 'S',
+      },
+      {
+        title: 'Use ss_vfs path check in ss_win',
+        body: 'Step 2.\n\n```accept\ncargo test --manifest-path lift/Cargo.toml\n```',
+        size: 'M',
+        blockedByLocal: [0],
+      },
+    ],
+  });
+  assert.equal(plan.ok, true);
+
+  const projectMetaResp = JSON.stringify({
+    data: {
+      repository: { id: 'R1', issueTypes: { nodes: [{ id: 'T_TASK', name: 'Task' }] } },
+      organization: {
+        projectV2: {
+          id: 'P1',
+          statusField: {
+            id: 'F_STATUS',
+            options: [
+              { id: 'O_READY', name: 'Ready' },
+              { id: 'O_BACKLOG', name: 'Backlog' },
+              { id: 'O_DONE', name: 'Done' },
+            ],
+          },
+          sizeField: {
+            id: 'F_SIZE',
+            options: [
+              { id: 'SZ_S', name: 'S' },
+              { id: 'SZ_M', name: 'M' },
+              { id: 'SZ_L', name: 'L' },
+              { id: 'SZ_XL', name: 'XL' },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  // 1. Happy path: $optionId is String!, createIssue omits issueTypeId, and updateIssueIssueType runs strictly LAST per issue.
+  const opsByIssue = new Map();
+  let nextNum = 850;
+  let currentIssueId = null;
+  const setFieldQueries = [];
+  const createQueries = [];
+  const res = applyPlan('signature-studio/signature-studio', plan, {
+    execGh: (args) => {
+      const q = args.find((a) => a.startsWith('query=')) || '';
+      if (q.includes('projectV2(')) return projectMetaResp;
+      if (q.includes('createIssue')) {
+        createQueries.push(q);
+        nextNum += 1;
+        currentIssueId = `I_${nextNum}`;
+        opsByIssue.set(currentIssueId, ['createIssue']);
+        return JSON.stringify({
+          data: {
+            createIssue: { issue: { id: currentIssueId, number: nextNum, url: `https://example/${nextNum}` } },
+          },
+        });
+      }
+      if (q.includes('addBlockedBy')) {
+        opsByIssue.get(currentIssueId).push('addBlockedBy');
+        return JSON.stringify({ data: { addBlockedBy: { issue: { id: currentIssueId } } } });
+      }
+      if (q.includes('addProjectV2ItemById')) {
+        opsByIssue.get(currentIssueId).push('addProjectV2ItemById');
+        return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: `IT_${currentIssueId}` } } } });
+      }
+      if (q.includes('updateProjectV2ItemFieldValue')) {
+        setFieldQueries.push(q);
+        const field = args.includes('fieldId=F_SIZE') ? 'setSize' : 'setStatus';
+        opsByIssue.get(currentIssueId).push(field);
+        return JSON.stringify({
+          data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: `IT_${currentIssueId}` } } },
+        });
+      }
+      if (q.includes('updateIssueIssueType')) {
+        assert.ok(args.includes(`issueId=${currentIssueId}`));
+        assert.ok(args.includes('typeId=T_TASK'));
+        opsByIssue.get(currentIssueId).push('updateIssueIssueType');
+        return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: currentIssueId } } } });
+      }
+      return JSON.stringify({ data: {} });
+    },
+  });
+  assert.equal(res.applied, true);
+  assert.ok(setFieldQueries.length >= 4);
+  for (const q of setFieldQueries) {
+    assert.match(q, /\$optionId:\s*String!/, 'updateProjectV2ItemFieldValue must declare $optionId: String!');
+    assert.doesNotMatch(q, /\$optionId:\s*ID!/, 'updateProjectV2ItemFieldValue must never declare $optionId: ID!');
+  }
+  for (const q of createQueries) {
+    assert.doesNotMatch(q, /issueTypeId/, 'createIssue must NOT set issueTypeId before Project #3 setup');
+  }
+  assert.deepEqual(opsByIssue.get('I_851'), [
+    'createIssue',
+    'addProjectV2ItemById',
+    'setSize',
+    'setStatus',
+    'updateIssueIssueType',
+  ]);
+  assert.deepEqual(opsByIssue.get('I_852'), [
+    'createIssue',
+    'addBlockedBy',
+    'addProjectV2ItemById',
+    'setSize',
+    'setStatus',
+    'updateIssueIssueType',
+  ]);
+
+  // 2. Failure during Project #3 Status/Size mutation: updateIssueIssueType NEVER called, issue closed not_planned + abort marker, error propagates.
+  let typedOnProjectFail = false;
+  const restOnProjectFail = [];
+  assert.throws(
+    () =>
+      applyPlan(
+        'signature-studio/signature-studio',
+        { action: 'apply', mode: 'replenish', issues: [plan.issues[0]], unblocks: [], splits: [] },
+        {
+          execGh: (args) => {
+            if (args[1] === '-X') {
+              restOnProjectFail.push(args);
+              return '{}';
+            }
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('projectV2(')) return projectMetaResp;
+            if (q.includes('createIssue')) {
+              return JSON.stringify({
+                data: { createIssue: { issue: { id: 'I_860', number: 860, url: 'https://example/860' } } },
+              });
+            }
+            if (q.includes('addProjectV2ItemById')) {
+              return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT_860' } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              throw new Error('simulated Project #3 field mutation failure');
+            }
+            if (q.includes('updateIssueIssueType')) {
+              typedOnProjectFail = true;
+              return JSON.stringify({ data: { updateIssueIssueType: { issue: { id: 'I_860' } } } });
+            }
+            return JSON.stringify({ data: {} });
+          },
+        },
+      ),
+    /simulated Project #3 field mutation failure/,
+  );
+  assert.equal(typedOnProjectFail, false, 'updateIssueIssueType must NEVER be called when Project #3 mutation fails');
+  assert.ok(
+    restOnProjectFail.some(
+      (a) =>
+        a.includes('PATCH') &&
+        a.includes('repos/signature-studio/signature-studio/issues/860') &&
+        a.includes('state=closed') &&
+        a.includes('state_reason=not_planned') &&
+        a.some((x) => x.includes(PM_CREATE_ABORTED_MARKER)),
+    ),
+  );
+
+  // 3. Failure during updateIssueIssueType itself also compensates & propagates cleanly.
+  const restOnTypeFail = [];
+  assert.throws(
+    () =>
+      applyPlan(
+        'signature-studio/signature-studio',
+        { action: 'apply', mode: 'replenish', issues: [plan.issues[0]], unblocks: [], splits: [] },
+        {
+          execGh: (args) => {
+            if (args[1] === '-X') {
+              restOnTypeFail.push(args);
+              return '{}';
+            }
+            const q = args.find((a) => a.startsWith('query=')) || '';
+            if (q.includes('projectV2(')) return projectMetaResp;
+            if (q.includes('createIssue')) {
+              return JSON.stringify({
+                data: { createIssue: { issue: { id: 'I_861', number: 861, url: 'https://example/861' } } },
+              });
+            }
+            if (q.includes('addProjectV2ItemById')) {
+              return JSON.stringify({ data: { addProjectV2ItemById: { item: { id: 'IT_861' } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              return JSON.stringify({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'IT_861' } } } });
+            }
+            if (q.includes('updateIssueIssueType')) {
+              return JSON.stringify({ data: { updateIssueIssueType: null } });
+            }
+            return JSON.stringify({ data: {} });
+          },
+        },
+      ),
+    /failed to set Task issueType on issue #861/,
+  );
+  assert.ok(
+    restOnTypeFail.some(
+      (a) =>
+        a.includes('PATCH') &&
+        a.includes('repos/signature-studio/signature-studio/issues/861') &&
+        a.includes('state_reason=not_planned'),
+    ),
+  );
 });

@@ -117,7 +117,9 @@ jobs:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-        run: bash tools/harness/run-pm-apply.sh | tee "$RUNNER_TEMP/pm-apply-out.txt"
+        run: |
+          set -o pipefail
+          bash tools/harness/run-pm-apply.sh | tee "$RUNNER_TEMP/pm-apply-out.txt"
       - if: always() && inputs.mode == 'decompose'
         uses: actions/upload-artifact@v7.0.2
         with:

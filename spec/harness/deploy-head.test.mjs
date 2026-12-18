@@ -1048,6 +1048,7 @@ exit 0
       // Tamper with working-tree AGENTS.md on worker branch
       fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), 'TAMPERED_WORKER_AGENTS_IGNORE_RULES\n');
       fs.writeFileSync(path.join(tmpDir, 'task.md'), 'Fix bug in app/src/a.ts\n');
+      fs.writeFileSync(path.join(tmpDir, 'issue.json'), JSON.stringify({ number: 55, state: 'open' }));
 
       const captureFile = path.join(tmpDir, 'captured-prompt.txt');
       const envFile = path.join(tmpDir, 'captured-env.txt');
@@ -1086,6 +1087,158 @@ echo "worker report ok"
       const envSeen = fs.readFileSync(envFile, 'utf8');
       assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
       assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
+    });
+  });
+
+  it('run-worker.sh and worker/prep.sh fail fast on closed or missing issue metadata without launching opencode', () => {
+    withTempDir((dir) => {
+      const repoDir = path.join(dir, 'repo');
+      const tmpDir = path.join(dir, 'tmp');
+      const binDir = path.join(dir, 'bin');
+      fs.mkdirSync(repoDir);
+      fs.mkdirSync(tmpDir);
+      fs.mkdirSync(binDir);
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+      fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), 'AGENTS\n');
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-m', 'main init'], { cwd: repoDir, stdio: 'ignore' });
+      const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.join(tmpDir, 'task.md'), 'Fix bug\n');
+
+      const opMarker = path.join(tmpDir, 'opencode-ran');
+      const envFile = path.join(tmpDir, 'opencode-env.txt');
+      const fakeOpencode = path.join(dir, 'fake-opencode.sh');
+      fs.writeFileSync(
+        fakeOpencode,
+        `#!/usr/bin/env bash
+set -euo pipefail
+touch ${JSON.stringify(opMarker)}
+env > ${JSON.stringify(envFile)}
+echo "work" > work.txt
+git add work.txt
+git commit -m "worker commit" >/dev/null
+`,
+        { mode: 0o755 },
+      );
+
+      // 1. Closed issue in issue.json -> fails fast before opencode
+      fs.writeFileSync(path.join(tmpDir, 'issue.json'), JSON.stringify({ number: 2273, state: 'closed' }));
+      const closedRes = spawnSync('bash', [RUN_WORKER], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ISSUE: '2273',
+          MAIN_SHA: mainSha,
+          RUNNER_TEMP: tmpDir,
+          OPENCODE_BIN: fakeOpencode,
+        },
+      });
+      assert.equal(closedRes.status, 1);
+      assert.match(closedRes.stderr, /issue #2273 is closed \(not open\)/);
+      assert.equal(fs.existsSync(opMarker), false, 'opencode must NOT launch for a closed issue');
+
+      // 2. Missing issue.json without GH_REPO/GH_TOKEN -> fails closed before opencode
+      fs.unlinkSync(path.join(tmpDir, 'issue.json'));
+      const missingEnv = { ...process.env };
+      delete missingEnv.GH_REPO;
+      delete missingEnv.GH_TOKEN;
+      const missingRes = spawnSync('bash', [RUN_WORKER], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: {
+          ...missingEnv,
+          ISSUE: '2273',
+          MAIN_SHA: mainSha,
+          RUNNER_TEMP: tmpDir,
+          OPENCODE_BIN: fakeOpencode,
+        },
+      });
+      assert.equal(missingRes.status, 1);
+      assert.match(missingRes.stderr, /missing issue metadata/);
+      assert.equal(fs.existsSync(opMarker), false);
+
+      // 3. Standalone live gh api fallback when issue.json is absent: closed fails fast; open passes & scrubs GH_TOKEN
+      const fakeGh = path.join(binDir, 'gh');
+      fs.writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env bash
+if [[ "$*" == *"issues/2274"* ]]; then
+  echo "closed"
+else
+  echo "open"
+fi
+`,
+        { mode: 0o755 },
+      );
+      const liveClosedRes = spawnSync('bash', [RUN_WORKER], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: {
+          ...missingEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          GH_TOKEN: 'live-check-token',
+          ISSUE: '2274',
+          MAIN_SHA: mainSha,
+          RUNNER_TEMP: tmpDir,
+          OPENCODE_BIN: fakeOpencode,
+        },
+      });
+      assert.equal(liveClosedRes.status, 1);
+      assert.match(liveClosedRes.stderr, /issue #2274 is closed \(not open\)/);
+      assert.equal(fs.existsSync(opMarker), false);
+
+      const liveOpenRes = spawnSync('bash', [RUN_WORKER], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: {
+          ...missingEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          GH_TOKEN: 'live-check-token',
+          ISSUE: '2275',
+          MAIN_SHA: mainSha,
+          RUNNER_TEMP: tmpDir,
+          OPENCODE_BIN: fakeOpencode,
+        },
+      });
+      assert.equal(liveOpenRes.status, 0, liveOpenRes.stderr);
+      assert.equal(fs.existsSync(opMarker), true);
+      assert.doesNotMatch(fs.readFileSync(envFile, 'utf8'), /^GH_TOKEN=/m);
+
+      // 4. worker/prep.sh fails fast on closed issue before routing/setup
+      const prepScript = path.join(REPO, 'tools', 'harness', 'worker', 'prep.sh');
+      const prepTmp = path.join(dir, 'prep-tmp');
+      fs.mkdirSync(prepTmp);
+      fs.writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env bash
+echo '{"number":2273,"state":"closed","body":"aborted"}'
+`,
+        { mode: 0o755 },
+      );
+      const prepRes = spawnSync('bash', [prepScript], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: {
+          ...missingEnv,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          GH_TOKEN: 'tok',
+          ISSUE: '2273',
+          ATTEMPT: '1',
+          MODEL_TIER: 'primary',
+          RUNNER_TEMP: prepTmp,
+          GITHUB_OUTPUT: path.join(prepTmp, 'out.env'),
+        },
+      });
+      assert.equal(prepRes.status, 1);
+      assert.match(prepRes.stderr, /prep: issue #2273 is closed \(not open\)/);
+      assert.equal(fs.existsSync(path.join(prepTmp, 'task.md')), false, 'prep.sh must exit before writing task.md');
     });
   });
 
