@@ -514,6 +514,13 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
             `${rel} (${step.scope}): direct \${{ }} inside run: forbidden (HRN-25)`,
           );
         }
+        if (/\|\s*tee\b/.test(step.run)) {
+          assert.match(
+            step.run,
+            /\bset\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/,
+            `${rel} (${step.scope}): piped tee in run: must enable set -o pipefail to propagate failures`,
+          );
+        }
       }
     }
   });

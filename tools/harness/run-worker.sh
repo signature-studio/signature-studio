@@ -28,11 +28,28 @@ attempt="${ATTEMPT:-1}"
 tier="${ROUTED_TIER:-primary}"
 budget="${BUDGET_NOTE:-standard}"
 task_file="${TASK_FILE:-$RUNNER_TEMP/task.md}"
+issue_json="${ISSUE_JSON:-$RUNNER_TEMP/issue.json}"
 out_dir="${OUT_DIR:-$RUNNER_TEMP/out}"
 opencode_bin="${OPENCODE_BIN:-opencode}"
 allow_unchanged="${ALLOW_UNCHANGED_PR_DIFF:-false}"
 
 [ -f "$task_file" ] || { echo "run-worker: missing task file $task_file" >&2; exit 1; }
+if [ -L "$issue_json" ]; then
+  echo "run-worker: refusing symlinked issue metadata $issue_json" >&2
+  exit 1
+fi
+if [ -f "$issue_json" ]; then
+  issue_state=$(jq -r '(.state // "") | ascii_downcase' "$issue_json" 2>/dev/null || true)
+elif [ -n "${GH_REPO:-}" ] && [ -n "${GH_TOKEN:-}" ]; then
+  issue_state=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '(.state // "") | ascii_downcase' 2>/dev/null || true)
+else
+  echo "run-worker: missing issue metadata $issue_json (cannot verify issue #$ISSUE is open)" >&2
+  exit 1
+fi
+if [ "$issue_state" != "open" ]; then
+  echo "run-worker: issue #$ISSUE is ${issue_state:-unknown} (not open); refusing to launch opencode" >&2
+  exit 1
+fi
 mkdir -p "$out_dir"
 
 sgit() {
@@ -88,12 +105,12 @@ ran=1
 rm -f "$out_dir/meta.json"
 printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
 
-# Scrub all GITHUB_* and ACTIONS_* vars when spawning the worker agent process group.
+# Scrub all GITHUB_*, ACTIONS_*, and GH_TOKEN vars when spawning the worker agent process group.
 scrub_args=()
 while IFS= read -r v; do
   [ -n "$v" ] || continue
   scrub_args+=(-u "$v")
-done < <(compgen -e | grep -E '^(GITHUB|ACTIONS)_' || true)
+done < <(compgen -e | grep -E '^(GITHUB|ACTIONS)_|^GH_TOKEN$' || true)
 
 setsid env "${scrub_args[@]}" "$opencode_bin" run --agent worker < "$prompt_file" > "$out_dir/report.md" 2> "$RUNNER_TEMP/stderr.log" &
 op_pid=$!
