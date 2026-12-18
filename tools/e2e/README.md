@@ -132,13 +132,13 @@ export default defineScenario({
 - 読み方: 装置(`deviceState` とクォンタム)は、エンジンの起動から再生中であり、無音でもクォンタムを取る。**トランスポートが動いているかは、上部バーの時刻表示の画素(`TIME_REGION`)が動くこと、または非無音のクォンタムが増えること**で見る(`isPlaying`)。クォンタムの数だけでは再生を判定できない。
 - 途切れ(underrun)は、再生の計測区間の前に 1.5 秒の warm-up を置き、その後の計測区間で数える(`underrunQuanta` の差)。
 - 位置(`PLACE`)は、3840 x 2160 のゲストの画素(4k-dpr1)。期待値ではなく、押す場所。
-- 機能の表 `features/audio.tsv`(43 件)のうち、マーク無しのシナリオが覆うものは 40 件(93%)。覆えていないのは録音の 3 件(`record-toggle`・`record-play`・`count-in-clicks`。下の「録音」)。
+- 機能の表 `features/audio.tsv`(43 件)のうち、マーク無しのシナリオが覆うものは 42 件(98%)。覆えていないのは録音の 1 件(`record-toggle`。下の「録音」)。
 - 追加の 4 本(#1491): `export-wav-nonsilent`・`export-wav-length`(File > Export > Wave file の Start → 保存されたファイル `window.__app.saved` を `parseWav` で読む。長さは 1 小節 = 4 拍・130 BPM = 1.846 s、±0.03 s。130 BPM は新規の曲の既定のテンポ)、`pan-master-wheel`(マスターのつまみ `PLACE.masterKnob` を 4 目盛り回すと、左右の釣り合い `balanceOf` が 0.1 超動き、戻すと 0.05 未満に戻る)、`solo-insert-1-silences`(インサート 1 の LED を Ctrl+クリック(`modClick`)するとキックの音が消え、もう一度で戻る)。
 - 拍子(`time-signature-wheel`、#1654): F10 > Project の Time settings で Numerator を画素から特定する。一目盛り回すとメトロノームの強拍の間の拍数が 1 増え、逆に回すと元に戻ることを見る。
 - 出力先(`route-insert-output`、#1654): キックが入る Insert 1 の出力先を Master からミュート済みの Insert 2 だけに切り替える。再生とクォンタムの進行が続く一方で音が消え、出力先を Master に戻すと音も戻ることを見る。
 - キックの拍(`kickSteps`): 既定の曲のチャンネルラックのキックの 1・5・9・13 拍を押すと、再生で音が出る(`nonSilentQuanta` が 400 を超える)。メトロノームは切る(`setMetronome`。ボタンの画素の明るさで判定。前の場面が点けたままのことがあるため)。
-- 録音(製品の欠陥。印 `new`): 録音ボタンは一度押すと待機になる。二度目の押しで戻らないことがある。待機の間は Space で再生が始まらない(音も出ない)。このため、録音の場面は同じシャードの最後に走るよう、ID を `zz-` で始める(`zz-record-arm-then-play`・`zz-record-button-toggle`・`zz-record-button-toggle-wide`・`zz-count-in-clicks-before-record`。ID の並びは `run.mjs` のシャードの順)。
-- 印 `new` の 4 本: 上の録音の 4 本(`zz-record-arm-then-play`: 待機で Space が再生を始めない。`zz-count-in-clicks-before-record`: 待機で音が出ない。`zz-record-button-toggle`: 一度目は変わり二度目で戻るが、通らないことがある。`zz-record-button-toggle-wide`: 一度目で画素が変わらない)。
+- 録音(製品の欠陥。印 `new`): 録音ボタンは一度押すと待機になる。二度目の押しで戻らないことがある。このため、録音の場面は同じシャードの最後に走るよう、ID を `zz-` で始める(`zz-record-arm-then-play`・`zz-record-button-toggle`・`zz-record-button-toggle-wide`・`zz-count-in-clicks-before-record`。ID の並びは `run.mjs` のシャードの順)。待機の間の Space による再生(`zz-record-arm-then-play`)と、カウントインの拍の音(`zz-count-in-clicks-before-record`)は、#2288 で HEAD の実行が通ったため印を外した。
+- 印 `new` の 2 本: `zz-record-button-toggle`: 一度目は変わり二度目で戻るが、通らないことがある。`zz-record-button-toggle-wide`: 一度目で画素が変わらない。
 - マークを外した 3 本(#1491): `cycles-3`・`repeat-12288`・`master-fader-down-200`。録音の場面の後に走ったために音が無かったもので、録音の場面を最後に回したら通った(実行の行は報告に書く)。
 - 書き出し(#1526): Wave の後に、ページの「Save as」ダイアログが出る。その Save で `TWAVRenderForm`(Start の位置はウィンドウの右下。ウィンドウ一覧の子には出ない)が出て、Start の位置のクリックで保存される(run の `exportDiag` の `tries` に記録)。同じ名前のファイルが既に在ると、Save の後に「Replace the file?」が出るので、その Replace で答える(`exportDiag.replaceBy`。#1843: 同じ曲の前の書き出しが作った untitled.wav が残っていて、後続の書き出しとフェーダーの判定が止まっていた)。24aeee99 の基準の流れ(ダイアログを通らず、ウィンドウが直接出る前提)は、今の製品ではウィンドウを待つだけで『the render form did not open』で落ちる(実測: ダイアログを扱わない版のツールを今の製品で `--only audio/export-wav-length` に掛けた run。#1526 の 2 回目の判定)。この流れの変化は製品の変更(`ee3aed22` #1519 の後)による(推定。Save の答えを OPFS のウィンドウで出すようになった)。保存されなかった時は、Replace の確認が出ていればその Cancel で閉じ、ダイアログを Cancel し、ウィンドウを題の×で閉じ(無ければ Escape)、閉じた後のウィンドウ一覧を `diag.afterClose` に、`leftOpen` を返す。判定の終わりに、キックの拍を戻す(保存されなかった書き出しの後は File > New が効かず、拍が残ってメトロノームの判定を崩したため)。
 ## マーク(expectFail)
