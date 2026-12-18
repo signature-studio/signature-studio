@@ -244,6 +244,8 @@ export async function waitOpened(
   if (settleMs > 0) await sleep(settleMs);
   answers += await clearProblems(guest);
   answers += await clearMissingPlugins(guest, missingSettleMs);
+  const postLines = await logSince(guest, logStart);
+  hit = postLines.find((l) => l.includes(name)) ?? hit;
   const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable', title: null };
   // the title is the main form's (the table's), not the page's: while the Problems box is up the page's title is the box's
   const table = await windowTable(guest).catch(() => null);

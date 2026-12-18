@@ -724,4 +724,23 @@ test('waitOpened does not exit early on transient windowTable failure or persist
   assert.equal(byLog.opened, true);
   assert.equal(byLog.titleChanged, false);
   assert.equal(byLog.logHit, '[err] open: NewStuff.flp');
+
+  // Re-reads engineLog after post-loop settle so a log hit arriving during settle is not lost
+  model.engineLog.length = 0;
+  setTimeout(() => {
+    model.engineLog.push('[err] open: Settled.flp');
+  }, 15);
+  const bySettleLog = await waitOpened(guest, {
+    box: 'explorer',
+    name: 'Settled.flp',
+    before: { title: 'FL Studio 2025' },
+    logStart: 0,
+    ms: 10,
+    minWaitMs: 0,
+    pollMs: 5,
+    settleMs: 35,
+    missingSettleMs: 0,
+  });
+  assert.equal(bySettleLog.opened, true);
+  assert.equal(bySettleLog.logHit, '[err] open: Settled.flp');
 });

@@ -88,7 +88,11 @@ export function installedListings(lines) {
   return [...byPath.values()];
 }
 
-/** deterministic sorted display-name order from `enum-dir-entries` lines under `Plugin database\Installed\`; returns null when no `enum-dir-entries` listing is in `lines`, or `[]` when listings exist but do not contain `name` */
+/**
+ * deterministic display-name order derived from `enum-dir-entries` under `Plugin database\Installed\`: preserves the engine's `ss_w_icmp` order over raw filenames
+ * with `.fst`/`.nfo` stripped and deduplicated (not re-sorted by display name). Searches logged `Installed` subfolder listings without assuming which subfolder the
+ * Browser tree currently has expanded; returns null when no `enum-dir-entries` listing is in `lines`, or `[]` when listings exist but do not contain `name`.
+ */
 export function installedOrder(lines, name = null, { kind = null } = {}) {
   const listings = installedListings(lines);
   if (listings.length === 0) return null;
