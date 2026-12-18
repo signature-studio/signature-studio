@@ -1,13 +1,14 @@
-// windows/zz-mixer-insert-7: Mixer insert 7 is pressed. Known defect: after the press the Channel rack is hidden in the table for the rest of the page (vis 0; the picture of the insert is not checked, the scenario is a finding). It runs last in its shard (the zz- prefix).
+// windows/zz-mixer-insert-7: Mixer insert 7 is pressed: the insert area's picture changes, and the Channel rack is still shown in the table after the press (the rack is not hidden). The zz- prefix keeps it after the F12 scenarios of its shard, which can leave the Channel rack hidden (#1510).
 import { defineScenario } from '../../lib/scenario.mjs';
-import { mixerInsert } from '../../lib/windows.mjs';
+import { childRect, mixerInsert, RACK } from '../../lib/windows.mjs';
 
 export default defineScenario({
   id: 'windows/zz-mixer-insert-7',
   covers: ['windows/mixer/insert-select'],
   displays: ['4k-dpr1', '4k-random', '4k-dpr2'],
-  expectFail: 'new',
   async run({ guest }) {
-    return mixerInsert(guest, 6);
+    const r = await mixerInsert(guest, 6);
+    const rack = (await childRect(guest, RACK)) !== null;
+    return { ok: r.ok && rack, results: { ...r.results, rackVisible: rack }, notes: [...r.notes, `the Channel rack shown after the insert: ${rack}`] };
   },
 });
