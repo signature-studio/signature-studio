@@ -1,0 +1,115 @@
+# Harness V3 Path B router (ADR-008, docs/HARNESS_V3.md): the ONLY workflow that listens to issue_comment.
+# A comment by oc-bridge-for-signature-studio[bot] whose first line is `<!-- harness-v3:dispatch {json} -->`
+# is validated by tools/harness/dispatch.mjs and routed via workflow_call. Every other comment is skipped
+# at job level without checking out code.
+name: dispatch
+run-name: "dispatch #${{ github.event.issue.number }} ${{ github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- harness-v3:dispatch ') && github.event.comment.body || '' }}"
+on:
+  issue_comment:
+    types:
+      - created
+permissions: {}
+jobs:
+  parse:
+    name: Parse harness-v3 dispatch marker
+    if: github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.body, '<!-- harness-v3:dispatch ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      target: ${{ steps.parse.outputs.target }}
+      issue: ${{ steps.parse.outputs.issue }}
+      pr: ${{ steps.parse.outputs.pr }}
+      head_sha: ${{ steps.parse.outputs.head_sha }}
+      attempt: ${{ steps.parse.outputs.attempt }}
+      model_tier: ${{ steps.parse.outputs.model_tier }}
+      reason: ${{ steps.parse.outputs.reason }}
+      mode: ${{ steps.parse.outputs.mode }}
+      idempotency_key: ${{ steps.parse.outputs.idempotency_key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/harness
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - id: parse
+        run: node tools/harness/dispatch.mjs
+  worker:
+    name: worker
+    needs: parse
+    if: needs.parse.outputs.target == 'worker'
+    concurrency:
+      group: dispatch-worker-${{ needs.parse.outputs.issue }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/worker.yml
+    secrets: inherit
+    with:
+      issue: ${{ fromJSON(needs.parse.outputs.issue) }}
+      attempt: ${{ fromJSON(needs.parse.outputs.attempt) }}
+      model_tier: ${{ needs.parse.outputs.model_tier }}
+      reason: ${{ needs.parse.outputs.reason }}
+      idempotency_key: ${{ needs.parse.outputs.idempotency_key }}
+  pm:
+    name: pm
+    needs: parse
+    if: needs.parse.outputs.target == 'pm'
+    concurrency:
+      group: dispatch-pm-${{ needs.parse.outputs.mode }}-${{ needs.parse.outputs.issue }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/pm.yml
+    secrets: inherit
+    with:
+      issue: ${{ fromJSON(needs.parse.outputs.issue) }}
+      mode: ${{ needs.parse.outputs.mode }}
+      idempotency_key: ${{ needs.parse.outputs.idempotency_key }}
+  dependabot-ci:
+    name: dependabot-ci
+    needs: parse
+    if: needs.parse.outputs.target == 'dependabot-ci'
+    concurrency:
+      group: dispatch-dependabot-ci-${{ needs.parse.outputs.pr }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+    with:
+      pr: ${{ fromJSON(needs.parse.outputs.pr) }}
+      head_sha: ${{ needs.parse.outputs.head_sha }}
+      idempotency_key: ${{ needs.parse.outputs.idempotency_key }}
+  review-recheck:
+    name: review-recheck
+    needs: parse
+    if: needs.parse.outputs.target == 'review-recheck'
+    concurrency:
+      group: dispatch-review-${{ needs.parse.outputs.pr }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/review.yml
+    secrets: inherit
+    with:
+      pr: ${{ fromJSON(needs.parse.outputs.pr) }}
+      head_sha: ${{ needs.parse.outputs.head_sha }}
+      mode: ${{ needs.parse.outputs.mode }}
+      idempotency_key: ${{ needs.parse.outputs.idempotency_key }}

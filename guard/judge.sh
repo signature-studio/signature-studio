@@ -281,10 +281,10 @@ for (const f of gatingFiles) {
   if [ "${#files[@]}" -gt 0 ]; then bash "$here/scan.sh" "${files[@]}" || { echo "judge: 違反がある"; exit 1; }; fi
   bash "$here/flags.sh" "$base" HEAD || { echo "judge: 製品に新しいフラグがある、または保護されたファイルが削除された"; exit 1; }
 
-  if [ -z "${JUDGE_IN_SPEC:-}" ] && sgit diff --no-ext-diff --no-textconv -z --name-only --no-renames "$base"...HEAD | grep -zqE '^(tools|guard|spec|[.]github|[.]opencode|pm-work/project-bridge)/|^(AGENTS[.]md|pm-work/AGENTS[.]md|pm-work/ledger/instructions[.]tsv|lefthook[.]yml)$'; then
+  if [ -z "${JUDGE_IN_SPEC:-}" ] && sgit diff --no-ext-diff --no-textconv -z --name-only --no-renames "$base"...HEAD | grep -zqE '^(tools|guard|spec|[.]github|[.]opencode|pm-work/project-bridge)/|^(AGENTS[.]md|docs/DECISIONS[.]md|docs/HARNESS_V3[.]md|pm-work/ledger/instructions[.]tsv|lefthook[.]yml)$'; then
     if [ "$root" != "$cwd_real" ]; then
-      if ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard AGENTS.md pm-work/AGENTS.md pm-work/ledger/instructions.tsv pm-work/project-bridge lefthook.yml tools/task-accept.mjs spec/guard.test.sh spec/workflow.test.sh spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs spec/setup-opencode-bws.test.mjs 'spec/ab-*.test.mjs' spec/project-bridge.test.mjs 'spec/hrn*.test.mjs' tools/harness-v2 tools/place-plugin-dlls.mjs tools/select-targets.mjs tools/boot-check tools/smoke tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/judge-coverage.jq tools/e2e/coverage.mjs tools/e2e/scenarios/smoke tools/e2e/scenarios/delivery tools/e2e/scenarios/page tools/e2e/scenarios/plugins/_generate.mjs tools/e2e/lib tools/e2e/test tools/perf-gate tools/ab/gates.mjs .github/workflows .github/actions .opencode; then
-        echo "judge: 信頼済み外ツリーの判定中に自己採点対象(guard/spec/harness-v2/gating/.github/.opencode)が変更されたため拒否"
+      if ! sgit diff --no-ext-diff --no-textconv --no-renames --quiet "$base" HEAD -- guard AGENTS.md docs/DECISIONS.md docs/HARNESS_V3.md pm-work/ledger/instructions.tsv pm-work/project-bridge lefthook.yml tools/task-accept.mjs spec/ci spec/harness spec/bridge spec/perf-gate.test.mjs spec/boot-bundle.test.mjs spec/place-plugin-dlls.test.mjs spec/plugin-run.test.mjs spec/setup-opencode-bws.test.mjs 'spec/ab-*.test.mjs' tools/harness tools/place-plugin-dlls.mjs tools/select-targets.mjs tools/boot-check tools/smoke tools/plugin-run/run.mjs tools/plugin-run/flp.mjs tools/p3-audio-probe/waveform.mjs tools/e2e/run.mjs tools/e2e/judge.jq tools/e2e/judge-coverage.jq tools/e2e/coverage.mjs tools/e2e/scenarios/smoke tools/e2e/scenarios/delivery tools/e2e/scenarios/page tools/e2e/scenarios/plugins/_generate.mjs tools/e2e/lib tools/e2e/test tools/perf-gate tools/ab/gates.mjs .github/workflows .github/actions .opencode; then
+        echo "judge: 信頼済み外ツリーの判定中に自己採点対象(guard/spec/harness/gating/.github/.opencode)が変更されたため拒否"
         exit 1
       fi
       # C-03: lock existing regression scenarios & common.mjs while permitting brand-new unmarked regression files
@@ -299,7 +299,7 @@ for (const f of gatingFiles) {
         if printf '%s\n' "$reg_status" | grep -q $'^M\ttools/e2e/scenarios/regression/index.mjs$'; then
           added_regs=$(printf '%s\n' "$reg_status" | awk -F'\t' '$1 == "A" { print $2 }')
           reg_mb=$(sgit merge-base "$base" HEAD 2>/dev/null || printf '%s' "$base")
-          if [ ! -f "$root/tools/harness-v2/constants.mjs" ] || ! node --input-type=module -e '
+          if [ ! -f "$root/tools/harness/constants.mjs" ] || ! node --input-type=module -e '
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 const [modPath, mb, addedRaw] = process.argv.slice(1);
@@ -310,17 +310,20 @@ const baseText = show(`${mb}:tools/e2e/scenarios/regression/index.mjs`);
 const headText = show("HEAD:tools/e2e/scenarios/regression/index.mjs");
 const added = new Set(String(addedRaw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
 process.exit(isAdditiveOnlyRegressionIndexChange(baseText, headText, added) ? 0 : 1);
-' -- "$root/tools/harness-v2/constants.mjs" "$reg_mb" "$added_regs"; then
+' -- "$root/tools/harness/constants.mjs" "$reg_mb" "$added_regs"; then
             echo "judge: C-03 により tools/e2e/scenarios/regression/index.mjs は新規追加シナリオの純粋な追記登録のみ許可"
             exit 1
           fi
         fi
       fi
     fi
-    for s in spec/guard.test.sh spec/workflow.test.sh; do
-      sgit cat-file -e "$base:$s" 2>/dev/null || continue
-      out=$(JUDGE_IN_SPEC=1 bash "$s" 2>&1) || { grep -v '^ok' <<<"$out" | tail -n 20; echo "judge: ハーネスの変更がテストに通らない($s)"; exit 1; }
+    harness_specs=()
+    for s in spec/ci/*.test.mjs spec/harness/*.test.mjs; do
+      [ -f "$s" ] && harness_specs+=("$s")
     done
+    if [ "${#harness_specs[@]}" -gt 0 ]; then
+      out=$(JUDGE_IN_SPEC=1 node --test "${harness_specs[@]}" 2>&1) || { tail -n 30 <<<"$out"; echo "judge: ハーネスの変更がテストに通らない"; exit 1; }
+    fi
   fi
 
   # 2) Worker-modified unit tests & mechanical accept command run LAST

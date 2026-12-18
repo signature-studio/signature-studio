@@ -1,0 +1,172 @@
+# Harness V3 LLM review (docs/HARNESS_V3.md): oc-pm reviews every same-repo PR from a trusted `main` checkout
+# and submits a native APPROVE / REQUEST_CHANGES review. Both verdicts are job `success` (GHS-15); a failed
+# job means an infra/parse error only. workflow_call is used ONLY by dispatch.yml (target=review-recheck).
+name: review
+run-name: "review #${{ github.event.pull_request.number || inputs.pr || 0 }} ${{ github.event.pull_request.head.sha || inputs.head_sha || github.sha }}"
+on:
+  pull_request:
+    branches:
+      - main
+      - 'agent/issue-*'
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  workflow_call:
+    inputs:
+      pr:
+        description: PR number (validated by dispatch.yml)
+        type: number
+        required: true
+      head_sha:
+        description: Expected PR head SHA
+        type: string
+        required: true
+      mode:
+        description: review (re-run LLM review) | auto-merge (re-check auto-merge gate only)
+        type: string
+        required: true
+      idempotency_key:
+        description: Bridge dispatch idempotency key
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: review-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  resolve:
+    name: Resolve Review Target
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') || github.event_name == 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ok: ${{ steps.out.outputs.ok }}
+      mode: ${{ steps.out.outputs.mode }}
+      pr_number: ${{ steps.out.outputs.pr_number }}
+      head_sha: ${{ steps.out.outputs.head_sha }}
+      base_ref: ${{ steps.out.outputs.base_ref }}
+    steps:
+      - if: github.event_name == 'issue_comment'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: tools/harness
+          persist-credentials: false
+      - id: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            exec node tools/harness/resolve-review-pr.mjs --pr "$PR" --head-sha "$HEAD_SHA" --mode "$MODE"
+          fi
+          jq -r '"ok=true\nmode=run\npr_number=\(.pull_request.number)\nhead_sha=\(.pull_request.head.sha)\nbase_ref=\(.pull_request.base.ref)"' \
+            "$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"
+  llm-review:
+    name: LLM Code Review
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true' && needs.resolve.outputs.mode == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      parsed: ${{ steps.review.outputs.parsed }}
+      verdict: ${{ steps.review.outputs.verdict }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Stage PR diff chunks against trusted main rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/harness/prepare-llm-review.sh
+      - uses: $/.github/actions/setup-opencode
+        with:
+          client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
+          bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
+      - name: Review chunks & merge verdict (exit 0 on APPROVE and REQUEST_CHANGES)
+        id: review
+        run: bash tools/harness/run-llm-review.sh
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
+          retention-days: 7
+          path: ${{ runner.temp }}/review-out
+          overwrite: true
+  submit-review:
+    name: Submit LLM Review Verdict
+    needs:
+      - resolve
+      - llm-review
+    if: "!cancelled() && needs.llm-review.outputs.parsed == 'true'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      APP_CLIENT_ID: ${{ secrets.GH_REVIEW_APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GH_REVIEW_APP_PEM }}
+      APP_INSTALLATION_ID: ${{ vars.GH_REVIEW_APP_INSTALLATION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: tools/harness
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/review-in
+      - run: bash tools/harness/submit-review.sh
+  auto-merge:
+    name: Auto-Merge Gate (review)
+    needs:
+      - resolve
+      - llm-review
+      - submit-review
+    if: "always() && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.ok == 'true' && ((needs.resolve.outputs.mode == 'recheck') || (needs.llm-review.outputs.verdict == 'APPROVE' && needs.submit-review.result == 'success' && (github.event_name == 'issue_comment' || startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge'))))"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: auto-merge-pr-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness/run-auto-merge.sh "$PR_NUMBER" "$HEAD_SHA" "Auto-Merge Gate (review)"

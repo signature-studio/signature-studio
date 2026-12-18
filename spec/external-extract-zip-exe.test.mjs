@@ -20,7 +20,7 @@ import {
   lockKeyForName,
 } from '../tools/external-inputs/extract.mjs';
 import { crc32, innoFiles, innoVersion } from '../tools/external-inputs/inno.mjs';
-import { detectExternalGroups } from '../tools/harness-v2/model-router.mjs';
+import { detectExternalGroups } from '../tools/harness/worker/route.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');

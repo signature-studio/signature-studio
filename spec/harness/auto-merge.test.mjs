@@ -177,11 +177,12 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
     assert.match(res.reason, /HRN-01/);
   });
 
-  it('holds V2 REVIEW_GATE_FILES (ci/external-extra.tsv, ci/artifacts.lock) and non-worker tools/e2e/ even with auto-merge label', () => {
+  it('holds V3 REVIEW_GATE_FILES (ci/external-extra.tsv, ci/artifacts.lock) and non-worker tools/e2e/ even with auto-merge label', () => {
     for (const filename of [
       'ci/external-extra.tsv',
       'ci/artifacts.lock',
-      '.github/workflows/pr-review.yml',
+      '.github/workflows/review.yml',
+      '.github/workflows/dispatch.yml',
       'tools/harness/mint-app-token.sh',
       'tools/harness/external-extra-mode.mjs',
       'tools/e2e/run.mjs',
@@ -615,25 +616,23 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(prefixSpoof.action, 'wait');
     assert.ok(prefixSpoof.pending.includes(CHECK_TIER0));
 
-    // Every required check-name constant MUST match an actual job emitted by live .github/workflows/*.yml
+    // Every required check-name constant MUST match an actual job emitted by live V3 .github/workflows/*.yml
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const appCiYml = readFileSync(join(repoRoot, '.github', 'workflows', 'app-ci.yml'), 'utf8');
-    const engYml = readFileSync(join(repoRoot, '.github', 'workflows', 'engine-build.yml'), 'utf8');
-    const revYml = readFileSync(join(repoRoot, '.github', 'workflows', 'pr-review.yml'), 'utf8');
-    assert.ok(appCiYml.includes(`name: ${CHECK_TIER0}`), `missing ${CHECK_TIER0} in app-ci.yml`);
-    assert.ok(appCiYml.includes(`name: ${APP_E2E_CHECKS[4]}`), `missing ${APP_E2E_CHECKS[4]} in app-ci.yml`);
-    assert.ok(appCiYml.includes('Reusing Cached WASM'), 'expected app-ci E2E matrix suffix');
-    assert.ok(engYml.includes(`name: ${CHECK_BUILD_ENGINE}`), `missing ${CHECK_BUILD_ENGINE} in engine-build.yml`);
-    assert.ok(engYml.includes(`name: ${ENGINE_E2E_CHECKS[4]}`), `missing ${ENGINE_E2E_CHECKS[4]} in engine-build.yml`);
+    const ciYml = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const revYml = readFileSync(join(repoRoot, '.github', 'workflows', 'review.yml'), 'utf8');
+    assert.ok(ciYml.includes(`name: ${CHECK_TIER0}`), `missing ${CHECK_TIER0} in ci.yml`);
+    assert.ok(ciYml.includes(`name: ${APP_E2E_CHECKS[4]}`), `missing ${APP_E2E_CHECKS[4]} in ci.yml`);
+    assert.ok(ciYml.includes(`name: ${CHECK_BUILD_ENGINE}`), `missing ${CHECK_BUILD_ENGINE} in ci.yml`);
+    assert.ok(ciYml.includes(`name: ${ENGINE_E2E_CHECKS[4]}`), `missing ${ENGINE_E2E_CHECKS[4]} in ci.yml`);
     for (const depJob of [
       CHECK_RESOLVE_DEPENDABOT_ENGINE,
       CHECK_BUILD_DEPENDABOT_ENGINE,
       CHECK_BUNDLE_DEPENDABOT_ENGINE,
       CHECK_VERIFY_DEPENDABOT_ENGINE,
     ]) {
-      assert.ok(engYml.includes(`name: ${depJob}`), `missing ${depJob} in engine-build.yml`);
+      assert.ok(ciYml.includes(`name: ${depJob}`), `missing ${depJob} in ci.yml`);
     }
-    assert.ok(revYml.includes(`name: ${CHECK_LLM_REVIEW}`), `missing ${CHECK_LLM_REVIEW} in pr-review.yml`);
+    assert.ok(revYml.includes(`name: ${CHECK_LLM_REVIEW}`), `missing ${CHECK_LLM_REVIEW} in review.yml`);
 
     // Failing github-actions LLM review check is tolerated once oc-pm APPROVED HEAD; spoofed app slug still blocks
     assert.equal(isLlmReviewCheck(CHECK_LLM_REVIEW, { app: { slug: 'github-actions' } }), true);
@@ -743,13 +742,12 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(realCancelled.action, 'block');
     assert.match(realCancelled.reason, /Extra Check=cancelled/);
 
-    // Dependabot external workflow selection matches existing live workflows (app-ci.yml + optional engine-build.yml)
+    // Dependabot external workflow selection matches Path B dispatch.yml (which calls ci.yml via workflow_call)
     assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: false, engineChanged: false }), []);
-    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: false }), ['app-ci.yml']);
-    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: true }), [
-      'app-ci.yml',
-      'engine-build.yml',
+    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: false }), [
+      'dispatch.yml',
     ]);
+    assert.deepEqual(dependabotExternalWorkflows({ appOrHarnessChanged: true, engineChanged: true }), ['dispatch.yml']);
   });
 
   it('enforces Dependabot allowlist and bidirectional Merge Queue isolation', () => {
@@ -827,28 +825,22 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       /502 Bad Gateway/,
     );
 
-    // matchesDependabotRunTitle requires whole-token #N and full project-bridge:dependabot:(run|recheck) <40-hex> marker
-    assert.equal(
-      matchesDependabotRunTitle(`CI PR #902 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`, 902, HEAD_SHA),
-      true,
-    );
+    // matchesDependabotRunTitle requires whole-token #N and V3 dispatch.yml target=dependabot-ci + head_sha
+    const runTitle = `dispatch #902 <!-- harness-v3:dispatch {"target":"dependabot-ci","pr":902,"head_sha":"${HEAD_SHA}","idempotency_key":"dep:902:1"} -->`;
+    const recheckTitle = `dispatch #902 <!-- harness-v3:dispatch {"target":"dependabot-ci","pr":902,"head_sha":"${HEAD_SHA}","reason":"recheck","idempotency_key":"dep:902:2"} -->`;
+    assert.equal(matchesDependabotRunTitle(runTitle, 902, HEAD_SHA), true);
+    assert.equal(matchesDependabotRunTitle(recheckTitle, 902, HEAD_SHA), true);
     assert.equal(
       matchesDependabotRunTitle(
-        `CI PR #902 <!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`,
+        `dispatch #9021 <!-- harness-v3:dispatch {"target":"dependabot-ci","pr":9021,"head_sha":"${HEAD_SHA}","idempotency_key":"dep:9021:1"} -->`,
         902,
         HEAD_SHA,
       ),
-      true,
-    );
-    assert.equal(
-      matchesDependabotRunTitle(`CI PR #9021 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`, 902, HEAD_SHA),
       false,
     );
     assert.equal(matchesDependabotRunTitle(`unrelated comment #902 ${HEAD_SHA.slice(0, 12)}`, 902, HEAD_SHA), false);
 
-    // selectDependabotExternalRunJobs skips BOTH completed AND in-progress no-op recheck runs whose jobs are all skipped
-    const recheckTitle = `PR #902 <!-- project-bridge:dependabot:recheck ${HEAD_SHA} source=dequeued -->`;
-    const runTitle = `PR #902 <!-- project-bridge:dependabot:run ${HEAD_SHA} -->`;
+    // selectDependabotExternalRunJobs normalizes workflow_call `dependabot-ci / ` job prefix and skips no-op rechecks
     const keptSuccessJobs = selectDependabotExternalRunJobs(
       [
         { id: 100, display_title: runTitle, status: 'completed', conclusion: 'success' },
@@ -856,11 +848,12 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       ],
       (run) =>
         run.id === 200
-          ? [{ id: 9001, name: CHECK_TIER0, status: 'completed', conclusion: 'skipped' }]
-          : [{ id: 1001, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }],
+          ? [{ id: 9001, name: `dependabot-ci / ${CHECK_TIER0}`, status: 'completed', conclusion: 'skipped' }]
+          : [{ id: 1001, name: `dependabot-ci / ${CHECK_TIER0}`, status: 'completed', conclusion: 'success' }],
     );
     assert.equal(keptSuccessJobs.length, 1);
     assert.equal(keptSuccessJobs[0].id, 1001);
+    assert.equal(keptSuccessJobs[0].name, CHECK_TIER0);
     assert.equal(keptSuccessJobs[0].conclusion, 'success');
 
     const keptAcrossInProgressNoop = selectDependabotExternalRunJobs(

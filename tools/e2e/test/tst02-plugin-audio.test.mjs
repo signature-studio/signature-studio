@@ -25,8 +25,8 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 test('TST-02: CI pre-build scripts and guard/judge.sh wire cargo test -p ss-wasmgen', () => {
-  const runPre = fs.readFileSync(path.join(ROOT, 'tools/harness-v2/run-engine-pre.sh'), 'utf8');
-  const depPre = fs.readFileSync(path.join(ROOT, 'tools/harness-v2/run-dependabot-engine-pre.sh'), 'utf8');
+  const runPre = fs.readFileSync(path.join(ROOT, 'tools/harness/run-engine-pre.sh'), 'utf8');
+  const depPre = fs.readFileSync(path.join(ROOT, 'tools/harness/run-dependabot-engine-pre.sh'), 'utf8');
   const judge = fs.readFileSync(path.join(ROOT, 'guard/judge.sh'), 'utf8');
   const cmd = 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-wasmgen';
   assert.ok(runPre.includes(cmd), 'run-engine-pre.sh must run ss-wasmgen tests');

@@ -358,8 +358,8 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
     });
   });
 
-  it('uses real default workflow list (engine-build.yml + app-ci.yml), fails closed on 404/HTTP errors, and enforces >250 commits / >=300 files caps', () => {
-    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): checks engine-build.yml and app-ci.yml -> refuses rollback on app-ci.yml deploy
+  it('uses real default workflow list (ci.yml), fails closed on 404/HTTP errors, and enforces >250 commits / >=300 files caps', () => {
+    // 1. Default VERIFY_DEPLOY_WORKFLOWS (unset): checks ci.yml -> refuses rollback on ci.yml deploy
     withTempDir((dir) => {
       const binDir = makeMockGh(dir, {
         'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
@@ -373,10 +373,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
         },
-        'repos/org/repo/actions/workflows/engine-build.yml/runs?branch=main&event=push&per_page=100&page=1': {
-          body: { workflow_runs: [] },
-        },
-        'repos/org/repo/actions/workflows/app-ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
+        'repos/org/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1': {
           body: {
             workflow_runs: [{ id: 8001, head_sha: SHA_AHEAD, status: 'completed', created_at: '2026-12-17T00:05:00Z' }],
           },
@@ -386,7 +383,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
             total_count: 1,
             jobs: [
               {
-                name: 'Deploy Production Worker (app-only, skips 600 MB R2 upload)',
+                name: 'Deploy Production (Worker + engine bundle when changed)',
                 status: 'completed',
                 conclusion: 'success',
               },
@@ -404,44 +401,36 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       delete env.VERIFY_DEPLOY_WORKFLOWS;
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
       assert.equal(res.status, 1);
-      assert.match(res.stderr, /refusing rollback production deploy.*app-ci\.yml/);
+      assert.match(res.stderr, /refusing rollback production deploy.*ci\.yml/);
     });
 
-    // 1b. HTTP 404 on ANY configured deploy workflow (app-ci.yml OR engine-build.yml) MUST fail closed
-    for (const [missingWf, presentWf] of [
-      ['app-ci.yml', 'engine-build.yml'],
-      ['engine-build.yml', 'app-ci.yml'],
-    ]) {
-      withTempDir((dir) => {
-        const binDir = makeMockGh(dir, {
-          'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
-          [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
-            body: {
-              status: 'ahead',
-              ahead_by: 1,
-              behind_by: 0,
-              total_commits: 1,
-              files: [{ filename: 'app/src/main.ts' }],
-              commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
-            },
+    // 1b. HTTP 404 on configured deploy workflow (ci.yml) MUST fail closed
+    withTempDir((dir) => {
+      const binDir = makeMockGh(dir, {
+        'repos/org/repo/git/ref/heads/main': { body: { object: { sha: SHA_AHEAD } } },
+        [`repos/org/repo/compare/${SHA_TARGET}...${SHA_AHEAD}`]: {
+          body: {
+            status: 'ahead',
+            ahead_by: 1,
+            behind_by: 0,
+            total_commits: 1,
+            files: [{ filename: 'app/src/main.ts' }],
+            commits: [{ sha: SHA_AHEAD, commit: { committer: { date: '2026-12-17T00:00:00Z' } } }],
           },
-          [`repos/org/repo/actions/workflows/${presentWf}/runs?branch=main&event=push&per_page=100&page=1`]: {
-            body: { workflow_runs: [] },
-          },
-        });
-        const env = {
-          ...process.env,
-          PATH: `${binDir}:${process.env.PATH}`,
-          GH_REPO: 'org/repo',
-          GITHUB_SHA: SHA_TARGET,
-          VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
-        };
-        delete env.VERIFY_DEPLOY_WORKFLOWS;
-        const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
-        assert.equal(res.status, 1, `expected HTTP 404 on ${missingWf} to fail closed`);
-        assert.match(res.stderr, new RegExp(`failed to list main-push runs for ${missingWf.replace('.', '\\.')}`));
+        },
       });
-    }
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_REPO: 'org/repo',
+        GITHUB_SHA: SHA_TARGET,
+        VERIFY_DEPLOY_RETRY_DELAYS: '0 0 0',
+      };
+      delete env.VERIFY_DEPLOY_WORKFLOWS;
+      const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], { encoding: 'utf8', env });
+      assert.equal(res.status, 1, 'expected HTTP 404 on ci.yml to fail closed');
+      assert.match(res.stderr, /failed to list main-push runs for ci\.yml/);
+    });
 
     // 2. HTTP 500 on Actions workflow runs lookup fails closed
     withTempDir((dir) => {
@@ -748,15 +737,25 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       fs.writeFileSync(path.join(prArtDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 2345 }));
       fs.writeFileSync(path.join(revArtDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
 
-      // Trust-boundary check: worker-planted root open-pr.json / diff-review.json in worker dir MUST be ignored
+      // Trust-boundary check (#1316/#1317): worker-planted root AND nested agent-v3-{pr,review}-N/ files
+      // under flat worker-writable ARTIFACT_DIR (where root meta.json exists) MUST be ignored
       const forgedDir = path.join(dir, 'forged-artifacts');
-      fs.mkdirSync(forgedDir, { recursive: true });
+      fs.mkdirSync(path.join(forgedDir, 'agent-v3-pr-77'), { recursive: true });
+      fs.mkdirSync(path.join(forgedDir, 'agent-v3-review-77'), { recursive: true });
       fs.writeFileSync(
         path.join(forgedDir, 'meta.json'),
         JSON.stringify({ issue: 77, stage: 'export', exportOk: true }),
       );
       fs.writeFileSync(path.join(forgedDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 9999 }));
       fs.writeFileSync(path.join(forgedDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
+      fs.writeFileSync(
+        path.join(forgedDir, 'agent-v3-pr-77', 'open-pr.json'),
+        JSON.stringify({ issue: 77, ok: true, pr: 9998 }),
+      );
+      fs.writeFileSync(
+        path.join(forgedDir, 'agent-v3-review-77', 'diff-review.json'),
+        JSON.stringify({ issue: 77, ok: true }),
+      );
       const forgedRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
           ...process.env,
@@ -810,6 +809,8 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
             REVIEW_RES: 'success',
             RUNNER_TEMP: dir,
             ARTIFACT_DIR: artDir,
+            PR_ARTIFACT_DIR: prArtDir,
+            REVIEW_ARTIFACT_DIR: revArtDir,
             SKIP_GH_POST: '1',
             BRIDGE_REPORT_URL: `http://127.0.0.1:${port}/internal/report`,
             BRIDGE_INTERNAL_SECRET: secret,

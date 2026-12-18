@@ -18,82 +18,112 @@ runs:
   steps:
     - id: lock-keys
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; sha=$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$ref^{commit}"); tm="$RUNNER_TEMP/trusted-main-dep-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$sha"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"; l=$(sha256sum "$tm/ci/artifacts.lock" | cut -d' ' -f1); e=$(sha256sum "$tm/ci/external-installers.txt" | cut -d' ' -f1); a=$(sha256sum "$tm/tools/harness-v2/run-engine-assets.sh" | cut -d' ' -f1); r=$(sha256sum "$tm/tools/harness-v2/extract-resources.sh" | cut -d' ' -f1); p=$(sha256sum "$tm/tools/place-plugin-dlls.mjs" | cut -d' ' -f1); printf 'sha=%s\nlock_sha=%s\next_sha=%s\nassets_sha=%s\nres_sha=%s\nplace_sha=%s\n' "$sha" "$l" "$e" "$a" "$r" "$p" >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/lock-keys.sh"
     - id: host-cache
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host
-        key: host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'tools/harness-v2/run-engine-assets.sh') }}
+        key: >-
+          host-${{ steps.lock-keys.outputs.fl }}-${{ steps.lock-keys.outputs.host_plugins }}-${{ hashFiles('ci/extract-dlls.tsv',
+          'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv',
+          'tools/harness/run-engine-assets.sh') }}
     - id: resources-cache
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources
-        key: extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
+        key: >-
+          extra-resources-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs',
+          'tools/harness/extract-resources.sh', 'tools/harness/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
     - id: plugins-cache
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/plugins
-        key: plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
+        key: >-
+          plugin-builtin-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs',
+          'tools/harness/extract-resources.sh', 'tools/harness/run-engine-assets.sh', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
     - id: ext-cache
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/external
-        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs', 'tools/harness-v2/run-engine-assets.sh') }}
-    - uses: runs-on/cache/restore@v5.0.7
+        key: external-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'tools/external-inputs/check.mjs', 'tools/harness/run-engine-assets.sh') }}
+    - uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/host-extra/resources/Data/Demo projects
-        key: demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs', 'tools/harness-v2/extract-resources.sh', 'tools/harness-v2/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
+        key: >-
+          demo-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('tools/installer-extract.mjs', 'tools/installer-files.mjs',
+          'tools/harness/extract-resources.sh', 'tools/harness/run-engine-assets.sh', 'app/scripts/lib/*.mjs') }}
     - id: wasm-tc
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: ${{ runner.temp }}/wasm-tc
-        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness-v2/extract-wasm-tc.sh') }}
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env', 'tools/harness/extract-wasm-tc.sh') }}
     - if: steps.wasm-tc.outputs.cache-hit != 'true'
-      uses: emscripten-core/setup-emsdk@v16
+      uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
       with:
         version: 7.0.0
     - shell: bash
+      env:
+        WASM_TC_HIT: ${{ steps.wasm-tc.outputs.cache-hit }}
       run: |
-        [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
+        [ "$WASM_TC_HIT" = "true" ] || bash tools/harness/extract-wasm-tc.sh
         test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
     - name: Fetch locked installers from R2 (verified against ci/artifacts.lock)
-      if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+      if: >-
+        steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true'
+        || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
-      run: |
-        [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || { echo "setup-dependabot-engine: R2_ARTIFACT credentials unavailable (warm caches required on merge_group)" >&2; exit 1; }
-        ref="${{ steps.lock-keys.outputs.sha }}"; exp_lock="${{ steps.lock-keys.outputs.lock_sha }}"; exp_ext="${{ steps.lock-keys.outputs.ext_sha }}"; [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_lock" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_ext" =~ ^[0-9a-f]{64}$ ]] || { echo "setup-dependabot-engine: invalid pinned trusted ref" >&2; exit 1; }; tm="$RUNNER_TEMP/trusted-main-dep-fetch"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; [ "$(sha256sum "$tm/ci/artifacts.lock" | cut -d' ' -f1)" = "$exp_lock" ] && [ "$(sha256sum "$tm/ci/external-installers.txt" | cut -d' ' -f1)" = "$exp_ext" ] || { echo "setup-dependabot-engine: trusted lock digest mismatch" >&2; exit 1; }; vf(){ local k=$1 f=$2 r sz sh _ ls cs; [ -f "$f" ] && [ ! -L "$f" ] || return 1; r=$(awk -F'\t' -v k="$k" '{sub(/\r$/,"")} !/^#/&&NF>=4&&$1==k{print $2"\t"$3"\t"$4;exit}' "$tm/ci/artifacts.lock"); [ -n "$r" ] || return 1; IFS=$'\t' read -r sz sh _ <<<"$r"; [[ "$sz" =~ ^[1-9][0-9]*$ ]] && [[ "$sh" =~ ^[0-9a-f]{64}$ ]] || return 1; ls=$(stat -c %s "$f"); cs=$(sha256sum "$f"|awk '{print $1}'); [ "$ls" = "$sz" ] && [ "$cs" = "$sh" ]; }; va="$RUNNER_TEMP/verified-assets"; rm -rf "$va"; mkdir -p "$va/external"; H="${{ steps.host-cache.outputs.cache-hit }}"; R="${{ steps.resources-cache.outputs.cache-hit }}"; P="${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"; E="${{ steps.ext-cache.outputs.cache-hit }}"; fk=installers/flstudio_win64_26.1.7.5653.exe; if [ "$H" != true ] || [ "$R" != true ] || [ "$P" != true ]; then aws s3 cp "s3://signature-studio-artifacts/$fk" "$va/host-installer.exe" && vf "$fk" "$va/host-installer.exe" || { rm -f "$va/host-installer.exe"; echo "setup-dependabot-engine: failed lock verify $fk" >&2; exit 1; }; fi; if [ "$E" != true ] || [ "$H" != true ]; then mkdir -p lift/out-app/external; while IFS= read -r k; do k=${k%$'\r'}; [ -n "$k" ] || continue; case "$k" in \#*) continue ;; esac; [[ "$k" == installers/* && "$k" != *".."* && "$k" != */ ]] || exit 1; d="$va/external/${k##*/}"; e="lift/out-app/external/${k##*/}"; if [ -f "$e" ] && vf "$k" "$e"; then [ "$e" -ef "$d" ] || cp -f "$e" "$d"; else aws s3 cp "s3://signature-studio-artifacts/$k" "$d" && vf "$k" "$d" || { rm -f "$d"; echo "setup-dependabot-engine: failed lock verify $k" >&2; exit 1; }; [ "$d" -ef "$e" ] || cp -f "$d" "$e"; fi; done < "$tm/ci/external-installers.txt"; fi
+        TRUSTED_SHA: ${{ steps.lock-keys.outputs.sha }}
+        EXP_LOCK: ${{ steps.lock-keys.outputs.lock_sha }}
+        EXP_EXT: ${{ steps.lock-keys.outputs.ext_sha }}
+        HOST_HIT: ${{ steps.host-cache.outputs.cache-hit }}
+        RES_HIT: ${{ steps.resources-cache.outputs.cache-hit }}
+        PLUGINS_HIT: ${{ steps.plugins-cache.outputs.cache-hit || 'false' }}
+        EXT_HIT: ${{ steps.ext-cache.outputs.cache-hit }}
+      run: bash "$GITHUB_ACTION_PATH/fetch-installers.sh"
     - name: Extract verified engine assets (zero R2 credentials)
-      if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+      if: >-
+        steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true'
+        || steps.plugins-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        va="$RUNNER_TEMP/verified-assets"; ref="${{ steps.lock-keys.outputs.sha }}"; exp_lock="${{ steps.lock-keys.outputs.lock_sha }}"; exp_ext="${{ steps.lock-keys.outputs.ext_sha }}"; exp_assets="${{ steps.lock-keys.outputs.assets_sha }}"; exp_res="${{ steps.lock-keys.outputs.res_sha }}"; [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_lock" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_ext" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_assets" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_res" =~ ^[0-9a-f]{64}$ ]] || { echo "setup-dependabot-engine: invalid pinned trusted ref" >&2; exit 1; }; tm="$RUNNER_TEMP/trusted-main-dep-extract"; trap 'rm -rf "$va"; git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; [ "$(sha256sum "$tm/ci/artifacts.lock" | cut -d' ' -f1)" = "$exp_lock" ] && [ "$(sha256sum "$tm/ci/external-installers.txt" | cut -d' ' -f1)" = "$exp_ext" ] && [ "$(sha256sum "$tm/tools/harness-v2/run-engine-assets.sh" | cut -d' ' -f1)" = "$exp_assets" ] && [ "$(sha256sum "$tm/tools/harness-v2/extract-resources.sh" | cut -d' ' -f1)" = "$exp_res" ] || { echo "setup-dependabot-engine: trusted extract digest mismatch" >&2; exit 1; }
-        LOCK_FILE="$tm/ci/artifacts.lock" EXT_LIST="$tm/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" VERIFIED_EXT_DIR="$va/external" SRC=s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe bash "$tm/tools/harness-v2/run-engine-assets.sh" --extract-only "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1 "${{ steps.plugins-cache.outputs.cache-hit || 'false' }}"
+      env:
+        TRUSTED_SHA: ${{ steps.lock-keys.outputs.sha }}
+        EXP_LOCK: ${{ steps.lock-keys.outputs.lock_sha }}
+        EXP_EXT: ${{ steps.lock-keys.outputs.ext_sha }}
+        EXP_ASSETS: ${{ steps.lock-keys.outputs.assets_sha }}
+        EXP_RES: ${{ steps.lock-keys.outputs.res_sha }}
+        HOST_HIT: ${{ steps.host-cache.outputs.cache-hit }}
+        RES_HIT: ${{ steps.resources-cache.outputs.cache-hit }}
+        PLUGINS_HIT: ${{ steps.plugins-cache.outputs.cache-hit || 'false' }}
+        EXT_HIT: ${{ steps.ext-cache.outputs.cache-hit }}
+      run: bash "$GITHUB_ACTION_PATH/extract-assets.sh"
     - name: Place builtin plugin DLLs & data from host-extra/plugins
       shell: bash
-      run: |
-        ref="${{ steps.lock-keys.outputs.sha }}"; exp_place="${{ steps.lock-keys.outputs.place_sha }}"; [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_place" =~ ^[0-9a-f]{64}$ ]] || { echo "setup-dependabot-engine: invalid pinned trusted ref" >&2; exit 1; }; tm="$RUNNER_TEMP/trusted-main-dep-place"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; [ "$(sha256sum "$tm/tools/place-plugin-dlls.mjs" | cut -d' ' -f1)" = "$exp_place" ] || { echo "setup-dependabot-engine: trusted place-plugin-dlls.mjs digest mismatch" >&2; exit 1; }; test -d lift/out-app/host-extra/plugins && node "$tm/tools/place-plugin-dlls.mjs" --root "$PWD" --strict
-    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        TRUSTED_SHA: ${{ steps.lock-keys.outputs.sha }}
+        EXP_PLACE: ${{ steps.lock-keys.outputs.place_sha }}
+      run: bash "$GITHUB_ACTION_PATH/place-plugins.sh"
+    - uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -101,16 +131,18 @@ runs:
         path: lift/out-app/blend2d-*.tar.gz
         key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
         restore-keys: blend2d-src-
-    - uses: runs-on/cache/restore@v5.0.7
+    - uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/obj-cache
-        key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
+        key: >-
+          obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**',
+          'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
         restore-keys: obj-cache-llvm23-
     # Intentionally omit hyb-cache & vst-ext restores so Dependabot Cargo bumps re-run PR-built Rust translators/runtimes.
-    - uses: runs-on/cache/restore@v5.0.7
+    - uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}

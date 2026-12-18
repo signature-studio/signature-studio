@@ -4,9 +4,9 @@
 
 ## 依頼者指示（`instructions.tsv`）との境界
 
-- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-135`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
+- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-136`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
 - **エージェント自律設計（本書）**: `L-025`・`L-130`・`L-131` の自律運用原則に基づき、テストと保護パス境界（人間マージ必須）を通じてエージェントが設計・実装した具体的な閾値、セキュリティ境界、統合方式を記録します。**依頼者による個別承認は未取得**であり、依頼者の不変指示と混同しないよう本書へ分離して管理します。
-- ワークフローや `oc-bridge` の実装詳細・履歴は `docs/HARNESS_V2.md`、製品ロードマップと実測分母は `pm-work/plan.md` を参照します。
+- ワークフローや `oc-bridge` の現行アーキテクチャは `docs/HARNESS_V3.md`、製品ロードマップと実測分母は `pm-work/plan.md` を参照します。ADR-001〜ADR-007 に残る `tools/harness-v2/` 等の旧パスは決定当時の記録であり、現行の対応先は `tools/harness/` です（ADR-011）。
 
 ---
 
@@ -82,3 +82,45 @@
   - 外部プラグイン統合は **案 B（ゲスト内 `Fruity Wrapper` 経由の `LoadLibrary` + エンジン共有ランタイム）** に一本化する。
   - 実行時に未接続となっている案 A の単体 Worker ホスト実装（`app/src/plugins/`・`lift/harness/web/mt1/plugin-worker/`・`lift/harness/vst3a/`、および `lift/crates/ss-build/src/main.rs` が遅延バンドルへ含めている `plugins/{ott,serum2,vital}.wasm` の配信）は、関連テスト・計測スクリプト（`app/test/unit/plugins-ott.test.ts`・`app/test/unit/plugins-protocol.test.ts`・`tools/plugin-run/measure.mjs`・`lift/harness/web/mt1/plugin-worker/build.sh`）と同一コミットで削除する独立した `L-103` / Rule 9 整理タスクとして廃止する。
   - 残り 24 製品へ展開する前に、(1) `external-extra` の製品ビルド接続（`PEX-20`）、(2) Fruity Wrapper 未応答 33 import 解消と E2E 4 本合格（`PEX-04`/`PEX-18`）、(3) 代表 1 製品を FL の中で UI 表示・音声出力・`.flp` 状態保存・P3 音切れ 0・各 DPR 描画確認・E2E 合格まで一貫して通すこと、を前提ゲートとして完了させる。
+
+## ADR-008: Harness V3 の起動経路 — Path B 単一コメントルーター（Path A は将来切替）
+
+- **状態**: 採用（Harness V3 カットオーバー PR で実装）
+- **背景**: 旧トポロジーでは 5 本のワークフローがすべて `issue_comment: created` で起動していた。そのため 1,000 run 中 877 run が `skipped` になり、ボットの合図コメントは 1 日約 7,000 件に達していた（`GHS-16`）。`workflow_dispatch` で直接起動する案（Path A）には `oc-bridge` への `actions: write` 付与が必要だが、`L-111`・`L-120` の最小権限を変えない方針を優先した。
+- **決定（エージェント自律設計）**:
+  - `issue_comment` を受けるのは `.github/workflows/dispatch.yml` 1 本だけとする。ジョブ単位で作成者 `oc-bridge-for-signature-studio[bot]` と 1 行目のマーカー `<!-- harness-v3:dispatch {json} -->` を検証し、`workflow_call` で `worker.yml`・`pm.yml`・`ci.yml`（Dependabot）・`review.yml`（再確認）へ振り分ける。JSON 契約と検証規則は `docs/HARNESS_V3.md` §5 を一次定義とする。
+  - 作業結果の報告は `oc-worker-for-signature-studio[bot]` が Issue へ投稿する `<!-- harness-v3:report {json} -->` コメントだけで行う。Actions からは `POST /internal/report` を呼ばない（新しいリポジトリシークレットが必要になるため）。
+  - `oc-bridge` の `DISPATCH_MODE` は既定 `comment-router`（Path B）とする。将来 `actions: write` が付与された場合は、`workflow-dispatch`（Path A）へ設定だけで切り替えられる構造にしておく。切り替える場合は `guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` のトリガー規則も同時に改定する。
+- **残余リスク**: 人間のコメントでも `dispatch.yml` は起動して `skipped` になる（1,000 run あたり約 100〜150）。また、マーカーを偽装したコメントは作成者フィルタだけで拒否している。
+
+## ADR-009: 本番 R2 アセットの世代保持（D3）
+
+- **状態**: 一部実装（`--no-prune` アップロードを Harness V3 カットオーバー PR で導入。世代単位の削除処理は製品側の後続タスク）
+- **背景**: 本番デプロイのたびに旧 R2 アセットが即座に削除され、開いているタブで遅延チャンクが 404 になっていた。ロールバックにも約 45 分の再ビルドが必要だった（`DLV-02`）。`L-103` は旧コードと旧アセットの同時削除を求めているが、その目的は互換レイヤーを残さないことにある。直前に配信していた世代を一定時間残すことは互換シムに当たらない。
+- **決定（エージェント自律設計）**:
+  - 本番 `signature-studio-assets` には、直近 3 世代の本番マニフェストが参照するアセット、または公開から 72 時間以内のアセットを残し、それより古い世代だけを削除する。
+  - デプロイ順序は「アセットを `--no-prune` でアップロード → Worker をデプロイ → マニフェストを切替 → 保持範囲外の世代を削除」とする。`ss-build` に世代保持の削除処理が入るまでは削除を行わない。
+  - 旧世代はロールバックと開いているタブのためだけに残す。製品コードに旧フォーマットの読込や旧 API への分岐を追加することは引き続き禁止する（`L-103`・`L-108`）。
+- **残余リスク**: 削除処理が入るまでは R2 使用量が単調に増える。
+
+## ADR-010: 回復可能な実行時エラーの FL ネイティブダイアログ通知（D4）
+
+- **状態**: 採用（実装は製品側の後続タスク）
+- **背景**: ホスト・OPFS・ストレージへの書き込み失敗は、黙って失敗するか、`ss_stop` で DAW 全体を止めるかの二択になっていた（`WEB-07/10/11`、`COM-03`）。`L-106` は `app/` 内に独自の UI・バナー・モーダルを作ることを禁じている。
+- **決定（エージェント自律設計）**:
+  - 回復可能な実行時エラー・OPFS エラー・ストレージエラーは、ゲスト内の FL Studio 自身の `MessageBoxW` ダイアログで通知する。Web 側の独自モーダル・バナー・トーストは作らない（`L-106` を守る）。
+  - 回復できないエラーに限り従来どおり停止する。本番ブラウザエラーの自動起票（`L-129`）とは併用する。
+- **残余リスク**: `MessageBoxW` の再入やモーダルループがオーディオスレッドを妨げないことを、E2E と `perf-gate` で確かめる必要がある（`L-105`）。
+
+## ADR-011: Harness V3 トポロジーとモジュール化された仕様テスト
+
+- **状態**: 採用（Harness V3 カットオーバー PR とブリッジ PR で実装）
+- **背景**: 依頼者は `L-136` で、監査対応はリポジトリ全体の再構築であり GitHub Actions 全体の再設計を伴い得ると明言した。これに基づき、11,441 行の単一ファイル `oc-bridge`、5 本のワークフローによる `issue_comment` の連鎖、43,093 行の文字列・行数ロック型の仕様テストを、パッチの積み重ねではなく置き換える。
+- **決定（エージェント自律設計）**:
+  - ワークフローは `ci.yml`・`worker.yml`・`review.yml`・`pm.yml`・`quarantine.yml`・`dispatch.yml` の 6 本とする。`workflow_call` は再利用ワークフローに限り、`workflow_dispatch` は `quarantine.yml` に限る。`L-039` のトリガー条項（`agent.yml` 前提）は `L-136` によって置き換えられたものとして扱い、台帳 5 列目に `superseded:L-136;adr:ADR-011` と記録する。
+  - 必須チェック名 `Merge Gate (app-ci)`・`Merge Gate (engine-build)` は `ci.yml` から出し、ruleset は変更しない。外部 `uses:` はすべて 40 桁 SHA で固定する。ジョブ単位の `permissions:`、インライン `run:` 15 行以下、処理本体を `tools/harness/` に置くことは、`guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` が構造的に検査する。旧来の YAML 行数上限は廃止する。
+  - `oc-bridge` は SQLite Durable Object `BridgeStateDO` と純粋な状態機械へ置き換える。停止閾値は同一失敗 4 回、実質失敗 12 回、CHANGES_REQUESTED 10 回とし、`OPENCODE_MODEL_SLOW` への切替は 1 回に限る（`L-113`・`L-134`）。これにより ADR-006 の閾値は置き換えられる。
+  - ハーネス用スクリプトは `tools/harness-v2/` から `tools/harness/` へ移し、保護パスの一次定義は `tools/harness/constants.mjs` に一本化する。`L-025` に従い CODEOWNERS は置かない。
+  - 仕様テストは `spec/ci/`・`spec/harness/`・`spec/bridge/` の振る舞いテストへ置き換える。台帳 5 列目は構造化された値（`guard:`・`test:`・`ruleset:`・`workflow:`・`manual`・`superseded:`・`adr:`）とし、`spec/ci/ledger.test.mjs` が参照先の実在を検査する（`HRN-18`）。
+  - ドキュメントは `AGENTS.md`（作業者契約、10,240 バイト未満）、`pm-work/ledger/instructions.tsv`、本書、`docs/HARNESS_V3.md`（15,000 バイト未満）の 4 つに分ける。`docs/HARNESS_V2.md` と `pm-work/AGENTS.md` は削除する。
+- **残余リスク**: カットオーバー PR とブリッジ PR の間は、旧ブリッジが新しいワークフローの契約を話さない。この間はキルスイッチを `on` にした 15 分以内の切替手順（`docs/HARNESS_V3.md` §7）で吸収する。

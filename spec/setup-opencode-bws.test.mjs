@@ -10,20 +10,21 @@ import {
   CHECK_TIER0,
   evaluateAutoMerge,
   touchesProtectedHarness,
-  touchesReviewGateFiles,
-} from '../tools/harness-v2/auto-merge-gate.mjs';
+} from '../tools/harness/auto-merge-gate.mjs';
 import {
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
   isLockedGatingPath,
   isLockedGatingTarget,
-} from '../tools/harness-v2/constants.mjs';
-import { isLockedGatingFile, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
-import { buildReadOnlyOpenCodeConfig } from '../tools/harness-v2/llm-review.mjs';
-import { evaluateMergeGroupTrust } from '../tools/harness-v2/verify-merge-group.mjs';
+} from '../tools/harness/constants.mjs';
+import { isLockedGatingFile, reviewDiff } from '../tools/harness/diff-review.mjs';
+import { buildReadOnlyOpenCodeConfig } from '../tools/harness/llm-review.mjs';
+import { evaluateMergeGroupTrust } from '../tools/harness/verify-merge-group.mjs';
+import { buildWorkerOpenCodeConfig } from '../tools/harness/worker-handoff.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const actionPath = path.join(repo, '.github', 'actions', 'setup-opencode', 'action.yml');
+const fetchConfigScriptPath = path.join(repo, '.github', 'actions', 'setup-opencode', 'fetch-config.sh');
 const PINNED_BWS_SHA256 = 'ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860';
 const VALID_SECRET_ID = '8f1c2d19-08ae-4856-9362-b521018033ba';
 
@@ -32,23 +33,9 @@ function escapeGitHubData(value) {
 }
 
 function extractStep3Script() {
-  const lines = fs.readFileSync(actionPath, 'utf8').split(/\r?\n/);
-  const stepIdx = lines.findIndex((l) => l.includes('Fetch OpenCode config from Bitwarden Secrets Manager'));
-  assert.ok(stepIdx >= 0, 'Step 3 must exist in setup-opencode/action.yml');
-  const runIdx = lines.findIndex((l, i) => i > stepIdx && /^\s+run:\s*\|\s*$/.test(l));
-  assert.ok(runIdx > stepIdx, 'Step 3 must define a block run: | script');
-  const scriptLines = [];
-  for (let i = runIdx + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line === '') {
-      scriptLines.push('');
-    } else if (line.startsWith('        ')) {
-      scriptLines.push(line.slice(8));
-    } else {
-      break;
-    }
-  }
-  const script = `${scriptLines.join('\n')}\n`;
+  const actionRaw = fs.readFileSync(actionPath, 'utf8');
+  assert.match(actionRaw, /fetch-config\.sh/, 'setup-opencode/action.yml must invoke fetch-config.sh');
+  const script = fs.readFileSync(fetchConfigScriptPath, 'utf8');
   assert.match(script, /export PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin/);
   assert.match(script, new RegExp(`bws_sha256='${PINNED_BWS_SHA256}'`));
   assert.doesNotMatch(script, /--access-token/);
@@ -455,17 +442,14 @@ test('L-132 llm-review buildReadOnlyOpenCodeConfig narrows plugin.use deny to lo
     }
   }
 
-  // Verify opencode-v2.jsonc also blocks local filesystem plugins and .opencode/* edits across agent permissions
-  const v2Raw = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'opencode-v2.jsonc'), 'utf8');
-  const v2Cfg = JSON.parse(v2Raw.replace(/^\s*\/\/.*$/gm, ''));
-  assert.equal(evalPluginUseDecision(v2Cfg.policies, '/repo/.opencode/plugins/evil.js'), 'deny');
-  assert.equal(evalPluginUseDecision(v2Cfg.policies, '@devtheops/opencode-plugin-otel'), 'allow');
-  for (const agentName of ['worker', 'worker-slow', 'intake']) {
-    assert.ok(
-      v2Cfg.agents[agentName].permissions.some((p) => p.action === 'edit' && p.resource === '.opencode/*' && p.effect === 'deny'),
-      `opencode-v2.jsonc ${agentName} permissions must deny edit .opencode/*`,
-    );
-  }
+  // Verify worker config generator also blocks local filesystem plugins and .opencode/* edits across agent permissions
+  const workerCfg = buildWorkerOpenCodeConfig('primary', { primary: model, slow: model });
+  assert.equal(evalPluginUseDecision(workerCfg.policies, '/repo/.opencode/plugins/evil.js'), 'deny');
+  assert.equal(evalPluginUseDecision(workerCfg.policies, '@devtheops/opencode-plugin-otel'), 'allow');
+  assert.ok(
+    workerCfg.agents.worker.permissions.some((p) => p.action === 'edit' && p.resource === '.opencode/*' && p.effect === 'deny'),
+    'worker permissions must deny edit .opencode/*',
+  );
 
   // CLI write-readonly-config ignores OPENCODE_CONFIG_CONTENT completely (even unparseable content) and writes zero secrets to disk
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-readonly-cfg-'));
@@ -473,7 +457,7 @@ test('L-132 llm-review buildReadOnlyOpenCodeConfig narrows plugin.use deny to lo
     const outPath = path.join(tmp, '.opencode', 'opencode.jsonc');
     execFileSync(
       process.execPath,
-      [path.join(repo, 'tools', 'harness-v2', 'llm-review.mjs'), 'write-readonly-config', 'reviewer', model, outPath],
+      [path.join(repo, 'tools', 'harness', 'llm-review.mjs'), 'write-readonly-config', 'reviewer', model, outPath],
       { env: { ...process.env, OPENCODE_CONFIG_CONTENT: '{unparsed-secret-bearer-token-999' }, encoding: 'utf8' },
     );
     const writtenRaw = fs.readFileSync(outPath, 'utf8');
@@ -506,8 +490,7 @@ test('L-132 .opencode/** defense-in-depth: worker-forbidden in constants/diff-re
 
   // 2. auto-merge-gate.mjs: unconditionally held even with auto-merge label or rename
   assert.equal(touchesProtectedHarness([pluginFile]), true);
-  assert.equal(touchesReviewGateFiles([pluginFile]), true);
-  assert.equal(touchesReviewGateFiles([{ filename: 'docs/x.md', previous_filename: pluginFile }]), true);
+  assert.equal(touchesProtectedHarness([{ filename: 'docs/x.md', previous_filename: pluginFile }]), true);
 
   const headSha = '1234567890abcdef1234567890abcdef12345678';
   const okRun = (name, id) => ({ id, name, status: 'completed', conclusion: 'success', head_sha: headSha });

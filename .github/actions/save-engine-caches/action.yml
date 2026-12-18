@@ -20,9 +20,14 @@ runs:
     - id: lock-keys
       if: inputs.save-mutable == 'true'
       shell: bash
-      run: case "${GITHUB_EVENT_NAME:-}" in pull_request|merge_group) ref=origin/main; git rev-parse --verify origin/main^{commit} >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main ;; *) ref=HEAD ;; esac; tm="$RUNNER_TEMP/trusted-main-save-keys"; trap 'git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true' EXIT; GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add --detach "$tm" "$ref"; bash "$tm/tools/harness-v2/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
+      run: |
+        tm="$RUNNER_TEMP/trusted-main-save-keys"
+        trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+        bash tools/harness/setup-trusted-ref.sh create "$tm" >/dev/null
+        bash "$tm/tools/harness/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" \
+          ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - if: inputs.save-mutable == 'true' && env.HIT_RUST != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -38,7 +43,7 @@ runs:
           ~/.cargo/registry/cache
         key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', 'ci/external-installers.txt') }}
     - if: inputs.save-mutable == 'true' && env.HIT_B2D != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -46,23 +51,27 @@ runs:
         path: lift/out-app/blend2d-*.tar.gz
         key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
     - if: inputs.save-mutable == 'true' && env.HIT_OBJ != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/obj-cache
-        key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
+        key: >-
+          obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**',
+          'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
     - if: inputs.save-mutable == 'true' && env.HIT_HYB != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/hyb/cache
-        key: hyb-cache-v3-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+        key: >-
+          hyb-cache-v3-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**',
+          'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
     - if: inputs.save-mutable == 'true' && env.HIT_VST != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -71,16 +80,19 @@ runs:
           lift/out-app/plugins/ott
           lift/out-app/plugins/serum2
           lift/out-app/plugins/vital
-        key: vst-ext-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
+        key: >-
+          vst-ext-${{ steps.lock-keys.outputs.ext }}-${{ hashFiles('ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**',
+          'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**',
+          'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
     - if: inputs.save-mutable == 'true' && env.HIT_BR != 'true'
-      uses: runs-on/cache/save@v5.0.7
+      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/.br-cache
         key: br-cache-v2-${{ steps.lock-keys.outputs.fl }}-${{ hashFiles('lift/runtime/**', 'lift/plugins/**') }}
-    - uses: runs-on/cache/save@v5.0.7
+    - uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}

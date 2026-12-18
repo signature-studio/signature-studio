@@ -40,7 +40,7 @@
 1. **外部プラグイン統合方式の確定（`PEX-01` — 案 B へ一本化、`docs/DECISIONS.md` ADR-007）**
    - 外部 VST3 / VST2 統合は **案 B（ゲスト内 `Fruity Wrapper` の `LoadLibrary` + エンジン共有ランタイム）** に確定・一本化する。
    - 実行時未接続のまま残る **案 A（別 Worker 単体ホスト: `app/src/plugins/`・`lift/harness/web/mt1/plugin-worker/`・`lift/harness/vst3a/`、および `lift/crates/ss-build/src/main.rs` が遅延バンドルへ含めている `plugins/{ott,serum2,vital}.wasm` 配信）** は、依存テスト・計測スクリプト（`app/test/unit/plugins-ott.test.ts`・`app/test/unit/plugins-protocol.test.ts`・`tools/plugin-run/measure.mjs`・`lift/harness/web/mt1/plugin-worker/build.sh`）を含めて単一コミットで削除する独立した `L-103` 整理 Issue（明示 `accept` 付き）として廃止する。案 A への機能追加タスクは起票しない。
-   - **段階的構成（`tools/harness-v2/pm-triage.mjs` PRIORITY 2 の `C-5 external VST3 staged foundation + parallel per-plugin integration` 方針と整合）**: 残り 24 外部製品を Stage 2 として並列展開する前に、まず **Stage 1（段階的基盤: Gate 1 → Gate 2 → Gate 3）** を完了させる。
+   - **段階的構成**: 残り 24 外部製品を Stage 2 として並列展開する前に、まず **Stage 1（段階的基盤: Gate 1 → Gate 2 → Gate 3）** を完了させる。
      1. **Stage 1 / Gate 1（`PEX-20` 製品ビルド配管接続）**: `.github/actions/setup-external-extra/action.yml` がキャッシュ保存後に `rm -rf lift/out-app/external-extra` で展開ディレクトリを削除するため `engine-build.yml` の製品ビルドに届かない欠陥を解消し、必要グループを製品ビルドへ接続する。
      2. **Stage 1 / Gate 2（`PEX-04`・`PEX-18` Fruity Wrapper E2E 4 本合格）**: `lift/harness/seeds/wrp1-held-imports.txt` の未応答 33 import を解消し、`*-fruity-wrapper-*` E2E 4 本の `expectFail`（`#1451`・`#1471`）を外して合格させる。
      3. **Stage 1 / Gate 3（代表 1 製品の一貫動作確認）**: Stage 2（残り 24 製品の並列個別統合）へ展開する前に、代表 1 製品（例: OTT または Vital）を FL の中で C-5 完了条件 5 項目すべて（Plugin Database 表示・ネイティブ UI 表示・再生での非無音出力・`.flp` 状態保存・P3 underrun = 0・各 DPR 描画確認・E2E 合格）まで通し、D2D/D3D・AVX・共有コア・マルチスレッド同期の壁を実測する。

@@ -275,11 +275,11 @@ test('restack-open-prs: enqueueMergeReadyPrs sweeps ready PRs, closes orphans, a
   const greenCheckRuns = [
     'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)',
     'LLM Code Review',
-    'Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)',
-    'Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)',
-    'Tier-1 E2E (regression-dpr1, Reusing Cached WASM)',
-    'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
-    'Tier-1 Perf Gate (L-105, Cached WASM)',
+    'Tier-1 E2E (smoke-dpr1)',
+    'Tier-1 E2E (smoke-dpr2)',
+    'Tier-1 E2E (regression-dpr1)',
+    'Tier-1 E2E (regression-dpr2)',
+    'Tier-1 Perf Gate (L-105)',
     'CodeQL',
   ].map((name, idx) => ({
     id: idx + 1,

@@ -1,0 +1,159 @@
+# Harness V3 PM workflow (docs/HARNESS_V3.md, HRN-03): triggered ONLY via workflow_call from dispatch.yml.
+# ZERO issues:/pull_request:/issue_comment: triggers — oc-bridge alone verifies task completion, author trust,
+# and decompose bounds before dispatching.
+name: pm
+run-name: "pm ${{ inputs.mode }} #${{ inputs.issue }}"
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: Trigger Issue number (validated by dispatch.yml)
+        type: number
+        required: true
+      mode:
+        description: replenish | decompose | client-error
+        type: string
+        required: true
+      idempotency_key:
+        description: Bridge dispatch idempotency key
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  pm-plan:
+    name: PM Plan (Isolated, Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      has_actions: ${{ steps.validate.outputs.has_actions }}
+      no_untriaged: ${{ steps.precheck.outputs.no_untriaged }}
+      upload_ok: ${{ steps.upload.outcome == 'success' }}
+      client_error_redrive: ${{ steps.validate.outputs.client_error_redrive }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue }}
+      MODE: ${{ inputs.mode }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 50
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Collect live backlog snapshot & check triage eligibility
+        id: precheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/harness/pm-plan.sh
+      - name: Install pinned OpenCode CLI & sign in via OIDC (only when budget allows)
+        if: steps.precheck.outputs.allow == 'true'
+        uses: $/.github/actions/setup-opencode
+        with:
+          client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
+          bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
+      - name: Run sandboxed read-only PM planner (zero GitHub token)
+        id: planner
+        if: steps.precheck.outputs.allow == 'true'
+        run: bash tools/harness/pm-run-planner.sh
+      - name: Validate plan JSON & guard scan
+        id: validate
+        if: "!cancelled()"
+        env:
+          ALLOW: ${{ steps.precheck.outputs.allow }}
+          NO_UNTRIAGED: ${{ steps.precheck.outputs.no_untriaged }}
+          PLANNER_OUTCOME: ${{ steps.planner.outcome }}
+        run: bash tools/harness/pm-validate.sh
+      - id: upload
+        if: "!cancelled() && (steps.validate.outputs.has_actions == 'true' || steps.validate.outputs.client_error_redrive == 'true')"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pm-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/pm-out
+          retention-days: 7
+  pm-apply:
+    name: Apply Validated Backlog Plan (Isolated App Token)
+    needs: pm-plan
+    if: "!cancelled() && ((needs.pm-plan.result == 'success' && needs.pm-plan.outputs.has_actions == 'true') || needs.pm-plan.outputs.client_error_redrive == 'true' || (inputs.mode == 'client-error' && needs.pm-plan.result != 'success' && needs.pm-plan.outputs.no_untriaged != 'true'))"
+    concurrency:
+      group: pm-apply-singleton
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue }}
+      MODE: ${{ inputs.mode }}
+      IDEMPOTENCY_KEY: ${{ inputs.idempotency_key }}
+      TRIGGER_ISSUE_NUM: ${{ inputs.issue }}
+      PM_PLAN_RESULT: ${{ needs.pm-plan.result }}
+      CLIENT_ERROR_MODE: ${{ inputs.mode == 'client-error' }}
+      CLIENT_ERROR_REDRIVE: ${{ needs.pm-plan.outputs.client_error_redrive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - if: needs.pm-plan.outputs.upload_ok == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pm-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/pm-in
+      - name: Re-validate, scan & apply PM plan (or redrive client errors)
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness/run-pm-apply.sh | tee "$RUNNER_TEMP/pm-apply-out.txt"
+      - if: always() && inputs.mode == 'decompose'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pm-apply-out-${{ github.run_id }}
+          path: ${{ runner.temp }}/pm-apply-out.txt
+          retention-days: 1
+          if-no-files-found: ignore
+  pm-report:
+    name: Report PM Outcome to BridgeStateDO
+    needs:
+      - pm-plan
+      - pm-apply
+    if: always() && inputs.mode == 'decompose'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue }}
+      MODE: ${{ inputs.mode }}
+      IDEMPOTENCY_KEY: ${{ inputs.idempotency_key }}
+      PM_PLAN_RESULT: ${{ needs.pm-plan.result }}
+      PM_APPLY_RESULT: ${{ needs.pm-apply.result }}
+      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: tools/harness
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: pm-apply-out-${{ github.run_id }}
+          path: ${{ runner.temp }}
+      - run: bash tools/harness/pm-report.sh

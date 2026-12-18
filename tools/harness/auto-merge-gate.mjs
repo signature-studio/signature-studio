@@ -29,7 +29,7 @@ export const CHECK_BUILD_DEPENDABOT_ENGINE = 'Build Dependabot Rust & App (Zero-
 export const CHECK_BUNDLE_DEPENDABOT_ENGINE = 'Bundle Dependabot Engine (Zero-emsdk Cached)';
 export const CHECK_VERIFY_DEPENDABOT_ENGINE = 'Verify Dependabot Engine Bundle (Trusted Main)';
 export const CHECK_LLM_REVIEW = 'LLM Code Review';
-export const LLM_REVIEW_CHECK_NAMES = new Set([CHECK_LLM_REVIEW, 'Submit LLM Review Verdict', 'resolve']);
+export const LLM_REVIEW_CHECK_NAMES = new Set([CHECK_LLM_REVIEW, 'Submit LLM Review Verdict', 'Resolve Review Target']);
 const LLM_REVIEW_CHECK_NAMES_LOWER = new Set([...LLM_REVIEW_CHECK_NAMES].map((n) => n.toLowerCase()));
 
 export function isLlmReviewCheck(name = '', run = null) {
@@ -52,11 +52,11 @@ export const ENGINE_E2E_CHECKS = Object.freeze([
   'Tier-1 Perf Gate (L-105)',
 ]);
 export const APP_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)',
-  'Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)',
-  'Tier-1 E2E (regression-dpr1, Reusing Cached WASM)',
-  'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
-  'Tier-1 Perf Gate (L-105, Cached WASM)',
+  'Tier-1 E2E (smoke-dpr1)',
+  'Tier-1 E2E (smoke-dpr2)',
+  'Tier-1 E2E (regression-dpr1)',
+  'Tier-1 E2E (regression-dpr2)',
+  'Tier-1 Perf Gate (L-105)',
 ]);
 
 const FAILING_CONCLUSIONS = new Set([
@@ -69,19 +69,16 @@ const FAILING_CONCLUSIONS = new Set([
 ]);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
-// V2 + V3 review/token-minting/E2E-gating/external-extra human-merge hold set (always skipped, even with auto-merge label).
+// V3 review/token-minting/E2E-gating/external-extra human-merge hold set (always skipped, even with auto-merge label).
 export const REVIEW_GATE_FILES = new Set([
-  '.github/workflows/pr-review.yml',
+  '.github/workflows/review.yml',
+  '.github/workflows/dispatch.yml',
   '.github/actions/run-e2e/action.yml',
   '.github/actions/setup-external-extra/action.yml',
   'tools/harness/mint-app-token.sh',
   'tools/harness/mint-app-token.mjs',
   'tools/harness/extract-external-extra.sh',
   'tools/harness/external-extra-mode.mjs',
-  'tools/harness-v2/mint-app-token.sh',
-  'tools/harness-v2/mint-app-token.mjs',
-  'tools/harness-v2/extract-external-extra.sh',
-  'tools/harness-v2/external-extra-mode.mjs',
   'ci/external-extra.tsv',
   'ci/artifacts.lock',
   'tools/e2e/run.mjs',
@@ -100,8 +97,9 @@ export const FAST_SETTLING_CHECKS = new Set([
   'Merge Gate (app-ci)',
   'Merge Gate (engine-build)',
   'Submit LLM Review Verdict',
-  'Detect Engine Scope',
-  'resolve',
+  'Detect Scope',
+  'Plan Tier-1 Mode',
+  'Resolve Review Target',
 ]);
 
 export const DEFAULT_MAX_SETTLE_MS = 150_000;
@@ -207,7 +205,7 @@ export function detectPrScope(files = []) {
       p === 'tools/place-plugin-dlls.mjs' ||
       p.startsWith('tools/external-inputs/') ||
       p.startsWith('tools/plugin-layout/') ||
-      p === '.github/workflows/engine-build.yml' ||
+      p === '.github/workflows/ci.yml' ||
       p.startsWith('.github/actions/') ||
       /^tools\/harness\/(?:run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh$/.test(p),
   );
@@ -218,10 +216,9 @@ export function detectPrScope(files = []) {
       p.startsWith('tools/e2e/') ||
       p.startsWith('tools/ab/') ||
       p.startsWith('tools/harness/') ||
-      p.startsWith('tools/harness-v2/') ||
       p.startsWith('tools/perf-gate/') ||
       p.startsWith('spec/') ||
-      p === '.github/workflows/app-ci.yml' ||
+      p === '.github/workflows/ci.yml' ||
       p.startsWith('.github/actions/'),
   );
   return { engineChanged, appOrHarnessChanged };
@@ -444,12 +441,10 @@ export function buildMergeCommandArgs({ prNum, repo, headSha, action, hasMergeQu
 
 export function dependabotExternalWorkflows({ engineChanged = false, appOrHarnessChanged = false } = {}) {
   if (!engineChanged && !appOrHarnessChanged) return [];
-  const workflows = ['app-ci.yml'];
-  if (engineChanged) workflows.push('engine-build.yml');
-  return workflows;
+  return ['dispatch.yml'];
 }
 
-const DEPENDABOT_RECHECK_TITLE_RE = /<!-- project-bridge:dependabot:recheck [0-9a-f]{40}(?: source=dequeued)? -->/i;
+const DEPENDABOT_RECHECK_TITLE_RE = /"reason":"[^"]*recheck[^"]*"/i;
 const NOOP_RECHECK_CONCLUSIONS = new Set(['', 'skipped', 'neutral', 'success']);
 
 export function matchesDependabotRunTitle(title = '', prNum, headSha = '') {
@@ -458,11 +453,15 @@ export function matchesDependabotRunTitle(title = '', prNum, headSha = '') {
   const num = Number(prNum);
   if (!s || !Number.isInteger(num) || num <= 0 || !HEX_SHA_RE.test(sha)) return false;
   const prRe = new RegExp(`(?:^|\\s)#${num}(?:\\s|$)`);
-  const markerRe = new RegExp(
-    `<!-- project-bridge:dependabot:(?:run ${sha}|recheck ${sha}(?: source=dequeued)?) -->`,
-    'i',
-  );
-  return prRe.test(s) && markerRe.test(s);
+  const targetRe = /"target"\s*:\s*"dependabot-ci"/;
+  const shaRe = new RegExp(`"head_sha"\\s*:\\s*"${sha}"`, 'i');
+  return prRe.test(s) && targetRe.test(s) && shaRe.test(s);
+}
+
+export function normalizeDependabotExternalJobName(name = '') {
+  return String(name ?? '')
+    .trim()
+    .replace(/^dependabot-ci\s*\/\s*/, '');
 }
 
 export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
@@ -477,9 +476,13 @@ export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
 
 export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (r) => r?.jobs ?? []) {
   const sorted = [...matchingRuns].sort((a, b) => Number(b?.id ?? 0) - Number(a?.id ?? 0));
+  const normalizeJobs = (jobs) =>
+    jobs.map((j) =>
+      j && typeof j === 'object' && j.name ? { ...j, name: normalizeDependabotExternalJobName(j.name) } : j,
+    );
   let fallbackJobs = null;
   for (const run of sorted) {
-    const runJobs = fetchJobs(run) ?? [];
+    const runJobs = normalizeJobs(fetchJobs(run) ?? []);
     if (fallbackJobs === null) fallbackJobs = runJobs;
     const isRecheck = DEPENDABOT_RECHECK_TITLE_RE.test(String(run?.display_title ?? ''));
     const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';

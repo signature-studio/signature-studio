@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './harness-v2/constants.mjs';
+import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './harness/constants.mjs';
 
 export const BRIDGE_RUN_MARKER = '<!-- project-bridge:run -->';
 export const BRIDGE_DEAD_WORKER_RECOVERY_MARKER = '<!-- project-bridge:run:dead-worker-recovery -->';

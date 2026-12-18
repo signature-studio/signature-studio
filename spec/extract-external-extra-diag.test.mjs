@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SCRIPT = path.join(REPO, 'tools/harness-v2/extract-external-extra.sh');
+const SCRIPT = path.join(REPO, 'tools/harness/extract-external-extra.sh');
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');

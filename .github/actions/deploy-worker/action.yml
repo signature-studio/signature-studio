@@ -1,5 +1,7 @@
 name: Deploy Worker (Production or PR Preview, Optional R2 Bundle Sync)
-description: Deploys Cloudflare Worker (production deploy on main or isolated static app/dist preview --name on same-repo PRs); syncs engine bundle to R2 only when sync-r2 is true and preview-name is empty.
+description: >-
+  Deploys Cloudflare Worker (production deploy on main or isolated static app/dist preview --name on same-repo PRs); syncs engine bundle
+  to R2 only when sync-r2 is true and preview-name is empty.
 inputs:
   sync-r2:
     description: Set true for engine-build main deploy to upload bundle & verify manifest; always forbidden when preview-name is set
@@ -37,7 +39,7 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-      run: bash tools/harness-v2/verify-deploy-head.sh
+      run: bash tools/harness/verify-deploy-head.sh
     - name: Validate preview inputs & reset app/dist (D-01)
       if: inputs.preview-name != '' || inputs.app-dist-artifact != ''
       shell: bash
@@ -46,11 +48,13 @@ runs:
         SYNC_R2: ${{ inputs.sync-r2 }}
         APP_DIST_ARTIFACT: ${{ inputs.app-dist-artifact }}
       run: |
-        [ -z "$PREVIEW_NAME" ] || { [ "$SYNC_R2" != "true" ] && [ -n "$APP_DIST_ARTIFACT" ] && [[ "$PREVIEW_NAME" =~ ^pr-[1-9][0-9]*$ ]]; } || { echo "deploy-worker: invalid preview inputs" >&2; exit 1; }
+        [ -z "$PREVIEW_NAME" ] \
+          || { [ "$SYNC_R2" != "true" ] && [ -n "$APP_DIST_ARTIFACT" ] && [[ "$PREVIEW_NAME" =~ ^pr-[1-9][0-9]*$ ]]; } \
+          || { echo "deploy-worker: invalid preview inputs" >&2; exit 1; }
         [ -z "$APP_DIST_ARTIFACT" ] || rm -rf app/dist
     - name: Download freshly built app/dist artifact
       if: inputs.app-dist-artifact != ''
-      uses: actions/download-artifact@v7.0.0
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
@@ -60,16 +64,10 @@ runs:
       env:
         PREVIEW_NAME: ${{ inputs.preview-name }}
         APP_DIST_ARTIFACT: ${{ inputs.app-dist-artifact }}
-      run: |
-        if [ -n "$APP_DIST_ARTIFACT" ]; then
-          [ -d app/dist ] && [ ! -L app/dist ] && [ -f app/dist/index.html ] && [ ! -L app/dist/index.html ] || { echo "deploy-worker: invalid app/dist" >&2; exit 1; }
-          bad=$(find app/dist \( -type l -o \( ! -type f ! -type d \) -o -iname '.wrangler' -o -iname 'wrangler.*' -o -iname '_worker.js' -o -iname '_routes.json' -o -iname '_headers' -o -iname '_redirects' -o -iname '.assetsignore' \) -print -quit)
-          [ -z "$bad" ] || { echo "deploy-worker: forbidden app/dist entry: $bad" >&2; exit 1; }
-        fi
-        [ -z "$PREVIEW_NAME" ] || node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync("app/wrangler.jsonc","utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1"));if(c.build!==undefined||Object.values(c.env??{}).some(e=>e&&e.build!==undefined)){console.error("deploy-worker: wrangler build forbidden on preview");process.exit(1);}'
+      run: bash "$GITHUB_ACTION_PATH/validate-dist.sh"
     - name: Restore engine bundle from R2 cache (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -80,7 +78,7 @@ runs:
     - name: Restore cached ss-build binary (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       id: ss-bin
-      uses: runs-on/cache/restore@v5.0.7
+      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -98,19 +96,19 @@ runs:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       run: |
-        lift/target/release/ss-build upload
+        lift/target/release/ss-build upload --no-prune
         aws s3 cp s3://signature-studio-assets/manifest.json "$RUNNER_TEMP/live.json"
         cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/ss-Oz/manifest.json
     - name: Deploy Worker (Production)
       if: inputs.preview-name == ''
-      uses: cloudflare/wrangler-action@v4.1.3
+      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
       with:
         apiToken: ${{ inputs.cloudflare-api-token }}
         workingDirectory: app
         command: deploy
     - name: Deploy Worker Preview (PR)
       if: inputs.preview-name != ''
-      uses: cloudflare/wrangler-action@v4.1.3
+      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
       with:
         apiToken: ${{ inputs.cloudflare-api-token }}
         workingDirectory: app

@@ -10,9 +10,9 @@ import {
   DEPENDABOT_LOGIN,
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
-} from '../tools/harness-v2/constants.mjs';
+} from '../tools/harness/constants.mjs';
 import { isWorkerAgentPull } from '../tools/select-targets.mjs';
-import { isWorkerBotPullAuthor, resolveBaseBranch } from '../tools/harness-v2/resolve-base-branch.mjs';
+import { isWorkerBotPullAuthor, resolveBaseBranch } from '../tools/harness/resolve-base-branch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -182,7 +182,7 @@ esac
     );
 
     const runCli = (pulls) =>
-      spawnSync(process.execPath, [path.join(repoRoot, 'tools/harness-v2/resolve-base-branch.mjs'), '1604', '--json'], {
+      spawnSync(process.execPath, [path.join(repoRoot, 'tools/harness/resolve-base-branch.mjs'), '1604', '--json'], {
         encoding: 'utf8',
         env: {
           PATH: `${binDir}:${process.env.PATH}`,

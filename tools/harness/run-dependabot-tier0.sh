@@ -51,17 +51,13 @@ fi
 bash guard/flags.sh "origin/$base_ref" FETCH_HEAD
 [ -f guard/deploy-lint.sh ] || { echo "run-dependabot-tier0: missing required guard/deploy-lint.sh" >&2; exit 1; }
 bash guard/deploy-lint.sh
-[ -f spec/guard.test.sh ] || { echo "run-dependabot-tier0: missing required spec/guard.test.sh" >&2; exit 1; }
-RUNNER_TEMP="$test_rt" bash spec/guard.test.sh
 npm ci --prefix pm-work/project-bridge
 npm run check --prefix pm-work/project-bridge
-[ -f spec/workflow.test.sh ] || { echo "run-dependabot-tier0: missing required spec/workflow.test.sh" >&2; exit 1; }
-RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh --workflow-only
 [ -f spec/ci/guard.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/guard.test.mjs" >&2; exit 1; }
-[ -f spec/ci/workflow-policy.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/workflow-policy.test.mjs" >&2; exit 1; }
-[ -f spec/harness-v2.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/harness-v2.test.mjs" >&2; exit 1; }
+[ -f spec/ci/workflows.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/workflows.test.mjs" >&2; exit 1; }
+[ -f spec/ci/ledger.test.mjs ] || { echo "run-dependabot-tier0: missing required spec/ci/ledger.test.mjs" >&2; exit 1; }
 
-# Runs modular V3 specs AND all remaining V2/pure-repo specs (including spec/harness-v2.test.mjs while present).
+# Runs modular V3 specs AND all remaining pure-repo specs.
 dep_tier0_specs=()
 for _spec in spec/bridge/*.test.mjs spec/harness/*.test.mjs spec/ci/*.test.mjs spec/*.test.mjs tools/e2e/test/*.test.mjs pm-work/tools/gen-wave-plugins.test.mjs; do
   [ -f "$_spec" ] || continue

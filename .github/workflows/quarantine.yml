@@ -1,93 +1,110 @@
-# Non-gating PR-labeled quarantine burndown suite (100% PR-event-driven; zero schedule/workflow_dispatch).
-# Trigger by applying the `run-quarantine` label to any PR.
+# Harness V3 sharded E2E quarantine & active coverage burndown suite (E2E-02, E2E-03, E2E-11).
+# The ONLY workflow permitting workflow_dispatch (manual area/display runs); also runs when `run-quarantine`
+# label is applied to a PR.
 name: quarantine
 on:
+  workflow_dispatch:
+    inputs:
+      areas:
+        description: Comma-separated E2E areas or "all"
+        type: string
+        required: false
+        default: all
+      displays:
+        description: Comma-separated display axes (4k-dpr1,4k-dpr2,4k-random,dpr:1.25)
+        type: string
+        required: false
+        default: 4k-dpr1,4k-dpr2,4k-random,dpr:1.25
   pull_request:
     types:
       - labeled
-
 concurrency:
-  group: quarantine-${{ github.event.pull_request.number }}
+  group: quarantine-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
+  plan:
+    name: Plan Quarantine Shards
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-quarantine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/harness
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - id: plan
+        env:
+          QUARANTINE_AREAS: ${{ inputs.areas }}
+          QUARANTINE_DISPLAYS: ${{ inputs.displays }}
+        run: node tools/harness/quarantine-matrix.mjs
   quarantine:
-    name: Quarantine (${{ matrix.area }})
-    if: github.event.label.name == 'run-quarantine'
+    name: Quarantine (${{ matrix.label }})
+    needs: plan
+    if: needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 55
     strategy:
       fail-fast: false
-      matrix:
-        area:
-          - page
-          - input
-          - file
-          - menus
-          - windows
-          - audio
-          - settings
-          - plugins
-          - topbar
-          - resilience
-          - visual
-          - perf
-          - delivery
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
+      - name: Compute single-source PR engine bundle key (HRN-14)
+        id: keys
+        run: bash tools/harness/bundle-cache-key.sh --pr --github-output pr_key
       - name: Probe PR engine bundle (exact-key, lookup-only)
         id: pr-bundle
-        uses: runs-on/cache/restore@v5.0.7
+        uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: lift/out-app/bundle
-          key: engine-bundle-pr-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
+          key: ${{ steps.keys.outputs.pr_key }}
           lookup-only: true
       - uses: $/.github/actions/run-e2e
         with:
           bundle-key: ${{ steps.pr-bundle.outputs.cache-hit == 'true' && steps.pr-bundle.outputs.cache-matched-key || '' }}
-          e2e-args: --area ${{ matrix.area }} --budget 35m --displays 4k-dpr1 --report-only
-          artifact-name: quarantine-${{ matrix.area }}
+          e2e-args: --area ${{ matrix.area }} --shard ${{ matrix.shard }} --budget 35m --displays ${{ matrix.displays }} --report-only
+          artifact-name: quarantine-${{ matrix.label }}
           retention-days: "14"
           report-only: "true"
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-
   burndown:
-    name: Quarantine Coverage & expectFail Burndown Report
-    needs: quarantine
-    if: always() && github.event.label.name == 'run-quarantine'
+    name: Quarantine Coverage & expectFail Burndown Gate
+    needs:
+      - plan
+      - quarantine
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: quarantine-*
           path: ${{ runner.temp }}/results
-      - name: Generate coverage & burndown summary
-        run: |
-          mapfile -t runs < <(find "$RUNNER_TEMP/results" -name '*.jsonl')
-          args=(); for f in "${runs[@]}"; do args+=(--run "$f"); done
-          node tools/e2e/coverage.mjs --features tools/e2e/features "${args[@]}" --out "$RUNNER_TEMP/coverage.json"
-          jq -r '.perArea | to_entries[] | "| \(.key) | \(.value.covered)/\(.value.features) (\(.value.ratio)) | \(.value.scenarios) |"' "$RUNNER_TEMP/coverage.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Generate coverage burndown summary & enforce judge-coverage.jq (E2E-02)
+        run: bash tools/harness/quarantine-burndown.sh
       - if: always()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quarantine-coverage
           retention-days: 14

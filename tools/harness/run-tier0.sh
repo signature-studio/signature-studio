@@ -8,7 +8,7 @@
 # - app fmt/lint/build/test/worker-test (when app_or_harness_changed)
 # - pm-work/project-bridge check
 # - oxlint + oxfmt --check on tools/harness/ & spec/{bridge,harness,ci}/
-# - fail-closed spec/guard.test.sh, spec/workflow.test.sh, spec/ci/*.test.mjs, spec/harness/*.test.mjs,
+# - fail-closed spec/ci/*.test.mjs, spec/harness/*.test.mjs, spec/bridge/*.test.mjs, plus pure-repo specs
 #   spec/bridge/*.test.mjs, pure-repo spec/*.test.mjs, tools/e2e/test/*.test.mjs, pm-work/tools/gen-wave-plugins.test.mjs
 # - diff-review.mjs --strict on pull_request
 set -euo pipefail
@@ -123,12 +123,11 @@ ENG_BASE=${ENG_BASE:-$BASE}
 eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   lift/ ci/ inputs/ app/scripts/ app/src/bundle/ \
   'tools/installer-*.mjs' tools/place-plugin-dlls.mjs tools/external-inputs/ tools/plugin-layout/ \
-  .github/workflows/engine-build.yml .github/actions/ \
-  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh \
-  'tools/harness-v2/run-engine-*.sh' 'tools/harness-v2/extract-*.sh')
+  .github/workflows/ci.yml .github/actions/ \
+  'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh)
 app_diff=$(git diff --name-only "$BASE"...HEAD -- \
-  app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/harness-v2/ tools/perf-gate/ spec/ \
-  .github/workflows/app-ci.yml .github/actions/)
+  app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/perf-gate/ spec/ \
+  .github/workflows/ci.yml .github/actions/)
 
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
@@ -186,16 +185,10 @@ if [ "$app" = "true" ]; then
   scrub_run npm run test:worker --prefix app
 fi
 
-scrub_run bash guard/scan.sh
+scrub_run bash guard/scan.sh --all
 scrub_run bash guard/flags.sh "$BASE" HEAD
 [ -f guard/deploy-lint.sh ] || { echo "run-tier0: missing required guard/deploy-lint.sh" >&2; exit 1; }
 scrub_run bash guard/deploy-lint.sh
-
-# Fail-closed guard & workflow shell suites (PR-V3-3 updates these lines atomically when retiring legacy .sh suites).
-[ -f spec/guard.test.sh ] || { echo "run-tier0: missing required spec/guard.test.sh" >&2; exit 1; }
-scrub_run bash spec/guard.test.sh
-[ -f spec/workflow.test.sh ] || { echo "run-tier0: missing required spec/workflow.test.sh" >&2; exit 1; }
-scrub_run bash spec/workflow.test.sh --workflow-only
 
 scrub_run npm ci --prefix pm-work/project-bridge
 scrub_run npm run check --prefix pm-work/project-bridge
@@ -215,13 +208,13 @@ if [ "${#lint_targets[@]}" -gt 0 ]; then
   scrub_run app/node_modules/.bin/oxfmt -c app/.oxfmtrc.json --check "${lint_targets[@]}" '!tools/harness/opencode-v3.jsonc'
 fi
 
-# Run modular V3 behavioral specs unconditionally (fail-closed if required specs are absent; PR-V3-3 removes harness-v2.test.mjs check atomically).
+# Run modular V3 behavioral specs unconditionally (fail-closed if required CI specs are absent).
 [ -f spec/ci/guard.test.mjs ] || { echo "run-tier0: missing required spec/ci/guard.test.mjs" >&2; exit 1; }
-[ -f spec/ci/workflow-policy.test.mjs ] || { echo "run-tier0: missing required spec/ci/workflow-policy.test.mjs" >&2; exit 1; }
-[ -f spec/harness-v2.test.mjs ] || { echo "run-tier0: missing required spec/harness-v2.test.mjs" >&2; exit 1; }
+[ -f spec/ci/workflows.test.mjs ] || { echo "run-tier0: missing required spec/ci/workflows.test.mjs" >&2; exit 1; }
+[ -f spec/ci/ledger.test.mjs ] || { echo "run-tier0: missing required spec/ci/ledger.test.mjs" >&2; exit 1; }
 
 scrubbed_specs=()
-for pat in spec/ci/*.test.mjs spec/harness/*.test.mjs spec/harness-v2.test.mjs; do
+for pat in spec/ci/*.test.mjs spec/harness/*.test.mjs; do
   [ -f "$pat" ] || continue
   scrubbed_specs+=("$pat")
 done

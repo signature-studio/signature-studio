@@ -5,13 +5,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isNonBlockingPreviewCheck } from '../tools/harness-v2/auto-merge-gate.mjs';
+import { isNonBlockingPreviewCheck } from '../tools/harness/auto-merge-gate.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const wranglerPath = path.join(repo, 'app', 'wrangler.jsonc');
 const deployWorkerActionPath = path.join(repo, '.github', 'actions', 'deploy-worker', 'action.yml');
-const appCiPath = path.join(repo, '.github', 'workflows', 'app-ci.yml');
-const engineBuildPath = path.join(repo, '.github', 'workflows', 'engine-build.yml');
+const deployWorkerValidatePath = path.join(repo, '.github', 'actions', 'deploy-worker', 'validate-dist.sh');
+const ciPath = path.join(repo, '.github', 'workflows', 'ci.yml');
 
 function parseJsonc(raw) {
   return JSON.parse(
@@ -90,8 +90,8 @@ test('D-01/D-02: app/wrangler.jsonc isolates PR previews with previews.r2_bucket
   assert.equal(cfg.previews.vars.ACCESS_AUD, cfg.vars.ACCESS_AUD);
 });
 
-test('D-01/D-02: app-ci.yml and engine-build.yml deploy-preview check out immutable ref:main with persist-credentials:false, zero setup-r2, and honest non-blocking job names', () => {
-  for (const wfPath of [appCiPath, engineBuildPath]) {
+test('D-01/D-02: ci.yml deploy-preview checks out immutable ref:main with persist-credentials:false, zero setup-r2, and honest non-blocking job name', () => {
+  for (const wfPath of [ciPath]) {
     const block = extractDeployPreviewBlock(wfPath);
     const nameMatch = /^\s+name:\s+(.+)$/m.exec(block);
     assert.ok(nameMatch, `deploy-preview in ${path.basename(wfPath)} must have a name`);
@@ -170,7 +170,7 @@ test('D-01: deploy-worker pre-download guard validates preview-name, forbids syn
 });
 
 test('D-01: deploy-worker post-download guard rejects symlinks, non-regular entries, Cloudflare/Wrangler control files, and wrangler build commands', () => {
-  const postScript = extractActionRunScript(deployWorkerActionPath, 'Validate app/dist overlay & wrangler config (D-01)');
+  const postScript = fs.readFileSync(deployWorkerValidatePath, 'utf8');
   const realWranglerRaw = fs.readFileSync(wranglerPath, 'utf8');
 
   function makeFixture(setupDist, wranglerRaw = realWranglerRaw) {
