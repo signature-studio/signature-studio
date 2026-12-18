@@ -292,6 +292,30 @@ describe('attachDesktopInput', () => {
       { k: 'mouse', kind: IN.WHEEL, x: 0, y: 0, data: -120 },
     ]);
   });
+  it('accumulates diagonal wheel motion separately and preserves the horizontal direction', () => {
+    const { el, raws } = make();
+    const wheel = (deltaX: number, deltaY: number) => {
+      const e = Object.assign(new Event('wheel', { cancelable: true }), {
+        clientX: 100,
+        clientY: 50,
+        deltaMode: 0,
+        deltaX,
+        deltaY,
+      });
+      el.dispatchEvent(e);
+      expect(e.defaultPrevented).toBe(true);
+    };
+    wheel(60, 60);
+    expect(raws).toHaveLength(0);
+    wheel(40, 40);
+    wheel(-100, 0);
+    expect(raws.map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 0, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.WHEEL, x: 0, y: 0, data: -120 },
+      { k: 'mouse', kind: IN.HWHEEL, x: 0, y: 0, data: 120 },
+      { k: 'mouse', kind: IN.HWHEEL, x: 0, y: 0, data: -120 },
+    ]);
+  });
   it('a second pointer of a touch (not primary) is ignored', () => {
     const { el, raws } = make();
     el.dispatchEvent(

@@ -15,7 +15,7 @@
 //    still gets its letter shortcuts. The engine withholds such a key only from the window that holds the composition (ss_input.c translate_key: its text comes as text records); any other focus window gets it as a key, and types no letter from it. With the IME off the keys are forwarded as before.
 //    The engine gives a composition's text to the focus window of any class (ss_input.c translate_text: each unit as WM_CHAR, a replaced or ended composition taken away with VK_BACK); a focus change leaves the old composition where it was typed.
 //    A detached window's canvas is no editable element (its text is not routed to it: detached-window.ts).
-import type { RawInput } from './events.ts';
+import { IN, type RawInput } from './events.ts';
 import type { InputMeta } from '../ui/latency.ts';
 import { ImeComposer, keyPolicy, keyTyped, type CompositionOp } from './keymap.ts';
 import { clientToScreen, InputTracker, WheelAccumulator, type ViewRect } from './tracker.ts';
@@ -53,7 +53,8 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
   let from = 'init';
   let meta: InputMeta | undefined;
   const tracker = new InputTracker((r) => opts.onRaw(r, from, meta));
-  const wheel = new WheelAccumulator();
+  const wheelY = new WheelAccumulator();
+  const wheelX = new WheelAccumulator();
   const composer = new ImeComposer();
   // the main desktop is the editable element (see the header): plain text only, nothing of it shown while a composition is open (the engine's box shows it). No shadow root: the engine's
   // canvas is a light-DOM child of the desktop, and a shadow root without a slot does not render it
@@ -113,8 +114,13 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     e.preventDefault();
     cur('wheel');
     const p = at(e);
-    const d = wheel.add(e.deltaY, e.deltaMode, performance.now());
-    if (d !== 0) tracker.wheel(p.x, p.y, d);
+    const mode = e.deltaMode;
+    const now = performance.now();
+    // Positive DOM Y is down (inverted for WM_MOUSEWHEEL); positive DOM X is right, as in WM_MOUSEHWHEEL.
+    const dy = wheelY.add(e.deltaY, mode, now);
+    const dx = wheelX.add(e.deltaX, mode, now, 1);
+    if (dy !== 0) tracker.wheel(p.x, p.y, dy);
+    if (dx !== 0) tracker.wheel(p.x, p.y, dx, IN.HWHEEL);
   };
   const onKey =
     (down: boolean) =>

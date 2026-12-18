@@ -4,7 +4,7 @@
 //  - buttons are taken from the pointer event's `buttons` MASK, not from `button`: per MDN "pointerdown ... for mouse, fired when the device transitions from no buttons pressed to at least one button pressed",
 //    so a second button pressed while the first is held arrives as a pointermove whose `buttons` changed;
 //  - clientToScreen() maps a CSS position on the desktop view to the engine's integer screen position;
-//  - WheelAccumulator turns the DOM's deltaY into the engine's wheel delta (WHEEL_DELTA 120 per notch, positive = away from the user).
+//  - WheelAccumulator turns each DOM wheel axis into notches (WHEEL_DELTA 120, positive = up or right in the engine).
 import { BTN, IN, SCREEN, type RawInput } from './events.ts';
 import {
   KEY_FLAG,
@@ -101,10 +101,10 @@ export class InputTracker {
     this.pointer({ x: Math.max(0, this.lastX), y: Math.max(0, this.lastY), buttons: 0 });
   }
 
-  wheel(x: number, y: number, delta: number): void {
+  wheel(x: number, y: number, delta: number, kind: typeof IN.WHEEL | typeof IN.HWHEEL = IN.WHEEL): void {
     if (delta === 0) return;
     this.move(x, y);
-    this.emit({ k: 'mouse', kind: IN.WHEEL, x, y, data: delta });
+    this.emit({ k: 'mouse', kind, x, y, data: delta });
   }
 
   /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME); `typed`: the character and locks of the event (keymap.ts keyTyped) */
@@ -146,7 +146,7 @@ export class InputTracker {
   }
 }
 
-/** DOM wheel -> engine wheel. deltaMode 0 (pixels): 100 px = one notch of WHEEL_DELTA = 120 (Chrome's usual detent), remainders add up so that a trackpad's small steps still turn into notches; 1 (lines): 120 per line; 2 (pages): 120 * 3 per page. Positive deltaY scrolls DOWN in the DOM, the engine's positive delta is "forward" (up), so the sign flips. */
+/** DOM wheel -> engine wheel. One notch (120) is 100 pixels, one line, or a third of a page. Trackpad remainders accumulate per axis. */
 export class WheelAccumulator {
   private rest = 0;
   private lastAt = -Infinity;
@@ -154,12 +154,12 @@ export class WheelAccumulator {
   constructor(resetMs = 1000) {
     this.resetMs = resetMs;
   }
-  add(deltaY: number, deltaMode: number, at: number): number {
-    if (!Number.isFinite(deltaY) || deltaY === 0) return 0;
+  add(delta: number, deltaMode: number, at: number, direction: -1 | 1 = -1): number {
+    if (!Number.isFinite(delta) || delta === 0) return 0;
     if (at - this.lastAt > this.resetMs) this.rest = 0;
     this.lastAt = at;
-    const notches = deltaMode === 1 ? deltaY : deltaMode === 2 ? deltaY * 3 : deltaY / 100;
-    const step = -notches * 120;
+    const notches = deltaMode === 1 ? delta : deltaMode === 2 ? delta * 3 : delta / 100;
+    const step = direction * notches * 120;
     if (this.rest !== 0 && Math.sign(step) !== Math.sign(this.rest)) this.rest = 0;
     this.rest += step;
     const q = this.rest / 120;
