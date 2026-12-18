@@ -2,13 +2,13 @@
 // pm-work/tools/gen-wave-plugins.mjs [--dry-run] [--classes FILE] [--deferred FILE] [--hooks FILE] [--installer FILE] [--template FILE] [--out DIR] [--start NNN] : 第 2 波の下書き(内蔵プラグインのフォルダを 3 つずつまとめた Issue)を作る。GitHub には書かない(書くのは create-issues.mjs --existing)。
 // 入力: 分類の表(既定 inputs/plugin-classes.tsv)・hook 点の表(inputs/plugin-hooks.tsv)・インストーラのファイルの一覧(inputs/installer-files.tsv。Data の件数だけ)・後回しの一覧(inputs/vfx-deferred.tsv)。
 // 単位はプラグインのフォルダ(Plugins\Fruity\<種別>\<フォルダ>\)。本体と補助の DLL は同じフォルダに在る。
-// 除く: VFX 系のフォルダ(フォルダの DLL に VFX が yes の物が 1 つでも在る)と、lift/plugins/ に既に在る 4 フォルダ(Fruity Balance・Fruity Filter・Fruity Delay 2 = #1369・#1370。Sytrus = #1400)。
+// 除く: 後回しのフォルダ(フォルダの DLL が inputs/vfx-deferred.tsv に 1 つでも在る。VFX の DLL と、d3d11.dll・mscoree.dll を import する DLL = Issue #2243)と、lift/plugins/ に既に在る 4 フォルダ(Fruity Balance・Fruity Filter・Fruity Delay 2 = #1369・#1370。Sytrus = #1400)。
 // バッチ: Effects のバッチの後に Generators のバッチ。名前順に 3 フォルダずつ(各種類の最後のバッチだけ端数)。下書き番号は --start(既定 041)から。
 // 段: バッチの先頭から 15 バッチずつ。ステージ 1 は blocked_by が #1370・#1371 だけ。ステージ 2 はステージ 1 の先頭 3 バッチも、ステージ 3 はステージ 2 の先頭 3 バッチも blocked_by に足す(同時に走るバッチを段で抑える)。
 // フォルダの dir: lift/plugins/<dir>/。dir はフォルダの名前を小文字にし、空白をハイフンにしたもの。Effects と Generators で同じ名前の 2 フォルダは、dir を <種別>-<名前> にする。
 // key: <種別の小文字>.<dir>.<DLL の名(小文字。空白は _)>。hook: 本体の 要・既存 は hook 点の表の 3 つの RVA(rva:)、他は none。omit は -(setjmp の入口は #1370 の自動の検出が決める)。args は --pdata。accept は ss-build engine の直前に node tools/place-plugin-dlls.mjs を 1 回入れ、本文の「1 プラグインの入れ方」に、その手順の 1 行を書く(作業ツリーに無いバッチの DLL は、受け入れの前に置く)。
 // 本文: テンプレート(既定 pm-work/tools/wave2-template.md)の @@...@@ をバッチの内容で置き換える。plugin.tsv の行は、本文の tsv ステップに全文で書く。
-// 拒否(終了コード 1。何も書かない): テンプレートに @@ 以外の未確定の語が在る、本文に #数字 や L-0 が在る、置き換えの後に @@ が残る、後回しと VFX の DLL の集合が違う、第 1 波の 4 フォルダが表に無い、本体の無いフォルダが在る、dir・key・guest が一意でない、禁止の数値が散文に在る(SHA-256 の列を除く)。
+// 拒否(終了コード 1。何も書かない): テンプレートに @@ 以外の未確定の語が在る、本文に #数字 や L-0 が在る、置き換えの後に @@ が残る、VFX の DLL が後回しに無い、後回しが VFX でも d3d11.dll・mscoree.dll の import でもない、第 1 波の 4 フォルダが表に無い、本体の無いフォルダが在る、dir・key・guest が一意でない、禁止の数値が散文に在る(SHA-256 の列を除く)。
 // --dry-run: 件数と段と先頭 5 件を出す。検査は同じに行い、書かない。
 // Data(#1478): バッチが持つ Data は、フォルダ直下の <フォルダ>\Data\ の下の DLL でない行(宣言する Data)。そのバッチは、Data の節(lift/plugins/<dir>/data.tsv)・受け入れの件数と missingInInventory・blocked_by(下書き 192 = #1478)を足す。入れ子の Data(Vocodex の Synthesizer\Data\)と VFX の Data は宣言しない。内訳は dry-run が出す。
 // 出力: <出力先>/<NNN>-<effects|generators>-<NN>.md(既定の出力先は gitignore 対象の .tmp-wave2-drafts/)。出力先の同じ形式の古い下書きは消してから書く(他の名前のファイルは残す)。
@@ -118,15 +118,18 @@ const guests = new Set(all.map((r) => r['パス']));
 const vfxYes = new Set(all.filter((r) => r['VFX'] === 'yes').map((r) => r['パス']));
 const notInTable = [...deferred].filter((g) => !guests.has(g));
 if (notInTable.length) die([`後回しの一覧の DLL が分類の表に無い: ${notInTable.join(', ')}`]);
-const mismatch = [...new Set([...deferred, ...vfxYes])].filter((g) => deferred.has(g) !== vfxYes.has(g));
-if (mismatch.length) die([`後回しの一覧と、VFX が yes の DLL が違う: ${mismatch.join(', ')}`]);
+const importOf = new Map(all.map((r) => [r['パス'], r['import した DLL']]));
+const notDeferred = [...vfxYes].filter((g) => !deferred.has(g));
+const noReason = [...deferred].filter((g) => !vfxYes.has(g) && !/(^|;)(d3d11|mscoree)\.dll(;|$)/i.test(importOf.get(g)));
+const mismatch = [...notDeferred, ...noReason];
+if (mismatch.length) die([`後回しの一覧と、VFX が yes の DLL が違う(VFX の DLL は後回しに在り、VFX でない後回しは d3d11.dll・mscoree.dll を import する): ${mismatch.join(', ')}`]);
 
 const hookRows = new Map(rows(opt.hooks).slice(1).map((r) => [r[0], r.slice(1, 4)]));
 const installer = new Map();
 for (const r of rows(opt.installer).slice(1)) installer.set(r[0], Number(r[1]));
 
-const isVfx = (list) => list.some((r) => r['VFX'] === 'yes');
-const left = [...folders].filter(([f, list]) => !DONE.map((n) => `${PREFIX}${n}`).includes(f) && !isVfx(list)).sort(([a], [b]) => cmp(a, b));
+const isDeferred = (list) => list.some((r) => deferred.has(r['パス']));
+const left = [...folders].filter(([f, list]) => !DONE.map((n) => `${PREFIX}${n}`).includes(f) && !isDeferred(list)).sort(([a], [b]) => cmp(a, b));
 const slugs = left.map(([f]) => slugOf(folderName(f)));
 const slugCount = new Map();
 for (const s of slugs) slugCount.set(s, (slugCount.get(s) ?? 0) + 1);
@@ -174,13 +177,13 @@ const data = (f) => {
   return { n, bytes };
 };
 // Data(#1478): the Data rows of the wave in the installer's list, split into what is declared (directly under the folder's Data\, not a DLL of the folder), the folders with a VFX DLL (deferred), the Data\ under a sub-folder of a folder (not declared), and the DLLs of the folder
-const vfxFolders = new Set([...folders].filter(([, list]) => isVfx(list)).map(([f]) => f));
+const deferredFolders = new Set([...folders].filter(([, list]) => isDeferred(list)).map(([f]) => f));
 const fruityAll = [...installer.keys()].filter((g) => g.startsWith(PREFIX) && g.includes('\\Data\\'));
 const fruityData = fruityAll.filter((g) => folders.has(folderOf(g)));
 const doneOf = (g) => DONE.some((n) => g.startsWith(`${PREFIX}${n}\\`));
 const fruityWave = fruityData.filter((g) => !doneOf(g));
-const vfxRows = fruityWave.filter((g) => vfxFolders.has(folderOf(g)));
-const restRows = fruityWave.filter((g) => !vfxFolders.has(folderOf(g)));
+const deferredDataRows = fruityWave.filter((g) => deferredFolders.has(folderOf(g)));
+const restRows = fruityWave.filter((g) => !deferredFolders.has(folderOf(g)));
 const memberRows = restRows.filter((g) => guests.has(g));
 const directRows = restRows.filter((g) => !guests.has(g) && g.startsWith(`${folderOf(g)}\\Data\\`));
 const nestedRows = restRows.filter((g) => !guests.has(g) && !g.startsWith(`${folderOf(g)}\\Data\\`));
@@ -392,7 +395,7 @@ if (new Set(drafts.map((d) => d.body)).size !== drafts.length) errors.push('本�
 const counts = (kind) => drafts.filter((d) => d.kind.dir === kind).length;
 const bodiesOf = (kind) => left.filter(([, list]) => list[0]['種別'] === kind).reduce((s, [, list]) => s + list.filter((r) => r['本体か補助か'] === '本体').length, 0);
 const foldersOf = (kind) => left.filter(([, list]) => list[0]['種別'] === kind).length;
-const excludedVfx = [...folders].filter(([f, list]) => isVfx(list) && !DONE.map((n) => `${PREFIX}${n}`).includes(f));
+const excludedDeferred = [...folders].filter(([f, list]) => isDeferred(list) && !DONE.map((n) => `${PREFIX}${n}`).includes(f));
 const excludedDone = [...folders].filter(([f]) => DONE.map((n) => `${PREFIX}${n}`).includes(f));
 const dllsOf = (list) => list.reduce((s, [, l]) => s + l.length, 0);
 const stageRange = (s) => {
@@ -404,13 +407,13 @@ const plan = [
   ...(dryRun ? ['dry-run: 書いていない。'] : []),
   `DLL: Effects ${all.filter((r) => r['種別'] === 'Effects').length} 件、Generators ${all.filter((r) => r['種別'] === 'Generators').length} 件(計 ${all.length} 件)`,
   `フォルダ: Effects ${[...folders].filter(([, l]) => l[0]['種別'] === 'Effects').length}、Generators ${[...folders].filter(([, l]) => l[0]['種別'] === 'Generators').length}(計 ${folders.size})`,
-  `除く: VFX 系 ${excludedVfx.length} フォルダ(DLL ${dllsOf(excludedVfx)} 件)、lift/plugins/ に在る ${excludedDone.length} フォルダ(DLL ${dllsOf(excludedDone)} 件)`,
+  `除く: 後回し(VFX・d3d11.dll・mscoree.dll の import) ${excludedDeferred.length} フォルダ(DLL ${dllsOf(excludedDeferred)} 件)、lift/plugins/ に在る ${excludedDone.length} フォルダ(DLL ${dllsOf(excludedDone)} 件)`,
   `残り: Effects ${foldersOf('Effects')} フォルダ(本体 ${bodiesOf('Effects')} 件)、Generators ${foldersOf('Generators')} フォルダ(本体 ${bodiesOf('Generators')} 件)。DLL ${dllsOf(left)} 件`,
   `束(${HEAD_BLOCK} フォルダずつ): Effects ${counts('Effects')} 束、Generators ${counts('Generators')} 束。計 ${drafts.length} 束。下書き番号 ${drafts[0]?.n ?? '-'}〜${drafts.at(-1)?.n ?? '-'}`,
   `段(${STAGE_SIZE} 束ずつ): 段 1 ${stageRange(1)}(${stageCount(1)} 束)、段 2 ${stageRange(2)}(${stageCount(2)} 束)、段 3 ${stageRange(3)}(${stageCount(3)} 束)`,
   `dir: ${dirs.filter((d) => d.startsWith('effects-') || d.startsWith('generators-')).join(', ') || '(種別を付けたものは無い)'}`,
   `Data(data.tsv で宣言): ${declaredTotal} ファイル(${left.filter(([f]) => data(f).n > 0).length} フォルダ、計 ${left.reduce((s, [f]) => s + data(f).bytes, 0).toLocaleString('en-US')} B)`,
-  `Data の内訳: 一覧の Plugins\\Fruity\\ の \\Data\\ の行 ${fruityAll.length}(表に無いフォルダ ${fruityAll.length - fruityData.length}・Sytrus ${fruityData.length - fruityWave.length} を除く ${fruityWave.length})= 宣言する ${directRows.length} + VFX の後回し ${vfxRows.length} + 入れ子 ${nestedRows.length}(宣言しない)+ 本体か補助の DLL ${memberRows.length}`,
+  `Data の内訳: 一覧の Plugins\\Fruity\\ の \\Data\\ の行 ${fruityAll.length}(表に無いフォルダ ${fruityAll.length - fruityData.length}・Sytrus ${fruityData.length - fruityWave.length} を除く ${fruityWave.length})= 宣言する ${directRows.length} + 後回し ${deferredDataRows.length} + 入れ子 ${nestedRows.length}(宣言しない)+ 本体か補助の DLL ${memberRows.length}`,
   '先頭 5 件:',
   ...drafts.slice(0, 5).map((d) => `  ${d.n} ${d.title}`),
 ];

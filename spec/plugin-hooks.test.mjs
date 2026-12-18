@@ -169,6 +169,9 @@ ok('確信が 低 の行は hook 点を空にする', body.filter((r) => r[8] ==
 const sgRow = body.find((r) => r[0] === 'Shared\\SG_x64.dll');
 const sgPlugin = fs.readFileSync(path.join(ROOT, 'lift/plugins/sg/plugin.tsv'), 'utf8').split('\n').find((line) => line.startsWith('sg_x64.dll\t'))?.split('\t');
 ok('SG: 検出表の確信が高で、同じ 3 点を plugin.tsv に登録する', [sgRow?.[8], sgPlugin?.[5]], ['高', `rva:${sgRow?.slice(1, 4).join(',')}`]);
+const vocodexRow = body.find((r) => r[0] === 'Plugins\\Fruity\\Effects\\Vocodex\\Synthesizer\\Sytrus_x64.dll');
+const vocodexPlugin = fs.readFileSync(path.join(ROOT, 'lift/plugins/vocodex/plugin.tsv'), 'utf8').split('\n').find((line) => line.startsWith('effects.vocodex.sytrus_x64.dll\t'))?.split('\t');
+ok('Vocodex: 補助 Sytrus_x64.dll は、検出表の確信が高の 3 点を plugin.tsv に登録する(none のまま残さない。Issue #2243)', [vocodexRow?.[8], vocodexPlugin?.[5]], ['高', `rva:${vocodexRow?.slice(1, 4).join(',')}`]);
 
 if (failed) console.log(`plugin-hooks test: ${failed} 件が失敗`);
 else console.log('plugin-hooks test: 全部通った');

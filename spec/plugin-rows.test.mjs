@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // spec/plugin-rows.test.mjs : app/scripts/lib/plugin-rows.mjs(lift/plugins/<名前>/plugin.tsv の行を、抽出の表と seed の表の行にする)を、一時の plugin.tsv で確かめる。
 // Balance の行は、表(ci/extract-dlls.tsv・vfs-seed-idle1.tsv)に在った行と同じ文字列になることを確かめる。一時のフォルダは .tmp-spec-pr-* に作り、終わったら消す。終了コード 0 = 全部通った。
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -246,6 +247,22 @@ try {
     Object.values(SHARED_LAZY).filter((host) => !lazyFile(`lift/out-app/host/${host}=seed/${host}`)), []);
   ok('共有 DLL: beat_tracker・DelZip64・REX は ci/extract-dlls.tsv に載らない(抽出は --seed の 1 回だけ)',
     Object.keys(SHARED_LAZY).filter((n) => extract.has(n)), []);
+  // 10. 遅延の表(inputs/vfx-deferred.tsv, Issue #2243): 表の行は plugin-classes.tsv の行。d3d11.dll・mscoree.dll の 5 件が載る。
+  //     tools/plugin-layout/wave2-plugins.mjs の出力(第 2 波の表)には、遅延の DLL があるフォルダの DLL が 1 本も無い
+  const deferredRows = readRepo('inputs/vfx-deferred.tsv').split('\n').slice(1).filter(Boolean).map((l) => l.split('\t')[0]);
+  const classGuests = new Set(readRepo('inputs/plugin-classes.tsv').split('\n').slice(1).filter(Boolean).map((l) => l.split('\t')[0]));
+  const folderOf = (guest) => guest.split('\\').slice(0, 4).join('\\');
+  ok('遅延: vfx-deferred.tsv の DLL は plugin-classes.tsv の行', deferredRows.filter((g) => !classGuests.has(g)), []);
+  const FIVE = ['FL Studio Mobile Rack FX_x64.dll', 'Processing.NDI.Lib.x64.dll', 'FL Studio Mobile Rack_x64.dll', 'FL Studio Mobile_x64.dll', 'FLMManagedBridge_x64.dll'];
+  ok('遅延: d3d11.dll・mscoree.dll を import する 5 件が載る', FIVE.filter((n) => !deferredRows.some((g) => g.endsWith(`\\${n}`))), []);
+  const importOf = new Map(readRepo('inputs/plugin-classes.tsv').split('\n').slice(1).filter(Boolean).map((l) => [l.split('\t')[0], l.split('\t')[6] ?? '']));
+  ok('遅延: 5 件の import には d3d11.dll か mscoree.dll が plugin-classes.tsv の上で在る', FIVE.filter((n) => !/(^|;)(d3d11|mscoree)\.dll(;|$)/i.test(importOf.get(deferredRows.find((g) => g.endsWith(`\\${n}`))) ?? '')), []);
+  const waveOut = path.join(tmp, 'wave2');
+  execFileSync('node', [path.join(ROOT, 'tools/plugin-layout/wave2-plugins.mjs'), waveOut], { stdio: 'pipe' });
+  const waveGuests = fs.readdirSync(waveOut).flatMap((d) => fs.readFileSync(path.join(waveOut, d, 'plugin.tsv'), 'utf8').split('\n').slice(1).filter(Boolean).map((l) => l.split('\t')[1]));
+  const deferredFolders = new Set(deferredRows.map(folderOf));
+  ok('遅延: 第 2 波の表に、遅延の DLL のあるフォルダの DLL は無い', waveGuests.filter((g) => deferredFolders.has(folderOf(g))), []);
+  ok('遅延: 第 2 波の表の DLL は、どれも plugin-classes.tsv の行', waveGuests.filter((g) => !classGuests.has(g)), []);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

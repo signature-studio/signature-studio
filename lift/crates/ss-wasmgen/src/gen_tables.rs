@@ -474,14 +474,67 @@ fn realmod(mods: &[ModRow]) -> String {
     }
     s += "};\n";
     s += &format!("const uint64_t ss_realmod_count = {};\n", mods.len());
-    let paths: Vec<&ModRow> = mods.iter().filter(|m| !m.suffix.is_empty()).collect();
+    let paths = path_entries(mods);
     if !paths.is_empty() {
         s += "const ss_realmod_path_entry ss_realmod_path_table[] = {\n";
-        for m in &paths {
-            s += &format!("    {{ \"{}\", \"{}\" }},\n", m.suffix.replace('/', "\\\\"), m.name);
+        for (suffix, name) in &paths {
+            s += &format!("    {{ \"{}\", \"{}\" }},\n", suffix.replace('/', "\\\\"), name);
         }
         s += "};\n";
         s += &format!("const uint64_t ss_realmod_path_count = {};\n", paths.len());
     }
     s
+}
+
+/// The path table's entries (suffix, realmod name): each suffix of a module row names its realmod. A row's suffixes are `|`-separated (Issue #2243:
+/// the DLLs of one image, e.g. Wasp and Wasp XT, share one realmod).
+fn path_entries(mods: &[ModRow]) -> Vec<(String, &str)> {
+    mods.iter()
+        .flat_map(|m| {
+            m.suffix
+                .split('|')
+                .filter(|s| !s.is_empty())
+                .map(move |s| (s.to_string(), m.name.as_str()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, suffix: &str) -> ModRow {
+        ModRow {
+            name: name.into(),
+            src: String::new(),
+            base: 0,
+            base_text: String::new(),
+            args: Vec::new(),
+            suffix: suffix.into(),
+        }
+    }
+
+    #[test]
+    fn the_suffixes_of_one_row_name_one_realmod() {
+        let mods = [
+            row(
+                "generators.wasp-xt.wasp_xt_x64.dll",
+                "plugins/fruity/generators/wasp xt/wasp xt_x64.dll|plugins/fruity/generators/wasp/wasp_x64.dll",
+            ),
+            row("effects.x.x_x64.dll", ""),
+        ];
+        assert_eq!(
+            path_entries(&mods),
+            [
+                (
+                    "plugins/fruity/generators/wasp xt/wasp xt_x64.dll".to_string(),
+                    "generators.wasp-xt.wasp_xt_x64.dll"
+                ),
+                (
+                    "plugins/fruity/generators/wasp/wasp_x64.dll".to_string(),
+                    "generators.wasp-xt.wasp_xt_x64.dll"
+                ),
+            ]
+        );
+    }
 }
