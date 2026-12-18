@@ -37,11 +37,16 @@ export const EXIT_FRAME_MS = 4000;
 /** A-03: the time an idle engine has, after the page asked it to end, to end (close its files and say so) before its Workers are terminated */
 export const STOP_GRACE_MS = 3000;
 
+/** WEB-10: what the page does with an error the engine reports. Fatal (the run cannot go on): the error is shown, and after the start the page ends the engine too, so that no engine runs behind it. Not fatal: the engine goes on, and the page only records the error */
+export function engineFaultPlan(fatal: boolean, started: boolean): { showsError: boolean; endsEngine: boolean } {
+  return { showsError: fatal, endsEngine: fatal && started };
+}
+
 export interface ClientEvents {
   log(level: 'info' | 'warn' | 'error', text: string): void;
   exit(info: ExitInfo): void;
-  /** `stack` is the stack of the error when the browser gives one (L-129: the error report keeps its frames) */
-  error(phase: string, message: string, stack?: string): void;
+  /** `fatal`: the run cannot go on (a Worker failed, the engine trapped). Not fatal: the engine goes on past it (WEB-07: a write to the storage that did not happen). `stack` is the stack of the error when the browser gives one (L-129: the error report keeps its frames) */
+  error(phase: string, message: string, fatal: boolean, stack?: string): void;
   /** L-129: a guest thread (an operating system pthread Worker) failed; the engine goes on without it */
   threadError?(tid: number, message: string): void;
   /** L-129: the desktop's WebGL context was lost again, or not restored in time (render Worker) */
@@ -104,6 +109,8 @@ export class EngineClient {
   /** A-03/A-04: a question to the Workers after the engine has ended is answered with this failure at once (the Workers are gone) */
   private static readonly ENDED = 'the engine has ended';
   private exitInfo: ExitInfo | null = null;
+  /** a Worker failed: the run ends as a trap (workerDied), so a stop the page makes in reply to its error does not end it as a stop */
+  private failed = false;
   private exitAsked = false;
   private exitWaiters: ((i: ExitInfo) => void)[] = [];
   private isIdle = false;
@@ -196,19 +203,16 @@ export class EngineClient {
     w.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data, 'engine');
     w.onerror = (ev) => {
       const msg = `${ev.message || 'the engine Worker raised an error'} (${ev.filename}:${ev.lineno})`;
-      this.events.error('worker', msg, stackOf(ev.error));
+      this.workerFailed('worker', msg, stackOf(ev.error));
       // decision 0189: a plain event (no message) = the main script was not loaded; record what the page can still learn (no retry, nothing hidden)
       if (isPlainWorkerStartEvent(ev))
         void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => {
           (globalThis as { __ssWorkerStartFailure?: unknown }).__ssWorkerStartFailure = d;
           this.events.log('warn', `worker start failure diagnostics: ${JSON.stringify(d)}`);
         });
-      this.workerDied(msg);
     };
     w.onmessageerror = () => {
-      const msg = 'a message from the engine Worker could not be deserialised';
-      this.events.error('worker', msg);
-      this.workerDied(msg);
+      this.workerFailed('worker', 'a message from the engine Worker could not be deserialised');
     };
     // C-2: the desktop is drawn by a second Worker (render-worker.ts); the one canvas goes to it, and the engine composes and says when the picture changed (the link is a MessageChannel between the two)
     // NOTE: as for the engine Worker, the constructor is one expression (decision 0189)
@@ -217,14 +221,14 @@ export class EngineClient {
     r.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data, 'render');
     // a render Worker that crashes fails the start before the engine is ready, and ends the run after it (the desktop cannot be drawn any more; A-03)
     r.onerror = (ev) => {
-      const msg = `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`;
-      this.events.error('render', msg, stackOf(ev.error));
-      this.workerDied(msg);
+      this.workerFailed(
+        'render',
+        `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`,
+        stackOf(ev.error),
+      );
     };
     r.onmessageerror = () => {
-      const msg = 'a message from the render Worker could not be deserialised';
-      this.events.error('render', msg);
-      this.workerDied(msg);
+      this.workerFailed('render', 'a message from the render Worker could not be deserialised');
     };
     const ready = new Promise<void>((res, rej) => {
       this.readyResolve = res;
@@ -345,6 +349,7 @@ export class EngineClient {
    * otherwise the Worker is terminated (what the engine had drawn stays on the canvas).
    */
   stop(): void {
+    if (this.failed) return; // the failed Worker ends the run as a trap (workerDied), not as a stop
     if (this.isIdle && this.worker) {
       this.worker.postMessage({ cmd: 'end-idle' } satisfies ToWorker);
       // A-03: the engine may have resumed before the request arrived (its end is then kept for its next idle); when it has not ended within the grace, it is ended by force
@@ -380,6 +385,12 @@ export class EngineClient {
       this.readbacks.delete(key);
       f({ t: 'readback-error', key, message: EngineClient.ENDED });
     }
+  }
+  /** a Worker failed (an uncaught error, or a message it could not be read): the error is told first, then the Worker's death ends the run (workerDied) */
+  private workerFailed(phase: string, message: string, stack?: string): void {
+    this.failed = true;
+    this.events.error(phase, message, true, stack);
+    this.workerDied(message);
   }
   /** A-03: a Worker died. Before the engine is ready the start fails (`init` rejects); after it, the engine has ended */
   private workerDied(message: string): void {
@@ -473,8 +484,8 @@ export class EngineClient {
         this.events.renderError?.(m.where, m.message);
         break;
       case 'error':
-        this.events.error(m.phase, m.message);
-        if (from === 'engine' && this.readyReject) this.workerDied(m.message); // the engine's start failed (A-03)
+        this.events.error(m.phase, m.message, m.fatal);
+        if (m.fatal && from === 'engine' && this.readyReject) this.workerDied(m.message); // the engine's start failed (A-03)
         break;
       case 'readback':
       case 'readback-error': {

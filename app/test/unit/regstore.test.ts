@@ -39,7 +39,8 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
   const file = { data, open: 0 };
   const files = new Map<string, { data: Uint8Array; open: number }>([[REG_STATE_FILE, file]]);
   const handles: Handle[] = [];
-  const faults = { failWritable: false };
+  /** `quotaWrites`: how many writes of an access handle move half of their bytes and then fail (QuotaExceededError), as a full disk does */
+  const faults = { failWritable: false, quotaWrites: 0 };
   const access = (f: { data: Uint8Array; open: number }): Handle => {
     const mode = modes[Math.min(handles.length, modes.length - 1)] ?? 'ok';
     const put = (part: Uint8Array, at: number): void => {
@@ -63,6 +64,11 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
       },
       write(buf, o) {
         if (mode === 'stalled-write' && o.at > data.length) return 0;
+        if (faults.quotaWrites > 0) {
+          faults.quotaWrites--;
+          put(buf.subarray(0, buf.length >> 1), o.at);
+          throw new DomErr('QuotaExceededError', 'the disk is full');
+        }
         const part = mode === 'short' || mode === 'stalled-write' ? buf.subarray(0, 1024) : buf;
         put(part, o.at);
         return part.length;
@@ -381,6 +387,66 @@ describe('regstore: partial journal transfers', () => {
     const reopened = await openRegState(vi.fn());
     expect(savedBytes(reopened.saved)).toEqual(original);
     reopened.close();
+  });
+});
+
+describe('regstore: a failed write is reported, and the store goes on (WEB-07)', () => {
+  it('a journal append that the disk refuses is cut back and reported: that change is not kept, and the next one is', async () => {
+    const original = value('Theme', 'Ash');
+    const { file, faults, root } = fakeFile(['ok'], original);
+    vi.stubGlobal('navigator', { storage: root });
+    const reported: string[] = [];
+    const state = await openRegState(vi.fn(), (m) => reported.push(m));
+    faults.quotaWrites = 1;
+    expect(state.put(value('Theme', 'Oak'))).toBe(false);
+    expect(file.data).toEqual(original);
+    expect(state.bytes).toBe(original.length);
+    expect(reported).toEqual([expect.stringContaining('the registry append failed; the change is not kept')]);
+    expect(state.put(value('Theme', 'Ink'))).toBe(true);
+    state.close();
+    const reopened = await openRegState(vi.fn());
+    expect(savedBytes(reopened.saved)).toEqual(value('Theme', 'Ink'));
+    reopened.close();
+  });
+
+  it('a profile file that cannot be written is reported with its path and keeps its old bytes; the next write to it is kept', async () => {
+    const t = opfsTree();
+    const keep = t.put('Users/user/Documents/keep.txt', Uint8Array.from([1, 2, 3]));
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const log = vi.fn();
+    const reported: string[] = [];
+    const s = await openRegState(log, (m) => reported.push(m));
+    s.releaseSaved();
+    t.tree.failWrites = true;
+    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9, 9, 9, 9])))).toBe(true);
+    await s.flush();
+    expect(keep.data).toEqual(Uint8Array.from([1, 2, 3]));
+    expect(reported).toEqual([expect.stringContaining('OPFS profile sync failed for /Users/user/Documents/keep.txt')]);
+    expect(log).not.toHaveBeenCalled();
+    t.tree.failWrites = false;
+    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([4, 5])))).toBe(true);
+    await s.flush();
+    expect(keep.data).toEqual(Uint8Array.from([4, 5]));
+    expect(reported).toHaveLength(1);
+    s.close();
+  });
+
+  it('a report that throws does not stop the store: the next profile write is still made', async () => {
+    const t = opfsTree();
+    const keep = t.put('Users/user/Documents/keep.txt', Uint8Array.from([1, 2, 3]));
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const s = await openRegState(vi.fn(), () => {
+      throw new Error('the page is gone');
+    });
+    s.releaseSaved();
+    t.tree.failWrites = true;
+    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9])))).toBe(true);
+    await s.flush();
+    t.tree.failWrites = false;
+    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([4, 5])))).toBe(true);
+    await expect(s.flush()).resolves.toBeUndefined();
+    expect(keep.data).toEqual(Uint8Array.from([4, 5]));
+    s.close();
   });
 });
 
@@ -891,6 +957,18 @@ describe('regstore: the journal compaction writes hkcu.log as a whole', () => {
     const reopened = await openRegState(vi.fn());
     expect(reopened.registry).toEqual(concat([triggering, later]));
     reopened.close();
+  });
+
+  it('a compaction that cannot be written is reported to the page through onFault (WEB-07), as the other failed writes are', async () => {
+    const { faults, root } = fakeFile(['ok'], combined);
+    vi.stubGlobal('navigator', { storage: root });
+    faults.failWritable = true;
+    const reported: string[] = [];
+    const state = await openRegState(vi.fn(), (m) => reported.push(m));
+    expect(reported).toEqual([
+      expect.stringContaining('compacting the registry failed, and the journal is kept as it was'),
+    ]);
+    state.close();
   });
 
   it('does not compact again in this session after a failed compaction, and keeps the later changes appended', async () => {

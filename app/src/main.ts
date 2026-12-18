@@ -20,7 +20,7 @@ import {
 import { hashLazyStoredCopy } from './bundle/lazy-cache-hash.ts';
 import { sha256Hex } from './bundle/sha256.ts';
 import type { EngineOptions, Manifest } from './bundle/manifest.ts';
-import { EngineClient, type ExitInfo } from './engine/client.ts';
+import { EngineClient, engineFaultPlan, type ExitInfo } from './engine/client.ts';
 import { asksBeforeLeaving, stateAfterFirstPixel, takeSessionLock } from './engine/start-state.ts';
 import {
   applyHz,
@@ -331,6 +331,8 @@ let failedStage: StageId | null = null;
 let cycleLast: number | null = null;
 let cycleLastN = 0;
 let endRequested = false;
+/** the page ended the engine after a fatal error it reported (WEB-10): its stop is the page's own, but the run is shown as failed, not as ended from the page */
+let faultEnded = false;
 /** the page asked the engine to exit (window.__app.exitRequest): the stop that follows is the page's own, not an error (L-129) */
 let exitRequested = false;
 /** the page is being left (pagehide): the engine's stop that follows is the page's own, not an error (L-129) */
@@ -1404,22 +1406,25 @@ const client = new EngineClient({
     stamp('exit');
     const d = describeExit(info, app.manifest);
     if (info.reason === 'trap') failedStage = 'end';
-    setState(
-      'exited',
-      `engine ${info.reason === 'finished' ? 'finished' : info.reason === 'trap' ? 'crashed' : 'stopped'}`,
-    );
-    if (!exitEl) {
-      exitEl = document.createElement('div');
-      exitEl.id = 'exit';
-      $('stage').prepend(exitEl);
-    }
-    exitEl.dataset.kind = d.kind;
-    exitEl.replaceChildren(document.createTextNode(d.text));
-    for (const n of d.notes) {
-      const s = document.createElement('span');
-      s.className = 'note';
-      s.textContent = n;
-      exitEl.append(s);
+    // WEB-10: a run that already shows its error keeps it; the stop that follows a fatal error (an idle engine ends later) does not replace it with the exit
+    if (app.error === null) {
+      setState(
+        'exited',
+        `engine ${info.reason === 'finished' ? 'finished' : info.reason === 'trap' ? 'crashed' : 'stopped'}`,
+      );
+      if (!exitEl) {
+        exitEl = document.createElement('div');
+        exitEl.id = 'exit';
+        $('stage').prepend(exitEl);
+      }
+      exitEl.dataset.kind = d.kind;
+      exitEl.replaceChildren(document.createTextNode(d.text));
+      for (const n of d.notes) {
+        const s = document.createElement('span');
+        s.className = 'note';
+        s.textContent = n;
+        exitEl.append(s);
+      }
     }
     addLog(info.reason === 'trap' ? 'error' : 'info', `exit ${info.reason} code ${info.code}: ${info.message}`);
     // a crash of the engine (including running out of memory while it starts) is also an error of the page: what and where
@@ -1432,7 +1437,7 @@ const client = new EngineClient({
         { engineStop: exitStop, plugin: app.imageReads.at(-1)?.name ?? null },
       );
     // L-129: an engine that stopped by itself while the page did not end it (not the page's own stop, its exit request, or the stop after the page was left; the engine's finish and a restart are not stops)
-    if (isUnexpectedEngineStop(info.reason, { endRequested, exitRequested, pageLeft }))
+    if (isUnexpectedEngineStop(info.reason, { endRequested: endRequested || faultEnded, exitRequested, pageLeft }))
       clientErrors.report({
         kind: 'engine-error',
         message: info.message.split('\n')[0] || 'the engine stopped on its own, before the page ended it',
@@ -1443,9 +1448,21 @@ const client = new EngineClient({
       });
     beacons.end('exit');
   },
-  error: (phase, message, stack) => {
+  error: (phase, message, fatal, stack) => {
+    const plan = engineFaultPlan(fatal, clock.startedAt !== null);
+    // WEB-10: a failure the engine goes on past (a write to the storage that did not happen) is recorded only: app.error stays unset, so the input stays on
+    if (!plan.showsError) {
+      addLog('warn', `${phase}: ${message}`);
+      return;
+    }
     detachedDesktop.close();
+    // the error is shown before the engine is stopped: the exit that the stop brings then keeps the error on screen. A start that has not begun ends in boot's catch
     showError(message, `engine worker, ${phase}`, 'end', 'engine-error', { stack });
+    // the stop the page makes after its error is its own (not an unexpected stop, L-129)
+    if (plan.endsEngine) {
+      faultEnded = true;
+      client.stop();
+    }
   },
   threadError: (tid, message) =>
     clientErrors.report({

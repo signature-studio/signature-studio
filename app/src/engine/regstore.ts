@@ -182,7 +182,7 @@ export interface RegState {
   releaseSaved(): void;
   /** the bytes of /ss/state/hkcu.log now */
   readonly bytes: number;
-  /** HKCU ops write synchronously unless queued behind compaction. Profile ops validate synchronously and queue an OPFS write. False means the change was refused; await flush() for queued I/O. */
+  /** HKCU ops write synchronously unless queued behind compaction. Profile ops validate synchronously and queue an OPFS write. False means the change was refused; await flush() for queued I/O. A write that fails is not kept and is told to onFault (openRegState). */
   put(record: Uint8Array): boolean;
   /** waits for queued OPFS profile and HKCU mutations to settle */
   flush(): Promise<void>;
@@ -397,35 +397,24 @@ async function openWritable(f: StateFile): Promise<StateWritable> {
   }
 }
 
-async function applyProfileOp(
-  root: StateDir,
-  op: number,
-  parts: readonly string[],
-  data: Uint8Array,
-  log: Log,
-): Promise<void> {
-  try {
-    if (op === REG_OP.dirMake) {
-      await mkdirp(root, parts);
-    } else if (op === REG_OP.filePut) {
-      const parent = await mkdirp(root, parts.slice(0, -1));
-      await writeWhole(await parent.getFileHandle(parts[parts.length - 1]!, { create: true }), data);
-    } else if (op === REG_OP.fileDel) {
-      const parent = await findDir(root, parts.slice(0, -1));
-      if (parent && typeof parent.removeEntry === 'function') {
-        await removeIfExists(parent, parts[parts.length - 1]!, { recursive: true });
-      }
+/** a failed write rejects here: the caller decides what it tells (put's queue reports it through onFault) */
+async function applyProfileOp(root: StateDir, op: number, parts: readonly string[], data: Uint8Array): Promise<void> {
+  if (op === REG_OP.dirMake) {
+    await mkdirp(root, parts);
+  } else if (op === REG_OP.filePut) {
+    const parent = await mkdirp(root, parts.slice(0, -1));
+    await writeWhole(await parent.getFileHandle(parts[parts.length - 1]!, { create: true }), data);
+  } else if (op === REG_OP.fileDel) {
+    const parent = await findDir(root, parts.slice(0, -1));
+    if (parent && typeof parent.removeEntry === 'function') {
+      await removeIfExists(parent, parts[parts.length - 1]!, { recursive: true });
     }
-  } catch (e) {
-    log(
-      'warn',
-      `OPFS profile sync failed for /${parts.join('/')}: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
-    );
   }
 }
 
-/** opens the saved HKCU registry (/ss/state/hkcu.log) and real OPFS profile tree (/Users/user/...); throws when OPFS is unavailable */
-export async function openRegState(log: Log): Promise<RegState> {
+/** opens the saved HKCU registry (/ss/state/hkcu.log) and real OPFS profile tree (/Users/user/...); throws when OPFS is unavailable.
+ * `onFault` is told of each write that failed (WEB-07): the change is not kept, and the store goes on with the next change */
+export async function openRegState(log: Log, onFault?: (message: string) => void): Promise<RegState> {
   const storage = (
     globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined
   )?.storage;
@@ -458,6 +447,18 @@ export async function openRegState(log: Log): Promise<RegState> {
   let closed = false;
   /** a compaction failed before hkcu.log was written: the journal is kept as it was for the rest of the session, and no further attempt rewrites it */
   let compactOff = false;
+  /** a write failed: told to onFault (the page records it); without one it is logged here. The store goes on with the next change */
+  const fault = (message: string): void => {
+    if (!onFault) {
+      log('warn', message);
+      return;
+    }
+    try {
+      onFault(message);
+    } catch {
+      /* the report failed: the store goes on */
+    }
+  };
 
   const append = (r: RegRecord): string | null => {
     if (broken) return 'the registry file could not be written and takes no more changes this session';
@@ -465,14 +466,21 @@ export async function openRegState(log: Log): Promise<RegState> {
     try {
       transferAll(r.bytes, bytes, (part, at) => journal.write(part, { at }));
       journal.flush();
-    } catch {
-      broken = true;
+    } catch (e) {
+      // WEB-07: the journal is cut back to the bytes it had. When that works the file is as it was and the next change is kept (a single full disk is not the end of the session);
+      // a journal that cannot be cut back takes no more changes this session
       try {
         journal.truncate(bytes);
         journal.flush();
       } catch {
-        // Startup replays only complete records if the failed append cannot be rolled back.
+        broken = true;
       }
+      const why = String((e as Error)?.message ?? e).slice(0, 200);
+      fault(
+        broken
+          ? `the registry append failed and the file could not be restored, so it takes no more changes this session: ${why}`
+          : `the registry append failed; the change is not kept and the file is as it was: ${why}`,
+      );
       return 'the journal append or flush failed';
     }
     bytes += r.bytes.length;
@@ -488,8 +496,7 @@ export async function openRegState(log: Log): Promise<RegState> {
       bytes = img.length;
     } catch (e) {
       compactOff = true;
-      log(
-        'warn',
+      fault(
         `compacting the registry failed, and the journal is kept as it was: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
       );
     }
@@ -497,8 +504,7 @@ export async function openRegState(log: Log): Promise<RegState> {
       journal = await acquireSyncHandle(stateFile);
     } catch (e) {
       broken = true;
-      log(
-        'warn',
+      fault(
         `the registry file could not be opened again after its compaction; it takes no more changes this session: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
       );
     }
@@ -575,7 +581,14 @@ export async function openRegState(log: Log): Promise<RegState> {
         const parts = guestPathToOpfsParts(r.key);
         if (!parts) return refuse('file path is outside C:\\ or reserved');
         const payload = r.data.length > 0 ? r.data.slice() : new Uint8Array(0);
-        opfsQueue = opfsQueue.then(() => savedReleased).then(() => applyProfileOp(root, r.op, parts, payload, log));
+        opfsQueue = opfsQueue
+          .then(() => savedReleased)
+          .then(() => applyProfileOp(root, r.op, parts, payload))
+          .catch((e: unknown) =>
+            fault(
+              `OPFS profile sync failed for /${parts.join('/')}: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
+            ),
+          );
         return true;
       }
       if (broken) return refuse('the registry file could not be written and takes no more changes this session');
