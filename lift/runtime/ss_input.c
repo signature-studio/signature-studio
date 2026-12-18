@@ -153,7 +153,7 @@ static int host_mouse(uint64_t hwnd, int kind, int32_t x, int32_t y, int32_t dat
     hwev *e;
     unsigned b;
 
-    if (kind != SS_IN_MOVE && kind != SS_IN_BDOWN && kind != SS_IN_BUP && kind != SS_IN_WHEEL) return 0;
+    if (kind != SS_IN_MOVE && kind != SS_IN_BDOWN && kind != SS_IN_BUP && kind != SS_IN_WHEEL && kind != SS_IN_HWHEEL) return 0;
     /* S-pointer-clamp: the pointer cannot leave the virtual screen (the page of SetCursorPos adjusts a point outside the clip rectangle; the screen is the rectangle, as ss_win.c's setter does) */
     if (!hwnd) {
         if (x < 0) x = 0;
@@ -577,7 +577,7 @@ static int ev_thread(const hwev *e, unsigned *thread)
         if (e->kind == SS_IN_DETACHED_CLOSE || e->kind == SS_IN_DETACHED_SIZE) return 1;
     }
     if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP || e->kind == SS_IN_TEXT) return key_target(e->hwnd, thread) != 0;
-    if (e->kind == SS_IN_WHEEL && !e->hwnd) return ss_win_input_key_target(thread) != 0;
+    if ((e->kind == SS_IN_WHEEL || e->kind == SS_IN_HWHEEL) && !e->hwnd) return ss_win_input_key_target(thread) != 0;
     if (e->kind == SS_IN_DISPLAY) {   /* decision 0212: a system event, for the GUI thread: every window of this guest is owned by thread 0 (S-display-thread, a choice) */
         *thread = 0;
         return 1;
@@ -842,7 +842,8 @@ static void translate_mouse(const hwev *e)
     }
 }
 
-static void translate_wheel(const hwev *e)
+/* Issue #2324: msg is WM_MOUSEWHEEL or WM_MOUSEHWHEEL; both take the same route (the window under the pointer, else the focus window) and the same wParam and lParam. */
+static void translate_wheel(const hwev *e, uint32_t msg)
 {
     unsigned tt = 0;
     int cap = 0, ht = -1;
@@ -859,7 +860,7 @@ static void translate_wheel(const hwev *e)
         w = key_target(e->hwnd, &tt);
         if (!w || !ss_win_input_view(w, &v)) return;
     }
-    out_push(v.owner, w, SS_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
+    out_push(v.owner, w, msg, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 
 static void translate_key(const hwev *e)
@@ -941,7 +942,8 @@ static void translate_one(const hwev *e)
 {
     switch (e->kind) {
     case SS_IN_MOVE: case SS_IN_BDOWN: case SS_IN_BUP: translate_mouse(e); break;
-    case SS_IN_WHEEL: translate_wheel(e); break;
+    case SS_IN_WHEEL: translate_wheel(e, SS_WM_MOUSEWHEEL); break;
+    case SS_IN_HWHEEL: translate_wheel(e, SS_WM_MOUSEHWHEEL); break;
     case SS_IN_KDOWN: case SS_IN_KUP: translate_key(e); break;
     case SS_IN_TEXT: translate_text(e); break;
     default: break;
