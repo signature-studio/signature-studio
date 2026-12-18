@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DATA_OFFSET,
   IN_DATA_OFFSET,
@@ -18,7 +18,7 @@ import {
 } from '../../src/audio/ring-layout.ts';
 import { onAudioMessage } from '../../src/audio/worker-hook.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
-import { makeAudioSabState, publishPlanar } from '../../src/audio/transport-sab.ts';
+import { capturePlanar, makeAudioSabState, publishPlanar } from '../../src/audio/transport-sab.ts';
 import { WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 
 const WORKLET_SRC = fs.readFileSync(
@@ -364,6 +364,153 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     expect(Atomics.load(h, W.GAP_FRAMES)).toBe(0);
     expect(Atomics.load(h, W.WR)).toBe(512);
     expect(d[2 * 200]).toBe(0.5);
+  });
+
+  it('a simulated microphone stream reaches the guest input buffers as non-silent stereo PCM: worklet -> inSab -> ss_js_capture_planar', () => {
+    const cap = 4096;
+    const inCap = 1024;
+    const w = makeWorkletWithInput(cap, inCap, 44100);
+    const g = globalThis as unknown as { ssAudioSab?: Record<string, unknown> };
+    const prev = g.ssAudioSab;
+    g.ssAudioSab = { sab: w.sab, cap, dataOffset: DATA_OFFSET, inSab: w.inSab, inCap, inDataOffset: IN_DATA_OFFSET };
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      expect(env.ss_js_init!()).toBe(1);
+
+      env.ss_js_asio_input!(1);
+      expect(Atomics.load(w.ih, IN_W.REQUEST)).toBe(1);
+
+      const micL = new Float32Array(128);
+      const micR = new Float32Array(128);
+      for (let i = 0; i < 128; i++) {
+        micL[i] = 0.1 + i * 0.001;
+        micR[i] = -(0.1 + i * 0.001);
+      }
+      w.proc.process([[micL, micR]], [[new Float32Array(128), new Float32Array(128)]]);
+      expect(Atomics.load(w.ih, IN_W.ACTIVE)).toBe(1);
+
+      const capL = 0x3000;
+      const capR = 0x4000;
+      env.ss_js_capture_planar!(capL, capR, 128);
+      const gotL = new Float32Array(rt.memory.buffer, capL, 128);
+      const gotR = new Float32Array(rt.memory.buffer, capR, 128);
+      for (let i = 0; i < 128; i++) {
+        expect(gotL[i]).toBeCloseTo(0.1 + i * 0.001, 5);
+        expect(gotR[i]).toBeCloseTo(-(0.1 + i * 0.001), 5);
+      }
+      expect(gotL.some((v) => v !== 0)).toBe(true);
+      expect(Atomics.load(w.ih, IN_W.RD)).toBe(128);
+
+      env.ss_js_asio_input!(0);
+      expect(Atomics.load(w.ih, IN_W.REQUEST)).toBe(0);
+    } finally {
+      g.ssAudioSab = prev;
+    }
+  });
+
+  it('a refused microphone permission leaves the input ring silent: enableMicInput fails with micError, the ring stays inactive and the capture zero-fills', async () => {
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) },
+    });
+    try {
+      const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      a.ctx = { createMediaStreamSource: vi.fn() } as unknown as AudioContext;
+      a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
+      expect(await a.enableMicInput()).toBe(false);
+      expect(a.micActive).toBe(false);
+      expect(a.micError).toBe('Permission denied');
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
+
+      const st = makeAudioSabState({
+        sab: a.sab,
+        cap: 4096,
+        dataOffset: DATA_OFFSET,
+        inSab: a.inSab,
+        inCap: IN_DEFAULT_CAP,
+        inDataOffset: IN_DATA_OFFSET,
+      });
+      const mem = new ArrayBuffer(0x4000);
+      const dst = new Float32Array(mem, 0x1000, 128).fill(9);
+      capturePlanar(st, mem, 0x1000, 0, 128);
+      expect(dst.every((v) => v === 0)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("the microphone is asked for only on the guest's input request: no prompt before it, one open per request, closed when the guest stops", async () => {
+    const tracks = [{ stop: vi.fn() }];
+    const getUserMedia = vi.fn(() => Promise.resolve({ getTracks: () => tracks } as unknown as MediaStream));
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const src = { connect: vi.fn(), disconnect: vi.fn() };
+    try {
+      const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      a.ctx = { createMediaStreamSource: vi.fn(() => src) } as unknown as AudioContext;
+      a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
+      const poll = (): void => (a as unknown as { pollInputRequest(): void }).pollInputRequest();
+      poll();
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      Atomics.store(a.inHeader, IN_W.REQUEST, 1);
+      poll();
+      await vi.waitFor(() => {
+        expect(a.micActive).toBe(true);
+      });
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(1);
+      poll();
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      Atomics.store(a.inHeader, IN_W.REQUEST, 0);
+      poll();
+      expect(a.micActive).toBe(false);
+      expect(src.disconnect).toHaveBeenCalledTimes(1);
+      expect(tracks[0]!.stop).toHaveBeenCalledTimes(1);
+      expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a request that is refused is not asked again until the guest withdraws it and raises it again', async () => {
+    const getUserMedia = vi.fn(() => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')));
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    try {
+      const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      a.ctx = { createMediaStreamSource: vi.fn() } as unknown as AudioContext;
+      a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
+      const poll = (): void => (a as unknown as { pollInputRequest(): void }).pollInputRequest();
+      Atomics.store(a.inHeader, IN_W.REQUEST, 1);
+      poll();
+      await vi.waitFor(() => {
+        expect(a.micError).toBe('Permission denied');
+      });
+      poll();
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      Atomics.store(a.inHeader, IN_W.REQUEST, 0);
+      poll();
+      Atomics.store(a.inHeader, IN_W.REQUEST, 1);
+      poll();
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -171,6 +171,8 @@ export const IN_W = {
   CHANNELS: 5,
   MAGIC: 6,
   OVERRUNS: 7,
+  /** 1 while the guest's ASIO input stream runs (ss_js_asio_input writes it from any thread); the page opens the microphone on 1 and closes it on 0 */
+  REQUEST: 8,
 } as const;
 export const IN_MAGIC_VALUE = 0x49414c46; // "FLAI"
 export const IN_WORDS = 16;

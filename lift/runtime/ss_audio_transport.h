@@ -28,5 +28,7 @@ void ss_audio_idle_begin(unsigned from);
 /* Dedicated OS Web Worker ASIO wake wait/signal over the output SAB header (W.ASIO_WAKE / W.ASIO_LEAD). */
 void ss_tp_asio_wait(uint32_t lead, uint32_t timeout_ms);
 void ss_tp_asio_wake(uint32_t lead);
+/* the guest's ASIO input stream runs (on = 1) or has stopped (on = 0): the page opens or closes the microphone for the input ring */
+void ss_tp_asio_input(uint32_t on);
 
 #endif
