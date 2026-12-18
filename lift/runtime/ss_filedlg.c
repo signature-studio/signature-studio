@@ -863,21 +863,43 @@ static char *utf16_to_utf8(const uint16_t *w, size_t *outlen)
     return d;
 }
 
-/* The Save targets the person chose; ss_filedlg_saved_poll tells the page when the engine has finished writing one (no open handle, the size and the last-write time unchanged between two polls). */
+/* The files the page's answers name are watched: a Save target (role S), and the project the person opened (role R, a .flp), whose later write is a save as well. ss_filedlg_saved_poll tells the page when the engine has
+ * finished writing one (no open handle, the size and the last-write time unchanged between two polls). */
 #define MAX_SAVED 16u
 static struct { uint16_t *path; uint64_t size, wt, rep_size, rep_wt; int seen, reported; } saved[MAX_SAVED];
 static unsigned nsaved;
 static char saved_line[1024];
-static void saved_track(const uint16_t *w)
+static unsigned saved_track(const uint16_t *w)
 {
     unsigned i;
     uint16_t *c = wdup(w, ss_w_len(w));
 
     for (i = 0; i < nsaved; i++)
-        if (ss_w_icmp(saved[i].path, ss_w_len(saved[i].path), c, ss_w_len(c)) == 0) { free(c); saved[i].seen = 0; return; }
+        if (ss_w_icmp(saved[i].path, ss_w_len(saved[i].path), c, ss_w_len(c)) == 0) { free(c); saved[i].seen = 0; return i; }
     if (nsaved == MAX_SAVED) { free(saved[0].path); memmove(&saved[0], &saved[1], (MAX_SAVED - 1u) * sizeof saved[0]); nsaved--; }
     memset(&saved[nsaved], 0, sizeof saved[0]);
-    saved[nsaved++].path = c;
+    saved[nsaved].path = c;
+    return nsaved++;
+}
+/* The project as it is when it is opened is the baseline: it is already reported, so the opening lists nothing; a write after it is reported like a Save. */
+static void saved_track_opened(const uint16_t *w)
+{
+    unsigned i = saved_track(w);
+    uint64_t size = 0, wt = 0;
+    unsigned opens = 0;
+    const uint8_t *data = NULL;
+
+    saved[i].reported = 0;
+    if (!ss_vfs_file_state(saved[i].path, &size, &opens, &wt, &data)) return;
+    saved[i].size = saved[i].rep_size = size;
+    saved[i].wt = saved[i].rep_wt = wt;
+    saved[i].seen = saved[i].reported = 1;
+}
+static int is_project_path(const uint16_t *w)
+{
+    size_t n = ss_w_len(w);
+
+    return n >= 4 && ss_w_icmp(w + n - 4, 4, (const uint16_t *)u".flp", 4) == 0;
 }
 
 #ifdef __EMSCRIPTEN__
@@ -886,8 +908,8 @@ static void saved_track(const uint16_t *w)
 #else
 #define FPICK_EXPORT
 #endif
-/* For the Worker, at the engine's idle: NULL, or a line `<size> TAB <ptr of the bytes> TAB <guest path, UTF-8>` for a Save target whose file the engine has finished writing (the bytes stay valid until the next
- * write to the file; the caller copies them at once). A file that is written again later is reported again. */
+/* For the Worker, at the engine's idle: NULL, or a line `<size> TAB <ptr of the bytes> TAB <guest path, UTF-8>` for a watched file (a Save target, or an opened project) whose write the engine has finished (the bytes stay
+ * valid until the next write to the file; the caller copies them at once). A file that is written again later is reported again. */
 FPICK_EXPORT const char *ss_filedlg_saved_poll(void)
 {
     unsigned i;
@@ -991,6 +1013,7 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
         } else {
             rc = ss_vfs_put_file(w, (uint8_t *)(uintptr_t)ptr, size);   /* the volume owns the block from here, also when it refuses */
             if (rc != 0) { fprintf(stderr, "filedlg: the volume did not take the chosen file (%d: 1 invalid path, 2 directory, 3 open, 4 over 256 MiB, 5 a directory component is a file): cancelled\n", rc); free(w); cancelled = 1; break; }
+            if (role == 'R' && is_project_path(w)) saved_track_opened(w);
         }
         if (role == 'E') { free(w); continue; }
         if (k < 64) v[k++] = w; else free(w);

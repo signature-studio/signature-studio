@@ -736,7 +736,7 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   flushLogs();
   sendDeskReady();
   serviceRenderWant();
-  if (saveArmed) pollSavedFiles();
+  pollSavedFiles();
   ensureDriver();
   drainRing(); // the page's input waits in the ring: it is queued now, in order, and given to the engine by onIdle below
   if (driver) driver.onIdle(n, nowTicks, nextTicks);
@@ -760,10 +760,8 @@ function armInputWait(): void {
 }
 
 // ---- decision 0193: the engine's file dialogs. The engine is suspended in Show() (JSPI) while the page asks the person; the answer arrives as a message, the library reads the File into the engine's memory and resumes it ----
-let saveArmed = false;
 function onFileDlgAnswer(id: number, answer: FileDlgAnswer): void {
   if (!fruity) return;
-  if (answer.ok && answer.items.some((i) => i.role === 'S')) saveArmed = true;
   const taken = fruity.answerFileDlg(id, answer);
   mark('filedlg_answer', { id, taken, ok: answer.ok });
   if (!taken) log('warn', `the page answered file dialog ${id}, which the engine is not waiting for`);
@@ -793,7 +791,8 @@ function keepOpened(items: FileDlgItem[]): void {
       log('warn', `the project is not kept for the next start: ${String((e as Error)?.message ?? e).slice(0, 200)}`),
     );
 }
-// at the engine's idle: a Save target whose file the engine has finished writing goes to the page as a copy (never to a server; the page offers it as a download)
+// at the engine's idle: a watched file (a Save target, or the project opened: ss_filedlg.c) whose write the engine has finished goes to the page as a copy (never to a server; the page offers it as a download).
+// The engine keeps the watch list and answers NULL when it is empty, so the poll needs no flag from the dialogs.
 function pollSavedFiles(): void {
   for (let k = 0; k < 8 && fruity; k++) {
     const f = fruity.pollSaved();
