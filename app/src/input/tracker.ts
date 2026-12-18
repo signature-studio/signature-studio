@@ -6,10 +6,23 @@
 //  - clientToScreen() maps a CSS position on the desktop view to the engine's integer screen position;
 //  - WheelAccumulator turns the DOM's deltaY into the engine's wheel delta (WHEEL_DELTA 120 per notch, positive = away from the user).
 import { BTN, IN, SCREEN, type RawInput } from './events.ts';
-import { KEY_FLAG, keyInfo, textRecords, type CompositionOp, type KeyInfo } from './keymap.ts';
+import {
+  KEY_FLAG,
+  KEY_UNIT_SHIFT,
+  keyInfo,
+  NO_TYPED,
+  textRecords,
+  type CompositionOp,
+  type KeyInfo,
+  type KeyTyped,
+} from './keymap.ts';
 
-/** the `ext` word of a key record: the extended flag of the key and the IME flag (keymap.ts KEY_FLAG) */
-const keyFlags = (k: KeyInfo, ime: boolean): number => (k.ext ? KEY_FLAG.EXT : 0) | (ime ? KEY_FLAG.IME : 0);
+/** the `ext` word of a key record: the extended flag of the key, the IME flag, the lock state and the typed unit (keymap.ts KEY_FLAG, KeyTyped) */
+const keyFlags = (k: KeyInfo, ime: boolean, typed: KeyTyped): number =>
+  (k.ext ? KEY_FLAG.EXT : 0) |
+  (ime ? KEY_FLAG.IME : 0) |
+  (typed.locks ? KEY_FLAG.LOCKS | (typed.locks.caps ? KEY_FLAG.CAPS : 0) | (typed.locks.num ? KEY_FLAG.NUM : 0) : 0) |
+  (typed.unit << KEY_UNIT_SHIFT);
 
 export interface ViewRect {
   left: number;
@@ -94,22 +107,28 @@ export class InputTracker {
     this.emit({ k: 'mouse', kind: IN.WHEEL, x, y, data: delta });
   }
 
-  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME) */
-  keyDown(code: string, ime = false): boolean {
+  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME); `typed`: the character and locks of the event (keymap.ts keyTyped) */
+  keyDown(code: string, ime = false, typed: KeyTyped = NO_TYPED): boolean {
     const k = keyInfo(code);
     if (!k) return false;
     this.held.set(code, { k, ime });
-    this.emit({ k: 'key', kind: IN.KDOWN, vk: k.vk, scan: k.scan, ext: keyFlags(k, ime) });
+    this.emit({ k: 'key', kind: IN.KDOWN, vk: k.vk, scan: k.scan, ext: keyFlags(k, ime, typed) });
     return true;
   }
 
-  /** the key-up carries the flag its key-down had (`held`), so a key goes up as it went down; the flag of the event serves a key that was not held */
-  keyUp(code: string, ime = false): boolean {
+  /** the key-up carries the flag its key-down had (`held`), so a key goes up as it went down; the flag of the event serves a key that was not held. A key-up types nothing: its unit is 0 */
+  keyUp(code: string, ime = false, typed: KeyTyped = NO_TYPED): boolean {
     const k = keyInfo(code);
     if (!k) return false;
     const down = this.held.get(code);
     this.held.delete(code);
-    this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: keyFlags(k, down ? down.ime : ime) });
+    this.emit({
+      k: 'key',
+      kind: IN.KUP,
+      vk: k.vk,
+      scan: k.scan,
+      ext: keyFlags(k, down ? down.ime : ime, { ...typed, unit: 0 }),
+    });
     return true;
   }
 
@@ -121,7 +140,7 @@ export class InputTracker {
   /** the desktop lost the focus (blur, hidden tab, window deactivated): release every key (last pressed first) and every button */
   releaseAll(): void {
     for (const [, h] of [...this.held.entries()].reverse())
-      this.emit({ k: 'key', kind: IN.KUP, vk: h.k.vk, scan: h.k.scan, ext: keyFlags(h.k, h.ime) });
+      this.emit({ k: 'key', kind: IN.KUP, vk: h.k.vk, scan: h.k.scan, ext: keyFlags(h.k, h.ime, NO_TYPED) });
     this.held.clear();
     if (this.mask !== 0) this.pointerCancel();
   }

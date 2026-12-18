@@ -27,13 +27,21 @@ enum { SS_IN_MOVE = 1, SS_IN_BDOWN = 2, SS_IN_BUP = 3, SS_IN_WHEEL = 4, SS_IN_KD
 /* A mouse event at the screen point (x, y) of the virtual screen (0..1919, 0..1079; a point outside is clamped). kind MOVE; BDOWN / BUP with data = SS_IN_BTN_*; WHEEL with data = the signed delta (a multiple
  * of WHEEL_DELTA = 120). Returns 1 when queued, 0 when the event queue is full or the kind is unknown. The pointer position and the button state of GetCursorPos / GetAsyncKeyState change at once. */
 int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data);
-/* A key event: kind KDOWN / KUP, the virtual-key code, the scan code (0 = from the US table), extended = bit 0: bit 24 of lParam (the extended key); bit 1 (Issue #1947): the key an IME took, which a
- * text field takes only as the composition (ss_input.c translate_key; the other windows get the key). A KDOWN of a key that is down is an auto-repeat. */
+/* A key event: kind KDOWN / KUP, the virtual-key code, the scan code (0 = from the US table), extended = bit 0: bit 24 of lParam (the extended key); bit 1 (Issue #1947): the key an IME took, which the
+ * window that holds the IME composition gets no message for (ss_input.c translate_key; the other windows get the key); bit 2 / bit 3: CapsLock / NumLock on, taken when bit 4 is set (the page knows the lock state);
+ * bits 8-23: the UTF-16 code unit the key types (0 = none). A KDOWN with a unit makes its WM_CHAR from that unit (ss_input_translate), so JIS symbols and the keypad's digits come as the page reads them.
+ * A KDOWN of a key that is down is an auto-repeat. */
+#define SS_IN_KEY_EXT 1u
+#define SS_IN_KEY_IME 2u
+#define SS_IN_KEY_CAPS 4u
+#define SS_IN_KEY_NUM 8u
+#define SS_IN_KEY_LOCKS 16u
+#define SS_IN_KEY_UNIT_SHIFT 8u
 int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended);
-/* Issue #1947 (PROVISIONAL): the text of an IME composition or of text typed without a key, for the focus window of the desktop. op SS_TXT_COMPOSE is the composition string now (it replaces the composition shown
+/* Issue #1947 / #2251 (PROVISIONAL): the text of an IME composition or of text typed without a key, for the focus window of the desktop, whatever its class. op SS_TXT_COMPOSE is the composition string now (it replaces the composition shown
  * before), SS_TXT_COMMIT the text that stays, SS_TXT_CANCEL drops the composition (no unit); unit is one UTF-16 code unit; first = 1 on the first unit of an operation, which takes the composition shown before away first.
- * Each unit is posted as WM_CHAR (wParam the code unit, Learn WM_CHAR), the way a typed character is; the composition is taken away with one Backspace press per unit (WM_KEYDOWN VK_BACK, whose
- * WM_CHAR 0x08 the guest's TranslateMessage makes). Only a text field takes them (ss_input.c text_window): the focus window of any other class gets nothing. Returns 1 when queued, 0 when op is unknown or the queue is full. */
+ * Each unit is posted as WM_CHAR (wParam the code unit, Learn WM_CHAR), the way a typed character is; the composition shown is taken away with one Backspace press per unit (WM_KEYDOWN VK_BACK, whose
+ * WM_CHAR 0x08 the guest's TranslateMessage makes). Returns 1 when queued, 0 when op is unknown or the queue is full (ss_input.c translate_text). */
 #define SS_TXT_COMPOSE 1
 #define SS_TXT_COMMIT  2
 #define SS_TXT_CANCEL  3
@@ -67,7 +75,7 @@ int ss_input_settled(void);
 int ss_input_has_event(unsigned thread) SS_INPUT_REF;                         /* an event for the thread is waiting (or a hover is due) */
 uint64_t ss_input_next_tick(unsigned thread) SS_INPUT_REF;                    /* the earliest hover due time of a window of the thread (virtual ticks), 0 = none */
 int ss_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int remove, uint32_t qs, ss_tmsg *out) SS_INPUT_REF;   /* input messages for GetMessage / PeekMessage; 1 = *out filled */
-int ss_input_defproc(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t *result) SS_INPUT_REF;      /* DefWindowProcW default of the mouse and key messages; 1 = handled */
+int ss_input_defproc(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t *result) SS_INPUT_REF;      /* DefWindowProcW default of the mouse, key and IME composition messages; 1 = handled */
 int ss_input_translate(const char *api, uint64_t pmsg) SS_INPUT_REF;          /* TranslateMessage: 1 when a character message was posted */
 void ss_input_note_message(unsigned thread, uint32_t time, int32_t ptx, int32_t pty) SS_INPUT_REF;                                  /* the message GetMessage / PeekMessage just returned */
 uint64_t ss_input_key_state(uint32_t vk, int async) SS_INPUT_REF;             /* GetKeyState / GetAsyncKeyState value */
@@ -133,6 +141,9 @@ uint64_t ss_class_hcursor_of(uint16_t atom);                     /* ss_class.c *
 #define SS_WM_SYSKEYUP       0x0105u
 #define SS_WM_SYSCHAR        0x0106u
 #define SS_WM_SYSCOMMAND     0x0112u
+#define SS_WM_IME_STARTCOMPOSITION 0x010Du   /* Learn WM_IME_STARTCOMPOSITION (winuser.h value) */
+#define SS_WM_IME_ENDCOMPOSITION   0x010Eu
+#define SS_WM_IME_COMPOSITION      0x010Fu
 #define SS_WM_DISPLAYCHANGE  0x007Eu   /* Learn WM_DISPLAYCHANGE (winuser.h value) */
 #define SS_WM_SETTINGCHANGE  0x001Au   /* Learn WM_SETTINGCHANGE; WM_WININICHANGE is the same number */
 #define SS_SPI_SETWORKAREA   0x002Fu

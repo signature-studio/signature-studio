@@ -1,6 +1,8 @@
 // KeyboardEvent.code -> the virtual-key code, scan code and extended flag the engine's ss_g3_key(kind, vk, scan, extended) takes (lift/runtime/ss_input.h; decision 0141).
 // `code` is the PHYSICAL key (MDN KeyboardEvent.code: "isn't altered by keyboard layout or the state of the modifier keys"), so the table is the US layout of S-us-layout (decision 0136): the
-// engine's input locale is 0x0409 and its TranslateMessage makes WM_CHAR from the virtual key and the shift state itself - the page sends no character.
+// virtual key and the scan code are the physical key's. The character a key prints is `key` (keyTyped): the page sends it with the key-down, and the engine's TranslateMessage makes WM_CHAR from it;
+// a key that sends none gets the character of the US layout from the virtual key and the shift state (ss_input.c vk_to_char), except an IME key, which types no letter, digit or symbol (its text comes as text records);
+// Space, Enter, Escape and Backspace keep theirs (ss_input.c ss_input_translate).
 // Scan codes are set 1 make codes (the same table as scan_of_vk in ss_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
 // "the right-hand ALT and CTRL keys ...; the INS, DEL, HOME, END, PAGE UP, PAGE DOWN, and arrow keys in the clusters to the left of the numeric keypad; and the divide (/) and ENTER keys in the numeric keypad".
 // Left / right modifiers are sent as VK_LSHIFT ... VK_RMENU: the engine keeps GetKeyState of the generic code in step and puts the generic code in the message (ss_input.c translate_key).
@@ -76,6 +78,12 @@ add('CapsLock', 0x14, 0x3a);
 add('NumLock', 0x90, 0x45);
 add('ScrollLock', 0x91, 0x46);
 add('IntlBackslash', 0xe2, 0x56);
+// the keys of a JIS keyboard that a US table has none of (the Japanese 106-key scan codes; the virtual keys of Learn "Virtual-Key Codes": VK_OEM_102, VK_OEM_5, VK_CONVERT, VK_NONCONVERT, VK_KANA)
+add('IntlRo', 0xe2, 0x73);
+add('IntlYen', 0xdc, 0x7d);
+add('Convert', 0x1c, 0x79);
+add('NonConvert', 0x1d, 0x7b);
+add('KanaMode', 0x15, 0x70);
 // the numeric keypad with NumLock on (S-numlock-on)
 add('Numpad7', 0x67, 0x47);
 add('Numpad8', 0x68, 0x48);
@@ -118,12 +126,14 @@ export function keyInfo(code: string): KeyInfo | null {
 
 export interface KeyEventLike {
   code: string;
+  key?: string;
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
   metaKey: boolean;
   isComposing?: boolean;
   keyCode?: number;
+  getModifierState?: (name: string) => boolean;
 }
 export interface KeyDecision {
   /** the key goes to the engine */
@@ -131,12 +141,44 @@ export interface KeyDecision {
   /** the browser's own action for it is suppressed (preventDefault) */
   prevent: boolean;
   why: string;
-  /** the key was taken by an IME composition (KEY_FLAG.IME): the engine gives it to a text field as the composition only */
+  /** the key was taken by an IME composition (KEY_FLAG.IME): the engine gives it to no window that holds the composition (its text comes as text records) */
   ime?: boolean;
 }
 
-/** the `ext` flags of a key record (lift/runtime/ss_input.h ss_input_host_key): bit 0 the extended key, bit 1 a key an IME took (issue #1947) */
-export const KEY_FLAG = { EXT: 1, IME: 2 } as const;
+/**
+ * The `ext` word of a key record (lift/runtime/ss_input.h ss_input_host_key): bit 0 the extended key, bit 1 a key an IME took (issue #1947), bit 2 CapsLock on, bit 3 NumLock on
+ * (valid when bit 4 LOCKS is set: the page knows the lock state of the event), bits 8-23 the UTF-16 code unit the key types (KEY_UNIT_SHIFT, keyTyped).
+ */
+export const KEY_FLAG = { EXT: 1, IME: 2, CAPS: 4, NUM: 8, LOCKS: 16 } as const;
+export const KEY_UNIT_SHIFT = 8;
+
+/** what a key event types beyond its key: `unit` the UTF-16 code unit the key prints (0 = none), `locks` the CapsLock and NumLock state (null = not known) */
+export interface KeyTyped {
+  unit: number;
+  locks: { caps: boolean; num: boolean } | null;
+}
+export const NO_TYPED: KeyTyped = { unit: 0, locks: null };
+
+/**
+ * The facts of a key event that the engine's WM_CHAR and lock state need (ss_input.c translate_key, ss_input_translate):
+ *  - unit: on a key-down, the character the key prints (KeyboardEvent.key of one code unit: a letter, a digit of the keypad with NumLock on, a symbol of a JIS layout, Space).
+ *    A key with Ctrl, Alt or Meta prints none here (the engine makes the control character from its own state) unless AltGr is on, nor does an IME key (its text comes as text records), a control character or a surrogate.
+ *    Known limit: a key record carries one UTF-16 code unit, so a character outside the BMP (a `key` of two code units) prints none here and is not typed;
+ *  - locks: the CapsLock and NumLock state of the page (getModifierState), so the engine's toggles follow the page's keyboard.
+ */
+export function keyTyped(e: KeyEventLike, down: boolean, ime: boolean): KeyTyped {
+  const code = e.key?.length === 1 ? e.key.charCodeAt(0) : 0;
+  const printable = code >= 0x20 && code !== 0x7f && (code < 0xd800 || code > 0xdfff);
+  // AltGr types the character of its layout; Windows reports it as Ctrl+Alt, so with AltGraph on the Ctrl, Alt and Meta state is not a chord
+  const altGraph = typeof e.getModifierState === 'function' && e.getModifierState('AltGraph');
+  const chord = (e.ctrlKey || e.altKey || e.metaKey) && !altGraph;
+  const unit = down && !ime && !chord && printable ? code : 0;
+  const locks =
+    typeof e.getModifierState === 'function'
+      ? { caps: e.getModifierState('CapsLock'), num: e.getModifierState('NumLock') }
+      : null;
+  return { unit, locks };
+}
 
 /**
  * What the desktop does with a key while it has the focus.
@@ -144,9 +186,11 @@ export const KEY_FLAG = { EXT: 1, IME: 2 } as const;
  *  - F5 is the engine's (FL: show / hide the Playlist; Learn WM_KEYDOWN: a key message goes to the window with the focus): it is forwarded and the browser's reload is suppressed, like every other key of the table. Neither Chromium's reserved list (kReservedCommandIds) nor Firefox's `reserved="true"` keys contain F5, so a page may cancel it.
  *  - not forwarded: the Meta keys (the OS takes them), a code the table does not know.
  *  - a key an IME took (keyCode 229 / isComposing; its `code` is still the physical key) is forwarded with KEY_FLAG.IME and its browser action left alone (the IME owns it). A Japanese IME turns the letters of
- *    the desktop into such keys, so the engine must still get them: the engine gives such a key to a text field only as the composition, and to any other window as the key (ss_input.c translate_key).
- *    Enter, Space, Escape and the arrows that confirm or cancel a composition carry keyCode 229 too: while a window that is no text field has the focus they reach it as keys, so its default button or its Enter action can run.
- *    This is a deliberate trade-off: the engine drops such a key for a text field only, and a non-text window cannot tell it from its own key.
+ *    the desktop into such keys, so the engine must still get them: the engine withholds such a key from the window that holds the composition (its text comes as text records, ss_input.c translate_key);
+ *    every other window gets it as a key, and no letter, digit or symbol of it is typed (ss_input.c ss_input_translate).
+ *    Enter, Space, Escape and the arrows that confirm or cancel a composition carry keyCode 229 too: while no composition is open they reach the focus window as keys, so its default button or its Enter action can run,
+ *    and Space, Enter, Escape and Backspace keep their characters there.
+ *    This is a deliberate trade-off: a key that confirms a composition the engine has not seen yet (the first key of a composition comes before compositionstart) is a key in the focus window.
  *  - every other key is forwarded and its browser action suppressed (space and arrows scroll, Backspace, Ctrl+S, Ctrl+P, Ctrl+V, F1, ...), only while the desktop has the focus (the caller attaches this to the desktop element).
  *    Ctrl+V is one of them (Issue #1482): no paste event comes, the engine's GetClipboardData reads the clipboard through the Clipboard API (app/src/engine/clipboard.ts).
  */

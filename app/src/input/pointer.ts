@@ -12,12 +12,12 @@
 //    the browser writes it into the desktop's DOM (its beforeinput cannot be cancelled): that text is made transparent and removed when the composition ends or the desktop loses the focus.
 //    Any other text insertion (beforeinput outside a composition, paste, drop) is cancelled whether or not the engine takes input, so the desktop's DOM never keeps a text node (VISIBLE_CHECK counts one as painting).
 //    With a Japanese IME on, the letter keys are the IME's: each arrives as a keydown with keyCode 229, which keyPolicy forwards with KEY_FLAG.IME, so a window that is no text field
-//    still gets its letter shortcuts (the engine takes such a key only as the composition when the focus window is a text field: ss_input.c translate_key). With the IME off the keys are forwarded as before.
-//    The engine gives a composition's text to a text field only (ss_input.c text_window): the focused window of any other class takes none of it, and no take-away either.
+//    still gets its letter shortcuts. The engine withholds such a key only from the window that holds the composition (ss_input.c translate_key: its text comes as text records); any other focus window gets it as a key, and types no letter from it. With the IME off the keys are forwarded as before.
+//    The engine gives a composition's text to the focus window of any class (ss_input.c translate_text: each unit as WM_CHAR, a replaced or ended composition taken away with VK_BACK); a focus change leaves the old composition where it was typed.
 //    A detached window's canvas is no editable element (its text is not routed to it: detached-window.ts).
 import type { RawInput } from './events.ts';
 import type { InputMeta } from '../ui/latency.ts';
-import { ImeComposer, keyPolicy, type CompositionOp } from './keymap.ts';
+import { ImeComposer, keyPolicy, keyTyped, type CompositionOp } from './keymap.ts';
 import { clientToScreen, InputTracker, WheelAccumulator, type ViewRect } from './tracker.ts';
 
 export interface DesktopInputOptions {
@@ -125,8 +125,9 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       if (d.prevent) e.preventDefault();
       if (!d.forward) return;
       cur(down ? 'keydown' : 'keyup');
-      if (down) tracker.keyDown(e.code, d.ime === true);
-      else tracker.keyUp(e.code, d.ime === true);
+      const typed = keyTyped(e, down, d.ime === true);
+      if (down) tracker.keyDown(e.code, d.ime === true, typed);
+      else tracker.keyUp(e.code, d.ime === true, typed);
     };
   // the text the browser wrote into the desktop for a composition is the engine's now (taken away there): the page keeps none of it
   const dropComposed = (): void => {

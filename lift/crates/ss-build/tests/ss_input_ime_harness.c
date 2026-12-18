@@ -1,5 +1,5 @@
-/* Issue #1947: the IME text routing of ss_input.c (translate_text, translate_key), run natively. The window table and the thread queue are stubs: two windows (a button and a
- * TQuickEdit text field), the focus on one of them, and the messages that ss_input_synth hands out. ss_input_ime.rs compiles this file with ss_input.c. */
+/* Issue #1947 / #2251: the IME composition routing of ss_input.c (translate_text, translate_key, ss_input_translate, ss_input_defproc), run natively. The window table and the thread queue are stubs: two windows
+ * (a button and a TQuickEdit text field), the focus on one of them, and the messages that ss_input_synth hands out. ss_input_ime.rs compiles this file with ss_input.c. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +27,10 @@
 
 uint64_t R[16];
 static uint64_t focus_hwnd;
+/* the last message that TranslateMessage posted (ss_thread_post), and how many it posted since the call was made */
+static uint32_t posted_msg;
+static uint64_t posted_wp;
+static unsigned nposted;
 
 uint64_t ss_sys_clock_ticks(void) { return 1000000u; }
 void ss_stop(const char *api, const char *why) { fprintf(stderr, "ss_stop %s %s\n", api, why); exit(2); }
@@ -72,7 +76,7 @@ void ss_win_pointer_reclamp(void) { }
 
 ss_tqueue *ss_thread_queue(unsigned idx, int create) { (void)idx; (void)create; return NULL; }
 void ss_thread_wake_check(void) { }
-int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)idx; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)idx; (void)hwnd; (void)lp; posted_msg = msg; posted_wp = wp; nposted++; return 1; }
 unsigned ss_thread_current(void) { return 0; }
 int ss_thread_in_message_wait(unsigned idx) { (void)idx; return 0; }
 void ss_thread_log_locks(const char *what) { (void)what; }
@@ -100,52 +104,153 @@ static void expect_none(const char *what)
     }
 }
 
-static void non_text_window(void)
+/* the message loop of the guest, one message at a time: TranslateMessage on it (the guest's MSG is a host struct: native build); the WM_CHAR it posted (its wParam), 0 when none is made */
+static uint64_t translate(const ss_tmsg *m)
 {
-    focus_hwnd = WIN_BUTTON;
-    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
-    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 1));
-    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
-    expect_none("a composition in a window that is no text field");
-    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3044u, 1));
-    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x3044u, 1));
-    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x306Bu, 0));
-    expect_none("a commit in a window that is no text field");
-    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
-    expect_none("a cancel in a window that is no text field");
-    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 2));
-    CHECK(ss_input_host_key(SS_IN_KUP, 0x41u, 0x1eu, 2));
-    drain();
-    CHECK(ngot == 2u);
-    CHECK(got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x41u);
-    CHECK(got[1].hwnd == WIN_BUTTON && got[1].msg == WM_KEYUP_ && got[1].wp == 0x41u);
+    unsigned char buf[64];
+    uint64_t made;
+
+    memset(buf, 0, sizeof buf);
+    memcpy(buf + SS_MSG_OFF_HWND, &m->hwnd, sizeof m->hwnd);
+    memcpy(buf + SS_MSG_OFF_MESSAGE, &m->msg, sizeof m->msg);
+    memcpy(buf + SS_MSG_OFF_WPARAM, &m->wp, sizeof m->wp);
+    memcpy(buf + SS_MSG_OFF_LPARAM, &m->lp, sizeof m->lp);
+    nposted = 0;
+    made = (uint64_t)ss_input_translate("TranslateMessage", (uint64_t)(uintptr_t)buf);
+    CHECK(made == nposted);
+    return made ? posted_wp : 0;
 }
 
-static void text_window(void)
+/* a key-down of the focus window and its TranslateMessage: the WM_CHAR made (its wParam), 0 when none is made */
+static uint64_t key_down(uint64_t vk, uint32_t scan, uint32_t flags)
+{
+    ss_tmsg m;
+
+    CHECK(ss_input_host_key(SS_IN_KDOWN, (uint32_t)vk, scan, (int)flags));
+    CHECK(ss_input_synth(0, 0, 0, 0, 1, SS_QS_KEY, &m) == 1);
+    CHECK(m.msg == WM_KEYDOWN_ && m.hwnd == focus_hwnd);
+    if (translate(&m) == 0) return 0;
+    CHECK(posted_msg == WM_CHAR_);
+    return posted_wp;
+}
+
+static void key_up(uint64_t vk, uint32_t scan)
+{
+    ss_tmsg m;
+
+    CHECK(ss_input_host_key(SS_IN_KUP, (uint32_t)vk, scan, 0));
+    CHECK(ss_input_synth(0, 0, 0, 0, 1, SS_QS_KEY, &m) == 1);
+    CHECK(m.msg == WM_KEYUP_ && m.hwnd == focus_hwnd);
+}
+
+/* a composition, its update, its commit and a cancel in the window h (the button and the text field alike): the take-away Backspace of each unit that is replaced or ended, and the unit as WM_CHAR */
+static void composition_in(uint64_t h)
+{
+    focus_hwnd = h;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == h && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 1));
+    drain();
+    CHECK(ngot == 2u && got[0].hwnd == h && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(got[1].hwnd == h && got[1].msg == WM_CHAR_ && got[1].wp == 0x3088u);
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == h && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x3044u, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == h && got[0].msg == WM_CHAR_ && got[0].wp == 0x3044u);
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x306Bu, 0));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == h && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    expect_none("a cancel with no composition");
+}
+
+/* a composition that moves to another focus window: the first window keeps the units it was given (no take-away there), the second window takes the new composition */
+static void composition_follows_the_focus(void)
 {
     focus_hwnd = WIN_EDIT;
     CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
     drain();
     CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    focus_hwnd = WIN_BUTTON;
     CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 1));
     drain();
-    CHECK(ngot == 2u && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
-    CHECK(got[1].msg == WM_CHAR_ && got[1].wp == 0x3088u);
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_CHAR_ && got[0].wp == 0x3088u);
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+}
+
+/* the keys an IME took (SS_IN_KEY_IME) are withheld from the window that holds the composition only: the others get them as keys */
+static void ime_keys_wait_for_the_composition(void)
+{
+    focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_);
+    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 2));
+    CHECK(ss_input_host_key(SS_IN_KUP, 0x41u, 0x1eu, 2));
+    expect_none("an IME key in the window with the composition");
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 2u && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u && got[1].msg == WM_CHAR_ && got[1].wp == 0x306Bu);
+    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 0));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x41u);
+    CHECK(ss_input_host_key(SS_IN_KUP, 0x41u, 0x1eu, 0));
+    drain();
+    CHECK(ngot == 1u && got[0].msg == WM_KEYUP_);
+    focus_hwnd = WIN_BUTTON;
+    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 2));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x41u);
+    CHECK(ss_input_host_key(SS_IN_KUP, 0x41u, 0x1eu, 2));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYUP_);
+}
+
+/* a composition ends with its commit or its cancel, in any window (a button too): after that the window gets the IME keys again, Space and Enter with their characters */
+static void composition_end_releases_ime_keys(void)
+{
+    focus_hwnd = WIN_BUTTON;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 2u && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u && got[1].msg == WM_CHAR_ && got[1].wp == 0x306Bu);
+    CHECK(key_down(0x20u, 0x39u, 2u) == 0x20u);
+    key_up(0x20u, 0x39u);
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3044u, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_CHAR_ && got[0].wp == 0x3044u);
     CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
     drain();
     CHECK(ngot == 1u && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
-    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x3044u, 1));
-    drain();
-    CHECK(ngot == 1u && got[0].msg == WM_CHAR_ && got[0].wp == 0x3044u);
-    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 2));
-    CHECK(ss_input_host_key(SS_IN_KUP, 0x41u, 0x1eu, 2));
-    expect_none("an IME key in a text field");
-    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x41u, 0x1eu, 0));
-    drain();
-    CHECK(ngot == 1u && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x41u);
+    CHECK(key_down(0x0Du, 0x1Cu, 2u) == '\r');
+    key_up(0x0Du, 0x1Cu);
 }
 
-/* the state of a key follows it whichever window gets its messages: an IME key-up in a text field after its key-down in a button leaves no key down behind */
+/* the first key of a composition arrives before compositionstart (keyCode 229, so the flag is set) in a window that holds no composition: it reaches the window as a key, but TranslateMessage
+ * makes no letter from it (the composed text comes as text records); Space, Enter and Escape keep their characters (they confirm, cancel or delete in a window with no composition) */
+static void ime_key_types_no_letter_without_a_composition(void)
+{
+    focus_hwnd = WIN_BUTTON;
+    CHECK(key_down(0x41u, 0x1Eu, 2u) == 0);
+    key_up(0x41u, 0x1Eu);
+    CHECK(key_down(0x20u, 0x39u, 2u) == 0x20u);
+    key_up(0x20u, 0x39u);
+    CHECK(key_down(0x0Du, 0x1Cu, 2u) == '\r');
+    key_up(0x0Du, 0x1Cu);
+    CHECK(key_down(0x1Bu, 0x01u, 2u) == 0x1Bu);
+    key_up(0x1Bu, 0x01u);
+    CHECK(key_down(0x42u, 0x30u, 0u) == 'b');
+    key_up(0x42u, 0x30u);
+}
+
+/* the state of a key follows it whichever window gets its messages: an IME key-down in a button, its key-up withheld in the text field that composes, leaves no key down behind */
 static void key_state_across_focus(void)
 {
     focus_hwnd = WIN_BUTTON;
@@ -153,19 +258,69 @@ static void key_state_across_focus(void)
     drain();
     CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_);
     focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3044u, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_);
     CHECK(ss_input_host_key(SS_IN_KUP, 0x42u, 0x30u, 2));
-    expect_none("an IME key-up in a text field");
+    expect_none("an IME key-up in the window with the composition");
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0x3044u, 1));
+    drain();
+    CHECK(ngot == 2u);
     CHECK(ss_input_host_key(SS_IN_KDOWN, 0x42u, 0x30u, 0));
     drain();
     CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x42u);
     CHECK((got[0].lp & (1u << 30)) == 0);
+    key_up(0x42u, 0x30u);
+}
+
+/* the characters a key makes follow what the page sends (keymap.ts keyTyped): the typed unit (ss_input.h SS_IN_KEY_UNIT_SHIFT) is the WM_CHAR, a key without one keeps the US layout, and the
+ * page's CapsLock state (SS_IN_KEY_LOCKS / SS_IN_KEY_CAPS) is the toggle the US fallback reads */
+static void typed_characters(void)
+{
+    focus_hwnd = WIN_EDIT;
+    CHECK(key_down(0xA0u, 0x2Au, 0u) == 0);
+    CHECK(key_down(0x32u, 0x03u, 0x22u << 8) == 0x22u);
+    key_up(0x32u, 0x03u);
+    key_up(0xA0u, 0x2Au);
+    CHECK(key_down(0x61u, 0x4Fu, ((uint32_t)'1' << 8)) == '1');
+    key_up(0x61u, 0x4Fu);
+    CHECK(key_down(0x41u, 0x1Eu, 16u | 4u) == 'A');
+    key_up(0x41u, 0x1Eu);
+    CHECK(key_down(0x42u, 0x30u, 16u) == 'b');
+    key_up(0x42u, 0x30u);
+    CHECK(key_down(0x43u, 0x2Eu, 0u) == 'c');
+    key_up(0x43u, 0x2Eu);
+}
+
+/* DefWindowProcW of the composition messages, in any focus window: the default IME window is not drawn in this model, so the default processing is handled with the result 0 (a window whose
+ * procedure forwards them to DefWindowProc keeps running: no ss_stop) */
+static void ime_messages_default_processing(void)
+{
+    static const uint32_t msgs[] = { SS_WM_IME_STARTCOMPOSITION, SS_WM_IME_COMPOSITION, SS_WM_IME_ENDCOMPOSITION };
+    static const uint64_t hwnds[] = { WIN_BUTTON, WIN_EDIT };
+    unsigned i, j;
+
+    for (i = 0; i < sizeof msgs / sizeof msgs[0]; i++) {
+        for (j = 0; j < sizeof hwnds / sizeof hwnds[0]; j++) {
+            uint64_t res = 99u;
+
+            CHECK(ss_input_defproc("DefWindowProcW", hwnds[j], msgs[i], 0, 0, &res) == 1);
+            CHECK(res == 0u);
+        }
+    }
 }
 
 int main(void)
 {
-    non_text_window();
-    text_window();
+    composition_in(WIN_BUTTON);
+    composition_in(WIN_EDIT);
+    composition_follows_the_focus();
+    ime_keys_wait_for_the_composition();
+    composition_end_releases_ime_keys();
+    ime_key_types_no_letter_without_a_composition();
     key_state_across_focus();
-    printf("ok ss_input IME text routing\n");
+    typed_characters();
+    ime_messages_default_processing();
+    printf("ok ss_input IME composition routing\n");
     return 0;
 }

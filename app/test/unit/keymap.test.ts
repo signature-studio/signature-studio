@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { IN, TEXT_OP, type RawInput } from '../../src/input/events.ts';
-import { ImeComposer, keyInfo, keyPolicy, KEY_TABLE, textRecords, utf16Units } from '../../src/input/keymap.ts';
+import {
+  ImeComposer,
+  KEY_FLAG,
+  keyInfo,
+  keyPolicy,
+  KEY_TABLE,
+  keyTyped,
+  textRecords,
+  utf16Units,
+} from '../../src/input/keymap.ts';
 import { InputTracker } from '../../src/input/tracker.ts';
 
 const ev = (
@@ -101,6 +110,54 @@ describe('KeyboardEvent.code -> virtual key, scan code, extended flag', () => {
     expect(keyInfo('Nope')).toBeNull();
     expect(keyInfo('constructor')).toBeNull();
     expect(keyInfo('__proto__')).toBeNull();
+  });
+  it('the keys of a JIS keyboard: ろ, ¥, 変換, 無変換 and カタカナ/ひらがな', () => {
+    expect(keyInfo('IntlRo')).toEqual({ vk: 0xe2, scan: 0x73, ext: false });
+    expect(keyInfo('IntlYen')).toEqual({ vk: 0xdc, scan: 0x7d, ext: false });
+    expect(keyInfo('Convert')).toEqual({ vk: 0x1c, scan: 0x79, ext: false });
+    expect(keyInfo('NonConvert')).toEqual({ vk: 0x1d, scan: 0x7b, ext: false });
+    expect(keyInfo('KanaMode')).toEqual({ vk: 0x15, scan: 0x70, ext: false });
+  });
+});
+
+describe('the character a key prints (keyTyped): the engine makes WM_CHAR from it', () => {
+  const typed = (o: Partial<Parameters<typeof keyTyped>[0]>) => ({ ...ev('KeyA'), ...o });
+  it('a key-down types the one code unit its key prints: a letter, a JIS symbol (Shift+2 is the quotation mark), a space', () => {
+    expect(keyTyped(typed({ key: 'a' }), true, false).unit).toBe(0x61);
+    expect(keyTyped(typed({ code: 'Digit2', key: '"', shiftKey: true }), true, false).unit).toBe(0x22);
+    expect(keyTyped(typed({ code: 'IntlYen', key: '¥' }), true, false).unit).toBe(0xa5);
+    expect(keyTyped(typed({ code: 'Space', key: ' ' }), true, false).unit).toBe(0x20);
+  });
+  it('the keypad types its digit with NumLock on, and nothing with it off (the key is then a name, like End)', () => {
+    expect(keyTyped(typed({ code: 'Numpad1', key: '1' }), true, false).unit).toBe(0x31);
+    expect(keyTyped(typed({ code: 'Numpad1', key: 'End' }), true, false).unit).toBe(0);
+  });
+  it('a key that types nothing has unit 0: a name (Enter, ArrowLeft), a dead key, a key-up, an IME key', () => {
+    expect(keyTyped(typed({ code: 'Enter', key: 'Enter' }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: 'Dead' }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: 'a' }), false, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: 'a', keyCode: 229 }), true, true).unit).toBe(0);
+  });
+  it('Ctrl, Alt and Meta keys type nothing (the control character comes from the engine), and so do a control character and a surrogate', () => {
+    expect(keyTyped(typed({ key: 'c', ctrlKey: true }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: 'q', altKey: true }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: 'w', metaKey: true }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: '\u0001' }), true, false).unit).toBe(0);
+    expect(keyTyped(typed({ key: '\ud842' }), true, false).unit).toBe(0);
+  });
+  it('AltGr types the character of its layout (Windows reports it as Ctrl+Alt with AltGraph on); a Ctrl+Alt chord without AltGraph still types nothing', () => {
+    const altGr = { key: '@', ctrlKey: true, altKey: true, getModifierState: (n: string) => n === 'AltGraph' };
+    const chord = { key: 'q', ctrlKey: true, altKey: true, getModifierState: () => false };
+    expect(keyTyped(typed(altGr), true, false).unit).toBe(0x40);
+    expect(keyTyped(typed(chord), true, false).unit).toBe(0);
+  });
+  it('the lock state of the page (getModifierState) is the lock state of the event; null when the event has none', () => {
+    const on = { getModifierState: (n: string) => n === 'CapsLock' };
+    expect(keyTyped(typed({ ...on }), true, false).locks).toEqual({ caps: true, num: false });
+    expect(keyTyped(typed({}), true, false).locks).toBeNull();
+  });
+  it("the flag bits of the ext word are the engine's (ss_input.h SS_IN_KEY_*)", () => {
+    expect(KEY_FLAG).toEqual({ EXT: 1, IME: 2, CAPS: 4, NUM: 8, LOCKS: 16 });
   });
 });
 
