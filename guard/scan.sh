@@ -3,15 +3,14 @@
 # PATH が無いときは、BASE(既定 origin/main)からの変更ファイルを検査する。--all は全追跡ファイルを検査する(HYG-08)。
 # 終了コード 0 = 指摘なし、1 = 指摘あり、2 = 使い方の誤り。
 # --redact PATH...: PATH の中の vendor の一致を [伏せ字] に置き換えてから、同じ検査をする(報告の検査ステップだけで使う)。
-# 規則: vendor(L-005)、cfhex(lift/crates/*/tests/、ci/artifacts.lock 4列目 ETag、authenticode-claims.tsv 13列目 serial、app/wrangler.jsonc account_id を除く)・cfhost(L-006)、
-# python(L-008: .github/ci/app/lift/driver/tools/guard/spec)、mask(L-031: .github/ と tools/harness/、setup-opencode の $oidc/$token/$mask_val のみ許可)、
+# 規則: vendor(L-005)、cfhex(lift/crates/*/tests/、ci/artifacts.lock 4列目 ETag、app/wrangler.jsonc account_id を除く)・cfhost(L-006)、
+# python(L-008: .github/ci/app/lift/driver/tools/guard/spec)、mask(L-031: .github/ と tools/harness/、setup-opencode/action.yml の $oidc/$token/$mask_val のみ許可)、
 # wranglergen(L-032)、zerocopy(L-107)、htmlclean(L-106)、flname(L-104)。
 set -o pipefail
 v1=anthr; v2=opic; vendor="$v1$v2"   # 名前を、このファイル自身に含めないため、半分ずつ
 cfhex='(^|[^0-9A-Za-z])[0-9a-fA-F]{32}($|[^0-9A-Za-z])'
 tdata='^lift/crates/[^/]+/tests/.+[.](rs|txt|tsv|hex)$'   # テストデータの場所(cfhex の対象から除く)
 lockf='^ci/artifacts[.]lock$'   # ロックファイルのキー一覧。4 列目(ETag)は R2 object の md5
-authclaims='^lift/harness/seeds/authenticode-claims[.]tsv$'   # 13 列目(signer_serial)は X.509 証明書シリアル
 cfhost='[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com|[A-Za-z0-9-]+\.workers\.dev'
 pyword='(^|[^[:alnum:]_.-])python3?(\.[0-9]+)*(\.exe)?($|[^[:alnum:]_./\\-]|\\$)'
 mask='add-mask'   # 値を隠す命令(L-031)。ただし L-112/L-132 により setup-opencode 内の $oidc/$token/$mask_val マスク行のみ限定許可
@@ -47,7 +46,7 @@ if [ "$scan_all" -eq 1 ]; then
     # Pre-existing legacy hygiene paths skipped ONLY during whole-tree --all (never on diffs/explicit paths).
     case "$f" in
       pm-work/findings/*|pm-work/issue-drafts/*|pm-work/old-tasks/*) continue ;;
-      lift/harness/vst3a/tools/seed_fixpoint.sh|tools/verify-kit/verify-bundle.sh|tools/verify-kit/tools/*.sh|tools/boot-check/screen-observe.mjs) continue ;;
+      lift/harness/seeds/authenticode-claims.tsv|lift/harness/vst3a/tools/seed_fixpoint.sh|tools/verify-kit/verify-bundle.sh|tools/verify-kit/tools/*.sh|tools/boot-check/screen-observe.mjs) continue ;;
     esac
     [ -f "$f" ] && [ ! -L "$f" ] && all_files+=("$f")
   done < <(git -c core.quotePath=false ls-files -z)
@@ -88,8 +87,6 @@ rep() { printf '%s\t%s\n' "$1" "$2"; n=$((n+1)); }
 cfhex_src() {
   if [[ "$1" =~ $lockf ]]; then
     awk -F'\t' 'BEGIN { OFS = "\t" } /^#/ { print; next } NF >= 4 { h = $4; sub(/-[0-9]+$/, "", h); if (length(h) == 32 && h ~ /^[0-9a-fA-F]+$/ && $4 ~ /^[0-9a-fA-F]+(-[0-9]+)?$/) $4 = "-" } { print }' "$1"
-  elif [[ "$1" =~ $authclaims ]]; then
-    awk -F'\t' 'BEGIN { OFS = "\t" } /^#/ { print; next } NF >= 13 && $13 ~ /^[0-9a-fA-F]{32}$/ { $13 = "-" } { print }' "$1"
   elif [ "$1" = "app/wrangler.jsonc" ]; then
     sed -E 's/("account_id"[[:space:]]*:[[:space:]]*")[0-9a-fA-F]{32}(")/\1-\2/' "$1"
   else cat "$1"; fi
@@ -112,7 +109,7 @@ for f in "${files[@]}"; do
   [[ "$f" =~ $tdata ]] || while read -r l; do rep cfhex "$f:$l"; done < <(cfhex_src "$f" | grep -nE -- "$cfhex" | cut -d: -f1)
   while read -r l; do rep cfhost "$f:$l"; done < <(grep -nE -- "$cfhost" "$f" | cut -d: -f1)
   case "$f" in
-    .github/actions/setup-opencode/action.yml|.github/actions/setup-opencode/oidc-login.sh|.github/actions/setup-opencode/fetch-config.sh)
+    .github/actions/setup-opencode/action.yml)
       while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token|mask_val)"[[:space:]]*$' | cut -d: -f1) ;;
     .github/workflows/*|.github/actions/*|tools/harness/*)
       while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;;

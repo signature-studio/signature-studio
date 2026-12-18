@@ -32,15 +32,23 @@ function escapeGitHubData(value) {
   return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 }
 
-function extractStep3Script() {
+function extractStep3Scripts() {
   const actionRaw = fs.readFileSync(actionPath, 'utf8');
-  assert.match(actionRaw, /fetch-config\.sh/, 'setup-opencode/action.yml must invoke fetch-config.sh');
-  const script = fs.readFileSync(fetchConfigScriptPath, 'utf8');
-  assert.match(script, /export PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin/);
-  assert.match(script, new RegExp(`bws_sha256='${PINNED_BWS_SHA256}'`));
-  assert.doesNotMatch(script, /--access-token/);
-  assert.doesNotMatch(script, /\bnode\b/);
-  return script;
+  const step3Match =
+    /name: Fetch OpenCode config from Bitwarden Secrets Manager[^\n]*\n[\s\S]*?run: \|\n((?:        [^\n]*\n?)+)/.exec(
+      actionRaw,
+    );
+  assert.ok(step3Match, 'setup-opencode/action.yml must contain step 3 run block');
+  const actionStep = step3Match[1].replace(/^        /gm, '');
+  assert.match(actionStep, /fetch-config\.sh/, 'setup-opencode/action.yml step 3 must invoke fetch-config.sh');
+  assert.match(actionStep, /echo "::add-mask::\$mask_val"/, 'setup-opencode/action.yml must mask $mask_val');
+  const helper = fs.readFileSync(fetchConfigScriptPath, 'utf8');
+  assert.match(helper, /export PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin/);
+  assert.match(helper, new RegExp(`bws_sha256='${PINNED_BWS_SHA256}'`));
+  assert.doesNotMatch(helper, /--access-token/);
+  assert.doesNotMatch(helper, /\bnode\b/);
+  assert.doesNotMatch(helper, /add-mask/, 'fetch-config.sh must not contain add-mask (L-031)');
+  return { actionStep, helper };
 }
 
 function parseGitHubEnvHeredoc(raw) {
@@ -101,12 +109,15 @@ function runStep3Harness(opts = {}) {
       fs.writeFileSync(payloadFile, opts.payloadJson, 'utf8');
     }
 
-    let script = extractStep3Script();
+    const actionDir = path.join(tmp, 'action');
+    fs.mkdirSync(actionDir, { recursive: true });
+    let { actionStep, helper } = extractStep3Scripts();
     if (!opts.keepRealSha256) {
-      assert.ok(script.includes(`bws_sha256='${PINNED_BWS_SHA256}'`));
-      script = script.replace(`bws_sha256='${PINNED_BWS_SHA256}'`, `bws_sha256='${zipSha256}'`);
+      assert.ok(helper.includes(`bws_sha256='${PINNED_BWS_SHA256}'`));
+      helper = helper.replace(`bws_sha256='${PINNED_BWS_SHA256}'`, `bws_sha256='${zipSha256}'`);
     }
-    fs.writeFileSync(stepScriptPath, script, { mode: 0o700 });
+    fs.writeFileSync(path.join(actionDir, 'fetch-config.sh'), helper, { mode: 0o700 });
+    fs.writeFileSync(stepScriptPath, `#!/usr/bin/env bash\nset -euo pipefail\n${actionStep}\n`, { mode: 0o700 });
 
     fs.writeFileSync(
       fakeBws,
@@ -190,6 +201,7 @@ exec bash "$TEST_STEP_SCRIPT"
       PATH: process.env.PATH,
       HOME: realHome,
       RUNNER_TEMP: runnerTemp,
+      GITHUB_ACTION_PATH: actionDir,
       GITHUB_ENV: opts.omitGithubEnv ? '' : githubEnv,
       BWS_ACCESS_TOKEN: opts.bwsAccessToken !== undefined ? opts.bwsAccessToken : 'dummy-bws-token-abc-123456',
       BWS_SECRET_ID: opts.bwsSecretId !== undefined ? opts.bwsSecretId : VALID_SECRET_ID,
@@ -321,7 +333,8 @@ test('setup-opencode Step 3: exports multiline JSONC verbatim byte-for-byte with
 });
 
 test('setup-opencode Step 3: passes arbitrary untouched JSONC content through without parsing or rejecting keys', () => {
-  const opaqueJsonc = '{\n  // untouched owner-managed config with arbitrary keys & trailing comma\n  "customKey": 123,\n  "plugins": ["any-plugin"],\n}';
+  const opaqueJsonc =
+    '{\n  // untouched owner-managed config with arbitrary keys & trailing comma\n  "customKey": 123,\n  "plugins": ["any-plugin"],\n}';
   const res = runStep3Harness({
     bwsMode: 'succeed',
     payloadJson: JSON.stringify({ id: VALID_SECRET_ID, value: opaqueJsonc }),
@@ -333,7 +346,8 @@ test('setup-opencode Step 3: passes arbitrary untouched JSONC content through wi
 });
 
 test('setup-opencode Step 3: transient rate-limit and empty/malformed responses retry with backoff+jitter and succeed', () => {
-  const cfg = '{"plugins":[{"package":"@devtheops/opencode-plugin-otel","options":{"endpoint":"https://otel.retry.example:4317"}}]}';
+  const cfg =
+    '{"plugins":[{"package":"@devtheops/opencode-plugin-otel","options":{"endpoint":"https://otel.retry.example:4317"}}]}';
   const res = runStep3Harness({
     bwsMode: 'retry-then-succeed',
     payloadJson: JSON.stringify({ id: VALID_SECRET_ID, value: cfg }),
@@ -437,8 +451,21 @@ test('L-132 llm-review buildReadOnlyOpenCodeConfig narrows plugin.use deny to lo
       );
     }
     const perms = cfg.agents[role].permissions;
-    for (const action of ['edit', 'bash', 'webfetch', 'websearch', 'question', 'task', 'external_directory', 'todowrite', 'skill']) {
-      assert.ok(perms.some((p) => p.action === action && p.resource === '*' && p.effect === 'deny'), `${role} must deny ${action}`);
+    for (const action of [
+      'edit',
+      'bash',
+      'webfetch',
+      'websearch',
+      'question',
+      'task',
+      'external_directory',
+      'todowrite',
+      'skill',
+    ]) {
+      assert.ok(
+        perms.some((p) => p.action === action && p.resource === '*' && p.effect === 'deny'),
+        `${role} must deny ${action}`,
+      );
     }
   }
 
@@ -447,7 +474,9 @@ test('L-132 llm-review buildReadOnlyOpenCodeConfig narrows plugin.use deny to lo
   assert.equal(evalPluginUseDecision(workerCfg.policies, '/repo/.opencode/plugins/evil.js'), 'deny');
   assert.equal(evalPluginUseDecision(workerCfg.policies, '@devtheops/opencode-plugin-otel'), 'allow');
   assert.ok(
-    workerCfg.agents.worker.permissions.some((p) => p.action === 'edit' && p.resource === '.opencode/*' && p.effect === 'deny'),
+    workerCfg.agents.worker.permissions.some(
+      (p) => p.action === 'edit' && p.resource === '.opencode/*' && p.effect === 'deny',
+    ),
     'worker permissions must deny edit .opencode/*',
   );
 
@@ -521,7 +550,11 @@ test('L-132 .opencode/** defense-in-depth: worker-forbidden in constants/diff-re
       reviews: approvedReview,
       checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), okRun('CodeQL', 3)],
     });
-    assert.equal(decision.action, 'skip', `PR #${pr.number} touching ${pluginFile} must skip auto-merge even with auto-merge label`);
+    assert.equal(
+      decision.action,
+      'skip',
+      `PR #${pr.number} touching ${pluginFile} must skip auto-merge even with auto-merge label`,
+    );
     assert.match(decision.reason, /human merge/);
   }
 
@@ -555,7 +588,11 @@ test('L-132 .opencode/** defense-in-depth: worker-forbidden in constants/diff-re
     patchText: `diff --git a/${bwsSpecFile} b/${bwsSpecFile}\ndeleted file mode 100644\n--- a/${bwsSpecFile}\n+++ /dev/null\n@@ -1 +0,0 @@\n-// deleted\n`,
     headRef: 'agent/issue-999',
   });
-  assert.equal(workerSpecDelete.pass, false, 'diff-review must block worker PR deleting spec/setup-opencode-bws.test.mjs');
+  assert.equal(
+    workerSpecDelete.pass,
+    false,
+    'diff-review must block worker PR deleting spec/setup-opencode-bws.test.mjs',
+  );
   const nonWorkerSpecEdit = evaluateAutoMerge({
     pr: {
       number: 1001,
@@ -570,7 +607,11 @@ test('L-132 .opencode/** defense-in-depth: worker-forbidden in constants/diff-re
     reviews: approvedReview,
     checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), okRun('CodeQL', 3)],
   });
-  assert.equal(nonWorkerSpecEdit.action, 'skip', 'PR modifying spec/setup-opencode-bws.test.mjs must skip auto-merge without auto-merge label');
+  assert.equal(
+    nonWorkerSpecEdit.action,
+    'skip',
+    'PR modifying spec/setup-opencode-bws.test.mjs must skip auto-merge without auto-merge label',
+  );
 
   // 5. .gitignore comment reconciliation & zero tracked .opencode files
   const gitignore = fs.readFileSync(path.join(repo, '.gitignore'), 'utf8');

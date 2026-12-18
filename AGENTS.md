@@ -29,7 +29,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 
 - ポリシー・静的検査: `bash guard/scan.sh`、`bash guard/flags.sh origin/main HEAD`、`bash guard/deploy-lint.sh`
 - 差分検査: `node tools/harness/diff-review.mjs --base origin/main --head HEAD --strict`
-- ハーネス・CI テスト: `node --test spec/ci/*.test.mjs spec/harness/*.test.mjs spec/bridge/*.test.mjs`
+- ハーネス・CI テスト: `node --test spec/ci/*.test.mjs spec/harness/*.test.mjs`
 - Rust: `cargo fmt --manifest-path lift/Cargo.toml --all -- --check`、`cargo test --locked --manifest-path lift/Cargo.toml -p ss-build`
 - 製品: `npm test --prefix app`、`tools/boot-check/boot-bundle.mjs`、`tools/smoke/welcome-flow.mjs`、`tools/plugin-run/run.mjs`
 

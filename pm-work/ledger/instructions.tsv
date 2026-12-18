@@ -5,7 +5,7 @@ L-003	2026-11-08	gen2 msg_1b7b15f58001NenKr0f1iII6u0	明示的な停止の指示
 L-004	2026-11-08	gen2 msg_1b85eab66001eRrcUcythg6xrd	ワークツリーは gwq で管理する	manual
 L-005	2026-11-08	gen2(2 代目の削除)	ベンダー名の文字列を成果物に含めない	guard:guard/scan.sh#vendor
 L-006	2026-11-12	gen3(11-12・11-16 の run の削除)	Cloudflare の識別子(アカウント ID・ホスト名)を公開ログとファイルに出さない	guard:guard/scan.sh#cfhex;guard:guard/scan.sh#cfhost
-L-007	2026-11-16	gen3 msg_1e3906868001R9PZIMtXtF5cfB	deploy.yml は 100 行以内・1 行 80 字以内。シェルスクリプトを実行しない。再利用ワークフロー・composite action・Makefile を作らない	superseded:L-100
+L-007	2026-11-16	gen3 msg_1e3906868001R9PZIMtXtF5cfB	deploy.yml は 100 行以内・1 行 80 字以内。シェルスクリプトを実行しない。再利用ワークフロー・composite action・Makefile を作らない	superseded:L-136;adr:ADR-011;guard:guard/deploy-lint.sh;test:spec/ci/workflows.test.mjs
 L-008	2026-10-11	gen1 msg_12ab668710014S8R9wQAssjbqi	Python は調査・検証だけ。本番の経路と製品に使わない	guard:guard/scan.sh#python
 L-009	2026-11-17	gen3 msg_1e9ff0e38001SAKPje2dgbdGWn	作業は全て Actions で行う。このマシンの subagent で実プロダクトの作業をしない	workflow:worker.yml
 L-010	2026-10-18	gen1 msg_14e6d77e9001qw2ML4TRw84HYD	wrangler deploy を実行しない。cf・wrangler の CLI を使わない	workflow:ci.yml;manual
@@ -38,7 +38,7 @@ L-036	2026-11-21	依頼者	動いていない物を、動いていると報告�
 L-037	2026-11-21	依頼者	2 行足すだけのような機械的な作業に、エージェントを使わない。タスクの最低粒度を、厳し目に設定する	guard:tools/harness/pm/validate.mjs;guard:tools/harness/task-accept.mjs
 L-038	2026-11-21	依頼者	エージェントに行わせるタスクは、1 件ごとに、内容を記述したファイルを持ち、内容が互いに異なる。同じ型から機械的に作った同一内容のタスクを、エージェントに行わせない	manual
 L-039	2026-11-21	依頼者	設計を改める。(1) queue/kinds/lower.md を削除する(2) .github/workflows/agent.yml の on は、Issues の作成・更新、PR の作成・更新、Issues・PR のコメント作成だけを認める。workflow_dispatch は Issue 番号の入力だけを許す。ブロッカー解除を検知する event があれば、workflow_dispatch は許さない(3) Issue の中に、タスクに関する全ての情報を含める(4) queue/・ci/tasks/・driver/ を全て削除する(5) マイルストーンは GitHub Milestones に、タスクは Issues とその Sub-Issues に格納する(6) タスクの依存関係を blocking/blocked-by で示し、ブロッカーのないタスクは即座に起動する。Issue の作成で起動してブロッカーがある場合、run は即座に終了する(7) PM 資料は全て pm-work/ に格納する	superseded:L-136;adr:ADR-011;guard:guard/deploy-lint.sh;test:spec/ci/workflows.test.mjs
-L-040	2026-11-21	依頼者	Milestones・Issues・ラベル・PR は、下書きを依頼者に見せて承認を得てから作る。承認までは、Milestones も書き込まない	superseded:L-131
+L-040	2026-11-21	依頼者	Milestones・Issues・ラベル・PR は、下書きを依頼者に見せて承認を得てから作る。承認までは、Milestones も書き込まない	manual
 L-041	2026-11-21	依頼者	新設計でも、ブロッカーの無いタスクを常に 60 件以上保ち、60 の runner を動かし続ける。Issue の起票は、初期投入で終わらせず、持続的に回す	workflow:pm.yml
 L-042	2026-11-21	依頼者	engine wasm の大きさの目標は無い。単一の wasm の上限は、ブラウザが読み込める約 1GB で、超える場合は分割する	manual
 L-043	2026-11-21	依頼者	OTT・Serum 2・Vital のインストーラは、前任者の頃から R2 に在る。取得経路を依頼者に問わない	manual
@@ -115,7 +115,7 @@ L-113	2026-12-03	依頼者	GitHub Repository Variables に OPENCODE_MODEL_SLOW�
 L-114	2026-12-04	依頼者	GitHub Actions から Workers（pm-work/project-bridge）へ OIDC 認証付きでアクセスする構成（src/oidc.ts の Hono ミドルウェアで /kill-switch 等を検証する二重防御）は、依頼者が提案し検討したが低優先度かつ必須ではないため保留とし、将来的に必要になった場合に実装へ移る	manual
 L-115	2026-12-04	依頼者(是正指示)	一定時間おきに止まっている状態を叩き起こす構成（タイマーによる停止中チケットやサーキットブレーカーの再起動）は採用せず、キルスイッチの Workers 側監視のみ例外的に許可する。「動き続けている」ことと「プロジェクトが前進している」ことを混同せず、作業者・PM ともに現在の実コードに基づく根拠ある判断で前進させる	test:spec/bridge/state-machine.test.mjs
 L-116	2026-12-04	依頼者	ハーネス・ワークフロー・oc-bridge の変更やデバッグ前に必ずローカル cf CLI で KILL_SWITCH_KV の agent_kill_switch を "on" にし（wrangler 禁止）、マージ・デプロイ・検証完了後にのみ "off" へ戻す。すべてのイベントチェーン遷移からデッドエンドを排除し（L-115 厳守）、監視と改善を継続的に往復する。またハーネス保守・監視担当はプロダクトチケット・Project #3 ステータス・作業者 PR へ一切介入せずハーネスとドキュメント改善のみに専念する	superseded:L-122;manual
-L-117	2026-12-05	依頼者	GitHub Actions 60 並列ランナーを最大限活用するため、pm-triage の人工的なオープンチケット数上限・24 時間起票数上限および oc-bridge の人工的な並列起動数上限を後方互換シムなし（L-103・L-108）で全廃する。さらに「チケットはマージまで停止しない」原則を徹底し、すべての再試行回数上限によるサーキットブレーカー停止を全廃して、L-113（OPENCODE_MODEL_SLOW 単発）と L-115（定期タイマー再起動禁止）を厳守したまま作業・復旧・前提タスク分解を無停止で継続させる	superseded:L-134;test:spec/bridge/state-machine.test.mjs
+L-117	2026-12-05	依頼者	GitHub Actions 60 並列ランナーを最大限活用するため、pm-triage の人工的なオープンチケット数上限・24 時間起票数上限および oc-bridge の人工的な並列起動数上限を後方互換シムなし（L-103・L-108）で全廃する。さらに「チケットはマージまで停止しない」原則を徹底し、すべての再試行回数上限によるサーキットブレーカー停止を全廃して、L-113（OPENCODE_MODEL_SLOW 単発）と L-115（定期タイマー再起動禁止）を厳守したまま作業・復旧・前提タスク分解を無停止で継続させる	adr:ADR-008;test:spec/bridge/state-machine.test.mjs
 L-118	2026-12-05	依頼者(是正指示)	Issue #1675（PR #1677）を契機とする L-037 精緻化の直接是正指示: #1675 のような 2 秒で終わる雑務（E2E 未網羅 1〜4 行の細切れ切り出しや .tsv 理由文の書き換えのみ）にチケットとエージェントを割り当ててはならない。L-037 の一律 S 禁止を見直し、S・M サイズ自体は廃止せず実態どおりに運用し（S=クラッシュ修正など焦点を絞った不具合修正、M=単一プラグイン追加や領域単位の E2E 網羅、L/XL=複数サブシステム・複数プラグインバッチ・大規模設計課題、XS=起票禁止）、さらに「〇〇を確認する」「〇〇の症状と原因を突き止める」といった調査・確認のみの作業はチケットを起票せず PM エージェント自身が読み取り専用で実施したうえで具体的な修正・実装タスクのみを起票する	guard:tools/harness/pm/validate.mjs
 L-119	2026-12-07	依頼者(緊急是正指示)	30 件の In review チケット停滞（稼働 Actions 4 件）を契機とする緊急是正指示: Workers まであるのにチケットが止まる状態（キルスイッチ ON 期間中の非受動 Webhook 取りこぼしおよび通常系イベントチェーン欠陥）を解消し、エージェント出力を起点（pull_request・issue_comment 等）に途切れなく後続へ遷移させる	test:spec/bridge/state-machine.test.mjs
 L-120	2026-12-08	依頼者	oc-bridge に pr:write（pull_requests: write）を付与した	test:spec/bridge/dependabot.test.mjs;manual

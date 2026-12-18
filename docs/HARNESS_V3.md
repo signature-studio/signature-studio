@@ -85,7 +85,7 @@ Validation (any violation → reject, no dispatch):
 
 The bridge `scheduled()` runs at `*/2 * * * *` and does only these two things, and only while `agent_kill_switch == "off"`:
 1. Drain the kill-switch resume queue (`kill_switch_resume_v1`, ≤ 10 ticks, `L-119`).
-2. Recover `Running` rows whose lease expired more than 50m ago (> 180m total, `L-130`) via `cron.lease_expired`.
+2. Recover `Running` rows whose lease expired more than 50m ago (> 180m total, `L-130`) via `cron.lease_expired` (replacing `ADR-002` Layer 4d with durable SQLite `BridgeStateDO` state transitions, `ADR-008`).
 
 Cron never restarts `Halted`, `Backlog` or `InReview` issues and never adds any other periodic task. Adding a task means amending this list and `spec/bridge/`.
 
@@ -122,7 +122,7 @@ Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256).
 ## 8. Operator discipline
 
 - The kill switch is an emergency brake only (`L-122`): runaway loops, mass corruption or quota burn, or an unavoidable short production cutover. Never flip it for routine harness development, CI waits or debugging.
-- Harness maintainers do not intervene in product Issues, Project #3 fields or `agent/issue-*` PRs (`L-116`). Harness fixes ship as tested PRs. Protected paths need a human merge.
+- Harness maintainers do not intervene in product Issues, Project #3 fields or `agent/issue-*` PRs (`L-116`). Event-chain transitions must never leave silent dead-ends, and maintainers alternate between live monitoring and tested harness PRs (`L-116`). Protected paths need a human merge.
 - Owner directives go in the ledger only. Agent designs go in `docs/DECISIONS.md` only (`HRN-12`).
 
 ## 9. Secrets and variables (names only)

@@ -28,10 +28,29 @@ runs:
       env:
         AUDIENCE: https://opencode.ai/console
         OPENCODE_OIDC_CLIENT_ID: ${{ inputs.client-id }}
-      run: bash "$GITHUB_ACTION_PATH/oidc-login.sh"
+      run: |
+        # shellcheck source=oidc-login.sh
+        . "$GITHUB_ACTION_PATH/oidc-login.sh"
+        oidc=$(fetch_oidc_jwt)
+        echo "::add-mask::$oidc"
+        token=$(exchange_oidc_token "$oidc")
+        echo "::add-mask::$token"
+        unset oidc
+        printf 'OPENCODE_API_KEY=%s\n' "$token" >> "$GITHUB_ENV"
+        unset token
     - name: Fetch OpenCode config from Bitwarden Secrets Manager (SHA-256 verified bws)
       shell: bash
       env:
         BWS_ACCESS_TOKEN: ${{ inputs.bws-access-token }}
         BWS_SECRET_ID: ${{ inputs.bws-secret-id }}
-      run: bash "$GITHUB_ACTION_PATH/fetch-config.sh"
+      run: |
+        [ -n "${GITHUB_ENV:-}" ] || { echo "setup-opencode: missing GITHUB_ENV" >&2; exit 1; }
+        cfg=$(bash "$GITHUB_ACTION_PATH/fetch-config.sh")
+        cfg=${cfg%x}
+        [ -n "$cfg" ] || { echo "setup-opencode: empty OPENCODE_CONFIG_CONTENT" >&2; exit 1; }
+        mask_val=${cfg//%/%25}; mask_val=${mask_val//$'\r'/%0D}; mask_val=${mask_val//$'\n'/%0A}
+        echo "::add-mask::$mask_val"
+        delim="OPENCODE_CFG_$(openssl rand -hex 16)"
+        case "$cfg" in *"$delim"*) echo "setup-opencode: config delimiter collision" >&2; exit 1 ;; esac
+        printf 'OPENCODE_CONFIG_CONTENT<<%s\n%s\n%s\n' "$delim" "$cfg" "$delim" >> "$GITHUB_ENV"
+        unset BWS_ACCESS_TOKEN cfg mask_val

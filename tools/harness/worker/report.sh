@@ -27,17 +27,17 @@ copy_if_regular() {
 
 # Allowlist strictly by artifact trust boundary:
 # - out (worker VM): meta.json + post-judge diagnostics only (never open-pr.json or diff-review.json)
-# - pr (open-pr VM): open-pr.json only
-# - review (diff-review VM): diff-review.json + independent diff-review.md (supersedes worker diff-review.md)
+# - pr (open-pr VM): passed via isolated PR_ARTIFACT_DIR ($dl_dir/pr)
+# - review (diff-review VM): passed via isolated REVIEW_ARTIFACT_DIR ($dl_dir/review); diff-review.md supersedes worker copy
 copy_if_regular "$dl_dir/out/meta.json" "$art_dir/meta.json"
 copy_if_regular "$dl_dir/out/judge.txt" "$art_dir/judge.txt"
 copy_if_regular "$dl_dir/out/diff-review.md" "$art_dir/diff-review.md"
-copy_if_regular "$dl_dir/pr/open-pr.json" "$art_dir/open-pr.json"
-copy_if_regular "$dl_dir/review/diff-review.json" "$art_dir/diff-review.json"
 copy_if_regular "$dl_dir/review/diff-review.md" "$art_dir/diff-review.md"
 
-# shellcheck source=../mint-app-token.sh
-. "$harness_dir/mint-app-token.sh" --no-git-identity
+if [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
+  # shellcheck source=../mint-app-token.sh
+  . "$harness_dir/mint-app-token.sh" --no-git-identity
+fi
 
 issue_state=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.state // ""' 2>/dev/null || true)
 if [ "$issue_state" = "closed" ]; then
@@ -45,4 +45,7 @@ if [ "$issue_state" = "closed" ]; then
   exit 0
 fi
 
-ARTIFACT_DIR="$art_dir" bash "$harness_dir/report-worker-attempt.sh"
+ARTIFACT_DIR="$art_dir" \
+  PR_ARTIFACT_DIR="$dl_dir/pr" \
+  REVIEW_ARTIFACT_DIR="$dl_dir/review" \
+  bash "$harness_dir/report-worker-attempt.sh"

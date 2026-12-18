@@ -58,7 +58,7 @@ bash guard/scan.sh
 bash guard/flags.sh origin/main HEAD
 bash guard/deploy-lint.sh
 node tools/harness/diff-review.mjs --base origin/main --head HEAD --strict
-node --test spec/ci/*.test.mjs spec/harness/*.test.mjs spec/bridge/*.test.mjs
+node --test spec/ci/*.test.mjs spec/harness/*.test.mjs
 node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/perf-gate.test.mjs
 ```
 

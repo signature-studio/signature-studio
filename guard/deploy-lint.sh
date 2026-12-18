@@ -31,10 +31,19 @@ lint_file() {
   [ -z "$(git ls-files -- Makefile makefile GNUmakefile '*/Makefile' 2>/dev/null)" ] || chk "Makefile がある"
   grep -nE '\[skip ci\]|\[ci skip\]' "$f" >/dev/null && chk "$f: [skip ci] を置いている"
 
-  # L-031 / L-112 / L-132: add-mask forbidden everywhere except setup-opencode scripts (checked in scan.sh)
-  if grep -nF 'add-mask' "$f" >/dev/null; then
-    chk "$f: add-mask を置いている(L-031)"
-  fi
+  # L-031 / L-112 / L-132: add-mask forbidden everywhere except the 3 approved lines in setup-opencode/action.yml
+  case "$f" in
+    */setup-opencode/action.yml|.github/actions/setup-opencode/action.yml)
+      if grep -nF 'add-mask' "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token|mask_val)"[[:space:]]*$' >/dev/null; then
+        chk "$f: add-mask は setup-opencode の \$oidc/\$token/\$mask_val のみ許可(L-031/L-112/L-132)"
+      fi
+      ;;
+    *)
+      if grep -nF 'add-mask' "$f" >/dev/null; then
+        chk "$f: add-mask を置いている(L-031)"
+      fi
+      ;;
+  esac
 
   # Globally forbidden triggers
   if grep -nE '^[[:space:]]*(workflow_run|schedule|pull_request_target)[[:space:]]*:' "$f" >/dev/null \

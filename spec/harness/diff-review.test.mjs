@@ -331,3 +331,45 @@ test('diff-review blocks comment-only / no-op substance on agent branches and va
   });
   assert.equal(badReg.ok, false);
 });
+
+test('diff-review blocks no-gating-suppression tampering on smoke/delivery/page scenarios while allowing shrinking', () => {
+  const addedSuppression = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'tools/e2e/scenarios/smoke/opfs.mjs' }],
+    patchText:
+      'diff --git a/tools/e2e/scenarios/smoke/opfs.mjs b/tools/e2e/scenarios/smoke/opfs.mjs\n' +
+      '+++ b/tools/e2e/scenarios/smoke/opfs.mjs\n' +
+      '@@ -1 +1 @@\n' +
+      '-export default { id: "opfs", expectFail: null };\n' +
+      '+export default { id: "opfs", expectFail: "#9999" };\n',
+    headRef: 'agent/issue-90',
+    fileContents: {
+      'tools/e2e/scenarios/smoke/opfs.mjs': {
+        baseText: 'export default { id: "opfs", expectFail: null };\n',
+        headText: 'export default { id: "opfs", expectFail: "#9999" };\n',
+      },
+    },
+  });
+  assert.equal(addedSuppression.pass, false);
+  assert.ok(addedSuppression.violations.some((v) => v.rule === 'no-gating-suppression'));
+
+  const shrunkSuppression = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'tools/e2e/scenarios/smoke/opfs.mjs' }],
+    patchText:
+      'diff --git a/tools/e2e/scenarios/smoke/opfs.mjs b/tools/e2e/scenarios/smoke/opfs.mjs\n' +
+      '+++ b/tools/e2e/scenarios/smoke/opfs.mjs\n' +
+      '@@ -1 +1 @@\n' +
+      '-export default { id: "opfs", expectFail: ["#1529", "#1600"] };\n' +
+      '+export default { id: "opfs", expectFail: ["#1529"] };\n',
+    headRef: 'agent/issue-90',
+    fileContents: {
+      'tools/e2e/scenarios/smoke/opfs.mjs': {
+        baseText: 'export default { id: "opfs", expectFail: ["#1529", "#1600"] };\n',
+        headText: 'export default { id: "opfs", expectFail: ["#1529"] };\n',
+      },
+    },
+  });
+  assert.equal(
+    shrunkSuppression.violations.some((v) => v.rule === 'no-gating-suppression'),
+    false,
+  );
+});

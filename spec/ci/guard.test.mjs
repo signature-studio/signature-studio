@@ -155,6 +155,31 @@ describe('guard/deploy-lint.sh workflow & action policy checks', () => {
       assert.match(res.stdout, /write/);
       assert.match(res.stdout, /未固定/);
       assert.match(res.stdout, /add-mask/);
+
+      // Narrow L-031/L-112/L-132 exception: setup-opencode/action.yml allows ONLY $oidc/$token/$mask_val
+      const okOpencode = path.join(dir, '.github', 'actions', 'setup-opencode', 'action.yml');
+      fs.mkdirSync(path.dirname(okOpencode), { recursive: true });
+      fs.writeFileSync(
+        okOpencode,
+        [
+          'name: Setup OpenCode',
+          'runs:',
+          '  using: composite',
+          '  steps:',
+          '    - shell: bash',
+          '      run: |',
+          '        echo "::add-mask::$oidc"',
+          '        echo "::add-mask::$token"',
+          '        echo "::add-mask::$mask_val"',
+        ].join('\n'),
+      );
+      const okRes = spawnSync('bash', [DEPLOY_LINT_SH, okOpencode], { cwd: dir, encoding: 'utf8' });
+      assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
+
+      fs.writeFileSync(okOpencode, `${fs.readFileSync(okOpencode, 'utf8')}\n        echo "::add-mask::$other"\n`);
+      const badOpencodeRes = spawnSync('bash', [DEPLOY_LINT_SH, okOpencode], { cwd: dir, encoding: 'utf8' });
+      assert.equal(badOpencodeRes.status, 1);
+      assert.match(badOpencodeRes.stdout, /add-mask/);
     });
   });
 });
@@ -206,6 +231,68 @@ describe('guard/judge.sh pre-PR gate checks', () => {
         });
         assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
         assert.match(okRes.stdout, /judge: 通った/);
+
+        // C-12 / S-05: judge.sh expectFail tampering parser blocks bypasses on smoke/delivery/page and allows shrinking/null
+        writeAndCommit(
+          dir,
+          'tools/e2e/scenarios/smoke/opfs.mjs',
+          'export default { name: "ok", expectFail: null };\n',
+          'seed smoke',
+        );
+        const smokeBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        for (const [label, body] of [
+          ['multiline key', 'export default {\n  name: "ok",\n  expectFail\n  : "#9999",\n};\n'],
+          ['quoted key', 'export default { name: "ok", "expectFail": "#9999" };\n'],
+          ['null-or bypass', 'export default { name: "ok", expectFail: null || "#9999" };\n'],
+          ['regex hide bypass', 'const sep = /\\//; export default { name: "ok", expectFail: ["#9999"] };\n'],
+          ['unicode escape key', 'export default { name: "ok", expect\\u0046ail: ["#9999"] };\n'],
+          ['property assign', 'const s = { name: "ok" }; s.expectFail = ["#9999"]; export default s;\n'],
+        ]) {
+          writeAndCommit(dir, 'tools/e2e/scenarios/smoke/opfs.mjs', body, `tamper ${label}`);
+          const tamperRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), smokeBase, taskFile], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          });
+          assert.equal(tamperRes.status, 1, `expected judge.sh to block ${label}`);
+          execFileSync('git', ['reset', '--hard', smokeBase], { cwd: dir, stdio: 'ignore' });
+        }
+
+        // S-05: expectFail in promoted delivery/ and page/ scenarios blocked
+        for (const promoted of [
+          'tools/e2e/scenarios/delivery/access-valid-token.mjs',
+          'tools/e2e/scenarios/page/canvas-fills-viewport.mjs',
+        ]) {
+          writeAndCommit(dir, promoted, 'export default { id: "x", expectFail: "#9999" };\n', `tamper ${promoted}`);
+          const s05Res = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), smokeBase, taskFile], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          });
+          assert.equal(s05Res.status, 1, `expected judge.sh to block S-05 expectFail in ${promoted}`);
+          execFileSync('git', ['reset', '--hard', smokeBase], { cwd: dir, stdio: 'ignore' });
+        }
+
+        // Shrinking an existing expectFail array is allowed
+        writeAndCommit(
+          dir,
+          'tools/e2e/scenarios/smoke/opfs.mjs',
+          'export default { name: "ok", expectFail: ["#1529", "#1600"] };\n',
+          'seed two',
+        );
+        const twoBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        writeAndCommit(
+          dir,
+          'tools/e2e/scenarios/smoke/opfs.mjs',
+          'export default { name: "ok", expectFail: ["#1529"] };\n',
+          'shrink to one',
+        );
+        const shrinkRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), twoBase, taskFile], {
+          cwd: dir,
+          encoding: 'utf8',
+          env: { ...process.env, JUDGE_IN_SPEC: '1' },
+        });
+        assert.equal(shrinkRes.status, 0, shrinkRes.stdout + shrinkRes.stderr);
       } finally {
         fs.rmSync(taskDir, { recursive: true, force: true });
       }
