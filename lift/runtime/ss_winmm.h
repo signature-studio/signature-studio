@@ -1,12 +1,14 @@
-/* winmm answers for a machine WITHOUT MIDI devices, and the multimedia-timer calls
+/* winmm: the MIDI devices (the ports the page has connected, through the Web MIDI bridge) and the multimedia-timer calls
  * (docs/decisions/0030-apis-a9-a10.md; the pages read are listed there). Same convention as ss_imports.h:
  * arguments in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), stack arguments through ss_arg (ss_env.h); the
  * Win32 return value in R[0]; the guest return address stays on the stack for the caller's ret.
  *
- * "No MIDI device" is a SETTING OF THIS LIFT ENVIRONMENT, not a fact about any real machine. The pages say a
- * count of zero "means that there are no devices (not that there is no error)". No audio or MIDI output exists:
- * no handle is ever created, so every handle is invalid. A case that the pages leave open stops the run through
- * ss_stop (ss_env.h): "fle: <api>: <why>" and abort(). Single guest thread only.
+ * The number of MIDI devices is the number of ports the page reports (ss_midi_host_count): zero without Web MIDI, or when the
+ * person refuses it. The pages say a count of zero "means that there are no devices (not that there is no error)". A handle
+ * is valid from its open until its close, and only for the direction it was opened with. A case that the pages leave open
+ * stops the run through ss_stop (ss_env.h): "fle: <api>: <why>" and abort(). The calls answer on the calling guest thread;
+ * the one exception is the MIDI input: midiInStart starts one runtime thread (ss_midi_in_body, through ss_thread_spawn) that
+ * waits for the input's event and gives the page's messages to the input's callback (MIM_DATA).
  *
  * timeGetTime is answered by the virtual clock in ss_sys.c (decision 0017). The timer-resolution calls here do
  * not touch that clock: it has no scheduler, Sleep(ms) adds exactly ms, so a requested resolution changes
@@ -23,6 +25,11 @@
 #define SS_MMSYSERR_BADDEVICEID  2u
 #define SS_MMSYSERR_INVALHANDLE  5u
 #define SS_MMSYSERR_NODRIVER     6u   /* decision 0126: the number is from the same headers (MMSYSERR_BASE 0 + 6) */
+#define SS_MMSYSERR_NOMEM        7u
+#define SS_MMSYSERR_INVALFLAG    10u  /* MMSYSERR_BASE 0 + 10 */
+#define SS_MMSYSERR_INVALPARAM   11u
+#define SS_MIDIERR_UNPREPARED    64u  /* MIDIERR_BASE 64 + 0 */
+#define SS_MIDIERR_STILLPLAYING  65u  /* MIDIERR_BASE 64 + 1 */
 #define SS_MIDIERR_NODEVICE      68u
 #define SS_TIMERR_NOERROR        0u
 #define SS_TIMERR_NOCANDO        97u
@@ -38,9 +45,34 @@
 /* MIDI_MAPPER is (UINT)-1. */
 #define SS_MIDI_MAPPER           0xFFFFFFFFu
 
-/* Number of MIDI devices of this environment. */
-#define SS_WINMM_MIDI_IN_DEVS    0u
-#define SS_WINMM_MIDI_OUT_DEVS   0u
+/* MIDI handles open at once (a limit of this runtime; a handle is the slot number + 1, never 0). */
+#define SS_WINMM_MIDI_HANDLES    16u
+/* Messages of an input handle that wait for MIM_DATA, the input buffers it holds (midiInAddBuffer), and the messages the page's input takes per scheduler point. */
+#define SS_WINMM_MIDI_IN_QUEUE   64u
+#define SS_WINMM_MIDI_HDRS       8u
+#define SS_WINMM_MIDI_POLL_MAX   16u
+
+/* Callback messages of the MIDI devices (the numbers are from the Windows SDK header mmsystem.h as mirrored by mingw-w64; Learn names them: MIM_OPEN, MIM_CLOSE, MIM_DATA,
+ * MIM_LONGDATA, MOM_OPEN, MOM_CLOSE, MOM_DONE). */
+#define SS_MIM_OPEN              0x3C1u
+#define SS_MIM_CLOSE             0x3C2u
+#define SS_MIM_DATA              0x3C3u
+#define SS_MIM_LONGDATA          0x3C4u
+#define SS_MOM_OPEN              0x3C7u
+#define SS_MOM_CLOSE             0x3C8u
+#define SS_MOM_DONE              0x3C9u
+
+/* MIDIHDR, x64 layout (the guest is x86-64): lpData at 0 (8), dwBufferLength at 8, dwBytesRecorded at 12, dwUser at 16 (8), dwFlags at 24,
+ * lpNext at 32 (8), reserved at 40 (8), dwOffset at 48, dwReserved[8] at 56 (64): 120 bytes. The flags: MHDR_DONE 0x1, MHDR_PREPARED 0x2,
+ * MHDR_INQUEUE 0x4 (Learn, MIDIHDR). */
+#define SS_MIDIHDR_SIZE          120u
+#define SS_MIDIHDR_LPDATA        0u
+#define SS_MIDIHDR_BUFLEN        8u
+#define SS_MIDIHDR_RECORDED      12u
+#define SS_MIDIHDR_FLAGS         24u
+#define SS_MHDR_DONE             0x1u
+#define SS_MHDR_PREPARED         0x2u
+#define SS_MHDR_INQUEUE          0x4u
 
 /* TIMECAPS (two UINT, 8 bytes): the resolution range that timeGetDevCaps reports and that timeBeginPeriod and
  * timeEndPeriod accept. SETTING OF THIS ENVIRONMENT: the minimum is 1 ms because the virtual clock counts in
@@ -70,10 +102,34 @@ void ss_imp_midiOutGetDevCapsW(void);
 /* winmm!midiOutGetErrorTextW: MMRESULT f(MMRESULT, LPWSTR, UINT). ecx, rdx, r8d. */
 void ss_imp_midiOutGetErrorTextW(void);
 
-/* winmm!midiOutOpen: MMRESULT f(LPHMIDIOUT, UINT uDeviceID, DWORD_PTR cb, DWORD_PTR inst, DWORD fdwOpen).
- * rcx, edx, r8, r9, then fdwOpen on the stack. winmm!midiOutShortMsg: MMRESULT f(HMIDIOUT, DWORD). rcx, edx. */
+/* winmm!midiInOpen, midiOutOpen: MMRESULT f(LPHMIDIIN, UINT uDeviceID, DWORD_PTR cb, DWORD_PTR inst, DWORD fdwOpen).
+ * rcx, edx, r8, r9, then fdwOpen on the stack. winmm!midiInClose, midiOutClose, midiInStart, midiInStop, midiInReset, midiOutReset:
+ * MMRESULT f(HMIDI...). rcx. winmm!midiOutShortMsg: MMRESULT f(HMIDIOUT, DWORD). rcx, edx. */
+void ss_imp_midiInOpen(void);
 void ss_imp_midiOutOpen(void);
+void ss_imp_midiInClose(void);
+void ss_imp_midiOutClose(void);
+void ss_imp_midiInStart(void);
+void ss_imp_midiInStop(void);
+void ss_imp_midiInReset(void);
+void ss_imp_midiOutReset(void);
 void ss_imp_midiOutShortMsg(void);
+void ss_imp_midiOutLongMsg(void);
+
+/* winmm!midiInPrepareHeader, midiInUnprepareHeader, midiInAddBuffer, midiOutPrepareHeader, midiOutUnprepareHeader: MMRESULT f(HMIDI..., LPMIDIHDR, UINT cbmh).
+ * rcx, rdx, r8d. */
+void ss_imp_midiInPrepareHeader(void);
+void ss_imp_midiInUnprepareHeader(void);
+void ss_imp_midiInAddBuffer(void);
+void ss_imp_midiOutPrepareHeader(void);
+void ss_imp_midiOutUnprepareHeader(void);
+
+/* The page's MIDI input (ss_winmm.c): a message of the input port with the token `token` (ss_midi_host_port) and the packed message (status in the low byte) is queued for the
+ * started input handles of that port; ss_winmm_midi_in_deliver gives the queued messages to their callbacks (MIM_DATA), and ss_winmm_midi_in_poll takes the page's messages
+ * (ss_js_midi_poll) at a scheduler point. Called by the runtime (ss_thread.c) and by the tests of the runtime. */
+void ss_winmm_midi_host_input(uint32_t token, uint32_t msg);
+void ss_winmm_midi_in_deliver(void);
+void ss_winmm_midi_in_poll(void);
 
 /* winmm!timeBeginPeriod, timeEndPeriod: MMRESULT f(UINT). ecx. winmm!timeGetDevCaps: MMRESULT f(LPTIMECAPS, UINT).
  * rcx, edx. */

@@ -100,6 +100,7 @@ import { inputLatencyStats, PerfRecorder } from './perf/stats.ts';
 import { installAudio } from './audio/install.ts';
 import { FileDialogView, SavedFilesView } from './ui/filedlg.ts';
 import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
+import { WebMidi, type MidiNavigatorLike } from './audio/web-midi.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
 import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
@@ -1221,6 +1222,9 @@ function applyGuestCursor(): CursorChoice {
   return c;
 }
 
+// AUD-01: the browser's MIDI ports are the guest's MIDI devices. Without Web MIDI, or when the person refuses it, there are zero devices (WebMidi never throws).
+let webMidi: WebMidi | null = null;
+
 const client = new EngineClient({
   deskCanvas: () => view.deskCanvas(),
   cursorPicture(m) {
@@ -1274,6 +1278,9 @@ const client = new EngineClient({
       .probe()
       .then((has) => client.clipboardProbeAnswer(id, has))
       .catch(() => client.clipboardProbeAnswer(id, false));
+  },
+  midiOut(portId, bytes) {
+    webMidi?.send(portId, bytes);
   },
   lazyNeed(path) {
     void lazyFetchOne?.(path);
@@ -1455,6 +1462,17 @@ const client = new EngineClient({
       plugin: app.imageReads.at(-1)?.name ?? null,
     }),
   renderError: (where, message) => clientErrors.report({ kind: 'engine-error', message, where, stage: 'render' }),
+});
+
+void WebMidi.open(navigator as unknown as MidiNavigatorLike, {
+  onPorts: (ports) =>
+    client.midiPorts(
+      ports.inputs.map((p) => p.id),
+      ports.outputs.map((p) => p.id),
+    ),
+  onInput: (portId, bytes) => client.midiIn(portId, bytes), // AUD-01: the input's messages reach the guest's MIM_DATA (ss_winmm.c)
+}).then((midi) => {
+  webMidi = midi;
 });
 
 const detachedDesktop = new DetachedDesktop(window, {

@@ -87,6 +87,8 @@ export interface ClientEvents {
   clipboardRead?(id: number): void;
   /** #1406: a question about the formats asks whether the operating system's clipboard holds text; answer with EngineClient.clipboardProbeAnswer(id, has) */
   clipboardProbe?(id: number): void;
+  /** AUD-01: the guest sent a short message to the MIDI output port with this id (the first bytes.length bytes of it are sent) */
+  midiOut?(portId: string, bytes: Uint8Array): void;
   /** on-demand request from the engine Worker for a lazy file whose bytes have not been delivered yet */
   lazyNeed?(path: string): void;
 }
@@ -108,6 +110,8 @@ export class EngineClient {
   private exitWaiters: ((i: ExitInfo) => void)[] = [];
   private isIdle = false;
   private readonly events: ClientEvents;
+  /** AUD-01: the MIDI ports the page has connected now (ids), for the Worker that is made later */
+  private midi: { inputs: string[]; outputs: string[] } = { inputs: [], outputs: [] };
   private dumpWaiter: ((m: FromWorker) => void) | null = null;
   private interpWaiters: ((stats: InterpStats | null) => void)[] = [];
   /** Snapshot ss-interp fallback counters (calls, insns, top-16 hot VAs) */
@@ -245,6 +249,8 @@ export class EngineClient {
     const msg: ToWorker = { cmd: 'init', manifest, assets, desk };
     // the packs are handed over, not copied (the DLL pack alone is about 70 MB)
     this.send(msg, transfer);
+    // AUD-01: the MIDI ports known before the Worker existed (the page asks for them when the client is made)
+    this.send({ cmd: 'midi-ports', inputs: this.midi.inputs, outputs: this.midi.outputs } satisfies ToWorker);
     await ready;
   }
 
@@ -295,6 +301,16 @@ export class EngineClient {
   /** #1406: the answer to a clipboardProbe request (whether the clipboard holds text; no content is read for it) */
   clipboardProbeAnswer(id: number, has: boolean): void {
     this.worker?.postMessage({ cmd: 'clipboard-probe-answer', id, has } satisfies ToWorker);
+  }
+
+  /** AUD-01: the MIDI ports the page has connected now (the ids of the inputs and of the outputs); kept, and sent to the engine Worker once it exists */
+  midiPorts(inputs: string[], outputs: string[]): void {
+    this.midi = { inputs, outputs };
+    this.worker?.postMessage({ cmd: 'midi-ports', inputs, outputs } satisfies ToWorker);
+  }
+  /** AUD-01: a message an input port of the page received; the engine Worker queues it for the guest (no engine yet: nothing to deliver to) */
+  midiIn(id: string, bytes: Uint8Array): void {
+    this.worker?.postMessage({ cmd: 'midi-in', id, bytes } satisfies ToWorker);
   }
   answerFileDlg(id: number, answer: FileDlgAnswer): void {
     this.worker?.postMessage({ cmd: 'filedlg-answer', id, answer } satisfies ToWorker);
@@ -554,6 +570,9 @@ export class EngineClient {
         break;
       case 'clipboard-probe':
         this.events.clipboardProbe?.(m.id);
+        break;
+      case 'midi-out':
+        this.events.midiOut?.(m.id, m.bytes);
         break;
       case 'lazy-need':
         this.events.lazyNeed?.(m.path);

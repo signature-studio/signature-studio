@@ -337,6 +337,12 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_clip_host_write: (): void => {},
     ss_clip_host_read: (): number => 0,
     ss_clip_host_probe: (): number => 0,
+    ss_midi_host_count: (): number => 0,
+    ss_midi_host_port: (): number => 0,
+    ss_midi_host_send: (): void => {},
+    ss_midi_host_long_byte: (): void => {},
+    ss_midi_host_long_send: (): void => {},
+    ss_js_midi_poll: (): number => 0,
     ss_filedlg_host_pick: (): number => 0,
     ss_filedlg_host_poll: (): number => 0,
 

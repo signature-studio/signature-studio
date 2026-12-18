@@ -129,6 +129,13 @@ export function createHost(opts: HostOptions): Host {
       ss_clip_host_probe: () => 0,
       // #1389: the text a plugin copies has no page to go to here, so it is dropped
       ss_clip_host_write: () => undefined,
+      // AUD-01: a plugin has no MIDI port of the page here: zero devices
+      ss_midi_host_count: () => 0,
+      ss_midi_host_port: () => 0,
+      ss_midi_host_send: () => undefined,
+      ss_midi_host_long_byte: () => undefined,
+      ss_midi_host_long_send: () => undefined,
+      ss_js_midi_poll: () => 0,
       __asyncjs__ss_js_wait: () => 2,
       _emscripten_throw_longjmp: () => {
         throw new Error('wasm longjmp: not modelled by the plugin worker');

@@ -717,7 +717,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_GetClipboardFormatNameW",
         "jmp_imp:GetClipboardFormatNameW",
     ),
-    // winmm: no MIDI device, multimedia-timer bookkeeping (decision 0030): runtime/ss_winmm.c.
+    // winmm: the MIDI devices of the page (Web MIDI, AUD-01) and multimedia-timer bookkeeping (decision 0030): runtime/ss_winmm.c.
     (
         "winmm.dll",
         "midiInGetNumDevs",
@@ -748,12 +748,65 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_midiOutGetErrorTextW",
         "jmp_imp:midiOutGetErrorTextW",
     ),
+    ("winmm.dll", "midiInOpen", "ss_imp_midiInOpen", "jmp_imp:midiInOpen"),
     ("winmm.dll", "midiOutOpen", "ss_imp_midiOutOpen", "jmp_imp:midiOutOpen"),
+    ("winmm.dll", "midiInClose", "ss_imp_midiInClose", "jmp_imp:midiInClose"),
+    (
+        "winmm.dll",
+        "midiOutClose",
+        "ss_imp_midiOutClose",
+        "jmp_imp:midiOutClose",
+    ),
+    ("winmm.dll", "midiInStart", "ss_imp_midiInStart", "jmp_imp:midiInStart"),
+    ("winmm.dll", "midiInStop", "ss_imp_midiInStop", "jmp_imp:midiInStop"),
+    ("winmm.dll", "midiInReset", "ss_imp_midiInReset", "jmp_imp:midiInReset"),
+    (
+        "winmm.dll",
+        "midiOutReset",
+        "ss_imp_midiOutReset",
+        "jmp_imp:midiOutReset",
+    ),
     (
         "winmm.dll",
         "midiOutShortMsg",
         "ss_imp_midiOutShortMsg",
         "jmp_imp:midiOutShortMsg",
+    ),
+    (
+        "winmm.dll",
+        "midiOutLongMsg",
+        "ss_imp_midiOutLongMsg",
+        "jmp_imp:midiOutLongMsg",
+    ),
+    (
+        "winmm.dll",
+        "midiInPrepareHeader",
+        "ss_imp_midiInPrepareHeader",
+        "jmp_imp:midiInPrepareHeader",
+    ),
+    (
+        "winmm.dll",
+        "midiInUnprepareHeader",
+        "ss_imp_midiInUnprepareHeader",
+        "jmp_imp:midiInUnprepareHeader",
+    ),
+    (
+        "winmm.dll",
+        "midiInAddBuffer",
+        "ss_imp_midiInAddBuffer",
+        "jmp_imp:midiInAddBuffer",
+    ),
+    (
+        "winmm.dll",
+        "midiOutPrepareHeader",
+        "ss_imp_midiOutPrepareHeader",
+        "jmp_imp:midiOutPrepareHeader",
+    ),
+    (
+        "winmm.dll",
+        "midiOutUnprepareHeader",
+        "ss_imp_midiOutUnprepareHeader",
+        "jmp_imp:midiOutUnprepareHeader",
     ),
     (
         "winmm.dll",

@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest';
+import { MidiDevices } from '../../src/engine/midi-devices.ts';
+
+describe('MidiDevices (AUD-01): the guest handles keep the port they were opened on', () => {
+  it('with no port the count is zero, a port asked for is token 0, and no token names a port', () => {
+    const d = new MidiDevices();
+    expect(d.count(0)).toBe(0);
+    expect(d.count(1)).toBe(0);
+    expect(d.port(1, 0)).toBe(0);
+    expect(d.idOf(0)).toBeUndefined();
+  });
+
+  it('the index of a direction picks its port, and the outputs and the inputs are counted apart', () => {
+    const d = new MidiDevices();
+    d.setPorts(['in-a'], ['out-a', 'out-b']);
+    expect(d.count(0)).toBe(1);
+    expect(d.count(1)).toBe(2);
+    expect(d.idOf(d.port(1, 1))).toBe('out-b');
+    expect(d.idOf(d.port(0, 0))).toBe('in-a');
+    expect(d.port(1, 2)).toBe(0);
+  });
+
+  it('a port keeps its token when the list changes: a handle opened on the second output still reaches it after the first is unplugged', () => {
+    const d = new MidiDevices();
+    d.setPorts([], ['out-a', 'out-b']);
+    const handle = d.port(1, 1);
+    d.setPorts([], ['out-b']);
+    expect(d.port(1, 0)).toBe(handle);
+    expect(d.idOf(handle)).toBe('out-b');
+  });
+
+  it("the page's input messages are taken in order, each with the token of its port and the message packed as one DWORD (status in the low byte)", () => {
+    const d = new MidiDevices();
+    d.setPorts(['in-a', 'in-b'], []);
+    d.input('in-b', new Uint8Array([0x90, 60, 100]));
+    d.input('in-a', new Uint8Array([0xf8]));
+    expect(d.take(8)).toEqual([
+      { token: d.port(0, 1), msg: 0x643c90 },
+      { token: d.port(0, 0), msg: 0xf8 },
+    ]);
+    expect(d.take(8)).toEqual([]);
+  });
+
+  it('a message of a port that is not an input now, a SysEx, an empty message or a running-status byte is not queued', () => {
+    const d = new MidiDevices();
+    d.setPorts(['in-a'], ['out-a']);
+    d.input('out-a', new Uint8Array([0x90, 60, 100]));
+    d.input('gone', new Uint8Array([0x90, 60, 100]));
+    d.input('in-a', new Uint8Array([0xf0, 0x7e, 0xf7]));
+    d.input('in-a', new Uint8Array([]));
+    d.input('in-a', new Uint8Array([0x90, 60, 100, 1]));
+    d.input('in-a', new Uint8Array([60, 100]));
+    expect(d.take(8)).toEqual([]);
+  });
+
+  it('take gives at most max messages, the oldest first, and keeps the rest for the next scheduler point', () => {
+    const d = new MidiDevices();
+    d.setPorts(['in-a'], []);
+    for (let i = 0; i < 5; i++) d.input('in-a', new Uint8Array([0x90, 60 + i, 100]));
+    const first = d.take(3);
+    expect(first.map((m) => m.msg)).toEqual([0x643c90, 0x643d90, 0x643e90]);
+    expect(d.take(8).map((m) => m.msg)).toEqual([0x643f90, 0x644090]);
+  });
+
+  it('an unplugged port does not hand its token to another port, and a port plugged back in keeps its token', () => {
+    const d = new MidiDevices();
+    d.setPorts([], ['out-a']);
+    const first = d.port(1, 0);
+    d.setPorts([], []);
+    d.setPorts([], ['out-b', 'out-a']);
+    expect(d.port(1, 1)).toBe(first);
+    expect(d.idOf(first)).toBe('out-a');
+    expect(d.port(1, 0)).not.toBe(first);
+  });
+});

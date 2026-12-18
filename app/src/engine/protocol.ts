@@ -105,6 +105,10 @@ export type ToWorker =
   | { cmd: 'exit-request' }
   /** #1406: the page's answer to a clipboard-probe request (whether the clipboard holds text; no content is read for it) */
   | { cmd: 'clipboard-probe-answer'; id: number; has: boolean }
+  /** AUD-01: the MIDI ports the page has connected now, by id (a guest device is an index into the list of its direction when it is opened) */
+  | { cmd: 'midi-ports'; inputs: string[]; outputs: string[] }
+  /** AUD-01: a message an input port of the page received (the bytes as the browser gives them, the port's id) */
+  | { cmd: 'midi-in'; id: string; bytes: Uint8Array }
   | { cmd: 'ping'; id: number };
 
 /** C-2: the messages the page sends the render Worker (the canvas is drawn only here) */
@@ -269,6 +273,8 @@ export type FromWorker =
   | { t: 'clipboard-read'; id: number }
   /** #1406: a question about the formats (IsClipboardFormatAvailable, CountClipboardFormats, EnumClipboardFormats) asks whether the clipboard holds text; the page answers with {cmd: 'clipboard-probe-answer'} (the same id) */
   | { t: 'clipboard-probe'; id: number }
+  /** AUD-01: a short message the guest sent to the MIDI output port with this id (the first n bytes of bytes are sent) */
+  | { t: 'midi-out'; id: string; bytes: Uint8Array }
   /** on-demand wake for a lazy file read before bulk lazy download reached it (e.g. non-English language files during boot or immediate plugin loads) */
   | { t: 'lazy-need'; path: string }
   | {

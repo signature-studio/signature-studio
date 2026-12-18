@@ -1760,6 +1760,531 @@ fn setclasslongptrw_gcl_style_replaces_the_class_style() {
     run_c_runtime_suite("class");
 }
 
+const C_WINMM_MIDI_HARNESS: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ss_winmm.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed at line %d\n", #cond, __LINE__); exit(1); } } while (0)
+
+uint64_t R[16];
+static uint32_t in_ports, out_ports;
+static uint32_t sent_dev, sent_msg, sent_n, sent_calls;
+
+static uint8_t long_buf[256], long_sent[256];
+static uint32_t long_n, long_dev, long_len, long_calls;
+static uint32_t sent_devs[64], sent_msgs[64], sent_ns[64];
+static uint64_t vclock_ticks;
+static uint32_t js_in[32], js_in_n;
+
+uint32_t ss_midi_host_count(uint32_t dir) { return dir == 0 ? in_ports : out_ports; }
+uint32_t ss_midi_host_port(uint32_t dir, uint32_t index) { return (dir == 0 ? 100u : 200u) + index; }
+void ss_midi_host_send(uint32_t dev, uint32_t msg, uint32_t n)
+{
+    if (sent_calls < 64u) { sent_devs[sent_calls] = dev; sent_msgs[sent_calls] = msg; sent_ns[sent_calls] = n; }
+    sent_dev = dev; sent_msg = msg; sent_n = n; sent_calls++;
+}
+uint64_t ss_sys_clock_ticks(void) { return vclock_ticks; }
+/* The page's queued input messages (2 words each: the token, the packed message): the runtime takes them all at its scheduler point. */
+uint32_t ss_js_midi_poll(uint32_t *buf, uint32_t max)
+{
+    uint32_t n = js_in_n < max ? js_in_n : max, i;
+    for (i = 0; i < 2u * n; i++) buf[i] = js_in[i];
+    js_in_n = 0;
+    return n;
+}
+void ss_midi_host_long_byte(uint32_t b) { if (long_n < sizeof long_buf) long_buf[long_n] = (uint8_t)b; long_n++; }
+void ss_midi_host_long_send(uint32_t dev)
+{
+    long_dev = dev;
+    long_len = long_n;
+    memcpy(long_sent, long_buf, long_n < sizeof long_sent ? long_n : sizeof long_sent);
+    long_n = 0;
+    long_calls++;
+}
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "fle: %s: %s\n", api, why); abort(); }
+
+/* The guest callbacks the runtime makes (ss_call_guest_args): what each one was called with, in order. */
+typedef struct { uint64_t va, rcx, rdx, r8, r9, p2; } call_rec;
+static call_rec calls[64];
+static uint32_t ncalls;
+uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, const uint64_t *extra, unsigned n_extra)
+{
+    if (ncalls < 64u) {
+        calls[ncalls].va = va;
+        calls[ncalls].rcx = rcx;
+        calls[ncalls].rdx = rdx;
+        calls[ncalls].r8 = r8;
+        calls[ncalls].r9 = r9;
+        calls[ncalls].p2 = n_extra > 0 ? extra[0] : 0;
+    }
+    ncalls++;
+    return 0;
+}
+
+/* midiXxxOpen(LPHMIDIxx, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD fdwOpen): the fifth argument is at [rsp + 0x28] (stack[5] here). */
+static uint32_t open_cb_call(void (*f)(void), uint64_t *handle, uint64_t id, uint64_t cb, uint64_t inst, uint64_t flags)
+{
+    uint64_t stack[8] = { 0 };
+    stack[5] = flags;
+    R[4] = (uint64_t)(uintptr_t)stack;
+    R[1] = (uint64_t)(uintptr_t)handle;
+    R[2] = id;
+    R[8] = cb;
+    R[9] = inst;
+    f();
+    return (uint32_t)R[0];
+}
+
+static uint32_t open_call(void (*f)(void), uint64_t *handle, uint64_t id, uint64_t flags)
+{
+    return open_cb_call(f, handle, id, 0, 0, flags);
+}
+
+static uint32_t caps_call(void (*f)(void), uint8_t *buf, uint64_t id, uint32_t cb)
+{
+    R[1] = id;
+    R[2] = (uint64_t)(uintptr_t)buf;
+    R[8] = cb;
+    f();
+    return (uint32_t)R[0];
+}
+
+static uint16_t unit_at(const uint8_t *b, size_t off) { uint16_t v; memcpy(&v, b + off, 2); return v; }
+
+static void run_devices_without_ports(void)
+{
+    uint8_t caps[96] = { 0 };
+    uint64_t h = 0;
+
+    in_ports = 0;
+    out_ports = 0;
+    ss_imp_midiInGetNumDevs();
+    CHECK(R[0] == 0);
+    ss_imp_midiOutGetNumDevs();
+    CHECK(R[0] == 0);
+    CHECK(open_call(ss_imp_midiOutOpen, &h, 0xFFFFFFFFu, 0) == SS_MIDIERR_NODEVICE);
+    CHECK(open_call(ss_imp_midiOutOpen, &h, 0, 0) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(open_call(ss_imp_midiInOpen, &h, 0, 0) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(h == 0);
+    /* the window and thread callbacks answer the device errors too, with no device: nothing stops (the page's answer is kept) */
+    CHECK(open_cb_call(ss_imp_midiOutOpen, &h, 0, 0, 0, SS_CALLBACK_WINDOW) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(open_cb_call(ss_imp_midiInOpen, &h, 0xFFFFFFFFu, 0, 0, SS_CALLBACK_THREAD) == SS_MIDIERR_NODEVICE);
+    CHECK(h == 0);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 0, 84) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 0xFFFFFFFFu, 84) == SS_MMSYSERR_NODRIVER);
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 0, 76) == SS_MMSYSERR_BADDEVICEID);
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    CHECK(sent_calls == 0);
+}
+
+static void run_open_send_close(void)
+{
+    uint8_t caps[96] = { 0 };
+    uint64_t h_out = 0, h_in = 0, h_bad = 0, h_out2 = 0;
+    uint32_t ch;
+
+    in_ports = 2;
+    out_ports = 1;
+    ss_imp_midiInGetNumDevs();
+    CHECK(R[0] == 2);
+    ss_imp_midiOutGetNumDevs();
+    CHECK(R[0] == 1);
+
+    /* device identifier 1 is the second input; the output has one device only */
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 1, 76) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'W' && unit_at(caps, 8 + 2 * 9) == '2' && unit_at(caps, 8 + 2 * 10) == 0);
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 2, 76) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 1, 84) == SS_MMSYSERR_BADDEVICEID);
+
+    /* MIDI_MAPPER is the first output port, its capabilities: MOD_MIDIPORT, all 16 channels */
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 0xFFFFFFFFu, 84) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'W' && unit_at(caps, 8 + 2 * 9) == '1');
+    CHECK(unit_at(caps, 72) == 1 && unit_at(caps, 78) == 0xFFFFu);
+
+    /* a short size writes only what it covers */
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 0, 10) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'W' && caps[10] == 0 && caps[11] == 0);
+
+    /* a window or thread callback is refused with INVALFLAG once a device exists; no handle is taken, so the next open is handle 1 */
+    CHECK(open_cb_call(ss_imp_midiOutOpen, &h_bad, 0, 0, 0, SS_CALLBACK_WINDOW) == SS_MMSYSERR_INVALFLAG && h_bad == 0);
+    CHECK(open_cb_call(ss_imp_midiInOpen, &h_bad, 0, 0, 0, SS_CALLBACK_THREAD) == SS_MMSYSERR_INVALFLAG && h_bad == 0);
+
+    /* open: the handle is written (8 bytes), and an open handle of one direction is not valid for the other */
+    CHECK(open_call(ss_imp_midiOutOpen, &h_out, 0, 0) == SS_MMSYSERR_NOERROR);
+    CHECK(h_out == 1);
+    CHECK(open_call(ss_imp_midiOutOpen, &h_bad, 5, 0) == SS_MMSYSERR_BADDEVICEID);
+    CHECK(open_call(ss_imp_midiInOpen, &h_in, 1, 0) == SS_MMSYSERR_NOERROR);
+    CHECK(h_in == 2);
+
+    /* a Note On (status 0x90, note 60, velocity 100) and a Program Change (0xC0, one data byte) reach the page with their bytes */
+    sent_calls = 0;
+    R[1] = h_out;
+    R[2] = 0x00643C90u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(sent_calls == 1 && sent_dev == 200 && sent_n == 3 && sent_msg == 0x643C90u);
+    R[1] = h_out;
+    R[2] = 0x0005C0u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(sent_calls == 2 && sent_n == 2 && sent_msg == 0x0005C0u);
+
+    /* an input handle is invalid for a send, an unknown handle too */
+    R[1] = h_in;
+    R[2] = 0x00643C90u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    R[1] = 99;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    CHECK(sent_calls == 2);
+
+    /* start, stop and reset need an input handle (start/stop/reset) and an output handle (reset) */
+    R[1] = h_in;
+    ss_imp_midiInStart();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    R[1] = h_out;
+    ss_imp_midiInStop();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    R[1] = h_in;
+    ss_imp_midiInStop();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    ss_imp_midiInReset();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    /* midiOutReset: All Notes Off (control change 123, value 0) on each of the 16 channels, to the output's port (200) */
+    sent_calls = 0;
+    R[1] = h_out;
+    ss_imp_midiOutReset();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(sent_calls == 16);
+    for (ch = 0; ch < 16u; ch++)
+        CHECK(sent_devs[ch] == 200 && sent_ns[ch] == 3 && sent_msgs[ch] == ((0xB0u + ch) | (123u << 8)));
+    R[1] = h_in;
+    ss_imp_midiOutReset();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    sent_calls = 0;
+
+    /* close releases the handle: the second close is invalid, a send after it too; the slot is reused */
+    R[1] = h_out;
+    ss_imp_midiOutClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    ss_imp_midiOutClose();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    R[1] = h_out;
+    R[2] = 0x00643C90u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALHANDLE);
+    CHECK(sent_calls == 0);
+    R[1] = h_in;
+    ss_imp_midiInClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(open_call(ss_imp_midiOutOpen, &h_out2, 0, 0) == SS_MMSYSERR_NOERROR && h_out2 == 1);
+}
+
+static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
+static void put_u64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, 8); }
+static uint32_t get_u32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return v; }
+
+static uint32_t hdr_call(void (*f)(void), uint64_t h, const uint8_t *hdr, uint32_t cb)
+{
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)hdr;
+    R[8] = cb;
+    f();
+    return (uint32_t)R[0];
+}
+
+/* The long messages and the headers: a long message is sent only from a prepared header, its bytes reach the port (token 201, the second output),
+ * a refused short message does not stop the run, and the handle table has a limit answered by MMSYSERR_NOMEM. */
+static void run_long_and_headers(void)
+{
+    uint8_t hdr[SS_MIDIHDR_SIZE];
+    uint8_t data[6] = { 0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7 };
+    uint8_t note[3] = { 0x90u, 0x3Cu, 0x64u };
+    uint64_t hs[SS_WINMM_MIDI_HANDLES], h_out = 0, h_in = 0, h_extra = 0;
+    uint32_t i, flags;
+
+    /* the handle of the run before is closed; 16 handles open at once, the 17th is MMSYSERR_NOMEM (not a stop) */
+    R[1] = 1;
+    ss_imp_midiOutClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    for (i = 0; i < SS_WINMM_MIDI_HANDLES; i++) CHECK(open_call(ss_imp_midiOutOpen, &hs[i], 0, 0) == SS_MMSYSERR_NOERROR && hs[i] == i + 1u);
+    CHECK(open_call(ss_imp_midiOutOpen, &h_extra, 0, 0) == SS_MMSYSERR_NOMEM && h_extra == 0);
+    for (i = 0; i < SS_WINMM_MIDI_HANDLES; i++) {
+        R[1] = hs[i];
+        ss_imp_midiOutClose();
+        CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    }
+
+    in_ports = 1;
+    out_ports = 2;
+    CHECK(open_call(ss_imp_midiOutOpen, &h_out, 1, 0) == SS_MMSYSERR_NOERROR);
+    CHECK(open_call(ss_imp_midiInOpen, &h_in, 0, 0) == SS_MMSYSERR_NOERROR);
+
+    memset(hdr, 0, sizeof hdr);
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)data);
+    put_u32(hdr, SS_MIDIHDR_BUFLEN, sizeof data);
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof data);
+
+    /* a long message needs a prepared header (MIDIERR_UNPREPARED), and nothing is sent */
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MIDIERR_UNPREPARED);
+    CHECK(long_calls == 0);
+
+    /* prepared, a SysEx: refused with INVALPARAM (the page has no SysEx access); nothing is sent and MHDR_DONE is not set, MHDR_PREPARED stays */
+    CHECK(hdr_call(ss_imp_midiOutPrepareHeader, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALPARAM);
+    CHECK(long_calls == 0);
+    flags = get_u32(hdr, SS_MIDIHDR_FLAGS);
+    CHECK((flags & (SS_MHDR_PREPARED | SS_MHDR_DONE)) == SS_MHDR_PREPARED);
+
+    /* a long message that is not a SysEx: its bytes reach the port with the token of the second output; MHDR_DONE is set, MHDR_PREPARED stays */
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)note);
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof note);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(long_calls == 1 && long_dev == 201 && long_len == sizeof note && memcmp(long_sent, note, sizeof note) == 0);
+    flags = get_u32(hdr, SS_MIDIHDR_FLAGS);
+    CHECK((flags & (SS_MHDR_PREPARED | SS_MHDR_DONE)) == (SS_MHDR_PREPARED | SS_MHDR_DONE));
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)data);
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof data);
+
+    /* a count above dwBufferLength, a NULL data pointer with a count, a header below sizeof(MIDIHDR), a NULL header: INVALPARAM; nothing sent */
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof data + 1);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALPARAM);
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof data);
+    put_u64(hdr, SS_MIDIHDR_LPDATA, 0);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALPARAM);
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)data);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE - 1) == SS_MMSYSERR_INVALPARAM);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, NULL, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALPARAM);
+    CHECK(long_calls == 1);
+
+    /* an input handle is not valid for a long message or for an output header; the header calls take the same handle rules */
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALHANDLE);
+    CHECK(hdr_call(ss_imp_midiOutPrepareHeader, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALHANDLE);
+    CHECK(hdr_call(ss_imp_midiInPrepareHeader, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALHANDLE);
+
+    /* a short message that is not a channel message or a real-time byte is refused with MMSYSERR_INVALPARAM (not a stop): a data byte as the status,
+     * a SysEx start and an EOX; a real-time byte (0xF8) is one byte */
+    sent_calls = 0;
+    R[1] = h_out;
+    R[2] = 0x40u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALPARAM);
+    R[2] = 0xF0u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALPARAM);
+    R[2] = 0xF7u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_INVALPARAM);
+    CHECK(sent_calls == 0);
+    R[2] = 0xF8u;
+    ss_imp_midiOutShortMsg();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR && sent_calls == 1 && sent_dev == 201 && sent_n == 1 && sent_msg == 0xF8u);
+
+    /* an input header is prepared, then queued by midiInAddBuffer; a queued one cannot be unprepared (MIDIERR_STILLPLAYING); a header that is
+     * not prepared cannot be queued (MIDIERR_UNPREPARED) */
+    memset(hdr, 0, sizeof hdr);
+    CHECK(hdr_call(ss_imp_midiInAddBuffer, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MIDIERR_UNPREPARED);
+    CHECK(hdr_call(ss_imp_midiInPrepareHeader, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(hdr_call(ss_imp_midiInAddBuffer, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK((get_u32(hdr, SS_MIDIHDR_FLAGS) & SS_MHDR_INQUEUE) != 0);
+    CHECK(hdr_call(ss_imp_midiInUnprepareHeader, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MIDIERR_STILLPLAYING);
+    /* midiInReset returns the queued buffer (MHDR_DONE, MHDR_INQUEUE cleared), so it can be unprepared (no flag is written by hand) */
+    R[1] = h_in;
+    ss_imp_midiInReset();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    flags = get_u32(hdr, SS_MIDIHDR_FLAGS);
+    CHECK((flags & SS_MHDR_INQUEUE) == 0 && (flags & SS_MHDR_DONE) != 0 && (flags & SS_MHDR_PREPARED) != 0);
+    CHECK(hdr_call(ss_imp_midiInUnprepareHeader, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK((get_u32(hdr, SS_MIDIHDR_FLAGS) & SS_MHDR_PREPARED) == 0);
+
+    /* unprepare of an output header clears MHDR_PREPARED: a long message after it is unprepared again */
+    CHECK(hdr_call(ss_imp_midiOutPrepareHeader, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(hdr_call(ss_imp_midiOutUnprepareHeader, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MIDIERR_UNPREPARED);
+    CHECK(long_calls == 1);
+
+    R[1] = h_out;
+    ss_imp_midiOutClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    R[1] = h_in;
+    ss_imp_midiInClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+}
+
+/* The callbacks and the input of the page: a CALLBACK_FUNCTION input gets MIM_OPEN when it opens; the page's messages of its port reach it as MIM_DATA (the packed message
+ * in dwParam1) only while it is started, in the order they came, and not those of another port; a buffer queued with midiInAddBuffer is returned as MIM_LONGDATA by
+ * midiInClose, and MIM_CLOSE follows. An output gets MOM_OPEN, MOM_DONE after a long message (with its header) and MOM_CLOSE. */
+static void run_midi_input_and_callbacks(void)
+{
+    uint64_t h_in = 0, h_out = 0, inst = 0x55u, cb_in = 0x1000u, cb_out = 0x2000u;
+    uint8_t hdr[SS_MIDIHDR_SIZE], data[3] = { 0xF0u, 0x7Eu, 0xF7u }, note[3] = { 0x90u, 0x3Cu, 0x64u };
+    uint64_t hdr_addr = (uint64_t)(uintptr_t)hdr;
+    uint32_t flags;
+
+    in_ports = 1;
+    out_ports = 1;
+    ncalls = 0;
+    CHECK(open_cb_call(ss_imp_midiInOpen, &h_in, 0, cb_in, inst, SS_CALLBACK_FUNCTION) == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].va == cb_in && calls[0].rcx == h_in && calls[0].rdx == SS_MIM_OPEN && calls[0].r8 == inst);
+
+    /* a message before midiInStart is not queued */
+    ncalls = 0;
+    ss_winmm_midi_host_input(100, 0x00643C90u);
+    ss_winmm_midi_in_deliver();
+    CHECK(ncalls == 0);
+
+    /* midiInStart at 1000 ms of the virtual clock: dwParam2 of MIM_DATA is the time since then, in ms (whole milliseconds) */
+    vclock_ticks = 1000u * SS_TICKS_PER_MS;
+    R[1] = h_in;
+    ss_imp_midiInStart();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    vclock_ticks = (1005u * SS_TICKS_PER_MS) + SS_TICKS_PER_MS - 1u;
+    ss_winmm_midi_host_input(100, 0x00643C90u);   /* Note On 60, velocity 100: at 5 ms */
+    ss_winmm_midi_host_input(101, 0x00643C90u);   /* the other input port: not for this handle */
+    vclock_ticks = 1007u * SS_TICKS_PER_MS;
+    ss_winmm_midi_host_input(100, 0x00003C80u);   /* Note Off 60: at 7 ms */
+    CHECK(ncalls == 0);
+    ss_winmm_midi_in_deliver();
+    CHECK(ncalls == 2);
+    CHECK(calls[0].va == cb_in && calls[0].rcx == h_in && calls[0].rdx == SS_MIM_DATA && calls[0].r8 == inst && calls[0].r9 == 0x00643C90u);
+    CHECK(calls[0].p2 == 5);
+    CHECK(calls[1].va == cb_in && calls[1].rdx == SS_MIM_DATA && calls[1].r9 == 0x00003C80u && calls[1].p2 == 7);
+
+    /* stopped: the messages are not queued; a queued buffer is returned by midiInStop as MIM_LONGDATA */
+    memset(hdr, 0, sizeof hdr);
+    CHECK(hdr_call(ss_imp_midiInPrepareHeader, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(hdr_call(ss_imp_midiInAddBuffer, h_in, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    ncalls = 0;
+    R[1] = h_in;
+    ss_imp_midiInStop();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].rdx == SS_MIM_LONGDATA && calls[0].r9 == hdr_addr);
+    flags = get_u32(hdr, SS_MIDIHDR_FLAGS);
+    CHECK((flags & SS_MHDR_DONE) != 0 && (flags & SS_MHDR_INQUEUE) == 0);
+    ncalls = 0;
+    ss_winmm_midi_host_input(100, 0x00643C90u);
+    ss_winmm_midi_in_deliver();
+    CHECK(ncalls == 0);
+
+    /* MIM_CLOSE at the close */
+    ncalls = 0;
+    R[1] = h_in;
+    ss_imp_midiInClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].rdx == SS_MIM_CLOSE && calls[0].va == cb_in);
+
+    /* an output: MOM_OPEN; a SysEx is refused with INVALPARAM and no MOM_DONE; a long message that is not a SysEx is done with MOM_DONE (with its header); MOM_CLOSE */
+    ncalls = 0;
+    CHECK(open_cb_call(ss_imp_midiOutOpen, &h_out, 0, cb_out, inst, SS_CALLBACK_FUNCTION) == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].rdx == SS_MOM_OPEN && calls[0].va == cb_out);
+    memset(hdr, 0, sizeof hdr);
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)data);
+    put_u32(hdr, SS_MIDIHDR_BUFLEN, sizeof data);
+    put_u32(hdr, SS_MIDIHDR_RECORDED, sizeof data);
+    CHECK(hdr_call(ss_imp_midiOutPrepareHeader, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    ncalls = 0;
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_INVALPARAM);
+    CHECK(ncalls == 0);
+    put_u64(hdr, SS_MIDIHDR_LPDATA, (uint64_t)(uintptr_t)note);
+    CHECK(hdr_call(ss_imp_midiOutLongMsg, h_out, hdr, SS_MIDIHDR_SIZE) == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].rdx == SS_MOM_DONE && calls[0].r9 == hdr_addr);
+    ncalls = 0;
+    R[1] = h_out;
+    ss_imp_midiOutClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    CHECK(ncalls == 1 && calls[0].rdx == SS_MOM_CLOSE);
+}
+
+/* The page's messages come in through ss_js_midi_poll at a scheduler point (ss_winmm_midi_in_poll): the message of the handle's port reaches the
+ * started input as MIM_DATA, the other port's does not. */
+static void run_js_poll_input(void)
+{
+    uint64_t h_in = 0, inst = 0x77u;
+
+    in_ports = 1;
+    out_ports = 0;
+    ncalls = 0;
+    CHECK(open_cb_call(ss_imp_midiInOpen, &h_in, 0, 0x3000u, inst, SS_CALLBACK_FUNCTION) == SS_MMSYSERR_NOERROR);
+    R[1] = h_in;
+    ss_imp_midiInStart();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+    js_in[0] = 100; js_in[1] = 0x00643C90u;
+    js_in[2] = 101; js_in[3] = 0x00643C90u;
+    js_in[4] = 100; js_in[5] = 0x00003C80u;
+    js_in_n = 3;
+    ncalls = 0;
+    ss_winmm_midi_in_poll();
+    CHECK(js_in_n == 0);
+    ss_winmm_midi_in_deliver();
+    CHECK(ncalls == 2);
+    CHECK(calls[0].va == 0x3000u && calls[0].rcx == h_in && calls[0].rdx == SS_MIM_DATA && calls[0].r8 == inst && calls[0].r9 == 0x00643C90u);
+    CHECK(calls[1].rdx == SS_MIM_DATA && calls[1].r9 == 0x00003C80u);
+    R[1] = h_in;
+    ss_imp_midiInClose();
+    CHECK(R[0] == SS_MMSYSERR_NOERROR);
+}
+
+int main(void)
+{
+    run_devices_without_ports();
+    run_open_send_close();
+    run_long_and_headers();
+    run_midi_input_and_callbacks();
+    run_js_poll_input();
+    return 0;
+}
+"#;
+
+#[test]
+fn winmm_midi_devices_open_send_and_close_with_handle_checks() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_c_winmm_midi_{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_WINMM_MIDI_HARNESS).expect("write C winmm MIDI harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the winmm MIDI harness");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run the winmm MIDI harness");
+    assert!(
+        run.status.success(),
+        "winmm MIDI harness failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 const C_ASIO_CLOCK_HARNESS: &str = r#"
 #include "ss_input.c"
 #include "ss_asio.c"
