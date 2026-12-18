@@ -1033,12 +1033,7 @@ pub fn format_installed_nfo(
     subcategory: &str,
 ) -> String {
     let is_gen = category == "Generators";
-    let plugclass = match (format, is_gen) {
-        ("VST3", false) => 7u32,
-        ("VST3", true) => 8u32,
-        (_, false) => 2u32,
-        (_, true) => 3u32,
-    };
+    let plugclass = if is_gen { 3u32 } else { 2u32 };
     let file_type = if is_gen { 2u32 } else { 1u32 };
     format!(
         "fileversion=2\r\n\
@@ -1186,8 +1181,8 @@ fn scan_simple_plugin_db(
     Ok(map)
 }
 
-/// Builds the complete list of available plugins (lifted Fruity plugins, fixed Fruity Delay 2, built-in FLEngine
-/// generators, and external VST3 plugins) for both Favorites and Installed Plugin database trees.
+/// Builds the complete list of available plugins (lifted Fruity plugins, fixed Fruity Delay 2, and built-in FLEngine
+/// generators) for both Favorites and Installed Plugin database trees.
 fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1251,42 +1246,6 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
                 guest_file: "%FLPath%FLEngine_x64.dll".into(),
                 size: fe_size,
                 vendor: "Image-Line",
-                default_subcategory: sub,
-            });
-        }
-    }
-    // External VST3 plugins bundled alongside the engine.
-    for (name, category, file, vendor, sub) in [
-        (
-            "OTT",
-            "Effects",
-            "C:\\Program Files\\Common Files\\VST3\\OTT.vst3",
-            "Xfer Records",
-            "Dynamics",
-        ),
-        (
-            "Serum 2",
-            "Generators",
-            "C:\\Program Files\\Common Files\\VST3\\Serum2.vst3",
-            "Xfer Records",
-            "Synth",
-        ),
-        (
-            "Vital",
-            "Generators",
-            "C:\\Program Files\\Common Files\\VST3\\Vital.vst3",
-            "Vital Audio",
-            "Synth",
-        ),
-    ] {
-        if seen.insert((category, name)) {
-            entries.push(PluginDbEntry {
-                name: name.into(),
-                category: category.into(),
-                format: "VST3",
-                guest_file: file.into(),
-                size: 0,
-                vendor,
                 default_subcategory: sub,
             });
         }
@@ -1379,12 +1338,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             if let Some(parent) = Path::new(&full_fst).parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            let fst_name = if entry.format == "VST3" {
-                "Fruity Wrapper"
-            } else {
-                entry.name.as_str()
-            };
-            fs::write(&full_fst, build_fruity_fst(fst_name, &entry.category))
+            fs::write(&full_fst, build_fruity_fst(&entry.name, &entry.category))
                 .map_err(|e| format!("{full_fst}: {e}"))?;
             gen_fst
         };
@@ -3301,7 +3255,7 @@ mod tests {
     }
 
     #[test]
-    fn format_installed_nfo_sets_fileversion_and_plugclass_for_fruity_and_vst3() {
+    fn format_installed_nfo_sets_fileversion_and_plugclass_for_fruity() {
         let fx = format_installed_nfo(
             "Fruity Balance",
             "Effects",
@@ -3317,21 +3271,6 @@ mod tests {
         assert!(fx.contains("ps_file_type_0=1\r\n"));
         assert!(fx.contains("ps_file_scanflags_0=1\r\n"));
         assert!(fx.contains("ps_file_size_0=123456\r\n"));
-
-        let gen_vst3 = format_installed_nfo(
-            "Serum 2",
-            "Generators",
-            "VST3",
-            "C:\\Program Files\\Common Files\\VST3\\Serum2.vst3",
-            0,
-            "Xfer Records",
-            "Synth",
-        );
-        assert!(gen_vst3.contains("ps_presetfilename=%FLPluginDBPath%\\Installed\\Generators\\VST3\\Serum 2.fst\r\n"));
-        assert!(gen_vst3.contains("ps_file_plugclass_0=8\r\n"));
-        assert!(gen_vst3.contains("ps_file_type_0=2\r\n"));
-        assert!(gen_vst3.contains("ps_file_scanflags_0=1\r\n"));
-        assert!(gen_vst3.contains("ps_file_bitsize_0=64\r\n"));
     }
 
     #[test]

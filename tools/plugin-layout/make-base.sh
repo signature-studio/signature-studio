@@ -50,7 +50,7 @@ while IFS= read -r line; do set -- "$@" "$line"; done < lift/out-base/hybrid.cmd
 # 4. glue: the two rules of glue.sed (ERE), as ss-build's glue step
 sed -E -f lift/harness/web/glue.sed lift/out-base/web/sigengine.js > lift/out-base/web/engine-glue.js || fail "glue"
 
-# 5. bundle: the pack.args of ss-build without the external plugins' lazy files (as keep_lazies), under lift/out-base/. The seed pack is
+# 5. bundle: the pack.args of ss-build without the external plugins' lazy files, under lift/out-base/. The seed pack is
 # lift/out-app/seed/seed.bin (it does not depend on the placement).
 awk '$0 == "--lazy-file" { getline v; if (index(v, "lift/out-app/plugins/") == 1) next; print "--lazy-file"; print v; next } { print }' \
   lift/out-app/plugins/pack.args > lift/out-base/pack.args || fail "pack.args"

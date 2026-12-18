@@ -279,12 +279,6 @@ lift/out-app/host/lift/out-idle1/inputs/install/delzip64.dll=seed/lift/out-idle1
 --lazy-file
 lift/out-app/host/lift/out-idle1/inputs/install/rex_shared_library_x64.dll=seed/lift/out-idle1/inputs/install/rex_shared_library_x64.dll
 --lazy-file
-lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm
---lazy-file
-lift/out-app/plugins/serum2/vst-ext.wasm=plugins/serum2.wasm
---lazy-file
-lift/out-app/plugins/vital/vst-ext.wasm=plugins/vital.wasm
---lazy-file
 lift/out-app/host/resources/System/Tools/Plugin Manager/PluginManager.exe=seed/resources/System/Tools/Plugin Manager/PluginManager.exe
 --lazy-file
 lift/out-app/host/resources/System/Tools/Control Creator/ControlCreator.exe=seed/resources/System/Tools/Control Creator/ControlCreator.exe

@@ -79,7 +79,7 @@ void ss_imp_GetModuleHandleA(void);
  * rcx = module (R[1]), rdx = name (R[2]). */
 void ss_imp_GetProcAddress(void);
 
-/* kernel32!GetModuleHandleExW: stops by name (decision 0078), and the link answers it (harness/two/wrp1_vst3_imp.c wraps it for Serum2.vst3's UCRT thread start-up). The declaration is plain in every build
+/* kernel32!GetModuleHandleExW: stops by name (decision 0078), and the link answers it (harness/two/wrp1_vst3_imp.c wraps it: a name by GetModuleHandleW, an address by a registered VST3 image). The declaration is plain in every build
  * (decision 0243): a noreturn attribute here would make clang drop the code that follows the call (the caller's `R[4] += 8` and the next instructions of the lifted block), which lost 8 bytes of guest stack in
  * _beginthreadex and gave the CreateThread that followed a wrong dwCreationFlags (wall W12 of decision 0183; decision 0190). */
 void ss_imp_GetModuleHandleExW(void);

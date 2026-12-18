@@ -6434,8 +6434,8 @@ fn d3d8_module_loads_and_has_no_export() {
 }
 
 /// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
-/// maps two PE images at fixed addresses (native: guest address = host address), Serum 2's base 0x8000000 and a second
-/// base 0x9000000 that the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
+/// maps two PE images at fixed addresses (native: guest address = host address), the base 0x8000000 and a second
+/// base 0x9000000, both of which the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
 /// IAT pseudo-VAs, ordinal table and address range.
 const C_WRP1_VST3_HARNESS: &str = r#"
 #define _GNU_SOURCE
@@ -6468,13 +6468,12 @@ static uint64_t next_tls_index;
 void ss_imp_TlsAlloc(void) { R[0] = next_tls_index++; }
 uint64_t *ss_thread_tls_values(void) { return thread_slots; }
 unsigned ss_thread_current(void) { return 0; }
-void __real_ss_imp_LockResource(void) { R[0] = 0; }
 void __real_ss_imp_FormatMessageW(void) { R[0] = 0; }
 
 const struct { const char *dll; const char *name; uint64_t va; void (*fn)(void); } ss_resp_table[] = { { "kernel32.dll", "Foo", 0x7000, 0 } };
 const uint64_t ss_resp_count = 1;
 
-/* Serum 2's ordinal rows (the generated table of the engine) */
+/* the ordinal rows of the first declared module */
 const wrp1_ord_row wrp1_ord_table[] = { { "kernel32.dll", 7, 0x6007 }, { "comctl.dll", 3, 0x6103 } };
 const unsigned wrp1_ord_count = 2;
 
@@ -6495,7 +6494,6 @@ void ss_realmod_pre_attach(uint64_t base, int idx);
 void ss_realmod_pre_thread(uint32_t reason);
 int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);
 int wrp1_vst3_virtualprotect(void);
-void __wrap_ss_imp_LockResource(void);
 
 static void put(uint8_t *p, uint64_t v, unsigned n) { memcpy(p, &v, n); }
 static uint64_t rd(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
@@ -6547,6 +6545,7 @@ static void suite_glue(void)
     ss_realmod_pre_attach(UNREGISTERED_BASE, 2);
     CHECK(ncalls == 0);
 
+    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
     wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
     build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
     build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
@@ -6595,6 +6594,7 @@ static void suite_range(void)
     uint64_t b = 0, s = 0;
     uint32_t old = 0;
 
+    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
     wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
     build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
     build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
@@ -6615,15 +6615,9 @@ static void suite_range(void)
     R[1] = SERUM_BASE + IMAGE_SIZE - 0x80; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
     CHECK(wrp1_vst3_virtualprotect() == 0);
 
-    R[1] = OTHER_BASE + 0x2000;
-    __wrap_ss_imp_LockResource();
-    CHECK(R[0] == OTHER_BASE + 0x2000);
-    R[1] = UNREGISTERED_BASE + 0x10;
-    __wrap_ss_imp_LockResource();
-    CHECK(R[0] == 0);
 }
 
-/* no limit on the rows: Serum 2's row and six more (the former fixed table held four), each with its own ordinal table, TLS slot, callback and range */
+/* no limit on the rows: the base 0x8000000 and six more (the former fixed table held four), each with its own ordinal table, TLS slot, callback and range */
 static void suite_many(void)
 {
     enum { N = 6 };
@@ -6632,6 +6626,7 @@ static void suite_many(void)
     uint64_t base[N], idx[N], b = 0, s = 0;
     uint32_t old = 0;
 
+    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
     for (uint64_t k = 0; k < N; k++) {
         base[k] = OTHER_BASE + k * UINT64_C(0x100000);
         ords[k][0].dll = "comctl.dll";
@@ -6681,9 +6676,6 @@ static void suite_many(void)
     R[1] = base[N - 1] + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
     CHECK(wrp1_vst3_virtualprotect() == 1);
     CHECK(R[0] == 1 && old == 0x20);
-    R[1] = base[N / 2] + 0x2000;
-    __wrap_ss_imp_LockResource();
-    CHECK(R[0] == base[N / 2] + 0x2000);
 }
 
 int main(int argc, char **argv)
@@ -6762,7 +6754,7 @@ fn wrp1_vst3_range_and_protect_answer_per_registered_module() {
     run_wrp1_vst3_suite("range");
 }
 
-/// The module table of harness/two/wrp1_vst3.c has no fixed limit: Serum 2's row and six declared rows are served, each with
+/// The module table of harness/two/wrp1_vst3.c has no fixed limit: the base 0x8000000 and six declared rows are served, each with
 /// its own ordinal table, TLS block, TLS callback, range and protection answers.
 #[test]
 fn wrp1_vst3_glue_serves_more_registered_modules_than_a_fixed_table_held() {

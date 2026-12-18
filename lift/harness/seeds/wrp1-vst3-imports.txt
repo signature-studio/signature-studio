@@ -122,7 +122,7 @@ kernel32.dll CreateJobObjectW ss_imp_CreateJobObjectW
 kernel32.dll SetInformationJobObject ss_imp_SetInformationJobObject
 # Decision 0183 (wrp1, PROVISIONAL): rows for the build that carries Serum2.vst3 as a real module (S2=1 of tools/cycle.sh). wrp1-imports.txt (whose prefix is dlg1-imports.txt, which holds ia1-imports.txt) is the unchanged prefix.
 # The functions are in harness/two/wrp1_vst3_imp.c (ported from harness/vst3a/vst3a_imp.c, decision 0165) and harness/vst/vst_imp.c (decision 0156). Only APIs that Serum2.vst3 imports statically (the wrapper's GetProcAddress probes of
-# InitializeSRWLock and InitializeConditionVariable are NOT given rows, so their answer stays NULL as before; TryAcquireSRWLockExclusive IS probed by the wrapper and gets a row here: its answer changes from NULL to a function).
+# InitializeSRWLock and InitializeConditionVariable are NOT given rows, so their answer stays NULL as before; TryAcquireSRWLockExclusive has no row: the SRW locks are the plain runtime's).
 kernel32.dll AreFileApisANSI ss_imp_AreFileApisANSI
 kernel32.dll GetUserDefaultLCID ss_imp_GetUserDefaultLCID
 kernel32.dll LCMapStringEx ss_imp_LCMapStringEx
@@ -131,7 +131,6 @@ kernel32.dll GetLocaleInfoEx ss_imp_GetLocaleInfoEx
 kernel32.dll InitOnceBeginInitialize ss_imp_InitOnceBeginInitialize
 kernel32.dll InitOnceComplete ss_imp_InitOnceComplete
 shell32.dll SHCreateDirectoryExW ss_imp_SHCreateDirectoryExW
-kernel32.dll TryAcquireSRWLockExclusive ss_imp_TryAcquireSRWLockExclusive
 kernel32.dll WaitForSingleObjectEx ss_imp_WaitForSingleObjectEx
 kernel32.dll FreeLibraryAndExitThread ss_imp_FreeLibraryAndExitThread
 dwrite.dll DWriteCreateFactory ss_imp_DWriteCreateFactory

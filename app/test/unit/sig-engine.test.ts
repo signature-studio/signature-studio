@@ -4,7 +4,6 @@ import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
 import { classifyEngineError, SigEngine, type EngineAssets, type EngineHost } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
-import { createHost } from '../../src/plugins/ott-host.ts';
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -345,38 +344,5 @@ describe('SigEngine: exports that a bundle may lack, and strings the engine may 
       mem,
     );
     expect(eng.deskApi!.describe()).toBe('desk line');
-  });
-  it('the plugin host reads a path that is not terminated inside the memory as no file (A-19: the scan ends)', () => {
-    const mem = new WebAssembly.Memory({ initial: 1 });
-    new Uint8Array(mem.buffer).fill(0x41);
-    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
-    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
-    const stat = h.imports['env'] as Record<string, (p: number, buf: number) => number>;
-    const ENOENT = -44;
-    expect(stat['__syscall_stat64']!(100, 2048)).toBe(ENOENT);
-    expect(stat['__syscall_stat64']!(65536 + 8, 2048)).toBe(ENOENT);
-  });
-  it('an unterminated path is no empty path: newfstatat with an open fd fails instead of statting the fd (A-19)', () => {
-    const mem = new WebAssembly.Memory({ initial: 1 });
-    new Uint8Array(mem.buffer).set([...new TextEncoder().encode('/ott.vst3'), 0], 0);
-    new Uint8Array(mem.buffer).fill(0x41, 512);
-    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
-    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
-    const sys = h.imports['env'] as Record<string, (...a: number[]) => number>;
-    const stat = 128;
-    const fd = sys['__syscall_openat']!(-100, 0);
-    expect(fd).toBeGreaterThan(0);
-    expect(sys['__syscall_newfstatat']!(fd, 600, stat)).toBe(-44);
-    expect(sys['__syscall_newfstatat']!(fd, 0, stat)).toBe(0);
-    expect(sys['__syscall_openat']!(-100, 600)).toBe(-44);
-    expect(h.missingFiles()).toEqual([]);
-  });
-  it('the plugin host reads a terminated path as before', () => {
-    const mem = new WebAssembly.Memory({ initial: 1 });
-    new Uint8Array(mem.buffer).set([...new TextEncoder().encode('/ott.vst3'), 0], 200);
-    const h = createHost({ files: { '/ott.vst3': new Uint8Array(3) }, args: [], env: [], print: () => {} });
-    h.attach({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
-    const stat = h.imports['env'] as Record<string, (p: number, buf: number) => number>;
-    expect(stat['__syscall_stat64']!(200, 2048)).toBe(0);
   });
 });

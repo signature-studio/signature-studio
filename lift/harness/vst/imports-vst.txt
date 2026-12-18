@@ -7,7 +7,6 @@ kernel32.dll CompareStringEx ss_imp_CompareStringEx
 kernel32.dll GetLocaleInfoEx ss_imp_GetLocaleInfoEx
 kernel32.dll InitOnceBeginInitialize ss_imp_InitOnceBeginInitialize
 kernel32.dll InitOnceComplete ss_imp_InitOnceComplete
-kernel32.dll TryAcquireSRWLockExclusive ss_imp_TryAcquireSRWLockExclusive
 kernel32.dll WaitForSingleObjectEx ss_imp_WaitForSingleObjectEx
 kernel32.dll FreeLibraryAndExitThread ss_imp_FreeLibraryAndExitThread
 kernel32.dll FindResourceA ss_imp_FindResourceA

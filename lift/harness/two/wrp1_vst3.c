@@ -1,4 +1,4 @@
-/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the two hooks): the loader's work for a third-party VST3 (Serum2.vst3, ImageBase 0x8000000) as a real module of the engine.
+/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the two hooks): the loader's work for a third-party VST3 (a module of the table below, keyed by its ImageBase) as a real module of the engine.
  * Ported from harness/vst3a/main_vst3a.c (decision 0165): (1) the IMPLICIT TLS of the module (S-vst-tls), (2) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
  * IAT slot into a register and calls it later (S-vst3a-iatptr; harness/image.c leaves each slot at its own VA), (3) the module's TLS callbacks run before the first DllMain (ss_realmod_pre_attach).
  * Only the modules of the list vst3_mods (Issue #1834: keyed by ImageBase) are touched. The ordinal imports of a module without an ordinal row get no pseudo-VA (the 17 ordinal imports of Serum2.vst3 stay `ss_unsupported`: a named stop if reached). */
@@ -17,10 +17,8 @@
 #define ULL(x) ((unsigned long long)(x))
 
 extern uint64_t ss_tls_values[];
-/* the ordinal imports of Serum2.vst3 (generated, serum2/gen/ord.c by tools/mk-ord-c.py); absent = no ordinal gets a pseudo-VA */
+/* the ordinal imports of a module (its row of the module table gives the table; NULL = none gets a pseudo-VA) */
 typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
-extern const wrp1_ord_row wrp1_ord_table[] __attribute__((weak));
-extern const unsigned wrp1_ord_count __attribute__((weak));
 void ss_imp_TlsAlloc(void);
 
 /* Decision 0200 (wrp3, wall W23): a minimal PEB for the TEB field ProcessEnvironmentBlock (TEB+0x60; Learn, TEB structure, winternl.h). Serum2's UCRT thread start (f_8a05724 -> f_8a057cc) reads
@@ -46,7 +44,7 @@ static void teb_peb(uint8_t *teb)
 }
 
 /* The VST3 modules that the glue serves, keyed by ImageBase (Issue #1834): a list in declaration order, with no limit on its rows. A row is in the list before its image is mapped; wrp1_after_image_load sets its size, and the TLS and IAT work of a
- * module touches only its own row. Serum2.vst3 (ImageBase 0x8000000) is the first row, with the generated ordinal table; wrp1_vst3_declare appends a row for another module. */
+ * module touches only its own row. The list starts empty: wrp1_vst3_declare appends the row of a module (its ImageBase and its ordinal table). */
 typedef struct wrp1_vst3_mod {
     struct wrp1_vst3_mod *next;  /* the next row in declaration order, NULL = the last */
     uint64_t base;               /* the key: ImageBase */
@@ -61,8 +59,7 @@ typedef struct wrp1_vst3_mod {
     uint64_t tls_cb[8];
     int ntls_cb;
 } wrp1_vst3_mod;
-static wrp1_vst3_mod serum2_mod = { .base = UINT64_C(0x8000000), .ord = wrp1_ord_table, .nord = &wrp1_ord_count };
-static wrp1_vst3_mod *vst3_mods = &serum2_mod, *vst3_last = &serum2_mod;
+static wrp1_vst3_mod *vst3_mods, *vst3_last;
 
 static wrp1_vst3_mod *mod_of(uint64_t base)
 {
@@ -79,7 +76,7 @@ static wrp1_vst3_mod *mod_at(uint64_t a)
     return NULL;
 }
 
-/* appends the row of another VST3 module (the C test of Issue #1834 declares a second base); its ordinal table is its own, as Serum2's is */
+/* appends the row of a VST3 module with its ImageBase and its own ordinal table */
 void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *nord)
 {
     wrp1_vst3_mod *vm = (wrp1_vst3_mod *)calloc(1, sizeof *vm);
@@ -87,7 +84,8 @@ void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *n
     vm->base = base;
     vm->ord = ord;
     vm->nord = nord;
-    vst3_last->next = vm;
+    if (vst3_last) vst3_last->next = vm;
+    else vst3_mods = vm;
     vst3_last = vm;
 }
 
@@ -258,15 +256,6 @@ int wrp1_vst3_virtualprotect(void)
         R[0] = 1;
     }
     return 1;
-}
-
-/* S-vst-lockresource: LockResource(h) for a value inside the plug-in's image: the image is mapped, nothing is locked, so the answer is the value itself (the runtime reads the resource tree of the exe image first). */
-void __real_ss_imp_LockResource(void);
-void __wrap_ss_imp_LockResource(void)
-{
-    uint64_t h = R[1];
-    if (mod_at(h)) { R[0] = h; return; }
-    __real_ss_imp_LockResource();
 }
 
 /* S-vst-fmtmsg-lang: FormatMessageW with dwLanguageId 0x0400 (MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT)) is treated as 0, the default order (the runtime accepts 0 only). */
