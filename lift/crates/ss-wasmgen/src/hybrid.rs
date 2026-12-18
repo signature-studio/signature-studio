@@ -4,9 +4,9 @@
 //! hybrid: ss-wasmgen with the addresses of the link map of the C part; wasm-opt -Oz of each direct module; wasm-merge of the direct modules,
 //! then into the C part; the output has no import of module c and no import of a lifted function (f_<va>) from env.
 //! --separate NAMES (Issue #1342): the named modules are not merged; each is written to --separate-dir as <DLL stem>.wasm, a module of its own
-//! that the page instantiates, without a names section (its table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
+//! that the page instantiates (its names table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
 //! A module whose list is missing or empty is skipped (as the shell did). The lists are lowered-<module>.txt in --lists, one VA per line.
-//! The merges keep the names (-g): the table of the function names (names_table) is written to the work directory, and the output has no names section.
+//! The merges keep names (-g) for the TSVs. The shipped engine and separated modules have no custom sections.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -393,17 +393,24 @@ fn names_table(b: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
-/// The module without its names section: the shipped engine has none (the table of names_table has them).
-fn without_names(b: &[u8]) -> Result<Vec<u8>, String> {
+/// Keep the core Wasm sections byte-for-byte; the shipped modules do not consume custom sections.
+fn without_custom_sections(b: &[u8]) -> Result<Vec<u8>, String> {
     let secs = sections(b)?;
     let mut out = b[..8].to_vec();
     for s in secs {
-        if s.id == 0 && name_section(s.body)?.is_some() {
+        if s.id == 0 {
             continue;
         }
         out.extend_from_slice(&b[s.start..s.end]);
     }
     Ok(out)
+}
+
+fn write_shipped_module(b: &[u8], table: &Path, wasm: &Path) -> Result<usize, String> {
+    std::fs::write(table, names_table(b)?).map_err(|e| format!("{}: {e}", table.display()))?;
+    let shipped = without_custom_sections(b)?;
+    std::fs::write(wasm, &shipped).map_err(|e| format!("{}: {e}", wasm.display()))?;
+    Ok(shipped.len())
 }
 
 /// The names of the functions a wasm module exports (Issue #1342: what the C part's imports of a separate module must match).
@@ -1005,14 +1012,8 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("no file stem in {}", m.pe))?;
         std::fs::create_dir_all(&sep_dir).map_err(|e| format!("{}: {e}", sep_dir.display()))?;
         let dst = sep_dir.join(format!("{stem}.wasm"));
-        // the shipped module has no names section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
         let bytes = std::fs::read(&oz).map_err(|e| format!("{}: {e}", oz.display()))?;
-        std::fs::write(
-            work.join(format!("wasm-func-names-{}.tsv", m.name)),
-            names_table(&bytes)?,
-        )
-        .map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
-        std::fs::write(&dst, without_names(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
+        write_shipped_module(&bytes, &work.join(format!("wasm-func-names-{}.tsv", m.name)), &dst)?;
         Ok(Some(Built {
             oz,
             separated: Some(dst),
@@ -1088,9 +1089,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let b = std::fs::read(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         check_separate_module(&dst.display().to_string(), &b, &c_exports)?;
     }
-    std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
-    let shipped = without_names(&bytes)?;
-    std::fs::write(&out, &shipped).map_err(|e| format!("{}: {e}", out.display()))?;
+    let shipped_bytes = write_shipped_module(&bytes, &work.join(FUNC_NAMES), &out)?;
     if lists.is_none() {
         let pruned = prune_hyb_cache(&cache_dir, &active_stems);
         if pruned > 0 {
@@ -1102,7 +1101,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     }
     println!(
         "hybrid: {} bytes, {} direct modules, {} separate modules, the function names in {}",
-        shipped.len(),
+        shipped_bytes,
         ins.len(),
         separated.len(),
         work.join(FUNC_NAMES).display()
@@ -1235,9 +1234,10 @@ mod tests {
     }
 
     #[test]
-    fn names_table_lists_every_function_and_the_names_section_is_dropped() {
+    fn names_table_lists_every_function_and_all_custom_sections_are_dropped() {
         let sub: Vec<u8> = [&[2u8, 1, 4][..], b"f_40", &[2, 17][..], b"ss_progress_slice"].concat();
         let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let custom = |name: &[u8]| sec(0, &[&[name.len() as u8][..], name, &[0, 1]].concat());
         let imp = sec(2, &[&[1u8, 1][..], b"c", &[2], b"f1", &[0, 0]].concat());
         let module = [
             &b"\0asm\x01\0\0\0"[..],
@@ -1245,6 +1245,10 @@ mod tests {
             &imp,
             &sec(3, &[2, 0, 0]),
             &names,
+            &custom(b"producers"),
+            &custom(b".debug_info"),
+            &custom(b"sourceMappingURL"),
+            &custom(b"external_debug_info"),
         ]
         .concat();
         let table = names_table(&module).unwrap();
@@ -1253,7 +1257,7 @@ mod tests {
             "index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tss_progress_slice\n"
         );
         assert_eq!(
-            without_names(&module).unwrap(),
+            without_custom_sections(&module).unwrap(),
             [
                 &b"\0asm\x01\0\0\0"[..],
                 &sec(1, &[1, 0x60, 0, 0]),
