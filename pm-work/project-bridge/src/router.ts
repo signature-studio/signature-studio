@@ -19,7 +19,7 @@ import {
   mintInstallationToken,
   resolveProjectContentNode,
 } from "./github.ts";
-import { hasGitHubEffects, type ApplyEventResult, type SeedIssueInput } from "./issue-do.ts";
+import { githubEffectsOnly, type ApplyEventResult, type SeedIssueInput } from "./issue-do.ts";
 import type { Env, TransitionEvent } from "./types.ts";
 import {
   normalizeWebhook,
@@ -53,11 +53,12 @@ const executeWithOutbox = async (
   env: Env,
   result: ApplyEventResult,
 ): Promise<void> => {
-  if (!hasGitHubEffects(result.effects)) return;
+  const ghEffects = githubEffectsOnly(result.effects);
+  if (ghEffects.length === 0) return;
   let completedCount = 0;
   try {
     const token = await getToken();
-    await executeEffects(token, env, result.effects, {
+    await executeEffects(token, env, ghEffects, {
       onEffectDone: async (done) => {
         completedCount = done;
         if (result.outboxId) {
@@ -70,11 +71,14 @@ const executeWithOutbox = async (
         }
       },
     });
-    if (result.outboxId && completedCount < result.effects.length) {
-      await doStub.fetch("https://do/outbox/ack", {
-        method: "POST",
-        body: JSON.stringify({ outboxId: result.outboxId }),
-      });
+    // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.
+    if (result.outboxId) {
+      await doStub
+        .fetch("https://do/outbox/ack", {
+          method: "POST",
+          body: JSON.stringify({ outboxId: result.outboxId }),
+        })
+        .catch(() => {});
     }
   } catch (err) {
     if (result.outboxId) {
@@ -156,17 +160,26 @@ const inspectAgentPrGate = async (token: string, prNumber: number, headSha: stri
   return { pmApproved, checks, allRequiredGreen: checks.state === "ready" };
 };
 
-const checkCooldown = async (
+const queryCooldown = async (
   doStub: DurableObjectStub,
   key: string,
   cooldownMs: number,
 ): Promise<boolean> => {
   const res = await doStub.fetch("https://do/cooldown", {
     method: "POST",
-    body: JSON.stringify({ key, cooldownMs }),
+    body: JSON.stringify({ key, cooldownMs, mode: "check" }),
   });
   const data = (await res.json()) as { allowed: boolean };
   return data.allowed;
+};
+
+const recordCooldown = async (doStub: DurableObjectStub, key: string): Promise<void> => {
+  await doStub
+    .fetch("https://do/cooldown", {
+      method: "POST",
+      body: JSON.stringify({ key, mode: "set" }),
+    })
+    .catch(() => {});
 };
 
 export const app = new Hono<{ Bindings: Env }>();
@@ -232,6 +245,8 @@ app.post("/webhook", async (c) => {
       normalized.prNumber,
       normalized.headSha,
       doStub,
+      Date.now(),
+      { fromCheckSuite: Boolean(normalized.conclusion) },
     );
     let releasedAgents: number[] = [];
     if (
@@ -319,14 +334,12 @@ app.post("/webhook", async (c) => {
     if (!gate.allRequiredGreen) {
       return c.json({ ok: true, ignored: `review-approved:checks-${gate.checks.state}` });
     }
-    // Consume auto-merge cooldown ONLY after verifying all required checks are green so
-    // an early review approval before CI finishes never blocks a subsequent dequeue recheck.
-    const allowed = await checkCooldown(
-      doStub,
-      `auto-merge:${normalized.issueNumber}:${normalized.headSha}`,
-      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
-    );
-    if (!allowed) return c.json({ ok: true, skipped: "cooldown" });
+    // Distinct cooldown key (separate from agent-pr-dequeued) checked read-only before apply,
+    // and recorded ONLY after applyDoEvent succeeds with a dispatch-review effect.
+    const cooldownKey = `review-approved:${normalized.issueNumber}:${normalized.headSha}`;
+    const suppressDispatch =
+      !killSwitch &&
+      !(await queryCooldown(doStub, cooldownKey, FSM_THRESHOLDS.autoMergeRecheckCooldownMs));
     const result = await applyDoEvent(
       doStub,
       normalized.issueNumber,
@@ -334,10 +347,14 @@ app.post("/webhook", async (c) => {
         type: "review.approved",
         headSha: normalized.headSha,
         allRequiredGreen: true,
+        suppressDispatch,
         killSwitch,
       },
       `review-approved:${normalized.prNumber}:${normalized.headSha}`,
     );
+    if (result.effects.some((e) => e.kind === "dispatch-review")) {
+      await recordCooldown(doStub, cooldownKey);
+    }
     await executeWithOutbox(doStub, getToken, c.env, result);
     return c.json({
       ok: true,
@@ -377,22 +394,18 @@ app.post("/webhook", async (c) => {
       gate.allRequiredGreen &&
       gate.pmApproved &&
       priorMqRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha;
-    const cooldownAllowed = await checkCooldown(
-      doStub,
-      willRecheck
-        ? `auto-merge:${normalized.issueNumber}:${normalized.headSha}`
-        : `conflict:${normalized.issueNumber}`,
-      willRecheck
-        ? FSM_THRESHOLDS.autoMergeRecheckCooldownMs
-        : FSM_THRESHOLDS.mergeConflictCooldownMs,
-    );
-    if (!cooldownAllowed) {
-      return c.json({
-        ok: true,
-        skipped: "cooldown",
-        ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
-      });
-    }
+    const recheckKey = `dequeued-recheck:${normalized.issueNumber}:${normalized.headSha}`;
+    const conflictKey = `conflict:${normalized.issueNumber}`;
+    const cooldownAllowed = killSwitch
+      ? true
+      : await queryCooldown(
+          doStub,
+          willRecheck ? recheckKey : conflictKey,
+          willRecheck
+            ? FSM_THRESHOLDS.autoMergeRecheckCooldownMs
+            : FSM_THRESHOLDS.mergeConflictCooldownMs,
+        );
+    // Always deliver pr.dequeued to the FSM; cooldown suppresses immediate dispatch only.
     const result = await applyDoEvent(doStub, normalized.issueNumber, {
       type: "pr.dequeued",
       reason: normalized.reason,
@@ -401,8 +414,14 @@ app.post("/webhook", async (c) => {
       allRequiredGreen: gate.allRequiredGreen,
       pmApproved: gate.pmApproved,
       priorMqRecheckCount,
+      suppressDispatch: !cooldownAllowed,
       killSwitch,
     });
+    if (result.effects.some((e) => e.kind === "dispatch-review")) {
+      await recordCooldown(doStub, recheckKey);
+    } else if (result.effects.some((e) => e.kind === "dispatch-worker")) {
+      await recordCooldown(doStub, conflictKey);
+    }
     await executeWithOutbox(doStub, getToken, c.env, result);
     if (result.effects.some((e) => e.kind === "dispatch-review")) {
       await doStub.fetch("https://do/mq-recheck/inc", {
@@ -450,13 +469,8 @@ app.post("/webhook", async (c) => {
     }
   }
 
-  if (normalized.cooldown) {
-    const allowed = await checkCooldown(doStub, normalized.cooldown.key, normalized.cooldown.ms);
-    if (!allowed) return c.json({ ok: true, skipped: "cooldown" });
-  }
-
   if (normalized.closedClientError) {
-    await syncClosedClientErrorToKv(
+    const syncRes = await syncClosedClientErrorToKv(
       await getToken(),
       c.env,
       normalized.closedClientError.fingerprint,
@@ -465,9 +479,28 @@ app.post("/webhook", async (c) => {
       Date.now(),
       normalized.closedClientError.closedAt,
     );
+    if (!syncRes.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: "client-error-kv-sync-failed",
+          reason: syncRes.reason,
+          retryable: true,
+        },
+        503,
+      );
+    }
   }
 
   let issueEvent = normalized.event;
+  if (normalized.cooldown && issueEvent.type === "pr.conflict") {
+    const allowed = killSwitch
+      ? true
+      : await queryCooldown(doStub, normalized.cooldown.key, normalized.cooldown.ms);
+    if (!allowed) {
+      issueEvent = { ...issueEvent, suppressDispatch: true };
+    }
+  }
   if (
     issueEvent.type === "issue.opened" ||
     issueEvent.type === "issue.typed" ||
@@ -488,6 +521,9 @@ app.post("/webhook", async (c) => {
     issueEvent,
     normalized.idempotencyKey,
   );
+  if (normalized.cooldown && result.effects.some((e) => e.kind === "dispatch-worker")) {
+    await recordCooldown(doStub, normalized.cooldown.key);
+  }
   await executeWithOutbox(doStub, getToken, c.env, result);
   return c.json({
     ok: true,
@@ -571,7 +607,7 @@ app.post("/internal/seed", async (c) => {
   if (!Array.isArray(body.issues))
     return c.json({ ok: false, error: "issues array required" }, 400);
 
-  // Insert-only cutover seeding (force is always false over HTTP so live FSM state is never overwritten).
+  // Insert-only operator reconciliation (force is always false over HTTP so live FSM state is never overwritten).
   const res = await doStub.fetch("https://do/seed", {
     method: "POST",
     body: JSON.stringify({ issues: body.issues, force: false }),

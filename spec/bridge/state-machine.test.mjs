@@ -291,7 +291,7 @@ describe('FSM state-machine.ts', () => {
       rec = cr.next;
     }
 
-    // Duplicate SHA is ignored
+    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored
     rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9) }, T0 + 2000).next;
     const dup = transition(
       rec,
@@ -301,6 +301,16 @@ describe('FSM state-machine.ts', () => {
     );
     assert.equal(dup.effects.length, 0);
     assert.equal(dup.next.state, 'InReview');
+
+    const staleCr = transition(
+      rec,
+      203,
+      { type: 'review.changes_requested', headSha: SHA(99), killSwitch: false },
+      T0 + 2020,
+    );
+    assert.equal(staleCr.effects.length, 0);
+    assert.equal(staleCr.next.state, 'InReview');
+    assert.equal(staleCr.next.changesRequestedShas.includes(SHA(99)), false);
 
     // 10th distinct SHA escalates once to slow
     rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
@@ -400,6 +410,28 @@ describe('FSM state-machine.ts', () => {
     assert.equal(reset.next.changesRequestedShas.length, 0);
     assert.equal(reset.next.modelTier, 'primary');
     assert.equal(reset.next.haltedReason, null);
+
+    // L-111: project.moved_to_ready and operator.reset reject untrusted author, non-Task, or open active PR
+    for (const badRec of [
+      createInitialIssueRecord(207, { isTask: true, authorTrusted: false }, T0),
+      createInitialIssueRecord(208, { isTask: false, authorTrusted: true }, T0),
+      { ...createInitialIssueRecord(209, { isTask: true, authorTrusted: true }, T0), activePrNumber: 999 },
+    ]) {
+      const m = transition(
+        badRec,
+        badRec.issueNumber,
+        { type: 'project.moved_to_ready', senderTrusted: true, killSwitch: false },
+        T0 + 10,
+      );
+      assert.equal(m.effects.length, 0);
+      const r = transition(
+        badRec,
+        badRec.issueNumber,
+        { type: 'operator.reset', senderTrusted: true, killSwitch: false },
+        T0 + 10,
+      );
+      assert.equal(r.effects.length, 0);
+    }
 
     // Blocker unblock
     const blocked = createInitialIssueRecord(206, { isTask: true, authorTrusted: true, blockedBy: [10, 20] }, T0);
@@ -702,19 +734,31 @@ describe('FSM state-machine.ts', () => {
       true,
     );
 
-    const running = {
+    // Running with active unexpired lease -> rejected (no duplicate concurrent worker launch!)
+    const runningInFlight = {
       ...createInitialIssueRecord(505, { isTask: true, authorTrusted: true }, T0),
       state: 'Running',
+      leaseExpiresAt: T0 + FSM_THRESHOLDS.leaseMs,
     };
-    const rRunning = transition(
-      running,
+    const rInFlight = transition(
+      runningInFlight,
       505,
       { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0,
+      T0 + 10_000,
     );
-    assert.equal(rRunning.next.state, 'Running');
+    assert.equal(rInFlight.next.state, 'Running');
+    assert.equal(rInFlight.effects.length, 0);
+
+    // Running after lease expires -> allowed to relaunch via operator.sendback
+    const rExpiredLease = transition(
+      runningInFlight,
+      505,
+      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
+      T0 + FSM_THRESHOLDS.leaseMs + 1,
+    );
+    assert.equal(rExpiredLease.next.state, 'Running');
     assert.equal(
-      rRunning.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      rExpiredLease.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
       true,
     );
 
@@ -753,7 +797,58 @@ describe('FSM state-machine.ts', () => {
       T0 + 50,
     );
     assert.equal(cleanKsDq.next.state, 'InReview');
-    assert.equal(cleanKsDq.effects.length, 0);
+    assert.equal(
+      cleanKsDq.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910 && e.headSha === SHA(3)),
+      true,
+    );
+    assert.equal(
+      cleanKsDq.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-review'),
+      false,
+    );
+
+    // L-119: review.approved and check_suite.succeeded under killSwitch also emit defer-review-recheck
+    const ksApproved = transition(
+      inReview,
+      701,
+      { type: 'review.approved', headSha: SHA(3), allRequiredGreen: true, killSwitch: true },
+      T0 + 55,
+    );
+    assert.equal(ksApproved.next.state, 'InReview');
+    assert.equal(
+      ksApproved.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910),
+      true,
+    );
+    const ksCheck = transition(
+      inReview,
+      701,
+      { type: 'check_suite.succeeded', headSha: SHA(3), allRequiredGreen: true, pmApproved: true, killSwitch: true },
+      T0 + 56,
+    );
+    assert.equal(ksCheck.next.state, 'InReview');
+    assert.equal(
+      ksCheck.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910),
+      true,
+    );
+
+    // Dirty pr.dequeued with suppressDispatch=true parks in Ready instead of dropping transition
+    const dirtyCooldownDq = transition(
+      inReview,
+      701,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(3),
+        dirty: true,
+        suppressDispatch: true,
+        killSwitch: false,
+      },
+      T0 + 58,
+    );
+    assert.equal(dirtyCooldownDq.next.state, 'Ready');
+    assert.equal(
+      dirtyCooldownDq.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
 
     const dirtyKsDq = transition(
       inReview,

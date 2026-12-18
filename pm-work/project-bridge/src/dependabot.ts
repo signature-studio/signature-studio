@@ -239,22 +239,40 @@ export const processDependabotWebhook = async (
   headSha: string,
   doStub: DurableObjectStub,
   now = Date.now(),
+  options?: { fromCheckSuite?: boolean },
 ): Promise<DependabotDecision> => {
   const existingRes = await doStub.fetch(`https://do/dependabot/${prNumber}`);
   const { pr: existing } = (await existingRes.json()) as { pr: PrRecord | null };
 
+  const fallbackRec: PrRecord = existing ?? {
+    prNumber,
+    headSha,
+    state: "Pending",
+    dispatchedSha: null,
+    lastRecheckAt: null,
+    updatedAt: now,
+  };
+
+  let pull: DependabotPullSummary = { number: prNumber, head: { sha: headSha } };
   let effectiveMode: Exclude<DependabotMode, "verify-failure"> =
     mode === "verify-failure" ? "disarm" : mode;
+  if (mode === "verify-failure" || (mode === "disarm" && options?.fromCheckSuite)) {
+    pull = await ghRest<DependabotPullSummary>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`,
+    );
+    if (pull.state === "open" && pull.head?.sha && pull.head.sha !== headSha) {
+      return {
+        next: fallbackRec,
+        dispatch: null,
+        reason: "superseded-head-sha",
+        skipPersist: true,
+      };
+    }
+  }
   if (mode === "verify-failure") {
     const commitRuns = await fetchCommitCheckRuns(token, headSha);
-    const fallbackRec: PrRecord = existing ?? {
-      prNumber,
-      headSha,
-      state: "Pending",
-      dispatchedSha: null,
-      lastRecheckAt: null,
-      updatedAt: now,
-    };
     if (commitRuns.truncated) {
       return {
         next: fallbackRec,
@@ -298,7 +316,6 @@ export const processDependabotWebhook = async (
     effectiveMode = "disarm";
   }
 
-  let pull: DependabotPullSummary = { number: prNumber, head: { sha: headSha } };
   let files: PullFileEntry[] = [];
   let filesTruncated = false;
   if (effectiveMode !== "disarm") {

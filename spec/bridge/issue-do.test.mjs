@@ -4,7 +4,8 @@ import { FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
 import { createMemoryKv, createMemorySql, createMockDoStorage, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
-const { BridgeSqlStore, BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
+const { BridgeSqlStore, BridgeStateDO, OUTBOX_INFLIGHT_LEASE_MS } =
+  await import('../../pm-work/project-bridge/src/issue-do.ts');
 
 const T0 = 1_765_000_000_000;
 
@@ -137,6 +138,9 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(store.getIssue(30)?.authorTrusted, false);
     assert.throws(() => store.seedIssues([{ issueNumber: -5, state: 'Ready' }], T0), /Invalid issueNumber/);
     assert.throws(() => store.seedIssues([{ issueNumber: 31, state: 'Bogus' }], T0), /Invalid state/);
+    assert.throws(() => store.seedIssues([{ issueNumber: 32, state: 'InReview' }], T0), /activePrNumber/);
+    store.seedIssues([{ issueNumber: 33, state: 'Running', isTask: true, authorTrusted: true }], T0 + 5500);
+    assert.equal(store.getIssue(33)?.leaseExpiresAt, T0 + 5500 + FSM_THRESHOLDS.leaseMs);
     const s2 = store.seedIssues([{ issueNumber: 20, state: 'Backlog' }], T0 + 6000, true);
     assert.deepEqual(s2, { inserted: 0, updated: 1, skipped: 0 });
     assert.equal(store.getIssue(20)?.state, 'Backlog');
@@ -270,8 +274,19 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       )
     ).json();
     assert.ok(openedRes.outboxId, 'expected outboxId persisted atomically');
-    // Safety alarm is armed immediately on DO commit so a crash before executeWithOutbox never strands the entry
-    assert.equal(storage.alarms.at(-1), T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    // Safety alarm wakes right when the 60s inline in-flight lease expires if executeWithOutbox crashes
+    assert.equal(storage.alarms.at(-1), T0 + OUTBOX_INFLIGHT_LEASE_MS);
+
+    // While in-flight leased (T0 + 10s < T0 + 60s), claim/due skip the entry so alarm() cannot race inline!
+    const leasedEarly = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/claim', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + 10_000 }),
+        }),
+      )
+    ).json();
+    assert.equal(leasedEarly.entries.length, 0);
 
     // When kill switch is ON during alarm(), pending outbox entries re-arm the alarm instead of stranding
     ksKv.store.set('agent_kill_switch', 'on');
@@ -280,19 +295,30 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(storage.alarms.length, alarmsBeforeKs + 1);
     ksKv.store.set('agent_kill_switch', 'off');
 
-    // Per-effect checkpoint: advancing progress saves completedCount so retry never replays effect #0
+    // Per-effect checkpoint: advancing progress saves completedCount and refreshes leaseUntil
     const progRes = await (
       await doInst.fetch(
         new Request('https://do/outbox/progress', {
           method: 'POST',
-          body: JSON.stringify({ outboxId: openedRes.outboxId, completedCount: 1 }),
+          body: JSON.stringify({ outboxId: openedRes.outboxId, completedCount: 1, now: T0 + 20_000 }),
         }),
       )
     ).json();
     assert.equal(progRes.ok, true);
     assert.equal(progRes.completed, false);
 
-    // Simulate transient GitHub failure on effect #1 -> saves completedCount=1 & schedules alarm
+    // Still leased at T0 + 65s because progress refreshed leaseUntil to T0 + 80s
+    const stillLeased = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/due', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + 65_000 }),
+        }),
+      )
+    ).json();
+    assert.equal(stillLeased.entries.length, 0);
+
+    // Simulate transient GitHub failure on effect #1 -> clears leaseUntil, saves completedCount=1 & schedules alarm
     const fail1 = await (
       await doInst.fetch(
         new Request('https://do/outbox/fail', {
@@ -305,7 +331,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(fail1.nextAttemptAt, T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
     assert.equal(storage.alarms.at(-1), T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
 
-    // Before backoff expires -> not due; after backoff expires -> due with completedCount=1 preserved
+    // Before backoff expires -> not due; after backoff expires -> claim returns entry and sets new lease!
     const dueEarly = await (
       await doInst.fetch(
         new Request('https://do/outbox/due', {
@@ -316,17 +342,28 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     ).json();
     assert.equal(dueEarly.entries.length, 0);
 
-    const dueReady = await (
+    const claimed = await (
       await doInst.fetch(
-        new Request('https://do/outbox/due', {
+        new Request('https://do/outbox/claim', {
           method: 'POST',
           body: JSON.stringify({ now: T0 + FSM_THRESHOLDS.outboxBaseRetryMs + 1 }),
         }),
       )
     ).json();
-    assert.equal(dueReady.entries.length, 1);
-    assert.equal(dueReady.entries[0].id, openedRes.outboxId);
-    assert.equal(dueReady.entries[0].completedCount, 1);
+    assert.equal(claimed.entries.length, 1);
+    assert.equal(claimed.entries[0].id, openedRes.outboxId);
+    assert.equal(claimed.entries[0].completedCount, 1);
+
+    // Second concurrent claim at the same timestamp sees 0 entries because first claim leased it
+    const claimedTwice = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/claim', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + FSM_THRESHOLDS.outboxBaseRetryMs + 2 }),
+        }),
+      )
+    ).json();
+    assert.equal(claimedTwice.entries.length, 0);
 
     // Advancing progress to effects.length auto-deletes the outbox entry cleanly
     const progDone = await (
@@ -335,7 +372,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
           method: 'POST',
           body: JSON.stringify({
             outboxId: openedRes.outboxId,
-            completedCount: dueReady.entries[0].effects.length,
+            completedCount: claimed.entries[0].effects.length,
           }),
         }),
       )
@@ -350,5 +387,39 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       )
     ).json();
     assert.equal(afterAck.entries.length, 0);
+  });
+
+  it('persists defer-review-recheck during killSwitch and drains it into auto-merge-recheck on resume', () => {
+    const store = new BridgeSqlStore(createMemorySql());
+    const sha = 'b'.repeat(40);
+    store.seedIssues(
+      [
+        {
+          issueNumber: 88,
+          state: 'InReview',
+          isTask: true,
+          authorTrusted: true,
+          activePrNumber: 588,
+          activePrSha: sha,
+        },
+      ],
+      T0,
+    );
+    const res = store.applyEvent(
+      88,
+      { type: 'review.approved', headSha: sha, allRequiredGreen: true, killSwitch: true },
+      T0 + 1000,
+    );
+    assert.equal(res.outboxId, null);
+    assert.equal(res.record.state, 'InReview');
+
+    const drained = store.drainReadyIssues(T0 + 2000, 10, 0);
+    assert.deepEqual(drained.launched, []);
+    assert.deepEqual(drained.rechecked, [88]);
+    assert.equal(
+      drained.effects.some((e) => e.kind === 'dispatch-review' && e.prNumber === 588 && e.headSha === sha),
+      true,
+    );
+    assert.ok(drained.outboxId);
   });
 });

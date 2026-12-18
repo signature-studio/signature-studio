@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   BOT_LOGINS,
@@ -384,74 +382,127 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     }
   });
 
-  it('enforces L-111 (zero /collaborators/) and strictly read-only KILL_SWITCH_KV', async () => {
-    const srcDir = join(process.cwd(), 'pm-work/project-bridge/src');
-    const files = readdirSync(srcDir).filter((f) => f.endsWith('.ts'));
-    assert.equal(files.length, 11);
-    for (const f of files) {
-      const text = readFileSync(join(srcDir, f), 'utf8');
-      assert.equal(/\/collaborators\//i.test(text), false, `L-111 violation in ${f}`);
-      assert.equal(/KILL_SWITCH_KV\s*\??\.\s*(?:put|delete)\s*\(/i.test(text), false, `KILL_SWITCH_KV write in ${f}`);
-    }
-
+  it('enforces L-111 (zero /collaborators/ fetches) and strictly read-only KILL_SWITCH_KV behaviorally', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
     const stateKv = createMemoryKv();
-    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
     const doStub = wrapDoStub(doInst);
-    const env = { KILL_SWITCH_KV: ksKv, BRIDGE_STATE_KV: stateKv };
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-l111',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: stateKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
+    };
 
-    // Kill switch ON -> cron skips & marks resumePending in BRIDGE_STATE_KV (never writes KILL_SWITCH_KV!)
-    assert.equal(await isKillSwitchEnabled(env), true);
-    const skipped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub);
-    assert.equal(skipped.killSwitch, true);
-    assert.equal(skipped.skipped, true);
-    assert.equal(ksKv.writes.length, 0);
-    assert.equal(ksKv.deletes.length, 0);
+    const seenUrls = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_l111', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blockedBy'))
+          return Response.json({ data: { repository: { issue: { blockedBy: { nodes: [] } } } } });
+        if (q.includes('addProjectV2ItemById'))
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      return Response.json({ id: 1 });
+    };
 
-    // Kill switch OFF -> bounded resume drain (max 10 ticks) + stale recovery
-    ksKv.store.set('agent_kill_switch', 'off');
-    assert.equal(await isKillSwitchEnabled(env), false);
-    const dispatched = [];
-    const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
-      runEffects: async (fx) => {
-        dispatched.push(...fx);
-      },
-    });
-    assert.equal(resumed.killSwitch, false);
-    assert.equal(resumed.resume?.resumePending, false);
-    assert.equal(resumed.resume?.resumeTicks, 1);
-    assert.equal(ksKv.writes.length, 0);
-    assert.equal(CRON_LIMITS.maxResumeTicks, 10);
+    try {
+      // Kill switch ON -> cron skips & marks resumePending in BRIDGE_STATE_KV (never writes KILL_SWITCH_KV!)
+      assert.equal(await isKillSwitchEnabled(env), true);
+      const skipped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub);
+      assert.equal(skipped.killSwitch, true);
+      assert.equal(skipped.skipped, true);
+      assert.equal(ksKv.writes.length, 0);
+      assert.equal(ksKv.deletes.length, 0);
 
-    // Bounded resume cap: 10th tick clears resumePending even when ready queue still has remaining items
-    await doStub.fetch('https://do/seed', {
-      method: 'POST',
-      body: JSON.stringify({
-        issues: Array.from({ length: 25 }, (_, i) => ({
-          issueNumber: 1000 + i,
-          state: 'Ready',
-          isTask: true,
-          authorTrusted: true,
-        })),
-      }),
-    });
-    stateKv.store.set(
-      BRIDGE_CONFIG.killSwitchResumeStateKey,
-      JSON.stringify({
-        lastSeen: 'off',
-        resumePending: true,
-        resumeTicks: 9,
-        updatedAt: new Date().toISOString(),
-      }),
-    );
-    const capped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
-      maxSubrequests: 80,
-      runEffects: async () => {},
-    });
-    assert.equal(capped.resume?.resumeTicks, 10);
-    assert.equal(capped.resume?.maxResumeTicksReached, true);
-    assert.equal(capped.resume?.resumePending, false);
-    assert.equal(capped.resume?.remaining, 5);
+      // Kill switch OFF -> open trusted Task via webhook + run cron resume -> zero /collaborators/ fetches!
+      ksKv.store.set('agent_kill_switch', 'off');
+      assert.equal(await isKillSwitchEnabled(env), false);
+      const openBody = JSON.stringify({
+        action: 'opened',
+        repository: REPO,
+        issue: { number: 401, node_id: 'I_401', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: 'Task' },
+      });
+      const openResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-l111', openBody),
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-l111-401',
+          },
+          body: openBody,
+        }),
+        env,
+      );
+      assert.equal(openResp.status, 200);
+      assert.equal(seenUrls.length > 0, true);
+      assert.equal(
+        seenUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+        `L-111 violation: unexpected /collaborators/ URL in ${JSON.stringify(seenUrls)}`,
+      );
+
+      const dispatched = [];
+      const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+        runEffects: async (fx) => {
+          dispatched.push(...fx);
+        },
+      });
+      assert.equal(resumed.killSwitch, false);
+      assert.equal(resumed.resume?.resumePending, false);
+      assert.equal(resumed.resume?.resumeTicks, 1);
+      assert.equal(ksKv.writes.length, 0);
+      assert.equal(CRON_LIMITS.maxResumeTicks, 10);
+
+      // Bounded resume cap: 10th tick clears resumePending even when ready queue still has remaining items
+      await doStub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: Array.from({ length: 25 }, (_, i) => ({
+            issueNumber: 1000 + i,
+            state: 'Ready',
+            isTask: true,
+            authorTrusted: true,
+          })),
+        }),
+      });
+      stateKv.store.set(
+        BRIDGE_CONFIG.killSwitchResumeStateKey,
+        JSON.stringify({
+          lastSeen: 'off',
+          resumePending: true,
+          resumeTicks: 9,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      const capped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+        maxSubrequests: 80,
+        runEffects: async () => {},
+      });
+      assert.equal(capped.resume?.resumeTicks, 10);
+      assert.equal(capped.resume?.maxResumeTicksReached, true);
+      assert.equal(capped.resume?.resumePending, false);
+      assert.equal(capped.resume?.remaining, 5);
+      assert.equal(
+        seenUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
   });
 
   it('dispatches strictly via Path B comment-router and rejects unconfigured workflow-dispatch fail-closed', async () => {
@@ -606,28 +657,55 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     );
     assert.equal(overwriteResp.status, 200);
     assert.equal((await overwriteResp.json()).skipped, 1);
+
+    // /internal/seed rejects InReview without activePrNumber + activePrSha
+    const badInReviewSeed = JSON.stringify({ issues: [{ issueNumber: 89, state: 'InReview' }] });
+    const badInReviewResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', badInReviewSeed) },
+        body: badInReviewSeed,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(badInReviewResp.status, 400);
   });
 
-  it('L-126 closes orphan agent PR opened after issue closed and avoids consuming review-approved cooldown when checks pending', async () => {
+  it('L-126 closes orphan agent PR, isolates review-approved vs dequeued cooldowns, and returns 503 on client-error KV sync failure', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
     const stub = wrapDoStub(doInst);
+    const failingKv = {
+      async get() {
+        return null;
+      },
+      async put() {
+        throw new Error('kv write failed');
+      },
+    };
     const env = {
       GITHUB_APP_ID: '123',
       GITHUB_APP_INSTALLATION_ID: '456',
       GITHUB_APP_PRIVATE_KEY: TEST_PEM,
       GITHUB_WEBHOOK_SECRET: 'wh-orphan',
       KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: failingKv,
       BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
     };
 
     const closedPrs = [];
     const prComments = [];
+    const fetchedUrls = [];
     let checksPending = true;
     const prevFetch = globalThis.fetch;
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
       const u = String(url);
+      fetchedUrls.push(u);
       const method = init?.method ?? 'GET';
       if (u.includes('/access_tokens')) {
         return Response.json({ token: 'ghs_l126', expires_at: new Date(Date.now() + 3600_000).toISOString() });
@@ -635,7 +713,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       if (method === 'GET' && u.endsWith('/issues/77')) {
         return Response.json({ number: 77, state: 'closed', state_reason: 'completed', node_id: 'I_77' });
       }
-      if (method === 'GET' && u.includes('/issues/950/comments')) return Response.json([]);
+      if (method === 'GET' && u.includes('/comments')) return Response.json([]);
       if (method === 'POST' && u.endsWith('/issues/950/comments')) {
         prComments.push(JSON.parse(String(init.body)).body);
         return Response.json({ id: 1 });
@@ -751,6 +829,68 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       const greenJson = await greenRev.json();
       assert.equal(greenJson.ok, true);
       assert.equal(greenJson.effects, 1);
+
+      // Immediately following agent-pr-dequeued MUST NOT be swallowed by review-approved cooldown!
+      const deqBody = JSON.stringify({
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: REPO,
+        pull_request: {
+          number: 951,
+          mergeable: true,
+          mergeable_state: 'clean',
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-80', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const deqResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', deqBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-deq-1',
+          },
+          body: deqBody,
+        }),
+        env,
+      );
+      const deqJson = await deqResp.json();
+      assert.equal(deqJson.ok, true);
+      assert.equal(deqJson.effects, 1);
+
+      // Transient KV failure during closed client-error sync returns 503 retryable so GitHub redelivers
+      const ceCloseBody = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        issue: {
+          number: 952,
+          state_reason: 'not_planned',
+          user: { login: BOT_LOGINS.bridge },
+          body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${'f'.repeat(24)} -->\nBody`,
+        },
+      });
+      const ceCloseResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', ceCloseBody),
+            'x-github-event': 'issues',
+            'x-github-delivery': 'del-ce-503',
+          },
+          body: ceCloseBody,
+        }),
+        env,
+      );
+      assert.equal(ceCloseResp.status, 503);
+      assert.equal((await ceCloseResp.json()).retryable, true);
+
+      // Behavioral L-111 check across all executed flows: zero /collaborators/ fetches
+      assert.equal(
+        fetchedUrls.some((u) => /\/collaborators\//i.test(u)),
+        false,
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

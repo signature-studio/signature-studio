@@ -5,7 +5,7 @@ import {
   SubrequestBudgetError,
   type SubrequestBudget,
 } from "./github.ts";
-import type { OutboxEntry } from "./issue-do.ts";
+import { githubEffectsOnly, type OutboxEntry } from "./issue-do.ts";
 import type { Env, KillSwitchResumeState, TransitionEffect } from "./types.ts";
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
@@ -86,10 +86,16 @@ export interface CronResult {
   skipped?: boolean;
   resume?: {
     launched: number[];
+    rechecked?: number[];
     remaining: number;
     resumeTicks: number;
     resumePending: boolean;
     maxResumeTicksReached?: boolean;
+  };
+  steadySweep?: {
+    launched: number[];
+    rechecked?: number[];
+    remaining: number;
   };
   staleRecovery?: { recovered: number[] };
   outboxFlushed?: number;
@@ -98,14 +104,16 @@ export interface CronResult {
 }
 
 const SCHEDULED_RESERVE_SUBREQUESTS = 6;
+export const STEADY_READY_SWEEP_MIN_AGE_MS = 5 * 60_000;
 
 /**
- * Positive-allowlist scheduled() handler (HRN-19, L-115, L-130).
+ * Positive-allowlist scheduled() handler (HRN-19, L-115, L-119, L-130).
  * Enforces MAX_SCHEDULED_SUBREQUESTS = 40 (with reserve for ack/fail/KV writes).
  * When agent_kill_switch === "off", executes ONLY:
- *   1. Bounded kill-switch resume drain (max 10 ticks) of Ready issues in BridgeStateDO.
+ *   1. Bounded kill-switch resume drain (max 10 ticks: Ready launches + deferred InReview rechecks)
+ *      or, on steady-state ticks, a bounded Ready-start sweep for unblocked Ready issues aged >5m.
  *   2. Recovery of Running leases expired >180m (max 8/tick, incrementing substantiveFailures).
- *   3. Flushing due durable outbox entries already committed by webhook/cron transitions.
+ *   3. Flushing due durable outbox entries already committed by webhook/cron transitions (atomic claim).
  * Never scans GitHub comments and never relaunches Halted or Backlog issues.
  */
 export const handleScheduled = async (
@@ -157,11 +165,22 @@ export const handleScheduled = async (
 
   let cachedToken: string | null = null;
   const dispatchEffects = async (
-    effects: readonly TransitionEffect[],
+    rawEffects: readonly TransitionEffect[],
     outboxId?: string | null,
     startIndex = 0,
   ): Promise<boolean> => {
-    if (effects.length === 0 || startIndex >= effects.length) return true;
+    const effects = githubEffectsOnly(rawEffects);
+    if (effects.length === 0 || startIndex >= effects.length) {
+      if (outboxId) {
+        await doStub
+          .fetch("https://do/outbox/ack", {
+            method: "POST",
+            body: JSON.stringify({ outboxId }),
+          })
+          .catch(() => {});
+      }
+      return true;
+    }
     if (!hasWorkBudget(1)) {
       if (outboxId) {
         await doStub
@@ -186,7 +205,7 @@ export const handleScheduled = async (
         await doStub
           .fetch("https://do/outbox/progress", {
             method: "POST",
-            body: JSON.stringify({ outboxId, completedCount: done }),
+            body: JSON.stringify({ outboxId, completedCount: done, now: nowMs }),
           })
           .catch(() => {});
       }
@@ -201,8 +220,7 @@ export const handleScheduled = async (
       } else {
         if (!cachedToken) {
           if (!hasWorkBudget(1)) throw new SubrequestBudgetError(budget.used + 1, budget.limit);
-          budget.used++;
-          cachedToken = await mintInstallationToken(env, nowMs);
+          cachedToken = await mintInstallationToken(env, nowMs, budget);
         }
         await executeEffects(cachedToken, env, effects, {
           startIndex,
@@ -210,8 +228,8 @@ export const handleScheduled = async (
           onEffectDone,
         });
       }
-      if (outboxId && completedCount < effects.length) {
-        budget.used++;
+      // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.
+      if (outboxId) {
         await doStub
           .fetch("https://do/outbox/ack", {
             method: "POST",
@@ -241,6 +259,7 @@ export const handleScheduled = async (
   };
 
   let resume: CronResult["resume"];
+  let steadySweep: CronResult["steadySweep"];
   budget.used++; // BRIDGE_STATE_KV read
   const resumeState = await readKillSwitchResumeState(env);
   if (resumeState?.resumePending && hasWorkBudget(2)) {
@@ -251,18 +270,22 @@ export const handleScheduled = async (
     budget.used++;
     const drainRes = await doStub.fetch("https://do/cron/drain-ready", {
       method: "POST",
-      body: JSON.stringify({ limit: drainLimit, now: nowMs }),
+      body: JSON.stringify({ limit: drainLimit, now: nowMs, minAgeMs: 0 }),
     });
     if (drainRes.ok) {
       const drained = (await drainRes.json()) as {
         launched: number[];
+        rechecked?: number[];
         remaining: number;
         effects: TransitionEffect[];
         outboxId?: string | null;
       };
-      await dispatchEffects(drained.effects, drained.outboxId);
-      const hitCap = drained.remaining > 0 && nextTicks >= CRON_LIMITS.maxResumeTicks;
-      const cleared = drained.remaining === 0 || hitCap;
+      const dispatchOk = await dispatchEffects(drained.effects, drained.outboxId);
+      const hasGh = githubEffectsOnly(drained.effects).length > 0;
+      const persistedOrDone = dispatchOk || !hasGh || Boolean(drained.outboxId);
+      const hitCap =
+        (drained.remaining > 0 || !persistedOrDone) && nextTicks >= CRON_LIMITS.maxResumeTicks;
+      const cleared = (drained.remaining === 0 && persistedOrDone) || hitCap;
       budget.used++;
       await writeKillSwitchResumeState(env, {
         lastSeen: "off",
@@ -273,11 +296,43 @@ export const handleScheduled = async (
       });
       resume = {
         launched: drained.launched,
+        ...(drained.rechecked?.length ? { rechecked: drained.rechecked } : {}),
         remaining: drained.remaining,
         resumeTicks: nextTicks,
         resumePending: !cleared,
         ...(hitCap ? { maxResumeTicksReached: true } : {}),
       };
+    }
+  } else if (!resumeState?.resumePending && hasWorkBudget(2)) {
+    // Steady-state bounded Ready-start sweep (L-119/L-130): launches unblocked trusted Ready issues
+    // (or deferred InReview rechecks) aged >5m whose trigger webhook was missed while kill switch was off.
+    const remainingBudgetLaunches = Math.max(1, Math.floor((budget.limit - budget.used - 2) / 3));
+    const sweepLimit = Math.min(CRON_LIMITS.maxLaunchesPerSweep, remainingBudgetLaunches);
+    budget.used++;
+    const sweepRes = await doStub.fetch("https://do/cron/drain-ready", {
+      method: "POST",
+      body: JSON.stringify({
+        limit: sweepLimit,
+        now: nowMs,
+        minAgeMs: STEADY_READY_SWEEP_MIN_AGE_MS,
+      }),
+    });
+    if (sweepRes.ok) {
+      const swept = (await sweepRes.json()) as {
+        launched: number[];
+        rechecked?: number[];
+        remaining: number;
+        effects: TransitionEffect[];
+        outboxId?: string | null;
+      };
+      await dispatchEffects(swept.effects, swept.outboxId);
+      if (swept.launched.length > 0 || (swept.rechecked?.length ?? 0) > 0) {
+        steadySweep = {
+          launched: swept.launched,
+          ...(swept.rechecked?.length ? { rechecked: swept.rechecked } : {}),
+          remaining: swept.remaining,
+        };
+      }
     }
   }
 
@@ -304,7 +359,7 @@ export const handleScheduled = async (
   let outboxFlushed = 0;
   if (hasWorkBudget(2)) {
     budget.used++;
-    const dueRes = await doStub.fetch("https://do/outbox/due", {
+    const dueRes = await doStub.fetch("https://do/outbox/claim", {
       method: "POST",
       body: JSON.stringify({ now: nowMs, limit: CRON_LIMITS.maxDeadRecoveriesPerTick }),
     });
@@ -323,6 +378,7 @@ export const handleScheduled = async (
     cron,
     killSwitch: false,
     ...(resume ? { resume } : {}),
+    ...(steadySweep ? { steadySweep } : {}),
     staleRecovery: { recovered: recoveredList },
     ...(outboxFlushed > 0 ? { outboxFlushed } : {}),
     subrequestsUsed: budget.used,

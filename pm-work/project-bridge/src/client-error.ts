@@ -663,6 +663,10 @@ const upsertMergedTargetOccurrenceNote = async (
   );
 };
 
+export type SyncClosedClientErrorResult =
+  | { ok: true; synced: boolean; skipped?: string }
+  | { ok: false; retryable: true; reason: string };
+
 export const syncClosedClientErrorToKv = async (
   token: string,
   env: Pick<Env, "BRIDGE_STATE_KV">,
@@ -671,11 +675,27 @@ export const syncClosedClientErrorToKv = async (
   stateReasonRaw: string | null,
   nowMs = Date.now(),
   closedAtRaw?: string | null,
-): Promise<boolean> => {
+): Promise<SyncClosedClientErrorResult> => {
   const existing = await readKv(env, fp);
-  if (existing && existing.issueNumber !== issueNumber) return false;
-  const commentsResp = await fetchAllIssueComments(token, issueNumber);
-  if (findBridgeDuplicateTarget(commentsResp.items) !== null) return false;
+  if (existing && existing.issueNumber !== issueNumber) {
+    return { ok: true, synced: false, skipped: "issue-mismatch" };
+  }
+  let commentsResp: { items: RestIssueComment[]; truncated: boolean };
+  try {
+    commentsResp = await fetchAllIssueComments(token, issueNumber);
+  } catch (err) {
+    if (isTransientGitHubError(err)) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+    throw err;
+  }
+  if (findBridgeDuplicateTarget(commentsResp.items) !== null) {
+    return { ok: true, synced: false, skipped: "duplicate-issue" };
+  }
   const parsed = parseClientErrorVerdict(commentsResp.items);
   const stateReason = parseStateReason(stateReasonRaw);
   const verdict: ClientErrorVerdictKind =
@@ -689,7 +709,7 @@ export const syncClosedClientErrorToKv = async (
           : null);
   const nowIso = new Date(nowMs).toISOString();
   const closedAtMs = parseClosedAtMs(closedAtRaw, nowMs);
-  return writeKv(env, {
+  const wrote = await writeKv(env, {
     fingerprint: fp,
     issueNumber,
     issueState: "closed",
@@ -709,6 +729,10 @@ export const syncClosedClientErrorToKv = async (
     newBuildVersion: null,
     newBuildHits: 0,
   });
+  if (!wrote) {
+    return { ok: false, retryable: true, reason: "kv-write-failed" };
+  }
+  return { ok: true, synced: true };
 };
 
 const kvRes = async (

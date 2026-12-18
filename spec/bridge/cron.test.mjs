@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BRIDGE_CONFIG, CRON_LIMITS, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
-import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
+import { clearTokenCache, ghRest } from '../../pm-work/project-bridge/src/github.ts';
 import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
 
 installCloudflareShim();
-const { handleScheduled, isKillSwitchEnabled } = await import('../../pm-work/project-bridge/src/cron.ts');
-const { BridgeStateDO } = await import('../../pm-work/project-bridge/src/issue-do.ts');
+const { handleScheduled, isKillSwitchEnabled, STEADY_READY_SWEEP_MIN_AGE_MS } =
+  await import('../../pm-work/project-bridge/src/cron.ts');
+const { BridgeStateDO, OUTBOX_INFLIGHT_LEASE_MS } = await import('../../pm-work/project-bridge/src/issue-do.ts');
 const { app } = await import('../../pm-work/project-bridge/src/index.ts');
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -36,9 +37,12 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
         }),
       });
     }
-    // Ack initial open outbox entries so we test stale recovery cleanly
+    // Ack initial open outbox entries once in-flight lease expires so we test stale recovery cleanly
     const initialDue = await (
-      await doStub.fetch('https://do/outbox/due', { method: 'POST', body: JSON.stringify({ now: T0, limit: 50 }) })
+      await doStub.fetch('https://do/outbox/due', {
+        method: 'POST',
+        body: JSON.stringify({ now: T0 + OUTBOX_INFLIGHT_LEASE_MS, limit: 50 }),
+      })
     ).json();
     for (const e of initialDue.entries) {
       await doStub.fetch('https://do/outbox/ack', { method: 'POST', body: JSON.stringify({ outboxId: e.id }) });
@@ -291,5 +295,114 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
     });
     assert.equal(degraded.scheduled, true);
     assert.deepEqual(degraded.staleRecovery?.recovered, []);
+  });
+
+  it('unconditionally acks outbox on full success, runs steady-state Ready sweep (>5m), resumes deferred InReview recheck, and budgets ghRest retries', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv();
+    const env = { KILL_SWITCH_KV: ksKv, BRIDGE_STATE_KV: stateKv };
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, env);
+    const doStub = wrapDoStub(doInst);
+
+    // 1. Steady-state Ready-start sweep (>5m aged Ready launched; fresh Ready <5m untouched)
+    await doStub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [{ issueNumber: 610, state: 'Ready', isTask: true, authorTrusted: true }],
+        now: T0,
+      }),
+    });
+    await doStub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [{ issueNumber: 611, state: 'Ready', isTask: true, authorTrusted: true }],
+        now: T0 + STEADY_READY_SWEEP_MIN_AGE_MS,
+      }),
+    });
+
+    const sweptFx = [];
+    const swept = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+      nowMs: T0 + STEADY_READY_SWEEP_MIN_AGE_MS + 1000,
+      runEffects: async (fx, meta) => {
+        sweptFx.push(...fx);
+        // Simulate full progress completing all effects: outbox MUST still be acked cleanly!
+        await meta?.onEffectDone?.(fx.length);
+      },
+    });
+    assert.deepEqual(swept.steadySweep?.launched, [610]);
+    assert.equal(
+      sweptFx.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 610),
+      true,
+    );
+    const remainingOutbox = await (
+      await doStub.fetch('https://do/outbox/due', {
+        method: 'POST',
+        body: JSON.stringify({ now: T0 + 99_999_999 }),
+      })
+    ).json();
+    assert.equal(remainingOutbox.entries.length, 0);
+
+    // 2. L-119 deferred InReview auto-merge recheck: approved while kill-switch ON -> resumed when OFF
+    const sha = 'c'.repeat(40);
+    await doStub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [
+          {
+            issueNumber: 620,
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 920,
+            activePrSha: sha,
+          },
+        ],
+        now: T0,
+      }),
+    });
+    await doStub.fetch('https://do/event', {
+      method: 'POST',
+      body: JSON.stringify({
+        issueNumber: 620,
+        event: { type: 'review.approved', headSha: sha, allRequiredGreen: true, killSwitch: true },
+        now: T0 + 1000,
+      }),
+    });
+    stateKv.store.set(
+      BRIDGE_CONFIG.killSwitchResumeStateKey,
+      JSON.stringify({ lastSeen: 'on', resumePending: true, resumeTicks: 0, updatedAt: new Date(T0).toISOString() }),
+    );
+    const recheckFx = [];
+    const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+      nowMs: T0 + 2000,
+      runEffects: async (fx) => {
+        recheckFx.push(...fx);
+      },
+    });
+    assert.deepEqual(resumed.resume?.rechecked, [620]);
+    assert.equal(
+      recheckFx.some((e) => e.kind === 'dispatch-review' && e.prNumber === 920 && e.headSha === sha),
+      true,
+    );
+    assert.equal(
+      recheckFx.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 620),
+      false,
+    );
+
+    // 3. ghRest retry budget gating: retries stop strictly at budget.limit (never exceed MAX_SCHEDULED_SUBREQUESTS)
+    const prevFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response('Bad Gateway', { status: 502 });
+    };
+    try {
+      const budget = { used: 0, limit: 2 };
+      await assert.rejects(() => ghRest('tok', 'GET', '/repos/a/b/issues/1', undefined, true, budget), /502/);
+      assert.equal(fetchCalls, 2);
+      assert.equal(budget.used, 2);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });

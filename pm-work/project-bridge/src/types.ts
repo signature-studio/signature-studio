@@ -84,9 +84,15 @@ export type TransitionEvent =
       allRequiredGreen?: boolean;
       pmApproved?: boolean;
       priorMqRecheckCount?: number;
+      suppressDispatch?: boolean;
       killSwitch: boolean;
     }
-  | { type: "pr.conflict"; headSha?: string | null; killSwitch: boolean }
+  | {
+      type: "pr.conflict";
+      headSha?: string | null;
+      suppressDispatch?: boolean;
+      killSwitch: boolean;
+    }
   | {
       type: "check_suite.succeeded";
       headSha: string;
@@ -94,7 +100,13 @@ export type TransitionEvent =
       pmApproved: boolean;
       killSwitch: boolean;
     }
-  | { type: "review.approved"; headSha: string; allRequiredGreen: boolean; killSwitch: boolean }
+  | {
+      type: "review.approved";
+      headSha: string;
+      allRequiredGreen: boolean;
+      suppressDispatch?: boolean;
+      killSwitch: boolean;
+    }
   | { type: "pr.closed_unmerged"; issueOpen: boolean; killSwitch: boolean }
   | { type: "issue.closed"; stateReason: string | null; killSwitch: boolean }
   | { type: "pm.decomposed"; prereqNumbers: number[]; killSwitch: boolean };
@@ -130,7 +142,8 @@ export type TransitionEffect =
     }
   | { kind: "add-label"; issueNumber: number; label: string }
   | { kind: "post-comment"; issueNumber: number; body: string; idempotencyKey: string }
-  | { kind: "unblock-dependents"; closedIssue: number };
+  | { kind: "unblock-dependents"; closedIssue: number }
+  | { kind: "defer-review-recheck"; issueNumber: number; prNumber: number; headSha: string };
 
 export interface TransitionResult {
   next: IssueRecord;

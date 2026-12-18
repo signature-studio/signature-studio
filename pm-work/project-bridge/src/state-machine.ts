@@ -315,7 +315,10 @@ export const transition = (
     case "operator.reset": {
       if (
         !event.senderTrusted ||
+        !base.isTask ||
+        !base.authorTrusted ||
         base.blockedBy.length > 0 ||
+        base.activePrNumber !== null ||
         (base.state !== "Backlog" && base.state !== "Halted")
       ) {
         return { next: base, effects: [] };
@@ -329,9 +332,12 @@ export const transition = (
     }
 
     case "operator.sendback": {
+      const hasInFlightLease =
+        base.state === "Running" && base.leaseExpiresAt !== null && now < base.leaseExpiresAt;
       if (
         !event.senderTrusted ||
         (base.state !== "InReview" && base.state !== "Running") ||
+        hasInFlightLease ||
         base.blockedBy.length > 0 ||
         !base.isTask ||
         !base.authorTrusted
@@ -440,6 +446,7 @@ export const transition = (
       if (
         base.state !== "InReview" ||
         !event.headSha ||
+        (base.activePrSha !== null && base.activePrSha !== event.headSha) ||
         base.changesRequestedShas.includes(event.headSha)
       ) {
         return { next: base, effects: [] };
@@ -495,11 +502,25 @@ export const transition = (
         base.activePrSha === headSha &&
         priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha;
       if (event.killSwitch && !event.dirty && priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha) {
-        // Keep clean InReview PR in InReview while kill switch is active rather than
-        // parking it in Ready and relaunching a worker for a non-conflicting PR.
-        return { next: { ...base, updatedAt: now }, effects: [] };
+        // Keep clean InReview PR in InReview while kill switch is active and record a deferred
+        // auto-merge recheck (L-119) so resume drains it without relaunching a worker.
+        const deferred: TransitionEffect[] =
+          base.activePrNumber && headSha
+            ? [
+                {
+                  kind: "defer-review-recheck",
+                  issueNumber: base.issueNumber,
+                  prNumber: base.activePrNumber,
+                  headSha,
+                },
+              ]
+            : [];
+        return { next: { ...base, updatedAt: now }, effects: deferred };
       }
       if (!event.killSwitch && eligibleForCleanRecheck && base.activePrNumber && headSha) {
+        if (event.suppressDispatch) {
+          return { next: { ...base, updatedAt: now }, effects: [] };
+        }
         return {
           next: { ...base, updatedAt: now },
           effects: [
@@ -513,12 +534,24 @@ export const transition = (
           ],
         };
       }
-      return launchWorker(base, "merge-conflict", now, event.killSwitch);
+      // If conflict cooldown is active, park in Ready (same as killSwitch) so steady-state Ready sweep
+      // launches it after the cooldown window instead of silently dropping the dequeue transition.
+      return launchWorker(
+        base,
+        "merge-conflict",
+        now,
+        event.killSwitch || Boolean(event.suppressDispatch),
+      );
     }
 
     case "pr.conflict": {
       if (base.state !== "InReview") return { next: base, effects: [] };
-      return launchWorker(base, "merge-conflict", now, event.killSwitch);
+      return launchWorker(
+        base,
+        "merge-conflict",
+        now,
+        event.killSwitch || Boolean(event.suppressDispatch),
+      );
     }
 
     case "check_suite.succeeded":
@@ -526,7 +559,6 @@ export const transition = (
       const pmOk = event.type === "review.approved" || event.pmApproved;
       if (
         base.state !== "InReview" ||
-        event.killSwitch ||
         !base.activePrNumber ||
         !base.activePrSha ||
         base.activePrSha !== event.headSha ||
@@ -534,6 +566,23 @@ export const transition = (
         !pmOk
       ) {
         return { next: base, effects: [] };
+      }
+      if (event.killSwitch) {
+        // L-119: park deferred auto-merge recheck so kill-switch resume dispatches it without losing it.
+        return {
+          next: { ...base, updatedAt: now },
+          effects: [
+            {
+              kind: "defer-review-recheck",
+              issueNumber: base.issueNumber,
+              prNumber: base.activePrNumber,
+              headSha: event.headSha,
+            },
+          ],
+        };
+      }
+      if (event.type === "review.approved" && event.suppressDispatch) {
+        return { next: { ...base, updatedAt: now }, effects: [] };
       }
       return {
         next: { ...base, updatedAt: now },

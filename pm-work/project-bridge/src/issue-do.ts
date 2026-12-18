@@ -37,8 +37,11 @@ export interface OutboxEntry {
   completedCount: number;
   attempts: number;
   nextAttemptAt: number;
+  leaseUntil: number;
   createdAt: number;
 }
+
+export const OUTBOX_INFLIGHT_LEASE_MS = 60_000;
 
 export class SeedValidationError extends Error {}
 
@@ -59,11 +62,16 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   "needs_owner",
 ]);
 
-export const hasGitHubEffects = (effects: readonly TransitionEffect[]): boolean =>
-  effects.some((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
+export const githubEffectsOnly = (effects: readonly TransitionEffect[]): TransitionEffect[] =>
+  effects.filter(
+    (e) =>
+      e.kind !== "schedule-retry-alarm" &&
+      e.kind !== "unblock-dependents" &&
+      e.kind !== "defer-review-recheck",
+  );
 
-const githubEffectsOnly = (effects: readonly TransitionEffect[]): TransitionEffect[] =>
-  effects.filter((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
+export const hasGitHubEffects = (effects: readonly TransitionEffect[]): boolean =>
+  githubEffectsOnly(effects).length > 0;
 
 export interface SeedIssueInput {
   issueNumber: number;
@@ -211,7 +219,11 @@ export class BridgeSqlStore {
     }
   }
 
-  #enqueueOutbox(effects: readonly TransitionEffect[], now: number): string | null {
+  #enqueueOutbox(
+    effects: readonly TransitionEffect[],
+    now: number,
+    initialLeaseMs = OUTBOX_INFLIGHT_LEASE_MS,
+  ): string | null {
     const gh = githubEffectsOnly(effects);
     if (gh.length === 0) return null;
     this.#outboxSeq++;
@@ -222,6 +234,7 @@ export class BridgeSqlStore {
       completedCount: 0,
       attempts: 0,
       nextAttemptAt: now,
+      leaseUntil: initialLeaseMs > 0 ? now + initialLeaseMs : 0,
       createdAt: now,
     };
     this.setMeta(`outbox:${id}`, JSON.stringify(entry));
@@ -232,7 +245,7 @@ export class BridgeSqlStore {
     this.deleteMeta(`outbox:${id}`);
   }
 
-  advanceOutboxProgress(id: string, completedCount: number): boolean {
+  advanceOutboxProgress(id: string, completedCount: number, now = Date.now()): boolean {
     return this.#inTransaction(() => {
       const raw = this.getMeta(`outbox:${id}`);
       if (!raw) return false;
@@ -248,7 +261,14 @@ export class BridgeSqlStore {
         this.deleteMeta(`outbox:${id}`);
         return true;
       }
-      this.setMeta(`outbox:${id}`, JSON.stringify({ ...entry, completedCount: nextDone }));
+      this.setMeta(
+        `outbox:${id}`,
+        JSON.stringify({
+          ...entry,
+          completedCount: nextDone,
+          leaseUntil: now + OUTBOX_INFLIGHT_LEASE_MS,
+        }),
+      );
       return false;
     });
   }
@@ -278,7 +298,7 @@ export class BridgeSqlStore {
         const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs;
         this.setMeta(
           `outbox:${id}`,
-          JSON.stringify({ ...entry, completedCount: nextDone, nextAttemptAt }),
+          JSON.stringify({ ...entry, completedCount: nextDone, nextAttemptAt, leaseUntil: 0 }),
         );
         return { deadLettered: false, nextAttemptAt };
       }
@@ -296,6 +316,7 @@ export class BridgeSqlStore {
           completedCount: nextDone,
           attempts: nextAttempts,
           nextAttemptAt,
+          leaseUntil: 0,
         }),
       );
       return { deadLettered: false, nextAttemptAt };
@@ -321,6 +342,7 @@ export class BridgeSqlStore {
                 : 0,
             attempts: typeof parsed.attempts === "number" ? parsed.attempts : 0,
             nextAttemptAt: typeof parsed.nextAttemptAt === "number" ? parsed.nextAttemptAt : 0,
+            leaseUntil: typeof parsed.leaseUntil === "number" ? parsed.leaseUntil : 0,
             createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
           });
         }
@@ -333,16 +355,30 @@ export class BridgeSqlStore {
 
   listDueOutbox(now: number, limit = 10): OutboxEntry[] {
     return this.listOutbox()
-      .filter((e) => e.nextAttemptAt <= now)
+      .filter((e) => Math.max(e.nextAttemptAt, e.leaseUntil) <= now)
       .slice(0, limit);
+  }
+
+  claimDueOutbox(now: number, limit = 10): OutboxEntry[] {
+    return this.#inTransaction(() => {
+      const due = this.listDueOutbox(now, limit);
+      const leaseUntil = now + OUTBOX_INFLIGHT_LEASE_MS;
+      const claimed: OutboxEntry[] = [];
+      for (const entry of due) {
+        const leased: OutboxEntry = { ...entry, leaseUntil };
+        this.setMeta(`outbox:${entry.id}`, JSON.stringify(leased));
+        claimed.push(leased);
+      }
+      return claimed;
+    });
   }
 
   getNextAlarmTime(): number | null {
     let earliest: number | null = null;
     for (const entry of this.listOutbox()) {
-      if (Number.isFinite(entry.nextAttemptAt)) {
-        earliest =
-          earliest === null ? entry.nextAttemptAt : Math.min(earliest, entry.nextAttemptAt);
+      const wakeAt = Math.max(entry.nextAttemptAt, entry.leaseUntil);
+      if (Number.isFinite(wakeAt)) {
+        earliest = earliest === null ? wakeAt : Math.min(earliest, wakeAt);
       }
     }
     const retryRows = this.#sql
@@ -496,11 +532,19 @@ export class BridgeSqlStore {
     this.#sql.exec("DELETE FROM kv_meta WHERE k = ?", key);
   }
 
-  checkAndSetCooldown(key: string, cooldownMs: number, now: number): boolean {
+  isCooldownAllowed(key: string, cooldownMs: number, now: number): boolean {
     const raw = this.getMeta(`cooldown:${key}`);
     const last = raw ? Number(raw) : 0;
-    if (Number.isFinite(last) && last > 0 && now - last < cooldownMs) return false;
+    return !(Number.isFinite(last) && last > 0 && now - last < cooldownMs);
+  }
+
+  recordCooldown(key: string, now: number): void {
     this.setMeta(`cooldown:${key}`, String(now));
+  }
+
+  checkAndSetCooldown(key: string, cooldownMs: number, now: number): boolean {
+    if (!this.isCooldownAllowed(key, cooldownMs, now)) return false;
+    this.recordCooldown(key, now);
     return true;
   }
 
@@ -509,6 +553,7 @@ export class BridgeSqlStore {
     event: TransitionEvent,
     now: number,
     idempotencyKey?: string,
+    initialLeaseMs = OUTBOX_INFLIGHT_LEASE_MS,
   ): ApplyEventResult {
     return this.#inTransaction(() => {
       const existing = this.getIssue(issueNumber);
@@ -531,6 +576,19 @@ export class BridgeSqlStore {
       for (const effect of res.effects) {
         if (effect.kind === "schedule-retry-alarm") {
           this.setMeta(`alarm:retry:${effect.issueNumber}`, String(effect.runAt));
+          allEffects.push(effect);
+          continue;
+        }
+        if (effect.kind === "defer-review-recheck") {
+          this.setMeta(
+            `pending_recheck:${effect.issueNumber}`,
+            JSON.stringify({
+              issueNumber: effect.issueNumber,
+              prNumber: effect.prNumber,
+              headSha: effect.headSha,
+              createdAt: now,
+            }),
+          );
           allEffects.push(effect);
           continue;
         }
@@ -559,7 +617,7 @@ export class BridgeSqlStore {
         allEffects.push(effect);
       }
 
-      const outboxId = this.#enqueueOutbox(allEffects, now);
+      const outboxId = this.#enqueueOutbox(allEffects, now, initialLeaseMs);
       return {
         duplicate: false,
         record: res.next,
@@ -618,13 +676,16 @@ export class BridgeSqlStore {
   drainReadyIssues(
     now: number,
     limit: number = CRON_LIMITS.maxLaunchesPerSweep,
+    minAgeMs = 0,
   ): {
     launched: number[];
+    rechecked: number[];
     remaining: number;
     effects: TransitionEffect[];
     outboxId: string | null;
   } {
     return this.#inTransaction(() => {
+      const ageCutoff = minAgeMs > 0 ? now - minAgeMs : Number.POSITIVE_INFINITY;
       const readyRows = this.#sql
         .exec(
           `SELECT * FROM issues
@@ -632,9 +693,11 @@ export class BridgeSqlStore {
            ORDER BY issue_number ASC`,
         )
         .toArray()
-        .map(rowToIssue);
+        .map(rowToIssue)
+        .filter((row) => row.updatedAt <= ageCutoff);
       const batch = readyRows.slice(0, limit);
       const launched: number[] = [];
+      const rechecked: number[] = [];
       const effects: TransitionEffect[] = [];
       for (const issue of batch) {
         const res = transition(
@@ -647,11 +710,70 @@ export class BridgeSqlStore {
         launched.push(issue.issueNumber);
         effects.push(...res.effects);
       }
+
+      // L-119: also drain deferred InReview auto-merge rechecks parked during kill-switch window.
+      const pendingRows = this.#sql
+        .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'pending_recheck:%' ORDER BY k ASC")
+        .toArray();
+      let remainingRechecks = 0;
+      let capacity = Math.max(0, limit - launched.length);
+      for (const row of pendingRows) {
+        const key = String(row.k);
+        if (typeof row.v !== "string") {
+          this.deleteMeta(key);
+          continue;
+        }
+        let parsed: {
+          issueNumber?: number;
+          prNumber?: number;
+          headSha?: string;
+          createdAt?: number;
+        };
+        try {
+          parsed = JSON.parse(row.v) as typeof parsed;
+        } catch {
+          this.deleteMeta(key);
+          continue;
+        }
+        const issueNum = parsed.issueNumber;
+        const prNum = parsed.prNumber;
+        const sha = parsed.headSha;
+        const createdAt = typeof parsed.createdAt === "number" ? parsed.createdAt : 0;
+        const issue = typeof issueNum === "number" ? this.getIssue(issueNum) : null;
+        if (
+          !issue ||
+          issue.state !== "InReview" ||
+          !prNum ||
+          !sha ||
+          issue.activePrNumber !== prNum ||
+          issue.activePrSha !== sha
+        ) {
+          this.deleteMeta(key);
+          continue;
+        }
+        if (minAgeMs > 0 && createdAt > ageCutoff) continue;
+        if (capacity <= 0) {
+          remainingRechecks++;
+          continue;
+        }
+        this.deleteMeta(key);
+        capacity--;
+        rechecked.push(issue.issueNumber);
+        effects.push({
+          kind: "dispatch-review",
+          prNumber: prNum,
+          headSha: sha,
+          mode: "auto-merge-recheck",
+          idempotencyKey: `review:recheck:resume:${prNum}:${sha}:${now}`,
+        });
+      }
+
       this.#persistRetryAlarms(effects);
       const outboxId = this.#enqueueOutbox(effects, now);
       return {
         launched,
-        remaining: Math.max(0, readyRows.length - batch.length),
+        rechecked,
+        remaining: Math.max(0, readyRows.length - batch.length) + remainingRechecks,
         effects,
         outboxId,
       };
@@ -674,7 +796,14 @@ export class BridgeSqlStore {
   consumeAndLaunchDueRetry(issueNumber: number, now: number): ApplyEventResult {
     return this.#inTransaction(() => {
       this.deleteMeta(`alarm:retry:${issueNumber}`);
-      return this.applyEvent(issueNumber, { type: "dispatch.launch", killSwitch: false }, now);
+      // Enqueue with 0 initial lease so alarm()'s immediate claimDueOutbox(now) executes it directly.
+      return this.applyEvent(
+        issueNumber,
+        { type: "dispatch.launch", killSwitch: false },
+        now,
+        undefined,
+        0,
+      );
     });
   }
 
@@ -701,6 +830,26 @@ export class BridgeSqlStore {
         if (!Array.isArray(blockedBy) || blockedBy.some((n) => !Number.isInteger(n) || n <= 0)) {
           throw new SeedValidationError(`Invalid blockedBy list for #${item.issueNumber}`);
         }
+        if (
+          item.activePrNumber !== undefined &&
+          item.activePrNumber !== null &&
+          (!Number.isInteger(item.activePrNumber) || item.activePrNumber <= 0)
+        ) {
+          throw new SeedValidationError(`Invalid activePrNumber for #${item.issueNumber}`);
+        }
+        const targetState: IssueState = item.state ?? (blockedBy.length > 0 ? "Backlog" : "Ready");
+        if (targetState === "InReview") {
+          if (
+            !Number.isInteger(item.activePrNumber) ||
+            (item.activePrNumber ?? 0) <= 0 ||
+            typeof item.activePrSha !== "string" ||
+            item.activePrSha.trim().length === 0
+          ) {
+            throw new SeedValidationError(
+              `InReview seed for #${item.issueNumber} requires positive activePrNumber and activePrSha`,
+            );
+          }
+        }
         const existing = this.getIssue(item.issueNumber);
         if (existing && !force) {
           skipped++;
@@ -719,7 +868,8 @@ export class BridgeSqlStore {
         );
         const record: IssueRecord = {
           ...base,
-          state: item.state ?? (base.blockedBy.length > 0 ? "Backlog" : "Ready"),
+          state: targetState,
+          leaseExpiresAt: targetState === "Running" ? now + FSM_THRESHOLDS.leaseMs : null,
           activePrNumber: item.activePrNumber ?? null,
           activePrSha: item.activePrSha ?? null,
           haltedReason: item.haltedReason ?? null,
@@ -799,8 +949,8 @@ export class BridgeStateDO extends DurableObject<Env> {
         await this.#scheduleEarliestAlarm(nextAlarm.runAt);
       }
       if (result.outboxId) {
-        // Safety alarm covers any crash/throw between DO commit and inline executeWithOutbox().
-        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+        // Safety alarm wakes right when the inline in-flight lease expires if executeWithOutbox() crashes.
+        await this.#scheduleEarliestAlarm((body.now ?? now) + OUTBOX_INFLIGHT_LEASE_MS);
       }
       return Response.json(result);
     }
@@ -812,11 +962,19 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/outbox/progress") {
-      const body = (await request.json()) as { outboxId?: string; completedCount?: number };
+      const body = (await request.json()) as {
+        outboxId?: string;
+        completedCount?: number;
+        now?: number;
+      };
       if (!body.outboxId || typeof body.completedCount !== "number") {
         return Response.json({ ok: false }, { status: 400 });
       }
-      const completed = this.#store.advanceOutboxProgress(body.outboxId, body.completedCount);
+      const completed = this.#store.advanceOutboxProgress(
+        body.outboxId,
+        body.completedCount,
+        body.now ?? now,
+      );
       return Response.json({ ok: true, completed });
     }
 
@@ -845,6 +1003,16 @@ export class BridgeStateDO extends DurableObject<Env> {
       return Response.json({ entries: this.#store.listDueOutbox(body.now ?? now, body.limit) });
     }
 
+    if (request.method === "POST" && url.pathname === "/outbox/claim") {
+      const body = (await request.json()) as { now?: number; limit?: number };
+      const claimNow = body.now ?? now;
+      const entries = this.#store.claimDueOutbox(claimNow, body.limit);
+      if (entries.length > 0) {
+        await this.#scheduleEarliestAlarm(claimNow + OUTBOX_INFLIGHT_LEASE_MS);
+      }
+      return Response.json({ entries });
+    }
+
     if (request.method === "POST" && url.pathname === "/mq-recheck/get") {
       const body = (await request.json()) as { prNumber: number; headSha: string };
       return Response.json({ count: this.#store.getMqRecheckCount(body.prNumber, body.headSha) });
@@ -866,10 +1034,10 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/cron/drain-ready") {
-      const body = (await request.json()) as { limit?: number; now?: number };
-      const drained = this.#store.drainReadyIssues(body.now ?? now, body.limit);
+      const body = (await request.json()) as { limit?: number; now?: number; minAgeMs?: number };
+      const drained = this.#store.drainReadyIssues(body.now ?? now, body.limit, body.minAgeMs ?? 0);
       if (drained.outboxId) {
-        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+        await this.#scheduleEarliestAlarm((body.now ?? now) + OUTBOX_INFLIGHT_LEASE_MS);
       }
       return Response.json(drained);
     }
@@ -879,7 +1047,7 @@ export class BridgeStateDO extends DurableObject<Env> {
       this.#store.pruneIdempotencyKeys(body.now ?? now);
       const recovered = this.#store.recoverExpiredLeases(body.now ?? now, body.limit);
       if (recovered.outboxId) {
-        await this.#scheduleEarliestAlarm((body.now ?? now) + FSM_THRESHOLDS.outboxBaseRetryMs);
+        await this.#scheduleEarliestAlarm((body.now ?? now) + OUTBOX_INFLIGHT_LEASE_MS);
       }
       return Response.json(recovered);
     }
@@ -901,8 +1069,22 @@ export class BridgeStateDO extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/cooldown") {
-      const body = (await request.json()) as { key: string; cooldownMs: number; now?: number };
-      const allowed = this.#store.checkAndSetCooldown(body.key, body.cooldownMs, body.now ?? now);
+      const body = (await request.json()) as {
+        key: string;
+        cooldownMs?: number;
+        now?: number;
+        mode?: "check" | "set" | "check-and-set";
+      };
+      const ts = body.now ?? now;
+      if (body.mode === "check") {
+        const allowed = this.#store.isCooldownAllowed(body.key, body.cooldownMs ?? 0, ts);
+        return Response.json({ allowed });
+      }
+      if (body.mode === "set") {
+        this.#store.recordCooldown(body.key, ts);
+        return Response.json({ allowed: true });
+      }
+      const allowed = this.#store.checkAndSetCooldown(body.key, body.cooldownMs ?? 0, ts);
       return Response.json({ allowed });
     }
 
@@ -948,7 +1130,7 @@ export class BridgeStateDO extends DurableObject<Env> {
         }
       }
 
-      const dueOutbox = this.#store.listDueOutbox(now);
+      const dueOutbox = this.#store.claimDueOutbox(now);
       let token: string | null = null;
       for (const entry of dueOutbox) {
         let completedCount = entry.completedCount;
@@ -958,7 +1140,7 @@ export class BridgeStateDO extends DurableObject<Env> {
             startIndex: completedCount,
             onEffectDone: (done) => {
               completedCount = done;
-              this.#store.advanceOutboxProgress(entry.id, done);
+              this.#store.advanceOutboxProgress(entry.id, done, Date.now());
             },
           });
           this.#store.ackOutbox(entry.id);

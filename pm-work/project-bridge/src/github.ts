@@ -109,11 +109,18 @@ export const ghRest = async <T>(
   path: string,
   body?: unknown,
   allowRetry = IDEMPOTENT_METHODS.has(method.toUpperCase()),
+  budget?: SubrequestBudget,
 ): Promise<T> => {
   const url = `${BRIDGE_CONFIG.apiBase}${path}`;
   const maxRetries = allowRetry ? RETRY_DELAYS_MS.length : 0;
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (budget) {
+      if (budget.used + 1 > budget.limit) {
+        throw new SubrequestBudgetError(budget.used + 1, budget.limit);
+      }
+      budget.used++;
+    }
     try {
       const res = await fetch(url, {
         method,
@@ -122,7 +129,12 @@ export const ghRest = async <T>(
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        if (allowRetry && TRANSIENT_STATUSES.has(res.status) && attempt < maxRetries) {
+        const canRetry =
+          allowRetry &&
+          TRANSIENT_STATUSES.has(res.status) &&
+          attempt < maxRetries &&
+          (!budget || budget.used + 1 <= budget.limit);
+        if (canRetry) {
           await sleep(RETRY_DELAYS_MS[attempt] ?? 1500);
           continue;
         }
@@ -136,12 +148,14 @@ export const ghRest = async <T>(
       return (text ? JSON.parse(text) : undefined) as T;
     } catch (err) {
       lastErr = err;
-      if (
+      const canRetry =
         allowRetry &&
         !(err instanceof GhHttpError) &&
+        !(err instanceof SubrequestBudgetError) &&
         isTransientGitHubError(err) &&
-        attempt < maxRetries
-      ) {
+        attempt < maxRetries &&
+        (!budget || budget.used + 1 <= budget.limit);
+      if (canRetry) {
         await sleep(RETRY_DELAYS_MS[attempt] ?? 1500);
         continue;
       }
@@ -155,6 +169,7 @@ export const ghGraphql = async <T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
+  budget?: SubrequestBudget,
 ): Promise<T> => {
   const json = await ghRest<{ data?: T; errors?: Array<{ message?: string }> }>(
     token,
@@ -162,6 +177,7 @@ export const ghGraphql = async <T>(
     "/graphql",
     { query, variables },
     true,
+    budget,
   );
   if (Array.isArray(json.errors) && json.errors.length > 0) {
     throw new Error(`GitHub GraphQL error: ${json.errors.map((e) => e.message ?? "").join("; ")}`);
@@ -178,6 +194,7 @@ export const clearTokenCache = (): void => {
 export const mintInstallationToken = async (
   env: Pick<Env, "GITHUB_APP_ID" | "GITHUB_APP_INSTALLATION_ID" | "GITHUB_APP_PRIVATE_KEY">,
   nowMs = Date.now(),
+  budget?: SubrequestBudget,
 ): Promise<string> => {
   const cacheKey = `${env.GITHUB_APP_ID}:${env.GITHUB_APP_INSTALLATION_ID}`;
   if (cachedToken && cachedToken.key === cacheKey && nowMs < cachedToken.expiresAtMs - 300_000) {
@@ -194,6 +211,7 @@ export const mintInstallationToken = async (
     `/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,
     undefined,
     true,
+    budget,
   );
   const expiresAtMs = data.expires_at ? Date.parse(data.expires_at) : nowMs + 3_300_000;
   cachedToken = { key: cacheKey, token: data.token, expiresAtMs };
@@ -204,11 +222,13 @@ export const setProjectStatus = async (
   token: string,
   contentNodeId: string,
   status: ProjectStatus,
+  budget?: SubrequestBudget,
 ): Promise<string> => {
   const added = await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
     token,
     "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
     { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
+    budget,
   );
   const itemId = added.addProjectV2ItemById.item.id;
   await ghGraphql<unknown>(
@@ -220,6 +240,7 @@ export const setProjectStatus = async (
       field: BRIDGE_CONFIG.statusFieldId,
       option: BRIDGE_CONFIG.statusOptions[status],
     },
+    budget,
   );
   return itemId;
 };
@@ -545,6 +566,7 @@ export const dispatchWorkflow = async (
   token: string,
   mode: DispatchMode,
   payload: DispatchPayload,
+  budget?: SubrequestBudget,
 ): Promise<void> => {
   if (mode !== "comment-router") {
     throw new Error(
@@ -558,6 +580,7 @@ export const dispatchWorkflow = async (
     `/repos/${BRIDGE_CONFIG.repoFull}/issues/${targetNum}/comments`,
     { body: formatDispatchComment(payload) },
     false,
+    budget,
   );
 };
 
@@ -573,6 +596,7 @@ const estimateEffectSubrequests = (effect: TransitionEffect): number => {
       return 1;
     case "schedule-retry-alarm":
     case "unblock-dependents":
+    case "defer-review-recheck":
       return 0;
   }
 };
@@ -604,73 +628,87 @@ export const executeEffects = async (
       case "set-project-status": {
         let nodeId = effect.nodeId ?? null;
         if (!nodeId) {
-          if (budget) budget.used++;
           const issue = await ghRest<{ node_id?: string }>(
             token,
             "GET",
             `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.issueNumber}`,
+            undefined,
+            true,
+            budget,
           );
           nodeId = issue.node_id ?? null;
         }
         if (nodeId) {
-          if (budget) budget.used += 2;
-          await setProjectStatus(token, nodeId, effect.status);
+          await setProjectStatus(token, nodeId, effect.status, budget);
         }
         break;
       }
       case "dispatch-worker":
-        if (budget) budget.used++;
-        await dispatchWorkflow(token, mode, {
-          target: "worker",
-          issue: effect.issueNumber,
-          attempt: effect.attempt,
-          model_tier: effect.modelTier,
-          reason: effect.reason,
-          idempotency_key: effect.idempotencyKey,
-        });
+        await dispatchWorkflow(
+          token,
+          mode,
+          {
+            target: "worker",
+            issue: effect.issueNumber,
+            attempt: effect.attempt,
+            model_tier: effect.modelTier,
+            reason: effect.reason,
+            idempotency_key: effect.idempotencyKey,
+          },
+          budget,
+        );
         break;
       case "dispatch-pm":
-        if (budget) budget.used++;
-        await dispatchWorkflow(token, mode, {
-          target: "pm",
-          mode: effect.mode,
-          issue: effect.triggerIssue,
-          idempotency_key: effect.idempotencyKey,
-        });
+        await dispatchWorkflow(
+          token,
+          mode,
+          {
+            target: "pm",
+            mode: effect.mode,
+            issue: effect.triggerIssue,
+            idempotency_key: effect.idempotencyKey,
+          },
+          budget,
+        );
         break;
       case "dispatch-review":
-        if (budget) budget.used++;
-        await dispatchWorkflow(token, mode, {
-          target: "review-recheck",
-          pr: effect.prNumber,
-          head_sha: effect.headSha,
-          mode: effect.mode === "auto-merge-recheck" ? "auto-merge" : "review",
-          idempotency_key: effect.idempotencyKey,
-        });
+        await dispatchWorkflow(
+          token,
+          mode,
+          {
+            target: "review-recheck",
+            pr: effect.prNumber,
+            head_sha: effect.headSha,
+            mode: effect.mode === "auto-merge-recheck" ? "auto-merge" : "review",
+            idempotency_key: effect.idempotencyKey,
+          },
+          budget,
+        );
         break;
       case "add-label":
-        if (budget) budget.used++;
         await ghRest<unknown>(
           token,
           "POST",
           `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.issueNumber}/labels`,
           { labels: [effect.label] },
           false,
+          budget,
         );
         break;
       case "post-comment":
-        if (budget) budget.used++;
         await ghRest<unknown>(
           token,
           "POST",
           `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.issueNumber}/comments`,
           { body: effect.body },
           false,
+          budget,
         );
         break;
       // DO-internal effects handled atomically inside BridgeSqlStore transactions (see issue-do.ts).
       case "schedule-retry-alarm":
       case "unblock-dependents":
+      case "defer-review-recheck":
         break;
     }
     completed = i + 1;

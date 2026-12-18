@@ -197,13 +197,13 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
 
         // 4. Close issue with not_planned verdict -> suppressed on next hit
         const synced = await syncClosedClientErrorToKv('ghs_test', env, r1.fingerprint, 700, 'not_planned', T0);
-        assert.equal(synced, true);
+        assert.deepEqual(synced, { ok: true, synced: true });
         const sup = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 1000 });
         assert.equal(sup.ok, true);
         assert.equal(sup.action, 'suppressed-not-planned');
 
         // 5. Burst rate cap (10 max per 10m window)
-        const bucketKey = `client_error_window_v1:${Math.floor(T0 / (10 * 60_000))}`;
+        const bucketKey = `${BRIDGE_CONFIG.clientErrorWindowPrefix}${Math.floor(T0 / (10 * 60_000))}`;
         stateKv.store.set(bucketKey, '10');
         const capped = await handleClientErrorReport(basePayload({ message: 'brand new crash alpha' }), env, {
           nowMs: T0,
@@ -371,11 +371,32 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         return Response.json([]);
       },
       async () => {
-        const ok = await syncClosedClientErrorToKv('tok', env, fp, 801, 'completed', T0 + 10_000);
-        assert.equal(ok, true);
-        const saved = JSON.parse(stateKv.store.get(`client_error_fp_v1:${fp}`));
+        const res = await syncClosedClientErrorToKv('tok', env, fp, 801, 'completed', T0 + 10_000);
+        assert.deepEqual(res, { ok: true, synced: true });
+        const saved = JSON.parse(stateKv.store.get(`${BRIDGE_CONFIG.clientErrorKvPrefix}${fp}`));
         assert.equal(saved.verdict, 'will_fix_at_other_issues');
         assert.equal(saved.targetIssue, 950);
+
+        // Transient KV write failure surfaces retryable error so webhook returns 503
+        const kvFail = await syncClosedClientErrorToKv(
+          'tok',
+          {
+            BRIDGE_STATE_KV: {
+              async get() {
+                return null;
+              },
+              async put() {
+                throw new Error('kv down');
+              },
+            },
+          },
+          fp,
+          801,
+          'completed',
+          T0 + 11_000,
+        );
+        assert.equal(kvFail.ok, false);
+        assert.equal(kvFail.retryable, true);
       },
     );
 
@@ -412,7 +433,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
 
     // 4. not_planned fail-closed suppression when suppressedUntil is missing (must NOT immediately refile on 1st new build)
     stateKv.store.set(
-      `client_error_fp_v1:${fp}`,
+      `${BRIDGE_CONFIG.clientErrorKvPrefix}${fp}`,
       JSON.stringify({
         fingerprint: fp,
         issueNumber: 801,
