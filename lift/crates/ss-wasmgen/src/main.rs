@@ -1,10 +1,12 @@
 use std::process::ExitCode;
 
+mod audit_imports;
 mod gen_tables;
 mod hybrid;
 
 fn usage() -> ExitCode {
     eprintln!("usage: ss-wasmgen gen-tables --modules TSV --ss-args FILE --core-hyb TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE");
+    eprintln!("       ss-wasmgen audit-imports [--extra-imports FILE] [--max-unresolved N] [--out FILE] PE...");
     eprintln!(
         "       ss-wasmgen hybrid-n0 --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --out-rsp FILE"
     );
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("gen-tables") => gen_tables::main(&args[2..]),
+        Some("audit-imports") => audit_imports::main(&args[2..]),
         Some("hybrid-n0") => hybrid::run_n0(&args[2..]),
         Some("hybrid") => hybrid::run(&args[2..]),
         _ => compile_cli(&args),

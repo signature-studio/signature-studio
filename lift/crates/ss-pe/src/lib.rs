@@ -21,6 +21,9 @@ const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS: usize = 1 << 20;
 const MAX_TOTAL_IMPORTS: usize = 1 << 20;
 const MAX_EXPORT_ENTRIES: u32 = 1 << 20;
+/// IMAGE_DELAYLOAD_DESCRIPTOR.Attributes bit 0 (dlattrRva): the address fields are RVAs. Clear: they are 32-bit VAs.
+const DLATTR_RVA: u32 = 1;
+const DELAY_DESCRIPTOR_SIZE: u64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeError {
@@ -200,6 +203,8 @@ pub mod dir {
     pub const EXCEPTION: usize = 3;
     /// IMAGE_DIRECTORY_ENTRY_BASERELOC.
     pub const BASERELOC: usize = 5;
+    /// IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: the array of IMAGE_DELAYLOAD_DESCRIPTOR.
+    pub const DELAY_IMPORT: usize = 13;
 }
 
 pub struct Pe<'a> {
@@ -509,45 +514,7 @@ impl<'a> Pe<'a> {
             }
             let dll = self.cstring_at_rva(name_rva)?;
             let src = if oft != 0 { oft } else { ft };
-            let mut entries = Vec::new();
-            let mut done = false;
-            for k in 0..MAX_THUNKS {
-                let step = 8 * k as u64;
-                let src_at = u32::try_from(src as u64 + step).map_err(|_| PeError::Malformed("thunk RVA overflow"))?;
-                let iat_rva = u32::try_from(ft as u64 + step).map_err(|_| PeError::Malformed("IAT RVA overflow"))?;
-                let v = le64(self.slice_at_rva(src_at, 8)?, 0);
-                if v == 0 {
-                    done = true;
-                    break;
-                }
-                let symbol = if v >> 63 == 1 {
-                    if (v & 0x7fff_ffff_ffff_0000) != 0 {
-                        return Err(PeError::Malformed("ordinal import with reserved bits set"));
-                    }
-                    ImportSymbol::Ordinal((v & 0xffff) as u16)
-                } else {
-                    if v >> 31 != 0 {
-                        return Err(PeError::Malformed("hint/name RVA exceeds 31 bits"));
-                    }
-                    let hn = v as u32;
-                    let hint = le16(self.slice_at_rva(hn, 2)?, 0);
-                    let name =
-                        self.cstring_at_rva(hn.checked_add(2).ok_or(PeError::Malformed("hint/name RVA overflow"))?)?;
-                    ImportSymbol::Name { hint, name }
-                };
-                if total_entries == MAX_TOTAL_IMPORTS {
-                    return Err(PeError::LimitExceeded("total import entry count"));
-                }
-                total_entries += 1;
-                entries.push(ImportEntry {
-                    symbol,
-                    iat_rva,
-                    iat_va: self.rva_to_va(iat_rva),
-                });
-            }
-            if !done {
-                return Err(PeError::LimitExceeded("import thunk count"));
-            }
+            let entries = self.import_entries(src, ft, &mut total_entries)?;
             out.push(Import {
                 dll,
                 original_first_thunk: oft,
@@ -557,6 +524,115 @@ impl<'a> Pe<'a> {
         }
         if !terminated {
             return Err(PeError::LimitExceeded("import descriptor count"));
+        }
+        Ok(out)
+    }
+
+    /// The entries of the thunk array at `src` (the import name table, or the IAT when there is none).
+    /// Entry `k` has IAT slot `ft + 8k`. `total_entries` counts across one directory against MAX_TOTAL_IMPORTS.
+    fn import_entries(&self, src: u32, ft: u32, total_entries: &mut usize) -> Result<Vec<ImportEntry>, PeError> {
+        let mut entries = Vec::new();
+        let mut done = false;
+        for k in 0..MAX_THUNKS {
+            let step = 8 * k as u64;
+            let src_at = u32::try_from(src as u64 + step).map_err(|_| PeError::Malformed("thunk RVA overflow"))?;
+            let iat_rva = u32::try_from(ft as u64 + step).map_err(|_| PeError::Malformed("IAT RVA overflow"))?;
+            let v = le64(self.slice_at_rva(src_at, 8)?, 0);
+            if v == 0 {
+                done = true;
+                break;
+            }
+            let symbol = if v >> 63 == 1 {
+                if (v & 0x7fff_ffff_ffff_0000) != 0 {
+                    return Err(PeError::Malformed("ordinal import with reserved bits set"));
+                }
+                ImportSymbol::Ordinal((v & 0xffff) as u16)
+            } else {
+                if v >> 31 != 0 {
+                    return Err(PeError::Malformed("hint/name RVA exceeds 31 bits"));
+                }
+                let hn = v as u32;
+                let hint = le16(self.slice_at_rva(hn, 2)?, 0);
+                let name =
+                    self.cstring_at_rva(hn.checked_add(2).ok_or(PeError::Malformed("hint/name RVA overflow"))?)?;
+                ImportSymbol::Name { hint, name }
+            };
+            if *total_entries == MAX_TOTAL_IMPORTS {
+                return Err(PeError::LimitExceeded("total import entry count"));
+            }
+            *total_entries += 1;
+            entries.push(ImportEntry {
+                symbol,
+                iat_rva,
+                iat_va: self.rva_to_va(iat_rva),
+            });
+        }
+        if !done {
+            return Err(PeError::LimitExceeded("import thunk count"));
+        }
+        Ok(entries)
+    }
+
+    /// Delay-loaded imports (data directory 13), in directory order; the entries are read as in `imports`.
+    /// The descriptor array ends with an all-zero entry. A descriptor's addresses are RVAs when Attributes bit 0
+    /// (dlattrRva) is set. Otherwise they are 32-bit VAs, and `va_to_rva` checks each one against ImageBase, so the
+    /// VA form fails with `VaOutOfImage` whenever ImageBase is 4 GiB or more. Errors (fail-closed, the walk stops
+    /// at the first one): an Attributes bit other than dlattrRva, a zero DLL name or IAT, an address outside the
+    /// image or the file, a descriptor array or thunk array without its terminator, and a count past the limits.
+    /// No directory gives an empty list.
+    pub fn delay_imports(&self) -> Result<Vec<Import>, PeError> {
+        let d = match self.data_dirs.get(dir::DELAY_IMPORT) {
+            Some(d) if d.rva != 0 => *d,
+            _ => return Ok(Vec::new()),
+        };
+        let mut out = Vec::new();
+        let mut terminated = false;
+        let mut total_entries = 0usize;
+        for i in 0..MAX_IMPORT_DESCRIPTORS {
+            let at = (d.rva as u64)
+                .checked_add(DELAY_DESCRIPTOR_SIZE * i as u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(PeError::Malformed("delay import descriptor RVA overflow"))?;
+            let desc = self.slice_at_rva(at, DELAY_DESCRIPTOR_SIZE as usize)?;
+            if desc.iter().all(|&b| b == 0) {
+                terminated = true;
+                break;
+            }
+            let attrs = le32(desc, 0);
+            if attrs & !DLATTR_RVA != 0 {
+                return Err(PeError::Malformed(
+                    "delay import descriptor with reserved attribute bits",
+                ));
+            }
+            let addr = |field: u32| -> Result<u32, PeError> {
+                if attrs & DLATTR_RVA != 0 {
+                    Ok(field)
+                } else {
+                    self.va_to_rva(field as u64)
+                }
+            };
+            let name_rva = addr(le32(desc, 4))?;
+            if name_rva == 0 {
+                return Err(PeError::Malformed("delay import descriptor without a DLL name"));
+            }
+            let ft = addr(le32(desc, 12))?;
+            if ft == 0 {
+                return Err(PeError::Malformed("delay import descriptor with IAT RVA 0"));
+            }
+            let int_field = le32(desc, 16);
+            let oft = if int_field != 0 { addr(int_field)? } else { 0 };
+            let dll = self.cstring_at_rva(name_rva)?;
+            let src = if oft != 0 { oft } else { ft };
+            let entries = self.import_entries(src, ft, &mut total_entries)?;
+            out.push(Import {
+                dll,
+                original_first_thunk: oft,
+                first_thunk: ft,
+                entries,
+            });
+        }
+        if !terminated {
+            return Err(PeError::LimitExceeded("delay import descriptor count"));
         }
         Ok(out)
     }

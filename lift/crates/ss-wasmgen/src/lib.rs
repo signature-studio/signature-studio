@@ -4,6 +4,7 @@
 //! readers (`flags`) -> a dry lowering that tells which functions are supported -> preserved registers and elidable saves (`pres`) ->
 //! parameters/results of every function from interprocedural liveness -> wasm (`lower`, `wasm`).
 
+pub mod audit;
 pub mod cfg;
 pub mod flagout;
 pub mod flagread;

@@ -468,3 +468,146 @@ fn total_import_entries_are_capped_across_descriptors() {
         Some(PeError::LimitExceeded("total import entry count"))
     );
 }
+
+/// `build()` plus one delay-load descriptor at RVA 0x1400, and data directory 13 pointing at it. The
+/// descriptor names `delay.dll`; the name table at 0x1480 and the IAT at 0x14a0 each hold `DelayFoo`
+/// (hint 3, at 0x14c0) and the ordinal 0x20. `attrs` is the Attributes word: bit 0 set gives RVA fields,
+/// clear gives 32-bit VA fields built on `image_base` (below 4 GiB, so that they fit the field).
+fn with_delay(attrs: u32, image_base: u64) -> Vec<u8> {
+    let mut b = build();
+    let o = LFANEW + 24;
+    w64(&mut b, o + 24, image_base);
+    w32(&mut b, o + 112 + 8 * 13, 0x1400);
+    w32(&mut b, o + 112 + 8 * 13 + 4, 32);
+    let addr = |rva: u32| {
+        if attrs & 1 != 0 {
+            rva
+        } else {
+            (image_base + rva as u64) as u32
+        }
+    };
+    w32(&mut b, at(0x1400), attrs);
+    w32(&mut b, at(0x1400) + 4, addr(0x1440));
+    w32(&mut b, at(0x1400) + 12, addr(0x14a0));
+    w32(&mut b, at(0x1400) + 16, addr(0x1480));
+    put_str(&mut b, 0x1440, "delay.dll");
+    for base in [0x1480u32, 0x14a0] {
+        w64(&mut b, at(base), 0x14c0);
+        w64(&mut b, at(base + 8), 0x8000_0000_0000_0020);
+    }
+    w16(&mut b, at(0x14c0), 3);
+    put_str(&mut b, 0x14c2, "DelayFoo");
+    b
+}
+
+#[test]
+fn delay_imports_read_names_and_ordinals_in_rva_form() {
+    let img = with_delay(1, IMAGE_BASE);
+    let pe = Pe::parse(&img).unwrap();
+    let dl = pe.delay_imports().unwrap();
+    assert_eq!(dl.len(), 1);
+    assert_eq!(dl[0].dll, "delay.dll");
+    assert_eq!(dl[0].original_first_thunk, 0x1480);
+    assert_eq!(dl[0].first_thunk, 0x14a0);
+    assert_eq!(dl[0].entries.len(), 2);
+    assert_eq!(
+        dl[0].entries[0].symbol,
+        ImportSymbol::Name {
+            hint: 3,
+            name: "DelayFoo".into()
+        }
+    );
+    assert_eq!(dl[0].entries[0].iat_rva, 0x14a0);
+    assert_eq!(dl[0].entries[0].iat_va, IMAGE_BASE + 0x14a0);
+    assert_eq!(dl[0].entries[1].symbol, ImportSymbol::Ordinal(0x20));
+    assert_eq!(dl[0].entries[1].iat_va, IMAGE_BASE + 0x14a8);
+    // the static imports of the same image are not changed
+    assert_eq!(pe.imports().unwrap().len(), 2);
+}
+
+#[test]
+fn delay_imports_read_va_form_with_a_32_bit_image_base() {
+    let base = 0x4000_0000u64;
+    let img = with_delay(0, base);
+    let pe = Pe::parse(&img).unwrap();
+    let dl = pe.delay_imports().unwrap();
+    assert_eq!(dl[0].dll, "delay.dll");
+    assert_eq!(dl[0].original_first_thunk, 0x1480);
+    assert_eq!(dl[0].first_thunk, 0x14a0);
+    assert_eq!(dl[0].entries[0].iat_va, base + 0x14a0);
+    assert_eq!(dl[0].entries[1].symbol, ImportSymbol::Ordinal(0x20));
+    assert_eq!(dl[0].entries[1].iat_va, base + 0x14a8);
+}
+
+#[test]
+fn delay_imports_empty_without_directory_or_descriptors() {
+    let img = build();
+    assert!(Pe::parse(&img).unwrap().delay_imports().unwrap().is_empty());
+
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, LFANEW + 24 + 112 + 8 * 13, 0);
+    assert!(Pe::parse(&img).unwrap().delay_imports().unwrap().is_empty());
+
+    let mut img = with_delay(1, IMAGE_BASE);
+    img[at(0x1400)..at(0x1400) + 32].fill(0);
+    assert!(Pe::parse(&img).unwrap().delay_imports().unwrap().is_empty());
+}
+
+#[test]
+fn delay_imports_reject_broken_descriptors_and_directories() {
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, LFANEW + 24 + 112 + 8 * 13, 0x9000);
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.delay_imports().err(), Some(PeError::RvaUnmapped(0x9000)));
+
+    let img = with_delay(3, IMAGE_BASE);
+    let pe = Pe::parse(&img).unwrap();
+    assert!(matches!(pe.delay_imports().err(), Some(PeError::Malformed(_))));
+
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, at(0x1400) + 4, 0x7000);
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.delay_imports().err(), Some(PeError::RvaUnmapped(0x7000)));
+
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, at(0x1400) + 12, 0);
+    let pe = Pe::parse(&img).unwrap();
+    assert!(matches!(pe.delay_imports().err(), Some(PeError::Malformed(_))));
+
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, at(0x1400) + 4, 0);
+    let pe = Pe::parse(&img).unwrap();
+    assert!(matches!(pe.delay_imports().err(), Some(PeError::Malformed(_))));
+
+    // a 32-bit VA field cannot reach an ImageBase of 4 GiB or more
+    let img = with_delay(0, IMAGE_BASE);
+    let pe = Pe::parse(&img).unwrap();
+    assert!(matches!(pe.delay_imports().err(), Some(PeError::VaOutOfImage(_))));
+}
+
+#[test]
+fn delay_imports_without_a_terminator_fail_instead_of_running_on() {
+    // descriptor array: the entry at 0x17e0 is valid, the next one lies past the section
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, at(0x17e0), 1);
+    w32(&mut img, at(0x17e0) + 4, 0x1440);
+    w32(&mut img, at(0x17e0) + 12, 0x14a0);
+    w32(&mut img, at(0x17e0) + 16, 0x1480);
+    w32(&mut img, LFANEW + 24 + 112 + 8 * 13, 0x17e0);
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.delay_imports().err(), Some(PeError::RvaUnmapped(0x1800)));
+
+    // thunk array: the name table runs to the end of the section with no zero entry
+    let mut img = with_delay(1, IMAGE_BASE);
+    w32(&mut img, at(0x1400) + 16, 0x17f8);
+    w64(&mut img, at(0x17f8), 0x8000_0000_0000_0020);
+    let pe = Pe::parse(&img).unwrap();
+    assert_eq!(pe.delay_imports().err(), Some(PeError::RvaUnmapped(0x1800)));
+}
+
+#[test]
+fn truncated_delay_directory_is_an_error() {
+    let img = with_delay(1, IMAGE_BASE);
+    let pe = Pe::parse(&img[..at(0x1410)]).unwrap();
+    assert!(matches!(pe.delay_imports().err(), Some(PeError::Truncated { .. })));
+}
