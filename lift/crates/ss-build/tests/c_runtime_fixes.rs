@@ -3040,10 +3040,87 @@ static void test_listing_entries(void)
     list_folder(proj);
 }
 
+/* Issue #2285: the state of a lazy file (ss_vfs_file_state) copies no bytes of a file over the 256 MiB limit, and a lazy file under it is copied once. The host read function counts the bytes it is asked for. */
+#define ATTR_ARCHIVE_ 0x20u
+#define LAZY_SMALL (UINT64_C(1) << 20)
+#define LAZY_BIG (UINT64_C(300) << 20)
+#define LAZY_FILETIME UINT64_C(0x01DA000000000000)
+
+static uint64_t g_host_bytes;
+
+static uint8_t lazy_byte(unsigned stream, uint64_t pos)
+{
+    return (uint8_t)((pos * 7u + stream * 13u + (pos >> 8)) & 0xFFu);
+}
+
+static int host_read(void *ctx, unsigned stream, uint64_t off, void *dst, size_t n)
+{
+    uint8_t *d = dst;
+    size_t i;
+    (void)ctx;
+    g_host_bytes += n;
+    for (i = 0; i < n; i++) d[i] = lazy_byte(stream, off + i);
+    return 1;
+}
+
+static int lazy_state(const char *path, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    return ss_vfs_file_state(w, size, opens, wt, data);
+}
+
+static void test_lazy_state(void)
+{
+    static const char small[] = "C:\\Users\\user\\Projects\\small.wav";
+    static const char big[] = "C:\\Users\\user\\Projects\\big.wav";
+    uint16_t w[260];
+    const uint8_t *data = NULL;
+    uint64_t size = 0, wt = 0, bytes = 0, i;
+    unsigned opens = 0;
+    int stream;
+
+    ss_vfs_lazy_set_reader(host_read, NULL);
+    to_utf16("C:\\Users\\user\\Projects", w, 260u);
+    CHECK(ss_vfs_make_dirs(w) == 0);
+    CHECK(ss_vfs_lazy_files(NULL) == 0);
+
+    /* a lazy file under the limit: its bytes are read from the host once, and it is an ordinary file afterwards */
+    stream = ss_vfs_lazy_add_stream(LAZY_SMALL);
+    CHECK(stream == 0);
+    to_utf16(small, w, 260u);
+    CHECK(ss_vfs_put_lazy_file(w, (unsigned)stream, 0, LAZY_SMALL, ATTR_ARCHIVE_, LAZY_FILETIME) == 0);
+    CHECK(ss_vfs_lazy_files(&bytes) == 1 && bytes == LAZY_SMALL);
+    CHECK(lazy_state(small, &size, &opens, &wt, &data) == 1);
+    CHECK(size == LAZY_SMALL && opens == 0 && wt == LAZY_FILETIME);
+    CHECK(data != NULL);
+    CHECK(g_host_bytes == LAZY_SMALL);
+    for (i = 0; i < LAZY_SMALL; i++) CHECK(data[i] == lazy_byte(0, i));
+    CHECK(ss_vfs_lazy_files(NULL) == 0);
+
+    /* a lazy file over the limit: its state comes with no bytes and no host read, and the file stays lazy */
+    g_host_bytes = 0;
+    stream = ss_vfs_lazy_add_stream(LAZY_BIG);
+    CHECK(stream == 1);
+    to_utf16(big, w, 260u);
+    CHECK(ss_vfs_put_lazy_file(w, (unsigned)stream, 0, LAZY_BIG, ATTR_ARCHIVE_, LAZY_FILETIME) == 0);
+    CHECK(ss_vfs_lazy_files(&bytes) == 1 && bytes == LAZY_BIG);
+    CHECK(lazy_state(big, &size, &opens, &wt, &data) == 1);
+    CHECK(size == LAZY_BIG && opens == 0 && wt == LAZY_FILETIME);
+    CHECK(data == NULL);
+    CHECK(g_host_bytes == 0);
+    CHECK(lazy_state(big, &size, &opens, &wt, &data) == 1 && data == NULL && g_host_bytes == 0);
+    CHECK(ss_vfs_lazy_files(NULL) == 1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "listing") == 0) {
         test_listing_entries();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "lazy-state") == 0) {
+        test_lazy_state();
         return 0;
     }
     test_vfs_save_and_replay();
@@ -3110,6 +3187,13 @@ fn run_vfs_suite(suite: &str) -> String {
 #[test]
 fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
     run_vfs_suite("persist");
+}
+
+/// Issue #2285: the state of a lazy file over the 256 MiB limit comes with no bytes and no host read (the save dialog only asks for the state),
+/// and a lazy file under the limit is read from the host once and then holds its bytes.
+#[test]
+fn vfs_lazy_state_reports_a_large_lazy_file_without_reading_its_bytes() {
+    run_vfs_suite("lazy-state");
 }
 
 /// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and

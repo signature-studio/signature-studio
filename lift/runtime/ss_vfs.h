@@ -150,7 +150,8 @@ int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size
 
 /* Decision 0193 (fpick1, PROVISIONAL), for the browser file dialog bridge (ss_filedlg.c): the user's file is put on the volume from the host side, and a file the engine saved is looked at.
  * ss_vfs_make_dirs: 0 done, 1 invalid path, 5 a component is a file. ss_vfs_put_file: `data` is malloc'd and the volume TAKES IT OVER (also on failure); 0 done, 1 invalid path, 2 the target is a directory, 3 it is open,
- * 4 over the 256 MiB limit, 5 a directory component is a file. ss_vfs_file_state: 1 with size, open handles, last-write FILETIME ticks and the bytes (valid until the next write), 0 not a file. */
+ * 4 over the 256 MiB limit, 5 a directory component is a file. ss_vfs_file_state: 1 with size, open handles, last-write FILETIME ticks and the bytes (valid until the next write; NULL for size 0, and for a lazy
+ * file over 256 MiB whose bytes are not in memory but on the host), 0 not a file. */
 int ss_vfs_make_dirs(const uint16_t *wdir);
 int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size);
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data);

@@ -898,7 +898,7 @@ FPICK_EXPORT const char *ss_filedlg_saved_poll(void)
         const uint8_t *data = NULL;
         int same;
 
-        if (!ss_vfs_file_state(saved[i].path, &size, &opens, &wt, &data) || opens != 0 || size == 0) { saved[i].seen = 0; continue; }
+        if (!ss_vfs_file_state(saved[i].path, &size, &opens, &wt, &data) || opens != 0 || size == 0 || data == NULL) { saved[i].seen = 0; continue; }
         same = saved[i].seen && saved[i].size == size && saved[i].wt == wt;
         saved[i].size = size; saved[i].wt = wt; saved[i].seen = 1;
         if (!same || (saved[i].reported && saved[i].rep_size == size && saved[i].rep_wt == wt)) continue;
