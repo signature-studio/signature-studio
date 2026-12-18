@@ -200,7 +200,15 @@ interface AppApi {
   /** the last time the picture changed (for the stop message) */
   lastChanged: { at: number } | null;
   /** every idle the engine reported: when (ms, performance.timeOrigin based), how long it had computed since it was last resumed, its virtual clock and next deadline in ticks */
-  idles: { at: number; busyMs: number | null; n: number; now: number; next: number; dwm: number | null }[];
+  idles: {
+    at: number;
+    busyMs: number | null;
+    busyTotalMs: number;
+    n: number;
+    now: number;
+    next: number;
+    dwm: number | null;
+  }[];
   /** decision 0170: the size of the engine's wasm memory (bytes) as of the last idle report; null before the first. It only grows: a steady climb during playback is the engine's own allocation */
   engineMemoryBytes: number | null;
   /** decision 0221: what the engine has asked of its host files (open / stat / read counts and bytes; null: an old-format bundle) */
@@ -1347,7 +1355,15 @@ const client = new EngineClient({
       // the guest may not have taken its rate yet: a re-check once idle settles can still put the screen's rate in (until the guest takes it, Issue #1848)
       scheduleHzRecheck(150);
     }
-    app.idles.push({ at, busyMs: m.busyMs, n: m.n, now: m.now, next: m.next, dwm: m.dwm ?? null });
+    app.idles.push({
+      at,
+      busyMs: m.busyMs,
+      busyTotalMs: m.stats.busyTotalMs,
+      n: m.n,
+      now: m.now,
+      next: m.next,
+      dwm: m.dwm ?? null,
+    });
     if (app.idles.length > 5000) app.idles.shift();
     const prev = cycleLast;
     if (prev !== null) {
