@@ -21,7 +21,7 @@ import { hashLazyStoredCopy } from './bundle/lazy-cache-hash.ts';
 import { sha256Hex } from './bundle/sha256.ts';
 import type { EngineOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, type ExitInfo } from './engine/client.ts';
-import { stateAfterFirstPixel } from './engine/start-state.ts';
+import { asksBeforeLeaving, stateAfterFirstPixel, takeSessionLock } from './engine/start-state.ts';
 import {
   applyHz,
   HZ_DEFAULT,
@@ -33,7 +33,13 @@ import {
   type HzMeasurement,
   type StartPage,
 } from './engine/hz.ts';
-import { blockingMissing, describeMissing, detectFeatures, type FeatureReport } from './engine/features.ts';
+import {
+  blockingMissing,
+  describeMissing,
+  detectFeatures,
+  SHARED_MEMORY_FEATURE,
+  type FeatureReport,
+} from './engine/features.ts';
 import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/engine-log.ts';
 import type { AppView } from './engine/appview.ts';
 import type { HostFileStats } from './engine/hostfiles.ts';
@@ -446,6 +452,13 @@ window.addEventListener('pagehide', () => {
   detachedDesktop.close();
   client.exitRequest();
 });
+// WEB-05: a person who leaves the page while the engine runs and has pressed in it is asked first (the browser's own question). The page's own stop (stop, exitRequest) lifts it, so a reload of a test or a close that the page asked for is not held back.
+window.addEventListener('beforeunload', (e) => {
+  const running = clock.startedAt !== null && clock.ended === null && app.error === null;
+  if (!asksBeforeLeaving({ running, edited: personEdited, ending: endRequested || exitRequested })) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 
 // decision 0223: the title of the foreground window as the Worker reported it (the page knows no window); the page's own title until there is one
 let osTitle = '';
@@ -795,6 +808,8 @@ const clock: EngineClockState = {
   cycles: [],
 };
 let engineHasInput = false;
+/** WEB-05: the person has pressed a key, a button or typed text in the engine since it started (asksBeforeLeaving) */
+let personEdited = false;
 const TIME_ORIGIN = performance.timeOrigin; // constant for the document: read once (see input/pointer.ts)
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const inputEnabled = (): boolean =>
@@ -811,6 +826,8 @@ function sendRaw(ev: RawInput, from: string, meta?: InputMeta, user = true): voi
     return;
   } // decision 0212: a display change is not a person's input: it is not counted and its answer is not a latency sample
   app.inputEvents++;
+  if ((ev.k === 'key' && ev.kind === IN.KDOWN) || (ev.k === 'mouse' && ev.kind === IN.BDOWN) || ev.k === 'text')
+    personEdited = true;
   app.latency.sent(seq, tPage, ev, from, meta ?? null);
   lastInput = {
     desc: `${describeRaw(ev)} (${from})`,
@@ -1370,6 +1387,7 @@ const client = new EngineClient({
   exit(info) {
     detachedDesktop.close();
     if (info.restart) {
+      endRequested = true; // WEB-05: the page reloads the engine itself; the person is not asked about leaving a restart
       window.location.reload();
       return;
     }
@@ -1645,15 +1663,21 @@ async function boot(): Promise<void> {
     const blocking = blockingMissing(features);
     if (blocking.length > 0) {
       const d = describeMissing(blocking);
-      showError(d.what, d.where, 'download', 'feature-missing');
+      showError(
+        d.what,
+        d.where,
+        'download',
+        blocking.some((f) => f.name === SHARED_MEMORY_FEATURE) ? 'no-shared-memory' : 'feature-missing',
+      );
       return;
     }
-    if (typeof SharedArrayBuffer === 'undefined') {
+    // WEB-06: the tab that holds the session lock runs the engine; another tab stops here, before the storage is touched and before any download
+    if (!(await takeSessionLock(navigator.locks))) {
       showError(
-        'the engine takes its input through a SharedArrayBuffer (a cross-origin isolated page): this browser or page lacks it',
-        'feature check (before any download)',
+        'Signature Studio is already running in another tab of this browser: this tab stops here and downloads nothing. Use that tab.',
+        'session lock (navigator.locks, before any download)',
         'download',
-        'no-shared-memory',
+        'boot-exception',
       );
       return;
     }
@@ -1669,6 +1693,8 @@ async function boot(): Promise<void> {
       );
       return;
     }
+    // WEB-03: OPFS works and only the persistence was refused: the engine starts, and the page's log says that its files are not persisted
+    if (gateResult.status === 'best-effort') addLog('warn', gateResult.detail ?? 'persistent storage was not granted');
     stamp('storage_ready');
 
     setState('loading', 'loading manifest');

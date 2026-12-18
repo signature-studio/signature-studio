@@ -110,7 +110,7 @@ describe('headless pre-boot persistent storage check (L-106 zero custom UI)', ()
     expect(persist).toHaveBeenCalledTimes(1);
   });
 
-  it('returns denied cleanly when persist() returns false', async () => {
+  it('starts best-effort when persist() is refused and OPFS works (WEB-03)', async () => {
     const env: StorageGateEnv = {
       navigator: {
         storage: {
@@ -121,10 +121,43 @@ describe('headless pre-boot persistent storage check (L-106 zero custom UI)', ()
       },
     };
     const r = await checkPersistentStorage({ env });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe('denied');
+    expect(r.ok).toBe(true);
+    expect(r.status).toBe('best-effort');
     expect(r.opfs).toBe(true);
     expect(r.persisted).toBe(false);
+    expect(r.detail).toContain('may clear its OPFS files');
+  });
+
+  it('starts best-effort when persist() throws, as a refusal (WEB-03)', async () => {
+    const env: StorageGateEnv = {
+      navigator: {
+        storage: {
+          getDirectory: async () => fakeWorkingDir(),
+          persisted: async () => false,
+          persist: async () => {
+            throw new Error('not allowed here');
+          },
+        },
+      },
+    };
+    const r = await checkPersistentStorage({ env });
+    expect(r).toMatchObject({ ok: true, status: 'best-effort', opfs: true, persisted: false });
+  });
+
+  it('OPFS the browser blocks still stops the start, even when persistence is refused (no ramfs fallback)', async () => {
+    const env: StorageGateEnv = {
+      navigator: {
+        storage: {
+          getDirectory: async () => {
+            throw Object.assign(new Error('incognito'), { name: 'SecurityError' });
+          },
+          persisted: async () => false,
+          persist: async () => false,
+        },
+      },
+    };
+    const r = await checkPersistentStorage({ env });
+    expect(r).toMatchObject({ ok: false, status: 'blocked', opfs: false, persisted: false });
   });
 
   it('returns unsupported when navigator.storage.persist is absent', async () => {

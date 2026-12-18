@@ -1,9 +1,10 @@
 // Headless pre-boot persistent OPFS verification (L-106: zero custom UI / zero modal).
-// Verifies real OPFS read/write access and persistent storage permission before any engine download or Worker spawn.
-// There is no ramfs / in-memory fallback: if OPFS or persistent storage is unavailable, boot halts via #error with 0 engine fetches.
+// Verifies real OPFS read/write access before any engine download or Worker spawn, and asks for persistent storage.
+// There is no ramfs / in-memory fallback: if OPFS is unavailable, boot halts via #error with 0 engine fetches.
+// WEB-03: when OPFS works but the browser refuses persistence, boot goes on as 'best-effort' (not persisted; the browser may clear the files under storage pressure).
 import { detectRoot, FsError, type OpfsNavigator } from '../files/opfs.ts';
 
-export type StorageGateStatus = 'granted' | 'denied' | 'unsupported' | 'blocked' | 'failed';
+export type StorageGateStatus = 'granted' | 'best-effort' | 'unsupported' | 'blocked' | 'failed';
 
 export interface StorageGateResult {
   ok: boolean;
@@ -86,11 +87,12 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
   }
   if (!persisted) {
     return {
-      ok: false,
-      status: 'denied',
+      ok: true,
+      status: 'best-effort',
       opfs: true,
       persisted: false,
-      detail: 'Persistent storage permission was not granted by the browser (OPFS persistent storage is required).',
+      detail:
+        'Persistent storage permission was not granted by the browser: Signature Studio starts without it, and the browser may clear its OPFS files under storage pressure.',
     };
   }
   return { ok: true, status: 'granted', opfs: true, persisted: true, detail: null };
