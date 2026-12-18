@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { syncClosedClientErrorToKv } from "./client-error.ts";
 import { CRON_LIMITS, FSM_THRESHOLDS } from "./config.ts";
 import { isKillSwitchEnabled } from "./cron.ts";
 import { executeEffects, mintInstallationToken } from "./github.ts";
@@ -39,6 +40,15 @@ export interface OutboxEntry {
   nextAttemptAt: number;
   leaseUntil: number;
   createdAt: number;
+}
+
+export interface ClosedClientErrorRetryEntry {
+  fingerprint: string;
+  issueNumber: number;
+  stateReason: string | null;
+  closedAt: string | null;
+  attempts: number;
+  nextAttemptAt: number;
 }
 
 export const OUTBOX_INFLIGHT_LEASE_MS = 60_000;
@@ -390,7 +400,106 @@ export class BridgeSqlStore {
         earliest = earliest === null ? ts : Math.min(earliest, ts);
       }
     }
+    const ceRows = this.#sql
+      .exec("SELECT v FROM kv_meta WHERE k LIKE 'ce_close_retry:%'")
+      .toArray();
+    for (const row of ceRows) {
+      if (typeof row.v !== "string") continue;
+      try {
+        const parsed = JSON.parse(row.v) as { nextAttemptAt?: number };
+        if (typeof parsed.nextAttemptAt === "number" && Number.isFinite(parsed.nextAttemptAt)) {
+          earliest =
+            earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
+        }
+      } catch {
+        /* ignore corrupt retry row */
+      }
+    }
     return earliest;
+  }
+
+  enqueueClosedClientErrorRetry(
+    input: {
+      fingerprint: string;
+      issueNumber: number;
+      stateReason: string | null;
+      closedAt: string | null;
+    },
+    now: number,
+  ): number {
+    const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs;
+    const entry: ClosedClientErrorRetryEntry = {
+      fingerprint: input.fingerprint,
+      issueNumber: input.issueNumber,
+      stateReason: input.stateReason,
+      closedAt: input.closedAt,
+      attempts: 0,
+      nextAttemptAt,
+    };
+    this.setMeta(`ce_close_retry:${input.issueNumber}`, JSON.stringify(entry));
+    return nextAttemptAt;
+  }
+
+  listDueClosedClientErrorRetries(now: number, limit = 10): ClosedClientErrorRetryEntry[] {
+    const rows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'ce_close_retry:%' ORDER BY k ASC")
+      .toArray();
+    const out: ClosedClientErrorRetryEntry[] = [];
+    for (const row of rows) {
+      if (typeof row.v !== "string") continue;
+      try {
+        const parsed = JSON.parse(row.v) as Partial<ClosedClientErrorRetryEntry>;
+        if (
+          typeof parsed.fingerprint === "string" &&
+          typeof parsed.issueNumber === "number" &&
+          typeof parsed.nextAttemptAt === "number" &&
+          parsed.nextAttemptAt <= now
+        ) {
+          out.push({
+            fingerprint: parsed.fingerprint,
+            issueNumber: parsed.issueNumber,
+            stateReason: typeof parsed.stateReason === "string" ? parsed.stateReason : null,
+            closedAt: typeof parsed.closedAt === "string" ? parsed.closedAt : null,
+            attempts: typeof parsed.attempts === "number" ? parsed.attempts : 0,
+            nextAttemptAt: parsed.nextAttemptAt,
+          });
+        }
+      } catch {
+        this.deleteMeta(String(row.k));
+      }
+    }
+    return out.slice(0, limit);
+  }
+
+  ackClosedClientErrorRetry(issueNumber: number): void {
+    this.deleteMeta(`ce_close_retry:${issueNumber}`);
+  }
+
+  failClosedClientErrorRetry(
+    issueNumber: number,
+    now: number,
+  ): { deadLettered: boolean; nextAttemptAt: number | null } {
+    return this.#inTransaction(() => {
+      const key = `ce_close_retry:${issueNumber}`;
+      const raw = this.getMeta(key);
+      if (!raw) return { deadLettered: false, nextAttemptAt: null };
+      let entry: ClosedClientErrorRetryEntry;
+      try {
+        entry = JSON.parse(raw) as ClosedClientErrorRetryEntry;
+      } catch {
+        this.deleteMeta(key);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const nextAttempts = (entry.attempts ?? 0) + 1;
+      if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        this.deleteMeta(key);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
+      const nextAttemptAt = now + delayMs;
+      this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
+      return { deadLettered: false, nextAttemptAt };
+    });
   }
 
   getMqRecheckCount(prNumber: number, headSha: string): number {
@@ -587,6 +696,7 @@ export class BridgeSqlStore {
               prNumber: effect.prNumber,
               headSha: effect.headSha,
               createdAt: now,
+              notBefore: effect.notBefore ?? now,
             }),
           );
           allEffects.push(effect);
@@ -728,6 +838,7 @@ export class BridgeSqlStore {
           prNumber?: number;
           headSha?: string;
           createdAt?: number;
+          notBefore?: number;
         };
         try {
           parsed = JSON.parse(row.v) as typeof parsed;
@@ -739,6 +850,7 @@ export class BridgeSqlStore {
         const prNum = parsed.prNumber;
         const sha = parsed.headSha;
         const createdAt = typeof parsed.createdAt === "number" ? parsed.createdAt : 0;
+        const notBefore = typeof parsed.notBefore === "number" ? parsed.notBefore : createdAt;
         const issue = typeof issueNum === "number" ? this.getIssue(issueNum) : null;
         if (
           !issue ||
@@ -751,7 +863,9 @@ export class BridgeSqlStore {
           this.deleteMeta(key);
           continue;
         }
-        if (minAgeMs > 0 && createdAt > ageCutoff) continue;
+        if (notBefore > now) continue;
+        const cooldownDue = notBefore > createdAt && notBefore <= now;
+        if (minAgeMs > 0 && !cooldownDue && createdAt > ageCutoff) continue;
         if (capacity <= 0) {
           remainingRechecks++;
           continue;
@@ -796,6 +910,7 @@ export class BridgeSqlStore {
   consumeAndLaunchDueRetry(issueNumber: number, now: number): ApplyEventResult {
     return this.#inTransaction(() => {
       this.deleteMeta(`alarm:retry:${issueNumber}`);
+      this.deleteMeta(`alarm:retry_fail:${issueNumber}`);
       // Enqueue with 0 initial lease so alarm()'s immediate claimDueOutbox(now) executes it directly.
       return this.applyEvent(
         issueNumber,
@@ -804,6 +919,27 @@ export class BridgeSqlStore {
         undefined,
         0,
       );
+    });
+  }
+
+  recordRetryAlarmFailure(
+    issueNumber: number,
+    now: number,
+  ): { deadLettered: boolean; nextAttemptAt: number | null } {
+    return this.#inTransaction(() => {
+      const failKey = `alarm:retry_fail:${issueNumber}`;
+      const alarmKey = `alarm:retry:${issueNumber}`;
+      const prev = Number.parseInt(this.getMeta(failKey) ?? "0", 10);
+      const nextAttempts = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
+      if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        this.deleteMeta(alarmKey);
+        this.deleteMeta(failKey);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
+      this.setMeta(failKey, String(nextAttempts));
+      this.setMeta(alarmKey, String(nextAttemptAt));
+      return { deadLettered: false, nextAttemptAt };
     });
   }
 
@@ -1013,6 +1149,20 @@ export class BridgeStateDO extends DurableObject<Env> {
       return Response.json({ entries });
     }
 
+    if (request.method === "POST" && url.pathname === "/client-error/retry") {
+      const body = (await request.json()) as {
+        fingerprint: string;
+        issueNumber: number;
+        stateReason: string | null;
+        closedAt: string | null;
+        now?: number;
+      };
+      const ts = body.now ?? now;
+      const nextAttemptAt = this.#store.enqueueClosedClientErrorRetry(body, ts);
+      await this.#scheduleEarliestAlarm(nextAttemptAt);
+      return Response.json({ ok: true, nextAttemptAt });
+    }
+
     if (request.method === "POST" && url.pathname === "/mq-recheck/get") {
       const body = (await request.json()) as { prNumber: number; headSha: string };
       return Response.json({ count: this.#store.getMqRecheckCount(body.prNumber, body.headSha) });
@@ -1117,6 +1267,31 @@ export class BridgeStateDO extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const now = Date.now();
     try {
+      let token: string | null = null;
+      const dueCeRetries = this.#store.listDueClosedClientErrorRetries(now);
+      for (const ce of dueCeRetries) {
+        try {
+          token ??= await mintInstallationToken(this.env);
+          const syncRes = await syncClosedClientErrorToKv(
+            token,
+            this.env,
+            ce.fingerprint,
+            ce.issueNumber,
+            ce.stateReason,
+            now,
+            ce.closedAt,
+          );
+          if (syncRes.ok) {
+            this.#store.ackClosedClientErrorRetry(ce.issueNumber);
+          } else {
+            this.#store.failClosedClientErrorRetry(ce.issueNumber, now);
+          }
+        } catch (err) {
+          console.error(`alarm ce_close_retry #${ce.issueNumber} failed:`, err);
+          this.#store.failClosedClientErrorRetry(ce.issueNumber, now);
+        }
+      }
+
       if (await isKillSwitchEnabled(this.env)) {
         return;
       }
@@ -1125,13 +1300,13 @@ export class BridgeStateDO extends DurableObject<Env> {
       for (const issueNumber of dueIssues) {
         try {
           this.#store.consumeAndLaunchDueRetry(issueNumber, now);
-        } catch {
-          /* isolate single issue launch failure so remaining retries and outbox still run */
+        } catch (err) {
+          console.error(`alarm retry #${issueNumber} failed:`, err);
+          this.#store.recordRetryAlarmFailure(issueNumber, now);
         }
       }
 
       const dueOutbox = this.#store.claimDueOutbox(now);
-      let token: string | null = null;
       for (const entry of dueOutbox) {
         let completedCount = entry.completedCount;
         try {

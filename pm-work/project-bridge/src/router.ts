@@ -140,7 +140,7 @@ const closeOrphanPrIfIssueClosed = async (
   const res = await applyDoEvent(
     doStub,
     issueNumber,
-    { type: "issue.closed", stateReason: liveIssue.state_reason ?? null, killSwitch: true },
+    { type: "issue.closed", stateReason: liveIssue.state_reason ?? null, killSwitch },
     `orphan-pr-close:${prNumber}:${issueNumber}`,
   );
   await executeWithOutbox(doStub, async () => token, env, res);
@@ -386,7 +386,7 @@ app.post("/webhook", async (c) => {
     });
     const { count: priorMqRecheckCount } = (await recheckCountRes.json()) as { count: number };
     const gate =
-      !normalized.dirty && !killSwitch && priorMqRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha
+      !normalized.dirty && priorMqRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha
         ? await inspectAgentPrGate(await getToken(), normalized.prNumber, normalized.headSha)
         : { pmApproved: false, allRequiredGreen: false };
     const willRecheck =
@@ -469,6 +469,7 @@ app.post("/webhook", async (c) => {
     }
   }
 
+  let clientErrorSyncDeferred = false;
   if (normalized.closedClientError) {
     const syncRes = await syncClosedClientErrorToKv(
       await getToken(),
@@ -480,15 +481,28 @@ app.post("/webhook", async (c) => {
       normalized.closedClientError.closedAt,
     );
     if (!syncRes.ok) {
-      return c.json(
-        {
-          ok: false,
-          error: "client-error-kv-sync-failed",
-          reason: syncRes.reason,
-          retryable: true,
-        },
-        503,
-      );
+      // GitHub does not automatically redeliver 503 webhooks; enqueue durable DO alarm retry instead.
+      const retryRes = await doStub.fetch("https://do/client-error/retry", {
+        method: "POST",
+        body: JSON.stringify({
+          fingerprint: normalized.closedClientError.fingerprint,
+          issueNumber: normalized.closedClientError.issueNumber,
+          stateReason: normalized.closedClientError.stateReason,
+          closedAt: normalized.closedClientError.closedAt,
+        }),
+      });
+      if (!retryRes.ok) {
+        return c.json(
+          {
+            ok: false,
+            error: "client-error-kv-sync-failed",
+            reason: syncRes.reason,
+            retryable: true,
+          },
+          503,
+        );
+      }
+      clientErrorSyncDeferred = true;
     }
   }
 
@@ -532,6 +546,7 @@ app.post("/webhook", async (c) => {
     state: result.record.state,
     effects: result.effects.length,
     unblocked: result.unblockedIssues,
+    ...(clientErrorSyncDeferred ? { clientErrorSyncDeferred: true } : {}),
   });
 });
 

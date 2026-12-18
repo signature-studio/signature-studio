@@ -327,7 +327,7 @@ describe('FSM state-machine.ts', () => {
       true,
     );
 
-    // 11th distinct SHA halts cleanly
+    // 11th distinct SHA halts cleanly and clears activePrNumber so trusted operator reset works!
     rec = transition(cr10.next, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(11) }, T0 + 4000).next;
     const cr11 = transition(
       rec,
@@ -337,6 +337,28 @@ describe('FSM state-machine.ts', () => {
     );
     assert.equal(cr11.next.state, 'Halted');
     assert.equal(cr11.next.haltedReason, 'cr_pingpong');
+    assert.equal(cr11.next.activePrNumber, null);
+    assert.equal(cr11.next.activePrSha, null);
+
+    // Operator reset and project.moved_to_ready both succeed on InReview-halted issue
+    const resetAfterCrHalt = transition(
+      cr11.next,
+      203,
+      { type: 'operator.reset', senderTrusted: true, killSwitch: false },
+      T0 + 4020,
+    );
+    assert.equal(resetAfterCrHalt.next.state, 'Running');
+    assert.equal(
+      resetAfterCrHalt.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-reset'),
+      true,
+    );
+    const movedReadyAfterCrHalt = transition(
+      cr11.next,
+      203,
+      { type: 'project.moved_to_ready', senderTrusted: true, killSwitch: false },
+      T0 + 4030,
+    );
+    assert.equal(movedReadyAfterCrHalt.next.state, 'Running');
   });
 
   it('cron.lease_expired recovers >180m ghost runs, increments substantiveFailures, never wakes Halted', () => {
@@ -827,6 +849,47 @@ describe('FSM state-machine.ts', () => {
     assert.equal(ksCheck.next.state, 'InReview');
     assert.equal(
       ksCheck.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910),
+      true,
+    );
+
+    // Cooldown-suppressed clean pr.dequeued and review.approved defer via defer-review-recheck instead of dropping!
+    const cooldownCleanDq = transition(
+      inReview,
+      701,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(3),
+        dirty: false,
+        allRequiredGreen: true,
+        pmApproved: true,
+        priorMqRecheckCount: 0,
+        suppressDispatch: true,
+        killSwitch: false,
+      },
+      T0 + 57,
+    );
+    assert.equal(cooldownCleanDq.next.state, 'InReview');
+    assert.equal(
+      cooldownCleanDq.effects.some(
+        (e) =>
+          e.kind === 'defer-review-recheck' &&
+          e.prNumber === 910 &&
+          e.notBefore === T0 + 57 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+      ),
+      true,
+    );
+    const cooldownApproved = transition(
+      inReview,
+      701,
+      { type: 'review.approved', headSha: SHA(3), allRequiredGreen: true, suppressDispatch: true, killSwitch: false },
+      T0 + 57,
+    );
+    assert.equal(cooldownApproved.next.state, 'InReview');
+    assert.equal(
+      cooldownApproved.effects.some(
+        (e) => e.kind === 'defer-review-recheck' && e.notBefore === T0 + 57 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+      ),
       true,
     );
 

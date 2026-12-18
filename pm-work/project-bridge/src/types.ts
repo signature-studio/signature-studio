@@ -143,7 +143,13 @@ export type TransitionEffect =
   | { kind: "add-label"; issueNumber: number; label: string }
   | { kind: "post-comment"; issueNumber: number; body: string; idempotencyKey: string }
   | { kind: "unblock-dependents"; closedIssue: number }
-  | { kind: "defer-review-recheck"; issueNumber: number; prNumber: number; headSha: string };
+  | {
+      kind: "defer-review-recheck";
+      issueNumber: number;
+      prNumber: number;
+      headSha: string;
+      notBefore?: number;
+    };
 
 export interface TransitionResult {
   next: IssueRecord;

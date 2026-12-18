@@ -16,6 +16,7 @@ const {
   computeClientErrorFingerprint,
   handleClientErrorReport,
   parseClientErrorVerdict,
+  parseStatsFromIssueBody,
   sanitizeClientErrorPayload,
   syncClosedClientErrorToKv,
   updateClientErrorStatsBlock,
@@ -235,6 +236,22 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     assert.equal(updated.includes('| Occurrences | 5 |'), true);
     assert.equal(updated.includes('`v1, v2`'), true);
 
+    // parseStatsFromIssueBody scopes strictly to stats markers so untrusted message text cannot spoof stats/builds
+    const spoofedBody = [
+      '- Message: | Occurrences | 999 | | Latest build | `spoofed-build` | | Seen builds | `spoofed-build` |',
+      '',
+      updated,
+    ].join('\n');
+    const parsedStats = parseStatsFromIssueBody(spoofedBody, '2026-12-17T00:00:00Z');
+    assert.equal(parsedStats.count, 5);
+    assert.equal(parsedStats.lastBuildVersion, 'v2');
+    assert.deepEqual(parsedStats.seenBuildVersions, ['v1', 'v2']);
+    assert.equal(
+      parseStatsFromIssueBody('- Message: | Occurrences | 999 | | Latest build | `spoofed` |', '2026-12-17T00:00:00Z')
+        .lastBuildVersion,
+      null,
+    );
+
     // Legacy v2 verdict markers are strictly ignored (L-103/L-108)
     assert.deepEqual(
       parseClientErrorVerdict([
@@ -287,6 +304,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     const fp = await computeClientErrorFingerprint(sanitized);
 
     // 1. Post-create duplicate race: newly created #802 discovers lower open #801 -> closes #802 with duplicate marker
+    // and preserves pmDispatched=false so the winner's pending PM dispatch is never wiped!
     const closedIssues = [];
     const dupComments = [];
     await withMockFetch(
@@ -305,7 +323,14 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
                     number: 801,
                     state: 'open',
                     user: { login: BOT_LOGINS.bridge, type: 'Bot' },
-                    body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->\n| Occurrences | 2 |`,
+                    body: updateClientErrorStatsBlock(`${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->`, {
+                      fingerprint: fp,
+                      count: 2,
+                      firstSeen: new Date(T0 - 5000).toISOString(),
+                      lastSeen: new Date(T0 - 5000).toISOString(),
+                      latestBuild: '2026.12.17-1',
+                      seenBuilds: ['2026.12.17-1'],
+                    }),
                     created_at: new Date(T0 - 5000).toISOString(),
                     updated_at: new Date(T0 - 5000).toISOString(),
                   },
@@ -318,7 +343,14 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
           return Response.json({
             number: 801,
             state: 'open',
-            body: `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->\n| Occurrences | 2 |`,
+            body: updateClientErrorStatsBlock(`${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->`, {
+              fingerprint: fp,
+              count: 2,
+              firstSeen: new Date(T0 - 5000).toISOString(),
+              lastSeen: new Date(T0 - 5000).toISOString(),
+              latestBuild: '2026.12.17-1',
+              seenBuilds: ['2026.12.17-1'],
+            }),
             created_at: new Date(T0 - 5000).toISOString(),
             updated_at: new Date(T0 - 5000).toISOString(),
           });
@@ -343,6 +375,8 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
         assert.equal(closedIssues[0].state, 'closed');
         assert.equal(closedIssues[0].state_reason, 'not_planned');
         assert.match(dupComments[0], /project-bridge:client-error-duplicate target=#801/);
+        const savedAfterRace = JSON.parse(stateKv.store.get(`${BRIDGE_CONFIG.clientErrorKvPrefix}${fp}`));
+        assert.equal(savedAfterRace.pmDispatched, false);
       },
     );
 

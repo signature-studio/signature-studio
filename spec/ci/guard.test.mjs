@@ -117,6 +117,26 @@ describe('guard/flags.sh behavioral flag & protected-deletion checks', () => {
       const delRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8' });
       assert.equal(delRes.status, 1);
       assert.match(delRes.stdout, /^deleted_protected\tguard\/scan\.sh/m);
+
+      // ADR-011 / L-103: narrow exclusion allows ONLY retired pm-work/project-bridge/wrangler.jsonc deletion,
+      // while still catching deletion of any other file under pm-work/project-bridge/
+      execFileSync('git', ['reset', '--hard', baseSha], { cwd: dir, stdio: 'ignore' });
+      const wrPath = `pm-work/project-bridge/${'wrangler'}.jsonc`;
+      const otherWrPath = `pm-work/project-bridge/${'wrangler'}.toml`;
+      writeAndCommit(dir, wrPath, '{}\n', 'add retired bridge config');
+      writeAndCommit(dir, otherWrPath, 'name = "x"\n', 'add other bridge config');
+      const bridgeBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+      execFileSync('git', ['rm', wrPath], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'retire old bridge config'], { cwd: dir, stdio: 'ignore' });
+      const wrDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(wrDelRes.status, 0, wrDelRes.stdout + wrDelRes.stderr);
+
+      execFileSync('git', ['rm', otherWrPath], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'delete non-exempt bridge file'], { cwd: dir, stdio: 'ignore' });
+      const otherDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(otherDelRes.status, 1);
+      assert.match(otherDelRes.stdout, /^deleted_protected\tpm-work\/project-bridge\//m);
     });
   });
 });

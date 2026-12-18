@@ -404,5 +404,43 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
     } finally {
       globalThis.fetch = prevFetch;
     }
+
+    // 4. Full outbox claim counts EVERY DO fetch (including ack/fail) and stays strictly <= MAX_SCHEDULED_SUBREQUESTS (40)
+    const ksKv2 = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv2 = createMemoryKv();
+    const doInst2 = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv2 });
+    const rawStub2 = wrapDoStub(doInst2);
+    for (let i = 1; i <= 8; i++) {
+      await rawStub2.fetch('https://do/event', {
+        method: 'POST',
+        body: JSON.stringify({
+          issueNumber: 700 + i,
+          event: { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+          now: T0,
+        }),
+      });
+    }
+    let doFetchCount = 0;
+    const countedStub = {
+      async fetch(url, init) {
+        doFetchCount++;
+        return rawStub2.fetch(url, init);
+      },
+    };
+    const fullFlush = await handleScheduled(
+      { cron: '*/2 * * * *' },
+      { KILL_SWITCH_KV: ksKv2, BRIDGE_STATE_KV: stateKv2 },
+      countedStub,
+      {
+        nowMs: T0 + OUTBOX_INFLIGHT_LEASE_MS + 1,
+        maxSubrequests: CRON_LIMITS.maxScheduledSubrequests,
+        runEffects: async (fx, meta) => {
+          if (meta?.budget) meta.budget.used += fx.length;
+        },
+      },
+    );
+    // 2 KV reads (KILL_SWITCH_KV + BRIDGE_STATE_KV) + actual DO fetches + effect work <= 40
+    assert.ok(fullFlush.subrequestsUsed <= CRON_LIMITS.maxScheduledSubrequests);
+    assert.ok(doFetchCount + 2 <= CRON_LIMITS.maxScheduledSubrequests);
   });
 });

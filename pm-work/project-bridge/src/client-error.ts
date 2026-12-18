@@ -393,7 +393,7 @@ type RestIssue = {
   user?: { login?: string; type?: string } | null;
 };
 
-const parseStatsFromIssueBody = (
+export const parseStatsFromIssueBody = (
   body: string,
   fallbackIso: string,
 ): {
@@ -403,11 +403,24 @@ const parseStatsFromIssueBody = (
   lastBuildVersion: string | null;
   seenBuildVersions: string[];
 } => {
-  const occMatch = /\|\s*Occurrences\s*\|\s*(\d+)\s*\|/i.exec(body);
-  const firstMatch = /\|\s*First seen\s*\|\s*`([^`]+)`\s*\|/i.exec(body);
-  const lastMatch = /\|\s*Last seen\s*\|\s*`([^`]+)`\s*\|/i.exec(body);
-  const latestMatch = /\|\s*Latest build\s*\|\s*`([^`]+)`\s*\|/i.exec(body);
-  const seenMatch = /\|\s*Seen builds\s*\|\s*`([^`]+)`\s*\|/i.exec(body);
+  // Scope regex matching strictly to the stats markers so untrusted message/stack text cannot spoof stats.
+  const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
+  const endIdx = startIdx >= 0 ? body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd, startIdx) : -1;
+  if (startIdx < 0 || endIdx <= startIdx) {
+    return {
+      count: 1,
+      firstSeen: fallbackIso,
+      lastSeen: fallbackIso,
+      lastBuildVersion: null,
+      seenBuildVersions: [],
+    };
+  }
+  const region = body.slice(startIdx + BRIDGE_CONFIG.clientErrorStatsStart.length, endIdx);
+  const occMatch = /\|\s*Occurrences\s*\|\s*(\d+)\s*\|/i.exec(region);
+  const firstMatch = /\|\s*First seen\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
+  const lastMatch = /\|\s*Last seen\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
+  const latestMatch = /\|\s*Latest build\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
+  const seenMatch = /\|\s*Seen builds\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
   const parsedCount = occMatch?.[1] ? Number.parseInt(occMatch[1], 10) : 1;
   const lastBuild = latestMatch?.[1] && latestMatch[1] !== "unknown" ? latestMatch[1].trim() : null;
   const seenList =
@@ -946,6 +959,11 @@ export const handleClientErrorReport = async (
             lowerWinner.body ?? "",
             lowerWinner.created_at ?? nowIso,
           );
+          const winnerExistingKv = await readKv(env, fp!);
+          const preservedPmDispatched =
+            winnerExistingKv?.issueNumber === lowerWinner.number
+              ? (winnerExistingKv.pmDispatched ?? false)
+              : false;
           const nextBuilds = appendSeenBuild(winnerStats.seenBuildVersions, ver);
           return kvRes(
             env,
@@ -965,6 +983,7 @@ export const handleClientErrorReport = async (
               suppressedUntil: null,
               newBuildVersion: null,
               newBuildHits: 0,
+              pmDispatched: preservedPmDispatched,
             },
             "deduped-race",
             { closedDuplicate: created.number },

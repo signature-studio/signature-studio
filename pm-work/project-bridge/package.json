@@ -10,7 +10,7 @@
     "fmt:check": "oxfmt --check src cloudflare.config.ts vite.config.mts",
     "lint": "oxlint --type-aware --deny-warnings src cloudflare.config.ts vite.config.mts",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && oxlint --type-aware --deny-warnings src cloudflare.config.ts vite.config.mts && oxfmt --check src cloudflare.config.ts vite.config.mts"
+    "check": "npm run typecheck && npm run lint && npm run fmt:check"
   },
   "dependencies": {
     "hono": "^4.13.23"

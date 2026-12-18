@@ -68,8 +68,8 @@ Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): every 
 |---|---|---|
 | `worker` | Issue #N | `{"target":"worker","issue":N,"attempt":A,"model_tier":"primary"\|"slow","reason":"...","idempotency_key":"..."}` |
 | `pm` | Issue #N | `{"target":"pm","issue":N,"mode":"replenish"\|"decompose"\|"client-error","idempotency_key":"..."}` |
-| `dependabot-ci` | PR #N | `{"target":"dependabot-ci","pr":N,"head_sha":"<40-hex>","idempotency_key":"..."}` |
-| `review-recheck` | PR #N | `{"target":"review-recheck","pr":N,"head_sha":"<40-hex>","mode":"auto-merge"\|"review","idempotency_key":"..."}` |
+| `dependabot-ci` | PR #N | `{"target":"dependabot-ci","pr":N,"head_sha":"<40-hex>","reason":"..." (optional),"idempotency_key":"..."}` |
+| `review-recheck` | PR #N | `{"target":"review-recheck","pr":N,"head_sha":"<40-hex>","mode":"auto-merge"\|"review","reason":"..." (optional),"idempotency_key":"..."}` |
 
 Validation (any violation → reject, no dispatch):
 - Leave out keys that don't apply. Unknown keys are rejected. `issue` (worker/pm) or `pr` (dependabot-ci/review-recheck) must equal the number of the Issue/PR the comment is posted on.
@@ -84,7 +84,7 @@ Validation (any violation → reject, no dispatch):
 
 ## 6. Cron allowlist (`HRN-19`, `L-115`)
 
-`scheduled()` runs at `*/2 * * * *`, enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (including `ghRest` retries + 6 reserve for ack/fail/KV), and runs only these three bounded tasks while `agent_kill_switch == "off"`:
+`scheduled()` runs at `*/2 * * * *`, enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + all DO ack/fail/KV calls with a 10-subrequest reserve), and runs only these three bounded tasks while `agent_kill_switch == "off"`:
 1. Drain kill-switch resume (`v3:kill_switch_resume`, ≤ 10 ticks, `L-119`: launches unblocked trusted `Ready` issues + deferred `InReview` auto-merge rechecks), or on steady-state ticks sweep unblocked trusted `Ready` issues aged > 5m (missed webhooks, `L-119`/`L-130`).
 2. Recover `Running` rows whose lease expired > 50m ago (> 180m total, `L-130`, max 8/tick) via `cron.lease_expired` (`ADR-002`/`ADR-008`).
 3. Flush due durable outbox entries (max 8/tick, atomic 60s in-flight claim lease).
@@ -111,7 +111,7 @@ cf workers deployments create --worker signature-studio-project-bridge --version
 # 5. Smoke
 curl -fsS "$BRIDGE_BASE_URL/health"               # {"ok":true,...}
 curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":true}
-# 6. Reconcile open GitHub issues/PRs via HMAC-signed POST /internal/seed (insert-only), then verify no stale loops and correct blocked_by edges
+# 6. Hydrate empty DO if needed via HMAC-signed POST /internal/seed (insert-only); purge legacy V2 keys from BRIDGE_STATE_KV (L-103)
 # 7. Resume
 cf kv keys put agent_kill_switch --namespace-id "$KILL_SWITCH_KV_ID" --body "off"
 curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":false}

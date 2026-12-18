@@ -103,7 +103,7 @@ export interface CronResult {
   budgetExhausted?: boolean;
 }
 
-const SCHEDULED_RESERVE_SUBREQUESTS = 6;
+const SCHEDULED_RESERVE_SUBREQUESTS = 10;
 export const STEADY_READY_SWEEP_MIN_AGE_MS = 5 * 60_000;
 
 /**
@@ -172,6 +172,7 @@ export const handleScheduled = async (
     const effects = githubEffectsOnly(rawEffects);
     if (effects.length === 0 || startIndex >= effects.length) {
       if (outboxId) {
+        budget.used++;
         await doStub
           .fetch("https://do/outbox/ack", {
             method: "POST",
@@ -183,6 +184,7 @@ export const handleScheduled = async (
     }
     if (!hasWorkBudget(1)) {
       if (outboxId) {
+        budget.used++;
         await doStub
           .fetch("https://do/outbox/fail", {
             method: "POST",
@@ -230,6 +232,7 @@ export const handleScheduled = async (
       }
       // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.
       if (outboxId) {
+        budget.used++;
         await doStub
           .fetch("https://do/outbox/ack", {
             method: "POST",
@@ -242,6 +245,7 @@ export const handleScheduled = async (
       const isBudgetErr = err instanceof SubrequestBudgetError;
       if (isBudgetErr) budgetExhausted = true;
       if (outboxId) {
+        budget.used++;
         await doStub
           .fetch("https://do/outbox/fail", {
             method: "POST",

@@ -131,6 +131,8 @@ const haltIssue = (
   const next: IssueRecord = {
     ...record,
     state: "Halted",
+    activePrNumber: null,
+    activePrSha: null,
     leaseExpiresAt: null,
     activeRunId: null,
     haltedReason: reason,
@@ -501,25 +503,36 @@ export const transition = (
         Boolean(headSha) &&
         base.activePrSha === headSha &&
         priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha;
-      if (event.killSwitch && !event.dirty && priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha) {
-        // Keep clean InReview PR in InReview while kill switch is active and record a deferred
+      if (event.killSwitch && eligibleForCleanRecheck && base.activePrNumber && headSha) {
+        // Keep clean eligible InReview PR in InReview while kill switch is active and record a deferred
         // auto-merge recheck (L-119) so resume drains it without relaunching a worker.
-        const deferred: TransitionEffect[] =
-          base.activePrNumber && headSha
-            ? [
-                {
-                  kind: "defer-review-recheck",
-                  issueNumber: base.issueNumber,
-                  prNumber: base.activePrNumber,
-                  headSha,
-                },
-              ]
-            : [];
-        return { next: { ...base, updatedAt: now }, effects: deferred };
+        return {
+          next: { ...base, updatedAt: now },
+          effects: [
+            {
+              kind: "defer-review-recheck",
+              issueNumber: base.issueNumber,
+              prNumber: base.activePrNumber,
+              headSha,
+              notBefore: now,
+            },
+          ],
+        };
       }
       if (!event.killSwitch && eligibleForCleanRecheck && base.activePrNumber && headSha) {
         if (event.suppressDispatch) {
-          return { next: { ...base, updatedAt: now }, effects: [] };
+          return {
+            next: { ...base, updatedAt: now },
+            effects: [
+              {
+                kind: "defer-review-recheck",
+                issueNumber: base.issueNumber,
+                prNumber: base.activePrNumber,
+                headSha,
+                notBefore: now + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+              },
+            ],
+          };
         }
         return {
           next: { ...base, updatedAt: now },
@@ -577,12 +590,24 @@ export const transition = (
               issueNumber: base.issueNumber,
               prNumber: base.activePrNumber,
               headSha: event.headSha,
+              notBefore: now,
             },
           ],
         };
       }
       if (event.type === "review.approved" && event.suppressDispatch) {
-        return { next: { ...base, updatedAt: now }, effects: [] };
+        return {
+          next: { ...base, updatedAt: now },
+          effects: [
+            {
+              kind: "defer-review-recheck",
+              issueNumber: base.issueNumber,
+              prNumber: base.activePrNumber,
+              headSha: event.headSha,
+              notBefore: now + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+            },
+          ],
+        };
       }
       return {
         next: { ...base, updatedAt: now },

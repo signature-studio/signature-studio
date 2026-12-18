@@ -639,15 +639,15 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     );
     assert.equal(badSeedResp.status, 400);
 
-    const overwriteSeedBody = JSON.stringify({
+    const existingIssueSeedBody = JSON.stringify({
       issues: [{ issueNumber: 88, state: 'Done', authorTrusted: false }],
       force: true,
     });
-    const overwriteResp = await app.fetch(
+    const existingSeedResp = await app.fetch(
       new Request('https://bridge/internal/seed', {
         method: 'POST',
-        headers: { 'x-bridge-signature-256': sign('int-sec', overwriteSeedBody) },
-        body: overwriteSeedBody,
+        headers: { 'x-bridge-signature-256': sign('int-sec', existingIssueSeedBody) },
+        body: existingIssueSeedBody,
       }),
       {
         ...env,
@@ -655,8 +655,8 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
       },
     );
-    assert.equal(overwriteResp.status, 200);
-    assert.equal((await overwriteResp.json()).skipped, 1);
+    assert.equal(existingSeedResp.status, 200);
+    assert.equal((await existingSeedResp.json()).skipped, 1);
 
     // /internal/seed rejects InReview without activePrNumber + activePrSha
     const badInReviewSeed = JSON.stringify({ issues: [{ issueNumber: 89, state: 'InReview' }] });
@@ -675,10 +675,18 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     assert.equal(badInReviewResp.status, 400);
   });
 
-  it('L-126 closes orphan agent PR, isolates review-approved vs dequeued cooldowns, and returns 503 on client-error KV sync failure', async () => {
+  it('L-126 closes orphan agent PR (passing killSwitch), isolates review-approved vs dequeued cooldowns, and durably retries failed closed client-error KV sync', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
-    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const doStorage = createMockDoStorage();
+    const doInst = new BridgeStateDO({ storage: doStorage }, { KILL_SWITCH_KV: ksKv });
     const stub = wrapDoStub(doInst);
+    // Seed dependent #78 blocked by #77 so L-126 orphan-PR close proves killSwitch=false unblocks & launches #78
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [{ issueNumber: 78, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [77] }],
+      }),
+    });
     const failingKv = {
       async get() {
         return null;
@@ -777,6 +785,10 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(closedPrs.length, 1);
       assert.equal(closedPrs[0].state, 'closed');
       assert.match(prComments[0], /harness-v3:orphan-pr-closed issue=#77/);
+      // Dependent #78 was unblocked and launched (Running) because live killSwitch=false was forwarded
+      const dep78 = (await (await stub.fetch('https://do/issue/78')).json()).issue;
+      assert.equal(dep78.state, 'Running');
+      assert.deepEqual(dep78.blockedBy, []);
 
       await stub.fetch('https://do/seed', {
         method: 'POST',
@@ -860,7 +872,8 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(deqJson.ok, true);
       assert.equal(deqJson.effects, 1);
 
-      // Transient KV failure during closed client-error sync returns 503 retryable so GitHub redelivers
+      // Transient KV failure during closed client-error sync enqueues durable DO alarm retry (since GitHub never retries 503)
+      const alarmsBeforeCe = doStorage.alarms.length;
       const ceCloseBody = JSON.stringify({
         action: 'closed',
         repository: REPO,
@@ -877,14 +890,15 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           headers: {
             'x-hub-signature-256': sign('wh-orphan', ceCloseBody),
             'x-github-event': 'issues',
-            'x-github-delivery': 'del-ce-503',
+            'x-github-delivery': 'del-ce-retry',
           },
           body: ceCloseBody,
         }),
         env,
       );
-      assert.equal(ceCloseResp.status, 503);
-      assert.equal((await ceCloseResp.json()).retryable, true);
+      assert.equal(ceCloseResp.status, 200);
+      assert.equal((await ceCloseResp.json()).clientErrorSyncDeferred, true);
+      assert.ok(doStorage.alarms.length > alarmsBeforeCe);
 
       // Behavioral L-111 check across all executed flows: zero /collaborators/ fetches
       assert.equal(

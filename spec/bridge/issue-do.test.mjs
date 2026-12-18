@@ -421,5 +421,44 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       true,
     );
     assert.ok(drained.outboxId);
+
+    // Cooldown-deferred recheck honors notBefore and drains via steady-state sweep once cooldown elapses
+    store.applyEvent(
+      88,
+      { type: 'review.approved', headSha: sha, allRequiredGreen: true, suppressDispatch: true, killSwitch: false },
+      T0 + 3000,
+    );
+    const tooEarly = store.drainReadyIssues(T0 + 3000 + 10_000, 10, 5 * 60_000);
+    assert.deepEqual(tooEarly.rechecked, []);
+    const afterCooldown = store.drainReadyIssues(
+      T0 + 3000 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs + 1,
+      10,
+      5 * 60_000,
+    );
+    assert.deepEqual(afterCooldown.rechecked, [88]);
+
+    // Retry-alarm failure backs off exponentially and dead-letters at outboxMaxAttempts (no 1 Hz infinite loop)
+    store.setMeta('alarm:retry:99', String(T0));
+    let lastFail = null;
+    for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts; i++) {
+      lastFail = store.recordRetryAlarmFailure(99, T0 + i * 1000);
+      if (i < FSM_THRESHOLDS.outboxMaxAttempts) {
+        assert.equal(lastFail.deadLettered, false);
+        assert.ok((lastFail.nextAttemptAt ?? 0) > T0 + i * 1000);
+      }
+    }
+    assert.equal(lastFail?.deadLettered, true);
+    assert.equal(store.getMeta('alarm:retry:99'), null);
+
+    // Closed client-error retry persists in DO and respects backoff/dead-letter cap
+    const nextCe = store.enqueueClosedClientErrorRetry(
+      { fingerprint: 'f'.repeat(24), issueNumber: 901, stateReason: 'not_planned', closedAt: null },
+      T0,
+    );
+    assert.equal(nextCe, T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.equal(store.listDueClosedClientErrorRetries(T0 + 1000).length, 0);
+    assert.equal(store.listDueClosedClientErrorRetries(nextCe).length, 1);
+    store.ackClosedClientErrorRetry(901);
+    assert.equal(store.listDueClosedClientErrorRetries(nextCe + 1000).length, 0);
   });
 });
