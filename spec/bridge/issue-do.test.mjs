@@ -204,6 +204,38 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     const stats = await (await doInst.fetch(new Request('https://do/stats'))).json();
     assert.equal(stats.total, 1);
     assert.equal(stats.byState.Ready, 1);
+
+    // /cron/* routes MUST fail closed when KILL_SWITCH_KV is unbound (even if body supplies killSwitch: false)
+    await doInst.fetch(
+      new Request('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [{ issueNumber: 56, state: 'Running', isTask: true, authorTrusted: true }],
+          now: T0,
+        }),
+      }),
+    );
+    const drainClosed = await (
+      await doInst.fetch(
+        new Request('https://do/cron/drain-ready', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + 60_000, limit: 10, killSwitch: false }),
+        }),
+      )
+    ).json();
+    assert.deepEqual(drainClosed, { launched: [], rechecked: [], remaining: 0, effects: [], outboxId: null });
+    assert.equal((await (await doInst.fetch(new Request('https://do/issue/55'))).json()).issue.state, 'Ready');
+
+    const recoverClosed = await (
+      await doInst.fetch(
+        new Request('https://do/cron/recover-stale', {
+          method: 'POST',
+          body: JSON.stringify({ now: T0 + FSM_THRESHOLDS.staleRecoveryMs + 60_000, limit: 10, killSwitch: false }),
+        }),
+      )
+    ).json();
+    assert.deepEqual(recoverClosed, { recovered: [], effects: [], outboxId: null });
+    assert.equal((await (await doInst.fetch(new Request('https://do/issue/56'))).json()).issue.substantiveFailures, 0);
   });
 
   it('rolls back entire SQLite transaction atomically on mid-unblock error (zero partial state or claimed key)', () => {

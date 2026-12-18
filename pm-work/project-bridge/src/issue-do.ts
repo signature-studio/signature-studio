@@ -1212,11 +1212,8 @@ export class BridgeStateDO extends DurableObject<Env> {
         limit?: number;
         now?: number;
         minAgeMs?: number;
-        killSwitch?: boolean;
       };
-      const ks =
-        body.killSwitch ?? (this.env.KILL_SWITCH_KV ? await isKillSwitchEnabled(this.env) : false);
-      if (ks) {
+      if (await isKillSwitchEnabled(this.env)) {
         return Response.json({
           launched: [],
           rechecked: [],
@@ -1236,11 +1233,8 @@ export class BridgeStateDO extends DurableObject<Env> {
       const body = (await request.json()) as {
         limit?: number;
         now?: number;
-        killSwitch?: boolean;
       };
-      const ks =
-        body.killSwitch ?? (this.env.KILL_SWITCH_KV ? await isKillSwitchEnabled(this.env) : false);
-      if (ks) {
+      if (await isKillSwitchEnabled(this.env)) {
         return Response.json({ recovered: [], effects: [], outboxId: null });
       }
       this.#store.pruneIdempotencyKeys(body.now ?? now);

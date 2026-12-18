@@ -417,18 +417,52 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       assert.equal(truncated.skipPersist, true);
       assert.equal((await (await doStub.fetch('https://do/dependabot/45')).json()).pr.state, 'Running');
 
-      // 3. Verified fatal conclusion remaining on commit disarms cleanly
+      // 2b. Unexpanded matrix placeholder cancellation is ignored; unstarted non-matrix cancellation IS fatal and disarms
       globalThis.fetch = async (url) => {
         if (String(url).endsWith('/pulls/45')) return Response.json(validPr({ number: 45 }));
         return Response.json({
-          total_count: 1,
+          total_count: 2,
           check_runs: [
             {
               id: 3,
               name: BRIDGE_CONFIG.requiredTier0CheckName,
               status: 'completed',
-              conclusion: 'failure',
+              conclusion: 'success',
+              started_at: '2026-12-18T00:01:00Z',
+            },
+            {
+              id: 4,
+              name: 'Tier-1 E2E (${{ matrix.shard }})',
+              status: 'completed',
+              conclusion: 'cancelled',
+              started_at: null,
+            },
+          ],
+        });
+      };
+      const placeholderOnly = await processDependabotWebhook('tok', {}, 'verify-failure', 45, SHA1, doStub, T0 + 2500);
+      assert.equal(placeholderOnly.reason, 'superseded-by-newer-run');
+      assert.equal((await (await doStub.fetch('https://do/dependabot/45')).json()).pr.state, 'Running');
+
+      // 3. Verified fatal conclusion (including unstarted non-matrix cancelled check) disarms cleanly
+      globalThis.fetch = async (url) => {
+        if (String(url).endsWith('/pulls/45')) return Response.json(validPr({ number: 45 }));
+        return Response.json({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 5,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
               started_at: '2026-12-18T00:02:00Z',
+            },
+            {
+              id: 6,
+              name: 'Tier-1 Perf Gate',
+              status: 'completed',
+              conclusion: 'cancelled',
+              started_at: null,
             },
           ],
         });

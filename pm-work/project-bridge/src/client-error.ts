@@ -500,14 +500,25 @@ export const parseClientErrorVerdict = (
 
 const kvKey = (fp: string): string => `${BRIDGE_CONFIG.clientErrorKvPrefix}${fp}`;
 
+type ClientErrorKvReadResult =
+  | { ok: true; state: ClientErrorKvState | null }
+  | { ok: false; error: string };
+
 const readKv = async (
   env: Pick<Env, "BRIDGE_STATE_KV">,
   fp: string,
-): Promise<ClientErrorKvState | null> => {
-  if (!env.BRIDGE_STATE_KV) return null;
+): Promise<ClientErrorKvReadResult> => {
+  if (!env.BRIDGE_STATE_KV) return { ok: false, error: "kv-binding-missing" };
+  let raw: string | null;
   try {
-    const raw = await env.BRIDGE_STATE_KV.get(kvKey(fp));
-    if (!raw) return null;
+    raw = await env.BRIDGE_STATE_KV.get(kvKey(fp));
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    console.warn(JSON.stringify({ kind: "client-error-kv-read-failed", fingerprint: fp, error }));
+    return { ok: false, error };
+  }
+  if (!raw) return { ok: true, state: null };
+  try {
     const p = JSON.parse(raw) as Partial<ClientErrorKvState>;
     if (
       p.fingerprint !== fp ||
@@ -515,36 +526,40 @@ const readKv = async (
       p.issueNumber <= 0 ||
       (p.issueState !== "open" && p.issueState !== "closed")
     ) {
-      return null;
+      return { ok: true, state: null };
     }
     return {
-      fingerprint: fp,
-      issueNumber: p.issueNumber,
-      issueState: p.issueState,
-      stateReason:
-        p.stateReason === "completed" || p.stateReason === "not_planned" ? p.stateReason : null,
-      count: typeof p.count === "number" && p.count > 0 ? p.count : 1,
-      firstSeen: typeof p.firstSeen === "string" ? p.firstSeen : new Date().toISOString(),
-      lastSeen: typeof p.lastSeen === "string" ? p.lastSeen : new Date().toISOString(),
-      lastGitHubSyncAt: typeof p.lastGitHubSyncAt === "string" ? p.lastGitHubSyncAt : null,
-      lastBuildVersion: typeof p.lastBuildVersion === "string" ? p.lastBuildVersion : null,
-      seenBuildVersions: Array.isArray(p.seenBuildVersions)
-        ? p.seenBuildVersions.filter((x): x is string => typeof x === "string")
-        : [],
-      verdict:
-        p.verdict === "not_planned" ||
-        p.verdict === "will_fix_at_other_issues" ||
-        p.verdict === "ready_for_fix"
-          ? p.verdict
-          : null,
-      targetIssue: typeof p.targetIssue === "number" && p.targetIssue > 0 ? p.targetIssue : null,
-      suppressedUntil: typeof p.suppressedUntil === "string" ? p.suppressedUntil : null,
-      newBuildVersion: typeof p.newBuildVersion === "string" ? p.newBuildVersion : null,
-      newBuildHits: typeof p.newBuildHits === "number" && p.newBuildHits >= 0 ? p.newBuildHits : 0,
-      pmDispatched: typeof p.pmDispatched === "boolean" ? p.pmDispatched : true,
+      ok: true,
+      state: {
+        fingerprint: fp,
+        issueNumber: p.issueNumber,
+        issueState: p.issueState,
+        stateReason:
+          p.stateReason === "completed" || p.stateReason === "not_planned" ? p.stateReason : null,
+        count: typeof p.count === "number" && p.count > 0 ? p.count : 1,
+        firstSeen: typeof p.firstSeen === "string" ? p.firstSeen : new Date().toISOString(),
+        lastSeen: typeof p.lastSeen === "string" ? p.lastSeen : new Date().toISOString(),
+        lastGitHubSyncAt: typeof p.lastGitHubSyncAt === "string" ? p.lastGitHubSyncAt : null,
+        lastBuildVersion: typeof p.lastBuildVersion === "string" ? p.lastBuildVersion : null,
+        seenBuildVersions: Array.isArray(p.seenBuildVersions)
+          ? p.seenBuildVersions.filter((x): x is string => typeof x === "string")
+          : [],
+        verdict:
+          p.verdict === "not_planned" ||
+          p.verdict === "will_fix_at_other_issues" ||
+          p.verdict === "ready_for_fix"
+            ? p.verdict
+            : null,
+        targetIssue: typeof p.targetIssue === "number" && p.targetIssue > 0 ? p.targetIssue : null,
+        suppressedUntil: typeof p.suppressedUntil === "string" ? p.suppressedUntil : null,
+        newBuildVersion: typeof p.newBuildVersion === "string" ? p.newBuildVersion : null,
+        newBuildHits:
+          typeof p.newBuildHits === "number" && p.newBuildHits >= 0 ? p.newBuildHits : 0,
+        pmDispatched: typeof p.pmDispatched === "boolean" ? p.pmDispatched : true,
+      },
     };
   } catch {
-    return null;
+    return { ok: true, state: null };
   }
 };
 
@@ -689,7 +704,11 @@ export const syncClosedClientErrorToKv = async (
   nowMs = Date.now(),
   closedAtRaw?: string | null,
 ): Promise<SyncClosedClientErrorResult> => {
-  const existing = await readKv(env, fp);
+  const existingRes = await readKv(env, fp);
+  if (!existingRes.ok) {
+    return { ok: false, retryable: true, reason: `kv-read-failed:${existingRes.error}` };
+  }
+  const existing = existingRes.state;
   if (existing && existing.issueNumber !== issueNumber) {
     return { ok: true, synced: false, skipped: "issue-mismatch" };
   }
@@ -825,7 +844,17 @@ export const handleClientErrorReport = async (
     const ver = payload.bundle?.version ?? null;
     const getToken = async (): Promise<string> => mintInstallationToken(env, nowMs);
 
-    let state = await readKv(env, fp);
+    const kvRead = await readKv(env, fp);
+    if (!kvRead.ok) {
+      return {
+        ok: false,
+        action: "kv-unavailable",
+        retryable: true,
+        fingerprint: fp,
+        reason: kvRead.error,
+      };
+    }
+    let state = kvRead.state;
     if (!state) {
       const token = await getToken();
       const found = await searchBridgeClientErrorIssues(token, fp);
@@ -986,7 +1015,8 @@ export const handleClientErrorReport = async (
             lowerWinner.body ?? "",
             lowerWinner.created_at ?? nowIso,
           );
-          const winnerExistingKv = await readKv(env, fp!);
+          const winnerExistingKvRes = await readKv(env, fp!);
+          const winnerExistingKv = winnerExistingKvRes.ok ? winnerExistingKvRes.state : null;
           const preservedPmDispatched =
             winnerExistingKv?.issueNumber === lowerWinner.number
               ? (winnerExistingKv.pmDispatched ?? false)

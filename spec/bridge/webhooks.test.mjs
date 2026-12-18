@@ -146,6 +146,21 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       ),
       null,
     );
+    // Legacy raw.summary alias is rejected; strict V3 schema requires signature
+    assert.equal(
+      parseStructuredReport(
+        {
+          event: 'worker.failed',
+          issue: 77,
+          stage: 'agent',
+          summary: 'legacy-summary-only',
+        },
+        77,
+        false,
+      ),
+      null,
+    );
+
     // Server-read killSwitch ALWAYS overrides report payload
     const reportWithKs = parseStructuredReport(
       {
@@ -947,6 +962,189 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         fetchedUrls.some((u) => /\/collaborators\//i.test(u)),
         false,
       );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('increments mq-recheck before executeWithOutbox and checks live issue state on pr.closed_unmerged', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const stub = wrapDoStub(doInst);
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [
+          {
+            issueNumber: 81,
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 961,
+            activePrSha: SHA40,
+          },
+          {
+            issueNumber: 82,
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 962,
+            activePrSha: SHA40,
+          },
+          {
+            issueNumber: 83,
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 963,
+            activePrSha: SHA40,
+          },
+        ],
+      }),
+    });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-nits',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_nits', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.includes('/check-runs')) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+        });
+      }
+      if (method === 'GET' && u.includes('/reviews')) {
+        return Response.json([{ id: 10, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 }]);
+      }
+      if (method === 'POST' && u.endsWith('/issues/961/comments')) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (method === 'GET' && u.endsWith('/issues/82')) {
+        return Response.json({ number: 82, state: 'closed' });
+      }
+      if (method === 'GET' && u.endsWith('/issues/83')) {
+        return Response.json({ number: 83, state: 'open', node_id: 'I_83' });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_83' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_83' } } } });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    try {
+      // 1. Dequeue whose executeWithOutbox fails (502) MUST STILL have incremented mq-recheck counter before executeWithOutbox
+      const deqBody = JSON.stringify({
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: REPO,
+        pull_request: {
+          number: 961,
+          mergeable: true,
+          mergeable_state: 'clean',
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-81', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const failedDeq = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-nits', deqBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-deq-502',
+          },
+          body: deqBody,
+        }),
+        env,
+      );
+      assert.equal(failedDeq.status, 500);
+      const countAfter502 = await (
+        await stub.fetch('https://do/mq-recheck/get', {
+          method: 'POST',
+          body: JSON.stringify({ prNumber: 961, headSha: SHA40 }),
+        })
+      ).json();
+      assert.equal(countAfter502.count, 1);
+
+      // 2. pr.closed_unmerged checks live GET /issues/<N>: closed issue #82 is NEVER relaunched; open issue #83 IS relaunched
+      const closedIssuePr = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        pull_request: {
+          number: 962,
+          merged: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-82', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const res82 = await (
+        await app.fetch(
+          new Request('https://bridge/webhook', {
+            method: 'POST',
+            headers: {
+              'x-hub-signature-256': sign('wh-nits', closedIssuePr),
+              'x-github-event': 'pull_request',
+              'x-github-delivery': 'del-close-82',
+            },
+            body: closedIssuePr,
+          }),
+          env,
+        )
+      ).json();
+      assert.equal(res82.ok, true);
+      assert.equal(res82.state, 'Backlog');
+      assert.equal(res82.effects, 0);
+      assert.equal((await (await stub.fetch('https://do/issue/82')).json()).issue.activePrNumber, null);
+
+      const openIssuePr = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        pull_request: {
+          number: 963,
+          merged: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-83', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const res83 = await (
+        await app.fetch(
+          new Request('https://bridge/webhook', {
+            method: 'POST',
+            headers: {
+              'x-hub-signature-256': sign('wh-nits', openIssuePr),
+              'x-github-event': 'pull_request',
+              'x-github-delivery': 'del-close-83',
+            },
+            body: openIssuePr,
+          }),
+          env,
+        )
+      ).json();
+      assert.equal(res83.ok, true);
+      assert.equal(res83.state, 'Running');
+      assert.equal(res83.effects, 2);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

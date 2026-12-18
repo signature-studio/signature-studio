@@ -317,7 +317,15 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
       throw new Error(`blockedBy connection missing for issue #${issueNumber}`);
     }
     for (const node of conn.nodes) {
-      if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
+      if (
+        !node ||
+        typeof node.number !== "number" ||
+        !Number.isInteger(node.number) ||
+        node.number <= 0
+      ) {
+        throw new Error(`blockedBy contains unreadable node for issue #${issueNumber}`);
+      }
+      if (node.state?.toUpperCase() !== "CLOSED") {
         blockers.add(node.number);
       }
     }
@@ -440,10 +448,24 @@ const latestCheckRunsByName = (runs: readonly CheckRunSummary[]): CheckRunSummar
   return [...byName.values(), ...unnamed];
 };
 
-const isCancelledMatrixPlaceholder = (run: CheckRunSummary): boolean =>
+const isMatrixPlaceholderCheckName = (name: unknown): boolean => {
+  if (typeof name !== "string") return false;
+  let pos = 0;
+  for (;;) {
+    const start = name.indexOf("${{", pos);
+    if (start < 0) return false;
+    const end = name.indexOf("}}", start + 3);
+    if (end < 0) return false;
+    const expr = name.slice(start + 3, end).trim();
+    if (expr.startsWith("matrix.") && expr.length > 7) return true;
+    pos = end + 2;
+  }
+};
+
+export const isCancelledMatrixPlaceholder = (run: CheckRunSummary): boolean =>
   run.status?.toLowerCase() === "completed" &&
   run.conclusion?.toLowerCase() === "cancelled" &&
-  !run.started_at;
+  isMatrixPlaceholderCheckName(run.name);
 
 const isLlmReviewCheckRun = (run: CheckRunSummary): boolean => {
   if (run.name !== BRIDGE_CONFIG.llmReviewCheckName) return false;
