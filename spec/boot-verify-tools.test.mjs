@@ -85,14 +85,14 @@ describe('verify-kit CDP helper is the one in tools/boot-check/cdp.mjs (A-23)', 
 
   it('every import of the CDP helper under tools/verify-kit resolves to tools/boot-check/cdp.mjs', () => {
     const target = path.join(ROOT, 'tools/boot-check/cdp.mjs');
-    let imports = 0;
+    const importers = [];
     for (const f of walk(path.join(ROOT, 'tools/verify-kit')).filter((x) => /\.mjs$/.test(x))) {
       for (const m of fs.readFileSync(f, 'utf8').matchAll(/from\s+['"]([^'"]*cdp\.mjs)['"]/g)) {
-        imports++;
+        importers.push(path.relative(ROOT, f));
         assert.equal(path.resolve(path.dirname(f), m[1]), target, `${path.relative(ROOT, f)} imports ${m[1]}`);
       }
     }
-    assert.ok(imports >= 20, `only ${imports} imports found`);
+    assert.deepEqual(importers.sort(), ['tools/verify-kit/lib/browser.mjs', 'tools/verify-kit/serve-once.mjs']);
   });
 });
 

@@ -210,7 +210,7 @@
 
 ## 7. 更新の記録
 
-- 2026-11-21〜2026-12-08 の詳細履歴は [`pm-work/findings/plan-changelog-2026-11-21-to-12-08.md`](findings/plan-changelog-2026-11-21-to-12-08.md)、旧 V1 `inventory-0` / `L-037` 原文は [`pm-work/findings/v1-inventory-and-l037-archive.md`](findings/v1-inventory-and-l037-archive.md) に退避保全済み。
+- 2026-11-21〜2026-12-08 の詳細履歴および旧 V1 `inventory-0` / `L-037` 原文は git 履歴に保全済み（作業ツリーからアーカイブ削除済み）。
 - 2026-12-07: C-4 複数プラグインバッチ（`#1683` run `47654657543`・`#1684` run `47654656998`）の 70 分超過実測を受け、単一プラグイン `M` 粒度を導入。
 - 2026-12-08〜12-13: `L-121`（自律バックログ修復・自動ホットファイルブロック廃止）、`L-122`（キルスイッチ非常用ブレーキ専用）、`L-123`/`L-125`（外部プラグイン追加と 5 グループキャッシュ分離）、`L-124`（OSS 独自 WASM ビルド）、`L-126`（多段前提分解と停滞モノリス分割）、`L-127`（Wave 33 FL 全データ未同梱 0 バイト基盤・`FLVFSIX1` 4 タスク DAG）を反映。
 - 2026-12-16: `L-133`（Valhalla 3 製品を `small` グループへ追加、`ci/external-extra.tsv` 22 件・`ci/artifacts.lock` 26 行・`inputs/external-plugins.tsv` 134 データ行）を反映。

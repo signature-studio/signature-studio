@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール。
+// pm-work/tools/create-issues.mjs --drafts DIR [--apply [--resume]] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(DIR/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール（過去の pm-work/issue-drafts/ は作業ツリーから削除済みのため --drafts を明示指定する）。
 // --existing FILE: 既に作った下書きの表(pm-work/created-issues.tsv の形。下書き番号・#Issue 番号・題名・Type)。増分の起票(第 2 波)で、今回の下書きの parent・blocked_by・本文の #{{NNN}} が、この表の番号に解決される。全部作り終えたら、この表に追記する(途中で止まったときは追記しない)。表に在る下書き番号と重複すると止まる。
 // 既定は dry-run: 検査だけをして、実行する呼び出しの一覧を出す(gh を呼ばない)。--apply で実行する。
 // 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size・Status、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(Type 未設定で作成し、本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size・Priority・Status(ブロック無し・sub-issue 無しの Task は Ready、それ以外は Backlog)を設定 → 最後に Issue Type を設定(二重起動レースを防止)。
@@ -28,7 +28,7 @@ const M_SET = 'mutation($project: ID!, $item: ID!, $field: ID!, $option: String!
 
 const argv = process.argv.slice(2);
 const usage = (msg) => {
-  process.stderr.write(`create-issues: ${msg}\nusage: create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE]\n`);
+  process.stderr.write(`create-issues: ${msg}\nusage: create-issues.mjs --drafts DIR [--apply [--resume]] [--milestones FILE] [--state FILE] [--existing FILE]\n`);
   process.exit(2);
 };
 for (let i = 0; i < argv.length; i++) {
@@ -41,11 +41,11 @@ const resume = argv.includes('--resume');
 if (resume && !apply) usage('--resume は --apply と一緒に使う');
 const arg = (name) => { const i = argv.indexOf(name); return i < 0 ? null : argv[i + 1]; };
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const defaultDrafts = resolve(root, 'pm-work', 'issue-drafts');
-const draftsDir = resolve(arg('--drafts') ?? defaultDrafts);
+const rawDrafts = arg('--drafts');
+if (!rawDrafts) usage('--drafts DIR が必要(過去の pm-work/issue-drafts/ は作業ツリーから削除済み)');
+const draftsDir = resolve(rawDrafts);
 const milestonesFile = resolve(arg('--milestones') ?? join(root, 'pm-work', 'milestones.md'));
-// 既定の状態ファイルは、第 1 波(既定の下書き)と増分の起票で別々にする。第 1 波の状態が残っていても、増分は止まらない
-const stateName = draftsDir === defaultDrafts ? '.tmp-create-state.json' : `.tmp-create-state-${basename(draftsDir)}.json`;
+const stateName = `.tmp-create-state-${basename(draftsDir)}.json`;
 const stateFile = resolve(arg('--state') ?? join(root, stateName));
 const existingFile = arg('--existing') === null ? null : resolve(arg('--existing'));
 const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || '';
@@ -470,7 +470,7 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
 
 const raw = readDrafts(draftsDir);
 const milestones = readMilestones(milestonesFile);
-const colors = readColors(existsSync(join(draftsDir, 'LABELS.md')) ? draftsDir : defaultDrafts);
+const colors = readColors(draftsDir);
 const existing = existingFile ? readExisting(existingFile) : new Map();
 const { errors, drafts } = check(raw, milestones, existing);
 if (drafts.length === 0 && errors.length === 0) errors.push(`下書きが 1 件も無い: ${draftsDir}`);
