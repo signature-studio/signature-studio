@@ -155,6 +155,10 @@ export interface WasmRuntimeOptions {
   clipWrite?: (text: string) => void;
   clipRead?: (id: number) => void;
   clipProbe?: (id: number) => void;
+  midiPortCount?: (dir: number) => number;
+  midiPort?: (dir: number, index: number) => number;
+  midiSend?: (token: number, bytes: Uint8Array) => void;
+  midiTake?: (max: number) => { token: number; msg: number }[];
   memoryOptions?: WasmMemoryOptions;
 }
 
@@ -224,6 +228,8 @@ export class WasmRuntime {
   private readonly decErr = new TextDecoder();
   private readonly decUtf8 = new TextDecoder();
   private readonly decUtf16 = new TextDecoder('utf-16le');
+  /** AUD-01: the bytes of the long MIDI message the guest is sending (ss_midi_host_long_byte, then ss_midi_host_long_send) */
+  private midiLong: number[] = [];
   private readonly collators = new Map<string, Intl.Collator>();
   private readonly maxPages: number;
   private readonly initialPages: number;
@@ -333,6 +339,17 @@ export class WasmRuntime {
       return;
     }
     throw new Error('wasm-runtime: neither _emscripten_stack_restore nor __stack_pointer export is available');
+  }
+
+  /** AUD-01: writes the page's queued input messages at buf (2 words each: the port token, then the packed message) and returns how many; the runtime reads them at its scheduler points (ss_winmm_midi_in_poll) */
+  private midiPoll(buf: number, max: number): number {
+    const take = this.opts.midiTake?.(max) ?? [];
+    const { dv } = this.views();
+    take.forEach((m, i) => {
+      dv.setUint32(buf + 8 * i, m.token >>> 0, true);
+      dv.setUint32(buf + 8 * i + 4, m.msg >>> 0, true);
+    });
+    return take.length;
   }
 
   private readCStr(ptr: number): string {
@@ -1243,6 +1260,27 @@ export class WasmRuntime {
       },
       ss_clip_host_read: fleClipHostRead,
       ss_clip_host_probe: fleClipHostProbe,
+
+      // ---- MIDI (AUD-01): the ports of the page; a handle keeps the token (ss_midi_host_port) of the port it was opened on ----
+      ss_midi_host_count: (dir: number): number => (this.opts.midiPortCount?.(dir >>> 0) ?? 0) >>> 0,
+      ss_midi_host_port: (dir: number, index: number): number =>
+        (this.opts.midiPort?.(dir >>> 0, index >>> 0) ?? 0) >>> 0,
+      ss_midi_host_send: (token: number, msg: number, n: number): void => {
+        const m = msg >>> 0;
+        this.opts.midiSend?.(
+          token >>> 0,
+          Uint8Array.of(m & 0xff, (m >>> 8) & 0xff, (m >>> 16) & 0xff).slice(0, n >>> 0),
+        );
+      },
+      ss_midi_host_long_byte: (b: number): void => {
+        this.midiLong.push(b & 0xff);
+      },
+      ss_midi_host_long_send: (token: number): void => {
+        const bytes = Uint8Array.from(this.midiLong);
+        this.midiLong = [];
+        this.opts.midiSend?.(token >>> 0, bytes);
+      },
+      ss_js_midi_poll: (buf: number, max: number): number => this.midiPoll(buf >>> 0, max >>> 0),
 
       // ---- File dialog ----
       ss_filedlg_host_pick: (requestJsonPtr: number): number => {

@@ -50,6 +50,14 @@ export interface EngineHost {
   clipRead?(id: number): void;
   /** #1406: a question about the formats (whether the clipboard holds text); answered with answerClipProbe */
   clipProbe?(id: number): void;
+  /** AUD-01: the number of MIDI ports the page has connected (dir 0 inputs, 1 outputs); absent = zero devices */
+  midiPortCount?(dir: number): number;
+  /** AUD-01: the token of the port at this index of the list of dir (0 when none); a guest handle keeps it */
+  midiPort?(dir: number, index: number): number;
+  /** AUD-01: the bytes of one message that the guest sends to the output port with this token */
+  midiSend?(token: number, bytes: Uint8Array): void;
+  /** AUD-01: the messages of the inputs the page has received and the engine has not taken yet (at most max): the port token and the packed message */
+  midiTake?(max: number): { token: number; msg: number }[];
   /** decision 0280: scheduler-point input ring polling; absent = input is taken at idle only */
   inputPoll?(ptr: number, max: number): number;
   inputDone?(ptr: number, n: number): void;
@@ -150,6 +158,10 @@ export class SigEngine {
       ...(host.clipWrite ? { clipWrite: (text: string) => host.clipWrite?.(text) } : {}),
       ...(host.clipRead ? { clipRead: (id: number) => host.clipRead?.(id) } : {}),
       ...(host.clipProbe ? { clipProbe: (id: number) => host.clipProbe?.(id) } : {}),
+      ...(host.midiPortCount ? { midiPortCount: (dir: number) => host.midiPortCount?.(dir) ?? 0 } : {}),
+      ...(host.midiPort ? { midiPort: (dir: number, index: number) => host.midiPort?.(dir, index) ?? 0 } : {}),
+      ...(host.midiSend ? { midiSend: (token: number, bytes: Uint8Array) => host.midiSend?.(token, bytes) } : {}),
+      ...(host.midiTake ? { midiTake: (max: number) => host.midiTake?.(max) ?? [] } : {}),
       ...(assets.memoryOptions ? { memoryOptions: assets.memoryOptions } : {}),
     });
   }

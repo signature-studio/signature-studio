@@ -45,6 +45,7 @@ import {
   type Taken,
 } from './input-order.ts';
 import { openRegState, type RegState } from './regstore.ts';
+import { MidiDevices } from './midi-devices.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
 import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
@@ -77,6 +78,8 @@ const checkpoints: { n: number; hash: number }[] = [];
 let ring: RingReader | null = null;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
+// AUD-01: the MIDI ports the page has connected, and the tokens that the guest's handles keep (midi-devices.ts)
+const midiDevices = new MidiDevices();
 const deskCounters = { ringReads: 0, wakes: 0 };
 /** C-2: the compositor's API, once the wasm is instantiated; `deskReady`: the render Worker has been told that there is one */
 let deskApi: DeskApi | null = null;
@@ -169,6 +172,13 @@ async function handle(m: ToWorker): Promise<void> {
     case 'clipboard-probe-answer':
       fruity?.answerClipProbe(m.id, m.has);
       break; // #1406: the engine waits for this answer (a question about the formats)
+    case 'midi-ports':
+      midiDevices.setPorts(m.inputs, m.outputs);
+      break; // AUD-01: the guest's MIDI devices from now on (midiPortCount, midiPort, midiSend)
+    case 'midi-in':
+      midiDevices.input(m.id, m.bytes);
+      driver?.wake(); // AUD-01: an idle engine takes the message at its next scheduler point (midiTake); a running one takes it there anyway
+      break;
     case 'ping':
       post({ t: 'pong', id: m.id });
       break;
@@ -236,6 +246,14 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipWrite: (text) => post({ t: 'clipboard-write', text }), // #1389: the engine's Copy goes to the page
     clipRead: (id) => post({ t: 'clipboard-read', id }), // #1389: the engine's Paste asks the page for the clipboard text
     clipProbe: (id) => post({ t: 'clipboard-probe', id }), // #1406: the engine's question about the formats asks the page whether there is text
+    midiPortCount: (dir) => midiDevices.count(dir), // AUD-01: the MIDI devices of the guest
+    midiPort: (dir, index) => midiDevices.port(dir, index),
+    midiSend: (token, bytes) => {
+      const id = midiDevices.idOf(token);
+      if (id === undefined) return;
+      post({ t: 'midi-out', id, bytes });
+    },
+    midiTake: (max) => midiDevices.take(max),
     inputPoll,
     inputDone,
     onOsWake: () => {

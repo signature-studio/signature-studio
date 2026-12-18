@@ -92,6 +92,8 @@ int32_t ss_proc_first_thread_priority(void) __attribute__((weak));
 /* Decision 0280 (PROVISIONAL): harness/sigengine_idle.c (wasm, FRUITY on): takes the input events that the page has put into its ring since the last look and queues them with ss_input_host_* (the same functions as the exports ss_g3_mouse / ss_g3_key that the Worker calls at the idle). Called from the scheduler only (schedule_ex), where the idle hook also runs. Weak: other links have no ring. */
 #if defined(__EMSCRIPTEN__) || defined(SS_RING_POLL_HOOK)
 void ss_input_ring_poll(void) __attribute__((weak));
+/* AUD-01: the page's MIDI input messages (ss_winmm.c), taken at the same points as the ring. Weak: a link without winmm has none. */
+void ss_winmm_midi_in_poll(void) __attribute__((weak));
 static void poll_input_ring_deep(void) { void (*fn)(void) = ss_input_ring_poll; if (fn) fn(); }
 #else
 static void poll_input_ring_deep(void) {}
@@ -1139,6 +1141,7 @@ static int schedule_ex(int slice)
 
 #if defined(__EMSCRIPTEN__) || defined(SS_RING_POLL_HOOK)
         if (ss_input_ring_poll) ss_input_ring_poll();
+        if (ss_winmm_midi_in_poll) ss_winmm_midi_in_poll();
 #endif
         now_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
         if (now_ms >= 0.0) last_sched_ms = now_ms;
