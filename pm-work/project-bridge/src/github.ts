@@ -235,6 +235,17 @@ export interface RestIssueComment {
   user?: { login?: string; type?: string } | null;
 }
 
+export interface SubrequestBudget {
+  used: number;
+  limit: number;
+}
+
+export class SubrequestBudgetError extends Error {
+  constructor(used: number, limit: number) {
+    super(`Scheduled subrequest budget exhausted (${used}/${limit})`);
+  }
+}
+
 export interface CheckRunSummary {
   id?: number;
   name?: string;
@@ -242,6 +253,7 @@ export interface CheckRunSummary {
   conclusion?: string | null;
   completed_at?: string | null;
   started_at?: string | null;
+  app?: { slug?: string | null } | null;
 }
 
 export interface PullReviewSummary {
@@ -404,6 +416,17 @@ const latestCheckRunsByName = (runs: readonly CheckRunSummary[]): CheckRunSummar
   return [...byName.values(), ...unnamed];
 };
 
+const isCancelledMatrixPlaceholder = (run: CheckRunSummary): boolean =>
+  run.status?.toLowerCase() === "completed" &&
+  run.conclusion?.toLowerCase() === "cancelled" &&
+  !run.started_at;
+
+const isLlmReviewCheckRun = (run: CheckRunSummary): boolean => {
+  if (run.name !== BRIDGE_CONFIG.llmReviewCheckName) return false;
+  const slug = run.app?.slug?.toLowerCase();
+  return !slug || slug === "github-actions";
+};
+
 export const inspectCommitChecks = (
   runs: readonly CheckRunSummary[],
   options?: { truncated?: boolean; pmApproved?: boolean },
@@ -423,7 +446,9 @@ export const inspectCommitChecks = (
     return { state: "pending", failedCheckName: null };
   }
 
-  const relevant = deduped.filter((r) => !isNonBlockingCheckName(r.name));
+  const relevant = deduped.filter(
+    (r) => !isNonBlockingCheckName(r.name) && !isCancelledMatrixPlaceholder(r),
+  );
   if (relevant.length === 0) return { state: "pending", failedCheckName: null };
 
   for (const r of relevant) {
@@ -435,7 +460,7 @@ export const inspectCommitChecks = (
   for (const r of relevant) {
     const conclusion = r.conclusion!.toLowerCase();
     if (!PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
-      if (pmApproved && r.name === BRIDGE_CONFIG.llmReviewCheckName) continue;
+      if (pmApproved && isLlmReviewCheckRun(r)) continue;
       return { state: "failing", failedCheckName: r.name ?? "unknown-check" };
     }
   }
@@ -536,17 +561,50 @@ export const dispatchWorkflow = async (
   );
 };
 
+const estimateEffectSubrequests = (effect: TransitionEffect): number => {
+  switch (effect.kind) {
+    case "set-project-status":
+      return effect.nodeId ? 2 : 3;
+    case "dispatch-worker":
+    case "dispatch-pm":
+    case "dispatch-review":
+    case "add-label":
+    case "post-comment":
+      return 1;
+    case "schedule-retry-alarm":
+    case "unblock-dependents":
+      return 0;
+  }
+};
+
+export interface ExecuteEffectsOptions {
+  startIndex?: number;
+  budget?: SubrequestBudget;
+  onEffectDone?: (completedCount: number) => Promise<void> | void;
+}
+
 export const executeEffects = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   effects: readonly TransitionEffect[],
-): Promise<void> => {
+  options?: ExecuteEffectsOptions,
+): Promise<{ completedCount: number }> => {
   const mode = resolveDispatchMode(env.DISPATCH_MODE);
-  for (const effect of effects) {
+  const start = Math.max(0, options?.startIndex ?? 0);
+  let completed = start;
+  const budget = options?.budget;
+
+  for (let i = start; i < effects.length; i++) {
+    const effect = effects[i]!;
+    const cost = estimateEffectSubrequests(effect);
+    if (budget && cost > 0 && budget.used + cost > budget.limit) {
+      throw new SubrequestBudgetError(budget.used + cost, budget.limit);
+    }
     switch (effect.kind) {
       case "set-project-status": {
         let nodeId = effect.nodeId ?? null;
         if (!nodeId) {
+          if (budget) budget.used++;
           const issue = await ghRest<{ node_id?: string }>(
             token,
             "GET",
@@ -554,10 +612,14 @@ export const executeEffects = async (
           );
           nodeId = issue.node_id ?? null;
         }
-        if (nodeId) await setProjectStatus(token, nodeId, effect.status);
+        if (nodeId) {
+          if (budget) budget.used += 2;
+          await setProjectStatus(token, nodeId, effect.status);
+        }
         break;
       }
       case "dispatch-worker":
+        if (budget) budget.used++;
         await dispatchWorkflow(token, mode, {
           target: "worker",
           issue: effect.issueNumber,
@@ -568,6 +630,7 @@ export const executeEffects = async (
         });
         break;
       case "dispatch-pm":
+        if (budget) budget.used++;
         await dispatchWorkflow(token, mode, {
           target: "pm",
           mode: effect.mode,
@@ -576,6 +639,7 @@ export const executeEffects = async (
         });
         break;
       case "dispatch-review":
+        if (budget) budget.used++;
         await dispatchWorkflow(token, mode, {
           target: "review-recheck",
           pr: effect.prNumber,
@@ -585,6 +649,7 @@ export const executeEffects = async (
         });
         break;
       case "add-label":
+        if (budget) budget.used++;
         await ghRest<unknown>(
           token,
           "POST",
@@ -594,6 +659,7 @@ export const executeEffects = async (
         );
         break;
       case "post-comment":
+        if (budget) budget.used++;
         await ghRest<unknown>(
           token,
           "POST",
@@ -602,9 +668,13 @@ export const executeEffects = async (
           false,
         );
         break;
+      // DO-internal effects handled atomically inside BridgeSqlStore transactions (see issue-do.ts).
       case "schedule-retry-alarm":
       case "unblock-dependents":
         break;
     }
+    completed = i + 1;
+    await options?.onEffectDone?.(completed);
   }
+  return { completedCount: completed };
 };

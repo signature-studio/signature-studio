@@ -336,4 +336,76 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       globalThis.fetch = prevFetch;
     }
   });
+
+  it('verify-failure mode skips disarm on superseded-by-newer-run or truncated check-runs, disarms only on verified fatal', async () => {
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const doStub = wrapDoStub(doInst);
+    await doStub.fetch('https://do/dependabot', {
+      method: 'POST',
+      body: JSON.stringify({
+        prNumber: 45,
+        headSha: SHA1,
+        state: 'Running',
+        dispatchedSha: SHA1,
+        lastRecheckAt: null,
+        updatedAt: T0,
+      }),
+    });
+
+    const prevFetch = globalThis.fetch;
+    try {
+      // 1. Newer green check run supersedes cancelled suite -> skipPersist, stays Running
+      globalThis.fetch = async () =>
+        Response.json({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'cancelled',
+              started_at: '2026-12-18T00:00:00Z',
+            },
+            {
+              id: 2,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+              started_at: '2026-12-18T00:01:00Z',
+            },
+          ],
+        });
+      const superseded = await processDependabotWebhook('tok', {}, 'verify-failure', 45, SHA1, doStub, T0 + 1000);
+      assert.equal(superseded.reason, 'superseded-by-newer-run');
+      assert.equal(superseded.skipPersist, true);
+      assert.equal((await (await doStub.fetch('https://do/dependabot/45')).json()).pr.state, 'Running');
+
+      // 2. Truncated check-runs lookup fails safe (does NOT disarm)
+      globalThis.fetch = async () => Response.json({ total_count: 500, check_runs: [] });
+      const truncated = await processDependabotWebhook('tok', {}, 'verify-failure', 45, SHA1, doStub, T0 + 2000);
+      assert.equal(truncated.reason, 'unverified-check-runs');
+      assert.equal(truncated.skipPersist, true);
+      assert.equal((await (await doStub.fetch('https://do/dependabot/45')).json()).pr.state, 'Running');
+
+      // 3. Verified fatal conclusion remaining on commit disarms cleanly
+      globalThis.fetch = async () =>
+        Response.json({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 3,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'failure',
+              started_at: '2026-12-18T00:02:00Z',
+            },
+          ],
+        });
+      const fatal = await processDependabotWebhook('tok', {}, 'verify-failure', 45, SHA1, doStub, T0 + 3000);
+      assert.equal(fatal.reason, 'disarmed');
+      assert.equal((await (await doStub.fetch('https://do/dependabot/45')).json()).pr.state, 'Disarmed');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

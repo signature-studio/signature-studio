@@ -355,7 +355,12 @@ export const transition = (
     }
 
     case "worker.pr_opened": {
-      if (base.state === "Done") return { next: base, effects: [] };
+      const samePrInReview =
+        base.state === "InReview" &&
+        (base.activePrNumber === null || base.activePrNumber === event.prNumber);
+      if (base.state !== "Running" && !samePrInReview) {
+        return { next: base, effects: [] };
+      }
       const next: IssueRecord = {
         ...base,
         state: "InReview",
@@ -481,16 +486,20 @@ export const transition = (
       if (event.reason?.toUpperCase() === "MANUAL") return { next: base, effects: [] };
       const headSha = event.headSha ?? base.activePrSha;
       const priorRechecks = event.priorMqRecheckCount ?? 0;
-      if (
-        !event.killSwitch &&
+      const eligibleForCleanRecheck =
         !event.dirty &&
         event.allRequiredGreen === true &&
         event.pmApproved === true &&
-        base.activePrNumber &&
-        headSha &&
+        base.activePrNumber !== null &&
+        Boolean(headSha) &&
         base.activePrSha === headSha &&
-        priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha
-      ) {
+        priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha;
+      if (event.killSwitch && !event.dirty && priorRechecks < FSM_THRESHOLDS.maxMqRecheckPerSha) {
+        // Keep clean InReview PR in InReview while kill switch is active rather than
+        // parking it in Ready and relaunching a worker for a non-conflicting PR.
+        return { next: { ...base, updatedAt: now }, effects: [] };
+      }
+      if (!event.killSwitch && eligibleForCleanRecheck && base.activePrNumber && headSha) {
         return {
           next: { ...base, updatedAt: now },
           effects: [

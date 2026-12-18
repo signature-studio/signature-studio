@@ -118,7 +118,7 @@
 - **決定（エージェント自律設計）**:
   - ワークフローは `ci.yml`・`worker.yml`・`review.yml`・`pm.yml`・`quarantine.yml`・`dispatch.yml` の 6 本とする。`workflow_call` は再利用ワークフローに限り、`workflow_dispatch` は `quarantine.yml` に限る。`L-039` のトリガー条項（`agent.yml` 前提）は `L-136` によって置き換えられたものとして扱い、台帳 5 列目に `superseded:L-136;adr:ADR-011` と記録する。
   - 必須チェック名 `Merge Gate (app-ci)`・`Merge Gate (engine-build)` は `ci.yml` から出し、ruleset は変更しない。外部 `uses:` はすべて 40 桁 SHA で固定する。ジョブ単位の `permissions:`、インライン `run:` 15 行以下、処理本体を `tools/harness/` に置くことは、`guard/deploy-lint.sh` と `spec/ci/workflows.test.mjs` が構造的に検査する。旧来の YAML 行数上限は廃止する。
-  - `oc-bridge` は SQLite Durable Object `BridgeStateDO` と純粋な状態機械へ置き換える。停止閾値は同一失敗 4 回、実質失敗 12 回、CHANGES_REQUESTED 10 回とし、`OPENCODE_MODEL_SLOW` への切替は 1 回に限る（`L-113`・`L-134`）。これにより ADR-006 の閾値は置き換えられる。
+  - `oc-bridge` は SQLite Durable Object `BridgeStateDO` と純粋な状態機械へ置き換える。停止閾値は同一失敗 4 回、実質失敗 12 回、CHANGES_REQUESTED 10 回とし、`OPENCODE_MODEL_SLOW` への切替は 1 回に限る（`L-113`・`L-134`）。これにより ADR-006 の閾値は置き換えられる。無停止切替のため既存 KV キー形式（`client_error_fp_v1:`・`client_error_window_v1:`・`kill_switch_resume_v1`）はそのまま引き継ぐ（互換シムは置かない）。
   - ハーネス用スクリプトは `tools/harness-v2/` から `tools/harness/` へ移し、保護パスの一次定義は `tools/harness/constants.mjs` に一本化する。`L-025` に従い CODEOWNERS は置かない。
   - 仕様テストは `spec/ci/`・`spec/harness/`・`spec/bridge/` の振る舞いテストへ置き換える。台帳 5 列目は構造化された値（`guard:`・`test:`・`ruleset:`・`workflow:`・`manual`・`superseded:`・`adr:`）とし、`spec/ci/ledger.test.mjs` が参照先の実在を検査する（`HRN-18`）。
   - ドキュメントは `AGENTS.md`（作業者契約、10,240 バイト未満）、`pm-work/ledger/instructions.tsv`、本書、`docs/HARNESS_V3.md`（15,000 バイト未満）の 4 つに分ける。`docs/HARNESS_V2.md` と `pm-work/AGENTS.md` は削除する。

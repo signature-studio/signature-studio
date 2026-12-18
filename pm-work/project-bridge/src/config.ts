@@ -39,6 +39,7 @@ export const CRON_LIMITS = {
   maxResumeTicks: 10,
   maxLaunchesPerSweep: 20,
   maxDeadRecoveriesPerTick: 8,
+  maxScheduledSubrequests: 40,
 } as const;
 
 export const DEFAULT_DISPATCH_MODE: DispatchMode = "comment-router";
@@ -70,6 +71,7 @@ export const BRIDGE_CONFIG = {
   clientErrorDuplicatePrefix: "<!-- project-bridge:client-error-duplicate ",
   dispatchMarkerPrefix: "<!-- harness-v3:dispatch ",
   reportMarkerPrefix: "<!-- harness-v3:report ",
+  orphanPrClosedPrefix: "<!-- harness-v3:orphan-pr-closed ",
   agentBranchPrefix: "agent/issue-",
   dependabotBranchPrefix: "dependabot/",
   needsOwnerLabel: "needs-owner",

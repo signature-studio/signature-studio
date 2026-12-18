@@ -9,9 +9,11 @@ import {
 } from "./dependabot.ts";
 import {
   executeEffects,
+  fetchAllIssueComments,
   fetchCommitCheckRuns,
   fetchOpenBlockedBy,
   fetchPullReviews,
+  ghRest,
   hasOcPmApproval,
   inspectCommitChecks,
   mintInstallationToken,
@@ -52,10 +54,23 @@ const executeWithOutbox = async (
   result: ApplyEventResult,
 ): Promise<void> => {
   if (!hasGitHubEffects(result.effects)) return;
+  let completedCount = 0;
   try {
     const token = await getToken();
-    await executeEffects(token, env, result.effects);
-    if (result.outboxId) {
+    await executeEffects(token, env, result.effects, {
+      onEffectDone: async (done) => {
+        completedCount = done;
+        if (result.outboxId) {
+          await doStub
+            .fetch("https://do/outbox/progress", {
+              method: "POST",
+              body: JSON.stringify({ outboxId: result.outboxId, completedCount: done }),
+            })
+            .catch(() => {});
+        }
+      },
+    });
+    if (result.outboxId && completedCount < result.effects.length) {
       await doStub.fetch("https://do/outbox/ack", {
         method: "POST",
         body: JSON.stringify({ outboxId: result.outboxId }),
@@ -66,7 +81,7 @@ const executeWithOutbox = async (
       await doStub
         .fetch("https://do/outbox/fail", {
           method: "POST",
-          body: JSON.stringify({ outboxId: result.outboxId }),
+          body: JSON.stringify({ outboxId: result.outboxId, completedCount }),
         })
         .catch(() => {
           /* preserve original error if fail-schedule itself fails */
@@ -74,6 +89,58 @@ const executeWithOutbox = async (
     }
     throw err;
   }
+};
+
+/**
+ * L-126 residual orphan-PR guard: when a verified oc-worker[bot] agent/issue-<N> PR is opened/reopened
+ * after issue #N has already closed, close the orphan PR with an idempotent comment and keep #N Done.
+ */
+const closeOrphanPrIfIssueClosed = async (
+  token: string,
+  doStub: DurableObjectStub,
+  env: Env,
+  issueNumber: number,
+  prNumber: number,
+  headRef: string,
+  killSwitch: boolean,
+): Promise<{ closed: boolean; stateReason?: string | null }> => {
+  const liveIssue = await ghRest<{
+    state?: string;
+    state_reason?: string | null;
+    pull_request?: unknown;
+  }>(token, "GET", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`);
+  if (liveIssue.pull_request || liveIssue.state?.toLowerCase() !== "closed") {
+    return { closed: false };
+  }
+  const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${issueNumber} -->`;
+  if (!killSwitch) {
+    const comments = await fetchAllIssueComments(token, prNumber);
+    const alreadyPosted = comments.items.some(
+      (c) => typeof c.body === "string" && c.body.includes(marker),
+    );
+    if (!alreadyPosted) {
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${prNumber}/comments`,
+        {
+          body: `${marker}\nClosing orphan PR #${prNumber} (\`${headRef}\`): linked issue #${issueNumber} is already closed.`,
+        },
+        false,
+      );
+    }
+  }
+  await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`, {
+    state: "closed",
+  });
+  const res = await applyDoEvent(
+    doStub,
+    issueNumber,
+    { type: "issue.closed", stateReason: liveIssue.state_reason ?? null, killSwitch: true },
+    `orphan-pr-close:${prNumber}:${issueNumber}`,
+  );
+  await executeWithOutbox(doStub, async () => token, env, res);
+  return { closed: true, stateReason: liveIssue.state_reason ?? null };
 };
 
 const inspectAgentPrGate = async (token: string, prNumber: number, headSha: string) => {
@@ -167,7 +234,12 @@ app.post("/webhook", async (c) => {
       doStub,
     );
     let releasedAgents: number[] = [];
-    if (!killSwitch && (normalized.mode === "disarm" || normalized.mode === "dequeued")) {
+    if (
+      !killSwitch &&
+      (normalized.mode === "disarm" ||
+        normalized.mode === "dequeued" ||
+        (normalized.mode === "verify-failure" && decision.reason === "disarmed"))
+    ) {
       releasedAgents = await releaseDeferredAgentPrsAfterDependabot(token, c.env, doStub);
     }
     return c.json({
@@ -242,17 +314,19 @@ app.post("/webhook", async (c) => {
   }
 
   if (normalized.kind === "review-approved-agent") {
+    const token = await getToken();
+    const gate = await inspectAgentPrGate(token, normalized.prNumber, normalized.headSha);
+    if (!gate.allRequiredGreen) {
+      return c.json({ ok: true, ignored: `review-approved:checks-${gate.checks.state}` });
+    }
+    // Consume auto-merge cooldown ONLY after verifying all required checks are green so
+    // an early review approval before CI finishes never blocks a subsequent dequeue recheck.
     const allowed = await checkCooldown(
       doStub,
       `auto-merge:${normalized.issueNumber}:${normalized.headSha}`,
       FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
     );
     if (!allowed) return c.json({ ok: true, skipped: "cooldown" });
-    const token = await getToken();
-    const gate = await inspectAgentPrGate(token, normalized.prNumber, normalized.headSha);
-    if (!gate.allRequiredGreen) {
-      return c.json({ ok: true, ignored: `review-approved:checks-${gate.checks.state}` });
-    }
     const result = await applyDoEvent(
       doStub,
       normalized.issueNumber,
@@ -354,6 +428,26 @@ app.post("/webhook", async (c) => {
       kind: "agent-pr-merged",
       ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
     });
+  }
+
+  if (normalized.orphanPrCheck) {
+    const orphan = await closeOrphanPrIfIssueClosed(
+      await getToken(),
+      doStub,
+      c.env,
+      normalized.issueNumber,
+      normalized.orphanPrCheck.prNumber,
+      normalized.orphanPrCheck.headRef,
+      killSwitch,
+    );
+    if (orphan.closed) {
+      return c.json({
+        ok: true,
+        orphanPrClosed: normalized.orphanPrCheck.prNumber,
+        issue: normalized.issueNumber,
+        state: "Done",
+      });
+    }
   }
 
   if (normalized.cooldown) {
@@ -477,11 +571,14 @@ app.post("/internal/seed", async (c) => {
   if (!Array.isArray(body.issues))
     return c.json({ ok: false, error: "issues array required" }, 400);
 
+  // Insert-only cutover seeding (force is always false over HTTP so live FSM state is never overwritten).
   const res = await doStub.fetch("https://do/seed", {
     method: "POST",
-    body: JSON.stringify({ issues: body.issues, force: Boolean(body.force) }),
+    body: JSON.stringify({ issues: body.issues, force: false }),
   });
-  return c.json({ ok: true, ...((await res.json()) as Record<string, unknown>) });
+  const seedPayload = (await res.json()) as Record<string, unknown>;
+  if (!res.ok) return c.json({ ok: false, ...seedPayload }, 400);
+  return c.json({ ok: true, ...seedPayload });
 });
 
 app.notFound((c) => c.json({ ok: false, error: "not found" }, 404));

@@ -34,10 +34,30 @@ export interface ApplyEventResult {
 export interface OutboxEntry {
   id: string;
   effects: TransitionEffect[];
+  completedCount: number;
   attempts: number;
   nextAttemptAt: number;
   createdAt: number;
 }
+
+export class SeedValidationError extends Error {}
+
+const VALID_ISSUE_STATES = new Set<IssueState>([
+  "Backlog",
+  "Ready",
+  "Running",
+  "InReview",
+  "Done",
+  "Halted",
+]);
+
+const VALID_HALTED_REASONS = new Set<HaltedReason>([
+  null,
+  "identical_failure",
+  "substantive_cap",
+  "cr_pingpong",
+  "needs_owner",
+]);
 
 export const hasGitHubEffects = (effects: readonly TransitionEffect[]): boolean =>
   effects.some((e) => e.kind !== "schedule-retry-alarm" && e.kind !== "unblock-dependents");
@@ -183,6 +203,14 @@ export class BridgeSqlStore {
     }
   }
 
+  #persistRetryAlarms(effects: readonly TransitionEffect[]): void {
+    for (const effect of effects) {
+      if (effect.kind === "schedule-retry-alarm") {
+        this.setMeta(`alarm:retry:${effect.issueNumber}`, String(effect.runAt));
+      }
+    }
+  }
+
   #enqueueOutbox(effects: readonly TransitionEffect[], now: number): string | null {
     const gh = githubEffectsOnly(effects);
     if (gh.length === 0) return null;
@@ -191,6 +219,7 @@ export class BridgeSqlStore {
     const entry: OutboxEntry = {
       id,
       effects: gh,
+      completedCount: 0,
       attempts: 0,
       nextAttemptAt: now,
       createdAt: now,
@@ -203,9 +232,32 @@ export class BridgeSqlStore {
     this.deleteMeta(`outbox:${id}`);
   }
 
+  advanceOutboxProgress(id: string, completedCount: number): boolean {
+    return this.#inTransaction(() => {
+      const raw = this.getMeta(`outbox:${id}`);
+      if (!raw) return false;
+      let entry: OutboxEntry;
+      try {
+        entry = JSON.parse(raw) as OutboxEntry;
+      } catch {
+        this.deleteMeta(`outbox:${id}`);
+        return false;
+      }
+      const nextDone = Math.max(entry.completedCount ?? 0, completedCount);
+      if (nextDone >= entry.effects.length) {
+        this.deleteMeta(`outbox:${id}`);
+        return true;
+      }
+      this.setMeta(`outbox:${id}`, JSON.stringify({ ...entry, completedCount: nextDone }));
+      return false;
+    });
+  }
+
   markOutboxAttemptFailed(
     id: string,
     now: number,
+    completedCount?: number,
+    deferWithoutPenalty = false,
   ): { deadLettered: boolean; nextAttemptAt: number | null } {
     return this.#inTransaction(() => {
       const raw = this.getMeta(`outbox:${id}`);
@@ -217,6 +269,19 @@ export class BridgeSqlStore {
         this.deleteMeta(`outbox:${id}`);
         return { deadLettered: true, nextAttemptAt: null };
       }
+      const nextDone = Math.max(entry.completedCount ?? 0, completedCount ?? 0);
+      if (nextDone >= entry.effects.length) {
+        this.deleteMeta(`outbox:${id}`);
+        return { deadLettered: false, nextAttemptAt: null };
+      }
+      if (deferWithoutPenalty) {
+        const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs;
+        this.setMeta(
+          `outbox:${id}`,
+          JSON.stringify({ ...entry, completedCount: nextDone, nextAttemptAt }),
+        );
+        return { deadLettered: false, nextAttemptAt };
+      }
       const nextAttempts = (entry.attempts ?? 0) + 1;
       if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
         this.deleteMeta(`outbox:${id}`);
@@ -226,7 +291,12 @@ export class BridgeSqlStore {
       const nextAttemptAt = now + delayMs;
       this.setMeta(
         `outbox:${id}`,
-        JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }),
+        JSON.stringify({
+          ...entry,
+          completedCount: nextDone,
+          attempts: nextAttempts,
+          nextAttemptAt,
+        }),
       );
       return { deadLettered: false, nextAttemptAt };
     });
@@ -240,9 +310,19 @@ export class BridgeSqlStore {
     for (const row of rows) {
       if (typeof row.v !== "string") continue;
       try {
-        const parsed = JSON.parse(row.v) as OutboxEntry;
+        const parsed = JSON.parse(row.v) as Partial<OutboxEntry>;
         if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.effects)) {
-          out.push(parsed);
+          out.push({
+            id: parsed.id,
+            effects: parsed.effects,
+            completedCount:
+              typeof parsed.completedCount === "number" && parsed.completedCount >= 0
+                ? parsed.completedCount
+                : 0,
+            attempts: typeof parsed.attempts === "number" ? parsed.attempts : 0,
+            nextAttemptAt: typeof parsed.nextAttemptAt === "number" ? parsed.nextAttemptAt : 0,
+            createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
+          });
         }
       } catch {
         /* ignore corrupt outbox row */
@@ -529,6 +609,7 @@ export class BridgeSqlStore {
           effects.push(...res.effects);
         }
       }
+      this.#persistRetryAlarms(effects);
       const outboxId = this.#enqueueOutbox(effects, now);
       return { recovered, effects, outboxId };
     });
@@ -566,6 +647,7 @@ export class BridgeSqlStore {
         launched.push(issue.issueNumber);
         effects.push(...res.effects);
       }
+      this.#persistRetryAlarms(effects);
       const outboxId = this.#enqueueOutbox(effects, now);
       return {
         launched,
@@ -576,7 +658,7 @@ export class BridgeSqlStore {
     });
   }
 
-  collectDueRetryAlarms(now: number): number[] {
+  listDueRetryAlarms(now: number): number[] {
     const rows = this.#sql.exec("SELECT k, v FROM kv_meta WHERE k LIKE 'alarm:retry:%'").toArray();
     const due: number[] = [];
     for (const row of rows) {
@@ -585,9 +667,15 @@ export class BridgeSqlStore {
       if (!Number.isFinite(runAt) || runAt > now) continue;
       const issueNum = Number(k.slice("alarm:retry:".length));
       if (Number.isInteger(issueNum) && issueNum > 0) due.push(issueNum);
-      this.deleteMeta(k);
     }
-    return due;
+    return due.sort((a, b) => a - b);
+  }
+
+  consumeAndLaunchDueRetry(issueNumber: number, now: number): ApplyEventResult {
+    return this.#inTransaction(() => {
+      this.deleteMeta(`alarm:retry:${issueNumber}`);
+      return this.applyEvent(issueNumber, { type: "dispatch.launch", killSwitch: false }, now);
+    });
   }
 
   seedIssues(
@@ -600,6 +688,19 @@ export class BridgeSqlStore {
       let updated = 0;
       let skipped = 0;
       for (const item of inputs) {
+        if (!Number.isInteger(item.issueNumber) || item.issueNumber <= 0) {
+          throw new SeedValidationError(`Invalid issueNumber: ${String(item.issueNumber)}`);
+        }
+        if (item.state !== undefined && !VALID_ISSUE_STATES.has(item.state)) {
+          throw new SeedValidationError(`Invalid state for #${item.issueNumber}`);
+        }
+        if (item.haltedReason !== undefined && !VALID_HALTED_REASONS.has(item.haltedReason)) {
+          throw new SeedValidationError(`Invalid haltedReason for #${item.issueNumber}`);
+        }
+        const blockedBy = item.blockedBy ?? [];
+        if (!Array.isArray(blockedBy) || blockedBy.some((n) => !Number.isInteger(n) || n <= 0)) {
+          throw new SeedValidationError(`Invalid blockedBy list for #${item.issueNumber}`);
+        }
         const existing = this.getIssue(item.issueNumber);
         if (existing && !force) {
           skipped++;
@@ -609,8 +710,9 @@ export class BridgeSqlStore {
           item.issueNumber,
           {
             isTask: item.isTask ?? true,
-            authorTrusted: item.authorTrusted ?? true,
-            blockedBy: item.blockedBy ?? [],
+            // L-111 fail-closed default: caller must explicitly certify authorTrusted=true.
+            authorTrusted: item.authorTrusted ?? false,
+            blockedBy,
             nodeId: item.nodeId ?? null,
           },
           now,
@@ -709,10 +811,29 @@ export class BridgeStateDO extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
+    if (request.method === "POST" && url.pathname === "/outbox/progress") {
+      const body = (await request.json()) as { outboxId?: string; completedCount?: number };
+      if (!body.outboxId || typeof body.completedCount !== "number") {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const completed = this.#store.advanceOutboxProgress(body.outboxId, body.completedCount);
+      return Response.json({ ok: true, completed });
+    }
+
     if (request.method === "POST" && url.pathname === "/outbox/fail") {
-      const body = (await request.json()) as { outboxId?: string; now?: number };
+      const body = (await request.json()) as {
+        outboxId?: string;
+        now?: number;
+        completedCount?: number;
+        deferWithoutPenalty?: boolean;
+      };
       if (!body.outboxId) return Response.json({ ok: false, deadLettered: false });
-      const res = this.#store.markOutboxAttemptFailed(body.outboxId, body.now ?? now);
+      const res = this.#store.markOutboxAttemptFailed(
+        body.outboxId,
+        body.now ?? now,
+        body.completedCount,
+        Boolean(body.deferWithoutPenalty),
+      );
       if (res.nextAttemptAt !== null) {
         await this.#scheduleEarliestAlarm(res.nextAttemptAt);
       }
@@ -769,7 +890,14 @@ export class BridgeStateDO extends DurableObject<Env> {
         force?: boolean;
         now?: number;
       };
-      return Response.json(this.#store.seedIssues(body.issues, body.now ?? now, body.force));
+      try {
+        return Response.json(this.#store.seedIssues(body.issues, body.now ?? now, body.force));
+      } catch (err) {
+        if (err instanceof SeedValidationError) {
+          return Response.json({ ok: false, error: err.message }, { status: 400 });
+        }
+        throw err;
+      }
     }
 
     if (request.method === "POST" && url.pathname === "/cooldown") {
@@ -806,34 +934,47 @@ export class BridgeStateDO extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
-    if (await isKillSwitchEnabled(this.env)) {
-      if (this.#store.getNextAlarmTime() !== null) {
-        await this.ctx.storage.setAlarm(now + FSM_THRESHOLDS.infraRetryBackoffMs);
+    try {
+      if (await isKillSwitchEnabled(this.env)) {
+        return;
       }
-      return;
-    }
 
-    const dueIssues = this.#store.collectDueRetryAlarms(now);
-    for (const issueNumber of dueIssues) {
-      this.#store.applyEvent(issueNumber, { type: "dispatch.launch", killSwitch: false }, now);
-    }
-
-    const dueOutbox = this.#store.listDueOutbox(now);
-    let token: string | null = null;
-    for (const entry of dueOutbox) {
-      try {
-        token ??= await mintInstallationToken(this.env);
-        await executeEffects(token, this.env, entry.effects);
-        this.#store.ackOutbox(entry.id);
-      } catch {
-        this.#store.markOutboxAttemptFailed(entry.id, now);
+      const dueIssues = this.#store.listDueRetryAlarms(now);
+      for (const issueNumber of dueIssues) {
+        try {
+          this.#store.consumeAndLaunchDueRetry(issueNumber, now);
+        } catch {
+          /* isolate single issue launch failure so remaining retries and outbox still run */
+        }
       }
-    }
 
-    // Re-arm the earliest remaining wake-up (staggered retries, future alarm:retry:*, or >10 queued outbox rows).
-    const nextWake = this.#store.getNextAlarmTime();
-    if (nextWake !== null) {
-      await this.ctx.storage.setAlarm(Math.max(nextWake, Date.now() + 1_000));
+      const dueOutbox = this.#store.listDueOutbox(now);
+      let token: string | null = null;
+      for (const entry of dueOutbox) {
+        let completedCount = entry.completedCount;
+        try {
+          token ??= await mintInstallationToken(this.env);
+          await executeEffects(token, this.env, entry.effects, {
+            startIndex: completedCount,
+            onEffectDone: (done) => {
+              completedCount = done;
+              this.#store.advanceOutboxProgress(entry.id, done);
+            },
+          });
+          this.#store.ackOutbox(entry.id);
+        } catch {
+          this.#store.markOutboxAttemptFailed(entry.id, now, completedCount);
+        }
+      }
+    } finally {
+      const nextWake = this.#store.getNextAlarmTime();
+      if (nextWake !== null) {
+        const paused = await isKillSwitchEnabled(this.env).catch(() => true);
+        const targetTs = paused
+          ? Date.now() + FSM_THRESHOLDS.infraRetryBackoffMs
+          : Math.max(nextWake, Date.now() + 1_000);
+        await this.ctx.storage.setAlarm(targetTs);
+      }
     }
   }
 }

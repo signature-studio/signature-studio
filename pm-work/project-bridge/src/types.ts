@@ -248,6 +248,7 @@ export interface ClientErrorKvState {
   suppressedUntil: string | null;
   newBuildVersion: string | null;
   newBuildHits: number;
+  pmDispatched?: boolean;
 }
 
 export interface ClientErrorBridgeResult {

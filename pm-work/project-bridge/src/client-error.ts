@@ -130,6 +130,7 @@ const sanitizeText = (raw: string, maxLen: number, isFrame = false): string => {
     });
   }
   s = s.replace(/\b[a-z][a-z0-9+.-]{0,24}:\/\/[^\s"'<>]{1,512}/gi, "<url>");
+  s = s.replace(/(^|[^A-Za-z0-9:/\\])\/\/[^\s"'<>)\]]{1,512}/g, "$1<url>");
   s = s.replace(
     /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,6}/g,
     "<email>",
@@ -527,6 +528,7 @@ const readKv = async (
       suppressedUntil: typeof p.suppressedUntil === "string" ? p.suppressedUntil : null,
       newBuildVersion: typeof p.newBuildVersion === "string" ? p.newBuildVersion : null,
       newBuildHits: typeof p.newBuildHits === "number" && p.newBuildHits >= 0 ? p.newBuildHits : 0,
+      pmDispatched: typeof p.pmDispatched === "boolean" ? p.pmDispatched : true,
     };
   } catch {
     return null;
@@ -800,6 +802,20 @@ export const handleClientErrorReport = async (
 
       if (matched && typeof matched.number === "number") {
         const isOpen = matched.state === "open";
+        let pmDispatched = true;
+        if (isOpen) {
+          const openComments = await fetchAllIssueComments(token, matched.number);
+          const hasPmDispatchOrVerdict =
+            parseClientErrorVerdict(openComments.items).verdict !== null ||
+            openComments.items.some(
+              (c) =>
+                c.user?.login === BOT_LOGINS.bridge &&
+                typeof c.body === "string" &&
+                c.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
+                c.body.includes('"mode":"client-error"'),
+            );
+          pmDispatched = openComments.truncated || hasPmDispatchOrVerdict;
+        }
         const stats = parseStatsFromIssueBody(matched.body ?? "", matched.created_at ?? nowIso);
         const closedAtMs = parseClosedAtMs(matched.closed_at, nowMs);
         const tracksLinkedTarget =
@@ -826,6 +842,7 @@ export const handleClientErrorReport = async (
               : null,
           newBuildVersion: null,
           newBuildHits: 0,
+          pmDispatched,
         };
       }
     }
@@ -964,6 +981,28 @@ export const handleClientErrorReport = async (
         /* best-effort duplicate reconciliation per ADR-001 */
       }
 
+      // Persist KV with pmDispatched=false BEFORE dispatching PM so a transient dispatch failure
+      // leaves a durable retry marker that the open-issue path automatically redrives.
+      const baseCreatedState: ClientErrorKvState = {
+        fingerprint: fp!,
+        issueNumber: created.number,
+        issueState: "open",
+        stateReason: null,
+        count: 1 + closedHigherDuplicates.length,
+        firstSeen: nowIso,
+        lastSeen: nowIso,
+        lastGitHubSyncAt: nowIso,
+        lastBuildVersion: ver,
+        seenBuildVersions: ver ? [ver] : [],
+        verdict: null,
+        targetIssue: null,
+        suppressedUntil: null,
+        newBuildVersion: null,
+        newBuildHits: 0,
+        pmDispatched: false,
+      };
+      await writeKv(env, baseCreatedState);
+
       await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
         target: "pm",
         issue: created.number,
@@ -972,23 +1011,7 @@ export const handleClientErrorReport = async (
       });
       return kvRes(
         env,
-        {
-          fingerprint: fp!,
-          issueNumber: created.number,
-          issueState: "open",
-          stateReason: null,
-          count: 1 + closedHigherDuplicates.length,
-          firstSeen: nowIso,
-          lastSeen: nowIso,
-          lastGitHubSyncAt: nowIso,
-          lastBuildVersion: ver,
-          seenBuildVersions: ver ? [ver] : [],
-          verdict: null,
-          targetIssue: null,
-          suppressedUntil: null,
-          newBuildVersion: null,
-          newBuildHits: 0,
-        },
+        { ...baseCreatedState, pmDispatched: true },
         priorIssue ? "refiled-regression" : "created",
         {
           ...(closedHigherDuplicates.length > 0
@@ -1009,6 +1032,16 @@ export const handleClientErrorReport = async (
     const lastSyncMs = state.lastGitHubSyncAt ? Date.parse(state.lastGitHubSyncAt) : Number.NaN;
 
     if (state.issueState === "open") {
+      if (state.pmDispatched === false) {
+        const token = await getToken();
+        await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
+          target: "pm",
+          issue: state.issueNumber,
+          mode: "client-error",
+          idempotency_key: `pm:client-error:${state.issueNumber}`,
+        });
+        state = { ...state, pmDispatched: true };
+      }
       if (!isNewBuild && !Number.isNaN(lastSyncMs) && nowMs - lastSyncMs < OPEN_STATS_SYNC_MS) {
         return kvRes(env, { ...state, count: nextCount, lastSeen: nowIso }, "deduped-kv");
       }

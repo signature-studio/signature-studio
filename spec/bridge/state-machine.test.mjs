@@ -728,4 +728,74 @@ describe('FSM state-machine.ts', () => {
     assert.equal(rUntrusted.next.state, 'InReview');
     assert.equal(rUntrusted.effects.length, 0);
   });
+
+  it('pr.dequeued with killSwitch:true keeps clean InReview PR in InReview; worker.pr_opened rejects Halted/Backlog/Ready/Done', () => {
+    const inReview = {
+      ...createInitialIssueRecord(701, { isTask: true, authorTrusted: true }, T0),
+      state: 'InReview',
+      activePrNumber: 910,
+      activePrSha: SHA(3),
+    };
+
+    const cleanKsDq = transition(
+      inReview,
+      701,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(3),
+        dirty: false,
+        allRequiredGreen: true,
+        pmApproved: true,
+        priorMqRecheckCount: 0,
+        killSwitch: true,
+      },
+      T0 + 50,
+    );
+    assert.equal(cleanKsDq.next.state, 'InReview');
+    assert.equal(cleanKsDq.effects.length, 0);
+
+    const dirtyKsDq = transition(
+      inReview,
+      701,
+      {
+        type: 'pr.dequeued',
+        reason: 'MERGE_CONFLICT',
+        headSha: SHA(3),
+        dirty: true,
+        killSwitch: true,
+      },
+      T0 + 60,
+    );
+    assert.equal(dirtyKsDq.next.state, 'Ready');
+
+    for (const [label, rec] of [
+      [
+        'Halted',
+        {
+          ...createInitialIssueRecord(702, { isTask: true, authorTrusted: true }, T0),
+          state: 'Halted',
+          haltedReason: 'cr_pingpong',
+          activePrNumber: 911,
+        },
+      ],
+      ['Backlog', createInitialIssueRecord(703, { isTask: true, authorTrusted: true }, T0)],
+      ['Ready', { ...createInitialIssueRecord(704, { isTask: true, authorTrusted: true }, T0), state: 'Ready' }],
+      ['Done', { ...createInitialIssueRecord(705, { isTask: true, authorTrusted: true }, T0), state: 'Done' }],
+      ['InReview-different-PR', { ...inReview, activePrNumber: 910 }],
+    ]) {
+      const res = transition(rec, rec.issueNumber, { type: 'worker.pr_opened', prNumber: 999, headSha: SHA(4) }, T0);
+      assert.equal(res.next.state, rec.state, `${label} must stay ${rec.state}`);
+      assert.equal(res.effects.length, 0, `${label} must emit 0 effects`);
+    }
+
+    const samePrRefresh = transition(
+      inReview,
+      701,
+      { type: 'worker.pr_opened', prNumber: 910, headSha: SHA(5) },
+      T0 + 100,
+    );
+    assert.equal(samePrRefresh.next.state, 'InReview');
+    assert.equal(samePrRefresh.next.activePrSha, SHA(5));
+  });
 });

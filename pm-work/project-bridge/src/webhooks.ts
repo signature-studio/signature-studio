@@ -25,6 +25,10 @@ export type NormalizedWebhook =
         stateReason: string | null;
         closedAt: string | null;
       };
+      orphanPrCheck?: {
+        prNumber: number;
+        headRef: string;
+      };
     }
   | {
       kind: "project-event";
@@ -66,7 +70,7 @@ export type NormalizedWebhook =
     }
   | {
       kind: "dependabot";
-      mode: "run" | "recheck" | "dequeued" | "disarm";
+      mode: "run" | "recheck" | "dequeued" | "disarm" | "verify-failure";
       prNumber: number;
       headSha: string;
       conclusion?: string;
@@ -122,14 +126,13 @@ const isResetCommand = (body: string): boolean =>
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
 const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
-const DEPENDABOT_FAILURE_CONCLUSIONS = new Set([
+const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
   "failure",
   "timed_out",
   "action_required",
   "startup_failure",
-  "cancelled",
-  "stale",
 ]);
+const DEPENDABOT_VERIFY_FAILURE_CONCLUSIONS = new Set(["cancelled", "stale"]);
 const DEPENDABOT_RECHECK_CONCLUSIONS = new Set(["success", "neutral"]);
 
 /**
@@ -386,6 +389,8 @@ export const normalizeWebhook = (
         action === "reopened" ||
         action === "ready_for_review"
       ) {
+        const orphanPrCheck =
+          action === "opened" || action === "reopened" ? { prNumber, headRef } : undefined;
         if (pr.draft === true) return { kind: "ignore", reason: "draft-pr" };
         if (pr.mergeable === false || asStr(pr.mergeable_state)?.toLowerCase() === "dirty") {
           return {
@@ -395,6 +400,7 @@ export const normalizeWebhook = (
               key: `conflict:${issueNumber}`,
               ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
             },
+            ...(orphanPrCheck ? { orphanPrCheck } : {}),
             event: { type: "pr.conflict", headSha, killSwitch },
           };
         }
@@ -402,6 +408,7 @@ export const normalizeWebhook = (
           kind: "issue-event",
           issueNumber,
           idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
+          ...(orphanPrCheck ? { orphanPrCheck } : {}),
           event: { type: "worker.pr_opened", prNumber, headSha },
         };
       }
@@ -483,10 +490,19 @@ export const normalizeWebhook = (
       }
       if (headBranch.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix)) {
         const lowerConclusion = conclusion.toLowerCase();
-        if (DEPENDABOT_FAILURE_CONCLUSIONS.has(lowerConclusion)) {
+        if (DEPENDABOT_FATAL_CONCLUSIONS.has(lowerConclusion)) {
           return {
             kind: "dependabot",
             mode: "disarm",
+            prNumber,
+            headSha,
+            conclusion: lowerConclusion,
+          };
+        }
+        if (DEPENDABOT_VERIFY_FAILURE_CONCLUSIONS.has(lowerConclusion)) {
+          return {
+            kind: "dependabot",
+            mode: "verify-failure",
             prNumber,
             headSha,
             conclusion: lowerConclusion,

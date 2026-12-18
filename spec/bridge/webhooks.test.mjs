@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -10,8 +10,11 @@ import {
   resolveDispatchMode,
 } from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
-import { dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
+import { clearTokenCache, dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
 import { createMemoryKv, createMockDoStorage, installCloudflareShim, wrapDoStub } from './_helpers.mjs';
+
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 
 installCloudflareShim();
 const { normalizeWebhook, parseStructuredReport, verifyHmacSha256 } =
@@ -248,8 +251,8 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     assert.equal(restackConflict.kind, 'issue-event');
     assert.equal(restackConflict.event.type, 'pr.conflict');
 
-    // Dependabot check_suite conclusions: failure -> disarm, success -> recheck, skipped -> ignore
-    for (const badConclusion of ['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled', 'stale']) {
+    // Dependabot check_suite conclusions: fatal -> disarm, cancelled/stale -> verify-failure, success -> recheck
+    for (const fatalConclusion of ['failure', 'timed_out', 'action_required', 'startup_failure']) {
       const depFail = normalizeWebhook(
         'check_suite',
         {
@@ -258,7 +261,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           check_suite: {
             head_sha: SHA40,
             head_branch: 'dependabot/npm/hono',
-            conclusion: badConclusion,
+            conclusion: fatalConclusion,
             pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
           },
         },
@@ -266,6 +269,24 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       );
       assert.equal(depFail.kind, 'dependabot');
       assert.equal(depFail.mode, 'disarm');
+    }
+    for (const verifyConclusion of ['cancelled', 'stale']) {
+      const depVerify = normalizeWebhook(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            head_branch: 'dependabot/npm/hono',
+            conclusion: verifyConclusion,
+            pull_requests: [{ number: 45, head: { ref: 'dependabot/npm/hono' } }],
+          },
+        },
+        false,
+      );
+      assert.equal(depVerify.kind, 'dependabot');
+      assert.equal(depVerify.mode, 'verify-failure');
     }
     const depPass = normalizeWebhook(
       'check_suite',
@@ -424,6 +445,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       }),
     );
     const capped = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+      maxSubrequests: 80,
       runEffects: async () => {},
     });
     assert.equal(capped.resume?.resumeTicks, 10);
@@ -550,5 +572,188 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     const repJson = await goodReport.json();
     assert.equal(repJson.ok, true);
     assert.equal(repJson.state, 'Ready');
+
+    const badSeedBody = JSON.stringify({ issues: [{ issueNumber: 0, state: 'Ready' }] });
+    const badSeedResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', badSeedBody) },
+        body: badSeedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(badSeedResp.status, 400);
+
+    const overwriteSeedBody = JSON.stringify({
+      issues: [{ issueNumber: 88, state: 'Done', authorTrusted: false }],
+      force: true,
+    });
+    const overwriteResp = await app.fetch(
+      new Request('https://bridge/internal/seed', {
+        method: 'POST',
+        headers: { 'x-bridge-signature-256': sign('int-sec', overwriteSeedBody) },
+        body: overwriteSeedBody,
+      }),
+      {
+        ...env,
+        BRIDGE_INTERNAL_SECRET: 'int-sec',
+        BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+      },
+    );
+    assert.equal(overwriteResp.status, 200);
+    assert.equal((await overwriteResp.json()).skipped, 1);
+  });
+
+  it('L-126 closes orphan agent PR opened after issue closed and avoids consuming review-approved cooldown when checks pending', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const stub = wrapDoStub(doInst);
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-orphan',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    const closedPrs = [];
+    const prComments = [];
+    let checksPending = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_l126', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.endsWith('/issues/77')) {
+        return Response.json({ number: 77, state: 'closed', state_reason: 'completed', node_id: 'I_77' });
+      }
+      if (method === 'GET' && u.includes('/issues/950/comments')) return Response.json([]);
+      if (method === 'POST' && u.endsWith('/issues/950/comments')) {
+        prComments.push(JSON.parse(String(init.body)).body);
+        return Response.json({ id: 1 });
+      }
+      if (method === 'PATCH' && u.endsWith('/pulls/950')) {
+        closedPrs.push(JSON.parse(String(init.body)));
+        return Response.json({ number: 950, state: 'closed' });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_77' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_77' } } } });
+      }
+      if (method === 'GET' && u.includes('/check-runs')) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: checksPending ? 'in_progress' : 'completed',
+              conclusion: checksPending ? null : 'success',
+            },
+          ],
+        });
+      }
+      if (method === 'GET' && u.includes('/reviews')) {
+        return Response.json([{ id: 10, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 }]);
+      }
+      return Response.json({ id: 1 });
+    };
+
+    try {
+      const orphanBody = JSON.stringify({
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 950,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const orphanResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', orphanBody),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': 'del-orphan-950',
+          },
+          body: orphanBody,
+        }),
+        env,
+      );
+      assert.equal(orphanResp.status, 200);
+      assert.equal((await orphanResp.json()).orphanPrClosed, 950);
+      assert.equal(closedPrs.length, 1);
+      assert.equal(closedPrs[0].state, 'closed');
+      assert.match(prComments[0], /harness-v3:orphan-pr-closed issue=#77/);
+
+      await stub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            {
+              issueNumber: 80,
+              state: 'InReview',
+              isTask: true,
+              authorTrusted: true,
+              activePrNumber: 951,
+              activePrSha: SHA40,
+            },
+          ],
+        }),
+      });
+      const revBody = JSON.stringify({
+        action: 'submitted',
+        repository: REPO,
+        review: { user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 },
+        pull_request: { number: 951, head: { ref: 'agent/issue-80', sha: SHA40 } },
+      });
+      const pendingRev = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', revBody),
+            'x-github-event': 'pull_request_review',
+            'x-github-delivery': 'del-rev-1',
+          },
+          body: revBody,
+        }),
+        env,
+      );
+      assert.match((await pendingRev.json()).ignored, /checks-pending/);
+
+      checksPending = false;
+      const greenRev = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-orphan', revBody),
+            'x-github-event': 'pull_request_review',
+            'x-github-delivery': 'del-rev-2',
+          },
+          body: revBody,
+        }),
+        env,
+      );
+      const greenJson = await greenRev.json();
+      assert.equal(greenJson.ok, true);
+      assert.equal(greenJson.effects, 1);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
   });
 });

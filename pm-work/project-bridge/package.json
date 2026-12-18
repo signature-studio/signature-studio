@@ -6,7 +6,6 @@
   "scripts": {
     "build": "cf build",
     "dev": "cf dev",
-    "deploy": "cf deploy",
     "fmt": "oxfmt src cloudflare.config.ts vite.config.mts",
     "fmt:check": "oxfmt --check src cloudflare.config.ts vite.config.mts",
     "lint": "oxlint --type-aware --deny-warnings src cloudflare.config.ts vite.config.mts",

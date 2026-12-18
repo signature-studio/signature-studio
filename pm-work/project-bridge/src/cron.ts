@@ -1,5 +1,10 @@
 import { BRIDGE_CONFIG, CRON_LIMITS } from "./config.ts";
-import { executeEffects, mintInstallationToken } from "./github.ts";
+import {
+  executeEffects,
+  mintInstallationToken,
+  SubrequestBudgetError,
+  type SubrequestBudget,
+} from "./github.ts";
 import type { OutboxEntry } from "./issue-do.ts";
 import type { Env, KillSwitchResumeState, TransitionEffect } from "./types.ts";
 
@@ -88,13 +93,19 @@ export interface CronResult {
   };
   staleRecovery?: { recovered: number[] };
   outboxFlushed?: number;
+  subrequestsUsed?: number;
+  budgetExhausted?: boolean;
 }
 
+const SCHEDULED_RESERVE_SUBREQUESTS = 6;
+
 /**
- * Positive-allowlist scheduled() handler (HRN-19, L-115).
+ * Positive-allowlist scheduled() handler (HRN-19, L-115, L-130).
+ * Enforces MAX_SCHEDULED_SUBREQUESTS = 40 (with reserve for ack/fail/KV writes).
  * When agent_kill_switch === "off", executes ONLY:
  *   1. Bounded kill-switch resume drain (max 10 ticks) of Ready issues in BridgeStateDO.
- *   2. Recovery of Running leases expired >180m (incrementing substantiveFailures).
+ *   2. Recovery of Running leases expired >180m (max 8/tick, incrementing substantiveFailures).
+ *   3. Flushing due durable outbox entries already committed by webhook/cron transitions.
  * Never scans GitHub comments and never relaunches Halted or Backlog issues.
  */
 export const handleScheduled = async (
@@ -103,105 +114,207 @@ export const handleScheduled = async (
   doStub: DurableObjectStub | null,
   options?: {
     nowMs?: number;
-    runEffects?: (effects: readonly TransitionEffect[]) => Promise<void>;
+    maxSubrequests?: number;
+    runEffects?: (
+      effects: readonly TransitionEffect[],
+      meta?: {
+        startIndex?: number;
+        budget?: SubrequestBudget;
+        onEffectDone?: (completedCount: number) => Promise<void> | void;
+      },
+    ) => Promise<void>;
   },
 ): Promise<CronResult> => {
   const nowMs = options?.nowMs ?? Date.now();
   const cron = controller.cron ?? "";
+  const totalLimit = options?.maxSubrequests ?? CRON_LIMITS.maxScheduledSubrequests;
+  const workLimit = Math.max(1, totalLimit - SCHEDULED_RESERVE_SUBREQUESTS);
+  const budget: SubrequestBudget = { used: 0, limit: workLimit };
+  let budgetExhausted = false;
 
+  const hasWorkBudget = (needed = 1): boolean => {
+    if (budget.used + needed > budget.limit) {
+      budgetExhausted = true;
+      return false;
+    }
+    return true;
+  };
+
+  budget.used++; // KILL_SWITCH_KV read
   if (await isKillSwitchEnabled(env)) {
     await markKillSwitchResumePending(env, nowMs);
-    return { scheduled: true, cron, killSwitch: true, skipped: true };
+    return { scheduled: true, cron, killSwitch: true, skipped: true, subrequestsUsed: budget.used };
   }
   if (!doStub) {
-    return { scheduled: true, cron, killSwitch: false, skipped: true };
+    return {
+      scheduled: true,
+      cron,
+      killSwitch: false,
+      skipped: true,
+      subrequestsUsed: budget.used,
+    };
   }
 
   let cachedToken: string | null = null;
   const dispatchEffects = async (
     effects: readonly TransitionEffect[],
     outboxId?: string | null,
+    startIndex = 0,
   ): Promise<boolean> => {
-    if (effects.length === 0) return true;
+    if (effects.length === 0 || startIndex >= effects.length) return true;
+    if (!hasWorkBudget(1)) {
+      if (outboxId) {
+        await doStub
+          .fetch("https://do/outbox/fail", {
+            method: "POST",
+            body: JSON.stringify({
+              outboxId,
+              now: nowMs,
+              completedCount: startIndex,
+              deferWithoutPenalty: true,
+            }),
+          })
+          .catch(() => {});
+      }
+      return false;
+    }
+    let completedCount = startIndex;
+    const onEffectDone = async (done: number): Promise<void> => {
+      completedCount = done;
+      if (outboxId) {
+        budget.used++;
+        await doStub
+          .fetch("https://do/outbox/progress", {
+            method: "POST",
+            body: JSON.stringify({ outboxId, completedCount: done }),
+          })
+          .catch(() => {});
+      }
+    };
     try {
       if (options?.runEffects) {
-        await options.runEffects(effects);
-      } else {
-        cachedToken ??= await mintInstallationToken(env, nowMs);
-        await executeEffects(cachedToken, env, effects);
-      }
-      if (outboxId) {
-        await doStub.fetch("https://do/outbox/ack", {
-          method: "POST",
-          body: JSON.stringify({ outboxId }),
+        await options.runEffects(effects.slice(startIndex), {
+          startIndex,
+          budget,
+          onEffectDone,
         });
+      } else {
+        if (!cachedToken) {
+          if (!hasWorkBudget(1)) throw new SubrequestBudgetError(budget.used + 1, budget.limit);
+          budget.used++;
+          cachedToken = await mintInstallationToken(env, nowMs);
+        }
+        await executeEffects(cachedToken, env, effects, {
+          startIndex,
+          budget,
+          onEffectDone,
+        });
+      }
+      if (outboxId && completedCount < effects.length) {
+        budget.used++;
+        await doStub
+          .fetch("https://do/outbox/ack", {
+            method: "POST",
+            body: JSON.stringify({ outboxId }),
+          })
+          .catch(() => {});
       }
       return true;
-    } catch {
+    } catch (err) {
+      const isBudgetErr = err instanceof SubrequestBudgetError;
+      if (isBudgetErr) budgetExhausted = true;
       if (outboxId) {
-        await doStub.fetch("https://do/outbox/fail", {
-          method: "POST",
-          body: JSON.stringify({ outboxId, now: nowMs }),
-        });
+        await doStub
+          .fetch("https://do/outbox/fail", {
+            method: "POST",
+            body: JSON.stringify({
+              outboxId,
+              now: nowMs,
+              completedCount,
+              deferWithoutPenalty: isBudgetErr,
+            }),
+          })
+          .catch(() => {});
       }
       return false;
     }
   };
 
   let resume: CronResult["resume"];
+  budget.used++; // BRIDGE_STATE_KV read
   const resumeState = await readKillSwitchResumeState(env);
-  if (resumeState?.resumePending) {
+  if (resumeState?.resumePending && hasWorkBudget(2)) {
     const nextTicks = resumeState.resumeTicks + 1;
+    // Cap batch size so each launch (~3 subrequests) stays comfortably inside the 40-subrequest budget.
+    const remainingBudgetLaunches = Math.max(1, Math.floor((budget.limit - budget.used - 2) / 3));
+    const drainLimit = Math.min(CRON_LIMITS.maxLaunchesPerSweep, remainingBudgetLaunches);
+    budget.used++;
     const drainRes = await doStub.fetch("https://do/cron/drain-ready", {
       method: "POST",
-      body: JSON.stringify({ limit: CRON_LIMITS.maxLaunchesPerSweep, now: nowMs }),
+      body: JSON.stringify({ limit: drainLimit, now: nowMs }),
     });
-    const drained = (await drainRes.json()) as {
-      launched: number[];
-      remaining: number;
-      effects: TransitionEffect[];
-      outboxId?: string | null;
-    };
-    await dispatchEffects(drained.effects, drained.outboxId);
-    const hitCap = drained.remaining > 0 && nextTicks >= CRON_LIMITS.maxResumeTicks;
-    const cleared = drained.remaining === 0 || hitCap;
-    await writeKillSwitchResumeState(env, {
-      lastSeen: "off",
-      resumePending: !cleared,
-      resumeTicks: cleared ? 0 : nextTicks,
-      ...(hitCap ? { unprocessedCount: drained.remaining } : {}),
-      updatedAt: new Date(nowMs).toISOString(),
-    });
-    resume = {
-      launched: drained.launched,
-      remaining: drained.remaining,
-      resumeTicks: nextTicks,
-      resumePending: !cleared,
-      ...(hitCap ? { maxResumeTicksReached: true } : {}),
-    };
+    if (drainRes.ok) {
+      const drained = (await drainRes.json()) as {
+        launched: number[];
+        remaining: number;
+        effects: TransitionEffect[];
+        outboxId?: string | null;
+      };
+      await dispatchEffects(drained.effects, drained.outboxId);
+      const hitCap = drained.remaining > 0 && nextTicks >= CRON_LIMITS.maxResumeTicks;
+      const cleared = drained.remaining === 0 || hitCap;
+      budget.used++;
+      await writeKillSwitchResumeState(env, {
+        lastSeen: "off",
+        resumePending: !cleared,
+        resumeTicks: cleared ? 0 : nextTicks,
+        ...(hitCap ? { unprocessedCount: drained.remaining } : {}),
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+      resume = {
+        launched: drained.launched,
+        remaining: drained.remaining,
+        resumeTicks: nextTicks,
+        resumePending: !cleared,
+        ...(hitCap ? { maxResumeTicksReached: true } : {}),
+      };
+    }
   }
 
-  const recoverRes = await doStub.fetch("https://do/cron/recover-stale", {
-    method: "POST",
-    body: JSON.stringify({ limit: CRON_LIMITS.maxDeadRecoveriesPerTick, now: nowMs }),
-  });
-  const recovered = (await recoverRes.json()) as {
-    recovered: number[];
-    effects: TransitionEffect[];
-    outboxId?: string | null;
-  };
-  await dispatchEffects(recovered.effects, recovered.outboxId);
+  let recoveredList: number[] = [];
+  if (hasWorkBudget(2)) {
+    const remainingBudgetRecov = Math.max(1, Math.floor((budget.limit - budget.used - 1) / 3));
+    const recovLimit = Math.min(CRON_LIMITS.maxDeadRecoveriesPerTick, remainingBudgetRecov);
+    budget.used++;
+    const recoverRes = await doStub.fetch("https://do/cron/recover-stale", {
+      method: "POST",
+      body: JSON.stringify({ limit: recovLimit, now: nowMs }),
+    });
+    if (recoverRes.ok) {
+      const recovered = (await recoverRes.json()) as {
+        recovered: number[];
+        effects: TransitionEffect[];
+        outboxId?: string | null;
+      };
+      recoveredList = recovered.recovered;
+      await dispatchEffects(recovered.effects, recovered.outboxId);
+    }
+  }
 
   let outboxFlushed = 0;
-  const dueRes = await doStub.fetch("https://do/outbox/due", {
-    method: "POST",
-    body: JSON.stringify({ now: nowMs, limit: CRON_LIMITS.maxDeadRecoveriesPerTick }),
-  });
-  if (dueRes.ok) {
-    const dueBody = (await dueRes.json()) as { entries?: OutboxEntry[] };
-    for (const entry of dueBody.entries ?? []) {
-      const ok = await dispatchEffects(entry.effects, entry.id);
-      if (ok) outboxFlushed++;
+  if (hasWorkBudget(2)) {
+    budget.used++;
+    const dueRes = await doStub.fetch("https://do/outbox/due", {
+      method: "POST",
+      body: JSON.stringify({ now: nowMs, limit: CRON_LIMITS.maxDeadRecoveriesPerTick }),
+    });
+    if (dueRes.ok) {
+      const dueBody = (await dueRes.json()) as { entries?: OutboxEntry[] };
+      for (const entry of dueBody.entries ?? []) {
+        if (!hasWorkBudget(1)) break;
+        const ok = await dispatchEffects(entry.effects, entry.id, entry.completedCount ?? 0);
+        if (ok) outboxFlushed++;
+      }
     }
   }
 
@@ -210,7 +323,9 @@ export const handleScheduled = async (
     cron,
     killSwitch: false,
     ...(resume ? { resume } : {}),
-    staleRecovery: { recovered: recovered.recovered },
+    staleRecovery: { recovered: recoveredList },
     ...(outboxFlushed > 0 ? { outboxFlushed } : {}),
+    subrequestsUsed: budget.used,
+    ...(budgetExhausted ? { budgetExhausted: true } : {}),
   };
 };

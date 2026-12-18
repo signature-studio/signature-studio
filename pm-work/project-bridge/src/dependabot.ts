@@ -3,6 +3,7 @@ import {
   BRIDGE_CONFIG,
   DEPENDABOT_ALLOWED_FILE_RE,
   FSM_THRESHOLDS,
+  isNonBlockingCheckName,
   resolveDispatchMode,
 } from "./config.ts";
 import {
@@ -12,6 +13,7 @@ import {
   ghRest,
   hasOcPmApproval,
   inspectCommitChecks,
+  type CheckRunSummary,
 } from "./github.ts";
 import type { Env, IssueRecord, PrRecord } from "./types.ts";
 
@@ -34,7 +36,30 @@ export interface PullFileEntry {
   status?: string;
 }
 
-export type DependabotMode = "run" | "recheck" | "dequeued" | "disarm";
+export type DependabotMode = "run" | "recheck" | "dequeued" | "disarm" | "verify-failure";
+
+const FATAL_DEPENDABOT_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "action_required",
+  "startup_failure",
+  "cancelled",
+  "stale",
+]);
+
+const latestRunsForVerify = (runs: readonly CheckRunSummary[]): CheckRunSummary[] => {
+  const byName = new Map<string, CheckRunSummary>();
+  const unnamed: CheckRunSummary[] = [];
+  for (const r of runs) {
+    if (!r.name) {
+      unnamed.push(r);
+      continue;
+    }
+    const prev = byName.get(r.name);
+    if (!prev || (r.id ?? 0) >= (prev.id ?? 0)) byName.set(r.name, r);
+  }
+  return [...byName.values(), ...unnamed];
+};
 
 export interface DependabotDecision {
   next: PrRecord;
@@ -218,10 +243,65 @@ export const processDependabotWebhook = async (
   const existingRes = await doStub.fetch(`https://do/dependabot/${prNumber}`);
   const { pr: existing } = (await existingRes.json()) as { pr: PrRecord | null };
 
+  let effectiveMode: Exclude<DependabotMode, "verify-failure"> =
+    mode === "verify-failure" ? "disarm" : mode;
+  if (mode === "verify-failure") {
+    const commitRuns = await fetchCommitCheckRuns(token, headSha);
+    const fallbackRec: PrRecord = existing ?? {
+      prNumber,
+      headSha,
+      state: "Pending",
+      dispatchedSha: null,
+      lastRecheckAt: null,
+      updatedAt: now,
+    };
+    if (commitRuns.truncated) {
+      return {
+        next: fallbackRec,
+        dispatch: null,
+        reason: "unverified-check-runs",
+        skipPersist: true,
+      };
+    }
+    const blocking = latestRunsForVerify(commitRuns.runs).filter(
+      (r) =>
+        !isNonBlockingCheckName(r.name) &&
+        !(
+          r.status?.toLowerCase() === "completed" &&
+          r.conclusion?.toLowerCase() === "cancelled" &&
+          !r.started_at
+        ),
+    );
+    if (
+      blocking.some(
+        (r) => r.status?.toLowerCase() !== "completed" || typeof r.conclusion !== "string",
+      )
+    ) {
+      return {
+        next: fallbackRec,
+        dispatch: null,
+        reason: "checks-pending",
+        skipPersist: true,
+      };
+    }
+    const hasVerifiedFatal = blocking.some((r) =>
+      FATAL_DEPENDABOT_CONCLUSIONS.has((r.conclusion ?? "").toLowerCase()),
+    );
+    if (!hasVerifiedFatal) {
+      return {
+        next: fallbackRec,
+        dispatch: null,
+        reason: "superseded-by-newer-run",
+        skipPersist: true,
+      };
+    }
+    effectiveMode = "disarm";
+  }
+
   let pull: DependabotPullSummary = { number: prNumber, head: { sha: headSha } };
   let files: PullFileEntry[] = [];
   let filesTruncated = false;
-  if (mode !== "disarm") {
+  if (effectiveMode !== "disarm") {
     pull = await ghRest<DependabotPullSummary>(
       token,
       "GET",
@@ -233,7 +313,7 @@ export const processDependabotWebhook = async (
   }
 
   const decision = decideDependabotAction(
-    mode,
+    effectiveMode,
     pull,
     files,
     existing,

@@ -123,7 +123,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.deepEqual(r.recovered, [20]);
     assert.equal(store.getIssue(20)?.substantiveFailures, 1);
 
-    // Seed idempotency: force=false skips existing, force=true updates
+    // Seed idempotency: force=false skips existing, force=true updates; authorTrusted defaults false (L-111)
     const s1 = store.seedIssues(
       [
         { issueNumber: 20, state: 'Backlog' },
@@ -134,6 +134,9 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     );
     assert.deepEqual(s1, { inserted: 1, updated: 0, skipped: 1 });
     assert.equal(store.getIssue(20)?.state, 'Running');
+    assert.equal(store.getIssue(30)?.authorTrusted, false);
+    assert.throws(() => store.seedIssues([{ issueNumber: -5, state: 'Ready' }], T0), /Invalid issueNumber/);
+    assert.throws(() => store.seedIssues([{ issueNumber: 31, state: 'Bogus' }], T0), /Invalid state/);
     const s2 = store.seedIssues([{ issueNumber: 20, state: 'Backlog' }], T0 + 6000, true);
     assert.deepEqual(s2, { inserted: 0, updated: 1, skipped: 0 });
     assert.equal(store.getIssue(20)?.state, 'Backlog');
@@ -277,12 +280,24 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(storage.alarms.length, alarmsBeforeKs + 1);
     ksKv.store.set('agent_kill_switch', 'off');
 
-    // Simulate transient GitHub failure -> marks outbox failed & schedules alarm
+    // Per-effect checkpoint: advancing progress saves completedCount so retry never replays effect #0
+    const progRes = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/progress', {
+          method: 'POST',
+          body: JSON.stringify({ outboxId: openedRes.outboxId, completedCount: 1 }),
+        }),
+      )
+    ).json();
+    assert.equal(progRes.ok, true);
+    assert.equal(progRes.completed, false);
+
+    // Simulate transient GitHub failure on effect #1 -> saves completedCount=1 & schedules alarm
     const fail1 = await (
       await doInst.fetch(
         new Request('https://do/outbox/fail', {
           method: 'POST',
-          body: JSON.stringify({ outboxId: openedRes.outboxId, now: T0 }),
+          body: JSON.stringify({ outboxId: openedRes.outboxId, now: T0, completedCount: 1 }),
         }),
       )
     ).json();
@@ -290,7 +305,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(fail1.nextAttemptAt, T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
     assert.equal(storage.alarms.at(-1), T0 + FSM_THRESHOLDS.outboxBaseRetryMs);
 
-    // Before backoff expires -> not due; after backoff expires -> due
+    // Before backoff expires -> not due; after backoff expires -> due with completedCount=1 preserved
     const dueEarly = await (
       await doInst.fetch(
         new Request('https://do/outbox/due', {
@@ -311,14 +326,21 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     ).json();
     assert.equal(dueReady.entries.length, 1);
     assert.equal(dueReady.entries[0].id, openedRes.outboxId);
+    assert.equal(dueReady.entries[0].completedCount, 1);
 
-    // Ack removes entry
-    await doInst.fetch(
-      new Request('https://do/outbox/ack', {
-        method: 'POST',
-        body: JSON.stringify({ outboxId: openedRes.outboxId }),
-      }),
-    );
+    // Advancing progress to effects.length auto-deletes the outbox entry cleanly
+    const progDone = await (
+      await doInst.fetch(
+        new Request('https://do/outbox/progress', {
+          method: 'POST',
+          body: JSON.stringify({
+            outboxId: openedRes.outboxId,
+            completedCount: dueReady.entries[0].effects.length,
+          }),
+        }),
+      )
+    ).json();
+    assert.equal(progDone.completed, true);
     const afterAck = await (
       await doInst.fetch(
         new Request('https://do/outbox/due', {

@@ -241,4 +241,55 @@ describe('cron.ts (HRN-19 / L-115 / L-130 scheduled allowlist)', () => {
       clearTokenCache();
     }
   });
+
+  it('enforces MAX_SCHEDULED_SUBREQUESTS=40 budget and degrades safely on non-OK DO responses', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv({
+      [BRIDGE_CONFIG.killSwitchResumeStateKey]: JSON.stringify({
+        lastSeen: 'on',
+        resumePending: true,
+        resumeTicks: 0,
+        updatedAt: new Date(T0).toISOString(),
+      }),
+    });
+    const env = { KILL_SWITCH_KV: ksKv, BRIDGE_STATE_KV: stateKv };
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, env);
+    const doStub = wrapDoStub(doInst);
+
+    await doStub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: Array.from({ length: 15 }, (_, i) => ({
+          issueNumber: 500 + i,
+          state: 'Ready',
+          isTask: true,
+          authorTrusted: true,
+        })),
+        now: T0,
+      }),
+    });
+
+    const budgeted = await handleScheduled({ cron: '*/2 * * * *' }, env, doStub, {
+      nowMs: T0 + 10_000,
+      maxSubrequests: CRON_LIMITS.maxScheduledSubrequests,
+      runEffects: async (fx, meta) => {
+        if (meta?.budget) meta.budget.used += fx.length;
+      },
+    });
+    assert.ok((budgeted.subrequestsUsed ?? 0) <= CRON_LIMITS.maxScheduledSubrequests);
+    assert.ok((budgeted.resume?.launched.length ?? 0) <= 10);
+    assert.ok((budgeted.resume?.remaining ?? 0) >= 5);
+
+    // Non-OK DO response degrades without throwing or crashing scheduled()
+    const failingStub = {
+      async fetch() {
+        return new Response('DO internal error', { status: 500 });
+      },
+    };
+    const degraded = await handleScheduled({ cron: '*/2 * * * *' }, env, failingStub, {
+      nowMs: T0 + 20_000,
+    });
+    assert.equal(degraded.scheduled, true);
+    assert.deepEqual(degraded.staleRecovery?.recovered, []);
+  });
 });

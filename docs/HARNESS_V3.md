@@ -37,6 +37,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 | `InReview` | `pr.closed_unmerged` | — | `Ready`→`Running` | clear PR |
 | `InReview`/`Running` | `operator.sendback` | trusted operator | `Running` | `reason=operator-sendback` |
 | any | `issue.closed` | — | `Done` | unblock dependents in one SQL transaction; on `completed` Task, dispatch `pm` (`replenish`) |
+| `Done` (closed issue) | `pull_request` `opened`/`reopened` (`agent/issue-N`) | verified `oc-worker[bot]` same-repo PR (`L-126`) | `Done` | close orphan PR with idempotent `<!-- harness-v3:orphan-pr-closed issue=#N -->` comment; keep Project `Done` |
 
 ## 3. Halts and escalation
 
@@ -117,7 +118,7 @@ curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":false}
 
 Rollback on any anomaly: set the kill switch to `on`, then run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>`, smoke-check, and set it back to `off`.
 
-Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256). Everything else returns 404. `POST /internal/report` (HMAC, `BRIDGE_INTERNAL_SECRET`) stays server-side, unused by Actions.
+Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256). Everything else returns 404. HMAC-authenticated (`BRIDGE_INTERNAL_SECRET`) operator/internal routes: `POST /internal/report` (server-side, unused by Actions) and `POST /internal/seed` (insert-only cutover seeding with validated schema and `authorTrusted` defaulting to `false`).
 
 ## 8. Operator discipline
 

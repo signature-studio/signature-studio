@@ -68,7 +68,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     const res = sanitizeClientErrorPayload(
       basePayload({
         message:
-          'Bearer secret_token_12345 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.sig_abc alice@example.com @pycabbage C:\\Users\\alice\\MyBeat.flp /home/alice/secret.wav 192.168.1.42 <!-- x --> ```js',
+          'Bearer secret_token_12345 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.sig_abc alice@example.com @pycabbage //cdn.example.invalid/private/token C:\\Users\\alice\\MyBeat.flp /home/alice/secret.wav 192.168.1.42 <!-- x --> ```js',
         pagePath: '/home/alice/private',
       }),
     );
@@ -77,6 +77,7 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
     assert.equal(res.payload.message.includes('eyJhbGci'), false);
     assert.equal(res.payload.message.includes('alice@example.com'), false);
     assert.equal(res.payload.message.includes('@pycabbage'), false);
+    assert.equal(res.payload.message.includes('cdn.example.invalid'), false);
     assert.equal(res.payload.message.includes('C:\\Users\\alice'), false);
     assert.equal(res.payload.message.includes('/home/alice'), false);
     assert.equal(res.payload.message.includes('192.168.1.42'), false);
@@ -479,6 +480,43 @@ describe('client-error.ts (L-129 ClientErrorBridge RPC)', () => {
           target: { title: '[client-error] page-error: Script error.', body: probeBody },
         });
         assert.equal(npCheck.ok, true, npCheck.error);
+      },
+    );
+
+    // 6. Retry-safe PM dispatch: transient dispatch failure persists pmDispatched=false and retries on next hit
+    let failPmOnce = true;
+    let pmPosts = 0;
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_pmretry', expires_at: new Date(T0 + 9999_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) return Response.json({ items: [] });
+        if (method === 'POST' && u.endsWith('/issues')) return Response.json({ number: 991 });
+        if (method === 'POST' && u.endsWith('/issues/991/comments')) {
+          pmPosts++;
+          if (failPmOnce) {
+            failPmOnce = false;
+            return new Response('Bad Gateway', { status: 502 });
+          }
+          return Response.json({ id: 9910 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const pRetry = basePayload({ message: 'pm-dispatch-transient-retry crash' });
+        const firstFail = await handleClientErrorReport(pRetry, env, { nowMs: T0 + 5 * 60 * 60_000 });
+        assert.equal(firstFail.ok, false);
+        assert.equal(firstFail.retryable, true);
+        assert.equal(pmPosts, 1);
+
+        // Next hit within 30m stats window STILL redrives PM dispatch because pmDispatched=false in KV!
+        const secondOk = await handleClientErrorReport(pRetry, env, { nowMs: T0 + 5 * 60 * 60_000 + 5000 });
+        assert.equal(secondOk.ok, true);
+        assert.equal(secondOk.issueNumber, 991);
+        assert.equal(pmPosts, 2);
       },
     );
   });
