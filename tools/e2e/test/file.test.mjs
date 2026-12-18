@@ -14,6 +14,7 @@ import {
   savedFiles,
   slicePageLogSince,
   verifyReloadedProject,
+  waitOpened,
   writeAndWait,
   writtenCase,
 } from '../lib/file.mjs';
@@ -68,6 +69,7 @@ function makeFlp({ channels = 2, generator = 'Sytrus', insert = 'Fruity Delay 3'
 
 function makeMockGuest({
   pageLog = [],
+  engineLog = [],
   saved = [],
   state = 'engine-idle',
   title = 'NewStuff.flp - FL Studio',
@@ -77,6 +79,7 @@ function makeMockGuest({
 } = {}) {
   const model = {
     pageLog: [...pageLog],
+    engineLog: [...engineLog],
     saved: [...saved],
     state,
     title,
@@ -93,6 +96,7 @@ function makeMockGuest({
   const win = {
     __app: {
       pageLog: () => model.pageLog,
+      engineLog: () => model.engineLog,
       saved: model.saved,
       deskDumpBase64: async () => ({ windows: formatDump() }),
       guestText: () => ({ memBytes: 1024, best: { lines: model.guestTextLines, marker: '', enc: 'utf16le', offset: 0 }, near: [] }),
@@ -630,4 +634,113 @@ test('pageLog baseline stays accurate across PAGE_LOG_LIMIT (5000) front-splicin
   // 4) If the pre-action tail fingerprint cannot be found at all, slicePageLogSince fails closed (returns [] rather than unscoped pre-action lines)
   const unrelatedLog = ['[info] the engine finished writing a file "stale.flp" (4096 bytes)'];
   assert.deepEqual(slicePageLogSince(unrelatedLog, baseCross), []);
+});
+
+test('waitOpened ignores transient popup st.title ("Song info") while mainTitle is unchanged, and exits once mainTitle updates (#2177)', async () => {
+  const { guest, model } = makeMockGuest({
+    state: 'engine-idle',
+    title: 'Song info',
+    windows: [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'FL Studio 2025' }],
+  });
+
+  let polls = 0;
+  const origState = guest.state.bind(guest);
+  guest.state = async () => {
+    polls++;
+    if (polls === 4) {
+      model.windows = [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'NewStuff.flp - FL Studio 2025' }];
+    }
+    return origState();
+  };
+
+  const res = await waitOpened(guest, {
+    box: 'explorer',
+    name: 'NewStuff.flp',
+    before: { title: 'FL Studio 2025' },
+    logStart: 0,
+    ms: 500,
+    minWaitMs: 0,
+    pollMs: 5,
+    settleMs: 0,
+    missingSettleMs: 0,
+  });
+
+  assert.ok(polls >= 4, `expected waitOpened to keep polling past popup st.title until mainTitle updated (polls=${polls})`);
+  assert.equal(res.opened, true);
+  assert.equal(res.titleChanged, true);
+  assert.equal(res.title, 'NewStuff.flp - FL Studio 2025');
+  assert.equal(res.mainTitle, 'NewStuff.flp - FL Studio 2025');
+  assert.equal(res.pageTitle, 'Song info');
+});
+
+test('waitOpened does not exit early on transient windowTable failure or persistent popup when mainTitle stays unchanged (#2177)', async () => {
+  const { guest, model } = makeMockGuest({
+    state: 'engine-idle',
+    title: 'Problems loading the project',
+    windows: [{ lid: 1, cls: 'TFruityLoopsMainForm', title: 'FL Studio 2025' }],
+  });
+
+  const baseEv = guest.ev.bind(guest);
+  let dumpCalls = 0;
+  guest.ev = async (expr) => {
+    if (expr.includes('deskDumpBase64')) {
+      dumpCalls++;
+      if (dumpCalls === 1) throw new Error('transient dump failure');
+    }
+    return baseEv(expr);
+  };
+
+  const timedOut = await waitOpened(guest, {
+    box: 'explorer',
+    name: 'NewStuff.flp',
+    before: { title: 'FL Studio 2025' },
+    logStart: 0,
+    ms: 40,
+    minWaitMs: 0,
+    pollMs: 5,
+    settleMs: 0,
+    missingSettleMs: 0,
+  });
+
+  assert.ok(dumpCalls >= 2, `expected polling to continue past transient dump failure (dumpCalls=${dumpCalls})`);
+  assert.equal(timedOut.opened, false);
+  assert.equal(timedOut.titleChanged, false);
+  assert.equal(timedOut.title, 'FL Studio 2025');
+  assert.equal(timedOut.pageTitle, 'Problems loading the project');
+
+  // Exits cleanly when engineLog records the filename even if mainTitle stays unchanged (e.g., reopening same file)
+  model.engineLog.push('[err] open: NewStuff.flp');
+  const byLog = await waitOpened(guest, {
+    box: 'explorer',
+    name: 'NewStuff.flp',
+    before: { title: 'FL Studio 2025' },
+    logStart: 0,
+    ms: 500,
+    minWaitMs: 0,
+    pollMs: 5,
+    settleMs: 0,
+    missingSettleMs: 0,
+  });
+  assert.equal(byLog.opened, true);
+  assert.equal(byLog.titleChanged, false);
+  assert.equal(byLog.logHit, '[err] open: NewStuff.flp');
+
+  // Re-reads engineLog after post-loop settle so a log hit arriving during settle is not lost
+  model.engineLog.length = 0;
+  setTimeout(() => {
+    model.engineLog.push('[err] open: Settled.flp');
+  }, 15);
+  const bySettleLog = await waitOpened(guest, {
+    box: 'explorer',
+    name: 'Settled.flp',
+    before: { title: 'FL Studio 2025' },
+    logStart: 0,
+    ms: 10,
+    minWaitMs: 0,
+    pollMs: 5,
+    settleMs: 35,
+    missingSettleMs: 0,
+  });
+  assert.equal(bySettleLog.opened, true);
+  assert.equal(bySettleLog.logHit, '[err] open: Settled.flp');
 });

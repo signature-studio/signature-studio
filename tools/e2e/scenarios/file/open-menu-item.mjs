@@ -3,7 +3,7 @@ import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
 import { menuPath } from '../../lib/common.mjs';
 import { dismissProblems } from '../../lib/flow.mjs';
-import { dataPath, giveFiles, logSince, waitBox, waitOpened } from '../../lib/file.mjs';
+import { dataPath, giveFiles, logSince, mainTitle, waitBox, waitOpened } from '../../lib/file.mjs';
 
 export default defineScenario({
   id: 'file/open-menu-item',
@@ -11,7 +11,7 @@ export default defineScenario({
   async run(ctx) {
     const { guest, cdp, repo } = ctx;
     await dismissProblems(guest);
-    const before = await guest.state();
+    const before = { title: await mainTitle(guest) };
     const logStart = (await guest.ev('window.__app.engineLog().length').catch(() => 0)) ?? 0;
     const id = await menuPath(guest, ['File', '#3']);
     const box = await waitBox(guest, 30000);
