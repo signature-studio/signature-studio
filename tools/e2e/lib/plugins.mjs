@@ -2,8 +2,8 @@
 // A plugin is put in a Mixer insert slot from the Plugin database: a slow double-click selects Insert 1 (its panel with Slot 1..10 appears at the right edge of the Mixer window);
 // a click on Slot 1 opens the picker (More plugins..., Plugin database, Categories / Simple / Tree); the Plugin database item opens the Browser's Plugin database (Installed).
 // The places are fractions of the Mixer window's size (measured at 4k-dpr1: the window is 3436 x 500 guest px). The UI is drawn at the display's scale, so the places follow the window.
-// The insertion is not reachable in this build (#1508; Issue #1550, measured at 4k-dpr1 in shard 1/11; Issue #1785): the Installed folder's listing is a count (the engine's enum-dir
-// line, read from the page's log) and its rows change the picture, but the entry's row is not located (the listing's order and the row's place are not known), so insertFromDatabase stops there (no entry is chosen).
+// The insertion stops when the row cannot be located (#1508; Issue #1550, measured at 4k-dpr1 in shard 1/11; Issue #1785; Issue #2253): the Installed listings write both
+// counts (`enum-dir`) and deterministic sorted entry names (`enum-dir-entries`) in the page's engine log, and its rows change the picture, so the row is located once INSTALLED_ROW is measured.
 // Pure parts (the row and the source of a generated scenario) come first; the runtime parts use the page's reads (window table, engine log, picture) and real mouse and key events.
 import { windowTable, openLids, newWindows, pixelHashRegion, guestText } from './common.mjs';
 import { absoluteRect } from './dump.mjs';
@@ -22,7 +22,95 @@ export const INSTALLED_ROW = null;
 export const POPUP = 'TQuickPopupMenuWindow';
 export const MIXER = 'TFXForm';
 export const DB_TEXT = /Plugin database\\Installed/;
+const INSTALLED_UNDER = /[\\/]plugin database[\\/]installed[\\/]/i;
 const ENUM_INSTALLED = /enum-dir: (\d+) ".*Plugin database\\Installed\\\*\.\*"/;
+const ENUM_DIR = /enum-dir: (\d+) "([^"]*)"/;
+const ENUM_ENTRIES = /^(?:\[err\]\s+)?enum-dir-entries: (\d+)(.*)$/;
+const PLUGIN_EXT = /\.(?:fst|nfo)$/i;
+
+function decodeQuotedUnits(s) {
+  return String(s).replace(/\\u([0-9A-Fa-f]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+/** parses a single `enum-dir-entries: <count> "<name>" ...` line (from lift/runtime/ss_vfs.c #2253); returns raw entry names in engine order, or null if malformed / count mismatch */
+export function parseEnumDirEntries(line) {
+  const m = ENUM_ENTRIES.exec(String(line ?? ''));
+  if (!m) return null;
+  const expected = Number(m[1]);
+  const rest = m[2];
+  if (rest.trimEnd().replace(/\s+"[^"]*"/g, '') !== '') return null;
+  const entries = [];
+  for (const qm of rest.matchAll(/"([^"]*)"/g)) {
+    entries.push(decodeQuotedUnits(qm[1]));
+  }
+  return entries.length === expected ? entries : null;
+}
+
+function normalizeDisplayEntries(rawEntries) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of rawEntries) {
+    const name = raw.replace(PLUGIN_EXT, '');
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
+/** pairs every `enum-dir` under `Plugin database\Installed\` with its following `enum-dir-entries` line; latest listing wins per normalized path */
+export function installedListings(lines) {
+  const byPath = new Map();
+  let pending = null;
+  for (const raw of Array.isArray(lines) ? lines : []) {
+    const line = String(raw ?? '');
+    const dir = ENUM_DIR.exec(line);
+    if (dir) {
+      const path = decodeQuotedUnits(dir[2]);
+      pending = INSTALLED_UNDER.test(path) ? { path, count: Number(dir[1]) } : null;
+      continue;
+    }
+    if (pending && ENUM_ENTRIES.test(line)) {
+      const rawEntries = parseEnumDirEntries(line);
+      if (rawEntries !== null && rawEntries.length === pending.count) {
+        const key = pending.path.replace(/\//g, '\\').toLowerCase();
+        byPath.set(key, {
+          path: pending.path,
+          count: pending.count,
+          rawEntries,
+          entries: normalizeDisplayEntries(rawEntries),
+        });
+      }
+      pending = null;
+    }
+  }
+  return [...byPath.values()];
+}
+
+/** deterministic sorted display-name order from `enum-dir-entries` lines under `Plugin database\Installed\`; returns null when no `enum-dir-entries` listing is in `lines`, or `[]` when listings exist but do not contain `name` */
+export function installedOrder(lines, name = null, { kind = null } = {}) {
+  const listings = installedListings(lines);
+  if (listings.length === 0) return null;
+  if (!name) {
+    const root = listings.find((l) => /[\\/]plugin database[\\/]installed[\\/]\*\.\*$/i.test(l.path));
+    return (root ?? listings[0]).entries;
+  }
+  const preferredRe =
+    kind === 'effects'
+      ? /[\\/]installed[\\/]effects[\\/]/i
+      : kind === 'generators'
+        ? /[\\/]installed[\\/]generators[\\/]/i
+        : kind === 'external'
+          ? /[\\/]vst3[\\/]/i
+          : null;
+  if (preferredRe) {
+    const pref = listings.find((l) => preferredRe.test(l.path) && l.entries.includes(name));
+    if (pref) return pref.entries;
+  }
+  const hit = listings.find((l) => l.entries.includes(name));
+  return hit ? hit.entries : [];
+}
 
 /** the built-in and external rows of the generated plugins table (features/generated/plugins.tsv): main-effects, main-generators, external; `tool` rows are not plugins */
 export function pluginRows(tsvText) {
@@ -142,8 +230,10 @@ export async function openPluginDatabase(guest) {
  * does not see it in its own lines. A page made again has a log of its own.
  */
 export async function databaseLines(guest) {
-  const lines = await guest.ev(`window.__app.engineLog().filter((l) => l.includes('Plugin database'))`);
-  return lines.filter((l) => DB_TEXT.test(l));
+  const lines = await guest.ev(
+    `window.__app.engineLog().filter((l) => /plugin database/i.test(l) || l.includes('enum-dir-entries:'))`,
+  );
+  return lines.filter((l) => DB_TEXT.test(l) || INSTALLED_UNDER.test(l) || ENUM_ENTRIES.test(l));
 }
 
 /** the number of names the Installed folder's listing returned (the largest enum-dir count of the lines); null when there is no listing */
@@ -175,9 +265,11 @@ export function categoryCount(lines, category) {
   return rootMax;
 }
 
-/** the plugin's entry in the Plugin database: the engine's lines name it (its folder or its file under Installed). The engine's lines have no names (#1508): a false here says nothing */
+/** the plugin's entry in the Plugin database: true when the engine's lines or parsed `enum-dir-entries` under Installed name it */
 export function databaseHas(lines, name) {
-  return lines.some((l) => l.includes(name) && DB_TEXT.test(l));
+  if (!name) return false;
+  if (lines.some((l) => l.includes(name) && DB_TEXT.test(l))) return true;
+  return installedListings(lines).some((l) => l.entries.includes(name) || l.rawEntries.includes(name));
 }
 
 /** whether the Installed folder draws rows: the folder is selected (a click on its row) and opened (Right); the rows are drawn under it, so the picture there changes */
@@ -217,35 +309,54 @@ export function databaseRowPlace(order, name, row, area = INSTALLED_LIST) {
   return { index, y: top + row.height / 2, shown: top >= area.y && top + row.height <= area.y + area.h };
 }
 
+/** resolves the listing order, presence, and row place for `name` from `lines` and `row` (defaulting to INSTALLED_ROW), returning a fail-closed reason in `why` when not selectable */
+export function resolveDatabaseRow(lines, name, { kind = null, row = INSTALLED_ROW, area = INSTALLED_LIST } = {}) {
+  const order = installedOrder(lines, name, { kind });
+  if (order === null) {
+    return { order: null, listed: null, place: null, why: 'the listing\'s order is not in the page\'s log (no enum-dir-entries line)' };
+  }
+  if (!order.includes(name)) {
+    return { order, listed: false, place: null, why: `${name} is not in the listing` };
+  }
+  if (row === null) {
+    return { order, listed: true, place: null, why: 'INSTALLED_ROW is not measured (#1785)' };
+  }
+  const place = databaseRowPlace(order, name, row, area);
+  if (!place) {
+    return { order, listed: true, place: null, why: 'INSTALLED_ROW is invalid' };
+  }
+  if (!place.shown) {
+    return { order, listed: true, place, why: 'the row lies outside the list area' };
+  }
+  return { order, listed: true, place, why: null };
+}
+
 /**
  * puts a plugin of the Plugin database into the selected Mixer insert (#1508): the picker's Plugin database item opens the Browser's Installed folder, and the
- * entry is chosen on its row. The rows are read from the picture, and a name only from a drawn row. Returns { ok, notes, results }; results.count is the listing (the
- * page's log, Issue #1550), results.insert = { drawn, located } is the row stage (located: databaseRowPlace's place of the row, or null), and results.window is written
- * after the choice (null when there is none). The row is located only from the listing's order and the measured row (INSTALLED_ROW); otherwise ok is false and the notes say why.
+ * entry is chosen on its row. The rows are read from the picture, and the listing's order from `enum-dir-entries` (#2253). Returns { ok, notes, results }; results.count
+ * is the listing (the page's log, Issue #1550), results.insert = { drawn, located } is the row stage (located: databaseRowPlace's place of the row, or null), and
+ * results.window is written after the choice (null when there is none). The row is located only from the listing's order and the measured row (INSTALLED_ROW); otherwise ok is false and the notes say why.
  */
-export async function insertFromDatabase(guest, name) {
+export async function insertFromDatabase(guest, name, { kind = null, row = INSTALLED_ROW } = {}) {
   const db = await openPluginDatabase(guest);
   const results = { count: null, named: { [name]: false }, insert: null, window: null };
   if (!db.opened) return { ok: false, notes: [`the picker did not open (${db.error})`], results };
+  const rows = await installedRowsShown(guest);
   const lines = await databaseLines(guest);
   results.count = installedCount(lines);
-  const rows = await installedRowsShown(guest);
-  results.named = { [name]: rows };
+  const resolved = resolveDatabaseRow(lines, name, { kind, row });
+  results.named = { [name]: resolved.listed === null ? rows : rows && resolved.listed };
   results.insert = { drawn: rows, located: null };
   const listed = results.count === null ? 'no listing of Installed in the page\'s engine log (the listing is written once per page, at its first Plugin database open)' : `the Installed folder lists ${results.count} name(s) (the engine's enum-dir line)`;
   const notes = [listed, `the rows under Installed: ${rows ? 'drawn' : 'not drawn'}`];
   if (!rows) return { ok: false, notes: [...notes, `no entry for ${name} can be chosen: the Plugin database draws no row`], results };
-  // The listing's order is null: the page's log gives the Installed count only (enum-dir, #1508), and the names are not read from the picture (README: no OCR).
-  const order = null;
-  const place = databaseRowPlace(order, name, INSTALLED_ROW);
-  if (!place || !place.shown) {
-    const why = order === null ? 'the listing\'s order is not in the page\'s log (enum-dir gives counts only, #1508)' : place === null && INSTALLED_ROW === null ? 'INSTALLED_ROW is not measured (#1785)' : place === null ? `${name} is not in the listing` : 'the row lies outside the list area';
-    return { ok: false, notes: [...notes, `the row of ${name} is not located: ${why}`], results };
+  if (resolved.why !== null) {
+    return { ok: false, notes: [...notes, `the row of ${name} is not located: ${resolved.why}`], results };
   }
-  results.insert.located = place;
-  await guest.click(INSTALLED_LIST.x + Math.round(INSTALLED_LIST.w / 2), place.y);
+  results.insert.located = resolved.place;
+  await guest.click(INSTALLED_LIST.x + Math.round(INSTALLED_LIST.w / 2), resolved.place.y);
   await sleep(400);
-  return { ok: true, notes: [...notes, `the row of ${name} is at index ${place.index} (y ${place.y}) and is chosen`], results };
+  return { ok: true, notes: [...notes, `the row of ${name} is at index ${resolved.place.index} (y ${resolved.place.y}) and is chosen`], results };
 }
 
 /** the plugin's window in the window table (a top-level window or a child, by its title or caption naming the plugin); null when there is none */
@@ -276,7 +387,7 @@ export async function nonSilentWhilePlaying(guest, ms) {
  * Returns { ok, engineState, notes, results }. The steps after the insertion run only when the entry was chosen, and the ones after the window only when the window opened.
  */
 export async function pluginSteps(guest, { name, kind }) {
-  const ins = await insertFromDatabase(guest, name);
+  const ins = await insertFromDatabase(guest, name, { kind });
   const notes = [...ins.notes];
   const results = { ...ins.results, window: null, param: null, audio: null, stop: null };
   if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes, results };

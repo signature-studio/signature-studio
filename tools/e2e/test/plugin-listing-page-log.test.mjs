@@ -2,7 +2,7 @@
 // starts later reads it from the page's log, not from its own start. The page is a fake here: the expression is run against a window with the given log.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { databaseLines, installedCount } from '../lib/plugins.mjs';
+import { databaseLines, installedCount, installedOrder } from '../lib/plugins.mjs';
 
 const LISTING = '[err] enum-dir: 4 "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\*.*"';
 const EFFECTS = '[err] enum-dir: 34 "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\*.*"';
@@ -26,4 +26,13 @@ test('a page without the listing has no count (the lines of the other folders ar
 test('an empty page log gives no lines and no count', async () => {
   assert.deepEqual(await databaseLines(fakeGuest([])), []);
   assert.equal(installedCount(await databaseLines(fakeGuest([]))), null);
+});
+
+test('databaseLines keeps enum-dir-entries lines alongside Plugin database\\Installed enum-dir lines (#2253)', async () => {
+  const entries = '[err] enum-dir-entries: 4 "Effects" "Effects.nfo" "Generators" "Generators.nfo"';
+  const page = ['[err] memory-usage: 1', LISTING, entries, EFFECTS];
+  const lines = await databaseLines(fakeGuest(page));
+  assert.deepEqual(lines, [LISTING, entries, EFFECTS]);
+  assert.equal(installedCount(lines), 4);
+  assert.deepEqual(installedOrder(lines), ['Effects', 'Generators']);
 });

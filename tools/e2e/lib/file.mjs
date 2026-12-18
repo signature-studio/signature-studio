@@ -219,8 +219,12 @@ export async function openDataFile(ctx, abs, ms = 150000) {
 }
 
 /** waits until the project is open (see openDataFile), or the engine stopped, or the limit. The Problems box's answers (problemsAnswers) and what is left of it (boxLeft, boxTitle) and the main form (mainForm) are the facts of the judge */
-export async function waitOpened(guest, { box, name, before, logStart, ms }) {
+export async function waitOpened(
+  guest,
+  { box, name, before, logStart, ms, minWaitMs = 2500, pollMs = 500, settleMs = 1500, missingSettleMs = 3000 },
+) {
   const t0 = Date.now();
+  const beforeTitle = before?.title ?? null;
   let hit = null;
   let st = null;
   let answers = 0;
@@ -229,13 +233,17 @@ export async function waitOpened(guest, { box, name, before, logStart, ms }) {
     if (st && (st.state === 'error' || st.state === 'exited')) break;
     const lines = await logSince(guest, logStart);
     hit = lines.find((l) => l.includes(name)) ?? hit;
-    if (st && st.state === 'engine-idle' && (st.title !== before?.title || hit !== null) && Date.now() - t0 > 2500) break;
+    if (st && st.state === 'engine-idle' && Date.now() - t0 >= minWaitMs) {
+      if (hit !== null) break;
+      const curMainTitle = await mainTitle(guest);
+      if (curMainTitle !== null && curMainTitle !== beforeTitle) break;
+    }
     answers += await clearProblems(guest);
-    await sleep(500);
+    await sleep(pollMs);
   }
-  await sleep(1500);
+  if (settleMs > 0) await sleep(settleMs);
   answers += await clearProblems(guest);
-  answers += await clearMissingPlugins(guest);
+  answers += await clearMissingPlugins(guest, missingSettleMs);
   const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable', title: null };
   // the title is the main form's (the table's), not the page's: while the Problems box is up the page's title is the box's
   const table = await windowTable(guest).catch(() => null);
@@ -243,9 +251,9 @@ export async function waitOpened(guest, { box, name, before, logStart, ms }) {
   const problems = table ? table.top.find((w) => w.cls === MISSING_PLUGINS) : null;
   const title = main ? main.title : end.title;
   const boxLeft = table ? !!problems : false;
-  const changed = title !== (before?.title ?? null);
+  const changed = title !== beforeTitle;
   return {
-    box, opened: end.state === 'engine-idle' && !boxLeft && (changed || hit !== null), state: end.state, title, titleBefore: before?.title ?? null,
+    box, opened: end.state === 'engine-idle' && !boxLeft && (changed || hit !== null), state: end.state, title, titleBefore: beforeTitle,
     titleChanged: changed, logHit: hit, boxLeft, boxTitle: problems ? problems.title : null, mainForm: table ? !!main : null, mainTitle: main ? main.title : null,
     pageTitle: end.title ?? null, problemsAnswers: answers, error: null, waitedMs: Date.now() - t0,
   };
