@@ -39,6 +39,7 @@ fn ime_composition_reaches_the_focus_window_and_ime_keys_wait_for_it() {
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&harness)
         .arg(runtime_dir.join("ss_input.c"))
+        .arg(runtime_dir.join("ss_cursor.c"))
         .arg("-o")
         .arg(&bin_path)
         .output()

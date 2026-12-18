@@ -5093,6 +5093,7 @@ fn undo_redo_key_chords_round_trip_through_input() {
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_input.c"))
+        .arg(runtime_dir.join("ss_cursor.c"))
         .arg("-lm")
         .arg("-o")
         .arg(&bin_path)
