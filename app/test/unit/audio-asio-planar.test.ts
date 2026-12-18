@@ -12,11 +12,13 @@ import {
   inputRingBytes,
   makeInputRingBuffer,
   makeRingBuffer,
+  STATE_OPEN,
   STATE_PLAYING,
   W,
 } from '../../src/audio/ring-layout.ts';
 import { onAudioMessage } from '../../src/audio/worker-hook.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
+import { makeAudioSabState, publishPlanar } from '../../src/audio/transport-sab.ts';
 import { WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 
 const WORKLET_SRC = fs.readFileSync(
@@ -297,4 +299,92 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       g.ssAudioSab = prev;
     }
   });
+
+  it('a planar block published after a gap is written as silence and counted in W.GAP_FRAMES, on the main Worker and on the OS Worker (both run transport-sab)', () => {
+    const cap = 4096;
+    const g = globalThis as unknown as {
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      fleAudioWorkerState?: () => { gapFrames: number; skipped: number };
+    };
+    const prev = g.ssAudioSab;
+
+    const mainSab = makeRingBuffer(cap, 44100);
+    g.ssAudioSab = { sab: mainSab, cap, dataOffset: DATA_OFFSET };
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0, syncFromShared: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      expect(env.ss_js_init!()).toBe(1);
+      const mainPublish = (first: number, n: number, v: number): void => {
+        new Float32Array(rt.memory!.buffer, 0x1000, n).fill(v);
+        new Float32Array(rt.memory!.buffer, 0x2000, n).fill(-v);
+        env.ss_js_publish_planar!(0x1000, 0x2000, n, first, 44100);
+      };
+      expectLateBlocksCounted(mainSab, cap, mainPublish);
+      expect(g.fleAudioWorkerState?.().gapFrames).toBe(256);
+      expect(g.fleAudioWorkerState?.().skipped).toBe(12);
+    } finally {
+      g.ssAudioSab = prev;
+    }
+
+    const osSab = makeRingBuffer(cap, 44100);
+    const osMem = new ArrayBuffer(0x4000);
+    const osState = makeAudioSabState({ sab: osSab, cap, dataOffset: DATA_OFFSET });
+    expectLateBlocksCounted(osSab, cap, (first, n, v) => {
+      new Float32Array(osMem, 0x1000, n).fill(v);
+      new Float32Array(osMem, 0x2000, n).fill(-v);
+      publishPlanar(osState, osMem, 0x1000, 0x2000, n, first);
+    });
+  });
+
+  it('while the output is not playing, a block after a gap only moves the write cursor: the frames it skips are not overwritten and not counted', () => {
+    const cap = 4096;
+    const sab = makeRingBuffer(cap, 44100);
+    const h = new Int32Array(sab, 0, 32);
+    const d = new Float32Array(sab, DATA_OFFSET, cap * 2);
+    d.fill(0.5);
+    Atomics.store(h, W.STATE, STATE_OPEN);
+    const mem = new ArrayBuffer(0x4000);
+    const st = makeAudioSabState({ sab, cap, dataOffset: DATA_OFFSET });
+    publishPlanar(st, mem, 0x1000, 0x2000, 128, 0);
+    publishPlanar(st, mem, 0x1000, 0x2000, 128, 384);
+    expect(Atomics.load(h, W.GAP_FRAMES)).toBe(0);
+    expect(Atomics.load(h, W.WR)).toBe(512);
+    expect(d[2 * 200]).toBe(0.5);
+  });
 });
+
+/** the same published blocks on either path: frames 128..383 were not published (silence, 256 gap frames), and the output had passed the first 12 frames of the last block (12 skipped) */
+function expectLateBlocksCounted(
+  sab: SharedArrayBuffer,
+  cap: number,
+  publish: (first: number, n: number, v: number) => void,
+): void {
+  const h = new Int32Array(sab, 0, 32);
+  const d = new Float32Array(sab, DATA_OFFSET, cap * 2);
+  Atomics.store(h, W.STATE, STATE_PLAYING);
+  publish(0, 128, 0.25);
+  publish(384, 128, 0.5);
+  expect(Atomics.load(h, W.GAP_FRAMES)).toBe(256);
+  expect(d[2 * 200]).toBe(0);
+  expect(d[2 * 200 + 1]).toBe(0);
+  expect(d[2 * 384]).toBe(0.5);
+  Atomics.store(h, W.RD, 512);
+  publish(500, 40, 0.75);
+  expect(Atomics.load(h, W.SKIPPED_FRAMES)).toBe(12);
+  expect(Atomics.load(h, W.GAP_FRAMES)).toBe(256);
+  expect(Atomics.load(h, W.WR)).toBe(540);
+}

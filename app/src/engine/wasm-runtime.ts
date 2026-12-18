@@ -3,6 +3,15 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
+import {
+  capturePlanar,
+  consumedFrames,
+  makeAudioSabState,
+  publishInterleaved,
+  publishPlanar,
+  rdAgeMs,
+  type AudioSabState,
+} from '../audio/transport-sab.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
@@ -156,32 +165,11 @@ export interface ThreadStats {
   failed: { idx: number; exit?: number; error?: string } | null;
 }
 
-interface AudioState {
-  h: Int32Array;
-  d: Float32Array;
-  cap: number;
-  mask: number;
-  rdHi: number;
-  rdPrev: number;
-  rdAt: number;
-  wr: number;
+interface AudioState extends AudioSabState {
   unlocks: { first: number; n: number; t: number }[];
-  publishes: number;
-  skipped: number;
-  gapFrames: number;
   waits: number;
   maxWaitDrift: number;
-  lastPub: number;
-  maxPubGap: number;
-  rdPub: number;
-  runPub: boolean;
   waitIa: Int32Array | null;
-  ih: Int32Array | null;
-  inL: Float32Array | null;
-  inR: Float32Array | null;
-  inCap: number;
-  inMask: number;
-  inRd: number;
 }
 
 interface FileDlgPending {
@@ -793,45 +781,19 @@ export class WasmRuntime {
       return 0;
     }
     const A: AudioState = {
-      h: new Int32Array(g.sab, 0, 32),
-      d: new Float32Array(g.sab, g.dataOffset, g.cap * 2),
-      cap: g.cap,
-      mask: g.cap - 1,
-      rdHi: 0,
-      rdPrev: 0,
-      rdAt: 0,
-      wr: 0,
+      ...makeAudioSabState(g),
       unlocks: [],
-      publishes: 0,
-      skipped: 0,
-      gapFrames: 0,
       waits: 0,
       maxWaitDrift: 0,
-      lastPub: 0,
-      maxPubGap: 0,
-      rdPub: 0,
-      runPub: false,
       waitIa: typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null,
-      ih: g.inSab instanceof SharedArrayBuffer ? new Int32Array(g.inSab, 0, 16) : null,
-      inL:
-        g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
-          ? new Float32Array(g.inSab, g.inDataOffset, g.inCap)
-          : null,
-      inR:
-        g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
-          ? new Float32Array(g.inSab, g.inDataOffset + g.inCap * 4, g.inCap)
-          : null,
-      inCap: typeof g.inCap === 'number' ? g.inCap : 0,
-      inMask: typeof g.inCap === 'number' ? g.inCap - 1 : 0,
-      inRd: 0,
     };
     this.audState = A;
     scope.fleAudioWorkerState = () => ({
       unlocks: A.unlocks,
       waits: A.waits,
-      publishes: Math.max(A.publishes, Atomics.load(A.h, W.PUBLISHES) >>> 0),
-      skipped: Math.max(A.skipped, Atomics.load(A.h, W.SKIPPED_FRAMES) >>> 0),
-      gapFrames: A.gapFrames,
+      publishes: Atomics.load(A.h, W.PUBLISHES) >>> 0,
+      skipped: Atomics.load(A.h, W.SKIPPED_FRAMES) >>> 0,
+      gapFrames: Atomics.load(A.h, W.GAP_FRAMES) >>> 0,
       maxWaitDrift: A.maxWaitDrift,
       maxPubGapMs: A.maxPubGap,
     });
@@ -1379,201 +1341,29 @@ export class WasmRuntime {
       ss_js_init: (): number => this.audioInit(),
       ss_js_consumed: (): number => {
         const A = this.audState;
-        if (!A) return 0;
-        const lo = Atomics.load(A.h, 0) >>> 0;
-        if (lo < A.rdPrev) A.rdHi += 4294967296;
-        if (lo !== A.rdPrev) A.rdAt = performance.now();
-        A.rdPrev = lo;
-        return A.rdHi + lo;
+        return A ? consumedFrames(A) : 0;
       },
       ss_js_rd_age_ms: (): number => {
         const A = this.audState;
-        if (!A || !A.rdAt) return 0;
-        const d = performance.now() - A.rdAt;
-        return d < 0 ? 0 : d > 2.6 ? 2.6 : d;
+        return A ? rdAgeMs(A) : 0;
       },
       ss_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
         const A = this.audState;
-        if (!A) return;
-        const n = nRaw >>> 0;
-        const src = new Float32Array(this.views().buf, p >>> 0, n * 2);
-        const rdLo = Atomics.load(A.h, 0) >>> 0;
-        const rd = A.rdHi + rdLo;
-        const wrLo = Atomics.load(A.h, 1) >>> 0;
-        const sharedWr =
-          wrLo < rdLo && rdLo - wrLo > 0x80000000
-            ? A.rdHi + 4294967296 + wrLo
-            : wrLo > rdLo && wrLo - rdLo > 0x80000000
-              ? Math.max(0, A.rdHi - 4294967296 + wrLo)
-              : A.rdHi + wrLo;
-        if (sharedWr > A.wr) A.wr = sharedWr;
-        let at = first;
-        let k0 = 0;
-        if (first + n <= rd) {
-          A.skipped += n;
-          Atomics.add(A.h, 16, n);
-          return;
-        }
-        if (first < rd) {
-          const late = rd - first;
-          k0 = late;
-          at = rd;
-          A.skipped += late;
-          Atomics.add(A.h, 16, late);
-        }
-        if (at > A.wr) {
-          let g = at - A.wr;
-          A.gapFrames += g;
-          if (g > A.cap) g = A.cap;
-          const gStart = (at - g) & A.mask;
-          const gFirst = Math.min(g, A.cap - gStart);
-          A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
-          if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
-        }
-        const cnt = n - k0;
-        if (cnt > 0) {
-          const dst = (first + k0) & A.mask;
-          const c1 = Math.min(cnt, A.cap - dst);
-          A.d.set(src.subarray(k0 * 2, (k0 + c1) * 2), dst * 2);
-          if (c1 < cnt) A.d.set(src.subarray((k0 + c1) * 2, n * 2), 0);
-        }
-        A.wr = first + n;
-        Atomics.store(A.h, 1, A.wr | 0);
-        A.publishes++;
-        Atomics.add(A.h, 14, 1);
-        Atomics.add(A.h, 15, cnt);
-        const now = performance.now();
-        const rdNow = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
-        const running = rdNow > A.rdPub;
-        if (A.lastPub > 0 && running && A.runPub && now - A.lastPub > A.maxPubGap) A.maxPubGap = now - A.lastPub;
-        A.runPub = running;
-        A.rdPub = rdNow;
-        A.lastPub = now;
+        if (A) publishInterleaved(A, this.views().buf, p, nRaw, first);
       },
       ss_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
         const A = this.audState;
-        if (!A) return;
-        const n = nRaw >>> 0;
-        if (n === 0) return;
-        const { buf } = this.views();
-        const srcL = new Float32Array(buf, pL >>> 0, n);
-        const srcR = new Float32Array(buf, pR >>> 0, n);
-        const rdLo = Atomics.load(A.h, 0) >>> 0;
-        const rd = A.rdHi + rdLo;
-        const wrLo = Atomics.load(A.h, 1) >>> 0;
-        const sharedWr =
-          wrLo < rdLo && rdLo - wrLo > 0x80000000
-            ? A.rdHi + 4294967296 + wrLo
-            : wrLo > rdLo && wrLo - rdLo > 0x80000000
-              ? Math.max(0, A.rdHi - 4294967296 + wrLo)
-              : A.rdHi + wrLo;
-        if (sharedWr > A.wr) A.wr = sharedWr;
-        let at = first;
-        let k0 = 0;
-        if (first + n <= rd) {
-          A.skipped += n;
-          Atomics.add(A.h, 16, n);
-          return;
-        }
-        if (first < rd) {
-          const late = rd - first;
-          k0 = late;
-          at = rd;
-          A.skipped += late;
-          Atomics.add(A.h, 16, late);
-        }
-        if (at > A.wr) {
-          let g = at - A.wr;
-          A.gapFrames += g;
-          if (g > A.cap) g = A.cap;
-          const gStart = (at - g) & A.mask;
-          const gFirst = Math.min(g, A.cap - gStart);
-          A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
-          if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
-        }
-        const cnt = n - k0;
-        if (cnt > 0) {
-          const dst = A.d;
-          const mask = A.mask;
-          for (let k = k0; k < n; k++) {
-            const p = ((first + k) & mask) * 2;
-            dst[p] = srcL[k]!;
-            dst[p + 1] = srcR[k]!;
-          }
-        }
-        A.wr = first + n;
-        Atomics.store(A.h, 1, A.wr | 0);
-        A.publishes++;
-        Atomics.add(A.h, 14, 1);
-        Atomics.add(A.h, 15, cnt);
-        const now = performance.now();
-        const rdNow = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
-        const running = rdNow > A.rdPub;
-        if (A.lastPub > 0 && running && A.runPub && now - A.lastPub > A.maxPubGap) A.maxPubGap = now - A.lastPub;
-        A.runPub = running;
-        A.rdPub = rdNow;
-        A.lastPub = now;
+        if (A) publishPlanar(A, this.views().buf, pL, pR, nRaw, first);
       },
       ss_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
-        const n = nRaw >>> 0;
-        if (n === 0) return;
-        const { buf } = this.views();
-        const ptrL = pL >>> 0;
-        const ptrR = pR >>> 0;
-        const dstL = ptrL !== 0 ? new Float32Array(buf, ptrL, n) : null;
-        const dstR = ptrR !== 0 ? new Float32Array(buf, ptrR, n) : null;
-        const A = this.audState;
-        if (!A || !A.ih || !A.inL || !A.inR || Atomics.load(A.ih, 2) === 0) {
-          dstL?.fill(0);
-          dstR?.fill(0);
-          return;
-        }
-        const wr = Atomics.load(A.ih, 1) >>> 0;
-        let avail = (wr - A.inRd) >>> 0;
-        if (avail > A.inCap) {
-          A.inRd = (wr - n) >>> 0;
-          avail = n;
-          Atomics.add(A.ih, 7, 1);
-        }
-        if (avail >= n) {
-          const src = A.inRd & A.inMask;
-          const c1 = Math.min(n, A.inCap - src);
-          if (dstL) {
-            dstL.set(A.inL.subarray(src, src + c1), 0);
-            if (c1 < n) dstL.set(A.inL.subarray(0, n - c1), c1);
-          }
-          if (dstR) {
-            dstR.set(A.inR.subarray(src, src + c1), 0);
-            if (c1 < n) dstR.set(A.inR.subarray(0, n - c1), c1);
-          }
-          A.inRd = (A.inRd + n) >>> 0;
-          Atomics.store(A.ih, 0, A.inRd | 0);
-        } else {
-          const pad = n - avail;
-          dstL?.fill(0, 0, pad);
-          dstR?.fill(0, 0, pad);
-          if (avail > 0) {
-            const src = A.inRd & A.inMask;
-            const c1 = Math.min(avail, A.inCap - src);
-            if (dstL) {
-              dstL.set(A.inL.subarray(src, src + c1), pad);
-              if (c1 < avail) dstL.set(A.inL.subarray(0, avail - c1), pad + c1);
-            }
-            if (dstR) {
-              dstR.set(A.inR.subarray(src, src + c1), pad);
-              if (c1 < avail) dstR.set(A.inR.subarray(0, avail - c1), pad + c1);
-            }
-            A.inRd = wr;
-            Atomics.store(A.ih, 0, A.inRd | 0);
-          }
-        }
+        capturePlanar(this.audState ?? null, this.views().buf, pL, pR, nRaw);
       },
       ss_js_rewrite: (p: number, nRaw: number, first: number, guardRaw: number): void => {
         const A = this.audState;
         if (!A) return;
         const n = nRaw >>> 0;
         const guard = guardRaw >>> 0;
-        const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        const rd = A.rdHi + (Atomics.load(A.h, W.RD) >>> 0);
         const from = first > rd + guard ? first : rd + guard;
         const end = first + n < A.wr ? first + n : A.wr;
         if (end <= from) return;
@@ -1588,8 +1378,8 @@ export class WasmRuntime {
       ss_js_state: (state: number, rate: number): void => {
         const A = this.audState;
         if (!A) return;
-        Atomics.store(A.h, 3, rate >>> 0);
-        Atomics.store(A.h, 2, state >>> 0);
+        Atomics.store(A.h, W.RATE, rate >>> 0);
+        Atomics.store(A.h, W.STATE, state >>> 0);
       },
       ss_js_now: (): number => performance.now(),
       ss_js_unlock: (first: number, n: number): void => {
