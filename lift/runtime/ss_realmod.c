@@ -9,6 +9,7 @@
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_imports.h"
 #include "ss_callback.h"
 #include "ss_modules.h"
 #include "ss_realmod.h"
@@ -173,8 +174,9 @@ int ss_realmod_find_handle(uint64_t h)
 }
 
 /* Issue #1341: the image of a real module is mapped when the guest first asks for the module (LoadLibrary), not at start. The link may define this (harness/two/main_two.c): it reads the module's file and maps the
- * PE image at the table's base, before the headers are read below. A link without it maps every image at start, as before. */
-void ss_realmod_map_image(const char *api, int idx) __attribute__((weak));
+ * PE image at the table's base, before the headers are read below. A link without it maps every image at start, as before. Returns 0 when the image is in memory, -1 when it is not (the file
+ * could not be mapped, or its separate module failed to load): the module then does not load (ss_realmod_load answers NULL and ERROR_MOD_NOT_FOUND), and nothing is registered for it. */
+int ss_realmod_map_image(const char *api, int idx) __attribute__((weak));
 
 /* 1 when the image of real module idx is in memory: always, when the link maps every image at start (no ss_realmod_map_image); otherwise once its headers are read (ss_realmod_load, the first LoadLibrary). */
 int ss_realmod_image_mapped(int idx)
@@ -272,15 +274,16 @@ static void program_restore_writable(int idx)
     }
 }
 
-/* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. */
-static void read_headers(const char *api, int idx)
+/* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. 0 when the image is in memory, -1 when the link could not map it
+ * (ss_realmod_map_image); the module's state is not changed then. */
+static int read_headers(const char *api, int idx)
 {
     rm_t *m = &mods[idx];
     uint64_t base = ss_realmod_table[idx].base, lfanew, opt, rva;
     char why[512]; /* the message holds a name of 255 characters (Issue #1523) */
 
-    if (m->headers) return;
-    if (ss_realmod_map_image) ss_realmod_map_image(api, idx);
+    if (m->headers) return 0;
+    if (ss_realmod_map_image && ss_realmod_map_image(api, idx) != 0) return -1;
     if ((uint16_t)ss_ld(base, 2) != 0x5a4d || (lfanew = ss_ld(base + 0x3c, 4)) < 0x40 || lfanew > 0x1000 ||
         (uint32_t)ss_ld(base + lfanew, 4) != 0x4550) {
         snprintf(why, sizeof why, "real module \"%s\": no PE image is mapped at %#llx", ss_realmod_table[idx].name, (unsigned long long)base);
@@ -297,6 +300,7 @@ static void read_headers(const char *api, int idx)
     m->program = (ss_ld(base + lfanew + 22, 2) & 0x2000u) == 0;   /* FileHeader.Characteristics: IMAGE_FILE_DLL 0x2000 is clear for an .exe */
     if (m->program) program_capture_pristine(api, idx, base, lfanew, opt);
     m->headers = 1;
+    return 0;
 }
 
 /* 1 when va lies in a section of the image at base that has IMAGE_SCN_MEM_EXECUTE (0x20000000). The section table follows the optional header (PE format). */
@@ -368,7 +372,10 @@ uint64_t ss_realmod_load(const char *api, int idx)
         m->refs++;
         return base;
     }
-    read_headers(api, idx);
+    if (read_headers(api, idx) != 0) {   /* PIN-04: the module is not loaded, as for a file that is not there (its state is untouched) */
+        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
     if (m->program) ss_stop(api, "LoadLibrary of a program (an .exe image of the table): only ShellExecute starts it (ss_realmod_shell_program); loading it as a DLL is not modelled");
     m->state = ST_LOADING;
     m->refs = 1;
@@ -721,7 +728,7 @@ int ss_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uint
     idx = program_of_path(fu, n);
     if (idx < 0 || !ss_vfs_peek_file || !ss_vfs_peek_file(fu, &data, &sz)) return 0;
     pn = params != 0 ? guest_wide(params, pu, PROG_STR_MAX) : 0;
-    read_headers(api, idx);
+    if (read_headers(api, idx) != 0) return 0;
     if (!mods[idx].program) ss_stop(api, "the path's file of the real module table is a DLL, not a program (the table and the file disagree)");
     if (mods[idx].file == NULL) {
         mods[idx].file = malloc(n + 1);

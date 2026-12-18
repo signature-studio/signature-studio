@@ -113,29 +113,36 @@ static int rm_table_name(const char *path, char *out, size_t n, size_t *len) {
 }
 
 /* #1341: ss_realmod.c calls this when the guest first asks for real module idx (LoadLibrary*), before the module's headers are read. The file is read now: the whole PE image is mapped
- * at its base, and the read is logged on stderr (image-read: <file name> requested=1 <ms since the start of main>). A file that cannot be mapped, or whose ImageBase is not the table's base,
- * stops the run by name; no empty image is made. requested is 1 because the only caller is the guest's request. */
-void ss_realmod_map_image(const char *api, int idx) {
+ * at its base, and the read is logged on stderr (image-read: <file name> requested=1 <ms since the start of main>). Returns 0 when the image is in memory and -1 when it is not: a file that cannot be
+ * mapped, or whose ImageBase is not the table's base, or whose separate module the page could not load (ss_xmod_load < 0). The run goes on (PIN-04): the caller answers the load as a missing module,
+ * and the cause is logged as load-isolated. requested is 1 because the only caller is the guest's request. */
+int ss_realmod_map_image(const char *api, int idx) {
     const char *path = rpath[rm_file_of[idx]];
     const char *name = strrchr(path, '/');
     harness_image rimg;
-    char err[256], why[384];
+    char err[256];
+    int xr;
     name = name ? name + 1 : path;
     fprintf(stderr, "image-read: %s requested=1 %.1f\n", name, ms_since_start());
     if (image_load(path, &rimg, err, sizeof err) != 0) {
-        snprintf(why, sizeof why, "real module \"%s\": the file %s could not be mapped: %s", ss_realmod_table[idx].name, path, err);
-        ss_stop(api, why);
+        fprintf(stderr, "load-isolated: %s: real module \"%s\": the file %s could not be mapped: %s -> ERROR_MOD_NOT_FOUND\n", api, ss_realmod_table[idx].name, path, err);
+        return -1;
     }
     if (rimg.base != ss_realmod_table[idx].base) {
-        snprintf(why, sizeof why, "real module \"%s\": the file %s is mapped at %#llx, the table gives %#llx", ss_realmod_table[idx].name, path,
-                 (unsigned long long)rimg.base, (unsigned long long)ss_realmod_table[idx].base);
-        ss_stop(api, why);
+        fprintf(stderr, "load-isolated: %s: real module \"%s\": the file %s is mapped at %#llx, the table gives %#llx -> ERROR_MOD_NOT_FOUND\n", api, ss_realmod_table[idx].name, path,
+                (unsigned long long)rimg.base, (unsigned long long)ss_realmod_table[idx].base);
+        return -1;
     }
     printf("real module image: base=%#llx size=%#llx entry=%#llx imports(cumulative)=%zu exports(cumulative)=%zu\n",
            (unsigned long long)rimg.base, (unsigned long long)rimg.size,
            (unsigned long long)rimg.entry, rimg.nimports, rimg.nexports);
     printf("real module table: name=%s base=%#llx\n", ss_realmod_table[idx].name, (unsigned long long)ss_realmod_table[idx].base);
-    if (ss_xmod_load && ss_xmod_load(path)) { /* #1342: the code of this module is a separate wasm module, instantiated by the page at this request; one line, as image-read above */
+    xr = ss_xmod_load ? ss_xmod_load(path) : 0;
+    if (xr < 0) {
+        fprintf(stderr, "load-isolated: %s: real module \"%s\": its separate module could not be loaded (%s) -> ERROR_MOD_NOT_FOUND\n", api, ss_realmod_table[idx].name, path);
+        return -1;
+    }
+    if (xr) { /* #1342: the code of this module is a separate wasm module, instantiated by the page at this request; one line, as image-read above */
         char wname[272]; /* Issue #1523: a file name of a 255 character key with its base is 264 characters; with .wasm 266 with the NUL */
         snprintf(wname, sizeof wname, "%.*s.wasm", (int)(strlen(name) - 4), name);
         fprintf(stderr, "image-read: %s requested=1 %.1f\n", wname, ms_since_start());
@@ -143,6 +150,7 @@ void ss_realmod_map_image(const char *api, int idx) {
     if (fruity_add_image) fruity_add_image(rimg.base, rimg.size);
     ss_vmap_register_image(rimg.base); /* decision 0123 */
     if (wrp1_after_image_load) wrp1_after_image_load(rimg.base, rimg.size); /* decision 0183 (harness/two/wrp1_vst3.c; a module that has no row in its table does nothing) */
+    return 0;
 }
 
 int main(int argc, char **argv) {

@@ -24,6 +24,20 @@ const readyFiles = async (files: Uint8Array[]): Promise<{ shared: LazyShared; cl
   files.forEach((_, slot) => new LazyFileFeed(shared, slot).ready());
   return { shared, client: new LazyByteClient(shared) };
 };
+/** a plugin file that imports env.f_10, which the engine does not supply */
+const foreignPlugin = (): Uint8Array =>
+  new Uint8Array([
+    0,
+    97,
+    115,
+    109,
+    1,
+    0,
+    0,
+    0,
+    ...section(1, [1, 0x60, 0, 0]),
+    ...section(2, [1, ...str('env'), ...str('f_10'), 0, 0]),
+  ]);
 
 it('rejects out-of-bounds and unterminated module paths without scanning forever', () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
@@ -62,6 +76,68 @@ it('supplies no env.f_<va> import: an engine that imports one fails to instantia
   installXmod(imports, WebAssembly.Module.imports(module), loader);
   expect(imports.env).toEqual({});
   expect(() => new WebAssembly.Instance(module, imports)).toThrow(WebAssembly.LinkError);
+});
+
+it('answers -1 for a module file shorter than its manifest, logs it, and loads the file once it is whole', async () => {
+  const p1 = xmodPluginFixture(0x7000);
+  const { client } = await readyFiles([p1]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const src = new LazyFileSource(meta('p1.wasm', p1.length, 0), client);
+  vi.spyOn(src, 'readInto').mockReturnValueOnce(p1.length - 1);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const w = engineWorker(engineFixture('cb_host'), [src], memory);
+  expect(w.loader.loadAt(16)).toBe(-1);
+  expect(log).toHaveBeenCalledWith(
+    expect.stringContaining('/data/p1.wasm is not loaded: the file is shorter than its manifest size'),
+  );
+  expect(w.loader.loadAt(16)).toBe(1);
+  expect(callXmod(w.inst(), 0x7000, 1)).toBe(1);
+  log.mockRestore();
+});
+
+it('answers -1 for a module file that does not compile, and does not load it', async () => {
+  const bad = new Uint8Array([0, 97, 115, 109, 2, 0, 0, 0]);
+  const { client } = await readyFiles([bad]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const src = new LazyFileSource(meta('p1.wasm', bad.length, 0), client);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const w = engineWorker(engineFixture('cb_host'), [src], memory);
+  expect(w.loader.loadAt(16)).toBe(-1);
+  expect(w.loader.stageOf(0)).toBe(3);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('/data/p1.wasm is not loaded: '));
+  log.mockRestore();
+});
+
+it('answers -1 for a module whose download failed, and logs it: the guest sees the file as missing and the engine keeps running', () => {
+  const shared = makeLazyShared(1);
+  new LazyFileFeed(shared, 0).fail({ code: 'http', status: 404 });
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const src = new LazyFileSource(meta('p1.wasm', 0x100, 0), new LazyByteClient(shared));
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const w = engineWorker(engineFixture('cb_host'), [src], memory);
+  expect(w.loader.loadAt(16)).toBe(-1);
+  expect(log).toHaveBeenCalledWith(
+    expect.stringContaining('/data/p1.wasm is not loaded: p1.wasm: the download failed (HTTP 404)'),
+  );
+  expect(w.loader.stageOf(0)).toBe(3);
+  log.mockRestore();
+});
+
+it('answers -1 for a module that imports what the engine does not supply, and does not load it', async () => {
+  const foreign = foreignPlugin();
+  const { client } = await readyFiles([foreign]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const src = new LazyFileSource(meta('p1.wasm', foreign.length, 0), client);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const w = engineWorker(engineFixture('cb_host'), [src], memory);
+  expect(w.loader.loadAt(16)).toBe(-1);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('the module imports env.f_10'));
+  expect(w.loader.loadAt(16)).toBe(-1);
+  log.mockRestore();
 });
 
 it('registers lazy plugins in table order and calls them with zero JS frames (JSPI-safe)', async () => {
@@ -624,6 +700,40 @@ it('a compile that fails wakes the worker waiting for it at once: the waiter tak
   expect(callXmod(b.inst(), 0x5800, 1)).toBe(1);
   expect(hits).toBe(1);
   expect(reads1).toHaveBeenCalledTimes(1);
+});
+
+it('a plugin that does not fit the engine is not passed on, and the other worker skips it at its sync without an error (PIN-04)', async () => {
+  const bad = foreignPlugin();
+  const { client } = await readyFiles([bad]);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  const mod = engineFixture('cb_host');
+  const src1 = new LazyFileSource(meta('p1.wasm', bad.length, 0), client);
+  const read1 = src1.readInto.bind(src1);
+  const reads1 = vi.spyOn(src1, 'readInto');
+  const a = engineWorker(mod, [src1], memory, { owner: 7 });
+  const desc = a.loader.getSyncDescriptor();
+  const src2 = new LazyFileSource(desc.lazy[0]!, new LazyByteClient(desc.lazyShared!));
+  const reads2 = vi.spyOn(src2, 'readInto');
+  const b = engineWorker(mod, [src2], memory, { syncSab: desc.syncSab, owner: 8 });
+  const published = vi.fn();
+  a.loader.onModuleCompiled = published;
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  reads1.mockImplementationOnce((dst, at) => {
+    // worker b reaches the plugin while worker a compiles it: b defers it, as it does for any plugin in flight
+    expect(b.loader.loadAt(16)).toBe(1);
+    return read1(dst, at);
+  });
+
+  expect(a.loader.loadAt(16)).toBe(-1);
+  expect(published).not.toHaveBeenCalled();
+  expect(a.loader.stageOf(0)).toBe(3);
+  expect(b.loader.hasPendingSync()).toBe(1);
+  expect(b.loader.syncFromShared()).toBe(0);
+  expect(b.loader.hasPendingSync()).toBe(0);
+  expect(reads2).toHaveBeenCalledTimes(1);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('/data/p1.wasm is not loaded: the module imports env.f_10'));
+  log.mockRestore();
 });
 
 it('without JSPI the guest cannot wait: the modules still missing are compiled by the sync that follows', async () => {

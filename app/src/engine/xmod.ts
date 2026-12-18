@@ -1,7 +1,7 @@
 // The engine calls each separate plugin's xmod_call through env.ss_xmod_table.
 // On the guest's first LoadLibrary, ss_xmod_load reads the lazy wasm in place
 // and instantiates it with the current engine instance's C exports.
-import type { LazyFileMeta, LazyFileSource, LazyShared } from './lazy-file.ts';
+import { LazyDownloadError, type LazyFileMeta, type LazyFileSource, type LazyShared } from './lazy-file.ts';
 
 /** a plugin module compiled on some worker, keyed by its lazy file index */
 export interface CompiledXmodModule {
@@ -29,6 +29,38 @@ export interface XmodSyncDescriptor {
   syncSab: SharedArrayBuffer;
   compiledModules: CompiledXmodModule[];
   owner: number;
+}
+
+/** a plugin file that this worker cannot load: its bytes are short, or its module does not match the engine (its imports or its exports). loadAt answers -1 for it. */
+class XmodFileError extends Error {}
+
+/** the faults that make a plugin file unloadable (its missing or broken content, its failed download): the file is skipped, and the guest sees it as missing (PIN-04). Any other error still throws. */
+const isFileFault = (err: unknown): boolean =>
+  err instanceof XmodFileError ||
+  err instanceof LazyDownloadError ||
+  err instanceof WebAssembly.CompileError ||
+  err instanceof WebAssembly.LinkError ||
+  err instanceof WebAssembly.RuntimeError;
+
+const logFileFault = (wasmPath: string, err: unknown): void =>
+  console.error(`xmod: ${wasmPath} is not loaded: ${(err as Error).message}`);
+
+/** the engine's exports that a plugin module imports (module c), by name. A module that imports anything else, imports an export the engine does not have, or exports no xmod_call does not fit the engine: a file fault. */
+function engineImports(mod: WebAssembly.Module, ex: Record<string, unknown>): Record<string, unknown> {
+  const c: Record<string, unknown> = {};
+  for (const i of WebAssembly.Module.imports(mod)) {
+    if (i.module !== 'c')
+      throw new XmodFileError(
+        `the module imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`,
+      );
+    // the link wraps some imports (link.rsp --wrap): a reference to the name goes to its __wrap_ function, as in the engine
+    const v = ex[i.name] ?? ex[`__wrap_${i.name}`];
+    if (v === undefined) throw new XmodFileError(`the module imports c.${i.name}, which the engine does not export`);
+    c[i.name] = v;
+  }
+  if (!WebAssembly.Module.exports(mod).some((e) => e.name === 'xmod_call' && e.kind === 'function'))
+    throw new XmodFileError('the module does not export xmod_call');
+  return c;
 }
 
 const XMOD_SYNC_WORDS = 1024;
@@ -206,15 +238,21 @@ export class XmodLoader {
     }
   }
 
-  /** Compiles a plugin file and records the stage in its shared state word when this worker claimed it: compiled (the module goes to the other workers) or failed (the waiters take the file over). */
-  private compileFile(lazyIdx: number, src: LazyFileSource, wasmPath: string, claimed: boolean): WebAssembly.Module {
+  /** Compiles a plugin file and records the stage in its shared state word when this worker claimed it: compiled (the module goes to the other workers) or failed (the waiters take the file over). The module is checked against the engine before it is recorded or passed on, so a module that does not fit is never sent to the other workers. */
+  private compileFile(
+    lazyIdx: number,
+    src: LazyFileSource,
+    claimed: boolean,
+    ex: Record<string, unknown>,
+  ): WebAssembly.Module {
     const at = XMOD_STATE_BASE + lazyIdx;
     const tracked = claimed && this.hasState(lazyIdx);
     let mod: WebAssembly.Module;
     try {
       const code = new Uint8Array(src.size);
-      if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
+      if (src.readInto(code, 0) !== src.size) throw new XmodFileError('the file is shorter than its manifest size');
       mod = new WebAssembly.Module(code);
+      engineImports(mod, ex);
     } catch (err) {
       if (tracked) {
         Atomics.store(this.syncView, at, this.stateWord(STAGE_FAILED));
@@ -230,11 +268,11 @@ export class XmodLoader {
   }
 
   /** The module of a plugin file for this worker: one it holds, one it compiles as the claimant, or one it compiles when it cannot wait (forced). undefined while another worker holds the file, so that its module is awaited. */
-  private moduleFor(lazyIdx: number, src: LazyFileSource, wasmPath: string): WebAssembly.Module | undefined {
+  private moduleFor(lazyIdx: number, src: LazyFileSource, ex: Record<string, unknown>): WebAssembly.Module | undefined {
     const have = this.compiled.get(lazyIdx);
     if (have) return have;
-    if (this.claim(lazyIdx)) return this.compileFile(lazyIdx, src, wasmPath, true);
-    if (this.forced.has(lazyIdx)) return this.compileFile(lazyIdx, src, wasmPath, false);
+    if (this.claim(lazyIdx)) return this.compileFile(lazyIdx, src, true, ex);
+    if (this.forced.has(lazyIdx)) return this.compileFile(lazyIdx, src, false, ex);
     return undefined;
   }
 
@@ -255,27 +293,16 @@ export class XmodLoader {
     )
       throw new Error('xmod: the engine has no dispatch state');
 
-    const mod = this.moduleFor(lazyIdx, src, wasmPath);
+    const mod = this.moduleFor(lazyIdx, src, ex);
     if (!mod) {
       this.deferred.add(lazyIdx);
       return false;
     }
     this.deferred.delete(lazyIdx);
     this.forced.delete(lazyIdx);
-    const c: Record<string, unknown> = {};
-    for (const i of WebAssembly.Module.imports(mod)) {
-      if (i.module !== 'c')
-        throw new Error(
-          `xmod: ${wasmPath} imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`,
-        );
-      // the link wraps some imports (link.rsp --wrap): a reference to the name goes to its __wrap_ function, as in the engine
-      const v = ex[i.name] ?? ex[`__wrap_${i.name}`];
-      if (v === undefined) throw new Error(`xmod: ${wasmPath} imports c.${i.name}, which the engine does not export`);
-      c[i.name] = v;
-    }
-    const inst = new WebAssembly.Instance(mod, { c } as WebAssembly.Imports);
+    const inst = new WebAssembly.Instance(mod, { c: engineImports(mod, ex) } as WebAssembly.Imports);
     const xmodCall = inst.exports.xmod_call;
-    if (typeof xmodCall !== 'function') throw new Error(`xmod: ${wasmPath} does not export xmod_call`);
+    if (typeof xmodCall !== 'function') throw new XmodFileError('the module does not export xmod_call');
     const idx = count.value as number;
     if (idx >= table.length) table.grow(Math.max(256, table.length));
     table.set(idx, xmodCall);
@@ -288,6 +315,17 @@ export class XmodLoader {
     return true;
   }
 
+  /** instantiateLazyIndex for the sync, which the guest's dispatch runs: a file fault is logged and the file is skipped, so that a plugin another worker loaded cannot end the dispatch (PIN-04) */
+  private syncLazyIndex(lazyIdx: number): boolean {
+    try {
+      return this.instantiateLazyIndex(lazyIdx);
+    } catch (err) {
+      if (!isFileFault(err)) throw err;
+      logFileFault(`${this.root}/${this.lazy[lazyIdx]!.path}`, err);
+      return false;
+    }
+  }
+
   /** Synchronizes any xmod plugins loaded on another worker since the last check, and any deferred one whose module has arrived (single relaxed atomic load on the fast path). */
   syncFromShared(): number {
     const count = Atomics.load(this.syncView, 0);
@@ -296,12 +334,12 @@ export class XmodLoader {
     const pending = Array.from(this.deferred);
     for (const lazyIdx of pending) {
       this.deferred.delete(lazyIdx);
-      if (this.instantiateLazyIndex(lazyIdx)) added++;
+      if (this.syncLazyIndex(lazyIdx)) added++;
     }
     while (this.localSynced < count) {
       const lazyIdx = Atomics.load(this.syncView, 1 + this.localSynced);
       this.localSynced++;
-      if (lazyIdx >= 0 && lazyIdx < this.lazy.length && this.instantiateLazyIndex(lazyIdx)) {
+      if (lazyIdx >= 0 && lazyIdx < this.lazy.length && this.syncLazyIndex(lazyIdx)) {
         added++;
       }
     }
@@ -345,7 +383,10 @@ export class XmodLoader {
     return true;
   }
 
-  /** ss_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, before, or once the module that another worker compiles arrives), 0 when the DLL has none */
+  /**
+   * ss_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, before, or once the module that another worker compiles arrives), 0 when the DLL has none.
+   * -1 when the module file is short, its download failed, it does not compile, or it does not match the engine's imports and exports: it is logged and not loaded, so the guest's load answers not found (PIN-04).
+   */
   loadAt(ptr: number): number {
     const mem = this.memory();
     const ex = this.engineExports();
@@ -360,7 +401,13 @@ export class XmodLoader {
     const lazyIdx = this.lazy.findIndex((f) => `${this.root}/${f.path}` === wasmPath);
     if (lazyIdx < 0) return 0;
     if (this.loaded.has(wasmPath) || this.deferred.has(lazyIdx)) return 1;
-    this.instantiateLazyIndex(lazyIdx);
+    try {
+      this.instantiateLazyIndex(lazyIdx);
+    } catch (err) {
+      if (!isFileFault(err)) throw err;
+      logFileFault(wasmPath, err);
+      return -1;
+    }
     const count = Atomics.load(this.syncView, 0);
     if (count + 1 < XMOD_SYNC_WORDS) {
       Atomics.store(this.syncView, 1 + count, lazyIdx);
