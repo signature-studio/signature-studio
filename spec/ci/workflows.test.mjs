@@ -370,48 +370,96 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
     assert.ok(actionRuns.some((r) => r.includes('ss-build upload --no-prune')));
   });
 
-  it('pins 100% of external uses: to 40-char SHAs synced with actions.lock and unifies download-artifact v8.0.2 (DLV-06)', () => {
-    const lockedCommits = new Set(
-      Object.values(lockDoc.dependencies ?? {})
-        .map((d) => String(d?.commit ?? '').replace(/^sha1-/, ''))
-        .filter((s) => /^[0-9a-f]{40}$/.test(s)),
-    );
-    assert.ok(lockedCommits.size >= 6, 'actions.lock must list pinned dependencies');
+  it('locks 100% of external uses: to immutable 40-char SHAs + owner/repo IDs in actions.lock and unifies download-artifact v8.0.2 (DLV-06)', () => {
+    assert.equal(lockDoc.version, 'v0.0.3', 'actions.lock must use v0.0.3 schema');
+    const lockedDeps = lockDoc.dependencies ?? {};
+    const depKeys = Object.keys(lockedDeps);
+    assert.ok(depKeys.length >= 6, 'actions.lock must list pinned dependencies');
+    for (const [depKey, meta] of Object.entries(lockedDeps)) {
+      assert.match(String(meta?.commit ?? ''), /^sha1-[0-9a-f]{40}$/, `actions.lock ${depKey}: missing 40-char sha1`);
+      assert.ok(Number.isInteger(meta?.owner_id) && meta.owner_id > 0, `actions.lock ${depKey}: missing owner_id`);
+      assert.ok(Number.isInteger(meta?.repo_id) && meta.repo_id > 0, `actions.lock ${depKey}: missing repo_id`);
+      assert.doesNotMatch(
+        String(meta?.ref ?? ''),
+        /^(main|master|HEAD)$/,
+        `actions.lock ${depKey}: branch ref forbidden`,
+      );
+    }
 
-    const allFiles = [...wfFiles.map((f) => path.join(WF_DIR, f)), ...actionFiles];
-    for (const fullPath of allFiles) {
+    const lockedWorkflows = lockDoc.workflows ?? {};
+    assert.deepEqual(
+      Object.keys(lockedWorkflows).sort(),
+      wfFiles.map((f) => `.github/workflows/${f}`).sort(),
+      'actions.lock workflows map must match the exact 6 V3 workflows',
+    );
+
+    const normalizeDep = (ref) => ref.replace(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/[^@]+(@.+)$/, '$1$2');
+    const actionDeps = new Map();
+    for (const fullPath of actionFiles) {
       const rel = path.relative(REPO, fullPath);
-      const raw = fs.readFileSync(fullPath, 'utf8');
-      const doc = parseYaml(raw);
+      const doc = parseYaml(fs.readFileSync(fullPath, 'utf8'));
+      const deps = new Set();
+      for (const step of iterSteps(doc)) {
+        if (!step.uses) continue;
+        const ref = String(step.uses).trim();
+        assert.doesNotMatch(
+          ref,
+          /@[0-9a-f]{40}$/,
+          `${rel}: bare SHA conflicts with actions.lock (causes startup_failure)`,
+        );
+        const base = normalizeDep(ref);
+        assert.ok(
+          Object.hasOwn(lockedDeps, base),
+          `${rel} (${step.scope}): external action ${ref} not locked in actions.lock`,
+        );
+        if (base.startsWith('actions/download-artifact@')) {
+          assert.equal(base, 'actions/download-artifact@v8.0.2', `${rel}: download-artifact must be unified on v8.0.2`);
+        }
+        deps.add(base);
+      }
+      actionDeps.set(path.basename(path.dirname(fullPath)), deps);
+    }
+
+    for (const file of wfFiles) {
+      const fullPath = path.join(WF_DIR, file);
+      const rel = path.relative(REPO, fullPath);
+      const doc = parseYaml(fs.readFileSync(fullPath, 'utf8'));
+      const expected = new Set();
       for (const step of iterSteps(doc)) {
         if (!step.uses) continue;
         const ref = String(step.uses).trim();
         if (ref.startsWith('$/')) {
           assert.match(ref, /^\$\/\.github\/actions\/[A-Za-z0-9_.-]+$/, `${rel}: invalid local action ${ref}`);
-          const target = path.join(REPO, ref.slice(2), 'action.yml');
-          assert.ok(fs.existsSync(target), `${rel}: local action missing on disk: ${ref}`);
+          const actName = ref.slice('$/'.length + '.github/actions/'.length);
+          assert.ok(actionDeps.has(actName), `${rel}: local action missing on disk: ${ref}`);
+          for (const d of actionDeps.get(actName)) expected.add(d);
           continue;
         }
         if (ref.startsWith('./.github/workflows/')) {
-          assert.equal(
-            path.basename(fullPath),
-            'dispatch.yml',
-            `${rel}: reusable workflow call only allowed in dispatch.yml`,
-          );
+          assert.equal(file, 'dispatch.yml', `${rel}: reusable workflow call only allowed in dispatch.yml`);
           assert.ok(fs.existsSync(path.join(REPO, ref.slice(2))), `${rel}: target workflow missing: ${ref}`);
           continue;
         }
-        const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+)@([0-9a-f]{40})$/.exec(ref);
-        assert.ok(m, `${rel} (${step.scope}): external action must be pinned to 40-char SHA, got: ${ref}`);
-        assert.ok(lockedCommits.has(m[2]), `${rel}: SHA ${m[2]} (${m[1]}) not found in actions.lock`);
-        if (m[1] === 'actions/download-artifact') {
-          assert.equal(
-            m[2],
-            '9000827ccba6bdab643e8b6fd33ac0654aef8333',
-            `${rel}: download-artifact must be unified on v8.0.2`,
-          );
+        assert.doesNotMatch(
+          ref,
+          /@[0-9a-f]{40}$/,
+          `${rel}: bare SHA conflicts with actions.lock (causes startup_failure)`,
+        );
+        const base = normalizeDep(ref);
+        assert.ok(
+          Object.hasOwn(lockedDeps, base),
+          `${rel} (${step.scope}): external action ${ref} not locked in actions.lock`,
+        );
+        if (base.startsWith('actions/download-artifact@')) {
+          assert.equal(base, 'actions/download-artifact@v8.0.2', `${rel}: download-artifact must be unified on v8.0.2`);
         }
+        expected.add(base);
       }
+      assert.deepEqual(
+        [...(lockedWorkflows[rel] ?? [])].sort(),
+        [...expected].sort(),
+        `actions.lock workflow entry for ${rel} must match exact direct + transitive external uses`,
+      );
     }
   });
 
@@ -478,7 +526,10 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
     assert.ok(dirs.includes('npm:/app'));
     assert.ok(dirs.includes('npm:/pm-work/project-bridge'));
 
-    const res = spawnSync('bash', [path.join(REPO, 'guard', 'deploy-lint.sh')], { cwd: REPO, encoding: 'utf8' });
+    const res = spawnSync('bash', [path.join(REPO, 'guard', 'deploy-lint.sh')], {
+      cwd: REPO,
+      encoding: 'utf8',
+    });
     assert.equal(res.status, 0, res.stdout + res.stderr);
   });
 
@@ -555,7 +606,13 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
 
     const r = parseDispatch(
       mk(
-        { target: 'review-recheck', pr: 99, head_sha: sha, mode: 'auto-merge', idempotency_key: 'rev:99:1' },
+        {
+          target: 'review-recheck',
+          pr: 99,
+          head_sha: sha,
+          mode: 'auto-merge',
+          idempotency_key: 'rev:99:1',
+        },
         { num: 99, isPr: true },
       ),
     );
@@ -586,7 +643,14 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     );
     assert.equal(
       parseDispatch(
-        mk({ target: 'worker', issue: 42, attempt: 1, model_tier: 'primary', idempotency_key: 'k', extraKey: 1 }),
+        mk({
+          target: 'worker',
+          issue: 42,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'k',
+          extraKey: 1,
+        }),
       ).ok,
       false,
     );
@@ -604,7 +668,12 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       head: { sha, repo: { full_name: 'signature-studio/signature-studio' } },
       base: { ref: 'main', repo: { full_name: 'signature-studio/signature-studio' } },
     };
-    const r1 = validateReviewPr({ pr, repo: 'signature-studio/signature-studio', expectedSha: sha, mode: 'review' });
+    const r1 = validateReviewPr({
+      pr,
+      repo: 'signature-studio/signature-studio',
+      expectedSha: sha,
+      mode: 'review',
+    });
     assert.equal(r1.ok, true);
     assert.equal(r1.mode, 'run');
 
@@ -636,8 +705,12 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       false,
     );
     assert.equal(
-      validateReviewPr({ pr, repo: 'signature-studio/signature-studio', expectedSha: 'c'.repeat(40), mode: 'review' })
-        .ok,
+      validateReviewPr({
+        pr,
+        repo: 'signature-studio/signature-studio',
+        expectedSha: 'c'.repeat(40),
+        mode: 'review',
+      }).ok,
       false,
     );
   });

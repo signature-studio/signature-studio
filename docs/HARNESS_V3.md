@@ -57,7 +57,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 | `quarantine.yml` | `workflow_dispatch`, `pull_request` `labeled: run-quarantine` | Sharded E2E quarantine; burndown runs `jq -e -f tools/e2e/judge-coverage.jq`. |
 | `dispatch.yml` | `issue_comment: created` (sole listener) | Job-level filter: `comment.user.login == 'oc-bridge-for-signature-studio[bot]'` and line 1 is the dispatch marker. Validates (§5), then routes via `workflow_call` to `worker`/`pm`/`ci` (dependabot)/`review` (recheck). |
 
-Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): every external `uses:` pinned to a 40-char SHA with `# vX.Y.Z`; `dispatch.yml` is the only `issue_comment` workflow; `workflow_dispatch` appears only in `quarantine.yml`; `permissions:` are job-scoped; inline `run:` blocks are at most 15 lines (longer logic goes in `tools/harness/*.sh`); YAML uses block style (`L-101`).
+Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): every external `uses:` is locked to an immutable 40-char SHA + `owner_id`/`repo_id` via `.github/workflows/actions.lock` (`gh actions-lock --verify` clean, server-enforced with `sha_pinning_required: true`) and local actions use inherently-pinned `$/`; `dispatch.yml` is the only `issue_comment` workflow; `workflow_dispatch` appears only in `quarantine.yml`; `permissions:` are job-scoped; inline `run:` blocks are at most 15 lines (longer logic goes in `tools/harness/*.sh`); YAML uses block style (`L-101`).
 
 ## 5. Comment contracts
 

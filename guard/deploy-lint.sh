@@ -8,7 +8,7 @@
 #     * worker.yml and pm.yml are strictly `workflow_call`-only (eliminates HRN-03 external issue triggers).
 #     * ZERO `workflow_run`, `schedule`, or `pull_request_target` anywhere.
 # - Reusable workflow calls (`uses: ./.github/workflows/...`) allowed ONLY inside dispatch.yml (targeting ci/worker/review/pm).
-# - 100% 40-char commit SHA pinning (`owner/repo(/sub)?@<40hex> # v...`) for all external actions (DLV-06); local `$/.github/actions/*` allowed.
+# - 100% immutable SHA pinning via `.github/workflows/actions.lock` (40-char `sha1-<40hex>` + `owner_id`/`repo_id`, verified by `gh actions-lock --verify`) + inherently-pinned local `$/.github/actions/*` (DLV-06).
 # - Job-scoped permissions only: ZERO write grants on `github.token` (L-109); `id-token: write` strictly on OIDC jobs (L-112).
 # - No long inline scripts (HRN-15): every `run:` block <= 15 lines, <= 220 chars/line, ZERO `${{ ... }}` inside `run:` bodies.
 # - Block-style YAML for `on:`, `jobs:`, `steps:` (L-101); ZERO Makefile, `[skip ci]`, or unapproved `add-mask` (L-031/L-112/L-132).
@@ -151,7 +151,7 @@ lint_file() {
     END { exit(bad ? 1 : 0) }
   ' "$f" || chk "$f: id-token: write は OpenCode OIDC ジョブのジョブ単位のみ許可(L-109/L-112)"
 
-  # DLV-06: 100% 40-char commit SHA pinning for external actions (+ actions.lock cross-check if present)
+  # DLV-06: 100% immutable 40-char SHA + owner_id/repo_id pinning via actions.lock (GitHub Actions rejects bare SHAs when actions.lock is present)
   lock=""
   for cand in "$fdir/actions.lock" "$fdir/../../workflows/actions.lock"; do
     [ -f "$cand" ] && { lock=$cand; break; }
@@ -168,14 +168,24 @@ lint_file() {
     fi
     if printf '%s\n' "$ref" | grep -qE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$'; then
       if [ -n "$lock" ]; then
-        sha=${ref##*@}
-        if ! grep -qF "sha1-${sha}" "$lock"; then
-          chk "$f: actions.lock に無い 40桁SHA 参照($ref)"
-        fi
+        chk "$f: actions.lock 使用中は bare 40桁SHA ($ref) を書かず actions.lock の固定タグを使うこと(startup_failure 回避)"
       fi
       continue
     fi
-    chk "$f: 未固定のアクション参照($ref) — 40桁SHA (@<40hex>) または \$/.github/actions/* が必要(DLV-06)"
+    # Normalize subpath action (e.g. runs-on/cache/restore@v5.0.7 -> runs-on/cache@v5.0.7) for actions.lock lookup
+    base_ref=$(printf '%s\n' "$ref" | sed -E 's|^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/[^@]+(@.+)$|\1\2|')
+    if [ -n "$lock" ] && awk -v dep="$base_ref" '
+      $0 == "    \x27" dep "\x27:" { in_dep = 1; has_sha = 0; has_owner = 0; has_repo = 0; next }
+      in_dep && /^    \x27/ { in_dep = 0 }
+      in_dep && /commit: \x27sha1-[0-9a-f]{40}\x27/ { has_sha = 1 }
+      in_dep && /owner_id: [0-9]+/ { has_owner = 1 }
+      in_dep && /repo_id: [0-9]+/ { has_repo = 1 }
+      in_dep && has_sha && has_owner && has_repo { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' "$lock"; then
+      continue
+    fi
+    chk "$f: 未固定のアクション参照($ref) — actions.lock の 40桁SHA固定 または \$/.github/actions/* が必要(DLV-06)"
   done < <(grep -E '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*' "$f" || true)
 
   # HRN-15 / HRN-25: no inline run: > 15 lines, no run: line > 220 chars, no ${{ }} inside run: bodies

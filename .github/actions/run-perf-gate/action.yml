@@ -28,7 +28,7 @@ runs:
       shell: bash
       run: bash tools/harness/bundle-cache-key.sh --github-output key
     - name: Restore engine bundle from R2 cache
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -37,7 +37,7 @@ runs:
         key: ${{ inputs.bundle-key || steps.bundle-key.outputs.key }}
         fail-on-cache-miss: true
     - name: Overlay freshly built app/dist artifact
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      uses: actions/download-artifact@v8.0.2
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
@@ -58,7 +58,7 @@ runs:
         bash "$tm/tools/harness/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" \
           ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"
     - name: Restore demo projects from R2 cache
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -74,7 +74,7 @@ runs:
         mkdir -p lift/out-app/host/resources/Data
         cp -a "lift/out-app/host-extra/resources/Data/Demo projects" lift/out-app/host/resources/Data/
     - name: Cache npm downloads (app + e2e)
-      uses: runs-on/cache@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -84,7 +84,7 @@ runs:
         restore-keys: npm-e2e-
     - name: Cache Playwright Chromium browser
       id: pw-cache
-      uses: runs-on/cache@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -98,7 +98,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/run-gate.sh"
     - name: Upload perf-gate report artifact
       if: always()
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ${{ inputs.artifact-name }}
         retention-days: 30

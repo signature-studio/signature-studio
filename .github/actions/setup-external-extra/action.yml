@@ -22,7 +22,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/extra-keys.sh"
     - id: ext-small
       if: github.event_name != 'merge_group'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -32,7 +32,7 @@ runs:
         lookup-only: true
     - id: ext-massive
       if: github.event_name != 'merge_group'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -42,7 +42,7 @@ runs:
         lookup-only: true
     - id: ext-kilohearts
       if: github.event_name != 'merge_group'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -52,7 +52,7 @@ runs:
         lookup-only: true
     - id: ext-bundles
       if: github.event_name != 'merge_group'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -62,7 +62,7 @@ runs:
         lookup-only: true
     - id: ext-softube
       if: github.event_name != 'merge_group'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -86,7 +86,7 @@ runs:
         HIT_SOFTUBE: ${{ steps.ext-softube.outputs.cache-hit }}
       run: bash "$GITHUB_ACTION_PATH/warm-missing.sh"
     - if: github.event_name != 'merge_group' && steps.ext-small.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -94,7 +94,7 @@ runs:
         path: lift/out-app/external-extra/small
         key: external-extra-small-${{ steps.extra-keys.outputs.small }}
     - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -102,7 +102,7 @@ runs:
         path: lift/out-app/external-extra/massive-xl
         key: external-extra-massive-xl-${{ steps.extra-keys.outputs.massive_xl }}
     - if: github.event_name != 'merge_group' && steps.ext-kilohearts.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -110,7 +110,7 @@ runs:
         path: lift/out-app/external-extra/kilohearts
         key: external-extra-kilohearts-${{ steps.extra-keys.outputs.kilohearts }}
     - if: github.event_name != 'merge_group' && steps.ext-bundles.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -118,7 +118,7 @@ runs:
         path: lift/out-app/external-extra/bundles
         key: external-extra-bundles-${{ steps.extra-keys.outputs.bundles }}
     - if: github.event_name != 'merge_group' && steps.ext-softube.outputs.cache-hit != 'true'
-      uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}

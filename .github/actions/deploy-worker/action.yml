@@ -54,7 +54,7 @@ runs:
         [ -z "$APP_DIST_ARTIFACT" ] || rm -rf app/dist
     - name: Download freshly built app/dist artifact
       if: inputs.app-dist-artifact != ''
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      uses: actions/download-artifact@v8.0.2
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
@@ -67,7 +67,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/validate-dist.sh"
     - name: Restore engine bundle from R2 cache (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -78,7 +78,7 @@ runs:
     - name: Restore cached ss-build binary (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       id: ss-bin
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -101,14 +101,14 @@ runs:
         cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/ss-Oz/manifest.json
     - name: Deploy Worker (Production)
       if: inputs.preview-name == ''
-      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+      uses: cloudflare/wrangler-action@v4.1.3
       with:
         apiToken: ${{ inputs.cloudflare-api-token }}
         workingDirectory: app
         command: deploy
     - name: Deploy Worker Preview (PR)
       if: inputs.preview-name != ''
-      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+      uses: cloudflare/wrangler-action@v4.1.3
       with:
         apiToken: ${{ inputs.cloudflare-api-token }}
         workingDirectory: app

@@ -15,7 +15,7 @@ runs:
   # Subpath action runs-on/cache/restore is pinned to the runs-on/cache v5.0.7 commit SHA recorded in .github/workflows/actions.lock.
   steps:
     - name: Restore npm download cache (app + e2e, read-only)
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -25,7 +25,7 @@ runs:
         restore-keys: npm-e2e-
     - name: Restore Playwright Chromium browser (read-only)
       id: pw-cache
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -40,7 +40,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/lock-keys.sh"
     - name: Restore demo projects from R2 cache (read-only, non-fatal)
       if: steps.lock-keys.outputs.have_demo != 'true'
-      uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}

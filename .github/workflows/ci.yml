@@ -50,7 +50,7 @@ jobs:
       has_dependabot: ${{ steps.verify-mg.outputs.has_dependabot }}
       mg_ok: ${{ steps.verify-mg.outputs.ok }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -78,12 +78,12 @@ jobs:
       app_or_harness_changed: ${{ steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed }}
       sha: ${{ steps.resolve.outputs.head_sha || steps.scope.outputs.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
           cache: ${{ github.event_name != 'issue_comment' && 'npm' || '' }}
@@ -107,7 +107,7 @@ jobs:
         if: github.event_name != 'issue_comment' || steps.resolve.outputs.ok == 'true'
         run: bash tools/harness/run-scrubbed.sh bash tools/harness/run-tier0.sh
       - if: (steps.resolve.outputs.head_sha || steps.scope.outputs.sha) != '' && (steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed) != 'true' && (steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed) == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-${{ steps.resolve.outputs.head_sha || steps.scope.outputs.sha }}
           path: app/dist
@@ -121,7 +121,7 @@ jobs:
       head_sha: ${{ steps.out.outputs.head_sha }}
       engine_changed: ${{ steps.out.outputs.engine_changed }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -141,27 +141,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           path: _main
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
       - env:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ needs.resolve-dependabot.outputs.head_sha }}
         run: bash _main/tools/harness/run-scrubbed.sh bash _main/tools/harness/run-dependabot-engine-pre.sh "$PR" "$HEAD_SHA" main
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           path: app/dist
           retention-days: 1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           path: ${{ runner.temp }}/dep-rust
@@ -175,7 +175,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -186,12 +186,12 @@ jobs:
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
           r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           path: ${{ runner.temp }}/dep-rust
       - run: bash tools/harness/run-scrubbed.sh bash tools/harness/run-dependabot-engine-gates.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: dependabot-bundle-unverified-dependabot-bundle-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}-${{ github.run_id }}
           path: lift/out-app/bundle
@@ -205,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -224,7 +224,7 @@ jobs:
     outputs:
       engine_key: ${{ steps.keys.outputs.engine_key }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
@@ -237,7 +237,7 @@ jobs:
         run: bash tools/harness/bundle-cache-key.sh ${KEY_ARGS:+"$KEY_ARGS"} --github-output engine_key
       - id: bundle-hit # cache/save runs strictly AFTER setup-engine-toolchain & run-engine-gates.sh
         if: github.event_name == 'merge_group' || github.event_name == 'push'
-        uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+        uses: runs-on/cache/restore@v5.0.7
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
@@ -266,12 +266,12 @@ jobs:
         env:
           BUNDLE_HIT: ${{ steps.bundle-hit.outputs.cache-hit }}
         run: bash tools/harness/run-engine-gates.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: lift/out-app/bundle/wasm-func-names.tsv.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}
           retention-days: 7
@@ -300,7 +300,7 @@ jobs:
       app_dist: ${{ steps.plan.outputs.app_dist }}
       sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
           sparse-checkout: tools/harness
@@ -334,9 +334,14 @@ jobs:
           - "--scenarios regression --displays 4k-dpr1"
           - "--scenarios regression --displays 4k-dpr2"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: github.event_name == 'issue_comment' || needs.plan.outputs.ref == 'main'
+        uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: main
+          persist-credentials: false
+      - if: github.event_name != 'issue_comment' && needs.plan.outputs.ref != 'main'
+        uses: actions/checkout@v7.0.1
+        with:
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/run-e2e
@@ -354,9 +359,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: github.event_name == 'issue_comment' || needs.plan.outputs.ref == 'main'
+        uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: main
+          persist-credentials: false
+      - if: github.event_name != 'issue_comment' && needs.plan.outputs.ref != 'main'
+        uses: actions/checkout@v7.0.1
+        with:
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/run-perf-gate
@@ -376,7 +386,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: tools/harness
           persist-credentials: false
@@ -398,7 +408,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: tools/harness
           persist-credentials: false
@@ -419,7 +429,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -443,7 +453,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
@@ -474,7 +484,7 @@ jobs:
     timeout-minutes: 10
     concurrency: auto-merge-pr-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -492,7 +502,7 @@ jobs:
     timeout-minutes: 5
     concurrency: restack-children
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

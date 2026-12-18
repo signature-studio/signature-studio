@@ -53,7 +53,7 @@ jobs:
       base_ref: ${{ steps.out.outputs.base_ref }}
     steps:
       - if: github.event_name == 'issue_comment'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: main
           sparse-checkout: tools/harness
@@ -92,12 +92,12 @@ jobs:
       BASE_REF: ${{ needs.resolve.outputs.base_ref }}
       OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
       - name: Stage PR diff chunks against trusted main rules
@@ -112,7 +112,7 @@ jobs:
         id: review
         run: bash tools/harness/run-llm-review.sh
       - if: "!cancelled()"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           retention-days: 7
@@ -136,12 +136,12 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.GH_REVIEW_APP_PEM }}
       APP_INSTALLATION_ID: ${{ vars.GH_REVIEW_APP_INSTALLATION_ID }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           sparse-checkout: tools/harness
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-in
@@ -159,7 +159,7 @@ jobs:
       group: auto-merge-pr-${{ needs.resolve.outputs.pr_number }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
