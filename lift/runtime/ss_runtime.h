@@ -130,7 +130,7 @@ static inline SS_AI void ss_unsupported(uint64_t va) {
     ss_unsupported_fail(va);
 }
 
-/* A call or jump through an IAT slot that no row of the import table answers (pm-work/findings/second-wave-imports.md, Issue #1538): the stop
+/* A call or jump through an IAT slot that no row of the import table answers (Issue #1538): the stop
  * names the import, "dll!name" (the DLL name in lower case, as the import table gives it). */
 static inline SS_AI void ss_import_stop(const char *dll_name) {
     fprintf(stderr, "fle: import %s is not modeled\n", dll_name);

@@ -1,6 +1,6 @@
 /* OpenGL and pixel-format bridge (Issue #1554, step ②). The FLEX engines call these before any drawing: the pixel format of a window's DC
  * (gdi32), the rendering context and its current binding (opengl32 wgl*), and glGetString, glGetError, glViewport, glClear, glClearColor.
- * The design is in pm-work/findings/opengl-bridge.md: the GL state is kept here, per context. The drawing of the next step goes into the
+ * The GL state is kept here, per context. The drawing of the next step goes into the
  * surface of the window the DC belongs to, so the window's picture reaches the browser by the existing path (ss_raster.c, ss_desk.c,
  * app/src/engine/desk-gl.ts); the page draws nothing of its own.
  *

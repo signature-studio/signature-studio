@@ -3154,7 +3154,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_ImmSetOpenStatus",
         "jmp_imp:ImmSetOpenStatus",
     ),
-    // Issue #1538 (appended: decision 0015, append only; the second wave, pm-work/findings/second-wave-imports.md). Answered by the runtime, no window or host file:
+    // Issue #1538 (appended: decision 0015, append only; the second wave). Answered by the runtime, no window or host file:
     // TryEnterCriticalSection (runtime/ss_sys.c), GetUserDefaultLangID (ss_wall_dec1.c), lstrcpyA, lstrcatW, lstrcpynW (ss_glob.c), CreateMutexW and
     // ReleaseMutex (ss_event.c), OpenFileMappingW (ss_vmap.c: every name is not found), GetClassLongPtrW (ss_win.c: GCLP_HICON only), joyGetNumDevs
     // (ss_winmm.c: 0 devices), StringFromGUID2 (ss_ole.c), memset of the two CRT DLLs that the plugins import (ss_env.c).

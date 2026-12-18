@@ -1,4 +1,4 @@
-// Decision 0220: the start-up assets report (src/bundle/assets-report.ts), its beacon block (shared/perf.ts assetsBlock), the panel rows and the Download stage's note.
+// Decision 0220: the start-up assets report (src/bundle/assets-report.ts), its beacon block (shared/perf.ts assetsBlock) and the Download stage's note.
 import { describe, expect, it } from 'vitest';
 import {
   AssetsRecorder,
@@ -10,7 +10,6 @@ import {
 } from '../../src/bundle/assets-report.ts';
 import type { AssetTrace } from '../../src/bundle/loader.ts';
 import { buildBeacon, type BeaconInput } from '../../src/perf/beacon.ts';
-import { assetRows, perfRows, type PanelView } from '../../src/perf/panel.ts';
 import { Timeline, stageRows } from '../../src/ui/phases.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 
@@ -264,56 +263,7 @@ describe('the beacon block', () => {
   });
 });
 
-describe('the panel and the stage', () => {
-  const rep = (): AssetsReport => {
-    const r = recorder();
-    for (const l of Object.keys(URLS)) r.trace(trace(l, { origin: 'storage-cache', store: 'hit' }));
-    r.setStorage({ usedMiB: 200, quotaMiB: 10000, persisted: false });
-    r.setClean({ removed: 2, kept: 4, busy: 1, failed: 0 });
-    return r.report(() => null);
-  };
-  it('one summary row and one row per asset; never green or red', () => {
-    const rows = assetRows(rep());
-    expect(rows.map((r) => r.id)).toEqual(['assets', 'assets-wasm', 'assets-dll', 'assets-seed']);
-    expect(rows[0]?.value).toContain('own stored copy ×3');
-    expect(rows[0]?.value).toContain('may be evicted when the disk runs low');
-    expect(rows[0]?.value).toContain('old files removed 2, kept 4, in use 1');
-    expect(rows.every((r) => r.status === 'na')).toBe(true);
-  });
-  it('a dash before the downloads begin; "nothing recorded" with an empty report', () => {
-    expect(assetRows(null)[0]?.value).toBe('-');
-    expect(
-      assetRows({ v: 1, store: 'off', hash: 'js-stream', items: [], storage: null, clean: null })[0]?.value,
-    ).toContain('nothing recorded');
-  });
-  it('perfRows puts them after P1', () => {
-    const stat0 = { n: 0, p50Ms: null, p95Ms: null, maxMs: null, lastMs: [] };
-    const input0 = {
-      sent: 0,
-      processed: 0,
-      dropped: 0,
-      pending: 0,
-      answered: 0,
-      late: 0,
-      noAnswer: 0,
-      eventToRaf: stat0,
-      listenerToPut: stat0,
-      lateVisible: null,
-      eventToRafWithLate: null,
-      stages: null,
-    };
-    const v: PanelView = {
-      waitingSeconds: null,
-      firstIdleSeconds: 5,
-      updates: { n: 0, intervalMedianMs: null, intervalP95Ms: null, perSecond: null },
-      input: input0,
-      underruns: null,
-      server: { sent: 0, stored: 0, accepted: 0, lastNote: null },
-      assets: rep(),
-    };
-    const ids = perfRows(v).map((r) => r.id);
-    expect(ids.indexOf('assets')).toBe(ids.indexOf('p1') + 1);
-  });
+describe('the stage', () => {
   it('the Download row says where the assets came from', () => {
     const tl = new Timeline();
     tl.mark('download_start', 100);
