@@ -77,9 +77,10 @@ typedef struct {
     uint64_t base, size, pdata;
     uint32_t npdata;
 } img_t;
-/* the exe and the real modules of ss_realmod.c (RM_MAX 512, Issue #1573): every image that can be mapped at once (#1537: 12 dropped the 13th image without a word) */
-#define IMG_MAX 513
-static img_t imgs[IMG_MAX];
+/* the exe and every mapped image (the real modules of ss_realmod.c, RM_MAX 512, and the xmod plugin images): the table grows with the images, so that no
+ * image is ever out of reach of the unwinder (#1537: a fixed table of 12 dropped the 13th image without a word; a fixed bound of 513 stopped the run) */
+static img_t *imgs;
+static size_t img_cap;
 static int nimgs = -1;
 
 static int read_img(uint64_t base, img_t *im)
@@ -101,10 +102,19 @@ static int read_img(uint64_t base, img_t *im)
     return 1;
 }
 
-/* A full table stops by name; it never drops an image (the unwinder would then miss the frames of that image). */
+/* The table doubles when it is full; it never drops an image (the unwinder would then miss the frames of that image). The former block is not freed: a reader that
+ * took the old pointer (the unwinder may run on another worker thread, ss_thread.h) still reads valid memory, and the blocks together are at most twice the table. */
 static void add_img(const img_t *im)
 {
-    if (nimgs >= IMG_MAX) ss_stop("RaiseException", "the image table of the unwinder is full (IMG_MAX): more images than it holds");
+    if ((size_t)nimgs >= img_cap) {
+        size_t cap = img_cap ? 2u * img_cap : 1024u;
+        img_t *grown = malloc(cap * sizeof *grown);
+
+        if (grown == NULL) ss_stop("RaiseException", "the image table of the unwinder cannot grow (out of memory)");
+        if (nimgs > 0) memcpy(grown, imgs, (size_t)nimgs * sizeof *grown);
+        imgs = grown;
+        img_cap = cap;
+    }
     imgs[nimgs++] = *im;
 }
 
@@ -295,7 +305,7 @@ static void guest_stack_bounds(uint64_t cur_sp, uint64_t entry_sp, uint64_t *lo_
     const uint8_t *cur = NULL, *teb;
     uint64_t base = 0, limit = 0;
 
-    if (&ss_teb_cur != NULL) cur = ss_teb_cur;
+    cur = ss_teb_cur;
     teb = cur ? cur : ss_teb;
     if (teb) {
         memcpy(&base, teb + 0x8, sizeof base);
@@ -1081,7 +1091,7 @@ void ss_seh_raise_av(uint64_t fault_addr, unsigned size, int is_write)
     }
     fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [ss_null_av]\n",
             (unsigned long long)fault_addr, size, is_write ? "store" : "load");
-    abort();
+    ss_fatal_stop("ss_seh_raise_av");
 }
 
 /* ntdll!RtlPcToFileHeader(PVOID PcValue rcx, PVOID *BaseOfImage rdx): PVOID. Learn: the base address of the image that contains PcValue; NULL (and *BaseOfImage = NULL) when none does.

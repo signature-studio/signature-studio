@@ -125,6 +125,7 @@ typedef struct {
     struct ss_seh_disp *sehd;
     unsigned cbdepth;
     size_t tdepth;
+    struct ss_plugin_guard *plugin;   /* Issue #2515: the guard of a plugin call (ss_realmod.c) */
 } gctx;
 
 typedef struct {
@@ -322,6 +323,7 @@ static void save_ctx(gctx *c)
     c->sehd = ss_seh_cur;
     c->cbdepth = ss_callback_depth();
     c->tdepth = trace_depth ? trace_depth() : 0;
+    c->plugin = ss_plugin_top;
 }
 
 static void load_ctx(const gctx *c)
@@ -340,6 +342,7 @@ static void load_ctx(const gctx *c)
     ss_seh_cur = c->sehd;
     ss_callback_depth_set(c->cbdepth);
     if (trace_set_depth) trace_set_depth(c->tdepth);
+    ss_plugin_top = c->plugin;
 }
 
 static void set_cur_pointers(const thr *t)

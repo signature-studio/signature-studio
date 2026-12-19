@@ -45,7 +45,7 @@ void ss_loop_slice(void) __attribute__((weak));
 static inline void ss_jumptab_miss(uint64_t jmp_va, uint64_t sel) {
     fprintf(stderr, "fle: jump table at %#llx: selector %#llx is outside the table\n", (unsigned long long)jmp_va,
             (unsigned long long)sel);
-    abort();
+    ss_fatal_stop("ss_jumptab_miss");
 }
 
 /* Landing of a setjmp of the guest (docs/decisions/0100-wall-lift-gaps.md). The guest's longjmp ends in `jmp [buf]`, which fe-lift emits as
@@ -65,6 +65,10 @@ static inline void ss_jumptab_miss(uint64_t jmp_va, uint64_t sel) {
  * registrations of the C frames it discards. */
 struct ss_seh_reg;
 _Thread_local __attribute__((weak)) struct ss_seh_reg *ss_seh_top = 0;
+
+/* Issue #2515: the newest guard of a plugin call (ss_realmod.c); its state is switched with the thread (ss_thread.c). */
+struct ss_plugin_guard;
+_Thread_local __attribute__((weak)) struct ss_plugin_guard *ss_plugin_top = 0;
 
 typedef struct ss_landing {
     struct ss_landing *prev;
@@ -111,7 +115,7 @@ static inline void ss_landing_try(uint64_t va) {
     if (seen) {
         fprintf(stderr, "fle: jump to %#llx, the landing of a setjmp of the guest, with rsp %#llx, which no live setjmp frame has\n",
                 (unsigned long long)va, (unsigned long long)R[4]);
-        abort();
+        ss_fatal_stop("ss_landing_try");
     }
 }
 
@@ -154,7 +158,7 @@ static inline __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(ui
             (unsigned long long)R[8], (unsigned long long)R[9], (unsigned long long)R[10], (unsigned long long)R[11],
             (unsigned long long)R[12], (unsigned long long)R[13], (unsigned long long)R[14], (unsigned long long)R[15]);
     fprintf(stderr, "fle: indirect call to %#llx is not a known function entry (caller %s, near %s)\n", (unsigned long long)va, caller, nearname);
-    abort();
+    ss_fatal_stop("ss_dispatch_stop");
 }
 
 /* A value that is not a known function entry. Stop instead of guessing (except the thunk above). */

@@ -259,4 +259,41 @@ mod tests {
         let pe = Pe::parse(&img).unwrap();
         assert!(delphi_landings(&pe, &[HANDLER]).is_err());
     }
+
+    /// A chained piece (a noncontiguous part of a function: UNW_FLAG_CHAININFO, no handler, the parent RUNTIME_FUNCTION in its UNWIND_INFO) is one more
+    /// entry of the directory. It is not a handler function, and the landing of the primary is still listed for the primary's range.
+    fn with_chained_piece(flags: u8) -> Vec<u8> {
+        let va = 0x2000;
+        let mut p = one_scope(va, 0x2100, [0x1000, 0x1008, 2, 0x1004]);
+        let at = |rva: u32| (rva - va) as usize;
+        // the second RUNTIME_FUNCTION [0x1020, 0x1030) with its UNWIND_INFO at 0x2040: no codes, the parent [0x1000, 0x1010) with its UNWIND_INFO at 0x2100
+        w32(&mut p, 12, 0x1020);
+        w32(&mut p, 16, 0x1030);
+        w32(&mut p, 20, 0x2040);
+        p[at(0x2040)] = 1 | (flags << 3);
+        w32(&mut p, at(0x2040) + 4, 0x1000);
+        w32(&mut p, at(0x2040) + 8, 0x1010);
+        w32(&mut p, at(0x2040) + 12, 0x2100);
+        let mut img = pdata_pe(va, &p);
+        w32(&mut img, LFANEW + 24 + 116 + 3 * 8, 24);
+        img
+    }
+
+    #[test]
+    fn a_chained_piece_is_not_a_handler_function_and_the_primary_keeps_its_landing() {
+        let img = with_chained_piece(4);
+        let pe = Pe::parse(&img).unwrap();
+        assert_eq!(pe.runtime_functions().unwrap().len(), 2);
+        let l = delphi_landings(&pe, &[HANDLER]).unwrap();
+        assert_eq!(l.handler_functions, 1);
+        assert_eq!(l.by_func.len(), 1);
+        assert_eq!(l.by_func[&(IMAGE_BASE + 0x1000)], vec![IMAGE_BASE + 0x1004]);
+    }
+
+    #[test]
+    fn a_chained_piece_with_a_handler_flag_is_an_error() {
+        let img = with_chained_piece(4 | 1);
+        let pe = Pe::parse(&img).unwrap();
+        assert!(delphi_landings(&pe, &[HANDLER]).is_err());
+    }
 }

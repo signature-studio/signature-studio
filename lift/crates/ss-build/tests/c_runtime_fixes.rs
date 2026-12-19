@@ -7620,6 +7620,7 @@ const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
 #include <stdlib.h>
 
 #include "ss_runtime.h"
+#include "ss_sse.h"
 #include "ss_env.h"
 #include "ss_realmod.h"
 
@@ -7631,6 +7632,9 @@ const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
 } while (0)
 
 uint64_t R[16];
+ss_xmm X[16];
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
 static uint32_t g_last_err;
 static int g_map_calls;
 
@@ -7700,6 +7704,11 @@ int main(void)
 "#;
 
 fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
+    run_linked_c_harness_ld(tag, harness, units, opt, &[]);
+}
+
+/// `ld_flags` follow the units on the link line (a unit may reference runtime symbols that the harness never reaches; those are passed as unresolved).
+fn run_linked_c_harness_ld(tag: &str, harness: &str, units: &[&str], opt: &str, ld_flags: &[&str]) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
     let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
@@ -7723,6 +7732,7 @@ fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .args(units.iter().map(|unit| runtime_dir.join(unit)))
+        .args(ld_flags)
         .arg("-o")
         .arg(&bin_path)
         .output()
@@ -7762,6 +7772,191 @@ fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
 #[test]
 fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
+}
+
+/// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 600 PE images (the exe and the 512 real modules, and the plugin images after them)
+/// are all found by their base, where the former fixed table of 513 stopped the run at the 514th. The images are built in host memory; the runtime symbols
+/// that the path does not reach are left unresolved (the link flag).
+const C_SEH_IMAGE_TABLE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_seh.h"
+
+#define N_IMAGES 600u
+#define IMG_STRIDE 0x200u
+
+uint64_t R[16];
+static uint8_t images[N_IMAGES * IMG_STRIDE] __attribute__((aligned(16)));
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void build_pe(uint8_t *b)
+{
+    memset(b, 0, IMG_STRIDE);
+    put(b, 0, 2, 0x5a4d);
+    put(b, 0x3c, 4, 0x80);
+    memcpy(b + 0x80, "PE\0\0", 4);
+    put(b, 0x80 + 24, 2, 0x20b);
+    put(b, 0x80 + 24 + 56, 4, IMG_STRIDE);
+}
+
+int main(void)
+{
+    static uint64_t bases[N_IMAGES];
+    unsigned i;
+
+    for (i = 0; i < N_IMAGES; i++) {
+        build_pe(images + (size_t)i * IMG_STRIDE);
+        bases[i] = (uint64_t)(uintptr_t)(images + (size_t)i * IMG_STRIDE);
+    }
+    ss_seh_set_images(bases, N_IMAGES);
+    for (i = 0; i < N_IMAGES; i++) {
+        R[1] = bases[i] + 0x10u;
+        R[2] = 0;
+        ss_seh_pc_to_file_header();
+        if (R[0] != bases[i]) {
+            fprintf(stderr, "FAIL image %u at %#llx not found (R[0]=%#llx)\n", i, (unsigned long long)bases[i], (unsigned long long)R[0]);
+            return 1;
+        }
+    }
+    R[1] = bases[N_IMAGES - 1] + IMG_STRIDE;
+    ss_seh_pc_to_file_header();
+    if (R[0] != 0) {
+        fprintf(stderr, "FAIL an address past the last image is found\n");
+        return 1;
+    }
+    ss_seh_set_images(bases, 3);
+    R[1] = bases[N_IMAGES - 1];
+    ss_seh_pc_to_file_header();
+    if (R[0] != 0) {
+        fprintf(stderr, "FAIL the replaced list still holds an image that was dropped from it\n");
+        return 1;
+    }
+    return 0;
+}
+"#;
+
+#[test]
+fn seh_image_table_holds_more_images_than_the_former_fixed_bound() {
+    run_linked_c_harness_ld(
+        "seh_image_table",
+        C_SEH_IMAGE_TABLE_HARNESS,
+        &["ss_seh.c"],
+        "-O2",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// PIN-04 (Issue #2515): a stop inside a plugin call ends that call only. The plugin's code (ss_call_guest, a fake here) makes an indirect call to 0 through
+/// ss_dispatch, and then a ss_stop; each returns 0 with *faulted set, the registers of the caller are restored, and a later call of the same plugin returns
+/// its value. ss_stop and ss_dispatch_stop are the ones of the runtime (the harness defines ss_stop the way ss_env.c does), ss_realmod.c is the guard.
+const C_PLUGIN_ISOLATION_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define PLUGIN_INDIRECT_CALL_TO_ZERO 0xA0u
+#define PLUGIN_STOP 0xC0u
+#define PLUGIN_UNSUPPORTED 0xD0u
+#define PLUGIN_OK 0x2000u
+
+uint64_t R[16];
+ss_xmm X[16];
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == PLUGIN_INDIRECT_CALL_TO_ZERO) {
+        R[1] = 0x55;
+        R[4] = 0;
+        ss_dispatch(0);
+    }
+    if (va == PLUGIN_STOP) {
+        R[1] = 0x66;
+        ss_stop("CreateFruityInstance", "the plugin stops");
+    }
+    if (va == PLUGIN_UNSUPPORTED) {
+        R[1] = 0x77;
+        ss_unsupported(0x1234);
+    }
+    return PLUGIN_OK;
+}
+
+static int check(const char *what, int ok)
+{
+    if (!ok) fprintf(stderr, "FAIL %s\n", what);
+    return ok;
+}
+
+int main(void)
+{
+    int faulted = -1, ok = 1;
+    uint64_t r;
+
+    R[1] = 0x1234;
+    R[4] = 0x8000;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_INDIRECT_CALL_TO_ZERO, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("an indirect call to 0 in the plugin returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the caller's registers are restored after the isolated call", R[1] == 0x1234 && R[4] == 0x8000);
+    ok &= check("no guard is left on the thread", ss_plugin_top == NULL);
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_STOP, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("a ss_stop in the plugin returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the registers are restored after a ss_stop", R[1] == 0x1234 && R[4] == 0x8000);
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_UNSUPPORTED, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("an unsupported instruction in the plugin (the abort path of ss_runtime.h) returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the registers are restored after an unsupported instruction", R[1] == 0x1234 && R[4] == 0x8000);
+    ok &= check("no guard is left after an unsupported instruction", ss_plugin_top == NULL);
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_OK, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("a plugin call that returns normally returns its value", r == PLUGIN_OK && faulted == 0);
+    ok &= check("the guard of a normal return is popped", ss_plugin_top == NULL);
+    return ok ? 0 : 1;
+}
+"#;
+
+#[test]
+fn plugin_call_isolates_a_stop_inside_the_plugin_and_restores_the_caller() {
+    run_linked_c_harness_ld(
+        "plugin_isolation",
+        C_PLUGIN_ISOLATION_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
 }
 
 /// Issue #2240: the walls of ss_wall_wrp1.c that the Fruity Wrapper's direct calls reach (AddVectoredExceptionHandler, the imagehlp PE walls, EnumFontsW, the printing,

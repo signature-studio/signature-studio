@@ -2415,17 +2415,19 @@ mod tests {
         );
     }
 
-    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays; the unwinder's IMG_MAX is the exe
-    /// and the 512 modules). The VirtualQuery table (VQ_MAX_IMAGES) is checked by plugin_table_capacity.rs.
+    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays). The VirtualQuery table (VQ_MAX_IMAGES) is
+    /// checked by plugin_table_capacity.rs. The unwinder's image table (ss_seh.c) has no fixed bound: it grows with the mapped images (PIN-04; the growth
+    /// itself is checked by seh_image_table_holds_more_images_than_the_former_fixed_bound in c_runtime_fixes.rs).
     #[test]
-    fn the_row_limits_are_512_and_the_unwinder_holds_one_image_more() {
+    fn the_row_limits_are_512_and_the_unwinder_table_has_no_fixed_bound() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for (path, needle) in LIMITS {
             assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 512, "{path}");
         }
-        assert_eq!(
-            limit_of(&format!("{root}/lift/runtime/ss_seh.c"), "#define IMG_MAX ").unwrap(),
-            513
+        let seh = fs::read_to_string(format!("{root}/lift/runtime/ss_seh.c")).unwrap();
+        assert!(
+            !seh.contains("#define IMG_MAX"),
+            "ss_seh.c must not bound the image table"
         );
     }
 

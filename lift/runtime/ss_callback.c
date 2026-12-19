@@ -11,6 +11,7 @@
 #include "ss_env.h"
 #include "ss_futex.h"
 #include "ss_callback.h"
+#include "ss_realmod.h"
 
 /* Decision 0319: the TEB of the running guest thread (ss_vex.h; weak, so that a link without it still links: no guest stack is registered then and that check is skipped) */
 extern uint8_t ss_teb[] __attribute__((weak));
@@ -257,5 +258,10 @@ uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8
 
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
+    int faulted = 0;
+
+    /* Issue #2515 (PIN-04): a callback into the code of a plugin (a loaded real module) is a plugin call. A stop inside it ends that call only and returns 0
+     * (ss_plugin_call, ss_realmod.c). Inside a plugin call already the guard of that call is the one that counts, so there is no second guard. */
+    if (ss_plugin_top == NULL && ss_realmod_code_contains && ss_realmod_code_contains(va)) return ss_plugin_call("a callback into a plugin", va, rcx, rdx, r8, r9, &faulted);
     return ss_call_guest_args(va, rcx, rdx, r8, r9, NULL, 0);
 }
