@@ -8,6 +8,11 @@
 // - Never permits tools/harness/* (token/report/pm helpers), pm-work/findings/*.md, --no-run, --list, --report-only,
 //   guard/scan.sh flags or nonexistent file paths (preventing silent no-op checks), or unbounded
 //   tools/e2e/run.mjs --area without a non-empty, non-flag --only <id[,id]> value.
+// - Intentionally enforces pre-existing repository targets at PM validation & worker prep time: every explicit
+//   --area/--scenarios/--only scenario ID (strictly 2-segment <area>/<name> or existing legacy set name; never
+//   3-segment feature IDs), node [--test] script/test file, npm/npx test file, and bash script MUST already exist
+//   on disk inside repoRoot. Tasks adding new unit tests should use suite commands (`npm --prefix app test` or
+//   `cargo test -p <crate>`) so nonexistent target paths are rejected fail-closed before worker launch.
 // - Supports stricter `source: 'client-error'` profile matching V2's minimal browser-originated subset.
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -614,7 +619,11 @@ function validateCargoSegment(tokens, seg, isClientError) {
   return { ok: true, isRealExec: true };
 }
 
-function validateNodeSegment(tokens, seg, isClientError, repoRoot) {
+function resolveEffectivePath(cwdRel, relPath) {
+  return cwdRel ? `${cwdRel}/${relPath}` : relPath;
+}
+
+function validateNodeSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
   const allowedFlags = isClientError ? CLIENT_ERROR_NODE_FLAGS : ALLOWED_NODE_FLAGS;
   let i = 1;
   let isNodeTest = false;
@@ -623,17 +632,18 @@ function validateNodeSegment(tokens, seg, isClientError, repoRoot) {
     i += 1;
   }
   const scriptPath = tokens[i];
-  const isAllowedC4Script = !isClientError && !isNodeTest && ALLOWED_C4_NODE_SCRIPTS.has(scriptPath);
-  if (!scriptPath || (!ALLOWED_NODE_SCRIPT_RE.test(scriptPath) && !isAllowedC4Script)) {
+  const effectiveScriptPath = resolveEffectivePath(cwdRel, scriptPath ?? '');
+  const isAllowedC4Script = !isClientError && !isNodeTest && ALLOWED_C4_NODE_SCRIPTS.has(effectiveScriptPath);
+  if (!scriptPath || (!ALLOWED_NODE_SCRIPT_RE.test(effectiveScriptPath) && !isAllowedC4Script)) {
     return { ok: false, reason: `node script not in strict allowlist: ${seg}` };
   }
-  if (!isExistingRepoFile(repoRoot, scriptPath)) {
-    return { ok: false, reason: `node script/test file does not exist in repository: ${scriptPath}` };
+  if (!isExistingRepoFile(repoRoot, effectiveScriptPath)) {
+    return { ok: false, reason: `node script/test file does not exist in repository: ${effectiveScriptPath}` };
   }
   if (isAllowedC4Script && tokens.length > i + 1) {
-    return { ok: false, reason: `${scriptPath} does not accept arbitrary arguments: ${seg}` };
+    return { ok: false, reason: `${effectiveScriptPath} does not accept arbitrary arguments: ${seg}` };
   }
-  const isE2eRunner = scriptPath === 'tools/e2e/run.mjs';
+  const isE2eRunner = effectiveScriptPath === 'tools/e2e/run.mjs';
   let sawArea = false;
   let sawValidOnly = false;
   let areaVal = null;
@@ -643,11 +653,12 @@ function validateNodeSegment(tokens, seg, isClientError, repoRoot) {
   while (i < tokens.length) {
     const tok = tokens[i];
     if (isNodeTest && !tok.startsWith('-')) {
-      if (!ALLOWED_NODE_SCRIPT_RE.test(tok)) {
+      const effectiveTarget = resolveEffectivePath(cwdRel, tok);
+      if (!ALLOWED_NODE_SCRIPT_RE.test(effectiveTarget)) {
         return { ok: false, reason: `node --test target not in allowlist: ${tok}` };
       }
-      if (!isExistingRepoFile(repoRoot, tok)) {
-        return { ok: false, reason: `node --test file does not exist in repository: ${tok}` };
+      if (!isExistingRepoFile(repoRoot, effectiveTarget)) {
+        return { ok: false, reason: `node --test file does not exist in repository: ${effectiveTarget}` };
       }
       i += 1;
       continue;
@@ -705,28 +716,30 @@ function validateNodeSegment(tokens, seg, isClientError, repoRoot) {
   return { ok: true, isRealExec: !isAllowedC4Script };
 }
 
-function validateBashSegment(tokens, seg, isClientError, repoRoot) {
+function validateBashSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
   const scriptRe = isClientError ? CLIENT_ERROR_BASH_SCRIPT_RE : ALLOWED_BASH_SCRIPT_RE;
   const script = tokens[1];
-  if (!script || !scriptRe.test(script)) {
+  const effectiveScript = resolveEffectivePath(cwdRel, script ?? '');
+  if (!script || !scriptRe.test(effectiveScript)) {
     return { ok: false, reason: `bash script not in strict allowlist: ${seg}` };
   }
-  if (!isExistingRepoFile(repoRoot, script)) {
-    return { ok: false, reason: `bash script does not exist in repository: ${script}` };
+  if (!isExistingRepoFile(repoRoot, effectiveScript)) {
+    return { ok: false, reason: `bash script does not exist in repository: ${effectiveScript}` };
   }
   if (isClientError && tokens.length > 2) {
     return { ok: false, reason: `client-error bash accept does not allow extra arguments: ${seg}` };
   }
   // guard/scan.sh treats unknown flag tokens (e.g. --all) as nonexistent paths and silently exits 0.
   // Reject any flag or nonexistent file path passed to guard/scan.sh so accept cannot be gamed as a no-op.
-  if (script === 'guard/scan.sh') {
+  if (effectiveScript === 'guard/scan.sh') {
     for (let i = 2; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (tok.startsWith('-') || tok.startsWith('/')) {
         return { ok: false, reason: `guard/scan.sh does not accept flag or absolute path argument: ${tok}` };
       }
-      if (!isExistingRepoFile(repoRoot, tok)) {
-        return { ok: false, reason: `guard/scan.sh argument is not an existing repo file path: ${tok}` };
+      const effectiveTarget = resolveEffectivePath(cwdRel, tok);
+      if (!isExistingRepoFile(repoRoot, effectiveTarget)) {
+        return { ok: false, reason: `guard/scan.sh argument is not an existing repo file path: ${effectiveTarget}` };
       }
     }
     return { ok: true, isRealExec: true };
@@ -767,12 +780,14 @@ function validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
   }
   const effectiveBaseDir = prefixVal || cwdRel;
   const baseRoot = effectiveBaseDir ? resolve(repoRoot, effectiveBaseDir) : repoRoot;
-  let skipNextVal = false;
+  let pendingValFlag = '';
   for (let j = i + 1; j < tokens.length; j += 1) {
     const tok = tokens[j];
-    if (skipNextVal) {
-      if (!SAFE_TOKEN_RE.test(tok)) return { ok: false, reason: `npx ${bin} flag value rejected: ${tok}` };
-      skipNextVal = false;
+    if (pendingValFlag) {
+      if (tok.startsWith('-') || !SAFE_TOKEN_RE.test(tok)) {
+        return { ok: false, reason: `npx ${bin} flag ${pendingValFlag} requires a non-flag value: ${tok}` };
+      }
+      pendingValFlag = '';
       continue;
     }
     if (tok.startsWith('-')) {
@@ -781,11 +796,18 @@ function validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
       if (!ALLOWED_NPX_FLAGS.has(flagHead)) {
         return { ok: false, reason: `npx ${bin} flag not allowed: ${tok}` };
       }
-      if (
-        eqIdx < 0 &&
-        (flagHead === '--reporter' || flagHead === '--project' || flagHead === '--grep' || flagHead === '--shard')
+      if (eqIdx >= 0) {
+        const inlineVal = tok.slice(eqIdx + 1);
+        if (!inlineVal || inlineVal.startsWith('-') || !SAFE_TOKEN_RE.test(inlineVal)) {
+          return { ok: false, reason: `npx ${bin} flag ${flagHead} requires a safe non-flag value: ${tok}` };
+        }
+      } else if (
+        flagHead === '--reporter' ||
+        flagHead === '--project' ||
+        flagHead === '--grep' ||
+        flagHead === '--shard'
       ) {
-        skipNextVal = true;
+        pendingValFlag = flagHead;
       }
     } else if (!SAFE_TOKEN_RE.test(tok)) {
       return { ok: false, reason: `npx ${bin} arg rejected: ${tok}` };
@@ -795,6 +817,9 @@ function validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
         return { ok: false, reason: `npx ${bin} test file does not exist in repository: ${displayPath}` };
       }
     }
+  }
+  if (pendingValFlag) {
+    return { ok: false, reason: `npx ${bin} flag ${pendingValFlag} missing required value: ${seg}` };
   }
   return { ok: true, isRealExec: true };
 }
@@ -861,8 +886,8 @@ function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_
   const head = tokens[0];
   if (head === 'npm') return validateNpmSegment(tokens, seg, isClientError, repoRoot, cwdRel);
   if (head === 'cargo') return validateCargoSegment(tokens, seg, isClientError);
-  if (head === 'node') return validateNodeSegment(tokens, seg, isClientError, repoRoot);
-  if (head === 'bash') return validateBashSegment(tokens, seg, isClientError, repoRoot);
+  if (head === 'node') return validateNodeSegment(tokens, seg, isClientError, repoRoot, cwdRel);
+  if (head === 'bash') return validateBashSegment(tokens, seg, isClientError, repoRoot, cwdRel);
   if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel);
   if (head === 'cd') return { ...validateCdSegment(tokens, seg, isClientError), nextCwdRel: tokens[1] };
   if (head === 'rm') return validateRmCleanSegment(tokens, seg, isClientError);

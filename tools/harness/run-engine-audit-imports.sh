@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/harness/run-engine-audit-imports.sh --out OUT_TSV [--root DIR] [--bin SS_WASMGEN] [--max-unresolved N]
 # Runs `ss-wasmgen audit-imports` across FLEngine_x64.dll and every lifted module PE in lift/out-app/plugins/modules.tsv
-# (IMP-01: mechanically measures & gates the Win32 import denominator in CI).
+# (IMP-01: mechanically measures, validates, and publishes the Win32 import denominator in CI; supports optional --max-unresolved N ceiling).
 set -euo pipefail
 
 out_tsv=""

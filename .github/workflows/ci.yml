@@ -35,7 +35,6 @@ env:
   NODE_OPTIONS: "--max-old-space-size=12288"
 permissions:
   contents: read
-  issues: read
   pull-requests: read
 concurrency:
   group: ci-${{ github.event_name == 'issue_comment' && format('dependabot-{0}', inputs.pr) || github.ref }}
@@ -67,10 +66,33 @@ jobs:
           bash tools/harness/setup-trusted-ref.sh cleanup "$RUNNER_TEMP/mg-base"; exit "$rc"
       - id: detect
         run: bash tools/harness/detect-engine-scope.sh
+  audit-expect-fail:
+    name: Audit E2E expectFail (Live GitHub)
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: tools/e2e
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - name: Verify zero expectFail marks point to closed Issues (E2E-04)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node tools/e2e/lib/audit-expect-fail.mjs --gh --fail-on-closed --fail-on-unknown
   tier0:
     name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
-    needs: scope
-    if: always() && !cancelled() && (github.event_name == 'issue_comment' || needs.scope.result == 'success')
+    needs:
+      - scope
+      - audit-expect-fail
+    if: always() && !cancelled() && (github.event_name == 'issue_comment' || (needs.scope.result == 'success' && needs.audit-expect-fail.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -107,12 +129,6 @@ jobs:
         id: scope
         if: github.event_name != 'issue_comment' || steps.resolve.outputs.ok == 'true'
         run: bash tools/harness/run-scrubbed.sh bash tools/harness/run-tier0.sh
-      - name: Audit E2E expectFail marks against live GitHub Issue state (E2E-04)
-        if: github.event_name != 'issue_comment'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: node tools/e2e/lib/audit-expect-fail.mjs --gh --fail-on-closed --fail-on-unknown
       - if: (steps.resolve.outputs.head_sha || steps.scope.outputs.sha) != '' && (steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed) != 'true' && (steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed) == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:

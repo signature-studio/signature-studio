@@ -19,8 +19,8 @@ const titleOf = (n) => (issuesTsv.split(/\r?\n/).map((l) => l.split('\t')).find(
 
 const EXPECTED_CLOSED_BATCH = Array.from({ length: 1477 - 1434 + 1 }, (_, i) => `#${1434 + i}`);
 
-test('the closed Issues include the verified closed numbers (#1315..#1635, retired plugin batch #1434..#1477, and NOT_PLANNED #1953/#2039, E2E-04)', () => {
-  const expected = ['#1315', '#1319', '#1324', '#1336', '#1337', '#1338', '#1395', '#1400', ...EXPECTED_CLOSED_BATCH, '#1484', '#1527', '#1529', '#1535', '#1544', '#1569', '#1635', '#1953', '#2039'].sort();
+test('the closed Issues include the verified closed numbers (#1315..#1635, #1409, retired plugin batch #1434..#1477, and NOT_PLANNED #1953/#2039, E2E-04)', () => {
+  const expected = ['#1315', '#1319', '#1324', '#1336', '#1337', '#1338', '#1395', '#1400', '#1409', ...EXPECTED_CLOSED_BATCH, '#1484', '#1527', '#1529', '#1535', '#1544', '#1569', '#1635', '#1953', '#2039'].sort();
   assert.deepEqual([...CLOSED_ISSUES].sort(), expected);
 });
 

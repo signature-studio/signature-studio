@@ -119,7 +119,7 @@ test('E2E-04: zero expectFail/expectStop marks in scenarios/** or features/*.tsv
   for (let n = 1434; n <= 1477; n++) {
     assert.ok(CLOSED_ISSUES.includes(`#${n}`), `expected #${n} in CLOSED_ISSUES`);
   }
-  for (const closed of ['#1395', '#1527', '#1529', '#1569', '#1635', '#1953', '#2039']) {
+  for (const closed of ['#1395', '#1409', '#1527', '#1529', '#1569', '#1635', '#1953', '#2039']) {
     assert.ok(CLOSED_ISSUES.includes(closed), `expected ${closed} in CLOSED_ISSUES`);
   }
 

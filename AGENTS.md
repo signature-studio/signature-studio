@@ -63,6 +63,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - 不要なブランチを作らない。他のプロジェクトや依頼者の資格情報に触れない。
 - リポジトリの外にファイルを作らない。一時ファイルはリポジトリ内の `.tmp-*` に置き、終わったら消す。
 - 受け入れコマンドの出力は改変せずに報告する。通らない `accept` を通ったと報告しない（`L-036`）。
+- `accept` コマンドが明示する検証ターゲット（`tools/e2e/run.mjs --only/--area/--scenarios`・`node [--test]`・`npm/npx` テストファイル・`bash` スクリプト）は、起票および実行開始時点で `main` に実在するものだけを指定する（`tools/harness/task-accept.mjs` が未存在ターゲットおよび 3 セグメント機能 ID を fail-closed で拒否する）。新規テストを追加するタスクは `npm --prefix app test` または `cargo test -p <crate>` を指定する。
 - 日本語のドキュメントとコメントでは、標準的な IT 用語を使う。
 
 ## 参照先

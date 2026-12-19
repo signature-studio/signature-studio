@@ -1,7 +1,7 @@
 // spec/ci/audit-guards.test.mjs
 // Behavioral & structural CI tests for:
 // 1) Live E2E expectFail closed-issue auditing in ci.yml (E2E-04: COMPLETED and NOT_PLANNED blocked across scenarios/** & features/*.tsv).
-// 2) Win32 import denominator measurement & gating via `ss-wasmgen audit-imports` in ci.yml & run-engine-gates.sh (IMP-01).
+// 2) Win32 import denominator measurement & validation via `ss-wasmgen audit-imports` in ci.yml & run-engine-gates.sh (IMP-01).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,11 +9,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parseYaml } from './workflows.test.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const AUDIT_IMPORTS_SH = path.join(REPO, 'tools', 'harness', 'run-engine-audit-imports.sh');
+
+function extractYamlBlock(text, headerRe, stopIndent) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex((l) => headerRe.test(l));
+  if (start === -1) return '';
+  const out = [lines[start]];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() !== '' && !line.trim().startsWith('#')) {
+      const indent = line.length - line.trimStart().length;
+      if (indent <= stopIndent) break;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 function makeFixtureRepo(tmp) {
   const hostDir = path.join(tmp, 'lift', 'out-app', 'host');
@@ -83,30 +98,45 @@ TSV
 }
 
 describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit-imports', () => {
-  it('ci.yml wires live audit-expect-fail (--gh --fail-on-closed --fail-on-unknown) with read-only issues permission and uploads win32-imports-audit artifact', () => {
-    const ci = parseYaml(fs.readFileSync(path.join(REPO, '.github', 'workflows', 'ci.yml'), 'utf8'));
-    assert.equal(
-      ci.permissions?.issues,
-      'read',
-      'ci.yml must grant read-only issues permission for live GraphQL audit',
+  it('ci.yml isolates live audit-expect-fail with job-scoped issues: read, matches dispatch.yml dependabot-ci caller grants, and uploads win32-imports-audit artifact', () => {
+    const ciRaw = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const dispatchRaw = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'dispatch.yml'), 'utf8');
+
+    // Top-level ci.yml must NOT grant issues: read (zero privilege expansion on PR-code jobs).
+    const topPerms = extractYamlBlock(ciRaw, /^permissions:\s*$/, 0);
+    assert.ok(topPerms, 'ci.yml must declare top-level permissions');
+    assert.equal(/\bissues\s*:/.test(topPerms), false, 'ci.yml top-level permissions must not expand to issues');
+
+    // Dedicated isolated read-only job runs live expectFail audit and skips issue_comment.
+    const auditJob = extractYamlBlock(ciRaw, /^  audit-expect-fail:\s*$/, 2);
+    assert.ok(auditJob, 'ci.yml must define dedicated audit-expect-fail job');
+    assert.match(auditJob, /if:\s*github\.event_name != 'issue_comment'/);
+    assert.match(auditJob, /contents:\s*read/);
+    assert.match(auditJob, /issues:\s*read/);
+    assert.equal(/:\s*write\b/.test(auditJob), false, 'audit-expect-fail job must be strictly read-only');
+    assert.match(
+      auditJob,
+      /node tools\/e2e\/lib\/audit-expect-fail\.mjs --gh --fail-on-closed --fail-on-unknown/,
+      'audit-expect-fail job must run live --gh --fail-on-closed --fail-on-unknown gate',
     );
 
-    const tier0Steps = ci.jobs?.tier0?.steps ?? [];
-    const auditStep = tier0Steps.find(
-      (s) => typeof s.run === 'string' && s.run.includes('tools/e2e/lib/audit-expect-fail.mjs'),
-    );
-    assert.ok(auditStep, 'tier0 must invoke tools/e2e/lib/audit-expect-fail.mjs');
-    assert.match(auditStep.run, /--gh/);
-    assert.match(auditStep.run, /--fail-on-closed/);
-    assert.match(auditStep.run, /--fail-on-unknown/);
-    assert.match(String(auditStep.if ?? ''), /issue_comment/, 'Dependabot issue_comment must not pass GH_TOKEN');
+    // tier0 must gate on audit-expect-fail for non-issue_comment events.
+    const tier0Job = extractYamlBlock(ciRaw, /^  tier0:\s*$/, 2);
+    assert.match(tier0Job, /- audit-expect-fail/, 'tier0 must depend on audit-expect-fail');
+    assert.match(tier0Job, /needs\.audit-expect-fail\.result == 'success'/);
 
-    const buildEngineSteps = ci.jobs?.['build-engine']?.steps ?? [];
-    const uploadAudit = buildEngineSteps.find(
-      (s) =>
-        s.uses === 'actions/upload-artifact@v7.0.2' && s.with?.path === 'lift/out-app/bundle/win32-imports-audit.tsv',
+    // dispatch.yml dependabot-ci workflow_call caller must grant read-only issues: read to match ci.yml job scope.
+    const depCallJob = extractYamlBlock(dispatchRaw, /^  dependabot-ci:\s*$/, 2);
+    assert.match(depCallJob, /issues:\s*read/, 'dispatch.yml dependabot-ci must grant issues: read for workflow_call');
+    assert.equal(/:\s*write\b/.test(depCallJob), false, 'dispatch.yml dependabot-ci must remain strictly read-only');
+
+    // build-engine uploads win32-imports-audit.tsv and run-engine-gates.sh invokes run-engine-audit-imports.sh.
+    const buildEngineJob = extractYamlBlock(ciRaw, /^  build-engine:\s*$/, 2);
+    assert.match(
+      buildEngineJob,
+      /path:\s*lift\/out-app\/bundle\/win32-imports-audit\.tsv/,
+      'build-engine must upload lift/out-app/bundle/win32-imports-audit.tsv',
     );
-    assert.ok(uploadAudit, 'build-engine must upload lift/out-app/bundle/win32-imports-audit.tsv');
 
     const engineGates = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'run-engine-gates.sh'), 'utf8');
     assert.ok(

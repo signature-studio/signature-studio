@@ -97,6 +97,13 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'npm --prefix app test -- test/unit/does-not-exist.test.ts',
     'cd app && npm test -- test/unit/does-not-exist.test.ts',
     'cd app && npx vitest --run test/unit/does-not-exist.test.ts',
+    'cd app && npx vitest --reporter --update test/unit/access.test.ts',
+    'cd app && npx vitest --grep --config=evil.js',
+    'cd app && npx vitest --project -u',
+    'cd app && npx vitest --reporter=--update test/unit/access.test.ts',
+    'cd app && npx vitest --reporter',
+    'cd app && node tools/e2e/run.mjs --scenarios smoke',
+    'cd app && bash guard/scan.sh',
     'bash spec/workflow.test.sh --workflow-only',
     'bash spec/guard.test.sh',
     'node tools/e2e/run.mjs --scenarios smoke --report-only',
@@ -227,6 +234,28 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   ]) {
     const r = validateAcceptCommand(badCmd, { source: 'client-error' });
     assert.equal(r.ok, false, `expected client-error accept rejected: ${badCmd}`);
+  }
+});
+
+test('intentionally enforces pre-existing repository targets at PM/prep time so nonexistent scenarios/tests fail closed before worker launch', () => {
+  // Tasks adding new unit tests or scenarios must use existing suite commands (`npm --prefix app test`, `cargo test -p <crate>`)
+  // rather than naming files/IDs that do not exist yet on main (stopping #2433-class 0-commit loops at PM & prep).
+  for (const suiteCmd of [
+    'npm --prefix app test',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    'cd app && npx vitest --run --reporter verbose test/unit/access.test.ts',
+  ]) {
+    const r = validateAcceptCommand(suiteCmd);
+    assert.equal(r.ok, true, `expected existing suite command to pass: ${suiteCmd} (got: ${r.reason})`);
+  }
+  for (const missingTargetCmd of [
+    'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
+    'node --test spec/not-yet-created-spec.test.mjs',
+    'node tools/e2e/run.mjs --only windows/browser/search --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
+  ]) {
+    const r = validateAcceptCommand(missingTargetCmd);
+    assert.equal(r.ok, false, `expected not-yet-existing target to be rejected fail-closed: ${missingTargetCmd}`);
   }
 });
 

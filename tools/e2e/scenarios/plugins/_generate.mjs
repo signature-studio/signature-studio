@@ -19,10 +19,10 @@ import { fileURLToPath } from 'node:url';
 import { FEATURE_KINDS, builtinSource, positionSource, kindOf, batchIssuesNaming, pluginRows } from '../../lib/plugins.mjs';
 
 /** the closed Issues (#1508, S-03, E2E-04): their numbers are never a mark. Listed here as numbers, in the generator (update it when an Issue is closed).
- *  Includes all 44 retired/completed built-in plugin batch Issues (#1434..#1477), closed E2E trackers (#1395, #1527, #1529, #1569, #1635),
+ *  Includes all 44 retired/completed built-in plugin batch Issues (#1434..#1477), closed E2E trackers (#1395, #1409, #1527, #1529, #1569, #1635),
  *  and closed NOT_PLANNED trackers (#1953, #2039). */
 const CLOSED_BATCH_NUMBERS = Array.from({ length: 1477 - 1434 + 1 }, (_, i) => 1434 + i);
-const CLOSED_NUMBERS = [1315, 1319, 1324, 1336, 1337, 1338, 1395, 1400, ...CLOSED_BATCH_NUMBERS, 1484, 1527, 1529, 1535, 1544, 1569, 1635, 1953, 2039];
+const CLOSED_NUMBERS = [1315, 1319, 1324, 1336, 1337, 1338, 1395, 1400, 1409, ...CLOSED_BATCH_NUMBERS, 1484, 1527, 1529, 1535, 1544, 1569, 1635, 1953, 2039];
 export const CLOSED_ISSUES = CLOSED_NUMBERS.map((n) => `#${n}`);
 /** the mark of a plugin whose Plugin database entry cannot yet be located/inserted, with no open batch Issue that lists it (S-04: #2521) */
 export const INSERT_MARK = '#2521';
