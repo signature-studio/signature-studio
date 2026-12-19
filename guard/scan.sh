@@ -46,7 +46,7 @@ if [ "$scan_all" -eq 1 ]; then
     # Pre-existing legacy hygiene paths skipped ONLY during whole-tree --all (never on diffs/explicit paths).
     case "$f" in
       pm-work/findings/*|pm-work/issue-drafts/*|pm-work/old-tasks/*) continue ;;
-      lift/harness/seeds/authenticode-claims.tsv|lift/harness/vst3a/tools/seed_fixpoint.sh|tools/verify-kit/verify-bundle.sh|tools/verify-kit/tools/*.sh|tools/boot-check/screen-observe.mjs) continue ;;
+      lift/harness/seeds/authenticode-claims.tsv|tools/verify-kit/verify-bundle.sh|tools/verify-kit/tools/*.sh|tools/boot-check/screen-observe.mjs) continue ;;
     esac
     [ -f "$f" ] && [ ! -L "$f" ] && all_files+=("$f")
   done < <(git -c core.quotePath=false ls-files -z)

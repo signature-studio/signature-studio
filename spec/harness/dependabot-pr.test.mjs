@@ -211,8 +211,8 @@ test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way
       [
         '#!/usr/bin/env bash',
         'set -euo pipefail',
-        'mkdir -p lift/target/release lift/target/wasm32-unknown-unknown/release lift/crates/ss-interp/target/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release',
-        'for f in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a lift/crates/ss-interp/target/wasm32-unknown-unknown/release/libss_interp.a .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release/libss_rt_rust.a .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release/libss_interp.a; do',
+        'mkdir -p lift/target/release lift/target/wasm32-unknown-unknown/release lift/crates/ss-interp/target/wasm32-unknown-unknown/release',
+        'for f in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a lift/crates/ss-interp/target/wasm32-unknown-unknown/release/libss_interp.a; do',
         '  echo "stub-artifact" > "$f"',
         'done',
         '',
@@ -234,6 +234,11 @@ test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way
     assert.equal(readFileSync(path.join(shallowClone, 'pr.txt'), 'utf8'), 'from-pr\n');
     assert.equal(readFileSync(path.join(shallowClone, 'main2.txt'), 'utf8'), 'm2\n');
     assert.equal(readFileSync(path.join(runnerTemp, 'dep-rust', 'bin', 'ss-build'), 'utf8'), 'stub-artifact\n');
+    assert.equal(
+      existsSync(path.join(runnerTemp, 'dep-rust', 'st')),
+      false,
+      'retired Option-A st libs must not be staged',
+    );
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

@@ -11,23 +11,18 @@ unset GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH APP_PRIVATE_KEY _dep_env_var
 stage="${RUNNER_TEMP:?RUNNER_TEMP required}/dep-rust"
 for f in \
   "$stage/bin/ss-build" "$stage/bin/ss-wasmgen" "$stage/bin/ss-pe" "$stage/bin/ss-decode" \
-  "$stage/mt/libss_rt_rust.a" "$stage/mt/libss_interp.a" \
-  "$stage/st/libss_rt_rust.a" "$stage/st/libss_interp.a"; do
+  "$stage/mt/libss_rt_rust.a" "$stage/mt/libss_interp.a"; do
   [ -s "$f" ] || { echo "run-dependabot-engine-gates: missing $f" >&2; exit 1; }
 done
 
 mkdir -p \
   lift/target/release lift/target/wasm32-unknown-unknown/release \
-  lift/crates/ss-interp/target/wasm32-unknown-unknown/release \
-  .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release \
-  .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release
+  lift/crates/ss-interp/target/wasm32-unknown-unknown/release
 
 cp "$stage/bin/"* lift/target/release/
 chmod +x lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode
 cp "$stage/mt/libss_rt_rust.a" lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a
 cp "$stage/mt/libss_interp.a" lift/crates/ss-interp/target/wasm32-unknown-unknown/release/libss_interp.a
-cp "$stage/st/libss_rt_rust.a" .tmp-plugin-rt-cache/cargo-st/wasm32-unknown-unknown/release/libss_rt_rust.a
-cp "$stage/st/libss_interp.a" .tmp-plugin-rt-cache/cargo-st/interp/wasm32-unknown-unknown/release/libss_interp.a
 
 shim_dir="$RUNNER_TEMP/cargo-shim"
 mkdir -p "$shim_dir"
@@ -59,11 +54,8 @@ match_args() {
     idx=$((idx + 1))
   done
 }
-if [ -z "$target_dir" ] && [ -z "$rustflags" ] && match_args build --release --locked --manifest-path lift/Cargo.toml -p ss-wasmgen -p ss-pe -p ss-decode; then exit 0
-elif [ -z "$target_dir" ] && [ -z "$rustflags" ] && match_args rustc --release --locked --target wasm32-unknown-unknown --manifest-path lift/Cargo.toml -p ss-rt-rust --lib -- -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C opt-level=3 -C panic=abort -C codegen-units=1 -C strip=debuginfo; then exit 0
+if [ -z "$target_dir" ] && [ -z "$rustflags" ] && match_args rustc --release --locked --target wasm32-unknown-unknown --manifest-path lift/Cargo.toml -p ss-rt-rust --lib -- -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C opt-level=3 -C panic=abort -C codegen-units=1 -C strip=debuginfo; then exit 0
 elif [ -z "$target_dir" ] && [ "$rustflags" = "-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C panic=abort" ] && match_args build --release --locked --target wasm32-unknown-unknown --manifest-path lift/crates/ss-interp/Cargo.toml; then exit 0
-elif [ "$target_dir" = ".tmp-plugin-rt-cache/cargo-st" ] && [ -z "$rustflags" ] && match_args rustc --release --locked --target wasm32-unknown-unknown --manifest-path lift/Cargo.toml -p ss-rt-rust --lib -- -C target-feature=+bulk-memory,+mutable-globals -C opt-level=s -C panic=abort -C codegen-units=1 -C strip=debuginfo; then exit 0
-elif [ "$target_dir" = ".tmp-plugin-rt-cache/cargo-st/interp" ] && [ "$rustflags" = "-C target-feature=+bulk-memory,+mutable-globals,+simd128 -C panic=abort" ] && match_args build --release --locked --target wasm32-unknown-unknown --manifest-path lift/crates/ss-interp/Cargo.toml; then exit 0
 else
   echo "cargo-shim: disallowed cargo invocation: ${norm[*]}" >&2
   exit 1
