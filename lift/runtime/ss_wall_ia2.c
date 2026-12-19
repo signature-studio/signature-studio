@@ -143,17 +143,91 @@ static void msg_ansi(char *out, size_t cap, uint64_t p)
     out[i] = 0;
 }
 
-static void message_box(const char *api, uint32_t type, const char *text, const char *cap)
+/* The dialog model of a message box (the part that needs no window; the window that would show it is not built yet, see above). Learn (winuser.h, "MessageBox function"): the Help button of MB_HELP
+ * (0x4000) comes after the other buttons, IDHELP 9. Learn (Virtual-Key Codes): VK_TAB 0x09, VK_RETURN 0x0D, VK_ESCAPE 0x1B, VK_SPACE 0x20.
+ * S-ia2-msgbox-key (a CHOICE WITHOUT A SOURCE): Enter and Space answer the focused button; the focus starts on the default button; Tab moves the focus forward, Shift+Tab backward; Escape answers the first of
+ * IDCANCEL, IDNO, IDOK that the type has, and nothing when it has none. S-ia2-msgbox-geom (a CHOICE WITHOUT A SOURCE): a button is 75 x 23 units, two buttons are 6 units apart, and the last button is 12 units
+ * from the right and the bottom edge of the client area. */
+#define SS_ID_OK       1u
+#define SS_ID_CANCEL   2u
+#define SS_ID_ABORT    3u
+#define SS_ID_RETRY    4u
+#define SS_ID_IGNORE   5u
+#define SS_ID_YES      6u
+#define SS_ID_NO       7u
+#define SS_ID_HELP     9u
+#define SS_ID_TRYAGAIN 10u
+#define SS_ID_CONTINUE 11u
+#define SS_MB_HELP     0x4000u
+#define SS_VK_TAB      0x09u
+#define SS_VK_RETURN   0x0Du
+#define SS_VK_ESCAPE   0x1Bu
+#define SS_VK_SPACE    0x20u
+#define SS_MSGBOX_BTN_W   75
+#define SS_MSGBOX_BTN_H   23
+#define SS_MSGBOX_BTN_GAP 6
+#define SS_MSGBOX_MARGIN  12
+
+int ss_msgbox_model_of(uint32_t type, ss_msgbox_model *m)
 {
-    static const uint8_t btn[7][4] = { { 1, 0, 0, 0 }, { 1, 2, 0, 0 }, { 3, 4, 5, 0 }, { 6, 7, 2, 0 }, { 6, 7, 0, 0 }, { 4, 2, 0, 0 }, { 2, 10, 11, 0 } };
+    static const uint8_t btn[7][4] = { { SS_ID_OK, 0, 0, 0 }, { SS_ID_OK, SS_ID_CANCEL, 0, 0 }, { SS_ID_ABORT, SS_ID_RETRY, SS_ID_IGNORE, 0 }, { SS_ID_YES, SS_ID_NO, SS_ID_CANCEL, 0 },
+        { SS_ID_YES, SS_ID_NO, 0, 0 }, { SS_ID_RETRY, SS_ID_CANCEL, 0, 0 }, { SS_ID_CANCEL, SS_ID_TRYAGAIN, SS_ID_CONTINUE, 0 } };
     static const uint8_t nbtn[7] = { 1, 2, 3, 3, 2, 2, 3 };
     uint32_t kind = type & 0xFu, def = (type >> 8) & 3u;
-    uint32_t id;
+    unsigned i;
 
-    if (kind > 6) ss_stop(api, "uType holds a button set that the page does not list");
-    if (def >= nbtn[kind]) def = 0;
-    id = btn[kind][def];
-    fprintf(stderr, "fle: %s NOT SHOWN, answered by the virtual machine with the default button (id %u; S-ia2-msgbox-default), type %#x, caller %#llx, caption \"%s\", text \"%s\"\n", api, (unsigned)id, (unsigned)type, (unsigned long long)ss_ld(R[4], 8), cap, text);
+    if (kind > 6) return 0;
+    m->n = nbtn[kind];
+    for (i = 0; i < m->n; i++) m->id[i] = btn[kind][i];
+    if (type & SS_MB_HELP) m->id[m->n++] = SS_ID_HELP;
+    m->def = def < m->n ? def : 0;
+    return 1;
+}
+
+unsigned ss_msgbox_key_answer(const ss_msgbox_model *m, unsigned vk, int shift, unsigned *focus)
+{
+    static const unsigned esc[3] = { SS_ID_CANCEL, SS_ID_NO, SS_ID_OK };
+    unsigned i, k;
+
+    switch (vk) {
+    case SS_VK_RETURN:
+    case SS_VK_SPACE:
+        return m->id[*focus];
+    case SS_VK_TAB:
+        *focus = shift ? (*focus + m->n - 1u) % m->n : (*focus + 1u) % m->n;
+        return 0;
+    case SS_VK_ESCAPE:
+        for (k = 0; k < 3u; k++)
+            for (i = 0; i < m->n; i++)
+                if (m->id[i] == esc[k]) return esc[k];
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+int ss_msgbox_button_at(const ss_msgbox_model *m, int32_t cw, int32_t ch, int32_t x, int32_t y)
+{
+    int32_t top = ch - SS_MSGBOX_MARGIN - SS_MSGBOX_BTN_H;
+    unsigned i;
+
+    for (i = 0; i < m->n; i++) {
+        int32_t right = cw - SS_MSGBOX_MARGIN - (int32_t)(m->n - 1u - i) * (SS_MSGBOX_BTN_W + SS_MSGBOX_BTN_GAP);
+        int32_t left = right - SS_MSGBOX_BTN_W;
+
+        if (x >= left && x < right && y >= top && y < top + SS_MSGBOX_BTN_H) return (int)i;
+    }
+    return -1;
+}
+
+static void message_box(const char *api, uint32_t type, const char *text, const char *cap)
+{
+    ss_msgbox_model m;
+    unsigned id;
+
+    if (!ss_msgbox_model_of(type, &m)) ss_stop(api, "uType holds a button set that the page does not list");
+    id = m.id[m.def];
+    fprintf(stderr, "fle: %s NOT SHOWN, answered by the virtual machine with the default button (id %u; S-ia2-msgbox-default), type %#x, caller %#llx, caption \"%s\", text \"%s\"\n", api, id, (unsigned)type, (unsigned long long)ss_ld(R[4], 8), cap, text);
     R[0] = id;
 }
 
