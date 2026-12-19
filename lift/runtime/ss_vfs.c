@@ -2473,16 +2473,15 @@ static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get
     ss_node *n = NULL, *par = NULL;
     uint32_t st, vsz = 0;
 
+    /* parse_units takes p: invalid_name and vp_free free it, so p is not freed here (Issue #2241: a second free corrupts the heap) */
     if (parse_units(api, p, plen, 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
         invalid_name(api, &v);
-        free(p);
         fail(SS_W32_ERR_INVALID_NAME, 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
-    free(p);
     if (st) {
         fail(st, 0);
         return;
