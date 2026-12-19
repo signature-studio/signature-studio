@@ -6,7 +6,12 @@ import {
 } from "./client-error.ts";
 import { CRON_LIMITS, FSM_THRESHOLDS } from "./config.ts";
 import { isKillSwitchEnabled } from "./cron.ts";
-import { executeEffects, mintInstallationToken } from "./github.ts";
+import {
+  escalateUnblockRetryExhausted,
+  executeEffects,
+  mintInstallationToken,
+  resolveLiveDependentsForClosedIssue,
+} from "./github.ts";
 import { createInitialIssueRecord, transition } from "./state-machine.ts";
 import type {
   DependabotState,
@@ -35,6 +40,7 @@ export interface ApplyEventResult {
   effects: TransitionEffect[];
   unblockedIssues: number[];
   outboxId: string | null;
+  unblockRetryAt?: number | null;
 }
 
 export interface OutboxEntry {
@@ -63,6 +69,37 @@ export interface ClientErrorRedriveRetryEntry {
   attempts: number;
   nextAttemptAt: number;
 }
+
+export interface UnblockRetryEntry {
+  closedIssue: number;
+  phase: "retry" | "escalate";
+  attempts: number;
+  nextAttemptAt: number;
+}
+
+const parseUnblockRetry = (raw: unknown): UnblockRetryEntry | null => {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<UnblockRetryEntry>;
+    if (
+      typeof parsed.closedIssue === "number" &&
+      Number.isInteger(parsed.closedIssue) &&
+      parsed.closedIssue > 0 &&
+      typeof parsed.nextAttemptAt === "number" &&
+      Number.isFinite(parsed.nextAttemptAt)
+    ) {
+      return {
+        closedIssue: parsed.closedIssue,
+        phase: parsed.phase === "escalate" ? "escalate" : "retry",
+        attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
+        nextAttemptAt: parsed.nextAttemptAt,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
 
 const parseClientErrorRedriveRetry = (raw: unknown): ClientErrorRedriveRetryEntry | null => {
   if (typeof raw !== "string") return null;
@@ -490,6 +527,18 @@ export class BridgeSqlStore {
       earliest =
         earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
     }
+    const unblockRows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'unblock_retry:%'")
+      .toArray();
+    for (const row of unblockRows) {
+      const parsed = parseUnblockRetry(row.v);
+      if (!parsed) {
+        this.deleteMeta(String(row.k));
+        continue;
+      }
+      earliest =
+        earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
+    }
     return earliest;
   }
 
@@ -670,6 +719,92 @@ export class BridgeSqlStore {
     });
   }
 
+  enqueueUnblockRetry(closedIssue: number, now: number): number {
+    if (!Number.isInteger(closedIssue) || closedIssue <= 0) {
+      throw new SeedValidationError("Invalid unblock retry payload");
+    }
+    const nextAttemptAt = now + FSM_THRESHOLDS.outboxBaseRetryMs;
+    const entry: UnblockRetryEntry = {
+      closedIssue,
+      phase: "retry",
+      attempts: 0,
+      nextAttemptAt,
+    };
+    this.setMeta(`unblock_retry:${closedIssue}`, JSON.stringify(entry));
+    return nextAttemptAt;
+  }
+
+  listDueUnblockRetries(now: number, limit = 10): UnblockRetryEntry[] {
+    const rows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'unblock_retry:%' ORDER BY k ASC")
+      .toArray();
+    const out: UnblockRetryEntry[] = [];
+    for (const row of rows) {
+      const parsed = parseUnblockRetry(row.v);
+      if (!parsed) {
+        this.deleteMeta(String(row.k));
+        continue;
+      }
+      if (parsed.nextAttemptAt <= now) out.push(parsed);
+    }
+    return out.slice(0, limit);
+  }
+
+  ackUnblockRetry(closedIssue: number, expectedNextAttemptAt?: number): void {
+    const key = `unblock_retry:${closedIssue}`;
+    if (expectedNextAttemptAt !== undefined) {
+      const cur = parseUnblockRetry(this.getMeta(key));
+      if (!cur || cur.nextAttemptAt !== expectedNextAttemptAt) return;
+    }
+    this.deleteMeta(key);
+  }
+
+  failUnblockRetry(
+    closedIssue: number,
+    now: number,
+    expectedNextAttemptAt?: number,
+  ): { escalated: boolean; deadLettered: boolean; nextAttemptAt: number | null } {
+    return this.#inTransaction(() => {
+      const key = `unblock_retry:${closedIssue}`;
+      const raw = this.getMeta(key);
+      if (!raw) return { escalated: false, deadLettered: false, nextAttemptAt: null };
+      const entry = parseUnblockRetry(raw);
+      if (!entry) {
+        this.deleteMeta(key);
+        return { escalated: false, deadLettered: true, nextAttemptAt: null };
+      }
+      if (expectedNextAttemptAt !== undefined && entry.nextAttemptAt !== expectedNextAttemptAt) {
+        return { escalated: false, deadLettered: false, nextAttemptAt: entry.nextAttemptAt };
+      }
+      const nextAttempts = entry.attempts + 1;
+      if (entry.phase === "escalate") {
+        const delayMs = Math.min(
+          FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** Math.min(nextAttempts - 1, 6),
+          15 * 60_000,
+        );
+        const nextAttemptAt = now + delayMs;
+        this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
+        return { escalated: false, deadLettered: false, nextAttemptAt };
+      }
+      if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        this.setMeta(
+          key,
+          JSON.stringify({
+            ...entry,
+            phase: "escalate",
+            attempts: 0,
+            nextAttemptAt: now,
+          } satisfies UnblockRetryEntry),
+        );
+        return { escalated: true, deadLettered: false, nextAttemptAt: now };
+      }
+      const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
+      const nextAttemptAt = now + delayMs;
+      this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
+      return { escalated: false, deadLettered: false, nextAttemptAt };
+    });
+  }
+
   getMqRecheckCount(prNumber: number, headSha: string): number {
     const raw = this.getMeta(`mq_recheck:${prNumber}:${headSha.toLowerCase()}`);
     const parsed = raw ? Number.parseInt(raw, 10) : 0;
@@ -835,6 +970,141 @@ export class BridgeSqlStore {
     return true;
   }
 
+  #applyUnblockDependents(
+    closedIssue: number,
+    liveDeps: readonly LiveBlockedDependent[],
+    killSwitch: boolean,
+    now: number,
+  ): { effects: TransitionEffect[]; unblockedIssues: number[] } {
+    const effects: TransitionEffect[] = [];
+    const unblockedIssues: number[] = [];
+    const liveByIssue = new Map<number, LiveBlockedDependent>();
+    for (const live of liveDeps) {
+      if (live.issueNumber !== closedIssue) {
+        liveByIssue.set(live.issueNumber, live);
+      }
+    }
+    const sqlDependents = this.#sql
+      .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
+      .toArray()
+      .map(rowToIssue)
+      .filter((dep) => dep.blockedBy.includes(closedIssue));
+    const processed = new Set<number>();
+    const resolveLiveClosed = (
+      depBlocked: readonly number[],
+      live: LiveBlockedDependent,
+    ): number[] => {
+      const closed = new Set<number>([closedIssue, ...(live.closedBlockedBy ?? [])]);
+      for (const candidate of [...depBlocked, ...live.openBlockedBy]) {
+        if (!closed.has(candidate) && this.getIssue(candidate)?.state === "Done") {
+          closed.add(candidate);
+        }
+      }
+      return [...closed];
+    };
+    for (const dep of sqlDependents) {
+      processed.add(dep.issueNumber);
+      const live = liveByIssue.get(dep.issueNumber);
+      // Fail closed and preserve blockedBy intact when live verification is missing or failed,
+      // so the durable unblock_retry alarm can re-discover and recover SQL-only dependents.
+      if (!live || !live.isOpen || live.failClosed) continue;
+      const depRes = transition(
+        dep,
+        dep.issueNumber,
+        {
+          type: "blocker.closed",
+          blockerNumber: closedIssue,
+          killSwitch,
+          liveOpenBlockedBy: live.openBlockedBy,
+          liveClosedBlockedBy: resolveLiveClosed(dep.blockedBy, live),
+          fromNativeBlocking: live.fromNativeBlocking,
+          hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
+          isTask: live.isTask,
+          authorTrusted: live.authorTrusted,
+          nodeId: live.nodeId,
+        },
+        now,
+      );
+      this.upsertIssue(depRes.next);
+      if (dep.blockedBy.length > 0 && depRes.next.blockedBy.length === 0) {
+        unblockedIssues.push(dep.issueNumber);
+      }
+      effects.push(...depRes.effects);
+    }
+    for (const live of liveByIssue.values()) {
+      if (
+        processed.has(live.issueNumber) ||
+        !live.isOpen ||
+        live.failClosed ||
+        !live.fromNativeBlocking
+      ) {
+        continue;
+      }
+      const existingDep = this.getIssue(live.issueNumber);
+      if (existingDep?.state === "Done") continue;
+      const depRes = transition(
+        existingDep,
+        live.issueNumber,
+        {
+          type: "blocker.closed",
+          blockerNumber: closedIssue,
+          liveOpenBlockedBy: live.openBlockedBy,
+          liveClosedBlockedBy: resolveLiveClosed(existingDep?.blockedBy ?? [], live),
+          fromNativeBlocking: true,
+          hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
+          isTask: live.isTask,
+          authorTrusted: live.authorTrusted,
+          nodeId: live.nodeId,
+          killSwitch,
+        },
+        now,
+      );
+      if (
+        existingDep !== null ||
+        depRes.effects.length > 0 ||
+        (live.isTask && live.authorTrusted && depRes.next.blockedBy.length > 0)
+      ) {
+        this.upsertIssue(depRes.next);
+      }
+      if (
+        depRes.next.blockedBy.length === 0 &&
+        (depRes.effects.length > 0 || (existingDep !== null && existingDep.blockedBy.length > 0))
+      ) {
+        unblockedIssues.push(live.issueNumber);
+      }
+      effects.push(...depRes.effects);
+    }
+    return { effects, unblockedIssues };
+  }
+
+  retryUnblockDependents(
+    closedIssue: number,
+    liveDeps: readonly LiveBlockedDependent[],
+    killSwitch: boolean,
+    now: number,
+    initialLeaseMs = 0,
+  ): {
+    skipped: boolean;
+    effects: TransitionEffect[];
+    unblockedIssues: number[];
+    outboxId: string | null;
+  } {
+    return this.#inTransaction(() => {
+      if (this.getIssue(closedIssue)?.state !== "Done") {
+        return { skipped: true, effects: [], unblockedIssues: [], outboxId: null };
+      }
+      const { effects, unblockedIssues } = this.#applyUnblockDependents(
+        closedIssue,
+        liveDeps,
+        killSwitch,
+        now,
+      );
+      this.#persistRetryAlarms(effects);
+      const outboxId = this.#enqueueOutbox(effects, now, initialLeaseMs);
+      return { skipped: false, effects, unblockedIssues, outboxId };
+    });
+  }
+
   applyEvent(
     issueNumber: number,
     event: TransitionEvent,
@@ -851,6 +1121,7 @@ export class BridgeSqlStore {
           effects: [],
           unblockedIssues: [],
           outboxId: null,
+          unblockRetryAt: null,
         };
       }
 
@@ -859,6 +1130,7 @@ export class BridgeSqlStore {
 
       const allEffects: TransitionEffect[] = [];
       const unblockedIssues: number[] = [];
+      let unblockRetryAt: number | null = null;
 
       for (const effect of res.effects) {
         if (effect.kind === "schedule-retry-alarm") {
@@ -886,104 +1158,14 @@ export class BridgeSqlStore {
             event.type === "issue.closed" && Array.isArray(event.liveDependents)
               ? event.liveDependents
               : [];
-          const liveByIssue = new Map<number, LiveBlockedDependent>();
-          for (const live of liveDeps) {
-            if (live.issueNumber !== effect.closedIssue) {
-              liveByIssue.set(live.issueNumber, live);
-            }
-          }
-          const sqlDependents = this.#sql
-            .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
-            .toArray()
-            .map(rowToIssue)
-            .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
-          const processed = new Set<number>();
-          const resolveLiveClosed = (
-            depBlocked: readonly number[],
-            live?: LiveBlockedDependent,
-          ): number[] => {
-            const closed = new Set<number>([effect.closedIssue, ...(live?.closedBlockedBy ?? [])]);
-            for (const candidate of [...depBlocked, ...(live?.openBlockedBy ?? [])]) {
-              if (!closed.has(candidate) && this.getIssue(candidate)?.state === "Done") {
-                closed.add(candidate);
-              }
-            }
-            return [...closed];
-          };
-          for (const dep of sqlDependents) {
-            processed.add(dep.issueNumber);
-            const live = liveByIssue.get(dep.issueNumber);
-            if (live && (!live.isOpen || live.failClosed)) continue;
-            const depRes = transition(
-              dep,
-              dep.issueNumber,
-              {
-                type: "blocker.closed",
-                blockerNumber: effect.closedIssue,
-                killSwitch,
-                ...(live
-                  ? {
-                      liveOpenBlockedBy: live.openBlockedBy,
-                      liveClosedBlockedBy: resolveLiveClosed(dep.blockedBy, live),
-                      fromNativeBlocking: live.fromNativeBlocking ?? true,
-                      hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
-                      isTask: live.isTask,
-                      authorTrusted: live.authorTrusted,
-                      nodeId: live.nodeId,
-                    }
-                  : {}),
-              },
-              now,
-            );
-            this.upsertIssue(depRes.next);
-            if (dep.blockedBy.length > 0 && depRes.next.blockedBy.length === 0) {
-              unblockedIssues.push(dep.issueNumber);
-            }
-            allEffects.push(...depRes.effects);
-          }
-          for (const live of liveByIssue.values()) {
-            if (
-              processed.has(live.issueNumber) ||
-              !live.isOpen ||
-              live.failClosed ||
-              live.fromNativeBlocking === false
-            ) {
-              continue;
-            }
-            const existingDep = this.getIssue(live.issueNumber);
-            if (existingDep?.state === "Done") continue;
-            const depRes = transition(
-              existingDep,
-              live.issueNumber,
-              {
-                type: "blocker.closed",
-                blockerNumber: effect.closedIssue,
-                liveOpenBlockedBy: live.openBlockedBy,
-                liveClosedBlockedBy: resolveLiveClosed(existingDep?.blockedBy ?? [], live),
-                fromNativeBlocking: true,
-                hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
-                isTask: live.isTask,
-                authorTrusted: live.authorTrusted,
-                nodeId: live.nodeId,
-                killSwitch,
-              },
-              now,
-            );
-            if (
-              existingDep !== null ||
-              depRes.effects.length > 0 ||
-              (live.isTask && live.authorTrusted && depRes.next.blockedBy.length > 0)
-            ) {
-              this.upsertIssue(depRes.next);
-            }
-            if (
-              depRes.next.blockedBy.length === 0 &&
-              (depRes.effects.length > 0 ||
-                (existingDep !== null && existingDep.blockedBy.length > 0))
-            ) {
-              unblockedIssues.push(live.issueNumber);
-            }
-            allEffects.push(...depRes.effects);
+          const sweep = this.#applyUnblockDependents(effect.closedIssue, liveDeps, killSwitch, now);
+          unblockedIssues.push(...sweep.unblockedIssues);
+          allEffects.push(...sweep.effects);
+          const needsRetry =
+            event.type === "issue.closed" &&
+            (event.unblockRetryNeeded === true || liveDeps.some((d) => d.failClosed === true));
+          if (needsRetry) {
+            unblockRetryAt = this.enqueueUnblockRetry(effect.closedIssue, now);
           }
           continue;
         }
@@ -997,6 +1179,7 @@ export class BridgeSqlStore {
         effects: allEffects,
         unblockedIssues,
         outboxId,
+        unblockRetryAt,
       };
     });
   }
@@ -1348,6 +1531,9 @@ export class BridgeStateDO extends DurableObject<Env> {
         // Safety alarm wakes right when the inline in-flight lease expires if executeWithOutbox() crashes.
         await this.#scheduleEarliestAlarm((body.now ?? now) + OUTBOX_INFLIGHT_LEASE_MS);
       }
+      if (typeof result.unblockRetryAt === "number") {
+        await this.#scheduleEarliestAlarm(result.unblockRetryAt);
+      }
       return Response.json(result);
     }
 
@@ -1642,6 +1828,55 @@ export class BridgeStateDO extends DurableObject<Env> {
             } catch (escErr) {
               console.error(`alarm ce_redrive_retry escalation #${rd.issueNumber} failed:`, escErr);
               this.#store.failClientErrorRedriveRetry(rd.issueNumber, now, failRes.nextAttemptAt);
+            }
+          }
+        }
+      }
+
+      const dueUnblocks = this.#store.listDueUnblockRetries(now);
+      for (const ub of dueUnblocks) {
+        if (this.#store.getIssue(ub.closedIssue)?.state !== "Done") {
+          this.#store.ackUnblockRetry(ub.closedIssue, ub.nextAttemptAt);
+          continue;
+        }
+        if (ub.phase === "escalate") {
+          try {
+            token ??= await mintInstallationToken(this.env);
+            const stranded = this.#store.listDependents(ub.closedIssue);
+            await escalateUnblockRetryExhausted(token, ub.closedIssue, stranded);
+            this.#store.ackUnblockRetry(ub.closedIssue, ub.nextAttemptAt);
+          } catch (escErr) {
+            console.error(`alarm unblock_retry escalation #${ub.closedIssue} failed:`, escErr);
+            this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
+          }
+          continue;
+        }
+        try {
+          token ??= await mintInstallationToken(this.env);
+          const sqlDeps = this.#store.listDependents(ub.closedIssue);
+          const resolved = await resolveLiveDependentsForClosedIssue(
+            token,
+            ub.closedIssue,
+            sqlDeps,
+          );
+          this.#store.retryUnblockDependents(ub.closedIssue, resolved.dependents, false, now, 0);
+          if (!resolved.incomplete) {
+            this.#store.ackUnblockRetry(ub.closedIssue, ub.nextAttemptAt);
+          } else {
+            throw new Error(`Incomplete live dependent verification for #${ub.closedIssue}`);
+          }
+        } catch (err) {
+          console.error(`alarm unblock_retry #${ub.closedIssue} failed:`, err);
+          const failRes = this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
+          if (failRes.escalated && failRes.nextAttemptAt !== null) {
+            try {
+              token ??= await mintInstallationToken(this.env);
+              const stranded = this.#store.listDependents(ub.closedIssue);
+              await escalateUnblockRetryExhausted(token, ub.closedIssue, stranded);
+              this.#store.ackUnblockRetry(ub.closedIssue, failRes.nextAttemptAt);
+            } catch (escErr) {
+              console.error(`alarm unblock_retry escalation #${ub.closedIssue} failed:`, escErr);
+              this.#store.failUnblockRetry(ub.closedIssue, now, failRes.nextAttemptAt);
             }
           }
         }

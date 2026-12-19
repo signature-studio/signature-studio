@@ -1,6 +1,7 @@
 import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
+  FSM_THRESHOLDS,
   isNonBlockingCheckName,
   isTrustedTaskAuthor,
   parseBlockedByFromBody,
@@ -542,6 +543,134 @@ export const fetchBlockingDependents = async (
     cursor = conn.pageInfo.endCursor;
   }
   return [...byNumber.values()].sort((a, b) => a.issueNumber - b.issueNumber);
+};
+
+export const resolveLiveDependentsForClosedIssue = async (
+  token: string,
+  closedIssueNumber: number,
+  sqlDependentNumbers: readonly number[],
+): Promise<{ dependents: LiveBlockedDependent[]; incomplete: boolean }> => {
+  const dependents = await fetchBlockingDependents(token, closedIssueNumber);
+  let incomplete = dependents.some((d) => d.failClosed === true);
+  const seen = new Set(dependents.map((d) => d.issueNumber));
+  for (const depNum of sqlDependentNumbers) {
+    if (seen.has(depNum) || depNum === closedIssueNumber) continue;
+    seen.add(depNum);
+    try {
+      const [liveIssue, nativeOpen] = await Promise.all([
+        ghRest<{
+          node_id?: string | null;
+          state?: string;
+          pull_request?: unknown;
+          type?: { name?: string | null } | null;
+          user?: { login?: string | null } | null;
+          labels?: Array<{ name?: string | null } | string | null>;
+        }>(token, "GET", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}`),
+        fetchOpenBlockedBy(token, depNum),
+      ]);
+      const isOpen = !liveIssue.pull_request && liveIssue.state?.toLowerCase() === "open";
+      const labels = Array.isArray(liveIssue.labels) ? liveIssue.labels : null;
+      const hasNeedsOwnerLabel =
+        !labels ||
+        labels.some((l) => {
+          const name = typeof l === "string" ? l : l?.name;
+          return (
+            typeof name !== "string" ||
+            name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase()
+          );
+        });
+      dependents.push({
+        issueNumber: depNum,
+        nodeId: typeof liveIssue.node_id === "string" ? liveIssue.node_id : null,
+        isOpen,
+        isTask: liveIssue.type?.name === "Task",
+        authorTrusted: isTrustedTaskAuthor(liveIssue.user?.login ?? null),
+        hasNeedsOwnerLabel,
+        openBlockedBy: nativeOpen.filter((n) => n !== closedIssueNumber),
+        closedBlockedBy: [closedIssueNumber],
+        fromNativeBlocking: false,
+      });
+    } catch (err) {
+      if (isMissingIssueError(err)) {
+        dependents.push({
+          issueNumber: depNum,
+          nodeId: null,
+          isOpen: false,
+          isTask: false,
+          authorTrusted: false,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [closedIssueNumber],
+          fromNativeBlocking: false,
+        });
+        continue;
+      }
+      console.error(`verify SQL-only dependent #${depNum} failed; failing closed:`, err);
+      incomplete = true;
+      dependents.push({
+        issueNumber: depNum,
+        nodeId: null,
+        isOpen: true,
+        isTask: false,
+        authorTrusted: false,
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [closedIssueNumber],
+        closedBlockedBy: [],
+        fromNativeBlocking: false,
+        failClosed: true,
+      });
+    }
+  }
+  return { dependents, incomplete };
+};
+
+export const escalateUnblockRetryExhausted = async (
+  token: string,
+  closedIssueNumber: number,
+  strandedDependents: readonly number[],
+): Promise<void> => {
+  const marker = `<!-- harness-v3:unblock-retry-exhausted blocker=#${closedIssueNumber} -->`;
+  for (const depNum of strandedDependents.slice(0, 10)) {
+    try {
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}/labels`,
+        { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
+        false,
+      );
+    } catch (err) {
+      if (!isMissingIssueError(err)) throw err;
+    }
+  }
+  let comments: { items: RestIssueComment[]; truncated: boolean };
+  try {
+    comments = await fetchAllIssueComments(token, closedIssueNumber);
+  } catch (err) {
+    if (isMissingIssueError(err)) return;
+    throw err;
+  }
+  const alreadyPosted = comments.items.some(
+    (c) => typeof c.body === "string" && c.body.includes(marker),
+  );
+  if (alreadyPosted) return;
+  const depList =
+    strandedDependents.length > 0
+      ? ` (SQL-tracked: ${strandedDependents.map((n) => `#${n}`).join(", ")})`
+      : "";
+  try {
+    await ghRest(
+      token,
+      "POST",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${closedIssueNumber}/comments`,
+      {
+        body: `${marker}\nLive dependent verification for closed blocker #${closedIssueNumber} failed after ${FSM_THRESHOLDS.outboxMaxAttempts}/${FSM_THRESHOLDS.outboxMaxAttempts} retries; dependents were held fail-closed${depList}. Inspect affected dependent issue(s), remove \`${BRIDGE_CONFIG.needsOwnerLabel}\` if appropriate, and post \`@oc-bridge reset\`.`,
+      },
+      false,
+    );
+  } catch (err) {
+    if (!isMissingIssueError(err)) throw err;
+  }
 };
 
 export const fetchAllIssueComments = async (

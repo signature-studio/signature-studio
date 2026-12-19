@@ -61,7 +61,7 @@ export interface LiveBlockedDependent {
   /** Blocker issue numbers GitHub confirmed are CLOSED (always includes the closed trigger issue). */
   closedBlockedBy?: number[];
   /** True when returned by GitHub's native `blocking` connection on the closed issue. */
-  fromNativeBlocking?: boolean;
+  fromNativeBlocking: boolean;
   failClosed?: boolean;
 }
 
@@ -79,7 +79,7 @@ export type TransitionEvent =
       blockerNumber: number;
       liveOpenBlockedBy?: number[];
       liveClosedBlockedBy?: number[];
-      fromNativeBlocking?: boolean;
+      fromNativeBlocking: boolean;
       hasNeedsOwnerLabel?: boolean;
       isTask?: boolean;
       authorTrusted?: boolean;
@@ -140,6 +140,7 @@ export type TransitionEvent =
       type: "issue.closed";
       stateReason: string | null;
       liveDependents?: LiveBlockedDependent[];
+      unblockRetryNeeded?: boolean;
       killSwitch: boolean;
     }
   | { type: "pm.decomposed"; prereqNumbers: number[]; killSwitch: boolean };

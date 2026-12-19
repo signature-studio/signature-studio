@@ -82,6 +82,17 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [99],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 4,
@@ -91,6 +102,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [],
+            fromNativeBlocking: true,
           },
         ],
       },
@@ -288,7 +300,23 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.throws(() => {
       store.applyEvent(
         1,
-        { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+        {
+          type: 'issue.closed',
+          stateReason: 'completed',
+          killSwitch: false,
+          liveDependents: [
+            {
+              issueNumber: 2,
+              nodeId: null,
+              isOpen: true,
+              isTask: true,
+              authorTrusted: true,
+              hasNeedsOwnerLabel: false,
+              openBlockedBy: [],
+              fromNativeBlocking: true,
+            },
+          ],
+        },
         T0 + 500,
         'webhook:atomic-close-1',
       );
@@ -589,6 +617,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2377,
@@ -598,6 +627,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2302,
@@ -607,6 +637,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [2519],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2389,
@@ -616,6 +647,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [],
+            fromNativeBlocking: true,
           },
         ],
       },
@@ -724,18 +756,64 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       ],
       T0,
     );
-    // (a) GraphQL outage (no liveDependents): BOTH Halted #3010 and Backlog #3013 stay strictly held
+    // (a) GraphQL outage (no liveDependents + unblockRetryNeeded): BOTH Halted #3010 and Backlog #3013 stay held
+    //     with blockedBy=[3001] preserved intact and durable unblock_retry:3001 scheduled for DO alarm recovery!
     const close3001 = storeFc.applyEvent(
       3001,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      { type: 'issue.closed', stateReason: 'completed', unblockRetryNeeded: true, killSwitch: false },
       T0 + 2000,
     );
     assert.equal(storeFc.getIssue(3010)?.state, 'Halted');
+    assert.deepEqual(storeFc.getIssue(3010)?.blockedBy, [3001]);
     assert.equal(storeFc.getIssue(3013)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3013)?.blockedBy, [3001]);
+    assert.equal(close3001.unblockRetryAt, T0 + 2000 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.deepEqual(storeFc.listDependents(3001), [3010, 3013]);
     assert.equal(
       close3001.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
+    // Durable retry recovery once GitHub recovers: #3010 (Halted without needs-owner) & #3013 (Backlog) both unblock & launch
+    const due3001 = storeFc.listDueUnblockRetries(T0 + 2000 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.equal(due3001.length, 1);
+    assert.equal(due3001[0].closedIssue, 3001);
+    const recovered3001 = storeFc.retryUnblockDependents(
+      3001,
+      [
+        {
+          issueNumber: 3010,
+          nodeId: 'I_3010',
+          isOpen: true,
+          isTask: true,
+          authorTrusted: true,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [3001],
+          fromNativeBlocking: false,
+        },
+        {
+          issueNumber: 3013,
+          nodeId: 'I_3013',
+          isOpen: true,
+          isTask: true,
+          authorTrusted: true,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [3001],
+          fromNativeBlocking: false,
+        },
+      ],
+      false,
+      T0 + 2500,
+      0,
+    );
+    assert.equal(recovered3001.skipped, false);
+    assert.equal(storeFc.getIssue(3010)?.state, 'Running');
+    assert.equal(storeFc.getIssue(3013)?.state, 'Running');
+    assert.ok(recovered3001.outboxId);
+    storeFc.ackUnblockRetry(3001, due3001[0].nextAttemptAt);
+    assert.equal(storeFc.listDueUnblockRetries(T0 + 999_999).length, 0);
+
     // (b) failClosed sentinel on #3012 + (c) body-only blockers on Halted #3011 & Backlog #3014 (absent from liveDependents)
     const close3002 = storeFc.applyEvent(
       3002,
@@ -752,6 +830,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [3002],
+            fromNativeBlocking: true,
             failClosed: true,
           },
         ],
@@ -759,13 +838,40 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       T0 + 3000,
     );
     assert.equal(storeFc.getIssue(3011)?.state, 'Halted');
+    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, [3002]);
     assert.equal(storeFc.getIssue(3012)?.state, 'Backlog');
     assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
     assert.equal(storeFc.getIssue(3014)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, [3002]);
+    assert.equal(close3002.unblockRetryAt, T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs);
     assert.equal(
       close3002.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
+
+    // Unblock retry backoff transitions durably to escalate phase at outboxMaxAttempts and purges corrupt rows
+    let failRes = null;
+    let cursorTs = T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs;
+    for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts; i++) {
+      failRes = storeFc.failUnblockRetry(3002, cursorTs);
+      cursorTs = (failRes.nextAttemptAt ?? cursorTs) + 1;
+    }
+    assert.equal(failRes?.escalated, true);
+    const escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
+    assert.equal(escRow?.phase, 'escalate');
+    storeFc.ackUnblockRetry(3002, escRow?.nextAttemptAt);
+    storeFc.setMeta('unblock_retry:bad', JSON.stringify({ closedIssue: 0 }));
+    storeFc.getNextAlarmTime();
+    assert.equal(storeFc.getMeta('unblock_retry:bad'), null);
+
+    // Reopened blocker skips retryUnblockDependents safely
+    storeFc.applyEvent(
+      3002,
+      { type: 'issue.reopened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0 + 3200,
+    );
+    const skippedReopened = storeFc.retryUnblockDependents(3002, [], false, T0 + 3300, 0);
+    assert.equal(skippedReopened.skipped, true);
 
     // Mixed body-text + native blockers in DO:
     // - #3020 has SQL body-text blocker [100] (still open) + native blocker #3003 -> closing #3003 preserves [100]

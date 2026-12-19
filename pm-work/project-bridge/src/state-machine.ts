@@ -316,10 +316,7 @@ export const transition = (
 
     case "blocker.closed": {
       if (base.state === "Done") return { next: base, effects: [] };
-      const fromLiveGraph =
-        event.fromNativeBlocking === true ||
-        (event.fromNativeBlocking === undefined && event.liveOpenBlockedBy !== undefined);
-      if (!fromLiveGraph && !base.blockedBy.includes(event.blockerNumber)) {
+      if (!event.fromNativeBlocking && !base.blockedBy.includes(event.blockerNumber)) {
         return { next: base, effects: [] };
       }
       const closedSet = new Set<number>([

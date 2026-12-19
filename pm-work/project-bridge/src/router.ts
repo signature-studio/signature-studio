@@ -1,11 +1,5 @@
 import { Hono } from "hono";
-import {
-  BRIDGE_CONFIG,
-  BRIDGE_VERSION,
-  FSM_THRESHOLDS,
-  isTrustedTaskAuthor,
-  resolveDispatchMode,
-} from "./config.ts";
+import { BRIDGE_CONFIG, BRIDGE_VERSION, FSM_THRESHOLDS, resolveDispatchMode } from "./config.ts";
 import { executeClientErrorRedrive, syncClosedClientErrorToKv } from "./client-error.ts";
 import { isKillSwitchEnabled, markKillSwitchResumePending } from "./cron.ts";
 import {
@@ -16,7 +10,6 @@ import {
 import {
   executeEffects,
   fetchAllIssueComments,
-  fetchBlockingDependents,
   fetchCommitCheckRuns,
   fetchOpenBlockedBy,
   fetchPullReviews,
@@ -26,10 +19,11 @@ import {
   inspectCommitChecks,
   isMissingIssueError,
   mintInstallationToken,
+  resolveLiveDependentsForClosedIssue,
   resolveProjectContentNode,
 } from "./github.ts";
 import { githubEffectsOnly, type ApplyEventResult, type SeedIssueInput } from "./issue-do.ts";
-import type { Env, LiveBlockedDependent, TransitionEvent } from "./types.ts";
+import type { Env, TransitionEvent } from "./types.ts";
 import {
   normalizeWebhook,
   parseStructuredReport,
@@ -110,85 +104,40 @@ const enrichIssueClosedEvent = async (
   issueNumber: number,
   event: Extract<TransitionEvent, { type: "issue.closed" }>,
 ): Promise<Extract<TransitionEvent, { type: "issue.closed" }>> => {
-  let token: string;
-  let liveDependents: LiveBlockedDependent[];
-  try {
-    token = await getToken();
-    liveDependents = await fetchBlockingDependents(token, issueNumber);
-  } catch (err) {
-    console.error(
-      `fetchBlockingDependents(#${issueNumber}) failed; holding dependents closed:`,
-      err,
-    );
-    return event;
-  }
-
-  // Also verify live labels + native blockers for any SQL-tracked (body-text-only) dependent not
-  // returned by GitHub's native `blocking` connection so neither Backlog nor Halted tasks with
-  // `needs-owner` can ever launch unverified.
+  let sqlDeps: number[] = [];
+  let sqlDepsLookupFailed = false;
   try {
     const depRes = await doStub.fetch(`https://do/dependents/${issueNumber}`);
     if (depRes.ok) {
       const { issueNumbers = [] } = (await depRes.json()) as { issueNumbers?: number[] };
-      const seen = new Set(liveDependents.map((d) => d.issueNumber));
-      for (const depNum of issueNumbers) {
-        if (seen.has(depNum) || depNum === issueNumber) continue;
-        try {
-          const [liveIssue, nativeOpen] = await Promise.all([
-            ghRest<{
-              node_id?: string | null;
-              state?: string;
-              pull_request?: unknown;
-              type?: { name?: string | null } | null;
-              user?: { login?: string | null } | null;
-              labels?: Array<{ name?: string | null } | string | null>;
-            }>(token, "GET", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}`),
-            fetchOpenBlockedBy(token, depNum),
-          ]);
-          const isOpen = !liveIssue.pull_request && liveIssue.state?.toLowerCase() === "open";
-          const labels = Array.isArray(liveIssue.labels) ? liveIssue.labels : null;
-          const hasNeedsOwnerLabel =
-            !labels ||
-            labels.some((l) => {
-              const name = typeof l === "string" ? l : l?.name;
-              return (
-                typeof name !== "string" ||
-                name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase()
-              );
-            });
-          liveDependents.push({
-            issueNumber: depNum,
-            nodeId: typeof liveIssue.node_id === "string" ? liveIssue.node_id : null,
-            isOpen,
-            isTask: liveIssue.type?.name === "Task",
-            authorTrusted: isTrustedTaskAuthor(liveIssue.user?.login ?? null),
-            hasNeedsOwnerLabel,
-            openBlockedBy: nativeOpen.filter((n) => n !== issueNumber),
-            closedBlockedBy: [issueNumber],
-            fromNativeBlocking: false,
-          });
-        } catch (err) {
-          console.error(`verify SQL-only dependent #${depNum} failed; failing closed:`, err);
-          liveDependents.push({
-            issueNumber: depNum,
-            nodeId: null,
-            isOpen: true,
-            isTask: false,
-            authorTrusted: false,
-            hasNeedsOwnerLabel: true,
-            openBlockedBy: [issueNumber],
-            closedBlockedBy: [],
-            fromNativeBlocking: false,
-            failClosed: true,
-          });
-        }
-      }
+      sqlDeps = Array.isArray(issueNumbers) ? issueNumbers : [];
+    } else {
+      sqlDepsLookupFailed = true;
     }
   } catch (err) {
     console.error(`listDependents(#${issueNumber}) lookup failed:`, err);
+    sqlDepsLookupFailed = true;
   }
 
-  return { ...event, liveDependents };
+  try {
+    const token = await getToken();
+    const { dependents, incomplete } = await resolveLiveDependentsForClosedIssue(
+      token,
+      issueNumber,
+      sqlDeps,
+    );
+    return {
+      ...event,
+      liveDependents: dependents,
+      ...(incomplete || sqlDepsLookupFailed ? { unblockRetryNeeded: true } : {}),
+    };
+  } catch (err) {
+    console.error(
+      `fetchBlockingDependents(#${issueNumber}) failed; holding dependents and scheduling DO retry:`,
+      err,
+    );
+    return { ...event, unblockRetryNeeded: true };
+  }
 };
 
 /**

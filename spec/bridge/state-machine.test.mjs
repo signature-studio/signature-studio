@@ -486,7 +486,13 @@ describe('FSM state-machine.ts', () => {
     const b1 = transition(
       blocked,
       206,
-      { type: 'blocker.closed', blockerNumber: 10, hasNeedsOwnerLabel: false, killSwitch: false },
+      {
+        type: 'blocker.closed',
+        blockerNumber: 10,
+        fromNativeBlocking: false,
+        hasNeedsOwnerLabel: false,
+        killSwitch: false,
+      },
       T0 + 10,
     );
     assert.equal(b1.next.state, 'Backlog');
@@ -495,7 +501,7 @@ describe('FSM state-machine.ts', () => {
     const b2Unverified = transition(
       b1.next,
       206,
-      { type: 'blocker.closed', blockerNumber: 20, killSwitch: false },
+      { type: 'blocker.closed', blockerNumber: 20, fromNativeBlocking: false, killSwitch: false },
       T0 + 15,
     );
     assert.equal(b2Unverified.next.state, 'Backlog');
@@ -503,7 +509,13 @@ describe('FSM state-machine.ts', () => {
     const b2NeedsOwner = transition(
       b1.next,
       206,
-      { type: 'blocker.closed', blockerNumber: 20, hasNeedsOwnerLabel: true, killSwitch: false },
+      {
+        type: 'blocker.closed',
+        blockerNumber: 20,
+        fromNativeBlocking: false,
+        hasNeedsOwnerLabel: true,
+        killSwitch: false,
+      },
       T0 + 16,
     );
     assert.equal(b2NeedsOwner.next.state, 'Backlog');
@@ -511,7 +523,13 @@ describe('FSM state-machine.ts', () => {
     const b2 = transition(
       b1.next,
       206,
-      { type: 'blocker.closed', blockerNumber: 20, hasNeedsOwnerLabel: false, killSwitch: false },
+      {
+        type: 'blocker.closed',
+        blockerNumber: 20,
+        fromNativeBlocking: false,
+        hasNeedsOwnerLabel: false,
+        killSwitch: false,
+      },
       T0 + 20,
     );
     assert.equal(b2.next.state, 'Running');
@@ -1224,6 +1242,7 @@ describe('FSM state-machine.ts', () => {
         type: 'blocker.closed',
         blockerNumber: 2520,
         liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
         hasNeedsOwnerLabel: true,
         isTask: true,
         authorTrusted: true,
@@ -1242,7 +1261,7 @@ describe('FSM state-machine.ts', () => {
     const unverifiedHalted = transition(
       { ...haltedSlowUsed, blockedBy: [2520] },
       2338,
-      { type: 'blocker.closed', blockerNumber: 2520, killSwitch: false },
+      { type: 'blocker.closed', blockerNumber: 2520, fromNativeBlocking: false, killSwitch: false },
       T0 + 1500,
     );
     assert.equal(unverifiedHalted.next.state, 'Halted');
@@ -1258,6 +1277,7 @@ describe('FSM state-machine.ts', () => {
         type: 'blocker.closed',
         blockerNumber: 2520,
         liveOpenBlockedBy: [2519],
+        fromNativeBlocking: true,
         hasNeedsOwnerLabel: false,
         isTask: true,
         authorTrusted: true,
@@ -1279,6 +1299,7 @@ describe('FSM state-machine.ts', () => {
         type: 'blocker.closed',
         blockerNumber: 2520,
         liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
         hasNeedsOwnerLabel: false,
         isTask: true,
         authorTrusted: true,
@@ -1337,6 +1358,7 @@ describe('FSM state-machine.ts', () => {
         type: 'blocker.closed',
         blockerNumber: 2520,
         liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
         hasNeedsOwnerLabel: false,
         isTask: true,
         authorTrusted: true,
