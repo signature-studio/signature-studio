@@ -13,6 +13,7 @@
 #define PROJECT "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Projects\\Song.flp"
 #define SAMPLE "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Data\\Sample.wav"
 #define EXPORT "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Projects\\Export.flp"
+#define NEWPROJECT "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Projects\\New.flp"
 
 uint64_t R[16];
 static char *next_answer;
@@ -242,6 +243,39 @@ static void test_save_target_is_listed_as_before(void)
     CHECK(ss_filedlg_saved_poll() == NULL);
 }
 
+/* the engine creates a new project without a dialog: the open for writing (the file exists, empty) is offered to the watch list, and the write that follows is listed once */
+static void test_new_project_written_without_a_dialog_is_listed_once(void)
+{
+    const char *bytes = "new project written without a dialog";
+    uint16_t *w = wdup_utf8(NEWPROJECT);
+    int i;
+
+    CHECK(ss_vfs_put_file(w, NULL, 0) == 0);
+    ss_filedlg_saved_write_open(w);
+    free(w);
+    for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
+    engine_writes(NEWPROJECT, bytes);
+    CHECK(ss_filedlg_saved_poll() == NULL);
+    CHECK(listed("\\Projects\\New.flp", strlen(bytes)));
+    CHECK(ss_filedlg_saved_poll() == NULL);
+}
+
+/* an open for writing that writes nothing lists nothing; a sample opened for writing is not a project and is not watched */
+static void test_write_open_without_a_write_lists_nothing(void)
+{
+    uint16_t *w = wdup_utf8(NEWPROJECT);
+    int i;
+
+    ss_filedlg_saved_write_open(w);
+    free(w);
+    for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
+    w = wdup_utf8(SAMPLE);
+    ss_filedlg_saved_write_open(w);
+    free(w);
+    engine_writes(SAMPLE, "a write to a sample opened for writing");
+    for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
+}
+
 int main(void)
 {
     test_opening_lists_nothing();
@@ -249,6 +283,8 @@ int main(void)
     test_reopening_is_a_baseline_again();
     test_opened_file_that_is_not_a_project_is_not_watched();
     test_save_target_is_listed_as_before();
+    test_new_project_written_without_a_dialog_is_listed_once();
+    test_write_open_without_a_write_lists_nothing();
     printf("ok\n");
     return 0;
 }

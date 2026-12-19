@@ -791,7 +791,7 @@ function keepOpened(items: FileDlgItem[]): void {
       log('warn', `the project is not kept for the next start: ${String((e as Error)?.message ?? e).slice(0, 200)}`),
     );
 }
-// at the engine's idle: a watched file (a Save target, or the project opened: ss_filedlg.c) whose write the engine has finished goes to the page as a copy (never to a server; the page offers it as a download).
+// at the engine's idle: a watched file (a Save target, the project opened, or a .flp the engine wrote without a dialog: ss_filedlg.c) whose write the engine has finished goes to the page as a copy (never to a server; the page offers it as a download).
 // The engine keeps the watch list and answers NULL when it is empty, so the poll needs no flag from the dialogs.
 function pollSavedFiles(): void {
   for (let k = 0; k < 8 && fruity; k++) {
