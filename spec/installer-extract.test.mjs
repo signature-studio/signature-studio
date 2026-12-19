@@ -285,8 +285,8 @@ try {
   ok('CLI --all: RESIDUALS.tsv に 7 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き)を機械出力し生 opcode ヒストグラムを標準出力する', [
     residualsLines[0],
     residualsLines.length,
-    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
-    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
   ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', 3, true, true, true]);
 
@@ -310,6 +310,48 @@ try {
     const colRun = spawnSync(process.execPath, [TOOL, colInst, colOut, '--all'], { encoding: 'utf8' });
     ok(`CLI --all (${label}): 終了コード 1 で何も書かない`, [colRun.status, fs.existsSync(colOut)], [1, false]);
   }
+
+  // 4. 登録変数の宛先(installTree が解決する): 接頭辞・--file・--all・seed の一覧は、解決済みの guest で選ぶ
+  const regInst = path.join(T, 'reg.exe');
+  fs.writeFileSync(regInst, nsisInstaller([{ dir: '', name: '$0', assignVar: [0, '$INSTDIR\\Data\\Reg\\x.dll'], data: Buffer.from('reg dll') }]));
+  const regPrefixOut = path.join(T, 'reg-prefix');
+  const regPrefix = spawnSync(process.execPath, [TOOL, regInst, regPrefixOut, 'Data\\Reg\\'], { encoding: 'utf8' });
+  ok('CLI 登録変数: 接頭辞 Data\\Reg\\ に、解決した $0 の行が一致し、終了コード 0 で中身を書く', [
+    regPrefix.status,
+    regPrefix.stderr.includes('警告'),
+    fs.readFileSync(path.join(regPrefixOut, 'Data/Reg/x.dll'), 'utf8'),
+  ], [0, false, 'reg dll']);
+  const regFileOut = path.join(T, 'reg-file');
+  const regFile = spawnSync(process.execPath, [TOOL, regInst, regFileOut, '--file', 'Data\\Reg\\x.dll'], { encoding: 'utf8' });
+  ok('CLI 登録変数: --file の完全なパスも、解決した guest で一致する', [regFile.status, fs.readFileSync(path.join(regFileOut, 'Data/Reg/x.dll'), 'utf8')], [0, 'reg dll']);
+  const regAllOut = path.join(T, 'reg-all');
+  const regAll = spawnSync(process.execPath, [TOOL, regInst, regAllOut, '--all'], { encoding: 'utf8' });
+  ok('CLI 登録変数: --all は解決した guest で書き、RESIDUALS.tsv に残さない', [
+    regAll.status,
+    fs.existsSync(path.join(regAllOut, 'Data/Reg/x.dll')),
+    fs.readFileSync(path.join(regAllOut, 'RESIDUALS.tsv'), 'utf8').trimEnd().split('\n').length,
+  ], [0, true, 1]);
+
+  // app/scripts/extract-installer.mjs の --seed も、同じ installTree を読むので、解決した guest で引く
+  const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+  const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const regReader = new Installer(regInst);
+  let regGuest;
+  try {
+    regGuest = installTree(new Script(regReader))[0][1];
+  } finally {
+    regReader.close();
+  }
+  ok('installTree(既定の $INSTDIR): 登録変数の行は、解決した絶対パスになる', regGuest.endsWith('\\Data\\Reg\\x.dll'), true);
+  const seedTsv = path.join(T, 'seed.tsv');
+  fs.writeFileSync(seedTsv, `${regGuest}\tdata/x.dll\t${sha256(Buffer.from('reg dll'))}\n`);
+  const emptyTsv = path.join(T, 'empty.tsv');
+  fs.writeFileSync(emptyTsv, '');
+  const noPlugins = path.join(T, 'no-plugins');
+  fs.mkdirSync(noPlugins);
+  const hostRoot = path.join(T, 'host');
+  const seedRun = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), regInst, hostRoot, '--dlls', emptyTsv, '--seed', seedTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
+  ok('extract-installer --seed: 登録変数の行を解決した guest で引き、SHA-256 を検査して書く', [seedRun.status, fs.readFileSync(path.join(hostRoot, 'data', 'x.dll'), 'utf8')], [0, 'reg dll']);
 } finally {
   fs.rmSync(T, { recursive: true, force: true });
 }

@@ -157,28 +157,55 @@ export class Script {
   }
 }
 
-/** [entry number, guest path, stream offset] of the EXTRACTFILE entries of the section 0 that the script puts under instdir (decision 0129) */
+// The register index of a destination name: 0..9 for $0..$9, 10..19 for $R0..$R9, -1 for any other name.
+export function registerIndex(name) {
+  const m = /^\$(?:([0-9])|R([0-9]))$/.exec(name);
+  if (!m) return -1;
+  return m[1] !== undefined ? Number(m[1]) : 10 + Number(m[2]);
+}
+
+// The string (its NSIS tokens kept) that register regIdx holds at entry n: the nearest OP_ASSIGNVAR above n, searched up to the top of the
+// section that starts at secStart. null when the search meets an opcode other than OP_ASSIGNVAR (nsis.mjs defines no opcode known not to
+// write a variable, so each one may write it: the value is not guessed), when no assignment is found, or when the assignment is partial
+// (a start or a length). The search is linear and does not see jump targets (nsis.mjs defines no branch opcode): a jump from before the
+// assignment that lands between it and entry n is not detected, so the value is only sound for straight-line code.
+export function assignedValue(script, n, secStart, regIdx) {
+  for (let k = n - 1; k >= secStart; k--) {
+    const w = script.words[k];
+    if (w[0] !== OP_ASSIGNVAR) return null;
+    if (w[1] === regIdx) return w[3] === 0 && w[4] === 0 ? script.string(w[2]) : null;
+  }
+  return null;
+}
+
+const ABSOLUTE_TOKEN_RE = /^\$(?:INSTDIR|OUTDIR|_OUTDIR)(?:\\|$)/i;
+
+/** [entry number, full path, stream offset] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes its assignedValue before the test against instdir, so the register may be set under any $OUTDIR. A register with no value keeps its name in the path, so the caller can fail closed on it. */
 export function installTree(script, instdir = DEFAULT_INSTDIR) {
-  const sec0 = script.sections().find((s) => s.i === 0);
-  const first = sec0.code,
-    size = sec0.codeSize;
   let outdir = instdir,
     varOutdir = instdir;
   const sub = (s) => s.split('$_OUTDIR').join(varOutdir).split('$INSTDIR').join(instdir).split('$OUTDIR').join(outdir);
   const rows = [];
-  for (let n = first; n < first + size; n++) {
-    const e = script.words[n];
-    const op = e[0];
-    if (op === OP_CREATEDIR) {
-      const p = sub(script.string(e[1]));
-      if (e[2] === 1) outdir = p;
-    } else if (op === OP_ASSIGNVAR && e[1] === 31) {
-      if (script.string(e[2]) === '$OUTDIR') varOutdir = outdir;
-    } else if (op === OP_EXTRACTFILE) {
-      const name = sub(script.string(e[2]));
-      if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
-      const p = name.includes('\\') && name.includes(':') ? name : `${outdir.replace(/\\+$/, '')}\\${name}`;
-      if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
+  for (const sec of script.sections()) {
+    for (let n = sec.code; n < sec.code + sec.codeSize; n++) {
+      const e = script.words[n];
+      const op = e[0];
+      if (op === OP_CREATEDIR) {
+        const p = sub(script.string(e[1]));
+        if (e[2] === 1) outdir = p;
+      } else if (op === OP_ASSIGNVAR && e[1] === 31) {
+        if (script.string(e[2]) === '$OUTDIR') varOutdir = outdir;
+      } else if (op === OP_EXTRACTFILE) {
+        const raw = script.string(e[2]);
+        const reg = registerIndex(raw);
+        const rhs = reg >= 0 ? assignedValue(script, n, sec.code, reg) : null;
+        const name = sub(rhs ?? raw);
+        if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
+        const absolute = (name.includes('\\') && name.includes(':')) || (rhs !== null && ABSOLUTE_TOKEN_RE.test(rhs));
+        const rel = rhs === null ? name : name.replace(/^\\+/, '');
+        const p = absolute ? name : `${outdir.replace(/\\+$/, '')}\\${rel}`;
+        if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
+      }
     }
   }
   return rows;
