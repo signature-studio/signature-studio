@@ -1735,6 +1735,46 @@ mod tests {
         limit_of(&format!("{root}/{}", ENGINE_ARGS_LIMIT.0), ENGINE_ARGS_LIMIT.1).unwrap()
     }
 
+    #[test]
+    fn elastique_uses_the_plugin_extraction_and_module_tables() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/elastique");
+        let dlls = parse_plugin("elastique", &read_text(&format!("{dir}/plugin.tsv")).unwrap()).unwrap();
+        let [dll] = dlls.as_slice() else {
+            panic!("expected one Elastique DLL")
+        };
+        assert!(!dll.main);
+        let (size, sha) = &installer()[&dll.guest];
+        assert_eq!((&dll.size, &dll.sha256), (size, sha));
+        assert_eq!(
+            extract_row(dll),
+            format!("elastique_x64.dll\tlift/out-plugins/elastique_x64.dll\t{sha}")
+        );
+        let seeds = parse_seeds("elastique", &read_text(&format!("{dir}/seeds.tsv")).unwrap()).unwrap();
+        assert_eq!(seeds.len(), 755);
+        assert!(seeds.iter().all(|(key, _)| key == &dll.key));
+        assert!(seeds.contains(&(dll.key.clone(), 0x2844c0)));
+        let module = module_row_of(&[dll], 0x23b40000, None);
+        assert!(module.contains("--pdata --hle-entries lift/harness/hooks/elastique-hle-entries.txt"));
+        assert!(module.ends_with("\tshared/elastique_x64.dll"));
+        let pack = pack_args(
+            include_str!("../../../harness/web/pack.args"),
+            &[(dll, 0x23b40000)],
+            &[dll],
+            &[],
+            engine_args_max(),
+        )
+        .unwrap();
+        assert_eq!(pack.matches("/data/elastique_x64.").count(), 1);
+        assert!(pack.contains("--lazy-dll\nelastique_x64.23b40000.dll\n"));
+        for fixed in [
+            include_str!("../../../../ci/extract-dlls.tsv"),
+            include_str!("../../../harness/b2d2/modules.tsv"),
+            include_str!("../../../harness/hyb/hyb-args.tsv"),
+        ] {
+            assert!(!fixed.contains("elastique_x64"));
+        }
+    }
+
     /// The key is 255 characters at most (Issue #1523): main_two.c holds the real module's name with its NUL in a 256 byte buffer, and a 100
     /// character key is a name the engine has (the Formula Controller's stem is 63 characters, the Multiband Compressor's 67).
     #[test]
@@ -2797,11 +2837,11 @@ mod tests {
 
     /// The first wave's folders (tools/plugin-layout/wave2-plugins.mjs, FIRST_WAVE): their DLLs are in lift/plugins, and not in the table.
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
-    /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) is too.
+    /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 13] = [
+        const FIRST_WAVE: [&str; 14] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -2812,6 +2852,7 @@ mod tests {
             r"System\Tools\Plugin Manager\PluginManager.exe",
             r"System\Tools\Control Creator\ControlCreator.exe",
             r"Shared\LAMEenc_x64.dll",
+            r"Shared\elastique_x64.dll",
             r"Shared\wavpackdll_x64.dll",
             r"Shared\ILSvg_x64.dll",
             r"Shared\SG_x64.dll",
