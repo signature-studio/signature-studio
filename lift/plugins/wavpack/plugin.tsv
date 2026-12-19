@@ -1,0 +1,6 @@
+# wavpackdll_x64.dll (Issue #2479): the WavPack DLL of the installer's Shared folder (271,672 B). A helper (補助): a library that the engine loads, not a plugin of the Browser (no Plugin database entry).
+# The key is the bare name: ss_realmod_find compares it with the normalized name. The base is the last row of inputs/plugin-bases.tsv (0x24010000, after the elastique image).
+# hook none: inputs/plugin-hooks.tsv has no row for this DLL.
+# args --pdata --reloc-seeds (Issue #2330, as sg): the DIR64 reloc values outside .pdata are seeds, so a leaf function that only a data pointer reaches is lifted. No rva-tables.
+key	guest	role	sha256	size	hook	args	omit
+wavpackdll_x64.dll	Shared\wavpackdll_x64.dll	補助	3bd37cc93bb9e7bda5da35ed1784324b3d7f71c818642ed189ec306c51431bad	271672	none	--pdata --reloc-seeds	-
