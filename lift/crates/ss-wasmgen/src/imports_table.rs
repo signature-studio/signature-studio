@@ -3283,6 +3283,37 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) answers AlphaBlend (ss_gdi.c). Appended last (decision 0015: no pseudo-VA moves).
     ("msimg32.dll", "AlphaBlend", "ss_imp_AlphaBlend", "jmp_imp:AlphaBlend"),
+    // Issue #2535 (phase 1, runtime/ss_d3d.c): the Direct3D 11 and DXGI creation calls answer DXGI_ERROR_UNSUPPORTED, so no device is made. Drawing (phase 2) is not wired.
+    (
+        "d3d11.dll",
+        "D3D11CreateDevice",
+        "ss_imp_D3D11CreateDevice",
+        "jmp_imp:D3D11CreateDevice",
+    ),
+    (
+        "d3d11.dll",
+        "D3D11CreateDeviceAndSwapChain",
+        "ss_imp_D3D11CreateDeviceAndSwapChain",
+        "jmp_imp:D3D11CreateDeviceAndSwapChain",
+    ),
+    (
+        "dxgi.dll",
+        "CreateDXGIFactory",
+        "ss_imp_CreateDXGIFactory",
+        "jmp_imp:CreateDXGIFactory",
+    ),
+    (
+        "dxgi.dll",
+        "CreateDXGIFactory1",
+        "ss_imp_CreateDXGIFactory1",
+        "jmp_imp:CreateDXGIFactory1",
+    ),
+    (
+        "dxgi.dll",
+        "CreateDXGIFactory2",
+        "ss_imp_CreateDXGIFactory2",
+        "jmp_imp:CreateDXGIFactory2",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of
