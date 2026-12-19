@@ -316,6 +316,11 @@ void ss_imp_RtlUnwindEx(void)
     if (ss_seh_unwind_ex) ss_seh_unwind_ex();
     ss_stop("RtlUnwindEx", "structured exception handling is not modelled (reached only when the lifted DLL unwinds a C++ exception)");
 }
+/* kernel32!RtlUnwind (Issue #2435): RtlUnwindEx with no context record, the same registers (TargetFrame rcx, TargetIp rdx, ExceptionRecord r8, ReturnValue r9); its stops are those of RtlUnwindEx. */
+void ss_imp_RtlUnwind(void)
+{
+    ss_imp_RtlUnwindEx();
+}
 /* ntdll!RtlPcToFileHeader: the image table of ss_seh.c answers when that file is linked (weak reference, as RtlUnwindEx above; without it the stop by name keeps its text). */
 void ss_seh_pc_to_file_header(void) __attribute__((weak));
 void ss_imp_RtlPcToFileHeader(void)

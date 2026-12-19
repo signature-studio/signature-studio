@@ -8099,6 +8099,252 @@ fn wrp1_window_walls_search_the_child_windows_and_forward_the_frame_lparam() {
     run_win_linked_c_harness("wrp1_window", C_WRP1_WINDOW_HARNESS);
 }
 
+/// Issue #2435: the user32 scroll bar walls of ss_win.c on a window of the table (the state of ShowScrollBar). SetScrollRange keeps nPage: with the range 0..5 the page 10
+/// is larger than the span, and the page of SetScrollInfo's state stays 10 (sb_set alone would clip it to 6). The position goes to nMinPos then. SetScrollPos answers the previous
+/// position, EnableScrollBar nonzero only when an arrow changed (wArrows 0 is ESB_ENABLE_BOTH, 3 is ESB_DISABLE_BOTH).
+const C_WRP1_SCROLL_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define SIF_RANGE_T 0x1u
+#define SIF_PAGE_T 0x2u
+#define SIF_POS_T 0x4u
+#define SB_HORZ_T 0u
+#define SB_VERT_T 1u
+#define SB_BOTH_T 3u
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint32_t g_last_error;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_error = code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The guest's window procedure: WM_NCCREATE answers TRUE, the others 0 (rdx is the message). */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+static uint64_t ptr(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+static void register_class(const uint16_t *name)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = ptr(name);
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = ptr(wc);
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+static uint64_t create_window(uint64_t cls, uint32_t style)
+{
+    uint64_t sp = ptr(&gstack[256]);
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = cls;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static int32_t get_scroll_range(uint64_t w, uint32_t bar, int32_t *mn, int32_t *mx)
+{
+    R[1] = w;
+    R[2] = bar;
+    R[8] = ptr(mn);
+    R[9] = ptr(mx);
+    ss_imp_GetScrollRange();
+    return (int32_t)R[0];
+}
+
+static void get_scroll_info(uint64_t w, uint32_t bar, uint32_t mask, uint32_t si[7])
+{
+    memset(si, 0, 7u * sizeof si[0]);
+    si[0] = 28u;
+    si[1] = mask;
+    R[1] = w;
+    R[2] = bar;
+    R[8] = ptr(si);
+    ss_imp_GetScrollInfo();
+    CHECK(R[0] == 1u);
+}
+
+static void set_scroll_info(uint64_t w, uint32_t bar, uint32_t mask, int32_t mn, int32_t mx, uint32_t page)
+{
+    uint32_t si[7];
+
+    memset(si, 0, sizeof si);
+    si[0] = 28u;
+    si[1] = mask;
+    si[2] = (uint32_t)mn;
+    si[3] = (uint32_t)mx;
+    si[4] = page;
+    R[1] = w;
+    R[2] = bar;
+    R[8] = ptr(si);
+    R[9] = 1;
+    ss_imp_SetScrollInfo();
+}
+
+static uint32_t get_scroll_pos(uint64_t w, uint32_t bar)
+{
+    R[1] = w;
+    R[2] = bar;
+    ss_imp_GetScrollPos();
+    return (uint32_t)R[0];
+}
+
+static uint32_t set_scroll_pos(uint64_t w, uint32_t bar, uint32_t pos)
+{
+    R[1] = w;
+    R[2] = bar;
+    R[8] = pos;
+    R[9] = 1;
+    ss_imp_SetScrollPos();
+    return (uint32_t)R[0];
+}
+
+static uint32_t set_scroll_range(uint64_t w, uint32_t bar, int32_t mn, int32_t mx)
+{
+    R[1] = w;
+    R[2] = bar;
+    R[8] = (uint32_t)mn;
+    R[9] = (uint32_t)mx;
+    ss_imp_SetScrollRange();
+    return (uint32_t)R[0];
+}
+
+static uint32_t enable_scroll_bar(uint64_t w, uint32_t flags, uint32_t arrows)
+{
+    R[1] = w;
+    R[2] = flags;
+    R[8] = arrows;
+    ss_imp_EnableScrollBar();
+    return (uint32_t)R[0];
+}
+
+static void suite_scroll(void)
+{
+    static const uint16_t cls[] = { 'S', 'S', 'S', 'C', 'R', 0 };
+    uint64_t w;
+    uint32_t si[7];
+    int32_t mn = 9, mx = 9;
+
+    register_class(cls);
+    w = create_window(ptr(cls), SS_WS_POPUP);
+
+    CHECK(get_scroll_range(w, SB_HORZ_T, &mn, &mx) == 1 && mn == 0 && mx == 0);
+    CHECK(get_scroll_pos(w, SB_VERT_T) == 0u);
+
+    set_scroll_info(w, SB_HORZ_T, SIF_RANGE_T | SIF_PAGE_T, 0, 100, 10);
+    CHECK(set_scroll_pos(w, SB_HORZ_T, 40u) == 0u);
+    CHECK(set_scroll_pos(w, SB_HORZ_T, 50u) == 40u);
+    CHECK(get_scroll_pos(w, SB_HORZ_T) == 50u);
+
+    CHECK(set_scroll_range(w, SB_HORZ_T, 0, 5) == 1u);
+    CHECK(get_scroll_range(w, SB_HORZ_T, &mn, &mx) == 1 && mn == 0 && mx == 5);
+    get_scroll_info(w, SB_HORZ_T, SIF_RANGE_T | SIF_PAGE_T | SIF_POS_T, si);
+    CHECK(si[2] == 0u && si[3] == 5u);
+    CHECK(si[4] == 10u);
+    CHECK(si[5] == 0u);
+    CHECK(get_scroll_pos(w, SB_HORZ_T) == 0u);
+
+    CHECK(enable_scroll_bar(w, SB_VERT_T, 3u) == 1u);
+    CHECK(enable_scroll_bar(w, SB_VERT_T, 3u) == 0u);
+    CHECK(enable_scroll_bar(w, SB_HORZ_T, 0u) == 0u);
+    CHECK(enable_scroll_bar(w, SB_BOTH_T, 0u) == 1u);
+}
+
+int main(void)
+{
+    suite_scroll();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn wrp1_scroll_bar_walls_keep_the_page_of_set_scroll_range() {
+    run_win_linked_c_harness("wrp1_scroll", C_WRP1_SCROLL_HARNESS);
+}
+
 /// Issue #2240: kernel32!GetCPInfoExW and kernel32!EnumCalendarInfoW (ss_locale.c). The CPINFOEXW of GetCPInfoExW is host memory here: the
 /// names (CodePageName, UTF-16 at 24) are the Windows names of the code pages of this runtime; EnumCalendarInfoW answers FALSE with
 /// ERROR_NOT_SUPPORTED for the emulated locale (no calendar value is modelled), and ERROR_INVALID_PARAMETER for a NULL callback, another locale or calendar.
@@ -8236,4 +8482,309 @@ int main(void)
 #[test]
 fn wrp1_locale_walls_answer_the_code_page_names_and_the_calendar_check() {
     run_linked_c_harness("wrp1_locale", C_WRP1_LOCALE_HARNESS, &["ss_locale.c"], "-O2");
+}
+
+/// Issue #2435: comdlg32 answers through the picker of ss_filedlg.c. The folder of a drive-root selection keeps its '\' (C:\a.txt gives C:\), the names of a
+/// multiple selection follow it, lpstrFile is read no further than nMaxFile, and the Save target gets its default extension in the root.
+const C_COMDLG_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_modules.h"
+#include "ss_vfs.h"
+#include "ss_ole.h"
+#include "ss_filedlg.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define OFN_SIZE 160u
+#define OFF_FILE 48u
+#define OFF_MAX_FILE 56u
+#define OFF_FLAGS 96u
+#define OFF_FILE_OFFSET 100u
+#define OFF_FILE_EXTENSION 102u
+#define OFF_DEF_EXT 104u
+#define OPT_ALLOWMULTISELECT 0x200u
+#define OPT_PATHMUSTEXIST 0x800u
+#define ATTR_DIRECTORY 0x10u
+
+uint64_t R[16];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    ss_stop("ss_call_guest", "the comdlg test has no guest callback");
+    return 0;
+}
+
+void ss_imp_CoTaskMemAlloc(void)
+{
+    ss_stop("CoTaskMemAlloc", "the comdlg test does not allocate guest memory");
+}
+
+/* The volume: its root is a directory, every other path is missing. */
+void ss_imp_GetFileAttributesW(void)
+{
+    const uint16_t *w = (const uint16_t *)(uintptr_t)R[1];
+
+    R[0] = (w[0] == 'C' && w[1] == ':' && w[2] == '\\' && w[3] == 0) ? ATTR_DIRECTORY : 0xFFFFFFFFu;
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+int ss_vfs_make_dirs(const uint16_t *wdir)
+{
+    (void)wdir;
+    ss_stop("ss_vfs_make_dirs", "the comdlg test creates no folder");
+    return 0;
+}
+
+int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
+{
+    (void)wpath;
+    (void)data;
+    (void)size;
+    ss_stop("ss_vfs_put_file", "the comdlg test writes no file");
+    return 0;
+}
+
+int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data)
+{
+    (void)wpath;
+    (void)size;
+    (void)opens;
+    (void)wt;
+    (void)data;
+    return 0;
+}
+
+const ss_resp_entry ss_resp_table[1] = { { 0 } };
+const uint64_t ss_resp_count = 0;
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    size_t n = 0, i;
+    uint16_t *p;
+
+    if (guest == 0) ss_stop(api, "NULL string pointer");
+    while (ss_ld(guest + 2u * n, 2) != 0) {
+        n++;
+        if (n > maxlen) ss_stop(api, "string longer than the supported limit");
+    }
+    p = malloc((n + 1) * sizeof *p);
+    if (p == NULL) ss_stop(api, "out of memory");
+    for (i = 0; i <= n; i++) p[i] = (uint16_t)ss_ld(guest + 2u * i, 2);
+    *len = n;
+    return p;
+}
+
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units)
+{
+    size_t i;
+
+    for (i = 0; i < units; i++) ss_st(dst + 2u * i, 2, src[i]);
+}
+
+uint16_t *ss_w_from_ascii(const char *s)
+{
+    size_t n = strlen(s), i;
+    uint16_t *d = malloc((n + 1) * sizeof *d);
+
+    if (d == NULL) ss_stop("ss_w_from_ascii", "out of memory");
+    for (i = 0; i <= n; i++) d[i] = (uint16_t)(uint8_t)s[i];
+    return d;
+}
+
+static const char *picked[2];
+static unsigned picked_n;
+static size_t seen_file_units;
+
+/* The picker of the test: it records the initial lpstrFile and answers the picked paths (malloc'd, the dialog frees them). */
+static int test_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsigned *n)
+{
+    unsigned i;
+
+    seen_file_units = rq->file_name != NULL ? ss_w_len(rq->file_name) : 0;
+    *paths = malloc(picked_n * sizeof **paths);
+    CHECK(*paths != NULL);
+    for (i = 0; i < picked_n; i++) (*paths)[i] = ss_w_from_ascii(picked[i]);
+    *n = picked_n;
+    return 1;
+}
+
+static uint64_t ptr(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+static void put(uint8_t *ofn, unsigned off, uint64_t v, unsigned n)
+{
+    memcpy(ofn + off, &v, n);
+}
+
+static uint64_t get(const uint8_t *ofn, unsigned off, unsigned n)
+{
+    uint64_t v = 0;
+
+    memcpy(&v, ofn + off, n);
+    return v;
+}
+
+static void ofn_setup(uint8_t *ofn, uint16_t *file, uint32_t max_file, uint32_t flags, const uint16_t *def_ext)
+{
+    memset(ofn, 0, OFN_SIZE);
+    put(ofn, OFF_FILE, ptr(file), 8);
+    put(ofn, OFF_MAX_FILE, max_file, 4);
+    put(ofn, OFF_FLAGS, flags, 4);
+    put(ofn, OFF_DEF_EXT, ptr(def_ext), 8);
+}
+
+static uint64_t call_comdlg(uint8_t *ofn, int save)
+{
+    R[1] = ptr(ofn);
+    if (save) ss_imp_GetSaveFileNameW();
+    else ss_imp_GetOpenFileNameW();
+    return R[0];
+}
+
+/* The units of got are the bytes of want (ASCII, NULs included). */
+static int units_are(const uint16_t *got, const char *want, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (got[i] != (uint8_t)want[i]) return 0;
+    }
+    return 1;
+}
+
+static void suite_comdlg(void)
+{
+    static const char root_multi[] = "C:\\" "\0" "a.txt" "\0" "b.txt" "\0" "\0";
+    static const char dir_multi[] = "C:\\dir" "\0" "a.txt" "\0" "b.txt" "\0" "\0";
+    static const uint16_t txt[] = { 't', 'x', 't', 0 };
+    uint16_t file[260], buf[16];
+    uint8_t ofn[OFN_SIZE];
+    size_t i;
+
+    ss_filedlg_set_picker(test_picker);
+
+    memset(file, 0, sizeof file);
+    picked[0] = "C:\\a.txt";
+    picked_n = 1;
+    ofn_setup(ofn, file, 260, 0, NULL);
+    CHECK(call_comdlg(ofn, 0) == 1u);
+    CHECK(units_are(file, "C:\\a.txt", 8) && file[8] == 0);
+    CHECK(get(ofn, OFF_FILE_OFFSET, 2) == 3u);
+    CHECK(get(ofn, OFF_FILE_EXTENSION, 2) == 5u);
+
+    memset(file, 0, sizeof file);
+    picked[0] = "C:\\dir\\a.txt";
+    ofn_setup(ofn, file, 260, 0, NULL);
+    CHECK(call_comdlg(ofn, 0) == 1u);
+    CHECK(units_are(file, "C:\\dir\\a.txt", 12) && file[12] == 0);
+    CHECK(get(ofn, OFF_FILE_OFFSET, 2) == 7u);
+    CHECK(get(ofn, OFF_FILE_EXTENSION, 2) == 9u);
+
+    /* A multiple selection in the root: the folder is C:\ and the names follow its NUL. */
+    memset(file, 0, sizeof file);
+    picked[0] = "C:\\a.txt";
+    picked[1] = "C:\\b.txt";
+    picked_n = 2;
+    ofn_setup(ofn, file, 260, OPT_ALLOWMULTISELECT, NULL);
+    CHECK(call_comdlg(ofn, 0) == 1u);
+    CHECK(units_are(file, root_multi, sizeof root_multi - 1));
+    CHECK(get(ofn, OFF_FILE_OFFSET, 2) == 4u);
+    CHECK(get(ofn, OFF_FILE_EXTENSION, 2) == 6u);
+
+    /* A multiple selection in a folder. */
+    memset(file, 0, sizeof file);
+    picked[0] = "C:\\dir\\a.txt";
+    picked[1] = "C:\\dir\\b.txt";
+    ofn_setup(ofn, file, 260, OPT_ALLOWMULTISELECT, NULL);
+    CHECK(call_comdlg(ofn, 0) == 1u);
+    CHECK(units_are(file, dir_multi, sizeof dir_multi - 1));
+    CHECK(get(ofn, OFF_FILE_OFFSET, 2) == 7u);
+    CHECK(get(ofn, OFF_FILE_EXTENSION, 2) == 9u);
+
+    /* lpstrFile holds eight units and a 'y' after them with no NUL in the eight: the picker sees eight units, not the 'y'. */
+    for (i = 0; i < 8; i++) buf[i] = 'x';
+    buf[8] = 'y';
+    buf[9] = 0;
+    picked[0] = "C:\\b";
+    picked_n = 1;
+    ofn_setup(ofn, buf, 8, 0, NULL);
+    CHECK(call_comdlg(ofn, 0) == 1u);
+    CHECK(seen_file_units == 8u);
+    CHECK(units_are(buf, "C:\\b", 4) && buf[4] == 0);
+
+    /* GetSaveFileNameW: the Save target's folder is the root (FOS_PATHMUSTEXIST holds), and the default extension is added. */
+    memset(file, 0, sizeof file);
+    picked[0] = "C:\\report";
+    picked_n = 1;
+    ofn_setup(ofn, file, 260, OPT_PATHMUSTEXIST, txt);
+    CHECK(call_comdlg(ofn, 1) == 1u);
+    CHECK(units_are(file, "C:\\report.txt", 13) && file[13] == 0);
+    CHECK(get(ofn, OFF_FILE_OFFSET, 2) == 3u);
+    CHECK(get(ofn, OFF_FILE_EXTENSION, 2) == 10u);
+}
+
+int main(void)
+{
+    suite_comdlg();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn comdlg32_names_keep_the_root_folder_and_stop_at_nmaxfile() {
+    run_linked_c_harness("comdlg", C_COMDLG_HARNESS, &["ss_filedlg.c"], "-O2");
 }

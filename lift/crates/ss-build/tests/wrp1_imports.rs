@@ -69,7 +69,8 @@ fn wired_pairs() -> BTreeSet<(String, String)> {
 }
 
 /// The held list (Issue #1742): the imports of the two Fruity Wrapper bodies that no wiring table answers, with their status (the header of the file).
-/// The rows are data: a pair has a row here only while it is unwired.
+/// The rows are data: a pair has a row here only while it is unwired. An empty list is valid (the state after Issue #2435), so the header line is the check
+/// that the file was read at all.
 #[test]
 fn the_held_list_rows_are_well_formed() {
     let text = fs::read_to_string(seed_path("wrp1-held-imports.txt")).unwrap();
@@ -89,7 +90,10 @@ fn the_held_list_rows_are_well_formed() {
             "the (dll, API) pair is listed twice: {row:?}"
         );
     }
-    assert!(!pairs.is_empty());
+    assert!(
+        text.contains("# Format: <dll> <API> <status>"),
+        "the held list keeps its format header: an empty list is the state after Issue #2435, not a file that did not parse"
+    );
 }
 
 /// The walls that the Fruity Wrapper's direct calls reach (Issue #1742: TextOutW and the job-object walls) are each wired by a row of the shipping list and
@@ -158,6 +162,58 @@ fn no_held_pair_is_direct_and_the_direct_calls_of_issue_2240_are_wired() {
         ("winspool.drv", "DocumentPropertiesW", "ss_imp_DocumentPropertiesW"),
         ("winspool.drv", "EnumPrintersW", "ss_imp_EnumPrintersW"),
         ("winspool.drv", "GetDefaultPrinterW", "ss_imp_GetDefaultPrinterW"),
+    ];
+    let rows = rows_of("ship6-imports.txt");
+    let source = runtime_source();
+    for (dll, api, function) in walls {
+        assert!(
+            rows.iter()
+                .any(|row| row[0] == dll && row[1] == api && row[2] == function),
+            "{api} has no row in ship6-imports.txt"
+        );
+        let definition = format!("void {function}(void)");
+        assert!(
+            source.lines().any(|line| line.starts_with(&definition)),
+            "{function}: no runtime definition"
+        );
+    }
+}
+
+/// Issue #2435: the 11 direct-call pairs with status no-direct-call are gone from the held list, each has its row in ship6-imports.txt and its wall defined in the runtime
+/// (comdlg32 in ss_filedlg.c, the scroll bar calls in ss_win.c, RtlUnwind in ss_proc.c, the rest in ss_wall_wrp1.c).
+#[test]
+fn the_issue_2435_calls_are_wired() {
+    let held = fs::read_to_string(seed_path("wrp1-held-imports.txt")).unwrap();
+    for api in [
+        "GetOpenFileNameW",
+        "GetSaveFileNameW",
+        "CreateDCW",
+        "CreateICW",
+        "RtlUnwind",
+        "DefMDIChildProcW",
+        "EnableScrollBar",
+        "GetScrollPos",
+        "GetScrollRange",
+        "SetScrollPos",
+        "SetScrollRange",
+    ] {
+        assert!(
+            !held.lines().any(|line| line.split_whitespace().nth(1) == Some(api)),
+            "{api} is still held"
+        );
+    }
+    let walls = [
+        ("comdlg32.dll", "GetOpenFileNameW", "ss_imp_GetOpenFileNameW"),
+        ("comdlg32.dll", "GetSaveFileNameW", "ss_imp_GetSaveFileNameW"),
+        ("gdi32.dll", "CreateDCW", "ss_imp_CreateDCW"),
+        ("gdi32.dll", "CreateICW", "ss_imp_CreateICW"),
+        ("kernel32.dll", "RtlUnwind", "ss_imp_RtlUnwind"),
+        ("user32.dll", "DefMDIChildProcW", "ss_imp_DefMDIChildProcW"),
+        ("user32.dll", "EnableScrollBar", "ss_imp_EnableScrollBar"),
+        ("user32.dll", "GetScrollPos", "ss_imp_GetScrollPos"),
+        ("user32.dll", "GetScrollRange", "ss_imp_GetScrollRange"),
+        ("user32.dll", "SetScrollPos", "ss_imp_SetScrollPos"),
+        ("user32.dll", "SetScrollRange", "ss_imp_SetScrollRange"),
     ];
     let rows = rows_of("ship6-imports.txt");
     let source = runtime_source();

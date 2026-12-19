@@ -405,3 +405,17 @@ winspool.drv ClosePrinter ss_imp_ClosePrinter
 winspool.drv DocumentPropertiesW ss_imp_DocumentPropertiesW
 winspool.drv EnumPrintersW ss_imp_EnumPrintersW
 winspool.drv GetDefaultPrinterW ss_imp_GetDefaultPrinterW
+# Issue #2435 (wrp1, decision 0183): the 11 pairs of the Fruity Wrapper's direct-call list that had no wiring table (status no-direct-call in harness/seeds/wrp1-held-imports.txt), appended LAST (the pseudo VAs of the rows above do not move).
+# The walls: comdlg32 GetOpenFileNameW and GetSaveFileNameW in runtime/ss_filedlg.c (the picker of the OPFS dialog, no native window); gdi32 CreateDCW and CreateICW and user32 DefMDIChildProcW in runtime/ss_wall_wrp1.c;
+# kernel32 RtlUnwind in runtime/ss_proc.c (RtlUnwindEx); user32 GetScrollPos, SetScrollPos, SetScrollRange, GetScrollRange and EnableScrollBar in runtime/ss_win.c (the scroll bar state).
+comdlg32.dll GetOpenFileNameW ss_imp_GetOpenFileNameW
+comdlg32.dll GetSaveFileNameW ss_imp_GetSaveFileNameW
+gdi32.dll CreateDCW ss_imp_CreateDCW
+gdi32.dll CreateICW ss_imp_CreateICW
+kernel32.dll RtlUnwind ss_imp_RtlUnwind
+user32.dll DefMDIChildProcW ss_imp_DefMDIChildProcW
+user32.dll EnableScrollBar ss_imp_EnableScrollBar
+user32.dll GetScrollPos ss_imp_GetScrollPos
+user32.dll GetScrollRange ss_imp_GetScrollRange
+user32.dll SetScrollPos ss_imp_SetScrollPos
+user32.dll SetScrollRange ss_imp_SetScrollRange

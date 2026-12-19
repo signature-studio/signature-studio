@@ -397,6 +397,13 @@ static const uint16_t *base_name(const uint16_t *p)
     for (q = p; *q; q++) if (*q == '\\') b = q + 1;
     return b;
 }
+/* The folder part of a drive-absolute guest path: the text before its last '\' (C:\dir\a.txt gives C:\dir), and the root keeps its '\' (C:\a.txt gives C:\). */
+static size_t folder_len(const uint16_t *p)
+{
+    size_t pn = (size_t)(base_name(p) - p);
+
+    return pn > 3 ? pn - 1 : pn;
+}
 
 /* ---- IUnknown (one set of rows for all three kinds) ---- */
 static int iid_is_save(const guid_t *g, unsigned kind, int save)
@@ -1289,7 +1296,7 @@ static int events_on_file_ok(obj *d)
  * itself open, no user is there to choose again, so the model stops by name), and a name that is an existing directory is refused the same way. An existing FILE with FOS_OVERWRITEPROMPT: the real dialog asks
  * the user; the harness's choice of an existing path stands for 'the user chose it and confirmed the overwrite' and says so (S-exp1-overwrite; the page names IFileDialogEvents::OnOverwrite for the
  * application's own answer: the model does not call it, because the engine's handler is not known to implement it). Returns the (possibly reallocated) path. */
-static uint16_t *save_target(const char *api, obj *d, uint16_t *w, uint32_t attrs_of_w, const ss_filedlg_request *rq)
+static uint16_t *save_target(const char *api, uint16_t *w, uint32_t attrs_of_w, const ss_filedlg_request *rq)
 {
     size_t n = ss_w_len(w);
     const uint16_t *b = base_name(w), *q;
@@ -1297,8 +1304,8 @@ static uint16_t *save_target(const char *api, obj *d, uint16_t *w, uint32_t attr
 
     if (w[0] == 0 || n < 3 || !((w[0] >= 'A' && w[0] <= 'Z') || (w[0] >= 'a' && w[0] <= 'z')) || w[1] != ':' || w[2] != '\\') ss_stop(api, "the Save target the harness gave is not a drive-absolute guest path (C:\\...)");
     for (q = b; *q; q++) if (*q == '.') has_dot = 1;
-    if (!has_dot && d->default_ext != NULL && d->default_ext[0] != 0) {
-        const uint16_t *e = d->default_ext;
+    if (!has_dot && rq->default_ext != NULL && rq->default_ext[0] != 0) {
+        const uint16_t *e = rq->default_ext;
         size_t en;
         uint16_t *nw;
 
@@ -1316,11 +1323,10 @@ static uint16_t *save_target(const char *api, obj *d, uint16_t *w, uint32_t attr
         attrs_of_w = vfs_attrs(w);
     }
     {
-        size_t pn = (size_t)(base_name(w) - w);
         uint16_t *par;
         uint32_t pa;
 
-        par = wdup(w, pn > 3 ? pn - 1 : pn);
+        par = wdup(w, folder_len(w));
         pa = vfs_attrs(par);
         if (rq->options & FOS_PATHMUSTEXIST) {
             if (pa == 0xFFFFFFFFu || !(pa & ATTR_DIRECTORY)) {
@@ -1332,6 +1338,30 @@ static uint16_t *save_target(const char *api, obj *d, uint16_t *w, uint32_t attr
     }
     if (attrs_of_w != 0xFFFFFFFFu && (attrs_of_w & ATTR_DIRECTORY)) ss_stop(api, "the Save target the harness gave is an existing directory (a real dialog would open it)");
     if (attrs_of_w != 0xFFFFFFFFu) fprintf(stderr, "filedlg: the Save target exists on the virtual volume; with FOS_OVERWRITEPROMPT a real dialog asks the user: the harness's choice stands for 'the user confirmed the overwrite' (S-exp1-overwrite)\n");
+    return w;
+}
+
+/* The request's answer from the picker: the host's picker, else the page's (browser_picker), else the harness's variables (env_picker). Shared by IModalWindow::Show and the comdlg32 walls (Issue #2435). */
+static int pick_path(const ss_filedlg_request *rq, uint16_t ***paths, unsigned *n)
+{
+    return picker != NULL ? picker(rq, paths, n) : SS_HAS_HOST_PICK ? browser_picker(rq, paths, n) : env_picker(rq, paths, n);
+}
+
+/* One chosen path checked against the request: a Save target (save_target), a folder for FOS_PICKFOLDERS, a file for FOS_FILEMUSTEXIST. The checks that a real dialog would keep itself open for stop by name. */
+static uint16_t *accept_pick(const char *api, uint16_t *w, const ss_filedlg_request *rq)
+{
+    uint32_t a = vfs_attrs(w);
+    char pa[400], pb[200];
+
+    if (rq->save) return save_target(api, w, a, rq);
+    if (rq->options & FOS_PICKFOLDERS) {
+        if (a == 0xFFFFFFFFu || !(a & ATTR_DIRECTORY)) ss_stop(api, "FOS_PICKFOLDERS: the selection the harness gave is not a directory of the virtual volume");
+    } else if (rq->options & FOS_FILEMUSTEXIST) {
+        if (a == 0xFFFFFFFFu || (a & ATTR_DIRECTORY)) {
+            snprintf(pa, sizeof pa, "FOS_FILEMUSTEXIST: the selection the harness gave is not a file of the virtual volume (a real dialog keeps itself open): %s", w2a(w, pb, sizeof pb));
+            ss_stop(api, pa);
+        }
+    }
     return w;
 }
 
@@ -1355,7 +1385,7 @@ void ss_imp_IFileOpenDialog_Show(void)
     free_results(d);
     d->shown = 1;
     d->result_ok = 0;
-    picked = picker != NULL ? picker(&rq, &paths, &n) : SS_HAS_HOST_PICK ? browser_picker(&rq, &paths, &n) : env_picker(&rq, &paths, &n);
+    picked = pick_path(&rq, &paths, &n);
     if (picked && n != 0 && picker == NULL && browser_type_index != 0) { d->type_index = browser_type_index; }
     if (!picked || n == 0) {
         R[0] = HR_CANCELLED;
@@ -1366,19 +1396,7 @@ void ss_imp_IFileOpenDialog_Show(void)
     d->results = calloc(n, sizeof *d->results);
     if (d->results == NULL) ss_stop(api, "out of memory");
     for (i = 0; i < n; i++) {
-        uint32_t a = vfs_attrs(paths[i]);
-        char pa[400], pb[200];
-
-        if (d->save) {
-            paths[i] = save_target(api, d, paths[i], a, &rq);
-        } else if (rq.options & FOS_PICKFOLDERS) {
-            if (a == 0xFFFFFFFFu || !(a & ATTR_DIRECTORY)) ss_stop(api, "FOS_PICKFOLDERS: the selection the harness gave is not a directory of the virtual volume");
-        } else if (rq.options & FOS_FILEMUSTEXIST) {
-            if (a == 0xFFFFFFFFu || (a & ATTR_DIRECTORY)) {
-                snprintf(pa, sizeof pa, "FOS_FILEMUSTEXIST: the selection the harness gave is not a file of the virtual volume (a real dialog keeps itself open): %s", w2a(paths[i], pb, sizeof pb));
-                ss_stop(api, pa);
-            }
-        }
+        paths[i] = accept_pick(api, paths[i], &rq);
         d->results[d->nresults++] = item_new(api, paths[i], ss_w_len(paths[i]));
         free(paths[i]);
     }
@@ -1644,4 +1662,188 @@ void ss_imp_SHGetKnownFolderPath(void)
     ss_st(pp, 8, task_wstr(w, ss_w_len(w)));
     free(w);
     R[0] = SS_HR_S_OK;
+}
+
+/* ---- comdlg32 (Issue #2435, wrp1): GetOpenFileNameW and GetSaveFileNameW ----
+ * No native window is shown: the choice is the picker of IModalWindow::Show (pick_path), so the person chooses in the page's OPFS dialog (L-083, L-106), or the harness gives the choice as there.
+ * OPENFILENAMEW on x64 (the members of the Learn page; the offsets follow their natural alignment, as in ss_wall_wrp1.c): lStructSize @0, hwndOwner @8, hInstance @16, lpstrFilter @24, lpstrCustomFilter @32,
+ * nMaxCustFilter @40, nFilterIndex @44, lpstrFile @48, nMaxFile @56, lpstrFileTitle @64, nMaxFileTitle @72, lpstrInitialDir @80, lpstrTitle @88, Flags @96, nFileOffset @100 (WORD), nFileExtension @102 (WORD),
+ * lpstrDefExt @104. Flags: the OFN_ values that the picker can hold have the values of the FOS_ flags above (the SDK header; the pages list the names with their values).
+ * lpstrFilter: pairs of a description and a pattern, each NUL-terminated, the list ended by an empty string. Result: the full path in lpstrFile (nFileOffset: the file name, nFileExtension: the extension, 0 when there is
+ * none); a multiple selection (OFN_ALLOWMULTISELECT with several files of one folder) is "folder NUL name NUL name NUL NUL". A result that does not fit (nMaxFile, nMaxFileTitle) makes the call FALSE without a
+ * write: the page's FNERR_BUFFERTOOSMALL is not reported, because CommDlgExtendedError is not wired (S-wrp1-comdlg-err). A cancel is FALSE too (CommDlgExtendedError 0 on the page). */
+#define OFN_OFF_FILTER 24u
+#define OFN_OFF_FILTER_INDEX 44u
+#define OFN_OFF_FILE 48u
+#define OFN_OFF_MAX_FILE 56u
+#define OFN_OFF_FILE_TITLE 64u
+#define OFN_OFF_MAX_FILE_TITLE 72u
+#define OFN_OFF_INITIAL_DIR 80u
+#define OFN_OFF_TITLE 88u
+#define OFN_OFF_FLAGS 96u
+#define OFN_OFF_FILE_OFFSET 100u
+#define OFN_OFF_FILE_EXTENSION 102u
+#define OFN_OFF_DEF_EXT 104u
+#define OFN_ALLOWMULTISELECT 0x200u
+#define OFN_PICKED_FLAGS (FOS_OVERWRITEPROMPT | OFN_ALLOWMULTISELECT | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOREADONLYRETURN)
+
+static void put_wchars(uint64_t dst, const uint16_t *s, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) ss_st(dst + 2u * i, 2, s[i]);
+}
+
+/* The filters of lpstrFilter as UTF-16 copies in the request; returns their number. */
+static unsigned comdlg_filters(const char *api, uint64_t p, ss_filedlg_request *rq)
+{
+    unsigned k = 0;
+    size_t n;
+
+    while (p != 0 && ss_ld(p, 2) != 0) {
+        if (k == SS_FILEDLG_MAX_FILTERS) ss_stop(api, "more filters than the request holds (SS_FILEDLG_MAX_FILTERS)");
+        rq->filter_name[k] = ss_w_read_alloc(api, p, 32768, &n);
+        p += 2u * (n + 1u);
+        rq->filter_spec[k] = ss_w_read_alloc(api, p, 32768, &n);
+        p += 2u * (n + 1u);
+        k++;
+    }
+    return k;
+}
+
+static void comdlg_release(ss_filedlg_request *rq)
+{
+    unsigned i;
+
+    free((void *)rq->title);
+    free((void *)rq->folder);
+    free((void *)rq->default_ext);
+    free((void *)rq->file_name);
+    for (i = 0; i < rq->nfilters; i++) {
+        free((void *)rq->filter_name[i]);
+        free((void *)rq->filter_spec[i]);
+    }
+}
+
+/* lpstrFile's text on entry: at most nMaxFile units, and a NUL within them ends it (the call reads no further than its buffer). */
+static uint16_t *comdlg_file_in(const char *api, uint64_t file, uint64_t maxfile)
+{
+    size_t n = 0, i;
+    uint16_t *d;
+
+    while (n < maxfile && ss_ld(file + 2u * n, 2) != 0) n++;
+    d = malloc((n + 1) * sizeof *d);
+    if (d == NULL) ss_stop(api, "out of memory");
+    for (i = 0; i < n; i++) d[i] = (uint16_t)ss_ld(file + 2u * i, 2);
+    d[n] = 0;
+    return d;
+}
+
+static void comdlg_answer(const char *api, uint64_t ofn, int save)
+{
+    ss_filedlg_request rq;
+    uint16_t **paths = NULL, *out = NULL;
+    const uint16_t *first;
+    unsigned n = 0, i;
+    uint32_t flags;
+    size_t need, maxfile, dirlen = 0, offset, title_max, pos;
+    uint64_t file;
+    int picked, multi;
+
+    if (ofn == 0) ss_stop(api, "lpofn is NULL: the page gives no behaviour");
+    file = ss_ld(ofn + OFN_OFF_FILE, 8);
+    if (file == 0) ss_stop(api, "lpstrFile is NULL: the page gives no behaviour");
+    maxfile = ss_ld(ofn + OFN_OFF_MAX_FILE, 4);
+    memset(&rq, 0, sizeof rq);
+    rq.save = save;
+    flags = (uint32_t)ss_ld(ofn + OFN_OFF_FLAGS, 4);
+    rq.options = flags & OFN_PICKED_FLAGS;
+    rq.nfilters = comdlg_filters(api, ss_ld(ofn + OFN_OFF_FILTER, 8), &rq);
+    rq.filter_index = (uint32_t)ss_ld(ofn + OFN_OFF_FILTER_INDEX, 4);
+    if (rq.filter_index == 0) rq.filter_index = 1u;
+    rq.title = wdup_guest(api, ss_ld(ofn + OFN_OFF_TITLE, 8));
+    rq.folder = wdup_guest(api, ss_ld(ofn + OFN_OFF_INITIAL_DIR, 8));
+    rq.default_ext = wdup_guest(api, ss_ld(ofn + OFN_OFF_DEF_EXT, 8));
+    rq.file_name = comdlg_file_in(api, file, maxfile);
+    picked = pick_path(&rq, &paths, &n);
+    if (picked && n != 0 && picker == NULL && browser_type_index != 0) ss_st(ofn + OFN_OFF_FILTER_INDEX, 4, browser_type_index);
+    if (!picked || n == 0) {
+        comdlg_release(&rq);
+        R[0] = 0;
+        return;
+    }
+    if (save && n != 1) ss_stop(api, "the picker returned other than one path for a Save dialog");
+    if (n > 1 && !(rq.options & FOS_ALLOWMULTISELECT)) ss_stop(api, "the picker returned several items for a dialog without OFN_ALLOWMULTISELECT");
+    for (i = 0; i < n; i++) paths[i] = accept_pick(api, paths[i], &rq);
+    comdlg_release(&rq);
+
+    multi = n > 1;
+    if (multi) {
+        const uint16_t *b0 = base_name(paths[0]);
+
+        if (b0 == paths[0]) ss_stop(api, "the selection has no folder (a drive-absolute guest path is expected)");
+        dirlen = folder_len(paths[0]);
+        need = dirlen + 2u;
+        for (i = 0; i < n; i++) {
+            const uint16_t *b = base_name(paths[i]);
+
+            if (folder_len(paths[i]) != dirlen || memcmp(paths[i], paths[0], dirlen * sizeof *paths[0]) != 0) ss_stop(api, "the selection spans folders: a multiple selection of one folder is modelled");
+            need += ss_w_len(b) + 1u;
+        }
+        first = b0;
+        offset = dirlen + 1u;
+    } else {
+        first = base_name(paths[0]);
+        need = ss_w_len(paths[0]) + 1u;
+        offset = (size_t)(first - paths[0]);
+    }
+    title_max = ss_ld(ofn + OFN_OFF_MAX_FILE_TITLE, 4);
+    if (need > maxfile || (ss_ld(ofn + OFN_OFF_FILE_TITLE, 8) != 0 && ss_w_len(first) + 1u > title_max)) {
+        for (i = 0; i < n; i++) free(paths[i]);
+        free(paths);
+        R[0] = 0;
+        return;
+    }
+    if (multi) {
+        out = malloc(need * sizeof *out);
+        if (out == NULL) ss_stop(api, "out of memory");
+        memcpy(out, paths[0], dirlen * sizeof *out);
+        out[dirlen] = 0;
+        pos = dirlen + 1u;
+        for (i = 0; i < n; i++) {
+            const uint16_t *b = base_name(paths[i]);
+            size_t l = ss_w_len(b);
+
+            memcpy(out + pos, b, l * sizeof *out);
+            out[pos + l] = 0;
+            pos += l + 1u;
+        }
+        out[pos] = 0;
+    } else {
+        out = paths[0];
+    }
+    put_wchars(file, out, need);
+    ss_st(ofn + OFN_OFF_FILE_OFFSET, 2, offset);
+    {
+        size_t fl = ss_w_len(first), k, dot = 0;
+
+        for (k = 0; k < fl; k++) if (first[k] == '.') dot = k + 1u;
+        ss_st(ofn + OFN_OFF_FILE_EXTENSION, 2, dot != 0 ? offset + dot : 0);
+    }
+    if (ss_ld(ofn + OFN_OFF_FILE_TITLE, 8) != 0) put_wchars(ss_ld(ofn + OFN_OFF_FILE_TITLE, 8), first, ss_w_len(first) + 1u);
+    if (multi) free(out);
+    for (i = 0; i < n; i++) free(paths[i]);
+    free(paths);
+    R[0] = 1;
+}
+
+/* comdlg32!GetOpenFileNameW: BOOL f(LPOPENFILENAMEW lpofn rcx). comdlg32!GetSaveFileNameW: the same structure; the picker's Save target (save_target: the folder must exist with FOS_PATHMUSTEXIST). */
+void ss_imp_GetOpenFileNameW(void)
+{
+    comdlg_answer("GetOpenFileNameW", R[1], 0);
+}
+
+void ss_imp_GetSaveFileNameW(void)
+{
+    comdlg_answer("GetSaveFileNameW", R[1], 1);
 }

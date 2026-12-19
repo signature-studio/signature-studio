@@ -54,6 +54,10 @@ int ss_filedlg_manage_open(void);
 void ss_imp_SHCreateItemFromParsingName(void);
 void ss_imp_SHGetKnownFolderPath(void);
 
+/* comdlg32!GetOpenFileNameW, GetSaveFileNameW: BOOL f(LPOPENFILENAMEW lpofn rcx). Issue #2435 (wrp1): the choice is the picker of the common item dialog (no native window is shown). */
+void ss_imp_GetOpenFileNameW(void);
+void ss_imp_GetSaveFileNameW(void);
+
 /* The vtable slots (rows 'ShellObj::<m>', 'IFileOpenDialog::<m>', 'IShellItem::<m>', 'IShellItemArray::<m>' of harness/seeds/dlg1-imports.txt). */
 void ss_imp_ShellObj_QueryInterface(void);
 void ss_imp_ShellObj_AddRef(void);
