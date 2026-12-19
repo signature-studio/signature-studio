@@ -7,7 +7,7 @@ input/mouse/drag-start	mouse	ドラッグの開始	左を押した場所が、�
 input/mouse/drag-middle	mouse	ドラッグの途中	押したままの移動が、途中の場所でエンジンに届く	guest.drag の 12 段階の移動。途中の移動の記録
 input/mouse/drag-end	mouse	ドラッグの終了	離した場所への移動と解放が、終点でエンジンに届く(同じ場所の押下と解放も含む)	guest.drag の終点の移動と解放
 input/mouse/wheel-vertical	mouse	ホイールの縦	縦のホイールが、エンジンに wheel として届き、ピアノロールの画素が変わる(上下の両方)	ピアノロールの上で 3 段階(deltaY ±100)。矩形の画素のハッシュ
-input/mouse/wheel-horizontal	mouse	ホイールの横	横のホイール(deltaX)がエンジンに届き、ピアノロールの表示が横へ動く。現状は届かない(既知の欠陥。マーク new)	deltaX の wheel。ページは deltaY だけを読む(app/src/input/pointer.ts)
+input/mouse/wheel-horizontal	mouse	ホイールの横	横のホイール(deltaX)がエンジンに届き、ピアノロールの表示が左右に動く。	deltaX を縦とは別に累積し、水平ホイール入力として送信する(app/src/input/pointer.ts)
 input/mouse/move	mouse	移動	移動がエンジンに届き、hit 行の位置が続く。プルダウンの上で動かすと、強調の画素が変わる	CDP の mouseMoved。hit 行の ptr と、プルダウンの矩形の画素
 input/mouse/move-1khz	mouse	移動(1000 Hz 相当)	約 1 ms 間隔の 200 回の移動は、全て処理されるか落とされ、最後の位置がエンジンに届く(音声の途切れは #1491)	200 回の mouseMoved を続けて送る。処理の記録で数える
 input/mouse/focus-desktop	mouse	左クリックで、デスクトップが入力のフォーカスを得る	押下で #desktop が activeElement になる	フォーカスを外してから、デスクの中央を左クリック

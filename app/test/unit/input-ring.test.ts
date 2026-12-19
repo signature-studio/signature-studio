@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { IN, SC, type RawInput } from '../../src/input/events.ts';
+import { IN, SC, type MouseRaw, type RawInput } from '../../src/input/events.ts';
 import {
   newRingBuffer,
   RING_CAPACITY,
@@ -9,7 +9,7 @@ import {
   type RingRecord,
 } from '../../src/input/ring.ts';
 
-const mouse = (kind: 1 | 2 | 3 | 4, x: number, y: number, data = 0): RawInput => ({ k: 'mouse', kind, x, y, data });
+const mouse = (kind: MouseRaw['kind'], x: number, y: number, data = 0): RawInput => ({ k: 'mouse', kind, x, y, data });
 
 describe('the input ring', () => {
   it('delivers mouse and key events in order, with the page clock as a double', () => {
@@ -21,13 +21,14 @@ describe('the input ring', () => {
       mouse(IN.BDOWN, 3, 4, 1),
       { k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 1 },
       mouse(IN.WHEEL, 10, 11, -120),
+      mouse(IN.HWHEEL, 10, 11, 120),
     ];
     evs.forEach((e, i) => expect(w.push(i + 1, 1.7e12 + i + 0.25, e)).toBe(true));
-    expect(r.pending).toBe(4);
+    expect(r.pending).toBe(evs.length);
     const got: { seq: number; tPage: number; ev: RawInput }[] = [];
-    expect(r.drain((x) => got.push(x))).toBe(4);
+    expect(r.drain((x) => got.push(x))).toBe(evs.length);
     expect(got.map((g) => g.ev)).toEqual(evs);
-    expect(got.map((g) => g.seq)).toEqual([1, 2, 3, 4]);
+    expect(got.map((g) => g.seq)).toEqual([1, 2, 3, 4, 5]);
     expect(got[0]?.tPage).toBe(1.7e12 + 0.25);
     expect(r.pending).toBe(0);
   });

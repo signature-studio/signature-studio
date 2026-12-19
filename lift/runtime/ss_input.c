@@ -272,7 +272,7 @@ int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_
 
     if (kind == SS_IN_DETACHED_HOST) return ss_win_detached_host(hwnd, a != 0);
     if (!ss_win_detached_view(hwnd, &x, &y, &thread)) return 0;
-    if (kind >= SS_IN_MOVE && kind <= SS_IN_WHEEL) {
+    if ((kind >= SS_IN_MOVE && kind <= SS_IN_WHEEL) || kind == SS_IN_HWHEEL) {
         if (a < 0 || a > INT16_MAX || b < 0 || b > INT16_MAX) return 0;
         return host_mouse(hwnd, kind, x + a, y + b, c);
     }

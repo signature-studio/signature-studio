@@ -13,6 +13,7 @@ export const IN = {
   DETACHED_CLOSE: 10,
   DETACHED_HOST: 11,
   TEXT: 12,
+  HWHEEL: 13,
 } as const;
 /** the system commands the page may send (Learn WM_SYSCOMMAND; lift/runtime/ss_input.h ss_input_host_syscommand accepts SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060 and SC_RESTORE 0xF120) */
 export const SC = { CLOSE: 0xf060, RESTORE: 0xf120 } as const;
@@ -24,7 +25,7 @@ export const SCREEN = { width: 1920, height: 1080 } as const;
 
 export type MouseRaw = {
   k: 'mouse';
-  kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL;
+  kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL | typeof IN.HWHEEL;
   x: number;
   y: number;
   data: number;
@@ -57,7 +58,9 @@ export const describeRaw = (r: RawInput): string => {
         ? `button ${'LRM'[r.data] ?? r.data} down`
         : r.kind === IN.BUP
           ? `button ${'LRM'[r.data] ?? r.data} up`
-          : `wheel ${r.data}`;
+          : r.kind === IN.HWHEEL
+            ? `wheel horizontal ${r.data}`
+            : `wheel ${r.data}`;
   return `${name} at screen (${r.x}, ${r.y})`;
 };
 
