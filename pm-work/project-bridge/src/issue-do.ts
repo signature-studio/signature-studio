@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { syncClosedClientErrorToKv } from "./client-error.ts";
+import { executeClientErrorRedrive, syncClosedClientErrorToKv } from "./client-error.ts";
 import { CRON_LIMITS, FSM_THRESHOLDS } from "./config.ts";
 import { isKillSwitchEnabled } from "./cron.ts";
 import { executeEffects, mintInstallationToken } from "./github.ts";
@@ -50,6 +50,37 @@ export interface ClosedClientErrorRetryEntry {
   attempts: number;
   nextAttemptAt: number;
 }
+
+export interface ClientErrorRedriveRetryEntry {
+  issueNumber: number;
+  rearm: boolean;
+  attempts: number;
+  nextAttemptAt: number;
+}
+
+const parseClientErrorRedriveRetry = (raw: unknown): ClientErrorRedriveRetryEntry | null => {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ClientErrorRedriveRetryEntry>;
+    if (
+      typeof parsed.issueNumber === "number" &&
+      Number.isInteger(parsed.issueNumber) &&
+      parsed.issueNumber > 0 &&
+      typeof parsed.nextAttemptAt === "number" &&
+      Number.isFinite(parsed.nextAttemptAt)
+    ) {
+      return {
+        issueNumber: parsed.issueNumber,
+        rearm: Boolean(parsed.rearm),
+        attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
+        nextAttemptAt: parsed.nextAttemptAt,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
 
 const parseClosedClientErrorRetry = (raw: unknown): ClosedClientErrorRetryEntry | null => {
   if (typeof raw !== "string") return null;
@@ -440,6 +471,18 @@ export class BridgeSqlStore {
       earliest =
         earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
     }
+    const redriveRows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'ce_redrive_retry:%'")
+      .toArray();
+    for (const row of redriveRows) {
+      const parsed = parseClientErrorRedriveRetry(row.v);
+      if (!parsed) {
+        this.deleteMeta(String(row.k));
+        continue;
+      }
+      earliest =
+        earliest === null ? parsed.nextAttemptAt : Math.min(earliest, parsed.nextAttemptAt);
+    }
     return earliest;
   }
 
@@ -511,6 +554,73 @@ export class BridgeSqlStore {
         return { deadLettered: true, nextAttemptAt: null };
       }
       const nextAttempts = (entry.attempts ?? 0) + 1;
+      if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        this.deleteMeta(key);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
+      const nextAttemptAt = now + delayMs;
+      this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
+      return { deadLettered: false, nextAttemptAt };
+    });
+  }
+
+  enqueueClientErrorRedriveRetry(
+    input: { issueNumber: number; rearm?: boolean; delayMs?: number },
+    now: number,
+  ): number {
+    if (!Number.isInteger(input.issueNumber) || input.issueNumber <= 0) {
+      throw new SeedValidationError("Invalid client-error redrive retry payload");
+    }
+    const delayMs =
+      typeof input.delayMs === "number" && Number.isFinite(input.delayMs) && input.delayMs >= 0
+        ? input.delayMs
+        : FSM_THRESHOLDS.outboxBaseRetryMs;
+    const nextAttemptAt = now + delayMs;
+    const entry: ClientErrorRedriveRetryEntry = {
+      issueNumber: input.issueNumber,
+      rearm: Boolean(input.rearm),
+      attempts: 0,
+      nextAttemptAt,
+    };
+    this.setMeta(`ce_redrive_retry:${input.issueNumber}`, JSON.stringify(entry));
+    return nextAttemptAt;
+  }
+
+  listDueClientErrorRedriveRetries(now: number, limit = 10): ClientErrorRedriveRetryEntry[] {
+    const rows = this.#sql
+      .exec("SELECT k, v FROM kv_meta WHERE k LIKE 'ce_redrive_retry:%' ORDER BY k ASC")
+      .toArray();
+    const out: ClientErrorRedriveRetryEntry[] = [];
+    for (const row of rows) {
+      const parsed = parseClientErrorRedriveRetry(row.v);
+      if (!parsed) {
+        this.deleteMeta(String(row.k));
+        continue;
+      }
+      if (parsed.nextAttemptAt <= now) out.push(parsed);
+    }
+    return out.slice(0, limit);
+  }
+
+  ackClientErrorRedriveRetry(issueNumber: number): void {
+    this.deleteMeta(`ce_redrive_retry:${issueNumber}`);
+  }
+
+  failClientErrorRedriveRetry(
+    issueNumber: number,
+    now: number,
+  ): { deadLettered: boolean; nextAttemptAt: number | null } {
+    return this.#inTransaction(() => {
+      const key = `ce_redrive_retry:${issueNumber}`;
+      const raw = this.getMeta(key);
+      if (!raw) return { deadLettered: false, nextAttemptAt: null };
+      const entry = parseClientErrorRedriveRetry(raw);
+      if (!entry) {
+        this.deleteMeta(key);
+        return { deadLettered: true, nextAttemptAt: null };
+      }
+      const nextAttempts = entry.attempts + 1;
       if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
         this.deleteMeta(key);
         return { deadLettered: true, nextAttemptAt: null };
@@ -1187,6 +1297,26 @@ export class BridgeStateDO extends DurableObject<Env> {
       }
     }
 
+    if (request.method === "POST" && url.pathname === "/client-error/redrive-retry") {
+      const body = (await request.json()) as {
+        issueNumber: number;
+        rearm?: boolean;
+        delayMs?: number;
+        now?: number;
+      };
+      const ts = body.now ?? now;
+      try {
+        const nextAttemptAt = this.#store.enqueueClientErrorRedriveRetry(body, ts);
+        await this.#scheduleEarliestAlarm(nextAttemptAt);
+        return Response.json({ ok: true, nextAttemptAt });
+      } catch (err) {
+        if (err instanceof SeedValidationError) {
+          return Response.json({ ok: false, error: err.message }, { status: 400 });
+        }
+        throw err;
+      }
+    }
+
     if (request.method === "POST" && url.pathname === "/mq-recheck/get") {
       const body = (await request.json()) as { prNumber: number; headSha: string };
       return Response.json({ count: this.#store.getMqRecheckCount(body.prNumber, body.headSha) });
@@ -1336,6 +1466,18 @@ export class BridgeStateDO extends DurableObject<Env> {
 
       if (await isKillSwitchEnabled(this.env)) {
         return;
+      }
+
+      const dueRedrives = this.#store.listDueClientErrorRedriveRetries(now);
+      for (const rd of dueRedrives) {
+        try {
+          token ??= await mintInstallationToken(this.env);
+          await executeClientErrorRedrive(token, this.env, rd.issueNumber, rd.rearm);
+          this.#store.ackClientErrorRedriveRetry(rd.issueNumber);
+        } catch (err) {
+          console.error(`alarm ce_redrive_retry #${rd.issueNumber} failed:`, err);
+          this.#store.failClientErrorRedriveRetry(rd.issueNumber, now);
+        }
       }
 
       const dueIssues = this.#store.listDueRetryAlarms(now);

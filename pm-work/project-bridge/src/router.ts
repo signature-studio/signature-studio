@@ -1,12 +1,6 @@
 import { Hono } from "hono";
-import {
-  BOT_LOGINS,
-  BRIDGE_CONFIG,
-  BRIDGE_VERSION,
-  FSM_THRESHOLDS,
-  resolveDispatchMode,
-} from "./config.ts";
-import { syncClosedClientErrorToKv } from "./client-error.ts";
+import { BRIDGE_CONFIG, BRIDGE_VERSION, FSM_THRESHOLDS, resolveDispatchMode } from "./config.ts";
+import { executeClientErrorRedrive, syncClosedClientErrorToKv } from "./client-error.ts";
 import { isKillSwitchEnabled, markKillSwitchResumePending } from "./cron.ts";
 import {
   processDependabotWebhook,
@@ -14,7 +8,6 @@ import {
   releaseDeferredDependabotAfterAgent,
 } from "./dependabot.ts";
 import {
-  dispatchWorkflow,
   executeEffects,
   fetchAllIssueComments,
   fetchCommitCheckRuns,
@@ -274,116 +267,77 @@ app.post("/webhook", async (c) => {
   }
 
   if (normalized.kind === "client-error-redrive") {
-    if (killSwitch) {
-      return c.json({
-        ok: true,
-        kind: "client-error-redrive",
-        killSwitch: true,
-        skipped: "kill-switch",
+    const enqueueRedrive = async (delayMs?: number): Promise<boolean> => {
+      const retryRes = await doStub.fetch("https://do/client-error/redrive-retry", {
+        method: "POST",
+        body: JSON.stringify({
+          issueNumber: normalized.issueNumber,
+          rearm: normalized.rearm,
+          ...(delayMs !== undefined ? { delayMs } : {}),
+        }),
       });
-    }
-    const token = await getToken();
-    let liveIssue: {
-      state?: string;
-      body?: string | null;
-      user?: { login?: string } | null;
-      pull_request?: unknown;
-    } | null = null;
-    try {
-      liveIssue = await ghRest(
-        token,
-        "GET",
-        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${normalized.issueNumber}`,
-      );
-    } catch (err) {
-      if (!isMissingIssueError(err)) throw err;
-    }
-    if (
-      !liveIssue ||
-      liveIssue.pull_request ||
-      liveIssue.state?.toLowerCase() !== "open" ||
-      liveIssue.user?.login !== BOT_LOGINS.bridge ||
-      !String(liveIssue.body ?? "").includes(BRIDGE_CONFIG.clientErrorTriageMarker)
-    ) {
-      return c.json({ ok: true, kind: "client-error-redrive", ignored: "not-open-client-error" });
-    }
-    const comments = await fetchAllIssueComments(token, normalized.issueNumber);
-    if (comments.truncated) {
-      return c.json({ ok: true, kind: "client-error-redrive", ignored: "comments-truncated" });
-    }
-    const redriveKeyPrefix = `"idempotency_key":"pm:client-error:${normalized.issueNumber}:redrive:`;
-    const redriveCount = comments.items.filter(
-      (item) =>
-        item.user?.login === BOT_LOGINS.bridge &&
-        typeof item.body === "string" &&
-        item.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
-        item.body.includes(redriveKeyPrefix),
-    ).length;
-    if (redriveCount >= FSM_THRESHOLDS.maxClientErrorRedrives) {
-      const alreadyNoted = comments.items.some(
-        (item) =>
-          item.user?.login === BOT_LOGINS.bridge &&
-          typeof item.body === "string" &&
-          item.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
-      );
-      if (!alreadyNoted) {
-        await ghRest(
-          token,
-          "POST",
-          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${normalized.issueNumber}/comments`,
-          {
-            body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\nClient-error triage redrive cap reached (${redriveCount}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${normalized.issueNumber}; manual operator review required.`,
-          },
-          false,
-        );
-        await ghRest(
-          token,
-          "POST",
-          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${normalized.issueNumber}/labels`,
-          { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
-          false,
+      return retryRes.ok;
+    };
+    if (killSwitch) {
+      const queued = await enqueueRedrive(FSM_THRESHOLDS.infraRetryBackoffMs);
+      if (!queued) {
+        return c.json(
+          { ok: false, error: "client-error-redrive-queue-failed", retryable: true },
+          503,
         );
       }
       return c.json({
         ok: true,
         kind: "client-error-redrive",
         issue: normalized.issueNumber,
-        action: "exhausted",
-        redriveCount,
+        killSwitch: true,
+        deferred: "kill-switch",
       });
     }
     const cooldownKey = `client-error-redrive:${normalized.issueNumber}`;
-    const allowed = await queryCooldown(
-      doStub,
-      cooldownKey,
-      FSM_THRESHOLDS.clientErrorRedriveCooldownMs,
-    );
-    if (!allowed) {
+    try {
+      const token = await getToken();
+      // Atomic check-and-set cooldown prevents concurrent duplicate webhooks from double-dispatching.
+      const outcome = await executeClientErrorRedrive(
+        token,
+        c.env,
+        normalized.issueNumber,
+        normalized.rearm,
+        async () => {
+          const res = await doStub.fetch("https://do/cooldown", {
+            method: "POST",
+            body: JSON.stringify({
+              key: cooldownKey,
+              cooldownMs: FSM_THRESHOLDS.clientErrorRedriveCooldownMs,
+              mode: "check-and-set",
+            }),
+          });
+          const data = (await res.json()) as { allowed: boolean };
+          return data.allowed;
+        },
+      );
       return c.json({
         ok: true,
         kind: "client-error-redrive",
         issue: normalized.issueNumber,
-        ignored: "cooldown",
+        ...outcome,
+      });
+    } catch {
+      // GitHub does not redeliver failed webhooks; persist durable DO alarm retry instead of dropping.
+      const queued = await enqueueRedrive();
+      if (!queued) {
+        return c.json(
+          { ok: false, error: "client-error-redrive-retry-failed", retryable: true },
+          503,
+        );
+      }
+      return c.json({
+        ok: true,
+        kind: "client-error-redrive",
+        issue: normalized.issueNumber,
+        deferred: "retry",
       });
     }
-    const nextAttempt = redriveCount + 1;
-    const idempotencyKey = `pm:client-error:${normalized.issueNumber}:redrive:${nextAttempt}`;
-    await dispatchWorkflow(token, resolveDispatchMode(c.env.DISPATCH_MODE), {
-      target: "pm",
-      issue: normalized.issueNumber,
-      mode: "client-error",
-      reason: normalized.rearm ? "client-error-rearm" : "client-error-redrive",
-      idempotency_key: idempotencyKey,
-    });
-    await recordCooldown(doStub, cooldownKey);
-    return c.json({
-      ok: true,
-      kind: "client-error-redrive",
-      issue: normalized.issueNumber,
-      action: "dispatched",
-      redriveAttempt: nextAttempt,
-      idempotencyKey,
-    });
   }
 
   if (normalized.kind === "project-event") {

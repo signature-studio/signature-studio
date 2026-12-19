@@ -1408,7 +1408,9 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         repository: REPO,
         sender: { login: BOT_LOGINS.worker, type: 'Bot' },
         issue: { number: 2506, state: 'open' },
-        comment: { body: '<!-- harness-v3:client-error-drain --> Scheduling redrive (pm-plan validation/scan failed).' },
+        comment: {
+          body: '<!-- harness-v3:client-error-drain --> Scheduling redrive (pm-plan validation/scan failed).',
+        },
       },
       false,
     );
@@ -1448,18 +1450,22 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     );
     assert.deepEqual(normUntrusted, { kind: 'ignore', reason: 'untrusted-commenter' });
 
-    // Full router behavior: redrive #1 -> cooldown -> redrive #2 -> exhausted comment + needs-owner label
+    // Full router behavior: kill-switch durable defer -> alarm replay -> cooldown -> redrive #2 ->
+    // transient dispatch 502 durable DO retry -> exhausted label failure retry + idempotent escalation
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const stateKv = createMemoryKv();
     const storage = createMockDoStorage();
-    const doInst = new BridgeStateDO({ storage }, { KILL_SWITCH_KV: ksKv });
-    const doStub = wrapDoStub(doInst);
-    const env = {
+    const doEnv = {
       GITHUB_APP_ID: '123',
       GITHUB_APP_INSTALLATION_ID: '456',
       GITHUB_APP_PRIVATE_KEY: TEST_PEM,
-      GITHUB_WEBHOOK_SECRET: 'wh-ce-redrive',
       KILL_SWITCH_KV: ksKv,
+    };
+    const doInst = new BridgeStateDO({ storage }, doEnv);
+    const doStub = wrapDoStub(doInst);
+    const env = {
+      ...doEnv,
+      GITHUB_WEBHOOK_SECRET: 'wh-ce-redrive',
       BRIDGE_STATE_KV: stateKv,
       BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
     };
@@ -1477,6 +1483,8 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     ];
     const addedLabels = [];
     let liveIssueState = 'open';
+    let failNextCommentPost = false;
+    let failNextLabelPost = false;
     const prevFetch = globalThis.fetch;
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
@@ -1490,6 +1498,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           number: 2506,
           state: liveIssueState,
           user: { login: BOT_LOGINS.bridge },
+          labels: addedLabels.map((name) => ({ name })),
           body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nClient error details`,
         });
       }
@@ -1497,14 +1506,22 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         return Response.json(liveComments);
       }
       if (method === 'POST' && u.endsWith('/issues/2506/comments')) {
+        if (failNextCommentPost) {
+          failNextCommentPost = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
         const parsed = JSON.parse(String(init?.body ?? '{}'));
         liveComments.push({ user: { login: BOT_LOGINS.bridge }, body: parsed.body });
         return Response.json({ id: liveComments.length });
       }
       if (method === 'POST' && u.endsWith('/issues/2506/labels')) {
+        if (failNextLabelPost) {
+          failNextLabelPost = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
         const parsed = JSON.parse(String(init?.body ?? '{}'));
         addedLabels.push(...(parsed.labels ?? []));
-        return Response.json([{ name: BRIDGE_CONFIG.needsOwnerLabel }]);
+        return Response.json(addedLabels.map((name) => ({ name })));
       }
       return Response.json({});
     };
@@ -1534,18 +1551,19 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     };
 
     try {
-      // Kill switch ON -> skipped
+      // Kill switch ON -> durably deferred in DO (not dropped!); alarm stays paused while ON, replays once OFF
       ksKv.store.set('agent_kill_switch', 'on');
-      const ksSkip = await sendDrain('del-ce-ks');
-      assert.equal(ksSkip.skipped, 'kill-switch');
+      const ksDeferred = await sendDrain('del-ce-ks');
+      assert.equal(ksDeferred.deferred, 'kill-switch');
       assert.equal(liveComments.length, 1);
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
+      assert.equal(liveComments.length, 1, 'alarm must not dispatch while kill switch is ON');
 
-      // Kill switch OFF -> redrive #1 dispatched (valid for dispatch.mjs!)
+      // Kill switch OFF -> alarm replays deferred redrive #1 (valid for dispatch.mjs!)
       ksKv.store.set('agent_kill_switch', 'off');
-      const r1 = await sendDrain('del-ce-1');
-      assert.equal(r1.action, 'dispatched');
-      assert.equal(r1.redriveAttempt, 1);
-      assert.equal(r1.idempotencyKey, 'pm:client-error:2506:redrive:1');
+      await doInst.alarm();
+      assert.equal(liveComments.length, 2);
       const d1 = parseDispatch({
         action: 'created',
         issue: { number: 2506 },
@@ -1554,27 +1572,36 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(d1.ok, true, d1.reason);
       assert.equal(d1.outputs.idempotency_key, 'pm:client-error:2506:redrive:1');
 
-      // Immediate second trigger within 60s cooldown -> suppressed
+      // Transient 502 during inline redrive #2 -> durably deferred to DO retry (never lost!), replayed by alarm()
+      failNextCommentPost = true;
+      const r2Transient = await sendDrain('del-ce-2-502', '<!-- harness-v3:client-error-drain rearm --> rearm');
+      assert.equal(r2Transient.deferred, 'retry');
+      assert.equal(liveComments.length, 2);
+
+      // Immediate duplicate webhook within 60s atomic cooldown -> suppressed
       const rCool = await sendDrain('del-ce-cool');
       assert.equal(rCool.ignored, 'cooldown');
       assert.equal(liveComments.length, 2);
 
-      // Expire cooldown in DO store -> redrive #2 dispatched
-      storage.sql.exec("DELETE FROM kv_meta WHERE k = 'cooldown:client-error-redrive:2506'");
-      const r2 = await sendDrain('del-ce-2', '<!-- harness-v3:client-error-drain rearm --> rearm');
-      assert.equal(r2.action, 'dispatched');
-      assert.equal(r2.redriveAttempt, 2);
-      assert.equal(r2.idempotencyKey, 'pm:client-error:2506:redrive:2');
+      // Alarm replays redrive #2 cleanly even though inline cooldown was set
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
       assert.equal(liveComments.length, 3);
+      assert.match(liveComments[2].body, /"idempotency_key":"pm:client-error:2506:redrive:2"/);
 
-      // Third trigger hits cap (2/2) -> posts exhausted comment + adds needs-owner label (no further dispatch)
+      // Exhausted cap (2/2): transient 502 on labels POST defers to DO retry; alarm applies BOTH label and comment cleanly
       storage.sql.exec("DELETE FROM kv_meta WHERE k = 'cooldown:client-error-redrive:2506'");
-      const r3 = await sendDrain('del-ce-3');
-      assert.equal(r3.action, 'exhausted');
-      assert.equal(r3.redriveCount, 2);
+      failNextLabelPost = true;
+      const r3FailLabel = await sendDrain('del-ce-3-label502');
+      assert.equal(r3FailLabel.deferred, 'retry');
+      assert.deepEqual(addedLabels, []);
+      assert.equal(liveComments.length, 3, 'comment must not be posted before label succeeds');
+
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
+      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
       assert.equal(liveComments.length, 4);
       assert.match(liveComments[3].body, /harness-v3:client-error:redrive-exhausted/);
-      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
 
       // Repeated trigger after exhaustion is idempotent (no duplicate comment/label)
       const r4 = await sendDrain('del-ce-4');

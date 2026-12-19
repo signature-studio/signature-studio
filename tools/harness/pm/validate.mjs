@@ -131,6 +131,8 @@ function scanPathTokens(text = '', { includeBareDir = false } = {}) {
 // any contrastive/exception conjunction or mutating/bypass action verb in the clause.
 const EXPLICIT_PROHIBITION_RE =
   /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|触れない|編集しない|改変しない|編集禁止|変更禁止/i;
+const PROHIBITION_RESIDUAL_ALLOWED_RE =
+  /\b(?:the|a|an|any|all|and|or|to|in|of|under|inside|below|within|file|files|path|paths|dir|dirs|directory|directories|folder|folders|tree|trees|surface|locked|protected|governance|harness|gating|hrn-01|non-goal|non-goals|please)\b|には|への|との|での|から|まで|など|等|および|及び|または|又は|かつ|と|や|は|を|に|へ|の|も|で|一切|すべて|全て|配下|以下|内|ファイル|パス|ディレクトリ|保護パス|ロック|対象外|ください|下さい|こと|ように/gi;
 const CONTRASTIVE_OR_EXCEPTION_RE =
   /\b(?:but|however|except|unless|although|though|yet|instead|whereas|while|only|still)\b|ただし|但し|しかし|だが|けれど|けど|のに|一方|以外|除く|除き|のみ/i;
 const ACTION_VERB_RE =
@@ -293,11 +295,27 @@ function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
   const clause = text.slice(clauseStart, clauseEnd);
   // Default-deny: clause must contain an explicit non-modification prohibition, ZERO contrastive/exception
-  // conjunctions (e.g. "but", "however", "ただし"), and ZERO action verbs outside the prohibition phrase.
+  // conjunctions (e.g. "but", "however", "ただし"), ZERO action verbs outside the prohibition phrase, and
+  // ZERO unallowlisted residual predicate words after stripping path tokens + prohibition + glue particles.
   if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
   if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
   const strippedProhibition = clause.replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
-  return !ACTION_VERB_RE.test(strippedProhibition);
+  if (ACTION_VERB_RE.test(strippedProhibition)) return false;
+  // Strip all path tokens from clause before checking residual text against the closed allowlist.
+  const pathSpans = scanPathTokens(clause, { includeBareDir: true });
+  let residual = '';
+  let cursor = 0;
+  for (const span of pathSpans) {
+    residual += clause.slice(cursor, span.start) + ' ';
+    cursor = span.end;
+  }
+  residual += clause.slice(cursor);
+  residual = residual
+    .replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ')
+    .replace(/^\s*(?:[-*+•]|\d+[.)]?)\s*/, ' ')
+    .replace(PROHIBITION_RESIDUAL_ALLOWED_RE, ' ')
+    .replace(/[\s.,:/\-()[\]{}'"!?・。、]+/g, '');
+  return residual.length === 0;
 }
 
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {

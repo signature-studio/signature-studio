@@ -1,5 +1,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { BOT_LOGINS, BRIDGE_CONFIG, isTrustedOperator, resolveDispatchMode } from "./config.ts";
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  FSM_THRESHOLDS,
+  isTrustedOperator,
+  resolveDispatchMode,
+} from "./config.ts";
 import { isKillSwitchEnabled } from "./cron.ts";
 import {
   dispatchWorkflow,
@@ -1325,6 +1331,110 @@ export const handleClientErrorReport = async (
       reason,
     };
   }
+};
+
+export type ClientErrorRedriveOutcome =
+  | { action: "ignored"; ignored: string }
+  | { action: "exhausted"; redriveCount: number }
+  | { action: "dispatched"; redriveAttempt: number; idempotencyKey: string };
+
+/**
+ * Bounded, idempotent V3 redrive handler for oc-worker[bot] `client-error-drain` comments.
+ * Used both inline from router.ts and durably from BridgeStateDO.alarm() on transient retry / kill-switch resume.
+ */
+export const executeClientErrorRedrive = async (
+  token: string,
+  env: Pick<Env, "DISPATCH_MODE">,
+  issueNumber: number,
+  rearm: boolean,
+  acquireCooldown?: () => Promise<boolean>,
+): Promise<ClientErrorRedriveOutcome> => {
+  let liveIssue: {
+    state?: string;
+    body?: string | null;
+    user?: { login?: string } | null;
+    labels?: Array<{ name?: string }> | null;
+    pull_request?: unknown;
+  } | null = null;
+  try {
+    liveIssue = await ghRest(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
+    );
+  } catch (err) {
+    if (!isMissingIssueError(err)) throw err;
+  }
+  if (
+    !liveIssue ||
+    liveIssue.pull_request ||
+    liveIssue.state?.toLowerCase() !== "open" ||
+    liveIssue.user?.login !== BOT_LOGINS.bridge ||
+    !String(liveIssue.body ?? "").includes(BRIDGE_CONFIG.clientErrorTriageMarker)
+  ) {
+    return { action: "ignored", ignored: "not-open-client-error" };
+  }
+  const comments = await fetchAllIssueComments(token, issueNumber);
+  if (comments.truncated) {
+    return { action: "ignored", ignored: "comments-truncated" };
+  }
+  const redriveKeyPrefix = `"idempotency_key":"pm:client-error:${issueNumber}:redrive:`;
+  const redriveCount = comments.items.filter(
+    (item) =>
+      item.user?.login === BOT_LOGINS.bridge &&
+      typeof item.body === "string" &&
+      item.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
+      item.body.includes(redriveKeyPrefix),
+  ).length;
+  if (redriveCount >= FSM_THRESHOLDS.maxClientErrorRedrives) {
+    const hasNeedsOwnerLabel =
+      Array.isArray(liveIssue.labels) &&
+      liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
+    const alreadyNoted = comments.items.some(
+      (item) =>
+        item.user?.login === BOT_LOGINS.bridge &&
+        typeof item.body === "string" &&
+        item.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
+    );
+    // Apply needs-owner label before comment and gate each independently so a partial failure never strands unlabeled.
+    if (!hasNeedsOwnerLabel) {
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/labels`,
+        { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
+        false,
+      );
+    }
+    if (!alreadyNoted) {
+      await ghRest(
+        token,
+        "POST",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments`,
+        {
+          body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\nClient-error triage redrive cap reached (${redriveCount}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
+        },
+        false,
+      );
+    }
+    return { action: "exhausted", redriveCount };
+  }
+  if (acquireCooldown) {
+    const allowed = await acquireCooldown();
+    if (!allowed) {
+      return { action: "ignored", ignored: "cooldown" };
+    }
+  }
+  const nextAttempt = redriveCount + 1;
+  const idempotencyKey = `pm:client-error:${issueNumber}:redrive:${nextAttempt}`;
+  await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
+    target: "pm",
+    issue: issueNumber,
+    mode: "client-error",
+    reason: rearm ? "client-error-rearm" : "client-error-redrive",
+    idempotency_key: idempotencyKey,
+  });
+  return { action: "dispatched", redriveAttempt: nextAttempt, idempotencyKey };
 };
 
 export class ClientErrorBridge extends WorkerEntrypoint<Env> {
