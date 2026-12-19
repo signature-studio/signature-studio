@@ -61,7 +61,7 @@ export const EXTERNAL_EXTRA_GROUPS = Object.freeze(['small', 'massive-xl', 'kilo
 const EXTERNAL_EXTRA_GROUP_MATCHERS = [
   [
     'small',
-    /\b(?:fresh\s*air|gclip|maim|valhalla\s*(?:room|freq\s*echo|space\s*modulator|supermassive)|sylenth1?|sublab\s*xl)\b|external-extra\/small/i,
+    /\b(?:fresh\s*air|gclip|maim|valhalla\s*(?:room|freq\s*echo|space\s*modulator|supermassive)|sylenth1?|sublab\s*xl)\b|\bxynth[\s_-]+(?:audio[\s_-]+)?chroma\b|(?<!razer[\s_-])\bchroma(?:\.vst3(?:\.zip)?|[\s_-]+(?:vst[23]?|plugin|installer|プラグイン|外部|統合))|external-extra\/small/i,
   ],
   ['massive-xl', /\bmassive\s*xl\b|external-extra\/massive-xl/i],
   [

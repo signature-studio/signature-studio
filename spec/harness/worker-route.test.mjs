@@ -82,6 +82,10 @@ test('detectLayer classifies engine, app, and harness tasks accurately and ignor
 test('detectExternalGroups identifies each external-extra cache group and ignores Non-Goals', () => {
   assert.deepEqual(EXTERNAL_EXTRA_GROUPS, ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube']);
   assert.deepEqual(detectExternalGroups({ title: 'Fix Valhalla Supermassive preset load' }), ['small']);
+  assert.deepEqual(detectExternalGroups({ title: 'Lift Chroma VST3 via Fruity Wrapper', body: 'Chroma.vst3.zip' }), [
+    'small',
+  ]);
+  assert.deepEqual(detectExternalGroups({ title: '内蔵エフェクト Razer Chroma を 1 wasm で届ける' }), []);
   assert.deepEqual(detectExternalGroups({ title: 'Support Massive XL wavetable' }), ['massive-xl']);
   assert.deepEqual(detectExternalGroups({ title: 'Fix Phase Plant / Kilohearts snapins' }), ['kilohearts']);
   assert.deepEqual(detectExternalGroups({ title: 'FabFilter Pro-Q 3 resize fix' }), ['bundles']);

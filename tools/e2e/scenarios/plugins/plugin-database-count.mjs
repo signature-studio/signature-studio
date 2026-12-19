@@ -1,5 +1,5 @@
 // plugins/plugin-database-count: the Plugin database's Installed listing gives a count (the engine's enum-dir line: the number of names it returned), and the names: the rows drawn under Installed (named: each built-in plugin of lift/plugins/).
-// The engine writes the Installed folder's listing (enum-dir, and enum-dir-entries for its names) each time the Browser lists it (ss_vfs.c note_listing). The root listing is in the page's log after the first Plugin database open, so the count is read from that log (databaseLines, Issue #1550).
+// The engine writes the Installed folder's listing (enum-dir, and enum-dir-entries for its names) each time the Plugin database is opened (ss_vfs_note_plugin_database, Issue #2407) and each time the Browser lists it (ss_vfs.c note_listing). The count is read from the page's log (databaseLines, Issue #1550).
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineScenario } from '../../lib/scenario.mjs';

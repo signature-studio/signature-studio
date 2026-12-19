@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { BRIDGE_CONFIG, BRIDGE_VERSION, FSM_THRESHOLDS, resolveDispatchMode } from "./config.ts";
-import { syncClosedClientErrorToKv } from "./client-error.ts";
+import { executeClientErrorRedrive, syncClosedClientErrorToKv } from "./client-error.ts";
 import { isKillSwitchEnabled, markKillSwitchResumePending } from "./cron.ts";
 import {
   processDependabotWebhook,
@@ -264,6 +264,84 @@ app.post("/webhook", async (c) => {
       reason: decision.reason,
       ...(releasedAgents.length > 0 ? { releasedAgents } : {}),
     });
+  }
+
+  if (normalized.kind === "client-error-redrive") {
+    const enqueueRedrive = async (delayMs?: number): Promise<boolean> => {
+      const retryRes = await doStub.fetch("https://do/client-error/redrive-retry", {
+        method: "POST",
+        body: JSON.stringify({
+          issueNumber: normalized.issueNumber,
+          rearm: normalized.rearm,
+          ...(delayMs !== undefined ? { delayMs } : {}),
+        }),
+      });
+      return retryRes.ok;
+    };
+    if (killSwitch) {
+      const queued = await enqueueRedrive(FSM_THRESHOLDS.infraRetryBackoffMs);
+      if (!queued) {
+        return c.json(
+          { ok: false, error: "client-error-redrive-queue-failed", retryable: true },
+          503,
+        );
+      }
+      return c.json({
+        ok: true,
+        kind: "client-error-redrive",
+        issue: normalized.issueNumber,
+        killSwitch: true,
+        deferred: "kill-switch",
+      });
+    }
+    const cooldownKey = `client-error-redrive:${normalized.issueNumber}`;
+    try {
+      const token = await getToken();
+      // Atomic check-and-set cooldown prevents concurrent duplicate webhooks from double-dispatching.
+      const outcome = await executeClientErrorRedrive(
+        token,
+        c.env,
+        normalized.issueNumber,
+        normalized.rearm,
+        async () => {
+          const res = await doStub.fetch("https://do/cooldown", {
+            method: "POST",
+            body: JSON.stringify({
+              key: cooldownKey,
+              cooldownMs: FSM_THRESHOLDS.clientErrorRedriveCooldownMs,
+              mode: "check-and-set",
+            }),
+          });
+          const data = (await res.json()) as { allowed: boolean };
+          return data.allowed;
+        },
+      );
+      return c.json({
+        ok: true,
+        kind: "client-error-redrive",
+        issue: normalized.issueNumber,
+        ...outcome,
+      });
+    } catch (err) {
+      console.error(
+        `client-error-redrive #${normalized.issueNumber} failed; deferring to DO:`,
+        err,
+      );
+      // GitHub does not redeliver failed webhooks; persist durable DO alarm retry instead of dropping.
+      const queued = await enqueueRedrive();
+      if (!queued) {
+        return c.json(
+          { ok: false, error: "client-error-redrive-retry-failed", retryable: true },
+          503,
+        );
+      }
+      return c.json({
+        ok: true,
+        kind: "client-error-redrive",
+        issue: normalized.issueNumber,
+        deferred: "retry",
+      });
+    }
   }
 
   if (normalized.kind === "project-event") {

@@ -817,7 +817,7 @@ describe('a full storage quota (Issue #2160): the background stops, an on-demand
     const feed = new LazyFileFeed(shared, 0);
     const opts = { baseUrl: base, store: AssetStore.open(fakeEnv(new FakeDir())), hashStored: hashStoredBlob };
     const inFlight = new Map<string, Promise<LazyResult>>();
-    // the download that starts at first idle (main.ts startLazy): no on-demand delivery
+    // the download that starts at the engine's start (main.ts startLazy): no on-demand delivery
     const background = downloadLazy([{ ref: r, feed }], opts, undefined, inFlight);
     const joined: Promise<LazyResult>[] = [];
     const got = await readLazyInWorker(shared, meta('flaky.bin', 'flaky.bin', other.length, 0), (path) => {

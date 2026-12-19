@@ -2344,6 +2344,46 @@ void ss_imp_PostMessageW(void)
     R[0] = 1;
 }
 
+/* user32!SendNotifyMessageW: BOOL f(HWND hWnd rcx, UINT Msg edx, WPARAM wParam r8, LPARAM lParam r9). Learn (SendNotifyMessageW): "If the window was created by the calling thread,
+ * SendNotifyMessage calls the window procedure for the window and does not return until the window procedure has processed the message. If the window was created by a different thread,
+ * SendNotifyMessage passes the message to the window procedure and returns immediately; it does not wait for the window procedure to finish processing the message"; the return value is
+ * "nonzero" on success and zero on failure ("To get extended error information, call GetLastError"). A window of the running thread gets the message as SendMessageW gives it, and the answer
+ * is the BOOL 1, not the LRESULT of the procedure. A window of another thread gets the message posted to its queue (ss_thread_post, as PostMessageW) and the call returns without waiting; a
+ * full queue is ERROR_NOT_ENOUGH_QUOTA (1816), as PostMessageW. WM_QUIT to a window of another thread stops by name: the page does not say what the call does (decision 0122, as PostMessageW).
+ * HWND_BROADCAST (0xffff) is not modelled and stops, as SendMessageW. An hWnd that is not a live window of this table (NULL included): 0 and last error 1400, a CHOICE WITHOUT A SOURCE
+ * (the page names no error; the choice of invalid_window). */
+void ss_imp_SendNotifyMessageW(void)
+{
+    static const char api[] = "SendNotifyMessageW";
+    uint64_t h = R[1], wp = R[8], lp = R[9];
+    uint32_t msg = (uint32_t)R[2];
+    int64_t i;
+    unsigned owner = 0u;
+
+    if (h == SS_HWND_BROADCAST) ss_stop(api, "hWnd is HWND_BROADCAST (0xffff): sending to all top-level windows is not modelled (decision 0119)");
+    ss_spin_lock(&ss_win_tab_lock);
+    i = live_index(h);
+    if (i >= 0) owner = tab[i].owner;
+    ss_spin_unlock(&ss_win_tab_lock);
+    if (i < 0) {
+        invalid_window();
+        return;
+    }
+    if (ss_thread_current && owner != ss_thread_current()) {
+        need_scheduler(api);
+        if (msg == SS_WM_QUIT_ID) ss_stop(api, "WM_QUIT to a window of another thread: the page does not say what the call does (decision 0122)");
+        if (!ss_thread_post(owner, h, msg, wp, lp)) {
+            ss_set_last_error(SS_ERROR_NOT_ENOUGH_QUOTA_W);
+            R[0] = 0;
+            return;
+        }
+        R[0] = 1;
+        return;
+    }
+    ss_imp_SendMessageW();
+    R[0] = 1;
+}
+
 /* The window filter of GetMessageW and PeekMessageW (Learn: "The window must belong to the current thread"; NULL: any window of the thread and the thread messages; -1: only the thread messages).
  * Returns 1 when the filter is usable. */
 static int filter_ok(uint64_t fh)

@@ -155,7 +155,7 @@ function synthNsisBlock(dirSeg, fileName, payload) {
 }
 
 /** Creates a zip archive at `zipPath` from `{ relPath: Buffer }` entries using 7z */
-function makeZip(tmpDir, zipName, filesMap, { store = false } = {}) {
+function makeZip(tmpDir, zipName, filesMap, { store = false, method = null } = {}) {
   const stage = fs.mkdtempSync(path.join(tmpDir, 'stage-'));
   const rels = [];
   for (const [rel, content] of Object.entries(filesMap)) {
@@ -165,7 +165,16 @@ function makeZip(tmpDir, zipName, filesMap, { store = false } = {}) {
     rels.push(rel);
   }
   const zipPath = path.join(tmpDir, zipName);
-  const args = ['a', '-tzip', ...(store ? ['-mx=0'] : []), '-bd', '--', zipPath, ...rels];
+  const args = [
+    'a',
+    '-tzip',
+    ...(store ? ['-mx=0'] : []),
+    ...(method ? [`-mm=${method}`] : []),
+    '-bd',
+    '--',
+    zipPath,
+    ...rels,
+  ];
   execFileSync('7z', args, { cwd: stage, stdio: ['ignore', 'pipe', 'pipe'] });
   return zipPath;
 }
@@ -326,16 +335,17 @@ test('single-.exe-in-.zip fails closed on multi-.exe, non-installer zips, and ne
   }
 });
 
-test('L-133 catalog & lock: extraInstallers/lockKeyForName resolve all 3 new Valhalla small-group rows', () => {
+test('L-133/L-137 catalog & lock: extraInstallers/lockKeyForName resolve Valhalla + Chroma small-group rows', () => {
   const extraTsv = fs.readFileSync(path.join(ROOT, 'ci/external-extra.tsv'), 'utf8');
   const lockText = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
 
   const small = extraInstallers(extraTsv, 'small');
-  assert.equal(small.length, 9);
+  assert.equal(small.length, 10);
   const expected = [
     ['valhalla-freq-echo', 'installers/ValhallaFreqEchoWin_V1_2_0.zip', 'ValhallaFreqEchoWin_V1_2_0.zip', '2958965'],
     ['valhalla-space-modulator', 'installers/ValhallaSpaceModulatorWin_1_1_6v3.zip', 'ValhallaSpaceModulatorWin_1_1_6v3.zip', '2994548'],
     ['valhalla-supermassive', 'installers/ValhallaSupermassiveWin_V6_0_1.zip', 'ValhallaSupermassiveWin_V6_0_1.zip', '3159342'],
+    ['chroma', 'installers/Chroma.vst3.zip', 'Chroma.vst3.zip', '4520977'],
   ];
   const lockMap = new Map(
     lockText.split(/\r?\n/).filter((ln) => ln && !ln.startsWith('#')).map((ln) => {
@@ -357,7 +367,75 @@ test('L-133 catalog & lock: extraInstallers/lockKeyForName resolve all 3 new Val
   }
 });
 
-test('L-133 model-router: detectExternalGroups routes all 3 new Valhalla plugins to small and respects Non-Goals', () => {
+test('L-137 direct .vst3.zip LZMA bundle extraction works cleanly in binariesOf, installerBinaries, and extractExtra', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-chroma-vst3-zip-test-'));
+  try {
+    const peChroma = synthPe('dxgi.dll');
+    const relPath = 'Chroma.vst3/Contents/x86_64-win/Chroma.vst3';
+    const zipPath = makeZip(
+      tmpDir,
+      'Chroma.vst3.zip',
+      {
+        'Chroma.vst3/Contents/Resources/moduleinfo.json': Buffer.from('{"Name":"Chroma","Version":"1.2.0"}\n'),
+        [relPath]: peChroma,
+      },
+      { method: 'LZMA' },
+    );
+
+    const bins = binariesOf(zipPath);
+    assert.equal(bins.length, 1);
+    assert.equal(bins[0].path, relPath);
+    assert.equal(sha256(bins[0].data), sha256(peChroma));
+
+    // Un-inventoried archive returns empty cleanly so existing small-group extracts never fail before Task inventory
+    assert.deepEqual(installerBinaries(zipPath, []), []);
+
+    const row = {
+      plugin: 'Chroma',
+      path: relPath,
+      bytes: peChroma.length,
+      sha256: sha256(peChroma),
+      imports: 'dxgi.dll',
+    };
+    const matched = installerBinaries(zipPath, [row]);
+    assert.deepEqual(
+      matched.map((b) => [b.plugin, b.base, b.sha256]),
+      [['Chroma', 'Chroma.vst3', sha256(peChroma)]],
+    );
+
+    // Full extractExtra flow with synthetic ci/external-extra.tsv + ci/artifacts.lock + inputs/external-plugins.tsv
+    const extraDir = path.join(tmpDir, 'external-extra');
+    const smallDir = path.join(extraDir, 'small');
+    fs.mkdirSync(smallDir, { recursive: true });
+    const zipBytes = fs.readFileSync(zipPath);
+    fs.writeFileSync(path.join(smallDir, 'Chroma.vst3.zip'), zipBytes);
+    const lockPath = path.join(tmpDir, 'artifacts.lock');
+    fs.writeFileSync(
+      lockPath,
+      `installers/Chroma.vst3.zip\t${zipBytes.length}\t${sha256(zipBytes)}\tabcd1234\tChroma 1.2.0 (VST3 zip)\n`,
+    );
+    const extraTsvPath = path.join(tmpDir, 'external-extra.tsv');
+    fs.writeFileSync(
+      extraTsvPath,
+      `chroma\tsmall\tinstallers/Chroma.vst3.zip\t${zipBytes.length}\tChroma 1.2.0 (VST3 zip)\n`,
+    );
+    const pluginTsvPath = path.join(tmpDir, 'external-plugins.tsv');
+    fs.writeFileSync(
+      pluginTsvPath,
+      [
+        '名前\t提供元の zip\t形式\tPE の相対パス\t大きさ\tSizeOfImage\timport の DLL\tAVX 系の mnemonic の数\tlift の見込み\tsha256',
+        `Chroma\tChroma.vst3.zip\tVST3\t${relPath}\t${peChroma.length}\t1024\tdxgi.dll\t-\t-\t${sha256(peChroma)}`,
+      ].join('\n') + '\n',
+    );
+    const extraOut = path.join(tmpDir, 'out-extra');
+    assert.equal(extractExtra('small', extraOut, { extraTsvPath, extraDir, lockPath, pluginTsvPath }), 0);
+    assert.equal(sha256(fs.readFileSync(path.join(extraOut, 'chroma', 'Chroma.vst3'))), sha256(peChroma));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('L-133/L-137 model-router: detectExternalGroups routes Valhalla + Chroma to small and excludes Razer Chroma / Non-Goals', () => {
   for (const name of [
     'Valhalla Freq Echo',
     'ValhallaFreqEcho',
@@ -365,9 +443,14 @@ test('L-133 model-router: detectExternalGroups routes all 3 new Valhalla plugins
     'ValhallaSpaceModulator',
     'Valhalla Supermassive',
     'ValhallaSupermassive',
+    'Chroma.vst3',
+    'Chroma.vst3.zip',
+    'Chroma VST3',
+    'Chroma 外部プラグイン',
+    'Xynth Chroma',
   ]) {
     assert.deepEqual(
-      detectExternalGroups({ title: `${name} 外部 VST3 プラグイン統合`, body: `${name} を統合する。` }),
+      detectExternalGroups({ title: `${name} 統合`, body: `${name} を統合する。` }),
       ['small'],
       `expected ['small'] for ${name}`,
     );
@@ -387,11 +470,18 @@ test('L-133 model-router: detectExternalGroups routes all 3 new Valhalla plugins
     }),
     ['small'],
   );
-  // Bare words without Valhalla prefix must not trigger small
+  // Built-in Razer Chroma and generic graphics/audio words must not trigger small
+  assert.deepEqual(
+    detectExternalGroups({
+      title: '内蔵エフェクト Razer Chroma を、1 プラグイン 1 wasm で起動後に届ける',
+      body: 'Razer Chroma プラグインを lift する。',
+    }),
+    [],
+  );
   assert.deepEqual(
     detectExternalGroups({
       title: 'Delay echo modulator effect fix',
-      body: 'Avoid supermassive buffer spikes and valhalla reference note.',
+      body: 'Avoid supermassive buffer spikes, chroma subsampling drift, and valhalla reference note.',
     }),
     [],
   );

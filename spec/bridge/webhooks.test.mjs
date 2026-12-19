@@ -5,6 +5,7 @@ import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
   CRON_LIMITS,
+  FSM_THRESHOLDS,
   resolveDispatchMode,
 } from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
@@ -1393,6 +1394,306 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         dispatchComments.some((c) => c.url.endsWith('/issues/2387/comments') && c.body.includes('"attempt":4')),
         true,
       );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('handles oc-worker client-error-drain redrive with bounded cap, cooldown, and exhausted escalation', async () => {
+    // Normalization checks: trusted worker bot only
+    const normDrain = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: {
+          body: '<!-- harness-v3:client-error-drain --> Scheduling redrive (pm-plan validation/scan failed).',
+        },
+      },
+      false,
+    );
+    assert.deepEqual(normDrain, {
+      kind: 'client-error-redrive',
+      issueNumber: 2506,
+      rearm: false,
+      killSwitch: false,
+    });
+    const normRearm = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain rearm --> Re-arming triage.' },
+      },
+      false,
+    );
+    assert.deepEqual(normRearm, {
+      kind: 'client-error-redrive',
+      issueNumber: 2506,
+      rearm: true,
+      killSwitch: false,
+    });
+    const normUntrusted = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'random-user', type: 'User' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain --> spoof' },
+      },
+      false,
+    );
+    assert.deepEqual(normUntrusted, { kind: 'ignore', reason: 'untrusted-commenter' });
+
+    // Full router behavior: kill-switch durable defer -> alarm replay -> cooldown -> redrive #2 ->
+    // transient dispatch 502 durable DO retry -> exhausted label failure retry + idempotent escalation
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv();
+    const storage = createMockDoStorage();
+    const doEnv = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      KILL_SWITCH_KV: ksKv,
+    };
+    const doInst = new BridgeStateDO({ storage }, doEnv);
+    const doStub = wrapDoStub(doInst);
+    const env = {
+      ...doEnv,
+      GITHUB_WEBHOOK_SECRET: 'wh-ce-redrive',
+      BRIDGE_STATE_KV: stateKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
+    };
+
+    const liveComments = [
+      {
+        user: { login: BOT_LOGINS.bridge },
+        body: formatDispatchComment({
+          target: 'pm',
+          issue: 2506,
+          mode: 'client-error',
+          idempotency_key: 'pm:client-error:2506',
+        }),
+      },
+    ];
+    const addedLabels = [];
+    let liveIssueState = 'open';
+    let failNextCommentPost = false;
+    let failNextLabelPost = false;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_ce', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.endsWith('/issues/2506')) {
+        return Response.json({
+          number: 2506,
+          state: liveIssueState,
+          user: { login: BOT_LOGINS.bridge },
+          labels: addedLabels.map((name) => ({ name })),
+          body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nClient error details`,
+        });
+      }
+      if (method === 'GET' && u.includes('/issues/2506/comments')) {
+        return Response.json(liveComments);
+      }
+      if (method === 'POST' && u.endsWith('/issues/2506/comments')) {
+        if (failNextCommentPost) {
+          failNextCommentPost = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        liveComments.push({ user: { login: BOT_LOGINS.bridge }, body: parsed.body });
+        return Response.json({ id: liveComments.length });
+      }
+      if (method === 'POST' && u.endsWith('/issues/2506/labels')) {
+        if (failNextLabelPost) {
+          failNextLabelPost = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        addedLabels.push(...(parsed.labels ?? []));
+        return Response.json(addedLabels.map((name) => ({ name })));
+      }
+      return Response.json({});
+    };
+
+    const sendDrain = async (delivery, body = '<!-- harness-v3:client-error-drain --> redrive') => {
+      const raw = JSON.stringify({
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body },
+      });
+      const resp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-ce-redrive', raw),
+            'x-github-event': 'issue_comment',
+            'x-github-delivery': delivery,
+          },
+          body: raw,
+        }),
+        env,
+      );
+      assert.equal(resp.status, 200);
+      return resp.json();
+    };
+
+    try {
+      // Kill switch ON -> durably deferred in DO (not dropped!); alarm stays paused while ON, replays once OFF
+      ksKv.store.set('agent_kill_switch', 'on');
+      const ksDeferred = await sendDrain('del-ce-ks');
+      assert.equal(ksDeferred.deferred, 'kill-switch');
+      assert.equal(liveComments.length, 1);
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
+      assert.equal(liveComments.length, 1, 'alarm must not dispatch while kill switch is ON');
+
+      // Kill switch OFF -> alarm replays deferred redrive #1 (valid for dispatch.mjs!)
+      ksKv.store.set('agent_kill_switch', 'off');
+      await doInst.alarm();
+      assert.equal(liveComments.length, 2);
+      const d1 = parseDispatch({
+        action: 'created',
+        issue: { number: 2506 },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: liveComments[1].body },
+      });
+      assert.equal(d1.ok, true, d1.reason);
+      assert.equal(d1.outputs.idempotency_key, 'pm:client-error:2506:redrive:1');
+
+      // Transient 502 during inline redrive #2 -> durably deferred to DO retry (never lost!), replayed by alarm()
+      failNextCommentPost = true;
+      const r2Transient = await sendDrain('del-ce-2-502', '<!-- harness-v3:client-error-drain rearm --> rearm');
+      assert.equal(r2Transient.deferred, 'retry');
+      assert.equal(liveComments.length, 2);
+
+      // Immediate duplicate webhook within 60s atomic cooldown -> suppressed
+      const rCool = await sendDrain('del-ce-cool');
+      assert.equal(rCool.ignored, 'cooldown');
+      assert.equal(liveComments.length, 2);
+
+      // Alarm replays redrive #2 cleanly even though inline cooldown was set
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
+      assert.equal(liveComments.length, 3);
+      assert.match(liveComments[2].body, /"idempotency_key":"pm:client-error:2506:redrive:2"/);
+
+      // Exhausted cap (2/2): transient 502 on labels POST defers to DO retry; alarm applies BOTH label and comment cleanly
+      storage.sql.exec("DELETE FROM kv_meta WHERE k = 'cooldown:client-error-redrive:2506'");
+      failNextLabelPost = true;
+      const r3FailLabel = await sendDrain('del-ce-3-label502');
+      assert.equal(r3FailLabel.deferred, 'retry');
+      assert.deepEqual(addedLabels, []);
+      assert.equal(liveComments.length, 3, 'comment must not be posted before label succeeds');
+
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2506'");
+      await doInst.alarm();
+      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
+      assert.equal(liveComments.length, 4);
+      assert.match(liveComments[3].body, /harness-v3:client-error:redrive-exhausted/);
+
+      // Repeated trigger after exhaustion is idempotent (no duplicate comment/label)
+      const r4 = await sendDrain('del-ce-4');
+      assert.equal(r4.action, 'exhausted');
+      assert.equal(liveComments.length, 4);
+      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
+
+      // Closed issue -> ignored
+      liveIssueState = 'closed';
+      const rClosed = await sendDrain('del-ce-closed');
+      assert.equal(rClosed.ignored, 'not-open-client-error');
+
+      // Dead-letter escalation durability: 5 consecutive redrive failures transition row to phase="escalate";
+      // even if escalation POST fails >= 5 consecutive times (sustained outage), row stays durable with capped
+      // backoff and is deleted ONLY once escalation succeeds on a later alarm!
+      const labels2507 = [];
+      const comments2507 = [];
+      let failEscalationRemaining = 6;
+      const baseFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && u.endsWith('/issues/2507')) {
+          return Response.json({
+            number: 2507,
+            state: 'open',
+            user: { login: BOT_LOGINS.bridge },
+            labels: labels2507.map((name) => ({ name })),
+            body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nClient error 2507`,
+          });
+        }
+        if (method === 'GET' && u.includes('/issues/2507/comments')) {
+          return Response.json(comments2507);
+        }
+        if (method === 'POST' && u.endsWith('/issues/2507/labels')) {
+          if (failEscalationRemaining > 0) {
+            failEscalationRemaining--;
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          labels2507.push(...(parsed.labels ?? []));
+          return Response.json(labels2507.map((name) => ({ name })));
+        }
+        if (method === 'POST' && u.endsWith('/issues/2507/comments')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          if (String(parsed.body ?? '').startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix)) {
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          comments2507.push({ user: { login: BOT_LOGINS.bridge }, body: parsed.body });
+          return Response.json({ id: comments2507.length });
+        }
+        return baseFetch(url, init);
+      };
+      // Enqueue retry for #2507 directly in DO, then drive alarm() through all 5 (outboxMaxAttempts) redrive failures
+      const enqResp = await doStub.fetch('https://do/client-error/redrive-retry', {
+        method: 'POST',
+        body: JSON.stringify({ issueNumber: 2507, rearm: false, delayMs: 0, now: 1 }),
+      });
+      assert.equal(enqResp.status, 200);
+      for (let attempt = 1; attempt <= FSM_THRESHOLDS.outboxMaxAttempts; attempt++) {
+        storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+        await doInst.alarm();
+        if (attempt < FSM_THRESHOLDS.outboxMaxAttempts) {
+          assert.deepEqual(labels2507, [], `must not escalate before attempt ${attempt}`);
+          assert.equal(comments2507.length, 0);
+        }
+      }
+      // Attempt 5 triggered inline escalation failure #1; drive 5 MORE consecutive escalation failures (6 total >= outboxMaxAttempts)
+      for (let escAttempt = 2; escAttempt <= 6; escAttempt++) {
+        const midRow = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+        assert.equal(midRow.length, 1, `escalate row must stay durable before escalation failure #${escAttempt}`);
+        assert.equal(JSON.parse(midRow[0].v).phase, 'escalate');
+        storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+        await doInst.alarm();
+      }
+      assert.deepEqual(labels2507, [], 'failed escalation POSTs must not have added label yet');
+      assert.equal(comments2507.length, 0, 'failed escalation POSTs must not post comment before label');
+      const afterSix = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+      assert.equal(afterSix.length, 1, 'escalate row must NEVER be dead-lettered/deleted after >=5 failures');
+      assert.equal(JSON.parse(afterSix[0].v).phase, 'escalate');
+      assert.equal(JSON.parse(afterSix[0].v).attempts, 6);
+
+      // 7th escalation attempt succeeds -> applies needs-owner + exhausted comment and deletes row
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+      await doInst.alarm();
+      assert.deepEqual(labels2507, [BRIDGE_CONFIG.needsOwnerLabel], 'escalation retry MUST add needs-owner label');
+      assert.equal(comments2507.length, 1, 'escalation retry MUST post exhausted comment');
+      assert.match(comments2507[0].body, /harness-v3:client-error:redrive-exhausted/);
+      assert.match(comments2507[0].body, /5\/5/);
+      const remainingRetryRows = storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+      assert.equal(remainingRetryRows.length, 0, 'row must be deleted once escalation succeeds');
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

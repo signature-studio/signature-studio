@@ -77,6 +77,7 @@ let detachedPoll: ReturnType<typeof setInterval> | null = null;
 let softwareRender = false;
 let lastSwWantAt = -Infinity;
 let memory: ArrayBufferLike | null = null;
+let contrastFrameLids: ReadonlySet<number> | undefined;
 /** the address the engine gave with the last frame: the compositor's state, or the scene in scene mode (both are the same address on every compose) */
 let ptr = 0;
 const engineApi: DeskApi & SceneApi = {
@@ -187,10 +188,11 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
   let deferredCommit = false;
   try {
     if (f.buffer) memory = f.buffer;
+    if (f.contrastFrameLids) contrastFrameLids = new Set(f.contrastFrameLids);
     ptr = f.ptr;
     if (f.changed && presenter && memory) {
       deferredCommit = true;
-      const uploaded = presenter.upload();
+      const uploaded = presenter.upload(undefined, contrastFrameLids);
       if (uploaded > 0) {
         pendingCommit = true;
         if (f.answers) pendingAnswers.push(...f.answers);
@@ -198,7 +200,7 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
       }
       // Read the same frozen scene before acknowledging the gate. Commit only uses GPU textures.
       if (detached.size) {
-        const raw = readScene(memory, ptr);
+        const raw = readScene(memory, ptr, contrastFrameLids);
         if (raw)
           for (const [lid, view] of detached) {
             try {
