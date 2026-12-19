@@ -31,6 +31,8 @@ export const FSM_THRESHOLDS = {
   autoMergeRecheckCooldownMs: 120_000,
   /** #1378: at most one same-SHA dependabot-ci (4x E2E) re-run per window; otherwise gate-only re-check. */
   dependabotCiRetryCooldownMs: 6 * 60 * 60_000,
+  maxClientErrorRedrives: 2,
+  clientErrorRedriveCooldownMs: 60_000,
   maxMqRecheckPerSha: 1,
   idempotencyRetentionMs: 7 * 24 * 60 * 60_000,
   outboxMaxAttempts: 5,
@@ -72,6 +74,7 @@ export const BRIDGE_CONFIG = {
   clientErrorStatsEnd: "<!-- project-bridge:client-error-stats:end -->",
   clientErrorMergedPrefix: "<!-- project-bridge:client-error-merged ",
   clientErrorDuplicatePrefix: "<!-- project-bridge:client-error-duplicate ",
+  clientErrorRedriveExhaustedMarker: "<!-- harness-v3:client-error:redrive-exhausted -->",
   dispatchMarkerPrefix: "<!-- harness-v3:dispatch ",
   reportMarkerPrefix: "<!-- harness-v3:report ",
   orphanPrClosedPrefix: "<!-- harness-v3:orphan-pr-closed ",

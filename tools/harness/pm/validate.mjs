@@ -129,8 +129,11 @@ function scanPathTokens(text = '', { includeBareDir = false } = {}) {
 
 // Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without
 // any contrastive/exception conjunction or mutating/bypass action verb in the clause.
-const EXPLICIT_PROHIBITION_RE =
+const BASE_EXPLICIT_PROHIBITION_RE =
   /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|編集禁止/i;
+const NEW_JA_PROHIBITION_RE = /触れない|編集しない|改変しない|変更禁止/;
+const NEW_JA_RESIDUAL_ALLOWED_RE =
+  /には|への|との|での|から|まで|など|等|および|及び|または|又は|かつ|と|や|は|を|に|へ|の|も|で|一切|すべて|全て|配下|以下|内|ファイル|パス|ディレクトリ|保護パス|ロック|対象外|ください|下さい|こと|ように/g;
 const CONTRASTIVE_OR_EXCEPTION_RE =
   /\b(?:but|however|except|unless|although|though|yet|instead|whereas|while|only|still)\b|ただし|但し|しかし|だが|けれど|けど|のに|一方|以外|除く|除き|のみ/i;
 const ACTION_VERB_RE =
@@ -278,6 +281,35 @@ export function isDuplicateCandidate(candidate, existing) {
   return { dup: false, sim };
 }
 
+function isNewJaResidualProhibitionOnly(clause) {
+  if (!NEW_JA_PROHIBITION_RE.test(clause)) return false;
+  if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
+  const strippedProhibition = clause.replace(new RegExp(NEW_JA_PROHIBITION_RE.source, 'g'), ' ');
+  if (ACTION_VERB_RE.test(strippedProhibition)) return false;
+  const pathSpans = scanPathTokens(clause, { includeBareDir: true });
+  let residual = '';
+  let cursor = 0;
+  for (const span of pathSpans) {
+    residual += clause.slice(cursor, span.start) + ' ';
+    cursor = span.end;
+  }
+  residual += clause.slice(cursor);
+  residual = residual
+    .replace(new RegExp(NEW_JA_PROHIBITION_RE.source, 'g'), ' ')
+    .replace(/^\s*(?:[-*+•]|\d+[.)]?)\s*/, ' ')
+    .replace(NEW_JA_RESIDUAL_ALLOWED_RE, ' ')
+    .replace(/[\s.,:/\-()[\]{}'"!?・。、]+/g, '');
+  return residual.length === 0;
+}
+
+function isSafeNewJaSiblingClause(sibling) {
+  const trimmed = sibling.trim();
+  if (!trimmed || /^(?:[-*+•]|\d+[.)]?)$/.test(trimmed)) return true;
+  // Strictly fail-closed for the 4 newly added Japanese prohibition phrases: any non-empty sibling
+  // sentence on the same line must itself be a pure non-modification prohibition.
+  return isNewJaResidualProhibitionOnly(trimmed);
+}
+
 function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const beforeAll = text.slice(0, matchStart);
   const afterAll = text.slice(matchEnd);
@@ -292,12 +324,22 @@ function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
   const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
   const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
   const clause = text.slice(clauseStart, clauseEnd);
-  // Default-deny: clause must contain an explicit non-modification prohibition, ZERO contrastive/exception
-  // conjunctions (e.g. "but", "however", "ただし"), and ZERO action verbs outside the prohibition phrase.
-  if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
-  if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
-  const strippedProhibition = clause.replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
-  return !ACTION_VERB_RE.test(strippedProhibition);
+  // Preserve exact origin/main semantics for existing English/Japanese prohibition phrases (no false-positive regressions).
+  if (BASE_EXPLICIT_PROHIBITION_RE.test(clause)) {
+    if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
+    const strippedProhibition = clause.replace(new RegExp(BASE_EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
+    return !ACTION_VERB_RE.test(strippedProhibition);
+  }
+  // Scope the strict residual allowlist + sibling-sentence fail-closed check to the 4 newly added Japanese phrases.
+  if (!isNewJaResidualProhibitionOnly(clause)) return false;
+  const prefixRest = text.slice(0, clauseStart);
+  const suffixRest = text.slice(clauseEnd);
+  for (const part of [prefixRest, suffixRest]) {
+    for (const sibling of part.split(/(?:\.\s+|;|。)/)) {
+      if (!isSafeNewJaSiblingClause(sibling)) return false;
+    }
+  }
+  return true;
 }
 
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {
