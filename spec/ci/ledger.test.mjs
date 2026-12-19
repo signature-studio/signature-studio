@@ -74,7 +74,7 @@ test('ledger ids are unique and contiguous from L-001', () => {
   assert.equal(new Set(ids).size, ids.length, 'duplicate L- id');
   const nums = ids.map((id) => Number(id.slice(2))).sort((a, b) => a - b);
   nums.forEach((n, i) => assert.equal(n, i + 1, `gap before L-${String(n).padStart(3, '0')}`));
-  assert.ok(nums.length >= 136, 'L-136 must be recorded');
+  assert.ok(nums.length >= 137, 'L-137 must be recorded');
 });
 
 test('enforcement column uses the structured grammar', () => {
