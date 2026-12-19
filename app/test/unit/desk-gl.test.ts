@@ -613,17 +613,19 @@ describe('GlDeskPresenter', () => {
 
     const draws = () => {
       let mode: unknown;
+      let frame: unknown;
       const result = [];
       for (const [name, loc, value, count] of t.calls) {
         if (name === 'uniform1i' && (loc as { name: string }).name === 'u_mode') mode = value;
-        if (name === 'drawArrays') result.push([mode, count]);
+        if (name === 'uniform1i' && (loc as { name: string }).name === 'u_frame') frame = value;
+        if (name === 'drawArrays') result.push([mode, frame, count]);
       }
       return result;
     };
     expect(draws()).toEqual([
-      [0, 4],
-      [4, 4],
-      [0, 4],
+      [0, 0, 4],
+      [0, 1, 4],
+      [0, 0, 4],
     ]);
 
     t.calls.length = 0;
@@ -640,6 +642,19 @@ describe('GlDeskPresenter', () => {
     expect(names(t.calls).filter((name) => name === 'drawArrays')).toHaveLength(2);
     expect(names(t.calls)).toContain('clear');
     expect(names(t.calls)).not.toContain('texSubImage2D');
+  });
+  it('a framed glass window keeps mode 3 with blending on, so its alpha outside the inner box survives, and the frame flag is set', () => {
+    const t = setup();
+    const glass: W = { lid: 2, x: 0, y: 0, w: 40, h: 30, bits: 0x8000, stride: 160, fresh: true, layer: SCENE_GLASS, inner: [0, 0, 0, 0], region: [0, 0, 40, 30] };
+    t.set({ flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE, wins: [glass], upds: [] });
+    t.p.upload(undefined, new Set([glass.lid]));
+    t.calls.length = 0;
+    t.p.commit();
+    const uni = (n: string): unknown[] =>
+      t.calls.filter((c) => c[0] === 'uniform1i' && (c[1] as { name: string }).name === n).map((c) => c[2]);
+    expect(uni('u_mode')).toEqual([3]);
+    expect(uni('u_frame')).toEqual([1]);
+    expect(t.calls.some((c) => c[0] === 'disable' && c[1] === 23)).toBe(false);
   });
   it('a canvas of another size than the screen is resized and the runtime is asked for everything again', () => {
     const t = setup();

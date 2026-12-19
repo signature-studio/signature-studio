@@ -218,11 +218,12 @@ void main() {
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
-// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a selected Settings window, see the worker)
+// u_frame 1: an opaque FRAME_PX device px frame on the four sides of the window, over any mode (a window of a framed class, see the worker)
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
 uniform int u_mode;
+uniform int u_frame;
 uniform vec4 u_rect;
 uniform float u_alpha;
 uniform int u_use_key;
@@ -235,13 +236,13 @@ out vec4 o;
 void main() {
   vec2 p = floor(v_px);
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
-  if (u_mode == 4) {
+  if (u_frame != 0) {
     vec2 edge = min(p, u_rect.zw - 1.0 - p);
     if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
   }
   vec4 t = texture(u_tex, v_uv);
   vec3 c = t.bgr;
-  if (u_mode == 0 || u_mode == 4) { o = vec4(c, 1.0); return; }
+  if (u_mode == 0) { o = vec4(c, 1.0); return; }
   if (u_mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
     o = vec4(c, t.a);
@@ -378,6 +379,7 @@ export class GlDeskPresenter {
   private unpackRow = 0;
   private clearBg = -1;
   private uMode = -1;
+  private uFrame = -1;
   private uRect0 = Number.NaN;
   private uRect1 = Number.NaN;
   private uRect2 = Number.NaN;
@@ -439,6 +441,7 @@ export class GlDeskPresenter {
     this.unpackRow = 0;
     this.clearBg = -1;
     this.uMode = -1;
+    this.uFrame = -1;
     this.uRect0 = this.uRect1 = this.uRect2 = this.uRect3 = Number.NaN;
     this.uInner0 = this.uInner1 = this.uInner2 = this.uInner3 = Number.NaN;
     this.uReg0 = this.uReg1 = this.uReg2 = this.uReg3 = Number.NaN;
@@ -462,7 +465,7 @@ export class GlDeskPresenter {
     gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FRAG));
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`desktop program: ${gl.getProgramInfoLog(p)}`);
-    for (const n of ['u_rect', 'u_screen', 'u_tex', 'u_mode', 'u_alpha', 'u_use_key', 'u_key', 'u_inner', 'u_region'])
+    for (const n of ['u_rect', 'u_screen', 'u_tex', 'u_mode', 'u_frame', 'u_alpha', 'u_use_key', 'u_key', 'u_inner', 'u_region'])
       this.loc[n] = gl.getUniformLocation(p, n);
     gl.useProgram(p);
     gl.activeTexture(gl.TEXTURE0);
@@ -865,7 +868,7 @@ export class GlDeskPresenter {
         premul = layered && (w.layer & SCENE_PREMUL) !== 0;
       const alpha = (w.layer & SCENE_ALPHA) !== 0 ? w.alpha & 255 : 255;
       const opaque = !layered || (alpha === 255 && !keyed && !premul);
-      const framed = w.contrastFrame && !layered && !glass && w.cl === 0 && w.ct === 0 && w.cr === w.w && w.cb === w.h;
+      const framed = w.contrastFrame && !layered && w.cl === 0 && w.ct === 0 && w.cr === w.w && w.cb === w.h;
       const wantBlend = glass || !opaque;
       if (wantBlend !== this.blendOn) {
         if (wantBlend) gl.enable(gl.BLEND);
@@ -882,10 +885,16 @@ export class GlDeskPresenter {
         this.uRect3 = w.h;
         this.stats.glCalls++;
       }
-      const mode = framed ? 4 : glass ? 3 : opaque ? 0 : premul ? 2 : 1;
+      const mode = glass ? 3 : opaque ? 0 : premul ? 2 : 1;
       if (this.uMode !== mode) {
         gl.uniform1i(this.loc.u_mode as WebGLUniformLocation, mode);
         this.uMode = mode;
+        this.stats.glCalls++;
+      }
+      const frame = framed ? 1 : 0;
+      if (this.uFrame !== frame) {
+        gl.uniform1i(this.loc.u_frame as WebGLUniformLocation, frame);
+        this.uFrame = frame;
         this.stats.glCalls++;
       }
       if (this.uReg0 !== w.cl || this.uReg1 !== w.ct || this.uReg2 !== w.cr || this.uReg3 !== w.cb) {
