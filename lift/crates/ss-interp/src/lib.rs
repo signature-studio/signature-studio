@@ -23,7 +23,7 @@ pub const RBP: usize = 5;
 pub const RSI: usize = 6;
 pub const RDI: usize = 7;
 
-/// Exact 1024-byte `ss_ctx` layout shared with `lift/runtime/ss_lowregs.h` and `ss-wasmgen`.
+/// Exact 1280-byte `ss_ctx` layout shared with `lift/runtime/ss_lowregs.h` and `ss-wasmgen`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct FleCtx {
@@ -43,6 +43,7 @@ pub struct FleCtx {
     pub tls_cur: u32,           // +0x364 (4 B)
     pub cur_tid: u32,           // +0x368 (4 B)
     _pad4: [u8; 0x94],          // +0x36c (148 B)
+    pub yh: [[u64; 2]; 16],     // +0x400 (256 B): bits 255:128 of YMM0..15
 }
 
 impl Default for FleCtx {
@@ -64,12 +65,14 @@ impl Default for FleCtx {
             tls_cur: 0,
             cur_tid: 0,
             _pad4: [0; 0x94],
+            yh: [[0; 2]; 16],
         }
     }
 }
 
 const _: () = {
-    assert!(size_of::<FleCtx>() == 0x400);
+    assert!(size_of::<FleCtx>() == 0x500);
+    assert!(offset_of!(FleCtx, yh) == 0x400);
     assert!(offset_of!(FleCtx, r) == 0x000);
     assert!(offset_of!(FleCtx, fl) == 0x100);
     assert!(offset_of!(FleCtx, x) == 0x200);
@@ -325,6 +328,7 @@ impl LinearHost {
         (*self.ctx_ptr).r = ctx.r;
         (*self.ctx_ptr).fl = ctx.fl;
         (*self.ctx_ptr).x = ctx.x;
+        (*self.ctx_ptr).yh = ctx.yh;
         (*self.ctx_ptr).mxcsr = ctx.mxcsr;
     }
 
@@ -334,6 +338,7 @@ impl LinearHost {
         ctx.r = (*self.ctx_ptr).r;
         ctx.fl = (*self.ctx_ptr).fl;
         ctx.x = (*self.ctx_ptr).x;
+        ctx.yh = (*self.ctx_ptr).yh;
         ctx.mxcsr = (*self.ctx_ptr).mxcsr;
         ctx.landing_top = (*self.ctx_ptr).landing_top;
     }

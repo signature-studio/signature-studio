@@ -476,7 +476,7 @@ fn link_addrs(map_path: &str) -> Result<Addrs, String> {
     Ok(Addrs {
         teb: get("ss_teb", ["hex", "hex", "hex"])?,
         dispatch_hook: get("ss_dispatch_hook", ["hex", "hex", "dig"])?,
-        ctx_off: get("ss_ctx", ["hex", "hex", "400"])?,
+        ctx_off: get("ss_ctx", ["hex", "hex", "500"])?,
     })
 }
 
@@ -1457,7 +1457,7 @@ mod tests {
         let link_map = root.join("link.map");
         std::fs::write(
             &link_map,
-            "    1000    40    8 ss_teb\n    1100    4    4 ss_dispatch_hook\n    2000    400 400 ss_ctx\n",
+            "    1000    40    8 ss_teb\n    1100    4    4 ss_dispatch_hook\n    2000    500 500 ss_ctx\n",
         )
         .unwrap();
 
