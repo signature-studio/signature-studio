@@ -30,6 +30,20 @@ function extractYamlBlock(text, headerRe, stopIndent) {
   return out.join('\n');
 }
 
+function extractRunScript(jobYaml) {
+  const lines = jobYaml.replace(/\r\n/g, '\n').split('\n');
+  const idx = lines.findIndex((l) => /^\s+run:\s*\|\s*$/.test(l));
+  assert.notEqual(idx, -1, 'expected multiline run: | block in job YAML');
+  const runIndent = lines[idx].length - lines[idx].trimStart().length;
+  const body = [];
+  for (let i = idx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() !== '' && line.length - line.trimStart().length <= runIndent) break;
+    body.push(line.slice(runIndent + 2));
+  }
+  return body.join('\n');
+}
+
 function makeFixtureRepo(tmp) {
   const hostDir = path.join(tmp, 'lift', 'out-app', 'host');
   const pluginsDir = path.join(tmp, 'lift', 'out-app', 'plugins');
@@ -107,19 +121,20 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
     assert.ok(topPerms, 'ci.yml must declare top-level permissions');
     assert.equal(/\bissues\s*:/.test(topPerms), false, 'ci.yml top-level permissions must not expand to issues');
 
-    // Dedicated VM-isolated 2-job boundary: zero-token scan job uploads scan JSON; separate checkout-free job verifies OPEN states via GraphQL.
+    // Dedicated VM-isolated 2-job boundary: zero-token pure-data scan job (zero PR code executed) uploads scan JSON; separate checkout-free job verifies OPEN states via GraphQL.
     const scanJob = extractYamlBlock(ciRaw, /^  audit-expect-fail-scan:\s*$/, 2);
     assert.ok(scanJob, 'ci.yml must define zero-token audit-expect-fail-scan job');
     assert.match(scanJob, /if:\s*github\.event_name != 'issue_comment'/);
     assert.match(scanJob, /contents:\s*read/);
     assert.equal(/\bissues\s*:/.test(scanJob), false, 'audit-expect-fail-scan must not request issues permission');
     assert.equal(/\bGH_TOKEN\b/.test(scanJob), false, 'audit-expect-fail-scan must never receive GH_TOKEN');
-    assert.equal(/:\s*write\b/.test(scanJob), false, 'audit-expect-fail-scan must be strictly read-only');
-    assert.match(
-      scanJob,
-      /run-scrubbed\.sh node tools\/e2e\/lib\/audit-expect-fail\.mjs --json/,
-      'audit-expect-fail-scan must run offline scan under run-scrubbed.sh',
+    assert.equal(
+      /\bnode\b|setup-node/.test(scanJob),
+      false,
+      'audit-expect-fail-scan must execute zero PR JS/node code',
     );
+    assert.equal(/:\s*write\b/.test(scanJob), false, 'audit-expect-fail-scan must be strictly read-only');
+    assert.match(scanJob, /-type l/, 'audit-expect-fail-scan must reject symlinks in scenarios/features');
     assert.match(scanJob, /if-no-files-found:\s*error/, 'audit-expect-fail-scan upload must fail closed');
 
     const auditJob = extractYamlBlock(ciRaw, /^  audit-expect-fail:\s*$/, 2);
@@ -187,6 +202,156 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
       cacheKeyScript.includes('tools/harness/run-engine-*.sh'),
       'bundle-cache-key.sh must hash run-engine-audit-imports.sh into the bundle key',
     );
+  });
+
+  it('ci.yml audit-expect-fail-scan & audit-expect-fail scripts scan pure data, reject symlinks, and enforce OPEN/CLOSED/UNKNOWN/retry/chunking with mock gh', () => {
+    const ciRaw = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const scanScript = extractRunScript(extractYamlBlock(ciRaw, /^  audit-expect-fail-scan:\s*$/, 2));
+    const verifyScript = extractRunScript(extractYamlBlock(ciRaw, /^  audit-expect-fail:\s*$/, 2));
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-audit-ci-beh-'));
+    try {
+      const repoDir = path.join(tmp, 'repo');
+      const runnerTmp = path.join(tmp, 'runner-temp');
+      const scanArtDir = path.join(runnerTmp, 'expect-fail-scan');
+      const mockBin = path.join(tmp, 'mock-bin');
+      fs.mkdirSync(path.join(repoDir, 'tools', 'e2e', 'scenarios', 'plugins'), { recursive: true });
+      fs.mkdirSync(path.join(repoDir, 'tools', 'e2e', 'features'), { recursive: true });
+      fs.mkdirSync(scanArtDir, { recursive: true });
+      fs.mkdirSync(mockBin, { recursive: true });
+
+      // 1. Pure-data scan extracts multiline scenario marks, expectStop, TSV column + inline marks, and ignores prose-only refs.
+      fs.writeFileSync(
+        path.join(repoDir, 'tools', 'e2e', 'scenarios', 'plugins', 'a.mjs'),
+        "export default { expectFail:\n  ['#2521', 'new'], expectStop: '#2242' };\n",
+      );
+      fs.writeFileSync(
+        path.join(repoDir, 'tools', 'e2e', 'features', 'sample.tsv'),
+        'id\texpectFail\tnote\nfoo/bar\t#2074\tnot in this build (#1409) and prose (#1386)\n',
+      );
+      const scanRes = spawnSync('bash', ['-c', scanScript], {
+        cwd: repoDir,
+        env: { ...process.env, RUNNER_TEMP: runnerTmp },
+        encoding: 'utf8',
+      });
+      assert.equal(scanRes.status, 0, scanRes.stderr);
+      const scanned = JSON.parse(fs.readFileSync(path.join(runnerTmp, 'expect-fail-scan.json'), 'utf8'));
+      assert.equal(scanned.totalFiles, 1);
+      assert.equal(scanned.totalFeatureFiles, 1);
+      assert.deepEqual(
+        scanned.issueMarks.map((x) => x.mark),
+        ['#1409', '#2074', '#2242', '#2521'],
+      );
+
+      // 2. Symlinks under scenarios/ or features/ fail closed.
+      fs.symlinkSync(
+        path.join(repoDir, 'tools', 'e2e', 'features', 'sample.tsv'),
+        path.join(repoDir, 'tools', 'e2e', 'features', 'link.tsv'),
+      );
+      const symRes = spawnSync('bash', ['-c', scanScript], {
+        cwd: repoDir,
+        env: { ...process.env, RUNNER_TEMP: runnerTmp },
+        encoding: 'utf8',
+      });
+      assert.notEqual(symRes.status, 0, 'symlink inside features/ must fail closed');
+      fs.unlinkSync(path.join(repoDir, 'tools', 'e2e', 'features', 'link.tsv'));
+
+      // 3. Mock gh tests OPEN pass + transient retry + >50 chunking, plus CLOSED:COMPLETED, CLOSED:NOT_PLANNED, UNKNOWN, and #0 rejection.
+      const mockGh = path.join(mockBin, 'gh');
+      const callLog = path.join(tmp, 'gh-calls.txt');
+      fs.writeFileSync(
+        mockGh,
+        `#!/usr/bin/env bash
+set -euo pipefail
+echo "call" >> "${callLog}"
+calls=$(wc -l < "${callLog}")
+if [ "\${MOCK_FAIL_ONCE:-0}" = "1" ] && [ "$calls" -eq 1 ]; then
+  echo "HTTP 502 Bad Gateway" >&2
+  exit 1
+fi
+q=""
+for arg in "$@"; do
+  case "$arg" in query=*) q="\${arg#query=}" ;; esac
+done
+nums=$(printf '%s' "$q" | grep -oE 'i[0-9]+:' | tr -d 'i:')
+obj="{"
+sep=""
+for n in $nums; do
+  if [ "$n" = "\${MOCK_CLOSED_COMPLETED:-}" ]; then
+    val='{"state":"CLOSED","stateReason":"COMPLETED"}'
+  elif [ "$n" = "\${MOCK_CLOSED_NP:-}" ]; then
+    val='{"state":"CLOSED","stateReason":"NOT_PLANNED"}'
+  elif [ "$n" = "\${MOCK_UNKNOWN:-}" ]; then
+    val='null'
+  else
+    val='{"state":"OPEN","stateReason":null}'
+  fi
+  obj+="\${sep}\\"i\${n}\\":\${val}"
+  sep=","
+done
+obj+="}"
+printf '{"data":{"repository":%s}}\\n' "$obj"
+`,
+      );
+      fs.chmodSync(mockGh, 0o755);
+
+      const runVerify = (scanObj, extraEnv = {}) => {
+        fs.writeFileSync(callLog, '');
+        fs.writeFileSync(path.join(scanArtDir, 'expect-fail-scan.json'), JSON.stringify(scanObj));
+        return spawnSync('bash', ['-c', verifyScript], {
+          cwd: tmp,
+          env: {
+            ...process.env,
+            PATH: `${mockBin}:${process.env.PATH}`,
+            RUNNER_TEMP: runnerTmp,
+            GH_REPO: 'signature-studio/signature-studio',
+            GH_TOKEN: 'dummy-test-token',
+            ...extraEnv,
+          },
+          encoding: 'utf8',
+        });
+      };
+
+      // 3a. 55 OPEN issues -> 2 GraphQL chunks + transient retry on attempt 1 -> passes with 3 total calls.
+      const manyMarks = Array.from({ length: 55 }, (_, i) => ({ mark: `#${2500 + i}` }));
+      const okChunked = runVerify(
+        { totalFiles: 10, totalFeatureFiles: 2, issueMarks: manyMarks },
+        { MOCK_FAIL_ONCE: '1' },
+      );
+      assert.equal(okChunked.status, 0, okChunked.stderr);
+      assert.match(okChunked.stdout, /verified 55 unique issue mark/);
+      assert.equal(fs.readFileSync(callLog, 'utf8').trim().split('\n').length, 3);
+
+      // 3b. CLOSED:NOT_PLANNED fails closed.
+      const npRes = runVerify(
+        { totalFiles: 10, totalFeatureFiles: 2, issueMarks: [{ mark: '#1953' }, { mark: '#2521' }] },
+        { MOCK_CLOSED_NP: '1953' },
+      );
+      assert.equal(npRes.status, 1);
+      assert.match(npRes.stderr, /#1953\tCLOSED:NOT_PLANNED/);
+
+      // 3c. CLOSED:COMPLETED fails closed.
+      const compRes = runVerify(
+        { totalFiles: 10, totalFeatureFiles: 2, issueMarks: [{ mark: '#1395' }] },
+        { MOCK_CLOSED_COMPLETED: '1395' },
+      );
+      assert.equal(compRes.status, 1);
+      assert.match(compRes.stderr, /#1395\tCLOSED:COMPLETED/);
+
+      // 3d. UNKNOWN (null) fails closed.
+      const unkRes = runVerify(
+        { totalFiles: 10, totalFeatureFiles: 2, issueMarks: [{ mark: '#999999' }] },
+        { MOCK_UNKNOWN: '999999' },
+      );
+      assert.equal(unkRes.status, 1);
+      assert.match(unkRes.stderr, /#999999\tUNKNOWN/);
+
+      // 3e. Malformed #0 mark fails closed at jq schema check before any GraphQL call.
+      const zeroRes = runVerify({ totalFiles: 10, totalFeatureFiles: 2, issueMarks: [{ mark: '#0' }] });
+      assert.notEqual(zeroRes.status, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('run-engine-audit-imports.sh deduplicates PEs, runs ss-wasmgen audit-imports, writes step summary, and enforces --max-unresolved', () => {

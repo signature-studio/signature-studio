@@ -77,11 +77,21 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: 26
-      - name: Scan E2E expectFail marks offline (scrubbed, zero tokens)
-        run: bash tools/harness/run-scrubbed.sh node tools/e2e/lib/audit-expect-fail.mjs --json > "$RUNNER_TEMP/expect-fail-scan.json"
+      - name: Scan E2E expectFail marks as pure data (zero PR code executed)
+        run: |
+          set -euo pipefail
+          [ -z "$(find tools/e2e/scenarios tools/e2e/features -type l)" ]
+          sc_cnt=$(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_*' | wc -l)
+          ft_cnt=$(find tools/e2e/features -maxdepth 1 -type f -name '*.tsv' | wc -l)
+          [ "$sc_cnt" -gt 0 ] && [ "$ft_cnt" -gt 0 ]
+          sc_re='\b(?:expectFail|expectStop)\s*:\s*(?:\[[^\]]*\]|['"'"'"]#[0-9]+['"'"'"])'
+          ft_re='\b(?:expectFail|expectStop)\s*(?:[:=]\s*|\s+)(?:\[[^\]]*\]|['"'"'"]?#[0-9]+['"'"'"]?)|['"'"'"]#[0-9]+['"'"'"]|not (?:kept )?in this build\s*\(#[0-9]+\)'
+          ft_awk='!/^[[:space:]]*(#|$)/{if(!h[FILENAME]++){for(i=1;i<=NF;i++)if(tolower($i)~/^[[:space:]]*expect(fail|stop)[[:space:]]*$/)c[FILENAME,i]=1;next}'
+          ft_awk+='for(i=1;i<=NF;i++)if(c[FILENAME,i])print "expectFail: "$i;print}'
+          sc_m=$(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_*' -print0 | xargs -0 grep -hPzo "$sc_re" 2>/dev/null | tr '\0' '\n' | grep -oE '#[0-9]+' || true)
+          ft_m=$(find tools/e2e/features -maxdepth 1 -type f -name '*.tsv' -print0 | xargs -0 awk -F'\t' "$ft_awk" | grep -ioP "$ft_re" 2>/dev/null | grep -oE '#[0-9]+' || true)
+          marks=$(printf '%s\n%s\n' "$sc_m" "$ft_m" | (grep -E '^#[0-9]+$' || true) | sort -u | jq -R . | jq -s -c '.')
+          jq -nc --argjson tf "$sc_cnt" --argjson ff "$ft_cnt" --argjson m "$marks" '{totalFiles:$tf,totalFeatureFiles:$ff,issueMarks:($m|map({mark:.}))}' > "$RUNNER_TEMP/expect-fail-scan.json"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: expect-fail-scan-${{ github.run_id }}-${{ github.run_attempt }}

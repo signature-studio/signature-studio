@@ -63,7 +63,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - 不要なブランチを作らない。他のプロジェクトや依頼者の資格情報に触れない。
 - リポジトリの外にファイルを作らない。一時ファイルはリポジトリ内の `.tmp-*` に置き、終わったら消す。
 - 受け入れコマンドの出力は改変せずに報告する。通らない `accept` を通ったと報告しない（`L-036`）。
-- `accept` コマンドは 2 段階で検証する（`tools/harness/task-accept.mjs`・`run-worker-judge.sh`）: 起票・準備時は 3 セグメント機能 ID（例 `windows/browser/search`）や未存在の `--area`/`--scenarios`/ランナー/ガードを即拒否し、作業者コミット後のジャッジ時（`--require-existing --repo-root "$PWD"`）に明示された全シナリオ・テストファイルの実在を必須とする。スイート全体には `npm --prefix app test`・`cargo test -p <crate>`・`node --test spec/{ci,harness,bridge}`・`node --test tools/e2e/test` を使える。
+- `accept` コマンドは 2 段階で検証する（`tools/harness/task-accept.mjs`・`run-worker-judge.sh`）: 起票・準備時は 3 セグメント機能 ID（例 `windows/browser/search`）や未存在の `--area`/`--scenarios`・ロック済みスクリプト（`tools/e2e/run.mjs`・`tools/place-plugin-dlls.mjs`・`guard/*.sh`）を即拒否し、作業者コミット後のジャッジ時（`--require-existing --repo-root "$PWD"`）に明示された全シナリオ・テスト・スクリプトの実在を必須とする（テスト内容の実質はレビューで検査する）。スイート全体には `npm --prefix app test`・`cargo test -p <crate>`・`node --test spec/{ci,harness,bridge}`・`node --test tools/e2e/test` を使える。
 - 日本語のドキュメントとコメントでは、標準的な IT 用語を使う。
 
 ## 参照先

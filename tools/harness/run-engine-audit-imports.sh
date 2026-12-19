@@ -59,8 +59,11 @@ line_no=0
 while IFS= read -r line || [ -n "$line" ]; do
   line_no=$((line_no + 1))
   [ -n "$line" ] || continue
-  IFS=$'\t' read -r mod_name mod_src mod_base mod_args mod_suffix extra_col <<<"$line"
-  if [ -n "${extra_col:-}" ] || [ -z "${mod_name:-}" ] || [ -z "${mod_src:-}" ] || [ -z "${mod_base:-}" ]; then
+  mapfile -t row_cols < <(awk -F'\t' '{ for (i = 1; i <= NF; i++) print $i }' <<<"$line")
+  mod_name=${row_cols[0]:-}
+  mod_src=${row_cols[1]:-}
+  mod_base=${row_cols[2]:-}
+  if [ "${#row_cols[@]}" -lt 3 ] || [ "${#row_cols[@]}" -gt 5 ] || [ -z "$mod_name" ] || [ -z "$mod_src" ] || [ -z "$mod_base" ]; then
     echo "run-engine-audit-imports: malformed modules.tsv row $line_no: $line" >&2
     exit 1
   fi

@@ -22,6 +22,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+// Keep synchronized with AREAS in tools/e2e/run.mjs.
 const E2E_AREAS = new Set([
   'page',
   'input',
@@ -473,7 +474,7 @@ function validateNpmSegment(tokens, seg, isClientError, repoRoot, cwdRel = '', r
   if (!validSub) {
     return { ok: false, reason: `npm subcommand/script not in allowlist: ${seg}` };
   }
-  const effectiveBaseDir = prefixVal || cwdRel;
+  const effectiveBaseDir = prefixVal ? resolveEffectivePath(cwdRel, prefixVal) : cwdRel;
   const testBaseRoot = effectiveBaseDir ? resolve(repoRoot, effectiveBaseDir) : repoRoot;
   // Strictly allowlist post-"--" runner arguments so silent no-op flags (e.g. --passWithNoTests, -t <nonexistent>) cannot slip through.
   for (let i = 0; i < restTokens.length; i += 1) {
@@ -826,7 +827,7 @@ function validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel = '', r
   if (!bin || !ALLOWED_NPX_BINS.has(bin)) {
     return { ok: false, reason: `npx binary not in verification allowlist: ${seg}` };
   }
-  const effectiveBaseDir = prefixVal || cwdRel;
+  const effectiveBaseDir = prefixVal ? resolveEffectivePath(cwdRel, prefixVal) : cwdRel;
   const baseRoot = effectiveBaseDir ? resolve(repoRoot, effectiveBaseDir) : repoRoot;
   let pendingValFlag = '';
   for (let j = i + 1; j < tokens.length; j += 1) {

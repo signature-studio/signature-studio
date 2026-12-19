@@ -24,9 +24,9 @@ import { FEATURE_KINDS, builtinSource, positionSource, kindOf, batchIssuesNaming
 const CLOSED_BATCH_NUMBERS = Array.from({ length: 1477 - 1434 + 1 }, (_, i) => 1434 + i);
 const CLOSED_NUMBERS = [1315, 1319, 1324, 1336, 1337, 1338, 1395, 1400, 1409, ...CLOSED_BATCH_NUMBERS, 1484, 1527, 1529, 1535, 1544, 1569, 1635, 1953, 2039];
 export const CLOSED_ISSUES = CLOSED_NUMBERS.map((n) => `#${n}`);
-/** the mark of a plugin whose Plugin database entry cannot yet be located/inserted, with no open batch Issue that lists it (S-04 / ADR-013 / L-137: #2521 supersedes closed NOT_PLANNED #1953) */
+/** the mark of a plugin whose Plugin database entry cannot yet be located/inserted, with no open batch Issue that lists it (S-04 / ADR-013 / L-137: #2521 supersedes closed NOT_PLANNED #1953; tracked live on GitHub outside frozen historical created-issues.tsv) */
 export const INSERT_MARK = '#2521';
-/** the mark of the external plugins (Serum 2, OTT, Vital) until Option-B Fruity Wrapper external VST3 vertical slice lands (ADR-013 / L-137: #2242 supersedes closed NOT_PLANNED #2039) */
+/** the mark of the external plugins (Serum 2, OTT, Vital) until Option-B Fruity Wrapper vertical slice + external VST3 Plugin database `.nfo`/`.fst` generation lands (ADR-013 / L-137: #2242 supersedes closed NOT_PLANNED #2039; tracked live on GitHub) */
 export const EXTERNAL_MARK = '#2242';
 
 const STEP_TEXT = {
