@@ -2410,8 +2410,8 @@ mod tests {
         );
         assert!(
             link.lines()
-                .any(|l| l == format!("--initial-memory={}", GLOBAL_BASE + 384 * 1024 * 1024)),
-            "link.rsp must have --initial-memory = GLOBAL_BASE + 384 MiB"
+                .any(|l| l == format!("--initial-memory={}", GLOBAL_BASE + 128 * 1024 * 1024)),
+            "link.rsp must have --initial-memory = GLOBAL_BASE + 128 MiB"
         );
     }
 

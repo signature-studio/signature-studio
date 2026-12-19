@@ -1,5 +1,5 @@
-/* (wasm, SS_VMEM_ARENA, decision 0045: an object is a range of the arena of ss_sys.c instead of a memfd, and a
- * shared view is that range itself, so views of one object stay coherent; a copy-on-write view is a copy. The page
+/* (wasm, SS_VMEM_ARENA, decision 0045: an object is a host block of ss_sys.c instead of a memfd, and a
+ * shared view is that block itself, so views of one object stay coherent; a copy-on-write view is a copy. The page
  * protections of views are recorded and not enforced. Everything below that mentions memfd or mmap is the native build.)
  * Memory protection and file mapping (docs/decisions/0024-apis-a3-a5-a13.md; the pages read are listed in
  * docs/investigations/apis-a3-a5-a13-run.md). Single guest thread. A case the Microsoft pages leave open, and every
