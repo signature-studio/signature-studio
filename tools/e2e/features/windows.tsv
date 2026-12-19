@@ -34,7 +34,7 @@ windows/piano/riff-open	piano	Piano roll: riff machine opens (TOOLS > Riff machi
 windows/piano/snap	piano	Piano roll: snap	the snap value changes	the caption's magnet (54 px from its left at a 23 px caption height); Main, then Bar: the grid changes by at least 40 px, and Main takes it back (piano-snap)
 windows/piano/zoom	piano	Piano roll: zoom	the grid's picture changes	Ctrl + wheel (3 notches) over the grid's centre (0.5 x, 0.45 y): the grid changes by at least 1000 px (piano-zoom)
 windows/piano/undo	piano	Piano roll: Undo	a change is taken back	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)
-windows/piano/redo	piano	Piano roll: Redo	a taken-back change is done again	not covered: after a note delete in the same page, Edit > #1 (menus/item/edit-1) restores the deleted note, not the note taken back by Ctrl+Z (Ctrl+Y does not redo; piano-note-redo, marked new)
+windows/piano/redo	piano	Piano roll: Redo	a taken-back change is done again	not covered: after a note delete in the shared page, the first selectable Edit item is Undo delete; the second is Redo add and restores the added-note picture (piano-note-redo still selects the first item; marked new)
 windows/mixer/insert-select	mixer	Mixer insert: select (a click)	the insert's picture changes	click an insert slot (the insert area's hash)
 windows/mixer/insert-open	mixer	Mixer insert: open	the insert's plugin window opens	windows/mixer-insert-open
 windows/mixer/insert-close	mixer	Mixer insert: close	the insert's plugin window closes	windows/mixer-insert-close
