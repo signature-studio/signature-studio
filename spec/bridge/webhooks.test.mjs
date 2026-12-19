@@ -1150,4 +1150,238 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       clearTokenCache();
     }
   });
+
+  it('Bug A & Bug B E2E: run_id-scoped report dedup prevents post-reset pm.done collision and stale worker.pr_opened never strands worker.failed', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, { KILL_SWITCH_KV: ksKv });
+    const stub = wrapDoStub(doInst);
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-fsm-bugs',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    const dispatchComments = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_fsm', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blockedBy')) {
+          return Response.json({
+            data: { repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      if ((init?.method ?? 'GET') === 'POST' && u.includes('/comments')) {
+        dispatchComments.push({ url: u, body: JSON.parse(String(init?.body ?? '{}')).body });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    const send = async (event, payload, delivery) => {
+      const body = JSON.stringify(payload);
+      const res = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-fsm-bugs', body),
+            'x-github-event': event,
+            'x-github-delivery': delivery,
+          },
+          body,
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    try {
+      // 1. Unit check: parseStructuredReport scopes report dedup keys by run_id and forwards attempt
+      const pmRun1 = parseStructuredReport(
+        { event: 'pm.done', issue: 2233, idempotency_key: 'pm:decompose:2233:1', run_id: 50296864303, prereqs: [] },
+        2233,
+        false,
+      );
+      const pmRun2 = parseStructuredReport(
+        { event: 'pm.done', issue: 2233, idempotency_key: 'pm:decompose:2233:1', run_id: 50423760178, prereqs: [] },
+        2233,
+        false,
+      );
+      assert.notEqual(pmRun1?.idempotencyKey, pmRun2?.idempotencyKey);
+      assert.equal(pmRun1?.idempotencyKey, 'report:pm:decompose:2233:1:run-50296864303:pm-done');
+      assert.equal(pmRun2?.idempotencyKey, 'report:pm:decompose:2233:1:run-50423760178:pm-done');
+
+      // 2. Bug A E2E: two distinct pm.done runs (even with legacy same key) are NOT deduped, while exact redelivery IS deduped
+      await send(
+        'issues',
+        {
+          action: 'opened',
+          repository: REPO,
+          issue: { number: 2233, state: 'open', node_id: 'I_2233', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: '' },
+        },
+        'del-2233-open',
+      );
+      const pm1Payload = {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2233, state: 'open' },
+        comment: {
+          body: '<!-- harness-v3:report {"event":"pm.done","issue":2233,"idempotency_key":"pm:decompose:2233:1","run_id":50296864303,"prereqs":[]} -->\nPM done 1',
+        },
+      };
+      const pm1Res = await send('issue_comment', pm1Payload, 'del-2233-pm1');
+      assert.equal(pm1Res.duplicate, false);
+      assert.equal(pm1Res.state, 'Running');
+      const pm1Dup = await send('issue_comment', pm1Payload, 'del-2233-pm1-redelivery');
+      assert.equal(pm1Dup.duplicate, true);
+      assert.equal(pm1Dup.effects, 0);
+
+      const pm2Res = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2233, state: 'open' },
+          comment: {
+            body: '<!-- harness-v3:report {"event":"pm.done","issue":2233,"idempotency_key":"pm:decompose:2233:1","run_id":50423760178,"prereqs":[2397]} -->\nPM done 2',
+          },
+        },
+        'del-2233-pm2',
+      );
+      assert.equal(pm2Res.duplicate, false);
+      assert.equal(pm2Res.state, 'Backlog');
+
+      // 3. Bug B E2E: exact #2387 sequence (PR opened -> CR launches attempt 2 -> late attempt 1 worker.pr_opened ignored -> attempt 2 worker.failed launches attempt 3)
+      await send(
+        'issues',
+        {
+          action: 'opened',
+          repository: REPO,
+          issue: { number: 2387, state: 'open', node_id: 'I_2387', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: '' },
+        },
+        'del-2387-open',
+      );
+      const prOpened = await send(
+        'pull_request',
+        {
+          action: 'opened',
+          repository: REPO,
+          pull_request: {
+            number: 2403,
+            draft: false,
+            user: { login: BOT_LOGINS.worker },
+            head: { ref: 'agent/issue-2387', sha: SHA40, repo: REPO },
+            base: { ref: 'main', repo: REPO },
+          },
+        },
+        'del-2387-pr',
+      );
+      assert.equal(prOpened.state, 'InReview');
+
+      const crSent = await send(
+        'pull_request_review',
+        {
+          action: 'submitted',
+          repository: REPO,
+          review: { user: { login: BOT_LOGINS.review }, state: 'CHANGES_REQUESTED', commit_id: SHA40 },
+          pull_request: { number: 2403, head: { ref: 'agent/issue-2387', sha: SHA40 } },
+        },
+        'del-2387-cr',
+      );
+      assert.equal(crSent.state, 'Running');
+      const issueAfterCr = (await (await stub.fetch('https://do/issue/2387')).json()).issue;
+      assert.equal(issueAfterCr.attemptCount, 2);
+
+      // Late report from attempt 1 arrives AFTER attempt 2 started -> MUST stay Running!
+      const latePrReport = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2387, state: 'open' },
+          comment: {
+            body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":2387,"attempt":1,"idempotency_key":"worker:2387:1","run_id":50424695514,"pr":2403} -->\nLate report',
+          },
+        },
+        'del-2387-late-pr-report',
+      );
+      assert.equal(latePrReport.state, 'Running');
+      assert.equal(latePrReport.effects, 0);
+
+      // Attempt 2 fails at judge -> launches attempt 3 (NEVER stranded!)
+      const attempt2Fail = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2387, state: 'open' },
+          comment: {
+            body: '<!-- harness-v3:report {"event":"worker.failed","issue":2387,"attempt":2,"idempotency_key":"worker:2387:2","run_id":50428098404,"stage":"judge","signature":"27cbfc59796f87fc"} -->\nJudge failed',
+          },
+        },
+        'del-2387-a2-fail',
+      );
+      assert.equal(attempt2Fail.state, 'Running');
+      assert.equal(attempt2Fail.effects, 2);
+      const issueAfterFail = (await (await stub.fetch('https://do/issue/2387')).json()).issue;
+      assert.equal(issueAfterFail.attemptCount, 3);
+
+      // Defense-in-depth E2E: attempt 3 pushes new SHA -> InReview, then diff-review worker.failed (attempt 3) still transitions!
+      const sha3 = 'b'.repeat(40);
+      const prSync = await send(
+        'pull_request',
+        {
+          action: 'synchronize',
+          repository: REPO,
+          pull_request: {
+            number: 2403,
+            draft: false,
+            user: { login: BOT_LOGINS.worker },
+            head: { ref: 'agent/issue-2387', sha: sha3, repo: REPO },
+            base: { ref: 'main', repo: REPO },
+          },
+        },
+        'del-2387-sync-a3',
+      );
+      assert.equal(prSync.state, 'InReview');
+      const diffReviewFail = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2387, state: 'open' },
+          comment: {
+            body: '<!-- harness-v3:report {"event":"worker.failed","issue":2387,"attempt":3,"idempotency_key":"worker:2387:3","run_id":50429000000,"stage":"diff-review","signature":"1111222233334444"} -->\nDiff review failed',
+          },
+        },
+        'del-2387-a3-diff-fail',
+      );
+      assert.equal(diffReviewFail.state, 'Running');
+      assert.equal(
+        dispatchComments.some((c) => c.url.endsWith('/issues/2387/comments') && c.body.includes('"attempt":4')),
+        true,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

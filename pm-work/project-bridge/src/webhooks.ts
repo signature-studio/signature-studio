@@ -154,6 +154,13 @@ export const parseStructuredReport = (
   if (!issueNumber) return null;
 
   const idempotencyKey = asStr(raw.idempotency_key) ?? undefined;
+  const runId = asNum(raw.run_id);
+  const attempt = asNum(raw.attempt);
+  const reportKeyBase = idempotencyKey
+    ? runId !== null
+      ? `report:${idempotencyKey}:run-${runId}`
+      : `report:${idempotencyKey}`
+    : undefined;
   const kind = asStr(raw.event);
   if (!kind) return null;
 
@@ -163,12 +170,13 @@ export const parseStructuredReport = (
     if (!stage || !WORKER_FAILURE_STAGES.has(stage) || !summary) return null;
     return {
       issueNumber,
-      idempotencyKey: idempotencyKey ? `report:${idempotencyKey}:failed` : undefined,
+      idempotencyKey: reportKeyBase ? `${reportKeyBase}:failed` : undefined,
       event: {
         type: "worker.failed",
         stage: stage as "infra" | "agent" | "judge" | "diff-review" | "open-pr",
         summary,
-        runId: asNum(raw.run_id),
+        attempt,
+        runId,
         killSwitch,
       },
     };
@@ -179,8 +187,8 @@ export const parseStructuredReport = (
     if (!prNumber) return null;
     return {
       issueNumber,
-      idempotencyKey: idempotencyKey ? `report:${idempotencyKey}:pr-${prNumber}` : undefined,
-      event: { type: "worker.pr_opened", prNumber, headSha },
+      idempotencyKey: reportKeyBase ? `${reportKeyBase}:pr-${prNumber}` : undefined,
+      event: { type: "worker.pr_opened", prNumber, headSha, attempt },
     };
   }
   if (kind === "pm.done" || kind === "pm.decomposed") {
@@ -191,7 +199,7 @@ export const parseStructuredReport = (
       : [];
     return {
       issueNumber,
-      idempotencyKey: idempotencyKey ? `report:${idempotencyKey}:pm-done` : undefined,
+      idempotencyKey: reportKeyBase ? `${reportKeyBase}:pm-done` : undefined,
       event:
         kind === "pm.decomposed"
           ? { type: "pm.decomposed", prereqNumbers: prereqs, killSwitch }
@@ -201,7 +209,7 @@ export const parseStructuredReport = (
   if (kind === "pm.failed") {
     return {
       issueNumber,
-      idempotencyKey: idempotencyKey ? `report:${idempotencyKey}:pm-failed` : undefined,
+      idempotencyKey: reportKeyBase ? `${reportKeyBase}:pm-failed` : undefined,
       event: { type: "pm.failed", summary: asStr(raw.signature) ?? undefined, killSwitch },
     };
   }

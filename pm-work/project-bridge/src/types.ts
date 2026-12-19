@@ -7,6 +7,7 @@ export type ModelTier = "primary" | "slow_pending" | "slow_used";
 export type HaltedReason =
   | "identical_failure"
   | "substantive_cap"
+  | "infra_cap"
   | "cr_pingpong"
   | "needs_owner"
   | null;
@@ -23,6 +24,7 @@ export interface IssueRecord {
   authorTrusted: boolean;
   attemptCount: number;
   substantiveFailures: number;
+  consecutiveInfraFailures: number;
   lastFailureSignature: string | null;
   consecutiveIdenticalFailures: number;
   changesRequestedShas: string[];
@@ -63,11 +65,12 @@ export type TransitionEvent =
   | { type: "operator.reset"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "operator.sendback"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "dispatch.launch"; killSwitch: boolean }
-  | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null }
+  | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null; attempt?: number | null }
   | {
       type: "worker.failed";
       stage: WorkerFailureStage;
       summary: string;
+      attempt?: number | null;
       runId?: number | null;
       killSwitch: boolean;
     }

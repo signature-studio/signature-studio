@@ -504,4 +504,65 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       /Invalid closed client-error retry payload/,
     );
   });
+
+  it('migrates legacy issues table missing consecutive_infra_failures and persists infra_cap halt', () => {
+    const sql = createMemorySql();
+    // Simulate pre-migration live BridgeStateDO issues schema (without consecutive_infra_failures column)
+    sql.exec(`CREATE TABLE issues (
+      issue_number INTEGER PRIMARY KEY,
+      node_id TEXT,
+      state TEXT NOT NULL,
+      is_task INTEGER NOT NULL DEFAULT 1,
+      author_trusted INTEGER NOT NULL DEFAULT 0,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      substantive_failures INTEGER NOT NULL DEFAULT 0,
+      last_failure_signature TEXT,
+      consecutive_identical_failures INTEGER NOT NULL DEFAULT 0,
+      changes_requested_shas TEXT NOT NULL DEFAULT '[]',
+      decompose_request_count INTEGER NOT NULL DEFAULT 0,
+      pm_decomposed_count INTEGER NOT NULL DEFAULT 0,
+      model_tier TEXT NOT NULL DEFAULT 'primary',
+      active_pr_number INTEGER,
+      active_pr_sha TEXT,
+      active_run_id INTEGER,
+      lease_expires_at INTEGER,
+      blocked_by TEXT NOT NULL DEFAULT '[]',
+      halted_reason TEXT,
+      updated_at INTEGER NOT NULL
+    )`);
+    sql.exec(
+      `INSERT INTO issues (issue_number, state, is_task, author_trusted, attempt_count, updated_at)
+       VALUES (501, 'Running', 1, 1, 1, ?)`,
+      T0,
+    );
+
+    const store = new BridgeSqlStore(sql);
+    const loaded = store.getIssue(501);
+    assert.equal(loaded?.consecutiveInfraFailures, 0);
+
+    // Hit maxConsecutiveInfraFailures and verify persistence across reads + seed validation for infra_cap
+    for (let i = 1; i <= FSM_THRESHOLDS.maxConsecutiveInfraFailures; i++) {
+      const fail = store.applyEvent(
+        501,
+        { type: 'worker.failed', stage: 'infra', summary: 'runner-lost', attempt: i, killSwitch: false },
+        T0 + i * 1000,
+      );
+      if (i < FSM_THRESHOLDS.maxConsecutiveInfraFailures) {
+        assert.equal(fail.record.state, 'Ready');
+        assert.equal(fail.record.consecutiveInfraFailures, i);
+        store.applyEvent(501, { type: 'dispatch.launch', killSwitch: false }, T0 + i * 1000 + 500);
+      } else {
+        assert.equal(fail.record.state, 'Halted');
+        assert.equal(fail.record.haltedReason, 'infra_cap');
+      }
+    }
+    const persisted = store.getIssue(501);
+    assert.equal(persisted?.state, 'Halted');
+    assert.equal(persisted?.haltedReason, 'infra_cap');
+    assert.equal(persisted?.consecutiveInfraFailures, FSM_THRESHOLDS.maxConsecutiveInfraFailures);
+    assert.deepEqual(
+      store.seedIssues([{ issueNumber: 502, state: 'Halted', haltedReason: 'infra_cap' }], T0),
+      { inserted: 1, skipped: 0 },
+    );
+  });
 });

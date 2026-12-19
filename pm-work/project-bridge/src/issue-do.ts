@@ -96,6 +96,7 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   null,
   "identical_failure",
   "substantive_cap",
+  "infra_cap",
   "cr_pingpong",
   "needs_owner",
 ]);
@@ -132,6 +133,7 @@ const SCHEMA_STATEMENTS = [
     author_trusted INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     substantive_failures INTEGER NOT NULL DEFAULT 0,
+    consecutive_infra_failures INTEGER NOT NULL DEFAULT 0,
     last_failure_signature TEXT,
     consecutive_identical_failures INTEGER NOT NULL DEFAULT 0,
     changes_requested_shas TEXT NOT NULL DEFAULT '[]',
@@ -182,6 +184,7 @@ const rowToIssue = (row: Record<string, unknown>): IssueRecord => ({
   authorTrusted: Number(row.author_trusted) === 1,
   attemptCount: Number(row.attempt_count ?? 0),
   substantiveFailures: Number(row.substantive_failures ?? 0),
+  consecutiveInfraFailures: Number(row.consecutive_infra_failures ?? 0),
   lastFailureSignature:
     typeof row.last_failure_signature === "string" ? row.last_failure_signature : null,
   consecutiveIdenticalFailures: Number(row.consecutive_identical_failures ?? 0),
@@ -218,6 +221,16 @@ export class BridgeSqlStore {
     this.#runInTransaction = runInTransaction;
     for (const ddl of SCHEMA_STATEMENTS) {
       this.#sql.exec(ddl);
+    }
+    const infraCol = this.#sql
+      .exec(
+        "SELECT name FROM pragma_table_info('issues') WHERE name = 'consecutive_infra_failures'",
+      )
+      .toArray();
+    if (infraCol.length === 0) {
+      this.#sql.exec(
+        "ALTER TABLE issues ADD COLUMN consecutive_infra_failures INTEGER NOT NULL DEFAULT 0",
+      );
     }
   }
 
@@ -578,12 +591,12 @@ export class BridgeSqlStore {
     this.#sql.exec(
       `INSERT INTO issues (
         issue_number, node_id, state, is_task, author_trusted,
-        attempt_count, substantive_failures, last_failure_signature,
+        attempt_count, substantive_failures, consecutive_infra_failures, last_failure_signature,
         consecutive_identical_failures, changes_requested_shas,
         decompose_request_count, pm_decomposed_count, model_tier,
         active_pr_number, active_pr_sha, active_run_id,
         lease_expires_at, blocked_by, halted_reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(issue_number) DO UPDATE SET
         node_id = excluded.node_id,
         state = excluded.state,
@@ -591,6 +604,7 @@ export class BridgeSqlStore {
         author_trusted = excluded.author_trusted,
         attempt_count = excluded.attempt_count,
         substantive_failures = excluded.substantive_failures,
+        consecutive_infra_failures = excluded.consecutive_infra_failures,
         last_failure_signature = excluded.last_failure_signature,
         consecutive_identical_failures = excluded.consecutive_identical_failures,
         changes_requested_shas = excluded.changes_requested_shas,
@@ -611,6 +625,7 @@ export class BridgeSqlStore {
       rec.authorTrusted ? 1 : 0,
       rec.attemptCount,
       rec.substantiveFailures,
+      rec.consecutiveInfraFailures ?? 0,
       rec.lastFailureSignature,
       rec.consecutiveIdenticalFailures,
       JSON.stringify(rec.changesRequestedShas),
