@@ -118,8 +118,10 @@ void ss_imp_QueryPerformanceFrequency(void);
 /* kernel32!GetSystemInfo: VOID GetSystemInfo(LPSYSTEM_INFO). rcx = the output (48 bytes). */
 void ss_imp_GetSystemInfo(void);
 
+/* Logical processors of the host, at least 2 (emscripten_num_logical_cores(), fallback 4 when unavailable): the OS worker pool is sized from it. */
+uint32_t ss_sys_logical_cores(void);
 /* Logical processor count reported by GetSystemInfo / GetLogicalProcessorInformation / NUMBER_OF_PROCESSORS,
- * clamped to [2, 8] from emscripten_num_logical_cores() (fallback 4 when unavailable). */
+ * clamped to [2, 8] from ss_sys_logical_cores(). */
 uint32_t ss_sys_nproc(void);
 uint64_t ss_sys_proc_mask(void);
 

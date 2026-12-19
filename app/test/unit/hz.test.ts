@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   HZ_DEFAULT,
+  HZ_START_ATTEMPTS,
   HZ_WINDOW_MS,
   STANDARD_HZ,
   applyHz,
+  framePeriodMs,
   hzEnv,
   hzUpdate,
   measureFrameRate,
@@ -274,16 +276,38 @@ describe('the start-up measurement and its update (Issue #1848)', () => {
     expect((await start).hz).toBe(hz);
     expect(f.time() - t).toBeLessThan(350);
   });
-  it('a visible page with stopped frames starts at the default after one 900 ms deadline', async () => {
+  it('a visible page with stopped frames measures again after each 900 ms deadline and starts at the default after the last one (Issue #2517)', async () => {
     const f = fakeHost(() => 1000 / 120, 0);
     const t = f.time();
-    const start = measureStartHz(f.host, visiblePage);
-    run(f.host);
+    let settled = false;
+    const start = measureStartHz(f.host, visiblePage).then((m) => {
+      settled = true;
+      return m;
+    });
+    for (let k = 0; k < HZ_START_ATTEMPTS + 2 && !settled; k++) {
+      run(f.host);
+      await flush();
+    }
     const m = await start;
     expect(m.measuredHz).toBeNull();
     expect(applyHz(m, {}).hz).toBe(HZ_DEFAULT);
-    expect(f.time() - t).toBe(900);
+    expect(f.time() - t).toBe(HZ_START_ATTEMPTS * 900);
     expect(f.timers).toBe(0);
+  });
+  it('a visible page that misses the first deadline takes the screen rate from the next window, not the default (Issue #2517)', async () => {
+    const f = fakeHost((i) => (i < 1 ? 2000 : 1000 / 120));
+    let settled = false;
+    const start = measureStartHz(f.host, visiblePage).then((m) => {
+      settled = true;
+      return m;
+    });
+    for (let k = 0; k < HZ_START_ATTEMPTS && !settled; k++) {
+      run(f.host);
+      await flush();
+    }
+    const m = await start;
+    expect(m.measuredHz).not.toBeNull();
+    expect(m.hz).toBe(120);
   });
   it('a hidden page is not measured until it is visible: no frame is asked for while hidden, so no fallback rate is handed to the guest (Issue #1848)', async () => {
     let hidden = true;
@@ -363,5 +387,20 @@ describe('applyHz: the measured rate goes into the engine environment (decision 
     expect(r.hz).toBe(60);
     expect(env.SS_DWM_HZ).toBe('60');
     expect(r.lines[0]?.level).toBe('warn');
+  });
+});
+
+describe('framePeriodMs (the render loop paced at the page rate, Issue #2517)', () => {
+  it('is 1000 / rate: 120 Hz is 8.33 ms, 240 Hz is 4.17 ms, 60 Hz is 16.67 ms', () => {
+    expect(framePeriodMs(120)).toBeCloseTo(8.333, 3);
+    expect(framePeriodMs(240)).toBeCloseTo(4.167, 3);
+    expect(framePeriodMs(60)).toBeCloseTo(16.667, 3);
+  });
+  it('a rate out of 24..1000 or not a number is the default 60 Hz', () => {
+    for (const hz of [0, 23, 1001, Number.NaN, Number.POSITIVE_INFINITY])
+      expect(framePeriodMs(hz)).toBeCloseTo(1000 / HZ_DEFAULT, 9);
+  });
+  it('a 120 Hz frame is not 16 ms: the period is below the 60 Hz frame', () => {
+    expect(framePeriodMs(120)).toBeLessThan(framePeriodMs(60) / 1.9);
   });
 });

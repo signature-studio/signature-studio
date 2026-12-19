@@ -38,14 +38,22 @@ double ss_audio_now_ms(void) __attribute__((weak));
 int ss_thread_wall_paced(void) __attribute__((weak));
 extern int emscripten_num_logical_cores(void) __attribute__((weak));
 
-/* At most 4: the Pro Audio pool of TSharedThreadBank starts a TSTBThread for each processor (7 on an 8-processor host), and each resident OS worker costs a WebAssembly instance; ss_thread.c
- * SS_OS_POOL_WORKERS caps the pool threads that get a worker. */
-uint32_t ss_sys_nproc(void)
+/* The logical processors of the host (navigator.hardwareConcurrency, through emscripten_num_logical_cores), at least 2. ss_thread.c os_pool_limit() sizes the OS worker pool from it. */
+uint32_t ss_sys_logical_cores(void)
 {
     int n = emscripten_num_logical_cores ? emscripten_num_logical_cores() : 4;
     if (n < 2) n = 2;
-    if (n > 4) n = 4;
     return (uint32_t)n;
+}
+
+/* At most 8: the Pro Audio pool of TSharedThreadBank starts a TSTBThread for each processor (7 on an 8-processor host), and each resident OS worker costs a WebAssembly instance;
+ * ss_thread.c os_pool_limit() caps the pool threads that get a worker. */
+#define SS_MAX_NPROC 8u
+uint32_t ss_sys_nproc(void)
+{
+    uint32_t n = ss_sys_logical_cores();
+
+    return n > SS_MAX_NPROC ? SS_MAX_NPROC : n;
 }
 
 uint64_t ss_sys_proc_mask(void)

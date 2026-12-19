@@ -20,6 +20,8 @@ export interface RenderHandover {
   canvas: OffscreenCanvas;
   port: MessagePort;
   ctl: SharedArrayBuffer;
+  /** the page's refresh rate (24..1000, hz.ts): the pace of the render loop when the Worker has no requestAnimationFrame */
+  hz: number;
 }
 
 /** #1358 (a test aid): a text the engine's memory holds, the one with the most lines: the marker it was found by, its encoding (ASCII, or UTF-16LE), the place (byte offset in the memory), and its non-empty lines */
@@ -117,6 +119,8 @@ export type ToRender =
   | { cmd: 'detached-add'; lid: number; id: number; canvas: OffscreenCanvas }
   | { cmd: 'detached-remove'; lid: number; id: number }
   | { cmd: 'opener-visibility'; hidden: boolean }
+  /** the page's refresh rate (24..1000, hz.ts): the pace of the render loop when the Worker has no requestAnimationFrame */
+  | { cmd: 'hz'; hz: number }
   | { cmd: 'readback'; key: string }
   /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas (R, G, B, A bytes) */
   | { cmd: 'desk-gl-read' };

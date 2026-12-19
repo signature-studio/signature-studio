@@ -166,6 +166,7 @@ export class EngineClient {
   /** Issue #1402: the page's measured rate of requestAnimationFrame; the engine is paced at it from its next idle */
   setHz(hz: number): void {
     this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker);
+    this.renderSend({ cmd: 'hz', hz });
   }
   /** Issue #1816: a pack the engine started from as bytes is stored now; the engine reads the stored copy from here on */
   packStored(which: 'seed' | 'dll', location: StoredPackLocation): void {
@@ -247,7 +248,13 @@ export class EngineClient {
     this.ring = new RingWriter(sab);
     const ctl = newDeskControl();
     const link = new MessageChannel();
-    const renderDesk: RenderHandover = { canvas: off, port: link.port1, ctl };
+    // the rate the page put into the engine's environment (applyHzParam, hz.ts); a missing one is the default
+    const renderDesk: RenderHandover = {
+      canvas: off,
+      port: link.port1,
+      ctl,
+      hz: Number(manifest.engine.env.SS_DWM_HZ),
+    };
     r.postMessage({ cmd: 'init', desk: renderDesk } satisfies ToRender, [off, link.port1]);
     const desk: DeskHandover = { ring: sab, ctl, port: link.port2 };
     transfer.push(link.port2);

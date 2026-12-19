@@ -5317,14 +5317,25 @@ int main(void)
     int kind;
 
     CHECK(FAKE_BASE < UINT64_C(0xFFFF0000) - sizeof fake_guest);
+    /* The guest's processor count follows the host up to 8; the OS pool is half the host's processors, at least 2 and at most SS_MAX_OS_POOL_WORKERS. */
     fake_cores = 1;
     CHECK(ss_sys_nproc() == 2u);
+    CHECK(os_pool_limit() == SS_OS_POOL_WORKERS_MIN);
     fake_cores = 3;
     CHECK(ss_sys_nproc() == 3u);
+    CHECK(os_pool_limit() == 2u);
+    fake_cores = 4;
+    CHECK(ss_sys_nproc() == 4u);
+    CHECK(os_pool_limit() == 2u);
     fake_cores = 8;
-    CHECK(ss_sys_nproc() == 4u);
+    CHECK(ss_sys_nproc() == 8u);
+    CHECK(os_pool_limit() == 4u);
     fake_cores = 16;
-    CHECK(ss_sys_nproc() == 4u);
+    CHECK(ss_sys_nproc() == 8u);
+    CHECK(os_pool_limit() == SS_MAX_OS_POOL_WORKERS);
+    fake_cores = 64;
+    CHECK(ss_sys_nproc() == 8u);
+    CHECK(os_pool_limit() == SS_MAX_OS_POOL_WORKERS);
 
     CHECK(SS_THREAD_WASM_OS_CSTACK_BYTES >= (2u << 20));
     CHECK(SS_THREAD_WASM_OS_CSTACK_BYTES <= (4u << 20));
@@ -5354,7 +5365,8 @@ int main(void)
     CHECK(os_promote_admitted(SS_ASIO_MIXER));
     CHECK(!os_promote_admitted(SS_ASIO_NONE));
 
-    /* An 8-processor pool has 7 Pro Audio pool threads (slots 3..9), each resumed at TIME_CRITICAL: only SS_OS_POOL_WORKERS of them get a worker, the rest stay cooperative. */
+    /* An 8-processor host has 7 Pro Audio pool threads (slots 3..9), each resumed at TIME_CRITICAL: os_pool_limit() (4) of them get a worker, the rest stay cooperative. */
+    fake_cores = 8;
     for (i = 3; i < 10; i++) {
         park_thread(i, pool_param, 15);
         nthr = i + 1;
@@ -5366,23 +5378,32 @@ int main(void)
             T[i].os_done_futex = 0;
         }
     }
-    CHECK(os_pool_live() == SS_OS_POOL_WORKERS);
-    CHECK(resident_os() == 2u + SS_OS_POOL_WORKERS);
-    CHECK(resident_os() <= 4u);
-    CHECK(!T[5].is_os);
+    CHECK(os_pool_limit() == 4u);
+    CHECK(os_pool_live() == 4u);
+    CHECK(resident_os() == 2u + 4u);
+    CHECK(T[6].is_os && !T[7].is_os);
     CHECK(!os_promote_admitted(SS_ASIO_POOL));
     CHECK(os_promote_admitted(SS_ASIO_MIXER));
 
-    /* A reaped pool worker frees its place; a finished worker that nobody has reaped yet still holds it. */
+    /* A reaped pool worker frees its place for the next pool thread; a finished worker that nobody has reaped yet still holds it. */
     T[3].os_done_futex = 3u;
-    CHECK(os_pool_live() == 1u);
+    CHECK(os_pool_live() == 3u);
     CHECK(os_promote_admitted(SS_ASIO_POOL));
     T[3].os_done_futex = 0u;
+    CHECK(os_pool_live() == 4u);
     T[4].os_done_futex = 2u;
-    CHECK(os_pool_live() == 2u);
+    CHECK(os_pool_live() == 4u);
     CHECK(!os_promote_admitted(SS_ASIO_POOL));
-    T[4].os_done_futex = 3u;
-    CHECK(os_pool_live() == 1u);
+    reap_os_threads();
+    CHECK(T[4].os_done_futex == 3u);
+    CHECK(os_pool_live() == 3u);
+    CHECK(os_promote_admitted(SS_ASIO_POOL));
+    T[7].is_os = 1;
+    T[7].os_pool = 1;
+    T[7].os_done_futex = 0u;
+    CHECK(os_pool_live() == 4u);
+    CHECK(!os_promote_admitted(SS_ASIO_POOL));
+    CHECK(resident_os() == 2u + 4u);
 
     return 0;
 }
