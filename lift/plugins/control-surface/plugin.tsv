@@ -1,0 +1,4 @@
+# Control Surface（Effects・本体）。hook: inputs/plugin-hooks.tsv の Control Surface 行の RVA 3 つ。hook 点 3 点の先頭 5 バイトは DLL で確かめ、表の記録と一致した。
+# 未登録（後続タスク）: インストーラの Data（.fst・.png・.nfo）と Artwork（.ilcontrol）は、この plugin.tsv には載せていない。
+key	guest	role	sha256	size	hook	args	omit
+effects.control-surface.control_surface_x64.dll	Plugins\Fruity\Effects\Control Surface\Control Surface_x64.dll	本体	2b577cc05ae081ef56821748684e19d9cd5561d2c07e6b7a4c507d0ff6fd7e6c	5689344	rva:0x1c730,0x3c8d0,0x3c8f0	--pdata	-
