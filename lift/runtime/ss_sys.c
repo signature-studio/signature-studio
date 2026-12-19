@@ -21,7 +21,7 @@
  * open stops the run; where the pages say "the function fails" without naming the error code, the
  * code returned is a runtime choice and is marked "assumption" below. */
 
-#define STOP(...) do { fprintf(stderr, "fle: " __VA_ARGS__); abort(); } while (0)
+#define STOP(...) do { fprintf(stderr, "fle: " __VA_ARGS__); ss_fatal_stop(__func__); } while (0)
 
 #define SS_ERROR_NOT_ENOUGH_MEMORY 8u
 #define SS_ERROR_INVALID_PARAMETER 87u

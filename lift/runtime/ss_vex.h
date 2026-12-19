@@ -18,7 +18,7 @@
 
 static inline void ss_misaligned32(uint64_t a) {
     fprintf(stderr, "fle: misaligned 32-byte access at %#llx\n", (unsigned long long)a);
-    abort();
+    ss_fatal_stop("ss_misaligned32");
 }
 
 /* A VMOVAPS or VMOVNTPS memory operand must be 16-byte (VEX.128) or 32-byte (VEX.256)
@@ -111,7 +111,7 @@ __attribute__((weak)) void ss_teb_set_stack(uint64_t lo, uint64_t hi) {
     uint64_t limit = (lo + (SS_TEB_PAGE - 1)) & ~(uint64_t)(SS_TEB_PAGE - 1);
     if (lo == 0 || limit < lo || limit >= hi) {
         fprintf(stderr, "fle: ss_teb_set_stack: the stack [%#llx, %#llx) has no whole page\n", (unsigned long long)lo, (unsigned long long)hi);
-        abort();
+        ss_fatal_stop("ss_teb_set_stack");
     }
     memcpy(ss_teb + SS_TEB_STACKBASE, &hi, sizeof hi);
     memcpy(ss_teb + SS_TEB_STACKLIMIT, &limit, sizeof limit);
@@ -131,19 +131,19 @@ static inline uint64_t ss_gs_ld8(uint64_t off) {
         memcpy(&limit, teb + SS_TEB_STACKLIMIT, sizeof limit);
         if (limit == 0) {
             fprintf(stderr, "fle: GS:[0x10] (StackLimit) read, but no guest stack is registered (ss_teb_set_stack)\n");
-            abort();
+            ss_fatal_stop("ss_gs_ld8");
         }
         /* A read while rsp is outside the registered stack means the guest moved to a stack nobody registered (a missed
          * update): the answer would be the limit of another stack. */
         if (R[4] < limit || R[4] > base) {
             fprintf(stderr, "fle: GS:[0x10] (StackLimit) read with rsp=%#llx outside the registered stack [%#llx, %#llx]\n",
                     (unsigned long long)R[4], (unsigned long long)limit, (unsigned long long)base);
-            abort();
+            ss_fatal_stop("ss_gs_ld8");
         }
         return limit;
     }
     fprintf(stderr, "fle: GS:[%#llx] is not modeled (only 0x30, 0x58 and 0x10)\n", (unsigned long long)off);
-    abort();
+    ss_fatal_stop("ss_gs_ld8");
 }
 
 #endif

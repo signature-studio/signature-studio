@@ -14,6 +14,16 @@
 #define SS_LOWREGS_X 1
 #endif
 
+/* Plugin boundary (ss_realmod.c, ss_plugin_call; Issue #2515): a stop inside a plugin call returns to that call instead of ending the run (an exit request, ss_stop_process_end, does not). Weak: a link without ss_realmod.c has no guard, so a stop aborts as before. Declared for every target (the wasm build too). */
+void ss_plugin_guard_fault(const char *api) __attribute__((weak));
+
+/* The end of every stop (Issue #2515): ss_plugin_guard_fault returns only when no plugin call is running, and then the run aborts as before. Defined before ss_ai.h and
+ * ss_flags.h, so that the flag and FP helpers (ss_flags.h, ss_sse.h, ss_mxcsr_flags.h, ss_vex.h) and the libc-only runtime files can stop through it too. */
+static inline __attribute__((noreturn, cold, noinline)) void ss_fatal_stop(const char *api) {
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
 #include "ss_ai.h"
 #include "ss_flags.h"
 
@@ -69,7 +79,7 @@ static inline __attribute__((noreturn, cold, noinline)) void ss_null_fault(uint6
     if (ss_seh_raise_av) ss_seh_raise_av(a, n, store);
     fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [ss_null_av]\n",
             (unsigned long long)a, n, store ? "store" : "load");
-    abort();
+    ss_fatal_stop("ss_null_fault");
 }
 #endif
 
@@ -123,7 +133,7 @@ static inline SS_AI void ss_st(uint64_t a, unsigned n, uint64_t v) {
 /* Instruction outside the minimal set. Stop instead of skipping it. */
 static inline __attribute__((noreturn, cold, noinline)) void ss_unsupported_fail(uint64_t va) {
     fprintf(stderr, "fle: unsupported instruction at %#llx\n", (unsigned long long)va);
-    abort();
+    ss_fatal_stop("ss_unsupported_fail");
 }
 
 static inline SS_AI void ss_unsupported(uint64_t va) {
@@ -134,7 +144,7 @@ static inline SS_AI void ss_unsupported(uint64_t va) {
  * names the import, "dll!name" (the DLL name in lower case, as the import table gives it). */
 static inline SS_AI void ss_import_stop(const char *dll_name) {
     fprintf(stderr, "fle: import %s is not modeled\n", dll_name);
-    abort();
+    ss_fatal_stop("ss_import_stop");
 }
 
 #include "ss_rmw.h"   /* mt4 stage A: ss_cas, ss_xchg, ss_xadd, ss_cmpxchg16b: the guest's atomic read-modify-write instructions (they use ss_addr, ss_ld and ss_st above) */

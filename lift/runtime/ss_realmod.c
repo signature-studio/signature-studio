@@ -7,12 +7,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <setjmp.h>
+
 #include "ss_runtime.h"
 #include "ss_env.h"
 #include "ss_imports.h"
 #include "ss_callback.h"
+#include "ss_dispatch.h"
 #include "ss_modules.h"
 #include "ss_realmod.h"
+#include "ss_seh.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_x87ctl.h"
 #include "ss_thread.h"
 
 /* ss_vfs.c's file lookup (weak: a link without the virtual volume has no file). */
@@ -20,6 +27,8 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
 
 /* The number of real modules: 512 (Issue #1573: the external plugins need more rows than 192; 192 since Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8; the handles of ss_loadimage.h, stride 0x1000 in a 0x210000 region, allow 512). */
 #define RM_MAX 512u
+/* The executable sections of an image that are kept in its rm_t (Issue #2515: a plugin's indirect call tests its target against them, ss_realmod_code_contains). */
+#define RM_CODE_MAX 8u
 
 /* No real module unless the link brings its own ss_realmod_table and ss_realmod_count. */
 const ss_realmod_entry ss_realmod_table[] __attribute__((weak)) = { { NULL, 0 } };
@@ -51,6 +60,8 @@ typedef struct {
     rm_rw_sec_t *rw_secs;  /* pristine post-load snapshot of writable PE sections for clean program relaunch */
     unsigned rw_count;
     uint32_t prog_runs;    /* count of launches of this program */
+    uint64_t code[RM_CODE_MAX][2]; /* Issue #2515: [lo, hi) RVAs of the executable sections, read with the headers (read_code_sections) */
+    unsigned ncode;        /* their count; above RM_CODE_MAX the sections are read from the image on each test (in_code_section) */
 } rm_t;
 
 static rm_t mods[RM_MAX];
@@ -274,6 +285,24 @@ static void program_restore_writable(int idx)
     }
 }
 
+/* Issue #2515: the executable sections of the image at nt (the section table follows the optional header, PE format), kept in m->code. */
+static void read_code_sections(rm_t *m, uint64_t nt)
+{
+    uint64_t n = ss_ld(nt + 6, 2), sh = nt + 24 + ss_ld(nt + 20, 2), k;
+
+    m->ncode = 0;
+    for (k = 0; k < n; k++, sh += 40) {
+        uint64_t vsize = ss_ld(sh + 8, 4), vaddr = ss_ld(sh + 12, 4);
+
+        if (!(ss_ld(sh + 36, 4) & 0x20000000u)) continue;
+        if (m->ncode < RM_CODE_MAX) {
+            m->code[m->ncode][0] = vaddr;
+            m->code[m->ncode][1] = vaddr + vsize;
+        }
+        m->ncode++;
+    }
+}
+
 /* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. 0 when the image is in memory, -1 when the link could not map it
  * (ss_realmod_map_image); the module's state is not changed then. */
 static int read_headers(const char *api, int idx)
@@ -298,8 +327,13 @@ static int read_headers(const char *api, int idx)
     m->exp_size = ss_ld(opt + 116, 4);
     m->size = (uint32_t)ss_ld(opt + 56, 4);
     m->program = (ss_ld(base + lfanew + 22, 2) & 0x2000u) == 0;   /* FileHeader.Characteristics: IMAGE_FILE_DLL 0x2000 is clear for an .exe */
+    read_code_sections(m, base + lfanew);
     if (m->program) program_capture_pristine(api, idx, base, lfanew, opt);
     m->headers = 1;
+    if (!m->program) {   /* Issue #2515: the span of the DLL images, the first test of an indirect call into a plugin (ss_dispatch.h) */
+        if (base < ss_realmod_span_lo) ss_realmod_span_lo = base;
+        if (base + m->size > ss_realmod_span_hi) ss_realmod_span_hi = base + m->size;
+    }
     return 0;
 }
 
@@ -314,6 +348,20 @@ static int in_code_section(uint64_t base, uint64_t va)
         uint64_t vsize = ss_ld(sh + 8, 4), vaddr = ss_ld(sh + 12, 4);
         if (rva >= vaddr && rva - vaddr < vsize && (ss_ld(sh + 36, 4) & 0x20000000u)) return 1;
     }
+    return 0;
+}
+
+/* Issue #2515: 1 when va is in an executable section of the module idx: the sections read with its headers (read_code_sections), or, for an image with more than
+ * RM_CODE_MAX of them, the section table. */
+static int module_code_at(uint64_t idx, uint64_t va)
+{
+    const rm_t *m = &mods[idx];
+    uint64_t base = ss_realmod_table[idx].base, rva = va - base;
+    unsigned k;
+
+    if (m->ncode > RM_CODE_MAX) return in_code_section(base, va);
+    for (k = 0; k < m->ncode; k++)
+        if (rva >= m->code[k][0] && rva < m->code[k][1]) return 1;
     return 0;
 }
 
@@ -352,9 +400,212 @@ void ss_realmod_pre_attach(uint64_t base, int idx) __attribute__((weak));
  * (a thread that started before the module was loaded also has a block: Learn, PE format, the .tls section, Windows Vista and later). */
 void ss_realmod_pre_thread(uint32_t reason) __attribute__((weak));
 
-static uint32_t call_dllmain(int idx, uint32_t reason)
+/* Issue #2515 (PIN-04): 1 when va is in an executable section of a real module that is a DLL (not a program) and whose PE headers were read, so that a call into it is a
+ * plugin call (ss_call_guest, ss_callback.c). The state of the module does not count: one that is being loaded, one that is loaded, and one whose load failed (its image
+ * stays mapped) are all plugin code. A module of the table whose headers are not read is not plugin code. */
+int ss_realmod_code_contains(uint64_t va)
 {
-    return (uint32_t)ss_call_guest(mods[idx].entry, ss_realmod_table[idx].base, reason, 0, 0);
+    uint64_t i;
+
+    if (va < ss_realmod_span_lo || va >= ss_realmod_span_hi) return 0;
+    for (i = 0; i < ss_realmod_count; i++) {
+        const rm_t *m = &mods[i];
+        uint64_t base = ss_realmod_table[i].base;
+
+        if (!m->headers || m->program || va < base || va - base >= m->size) continue;
+        return module_code_at(i, va);
+    }
+    return 0;
+}
+
+/* Issue #2515 (PIN-04): the plugin boundary. A call that the runtime makes into the code of a real module (its DllMain) runs under a guard. A stop inside the call
+ * (an indirect call to 0, an unresolved exception, a stop in a host API that the plugin calls directly, through its import) does not end the run: the stop line is
+ * printed by the caller of ss_stop as before, then ss_plugin_guard_fault restores the state of the caller (the landings, the SEH registrations, the callback nesting,
+ * the trace depth and the guest registers, XMM6-15, MXCSR, the MMX and x87 state that the call saved) and the call returns 0 with *faulted set. Three stops are not
+ * isolated: a stop in host code that the plugin reaches through the dispatch table (ss_plugin_boundary suspends the guard for that call), an exit request
+ * (ss_stop_process_end), and a stop outside every guard. They abort the run as before. */
+struct ss_plugin_guard {
+    struct ss_plugin_guard *prev;
+    const char *what;
+    ss_landing *landing;
+    struct ss_seh_reg *seh;
+    struct ss_seh_disp *sehd;
+    unsigned cbdepth;
+    size_t tdepth;
+    uint64_t r[16];
+    ss_xmm x[10];
+    uint32_t mxcsr;
+    uint64_t mm[8];        /* MMX and x87 state: the set that ss_thread.c save_ctx keeps per thread */
+    ss_f80 st[8];
+    ss_x87_state x87;
+    uint8_t mmx_active;
+    uint64_t va, arg[4];   /* the call: the entry and rcx, rdx, r8, r9 */
+    int *faulted;
+    jmp_buf jb;
+};
+
+void ss_callback_unwind_to(unsigned new_depth) __attribute__((weak));
+void trace_set_depth(size_t d) __attribute__((weak));
+size_t trace_depth(void) __attribute__((weak));
+
+static void plugin_guard_save_state(struct ss_plugin_guard *g)
+{
+    unsigned i;
+
+    for (i = 0; i < 16; i++) g->r[i] = R[i];
+    memcpy(g->x, &X[6], sizeof g->x);
+    g->mxcsr = ss_mxcsr;
+    memcpy(g->mm, MM, sizeof g->mm);
+    memcpy(g->st, ss_x87_r, sizeof g->st);
+    g->x87 = ss_x87;
+    g->mmx_active = ss_x87_mmx_active;
+}
+
+static void plugin_guard_restore_state(const struct ss_plugin_guard *g)
+{
+    unsigned i;
+
+    for (i = 0; i < 16; i++) R[i] = g->r[i];
+    memcpy(&X[6], g->x, sizeof g->x);
+    ss_mxcsr = g->mxcsr;
+    memcpy(MM, g->mm, sizeof g->mm);
+    memcpy(ss_x87_r, g->st, sizeof g->st);
+    ss_x87 = g->x87;
+    ss_x87_mmx_active = g->mmx_active;
+}
+
+void ss_plugin_guard_fault(const char *api)
+{
+    struct ss_plugin_guard *g = ss_plugin_top;
+    struct ss_landing *l;
+    uint32_t dropped = 0;
+
+    if (g == NULL) return;
+    fprintf(stderr, "fle: plugin fault isolated (%s): the stop above, from %s, ends the call of the plugin only; the call returns 0 and the run goes on\n",
+            g->what ? g->what : "?", api ? api : "?");
+    ss_plugin_top = g->prev;
+    for (l = ss_landing_top; l && l != g->landing; l = l->prev) dropped++;
+    if (dropped) __atomic_fetch_sub(&ss_landing_active, dropped, __ATOMIC_RELEASE);
+    ss_landing_top = g->landing;
+    ss_seh_top = g->seh;
+    ss_seh_cur = g->sehd;
+    if (ss_callback_unwind_to) ss_callback_unwind_to(g->cbdepth);
+    else ss_callback_depth_set(g->cbdepth);
+    if (trace_set_depth) trace_set_depth(g->tdepth);
+    plugin_guard_restore_state(g);
+    _longjmp(g->jb, 1);
+}
+
+uint64_t ss_plugin_call(const char *what, uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, int *faulted)
+{
+    struct ss_plugin_guard g;
+    uint64_t r;
+
+    /* after _setjmp the arguments are read from g only (a local that changes between setjmp and longjmp is not reliable, -Wclobbered) */
+    g.prev = ss_plugin_top;
+    g.what = what;
+    g.va = va;
+    g.arg[0] = rcx;
+    g.arg[1] = rdx;
+    g.arg[2] = r8;
+    g.arg[3] = r9;
+    g.faulted = faulted;
+    g.landing = ss_landing_top;
+    g.seh = ss_seh_top;
+    g.sehd = ss_seh_cur;
+    g.cbdepth = ss_callback_depth();
+    g.tdepth = trace_depth ? trace_depth() : 0;
+    plugin_guard_save_state(&g);
+    ss_plugin_top = &g;
+    if (_setjmp(g.jb) != 0) {
+        *g.faulted = 1;
+        return 0;
+    }
+    r = ss_call_guest(g.va, g.arg[0], g.arg[1], g.arg[2], g.arg[3]);
+    ss_plugin_top = g.prev;
+    *g.faulted = 0;
+    return r;
+}
+
+/* Issue #2515 (PIN-04): 1 when va is a known function entry of the host as a plugin call sees it: not in the code of a real module, not a separate plugin module (xmod,
+ * which is plugin code and stays under the guard), and an entry of the host's own modules (ss_dispatch_has). A target that is no known entry (an indirect call to 0)
+ * is a plugin's fault, not the host's: it returns 0 and the guard ends that call. The owner tests are presence queries (count_progress 2: nothing runs). */
+int ss_plugin_host_code(uint64_t va)
+{
+    if (ss_realmod_code_contains(va)) return 0;
+    if ((va >> 32) == 0 && ss_xmod_dispatch && ss_xmod_dispatch((uint32_t)va, 2)) return 0;
+    return ss_dispatch_has(va);
+}
+
+/* Makes g the running plugin guard: the caller's state is saved in it, and the caller then sets g->jb with _setjmp (in its own frame). */
+static void plugin_guard_enter(struct ss_plugin_guard *g, const char *what, uint64_t va)
+{
+    g->prev = ss_plugin_top;
+    g->what = what;
+    g->va = va;
+    g->faulted = NULL;
+    g->landing = ss_landing_top;
+    g->seh = ss_seh_top;
+    g->sehd = ss_seh_cur;
+    g->cbdepth = ss_callback_depth();
+    g->tdepth = trace_depth ? trace_depth() : 0;
+    plugin_guard_save_state(g);
+    ss_plugin_top = g;
+}
+
+static void plugin_dispatch_guarded(uint64_t va, int count_progress)
+{
+    struct ss_plugin_guard g;
+
+    plugin_guard_enter(&g, "an indirect call into a plugin", va);
+    if (_setjmp(g.jb) != 0) {
+        R[0] = 0;
+        return;
+    }
+    ss_dispatch_core(va, 0, count_progress);
+    ss_plugin_top = g.prev;
+}
+
+/* Issue #2515 (PIN-04): the dispatch boundary, the one test of every indirect call that ss_dispatch_core makes in the span or under a guard (ss_dispatch.h). With no
+ * guard running, a call into the code of a real module runs under a guard (plugin_dispatch_guarded): a stop inside it ends that call only, R[0] is 0, and the guest sees
+ * a call that returned. With a guard running, a call into host code (ss_plugin_host_code) suspends the guard for the call, as ss_call_guest does for a host callback:
+ * a stop in the host's code is the host's and aborts the run, and the guard is taken back when the call returns. A call into plugin code under a guard goes on
+ * under that guard (0 returned: the normal lookup of ss_dispatch_core). Returns 1 when the call was made here. */
+int ss_plugin_boundary(uint64_t va, int count_progress)
+{
+    struct ss_plugin_guard *outer = ss_plugin_top;
+
+    if (outer == NULL) {
+        if (!ss_realmod_code_contains(va)) return 0;
+        plugin_dispatch_guarded(va, count_progress);
+        return 1;
+    }
+    if (!ss_plugin_host_code(va)) return 0;
+    ss_plugin_top = NULL;
+    ss_dispatch_core(va, 0, count_progress);
+    ss_plugin_top = outer;
+    return 1;
+}
+
+#define SS_ERROR_DLL_INIT_FAILED 1114u
+
+static uint32_t call_dllmain(int idx, uint32_t reason, int *faulted)
+{
+    return (uint32_t)ss_plugin_call(ss_realmod_name(idx), mods[idx].entry, ss_realmod_table[idx].base, reason, 0, 0, faulted);
+}
+
+/* Issue #2515 (PIN-04): the loader's work before DllMain(DLL_PROCESS_ATTACH), the TLS callbacks (ss_realmod_pre_attach), runs under its own guard, as call_dllmain does.
+ * A load inside a plugin call would otherwise leave a stop here to the guard of that call, and the module would stay ST_LOADING. 1 when that work stopped. */
+static int pre_attach_guarded(uint64_t base, int idx)
+{
+    struct ss_plugin_guard g;
+
+    if (!ss_realmod_pre_attach) return 0;
+    plugin_guard_enter(&g, ss_realmod_name(idx), base);
+    if (_setjmp(g.jb) != 0) return 1;
+    ss_realmod_pre_attach(base, idx);
+    ss_plugin_top = g.prev;
+    return 0;
 }
 
 uint64_t ss_realmod_load(const char *api, int idx)
@@ -379,12 +630,23 @@ uint64_t ss_realmod_load(const char *api, int idx)
     if (m->program) ss_stop(api, "LoadLibrary of a program (an .exe image of the table): only ShellExecute starts it (ss_realmod_shell_program); loading it as a DLL is not modelled");
     m->state = ST_LOADING;
     m->refs = 1;
-    if (ss_realmod_pre_attach) ss_realmod_pre_attach(base, idx);
-    if (call_dllmain(idx, 1) == 0) {
-        call_dllmain(idx, 0);
+    if (pre_attach_guarded(base, idx)) {   /* the TLS callbacks stopped: a failed attach, and DllMain (DLL_PROCESS_ATTACH) is not called */
+        ss_set_last_error(SS_ERROR_DLL_INIT_FAILED);
         m->state = ST_NOT_LOADED;
         m->refs = 0;
         return 0;
+    }
+    {
+        int attach_faulted = 0, detach_faulted = 0;
+
+        if (call_dllmain(idx, 1, &attach_faulted) == 0) {
+            /* a DllMain that stopped (Issue #2515) is a DllMain that returned FALSE, with ERROR_DLL_INIT_FAILED (Learn: LoadLibrary, "a DLL's entry point fails") */
+            if (attach_faulted) ss_set_last_error(SS_ERROR_DLL_INIT_FAILED);
+            (void)call_dllmain(idx, 0, &detach_faulted);
+            m->state = ST_NOT_LOADED;
+            m->refs = 0;
+            return 0;
+        }
     }
     m->state = ST_LOADED;
     return base;
@@ -407,14 +669,15 @@ void ss_realmod_thread_notify(uint32_t reason)
 
     table_check("ss_realmod_thread_notify");
     if (reason == 2) {
-        int ps;
+        int ps, faulted;
         for (i = 0; i < (int)ss_realmod_count; i++)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2);
+            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2, &faulted);
         ps = program_slot_running();
         if (ps >= 0) program_tls_attach(ps);
     } else {
+        int faulted;
         for (i = (int)ss_realmod_count - 1; i >= 0; i--)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3);
+            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3, &faulted);
         program_tls_detach();
     }
 }

@@ -77,6 +77,10 @@
  * leave undefined (nothing is silently turned into a success). */
 void ss_stop(const char *api, const char *why) __attribute__((noreturn));
 
+/* Issue #2515: the same stop for a request that ends the process (ExitProcess, TerminateProcess, the ExitThread of the first thread). No plugin call
+ * catches it (ss_plugin_guard_fault is not called): the run aborts, as the process ends, and the stop line says so. */
+void ss_stop_process_end(const char *api, const char *why) __attribute__((noreturn));
+
 /* Issue #1418: a call that the runtime does not model is answered with the Windows failure `value` (the one the Microsoft or Wine
  * sources give for it) instead of stopping the run. The first call of each `api` (a string literal) prints the line
  *   fle: warn: <api>: not modelled, returned <value> (caller 0x...)

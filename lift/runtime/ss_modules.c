@@ -214,16 +214,16 @@ static void get_module_handle(const char *api, int wide)
         if (c == 0) break;
         if (c == '\\' || c == '/' || c == ':') {
             fprintf(stderr, "fle: %s with a path is not supported (virtual modules have no path)\n", api);
-            abort();
+            ss_fatal_stop(api);
         }
         if (n >= SS_MODNAME_MAX) {
             fprintf(stderr, "fle: %s name longer than %u characters is not supported\n", api, SS_MODNAME_MAX);
-            abort();
+            ss_fatal_stop(api);
         }
         if (c > 0x7f) {
             if (!wide) {
                 fprintf(stderr, "fle: %s with a byte above 0x7F (%#x) is not supported (the page does not define the ANSI code page folding; decision 0091)\n", api, (unsigned)c);
-                abort();
+                ss_fatal_stop(api);
             }
             name[n] = 1;
         } else {
@@ -289,7 +289,7 @@ void ss_imp_GetModuleHandleA(void) { get_module_handle("GetModuleHandleA", 0); }
 void ss_imp_GetModuleHandleExW(void)
 {
     fprintf(stderr, "fle: GetModuleHandleExW: not answered (reached only by the exit helper of the lifted DLL; decision 0078)\n");
-    abort();
+    ss_fatal_stop("GetModuleHandleExW");
 }
 
 /* Decision 0096 (provisional): the export functions of the deferred modules. GetProcAddress hands out the pseudo-VA of a response-table row
@@ -303,7 +303,7 @@ static void deferred_stop(const char *mod, const char *name)
             "fle: %s!%s: the module is installed but not lifted yet (deferred, decision 0096; decision 0086 lifts it later) "
             "RCX=0x%llx RDX=0x%llx R8=0x%llx R9=0x%llx\n",
             mod, name, (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[8], (unsigned long long)R[9]);
-    abort();
+    ss_fatal_stop("deferred_stop");
 }
 
 #define SS_DEFERRED_STOP(fn, mod, name) void fn(void) { deferred_stop(mod, name); }
@@ -370,7 +370,7 @@ static void shell32_pidl_stop(const char *api) __attribute__((noreturn));
 static void shell32_pidl_stop(const char *api)
 {
     fprintf(stderr, "fle: shell32!%s: not answered: a shell PIDL (ITEMIDLIST) function, and the runtime has no shell namespace or ITEMIDLIST model (decision 0099)\n", api);
-    abort();
+    ss_fatal_stop(api);
 }
 uint64_t ss_ole_il_find_last(const char *api, uint64_t pidl) __attribute__((weak));
 uint64_t ss_ole_il_remove_last(const char *api, uint64_t pidl) __attribute__((weak));
@@ -549,11 +549,11 @@ void ss_imp_GetProcAddress(void)
             if (ord_name == NULL) {
                 fprintf(stderr, "fle: GetProcAddress by ordinal (lpProcName %#llx) is not supported: %s has no export-ordinal row for it (decision 0099)\n",
                         (unsigned long long)np, m);
-                abort();
+                ss_fatal_stop("GetProcAddress");
             }
         } else {
             fprintf(stderr, "fle: GetProcAddress by ordinal (lpProcName %#llx) is not supported\n", (unsigned long long)np);
-            abort();
+            ss_fatal_stop("GetProcAddress");
         }
     }
     if (h == 0) h = SS_EXE_HANDLE;
@@ -588,7 +588,7 @@ void ss_imp_GetProcAddress(void)
             }
         }
         fprintf(stderr, "fle: GetProcAddress on the lifted DLL itself (hModule %#llx) for one of its own exports or by ordinal is not supported\n", (unsigned long long)h);
-        abort();
+        ss_fatal_stop("GetProcAddress");
     }
     if (SS_REALMOD_PRESENT()) {   /* a real module (decision 0082): the export directory of its image, by name */
         int rm = ss_realmod_find_handle(h);
@@ -597,7 +597,7 @@ void ss_imp_GetProcAddress(void)
             for (n = 0;; n++) {
                 if (n >= SS_PROCNAME_MAX) {
                     fprintf(stderr, "fle: GetProcAddress name longer than %u characters is not supported\n", SS_PROCNAME_MAX);
-                    abort();
+                    ss_fatal_stop("GetProcAddress");
                 }
                 rname[n] = (char)ss_ld(np + n, 1);
                 if (rname[n] == 0) break;
@@ -624,7 +624,7 @@ void ss_imp_GetProcAddress(void)
         (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP > SS_MODULE_N) {
         fprintf(stderr, "fle: GetProcAddress with hModule %#llx that is not a virtual module handle is not supported\n",
                 (unsigned long long)h);
-        abort();
+        ss_fatal_stop("GetProcAddress");
     }
     idx = (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP - 1;
     mod = ss_modules[idx];
@@ -635,7 +635,7 @@ void ss_imp_GetProcAddress(void)
         for (n = 0;; n++) {
             if (n >= SS_PROCNAME_MAX) {
                 fprintf(stderr, "fle: GetProcAddress name longer than %u characters is not supported\n", SS_PROCNAME_MAX);
-                abort();
+                ss_fatal_stop("GetProcAddress");
             }
             name[n] = (char)ss_ld(np + n, 1);
             if (name[n] == 0) break;

@@ -84,7 +84,7 @@ typedef struct {
 static inline void ss_mx_unmasked(uint32_t raised) {
     fprintf(stderr, "fle: SSE floating-point exception unmasked in guest MXCSR (raised flags %#x, MXCSR %#x); #XM is not modelled\n",
             (unsigned)raised, (unsigned)ss_mxcsr);
-    abort();
+    ss_fatal_stop("ss_mx_unmasked");
 }
 
 /* Called once per instruction with the flags it raised. Aborts before anything is stored if one is unmasked. */

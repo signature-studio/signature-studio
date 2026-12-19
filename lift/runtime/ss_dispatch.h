@@ -45,7 +45,7 @@ void ss_loop_slice(void) __attribute__((weak));
 static inline void ss_jumptab_miss(uint64_t jmp_va, uint64_t sel) {
     fprintf(stderr, "fle: jump table at %#llx: selector %#llx is outside the table\n", (unsigned long long)jmp_va,
             (unsigned long long)sel);
-    abort();
+    ss_fatal_stop("ss_jumptab_miss");
 }
 
 /* Landing of a setjmp of the guest (docs/decisions/0100-wall-lift-gaps.md). The guest's longjmp ends in `jmp [buf]`, which fe-lift emits as
@@ -66,11 +66,23 @@ static inline void ss_jumptab_miss(uint64_t jmp_va, uint64_t sel) {
 struct ss_seh_reg;
 _Thread_local __attribute__((weak)) struct ss_seh_reg *ss_seh_top = 0;
 
+/* Issue #2515: the newest guard of a plugin call (ss_realmod.c); its state is switched with the thread (ss_thread.c). */
+struct ss_plugin_guard;
+_Thread_local __attribute__((weak)) struct ss_plugin_guard *ss_plugin_top = 0;
+
+/* Issue #2515: the span [lo, hi) of the images of the loaded DLLs (ss_realmod.c keeps it; a program is not in it). It is a coarse pre-filter: the code of a real module is
+ * decided by its sections (ss_realmod_code_contains). Weak, as ss_loop_count: a link without ss_realmod.c has an empty span. */
+__attribute__((weak)) uint64_t ss_realmod_span_lo = UINT64_MAX;
+__attribute__((weak)) uint64_t ss_realmod_span_hi = 0;
+/* Issue #2515: the plugin boundary of an indirect call (ss_realmod.c). Returns 1 when it made the call. Called when a guard runs or the target lies in the span. */
+int ss_plugin_boundary(uint64_t va, int count_progress) __attribute__((weak));
+
 typedef struct ss_landing {
     struct ss_landing *prev;
     uint64_t va;
     uint64_t sp;
     struct ss_seh_reg *seh;
+    struct ss_plugin_guard *plugin; /* ss_plugin_top at the push (Issue #2515): a landing restores the plugin call it belongs to */
     jmp_buf jb;
 } ss_landing;
 
@@ -83,6 +95,7 @@ static inline void ss_landing_push(ss_landing *l, uint64_t va, uint64_t sp) {
     l->va = va;
     l->sp = sp;
     l->seh = ss_seh_top;
+    l->plugin = ss_plugin_top;
     ss_landing_top = l;
     __atomic_fetch_add(&ss_landing_active, 1u, __ATOMIC_RELEASE);
 }
@@ -104,6 +117,7 @@ static inline void ss_landing_try(uint64_t va) {
             if (dropped) __atomic_fetch_sub(&ss_landing_active, dropped, __ATOMIC_RELEASE);
             ss_landing_top = l;
             ss_seh_top = l->seh;
+            ss_plugin_top = l->plugin;
             _longjmp(l->jb, 1);
         }
         seen = 1;
@@ -111,7 +125,7 @@ static inline void ss_landing_try(uint64_t va) {
     if (seen) {
         fprintf(stderr, "fle: jump to %#llx, the landing of a setjmp of the guest, with rsp %#llx, which no live setjmp frame has\n",
                 (unsigned long long)va, (unsigned long long)R[4]);
-        abort();
+        ss_fatal_stop("ss_landing_try");
     }
 }
 
@@ -154,7 +168,7 @@ static inline __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(ui
             (unsigned long long)R[8], (unsigned long long)R[9], (unsigned long long)R[10], (unsigned long long)R[11],
             (unsigned long long)R[12], (unsigned long long)R[13], (unsigned long long)R[14], (unsigned long long)R[15]);
     fprintf(stderr, "fle: indirect call to %#llx is not a known function entry (caller %s, near %s)\n", (unsigned long long)va, caller, nearname);
-    abort();
+    ss_fatal_stop("ss_dispatch_stop");
 }
 
 /* A value that is not a known function entry. Stop instead of guessing (except the thunk above). */
@@ -233,6 +247,7 @@ static inline int ss_dispatch_has(uint64_t va) {
 static inline void ss_dispatch_core(uint64_t va, int check_landing, int count_progress) {
     void (*fn)(void);
     if (check_landing && __builtin_expect(ss_landing_top != 0, 0)) ss_landing_try(va);
+    if (__builtin_expect(ss_plugin_top != 0 || (va >= ss_realmod_span_lo && va < ss_realmod_span_hi), 0) && ss_plugin_boundary && ss_plugin_boundary(va, count_progress)) return;
     if ((va >> 32) == 0) {
         if (ss_direct_call && ss_direct_call((uint32_t)va, count_progress)) return;
         if (ss_xmod_dispatch && ss_xmod_dispatch((uint32_t)va, count_progress)) return;

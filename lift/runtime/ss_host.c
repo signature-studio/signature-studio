@@ -13,6 +13,6 @@ void ss_addr_fault(uint64_t a, unsigned n, int store)
 {
     fprintf(stderr, "fle: guest address %#llx (%u-byte %s) has bits above 32 set: not representable in wasm32 (a native run faults here) [ss_addr_hi32]\n",
             (unsigned long long)a, n, store ? "store" : "load");
-    abort();
+    ss_fatal_stop("ss_addr_fault");
 }
 

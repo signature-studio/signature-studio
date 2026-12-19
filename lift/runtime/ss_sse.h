@@ -193,11 +193,11 @@ static inline SS_AI uint64_t ss_cvtr64(double x) {
     return (uint64_t)(int64_t)r;
 }
 
-/* 128-bit loads and stores. The aligned forms abort on an address that is not
+/* 128-bit loads and stores. The aligned forms stop the run on an address that is not
  * a multiple of 16. The unaligned forms do not check. */
 static inline __attribute__((noreturn, cold, noinline)) void ss_misaligned(uint64_t a) {
     fprintf(stderr, "fle: misaligned 16-byte access at %#llx\n", (unsigned long long)a);
-    abort();
+    ss_fatal_stop("ss_misaligned");
 }
 
 static inline SS_AI ss_xmm ss_ldx(uint64_t a) {
