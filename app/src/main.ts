@@ -40,7 +40,7 @@ import {
   SHARED_MEMORY_FEATURE,
   type FeatureReport,
 } from './engine/features.ts';
-import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/engine-log.ts';
+import { engineLogSince, matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/engine-log.ts';
 import type { AppView } from './engine/appview.ts';
 import type { HostFileStats } from './engine/hostfiles.ts';
 import type { FromWorker, GuestTextBest, GuestTextNear } from './engine/protocol.ts';
@@ -178,6 +178,10 @@ interface AppApi {
   /** what the engine's printed lines say (stop message, windows, threads, surface reports); filled when the engine has exited */
   summary: EngineLogSummary | null;
   engineLog(): string[];
+  /** the number of engine lines printed so far (positions for engineLogSince) */
+  engineCount(): number;
+  /** the engine's lines from position `from` on, and how many lines before `from` engineLog() no longer keeps (lost) */
+  engineLogSince(from: number): { lines: string[]; lost: number };
   pageLog(): string[];
   /** decision 0199 / 0223: what document.title says and where it comes from (the title of the foreground window as the Worker reports it, else the page's own title) */
   pageTitle(): PageTitle;
@@ -327,9 +331,12 @@ const timeline = new Timeline();
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
 const engineLogLines: string[] = [];
+/** every engine line the page has received, including the ones engineLogLines no longer keeps */
+let engineLogTotal = 0;
 const ENGINE_LOG_LIMIT = 50000;
 const addEngineLog = (stream: 'out' | 'err', lines: readonly string[]): void => {
   for (const l of lines) engineLogLines.push(stream === 'err' ? `[err] ${l}` : l);
+  engineLogTotal += lines.length;
   if (engineLogLines.length > ENGINE_LOG_LIMIT) engineLogLines.splice(0, engineLogLines.length - ENGINE_LOG_LIMIT);
 };
 let failedStage: StageId | null = null;
@@ -393,6 +400,8 @@ const app: AppApi = {
     notes: [],
   },
   engineLog: () => engineLogLines,
+  engineCount: () => engineLogTotal,
+  engineLogSince: (from) => engineLogSince(engineLogLines, engineLogTotal, from),
   pageLog: () => pageLogLines,
   webview2Front: () => face.frontRects(),
   detachedWindows: () => detachedDesktop.windows(),
