@@ -1,6 +1,6 @@
 /* Atomic futex spinlock and wait/notify primitives for multi-worker shared WASM linear memory.
- * On wasm32 (ss_thread_wasm.c), ss_futex_wait32 and ss_futex_notify execute hardware
- * memory.atomic.wait32 / memory.atomic.notify instructions. Native builds leave them weak NULL. */
+ * On wasm32 (ss_thread_wasm.c) OS workers use hardware wait/notify; the cooperative
+ * worker may suspend its wait to serve a pthread's OPFS request. Native builds leave them weak NULL. */
 #pragma once
 
 #include <stdint.h>

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_FILE_BYTES } from '../../src/engine/filedlg.ts';
 import { openRegState, REG_STATE_FILE, type SavedRecords } from '../../src/engine/regstore.ts';
-import { fileRecord, recordBytes, utf16Bytes } from '../../src/engine/recent.ts';
+import { recordBytes, utf16Bytes } from '../../src/engine/recent.ts';
 import { REG_OP } from '../../src/engine/reg-journal.ts';
+import { deferred } from './helpers/deferred.ts';
 
 // the saved registry's file as the browser gives it through createSyncAccessHandle: `modes` says for each access in turn whether its getSize throws
 // (InvalidStateError: the handle is no longer valid), the last mode repeats. The bytes of the file are `file.data`.
@@ -154,7 +154,7 @@ interface MemFile {
   bytesRead: number;
   createSyncAccessHandle(): Promise<Handle>;
   createWritable(): Promise<MemWritable>;
-  getFile(): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> }>;
+  getFile(): Promise<{ size: number; lastModified: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 }
 interface MemDir {
   kind: 'directory';
@@ -242,7 +242,11 @@ function opfsTree() {
         };
       },
       async getFile() {
-        return { size: f.reportedSize ?? f.data.length, arrayBuffer: async () => f.data.slice().buffer };
+        return {
+          size: f.reportedSize ?? f.data.length,
+          lastModified: 123,
+          arrayBuffer: async () => f.data.slice().buffer,
+        };
       },
     };
     return f;
@@ -418,13 +422,17 @@ describe('regstore: a failed write is reported, and the store goes on (WEB-07)',
     const s = await openRegState(log, (m) => reported.push(m));
     s.releaseSaved();
     t.tree.failWrites = true;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9, 9, 9, 9])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([9, 9, 9, 9]))),
+    ).toBe(true);
     await s.flush();
     expect(keep.data).toEqual(Uint8Array.from([1, 2, 3]));
     expect(reported).toEqual([expect.stringContaining('OPFS profile sync failed for /Users/user/Documents/keep.txt')]);
     expect(log).not.toHaveBeenCalled();
     t.tree.failWrites = false;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([4, 5])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([4, 5]))),
+    ).toBe(true);
     await s.flush();
     expect(keep.data).toEqual(Uint8Array.from([4, 5]));
     expect(reported).toHaveLength(1);
@@ -440,12 +448,125 @@ describe('regstore: a failed write is reported, and the store goes on (WEB-07)',
     });
     s.releaseSaved();
     t.tree.failWrites = true;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([9]))),
+    ).toBe(true);
     await s.flush();
     t.tree.failWrites = false;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([4, 5])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([4, 5]))),
+    ).toBe(true);
     await expect(s.flush()).resolves.toBeUndefined();
     expect(keep.data).toEqual(Uint8Array.from([4, 5]));
+    s.close();
+  });
+
+  it('a profile change keeps the mounted entries in step with OPFS: a made directory and a written file are mounted, a file whose handle is open is written, and a removed file is forgotten', async () => {
+    const t = opfsTree();
+    const keep = t.put('Users/user/Documents/keep.txt', Uint8Array.from([1, 2, 3]));
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const s = await openRegState(vi.fn());
+    s.releaseSaved();
+    const files = s.userFiles;
+    await files.pool.open('Users/user/Documents/keep.txt');
+    const dirRec = recordBytes(REG_OP.dirMake, 'C:\\Users\\user\\Projects', '', 0, new Uint8Array(0));
+    expect(s.put(dirRec)).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([4, 5]))),
+    ).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Projects\\new.txt', '', 0, Uint8Array.from([7, 8, 9]))),
+    ).toBe(true);
+    await s.flush();
+    expect(keep.data).toEqual(Uint8Array.from([4, 5]));
+    expect(files.pool.isOpen('Users/user/Documents/keep.txt')).toBe(false);
+    expect(files.byGuestPath('C:\\Users\\user\\Projects')).toMatchObject({ size: null, path: 'Users/user/Projects' });
+    expect(files.byGuestPath('C:\\Users\\user\\Projects\\new.txt')).toMatchObject({
+      size: 3,
+      path: 'Users/user/Projects/new.txt',
+    });
+    expect(files.byGuestPath('C:\\Users\\user\\Documents\\keep.txt')).toMatchObject({ size: 2 });
+    expect(s.put(recordBytes(REG_OP.fileDel, 'C:\\Users\\user\\Projects\\new.txt', '', 0, new Uint8Array(0)))).toBe(
+      true,
+    );
+    await s.flush();
+    expect(files.byGuestPath('C:\\Users\\user\\Projects\\new.txt')).toBeUndefined();
+    expect(files.byGuestPath('C:\\Users\\user\\Projects')).toMatchObject({ size: null });
+    s.close();
+  });
+
+  it('drains a queued folder deletion and recreation before creating a streamed file at the reused path', async () => {
+    const t = opfsTree();
+    const dir = 'C:\\Users\\user\\Reused';
+    const path = 'Users/user/Reused/new.flp';
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const s = await openRegState(vi.fn());
+    const { userFiles: files } = s;
+    const record = (op: number): Uint8Array => recordBytes(op, dir, '', 0, new Uint8Array(0));
+    expect(s.put(record(REG_OP.dirMake))).toBe(true);
+    await s.flush();
+    const user = t.get('Users/user') as MemDir;
+    const remove = user.removeEntry.bind(user);
+    const removing = deferred();
+    const resume = deferred();
+    vi.spyOn(user, 'removeEntry').mockImplementationOnce(async (name) => {
+      removing.resolve();
+      await resume.promise;
+      await remove(name);
+    });
+    expect(s.put(record(REG_OP.fileDel))).toBe(true);
+    expect(s.put(record(REG_OP.dirMake))).toBe(true);
+    const create = files.mutate(() => files.create({ guestPath: `${dir}\\new.flp`, path, size: 0, modified: 1 }));
+    await removing.promise;
+    expect(t.get(path)).toBeUndefined();
+    resume.resolve();
+    const id = await create;
+    expect(files.transfer(path, 0, Uint8Array.of(42), true)).toBe(true);
+    files.close(path);
+    await s.flush();
+    expect(t.get(path)).toMatchObject({ data: Uint8Array.of(42) });
+    expect(files.entry(id)).toMatchObject({ size: 1 });
+    s.close();
+  });
+
+  it('drains pending nested dirMake records before streaming a directory move, without recreating the old tree', async () => {
+    const t = opfsTree();
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const s = await openRegState(vi.fn());
+    const { userFiles: files } = s;
+    const user = t.get('Users/user') as MemDir;
+    const getDir = user.getDirectoryHandle.bind(user);
+    vi.spyOn(user, 'getDirectoryHandle').mockImplementation(async (name, opts) => {
+      const d = await getDir(name, opts);
+      return name !== 'Old'
+        ? d
+        : Object.assign(d, {
+            async move(dest: MemDir, leaf: string) {
+              dest.children.set(leaf, d);
+              user.children.delete(name);
+            },
+          });
+    });
+    const old = 'C:\\Users\\user\\Old';
+    const next = 'C:\\Users\\user\\New';
+    const rec = (path: string): Uint8Array => recordBytes(REG_OP.dirMake, path, '', 0, new Uint8Array(0));
+    expect(s.put(rec(old))).toBe(true);
+    expect(s.put(rec(`${old}\\Nested`))).toBe(true);
+    const path = 'Users/user/Old/Nested/host.flp';
+    const id = files.mutate(async () => {
+      const id = await files.create({ guestPath: `${old}\\Nested\\host.flp`, path, size: 0, modified: 1 });
+      expect(files.transfer(path, 0, Uint8Array.of(7), true)).toBe(true);
+      files.close(path);
+      return id;
+    });
+    expect(await files.mutate(() => files.move(files.byGuestPath(old)!, next, 'Users/user/New'))).toBe(true);
+    expect(s.put(rec(next))).toBe(true);
+    expect(s.put(rec(`${next}\\Nested`))).toBe(true);
+    await s.flush();
+    expect(t.get('Users/user/Old')).toBeUndefined();
+    expect(files.byGuestPath(`${old}\\Nested`)).toBeUndefined();
+    expect(t.get('Users/user/New/Nested/host.flp')).toMatchObject({ data: Uint8Array.of(7) });
+    expect(files.entry(await id)).toMatchObject({ guestPath: `${next}\\Nested\\host.flp`, size: 1 });
     s.close();
   });
 });
@@ -505,7 +626,7 @@ describe('regstore: the saved registry when the file cannot be read', () => {
         close(): Promise<void>;
         abort(): Promise<void>;
       }>;
-      getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number }>;
+      getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number; lastModified: number }>;
     }
     interface MemDir {
       kind: 'directory';
@@ -556,6 +677,7 @@ describe('regstore: the saved registry when the file cannot be read', () => {
         async getFile() {
           return {
             size: f.data.length,
+            lastModified: 123,
             async arrayBuffer() {
               return f.data.slice().buffer;
             },
@@ -611,14 +733,23 @@ describe('regstore: the saved registry when the file cannot be read', () => {
       0,
       new Uint8Array(0),
     );
-    const fileRec = fileRecord(
+    const fileRec = recordBytes(
+      REG_OP.filePut,
       'C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data\\ir.wav',
+      '',
+      0,
       Uint8Array.from([1, 2, 3, 4]),
     );
-    const topFileRec = fileRecord('C:\\Projects\\song.flp', Uint8Array.from([9, 8, 7]));
-    const delTargetRec = fileRecord('C:\\Users\\user\\Documents\\temp.txt', Uint8Array.from([5, 6]));
+    const topFileRec = recordBytes(REG_OP.filePut, 'C:\\Projects\\song.flp', '', 0, Uint8Array.from([9, 8, 7]));
+    const delTargetRec = recordBytes(
+      REG_OP.filePut,
+      'C:\\Users\\user\\Documents\\temp.txt',
+      '',
+      0,
+      Uint8Array.from([5, 6]),
+    );
     const delRec = recordBytes(REG_OP.fileDel, 'C:\\Users\\user\\Documents\\temp.txt', '', 0, new Uint8Array(0));
-    const badDriveRec = fileRecord('D:\\outside\\secret.bin', Uint8Array.from([1]));
+    const badDriveRec = recordBytes(REG_OP.filePut, 'D:\\outside\\secret.bin', '', 0, Uint8Array.from([1]));
     expect(s1.put(regRec)).toBe(true);
     expect(s1.put(dirRec)).toBe(true);
     expect(s1.put(fileRec)).toBe(true);
@@ -630,7 +761,13 @@ describe('regstore: the saved registry when the file cannot be read', () => {
     // Overwrite with shorter content: the whole new content replaces the old one
     expect(
       s1.put(
-        fileRecord('C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data\\ir.wav', Uint8Array.from([42, 43])),
+        recordBytes(
+          REG_OP.filePut,
+          'C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data\\ir.wav',
+          '',
+          0,
+          Uint8Array.from([42, 43]),
+        ),
       ),
     ).toBe(true);
     await s1.flush();
@@ -653,24 +790,28 @@ describe('regstore: the saved registry when the file cannot be read', () => {
     const projects = rootDir.children.get('Projects') as MemDir;
     expect((projects.children.get('song.flp') as MemFile).data).toEqual(Uint8Array.from([9, 8, 7]));
 
-    // Reopening replays HKCU registry + whole C: OPFS tree (excluding /ss and deleted temp.txt)
+    // Reopening replays HKCU bytes and mounts the visible OPFS metadata separately.
     const s2 = await openRegState((level, text) => logs.push([level, text]));
-    const keys = replayedKeys(savedBytes(s2.saved));
-    expect(keys).toContainEqual([REG_OP.value, 'Software\\Example']);
-    expect(keys).toContainEqual([REG_OP.dirMake, 'C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data']);
-    expect(keys).toContainEqual([
-      REG_OP.filePut,
-      'C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data\\ir.wav',
-    ]);
-    expect(keys).toContainEqual([REG_OP.filePut, 'C:\\Projects\\song.flp']);
-    expect(keys.some(([, k]) => k.endsWith('temp.txt'))).toBe(false);
-    expect(keys.some(([, k]) => k.toLowerCase().startsWith('c:\\ss'))).toBe(false);
+    expect(replayedKeys(savedBytes(s2.saved))).toEqual([[REG_OP.value, 'Software\\Example']]);
+    expect(s2.userFiles.byGuestPath('C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data')?.size).toBeNull();
+    expect(
+      s2.userFiles.byGuestPath('C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data\\ir.wav')?.size,
+    ).toBe(2);
+    expect(s2.userFiles.byGuestPath('C:\\Projects\\song.flp')?.size).toBe(3);
+    expect(s2.userFiles.byGuestPath('C:\\Users\\user\\Documents\\temp.txt')).toBeUndefined();
+    expect(s2.userFiles.byGuestPath('C:\\ss\\state\\hkcu.log')).toBeUndefined();
     s2.close();
   });
 
   it('rewrites hkcu.log immediately on open when stale op 5..7 file records exist in hkcu.log', async () => {
     const regRec = value('Theme', 'Ash');
-    const staleFile = fileRecord('C:\\Users\\user\\Documents\\legacy.txt', Uint8Array.from([1, 2, 3, 4, 5]));
+    const staleFile = recordBytes(
+      REG_OP.filePut,
+      'C:\\Users\\user\\Documents\\legacy.txt',
+      '',
+      0,
+      Uint8Array.from([1, 2, 3, 4, 5]),
+    );
     const combined = new Uint8Array(regRec.length + staleFile.length);
     combined.set(regRec, 0);
     combined.set(staleFile, regRec.length);
@@ -686,44 +827,31 @@ describe('regstore: the saved registry when the file cannot be read', () => {
 });
 
 describe('regstore: the OPFS user files on replay and on write', () => {
-  it('replays an empty user file as an empty file', async () => {
+  it('mounts metadata for empty files and more than 512 files beyond the former byte limits', async () => {
     const t = opfsTree();
+    const files = Array.from({ length: 600 }, (_, i) =>
+      t.put('Users/user/Documents/f' + i + '.wav', new Uint8Array(0), i === 0 ? 300 * 1048576 : 1048576),
+    );
     t.put('Users/user/Documents/empty.txt', new Uint8Array(0));
+    const opens = files.map((f) => vi.spyOn(f, 'createSyncAccessHandle'));
+    const log = vi.fn();
     vi.stubGlobal('navigator', { storage: t.storage });
-    const s = await openRegState(vi.fn());
-    expect(replayedKeys(savedBytes(s.saved))).toContainEqual([REG_OP.filePut, 'C:\\Users\\user\\Documents\\empty.txt']);
-    s.close();
-  });
-
-  it('replays a user file bigger than the old 100 MiB budget whole, copied in parts', async () => {
-    const t = opfsTree();
-    const size = 100 * 1024 * 1024 + 4096;
-    const data = new Uint8Array(size);
-    for (let i = 0; i < size; i++) data[i] = (i * 31) & 255;
-    t.put('Users/user/Documents/big.flp', data);
-    vi.stubGlobal('navigator', { storage: t.storage });
-    const logs: [string, string][] = [];
-    const s = await openRegState((level, text) => logs.push([level, text]));
-    const bytes = savedBytes(s.saved);
-    const at = Buffer.from(bytes.buffer).indexOf(Buffer.from(data.subarray(0, 64)));
-    expect(at).toBeGreaterThan(0);
-    expect(Buffer.compare(Buffer.from(bytes.buffer, at, size), Buffer.from(data.buffer))).toBe(0);
-    expect(logs.filter(([level]) => level === 'warn')).toEqual([]);
-    s.close();
-  });
-
-  it('does not replay a file over the per-file limit, and says which one it left out', async () => {
-    const t = opfsTree();
-    t.put('Users/user/Documents/huge.bin', new Uint8Array(0), MAX_FILE_BYTES + 1);
-    t.put('Users/user/Documents/ok.txt', Uint8Array.from([1, 2]));
-    vi.stubGlobal('navigator', { storage: t.storage });
-    const logs: [string, string][] = [];
-    const s = await openRegState((level, text) => logs.push([level, text]));
-    const keys = replayedKeys(savedBytes(s.saved));
-    expect(keys.some(([, k]) => k.endsWith('huge.bin'))).toBe(false);
-    expect(keys).toContainEqual([REG_OP.filePut, 'C:\\Users\\user\\Documents\\ok.txt']);
-    expect(logs).toContainEqual(['warn', expect.stringContaining('OPFS replay skips /Users/user/Documents/huge.bin')]);
-    s.close();
+    const state = await openRegState(log);
+    expect(state.saved.length).toBe(0);
+    expect(state.userFiles.byGuestPath('C:\\Users\\user\\Documents\\empty.txt')?.size).toBe(0);
+    expect(state.userFiles.byGuestPath('C:\\Users\\user\\Documents\\f0.wav')).toMatchObject({
+      size: 300 * 1048576,
+      modified: 123,
+    });
+    for (let i = 1; i < files.length; i++) {
+      expect(state.userFiles.byGuestPath('C:\\Users\\user\\Documents\\f' + i + '.wav')?.size).toBe(1048576);
+    }
+    expect(opens.every((open) => open.mock.calls.length === 0)).toBe(true);
+    expect(files.every((file) => file.bytesRead === 0)).toBe(true);
+    expect(log.mock.calls.filter(([level]) => level === 'warn')).toEqual([]);
+    state.releaseSaved();
+    expect(state.userFiles.byGuestPath('C:\\Users\\user\\Documents\\f599.wav')?.size).toBe(1048576);
+    state.close();
   });
 
   it('an interrupted write leaves the old file as it was, whole and unmixed', async () => {
@@ -734,7 +862,9 @@ describe('regstore: the OPFS user files on replay and on write', () => {
     const s = await openRegState((level, text) => logs.push([level, text]));
     s.releaseSaved();
     t.tree.failWrites = true;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9, 9, 9, 9])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([9, 9, 9, 9]))),
+    ).toBe(true);
     await s.flush();
     t.tree.failWrites = false;
     expect(keep.data).toEqual(Uint8Array.from([1, 2, 3]));
@@ -747,22 +877,27 @@ describe('regstore: the OPFS user files on replay and on write', () => {
     const docs = t.get('Users/user/Documents') as MemDir;
     expect([...docs.children.keys()]).toEqual(['keep.txt']);
     const again = await openRegState(vi.fn());
-    const bytes = savedBytes(again.saved);
-    expect(Buffer.from(bytes).includes(Buffer.from([1, 2, 3]))).toBe(true);
-    expect(Buffer.from(bytes).includes(Buffer.from([9, 9, 9, 9]))).toBe(false);
+    expect(savedBytes(again.saved)).toHaveLength(0);
+    const mounted = again.userFiles.byGuestPath('C:\\Users\\user\\Documents\\keep.txt')!;
+    await again.userFiles.pool.open(mounted.path);
+    const bytes = new Uint8Array(3);
+    expect(again.userFiles.transfer(mounted.path, 0, bytes, false)).toBe(true);
+    expect(bytes).toEqual(Uint8Array.of(1, 2, 3));
     again.close();
   });
 
-  it('retries a file that the previous Worker still holds, at the start and when it is written', async () => {
+  it('does not acquire a lock during startup, and retries a whole-file write when locked', async () => {
     const t = opfsTree();
     const keep = t.put('Users/user/Documents/keep.txt', Uint8Array.from([1, 2, 3]));
     keep.locks = 1;
     vi.stubGlobal('navigator', { storage: t.storage });
     const s = await openRegState(vi.fn());
-    expect(keep.locks).toBe(0);
+    expect(keep.locks).toBe(1);
     s.releaseSaved();
     keep.locks = 1;
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([4, 5])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([4, 5]))),
+    ).toBe(true);
     await s.flush();
     expect(keep.locks).toBe(0);
     expect(keep.data).toEqual(Uint8Array.from([4, 5]));
@@ -776,7 +911,9 @@ describe('regstore: the OPFS user files on replay and on write', () => {
     const logs: [string, string][] = [];
     const s = await openRegState((level, text) => logs.push([level, text]));
     s.releaseSaved();
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\keep.txt', Uint8Array.from([9, 9, 9, 9])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\keep.txt', '', 0, Uint8Array.from([9, 9, 9, 9]))),
+    ).toBe(true);
     await s.flush();
     expect(keep.data).toEqual(Uint8Array.from([9, 9, 9, 9]));
     expect([...(t.get('Users/user/Documents') as MemDir).children.keys()]).toEqual(['keep.txt']);
@@ -789,95 +926,50 @@ describe('regstore: the OPFS user files on replay and on write', () => {
     const report = t.put('Users/user/Documents/.ss-tmp-report.txt', Uint8Array.from([4, 5, 6]));
     vi.stubGlobal('navigator', { storage: t.storage });
     const s = await openRegState(vi.fn());
-    expect(replayedKeys(savedBytes(s.saved))).toContainEqual([
-      REG_OP.filePut,
-      'C:\\Users\\user\\Documents\\.ss-tmp-report.txt',
-    ]);
+    expect(s.userFiles.byGuestPath('C:\\Users\\user\\Documents\\.ss-tmp-report.txt')?.size).toBe(3);
     s.releaseSaved();
-    expect(s.put(fileRecord('C:\\Users\\user\\Documents\\.ss-tmp-report.txt', Uint8Array.from([7])))).toBe(true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\.ss-tmp-report.txt', '', 0, Uint8Array.from([7]))),
+    ).toBe(true);
     await s.flush();
     expect(report.data).toEqual(Uint8Array.from([7]));
     expect((t.get('Users/user/Documents') as MemDir).children.get('.ss-tmp-report.txt')).toBe(report);
     s.close();
     const again = await openRegState(vi.fn());
-    expect(replayedKeys(savedBytes(again.saved))).toContainEqual([
-      REG_OP.filePut,
-      'C:\\Users\\user\\Documents\\.ss-tmp-report.txt',
-    ]);
+    expect(again.userFiles.byGuestPath('C:\\Users\\user\\Documents\\.ss-tmp-report.txt')?.size).toBe(1);
     again.close();
   });
 
-  it('reads only the first and the last byte of a user file at start-up, and the bytes when the guest copies them', async () => {
+  it('leaves a read failure to the first actual I/O and keeps the other files available', async () => {
     const t = opfsTree();
-    const data = new Uint8Array(3 * 1024 * 1024).fill(7);
-    const big = t.put('Users/user/Documents/big.flp', data);
-    vi.stubGlobal('navigator', { storage: t.storage });
-    const s = await openRegState(vi.fn());
-    expect(s.saved.length).toBeGreaterThan(data.length);
-    expect(big.bytesRead).toBe(2);
-    savedBytes(s.saved);
-    expect(big.bytesRead).toBe(2 + data.length);
-    s.close();
-  });
-
-  it('uses getFile only for a profile handle without the sync access API', async () => {
-    const t = opfsTree();
-    const data = Uint8Array.of(3, 1, 4);
-    const sync = t.put('sync.bin', data);
-    const noSync = t.put('zz-file-only.bin', data);
-    Object.defineProperty(noSync, 'createSyncAccessHandle', { value: undefined });
-    const getSyncFile = vi.spyOn(sync, 'getFile');
-    const getFile = vi.spyOn(noSync, 'getFile');
+    const bad = t.put('bad.bin', Uint8Array.of(1, 2, 3));
+    bad.badRange = [1, 2];
+    const ok = t.put('ok.txt', Uint8Array.of(4, 5));
     vi.stubGlobal('navigator', { storage: t.storage });
     const state = await openRegState(vi.fn());
-    const bytes = savedBytes(state.saved);
-    const rec = fileRecord('C:\\zz-file-only.bin', data);
-    expect(bytes.slice(-rec.length)).toEqual(rec);
-    expect(getFile).toHaveBeenCalledOnce();
-    expect(getSyncFile).not.toHaveBeenCalled();
-    state.releaseSaved();
+    expect(state.userFiles.byGuestPath('C:\\bad.bin')?.size).toBe(3);
+    expect(bad.open).toBe(0);
+    await state.userFiles.pool.open('bad.bin');
+    expect(state.userFiles.transfer('bad.bin', 0, new Uint8Array(3), false)).toBe(false);
+    await state.userFiles.pool.open('ok.txt');
+    const bytes = new Uint8Array(2);
+    expect(state.userFiles.transfer('ok.txt', 0, bytes, false)).toBe(true);
+    expect(bytes).toEqual(Uint8Array.of(4, 5));
     state.close();
-  });
-
-  it('does not replay a file whose bytes cannot all be read, and says which one it left out', async () => {
-    const t = opfsTree();
-    t.put('Users/user/Documents/cut.bin', Uint8Array.from([1, 2, 3]), 10);
-    t.put('Users/user/Documents/ok.txt', Uint8Array.from([1, 2]));
-    vi.stubGlobal('navigator', { storage: t.storage });
-    const logs: [string, string][] = [];
-    const s = await openRegState((level, text) => logs.push([level, text]));
-    const keys = replayedKeys(savedBytes(s.saved));
-    expect(keys.some(([, k]) => k.endsWith('cut.bin'))).toBe(false);
-    expect(keys).toContainEqual([REG_OP.filePut, 'C:\\Users\\user\\Documents\\ok.txt']);
-    expect(logs).toContainEqual(['warn', expect.stringContaining('OPFS replay skips /Users/user/Documents/cut.bin')]);
-    s.close();
-  });
-
-  it('a read that fails part way through a file leaves that file out, replays the files after it, and does not fail the start', async () => {
-    const t = opfsTree();
-    const bad = t.put('Users/user/Documents/bad.bin', new Uint8Array(3 * 1024 * 1024).fill(3));
-    bad.badRange = [1.5 * 1024 * 1024, 2 * 1024 * 1024];
-    t.put('Users/user/Documents/zz-after.txt', Uint8Array.from([1, 2]));
-    vi.stubGlobal('navigator', { storage: t.storage });
-    const logs: [string, string][] = [];
-    const s = await openRegState((level, text) => logs.push([level, text]));
-    const bytes = savedBytes(s.saved);
-    const keys = replayedKeys(bytes);
-    expect(keys.some(([op, k]) => op === REG_OP.filePut && k.endsWith('bad.bin'))).toBe(false);
-    expect(keys).toContainEqual([REG_OP.filePut, 'C:\\Users\\user\\Documents\\zz-after.txt']);
-    expect(logs).toContainEqual([
-      'warn',
-      expect.stringContaining('OPFS replay skips /Users/user/Documents/bad.bin: 1048576 of 3145728 bytes'),
-    ]);
-    expect(logs).toContainEqual(['warn', 'OPFS replay copy failures: 1']);
-    expect(Buffer.from(bytes).includes(Buffer.alloc(64, 3))).toBe(false);
-    s.close();
+    expect(bad.open).toBe(0);
+    expect(ok.open).toBe(0);
   });
 });
 
 describe('regstore: the journal compaction writes hkcu.log as a whole', () => {
   const regRec = value('Theme', 'Ash');
-  const staleFile = fileRecord('C:\\Users\\user\\Documents\\legacy.txt', Uint8Array.from([1, 2, 3, 4, 5]));
+  const staleFile = recordBytes(
+    REG_OP.filePut,
+    'C:\\Users\\user\\Documents\\legacy.txt',
+    '',
+    0,
+    Uint8Array.from([1, 2, 3, 4, 5]),
+  );
   const combined = new Uint8Array(regRec.length + staleFile.length);
   combined.set(regRec, 0);
   combined.set(staleFile, regRec.length);

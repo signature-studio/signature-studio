@@ -38,7 +38,6 @@ const SAVE: FileDlgRequest = {
 const GUEST = 'C:\\Users\\user\\Documents\\Song.flp';
 const TARGET = '/Users/user/Documents/Song.flp';
 
-const bytes = (...b: number[]): ArrayBuffer => new Uint8Array(b).buffer;
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
 
 let dir: FakeDir;
@@ -65,18 +64,24 @@ async function openSave(files: EngineFiles, id: number) {
 }
 
 describe('the Save target the person chose (A-16)', () => {
-  it('is copied once: the engine write of that file takes it, and a later save of the same file is not copied there', async () => {
+  it('passes the OPFS path to the engine and records a completed in-place save', async () => {
     const files = new EngineFiles(() => {});
     const w = await openSave(files, 1);
     w.answer({ paths: [TARGET], filterIndex: 0 });
     await settle();
-    expect(w.done).toHaveBeenCalledWith({ ok: true, typeIndex: 1, items: [{ role: 'S', path: GUEST }] });
+    expect(w.done).toHaveBeenCalledWith({
+      ok: true,
+      typeIndex: 1,
+      items: [{ role: 'S', path: GUEST, opfs: { path: TARGET, size: 0, modified: 0 } }],
+    });
     w.dispose();
     expect(files.pendingSaves.size).toBe(1);
 
     const target = files.takePendingSave(GUEST);
     expect(target).toBe(TARGET);
-    expect(await files.copyToOpfs({ guestPath: GUEST, size: 3, data: bytes(1, 2, 3) }, target!)).toBe(TARGET);
+    await new OpfsFs(dir as never).write(TARGET, Uint8Array.of(1, 2, 3));
+    files.recordSaved({ guestPath: GUEST, size: 3, opfsPath: TARGET });
+    expect(files.savedBack).toEqual([expect.objectContaining({ guest: GUEST, opfs: TARGET, size: 3 })]);
     expect(new Uint8Array(await files.readCopy(TARGET))).toEqual(new Uint8Array([1, 2, 3]));
 
     expect(files.takePendingSave(GUEST)).toBeNull();
@@ -89,6 +94,25 @@ describe('the Save target the person chose (A-16)', () => {
     w.answer({ paths: [TARGET], filterIndex: 0 });
     await settle();
     expect(files.takePendingSave(GUEST.toLowerCase())).toBe(TARGET);
+  });
+
+  it('passes replacement metadata only after the picker selected the existing file, without modifying its bytes', async () => {
+    const fs = new OpfsFs(dir as never);
+    await fs.write(TARGET, Uint8Array.of(1, 2, 3));
+    const files = new EngineFiles(() => {});
+    const w = await openSave(files, 1);
+    w.answer({ paths: [TARGET], filterIndex: 0 });
+    await settle();
+    expect(w.done).not.toHaveBeenCalled();
+    w.answer({ paths: [TARGET], filterIndex: 0, replace: true });
+    await settle();
+    expect(w.done).toHaveBeenCalledWith({
+      ok: true,
+      typeIndex: 1,
+      items: [{ role: 'S', path: GUEST, replace: true, opfs: { path: TARGET, size: 3, modified: expect.any(Number) } }],
+    });
+    expect(new Uint8Array(await files.readCopy(TARGET))).toEqual(Uint8Array.of(1, 2, 3));
+    w.dispose();
   });
 
   it('a Save dialog cancelled after another answered one drops the target not written yet, so a later save is not copied over it', async () => {

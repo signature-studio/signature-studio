@@ -1,13 +1,13 @@
 // The engine's Open / Save dialogs answered by the file manager window (decision 0216 stage 2, opfs1). The engine is suspended in IFileOpenDialog::Show / IFileSaveDialog::Show (decision 0193); the page
 // shows the window in selection mode (files/explorer.ts), the person chooses a file of the browser's storage (OPFS) instead of one of the computer, and the answer is the same FileDlgAnswer as before:
-//   Open  -> the chosen File objects (read from the OPFS) with the guest paths they get on the engine's virtual volume; a project (.flp) brings the files next to it
-//   Save  -> the guest path of the target; when the engine has finished writing it, the bytes are copied back to the chosen OPFS path (the 'saved-file' message of decision 0193)
+//   Open  -> the chosen OPFS metadata with the guest paths on the virtual volume; a project (.flp) brings the files next to it
+//   Save  -> the guest writes the chosen OPFS path directly.
 // A transient user activation is not needed anywhere here: nothing opens a browser chooser.
 import './files.css';
 import { OpfsFs, describeError } from './opfs.ts';
 import { baseName, joinPath, normalizePath, parentOf, uniqueName } from './paths.ts';
 import { Explorer } from './explorer.ts';
-import { failCode, filesUsage } from './usage.ts';
+import { filesUsage } from './usage.ts';
 import {
   configOf,
   folderAnswer,
@@ -33,7 +33,7 @@ export interface EngineDialogRecord {
 export class EngineFiles {
   private fsP: Promise<OpfsFs> | null = null;
   private lastDir = '/';
-  /** the guest path (lower case) of every Save target the person chose -> the OPFS path to copy the finished file to; an entry is taken out by the engine's write of that file (takePendingSave), and the rest are dropped when a dialog ends unanswered or the engine ends (forgetPendingSaves) */
+  /** Tracks selected OPFS saves so the first completion is listed instead of offered as a browser download. */
   readonly pendingSaves = new Map<string, string>();
   /** for the tests: what the dialogs were answered with, and the files copied back to the OPFS */
   readonly answers: EngineDialogRecord[] = [];
@@ -96,7 +96,7 @@ export class EngineFiles {
               cancel('cancelled by the person');
               return;
             }
-            void this.answer(id, ex, fs, config.mode, r.paths, r.filterIndex + 1).then((a) => {
+            void this.answer(id, ex, fs, config.mode, r.paths, r.filterIndex + 1, r.replace).then((a) => {
               if (!disposed) {
                 if (a) {
                   filesUsage.c.engine.answered++;
@@ -148,6 +148,7 @@ export class EngineFiles {
     mode: string,
     paths: string[],
     typeIndex: number,
+    replace?: true,
   ): Promise<FileDlgAnswer | null> {
     try {
       if (mode === 'save') {
@@ -157,10 +158,30 @@ export class EngineFiles {
           ex.say(`${target}: the name cannot be given to the engine's volume.`, true);
           return null;
         }
+        const existing = await fs.stat(target);
+        if (existing?.kind === 'directory') {
+          ex.say(`${target}: a folder cannot be a Save target.`, true);
+          return null;
+        }
+        if (existing && !replace) {
+          ex.say(`${target} already exists. Confirm replacement or choose a different name.`, true);
+          return null;
+        }
         this.pendingSaves.set(guest.toLowerCase(), target);
         this.lastDir = parentOf(target);
         this.answers.push({ id, mode, items: [['S', guest, 0]], note: '', unpackedZip: null, at: Date.now() });
-        return { ok: true, typeIndex, items: [{ role: 'S', path: guest }] };
+        return {
+          ok: true,
+          typeIndex,
+          items: [
+            {
+              role: 'S',
+              path: guest,
+              opfs: { path: target, size: existing?.size ?? 0, modified: existing?.modified ?? 0 },
+              ...(existing ? { replace: true } : {}),
+            },
+          ],
+        };
       }
       if (mode === 'folder') {
         const dir = paths[0]!;
@@ -170,7 +191,8 @@ export class EngineFiles {
           return null;
         }
         const items: FileDlgItem[] = [{ role: 'D', path: pf.value.folder }];
-        for (const it of pf.value.items) items.push({ role: 'E', path: it.guest, file: await fs.read(it.opfs) });
+        for (const it of pf.value.items)
+          items.push({ role: 'E', path: it.guest, opfs: { path: it.opfs, size: it.size, modified: it.modified } });
         if (pf.value.note) this.log('warn', pf.value.note);
         this.lastDir = parentOf(dir);
         this.answers.push({
@@ -238,11 +260,16 @@ export class EngineFiles {
             dir,
             (await fs.list(dir, true))
               .filter((e) => e.kind === 'file')
-              .map((e) => ({ name: e.name, path: e.path, size: e.size })),
+              .map((e) => ({ name: e.name, path: e.path, size: e.size, modified: e.modified })),
           );
       }
       const plan = planOpen(
-        chosen.map((p, i) => ({ name: baseName(p), path: normalizePath(p), size: stats[i]!.size })),
+        chosen.map((p, i) => ({
+          name: baseName(p),
+          path: normalizePath(p),
+          size: stats[i]!.size,
+          modified: stats[i]!.modified,
+        })),
         (dir) => sibCache.get(dir) ?? [],
       );
       if (!plan.ok) {
@@ -250,7 +277,8 @@ export class EngineFiles {
         return null;
       }
       const items: FileDlgItem[] = [];
-      for (const it of plan.value.items) items.push({ role: it.role, path: it.guest, file: await fs.read(it.opfs) });
+      for (const it of plan.value.items)
+        items.push({ role: it.role, path: it.guest, opfs: { path: it.opfs, size: it.size, modified: it.modified } });
       if (plan.value.note) this.log('warn', plan.value.note);
       if (chosen.length === 1) this.lastDir = parentOf(chosen[0]!);
       this.answers.push({
@@ -268,35 +296,17 @@ export class EngineFiles {
     }
   }
 
-  /** the engine finished writing a Save target the person chose (takePendingSave): its bytes are copied to that OPFS path; returns the path, or null when the copy failed */
-  async copyToOpfs(f: { guestPath: string; size: number; data: ArrayBuffer }, target: string): Promise<string | null> {
-    const rec: { guest: string; opfs: string; size: number; at: number; error?: string } = {
-      guest: f.guestPath,
-      opfs: target,
-      size: f.size,
-      at: Date.now(),
-    };
-    try {
-      const fs = await this.fs();
-      await fs.write(target, new Uint8Array(f.data));
-      this.log(
-        'info',
-        `the file the engine saved (${f.size} bytes) was copied to the browser's storage (the name is not written here)`,
-      );
-      this.savedBack.push(rec);
-      filesUsage.c.engine.savedBack++;
-      return target;
-    } catch (e) {
-      rec.error = describeError(e);
-      this.savedBack.push(rec);
-      filesUsage.c.engine.savedBackFailed++;
-      filesUsage.fail(e);
-      this.log('warn', `failed to copy saved file to OPFS: ${failCode(e)}`);
-      return null;
-    }
+  /** Record an OPFS save that the guest has already committed. */
+  recordSaved(f: { guestPath: string; size: number; opfsPath: string }): void {
+    this.savedBack.push({ guest: f.guestPath, opfs: f.opfsPath, size: f.size, at: Date.now() });
+    filesUsage.c.engine.savedBack++;
   }
 
-  /** the bytes of a copy made by copyToOpfs (a test aid: the list of the written files keeps no bytes) */
+  async readSaved(opfsPath: string): Promise<File> {
+    return (await this.fs()).read(opfsPath);
+  }
+
+  /** Test aid: get the bytes of a completed save. */
   async readCopy(opfsPath: string): Promise<ArrayBuffer> {
     return (await (await this.fs()).read(opfsPath)).arrayBuffer();
   }

@@ -1,6 +1,6 @@
 // Issue #1502: the Recent list of a project the person opened, kept across a reload. FL keeps its list in the registry (the values "1" to "49" under MRU: "1" is the newest, a REG_SZ
 // with the project's path; the reads are in #1409). FL's exit does not write it here (its shutdown does not return: pm-work/findings/recent-1502.md), so the page records the open:
-// the project's content goes into the journal as a user's file (reg-journal.ts op 5) and its path into the list (the value records, as lift/runtime/ss_reg.c writes them).
+// the path goes into the list (the value records, as lift/runtime/ss_reg.c writes them). The project's content is not kept here (the user's files are streamed, Issue #2250).
 // Pure: the Worker holds the journal (regstore.ts). The key and the value names are FL's own (the ones FL reads), not a table of files.
 
 import { parseRecord, REG_OP } from './reg-journal.ts';
@@ -87,9 +87,4 @@ export function recentAfterOpen(list: readonly string[], path: string): { list: 
     records.push(recordBytes(REG_OP.value, RECENT_KEY, String(i + 1), RECENT_TYPE, utf16Bytes(`${next[i]}\u0000`)));
   }
   return { list: next, records };
-}
-
-/** a user's file as the journal keeps it (op 5: the path is the key, the name and the type are empty, the data is the content) */
-export function fileRecord(path: string, data: Uint8Array): Uint8Array {
-  return recordBytes(REG_OP.filePut, path, '', 0, data);
 }

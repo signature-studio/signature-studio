@@ -1,9 +1,10 @@
 // Issue #1383: HKCU registry records (ops 1..4) persist in /ss/state/hkcu.log via a synchronous Worker access handle.
-// User profile files & folders (ops 5..7, C:\Users\user\...) persist directly in OPFS under /Users/user/... so they are visible in Manage files and replayed into VFS on startup.
+// OPFS user files are mounted separately by metadata; native VFS profile mutations that still use ops 5..7 are never appended to hkcu.log.
 
-import { MAX_FILE_BYTES, MAX_TOTAL_BYTES } from './filedlg.ts';
+import { isValidGuestPath } from './filedlg.ts';
+import { ACQUIRE_TRIES, ACQUIRE_WAIT_MS, OpfsFs, whileHeld } from '../files/opfs.ts';
+import { OpfsUserFiles, opfsStreamStore, type OpfsDirLike } from './opfs-stream.ts';
 import {
-  encodeRecord,
   guestPathToOpfsParts,
   isFileOp,
   opfsPartsToGuestPath,
@@ -17,13 +18,9 @@ import {
 
 export const REG_STATE_DIR: readonly string[] = ['ss', 'state'];
 export const REG_STATE_FILE = 'hkcu.log';
-/** the most bytes the HKCU registry records may take (Issue #1383: 100 MB); the OPFS user files have their own budget (filedlg.ts) */
+/** The HKCU journal budget does not apply to OPFS user files. */
 export const REG_STATE_LIMIT = 100 * 1024 * 1024;
 const COMPACT_MIN = 4 * 1024 * 1024;
-const ACQUIRE_TRIES = 50,
-  ACQUIRE_WAIT_MS = 100;
-/** a saved OPFS file is read in parts of this size, through a scratch buffer (the engine's memory is shared, and a sync access handle takes no shared buffer) */
-const SAVED_READ_CHUNK = 1024 * 1024;
 
 type Log = (level: 'info' | 'warn', text: string) => void;
 
@@ -53,7 +50,7 @@ interface StateFile {
   readonly kind?: 'file';
   createSyncAccessHandle(): Promise<SyncAccess>;
   createWritable(): Promise<StateWritable>;
-  getFile?(): Promise<Pick<File, 'size' | 'arrayBuffer'>>;
+  getFile(): Promise<Pick<File, 'size' | 'lastModified'>>;
 }
 interface StateDir {
   readonly kind?: 'directory';
@@ -63,122 +60,19 @@ interface StateDir {
   entries?(): AsyncIterable<[string, StateDir | StateFile]>;
 }
 
-/** the saved records the engine replays before the guest runs, in replay order. The guest asks for the length first and then has the records copied into its memory; an OPFS user file's bytes are read from its handle at that time */
+/** The HKCU records the engine replays before the guest runs. */
 export interface SavedRecords {
   readonly length: number;
   copyTo(dst: Uint8Array, at: number): void;
 }
 
-/** an OPFS user file: its record's header, then its bytes, which are read from the open handle when the guest copies them. The handle is held from start-up until releaseSaved(): the guest's import is synchronous and cannot await createSyncAccessHandle() at copy time, so one handle per replayed user file is open meanwhile */
-interface SavedFile {
-  readonly header: Uint8Array;
-  readonly handle: SyncAccess;
-  readonly size: number;
-  /** the file's OPFS path, for the log */
-  readonly path: string;
-  /** the guest path of the folder that holds the file */
-  readonly folder: string;
-}
-type SavedPart = { readonly bytes: Uint8Array } | SavedFile;
-
-/** the saved records as parts: bytes that are kept (the HKCU image, the record headers) and the open handles of the OPFS user files whose bytes are read when the guest copies them */
-class SavedImage implements SavedRecords {
-  private parts: SavedPart[];
-  private total: number;
-  private readonly log: Log;
-  constructor(parts: SavedPart[], log: Log) {
-    this.parts = parts;
-    this.log = log;
-    this.total = parts.reduce((n, p) => n + ('handle' in p ? p.header.length + p.size : p.bytes.length), 0);
-  }
-  get length(): number {
-    return this.total;
-  }
-  /** the length of each file is fixed by collectProfileParts (its handle's size, which no one else changes while the handle is held). A file whose bytes cannot all be read is not replayed: its record is replaced by one of the same length that re-makes its folder (the replay has made it already), so the replay goes on past it and nothing else is left out */
-  copyTo(dst: Uint8Array, at: number): void {
-    let scratch: Uint8Array | null = null;
-    let skipped = 0;
-    let p = at;
-    for (const part of this.parts) {
-      if (!('handle' in part)) {
-        dst.set(part.bytes, p);
-        p += part.bytes.length;
-        continue;
-      }
-      scratch ??= new Uint8Array(SAVED_READ_CHUNK);
-      const total = part.header.length + part.size;
-      dst.set(part.header, p);
-      let off = 0;
-      while (off < part.size) {
-        const n = Math.min(SAVED_READ_CHUNK, part.size - off);
-        const got = readInto(part.handle, scratch, n, off);
-        dst.set(scratch.subarray(0, got), p + part.header.length + off);
-        off += got;
-        if (got < n) break;
-      }
-      if (off < part.size) {
-        skipped++;
-        const standIn = folderStandIn(part.folder, total);
-        dst.set(standIn, p);
-        dst.fill(0, p + standIn.length, p + total);
-        this.log(
-          'warn',
-          `OPFS replay skips /${part.path}: ${off} of ${part.size} bytes could not be read, so the file is not replayed`,
-        );
-      }
-      p += total;
-    }
-    if (skipped > 0) this.log('warn', `OPFS replay copy failures: ${skipped}`);
-  }
-  /** the start-up replay is over: the handles are closed and the bytes let go */
-  release(): void {
-    for (const part of this.parts) {
-      if (!('handle' in part)) continue;
-      try {
-        part.handle.close();
-      } catch {
-        /* already closed */
-      }
-    }
-    this.parts = [];
-    this.total = 0;
-  }
-}
-
-/** the header of a record of `len` bytes that replays as the re-making of the folder `folder`: the replay makes that folder already, so the record changes nothing. Its payload (the rest of the record) is never read by the replay */
-function folderStandIn(folder: string, len: number): Uint8Array {
-  const hdr = encodeRecord(REG_OP.dirMake, folder, '', 0, new Uint8Array(0));
-  new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength).setUint32(hdr.length - 4, len - hdr.length, true);
-  return hdr;
-}
-
-/** reads file bytes [at, at + n) into buf[0..): the count read (short when the handle could not give them all) */
-function readInto(h: SyncAccess, buf: Uint8Array, n: number, at: number): number {
-  let got = 0;
-  try {
-    while (got < n) {
-      const r = h.read(buf.subarray(got, n), { at: at + got });
-      if (r <= 0) break;
-      got += r;
-    }
-  } catch {
-    /* the caller reports the short read */
-  }
-  return got;
-}
-
-/** true when the first and the last byte of a file of `size` bytes can be read: the check a file gets before it is kept. Its bytes are not read here */
-function probeable(h: SyncAccess, size: number, probe: Uint8Array): boolean {
-  if (size === 0) return true;
-  return readInto(h, probe, 1, 0) === 1 && readInto(h, probe, 1, size - 1) === 1;
-}
-
 export interface RegState {
-  /** the records the engine replays before the guest runs (HKCU registry + real OPFS C:\ tree excluding /ss); released by releaseSaved() */
+  readonly userFiles: OpfsUserFiles;
+  /** HKCU only; the OPFS tree is mounted separately. */
   readonly saved: SavedRecords;
   /** the HKCU registry records alone (the recent list is read from them); empty after releaseSaved() */
   readonly registry: Uint8Array;
-  /** Issue #1816: the start-up replay is over: the saved records are let go (the journal and the file are not touched: put, flush, discard and close work as before). OPFS writes wait for this, so that no write meets a handle the replay holds */
+  /** Release the HKCU replay image once the guest has copied it. */
   releaseSaved(): void;
   /** the bytes of /ss/state/hkcu.log now */
   readonly bytes: number;
@@ -192,15 +86,8 @@ export interface RegState {
 }
 
 /** acquires a sync access handle, retrying while an earlier Worker closes it on reload or concurrent access */
-async function acquireSyncHandle(f: StateFile): Promise<SyncAccess> {
-  for (let tries = 0; ; tries++) {
-    try {
-      return await f.createSyncAccessHandle();
-    } catch (e) {
-      if (tries >= ACQUIRE_TRIES) throw e;
-      await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
-    }
-  }
+function acquireSyncHandle(f: StateFile): Promise<SyncAccess> {
+  return whileHeld(() => f.createSyncAccessHandle());
 }
 
 /** acquires the sync access handle for /ss/state/hkcu.log, retrying while an earlier Worker closes it on reload */
@@ -276,101 +163,47 @@ async function listEntries(dir: StateDir): Promise<[string, StateDir | StateFile
   return out.sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-/** the header of a filePut record whose payload (size bytes) follows it in the saved records */
-function fileHeader(guestPath: string, size: number): Uint8Array {
-  const hdr = encodeRecord(REG_OP.filePut, guestPath, '', 0, new Uint8Array(0));
-  new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength).setUint32(hdr.length - 4, size, true);
-  return hdr;
-}
-
-/** Walks OPFS root `/` (skipping reserved `/ss` and `.ss-probe-*`) and synthesizes dirMake + filePut records for guest VFS replay on boot.
- * A file's length is its handle's size: its bytes are read when the guest copies them (SavedImage), so nothing is read twice at start-up. Every file is replayed, an empty one too; a file over MAX_FILE_BYTES, one that does not fit MAX_TOTAL_BYTES, or one that cannot be read is not, and each such entry is logged. */
-async function collectProfileParts(root: StateDir, log: Log): Promise<SavedPart[]> {
-  if (typeof root.entries !== 'function') return [];
-  const out: SavedPart[] = [];
-  let used = 0;
-  let skipped = 0;
-  const skip = (path: string, why: string): void => {
-    skipped++;
-    log('warn', `OPFS replay skips /${path}: ${why}`);
-  };
-  const probe = new Uint8Array(1);
-
+/** Walk the visible OPFS tree without opening access handles or reading file data. */
+async function collectProfile(root: StateDir, files: OpfsUserFiles, log: Log): Promise<void> {
   const walk = async (dir: StateDir, parts: readonly string[]): Promise<void> => {
-    if (typeof dir.entries !== 'function') return;
-    for (const [name, handle] of await listEntries(dir)) {
-      if (parts.length === 0) {
-        const lower = name.toLowerCase();
-        if (lower === 'ss' || lower.startsWith('.ss-probe-')) continue;
-      }
-      const next = [...parts, name];
-      const path = next.join('/');
-      const guestPath = opfsPartsToGuestPath(next);
-      if (handle.kind === 'directory') {
-        const rec = encodeRecord(REG_OP.dirMake, guestPath, '', 0, new Uint8Array(0));
-        if (used + rec.length <= MAX_TOTAL_BYTES) {
-          out.push({ bytes: rec });
-          used += rec.length;
-        } else {
-          skip(path, 'the replay budget is used up');
-        }
-        await walk(handle as StateDir, next);
-      } else if (handle.kind === 'file') {
-        const f = handle as StateFile;
-        let sh: SyncAccess | null = null;
-        try {
-          // The guest import is synchronous. Only handles without the sync API (e.g. test mocks)
-          // need to materialize their File payload before replay.
-          const canSync = typeof f.createSyncAccessHandle === 'function';
-          const file = canSync ? null : await f.getFile?.();
-          if (canSync) sh = await acquireSyncHandle(f);
-          if (!file && !sh) throw new Error('no OPFS file reader is available');
-          const size = file ? file.size : sh!.getSize();
-          const hdr = fileHeader(guestPath, size);
-          if (size > MAX_FILE_BYTES) {
-            skip(path, `${size} bytes, more than the ${MAX_FILE_BYTES} a replayed file may take`);
-          } else if (used + hdr.length + size > MAX_TOTAL_BYTES) {
-            skip(path, 'the replay budget is used up');
-          } else if (sh && !probeable(sh, size, probe)) {
-            skip(path, `${size} bytes, but the file cannot be read: it is not replayed`);
-          } else {
-            if (sh && size > 0) {
-              out.push({ header: hdr, handle: sh, size, path, folder: opfsPartsToGuestPath(parts) });
-              sh = null; // SavedImage owns it now.
-            } else if (file && size > 0) {
-              const data = new Uint8Array(await file.arrayBuffer());
-              if (data.length !== size) throw new Error(`read ${data.length} bytes instead of ${size}`);
-              out.push({ bytes: hdr }, { bytes: data });
-            } else {
-              out.push({ bytes: hdr });
+    if (!dir.entries) return;
+    const entries = await listEntries(dir);
+    const batchSize = 32;
+    for (let i = 0; i < entries.length; i += batchSize) {
+      const batch = await Promise.all(
+        entries.slice(i, i + batchSize).map(async ([name, handle]) => {
+          const next = [...parts, name];
+          const path = next.join('/');
+          const guestPath = opfsPartsToGuestPath(next);
+          if (!guestPathToOpfsParts(guestPath)) return null;
+          try {
+            if (!isValidGuestPath(guestPath)) throw new Error('invalid guest path');
+            if (handle.kind === 'directory')
+              return { guestPath, path, size: null, modified: 0, next, dir: handle as StateDir };
+            if (handle.kind === 'file') {
+              const { size, lastModified } = await (handle as StateFile).getFile();
+              return { guestPath, path, size, modified: lastModified, next, dir: null };
             }
-            used += hdr.length + size;
+          } catch (e) {
+            log('warn', `OPFS mount skips /${path}: ${String((e as Error)?.message ?? e).slice(0, 160)}`);
           }
+          return null;
+        }),
+      );
+      // Register in listing order so case-folded name collisions have a deterministic winner.
+      for (const info of batch) {
+        if (!info) continue;
+        const { next, dir: subdir, ...entry } = info;
+        try {
+          files.register(entry);
+          if (subdir) await walk(subdir, next);
         } catch (e) {
-          skip(path, String((e as Error)?.message ?? e).slice(0, 160));
-        } finally {
-          sh?.close();
+          log('warn', `OPFS mount skips /${entry.path}: ${String((e as Error)?.message ?? e).slice(0, 160)}`);
         }
       }
     }
   };
-
-  try {
-    await walk(root, []);
-  } catch (e) {
-    for (const part of out) {
-      if ('handle' in part) {
-        try {
-          part.handle.close();
-        } catch {
-          /* already closed */
-        }
-      }
-    }
-    throw e;
-  }
-  if (skipped > 0) log('warn', `OPFS replay: ${skipped} entries were not replayed`);
-  return out;
+  await walk(root, []);
 }
 
 /** replaces a file's whole content. A writable shows the new bytes only once it is closed (the browser writes them aside and commits them on close, as the asset store relies on), so an interrupted write leaves the file as it was. No temp file or move is needed */
@@ -386,29 +219,37 @@ async function writeWhole(f: StateFile, data: Uint8Array): Promise<void> {
 }
 
 /** a writable is refused while an access handle is open on the file (the previous Worker's, or the journal's): it is asked again, as acquireSyncHandle is */
-async function openWritable(f: StateFile): Promise<StateWritable> {
-  for (let tries = 0; ; tries++) {
-    try {
-      return await f.createWritable();
-    } catch (e) {
-      if (tries >= ACQUIRE_TRIES) throw e;
-      await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
-    }
-  }
+function openWritable(f: StateFile): Promise<StateWritable> {
+  return whileHeld(() => f.createWritable());
 }
 
-/** a failed write rejects here: the caller decides what it tells (put's queue reports it through onFault) */
-async function applyProfileOp(root: StateDir, op: number, parts: readonly string[], data: Uint8Array): Promise<void> {
+/** a failed write rejects here: the caller decides what it tells (put's queue reports it through onFault). The entries of OpfsUserFiles follow the change: a file or directory is mounted once it is made, and a removed tree is forgotten once it is gone */
+async function applyProfileOp(
+  root: StateDir,
+  files: OpfsUserFiles,
+  op: number,
+  guestPath: string,
+  parts: readonly string[],
+  data: Uint8Array,
+): Promise<void> {
+  const path = files.pathFor(guestPath, parts);
+  parts = path.split('/');
   if (op === REG_OP.dirMake) {
     await mkdirp(root, parts);
+    files.register({ guestPath, path, size: null, modified: Date.now() });
   } else if (op === REG_OP.filePut) {
     const parent = await mkdirp(root, parts.slice(0, -1));
+    // the file's handle is released first: a writable (the whole-file write, which commits on close) is refused while one is open
+    files.pool.close(path);
     await writeWhole(await parent.getFileHandle(parts[parts.length - 1]!, { create: true }), data);
+    files.register({ guestPath, path, size: data.length, modified: Date.now() });
   } else if (op === REG_OP.fileDel) {
     const parent = await findDir(root, parts.slice(0, -1));
-    if (parent && typeof parent.removeEntry === 'function') {
-      await removeIfExists(parent, parts[parts.length - 1]!, { recursive: true });
-    }
+    await files.removeTree(guestPath, async () => {
+      if (parent && typeof parent.removeEntry === 'function') {
+        await removeIfExists(parent, parts[parts.length - 1]!, { recursive: true });
+      }
+    });
   }
 }
 
@@ -535,22 +376,18 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
     if (run) await run;
   }
 
-  const regImg = j.image();
-  let profileParts: SavedPart[] = [];
+  const userFiles = new OpfsUserFiles(
+    opfsStreamStore(async () => root as OpfsDirLike),
+    new OpfsFs(root as unknown as FileSystemDirectoryHandle),
+  );
   try {
     await ensureProfileDirs(root);
-    profileParts = await collectProfileParts(root, log);
+    await collectProfile(root, userFiles, log);
   } catch (e) {
     log('warn', `OPFS profile directory setup failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
-  const image = new SavedImage([{ bytes: regImg }, ...profileParts], log);
-  let registry = regImg;
-  let releaseGate!: () => void;
-  const savedReleased = new Promise<void>((resolve) => {
-    releaseGate = resolve;
-  });
+  let registry = j.image();
 
-  let opfsQueue: Promise<void> = Promise.resolve();
   const refuse = (why: string): false => {
     if (!warned) {
       warned = true;
@@ -559,16 +396,20 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
     return false;
   };
   return {
-    get saved() {
-      return image;
+    userFiles,
+    saved: {
+      get length() {
+        return registry.length;
+      },
+      copyTo(dst, at) {
+        dst.set(registry, at);
+      },
     },
     get registry() {
       return registry;
     },
     releaseSaved(): void {
-      image.release();
       registry = new Uint8Array(0);
-      releaseGate();
     },
     get bytes() {
       return bytes;
@@ -581,14 +422,15 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
         const parts = guestPathToOpfsParts(r.key);
         if (!parts) return refuse('file path is outside C:\\ or reserved');
         const payload = r.data.length > 0 ? r.data.slice() : new Uint8Array(0);
-        opfsQueue = opfsQueue
-          .then(() => savedReleased)
-          .then(() => applyProfileOp(root, r.op, parts, payload))
-          .catch((e: unknown) =>
+        void userFiles.mutate(async () => {
+          try {
+            await applyProfileOp(root, userFiles, r.op, r.key, parts, payload);
+          } catch (e) {
             fault(
               `OPFS profile sync failed for /${parts.join('/')}: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
-            ),
-          );
+            );
+          }
+        });
         return true;
       }
       if (broken) return refuse('the registry file could not be written and takes no more changes this session');
@@ -607,7 +449,7 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
       return true;
     },
     async flush(): Promise<void> {
-      await opfsQueue;
+      await userFiles.flushMutations();
       await compacting;
     },
     discard(): void {
@@ -621,6 +463,11 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
     },
     close(): void {
       closed = true;
+      try {
+        userFiles.pool.closeAll();
+      } catch (e) {
+        fault(String(e));
+      }
       const closeJournal = (): void => {
         try {
           journal.close();

@@ -85,6 +85,11 @@ void ss_imp_SetEndOfFile(void)
         R[0] = 0;
         return;
     }
+    if (r == -2) {
+        ss_set_last_error(29); /* ERROR_WRITE_FAULT */
+        R[0] = 0;
+        return;
+    }
     if (r < 0) ss_stop(api, "the handle was opened without write access: the page names no error code for it");
     R[0] = 1;
 }

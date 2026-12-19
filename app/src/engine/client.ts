@@ -64,7 +64,7 @@ export interface ClientEvents {
   fileDlg?(id: number, request: FileDlgRequest): void;
   fileDlgProgress?(id: number, done: number, total: number): void;
   /** decision 0193: a file the engine saved is complete (a copy of its bytes) */
-  savedFile?(file: { guestPath: string; name: string; size: number; data: ArrayBuffer }): void;
+  savedFile?(file: { guestPath: string; name: string; size: number; opfsPath: string }): void;
   /** decision 0223: the page's one canvas for the desktop; it is handed to the Worker (transferControlToOffscreen), after which the page draws nothing on it */
   deskCanvas(): HTMLCanvasElement;
   /** decision 0223: the cursor and the title of the foreground window, when they changed */
@@ -526,7 +526,7 @@ export class EngineClient {
         this.events.fileDlgProgress?.(m.id, m.done, m.total);
         break;
       case 'saved-file':
-        this.events.savedFile?.({ guestPath: m.guestPath, name: m.name, size: m.size, data: m.data });
+        this.events.savedFile?.({ guestPath: m.guestPath, name: m.name, size: m.size, opfsPath: m.opfsPath });
         break;
       case 'pong':
         break;

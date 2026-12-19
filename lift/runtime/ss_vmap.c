@@ -23,6 +23,8 @@
 #include "ss_vmap.h"
 #include "ss_realmod.h"
 
+extern int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len) __attribute__((weak));
+
 static void ss_vmap_check_thread(const char *api)
 {
     (void)api;
@@ -792,6 +794,7 @@ void ss_imp_CreateFileMappingW(void)
     uint64_t fsize = 0, osize, o;
     unsigned rd = 0, wr = 0;
     int fd = -1;
+    int backing = 0;
     uint64_t abuf = 0;
 
     ss_vmap_check_thread(api);
@@ -803,7 +806,8 @@ void ss_imp_CreateFileMappingW(void)
         if (size == 0) ss_stop(api, "an anonymous object needs a size; size 0 is a failure the page gives no code for");
         osize = size;
     } else {
-        if (!ss_vfs_file_info(api, hfile, &data, &fsize, &rd, &wr)) {
+        backing = ss_vfs_file_info(api, hfile, &data, &fsize, &rd, &wr);
+        if (!backing) {
             fail(SS_W32_ERR_INVALID_HANDLE, 0);
             return;
         }
@@ -826,6 +830,11 @@ void ss_imp_CreateFileMappingW(void)
     }
     memset((void *)(uintptr_t)abuf, 0, (size_t)up(osize, SS_PAGE_SIZE));
     if (data && osize) memcpy((void *)(uintptr_t)abuf, data, (size_t)osize);
+    if (backing == 2 && (!ss_vfs_file_read_at || !ss_vfs_file_read_at(api, hfile, 0, (void *)(uintptr_t)abuf, (size_t)osize))) {
+        ss_sys_host_release(abuf);
+        fail(30, 0); /* ERROR_READ_FAULT */
+        return;
+    }
 #else
     fd = memfd_create("fle-map", MFD_CLOEXEC);
     if (fd < 0) ss_stop(api, "memfd_create failed");
@@ -838,6 +847,19 @@ void ss_imp_CreateFileMappingW(void)
 
             if (w <= 0) ss_stop(api, "pwrite failed");
             done += (uint64_t)w;
+        }
+    }
+    if (backing == 2) {
+        uint8_t chunk[64 * 1024];
+        uint64_t off;
+        for (off = 0; off < osize;) {
+            size_t n = (size_t)(osize - off > sizeof chunk ? sizeof chunk : osize - off);
+            if (!ss_vfs_file_read_at || !ss_vfs_file_read_at(api, hfile, off, chunk, n) || pwrite(fd, chunk, n, (off_t)off) != (ssize_t)n) {
+                close(fd);
+                fail(30, 0);
+                return;
+            }
+            off += n;
         }
     }
 #endif

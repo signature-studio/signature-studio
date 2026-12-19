@@ -6,12 +6,14 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ss_runtime.h"
 
 /* Weak reference to ss_vfs.c: standalone unit tests that do not link ss_vfs.c still link cleanly. */
 extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
 
 #define SS_OPEN_URL_MAX 2048u
 #define SS_OPEN_URL_HINST 42u
@@ -162,6 +164,23 @@ static inline int ss_url_extract_shortcut(const uint8_t *data, uint64_t size, ch
     return 0;
 }
 
+static inline int ss_url_from_path(const uint16_t *path, char *out, size_t cap)
+{
+    const uint8_t *data = NULL;
+    uint64_t size = 0;
+    uint8_t *bytes;
+    size_t n;
+    int ok;
+    if (ss_vfs_peek_file && ss_vfs_peek_file(path, &data, &size)) return ss_url_extract_shortcut(data, size, out, cap);
+    if (!ss_vfs_path_read || !ss_vfs_path_read(path, 0, NULL, 0, &size) || !size || size > 65536u) return 0;
+    n = (size_t)size;
+    bytes = malloc(n);
+    if (!bytes) return 0;
+    ok = ss_vfs_path_read(path, 0, bytes, n, &size) && size == n && ss_url_extract_shortcut(bytes, size, out, cap);
+    free(bytes);
+    return ok;
+}
+
 static inline int ss_url_ends_with_dot_url(const uint16_t *w, size_t n)
 {
     if (n < 4) return 0;
@@ -216,13 +235,7 @@ static inline int ss_shell_try_open_url_w(const char *api, uint64_t lpOp, uint64
         we--;
     }
     wpath[we] = 0;
-    if (ss_vfs_peek_file != NULL && ss_url_ends_with_dot_url(wpath + ws, we - ws)) {
-        const uint8_t *data = NULL;
-        uint64_t size = 0;
-        if (ss_vfs_peek_file(wpath + ws, &data, &size) && ss_url_extract_shortcut(data, size, url, sizeof url)) {
-            return ss_url_emit(api, url);
-        }
-    }
+    if (ss_url_ends_with_dot_url(wpath + ws, we - ws) && ss_url_from_path(wpath + ws, url, sizeof url)) return ss_url_emit(api, url);
     return 0;
 }
 
@@ -251,12 +264,6 @@ static inline int ss_shell_try_open_url_a(const char *api, uint64_t lpOp, uint64
         we--;
     }
     wpath[we] = 0;
-    if (ss_vfs_peek_file != NULL && ss_url_ends_with_dot_url(wpath + ws, we - ws)) {
-        const uint8_t *data = NULL;
-        uint64_t size = 0;
-        if (ss_vfs_peek_file(wpath + ws, &data, &size) && ss_url_extract_shortcut(data, size, url, sizeof url)) {
-            return ss_url_emit(api, url);
-        }
-    }
+    if (ss_url_ends_with_dot_url(wpath + ws, we - ws) && ss_url_from_path(wpath + ws, url, sizeof url)) return ss_url_emit(api, url);
     return 0;
 }

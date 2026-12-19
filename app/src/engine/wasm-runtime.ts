@@ -16,6 +16,10 @@ import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
+import { isValidGuestPath, type FileDlgAnswer } from './filedlg.ts';
+import { guestPathToOpfsParts } from './reg-journal.ts';
+import { userFileFailure, type UserFileImports, type UserFileRequest } from './guest-user-files.ts';
+import { OpfsCommitError, type OpfsUserFiles } from './opfs-stream.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, type XmodLoader, type XmodModuleMessage, type XmodReleasedMessage } from './xmod.ts';
@@ -108,7 +112,7 @@ const ENOSYS = 52;
 const TIOCGWINSZ = 0x5413;
 const CLIP_TIMEOUT_MS = 3000;
 const CLIP_MAX_UNITS = 65536;
-const FILEDLG_MAX_BYTES = 256 * 1024 * 1024;
+const fileTime = (ms: number): bigint => (BigInt(Math.trunc(ms)) + 11644473600000n) * 10000n;
 const THREAD_YIELD_MS = 4;
 
 /** Thrown by proc_exit / exit to unwind the active JSPI stack cleanly without triggering a trap. */
@@ -147,6 +151,9 @@ export interface WasmRuntimeOptions {
   inputPoll?: (ptr: number, max: number) => number;
   inputDone?: (ptr: number, n: number) => void;
   regSaved?: () => SavedRecords | null;
+  userFiles?: OpfsUserFiles;
+  storageFault?: (message: string) => void;
+  fileDlgOpened?: (path: string) => void;
   /** Issue #1816: called once the guest has its copy of the saved records (ss_js_reg_saved's second call) */
   regSavedCopied?: () => void;
   regPut?: (record: Uint8Array) => void;
@@ -180,18 +187,6 @@ interface FileDlgPending {
   id: number;
   result: number;
   answered: boolean;
-}
-
-interface FileDlgAnswerItem {
-  role?: string;
-  path?: string;
-  file?: File;
-}
-
-interface FileDlgAnswerShape {
-  ok?: boolean;
-  typeIndex?: number;
-  items?: FileDlgAnswerItem[];
 }
 
 interface AudioGlobalScope {
@@ -276,6 +271,7 @@ export class WasmRuntime {
   // Dedicated OS Web Worker pthread pool (M3-B)
   private compiledModule: WebAssembly.Module | null = null;
   private readonly osWorkers = new Map<number, Worker>();
+  private readonly userFileImports: UserFileImports;
   /** the xmod owner id each OS worker was given, so that its compile claims are released when it ends */
   private readonly osWorkerOwners = new Map<Worker, number>();
   private osWorkerSpawns = 0;
@@ -295,7 +291,7 @@ export class WasmRuntime {
     this.initialPages = opts.memoryOptions?.initial ?? DEFAULT_INITIAL_PAGES;
     this.maxPages = opts.memoryOptions?.maximum ?? DEFAULT_MAX_PAGES;
     this.sharedMemory = opts.memoryOptions?.shared ?? true;
-    this.imports = this.buildImports();
+    ({ imports: this.imports, userFiles: this.userFileImports } = this.buildImports());
   }
 
   private views(): { buf: ArrayBufferLike; u8: Uint8Array; dv: DataView } {
@@ -319,11 +315,6 @@ export class WasmRuntime {
     const fn = this.exports().malloc as ((n: number) => number) | undefined;
     if (typeof fn !== 'function') throw new Error('wasm-runtime: export malloc is missing');
     return fn(size >>> 0) >>> 0;
-  }
-
-  private callFree(ptr: number): void {
-    const fn = this.exports().free as ((p: number) => void) | undefined;
-    if (typeof fn === 'function' && ptr !== 0) fn(ptr >>> 0);
   }
 
   private stackRestore(sp: number): void {
@@ -359,6 +350,56 @@ export class WasmRuntime {
     let end = p;
     while (end < u8.length && u8[end] !== 0) end++;
     return this.decUtf8.decode(u8.slice(p, end));
+  }
+
+  private opfsGuestPath(ptr: number, len: number): string {
+    const { dv } = this.views();
+    let path = '';
+    for (let i = 0; i < len; i++) path += String.fromCharCode(dv.getUint16((ptr >>> 0) + 2 * i, true));
+    return path;
+  }
+
+  private opfsFailure(e: unknown, write: boolean): 0 {
+    const message = `OPFS file I/O failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
+    this.opts.log('warn', message);
+    if (write) this.opts.storageFault?.(message);
+    return 0;
+  }
+
+  private putRecord(buf: number, len: number): void {
+    if (!this.opts.regPut) return;
+    const p = buf >>> 0;
+    this.opts.regPut(this.views().u8.slice(p, p + (len >>> 0)));
+  }
+
+  private async answerUserFile(request: UserFileRequest): Promise<void> {
+    const ops = this.userFileImports;
+    let result = userFileFailure(request.name);
+    try {
+      switch (request.name) {
+        case 'ss_js_opfs_entry':
+          result = ops.ss_js_opfs_entry(...request.args);
+          break;
+        case 'ss_js_opfs_create':
+          result = await ops.ss_js_opfs_create(...request.args);
+          break;
+        case 'ss_js_opfs_io':
+          result = await ops.ss_js_opfs_io(...request.args);
+          break;
+        case 'ss_js_opfs_move':
+          result = await ops.ss_js_opfs_move(...request.args);
+          break;
+        case 'profile-record':
+          this.putRecord(...request.args);
+          break;
+      }
+    } catch (e) {
+      this.opfsFailure(e, request.name === 'profile-record' || request.name === 'ss_js_opfs_create');
+    } finally {
+      Atomics.store(request.reply, 1, result);
+      Atomics.store(request.reply, 0, 1);
+      Atomics.notify(request.reply, 0);
+    }
   }
 
   private writeCStringMalloc(text: string): number {
@@ -632,18 +673,22 @@ export class WasmRuntime {
       name: `fl-pthread-${tid}`,
     });
     w.onmessage = (
-      ev: MessageEvent<{
-        t?: string;
-        tid?: number;
-        line?: string;
-        message?: string;
-        lazyIdx?: number;
-        module?: unknown;
-      }>,
+      ev: MessageEvent<
+        | UserFileRequest
+        | {
+            t?: 'wake' | 'xmod-module' | 'xmod-released' | 'stdout' | 'stderr' | 'done' | 'error';
+            line?: string;
+            message?: string;
+            lazyIdx?: number;
+            module?: unknown;
+          }
+      >,
     ) => {
       const m = ev.data;
       if (!m || typeof m !== 'object') return;
-      if (m.t === 'wake') {
+      if (m.t === 'user-file') {
+        void this.answerUserFile(m);
+      } else if (m.t === 'wake') {
         this.opts.onOsWake?.();
       } else if (m.t === 'xmod-module') {
         // a module this worker compiled: the other workers take it from here (a module the pool already holds is not passed on again)
@@ -843,7 +888,7 @@ export class WasmRuntime {
 
   // ---- Build full WebAssembly.Imports object (env + wasi_snapshot_preview1) ----
 
-  private buildImports(): WebAssembly.Imports {
+  private buildImports(): { imports: WebAssembly.Imports; userFiles: UserFileImports } {
     const envEntries = (): Uint8Array[] =>
       Object.entries(this.opts.env).map(([k, v]) => this.enc.encode(`${k}=${v}\0`));
     const argEntries = (): Uint8Array[] => ['./this.program', ...this.opts.args].map((a) => this.enc.encode(`${a}\0`));
@@ -977,7 +1022,7 @@ export class WasmRuntime {
       return 2;
     });
 
-    const env: Record<string, unknown> = {
+    const env = {
       // ---- Cooperative JSPI thread switcher ----
       ss_wasm_thread_init: (): void => {
         if (this.thrEntry) return;
@@ -1020,6 +1065,28 @@ export class WasmRuntime {
       ss_wasm_os_wake_main: (): void => {
         this.opts.onOsWake?.();
       },
+      ss_js_coop_futex_wait: wrapSuspending((ptr: number, expected: number, ns: bigint): number | Promise<number> => {
+        const buf = this.views().buf;
+        if (!(buf instanceof SharedArrayBuffer)) return 2;
+        const words = new Int32Array(buf);
+        const ms = ns < 0n ? Infinity : Number(ns) / 1e6;
+        const code = (value: 'ok' | 'not-equal' | 'timed-out'): number =>
+          value === 'ok' ? 0 : value === 'not-equal' ? 1 : 2;
+        // A guest thread can wait for an OPFS answer from this Worker at any time, including before this wait starts.
+        // Under JSPI this Worker therefore always yields, so the request is served; without JSPI it cannot yield.
+        if (!hasJspi()) return code(Atomics.wait(words, ptr >>> 2, expected, ms));
+        const wait = (
+          Atomics as unknown as {
+            waitAsync(
+              words: Int32Array,
+              index: number,
+              expected: number,
+              ms: number,
+            ): { async: true; value: Promise<'ok' | 'timed-out'> } | { async: false; value: 'not-equal' | 'timed-out' };
+          }
+        ).waitAsync(words, ptr >>> 2, expected, ms);
+        return wait.async ? wait.value.then(code) : code(wait.value);
+      }),
 
       // ---- Idle, input ring, registry, locale, xmod, progress, surface ----
       ss_idle_wait: fleIdleWait,
@@ -1032,12 +1099,7 @@ export class WasmRuntime {
       ss_js_xmod_pending: (): number => this.opts.xmod.hasPendingSync(),
       ss_js_xmod_wait: fleXmodWait,
       ss_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
-      ss_js_reg_put: (buf: number, len: number): void => {
-        if (!this.opts.regPut) return;
-        const p = buf >>> 0;
-        const n = len >>> 0;
-        this.opts.regPut(this.views().u8.slice(p, p + n));
-      },
+      ss_js_reg_put: (buf: number, len: number): void => this.putRecord(buf, len),
       ss_js_reg_saved: (buf: number, cap: number): number => {
         const d = this.opts.regSaved?.() ?? null;
         if (!d) return 0;
@@ -1050,6 +1112,113 @@ export class WasmRuntime {
           this.opts.regSavedCopied?.();
         }
         return len;
+      },
+      ss_js_opfs_entry: (id: number, path: number, size: number, modified: number): number => {
+        const entry = this.opts.userFiles?.entry(id >>> 0);
+        if (!entry) return 0;
+        const { dv } = this.views();
+        for (let i = 0; i < entry.guestPath.length; i++) {
+          dv.setUint16((path >>> 0) + 2 * i, entry.guestPath.charCodeAt(i), true);
+        }
+        dv.setUint16((path >>> 0) + 2 * entry.guestPath.length, 0, true);
+        dv.setBigUint64(size >>> 0, BigInt(entry.size ?? 0), true);
+        dv.setBigUint64(modified >>> 0, fileTime(entry.modified), true);
+        return entry.size === null ? 2 : 1;
+      },
+      ss_js_opfs_create: (ptr: number, len: number): number | Promise<number> => {
+        const files = this.opts.userFiles;
+        const guestPath = this.opfsGuestPath(ptr, len);
+        const parts = guestPathToOpfsParts(guestPath);
+        if (!files?.canCreate(guestPath) || !parts || !isValidGuestPath(guestPath)) return 0;
+        return files
+          .mutate(() =>
+            files.create({
+              guestPath,
+              path: files.pathFor(guestPath, parts),
+              size: 0,
+              modified: Date.now(),
+            }),
+          )
+          .then(
+            (id) => id + 1,
+            (e: unknown) => {
+              this.opfsFailure(e, true);
+              return -1;
+            },
+          );
+      },
+      ss_js_opfs_move: (src: number, srcLen: number, ptr: number, len: number): number | Promise<number> => {
+        const files = this.opts.userFiles;
+        if (!files) return 0;
+        const oldGuest = this.opfsGuestPath(src, srcLen);
+        const oldParts = guestPathToOpfsParts(oldGuest);
+        const guestPath = this.opfsGuestPath(ptr, len);
+        const parts = guestPathToOpfsParts(guestPath);
+        if (!oldParts || !parts || !isValidGuestPath(guestPath)) return 0;
+        return files
+          .mutate(() => {
+            const old = files.byGuestPath(oldGuest) ?? {
+              guestPath: oldGuest,
+              path: files.pathFor(oldGuest, oldParts),
+              size: null,
+              modified: 0,
+            };
+            return files.move(old, guestPath, files.pathFor(guestPath, parts));
+          })
+          .then(
+            (moved) => (moved ? 1 : 0),
+            (e: unknown) => this.opfsFailure(e, true),
+          );
+      },
+      ss_js_opfs_io: (op: number, id: number, offset: bigint, ptr: number, len: number): number | Promise<number> => {
+        const files = this.opts.userFiles;
+        if (!files) return 0;
+        // a commit that failed is reported whatever call caused it: a read that opens a file may close another one (the pool's cap) and lose its bytes
+        const failed = (e: unknown): 0 => this.opfsFailure(e, (op !== 0 && op !== 7) || e instanceof OpfsCommitError);
+        try {
+          if (op === 5)
+            return files
+              .mutate(async () => {
+                if (!files.entry(id >>> 0)) return 0;
+                await files.remove(id >>> 0);
+                return 1;
+              })
+              .catch(failed);
+          if (op === 6) {
+            const guestPath = this.opfsGuestPath(ptr, len);
+            const parts = guestPathToOpfsParts(guestPath);
+            if (!parts || !isValidGuestPath(guestPath)) return 0;
+            return files
+              .mutate(async () => {
+                const entry = files.entry(id >>> 0);
+                return entry && (await files.move(entry, guestPath, files.pathFor(guestPath, parts))) ? 1 : 0;
+              })
+              .catch(failed);
+          }
+          const entry = files.entry(id >>> 0);
+          if (!entry) return 0;
+          const { path } = entry;
+          if (op === 4) {
+            files.close(path);
+            return 1;
+          }
+          const at = Number(offset);
+          const n = len >>> 0;
+          if (at < 0 || !Number.isSafeInteger(at + n)) return failed(new Error('file offset is out of range'));
+          const io = (): number => {
+            if (op === 2) files.truncate(path, at);
+            else if (op === 3) files.pool.flush(path);
+            else if (op === 7) this.views().dv.setBigUint64(ptr >>> 0, BigInt(files.pool.size(path)), true);
+            else {
+              const bytes = this.views().u8.subarray(ptr >>> 0, (ptr >>> 0) + n);
+              if (bytes.length !== n || !files.transfer(path, at, bytes, op === 1)) return 0;
+            }
+            return 1;
+          };
+          return files.pool.isOpen(path) ? io() : files.pool.open(path).then(io).catch(failed);
+        } catch (e) {
+          return failed(e);
+        }
       },
       ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
         const ic = (flags & 1) !== 0;
@@ -1295,7 +1464,7 @@ export class WasmRuntime {
         this.fileDlgAnswerFn = (answerId: number, rawAnswer: unknown): boolean => {
           if (this.fileDlgPending !== pending || pending.id !== answerId || pending.answered) return false;
           pending.answered = true;
-          const answer = rawAnswer as FileDlgAnswerShape | null;
+          const answer = rawAnswer as FileDlgAnswer | null;
           void (async () => {
             if (!answer || !answer.ok || !Array.isArray(answer.items) || answer.items.length === 0) {
               done('CANCEL');
@@ -1305,66 +1474,66 @@ export class WasmRuntime {
             if (typeof answer.typeIndex === 'number' && Number.isInteger(answer.typeIndex) && answer.typeIndex >= 1) {
               lines.push(`TYPE\t${answer.typeIndex}`);
             }
-            const blocks: number[] = [];
-            const fail = (): void => {
-              for (const b of blocks) this.callFree(b);
-              blocks.length = 0;
+            const files = this.opts.userFiles;
+            if (!files) {
               done('CANCEL');
-            };
+              return;
+            }
             try {
-              let total = 0;
-              let read = 0;
-              for (const it of answer.items) total += it.file ? it.file.size : 0;
-              for (const it of answer.items) {
-                if (
-                  !it ||
-                  (it.role !== 'R' && it.role !== 'E' && it.role !== 'S' && it.role !== 'D') ||
-                  typeof it.path !== 'string' ||
-                  // oxlint-disable-next-line eslint/no-control-regex -- reject NUL/tab/newline in seed TSV path
-                  /[\t\r\n\u0000]/.test(it.path)
-                ) {
-                  fail();
-                  return;
-                }
-                if (it.role === 'S' || it.role === 'D') {
-                  lines.push(`${it.role}\t0\t0\t${it.path}`);
-                  continue;
-                }
-                const file = it.file;
-                if (!file || file.size > FILEDLG_MAX_BYTES) {
-                  fail();
-                  return;
-                }
-                const size = file.size;
-                const ptr = size > 0 ? this.callMalloc(size) : 0;
-                if (size > 0 && ptr === 0) {
-                  fail();
-                  return;
-                }
-                if (ptr) blocks.push(ptr);
-                const reader = file.stream().getReader();
-                let off = 0;
-                for (;;) {
-                  const { done: eof, value } = await reader.read();
-                  if (eof) break;
-                  if (off + value.length > size) {
-                    fail();
-                    return;
+              await files.mutate(async () => {
+                const total = answer.items.reduce((n, it) => n + (it.file?.size ?? 0), 0);
+                let copied = 0;
+                let opened: string | undefined;
+                for (const it of answer.items) {
+                  if (
+                    !it ||
+                    !['R', 'E', 'S', 'D'].includes(it.role) ||
+                    ((it.path !== 'C:\\' || it.role !== 'D') && !isValidGuestPath(it.path))
+                  ) {
+                    throw new Error('invalid file dialog answer');
                   }
-                  this.views().u8.set(value, ptr + off);
-                  off += value.length;
-                  read += value.length;
-                  this.opts.fileDlgProgress?.(id, read, total);
+                  const parts = guestPathToOpfsParts(it.path);
+                  if (it.role === 'D') {
+                    if (!parts && it.path !== 'C:\\') throw new Error('invalid folder');
+                    lines.push(`D\t0\t0\t0\t${it.path}`);
+                    continue;
+                  }
+                  if (!parts) throw new Error('reserved file path');
+                  // a file the person picks from the computer (and a Save to a new name) takes a free name: an OPFS file of the same name keeps its bytes
+                  const place = it.opfs ? { guestPath: it.path, parts } : await files.freeGuestPath(it.path, parts);
+                  const path = it.opfs?.path.replace(/^\//, '') ?? files.pathFor(place.guestPath, place.parts);
+                  if (it.role === 'S') {
+                    files.reserveSave(place.guestPath, path);
+                    if (it.replace && it.opfs) {
+                      const { size, modified } = it.opfs;
+                      const fileId = files.register({ guestPath: place.guestPath, path, size, modified });
+                      lines.push(`S\t${fileId + 1}\t${size}\t${fileTime(modified)}\t${place.guestPath}`);
+                    } else lines.push(`S\t0\t0\t0\t${place.guestPath}`);
+                    continue;
+                  }
+                  const meta = it.opfs ?? it.file;
+                  if (!meta) throw new Error('missing file metadata');
+                  const entry = {
+                    guestPath: place.guestPath,
+                    path,
+                    size: meta.size,
+                    modified: it.opfs?.modified ?? it.file!.lastModified,
+                  };
+                  const fileId = it.file
+                    ? await files.importFile(entry, it.file, (n) => {
+                        copied += n;
+                        this.opts.fileDlgProgress?.(id, copied, total);
+                      })
+                    : files.register(entry);
+                  lines.push(`${it.role}\t${fileId}\t${entry.size}\t${fileTime(entry.modified)}\t${place.guestPath}`);
+                  if (it.role === 'R' && opened === undefined) opened = place.guestPath;
                 }
-                if (off !== size) {
-                  fail();
-                  return;
-                }
-                lines.push(`${it.role}\t${ptr}\t${size}\t${it.path}`);
-              }
+                if (opened !== undefined) this.opts.fileDlgOpened?.(opened);
+              });
               done(lines.join('\n'));
-            } catch {
-              fail();
+            } catch (e) {
+              this.opfsFailure(e, true);
+              done('CANCEL');
             }
           })().catch(() => done('CANCEL'));
           return true;
@@ -1649,9 +1818,29 @@ export class WasmRuntime {
       },
     };
 
+    // Without JSPI the wasm caller cannot wait for the Promise these imports return, so they refuse before any file work starts.
+    const userFileImport = <T extends (...args: never[]) => number | Promise<number>>(
+      name: 'ss_js_opfs_create' | 'ss_js_opfs_move' | 'ss_js_opfs_io',
+      fn: T,
+    ): T =>
+      hasJspi()
+        ? wrapSuspending(fn)
+        : (((): number => {
+            this.opts.log('warn', `${name} is refused: stack switching (JSPI) is unavailable`);
+            return userFileFailure(name);
+          }) as unknown as T);
+
     return {
-      env: env as WebAssembly.ModuleImports,
-      wasi_snapshot_preview1: wasi as WebAssembly.ModuleImports,
+      userFiles: env,
+      imports: {
+        env: {
+          ...env,
+          ss_js_opfs_create: userFileImport('ss_js_opfs_create', env.ss_js_opfs_create),
+          ss_js_opfs_move: userFileImport('ss_js_opfs_move', env.ss_js_opfs_move),
+          ss_js_opfs_io: userFileImport('ss_js_opfs_io', env.ss_js_opfs_io),
+        } as WebAssembly.ModuleImports,
+        wasi_snapshot_preview1: wasi as WebAssembly.ModuleImports,
+      },
     };
   }
 }

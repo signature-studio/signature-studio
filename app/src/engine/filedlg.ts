@@ -1,6 +1,5 @@
 // The page's side of the engine's file dialogs (decision 0193, fpick1, PROVISIONAL). The engine's File > Open / Export call the Windows common item dialog (IFileOpenDialog / IFileSaveDialog); the runtime model
-// (lift/runtime/ss_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of their computer (or names a file to save), the Worker reads the
-// chosen File into the engine's memory and puts it on the engine's virtual volume at a guest path decided here. Nothing is uploaded: the bytes go from the File to the Worker's memory and nowhere else.
+// (lift/runtime/ss_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of their computer (or names a file to save), the Worker registers OPFS metadata with the engine. Files from the browser picker are streamed into OPFS first. Nothing is uploaded.
 // This module holds no DOM: the request / answer shapes, the guest-path rules (the same rules as the volume's, lift/runtime/ss_vfs.c put_name_ok) and the plans for Open and Save. src/ui/filedlg.ts is the view.
 
 /** what the engine asked (lift/runtime/ss_filedlg.c browser_picker writes it as JSON) */
@@ -28,6 +27,10 @@ export interface FileDlgItem {
   role: FileDlgRole;
   path: string;
   file?: File;
+  /** Existing OPFS file or selected Save destination. */
+  opfs?: { path: string; size: number; modified: number };
+  /** The OPFS picker selected an existing file as the Save target. */
+  replace?: true;
 }
 /** typeIndex (decision 0216): the file type the person picked in the page's window, 1-based; an older bundle ignores it */
 export type FileDlgAnswer = { ok: false; reason?: string } | { ok: true; items: FileDlgItem[]; typeIndex?: number };
@@ -42,11 +45,6 @@ export interface PickedFile {
 export const FOS_PICKFOLDERS = 0x20;
 export const FOS_ALLOWMULTISELECT = 0x200;
 
-/** the volume refuses a file over 256 MiB (ss_vfs.c MAX_FILE_BYTES) */
-export const MAX_FILE_BYTES = 256 * 1024 * 1024;
-/** S-fpick1-total: the engine's WebAssembly memory is at most 4 GiB (#1382; 2 GiB before) and the engine itself uses about 1 GiB; what the person puts on the volume is limited to 384 MiB in all */
-export const MAX_TOTAL_BYTES = 384 * 1024 * 1024;
-export const MAX_FILES = 512;
 export const MAX_PATH_UNITS = 259;
 export const MAX_COMPONENT = 255;
 /** S-fpick1-open-folder: where a chosen file is put (a file picker tells the page the name and not the folder). The engine finds the samples of a project next to the FLP (decision 0178 section 8) */
@@ -143,11 +141,6 @@ export function planOpenFile(
       ok: false,
       reason: 'the engine asked for a folder of its virtual volume: there is none to choose from on this computer',
     };
-  if (file.size > MAX_FILE_BYTES)
-    return {
-      ok: false,
-      reason: `${file.name} is ${(file.size / 1048576).toFixed(0)} MiB; the engine's virtual volume takes files up to ${MAX_FILE_BYTES / 1048576} MiB`,
-    };
   const path = guestPathFor(OPEN_FOLDER, file.name);
   if (path === null) return { ok: false, reason: `${file.name}: the name cannot be given to the engine's volume` };
   return { ok: true, value: { items: [{ role: 'R', path }] } };
@@ -163,22 +156,6 @@ export function planOpenFolder(
 ): Plan<{ items: { role: FileDlgRole; path: string; index: number }[]; resultIndex: number }> {
   if (req.save) return { ok: false, reason: 'this is a Save dialog' };
   if (files.length === 0) return { ok: false, reason: 'the folder holds no files' };
-  if (files.length > MAX_FILES)
-    return { ok: false, reason: `the folder holds ${files.length} files; at most ${MAX_FILES} are taken` };
-  let total = 0;
-  for (const f of files) {
-    if (f.size > MAX_FILE_BYTES)
-      return {
-        ok: false,
-        reason: `${f.relativePath ?? f.name} is ${(f.size / 1048576).toFixed(0)} MiB; the engine's virtual volume takes files up to ${MAX_FILE_BYTES / 1048576} MiB`,
-      };
-    total += f.size;
-  }
-  if (total > MAX_TOTAL_BYTES)
-    return {
-      ok: false,
-      reason: `the folder holds ${(total / 1048576).toFixed(0)} MiB; at most ${MAX_TOTAL_BYTES / 1048576} MiB are taken`,
-    };
   const selected = extensionsOfSpec(req.filters[req.filterIndex - 1]?.[1] ?? null);
   const any = req.filters.flatMap((f) => extensionsOfSpec(f[1]));
   const keyOf = (f: PickedFile): string => f.relativePath ?? f.name;

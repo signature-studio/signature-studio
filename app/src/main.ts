@@ -1401,7 +1401,7 @@ const client = new EngineClient({
   },
   fileDlgProgress: (id, done, total) => fileDlgView.progress(id, done, total),
   savedFile(f) {
-    // a Save whose place the person chose in the file window is copied to that OPFS path (engine-dialog.ts copyToOpfs), so it is not handed to the browser's download too
+    // OPFS Save targets are already written in place by the engine.
     const target = engineFiles.takePendingSave(f.guestPath);
     addLog(
       'info',
@@ -1410,10 +1410,14 @@ const client = new EngineClient({
         : `the engine finished writing a file it was asked to save (${f.size} bytes); it is listed under "Files the engine wrote"`,
     );
     if (target === null) {
-      savedView.addDownload(f);
+      void engineFiles.readSaved(f.opfsPath).then(
+        (file) => savedView.addDownload(f, file),
+        (e: unknown) => addLog('warn', `The saved file could not be downloaded: ${String(e)}`),
+      );
       return;
     }
-    void engineFiles.copyToOpfs(f, target).then((opfsPath) => savedView.addPlaced(f, opfsPath));
+    engineFiles.recordSaved(f);
+    savedView.addPlaced(f, f.opfsPath);
   },
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),

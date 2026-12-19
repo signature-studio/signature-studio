@@ -42,9 +42,6 @@ extern "C" {
     pub fn ss_stop(api: *const u8, why: *const u8) -> !;
     pub fn ss_warn(api: *const u8, value: u64);
     pub fn ss_set_last_error(code: u32);
-    pub fn ss_rt_vfs_restore_put(w: *const u16, n: usize, data: *mut u8, size: u64);
-    pub fn ss_rt_vfs_restore_mkdir(w: *const u16, n: usize);
-    pub fn ss_rt_vfs_restore_drop(w: *const u16, n: usize);
     pub fn ss_rt_module_count() -> u64;
     pub fn ss_rt_module_handle(index: u64) -> u64;
     pub fn ss_rt_module_name(index: u64) -> *const u8;

@@ -16,7 +16,7 @@
 #include "ss_thread.h"
 
 /* ss_vfs.c's file lookup (weak: a link without the virtual volume has no file). */
-extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
 
 /* The number of real modules: 512 (Issue #1573: the external plugins need more rows than 192; 192 since Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8; the handles of ss_loadimage.h, stride 0x1000 in a 0x210000 region, allow 512). */
 #define RM_MAX 512u
@@ -713,8 +713,7 @@ int ss_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uint
 {
     uint16_t fu[PROG_STR_MAX], vu[PROG_STR_MAX], pu[PROG_STR_MAX];
     char shown[PROG_STR_MAX], shown_par[PROG_STR_MAX];
-    const uint8_t *data;
-    uint64_t sz, h;
+    uint64_t h;
     size_t n, vn = 0, pn;
     int idx, s;
 
@@ -726,7 +725,7 @@ int ss_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uint
         if (!verb_is_open(vu, vn)) return 0;
     }
     idx = program_of_path(fu, n);
-    if (idx < 0 || !ss_vfs_peek_file || !ss_vfs_peek_file(fu, &data, &sz)) return 0;
+    if (idx < 0 || !ss_vfs_guest_is_file || !ss_vfs_guest_is_file(api, (uint64_t)(uintptr_t)fu)) return 0;
     pn = params != 0 ? guest_wide(params, pu, PROG_STR_MAX) : 0;
     if (read_headers(api, idx) != 0) return 0;
     if (!mods[idx].program) ss_stop(api, "the path's file of the real module table is a DLL, not a program (the table and the file disagree)");

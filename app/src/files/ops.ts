@@ -471,15 +471,11 @@ export async function folderToZip(
   return new Blob(parts, { type: 'application/zip' });
 }
 
-/** the folder's files as the folder dialog takes them (select.ts FolderFit): the walk stops as soon as no further file can be taken, so a huge tree is not listed in full */
+/** Collect the metadata of the files in a folder. */
 export async function scanFolder(fs: OpfsFs, dir: string): Promise<FolderFit> {
   const fit = new FolderFit();
   await walkTree(fs, dir, (e) => {
-    if (fit.full) {
-      fit.stopped = true;
-      return false;
-    }
-    if (e.kind === 'file') fit.add({ name: e.name, path: e.path, size: e.size });
+    if (e.kind === 'file') fit.add({ name: e.name, path: e.path, size: e.size, modified: e.modified });
     return true;
   });
   return fit;

@@ -2821,13 +2821,15 @@ fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
     run_memdc_caps_suite(Some("20000"), "192");
 }
 
-/// The save and the replay of the user's files (ss_vfs.c kept_file, ss_vfs_restore_*). The path normalizer of ss-rt-rust
+/// The save of the user's files (ss_vfs.c kept_file). The path normalizer of ss-rt-rust
 /// (ss_rt_path_parse) and the wildcard matcher are reduced to what the absolute paths of this test need.
 const C_VFS_PERSIST_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ss_runtime.h"
 #include "ss_env.h"
@@ -3149,15 +3151,6 @@ static void call_mkdir(const char *path)
     CHECK(R[0] == 1u);
 }
 
-static uint32_t call_attrs(const char *path)
-{
-    uint16_t w[260];
-    to_utf16(path, w, 260u);
-    R[1] = (uint64_t)(uintptr_t)w;
-    ss_imp_GetFileAttributesW();
-    return (uint32_t)R[0];
-}
-
 static int state_of(const char *path, uint64_t *size, unsigned *opens, const uint8_t **data)
 {
     uint16_t w[260];
@@ -3176,7 +3169,7 @@ static void fill_pcm(uint8_t *pcm, size_t n)
     }
 }
 
-static void test_vfs_save_and_replay(void)
+static void test_vfs_save(void)
 {
     static const char dir_proj[] = "C:\\Users\\user\\Projects";
     static const char dir_samples[] = "C:\\Users\\user\\Projects\\Samples";
@@ -3186,10 +3179,7 @@ static void test_vfs_save_and_replay(void)
     uint8_t pcm[PCM_BYTES];
     uint16_t w[260];
     const saved_rec *r;
-    uint64_t h, size = 0;
-    unsigned opens = 0;
-    const uint8_t *data = NULL;
-    size_t i;
+    uint64_t h;
 
     fill_pcm(pcm, sizeof pcm);
     to_utf16("C:\\Users\\user", w, 260u);
@@ -3232,47 +3222,6 @@ static void test_vfs_save_and_replay(void)
     CHECK(r != NULL);
     CHECK(r->size == 0);
     CHECK(find_rec(OP_FILE_DEL, f_empty) == NULL);
-
-    /* Session 2: the folder is gone; the saved records are put back in their order before the guest runs. */
-    to_utf16(dir_proj, w, 260u);
-    ss_vfs_restore_drop(w, strlen(dir_proj));
-    CHECK(state_of(f_empty, &size, &opens, &data) == 0);
-    for (i = 0; i < g_nrecs; i++) {
-        const saved_rec *s = &g_recs[i];
-        uint8_t *copy = NULL;
-        if (s->op == OP_DIR_MAKE) {
-            ss_vfs_restore_mkdir(s->path, s->plen);
-        } else if (s->op == OP_FILE_PUT) {
-            if (s->size) {
-                copy = malloc((size_t)s->size);
-                CHECK(copy != NULL);
-                memcpy(copy, s->data, (size_t)s->size);
-            }
-            ss_vfs_restore_put(s->path, s->plen, copy, s->size);
-        } else {
-            ss_vfs_restore_drop(s->path, s->plen);
-        }
-    }
-
-    /* The empty file, the empty truncated file and the folders are back; the PCM bytes are the bytes that were saved. */
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 0);
-    CHECK(state_of(f_trunc, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 0);
-    CHECK(state_of(f_take, &size, &opens, &data) == 1);
-    CHECK(size == PCM_BYTES && opens == 0);
-    CHECK(memcmp(data, pcm, PCM_BYTES) == 0);
-    CHECK((call_attrs(dir_proj) & ATTR_DIR_BIT) != 0u);
-    CHECK((call_attrs(dir_samples) & ATTR_DIR_BIT) != 0u);
-
-    /* The replayed empty file opens like any other file and holds no bytes. */
-    h = call_create_file(f_empty, GENERIC_READ_, FILE_SHARE_READ_, OPEN_EXISTING_);
-    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 1);
-    call_close(h);
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(opens == 0);
 }
 
 static void make_dirs(const char *path)
@@ -3303,6 +3252,365 @@ static void list_folder(const char *dir)
     R[2] = (uint64_t)(uintptr_t)data;
     ss_imp_FindFirstFileW();
     CHECK(R[0] != 0xFFFFFFFFFFFFFFFFu);
+}
+
+/* Issue #2250: a streamed user file keeps its bytes in the host store. The host store is a sparse temporary file, so the offsets past 256 MiB cost no memory. */
+#define MIB_ (UINT64_C(1) << 20)
+static int host_fd = -1;
+static int host_refuse_writes;
+static int host_partial_write;
+static int host_refuse_close;
+
+static int host_close_fn(void *ctx, unsigned file)
+{
+    (void)ctx;
+    (void)file;
+    return !host_refuse_close;
+}
+
+static int host_read_fn(void *ctx, unsigned file, uint64_t off, void *dst, size_t n)
+{
+    size_t got = 0;
+    (void)ctx;
+    (void)file;
+    while (got < n) {
+        ssize_t r = pread(host_fd, (uint8_t *)dst + got, n - got, (off_t)(off + got));
+        if (r <= 0) return 0;
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int host_write_fn(void *ctx, unsigned file, uint64_t off, const void *src, size_t n)
+{
+    size_t done = 0;
+    (void)ctx;
+    (void)file;
+    if (host_refuse_writes) return 0;
+    if (host_partial_write) {
+        CHECK(n > 1 && pwrite(host_fd, src, 1, (off_t)off) == 1);
+        return 0;
+    }
+    while (done < n) {
+        ssize_t w = pwrite(host_fd, (const uint8_t *)src + done, n - done, (off_t)(off + done));
+        if (w <= 0) return 0;
+        done += (size_t)w;
+    }
+    return 1;
+}
+
+static int host_truncate_fn(void *ctx, unsigned file, uint64_t size)
+{
+    (void)ctx;
+    (void)file;
+    return ftruncate(host_fd, (off_t)size) == 0;
+}
+
+static uint64_t call_seek(uint64_t h, uint64_t dist, uint32_t method)
+{
+    uint64_t np = 0;
+    R[1] = h;
+    R[2] = dist;
+    R[8] = (uint64_t)(uintptr_t)&np;
+    R[9] = method;
+    ss_imp_SetFilePointerEx();
+    CHECK(R[0] == 1u);
+    return np;
+}
+
+static uint32_t call_read(uint64_t h, uint8_t *buf, uint32_t n)
+{
+    uint32_t got = 0;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)buf;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = n;
+    R[9] = (uint64_t)(uintptr_t)&got;
+    ss_imp_ReadFile();
+    CHECK(R[0] == 1u);
+    return got;
+}
+
+static void test_host_stream(void)
+{
+    static const char path[] = "C:\\Users\\user\\big.flp";
+    const uint64_t big = UINT64_C(300) * MIB_;
+    const uint64_t at = UINT64_C(260) * MIB_;
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn };
+    uint16_t w[260];
+    uint8_t seed[16], got[16], back[8];
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint32_t written = 0xFFu;
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h;
+    unsigned i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)big) == 0);
+    for (i = 0; i < sizeof seed; i++) seed[i] = (uint8_t)(0xA0u + i);
+    CHECK(pwrite(host_fd, seed, sizeof seed, (off_t)at) == (ssize_t)sizeof seed);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+    CHECK(ss_vfs_put_host_file(w, 0, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+    CHECK(ss_vfs_put_host_file(w, 1, big, 0x20u, SS_VFS_CLOCK_START) == 7);
+
+    h = call_create_file(path, GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_READ_, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(call_seek(h, 0u, 2u) == big);
+    CHECK(call_seek(h, at, 0u) == at);
+
+    CHECK(call_read(h, got, sizeof got) == sizeof got);
+    CHECK(memcmp(got, seed, sizeof got) == 0);
+
+    CHECK(call_seek(h, at + 20u * MIB_, 0u) == at + 20u * MIB_);
+    call_write(h, out, sizeof out);
+    CHECK(pread(host_fd, back, sizeof back, (off_t)(at + 20u * MIB_)) == (ssize_t)sizeof back);
+    CHECK(memcmp(back, out, sizeof back) == 0);
+
+    host_refuse_writes = 1;
+    CHECK(call_seek(h, 0u, 0u) == 0u);
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(written == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = h;
+    ss_imp_FlushFileBuffers();   /* a flush after a refused write does not report the transfer as complete */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data = seed;
+        CHECK(state_of(path, &size, &opens, &data) == 3);
+        CHECK(opens == 1 && data == NULL);
+    }
+    host_refuse_writes = 0;
+
+    CHECK(call_seek(h, UINT64_C(290) * MIB_, 0u) == UINT64_C(290) * MIB_);
+    CHECK(ss_vfs_file_set_end("SetEndOfFile", h) == 1);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)(UINT64_C(290) * MIB_));
+    CHECK(call_seek(h, 0u, 2u) == UINT64_C(290) * MIB_);
+
+    {
+        const void *node;
+        uint32_t attrs;
+        uint64_t ct, mt, wt, sz;
+        CHECK(ss_vfs_file_stat("GetFileType", h, &node, &attrs, &ct, &mt, &wt, &sz) == 1);
+        CHECK(sz == UINT64_C(290) * MIB_);
+    }
+
+    R[1] = h;
+    ss_imp_CloseHandle();   /* a handle that reported a write error is not committed as complete */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data = seed;
+        CHECK(state_of(path, &size, &opens, &data) == 3);
+        CHECK(size == UINT64_C(290) * MIB_ && opens == 0 && data == NULL);
+        CHECK(ss_vfs_peek_file(w, &data, &size) == 0);
+        CHECK(ss_vfs_path_read(w, at, got, sizeof got, &size) == 1);
+        CHECK(memcmp(got, seed, sizeof got) == 0);
+    }
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    R[1] = h;
+    ss_imp_CloseHandle();   /* a write-open that writes nothing does not make the refused write whole */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(call_seek(h, UINT64_C(20) * MIB_, 0u) == UINT64_C(20) * MIB_);
+    call_write(h, out, sizeof out);   /* a write elsewhere does not cover the refused bytes at 0 */
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    call_write(h, out, sizeof out);   /* the refused bytes written again: the file is whole */
+    call_close(h);
+    {
+        uint64_t size, wt;
+        unsigned opens;
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2);
+        CHECK(opens == 0);
+    }
+    /* a failed close leaves the whole file unknown: a reopen that writes the whole content and sets its end is acknowledged, and so is its close */
+    {
+        static const char small[] = "C:\\Users\\user\\close.flp";
+        static uint8_t body[64];
+        uint64_t size = 0, wt = 0;
+        unsigned opens = 0;
+        for (i = 0; i < sizeof body; i++) body[i] = (uint8_t)(0x40u + i);
+        to_utf16(small, w, 260u);
+        CHECK(ss_vfs_put_host_file(w, 1000u, sizeof body, 0x20u, SS_VFS_CLOCK_START) == 0);
+        host_refuse_close = 1;
+        h = call_create_file(small, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+        R[1] = h;
+        ss_imp_CloseHandle();
+        CHECK(R[0] == 0u);
+        CHECK(g_last_err == 29u);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof body);
+        host_refuse_close = 0;
+        h = call_create_file(small, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+        call_write(h, body, sizeof body);
+        CHECK(call_seek(h, sizeof body, 0u) == sizeof body);
+        CHECK(ss_vfs_file_set_end("SetEndOfFile", h) == 1);
+        call_close(h);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof body && opens == 0);
+        CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, body, sizeof back) == 0);
+    }
+    for (i = 1; i <= 600; i++) {
+        char name[120];
+        uint64_t size, wt;
+        unsigned opens;
+        snprintf(name, sizeof name, "C:\\Users\\user\\samples\\%u.wav", i);
+        to_utf16(name, w, 260u);
+        CHECK(ss_vfs_put_host_file(w, i, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2);
+        CHECK(size == big && opens == 0);
+    }
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CREATE_ALWAYS open of a streamed file keeps its old host bytes until the last close. A written save replaces them (the close cuts the old tail);
+ * a refused write leaves the error at the close, and the old bytes stay on the host. */
+static void test_host_truncate(void)
+{
+    static const char path[] = "C:\\Users\\user\\win.ini";
+    static const char path2[] = "C:\\Users\\user\\prefs.ini";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+    uint32_t written = 0xFFu;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == 0 && opens == 1);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+
+    CHECK(ftruncate(host_fd, (off_t)sizeof old) == 0);
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+    to_utf16(path2, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 1, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    host_refuse_writes = 1;
+    h = call_create_file(path2, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = h;
+    ss_imp_CloseHandle();
+    host_refuse_writes = 0;
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && opens == 0);
+    h = call_create_file(path2, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CopyFileW onto a streamed file keeps its old host bytes until the copy is written: a refused write leaves the error (ERROR_WRITE_FAULT, 29)
+ * and the old bytes on the host; a copy that is written replaces them, and the host file ends at the copied size. */
+static uint64_t call_copy_file(const char *from, const char *to)
+{
+    uint16_t a[260], b[260];
+    to_utf16(from, a, 260u);
+    to_utf16(to, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    R[8] = 0;
+    ss_imp_CopyFileW();
+    return R[0];
+}
+
+static void test_host_copy(void)
+{
+    static const char src[] = "C:\\Users\\user\\copy-src.bin";
+    static const char path[] = "C:\\Users\\user\\copy-dst.bin";
+    static const uint8_t out[8] = { 'S', 'S', 'C', 'O', 'P', 'I', 'E', 'D' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+
+    host_refuse_writes = 1;
+    CHECK(call_copy_file(src, path) == 0u);
+    CHECK(g_last_err == 29u);
+    host_refuse_writes = 0;
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof old && opens == 0);
+
+    host_partial_write = 1;
+    CHECK(call_copy_file(src, path) == 0u && g_last_err == 29u);
+    host_partial_write = 0;
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back);
+    CHECK(back[0] == out[0] && memcmp(back + 1, old + 1, sizeof old - 1) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof old && opens == 0);
+
+    CHECK(call_copy_file(src, path) == 1u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(tmp);
 }
 
 /* Issue #2253: a listing under Plugin database\Installed writes its names sorted (enum-dir-entries), though they are created in another order. */
@@ -3491,10 +3799,227 @@ static void test_write_open_is_offered_within_the_path_limit(void)
     call_close(h);
 }
 
+static int g_host_moves;
+static int g_host_trees;
+static size_t g_records_at_create;
+static size_t g_records_at_move;
+
+/* the host store of this suite: a file whose name ends in host.flp is streamed (its id + 1 is 1), any other file stays resident */
+static int host_name(const uint16_t *p, size_t n)
+{
+    static const char name[] = "host.flp";
+    size_t i, k = sizeof name - 1;
+    for (i = 0; i + k <= n; i++) {
+        size_t j = 0;
+        while (j < k && p[i + j] == (uint16_t)(unsigned char)name[j]) j++;
+        if (j == k) return 1;
+    }
+    return 0;
+}
+
+static int host_create_named(void *ctx, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    g_records_at_create = g_nrecs;
+    return host_name(path, len);
+}
+
+static int host_move_one(void *ctx, unsigned file, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    (void)file;
+    (void)path;
+    (void)len;
+    g_host_moves++;
+    return 1;
+}
+
+static int host_move_many(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    (void)old;
+    (void)old_len;
+    (void)path;
+    (void)len;
+    g_host_trees++;
+    g_records_at_move = g_nrecs;
+    return 1;
+}
+
+static uint64_t call_move(const char *from, const char *to)
+{
+    uint16_t a[260], b[260];
+    to_utf16(from, a, 260u);
+    to_utf16(to, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    ss_imp_MoveFileW();
+    return R[0];
+}
+
+/* Issue #2250 (review): a moved tree with a streamed file leaves its old path with no record that removes the streamed file (its bytes are not in the journal),
+ * and a file created at the old path afterwards keeps its record list clean */
+static void test_host_move(void)
+{
+    static const char proj_host[] = "C:\\Users\\user\\Proj\\host.flp";
+    static const char new_host[] = "C:\\Users\\user\\New\\host.flp";
+    static const char tree[] = "C:\\Users\\user\\Tree";
+    static const char nested[] = "C:\\Users\\user\\Tree\\Nested";
+    static const char tree_host[] = "C:\\Users\\user\\Tree\\Nested\\host.flp";
+    static const char tree_res[] = "C:\\Users\\user\\Tree\\res.wav";
+    static const char moved[] = "C:\\Users\\user\\Moved";
+    static const char moved_host[] = "C:\\Users\\user\\Moved\\Nested\\host.flp";
+    static const uint8_t four[4] = { 1, 2, 3, 4 };
+    ss_vfs_host_io io = { .create = host_create_named, .move = host_move_one, .move_tree = host_move_many, .close = host_close_fn };
+    uint64_t h;
+
+    ss_vfs_host_set_io(&io, NULL);
+    make_dirs("C:\\Users\\user");
+    call_mkdir("C:\\Users\\user\\Proj");
+    call_mkdir("C:\\Users\\user\\New");
+    call_mkdir(tree);
+    call_mkdir(nested);
+    h = call_create_file(proj_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    h = call_create_file(tree_res, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, four, sizeof four);
+    call_close(h);
+    h = call_create_file(tree_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+
+    CHECK(call_move(proj_host, new_host) == 1u);
+    CHECK(g_host_moves == 1);
+    CHECK(find_rec(OP_FILE_DEL, proj_host) == NULL);
+    h = call_create_file(proj_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(find_rec(OP_FILE_DEL, proj_host) == NULL);
+
+    CHECK(call_move(tree, moved) == 1u);
+    CHECK(g_host_trees == 1);
+    CHECK(find_rec(OP_FILE_DEL, tree) == NULL);
+    CHECK(find_rec(OP_DIR_MAKE, tree) != NULL && find_rec(OP_DIR_MAKE, tree) < g_recs + g_records_at_move);
+    CHECK(find_rec(OP_DIR_MAKE, nested) != NULL && find_rec(OP_DIR_MAKE, nested) < g_recs + g_records_at_move);
+    CHECK(find_rec(OP_DIR_MAKE, moved) != NULL);
+    CHECK(find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Moved\\Nested") != NULL);
+    CHECK(find_rec(OP_FILE_DEL, tree_host) == NULL);
+    CHECK(find_rec(OP_FILE_DEL, tree_res) == NULL);
+    CHECK(find_rec(OP_FILE_DEL, moved_host) == NULL);
+    call_mkdir(tree);
+    call_mkdir(nested);
+    h = call_create_file(tree_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(find_rec(OP_FILE_DEL, tree_host) == NULL);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data;
+        CHECK(state_of(new_host, &size, &opens, &data) == 2);
+        CHECK(state_of(moved_host, &size, &opens, &data) == 2);
+        CHECK(state_of(tree_host, &size, &opens, &data) == 2);
+        CHECK(state_of(proj_host, &size, &opens, &data) == 2);
+    }
+}
+
+/* These VFS records must be issued before the subsequent host create, so the
+ * Worker can drain both the delete and mkdir before it opens the new file. */
+static void test_host_folder_reuse(void)
+{
+    static const char folder[] = "C:\\Users\\user\\Old";
+    static const char moved[] = "C:\\Users\\user\\Moved";
+    static const char path[] = "C:\\Users\\user\\Old\\host.flp";
+    ss_vfs_host_io io = { .create = host_create_named, .close = host_close_fn };
+    uint16_t w[260];
+    uint64_t h;
+
+    ss_vfs_host_set_io(&io, NULL);
+    make_dirs("C:\\Users\\user");
+    call_mkdir(folder);
+    to_utf16(folder, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_RemoveDirectoryW();
+    CHECK(R[0] == 1u);
+    call_mkdir(folder);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(g_records_at_create == 3);
+    CHECK(&g_recs[1] == find_rec(OP_FILE_DEL, folder));
+    CHECK(&g_recs[2] == find_rec(OP_DIR_MAKE, folder));
+
+    /* A non-host move can also leave the old name free for a streamed file. */
+    call_mkdir("C:\\Users\\user\\Plain");
+    call_mkdir("C:\\Users\\user\\Plain\\Nested");
+    CHECK(call_move("C:\\Users\\user\\Plain", moved) == 1u);
+    call_mkdir("C:\\Users\\user\\Plain");
+    h = call_create_file("C:\\Users\\user\\Plain\\host.flp", GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(g_records_at_create == 9);
+    CHECK(&g_recs[5] == find_rec(OP_FILE_DEL, "C:\\Users\\user\\Plain"));
+    CHECK(&g_recs[7] == find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Moved\\Nested"));
+    CHECK(&g_recs[8] == find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Plain"));
+}
+
+#define FILE_SHARE_WRITE_ 2u
+
+/* Issue #2250 (review): a refused write on a streamed user file is reported by the close of each handle, not only by the last close */
+static void test_host_close_after_refused_write(void)
+{
+    static const char path[] = "C:\\Users\\user\\close.flp";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn };
+    uint16_t w[260];
+    uint32_t written = 0xFFu;
+    FILE *tmp = tmpfile();
+    uint64_t hw, hr;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)(UINT64_C(4) * MIB_)) == 0);
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, UINT64_C(4) * MIB_, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    hw = call_create_file(path, GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_READ_ | FILE_SHARE_WRITE_, OPEN_EXISTING_);
+    hr = call_create_file(path, GENERIC_READ_, FILE_SHARE_READ_ | FILE_SHARE_WRITE_, OPEN_EXISTING_);
+    CHECK(hw != SS_INVALID_HANDLE_VALUE);
+    CHECK(hr != SS_INVALID_HANDLE_VALUE);
+
+    host_refuse_writes = 1;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = hw;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(written == 0u);
+    host_refuse_writes = 0;
+
+    R[1] = hr;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = hw;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
         test_write_open_is_offered_within_the_path_limit();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-close") == 0) {
+        test_host_close_after_refused_write();
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "listing") == 0) {
@@ -3505,16 +4030,36 @@ int main(int argc, char **argv)
         test_plugin_database_reopen();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "host-move") == 0) {
+        test_host_move();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-folder-reuse") == 0) {
+        test_host_folder_reuse();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "lazy-state") == 0) {
         test_lazy_state();
         return 0;
     }
-    test_vfs_save_and_replay();
+    if (argc > 1 && strcmp(argv[1], "host") == 0) {
+        test_host_stream();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-trunc") == 0) {
+        test_host_truncate();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-copy") == 0) {
+        test_host_copy();
+        return 0;
+    }
+    test_vfs_save();
     return 0;
 }
 "#;
 
-/// Compiles ss_vfs.c with C_VFS_PERSIST_HARNESS and runs its suite (`persist` or `listing`); returns the suite's stderr.
+/// Compiles ss_vfs.c with C_VFS_PERSIST_HARNESS and runs its suite (`persist`, `listing`, `lazy-state` or `host`); returns the suite's stderr.
 fn run_vfs_suite(suite: &str) -> String {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
@@ -3571,7 +4116,7 @@ fn run_vfs_suite(suite: &str) -> String {
 }
 
 #[test]
-fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
+fn vfs_empty_files_directories_and_pcm_are_saved() {
     run_vfs_suite("persist");
 }
 
@@ -3585,6 +4130,45 @@ fn vfs_write_open_is_offered_to_the_watch_list_within_the_path_limit() {
 #[test]
 fn vfs_lazy_state_reports_a_large_lazy_file_without_reading_its_bytes() {
     run_vfs_suite("lazy-state");
+}
+
+/// Issue #2250: a streamed user file (ss_vfs_put_host_file) has no bytes in the volume. A file of 300 MiB is put; a read and a write at offsets past 256 MiB, a refused write
+/// (ERROR_WRITE_FAULT, no byte counted) and a SetEndOfFile reach the host store, and the size seen by the guest follows them.
+#[test]
+fn vfs_streamed_user_file_reads_and_writes_past_256_mib() {
+    run_vfs_suite("host");
+}
+
+/// Issue #2250 (review): a streamed user file that is moved, alone or in a folder that holds it, leaves no journal record that removes it at the old path,
+/// and a file created at that path afterwards is not removed by the replay.
+#[test]
+fn vfs_moved_streamed_user_files_leave_no_removal_at_the_old_path() {
+    run_vfs_suite("host-move");
+}
+
+#[test]
+fn vfs_folder_removal_and_resident_move_record_changes_before_streamed_create() {
+    run_vfs_suite("host-folder-reuse");
+}
+
+/// Issue #2250 (review): a CREATE_ALWAYS open of a streamed file keeps its old bytes until the last close: a written save replaces them at the close, and a refused
+/// write leaves the error at the close and the old bytes on the host (the in-place decision of ss_vfs.c host_cut_old).
+#[test]
+fn vfs_streamed_user_file_create_always_keeps_old_bytes_until_close() {
+    run_vfs_suite("host-trunc");
+}
+
+/// Issue #2250 (review): a CopyFileW onto a streamed user file keeps its old bytes until the copy is written: a refused write leaves ERROR_WRITE_FAULT and the old
+/// bytes on the host (the copy does not truncate first), and a written copy replaces them and ends at the copied size (host_cut_old).
+#[test]
+fn vfs_copy_file_onto_a_streamed_user_file_keeps_old_bytes_until_written() {
+    run_vfs_suite("host-copy");
+}
+
+/// Issue #2250 (review): after a refused write, the CloseHandle of each handle on a streamed user file fails (ERROR_WRITE_FAULT), not only the last one.
+#[test]
+fn vfs_close_of_each_handle_reports_a_refused_write_on_a_streamed_user_file() {
+    run_vfs_suite("host-close");
 }
 
 /// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and
@@ -7570,17 +8154,15 @@ void ss_imp_ILVideo_LoadBitmap(void)
 }
 
 /* the volume holds one file: the unlifted DLL, which is not a module this build can run */
-int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+int ss_vfs_guest_is_file(const char *api, uint64_t guest)
 {
-    static const uint8_t image[2] = { 'M', 'Z' };
+    const uint16_t *wpath = (const uint16_t *)(uintptr_t)guest;
     size_t i;
+    (void)api;
     g_peek_calls++;
     for (i = 0; unlifted_path[i]; i++)
         if (wpath[i] != (uint8_t)unlifted_path[i]) return 0;
-    if (wpath[i] != 0) return 0;
-    *data = image;
-    *size = sizeof image;
-    return 1;
+    return wpath[i] == 0;
 }
 
 static void to_utf16(const char *s, uint16_t *buf, size_t cap)
