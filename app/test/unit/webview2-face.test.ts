@@ -425,6 +425,40 @@ describe('multi-WebView2 per-controller isolation', () => {
     frame.emit('load');
     expect(replaceSync.mock.calls.map(([css]) => css.trim())).toEqual(['body { color: #cdcdcd; }']);
   });
+
+  it('keeps a face whose frame document cannot be read (an offline or error page) working, and throws nothing into the page (ADR-012)', () => {
+    const root = new FakeNode('div');
+    const loaded = vi.fn();
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded,
+      posted: () => {},
+      log: () => {},
+    });
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 470,
+      bottom: 600,
+      originX: 0,
+      originY: 0,
+    });
+    face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://sounds.cloud.image-line.com/fl-studio' });
+    const frame = root.children[0]!.children[0]!;
+    Object.defineProperty(frame, 'contentDocument', {
+      get: () => {
+        throw new DOMException('Blocked a frame with origin "null"', 'SecurityError');
+      },
+    });
+    expect(() => frame.emit('load')).not.toThrow();
+    expect(loaded).toHaveBeenCalledWith(2);
+    face.handleOp({ id: 2, op: 'post', seq: 0, data: '{"ready":true}' });
+    expect(frame.posted).toEqual([{ __wv2: 'post', payload: '{"ready":true}' }]);
+  });
 });
 
 describe('the part of the face that the windows over it do not cover (Issue #1376)', () => {

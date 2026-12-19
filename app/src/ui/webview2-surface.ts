@@ -595,9 +595,14 @@ export class WebView2Face {
 
   private install(inst: FaceInstance, frame: HTMLIFrameElement): void {
     const win = frame.contentWindow as FaceWindow | null;
-    const doc = frame.contentDocument;
+    let doc: Document | null;
+    try {
+      doc = frame.contentDocument;
+      if (doc) suppressContextMenu(doc);
+    } catch {
+      doc = null;
+    }
     if (!win || !doc) return;
-    suppressContextMenu(doc);
     if (!inst.isProxied) {
       doc.documentElement.style.background = FACE_BACKGROUND;
       if (inst.styles.length > 0 && typeof win.CSSStyleSheet === 'function') {

@@ -13,6 +13,7 @@ export const WV2_HOST_COOKIE = '__wv2_host';
 
 export const NET_MAX_REQ_BYTES = 16 * 1024 * 1024; // 16 MiB upload cap
 export const NET_MAX_RESP_BYTES = 64 * 1024 * 1024; // 64 MiB download cap (FL Cloud audio packs)
+export const WV2_MAX_REWRITE_BYTES = 16 * 1024 * 1024; // 16 MiB: the largest HTML or CSS body the WebView2 proxy rewrites (DLV-11)
 const MAX_REDIRECTS = 5;
 
 /** Strict host suffix allowlist derived from FLEngine_x64.dll network & WebView2 endpoints. */
@@ -71,6 +72,8 @@ const WV2_FRAME_CSP =
   "font-src 'self' data: blob:; " +
   "connect-src 'self' wss:; " +
   "object-src 'none'; " +
+  "base-uri 'self'; " +
+  "form-action 'self'; " +
   "frame-ancestors 'self'";
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -183,6 +186,15 @@ function sameOriginCheck(request: Request): Response | null {
     }
   }
   return null;
+}
+
+/** True iff `origin` parses as a URL with the same host (name and port) as the request. The scheme is not compared, so a TLS-terminating proxy is not refused. */
+function isSameHostOrigin(origin: string, reqUrl: URL): boolean {
+  try {
+    return new URL(origin).host === reqUrl.host;
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeHeaderValue(v: string): string {
@@ -1795,11 +1807,35 @@ const WV2_RETRY_STATUS = new Set([502, 503, 504]);
  */
 const WV2_ATTEMPT_TIMEOUT_MS = 12000;
 
-/** Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). */
+/** The body of an upstream HTML or CSS document as text, or null when it is over WV2_MAX_REWRITE_BYTES (DLV-11). */
+async function readRewritableText(upstream: Response): Promise<string | null> {
+  const chunks: Uint8Array[] = [];
+  const total = await readCappedBody(upstream.body, WV2_MAX_REWRITE_BYTES, (chunk) => {
+    chunks.push(chunk);
+  });
+  if (total === null) return null;
+  const decoder = new TextDecoder();
+  let text = '';
+  for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
+  return text + decoder.decode();
+}
+
+/** Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09). */
 export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetch): Promise<Response> {
   const reqUrl = new URL(request.url);
   const parsed = parseWv2ProxyPath(reqUrl.pathname, reqUrl.search);
   if (!parsed) return relayError(403, 'disallowed WebView2 proxy target');
+  if ((request.headers.get('Sec-Fetch-Dest') ?? '').trim().toLowerCase() === 'document') {
+    return relayError(403, 'top-level WebView2 proxy document blocked');
+  }
+  const sfs = request.headers.get('Sec-Fetch-Site');
+  if (sfs !== null && sfs !== 'same-origin' && sfs !== 'none') {
+    return relayError(403, 'cross-site WebView2 proxy request blocked');
+  }
+  const origin = request.headers.get('Origin');
+  if (origin !== null && !isSameHostOrigin(origin, reqUrl)) {
+    return relayError(403, 'cross-origin WebView2 proxy request blocked');
+  }
 
   const method = request.method.toUpperCase();
   if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
@@ -1905,7 +1941,8 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
 
   const ct = (upstream.headers.get('content-type') ?? '').toLowerCase();
   if (ct.includes('text/html')) {
-    const rawHtml = await upstream.text();
+    const rawHtml = await readRewritableText(upstream);
+    if (rawHtml === null) return relayError(502, 'upstream WebView2 document is over the rewrite size cap');
     const rewritten = rewriteWv2Html(rawHtml, parsed.host, parsed.url);
     outHeaders.append(
       'Set-Cookie',
@@ -1916,7 +1953,8 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
   }
   if (ct.includes('text/css')) {
-    const rawCss = await upstream.text();
+    const rawCss = await readRewritableText(upstream);
+    if (rawCss === null) return relayError(502, 'upstream WebView2 stylesheet is over the rewrite size cap');
     const rewritten = rewriteWv2Css(rawCss, parsed.host);
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
   }
