@@ -1,5 +1,5 @@
 use ss_pe::{ImportSymbol, Pe};
-use ss_wasmgen::audit::{audit, check_max_unresolved, Kind, Report};
+use ss_wasmgen::audit::{audit, check_limit, check_max_unresolved, tally, Entry, Kind, Report};
 use ss_wasmgen::imports_table::{find_row, rows_with_extra};
 use std::collections::BTreeSet;
 
@@ -311,4 +311,108 @@ fn an_extra_row_that_repeats_the_table_or_a_row_is_rejected() {
     assert!(rows_with_extra("kernel32.dll Sleep ss_imp_Sleep").is_err());
     assert!(rows_with_extra("x.dll A ss_imp_A\nX.DLL A ss_imp_A2").is_err());
     assert!(rows_with_extra("x.dll A not_a_runtime_function").is_err());
+}
+
+#[test]
+fn tally_counts_distinct_entries_and_the_resolved_ones_of_a_kind() {
+    let entry = |kind: Kind, symbol: &str, handler: Option<&str>| Entry {
+        dll: "x.dll".to_string(),
+        kind,
+        symbol: symbol.to_string(),
+        handler: handler.map(str::to_string),
+    };
+    let entries = [
+        entry(Kind::StaticName, "A", Some("jmp_imp:A")),
+        entry(Kind::StaticName, "B", None),
+        entry(Kind::DelayName, "A", None),
+        entry(Kind::StaticOrdinal, "#1", None),
+    ];
+    assert_eq!(tally(&entries, None), (4, 1));
+    assert_eq!(tally(&entries, Some(Kind::StaticName)), (2, 1));
+    assert_eq!(tally(&entries, Some(Kind::DelayName)), (1, 0));
+    assert_eq!(tally(&entries, Some(Kind::DelayOrdinal)), (0, 0));
+}
+
+#[test]
+fn the_limit_passes_at_the_count_and_fails_one_above_it() {
+    assert!(check_limit(0, 0).is_ok());
+    assert!(check_limit(4, 4).is_ok());
+    assert_eq!(
+        check_limit(5, 4).unwrap_err(),
+        "5 unresolved imports exceed --max-unresolved 4"
+    );
+}
+
+const UNRESOLVED: [&str; 4] = ["NoSuchA", "NoSuchB", "NoSuchC", "NoSuchD"];
+
+/// One resolved import (kernel32!Sleep) and `n` unresolved ones in nosuch.dll, half static and the rest delay-loaded.
+fn image_with_unresolved(n: usize) -> Vec<u8> {
+    let names = |r: std::ops::Range<usize>| -> Vec<Sym> { UNRESOLVED[r].iter().map(|&a| Sym::Name(a)).collect() };
+    image(
+        &[
+            Module {
+                dll: "kernel32.dll",
+                syms: vec![Sym::Name("Sleep")],
+            },
+            Module {
+                dll: "nosuch.dll",
+                syms: names(0..n / 2),
+            },
+        ],
+        &[Module {
+            dll: "nosuch.dll",
+            syms: names(n / 2..n),
+        }],
+    )
+}
+
+#[test]
+fn max_unresolved_passes_at_the_count_and_fails_one_above_it_on_synthetic_images() {
+    let rows = rows_with_extra("").unwrap();
+    for n in 0..=UNRESOLVED.len() {
+        let img = image_with_unresolved(n);
+        let report = audit(&[("a.dll", &img), ("b.dll", &img)], &rows).unwrap();
+        assert_eq!(report.count(None), (n + 1, 1), "n = {n}");
+        assert_eq!(report.unresolved(), n, "n = {n}");
+        for max in 0..=n + 1 {
+            let verdict = check_max_unresolved(&report, max);
+            assert_eq!(verdict.is_ok(), max >= n, "n = {n}, max = {max}");
+            if let Err(e) = verdict {
+                assert_eq!(e, format!("{n} unresolved imports exceed --max-unresolved {max}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_distinct_import_is_counted_once_by_dll_name_case_kind_and_symbol() {
+    let a = image(
+        &[Module {
+            dll: "nosuch.dll",
+            syms: vec![Sym::Name("Foo"), Sym::Ordinal(16)],
+        }],
+        &[],
+    );
+    let b = image(
+        &[Module {
+            dll: "NOSUCH.dll",
+            syms: vec![Sym::Name("Foo")],
+        }],
+        &[],
+    );
+    let c = image(
+        &[],
+        &[Module {
+            dll: "nosuch.dll",
+            syms: vec![Sym::Name("Foo")],
+        }],
+    );
+    let rows = rows_with_extra("").unwrap();
+    let report = audit(&[("a", &a), ("b", &b), ("c", &c)], &rows).unwrap();
+    assert_eq!(report.count(None), (3, 0));
+    assert_eq!(report.count(Some(Kind::StaticName)), (1, 0));
+    assert_eq!(report.count(Some(Kind::StaticOrdinal)), (1, 0));
+    assert_eq!(report.count(Some(Kind::DelayName)), (1, 0));
+    assert_eq!(report.count(Some(Kind::DelayOrdinal)), (0, 0));
+    assert_eq!(report.unresolved(), 3);
 }
