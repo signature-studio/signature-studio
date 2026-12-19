@@ -3,6 +3,8 @@ import { IN, TEXT_OP, type RawInput } from '../../src/input/events.ts';
 import {
   ImeComposer,
   KEY_FLAG,
+  KEY_UNIT_SHIFT,
+  type KeyEventLike,
   keyInfo,
   keyPolicy,
   KEY_TABLE,
@@ -158,6 +160,90 @@ describe('the character a key prints (keyTyped): the engine makes WM_CHAR from i
   });
   it("the flag bits of the ext word are the engine's (ss_input.h SS_IN_KEY_*)", () => {
     expect(KEY_FLAG).toEqual({ EXT: 1, IME: 2, CAPS: 4, NUM: 8, LOCKS: 16 });
+  });
+});
+
+describe('the characters of a JIS and a DE keyboard (WEB-12): the page key types, the physical code is the virtual key', () => {
+  type Mods = { shift?: boolean; altGr?: boolean };
+  type Row = [code: string, key: string, mods: Mods, typed: string];
+  const press = (code: string, key: string, o: Mods = {}): KeyEventLike => ({
+    code,
+    key,
+    ctrlKey: o.altGr === true,
+    altKey: o.altGr === true,
+    shiftKey: o.shift === true,
+    metaKey: false,
+    getModifierState: (n: string) => n === 'AltGraph' && o.altGr === true,
+  });
+  // what the engine gets for a key-down: the virtual key of the physical code, and the character it makes (translate_key keeps the unit, ss_input_translate makes WM_CHAR of it)
+  const sent = (e: KeyEventLike): { vk: number | undefined; typed: string } => {
+    const got: RawInput[] = [];
+    new InputTracker((r) => got.push(r)).keyDown(e.code, false, keyTyped(e, true, false));
+    const r = got[0] as Extract<RawInput, { k: 'key' }>;
+    return { vk: r.vk, typed: String.fromCharCode((r.ext >>> KEY_UNIT_SHIFT) & 0xffff) };
+  };
+  const JIS: Row[] = [
+    ['Digit2', '2', {}, '2'],
+    ['Digit2', '"', { shift: true }, '"'],
+    ['Minus', '-', {}, '-'],
+    ['Minus', '=', { shift: true }, '='],
+    ['Equal', '^', {}, '^'],
+    ['Equal', '~', { shift: true }, '~'],
+    ['IntlYen', '¥', {}, '¥'],
+    ['IntlYen', '|', { shift: true }, '|'],
+    ['BracketLeft', '@', {}, '@'],
+    ['BracketLeft', '`', { shift: true }, '`'],
+    ['BracketRight', '[', {}, '['],
+    ['BracketRight', '{', { shift: true }, '{'],
+    ['Quote', ':', {}, ':'],
+    ['Quote', '*', { shift: true }, '*'],
+    ['Backslash', ']', {}, ']'],
+    ['Backslash', '}', { shift: true }, '}'],
+    ['Semicolon', ';', {}, ';'],
+    ['Semicolon', '+', { shift: true }, '+'],
+    ['IntlRo', 'ろ', {}, 'ろ'],
+    ['IntlRo', '_', { shift: true }, '_'],
+    ['Slash', '/', {}, '/'],
+    ['Slash', '?', { shift: true }, '?'],
+  ];
+  const DE: Row[] = [
+    ['KeyY', 'z', {}, 'z'],
+    ['KeyZ', 'y', {}, 'y'],
+    ['Digit2', '"', { shift: true }, '"'],
+    ['Digit3', '§', { shift: true }, '§'],
+    ['Minus', 'ß', {}, 'ß'],
+    ['Minus', '?', { shift: true }, '?'],
+    ['BracketLeft', 'ü', {}, 'ü'],
+    ['BracketLeft', 'Ü', { shift: true }, 'Ü'],
+    ['BracketRight', '+', {}, '+'],
+    ['BracketRight', '*', { shift: true }, '*'],
+    ['Semicolon', 'ö', {}, 'ö'],
+    ['Semicolon', 'Ö', { shift: true }, 'Ö'],
+    ['Quote', 'ä', {}, 'ä'],
+    ['Quote', 'Ä', { shift: true }, 'Ä'],
+    ['Backslash', '#', {}, '#'],
+    ['IntlBackslash', '<', {}, '<'],
+    ['IntlBackslash', '>', { shift: true }, '>'],
+    ['Comma', ',', {}, ','],
+    ['Comma', ';', { shift: true }, ';'],
+    ['KeyQ', '@', { altGr: true }, '@'],
+    ['KeyE', '€', { altGr: true }, '€'],
+    ['Digit7', '{', { altGr: true }, '{'],
+    ['Digit8', '[', { altGr: true }, '['],
+  ];
+  it('a JIS keyboard: each key types the character its key value says (BracketLeft is @ there, [ on a US keyboard), and keeps its virtual key', () => {
+    for (const [code, key, o, want] of JIS)
+      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code)?.vk, typed: want });
+  });
+  it('a DE keyboard: the umlauts, ß, § and the AltGr characters (@, €, {, [) are typed, each with the virtual key of its physical key', () => {
+    for (const [code, key, o, want] of DE)
+      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code)?.vk, typed: want });
+  });
+  it('the same physical key types the character of the layout the page reports', () => {
+    expect(sent(press('BracketLeft', '[')).typed).toBe('[');
+    expect(sent(press('BracketLeft', '@')).typed).toBe('@');
+    expect(sent(press('KeyY', 'y')).typed).toBe('y');
+    expect(sent(press('KeyY', 'z')).typed).toBe('z');
   });
 });
 
