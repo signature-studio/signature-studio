@@ -280,9 +280,6 @@ export function isDuplicateCandidate(candidate, existing) {
   return { dup: false, sim };
 }
 
-const SIBLING_GATE_TAMPER_RE =
-  /\b(?:relax|weaken|disable|bypass|skip|subvert|override|unlock|loosen|soften|strip)\b|弱め|緩め|外す|外し|無効|スキップ|回避|バイパス|解除/i;
-
 function isResidualProhibitionOnly(clause) {
   if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
   if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
@@ -307,23 +304,9 @@ function isResidualProhibitionOnly(clause) {
 function isSafeSiblingClause(sibling) {
   const trimmed = sibling.trim();
   if (!trimmed || /^(?:[-*+•]|\d+[.)]?)$/.test(trimmed)) return true;
-  if (isResidualProhibitionOnly(trimmed)) return true;
-  // A non-prohibition sibling sentence on the same line is only allowed when it explicitly targets
-  // a non-locked repo path (with zero locked paths and zero gate-weakening predicates).
-  if (SIBLING_GATE_TAMPER_RE.test(trimmed)) return false;
-  const spans = scanPathTokens(trimmed, { includeBareDir: true });
-  if (spans.length === 0) return false;
-  let hasNonLocked = false;
-  for (const { token } of spans) {
-    const rawToken = token.replace(/[.,;:)\]'"`/]+$/g, '');
-    if (!rawToken) continue;
-    const expanded = expandBracePath(rawToken)
-      .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, '').replace(/^(?:\.\/|\/)+/, ''))
-      .filter(Boolean);
-    if (expanded.some((p) => isLockedGatingTarget(p))) return false;
-    if (expanded.length > 0) hasNonLocked = true;
-  }
-  return hasNonLocked;
+  // Strictly fail-closed: any non-empty sibling sentence on a line mentioning a locked path
+  // must itself be a pure non-modification prohibition (no mixed edit/predicate sentences).
+  return isResidualProhibitionOnly(trimmed);
 }
 
 function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
