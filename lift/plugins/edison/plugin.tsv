@@ -1,0 +1,3 @@
+# Edison (Effects). hook: the three RVAs of the Edison_x64.dll row of inputs/plugin-hooks.tsv (確信 高). omit: - (the setjmp entry is found automatically, #1370).
+key	guest	role	sha256	size	hook	args	omit
+effects.edison.edison_x64.dll	Plugins\Fruity\Effects\Edison\Edison_x64.dll	本体	f91030e9aacbb280707f8ec3608af627adddac94621e50afccf1421a89108cb0	6223360	rva:0x1b7b0,0x393b0,0x393d0	--pdata	-
