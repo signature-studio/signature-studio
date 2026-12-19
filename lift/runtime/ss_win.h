@@ -147,6 +147,9 @@ void ss_imp_DefFrameProcW(void);
 void ss_imp_GetClassLongPtrW(void);   /* Issue #1538, #1791: the nine nIndex values of the class table (ss_win.c) */
 void ss_imp_SendMessageW(void);
 void ss_imp_SendMessageA(void);
+/* Issue #2488 (Edison, #2360): user32!SendNotifyMessageW: BOOL f(HWND hWnd rcx, UINT Msg edx, WPARAM wParam r8, LPARAM lParam r9) (ss_win.c). A window of the running thread is answered
+ * as SendMessageW answers it, with the BOOL 1; a window of another thread gets the message posted and the call returns at once; an invalid hWnd: 0 and ERROR_INVALID_WINDOW_HANDLE (1400). */
+void ss_imp_SendNotifyMessageW(void);
 void ss_imp_SetClassLongPtrW(void);
 
 /* Issue #1550: user32!IsDialogMessageA and user32!IsDialogMessageW (ss_win.c): the Esc and Enter keys of a window of a dialog send WM_COMMAND (IDCANCEL, or the default push
