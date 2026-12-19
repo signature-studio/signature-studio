@@ -43,6 +43,17 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'node tools/e2e/run.mjs --only file-open-demo --displays 4k-dpr1',
     'node --test spec/harness/task-accept.test.mjs',
     'node --test spec/harness/task-accept.test.mjs spec/ci/ledger.test.mjs',
+    'node --test spec/ci',
+    'node --test spec/harness',
+    'node --test spec/bridge',
+    'node --test tools/e2e/test',
+    'node --test spec/ci/new-harness-check.test.mjs',
+    'node --test spec/harness/new-check.test.mjs',
+    'node tools/e2e/run.mjs --area perf --only perf/worker-split-cdp',
+    'node tools/e2e/run.mjs --only page/startup-fps-first-10s --displays 4k-dpr1',
+    'npm --prefix app test -- test/unit/new-feature.test.ts',
+    'cd app && npx vitest --run test/unit/new-feature.test.ts',
+    'bash spec/new-check.sh',
     'node tools/e2e/run.mjs --url http://127.0.0.1:4173 --scenarios smoke',
     'bash guard/scan.sh',
     'bash guard/scan.sh app/package.json',
@@ -84,19 +95,14 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'node tools/e2e/run.mjs --area audio --only=',
     'node tools/e2e/run.mjs --only windows/browser/search --displays 4k-dpr1',
     'node tools/e2e/run.mjs --area topbar --only topbar/click/view-pl',
-    'node tools/e2e/run.mjs --only visual/theme-switch-stop-probe --displays 4k-dpr1',
-    'node tools/e2e/run.mjs --area page --only page/nonexistent-scenario',
     'node tools/e2e/run.mjs --area page --only file/open-folder',
     'node tools/e2e/run.mjs --area bogus --only bogus/foo',
     'node tools/e2e/run.mjs --scenarios nonexistent --displays 4k-dpr1',
     'node tools/e2e/run.mjs --scenarios regression --only no-such-regression',
     'node tools/e2e/run.mjs --only no-such-smoke-scenario',
-    'node --test spec/does-not-exist.test.mjs',
-    'node --test spec/harness/task-accept.test.mjs spec/does-not-exist.test.mjs',
+    'node --test spec/no-such-suite-dir',
     'node tools/e2e/nonexistent-runner.mjs',
-    'npm --prefix app test -- test/unit/does-not-exist.test.ts',
-    'cd app && npm test -- test/unit/does-not-exist.test.ts',
-    'cd app && npx vitest --run test/unit/does-not-exist.test.ts',
+    'bash guard/nonexistent-guard.sh',
     'cd app && npx vitest --reporter --update test/unit/access.test.ts',
     'cd app && npx vitest --grep --config=evil.js',
     'cd app && npx vitest --project -u',
@@ -105,8 +111,6 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'cd app && node tools/e2e/run.mjs --scenarios smoke',
     'cd app && bash guard/scan.sh',
     'cd app && cd tools/e2e && npm test',
-    'bash spec/workflow.test.sh --workflow-only',
-    'bash spec/guard.test.sh',
     'node tools/e2e/run.mjs --scenarios smoke --report-only',
     'node --test spec/harness/task-accept.test.mjs --test-name-pattern=no_such_test',
     'node --test spec/harness/task-accept.test.mjs --test-name-pattern no_such_test',
@@ -188,8 +192,11 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
     assert.equal(r.ok, true, `expected client-error accept valid: ${okCmd} (got: ${r.reason})`);
   }
 
-  // Client-error bash spec/*.sh requires the script to actually exist in repoRoot (deleted spec/guard.test.sh fails closed).
-  assert.equal(validateAcceptCommand('bash spec/guard.test.sh', { source: 'client-error' }).ok, false);
+  // Client-error bash spec/*.sh checks script existence at judge time (requireExistingTargets: true).
+  assert.equal(
+    validateAcceptCommand('bash spec/guard.test.sh', { source: 'client-error', requireExistingTargets: true }).ok,
+    false,
+  );
   const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const tmpRepo = mkdtempSync(join(tmpdir(), 'ss-accept-ce-bash-'));
@@ -197,11 +204,19 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
     mkdirSync(join(tmpRepo, 'spec'), { recursive: true });
     writeFileSync(join(tmpRepo, 'spec', 'client-check.sh'), '#!/usr/bin/env bash\nexit 0\n');
     assert.equal(
-      validateAcceptCommand('bash spec/client-check.sh', { source: 'client-error', repoRoot: tmpRepo }).ok,
+      validateAcceptCommand('bash spec/client-check.sh', {
+        source: 'client-error',
+        repoRoot: tmpRepo,
+        requireExistingTargets: true,
+      }).ok,
       true,
     );
     assert.equal(
-      validateAcceptCommand('bash spec/missing-check.sh', { source: 'client-error', repoRoot: tmpRepo }).ok,
+      validateAcceptCommand('bash spec/missing-check.sh', {
+        source: 'client-error',
+        repoRoot: tmpRepo,
+        requireExistingTargets: true,
+      }).ok,
       false,
     );
   } finally {
@@ -238,25 +253,95 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   }
 });
 
-test('intentionally enforces pre-existing repository targets at PM/prep time so nonexistent scenarios/tests fail closed before worker launch', () => {
-  // Tasks adding new unit tests or scenarios must use existing suite commands (`npm --prefix app test`, `cargo test -p <crate>`)
-  // rather than naming files/IDs that do not exist yet on main (stopping #2433-class 0-commit loops at PM & prep).
-  for (const suiteCmd of [
+test('two-stage target validation: Stage 1 allows task-creatable files & suite dirs while blocking #2433 3-segment IDs; Stage 2 (--require-existing) requires files on disk', async () => {
+  // Stage 1 (default — PM validation & worker prep): allows valid suite commands and task-creatable 2-segment scenarios/tests,
+  // while immediately rejecting structurally invalid 3-segment feature IDs, bogus areas, and nonexistent locked runners/guards.
+  for (const stage1Ok of [
     'npm --prefix app test',
     'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
-    'cd app && npx vitest --run --reporter verbose test/unit/access.test.ts',
-  ]) {
-    const r = validateAcceptCommand(suiteCmd);
-    assert.equal(r.ok, true, `expected existing suite command to pass: ${suiteCmd} (got: ${r.reason})`);
-  }
-  for (const missingTargetCmd of [
+    'node --test spec/ci',
+    'node --test spec/harness',
+    'node --test spec/ci/not-yet-created-spec.test.mjs',
     'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
-    'node --test spec/not-yet-created-spec.test.mjs',
-    'node tools/e2e/run.mjs --only windows/browser/search --displays 4k-dpr1',
     'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
   ]) {
-    const r = validateAcceptCommand(missingTargetCmd);
-    assert.equal(r.ok, false, `expected not-yet-existing target to be rejected fail-closed: ${missingTargetCmd}`);
+    const r = validateAcceptCommand(stage1Ok);
+    assert.equal(r.ok, true, `expected Stage-1 accept to pass: ${stage1Ok} (got: ${r.reason})`);
+  }
+
+  // Stage 2 (judge — requireExistingTargets: true / CLI --require-existing --repo-root <dir>): every referenced target MUST exist.
+  for (const missingAtJudge of [
+    'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
+    'cd app && npm test -- test/unit/not-yet-created-feature.test.ts',
+    'cd app && npx vitest --run test/unit/not-yet-created-feature.test.ts',
+    'node --test spec/not-yet-created-spec.test.mjs',
+    'node --test spec/harness/task-accept.test.mjs spec/not-yet-created-spec.test.mjs',
+    'bash spec/guard.test.sh',
+    'bash spec/workflow.test.sh --workflow-only',
+    'node tools/e2e/run.mjs --area page --only page/nonexistent-scenario',
+    'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
+  ]) {
+    const r = validateAcceptCommand(missingAtJudge, { requireExistingTargets: true });
+    assert.equal(r.ok, false, `expected Stage-2 judge check to reject missing target: ${missingAtJudge}`);
+  }
+
+  // CLI --require-existing --repo-root verifies files newly created inside a worker checkout pass at judge time.
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const workerRepo = mkdtempSync(join(tmpdir(), 'ss-accept-worker-repo-'));
+  try {
+    mkdirSync(join(workerRepo, 'spec', 'ci'), { recursive: true });
+    mkdirSync(join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf'), { recursive: true });
+    writeFileSync(join(workerRepo, 'spec', 'ci', 'created-by-worker.test.mjs'), 'export {};\n');
+    writeFileSync(join(workerRepo, 'tools', 'e2e', 'run.mjs'), 'export {};\n');
+    writeFileSync(
+      join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf', 'worker-split-cdp.mjs'),
+      "export default { id: 'perf/worker-split-cdp' };\n",
+    );
+    const cliCreatedTest = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node --test spec/ci/created-by-worker.test.mjs',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedTest.status, 0, cliCreatedTest.stderr);
+
+    const cliCreatedE2e = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node tools/e2e/run.mjs --area perf --only perf/worker-split-cdp',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedE2e.status, 0, cliCreatedE2e.stderr);
+
+    const cliMissingAtJudge = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node --test spec/ci/never-created.test.mjs',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliMissingAtJudge.status, 1);
+    assert.match(cliMissingAtJudge.stderr, /does not exist in repository/);
+  } finally {
+    rmSync(workerRepo, { recursive: true, force: true });
   }
 });
 
@@ -300,6 +385,17 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
     );
     assert.equal(noLineRes.status, 1);
     assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);
+
+    // 4. Valid Stage-1 accept whose target file was never created in the worker checkout fails closed at Stage-2 judge.
+    const missingTargetAccept = join(tmp, 'missing-target.txt');
+    writeFileSync(missingTargetAccept, 'accept: node --test spec/ci/never-created-by-worker.test.mjs\n');
+    const missingTargetRes = spawnSync(
+      'bash',
+      [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, missingTargetAccept, outDir, 'agent/issue-42'],
+      { cwd: REPO, encoding: 'utf8' },
+    );
+    assert.equal(missingTargetRes.status, 1);
+    assert.match(missingTargetRes.stderr, /does not exist in repository|rejected by unified strict allowlist/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
