@@ -75,6 +75,7 @@ describe('audio wiring (decision 0175): the constants and the messages between t
       addEventListener: (_t: string, f: (ev: MessageEvent) => void) => {
         handler = f;
       },
+      postMessage() {},
     } as unknown as Worker;
     a.watch(worker);
     handler({ data: { t: 'idle', n: 1 } } as MessageEvent);
@@ -127,6 +128,7 @@ describe('audio wiring (decision 0175): the constants and the messages between t
       addEventListener: (_t: string, f: (ev: MessageEvent) => void) => {
         handler = f;
       },
+      postMessage() {},
     } as unknown as Worker);
     const h = a.header;
     const put = (i: number, v: number): void => {

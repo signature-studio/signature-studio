@@ -9083,3 +9083,310 @@ int main(void)
 fn comdlg32_names_keep_the_root_folder_and_stop_at_nmaxfile() {
     run_linked_c_harness("comdlg", C_COMDLG_HARNESS, &["ss_filedlg.c"], "-O2");
 }
+
+/* ss_dsound.c is included whole, so the release and the routing rule are reached as the guest reaches them; the browser side (the output list, the route, the notice) is scripted here. */
+const C_DSOUND_OUTPUT_HARNESS: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_dsound.c"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+/* the browser's output devices: entry 0 is the default device, the others are listed with their GUIDs */
+static uint32_t page_count = 3;
+static uint8_t page_guid[3][16];
+static const char *page_name[3] = { "", "Speakers", "USB headset" };
+static int32_t route_answer;
+/* the browser's answer to a listed switch, given while the engine waits for it (ss_js_audio_output_wait); route_fallback: whether the default device is in use after a refused switch */
+static int32_t route_script = 1, route_fallback = 1;
+static uint32_t route_calls, route_nulls, route_polls, route_waits, notices;
+static uint8_t route_last[16];
+static ss_audio_ring_t output_ring;
+static int ring_playing;
+
+static uint32_t cb_n;
+static int cb_has_guid[8];
+static uint8_t cb_guid[8][16];
+static char cb_name[8][64];
+static int cb_stop_at_listed;
+
+uint32_t ss_js_audio_output_count(void) { return page_count; }
+uint32_t ss_js_audio_output_name(uint32_t k, uint16_t *dst, uint32_t cap)
+{
+    uint32_t n = (uint32_t)strlen(page_name[k]), i;
+    for (i = 0; i < n && i < cap; i++) dst[i] = (uint16_t)(unsigned char)page_name[k][i];
+    return n;
+}
+void ss_js_audio_output_guid(uint32_t k, uint8_t *dst) { memcpy(dst, page_guid[k], 16); }
+void ss_js_audio_output_route(const uint8_t *guid)
+{
+    route_calls++;
+    route_answer = 0;
+    if (guid == NULL) {
+        route_nulls++;
+    } else {
+        memcpy(route_last, guid, 16);
+    }
+}
+int32_t ss_js_audio_output_result(void) { route_polls++; return route_answer; }
+void ss_js_audio_output_wait(uint32_t ms) { (void)ms; route_waits++; route_answer = route_script; }
+int32_t ss_js_audio_output_fallback(void) { return route_fallback; }
+void ss_msgbox_notice(const char *text) { (void)text; notices++; }
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "fle: %s: %s\n", api, why); abort(); }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    const uint16_t *w = (const uint16_t *)(uintptr_t)rdx;
+    uint32_t i;
+    (void)va; (void)r8; (void)r9;
+    if (cb_n >= 8) abort();
+    cb_has_guid[cb_n] = rcx != 0;
+    if (rcx) memcpy(cb_guid[cb_n], (const void *)(uintptr_t)rcx, 16);
+    for (i = 0; i < 63 && w[i] != 0; i++) cb_name[cb_n][i] = (char)w[i];
+    cb_name[cb_n][i] = 0;
+    cb_n++;
+    if (cb_stop_at_listed && rcx != 0 && memcmp((const void *)(uintptr_t)rcx, page_guid[1], 16) == 0) return 0;
+    return 1;
+}
+
+void ss_audio_ring_open(uint32_t rate) { (void)rate; }
+void ss_audio_ring_set_state(uint32_t state) { (void)state; }
+uint64_t ss_audio_consumed(void) { return 0; }
+void ss_audio_clock_start(void) {}
+uint64_t ss_audio_tick_of_frame(uint64_t frames) { (void)frames; return 0; }
+uint32_t ss_audio_lead_frames(void) { return 256; }
+uint32_t ss_audio_ring_append(const float *lr, uint32_t frames) { (void)lr; output_ring.write_frames += frames; return frames; }
+ss_audio_ring_t *ss_audio_ring_get(void) { return &output_ring; }
+void ss_audio_ring_rewrite(const float *lr, uint32_t frames, uint64_t first) { (void)lr; (void)frames; (void)first; }
+void ss_audio_ring_sync_consumer(void) {}
+int ss_audio_external(void) { return ring_playing; }
+void ss_audio_unlock_note(double first_frame, uint32_t frames) { (void)first_frame; (void)frames; }
+uint32_t ss_audio_rewrite_guard_frames(void) { return 0; }
+void ss_audio_rewrite_note(uint32_t applied, uint32_t lost) { (void)applied; (void)lost; }
+int ss_event_host_set(uint64_t h) { (void)h; return 0; }
+int ss_event_state(uint64_t h) { (void)h; return 0; }
+void ss_sys_clock_advance_to(uint64_t ticks) { (void)ticks; }
+uint64_t ss_sys_clock_ticks(void) { return 0; }
+
+static uint64_t create_obj(const uint8_t *guid)
+{
+    uint64_t out = 0;
+    R[1] = guid ? (uint64_t)(uintptr_t)guid : 0;
+    R[2] = (uint64_t)(uintptr_t)&out;
+    R[8] = 0;
+    ss_imp_DirectSoundCreate();
+    CHECK(R[0] == HR_OK);
+    CHECK(out != 0);
+    return out;
+}
+
+static uint32_t create_refused(const uint8_t *guid)
+{
+    uint64_t out = 0;
+    R[1] = (uint64_t)(uintptr_t)guid;
+    R[2] = (uint64_t)(uintptr_t)&out;
+    R[8] = 0;
+    ss_imp_DirectSoundCreate();
+    CHECK(out == 0);
+    return (uint32_t)R[0];
+}
+
+static void release_obj(uint64_t o)
+{
+    R[1] = o;
+    m_ds_release();
+}
+
+static void enumerate_w(void)
+{
+    R[1] = 0x1000000u;
+    R[2] = 0;
+    ss_imp_DirectSoundEnumerateW();
+    CHECK(R[0] == HR_OK);
+}
+
+int main(int argc, char **argv)
+{
+    static const uint8_t g_usb[16] = { 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20 };
+    static const uint8_t g_unknown[16] = { 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77 };
+    uint64_t a, b, c, d, f;
+    (void)argc; (void)argv;
+
+    memcpy(page_guid[1], (uint8_t[16]){ 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30 }, 16);
+    memcpy(page_guid[2], g_usb, 16);
+
+    /* enumeration: the primary device (NULL, then DEV_GUID), then the listed devices in the page's order, each with its name */
+    enumerate_w();
+    CHECK(cb_n == 4);
+    CHECK(!cb_has_guid[0]);
+    CHECK(memcmp(cb_guid[1], DEV_GUID, 16) == 0);
+    CHECK(memcmp(cb_guid[2], page_guid[1], 16) == 0);
+    CHECK(memcmp(cb_guid[3], page_guid[2], 16) == 0);
+    CHECK(strcmp(cb_name[2], "Speakers") == 0);
+    CHECK(strcmp(cb_name[3], "USB headset") == 0);
+    /* the callback's FALSE stops the listing */
+    cb_n = 0;
+    cb_stop_at_listed = 1;
+    enumerate_w();
+    cb_stop_at_listed = 0;
+    CHECK(cb_n == 3);
+
+    /* a listed GUID: the call waits for the browser's switch, the object is made once it has switched, and the object owns the route */
+    route_calls = 0;
+    route_waits = 0;
+    notices = 0;
+    a = create_obj(g_usb);
+    CHECK(route_calls == 1 && memcmp(route_last, g_usb, 16) == 0);
+    CHECK(route_waits == 1 && !route_pending);
+    CHECK(owners == 1 && notices == 0);
+    ss_audio_poll();
+    CHECK(!route_pending && notices == 0);
+
+    /* an unrelated default create (NULL, DEV_DEFAULT) does not displace the listed device in use, and it does not wait */
+    route_calls = 0;
+    route_nulls = 0;
+    b = create_obj(NULL);
+    c = create_obj(DEV_DEFAULT);
+    CHECK(route_calls == 0 && route_waits == 1);
+    CHECK(owners == 1);
+
+    /* the release of the owner returns the output to the default device without waiting, and the poll takes the answer */
+    release_obj(a);
+    CHECK(owners == 0);
+    CHECK(route_calls == 1 && route_nulls == 1 && route_pending && route_waits == 1);
+    route_answer = 1;
+    ss_audio_poll();
+    CHECK(!route_pending && notices == 0);
+
+    /* a default create with no owner routes to the default device */
+    route_calls = 0;
+    route_nulls = 0;
+    d = create_obj(NULL);
+    CHECK(route_calls == 1 && route_nulls == 1 && route_waits == 1);
+    route_answer = 1;
+    ss_audio_poll();
+    CHECK(notices == 0);
+
+    /* a GUID the browser's list does not name is asked of the page like a listed one: the page refuses it as not listed (reason 4) and falls back to the default device, so the call fails with NODRIVER, one diagnostic line and the notice, and no object or owner is left */
+    route_calls = 0;
+    route_waits = 0;
+    notices = 0;
+    route_script = -4;
+    CHECK(create_refused(g_unknown) == HR_NODRIVER);
+    CHECK(route_calls == 1 && memcmp(route_last, g_unknown, 16) == 0 && route_waits == 1);
+    CHECK(owners == 0 && notices == 1 && !route_pending);
+    route_script = 1;
+
+    /* a listed GUID the browser refuses: the call fails with NODRIVER, one diagnostic line and the notice, and no object or owner is left */
+    route_calls = 0;
+    notices = 0;
+    route_script = -1;
+    CHECK(create_refused(g_usb) == HR_NODRIVER);
+    CHECK(route_calls == 1 && owners == 0 && notices == 1 && !route_pending);
+    route_script = 1;
+
+    /* a listed GUID the browser does not answer within ROUTE_WAIT_MS: the same failure, the engine's reason, and the late answer is not waited for */
+    route_calls = 0;
+    route_waits = 0;
+    route_script = 0;
+    notices = 0;
+    CHECK(create_refused(page_guid[1]) == HR_NODRIVER);
+    CHECK(route_waits == ROUTE_WAIT_MS / ROUTE_STEP_MS && !route_pending && notices == 1 && owners == 0);
+    route_script = 1;
+
+    /* two owners: releasing one keeps the route, releasing the last returns the output to the default device */
+    route_calls = 0;
+    route_nulls = 0;
+    notices = 0;
+    a = create_obj(g_usb);
+    f = create_obj(g_usb);
+    CHECK(owners == 2 && route_calls == 2);
+    release_obj(b);
+    release_obj(c);
+    release_obj(d);
+    CHECK(owners == 2 && route_nulls == 0);
+    release_obj(a);
+    CHECK(owners == 1 && route_nulls == 0);
+    release_obj(f);
+    CHECK(owners == 0 && route_nulls == 1 && route_pending);
+    route_answer = 1;
+    ss_audio_poll();
+    CHECK(!route_pending && notices == 0);
+    fprintf(stderr, "ok\n");
+    return 0;
+}
+"#;
+
+fn run_dsound_output_harness() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = crate_dir.join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_dsound_output_{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    fs::write(&c_path, C_DSOUND_OUTPUT_HARNESS).expect("write DirectSound C harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the DirectSound C harness");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let run = Command::new(&bin_path).output().expect("run the DirectSound C harness");
+    assert!(
+        run.status.success(),
+        "DirectSound C harness {:?}:\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(
+            "audio-output: switch failed requested=1112131415161718191a1b1c1d1e1f20 reason=1 (refused by the browser) fallback=default\n"
+        ),
+        "the refused switch has no diagnostic line in the engine log:\nstderr:\n{stderr}",
+    );
+    assert!(
+        stderr.contains(
+            "audio-output: switch failed requested=2122232425262728292a2b2c2d2e2f30 reason=5 (no answer in time) fallback=unknown\n"
+        ),
+        "the switch without an answer has no diagnostic line in the engine log:\nstderr:\n{stderr}",
+    );
+    assert!(
+        stderr.contains(
+            "audio-output: switch failed requested=77777777777777777777777777777777 reason=4 (not listed by the browser) fallback=default\n"
+        ),
+        "the GUID the browser does not list has no diagnostic line in the engine log:\nstderr:\n{stderr}",
+    );
+}
+
+#[test]
+fn dsound_output_follows_the_listed_device_and_a_default_create_never_displaces_it() {
+    run_dsound_output_harness();
+}

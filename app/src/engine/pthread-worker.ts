@@ -5,6 +5,7 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { IN_W, W } from '../audio/ring-layout.ts';
+import { OUTPUT_FAILURE } from '../audio/output-device.ts';
 import {
   capturePlanar,
   consumedFrames,
@@ -149,6 +150,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   xmodLoader.onClaimFailed = () => self.postMessage({ t: 'xmod-released' });
   activeXmod = xmodLoader;
 
+  let audioOutputResult = 0;
   const env: Record<string, unknown> = {
     memory,
 
@@ -310,6 +312,16 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_midi_host_long_byte: (): void => {},
     ss_midi_host_long_send: (): void => {},
     ss_js_midi_poll: (): number => 0,
+    // the browser's output list is held by the engine Worker only (audio/worker-hook.ts): a pthread lists no device, so a non-default GUID is refused here as not listed (OUTPUT_FAILURE.unlisted) at once, and the default device stays in use
+    ss_js_audio_output_count: (): number => 0,
+    ss_js_audio_output_name: (): number => 0,
+    ss_js_audio_output_guid: (): void => {},
+    ss_js_audio_output_route: (guid: number): void => {
+      audioOutputResult = guid === 0 ? 1 : -OUTPUT_FAILURE.unlisted;
+    },
+    ss_js_audio_output_result: (): number => audioOutputResult,
+    ss_js_audio_output_fallback: (): number => 1,
+    ss_js_audio_output_wait: (): void => {},
     ss_filedlg_host_pick: (): number => 0,
     ss_filedlg_host_poll: (): number => 0,
 

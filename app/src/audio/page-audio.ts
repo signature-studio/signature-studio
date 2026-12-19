@@ -15,6 +15,19 @@ import {
 } from './ring-layout.ts';
 import { UnderrunStats } from './underrun.ts';
 import { SoftSink } from './soft-sink.ts';
+import {
+  DEFAULT_OUTPUT_ID,
+  LISTING_WAIT_MS,
+  OUTPUT_FAILURE,
+  isDefaultGuid,
+  listAudioOutputs,
+  outputForGuid,
+  routeOutput,
+  withinMs,
+  type AudioOutputDevice,
+  type OutputResult,
+  type SinkContextLike,
+} from './output-device.ts';
 import type { AsioStatsSnapshot } from './worker-hook.ts';
 
 export interface PageAudioOptions {
@@ -170,6 +183,20 @@ export class PageAudio {
   readonly inHeader: Int32Array;
   ctx: AudioContext | null = null;
   node: AudioWorkletNode | null = null;
+  /** The guest enumerates this browser list in order, but selects by GUID, not by index. */
+  outputs: AudioOutputDevice[] = [{ id: DEFAULT_OUTPUT_ID, label: 'Default' }];
+  /** the number of the latest refreshOutputs call: an older call that finishes later does not replace the list */
+  private outputsGen = 0;
+  /** the latest refreshOutputs call: a guest selection waits for the list it names its device in */
+  private listing: Promise<void> = Promise.resolve();
+  /** the context's waiters: a guest selection that comes before start() waits for the context */
+  private contextWaiters: (() => void)[] = [];
+  /** the request number (signed: + on success, - on failure), the failure's reason (OUTPUT_FAILURE) and whether the default device is in use after it (1), read by the engine Worker without a Worker event-loop turn */
+  private readonly outputReply = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+  private outputSeq = 0;
+  private worker: Worker | null = null;
+  /** the switches of setOutput run one after another, so a later choice is never undone by an earlier switch's fall-back */
+  private outputTurn: Promise<unknown> = Promise.resolve();
   micActive = false;
   micError: string | null = null;
   /** the guest's input request as the page last acted on it; a refused request is not asked again until the guest withdraws it and raises it again */
@@ -268,6 +295,7 @@ export class PageAudio {
     inCap: number;
     inDataOffset: number;
     reportMs: number;
+    outputReply: SharedArrayBuffer;
   } {
     return {
       cmd: 'audio-init',
@@ -278,16 +306,22 @@ export class PageAudio {
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,
       reportMs: this.opts.workerReportMs,
+      outputReply: this.outputReply.buffer,
     };
   }
 
   /** wires the Worker's messages (the engine's audio-pulse and the hook's aud2-worker) */
   watch(worker: Worker): void {
+    this.worker = worker;
+    void this.refreshOutputs();
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    md?.addEventListener?.('devicechange', () => void this.refreshOutputs());
     worker.addEventListener('message', (ev: MessageEvent) => {
-      const m = ev.data as { type?: string; t?: string } | null;
+      const m = ev.data as { type?: string; t?: string; guid?: Uint8Array | null; seq?: number } | null;
       if (!m || typeof m !== 'object') return;
       if (m.t === 'idle' && !this.marks['first-idle']) this.mark('first-idle');
-      if (m.type === 'audio-pulse')
+      if (m.type === 'audio-output-select' && m.seq) void this.chooseOutput(m.guid ?? null, m.seq);
+      else if (m.type === 'audio-pulse')
         keepLast(this.pulses, { ...(m as unknown as EnginePulse), page: performance.now() }, KEEP_PULSES);
       else if (m.type === 'aud2-worker') {
         const r = m as unknown as WorkerReport;
@@ -310,7 +344,7 @@ export class PageAudio {
     }, 250);
     try {
       const ctx = new AudioContext({ sampleRate: this.opts.sampleRate, latencyHint: 'interactive' });
-      this.ctx = ctx;
+      this.attachContext(ctx);
       ctx.onstatechange = () => {
         if (ctx.state === 'running') {
           this.startedAt ??= performance.now();
@@ -371,6 +405,7 @@ export class PageAudio {
     } catch (e) {
       this.state = 'error';
       this.error = String((e as Error)?.stack ?? e);
+      this.contextWaiters.splice(0).forEach((wake) => wake());
       this.changed();
     }
   }
@@ -378,6 +413,75 @@ export class PageAudio {
   /** asks the worklet to copy `frames` frames starting at the first non-zero output sample (once); the result arrives in `captures`. `timeline` (decision 0211): the frames the engine had not delivered are copied as silence, so the copy keeps the output's time axis through under-runs (valid is still false then) */
   armCapture(frames: number, timeline = false): void {
     this.node?.port.postMessage({ cmd: 'capture', frames, ...(timeline ? { timeline: true } : {}) });
+  }
+
+  /** lists the browser's output devices (entry 0 the default) and sends them to the engine Worker, which the guest reads when it enumerates its DirectSound devices. A list that a later refresh has overtaken is dropped, so the Worker never gets an older list after a newer one. */
+  async refreshOutputs(): Promise<void> {
+    const gen = ++this.outputsGen;
+    this.listing = listAudioOutputs(typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined).then(
+      (outputs) => {
+        if (gen !== this.outputsGen) return;
+        this.outputs = outputs;
+        this.worker?.postMessage({ cmd: 'audio-outputs', outputs: this.outputs });
+      },
+    );
+    return this.listing;
+  }
+
+  /** the context start() made: the selections of the guest that waited for it are let through */
+  attachContext(ctx: AudioContext): void {
+    this.ctx = ctx;
+    this.contextWaiters.splice(0).forEach((wake) => wake());
+  }
+
+  /** Wait for context creation, or let the request report failure if start() could not create it. */
+  private whenContext(): Promise<void> {
+    if (this.ctx || this.state === 'error') return Promise.resolve();
+    return new Promise((wake) => this.contextWaiters.push(wake));
+  }
+
+  /** Resolve a saved or newly selected GUID on the page, leaving the Worker free to mix. */
+  private async chooseOutput(guid: Uint8Array | null, seq: number): Promise<void> {
+    this.outputSeq = seq;
+    const isDefault = guid === null || isDefaultGuid(guid);
+    // start() makes the context before the guest selects a device; the wait is bounded anyway, and a context that comes later is not used for this selection (it is answered as no context)
+    await withinMs(this.whenContext(), LISTING_WAIT_MS).catch(() => undefined);
+    if (!isDefault) {
+      let listing: Promise<void>;
+      do {
+        listing = this.listing;
+        try {
+          await withinMs(listing, LISTING_WAIT_MS);
+        } catch {
+          break; // the list did not arrive in time: the device is not listed
+        }
+      } while (listing !== this.listing && seq === this.outputSeq);
+    }
+    if (seq !== this.outputSeq) return;
+    const dev = guid && !isDefault ? outputForGuid(this.outputs, guid) : null;
+    const r = await this.setOutput(dev?.id ?? DEFAULT_OUTPUT_ID);
+    if (seq !== this.outputSeq) return;
+    const failed = !isDefault && dev === null ? OUTPUT_FAILURE.unlisted : r.ok ? 0 : this.switchFailure();
+    Atomics.store(this.outputReply, 2, r.ok || r.fallback ? 1 : 0);
+    Atomics.store(this.outputReply, 1, failed);
+    Atomics.store(this.outputReply, 0, failed ? -seq : seq);
+  }
+
+  /** why a switch failed, from the state of the page (OUTPUT_FAILURE) */
+  private switchFailure(): number {
+    if (!this.ctx) return OUTPUT_FAILURE.noContext;
+    return typeof (this.ctx as SinkContextLike).setSinkId === 'function'
+      ? OUTPUT_FAILURE.refused
+      : OUTPUT_FAILURE.noSinkId;
+  }
+
+  /** Route the existing context in place, attempting the default sink if the selected sink fails. */
+  async setOutput(id: string): Promise<OutputResult> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, id, reason: 'the audio context is not started', fallback: false };
+    const turn = this.outputTurn.then(() => routeOutput(ctx, id));
+    this.outputTurn = turn.catch(() => undefined);
+    return turn;
   }
 
   /** a user gesture (pointerdown, keydown, ...): resume() when the browser started the context suspended. Returns when resume() settled or RESUME_WAIT_MS passed; the outcome is in lastResume (and in the beacon). */
