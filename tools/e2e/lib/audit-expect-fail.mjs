@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/e2e/lib/audit-expect-fail.mjs [--json] [--gh] [--fail-on-closed] [--fail-on-unknown]
-// Audits expectFail / expectStop marks across BOTH tools/e2e/scenarios/** AND tools/e2e/features/*.tsv (E2E-04; C-03 locked under tools/e2e/lib/).
-// Default mode is 100% offline/deterministic (safe for local unit tests); pass --gh --fail-on-closed --fail-on-unknown in CI to gate live GitHub Issue state
+// Audits expectFail / expectStop marks across BOTH tools/e2e/scenarios/** AND tools/e2e/features/*.tsv (E2E-04; ADR-013; C-03 locked under tools/e2e/lib/).
+// Default mode is 100% offline/deterministic (used with `--json` by zero-token CI job `audit-expect-fail-scan`, whose artifact is verified against live GitHub GraphQL by the separate checkout-free `audit-expect-fail` job); pass `--gh --fail-on-closed --fail-on-unknown` for local operator audits
 // (rejecting ANY closed Issue regardless of stateReason: COMPLETED, NOT_PLANNED, DUPLICATE, etc.).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

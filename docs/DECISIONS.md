@@ -136,3 +136,15 @@
   - **Stage 2（完全な別オリジン `DLV-01` 隔離、独立した運用者インフラマイルストーン）**:
     - 第三者ページをアプリオリジン（OPFS・`/_net`・`/api/client-error`・アプリ Cookie）からオリジン境界で完全分離する真の `DLV-01` 隔離は、専用別オリジン（例: `wv2.<domain>` の別 Cloudflare Worker ルート＋専用 Cloudflare Access ポリシー＋明示的 `postMessage` オリジン許可リスト）によって実現する（完了条件: 専用サブドメイン配信・Access 認証付きライブ面疎通・アプリオリジンへの到達遮断）。これは DNS・Cloudflare ルート・Access ポリシー設定および `app/wrangler.jsonc` を伴うため、製品エージェントタスク `#2234` の非目標とし、`pm-work/plan.md` 上で運用者担当の独立マイルストーンとして追跡する。
 - **残余リスク**: Stage 2（`wv2.<domain>`）完了までは、許可リスト（`ALLOWED_HOST_SUFFIXES`）配下の第三者ページが同一ホスト `/_wv2/` iframe 内でアプリオリジンを共有する。現時点の `main` では厳格なホスト許可リスト・SSRF 遮断・既存の `WV2_FRAME_CSP`・Cloudflare Access 認証（`checkAccess()` fail-closed）が防御層として機能しており、Stage 1（`#2234`）の完了後に `Sec-Fetch-Site` CSRF 検証・トップレベル文書拒否・`form-action 'self'`/`base-uri 'self'`・HTML/CSS 16 MiB 上限が多層防御として追加される。
+
+## ADR-013: クローズ済み `expectFail`（`#1953`・`#2039`）のオープン追跡 Issue（`#2521`・`#2242`）への再紐付けと VM 分離ライブ CI ゲート（`E2E-04`）
+
+- **状態**: 承認済み（2026-12-19 フォローアップ監査におけるオーナー指示 `L-137`〔リベース後 `L-139`〕に基づく）
+- **背景**: 2026-12-17 に旧モノリス `#1953`（内蔵プラグイン挿入 `INSTALLED_ROW` 未測定）と `#2039`（外部プラグイン E2E）が `NOT_PLANNED` でクローズされた直後に `PR #2214` が 44 本の旧バッチ Issue を廃止したため、生成シナリオ 286 件が `INSERT_MARK = '#1953'` へ、外部プラグイン関連 7 件が `EXTERNAL_MARK = '#2039'` へフォールバックし、計 293/294 件の `expectFail` がクローズ済み `NOT_PLANNED` Issue を指したまま静的配列をすり抜けていた。また `tools/e2e/features/file.tsv` にもクローズ済み `#1409` 注記が残存していた。
+- **決定**:
+  1. **`expectFail` 緩和・新規追加なしの正規オープン追跡への付け替え**: 既存の失敗シナリオ（`INSTALLED_ROW = null` による内蔵プラグイン挿入未実装 286 件、および案 B 外部 VST3 垂直スライス未着地による外部プラグイン 7 件）の判定基準を一切緩めず、クローズ済み Issue 参照のみを正規のオープン追跡 Issue へ再紐付けする:
+     - `INSERT_MARK`: クローズ済み `#1953` → オープン運用追跡 **`#2521`**（`tools/e2e/lib/plugins.mjs` の `INSTALLED_ROW` 実測および `insertFromDatabase` 有効化、286 件）。
+     - `EXTERNAL_MARK`: クローズ済み `#2039` → オープン Stage 1 垂直スライス **`#2242`**（ADR-007 案 B・Fruity Wrapper 経由外部 VST3 垂直スライス、7 件: `external-{ott,serum-2,vital}`・`position-{ott,serum-2,vital}`・`preset-serum-2-load`；`#2242` 完了後に Serum 2 / Vital 個別追跡へ分割またはマーク解除する運用手順を `tools/e2e/README.md` に明記）。
+     - `tools/e2e/features/file.tsv` の旧 `#1409` 注記を削除し、`CLOSED_NUMBERS`（`tools/e2e/scenarios/plugins/_generate.mjs`）へ `1409`・`1953`・`2039` を追加する。
+  2. **VM 分離 2 ジョブによるライブ GitHub ゲート（`.github/workflows/ci.yml`）**: `audit-expect-fail-scan`（`permissions: { contents: read }`、トークンなし・`run-scrubbed.sh` で `tools/e2e/scenarios/**` と `tools/e2e/features/*.tsv` を走査して JSON アーティファクト出力）と、別 VM の `audit-expect-fail`（`permissions: { issues: read }`・PR チェックアウトなし・アーティファクトをデータとしてのみ読み `gh api graphql` で全参照 Issue の `state == "OPEN"` を検証）の 2 ジョブへ分離し、`GITHUB_ENV`/`GITHUB_PATH` 経路を含むトークン隔離を保証した上で、`COMPLETED`・`NOT_PLANNED`・`UNKNOWN` を問わず非 `OPEN` の `expectFail` を全 PR で fail-closed 拒否する。
+- **帰結**: 今後 `#2521`・`#2242`・`#2074` をクローズする際は、先に該当 `expectFail` を解除または後続オープン Issue へ付け替える必要がある（`tools/e2e/README.md` に手順を記録）。

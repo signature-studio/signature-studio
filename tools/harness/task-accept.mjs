@@ -8,16 +8,16 @@
 // - Never permits tools/harness/* (token/report/pm helpers), pm-work/findings/*.md, --no-run, --list, --report-only,
 //   guard/scan.sh flags or nonexistent file paths (preventing silent no-op checks), or unbounded
 //   tools/e2e/run.mjs --area without a non-empty, non-flag --only <id[,id]> value.
-// - Two-stage target validation (stopping #2433-class nonexistent-scenario loops without blocking tasks that add new tests):
+// - Two-stage target validation (stopping #2433-class nonexistent-scenario loops without blocking tasks that add new tests/scripts):
 //   - Stage 1 (default — PM validation & worker prep): enforces strict 2-segment <area>/<name> E2E IDs (rejecting
 //     3-segment feature IDs like `windows/browser/search`), existing E2E areas/legacy sets & locked legacy smoke/regression
-//     scenario names, existing locked runner/guard scripts (`tools/e2e/run.mjs`, `guard/*.sh`), existing `node --test`
-//     suite directories (`spec/ci`, `spec/harness`, `spec/bridge`, `tools/e2e/test`), and single `cd` composition.
+//     scenario names, existing locked runners/guards (`tools/e2e/run.mjs`, `tools/place-plugin-dlls.mjs`, `guard/*.sh`),
+//     non-empty `node --test` suite directories (`spec/ci`, `spec/harness`, `spec/bridge`, `tools/e2e/test`), and single `cd`.
 //   - Stage 2 (`--require-existing --repo-root <dir>` — post-commit worker judge `run-worker-judge.sh`): additionally
-//     verifies every explicit E2E `--only <area>/<name>` scenario file (and declared ID), `node --test <file>`,
+//     verifies every explicit E2E `--only <area>/<name>` scenario file (and declared ID), `node [--test] <file>`,
 //     `bash spec/<file>.sh`, `npm test -- <file>`, and `npx vitest|playwright <file>` exists inside the worker checkout.
 // - Supports stricter `source: 'client-error'` profile matching V2's minimal browser-originated subset.
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -68,6 +68,17 @@ function isExistingRepoFile(repoRoot, relPath) {
 
 function isExistingRepoDir(repoRoot, relPath) {
   return isWithinRepo(repoRoot, relPath, true);
+}
+
+function hasNodeTestFiles(repoRoot, relDir) {
+  if (!isExistingRepoDir(repoRoot, relDir)) return false;
+  try {
+    return readdirSync(resolve(repoRoot, relDir), { withFileTypes: true }).some(
+      (e) => e.isFile() && /\.test\.m?js$/.test(e.name),
+    );
+  } catch {
+    return false;
+  }
 }
 
 function e2eAreaScenarioExists(repoRoot, area, name) {
@@ -328,6 +339,7 @@ const CARGO_IDENT_RE = /^[A-Za-z0-9_-]+$/;
 // Explicitly allows tools/place-plugin-dlls.mjs (canonical C-4 accept per pm-work/tools/gen-wave-plugins.mjs L248) for non-client-error tasks only.
 const ALLOWED_NODE_SCRIPT_RE = /^(?:app|spec|tools\/(?:e2e|plugin-run|boot-check|smoke))\/[A-Za-z0-9_./-]+\.m?js$/;
 const ALLOWED_NODE_TEST_DIRS = new Set(['spec/ci', 'spec/harness', 'spec/bridge', 'tools/e2e/test']);
+const LOCKED_STAGE1_NODE_SCRIPTS = new Set(['tools/e2e/run.mjs', 'tools/place-plugin-dlls.mjs']);
 const ALLOWED_C4_NODE_SCRIPTS = new Set(['tools/place-plugin-dlls.mjs']);
 // Strictly bounded cache-cleanup paths for canonical C-4 accept (`rm -rf lift/out-app/b2d-src lift/out-app/gen`).
 const ALLOWED_RM_BUILD_CACHE_PATHS = new Set(['lift/out-app/b2d-src', 'lift/out-app/gen']);
@@ -648,10 +660,17 @@ function validateNodeSegment(tokens, seg, isClientError, repoRoot, cwdRel = '', 
     return { ok: false, reason: `node script not in strict allowlist: ${seg}` };
   }
   if (isAllowedNodeTestDir) {
-    if (!isExistingRepoDir(repoRoot, effectiveScriptPath)) {
-      return { ok: false, reason: `node --test suite directory does not exist in repository: ${effectiveScriptPath}` };
+    if (!hasNodeTestFiles(repoRoot, effectiveScriptPath)) {
+      return {
+        ok: false,
+        reason: `node --test suite directory does not exist or has no *.test.mjs files: ${effectiveScriptPath}`,
+      };
     }
-  } else if (!isNodeTest || requireExistingTargets) {
+  } else if (
+    LOCKED_STAGE1_NODE_SCRIPTS.has(effectiveScriptPath) ||
+    LOCKED_STAGE1_NODE_SCRIPTS.has(scriptPath) ||
+    requireExistingTargets
+  ) {
     if (!isExistingRepoFile(repoRoot, effectiveScriptPath)) {
       return { ok: false, reason: `node script/test file does not exist in repository: ${effectiveScriptPath}` };
     }
@@ -671,8 +690,11 @@ function validateNodeSegment(tokens, seg, isClientError, repoRoot, cwdRel = '', 
     if (isNodeTest && !tok.startsWith('-')) {
       const effectiveTarget = resolveEffectivePath(cwdRel, tok);
       if (!isClientError && ALLOWED_NODE_TEST_DIRS.has(effectiveTarget)) {
-        if (!isExistingRepoDir(repoRoot, effectiveTarget)) {
-          return { ok: false, reason: `node --test suite directory does not exist in repository: ${effectiveTarget}` };
+        if (!hasNodeTestFiles(repoRoot, effectiveTarget)) {
+          return {
+            ok: false,
+            reason: `node --test suite directory does not exist or has no *.test.mjs files: ${effectiveTarget}`,
+          };
         }
         i += 1;
         continue;

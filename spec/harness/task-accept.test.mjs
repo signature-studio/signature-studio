@@ -49,6 +49,8 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'node --test tools/e2e/test',
     'node --test spec/ci/new-harness-check.test.mjs',
     'node --test spec/harness/new-check.test.mjs',
+    'node app/scripts/new-check.mjs',
+    'node tools/plugin-run/new-probe.mjs --plugin sytrus',
     'node tools/e2e/run.mjs --area perf --only perf/worker-split-cdp',
     'node tools/e2e/run.mjs --only page/startup-fps-first-10s --displays 4k-dpr1',
     'npm --prefix app test -- test/unit/new-feature.test.ts',
@@ -101,7 +103,6 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'node tools/e2e/run.mjs --scenarios regression --only no-such-regression',
     'node tools/e2e/run.mjs --only no-such-smoke-scenario',
     'node --test spec/no-such-suite-dir',
-    'node tools/e2e/nonexistent-runner.mjs',
     'bash guard/nonexistent-guard.sh',
     'cd app && npx vitest --reporter --update test/unit/access.test.ts',
     'cd app && npx vitest --grep --config=evil.js',
@@ -262,6 +263,8 @@ test('two-stage target validation: Stage 1 allows task-creatable files & suite d
     'node --test spec/ci',
     'node --test spec/harness',
     'node --test spec/ci/not-yet-created-spec.test.mjs',
+    'node app/scripts/not-yet-created-script.mjs',
+    'node tools/plugin-run/not-yet-created-probe.mjs --plugin sytrus',
     'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
     'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
   ]) {
@@ -276,6 +279,8 @@ test('two-stage target validation: Stage 1 allows task-creatable files & suite d
     'cd app && npx vitest --run test/unit/not-yet-created-feature.test.ts',
     'node --test spec/not-yet-created-spec.test.mjs',
     'node --test spec/harness/task-accept.test.mjs spec/not-yet-created-spec.test.mjs',
+    'node app/scripts/not-yet-created-script.mjs',
+    'node tools/e2e/nonexistent-runner.mjs',
     'bash spec/guard.test.sh',
     'bash spec/workflow.test.sh --workflow-only',
     'node tools/e2e/run.mjs --area page --only page/nonexistent-scenario',
@@ -291,13 +296,20 @@ test('two-stage target validation: Stage 1 allows task-creatable files & suite d
   const workerRepo = mkdtempSync(join(tmpdir(), 'ss-accept-worker-repo-'));
   try {
     mkdirSync(join(workerRepo, 'spec', 'ci'), { recursive: true });
+    mkdirSync(join(workerRepo, 'spec', 'harness'), { recursive: true });
+    mkdirSync(join(workerRepo, 'app', 'scripts'), { recursive: true });
     mkdirSync(join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf'), { recursive: true });
     writeFileSync(join(workerRepo, 'spec', 'ci', 'created-by-worker.test.mjs'), 'export {};\n');
+    writeFileSync(join(workerRepo, 'app', 'scripts', 'created-check.mjs'), 'export {};\n');
     writeFileSync(join(workerRepo, 'tools', 'e2e', 'run.mjs'), 'export {};\n');
     writeFileSync(
       join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf', 'worker-split-cdp.mjs'),
       "export default { id: 'perf/worker-split-cdp' };\n",
     );
+    // Empty suite directory (0 *.test.mjs files) is rejected fail-closed so directory targets cannot be a silent no-op.
+    assert.equal(validateAcceptCommand('node --test spec/harness', { repoRoot: workerRepo }).ok, false);
+    assert.equal(validateAcceptCommand('node --test spec/ci', { repoRoot: workerRepo }).ok, true);
+
     const cliCreatedTest = spawnSync(
       process.execPath,
       [
@@ -311,6 +323,13 @@ test('two-stage target validation: Stage 1 allows task-creatable files & suite d
       { encoding: 'utf8' },
     );
     assert.equal(cliCreatedTest.status, 0, cliCreatedTest.stderr);
+
+    const cliCreatedScript = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--require-existing', '--repo-root', workerRepo, '--cmd', 'node app/scripts/created-check.mjs'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedScript.status, 0, cliCreatedScript.stderr);
 
     const cliCreatedE2e = spawnSync(
       process.execPath,
@@ -395,7 +414,7 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
       { cwd: REPO, encoding: 'utf8' },
     );
     assert.equal(missingTargetRes.status, 1);
-    assert.match(missingTargetRes.stderr, /does not exist in repository|rejected by unified strict allowlist/);
+    assert.match(missingTargetRes.stderr, /node script\/test file does not exist in repository/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

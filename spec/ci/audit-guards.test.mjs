@@ -107,22 +107,41 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
     assert.ok(topPerms, 'ci.yml must declare top-level permissions');
     assert.equal(/\bissues\s*:/.test(topPerms), false, 'ci.yml top-level permissions must not expand to issues');
 
-    // Dedicated isolated read-only job separates scrubbed offline scan from token-bearing live GraphQL check (zero PR code executed with GH_TOKEN).
+    // Dedicated VM-isolated 2-job boundary: zero-token scan job uploads scan JSON; separate checkout-free job verifies OPEN states via GraphQL.
+    const scanJob = extractYamlBlock(ciRaw, /^  audit-expect-fail-scan:\s*$/, 2);
+    assert.ok(scanJob, 'ci.yml must define zero-token audit-expect-fail-scan job');
+    assert.match(scanJob, /if:\s*github\.event_name != 'issue_comment'/);
+    assert.match(scanJob, /contents:\s*read/);
+    assert.equal(/\bissues\s*:/.test(scanJob), false, 'audit-expect-fail-scan must not request issues permission');
+    assert.equal(/\bGH_TOKEN\b/.test(scanJob), false, 'audit-expect-fail-scan must never receive GH_TOKEN');
+    assert.equal(/:\s*write\b/.test(scanJob), false, 'audit-expect-fail-scan must be strictly read-only');
+    assert.match(
+      scanJob,
+      /run-scrubbed\.sh node tools\/e2e\/lib\/audit-expect-fail\.mjs --json/,
+      'audit-expect-fail-scan must run offline scan under run-scrubbed.sh',
+    );
+    assert.match(scanJob, /if-no-files-found:\s*error/, 'audit-expect-fail-scan upload must fail closed');
+
     const auditJob = extractYamlBlock(ciRaw, /^  audit-expect-fail:\s*$/, 2);
-    assert.ok(auditJob, 'ci.yml must define dedicated audit-expect-fail job');
+    assert.ok(auditJob, 'ci.yml must define separate token-bearing audit-expect-fail job');
+    assert.match(auditJob, /- audit-expect-fail-scan/, 'audit-expect-fail must depend on audit-expect-fail-scan');
     assert.match(auditJob, /if:\s*github\.event_name != 'issue_comment'/);
-    assert.match(auditJob, /contents:\s*read/);
     assert.match(auditJob, /issues:\s*read/);
+    assert.equal(
+      /actions\/checkout/.test(auditJob),
+      false,
+      'audit-expect-fail must not check out PR code into token-bearing VM',
+    );
     assert.equal(/:\s*write\b/.test(auditJob), false, 'audit-expect-fail job must be strictly read-only');
     assert.match(
       auditJob,
-      /run-scrubbed\.sh node tools\/e2e\/lib\/audit-expect-fail\.mjs --json/,
-      'audit-expect-fail job must run offline scan under run-scrubbed.sh without tokens',
+      /actions\/download-artifact@v8\.0\.2/,
+      'audit-expect-fail must consume scan JSON via artifact',
     );
     assert.match(
       auditJob,
       /gh api graphql/,
-      'audit-expect-fail job must verify scanned marks against live GitHub GraphQL without executing PR JS',
+      'audit-expect-fail job must verify scanned marks against live GitHub GraphQL without executing PR code',
     );
     assert.match(
       auditJob,
