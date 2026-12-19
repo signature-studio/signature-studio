@@ -1,6 +1,7 @@
 // spec/harness/run-worker-classifier.test.mjs
-// run-worker.sh: CI E2E authorization in the worker prompt, and zero-commit classification
-// (dirty tree / empty report / upstream stderr -> stage=infra; intentional stop -> distinct sanitized report excerpt)
+// run-worker.sh: CI E2E guidance in the worker prompt, and zero-commit classification
+// (upstream error in the stderr tail -> stage=infra; dirty tree / empty report / deliberate stop -> agent with a
+// stable category signature and a sanitized evidence excerpt)
 // carried through redact-output.sh, worker/report.sh -> report-worker-attempt.sh, and into the pm:decompose prompt.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -25,6 +26,8 @@ case "$MODE" in
   empty) : ;;
   stderr) printf '%s\\n' "long enough report text that is clearly above the sixty-four byte floor ok"
           echo "ERROR APIError: status 429 rate limit exceeded" >&2 ;;
+  stderr-early) printf '%s\\n' "long enough report text that is clearly above the sixty-four byte floor ok"
+          echo "retrying after status 429" >&2; for i in $(seq 30); do echo "later progress $i" >&2; done ;;
   stop) cat "$REPORT_SRC" ;;
 esac
 `;
@@ -121,54 +124,50 @@ exit 0
   return { report: JSON.parse(res.stdout.trim().split('\n').pop()), body: fs.readFileSync(bodyFile, 'utf8') };
 }
 
-test('run-worker.sh prompt explicitly authorizes CI E2E and plugin runs inside worker.yml', () => {
+test('run-worker.sh prompt points CI workers at E2E and plugin runs inside worker.yml', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
     const { res } = runWorker(ctx, 'commit');
     assert.equal(res.status, 0, res.stderr);
     const prompt = fs.readFileSync(path.join(ctx.tmp, 'prompt-seen.md'), 'utf8');
-    assert.match(prompt, /GITHUB_ACTIONS=true/);
-    assert.match(
-      prompt,
-      /authorized and expected to run `node tools\/e2e\/run\.mjs` and `tools\/plugin-run\/run\.mjs`/,
-    );
-    assert.match(prompt, /Never refuse or skip them citing L-112\/L-132/);
-    assert.match(
-      fs.readFileSync(path.join(REPO, 'AGENTS.md'), 'utf8'),
-      /GITHUB_ACTIONS=true.*node tools\/e2e\/run\.mjs/,
-    );
+    assert.match(prompt, /inside GitHub Actions worker\.yml \(GITHUB_ACTIONS=true; L-009/);
+    assert.match(prompt, /run `node tools\/e2e\/run\.mjs` and `tools\/plugin-run\/run\.mjs` here/);
+    assert.match(fs.readFileSync(path.join(REPO, 'AGENTS.md'), 'utf8'), /`L-009`.*`node tools\/e2e\/run\.mjs`/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('zero-commit crashes (dirty tree, empty report, upstream stderr) classify as stage=infra end to end', () => {
+test('only upstream errors in the stderr tail classify a zero-commit exit as stage=infra end to end', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
-    const cases = [
-      ['dirty', /infra: dirty working tree with zero new commits \(1 paths/],
-      ['empty', /infra: missing or empty report\.md/],
-      ['stderr', /infra: upstream\/shell error in stderr: .*429 rate limit/],
-    ];
-    for (const [mode, re] of cases) {
-      const { res, out, meta, diag } = runWorker(ctx, mode);
-      assert.equal(res.status, 1, `${mode}: ${res.stderr}`);
-      assert.equal(meta.stage, 'infra', mode);
-      assert.match(diag, re, mode);
-      const { report, body } = reportFromOut(dir, out, mode);
-      assert.equal(report.event, 'worker.failed');
-      assert.equal(report.stage, 'infra', `${mode} must survive redact-output.sh + report.sh`);
-      assert.notEqual(report.signature, LEGACY_CONSTANT_SIG);
-      assert.match(body, re, mode);
-    }
+    const up = runWorker(ctx, 'stderr');
+    assert.equal(up.res.status, 1, up.res.stderr);
+    assert.equal(up.meta.stage, 'infra');
+    assert.equal(up.meta.zeroCommitInfra, true);
+    assert.match(up.diag, /^run-worker: infra: upstream\/runner error in opencode stderr\n.*status 429 rate limit/);
+    const upRep = reportFromOut(dir, up.out, 'stderr');
+    assert.equal(upRep.report.stage, 'infra', 'must survive redact-output.sh + report.sh');
+    assert.match(upRep.body, /status 429 rate limit/);
+
+    // An old 429 followed by more output is not the final error: stays agent.
+    const early = runWorker(ctx, 'stderr-early');
+    assert.equal(early.meta.stage, 'agent');
+    assert.equal(reportFromOut(dir, early.out, 'early').report.stage, 'agent');
+
+    // prep.sh's pre-launch infra meta.json (no zeroCommitInfra marker) stays agent after a failed agent step.
+    const prepOut = path.join(dir, 'prep-out');
+    fs.mkdirSync(prepOut);
+    fs.writeFileSync(path.join(prepOut, 'meta.json'), '{"issue":61,"stage":"infra"}\n');
+    assert.equal(reportFromOut(dir, prepOut, 'prep').report.stage, 'agent');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('intentional stops with clean tree surface distinct sanitized report excerpts and signatures to pm:decompose', () => {
+test('worker-side zero-commit exits stay agent with stable category signatures and sanitized evidence for pm:decompose', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
@@ -178,23 +177,34 @@ test('intentional stops with clean tree surface distinct sanitized report excerp
       b: `${filler}\nFinal: NewStuff.flp SIGABRT exit 134 in restored bundle; stopping.\n`,
     };
     const seen = {};
-    for (const [name, text] of Object.entries(reports)) {
-      const src = path.join(dir, `report-${name}.md`);
-      fs.writeFileSync(src, text);
-      const { res, out, meta, diag } = runWorker(ctx, 'stop', { REPORT_SRC: src });
+    for (const [name, mode, extra] of [
+      ['dirty', 'dirty', {}],
+      ['empty', 'empty', {}],
+      ['a', 'stop', { REPORT_SRC: path.join(dir, 'report-a.md') }],
+      ['b', 'stop', { REPORT_SRC: path.join(dir, 'report-b.md') }],
+    ]) {
+      if (reports[name]) fs.writeFileSync(extra.REPORT_SRC, reports[name]);
+      const { res, out, meta, diag } = runWorker(ctx, mode, extra);
       assert.equal(res.status, 1, res.stderr);
-      assert.equal(meta.stage, 'agent');
+      assert.equal(meta.stage, 'agent', name);
       assert.ok(Buffer.byteLength(diag) < 600, `excerpt must stay compact: ${diag.length}`);
-      assert.doesNotMatch(diag, /\/home\/runner/);
       seen[name] = { diag, ...reportFromOut(dir, out, name) };
-      assert.equal(seen[name].report.stage, 'agent');
+      assert.equal(seen[name].report.stage, 'agent', name);
       assert.notEqual(seen[name].report.signature, LEGACY_CONSTANT_SIG);
       assert.doesNotMatch(seen[name].body, /ghp_A{20}|\/home\/runner/);
     }
+    assert.match(
+      seen.dirty.diag,
+      /^run-worker: dirty working tree with zero new commits \(opencode exited 0\)\n1 uncommitted/,
+    );
+    assert.match(seen.empty.diag, /^run-worker: missing or empty report\.md with zero new commits/);
     assert.match(seen.a.diag, /## Blocked\nDPR-1 fails identically; premise false at <path>/);
     assert.doesNotMatch(seen.a.diag, /SHOULD_NOT_APPEAR|ignored tail/);
     assert.match(seen.b.diag, /NewStuff\.flp SIGABRT exit 134/);
-    assert.notEqual(seen.a.report.signature, seen.b.report.signature);
+    assert.match(seen.b.body, /NewStuff\.flp SIGABRT exit 134/);
+    // Same category -> same signature (maxIdenticalFailures still halts); different categories differ.
+    assert.equal(seen.a.report.signature, seen.b.report.signature);
+    assert.equal(new Set(['dirty', 'empty', 'a'].map((k) => seen[k].report.signature)).size, 3);
 
     const prompt = buildDecomposePrompt({
       snapshot: {

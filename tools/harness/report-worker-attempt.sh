@@ -121,7 +121,13 @@ if [ "$event" = "worker.failed" ]; then
   if [ -n "$diag_src" ]; then
     diag_text=$(node "$script_dir/worker-handoff.mjs" extract-judge-diag "$diag_src" 25 2000 || true)
   fi
-  sig=$(node "$script_dir/worker-handoff.mjs" failure-sig "$stage" "${diag_src:-}")
+  sig_src="${diag_src:-}"
+  if [ "$sig_src" = "$art_dir/agent-diag.txt" ]; then
+    # Hash only the stable category line so maxIdenticalFailures still halts repeated zero-commit outcomes.
+    sig_src="$RUNNER_TEMP/agent-diag-sig.txt"
+    head -n 1 "$diag_src" > "$sig_src"
+  fi
+  sig=$(node "$script_dir/worker-handoff.mjs" failure-sig "$stage" "$sig_src")
 fi
 
 # Build exact BridgeStateDO contract JSON (compact single line).

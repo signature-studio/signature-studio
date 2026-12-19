@@ -53,7 +53,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - `L-008`・`L-124`: Python は調査と検証にだけ使う。OSS は lift の代わりにソースから WASM をビルドしてもよい。
 - `L-009`: 製品作業・実測・インストーラ抽出は GitHub Actions で行う。
 - `L-109`・`L-111`: 書き込み系の GitHub 操作は `tools/harness/mint-app-token.mjs` の App トークンだけで行い、`github.token` は使わない。
-- `L-112`・`L-132`: **ローカルで `bws` と `wrangler` を実行しない**。この制限は手元の開発環境だけが対象で、GitHub Actions の `worker.yml`（`GITHUB_ACTIONS=true`）では、タスクが E2E やプラグインの検証を求めるとき `node tools/e2e/run.mjs`（内部の `wrangler dev --local` を含む）と `tools/plugin-run/run.mjs` を実行する。
+- `L-112`・`L-132`: **ローカルで `bws` と `wrangler` を実行しない**。`L-132` が対象とするのは依頼者のローカルマシンである。`L-009` により作業は GitHub Actions の `worker.yml` で行うので、タスクが E2E やプラグインの検証を求めるときは `node tools/e2e/run.mjs` と `tools/plugin-run/run.mjs` を実行する。
 - `L-113`: モデル指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数だけとする。
 - `L-127`・`L-129`: FL のデータは未同梱 0 バイトで配信する。読み込み中の資源に独自のローディング UI を作らず、FL からは「遅いハードディスク」に見えるようにする。
 
