@@ -7,3 +7,4 @@ rva:0xe5d370 restart_fl
 rva:0x2a77b0 gr32_alpha_scale
 rva:0x2a7b70 gr32_fill_u32
 rva:0x2a7d20 gr32_fill_pat16
+rva:0xc7f660 trace_plugin_database

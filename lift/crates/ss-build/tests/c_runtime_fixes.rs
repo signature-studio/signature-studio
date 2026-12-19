@@ -3327,6 +3327,22 @@ static void test_listing_entries(void)
     list_folder(proj);
 }
 
+/* #2407: opening again logs the current tree even without a guest search. */
+static void test_plugin_database_reopen(void)
+{
+    static const char installed[] = "C:\\Presets\\Plugin database\\Installed";
+    static const char effects[] = "C:\\Presets\\Plugin database\\Installed\\Effects";
+    uint16_t database[260];
+
+    make_dirs(effects);
+    make_file_in(effects, "Zulu.nfo");
+    to_utf16("C:\\Presets\\Plugin database", database, 260u);
+    ss_vfs_note_plugin_database((uint64_t)(uintptr_t)database);
+    make_file_in(effects, "Alpha.nfo");
+    make_file_in(installed, "Effects.nfo");
+    ss_vfs_note_plugin_database((uint64_t)(uintptr_t)database);
+}
+
 /* Issue #2285: the state of a lazy file (ss_vfs_file_state) copies no bytes of a file over the 256 MiB limit, and a lazy file under it is copied once. The host read function counts the bytes it is asked for. */
 #define ATTR_ARCHIVE_ 0x20u
 #define LAZY_SMALL (UINT64_C(1) << 20)
@@ -3485,6 +3501,10 @@ int main(int argc, char **argv)
         test_listing_entries();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "database-reopen") == 0) {
+        test_plugin_database_reopen();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "lazy-state") == 0) {
         test_lazy_state();
         return 0;
@@ -3583,6 +3603,25 @@ fn vfs_listing_writes_the_sorted_names_of_the_installed_plugin_database() {
             format!(r#"enum-dir: 3 "{gen}\*.*""#),
             r#"enum-dir-entries: 3 "Audio Clip.nfo" "Layer.nfo" "Sampler.nfo""#.to_string(),
             r#"enum-dir: 1 "C:\Users\user\Projects\*.*""#.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn vfs_plugin_database_reopen_logs_the_current_installed_tree() {
+    let stderr = run_vfs_suite("database-reopen");
+    let lines: Vec<_> = stderr.lines().filter(|l| l.starts_with("enum-dir")).collect();
+    assert_eq!(
+        lines,
+        [
+            r#"enum-dir: 1 "C:\Presets\Plugin database\Installed\*.*""#,
+            r#"enum-dir-entries: 1 "Effects""#,
+            r#"enum-dir: 1 "C:\Presets\Plugin database\Installed\Effects\*.*""#,
+            r#"enum-dir-entries: 1 "Zulu.nfo""#,
+            r#"enum-dir: 2 "C:\Presets\Plugin database\Installed\*.*""#,
+            r#"enum-dir-entries: 2 "Effects" "Effects.nfo""#,
+            r#"enum-dir: 2 "C:\Presets\Plugin database\Installed\Effects\*.*""#,
+            r#"enum-dir-entries: 2 "Alpha.nfo" "Zulu.nfo""#,
         ]
     );
 }

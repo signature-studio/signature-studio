@@ -105,6 +105,9 @@ void ss_vfs_note_missing(const char *api, uint32_t err, const uint16_t *w, size_
 /* #1345: while on, ss_vfs_note_missing writes nothing. The harness turns it on while it puts the seed list: the directories it makes are looked up first (a miss is the reason to make one), and those are not requests of the guest. */
 void ss_vfs_note_quiet(int on);
 
+/* #2407: log the live Installed tree when the guest opens the Plugin database, even when the Browser reuses its cached tree. */
+void ss_vfs_note_plugin_database(uint64_t guest_database_root);
+
 /* wintrust!WinVerifyTrust and the crypt32 calls behind the engine's signer-name check (decision 0117, PROVISIONAL; the notes are in ss_vfs.c).
  * The runtime vouches for a file only through a table of CLAIMS that the harness fills before the guest runs (harness/authenticode_claims.h, from
  * harness/seeds/authenticode-claims.tsv; the tool that wrote that table, tools/authenticode_check.py, is not in this tree); a build whose harness registers nothing has an empty table and every

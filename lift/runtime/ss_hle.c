@@ -40,6 +40,7 @@
 #include "ss_sse_more.h"
 #include "ss_mxcsr.h"
 #include "ss_filedlg.h"
+#include "ss_vfs.h"
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -373,6 +374,18 @@ int ss_hle_manage_files_click(void) {
     if (sender == 0 || ss_ld(sender + 0x18u, 4) != 0x4d46u) return 0;
     (void)ss_filedlg_manage_open();
     return 1;
+}
+
+int ss_hle_trace_plugin_database(void) {
+    /* f_107f660 selects the Plugin database in the Browser (menu and shortcut).
+     * Its tree can already be cached. Read the current database root from the
+     * guest settings: f_10dd4d0 uses this same field to form Installed\. */
+    uint64_t slot = ss_ld(UINT64_C(0x15e16e0), 8);
+    uint64_t settings = slot ? ss_ld(slot, 8) : 0;
+    uint64_t database = settings ? ss_ld(settings + 0x110u, 8) : 0;
+    if (database) ss_vfs_note_plugin_database(database);
+    /* Only the log is affected; the lifted handler still opens the Browser. */
+    return 0;
 }
 
 typedef uint32_t ss_hle_v4u32 __attribute__((vector_size(16), aligned(1)));
