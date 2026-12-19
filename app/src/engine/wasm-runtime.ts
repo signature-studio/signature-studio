@@ -344,7 +344,7 @@ export class WasmRuntime {
 
   /** AUD-01: writes the page's queued input messages at buf (2 words each: the port token, then the packed message) and returns how many; the runtime reads them at its scheduler points (ss_winmm_midi_in_poll) */
   private midiPoll(buf: number, max: number): number {
-    const take = this.opts.midiTake?.(max) ?? [];
+    const take = (this.opts.midiTake?.(max) ?? []).slice(0, max);
     const { dv } = this.views();
     take.forEach((m, i) => {
       dv.setUint32(buf + 8 * i, m.token >>> 0, true);
