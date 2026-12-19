@@ -300,4 +300,32 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
     expect(saved.files).toHaveLength(1);
     expect(saved.files[0]).toMatchObject({ name: 'A.flp', size: 4, opfsPath: '/a.flp' });
   });
+
+  it('a file whose copy failed is recorded with its error and no OPFS path (the list is data only: the file window tells the person), and is not handed to the download', () => {
+    const saved = new SavedFilesView();
+    saved.addFailed(
+      { name: 'a.flp', guestPath: 'C:\\Users\\user\\Documents\\a.flp', size: 3 },
+      "the file could not be copied to the browser's storage",
+    );
+    expect(saved.files).toEqual([
+      {
+        name: 'a.flp',
+        guestPath: 'C:\\Users\\user\\Documents\\a.flp',
+        size: 3,
+        at: expect.any(Number),
+        opfsPath: null,
+        error: "the file could not be copied to the browser's storage",
+      },
+    ]);
+    expect(made.some((e) => e.tag === 'a')).toBe(false);
+  });
+
+  it('a failed copy that is saved again and copied replaces its record, which then has no error', () => {
+    const saved = new SavedFilesView();
+    saved.addFailed({ name: 'a.flp', guestPath: 'C:\\a.flp', size: 3 }, 'failed');
+    saved.addPlaced({ name: 'a.flp', guestPath: 'C:\\a.flp', size: 3 }, '/a.flp');
+    expect(saved.files).toHaveLength(1);
+    expect(saved.files[0]).toMatchObject({ opfsPath: '/a.flp' });
+    expect(saved.files[0]).not.toHaveProperty('error');
+  });
 });

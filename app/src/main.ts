@@ -308,7 +308,7 @@ declare global {
 
 const view = new DesktopView($('desktop'));
 // decision 0193 / 0216 (opfs1) / Issue #1519: the engine's Open, Save and folder dialogs are answered by the person in the page's file manager window (OPFS, files/engine-dialog.ts), never by the browser's own chooser; the answer goes to the Worker, never to a server
-const engineFiles = new EngineFiles((kind, text) => addLog(kind, text));
+const engineFiles = new EngineFiles((kind, text) => addLog(kind, text), $('filedlg'));
 const fileDlgView = new FileDialogView($('filedlg'), {
   answer: (id, answer) => client.answerFileDlg(id, answer),
   closed: () => $('desktop').focus({ preventScroll: true }),
@@ -1399,7 +1399,11 @@ const client = new EngineClient({
       savedView.addDownload(f);
       return;
     }
-    void engineFiles.copyToOpfs(f, target).then((opfsPath) => savedView.addPlaced(f, opfsPath));
+    void engineFiles
+      .copyToOpfs(f, target, (error) => savedView.addFailed(f, error))
+      .then((opfsPath) => {
+        if (opfsPath !== null) savedView.addPlaced(f, opfsPath);
+      });
   },
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),
