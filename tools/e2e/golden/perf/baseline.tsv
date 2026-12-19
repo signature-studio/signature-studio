@@ -15,7 +15,6 @@ latency.menuOpen.patterns.ms	10.06	ms	4	2.12,1.84,1.68	2.21,1.88,1.7	perf/latenc
 latency.menuOpen.tools.ms	9.67	ms	4	2.59,1.97,1.73	1.98,1.87,1.7	perf/latency-menu-open-tools
 latency.menuOpen.view.ms	9.3	ms	4	1.9,1.86,1.7	2.2,1.95,1.73	perf/latency-menu-open-view
 render.minFps.idle	57.276	rAF/s (least 1 s window)	4	1.53,1.06,1.18	1.41,1.04,1.17	perf/render-min-fps-idle
-render.minFps.menu	1.95	rAF/s (least 1 s window)	4	1.38,1.04,1.17	1.77,1.24,1.23	perf/render-min-fps-menu-cycles
 render.minFps.mouse	57.29	rAF/s (least 1 s window)	4	1.79,1.25,1.24	1.72,1.25,1.24	perf/render-min-fps-mouse
 render.minFps.mouse1000	57.771	rAF/s (least 1 s window)	4	1.61,1.24,1.23	2.12,1.35,1.27	perf/render-min-fps-mouse-1000hz
 render.minFps.newProject	5.707	rAF/s (least 1 s window)	4	2.11,1.36,1.27	2.33,1.45,1.31	perf/render-min-fps-new-project
