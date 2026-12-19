@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   asksBeforeLeaving,
@@ -53,6 +54,20 @@ describe('session lock (WEB-06)', () => {
   it('a request the browser fails rejects, so that the start stops with its message', async () => {
     const locks = { request: () => Promise.reject(new Error('the lock manager is off')) } as unknown as LockManager;
     await expect(takeSessionLock(locks)).rejects.toThrow('the lock manager is off');
+  });
+});
+
+describe('boot takes the session lock before the storage and the engine (WEB-06)', () => {
+  const main = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
+  const boot = main.slice(main.indexOf('async function boot()'), main.indexOf('\nvoid boot();'));
+  const lock = boot.indexOf('takeSessionLock(navigator.locks)');
+
+  it('a tab that does not get the lock returns before the storage, the downloads and the engine start', () => {
+    expect(boot).toContain('if (!(await takeSessionLock(navigator.locks)))');
+    const refused = boot.indexOf('return;', lock);
+    expect(refused).toBeGreaterThan(lock);
+    const starts = ['checkPersistentStorage()', 'AssetStore.open()', 'fetchManifest(', 'new Worker(', 'client.init('];
+    for (const start of starts) expect(boot.indexOf(start)).toBeGreaterThan(refused);
   });
 });
 
