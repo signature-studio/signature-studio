@@ -2,7 +2,8 @@
 // tools/external-inputs/extract.mjs DIR OUT [--lock FILE] [--tsv FILE] : takes the VST3 binaries out of the external plugin installers in DIR, and writes each one to OUT/<plugin>/.
 // DIR's installers are first checked against the lock (as check.mjs does); nothing is taken out when a check fails. NSIS installers are read by 7-Zip (sevenzip.mjs) or nsis.mjs,
 // Inno Setup installers by inno.mjs. No installer is run. --tsv FILE writes the list (plugin, path, bytes, sha256, imports; TAB separated).
-// Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
+// Each binary's PE imports must be the import column of its row in inputs/external-plugins.tsv (checkImports): a binary with no row, or with a row that differs, is refused
+// before anything is written (fail closed). Prints one JSON line per binary. Exit: 0 when every plugin gives a binary, 1 otherwise (or when a check fails), 64 for a usage error.
 // tools/external-inputs/extract.mjs --inno FILE OUT : takes the VST3 and VST2 binaries of one Inno Setup installer (a version that inno.mjs reads: 5.5.7 (u), 6.0.0 (u), 6.1.0,
 // 6.4.0.1, 6.4.2, 6.4.2-xxhash or 6.7.0) out of FILE, and writes each one to OUT/<plugin>/. FILE is checked against ci/artifacts.lock; each binary is checked against the size and sha256 of
 // its row in inputs/external-plugins.tsv before anything is written (fail closed). Exit: 0 when every row gives a binary, 1 when a check fails, 64 for a usage error.
@@ -126,11 +127,35 @@ function pluginLines(tsvText) {
   });
 }
 
+const toRow = (c) => ({
+  plugin: c[0], path: c[3], base: safeName(path.posix.basename(c[3])), bytes: Number(c[4]), sha256: c[9], imports: c[6],
+});
+
 /** the rows of inputs/external-plugins.tsv for the installer `name` whose format passes `kind`: the path column is the PE's path */
 function rowsOf(tsvText, name, kind) {
-  return pluginLines(tsvText).filter((c) => c[1] === name && kind(c[2])).map((c) => ({
-    plugin: c[0], path: c[3], base: safeName(path.posix.basename(c[3])), bytes: Number(c[4]), sha256: c[9],
-  }));
+  return pluginLines(tsvText).filter((c) => c[1] === name && kind(c[2])).map(toRow);
+}
+
+/** the VST3 row of inputs/external-plugins.tsv for the plugin `plugin` whose PE is at `binaryPath` (matched as rowIndex matches items): throws unless exactly one row names it */
+function vst3RowOf(tsvText, plugin, binaryPath) {
+  const hits = pluginLines(tsvText).filter((c) => c[0] === plugin && VST3_FORMAT.test(c[2]) && namesItem(c[3], binaryPath));
+  if (hits.length !== 1) throw new Error(`${plugin}: ${binaryPath} に当たる inputs/external-plugins.tsv の VST3 行が ${hits.length} 件ある（1 件でなければ拒否）`);
+  return toRow(hits[0]);
+}
+
+/**
+ * the PE `data` must import the DLLs of the row's import column (";"-separated). Both are compared as the set of their lower-case names: Windows resolves DLL names
+ * without regard to case, and one DLL can have two import entries (Sylenth1's VST3 names KERNEL32.dll twice), so the row lists each DLL once. Throws when the sets differ,
+ * when the row has no import column, or when `data` is not a PE image, so that nothing is taken out.
+ */
+export function checkImports(r, data) {
+  if (typeof r.imports !== 'string') throw new Error(`${r.plugin}: ${r.path} に import 列が無い（inputs/external-plugins.tsv）`);
+  if (!isPe(data)) throw new Error(`${r.plugin}: ${r.path} は PE ではない`);
+  const want = [...new Set((r.imports === '' ? [] : r.imports.split(';')).map((n) => n.toLowerCase()))].sort();
+  const got = [...new Set(peImports(data))].sort();
+  if (JSON.stringify(want) !== JSON.stringify(got)) {
+    throw new Error(`${r.plugin}: ${r.path} の import が inputs/external-plugins.tsv と違う（取り出した ${got.join(';')} / 表 ${want.join(';')}）`);
+  }
 }
 
 /** the VST3 and VST2 rows of inputs/external-plugins.tsv for the installer `name` (an Inno Setup installer has both) */
@@ -202,6 +227,7 @@ function rowIndex(r, names, exactDepth = false) {
 function checkedBinary(r, item, data) {
   const sha256 = crypto.createHash('sha256').update(data).digest('hex');
   if (data.length !== r.bytes || sha256 !== r.sha256) throw new Error(`${r.plugin}: ${r.path} の大きさか sha256 が inputs/external-plugins.tsv と違う`);
+  checkImports(r, data);
   return { plugin: r.plugin, base: safeName(path.posix.basename(item)), data, sha256 };
 }
 
@@ -363,6 +389,37 @@ export function extractExtra(group, out, {
   return 0;
 }
 
+/**
+ * the VST3 binaries of the installers that `lockPath` and `listPath` name, read from `dir`, written to out/<plugin>/ only when every check passes: each installer is checked
+ * against the lock first (as check.mjs does), then the PE imports of each binary are checked against the import column of its VST3 row in inputs/external-plugins.tsv
+ * (checkImports), before anything is written. A binary with no such row, or with a row that differs, is refused and nothing is written.
+ */
+export function extractDir(dir, out, {
+  lockPath = path.join(ROOT, 'ci/artifacts.lock'),
+  listPath = LIST_FILE,
+  pluginTsvPath = PLUGIN_TSV,
+  tsv = null,
+} = {}) {
+  const entries = externalEntries(fs.readFileSync(lockPath, 'utf8'), fs.readFileSync(listPath, 'utf8'));
+  const checked = checkDir(entries, dir);
+  if (!checked.ok) {
+    process.stdout.write(`${JSON.stringify(checked)}\n`);
+    return 1;
+  }
+  const pluginText = fs.readFileSync(pluginTsvPath, 'utf8');
+  const found = entries.flatMap((e) => binariesOf(path.join(dir, e.name)).map((b) => ({ plugin: pluginName(e.used), b })));
+  for (const { plugin, b } of found) checkImports(vst3RowOf(pluginText, plugin, b.path), b.data);
+  const renewed = openStage(out, [dir]);
+  const rows = [];
+  const plugins = new Set();
+  for (const { plugin, b } of found) {
+    emitBinary(plugin, b, out, rows, renewed);
+    plugins.add(plugin);
+  }
+  if (tsv) writeTsv(tsv, rows);
+  return entries.every((e) => plugins.has(pluginName(e.used))) ? 0 : 1;
+}
+
 /** writes each extracted binary to out/<plugin>/<base> (the plugin's folder renewed by this run first), prints its JSON line, and appends its TSV row */
 function emitBinary(plugin, b, out, rows, renewed) {
   renewPluginDir(out, plugin, renewed);
@@ -491,35 +548,12 @@ function main(argv) {
     safePathArg(lock);
     if (tsv) safePathArg(tsv);
   })) return 64;
-  let entries;
   try {
-    entries = externalEntries(fs.readFileSync(lock, 'utf8'), fs.readFileSync(LIST_FILE, 'utf8'));
+    return extractDir(dir, out, { lockPath: lock, tsv });
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     return 1;
   }
-  const checked = checkDir(entries, dir);
-  if (!checked.ok) {
-    process.stdout.write(`${JSON.stringify(checked)}\n`);
-    return 1;
-  }
-  const rows = [];
-  const plugins = new Set();
-  try {
-    const renewed = openStage(out, [dir]);
-    for (const e of entries) {
-      const plugin = pluginName(e.used);
-      for (const b of binariesOf(path.join(dir, e.name))) {
-        emitBinary(plugin, b, out, rows, renewed);
-        plugins.add(plugin);
-      }
-    }
-  } catch (e) {
-    process.stderr.write(`${e.message}\n`);
-    return 1;
-  }
-  if (tsv) writeTsv(tsv, rows);
-  return entries.every((e) => plugins.has(pluginName(e.used))) ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

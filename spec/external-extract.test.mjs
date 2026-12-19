@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目・名前と引数の検証・取り出し先の作り直し)を、
-// 合成データと、リポジトリに追跡された inputs/・ci/ の TSV だけで確かめる。外部インストーラの実物は使わない(実物は spec/external-extract-restored.check.mjs と、
-// spec/external-inno-*.test.mjs が、復元したグループの作業だけで確かめる)。終了コード 0 = 全部通った。
+// 合成データと、リポジトリに追跡された inputs/・ci/ の TSV だけで確かめる。復元した拡張グループ(small・massive-xl・softube)の実物は、ss-build の取り出し段と同じ
+// extract.mjs --extra で取り出して PE の import を照合する。GITHUB_ACTIONS では、拡張グループ(small・massive-xl・softube)が一つでも復元されていなければ失敗する。実物の詳細は
+// spec/external-extract-restored.check.mjs と spec/external-inno-*.test.mjs が確かめる。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +11,7 @@ import { externalEntries, lockEntry, safeKey, safeName, safePathArg } from '../t
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
-import { extraInstallers, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, stageRefusal, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { checkImports, extraInstallers, extractDir, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, stageRefusal, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
 import { spawnSync } from 'node:child_process';
@@ -119,9 +120,9 @@ ok('inputs/external-plugins.tsv の SublabXL は VST3・VST2 の 2 行を、こ�
   ['SublabXL', 'SubLabXL.dll', 68637184, '3846b60083b7c0239da6bff1abd4a32ee7f19b397d7b4349ced122b000658dc8'],
 ]);
 
-const synthData = Buffer.from('synthetic plugin bytes');
+const synthData = synthPe('KERNEL32.dll');
 const synthFiles = [{ dest: '{code:GetVST3_64Dir}\\SubLabXL.vst3', data: synthData }];
-const synthRow = (over) => ({ plugin: 'SublabXL', path: 'code$GetVST3_64Dir/SubLabXL.vst3', bytes: synthData.length, sha256: sha256(synthData), ...over });
+const synthRow = (over) => ({ plugin: 'SublabXL', path: 'code$GetVST3_64Dir/SubLabXL.vst3', bytes: synthData.length, sha256: sha256(synthData), imports: 'KERNEL32.dll', ...over });
 ok('innoName は Inno の宛先を inputs/external-plugins.tsv の綴りにする(定数と内部名)', [
   innoName('{code:GetDir|VST3x64}\\ValhallaRoom.vst3'), innoName('{commoncf64}\\VST3\\Maim.vst3\\Contents\\x86_64-win\\Maim.vst3'),
 ], ['code$GetDir$VST3x64/ValhallaRoom.vst3', 'commoncf64/VST3/Maim.vst3/Contents/x86_64-win/Maim.vst3']);
@@ -129,9 +130,28 @@ ok('matchRows は行どおりの file なら、その binary を返す', matchRo
 ok('matchRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ sha256: '0'.repeat(64) })], synthFiles)), true);
 ok('matchRows は大きさが違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ bytes: synthData.length + 1 })], synthFiles)), true);
 ok('matchRows は行の file が installer に無ければ例外', threw(() => matchRows([synthRow({ path: 'code$GetVST3_64Dir/Other.vst3' })], synthFiles)), true);
+ok('matchRows は PE の import が行の import 列と違えば例外（何も取り出さない）', threw(() => matchRows([synthRow({ imports: 'user32.dll' })], synthFiles)), true);
+ok('matchRows は import 列が無い行を例外にする（fail closed）', threw(() => matchRows([synthRow({ imports: undefined })], synthFiles)), true);
 
-const vendorData = Buffer.from('synthetic vendor-placed bytes');
-const vendorRow = { plugin: 'Synth', path: 'C__Program Files__Common Files__<提供元>__Synth/Synth.vst3', bytes: vendorData.length, sha256: sha256(vendorData) };
+const kernelPe = synthPe('KERNEL32.dll');
+const noImportsPe = synthPe('x.dll');
+noImportsPe.writeUInt32LE(0, 0x110);
+const importRow = (imports) => ({ plugin: 'P', path: 'p.vst3', imports });
+ok('checkImports は PE の import と行の import 列が同じ集合なら通す(大文字小文字・順序・重複は問わない)', [
+  threw(() => checkImports(importRow('KERNEL32.dll'), kernelPe)),
+  threw(() => checkImports(importRow('kernel32.dll;KERNEL32.dll'), kernelPe)),
+], [false, false]);
+ok('checkImports は import が違う・import 列が無い・PE でない・空の import 列で PE に import がある、のどれでも拒否する', [
+  threw(() => checkImports(importRow('user32.dll'), kernelPe)),
+  threw(() => checkImports(importRow('KERNEL32.dll;USER32.dll'), kernelPe)),
+  threw(() => checkImports({ plugin: 'P', path: 'p.vst3' }, kernelPe)),
+  threw(() => checkImports(importRow('KERNEL32.dll'), Buffer.from('not a PE'))),
+  threw(() => checkImports(importRow(''), kernelPe)),
+], [true, true, true, true, true]);
+ok('checkImports は import 表の無い PE を、行の import 列が空なら通す', threw(() => checkImports(importRow(''), noImportsPe)), false);
+
+const vendorData = synthPe('KERNEL32.dll');
+const vendorRow = { plugin: 'Synth', path: 'C__Program Files__Common Files__<提供元>__Synth/Synth.vst3', bytes: vendorData.length, sha256: sha256(vendorData), imports: 'KERNEL32.dll' };
 const vendorItem = (vendor) => `Top/C__Program Files__Common Files__${vendor}__Synth/Synth.vst3`;
 const vendorRead = () => vendorData;
 ok('伏せ字 <提供元> は 1 セグメントの任意文字列として、項目の末尾に当たる(最上位フォルダは外す)', matchPathRows([vendorRow], [vendorItem('VendorA')], vendorRead).map((b) => [b.base, b.sha256]), [['Synth.vst3', sha256(vendorData)]]);
@@ -213,14 +233,22 @@ ok('vst3Rows は Massive XL の VST3 の 1 行だけを、PE の相対パス・�
   ['Massive XL', MASSIVE_VST3, 92751856, MASSIVE_SHA],
 ]);
 
-const massiveData = Buffer.from('synthetic massive bytes');
-const massiveRow = (over) => ({ plugin: 'Massive XL', path: MASSIVE_VST3, bytes: massiveData.length, sha256: sha256(massiveData), ...over });
+const massiveData = synthPe('KERNEL32.dll');
+const massiveRow = (over) => ({ plugin: 'Massive XL', path: MASSIVE_VST3, bytes: massiveData.length, sha256: sha256(massiveData), imports: 'KERNEL32.dll', ...over });
 const massiveRead = () => massiveData;
 ok('matchPathRows は行どおりの item なら、その binary を返す', matchPathRows([massiveRow({})], [MASSIVE_VST3], massiveRead).map((b) => [b.base, b.sha256]), [['Massive XL.vst3', sha256(massiveData)]]);
 ok('matchPathRows は item が installer に無ければ例外', threw(() => matchPathRows([massiveRow({})], ['data/other.vst3'], massiveRead)), true);
 ok('matchPathRows は sha256 が違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ sha256: '0'.repeat(64) })], [MASSIVE_VST3], massiveRead)), true);
 ok('matchPathRows は大きさが違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ bytes: massiveData.length + 1 })], [MASSIVE_VST3], massiveRead)), true);
-ok('matchPathRows は basename が ".." になる項目を、大きさと sha256 が合っても拒否する', threw(() => matchPathRows([{ plugin: 'Evil', path: 'x/..', bytes: 1, sha256: sha256(Buffer.from('x')) }], ['x/..'], () => Buffer.from('x'))), true);
+ok('matchPathRows は PE の import が行の import 列と違えば例外（何も取り出さない）', threw(() => matchPathRows([massiveRow({ imports: 'user32.dll' })], [MASSIVE_VST3], massiveRead)), true);
+ok('matchPathRows は basename が ".." になる項目を、大きさ・sha256・import が合っても、名前の検査で拒否する', (() => {
+  try {
+    matchPathRows([massiveRow({ path: 'x/..' })], ['x/..'], massiveRead);
+    return 'no error';
+  } catch (e) {
+    return e.message;
+  }
+})(), '外部入力の名前が安全でない: ".."');
 
 function lzmaBlock(data) {
   const result = spawnSync('xz', ['--format=lzma', '-c'], { input: data });
@@ -281,7 +309,7 @@ try {
   const relative = 'Example.vst3/Contents/x86_64-win/Example.vst3';
   ok('NSIS: ブロック境界をまたぐ PE を実パスで読み、オーバーレイを保持し、同じ抽出命令を重複登録しない',
     nsisBlockFiles(file).map(({ path, data }) => [path, sha256(data)]), [[relative, sha256(pe)], ['Helper.dll', sha256(pe32)]]);
-  const row = { plugin: 'Example', path: relative, bytes: pe.length, sha256: sha256(pe) };
+  const row = { plugin: 'Example', path: relative, bytes: pe.length, sha256: sha256(pe), imports: 'x.dll' };
   ok('NSIS: 通常の照合経路でパス・サイズ・SHA-256 が一致する PE を返す', installerBinaries(file, [row]).map((b) => b.sha256), [row.sha256]);
   ok('NSIS: パス不一致、末尾セグメントだけの照合、サイズ不一致、ハッシュ不一致を拒否する',
     [{ path: 'Missing.vst3' }, { path: 'Contents/x86_64-win/Example.vst3' }, { bytes: 1 }, { sha256: sha256(pe32) }]
@@ -469,6 +497,36 @@ try {
   ok('extractInno は重複 basename の lock では例外で拒否する（fail-closed）', /2 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-dup-inno'), { lockPath: dupLockPath, pluginTsvPath: nestedPluginTsv }))), true);
   ok('extractInno は未登録 basename の lock では例外で拒否する（fail-closed）', /0 件/.test(errorOf(() => extractInno(nestedExe, path.join(tmpDir, 'out-miss-inno'), { lockPath: emptyLockPath, pluginTsvPath: nestedPluginTsv }))), true);
 
+  const dirIn = path.join(tmpDir, 'dir-in');
+  fs.mkdirSync(dirIn, { recursive: true });
+  const dirBuf = synthInno642Xxh('{cf}\\VST3\\Demo\\Demo Synth.vst3', pePayload);
+  fs.writeFileSync(path.join(dirIn, 'Demo.exe'), dirBuf);
+  const dirLock = path.join(tmpDir, 'dir.lock');
+  fs.writeFileSync(dirLock, `installers/Demo.exe\t${dirBuf.length}\t${sha256(dirBuf)}\tabcd1234\tDemo Synth 1.0 (VST3)\n`);
+  const dirList = path.join(tmpDir, 'dir-list.txt');
+  fs.writeFileSync(dirList, 'installers/Demo.exe\n');
+  const demoRow = (imports) => ['Demo Synth', 'Demo.exe', 'VST3', 'VST3/Demo/Demo Synth.vst3', pePayload.length, 'x64', imports, '-', '-', sha256(pePayload)].join('\t');
+  const dirRun = (rows, out) => {
+    const tsvPath = path.join(tmpDir, `dir-plugins-${path.basename(out)}.tsv`);
+    fs.writeFileSync(tsvPath, [planHeader, ...rows].join('\n') + '\n');
+    return extractDir(dirIn, out, { lockPath: dirLock, listPath: dirList, pluginTsvPath: tsvPath });
+  };
+  const dirOk = path.join(tmpDir, 'dir-out-ok');
+  ok('extractDir は PE の import が行の import 列と一致する binary を、照合のあとで書く', [
+    dirRun([demoRow('KERNEL32.dll')], dirOk),
+    fs.existsSync(path.join(dirOk, 'demo-synth', 'Demo Synth.vst3')),
+  ], [0, true]);
+  const dirBad = path.join(tmpDir, 'dir-out-bad');
+  ok('extractDir は PE の import が行の import 列と違えば例外にし、何も書かず、取り出し先も作らない', [
+    /import が/.test(errorOf(() => dirRun([demoRow('user32.dll')], dirBad))),
+    fs.existsSync(dirBad),
+  ], [true, false]);
+  const dirNoRow = path.join(tmpDir, 'dir-out-norow');
+  ok('extractDir は VST3 の行が無い binary を例外にし、何も書かず、取り出し先も作らない', [
+    /0 件/.test(errorOf(() => dirRun([], dirNoRow))),
+    fs.existsSync(dirNoRow),
+  ], [true, false]);
+
   const stale = (dir) => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'stale.txt'), 'left by an earlier run');
@@ -551,6 +609,21 @@ try {
   ], [64, 64, 64, 64]);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+const inCi = process.env.GITHUB_ACTIONS === 'true';
+const extraDir = path.join(ROOT, 'lift/out-app/external-extra');
+const EXTRA_GROUPS = ['small', 'massive-xl', 'softube'];
+const restoredGroups = EXTRA_GROUPS.filter((g) => fs.existsSync(path.join(extraDir, g)));
+ok('GITHUB_ACTIONS では拡張グループ(small・massive-xl・softube)が全部復元されている(一つでも欠ければ、その PE の照合が黙って飛ばされるので合格にしない)', !inCi || restoredGroups.length === EXTRA_GROUPS.length, true);
+for (const group of restoredGroups) {
+  const out = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-extra-'));
+  try {
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--extra', group, out], { encoding: 'utf8' });
+    ok(`${group}: 復元した実物の PE の import は inputs/external-plugins.tsv の import 列と一致し、--extra が全行を取り出す`, [r.status, r.stderr], [0, '']);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
 }
 
 process.exitCode = failed ? 1 : 0;

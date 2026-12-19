@@ -225,6 +225,7 @@ test('single-.exe-in-.zip unwrapping works cleanly in binariesOf, --file, instal
       path: innoName(innoDest),
       bytes: peInno.length,
       sha256: sha256(peInno),
+      imports: 'WINMM.dll',
     };
     const matched = installerBinaries(innoZip, [innoRow]);
     assert.deepEqual(matched.map((b) => [b.plugin, b.base, b.sha256]), [['Valhalla Freq Echo', 'ValhallaFreqEcho.vst3', sha256(peInno)]]);
@@ -262,14 +263,14 @@ test('single-.exe-in-.zip unwrapping works cleanly in binariesOf, --file, instal
     assert.equal(nsisBins.length, 1);
     assert.equal(nsisBins[0].path, 'Demo.vst3/Contents/x86_64-win/Demo.vst3');
     assert.equal(sha256(nsisBins[0].data), sha256(peNsis));
-    const nsisRow = { plugin: 'Demo', path: 'Demo.vst3/Contents/x86_64-win/Demo.vst3', bytes: peNsis.length, sha256: sha256(peNsis) };
+    const nsisRow = { plugin: 'Demo', path: 'Demo.vst3/Contents/x86_64-win/Demo.vst3', bytes: peNsis.length, sha256: sha256(peNsis), imports: 'GDI32.dll' };
     assert.deepEqual(installerBinaries(nsisZip, [nsisRow]).map((b) => b.sha256), [sha256(peNsis)]);
 
     // Direct .vst3 inside .zip continues working without .exe unwrapping
     const peDirect = synthPe('OLE32.dll');
     const directZip = makeZip(tmpDir, 'direct-vst3.zip', { 'Direct/VST3/Direct.vst3': peDirect });
     assert.deepEqual(binariesOf(directZip).map((b) => [b.path, sha256(b.data)]), [['Direct.vst3', sha256(peDirect)]]);
-    const directRow = { plugin: 'Direct', path: 'Direct/VST3/Direct.vst3', bytes: peDirect.length, sha256: sha256(peDirect) };
+    const directRow = { plugin: 'Direct', path: 'Direct/VST3/Direct.vst3', bytes: peDirect.length, sha256: sha256(peDirect), imports: 'OLE32.dll' };
     assert.deepEqual(installerBinaries(directZip, [directRow]).map((b) => b.sha256), [sha256(peDirect)]);
     // Partial direct match reports the missing row instead of misrouting into single-.exe unwrap
     const missingDirectRow = { plugin: 'DirectMissing', path: 'Direct/VST3/Missing.vst3', bytes: peDirect.length, sha256: sha256(peDirect) };
