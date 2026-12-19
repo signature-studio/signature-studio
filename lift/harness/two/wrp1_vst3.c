@@ -1,5 +1,5 @@
 /* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the two hooks): the loader's work for a third-party VST3 (a module of the table below, keyed by its ImageBase) as a real module of the engine.
- * Ported from harness/vst3a/main_vst3a.c (decision 0165): (1) the IMPLICIT TLS of the module (S-vst-tls), (2) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
+ * Ported from the vst3a harness of decision 0165 (removed): (1) the IMPLICIT TLS of the module (S-vst-tls), (2) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
  * IAT slot into a register and calls it later (S-vst3a-iatptr; harness/image.c leaves each slot at its own VA), (3) the module's TLS callbacks run before the first DllMain (ss_realmod_pre_attach).
  * Only the modules of the list vst3_mods (Issue #1834: keyed by ImageBase) are touched. The ordinal imports of a module without an ordinal row get no pseudo-VA (the 17 ordinal imports of Serum2.vst3 stay `ss_unsupported`: a named stop if reached). */
 #include <stdint.h>
@@ -212,7 +212,7 @@ void ss_realmod_pre_thread(uint32_t reason)
     }
 }
 
-/* ---- answers for the walls that decision 0165 met in the plug-in's own image (ported; see harness/vst3a/vst_env3a.c for the sources and the S-vst3a-* / S-vst-* names) ---- */
+/* ---- answers for the walls that decision 0165 met in the plug-in's own image (ported from the removed vst3a harness; the S-vst3a-* / S-vst-* names are the IDs of the answers) ---- */
 
 /* S-vst3a-vprotect: VirtualProtect on an address inside the plug-in's image (its CRT marks the 0x100 bytes of its .fptable read-only after DllMain starts) is a success; the old protection is the
  * section's (Characteristics: write -> PAGE_READWRITE 4, execute -> PAGE_EXECUTE_READ 0x20, else PAGE_READONLY 2) or the last one set on the same page; nothing is enforced (decision 0045).
