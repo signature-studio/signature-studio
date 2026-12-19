@@ -602,6 +602,46 @@ describe('GlDeskPresenter', () => {
     ]);
     expect(uni('u_rect')).toEqual([[0, 0, 40, 30]]);
   });
+  it('draws a selected opaque window’s shadow and frame in z-order, and clears the shadow when it closes', () => {
+    const t = setup();
+    const back: W = { lid: 1, x: 0, y: 0, w: 80, h: 80, bits: 0x8000, stride: 320, fresh: true };
+    const settings: W = { lid: 2, x: 20, y: 20, w: 40, h: 40, bits: 0x10000, stride: 160, fresh: true };
+    const above: W = { ...settings, lid: 3, x: 30, bits: 0x18000 };
+    t.set({ flags: SCENE_FLAG_CHANGED, wins: [back, settings, above], upds: [] });
+    t.p.upload(undefined, new Set([settings.lid]));
+    t.p.commit();
+
+    const draws = () => {
+      let mode: unknown;
+      const result = [];
+      for (const [name, loc, value, count] of t.calls) {
+        if (name === 'uniform1i' && (loc as { name: string }).name === 'u_mode') mode = value;
+        if (name === 'drawArrays') result.push([mode, count]);
+      }
+      return result;
+    };
+    expect(draws()).toEqual([
+      [0, 4],
+      [5, 10],
+      [4, 4],
+      [0, 4],
+    ]);
+
+    t.calls.length = 0;
+    t.set({
+      flags: SCENE_FLAG_CHANGED,
+      wins: [
+        { ...back, fresh: false },
+        { ...above, fresh: false },
+      ],
+      upds: [],
+    });
+    t.p.upload(undefined, new Set());
+    t.p.commit();
+    expect(names(t.calls).filter((name) => name === 'drawArrays')).toHaveLength(2);
+    expect(names(t.calls)).toContain('clear');
+    expect(names(t.calls)).not.toContain('texSubImage2D');
+  });
   it('a canvas of another size than the screen is resized and the runtime is asked for everything again', () => {
     const t = setup();
     t.set({ flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE, w: 1600, h: 900, wins: [], upds: [] });

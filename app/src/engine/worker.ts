@@ -29,7 +29,7 @@ import { EngineLogQueue } from './engine-log.ts';
 import { MAX_FILE_BYTES, type FileDlgAnswer, type FileDlgItem, type FileDlgRequest } from './filedlg.ts';
 import { OsStateSync } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
-import { sceneGen } from './desk-gl.ts';
+import { sceneGen, sceneLayoutLids } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader } from '../input/ring.ts';
 import { IN, SC, isPointerMove, type RawInput } from '../input/events.ts';
@@ -1006,6 +1006,25 @@ function syncFront(): void {
   }
 }
 
+let frameLayout = '';
+let contrastFrameLids: number[] = [];
+
+/** Identify Settings by its native window class, not its title, position or active page.
+ * The scene only has numeric LIDs; read the native window description when membership changes, not on paint or drag frames. */
+function updateContrastFrames(api: DeskApi, buffer: ArrayBufferLike, ptr: number): number[] | undefined {
+  const lids = sceneLayoutLids(buffer, ptr);
+  if (!lids) return;
+  const layout = lids.sort((a, b) => a - b).join(',');
+  if (layout === frameLayout) return;
+  const settings = Array.from(api.describe().matchAll(/^lid (\d+) [^"\n]* class "TMIDIForm" title /gm), (m) =>
+    Number(m[1]),
+  );
+  frameLayout = layout;
+  if (settings.length === contrastFrameLids.length && settings.every((lid) => contrastFrameLids.includes(lid))) return;
+  contrastFrameLids = settings;
+  return settings;
+}
+
 /** one compose (the picture brought up to date) and the hand-over to the render Worker: when the picture changed, it is told, with the inputs this change answers (`seqs`, and the inline ones); `reply`: the render Worker asked, so it is answered even when nothing changed. True when the picture changed */
 function deskTick(reply: boolean, seqs?: number[]): boolean {
   const api = compositor(),
@@ -1029,6 +1048,7 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
   startCounts.composes++;
   if (changed) startCounts.changes++;
   if (changed || frontDirty) syncFront();
+  const frameLids = changed && deskScene ? updateContrastFrames(api, buf, ptr) : undefined;
   let answers: number[] | undefined;
   if (changed) {
     const now = performance.now();
@@ -1057,6 +1077,7 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
       gen: gate.published,
       ptr,
       ...(sendBuf ? { buffer: sendBuf } : {}),
+      ...(frameLids ? { contrastFrameLids: frameLids } : {}),
       composeMs: pendingComposeMs,
       ringReads: deskCounters.ringReads,
       wakes: deskCounters.wakes,
