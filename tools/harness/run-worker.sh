@@ -60,6 +60,7 @@ sgit() {
 
 ran=0
 op_pid=""
+fail_stage=agent
 cleanup() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
@@ -68,7 +69,7 @@ cleanup() {
   rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
   if [ "$ran" = "1" ]; then
     rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt" "$out_dir/open-pr.json" "$out_dir/diff-review.json"
-    printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
+    printf '{"issue":%s,"stage":"%s","tier":"%s","attempt":%s}\n' "$ISSUE" "$fail_stage" "$tier" "$attempt" > "$out_dir/meta.json"
   fi
   if [ -n "${GITHUB_ENV:-}" ]; then
     [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true
@@ -92,6 +93,7 @@ prompt_file="$RUNNER_TEMP/prompt.md"
   printf '%s\n' "$agents_md"
   printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "$attempt" "$tier" "$budget"
   printf '> Time budget: OIDC tokens expire at 60m; finish verification and commit within ~45m. Run long commands directly in the foreground. Reuse prebuilt lift/target/release/ss-build when lift/crates/ is untouched.\n\n'
+  printf '> CI E2E authorization: this run is inside GitHub Actions worker.yml (GITHUB_ACTIONS=true) with Playwright and demo projects provisioned. L-112/L-132 restrict local workstation runs only; here you are explicitly authorized and expected to run `node tools/e2e/run.mjs` and `tools/plugin-run/run.mjs` whenever the Task needs E2E or plugin verification. Never refuse or skip them citing L-112/L-132.\n\n'
   cat "$task_file"
   if [ -s .handoff.md ]; then
     printf '\n\n---\n\n'
@@ -121,13 +123,55 @@ op_pid=""
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
 
+# Short sanitized single-line-per-entry text (ANSI/control chars and runner paths stripped, capped in bytes).
+sanitize_excerpt() {
+  sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' -e 's/[[:cntrl:]]//g' \
+    -e 's#\(/home/runner\|/tmp\|/opt\|/github\)/[^[:space:]"'"'"'`)]*#<path>#g' |
+    awk 'NF' | head -c "$1" | iconv -c -f UTF-8 -t UTF-8 || true
+}
+
+# Worker's own stop reason: `## Blocked` / `## Conclusion`-style section if present, else the last non-empty lines.
+report_excerpt() {
+  awk '
+    /^#+[[:space:]]/ { insec = (tolower($0) ~ /blocked|conclusion|summary|result|stop|結論|まとめ|ブロック|停止/); if (insec) { sec = ""; found = 1 } }
+    insec { sec = sec $0 "\n" }
+    NF { n++; tail[n % 8] = $0 }
+    END {
+      if (found) { printf "%s", sec; exit }
+      for (i = n - 7; i <= n; i++) if (i > 0) print tail[i % 8]
+    }
+  ' "$1" | sanitize_excerpt 400
+}
+
 head_now=$(sgit rev-parse HEAD)
 dirty=$(sgit status --porcelain)
 if [ "$head_now" = "$before_sha" ]; then
   if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
-    echo "run-worker: opencode exited ($rc) with zero new commits; failing fast" >&2
+    # Distinguish infra crashes (dirty tree, empty report, upstream/shell errors) from intentional worker stops
+    # so BridgeStateDO never counts them as one constant substantive signature and pm:decompose sees why.
+    report="$out_dir/report.md"
+    infra_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|quota|unauthori[sz]ed|invalid api key|ProviderAuthError|APIError|overloaded|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|opencode/shell|spawn [^ ]*sh ENOENT'
+    reason=""
+    if [ "$rc" -eq 0 ]; then
+      if [ -n "$dirty" ]; then
+        reason="dirty working tree with zero new commits ($(printf '%s\n' "$dirty" | wc -l) paths; shell/commit crash)"
+      elif [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
+        reason="missing or empty report.md (<64 bytes)"
+      elif line=$(grep -m1 -aiE "$infra_re" "$RUNNER_TEMP/stderr.log" 2>/dev/null); then
+        reason="upstream/shell error in stderr: $(printf '%s\n' "$line" | sanitize_excerpt 200)"
+      fi
+    fi
+    if [ -n "$reason" ]; then
+      fail_stage=infra
+      printf 'run-worker: infra: %s\n' "$reason" > "$out_dir/agent-diag.txt"
+    else
+      { printf 'run-worker: opencode exited (%s) with zero new commits; worker report excerpt:\n' "$rc"
+        [ -f "$report" ] && report_excerpt "$report"; } > "$out_dir/agent-diag.txt" || true
+    fi
+    echo "run-worker: opencode exited ($rc) with zero new commits (stage=$fail_stage); failing fast" >&2
+    cat "$out_dir/agent-diag.txt" >&2
     exit 1
   fi
 fi
