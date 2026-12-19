@@ -58,10 +58,7 @@ impl Report {
 
     /// (distinct imports, resolved ones) of `kind`, or of all kinds when None.
     pub fn count(&self, kind: Option<Kind>) -> (usize, usize) {
-        self.entries
-            .iter()
-            .filter(|e| kind.is_none_or(|k| e.kind == k))
-            .fold((0, 0), |(t, r), e| (t + 1, r + usize::from(e.handler.is_some())))
+        tally(&self.entries, kind)
     }
 
     pub fn unresolved(&self) -> usize {
@@ -130,12 +127,24 @@ pub fn audit(images: &[(&str, &[u8])], rows: &[Row]) -> Result<Report, String> {
     Ok(Report { entries })
 }
 
-/// Fails when more than `max` distinct imports are unresolved (`audit-imports --max-unresolved`).
-pub fn check_max_unresolved(report: &Report, max: usize) -> Result<(), String> {
-    let n = report.unresolved();
-    if n > max {
-        Err(format!("{n} unresolved imports exceed --max-unresolved {max}"))
+/// The counting rule: (distinct imports, resolved ones) among `entries`, of `kind` or of all kinds when None.
+pub fn tally<'a>(entries: impl IntoIterator<Item = &'a Entry>, kind: Option<Kind>) -> (usize, usize) {
+    entries
+        .into_iter()
+        .filter(|e| kind.is_none_or(|k| e.kind == k))
+        .fold((0, 0), |(t, r), e| (t + 1, r + usize::from(e.handler.is_some())))
+}
+
+/// The judgement of `--max-unresolved`: `unresolved` equal to `max` passes, and one more fails.
+pub fn check_limit(unresolved: usize, max: usize) -> Result<(), String> {
+    if unresolved > max {
+        Err(format!("{unresolved} unresolved imports exceed --max-unresolved {max}"))
     } else {
         Ok(())
     }
+}
+
+/// Fails when more than `max` distinct imports are unresolved (`audit-imports --max-unresolved`).
+pub fn check_max_unresolved(report: &Report, max: usize) -> Result<(), String> {
+    check_limit(report.unresolved(), max)
 }
