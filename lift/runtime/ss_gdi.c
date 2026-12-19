@@ -5555,6 +5555,22 @@ static void text_stop(const char *api, uint64_t hdc, const char *why)
     ss_stop(api, why);
 }
 
+/* The window-API trace of a drawn text (Issue #2589): one text-draw: line with the api, the hdc, the logical pen point (x, y), the cell in device coordinates
+ * (x0, y0, x1, y1) and the string (its first 120 units: printable ASCII as it is, anything else as '?'). */
+static void text_trace(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, ss_rrect cell)
+{
+    char buf[128];
+    int64_t n = c < 120 ? c : 120, k;
+
+    for (k = 0; k < n; k++) {
+        uint64_t v = ss_ld(s + 2u * (uint64_t)k, 2);
+        buf[k] = v >= 0x20 && v < 0x7f ? (char)v : '?';
+    }
+    buf[k] = 0;
+    fprintf(stderr, "text-draw: %s hdc=%#" PRIx64 " x=%lld y=%lld cell=%lld,%lld,%lld,%lld text=\"%s\"\n", api, hdc, (long long)x, (long long)y,
+            (long long)cell.x0, (long long)cell.y0, (long long)cell.x1, (long long)cell.y1, buf);
+}
+
 /* The text of one call (the pen at the logical point (x, y), the string s of c UTF-16 units): fill, when not NULL, is the ETO_OPAQUE rectangle, clip, when not NULL,
  * the ETO_CLIPPED rectangle (both logical). */
 static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip)
@@ -5578,6 +5594,7 @@ static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64
     if (!ss_r_direct(&t.s)) pixel_stop(api, pre, "the target is not a 24- or 32-bit RGB surface: the glyphs are mixed into its pixels, and the other forms have no page for the mixing (decision 0126)");
     asc = tf_scale(&f, (int64_t)tf_u(api, &f, f.os2 + 74, 2));
     cell = dev_rect(dc, &t, x, y, tf_run_width(api, &f, s, c), tf_height(api, &f));
+    if (ss_win_api_trace_on()) text_trace(api, hdc, x, y, s, c, cell);
     wr = cell;
     if (fill) {
         ss_rrect fr = lrect_dev(dc, &t, fill);
