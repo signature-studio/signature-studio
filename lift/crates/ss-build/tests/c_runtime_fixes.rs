@@ -9044,3 +9044,135 @@ int main(void)
 fn comdlg32_names_keep_the_root_folder_and_stop_at_nmaxfile() {
     run_linked_c_harness("comdlg", C_COMDLG_HARNESS, &["ss_filedlg.c"], "-O2");
 }
+
+const C_MSGBOX_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_wall_ia2.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define T_VK_TAB    0x09u
+#define T_VK_RETURN 0x0Du
+#define T_VK_ESCAPE 0x1Bu
+#define T_VK_SPACE  0x20u
+
+uint64_t R[16];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    abort();
+}
+
+static ss_msgbox_model model(uint32_t type)
+{
+    ss_msgbox_model m;
+
+    CHECK(ss_msgbox_model_of(type, &m));
+    return m;
+}
+
+static int same_ids(const ss_msgbox_model *m, const unsigned *ids, unsigned n)
+{
+    unsigned i;
+
+    if (m->n != n) return 0;
+    for (i = 0; i < n; i++) if (m->id[i] != ids[i]) return 0;
+    return 1;
+}
+
+static void suite_buttons(void)
+{
+    static const unsigned ok[] = { 1 }, okc[] = { 1, 2 }, abi[] = { 3, 4, 5 }, ync[] = { 6, 7, 2 }, yn[] = { 6, 7 }, rc[] = { 4, 2 }, ctc[] = { 2, 10, 11 };
+    static const unsigned okh[] = { 1, 9 }, yncH[] = { 6, 7, 2, 9 };
+    ss_msgbox_model m;
+
+    m = model(0x0u); CHECK(same_ids(&m, ok, 1) && m.def == 0);
+    m = model(0x1u); CHECK(same_ids(&m, okc, 2) && m.def == 0);
+    m = model(0x2u); CHECK(same_ids(&m, abi, 3) && m.def == 0);
+    m = model(0x3u); CHECK(same_ids(&m, ync, 3) && m.def == 0);
+    m = model(0x4u); CHECK(same_ids(&m, yn, 2) && m.def == 0);
+    m = model(0x5u); CHECK(same_ids(&m, rc, 2) && m.def == 0);
+    m = model(0x6u); CHECK(same_ids(&m, ctc, 3) && m.def == 0);
+    CHECK(!ss_msgbox_model_of(0x7u, &m));
+    CHECK(!ss_msgbox_model_of(0x8u, &m));
+
+    /* MB_HELP (0x4000) adds IDHELP after the buttons of the type */
+    m = model(0x4000u); CHECK(same_ids(&m, okh, 2) && m.def == 0);
+    m = model(0x4003u); CHECK(same_ids(&m, yncH, 4) && m.def == 0);
+    m = model(0x4303u); CHECK(m.def == 3 && m.id[m.def] == 9u);
+
+    /* MB_DEFBUTTON1..4 (0x000, 0x100, 0x200, 0x300) pick the default; an index beyond the buttons is the first one */
+    m = model(0x0101u); CHECK(m.def == 1 && m.id[m.def] == 2u);
+    m = model(0x0100u); CHECK(m.def == 0 && m.id[m.def] == 1u);
+    m = model(0x0201u); CHECK(m.def == 0 && m.id[m.def] == 1u);
+    m = model(0x0102u); CHECK(m.id[m.def] == 4u);
+    m = model(0x0202u); CHECK(m.id[m.def] == 5u);
+    m = model(0x0302u); CHECK(m.def == 0 && m.id[m.def] == 3u);
+    m = model(0x0104u); CHECK(m.id[m.def] == 7u);
+    m = model(0x0203u); CHECK(m.id[m.def] == 2u);
+    m = model(0x0304u); CHECK(m.id[m.def] == 6u);
+    m = model(0x0206u); CHECK(m.id[m.def] == 11u);
+    m = model(0x0105u); CHECK(m.id[m.def] == 2u);
+}
+
+static void suite_keys(void)
+{
+    ss_msgbox_model ok = model(0x0u), okc = model(0x1u), abi = model(0x2u), ync = model(0x3u), yn = model(0x4u);
+    unsigned f;
+
+    f = yn.def; CHECK(ss_msgbox_key_answer(&yn, T_VK_RETURN, 0, &f) == 6u);
+    f = yn.def; CHECK(ss_msgbox_key_answer(&yn, T_VK_ESCAPE, 0, &f) == 7u);
+    f = okc.def; CHECK(ss_msgbox_key_answer(&okc, T_VK_ESCAPE, 0, &f) == 2u);
+    f = ync.def; CHECK(ss_msgbox_key_answer(&ync, T_VK_ESCAPE, 0, &f) == 2u);
+    f = ok.def; CHECK(ss_msgbox_key_answer(&ok, T_VK_ESCAPE, 0, &f) == 1u);
+    f = abi.def; CHECK(ss_msgbox_key_answer(&abi, T_VK_ESCAPE, 0, &f) == 0u);
+
+    /* Tab moves the focus (wrapping), Shift+Tab backward; Space answers the focused button */
+    f = yn.def; CHECK(ss_msgbox_key_answer(&yn, T_VK_TAB, 0, &f) == 0u && f == 1u);
+    CHECK(ss_msgbox_key_answer(&yn, T_VK_SPACE, 0, &f) == 7u);
+    CHECK(ss_msgbox_key_answer(&yn, T_VK_TAB, 0, &f) == 0u && f == 0u);
+    CHECK(ss_msgbox_key_answer(&yn, T_VK_RETURN, 0, &f) == 6u);
+    CHECK(ss_msgbox_key_answer(&yn, T_VK_TAB, 1, &f) == 0u && f == 1u);
+    f = 0; CHECK(ss_msgbox_key_answer(&abi, T_VK_TAB, 1, &f) == 0u && f == 2u);
+    CHECK(ss_msgbox_key_answer(&abi, T_VK_SPACE, 0, &f) == 5u);
+    CHECK(ss_msgbox_key_answer(&abi, 0x41u, 0, &f) == 0u);
+}
+
+static void suite_click(void)
+{
+    ss_msgbox_model yn = model(0x4u), ok = model(0x0u);
+
+    /* client area 300 x 100: the last button is 75 wide, 12 from the right edge; the buttons are 23 high, 12 from the bottom edge (y 65..87) */
+    CHECK(ss_msgbox_button_at(&yn, 300, 100, 250, 70) == 1);
+    CHECK(ss_msgbox_button_at(&yn, 300, 100, 150, 70) == 0);
+    CHECK(ss_msgbox_button_at(&yn, 300, 100, 210, 70) == -1);
+    CHECK(ss_msgbox_button_at(&yn, 300, 100, 250, 64) == -1);
+    CHECK(ss_msgbox_button_at(&yn, 300, 100, 250, 88) == -1);
+    CHECK(ss_msgbox_button_at(&ok, 300, 100, 250, 70) == 0);
+    CHECK(yn.id[ss_msgbox_button_at(&yn, 300, 100, 250, 70)] == 7u);
+}
+
+int main(void)
+{
+    suite_buttons();
+    suite_keys();
+    suite_click();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn msgbox_model_buttons_defaults_keys_and_clicks() {
+    run_linked_c_harness("msgbox", C_MSGBOX_HARNESS, &["ss_wall_ia2.c"], "-O2");
+}

@@ -28,6 +28,15 @@ void ss_imp_WritePrivateProfileStringW(void);
 void ss_imp_MessageBoxW(void);
 /* user32!MessageBoxA (Issue #1512, the ANSI form of the same answer) */
 void ss_imp_MessageBoxA(void);
+/* The dialog model of a message box (ss_wall_ia2.c, no window): the buttons of a uType in the order they are shown, the default button, the answer to a key, the button under a point. */
+typedef struct {
+    unsigned n;     /* the number of buttons */
+    unsigned id[4]; /* the ID each button answers */
+    unsigned def;   /* the index of the default button */
+} ss_msgbox_model;
+int ss_msgbox_model_of(uint32_t type, ss_msgbox_model *m);
+unsigned ss_msgbox_key_answer(const ss_msgbox_model *m, unsigned vk, int shift, unsigned *focus);
+int ss_msgbox_button_at(const ss_msgbox_model *m, int32_t cw, int32_t ch, int32_t x, int32_t y);
 /* kernel32!GetTimeZoneInformationForYear (wall ia2-W21), ss_wall_ia2t.c */
 void ss_imp_GetTimeZoneInformationForYear(void);
 /* shell32!ShellExecuteW (walls ia2-W16/W29): answers SE_ERR_NOASSOC, nothing is started (S-ia2-shellexecute-noassoc) */
