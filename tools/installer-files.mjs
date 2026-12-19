@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/installer-files.mjs INSTALLER OUT.tsv
 // tools/installer-files.mjs --from-dir DIR OUT.tsv
-// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、Section 0 の $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。指示一覧 L-033・L-127）。
+// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、全セクションの $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。指示一覧 L-033・L-127）。
 // 読みは app/scripts/extract-installer.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
 // 表(TAB 区切り): 先頭は # で始まる方針のコメント、次が見出し、残りが行。列は guest(インストール先からの相対パス)・bytes(展開後の大きさ)・sha256(展開後)・kind(dll・exe・other)・imports。
 // L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd の PE が import する DLL の名前(小文字、; 区切り)。
@@ -12,17 +12,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Installer, streamFile } from '../app/scripts/lib/nsis.mjs';
-import { Script, installTree } from '../app/scripts/lib/nsis-script.mjs';
+import { Script, assignedValue, installTree, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
 
 const ROOT = 'install';
-const NOTE = '# Section 0 の $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
+const NOTE = '# 全セクションの $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
 const HEADER = ['guest', 'bytes', 'sha256', 'kind', 'imports'];
 const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256'];
-// Strictly uses only the 3 NSIS opcodes already pinned in app/scripts/lib/nsis-script.mjs:66-68 (and nsis.mjs:7).
-// Identifying non-EXTRACTFILE installer opcodes is deferred to Task 1 on Actions (using the raw numeric opcode histogram).
-const OP_CREATEDIR = 11; // app/scripts/lib/nsis-script.mjs:66
+// Strictly uses only the NSIS opcode pinned in app/scripts/lib/nsis.mjs:7. Identifying other installer opcodes is deferred to Task 1 on Actions (using the raw numeric opcode histogram).
 const OP_EXTRACTFILE = 20; // app/scripts/lib/nsis-script.mjs:67, app/scripts/lib/nsis.mjs:7
-const OP_ASSIGNVAR = 27; // app/scripts/lib/nsis-script.mjs:68
 // Note: app/scripts/lib/nsis-script.mjs Script.string() decodes both NSIS u===3 variable tokens and literal '$' into text,
 // so NSIS_VAR_RE matches known NSIS register/variable token syntax while allowing literal filenames such as '$100 Bill.wav'.
 const NSIS_VAR_RE = /\$(?:(?:[0-9]|R[0-9]|v[0-9]+|CMDLINE|INSTDIR|OUTDIR|EXEDIR|LANGUAGE|TEMP|PLUGINSDIR|EXEPATH|EXEFILE|HWNDPARENT|_CLICK|_OUTDIR|WINDIR|SYSDIR|SMPROGRAMS|SMSTARTUP|DESKTOP|STARTMENU|QUICKLAUNCH|DOCUMENTS|FONTS|TEMPLATES|APPDATA|LOCALAPPDATA|PROFILE|USERAPPDATA|COMMONPROGRAMDATA)(?![0-9A-Za-z_])|(?:PROGRAMFILES|COMMONFILES)(?:32|64)?(?:\{[^}]*\}|(?![0-9A-Za-z_]))|(?:SH|LANG)\([^)]*\))/i;
@@ -50,46 +47,18 @@ export function assertSafeGuest(guest, context = 'inventory') {
   }
 }
 
-// Wraps app/scripts/lib/nsis-script.mjs installTree(script, instdir): resolves immediate straight-line `StrCpy $0..$9/$R0..$R9`
-// assignments (skipping $TEMP/$PLUGINSDIR targets to match nsis-script.mjs:179 while recording skipped entry indices for RESIDUALS.tsv)
-// and fails closed on any remaining NSIS var token.
+// Wraps app/scripts/lib/nsis-script.mjs installTree(script, instdir) of every section. installTree resolves a register destination
+// ($0..$9, $R0..$R9) and skips the $TEMP/$PLUGINSDIR targets; a guest path that still has an NSIS var token (an unresolved register) fails closed here.
 export function inspectInstallTree(script, instdir = ROOT) {
-  const sec0 = script.sections().find((s) => s.i === 0);
-  const secStart = sec0 ? sec0.code : 0;
   const entries = [];
   const includedEntryNums = new Set();
-  const skippedTargets = new Map();
   for (const [n, fullPath, off] of installTree(script, instdir)) {
-    let guest = fullPath.slice(instdir.length + 1);
-    const rawName = script.words[n] ? script.string(script.words[n][2]) : '';
-    const regM = /^\$(?:([0-9])|R([0-9]))$/.exec(rawName);
-    if (regM) {
-      const regIdx = regM[1] !== undefined ? Number(regM[1]) : 10 + Number(regM[2]);
-      for (let k = n - 1; k >= Math.max(secStart, n - 4); k--) {
-        const w = script.words[k];
-        if (!w) break;
-        if (w[0] === OP_ASSIGNVAR && w[1] === regIdx && w[3] === 0 && w[4] === 0) {
-          const rhs = script.string(w[2]);
-          if (/^(?:\$TEMP|\$PLUGINSDIR)(?:\\|$)/i.test(rhs)) {
-            skippedTargets.set(n, rhs);
-            guest = null;
-          } else if (rhs.toLowerCase().startsWith('$instdir\\')) {
-            guest = rhs.slice('$instdir\\'.length);
-          } else if (rhs && !rhs.includes(':') && !NSIS_VAR_RE.test(rhs)) {
-            const prefix = guest.slice(0, guest.length - rawName.length);
-            guest = `${prefix}${rhs.replace(/^\\+/, '')}`;
-          }
-          break;
-        }
-        if (w[0] !== OP_CREATEDIR) break;
-      }
-    }
-    if (guest === null) continue;
+    const guest = fullPath.slice(instdir.length + 1);
     assertSafeGuest(guest, 'installer-files');
     includedEntryNums.add(n);
     entries.push([guest, off]);
   }
-  return { entries, includedEntryNums, skippedTargets };
+  return { entries, includedEntryNums };
 }
 
 function safeScriptString(script, idx) {
@@ -107,28 +76,26 @@ function sanitizeResidualString(s) {
 
 // Machine-derived inventory of every OP_EXTRACTFILE (opcode 20, pinned in nsis-script.mjs:67) not extracted by
 // inspectInstallTree across all sections and outside-section code, with exact bytes & sha256 when read is supplied.
-export function collectResidualExtracts(script, includedEntryNums, skippedTargets = new Map(), read = null) {
+export function collectResidualExtracts(script, includedEntryNums, read = null) {
   const secs = script.sections();
-  const locationOf = (n) => {
-    const s = secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
-    return s ? `section:${s.i}` : 'outside-section';
-  };
+  const sectionOf = (n) => secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
   const out = [];
   for (let n = 0; n < script.words.length; n++) {
     const w = script.words[n];
     if (w[0] !== OP_EXTRACTFILE || includedEntryNums.has(n)) continue;
-    const location = locationOf(n);
+    const sec = sectionOf(n);
+    const location = sec ? `section:${sec.i}` : 'outside-section';
     const rawName = safeScriptString(script, w[2]);
-    let reason = 'non-section0-extract';
+    let reason = 'outside-section';
     let target = rawName;
-    if (location === 'section:0') {
-      if (skippedTargets.has(n)) {
-        reason = 'section0-temp-or-pluginsdir';
-        target = `${rawName} -> ${skippedTargets.get(n)}`;
-      } else if (rawName.includes('$TEMP') || rawName.includes('$PLUGINSDIR')) {
-        reason = 'section0-temp-or-pluginsdir';
-      } else {
-        reason = 'section0-non-instdir';
+    if (sec) {
+      reason = 'non-instdir';
+      const reg = registerIndex(rawName);
+      const rhs = reg >= 0 ? assignedValue(script, n, sec.code, reg) : null;
+      const value = rhs ?? rawName;
+      if (value.includes('$TEMP') || value.includes('$PLUGINSDIR')) {
+        reason = 'temp-or-pluginsdir';
+        if (rhs !== null) target = `${rawName} -> ${rhs}`;
       }
     }
     const off = w[3] >>> 0;
@@ -325,8 +292,8 @@ function main(argv) {
   const inst = new Installer(installer);
   try {
     const script = new Script(inst);
-    const { entries, includedEntryNums, skippedTargets } = inspectInstallTree(script, ROOT);
-    const residuals = collectResidualExtracts(script, includedEntryNums, skippedTargets);
+    const { entries, includedEntryNums } = inspectInstallTree(script, ROOT);
+    const residuals = collectResidualExtracts(script, includedEntryNums);
     const rows = buildInventory({ files: entries, read: (off) => streamFile(inst, script.info.dataStart, off) });
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, tsv(rows));

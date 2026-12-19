@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/installer-extract.mjs INSTALLER OUT_DIR (--all | [--file GUEST]... [ENTRY...]) : FL Studio のインストーラ(NSIS)が入れるファイルを、OUT_DIR の下に、インストール先からの相対パス(\ を / にして)で書く。
-// --all は installTree が返す Section 0 の $INSTDIR 配下ファイルを単一パスで展開し、それ以外の全 OP_EXTRACTFILE（opcode 20: Section 0 外・$TEMP/$PLUGINSDIR スキップ・非 $INSTDIR；bytes/sha256 付き）を OUT_DIR/RESIDUALS.tsv へ機械出力し、全スクリプト命令の生 opcode ヒストグラムを標準出力へ記録する(L-127 Stage 1)。それ以外の ENTRY は行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ; 内蔵プラグイン DLL/バイナリ用の ci/plugin-builtin-prefixes.txt 等)。
+// --all は installTree が返す全セクションの $INSTDIR 配下ファイルを単一パスで展開し、それ以外の全 OP_EXTRACTFILE（opcode 20: Section 0 外・$TEMP/$PLUGINSDIR スキップ・非 $INSTDIR；bytes/sha256 付き）を OUT_DIR/RESIDUALS.tsv へ機械出力し、全スクリプト命令の生 opcode ヒストグラムを標準出力へ記録する(L-127 Stage 1)。それ以外の ENTRY は行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ; 内蔵プラグイン DLL/バイナリ用の ci/plugin-builtin-prefixes.txt 等)。
 // 読みは tools/installer-files.mjs と同じ(app/scripts/lib の nsis.mjs と nsis-script.mjs を読むだけ。app/ は変えない)。
 // 接頭辞と完全なパスは、大文字・小文字を区別しない。完全なパスは、インストール先からの完全なパス(ルート直下の FL64.exe など)。一致する物が無い接頭辞は標準エラーに警告を出して続ける。一覧に無い完全なパスが 1 つでもあれば、1 で終わり、何も書かない。一致が全く無ければ 1 で終わる。
 // 同じ guest パスが 2 回出たら、後の物を使う(extract-installer.mjs と同じ)。OUT_DIR/MANIFEST.tsv に、guest・bytes・sha256 の表を書く(guest の小文字の順)。
@@ -95,9 +95,9 @@ function main(argv) {
     let rows;
     let residuals = null;
     if (allMode) {
-      const { entries, includedEntryNums, skippedTargets } = inspectInstallTree(script, ROOT);
+      const { entries, includedEntryNums } = inspectInstallTree(script, ROOT);
       rows = selectAll(entries);
-      residuals = collectResidualExtracts(script, includedEntryNums, skippedTargets, (off) => streamFile(inst, script.info.dataStart, off));
+      residuals = collectResidualExtracts(script, includedEntryNums, (off) => streamFile(inst, script.info.dataStart, off));
     } else {
       const files = installTree(script, ROOT).map(([, p, off]) => [p.slice(ROOT.length + 1), off]);
       const exact = selectExact(files, guests);
@@ -129,7 +129,7 @@ function main(argv) {
     }
     if (allMode) {
       const resBytes = residuals.reduce((sum, r) => sum + Number(r.bytes), 0);
-      console.log(`installer-extract: ${rows.length} 件を書いた(--all; section 0 $INSTDIR, 未展開 EXTRACTFILE ${residuals.length} 件 / ${resBytes} B を RESIDUALS.tsv へ記録; opcodes: ${formatOpcodeHistogram(script)})`);
+      console.log(`installer-extract: ${rows.length} 件を書いた(--all; 全セクションの $INSTDIR, 未展開 EXTRACTFILE ${residuals.length} 件 / ${resBytes} B を RESIDUALS.tsv へ記録; opcodes: ${formatOpcodeHistogram(script)})`);
     } else {
       console.log(`installer-extract: ${rows.length} 件を書いた(接頭辞 ${prefixes.length} 件)`);
     }
