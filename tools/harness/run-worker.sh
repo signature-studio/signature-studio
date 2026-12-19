@@ -151,19 +151,18 @@ if [ "$head_now" = "$before_sha" ]; then
   if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
-    # Zero new commits (stage stays agent, so every case still counts toward the L-134 halts). Line 1 of
-    # agent-diag.txt is a stable category: report-worker-attempt.sh hashes only that line, so
-    # maxIdenticalFailures still halts repeats. The lines after it carry the evidence to the report comment and
-    # pm:decompose.
+    # Zero new commits: stage stays agent and the signature stays fixed (report-worker-attempt.sh never hashes
+    # agent-diag.txt), so the L-134 halts work as before. agent-diag.txt (category line + sanitized evidence) is
+    # display-only context for the report comment and pm:decompose.
     report="$out_dir/report.md"
     diag="$out_dir/agent-diag.txt"
-    upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|quota|unauthori[sz]ed|invalid api key|ProviderAuthError|APIError|overloaded|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|opencode/shell|spawn [^ ]*sh ENOENT'
+    upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN'
     rm -f "$diag"
     if line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
       printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
     elif [ -n "$dirty" ]; then
       printf 'run-worker: dirty working tree with zero new commits (opencode exited %s)\n%s uncommitted path(s)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
-    elif [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
+    elif [ -L "$report" ] || [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
       printf 'run-worker: missing or empty report.md with zero new commits (opencode exited %s)\n' "$rc" > "$diag"
     else
       { printf 'run-worker: worker stopped with zero new commits (opencode exited %s); report excerpt:\n' "$rc"

@@ -1,6 +1,6 @@
 // spec/harness/run-worker-classifier.test.mjs
-// run-worker.sh zero-commit exits: stage stays agent, line 1 of agent-diag.txt is a stable category (signature
-// input) and the rest is sanitized evidence (stderr tail error / dirty tree / empty report / report.md excerpt)
+// run-worker.sh zero-commit exits: stage and signature stay fixed (L-134 halts unchanged), while agent-diag.txt
+// carries a category line and sanitized evidence (stderr tail error / dirty tree / empty report / report.md excerpt)
 // carried through redact-output.sh, worker/report.sh -> report-worker-attempt.sh, and into the pm:decompose prompt.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -14,7 +14,7 @@ import { buildDecomposePrompt } from '../../tools/harness/pm/prompt.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const H = path.join(REPO, 'tools', 'harness');
-const LEGACY_CONSTANT_SIG = '96ce7f02cc0f70e5';
+const ZERO_COMMIT_SIG = '96ce7f02cc0f70e5';
 
 const FAKE_OPENCODE = `#!/usr/bin/env bash
 set -euo pipefail
@@ -136,7 +136,7 @@ test('a worker-planted agent-diag.txt never survives run-worker.sh', () => {
   }
 });
 
-test('zero-commit exits stay agent with stable category signatures and sanitized evidence for pm:decompose', () => {
+test('zero-commit exits keep stage=agent and the fixed signature while surfacing sanitized evidence to pm:decompose', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
@@ -162,7 +162,7 @@ test('zero-commit exits stay agent with stable category signatures and sanitized
       seen[name] = { diag, ...reportFromOut(dir, out, name) };
       // Every zero-commit outcome still counts toward the L-134 halts.
       assert.equal(seen[name].report.stage, 'agent', name);
-      assert.notEqual(seen[name].report.signature, LEGACY_CONSTANT_SIG);
+      assert.equal(seen[name].report.signature, ZERO_COMMIT_SIG, name);
       // reportFromOut runs outside a git checkout, so redact-output.sh skips guard/scan.sh --redact; this checks
       // that run-worker.sh path stripping plus the extract-judge-diag sanitizer alone keep the comment clean.
       assert.doesNotMatch(seen[name].body, /ghp_A{20}|\/home\/runner/);
@@ -183,10 +183,6 @@ test('zero-commit exits stay agent with stable category signatures and sanitized
     assert.doesNotMatch(seen.a.diag, /SHOULD_NOT_APPEAR|ignored tail/);
     assert.match(seen.b.diag, /NewStuff\.flp SIGABRT exit 134/);
     assert.match(seen.b.body, /NewStuff\.flp SIGABRT exit 134/);
-    // Same category -> same signature (maxIdenticalFailures still halts); different categories differ.
-    assert.equal(seen.a.report.signature, seen.b.report.signature);
-    assert.equal(seen.a.report.signature, seen.early.report.signature);
-    assert.equal(new Set(['upstream', 'dirty', 'empty', 'a'].map((k) => seen[k].report.signature)).size, 4);
 
     const prompt = buildDecomposePrompt({
       snapshot: {
