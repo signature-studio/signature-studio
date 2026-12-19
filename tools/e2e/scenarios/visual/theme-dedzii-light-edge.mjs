@@ -7,6 +7,5 @@ export default defineScenario({
   id: 'visual/theme-dedzii-light-edge',
   covers: ['visual/edge/tmidiform'],
   displays: ['4k-dpr1'],
-  expectFail: 'new',
   run: (ctx) => themeEdge(ctx, "dedzii-light"),
 });

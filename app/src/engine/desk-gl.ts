@@ -2,7 +2,7 @@
 // The runtime (lift/runtime/ss_desk.c, ss_desk_scene) does not compose: it describes the scene - the windows bottom to top with the origin on the picture, the surface (address, stride, size), the layering - and the rectangles of
 // the surfaces that were written since the last call. This file keeps one texture per window the runtime names and does exactly what the description says: texSubImage2D of each written rectangle straight from the engine's linear
 // memory (UNPACK_ROW_LENGTH = the surface's stride; no JS copy and no conversion: the surface is B, G, R, X and the fragment shader reorders the bytes), then draws the windows as quads in the order given: only the rectangles that were written are drawn again (a scissor box each; the canvas keeps the rest of its picture), and an arrangement change draws the whole screen. It knows nothing about
-// windows: no class name, no window kind, no position is looked at, nothing is decided here. Moving, restacking or hiding a window uploads no pixel.
+// guest classes: the engine worker selects any windows that need a compositor frame. Moving, restacking or hiding a window uploads no pixel.
 import type { DeskPresentStats, DeskState } from './desk.ts';
 
 export const SCENE_MAGIC = 0x4e454353; // bytes 'S' 'C' 'E' 'N'
@@ -44,6 +44,7 @@ export interface SceneWin {
   ct: number;
   cr: number;
   cb: number;
+  contrastFrame?: boolean;
 }
 export interface SceneUpd {
   lid: number;
@@ -72,7 +73,7 @@ export interface SceneState {
   scrolls: SceneScroll[];
 }
 
-export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | null {
+export function readScene(buffer: ArrayBufferLike, ptr: number, framedLids?: ReadonlySet<number>): SceneState | null {
   const base = ptr >>> 0;
   if (base === 0) return null;
   const baseBytes = SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES + SCENE_MAX_UPDATES * SCENE_UPD_BYTES;
@@ -84,8 +85,9 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
   const windows: SceneWin[] = [];
   for (let i = 0; i < nw; i++) {
     const b = SCENE_HEADER_BYTES + i * SCENE_WIN_BYTES;
-    windows.push({
-      lid: dv.getUint32(b, true),
+    const lid = dv.getUint32(b, true);
+    const win: SceneWin = {
+      lid,
       x: dv.getInt32(b + 4, true),
       y: dv.getInt32(b + 8, true),
       w: dv.getUint32(b + 12, true),
@@ -105,7 +107,9 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
       ct: dv.getInt32(b + 68, true),
       cr: dv.getInt32(b + 72, true),
       cb: dv.getInt32(b + 76, true),
-    });
+    };
+    if (framedLids?.has(lid)) win.contrastFrame = true;
+    windows.push(win);
   }
   const updates: SceneUpd[] = [];
   const ub = SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES;
@@ -178,6 +182,15 @@ export function sceneGen(buffer: ArrayBufferLike, ptr: number): number {
   return new DataView(buffer, ptr >>> 0, SCENE_HEADER_BYTES).getUint32(16, true);
 }
 
+/** Only a layout change can bring a new top-level window into the scene. */
+export function sceneLayoutLids(buffer: ArrayBufferLike, ptr: number): number[] | null {
+  const header = new DataView(buffer, ptr >>> 0, SCENE_HEADER_BYTES);
+  if (!(header.getUint32(28, true) & (SCENE_FLAG_WHOLE | SCENE_FLAG_CHANGED))) return null;
+  const count = Math.min(header.getUint32(20, true), SCENE_MAX_WINDOWS);
+  const wins = new DataView(buffer, (ptr >>> 0) + SCENE_HEADER_BYTES, count * SCENE_WIN_BYTES);
+  return Array.from({ length: count }, (_, i) => wins.getUint32(i * SCENE_WIN_BYTES, true));
+}
+
 /** the part of the engine's exports the GL presenter uses (on top of the compositor's resync / describe) */
 export interface SceneApi {
   /** ss_desk_scene(): the address of the description */
@@ -188,25 +201,39 @@ export interface SceneApi {
   describe(): string;
 }
 
+// The backing canvas uses device pixels, independent of its CSS size. The outline replaces the guest bevel;
+// the separate contact shadow gives the dialog contrast against a similarly coloured window beneath it.
+const FRAME_PX = 2;
+const SHADOW_RADIUS = 20;
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
+uniform highp int u_mode;
 out vec2 v_uv;
 out vec2 v_px;
 void main() {
   vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
   v_uv = p;
   v_px = p * u_rect.zw;
+  if (u_mode == 5) {
+    // A strip around the window, alternating between outer and inner corners.
+    int corner = (gl_VertexID >> 1) & 3;
+    p = vec2(float(corner == 1 || corner == 2), float(corner >= 2));
+    v_px = p * u_rect.zw;
+    if ((gl_VertexID & 1) == 0) v_px += (2.0 * p - 1.0) * ${SHADOW_RADIUS}.0;
+  }
   vec2 px = u_rect.xy + v_px;
   gl_Position = vec4(px.x / u_screen.x * 2.0 - 1.0, 1.0 - px.y / u_screen.y * 2.0, 0.0, 1.0);
 }`;
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
+// mode 4: opaque surface with a contrast frame; mode 5: its premultiplied exterior shadow.
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
-uniform int u_mode;
+uniform highp int u_mode;
+uniform vec4 u_rect;
 uniform float u_alpha;
 uniform int u_use_key;
 uniform vec3 u_key;
@@ -216,11 +243,21 @@ in vec2 v_uv;
 in vec2 v_px;
 out vec4 o;
 void main() {
-  vec4 t = texture(u_tex, v_uv);
-  vec3 c = t.bgr;
+  if (u_mode == 5) {
+    vec2 delta = max(max(-v_px, v_px - u_rect.zw), vec2(0.0));
+    float shadow = 0.65 * (1.0 - smoothstep(4.0, ${SHADOW_RADIUS}.0, length(delta)));
+    o = vec4(0.0, 0.0, 0.0, shadow);
+    return;
+  }
   vec2 p = floor(v_px);
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
-  if (u_mode == 0) { o = vec4(c, 1.0); return; }
+  if (u_mode == 4) {
+    vec2 edge = min(p, u_rect.zw - 1.0 - p);
+    if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+  }
+  vec4 t = texture(u_tex, v_uv);
+  vec3 c = t.bgr;
+  if (u_mode == 0 || u_mode == 4) { o = vec4(c, 1.0); return; }
   if (u_mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
     o = vec4(c, t.a);
@@ -574,11 +611,11 @@ export class GlDeskPresenter {
   }
 
   /** Phase 1 (immediate on frame arrival): reads the scene, syncs window textures, applies GPU-side scroll blits, uploads dirty rects via texSubImage2D, and queues the scene for rAF-aligned commit(). */
-  upload(snapshot?: SceneState): number {
+  upload(snapshot?: SceneState, framedLids?: ReadonlySet<number>): number {
     if (!this.memory() || this.lost) return 0;
     const t0 = this.now();
     const ptr = this.api.scene();
-    const raw = snapshot ?? readScene(this.memory() as ArrayBufferLike, ptr);
+    const raw = snapshot ?? readScene(this.memory() as ArrayBufferLike, ptr, framedLids);
     const sc = raw && (snapshot ? raw : projectScene(raw, 0));
     const t1 = this.now();
     this.stats.composeMs += t1 - t0;
@@ -749,6 +786,7 @@ export class GlDeskPresenter {
         a.bits !== b.bits ||
         a.stride !== b.stride ||
         a.layer !== b.layer ||
+        a.contrastFrame !== b.contrastFrame ||
         a.alpha !== b.alpha ||
         a.key !== b.key ||
         a.gx0 !== b.gx0 ||
@@ -832,6 +870,21 @@ export class GlDeskPresenter {
     return px;
   }
 
+  private setBlend(wantBlend: boolean): void {
+    if (wantBlend === this.blendOn) return;
+    if (wantBlend) this.gl.enable(this.gl.BLEND);
+    else this.gl.disable(this.gl.BLEND);
+    this.blendOn = wantBlend;
+    this.stats.glCalls++;
+  }
+
+  private setMode(mode: number): void {
+    if (this.uMode === mode) return;
+    this.gl.uniform1i(this.loc.u_mode as WebGLUniformLocation, mode);
+    this.uMode = mode;
+    this.stats.glCalls++;
+  }
+
   private drawWindows(sc: SceneState): void {
     const gl = this.gl;
     for (const w of sc.windows) {
@@ -843,14 +896,7 @@ export class GlDeskPresenter {
         premul = layered && (w.layer & SCENE_PREMUL) !== 0;
       const alpha = (w.layer & SCENE_ALPHA) !== 0 ? w.alpha & 255 : 255;
       const opaque = !layered || (alpha === 255 && !keyed && !premul);
-      const wantBlend = glass || !opaque;
-      if (wantBlend !== this.blendOn) {
-        if (wantBlend) gl.enable(gl.BLEND);
-        else gl.disable(gl.BLEND);
-        this.blendOn = wantBlend;
-        this.stats.glCalls++;
-      }
-      this.bindTex(t.tex);
+      const framed = w.contrastFrame && !layered && !glass && w.cl === 0 && w.ct === 0 && w.cr === w.w && w.cb === w.h;
       if (this.uRect0 !== w.x || this.uRect1 !== w.y || this.uRect2 !== w.w || this.uRect3 !== w.h) {
         gl.uniform4f(this.loc.u_rect as WebGLUniformLocation, w.x, w.y, w.w, w.h);
         this.uRect0 = w.x;
@@ -859,12 +905,18 @@ export class GlDeskPresenter {
         this.uRect3 = w.h;
         this.stats.glCalls++;
       }
-      const mode = glass ? 3 : opaque ? 0 : premul ? 2 : 1;
-      if (this.uMode !== mode) {
-        gl.uniform1i(this.loc.u_mode as WebGLUniformLocation, mode);
-        this.uMode = mode;
+      this.bindTex(t.tex);
+      if (framed) {
+        // Paint the shadow below this window, so windows above it still occlude both the frame and shadow.
+        this.setBlend(true);
+        this.setMode(5);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 10);
+        this.stats.draws++;
         this.stats.glCalls++;
       }
+      this.setBlend(glass || !opaque);
+      const mode = framed ? 4 : glass ? 3 : opaque ? 0 : premul ? 2 : 1;
+      this.setMode(mode);
       if (this.uReg0 !== w.cl || this.uReg1 !== w.ct || this.uReg2 !== w.cr || this.uReg3 !== w.cb) {
         gl.uniform4f(this.loc.u_region as WebGLUniformLocation, w.cl, w.ct, w.cr, w.cb);
         this.uReg0 = w.cl;
