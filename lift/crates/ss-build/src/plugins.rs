@@ -2329,6 +2329,27 @@ mod tests {
             .contains("needs a row of its own"));
     }
 
+    /// Issue #2542: the image area is from the fixed modules' end up to GLOBAL_BASE, and the measured table fills 384.1 MiB of its 958.2 MiB. An image
+    /// that ends exactly at GLOBAL_BASE is packed after the table's end; one 64 KiB more stops the build, it is not placed past the link's global base.
+    #[test]
+    fn a_full_image_area_stops_the_build() {
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let end = table.last().map(|r| r.base + r.aligned_size).unwrap();
+        let room = GLOBAL_BASE - end;
+        let with_new = |size: u64| -> Vec<(String, u64)> {
+            let mut images: Vec<(String, u64)> =
+                table.iter().map(|r| (r.content_key.clone(), r.aligned_size)).collect();
+            images.push(("effects.zz-full.zz_x64.dll".to_string(), size));
+            images
+        };
+        assert_eq!(
+            assign_bases(0xC1CF000, &table, &with_new(room)).unwrap().last(),
+            Some(&end)
+        );
+        let err = assign_bases(0xC1CF000, &table, &with_new(room + ALIGN)).unwrap_err();
+        assert!(err.contains("the image area is full"), "{err}");
+    }
+
     /// Issue #2244 (PIN-03): every image of lift/plugins has a row of the table with its SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256),
     /// so assigning the bases of the real plugins gives the table's bases and appends nothing. A new plugin is added with its row in the same change.
     #[test]
