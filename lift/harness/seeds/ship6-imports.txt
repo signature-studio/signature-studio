@@ -381,3 +381,27 @@ ole32.dll StgCreateDocfileOnILockBytes ss_imp_StgCreateDocfileOnILockBytes
 gdi32.dll TextOutW ss_imp_TextOutW
 kernel32.dll CreateJobObjectW ss_imp_CreateJobObjectW
 kernel32.dll SetInformationJobObject ss_imp_SetInformationJobObject
+# Issue #2240 (wrp1, decision 0183): the 22 pairs of the Fruity Wrapper's direct calls that had no wall (status direct in harness/seeds/wrp1-held-imports.txt), appended LAST with their walls:
+# runtime/ss_wall_wrp1.c (AddVectoredExceptionHandler, imagehlp, EnumFontsW, the printing functions, the app bar and tray walls, winspool.drv), ss_win.c (FindWindowExW, GetDlgItem, DefFrameProcW), ss_locale.c (GetCPInfoExW, EnumCalendarInfoW).
+kernel32.dll AddVectoredExceptionHandler ss_imp_AddVectoredExceptionHandler
+imagehlp.dll ImageDirectoryEntryToData ss_imp_ImageDirectoryEntryToData
+imagehlp.dll ImageRvaToVa ss_imp_ImageRvaToVa
+user32.dll FindWindowExW ss_imp_FindWindowExW
+user32.dll GetDlgItem ss_imp_GetDlgItem
+gdi32.dll EnumFontsW ss_imp_EnumFontsW
+kernel32.dll GetCPInfoExW ss_imp_GetCPInfoExW
+kernel32.dll EnumCalendarInfoW ss_imp_EnumCalendarInfoW
+user32.dll DefFrameProcW ss_imp_DefFrameProcW
+user32.dll TranslateMDISysAccel ss_imp_TranslateMDISysAccel
+shell32.dll SHAppBarMessage ss_imp_SHAppBarMessage
+shell32.dll Shell_NotifyIconW ss_imp_Shell_NotifyIconW
+gdi32.dll StartDocW ss_imp_StartDocW
+gdi32.dll EndDoc ss_imp_EndDoc
+gdi32.dll StartPage ss_imp_StartPage
+gdi32.dll EndPage ss_imp_EndPage
+gdi32.dll SetAbortProc ss_imp_SetAbortProc
+winspool.drv OpenPrinterW ss_imp_OpenPrinterW
+winspool.drv ClosePrinter ss_imp_ClosePrinter
+winspool.drv DocumentPropertiesW ss_imp_DocumentPropertiesW
+winspool.drv EnumPrintersW ss_imp_EnumPrintersW
+winspool.drv GetDefaultPrinterW ss_imp_GetDefaultPrinterW

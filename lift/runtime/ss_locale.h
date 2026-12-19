@@ -41,6 +41,9 @@ void ss_imp_GetStringTypeW(void);
 void ss_imp_IsDBCSLeadByteEx(void);
 /* kernel32!GetCPInfo: BOOL GetCPInfo(UINT CodePage, LPCPINFO). ecx, rdx. */
 void ss_imp_GetCPInfo(void);
+/* Issue #2240 (wrp1): kernel32!GetCPInfoExW: BOOL f(UINT CodePage, DWORD dwFlags, LPCPINFOEXW) (ecx, edx, r8); kernel32!EnumCalendarInfoW: BOOL f(CALINFO_ENUMPROCW, LCID, CALID, CALTYPE) (rcx, edx, r8d, r9d). */
+void ss_imp_GetCPInfoExW(void);
+void ss_imp_EnumCalendarInfoW(void);
 /* kernel32!GetLocaleInfoW: int GetLocaleInfoW(LCID, LCTYPE, LPWSTR, int). ecx, edx, r8, r9d. */
 void ss_imp_GetLocaleInfoW(void);
 /* kernel32!LCMapStringW: int LCMapStringW(LCID, DWORD, LPCWSTR, int, LPWSTR, int). */

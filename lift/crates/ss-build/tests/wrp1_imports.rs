@@ -121,6 +121,60 @@ fn the_fruity_wrapper_walls_are_wired_in_the_shipping_list() {
     }
 }
 
+/// Issue #2240: no held pair has status direct any more. The 22 direct calls had no wall: each has its row in ship6-imports.txt and its wall defined in the runtime, and
+/// the held list keeps none of them.
+#[test]
+fn no_held_pair_is_direct_and_the_direct_calls_of_issue_2240_are_wired() {
+    let held = fs::read_to_string(seed_path("wrp1-held-imports.txt")).unwrap();
+    assert_eq!(split_rows(&held).iter().filter(|row| row[2] == "direct").count(), 0);
+    let walls = [
+        (
+            "kernel32.dll",
+            "AddVectoredExceptionHandler",
+            "ss_imp_AddVectoredExceptionHandler",
+        ),
+        (
+            "imagehlp.dll",
+            "ImageDirectoryEntryToData",
+            "ss_imp_ImageDirectoryEntryToData",
+        ),
+        ("imagehlp.dll", "ImageRvaToVa", "ss_imp_ImageRvaToVa"),
+        ("user32.dll", "FindWindowExW", "ss_imp_FindWindowExW"),
+        ("user32.dll", "GetDlgItem", "ss_imp_GetDlgItem"),
+        ("gdi32.dll", "EnumFontsW", "ss_imp_EnumFontsW"),
+        ("kernel32.dll", "GetCPInfoExW", "ss_imp_GetCPInfoExW"),
+        ("kernel32.dll", "EnumCalendarInfoW", "ss_imp_EnumCalendarInfoW"),
+        ("user32.dll", "DefFrameProcW", "ss_imp_DefFrameProcW"),
+        ("user32.dll", "TranslateMDISysAccel", "ss_imp_TranslateMDISysAccel"),
+        ("shell32.dll", "SHAppBarMessage", "ss_imp_SHAppBarMessage"),
+        ("shell32.dll", "Shell_NotifyIconW", "ss_imp_Shell_NotifyIconW"),
+        ("gdi32.dll", "StartDocW", "ss_imp_StartDocW"),
+        ("gdi32.dll", "EndDoc", "ss_imp_EndDoc"),
+        ("gdi32.dll", "StartPage", "ss_imp_StartPage"),
+        ("gdi32.dll", "EndPage", "ss_imp_EndPage"),
+        ("gdi32.dll", "SetAbortProc", "ss_imp_SetAbortProc"),
+        ("winspool.drv", "OpenPrinterW", "ss_imp_OpenPrinterW"),
+        ("winspool.drv", "ClosePrinter", "ss_imp_ClosePrinter"),
+        ("winspool.drv", "DocumentPropertiesW", "ss_imp_DocumentPropertiesW"),
+        ("winspool.drv", "EnumPrintersW", "ss_imp_EnumPrintersW"),
+        ("winspool.drv", "GetDefaultPrinterW", "ss_imp_GetDefaultPrinterW"),
+    ];
+    let rows = rows_of("ship6-imports.txt");
+    let source = runtime_source();
+    for (dll, api, function) in walls {
+        assert!(
+            rows.iter()
+                .any(|row| row[0] == dll && row[1] == api && row[2] == function),
+            "{api} has no row in ship6-imports.txt"
+        );
+        let definition = format!("void {function}(void)");
+        assert!(
+            source.lines().any(|line| line.starts_with(&definition)),
+            "{function}: no runtime definition"
+        );
+    }
+}
+
 /// Each held pair is unwired (no row of a wiring table), and its status agrees with the runtime: row-missing has a wall (a defined ss_imp_<API>),
 /// direct and no-direct-call have none. A pair that a table starts to answer must leave the list, and a wall that is removed must leave it too.
 #[test]

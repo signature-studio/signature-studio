@@ -1696,8 +1696,8 @@ fn external_modules_step() -> Step {
 }
 
 /// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869).
-/// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123).
-const EXTRA_GROUPS: [&str; 2] = ["massive-xl", "small"];
+/// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123). All five groups of ci/external-extra.tsv (Issue #2240).
+const EXTRA_GROUPS: [&str; 5] = ["massive-xl", "small", "kilohearts", "bundles", "softube"];
 
 /// The VST3 modules of one group of the additional installers into plugins::EXTERNAL_MODULES_DIR (tools/external-inputs/extract.mjs --extra). The
 /// installers are read from lift/out-app/external-extra/<group> (restored by the workflow).

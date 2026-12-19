@@ -5643,6 +5643,20 @@ void ss_imp_DestroyWindow(void)
     R[0] = 1;
 }
 
+/* user32!DefFrameProcW: LRESULT f(HWND hWnd rcx, HWND hWndMDIClient rdx, UINT Msg r8, WPARAM wParam r9, LPARAM lParam [rsp+0x28]). Learn (DefFrameProc): the default
+ * procedure of an MDI frame window; "the messages that the frame does not process" go to DefWindowProc. The MDI client window is not modelled (no MDI child is created), so every
+ * message goes to DefWindowProcW (a choice: the page names the messages the frame handles, which need an MDI client; none is created here). */
+void ss_imp_DefFrameProcW(void)
+{
+    uint64_t h = R[1], msg = R[8], wp = R[9], lp = ss_arg(5);
+
+    R[1] = h;
+    R[2] = msg;
+    R[8] = wp;
+    R[9] = lp;
+    ss_imp_DefWindowProcW();
+}
+
 /* user32!EnumWindows: BOOL f(WNDENUMPROC rcx, LPARAM rdx). Learn: the callback is called for each top-level window with the handle and lParam; "If EnumWindowsProc returns zero, the return value is also zero"; otherwise
  * nonzero; "The EnumWindows function does not enumerate child windows"; "does not enumerate" a message-only window (Window Features). The order is the z-order from the top ("more reliable than calling GetWindow in a loop":
  * the page gives no order; the z-order from the top is a choice). The list is taken before the first call ("does not enumerate a child window that is ... created during the enumeration process" is on the EnumChildWindows
@@ -5749,20 +5763,16 @@ void ss_imp_EnumThreadWindows(void)
     R[0] = found ? 1u : 0u;
 }
 
-/* user32!FindWindowW: HWND f(LPCWSTR lpClassName rcx, LPCWSTR lpWindowName rdx). Learn: the top-level window whose class name and window name match; a NULL class matches any class; a NULL window name matches all names;
- * "This function does not search child windows"; "does not modify the last error value"; the failure value is NULL. The class name is compared with the name of the window's class (ss_class.c): the comparison is case-insensitive
- * (Windows class names are not case-sensitive? the page does not say: ASCII-insensitive is a choice); an atom (IS_INTRESOURCE) is compared with the window's atom. The first match in z-order from the top. The window name is the
- * text kept for the window. */
-void ss_imp_FindWindowW(void)
+/* The search of FindWindowW and FindWindowExW: the first window among the children of `parent` (-1: the top-level windows) that follows `after` (-1: the first
+ * child), with the class and the window name of the match above. `after` that is not a child of `parent` answers 0 (Learn FindWindowEx: hwndChildAfter must be a child of
+ * hwndParent; the page names no value for the failure, NULL is the failure value of the function). */
+static uint64_t find_window(int64_t parent, int64_t after, uint64_t pc, uint64_t pn)
 {
-    static const char api[] = "FindWindowW";
-    uint64_t pc = R[1], pn = R[2];
     int64_t idx[SIB_MAX];
-    uint32_t n, k;
+    uint32_t n, k = 0;
     uint16_t cname[SS_CLASS_NAME_MAX_UNITS + 1], nname[SS_WIN_TEXT_CAP + 1];
     uint16_t cl = 0, nl = 0;
 
-    ss_win_check_thread(api);
     if (pc != 0 && (pc >> 16) != 0) {
         for (cl = 0; cl < SS_CLASS_NAME_MAX_UNITS; cl++) {
             uint16_t c = (uint16_t)ss_ld(pc + 2u * cl, 2);
@@ -5779,8 +5789,13 @@ void ss_imp_FindWindowW(void)
             nname[nl] = c;
         }
     }
-    n = (uint32_t)enum_list(-1, idx, SIB_MAX);
-    for (k = 0; k < n; k++) {
+    n = (uint32_t)enum_list(parent, idx, SIB_MAX);
+    if (after >= 0) {
+        for (k = 0; k < n && idx[k] != after; k++) {}
+        if (k == n) return 0;
+        k++;
+    }
+    for (; k < n; k++) {
         int64_t i = idx[k];
         uint16_t nm[SS_CLASS_NAME_MAX_UNITS + 1], nmlen = 0;
 
@@ -5794,8 +5809,73 @@ void ss_imp_FindWindowW(void)
             }
         }
         if (pn != 0 && ss_w_icmp(tab[i].text, tab[i].text_len, nname, nl) != 0) continue;
-        R[0] = handle_of(i);
+        return handle_of(i);
+    }
+    return 0;
+}
+
+/* user32!FindWindowW: HWND f(LPCWSTR lpClassName rcx, LPCWSTR lpWindowName rdx). Learn: the top-level window whose class name and window name match; a NULL class matches any class; a NULL window name matches all names;
+ * "This function does not search child windows"; "does not modify the last error value"; the failure value is NULL. The class name is compared with the name of the window's class (ss_class.c): the comparison is case-insensitive
+ * (Windows class names are not case-sensitive? the page does not say: ASCII-insensitive is a choice); an atom (IS_INTRESOURCE) is compared with the window's atom. The first match in z-order from the top. The window name is the
+ * text kept for the window. */
+void ss_imp_FindWindowW(void)
+{
+    static const char api[] = "FindWindowW";
+
+    ss_win_check_thread(api);
+    R[0] = find_window(-1, -1, R[1], R[2]);
+}
+
+/* user32!FindWindowExW: HWND f(HWND hWndParent rcx, HWND hWndChildAfter rdx, LPCWSTR lpszClass r8, LPCWSTR lpszWindow r9). Learn: "searches child windows, beginning with the one
+ * following hWndChildAfter"; a NULL hWndParent is the desktop window (the top-level windows, as FindWindowW); a NULL hWndChildAfter starts with the first child. The matching is the one
+ * of FindWindowW. A hWndParent that is not a live window of this table: NULL and ERROR_INVALID_WINDOW_HANDLE (1400, a choice without a source, as the functions above). */
+void ss_imp_FindWindowExW(void)
+{
+    static const char api[] = "FindWindowExW";
+    uint64_t parent = R[1], after = R[2];
+    int64_t pi = -1, ai = -1;
+
+    ss_win_check_thread(api);
+    if (parent != 0) {
+        pi = live_index(parent);
+        if (pi < 0) {
+            ss_set_last_error(SS_ERROR_INVALID_WINDOW_HANDLE_W);
+            R[0] = 0;
+            return;
+        }
+    }
+    if (after != 0) {
+        ai = index_of(after);
+        if (ai < 0) {
+            R[0] = 0;
+            return;
+        }
+    }
+    R[0] = find_window(pi, ai, R[8], R[9]);
+}
+
+/* user32!GetDlgItem: HWND f(HWND hDlg rcx, int nIDDlgItem rdx). Learn: "retrieves a handle to a control in the specified dialog box"; the control is a child window of hDlg with
+ * that identifier (GWLP_ID, the wid of the table); only the direct children are searched (a choice: the page gives no depth). NULL when no child has the identifier; a hDlg that is not
+ * a live window of this table: NULL and ERROR_INVALID_WINDOW_HANDLE (1400, as FindWindowExW). */
+void ss_imp_GetDlgItem(void)
+{
+    static const char api[] = "GetDlgItem";
+    int64_t idx[SIB_MAX], pi;
+    uint32_t n, k, id = (uint32_t)R[2];
+
+    ss_win_check_thread(api);
+    pi = live_index(R[1]);
+    if (pi < 0) {
+        ss_set_last_error(SS_ERROR_INVALID_WINDOW_HANDLE_W);
+        R[0] = 0;
         return;
+    }
+    n = (uint32_t)enum_list(pi, idx, SIB_MAX);
+    for (k = 0; k < n; k++) {
+        if (tab[idx[k]].live && (uint32_t)tab[idx[k]].wid == id) {
+            R[0] = handle_of(idx[k]);
+            return;
+        }
     }
     R[0] = 0;
 }

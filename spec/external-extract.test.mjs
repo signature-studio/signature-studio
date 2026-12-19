@@ -491,6 +491,11 @@ try {
     fs.existsSync(path.join(staleExtra, 'saturation-knob', 'stale.txt')),
     fs.existsSync(path.join(staleExtra, 'saturation-knob', 'Saturation Knob.vst3')),
   ], [0, false, true]);
+  const headerOnlyTsv = path.join(tmpDir, 'header-only-plugins.tsv');
+  fs.writeFileSync(headerOnlyTsv, `${tsvText.split(/\r?\n/)[0]}\n`);
+  const noRowsOut = path.join(tmpDir, 'out-norows-extra');
+  const noRowsRc = extractExtra('softube', noRowsOut, { extraTsvPath: nestedExtraTsv, extraDir: path.join(tmpDir, 'ext-extra'), lockPath: nestedLockPath, pluginTsvPath: headerOnlyTsv });
+  ok('extractExtra は inputs/external-plugins.tsv に行の無いグループを 0 で終え、何も取り出さない（Issue #2240）', [noRowsRc, fs.existsSync(noRowsOut)], [0, false]);
   ok('extractInno は入力を含む取り出し先を拒否し、入力を消さない', [
     threw(() => extractInno(nestedExe, path.join(tmpDir, 'ext-extra'), { lockPath: nestedLockPath, pluginTsvPath: nestedPluginTsv })),
     fs.existsSync(nestedExe),
