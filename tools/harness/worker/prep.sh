@@ -19,42 +19,53 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "prep: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$ATTEMPT" =~ ^[1-9][0-9]?$ ]] || { echo "prep: invalid ATTEMPT: $ATTEMPT" >&2; exit 2; }
-case "$MODEL_TIER" in primary|slow) ;; *) echo "prep: invalid MODEL_TIER: $MODEL_TIER" >&2; exit 2 ;; esac
+abort_prep() {
+  echo "$1" >&2
+  mkdir -p "$RUNNER_TEMP/out"
+  if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '{"issue":%s,"stage":"infra","agentOk":false,"judgeOk":false,"exportOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
+  fi
+  printf 'ok=false\n' >> "$GITHUB_OUTPUT"
+  exit 0
+}
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || abort_prep "prep: invalid ISSUE: $ISSUE"
+[[ "$ATTEMPT" =~ ^[1-9][0-9]?$ ]] || abort_prep "prep: invalid ATTEMPT: $ATTEMPT"
+case "$MODEL_TIER" in primary|slow) ;; *) abort_prep "prep: invalid MODEL_TIER: $MODEL_TIER" ;; esac
 
 mkdir -p "$RUNNER_TEMP/out"
 gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
 issue_state=$(jq -r '(.state // "") | ascii_downcase' "$RUNNER_TEMP/issue.json")
 if [ "$issue_state" != "open" ]; then
-  echo "prep: issue #$ISSUE is ${issue_state:-unknown} (not open); failing fast before setup" >&2
-  exit 1
+  abort_prep "prep: issue #$ISSUE is ${issue_state:-unknown} (not open); failing fast before setup"
 fi
 jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
 
-node "$script_dir/route.mjs" "$RUNNER_TEMP/issue.json" --github-output >/dev/null
+node "$script_dir/route.mjs" "$RUNNER_TEMP/issue.json" --github-output >/dev/null || \
+  abort_prep "prep: worker route resolution failed"
 
 main_sha=$(git rev-parse origin/main)
-[[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "prep: invalid origin/main SHA: $main_sha" >&2; exit 1; }
+[[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || abort_prep "prep: invalid origin/main SHA: $main_sha"
 
-base_branch=$(node "$harness_dir/resolve-base-branch.mjs" "$ISSUE")
-[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$base_branch" != "agent/issue-$ISSUE" ] || {
-  echo "prep: invalid resolved base_branch: $base_branch" >&2
-  exit 1
-}
+base_branch=$(node "$harness_dir/resolve-base-branch.mjs" "$ISSUE") || \
+  abort_prep "prep: resolve-base-branch failed"
+[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$base_branch" != "agent/issue-$ISSUE" ] || \
+  abort_prep "prep: invalid resolved base_branch: $base_branch"
 
 node_bin=$(readlink -f "$(command -v node)")
-test -f "$node_bin" && test ! -L "$node_bin" || { echo "prep: unable to resolve regular node binary" >&2; exit 1; }
+test -f "$node_bin" && test ! -L "$node_bin" || abort_prep "prep: unable to resolve regular node binary"
 node_sha=$(sha256sum "$node_bin" | awk '{print $1}')
 
 if awk '{ gsub(/\r/, ""); if ($0 ~ /^```accept[ \t]*$/) f = 1 } END { exit !f }' "$RUNNER_TEMP/task.md"; then
-  node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md"
+  if ! node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md"; then
+    abort_prep "prep: task accept specification rejected by allowlist"
+  fi
 else
   : > "$RUNNER_TEMP/task-accept.md"
 fi
 accept_b64=$(base64 -w0 < "$RUNNER_TEMP/task-accept.md")
 
-printf 'base_branch=%s\nmain_sha=%s\naccept_b64=%s\nnode_bin=%s\nnode_sha=%s\n' \
+printf 'ok=true\nbase_branch=%s\nmain_sha=%s\naccept_b64=%s\nnode_bin=%s\nnode_sha=%s\n' \
   "$base_branch" "$main_sha" "$accept_b64" "$node_bin" "$node_sha" >> "$GITHUB_OUTPUT"
 
-printf '{"issue":%s,"stage":"infra"}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
+printf '{"issue":%s,"stage":"infra","agentOk":false,"judgeOk":false,"exportOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"

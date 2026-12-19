@@ -31,6 +31,7 @@ jobs:
       pull-requests: read
       id-token: write
     outputs:
+      valid: ${{ steps.validate.outputs.valid }}
       has_actions: ${{ steps.validate.outputs.has_actions }}
       no_untriaged: ${{ steps.precheck.outputs.no_untriaged }}
       upload_ok: ${{ steps.upload.outcome == 'success' }}
@@ -82,7 +83,7 @@ jobs:
   pm-apply:
     name: Apply Validated Backlog Plan (Isolated App Token)
     needs: pm-plan
-    if: "!cancelled() && ((needs.pm-plan.result == 'success' && needs.pm-plan.outputs.has_actions == 'true') || needs.pm-plan.outputs.client_error_redrive == 'true' || (inputs.mode == 'client-error' && needs.pm-plan.result != 'success' && needs.pm-plan.outputs.no_untriaged != 'true'))"
+    if: "!cancelled() && ((needs.pm-plan.result == 'success' && needs.pm-plan.outputs.valid == 'true' && needs.pm-plan.outputs.has_actions == 'true') || needs.pm-plan.outputs.client_error_redrive == 'true' || (inputs.mode == 'client-error' && (needs.pm-plan.result != 'success' || needs.pm-plan.outputs.valid == 'false') && needs.pm-plan.outputs.no_untriaged != 'true'))"
     concurrency:
       group: pm-apply-singleton
       cancel-in-progress: false
@@ -97,6 +98,7 @@ jobs:
       IDEMPOTENCY_KEY: ${{ inputs.idempotency_key }}
       TRIGGER_ISSUE_NUM: ${{ inputs.issue }}
       PM_PLAN_RESULT: ${{ needs.pm-plan.result }}
+      PM_PLAN_VALID: ${{ needs.pm-plan.outputs.valid }}
       CLIENT_ERROR_MODE: ${{ inputs.mode == 'client-error' }}
       CLIENT_ERROR_REDRIVE: ${{ needs.pm-plan.outputs.client_error_redrive }}
     steps:
@@ -124,7 +126,9 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: pm-apply-out-${{ github.run_id }}
-          path: ${{ runner.temp }}/pm-apply-out.txt
+          path: |
+            ${{ runner.temp }}/pm-apply-out.txt
+            ${{ runner.temp }}/pm-apply-status.json
           retention-days: 1
           if-no-files-found: ignore
   pm-report:
@@ -143,6 +147,7 @@ jobs:
       MODE: ${{ inputs.mode }}
       IDEMPOTENCY_KEY: ${{ inputs.idempotency_key }}
       PM_PLAN_RESULT: ${{ needs.pm-plan.result }}
+      PM_PLAN_VALID: ${{ needs.pm-plan.outputs.valid }}
       PM_APPLY_RESULT: ${{ needs.pm-apply.result }}
       APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}

@@ -8,7 +8,7 @@ set -euo pipefail
 
 # Only decompose targets an open Running issue awaiting a PM verdict in BridgeStateDO.
 [ "$MODE" = "decompose" ] || exit 0
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "pm-report: invalid ISSUE" >&2; exit 2; }
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "pm-report: invalid ISSUE" >&2; exit 0; }
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 if [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ] && [ -z "${GH_CONFIG_DIR:-}" ]; then
@@ -18,7 +18,11 @@ fi
 
 ok=true
 [ "${PM_PLAN_RESULT:-}" = "success" ] || ok=false
+[ "${PM_PLAN_VALID:-false}" = "true" ] || ok=false
 case "${PM_APPLY_RESULT:-skipped}" in success|skipped) ;; *) ok=false ;; esac
+if [ -f "${RUNNER_TEMP:-/tmp}/pm-apply-status.json" ]; then
+  jq -e '.ok == true' "${RUNNER_TEMP:-/tmp}/pm-apply-status.json" >/dev/null 2>&1 || ok=false
+fi
 
 prereqs='[]'
 if [ -f "${RUNNER_TEMP:-/tmp}/pm-apply-out.txt" ]; then
@@ -47,7 +51,7 @@ if [ "$ok" = "true" ]; then
     '{event:$event,issue:$issue,idempotency_key:$key,run_id:$run_id,prereqs:$prereqs}')
   summary="PM decompose completed (prereqs: $prereqs)."
 else
-  sig=$(printf 'pm-decompose:%s:%s' "${PM_PLAN_RESULT:-unknown}" "${PM_APPLY_RESULT:-unknown}" | sha256sum | cut -c1-16)
+  sig=$(printf 'pm-decompose:%s:%s:%s' "${PM_PLAN_RESULT:-unknown}" "${PM_PLAN_VALID:-unknown}" "${PM_APPLY_RESULT:-unknown}" | sha256sum | cut -c1-16)
   marker=$(jq -cn \
     --arg event "pm.failed" \
     --argjson issue "$ISSUE" \
@@ -55,7 +59,7 @@ else
     --argjson run_id "$GITHUB_RUN_ID" \
     --arg sig "$sig" \
     '{event:$event,issue:$issue,idempotency_key:$key,run_id:$run_id,signature:$sig}')
-  summary="PM decompose failed (plan=${PM_PLAN_RESULT:-unknown}, apply=${PM_APPLY_RESULT:-unknown})."
+  summary="PM decompose failed (plan=${PM_PLAN_RESULT:-unknown}, valid=${PM_PLAN_VALID:-unknown}, apply=${PM_APPLY_RESULT:-unknown})."
 fi
 
 body=$(printf '<!-- harness-v3:report %s -->\n%s\n' "$marker" "$summary")

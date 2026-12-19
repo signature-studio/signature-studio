@@ -7,8 +7,15 @@ if [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ]
   exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0" "$@"
 fi
 : "${GH_REPO:?}" "${ISSUE:?}" "${MODE:?}" "${RUNNER_TEMP:?}"
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "pm-plan: invalid ISSUE" >&2; exit 2; }
-case "$MODE" in replenish|decompose|client-error) ;; *) echo "pm-plan: invalid MODE: $MODE" >&2; exit 2 ;; esac
+abort_pm_plan() {
+  echo "$1" >&2
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'allow=false\nno_untriaged=false\n' >> "$GITHUB_OUTPUT"
+  fi
+  exit 0
+}
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || abort_pm_plan "pm-plan: invalid ISSUE"
+case "$MODE" in replenish|decompose|client-error) ;; *) abort_pm_plan "pm-plan: invalid MODE: $MODE" ;; esac
 
 pm=$(cd "$(dirname "$0")" && pwd)/pm/index.mjs
 mkdir -p "$RUNNER_TEMP/pm-out"

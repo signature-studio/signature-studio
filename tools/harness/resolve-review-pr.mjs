@@ -33,6 +33,10 @@ export function validateReviewPr({ pr = {}, repo = '', expectedSha = '', mode = 
   return { ok: true, mode: MODES[mode], prNumber: Number(pr.number), headSha, baseRef };
 }
 
+function writeRejected() {
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'ok=false\n', 'utf8');
+}
+
 function main(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 2) args[argv[i]] = argv[i + 1];
@@ -42,25 +46,21 @@ function main(argv) {
     process.stderr.write(
       'usage: resolve-review-pr.mjs --pr N --head-sha SHA --mode review|auto-merge (GH_REPO required)\n',
     );
-    return 2;
+    writeRejected();
+    return;
   }
   const pr = JSON.parse(execFileSync('gh', ['api', `repos/${repo}/pulls/${prNumber}`], { encoding: 'utf8' }));
   const result = validateReviewPr({ pr, repo, expectedSha: args['--head-sha'] ?? '', mode: args['--mode'] ?? '' });
   if (!result.ok) {
     process.stderr.write(`resolve-review-pr: rejected (${result.reason})\n`);
-    return 1;
+    writeRejected();
+    return;
   }
   const out = `ok=true\nmode=${result.mode}\npr_number=${result.prNumber}\nhead_sha=${result.headSha}\nbase_ref=${result.baseRef}\n`;
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, out, 'utf8');
   process.stdout.write(out);
-  return 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    process.exitCode = main(process.argv.slice(2));
-  } catch (err) {
-    process.stderr.write(`resolve-review-pr: ${err?.message ?? err}\n`);
-    process.exitCode = 1;
-  }
+  main(process.argv.slice(2));
 }

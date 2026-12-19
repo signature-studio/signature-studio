@@ -24,9 +24,19 @@ trap cleanup_on_abort EXIT
 : "${GH_REPO:?GH_REPO is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-judge: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "run-judge: invalid BASE_SHA: $BASE_SHA" >&2; exit 2; }
-[[ "$NODE_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "run-judge: invalid NODE_SHA" >&2; exit 2; }
+fail_run_judge() {
+  echo "$1" >&2
+  mkdir -p "$RUNNER_TEMP/out"
+  if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '{"issue":%s,"stage":"judge","judgeOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
+  fi
+  [ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=false\n' >> "$GITHUB_OUTPUT" || true
+  exit 0
+}
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || fail_run_judge "run-judge: invalid ISSUE: $ISSUE"
+[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_run_judge "run-judge: invalid BASE_SHA: $BASE_SHA"
+[[ "$NODE_SHA" =~ ^[0-9a-f]{64}$ ]] || fail_run_judge "run-judge: invalid NODE_SHA"
 
 orig_path="${ACCEPT_PATH:-$PATH}"
 accept_path=$(awk -v h="$HOME/.opencode/bin" \
@@ -42,10 +52,8 @@ rm -rf \
   "$RUNNER_TEMP/out/diff-review.md" \
   "$RUNNER_TEMP/out/accept-output.txt"
 
-test -f "$NODE_BIN" && test ! -L "$NODE_BIN" && [ "$(sha256sum "$NODE_BIN" | awk '{print $1}')" = "$NODE_SHA" ] || {
-  echo "run-judge: pinned node binary verification failed" >&2
-  exit 1
-}
+test -f "$NODE_BIN" && test ! -L "$NODE_BIN" && [ "$(sha256sum "$NODE_BIN" | awk '{print $1}')" = "$NODE_SHA" ] || \
+  fail_run_judge "run-judge: pinned node binary verification failed"
 mkdir -p "$RUNNER_TEMP/trusted-node-bin"
 ln -s "$NODE_BIN" "$RUNNER_TEMP/trusted-node-bin/node"
 
@@ -56,12 +64,14 @@ else
   : > "$RUNNER_TEMP/task-accept-verified.md"
 fi
 
+trusted_gh_output="${GITHUB_OUTPUT:-}"
 trap - EXIT
 exec env \
   -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL \
-  -u ACTIONS_CACHE_SERVICE_V2 -u GITHUB_ENV -u GITHUB_PATH -u GH_TOKEN -u GITHUB_TOKEN \
+  -u ACTIONS_CACHE_SERVICE_V2 -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GH_TOKEN -u GITHUB_TOKEN \
   -u NODE_OPTIONS \
   NODE_OPTIONS="--max-old-space-size=12288" \
+  TRUSTED_GITHUB_OUTPUT="$trusted_gh_output" \
   TRUSTED_SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   PATH="$RUNNER_TEMP/trusted-node-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   ACCEPT_PATH="$accept_path" \

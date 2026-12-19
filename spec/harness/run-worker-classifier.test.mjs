@@ -156,8 +156,9 @@ test('zero-commit exits keep stage=agent and the fixed signature while surfacing
     ]) {
       if (reports[name]) fs.writeFileSync(extra.REPORT_SRC, reports[name]);
       const { res, out, meta, diag } = runWorker(ctx, mode, extra);
-      assert.equal(res.status, 1, res.stderr);
+      assert.equal(res.status, 0, res.stderr);
       assert.equal(meta.stage, 'agent', name);
+      assert.equal(meta.agentOk, false, name);
       assert.ok(Buffer.byteLength(diag) < 600, `excerpt must stay compact: ${diag.length}`);
       seen[name] = { diag, ...reportFromOut(dir, out, name) };
       // Every zero-commit outcome still counts toward the L-134 halts.

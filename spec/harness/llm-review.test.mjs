@@ -263,9 +263,23 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
     writeFileSync(ghOutput, '');
 
     const fakeOpenCode = join(fakeBin, 'opencode');
+    const opAttempts = join(work, 'opencode-attempts.txt');
+    writeFileSync(opAttempts, '0');
     writeFileSync(
       fakeOpenCode,
-      '#!/usr/bin/env bash\ncat >/dev/null\ncat <<\'EOF\'\n```json\n{"verdict":"REQUEST_CHANGES","summary":"Needs fix","findings":[{"severity":"blocking","file":"a.ts","message":"missing guard"}]}\n```\nEOF\n',
+      `#!/usr/bin/env bash
+cat >/dev/null
+n=$(cat "${opAttempts}"); n=$((n + 1)); echo "$n" > "${opAttempts}"
+if [ "$n" -eq 1 ]; then
+  echo "transient CLI error on attempt 1" >&2
+  exit 1
+fi
+cat <<'EOF'
+\`\`\`json
+{"verdict":"REQUEST_CHANGES","summary":"Needs fix","findings":[{"severity":"blocking","file":"a.ts","message":"missing guard"}]}
+\`\`\`
+EOF
+`,
     );
     chmodSync(fakeOpenCode, 0o755);
 
@@ -282,7 +296,12 @@ test('GHS-15: llm-review.mjs, run-llm-review.sh, and submit-review.sh exit 0 on 
         GITHUB_OUTPUT: ghOutput,
       },
     });
-    assert.equal(runRes.status, 0, `run-llm-review.sh must exit 0 on REQUEST_CHANGES: ${runRes.stderr}`);
+    assert.equal(
+      runRes.status,
+      0,
+      `run-llm-review.sh must retry attempt 1 CLI error and exit 0 on REQUEST_CHANGES: ${runRes.stderr}`,
+    );
+    assert.equal(readFileSync(opAttempts, 'utf8').trim(), '2', 'run-llm-review.sh must retry attempt 1 CLI failure');
     const outText = readFileSync(ghOutput, 'utf8');
     assert.match(outText, /parsed=true/);
     assert.match(outText, /verdict=REQUEST_CHANGES/);

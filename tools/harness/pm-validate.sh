@@ -17,7 +17,7 @@ ce_mode=false
 
 emit() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    printf 'has_actions=%s\nclient_error_redrive=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+    printf 'valid=%s\nhas_actions=%s\nclient_error_redrive=%s\n' "$1" "$2" "$3" >> "$GITHUB_OUTPUT"
   fi
 }
 
@@ -25,28 +25,38 @@ if [ "${ALLOW:-false}" != "true" ]; then
   if [ "$ce_mode" = "true" ] && [ "${NO_UNTRIAGED:-false}" != "true" ]; then
     mkdir -p "$RUNNER_TEMP/pm-out"
     printf 'pm-plan precheck failed before budget check\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
-    emit false true
-    exit 1
+    emit false false true
+    exit 0
   fi
-  emit false false
+  emit true false false
   exit 0
 fi
 
 if [ "$ce_mode" = "true" ] && [ "${PLANNER_OUTCOME:-}" != "success" ]; then
   mkdir -p "$RUNNER_TEMP/pm-out"
   printf 'pm-plan failed (outcome=%s)\n' "${PLANNER_OUTCOME:-unknown}" > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
-  emit false true
-  exit 1
+  emit false false true
+  exit 0
 fi
 
-if ! { node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
-      > "$RUNNER_TEMP/pm-out/plan.json" && bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"; }; then
-  if [ "$ce_mode" = "true" ]; then
-    mkdir -p "$RUNNER_TEMP/pm-out"
-    printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
-    emit false true
+if [ "$ce_mode" = "true" ] || [ "${MODE:-}" = "decompose" ]; then
+  if ! { node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
+        > "$RUNNER_TEMP/pm-out/plan.json" && bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"; }; then
+    if [ "$ce_mode" = "true" ]; then
+      mkdir -p "$RUNNER_TEMP/pm-out"
+      printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
+      emit false false true
+    else
+      emit false false false
+    fi
+    exit 0
   fi
-  exit 1
+else
+  # Replenish mode has no downstream pm-report or client-error redrive consumer;
+  # let validate / guard scan propagate natural non-zero failure rather than ending green unreported.
+  node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
+    > "$RUNNER_TEMP/pm-out/plan.json"
+  bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"
 fi
 
 jq -c '{action,reason,issues:((.issues//[])|length),unblocks:((.unblocks//[])|length),splits:((.splits//[])|length),clientErrorVerdicts:((.clientErrorVerdicts//[])|length),clientErrorHandoffs:((.clientErrorHandoffs//[])|length)}' \
@@ -59,4 +69,4 @@ if [ "$ce_mode" = "true" ] && [ "$has_act" != "true" ]; then
   redrive=true
   jq -r '.reason // "client-error noop"' "$RUNNER_TEMP/pm-out/plan.json" > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
 fi
-emit "$has_act" "$redrive"
+emit true "$has_act" "$redrive"

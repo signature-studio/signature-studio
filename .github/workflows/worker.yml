@@ -65,20 +65,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: bash tools/harness/worker/prep.sh
-      - if: steps.prep.outputs.layer == 'engine' && steps.prep.outputs.external_groups != ''
+      - if: steps.prep.outputs.ok == 'true' && steps.prep.outputs.layer == 'engine' && steps.prep.outputs.external_groups != ''
         uses: $/.github/actions/restore-external-extra
         with:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           groups: ${{ steps.prep.outputs.external_groups }}
       - name: Restore read-only engine caches & wasm-tc (for engine tasks, on origin/main)
-        if: steps.prep.outputs.layer == 'engine'
+        if: steps.prep.outputs.ok == 'true' && steps.prep.outputs.layer == 'engine'
         uses: $/.github/actions/restore-engine-worker
         with:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
       - name: Prepare PR branch & structured .handoff.md (immutable main helper, conflict-preserving)
         id: branch
+        if: steps.prep.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -88,7 +89,7 @@ jobs:
           FAILED_ATTEMPTS: ${{ steps.prep.outputs.failed_attempts }}
           LAYER: ${{ steps.prep.outputs.layer }}
         run: |
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then printf 'ok=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           tm="$RUNNER_TEMP/trusted-main-prep"
           cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
           trap cleanup EXIT; cleanup
@@ -98,11 +99,11 @@ jobs:
           bash "$tm/tools/harness/worker/prepare-branch.sh"
       - name: Compute engine bundle cache key (HRN-14, immutable main helper)
         id: bundle-key
-        if: steps.prep.outputs.layer != 'engine'
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.prep.outputs.layer != 'engine'
         env:
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
         run: |
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then exit 0; fi
           tm="$RUNNER_TEMP/trusted-main-bkey"
           cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
           trap cleanup EXIT; cleanup
@@ -112,7 +113,7 @@ jobs:
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             bash "$tm/tools/harness/bundle-cache-key.sh" --root "$PWD" --github-output key
       - name: Restore prebuilt canonical engine bundle (non-engine branches; misses non-fatally on engine diffs)
-        if: steps.prep.outputs.layer != 'engine'
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.prep.outputs.layer != 'engine'
         uses: runs-on/cache/restore@v5.0.7
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
@@ -120,32 +121,34 @@ jobs:
         with:
           path: lift/out-app/bundle
           key: ${{ steps.bundle-key.outputs.key }}
-      - uses: $/.github/actions/setup-worker-e2e
+      - if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true'
+        uses: $/.github/actions/setup-worker-e2e
         with:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           main-sha: ${{ steps.prep.outputs.main_sha }}
       - name: Install app dependencies (cached, scrubbed env)
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true'
         run: |
           exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
             -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 \
             -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
             -u GH_TOKEN -u GITHUB_TOKEN npm ci --prefix app
-      - if: steps.branch.outputs.clean_merge != 'true'
+      - if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.branch.outputs.clean_merge != 'true'
         uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
           bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
       - name: Configure routed model tier (L-113, immutable main helper)
-        if: steps.branch.outputs.clean_merge != 'true'
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.branch.outputs.clean_merge != 'true'
         env:
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
           ROUTED_TIER: ${{ steps.prep.outputs.tier }}
           OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
           OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
         run: |
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then exit 0; fi
           tm="$RUNNER_TEMP/trusted-main-cfg"
           cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
           trap cleanup EXIT; cleanup
@@ -158,14 +161,14 @@ jobs:
       - name: Run worker agent (immutable main script, scrubbed env, zero secrets on disk)
         id: agent
         timeout-minutes: 70
-        if: steps.branch.outputs.clean_merge != 'true'
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.branch.outputs.clean_merge != 'true'
         env:
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
           ROUTED_TIER: ${{ steps.prep.outputs.tier }}
           BUDGET_NOTE: ${{ steps.prep.outputs.budget }}
           ALLOW_UNCHANGED_PR_DIFF: ${{ steps.branch.outputs.allow_unchanged_pr_diff }}
         run: |
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then printf 'ok=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           script=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 \
             GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
             git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
@@ -177,6 +180,7 @@ jobs:
       - name: Mechanical post-OpenCode accept, guard & diff-review (immutable main)
         id: judge
         timeout-minutes: 45
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && (steps.branch.outputs.clean_merge == 'true' || steps.agent.outputs.ok == 'true')
         env:
           BASH_ENV: ""
           BASE_SHA: ${{ steps.branch.outputs.base_sha }}
@@ -190,7 +194,7 @@ jobs:
           orig_path=${ACCEPT_PATH:-$PATH}; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
             GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ] || exit 1
+          if ! { [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ]; }; then printf 'ok=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
             .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
           printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
@@ -204,6 +208,7 @@ jobs:
             bash --noprofile --norc -euo pipefail "$tm/tools/harness/worker/run-judge.sh"
       - name: Export clean PR patch artifact (immutable main helper)
         id: export
+        if: steps.prep.outputs.ok == 'true' && steps.branch.outputs.ok == 'true' && steps.judge.outputs.ok == 'true'
         env:
           BASH_ENV: ""
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
@@ -213,7 +218,7 @@ jobs:
           export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
             GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ] || exit 1
+          if ! { [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] && [ -d .git ] && [ ! -L .git ]; }; then printf 'ok=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
             .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
           printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
@@ -227,9 +232,13 @@ jobs:
         env:
           BASH_ENV: ""
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          CLEAN_MERGE: ${{ steps.branch.outputs.clean_merge }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          AGENT_OK: ${{ steps.agent.outputs.ok }}
           JUDGE_OUTCOME: ${{ steps.judge.outcome }}
+          JUDGE_OK: ${{ steps.judge.outputs.ok }}
           EXPORT_OUTCOME: ${{ steps.export.outcome }}
+          EXPORT_OK: ${{ steps.export.outputs.ok }}
         run: |
           export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           unset BASH_ENV ENV NODE_OPTIONS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
@@ -342,7 +351,7 @@ jobs:
           path: ${{ runner.temp }}/review-out
           retention-days: 7
           if-no-files-found: ignore
-      - name: Post diff-review comment via App token & enforce verdict
+      - name: Post diff-review comment via App token (verdict recorded in diff-review.json)
         if: steps.review.outputs.ran == 'true'
         env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}

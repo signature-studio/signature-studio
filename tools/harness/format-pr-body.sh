@@ -4,8 +4,8 @@ set -euo pipefail
 issue=${1:?usage: format-pr-body.sh ISSUE BASE_BRANCH [ACCEPT_LOG_FILE]}
 base_branch=${2:-main}
 accept_log=${3:-}
-[[ "$issue" =~ ^[1-9][0-9]*$ ]] || { echo "format-pr-body: invalid issue: $issue" >&2; exit 2; }
-[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || { echo "format-pr-body: invalid base_branch: $base_branch" >&2; exit 2; }
+[[ "$issue" =~ ^[1-9][0-9]*$ ]] || { echo "format-pr-body: invalid issue: $issue" >&2; exit 0; }
+[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || { echo "format-pr-body: invalid base_branch: $base_branch" >&2; exit 0; }
 
 printf 'Closes #%s\n\nAutomated PR created by Harness V3 (never direct push to main).\n' "$issue"
 [ "$base_branch" = "main" ] || printf '\nStacked base branch: `%s`\n' "$base_branch"

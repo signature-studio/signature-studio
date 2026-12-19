@@ -35,8 +35,22 @@ case "${EXPORT_OUTCOME:-}" in
     esac ;;
 esac
 
+agent_ok=false
+if [ "${CLEAN_MERGE:-}" = "true" ]; then
+  agent_ok=true
+elif [ "${AGENT_OUTCOME:-}" = "success" ] && [ "${AGENT_OK:-}" = "true" ]; then
+  agent_ok=true
+fi
+
+judge_ok=false
+if [ "${JUDGE_OUTCOME:-}" = "success" ] && [ "${JUDGE_OK:-}" = "true" ]; then
+  judge_ok=true
+fi
+
 export_ok=false
-[ "${EXPORT_OUTCOME:-}" = "success" ] && export_ok=true
+if [ "${EXPORT_OUTCOME:-}" = "success" ] && [ "${EXPORT_OK:-}" = "true" ] && [ "$agent_ok" = "true" ] && [ "$judge_ok" = "true" ]; then
+  export_ok=true
+fi
 
 if [ "$st" != "judge" ] && [ "$st" != "export" ]; then
   rm -f "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"
@@ -44,7 +58,8 @@ fi
 
 if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
   rm -f "$RUNNER_TEMP/out/meta.json"
-  printf '{"issue":%s,"stage":"%s","exportOk":%s}\n' "$ISSUE" "$st" "$export_ok" > "$RUNNER_TEMP/out/meta.json"
+  printf '{"issue":%s,"stage":"%s","agentOk":%s,"judgeOk":%s,"exportOk":%s}\n' \
+    "$ISSUE" "$st" "$agent_ok" "$judge_ok" "$export_ok" > "$RUNNER_TEMP/out/meta.json"
 fi
 
 touch "$RUNNER_TEMP/out/report.md"
