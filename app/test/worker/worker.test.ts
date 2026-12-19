@@ -561,6 +561,23 @@ describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
     expect(bridge.headers['cross-origin-resource-policy']).toBe('same-origin');
     expect(bridge.body.toString()).toContain('window.chrome.webview');
   });
+
+  it('behind Access with a valid token, refuses a top-level /_wv2/ document and a cross-site /_wv2/ request before anything is fetched upstream (ADR-012 Stage 1)', async () => {
+    const top = await rawGetPath(ACCESS, '/_wv2/sounds.cloud.image-line.com/fl-studio', {
+      'cf-access-jwt-assertion': tokens.valid ?? '',
+      'sec-fetch-dest': 'document',
+      'sec-fetch-site': 'same-origin',
+    });
+    expect(top.status).toBe(403);
+    expect(top.body.toString()).toBe('top-level WebView2 proxy document blocked');
+    const cross = await rawGetPath(ACCESS, '/_wv2/sounds.cloud.image-line.com/fl-studio', {
+      'cf-access-jwt-assertion': tokens.valid ?? '',
+      'sec-fetch-dest': 'iframe',
+      'sec-fetch-site': 'cross-site',
+    });
+    expect(cross.status).toBe(403);
+    expect(cross.body.toString()).toBe('cross-site WebView2 proxy request blocked');
+  });
 });
 
 // ---- D-08 / D-09: a generic stored type is worked out from the name; Accept-Encoding and Vary follow the stored encoding; a manifest is bounded after inflating ----

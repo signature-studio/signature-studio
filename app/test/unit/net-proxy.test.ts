@@ -4,6 +4,7 @@ import {
   NET_MAX_RESP_BYTES,
   WV2_BRIDGE_PATH,
   WV2_HOST_COOKIE,
+  WV2_MAX_REWRITE_BYTES,
   handleNetRelay,
   handleWv2BridgeScript,
   handleWv2Proxy,
@@ -1227,4 +1228,115 @@ describe('same-origin /_wv2/ bounded retry', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(status);
   });
+});
+
+describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', () => {
+  const url = 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio';
+  const page = () =>
+    new Response('<!doctype html><html><head></head><body>ok</body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+
+  it.each([
+    ['another site', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'iframe' }],
+    ['a same-site host', { 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe' }],
+    ['a foreign Origin without Sec-Fetch-Site', { Origin: 'https://evil.example' }],
+    ['the same host on a different port without Sec-Fetch-Site', { Origin: 'https://app.example:8443' }],
+    ['an opaque Origin without Sec-Fetch-Site', { Origin: 'null' }],
+  ])('refuses a request from %s with 403 before anything is fetched upstream', async (_label, headers) => {
+    const fetcher = vi.fn(async () => page());
+    const res = await handleWv2Proxy(new Request(url, { headers }), fetcher);
+    expect(res.status).toBe(403);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request whose Origin host differs from the request host even when Sec-Fetch-Site says same-origin', async () => {
+    const fetcher = vi.fn(async () => page());
+    const headers = { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'iframe', Origin: 'https://evil.example' };
+    const res = await handleWv2Proxy(new Request(url, { headers }), fetcher);
+    expect(res.status).toBe(403);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('compares only the host of a same-host Origin, so a TLS-terminating proxy is not refused', async () => {
+    const fetcher = vi.fn(async () => page());
+    const res = await handleWv2Proxy(new Request(url, { headers: { Origin: 'http://app.example' } }), fetcher);
+    expect(res.status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a same-origin top-level navigation', { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Site': 'same-origin' }],
+    ['a typed or bookmarked navigation', { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Site': 'none' }],
+  ])('refuses %s to /_wv2/ with 403, so the page never runs as a top-level document of the app', async (_label, h) => {
+    const fetcher = vi.fn(async () => page());
+    const res = await handleWv2Proxy(new Request(url, { headers: h }), fetcher);
+    expect(res.status).toBe(403);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('lets the same-origin frame and its sub-resource requests through', async () => {
+    for (const dest of ['iframe', 'script', 'style', 'image', 'font', 'empty']) {
+      const fetcher = vi.fn(async () => page());
+      const headers = { 'Sec-Fetch-Dest': dest, 'Sec-Fetch-Site': 'same-origin', Origin: 'https://app.example' };
+      const res = await handleWv2Proxy(new Request(url, { headers }), fetcher);
+      expect(res.status, dest).toBe(200);
+      expect(fetcher, dest).toHaveBeenCalledTimes(1);
+    }
+    const bare = await handleWv2Proxy(
+      new Request(url),
+      vi.fn(async () => page()),
+    );
+    expect(bare.status).toBe(200);
+  });
+
+  it('gives the rewritten document a frame CSP that restricts base-uri and form-action to the app', async () => {
+    const res = await handleWv2Proxy(
+      new Request(url),
+      vi.fn(async () => page()),
+    );
+    const csp = res.headers.get('Content-Security-Policy') ?? '';
+    expect(csp).toContain("base-uri 'self'");
+    expect(csp).toContain("form-action 'self'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("frame-ancestors 'self'");
+    expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+  });
+
+  it.each([
+    ['text/html; charset=utf-8', 'document'],
+    ['text/css', 'stylesheet'],
+  ])('refuses to rewrite an upstream %s body over 16 MiB with 502, and stops reading it (DLV-11)', async (type) => {
+    const chunk = new Uint8Array(1024 * 1024).fill(0x61);
+    let pulled = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetcher = vi.fn(async () => new Response(body, { status: 200, headers: { 'Content-Type': type } }));
+    const res = await handleWv2Proxy(new Request(url), fetcher);
+    expect(res.status).toBe(502);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(40);
+  });
+
+  it.each(['text/html; charset=utf-8', 'text/css'])(
+    'rewrites an upstream %s body of exactly WV2_MAX_REWRITE_BYTES (DLV-11)',
+    async (type) => {
+      const body = 'a'.repeat(WV2_MAX_REWRITE_BYTES);
+      const res = await handleWv2Proxy(
+        new Request(url),
+        vi.fn(async () => new Response(body, { status: 200, headers: { 'Content-Type': type } })),
+      );
+      expect(res.status).toBe(200);
+    },
+  );
 });
