@@ -153,7 +153,7 @@ const startPage: StartPage = {
 // decision 0175/0211: the AudioWorklet output is always on; it wraps the Worker constructor, so it must run before the engine client makes the Worker.
 const audio = installAudio();
 
-type AppState = 'idle' | 'loading' | 'loaded' | 'running' | 'engine-idle' | 'exited' | 'error';
+type AppState = 'idle' | 'loading' | 'loaded' | 'running' | 'engine-idle' | 'restarting' | 'exited' | 'error';
 interface AppApi {
   state: AppState;
   statusText: string;
@@ -345,6 +345,8 @@ let endRequested = false;
 let faultEnded = false;
 /** the page asked the engine to exit (window.__app.exitRequest): the stop that follows is the page's own, not an error (L-129) */
 let exitRequested = false;
+/** Cancels the current navigation's graceful reload state, if any. */
+let cancelPendingReload: (() => void) | null = null;
 /** the page is being left (pagehide): the engine's stop that follows is the page's own, not an error (L-129) */
 let pageLeft = false;
 let errorEl: HTMLDivElement | null = null;
@@ -467,7 +469,14 @@ window.addEventListener('pagehide', () => {
 // WEB-05: a person who leaves the page while the engine runs and has pressed in it is asked first (the browser's own question). The page's own stop (stop, exitRequest) lifts it, so a reload of a test or a close that the page asked for is not held back.
 window.addEventListener('beforeunload', (e) => {
   const running = clock.startedAt !== null && clock.ended === null && app.error === null;
-  if (!asksBeforeLeaving({ running, edited: personEdited, ending: endRequested || exitRequested })) return;
+  if (
+    !asksBeforeLeaving({
+      running,
+      edited: personEdited,
+      ending: endRequested || exitRequested || cancelPendingReload !== null,
+    })
+  )
+    return;
   e.preventDefault();
   e.returnValue = '';
 });
@@ -879,7 +888,6 @@ function describeExit(
   info: ExitInfo,
   manifest: Manifest | null,
 ): { text: string; notes: string[]; kind: 'stopped' | 'finished' | 'trap' } {
-  refreshPanels();
   const s = app.summary as EngineLogSummary;
   const opts = manifest?.engine.options as unknown as EngineOptions | undefined;
   const notes = matchStopNotes(s.runtimeMessage, opts?.stopNotes);
@@ -895,6 +903,27 @@ function describeExit(
     lastPictureChange: app.lastChanged ? { at: app.lastChanged.at } : null,
   });
   return { text: lines.join('\n'), notes, kind: info.reason === 'finished' ? 'finished' : 'stopped' };
+}
+
+function showExitNotice(info: ExitInfo): void {
+  const d = describeExit(info, app.manifest);
+  setState(
+    'exited',
+    `engine ${info.reason === 'finished' ? 'finished' : info.reason === 'trap' ? 'crashed' : 'stopped'}`,
+  );
+  if (!exitEl) {
+    exitEl = document.createElement('div');
+    exitEl.id = 'exit';
+    $('stage').prepend(exitEl);
+  }
+  exitEl.dataset.kind = d.kind;
+  exitEl.replaceChildren(document.createTextNode(d.text));
+  for (const n of d.notes) {
+    const s = document.createElement('span');
+    s.className = 'note';
+    s.textContent = n;
+    exitEl.append(s);
+  }
 }
 
 // ---- the measurement beacon and the Performance panel (decision 0152; targets P1-P3: docs/milestones/performance-targets.md) ----
@@ -1420,7 +1449,7 @@ const client = new EngineClient({
   detachedCanvas: (m) => detachedDesktop.canvasStatus(m.lid, m.id, m.ready),
   exit(info) {
     detachedDesktop.close();
-    if (info.restart) {
+    if (info.restart && cancelPendingReload === null) {
       endRequested = true; // WEB-05: the page reloads the engine itself; the person is not asked about leaving a restart
       window.location.reload();
       return;
@@ -1436,27 +1465,14 @@ const client = new EngineClient({
     exitEvidence = facts.evidence;
     clock.ended = { reason: info.reason, code: info.code };
     stamp('exit');
-    const d = describeExit(info, app.manifest);
+    refreshPanels();
     if (info.reason === 'trap') failedStage = 'end';
     // WEB-10: a run that already shows its error keeps it; the stop that follows a fatal error (an idle engine ends later) does not replace it with the exit
-    if (app.error === null) {
-      setState(
-        'exited',
-        `engine ${info.reason === 'finished' ? 'finished' : info.reason === 'trap' ? 'crashed' : 'stopped'}`,
-      );
-      if (!exitEl) {
-        exitEl = document.createElement('div');
-        exitEl.id = 'exit';
-        $('stage').prepend(exitEl);
-      }
-      exitEl.dataset.kind = d.kind;
-      exitEl.replaceChildren(document.createTextNode(d.text));
-      for (const n of d.notes) {
-        const s = document.createElement('span');
-        s.className = 'note';
-        s.textContent = n;
-        exitEl.append(s);
-      }
+    // A clean exit during a reload is part of the restart, not a standalone engine stop.
+    if (cancelPendingReload !== null && info.reason === 'finished' && app.error === null) {
+      setState('restarting', 'reloading after engine exit');
+    } else if (app.error === null) {
+      showExitNotice(info);
     }
     addLog(info.reason === 'trap' ? 'error' : 'info', `exit ${info.reason} code ${info.code}: ${info.message}`);
     // a crash of the engine (including running out of memory while it starts) is also an error of the page: what and where
@@ -1469,7 +1485,13 @@ const client = new EngineClient({
         { engineStop: exitStop, plugin: app.imageReads.at(-1)?.name ?? null },
       );
     // L-129: an engine that stopped by itself while the page did not end it (not the page's own stop, its exit request, or the stop after the page was left; the engine's finish and a restart are not stops)
-    if (isUnexpectedEngineStop(info.reason, { endRequested: endRequested || faultEnded, exitRequested, pageLeft }))
+    if (
+      isUnexpectedEngineStop(info.reason, {
+        endRequested: endRequested || faultEnded,
+        exitRequested: client.exitWasRequested,
+        pageLeft,
+      })
+    )
       clientErrors.report({
         kind: 'engine-error',
         message: info.message.split('\n')[0] || 'the engine stopped on its own, before the page ended it',
@@ -1505,6 +1527,54 @@ const client = new EngineClient({
     }),
   renderError: (where, message) => clientErrors.report({ kind: 'engine-error', message, where, stage: 'render' }),
 });
+
+// pagehide cannot wait for the engine Worker. On a reload, finish the normal FL exit and OPFS
+// flush before the service worker lets the browser replace the document. DPI is still set at boot.
+const serviceWorker = navigator.serviceWorker;
+if (serviceWorker) {
+  // Chromium can abort the page's navigation without aborting the service worker's fetch.
+  window.navigation?.addEventListener('navigate', (event) => {
+    if (event.navigationType === 'reload') {
+      event.signal.addEventListener('abort', () => cancelPendingReload?.(), { once: true });
+    }
+  });
+  serviceWorker.addEventListener('message', (event) => {
+    const port = event.ports[0];
+    if (event.source !== serviceWorker.controller || event.data !== 'prepare-reload' || !port) return;
+    const done = (): void => {
+      port.postMessage(null);
+      port.close();
+    };
+    if (clock.firstIdleAt === null || clock.ended !== null || app.error !== null) {
+      done();
+      return;
+    }
+    cancelPendingReload?.();
+    // If neither side observes the abort (including after acknowledgment), the
+    // old page must still recover. The worker holds the response for at most 8 s.
+    const cancel = (): void => {
+      if (cancelPendingReload !== cancel) return;
+      clearTimeout(timer);
+      port.postMessage('abort-reload');
+      port.close();
+      cancelPendingReload = null;
+      if (app.exit && app.state === 'restarting' && app.error === null) showExitNotice(app.exit);
+    };
+    const timer = window.setTimeout(cancel, 10_000);
+    cancelPendingReload = cancel;
+    port.onmessage = (message) => {
+      if (message.data === 'abort-reload') cancel();
+    };
+    client.exitRequest();
+    void client.whenExited().then((info) => {
+      if (cancelPendingReload !== cancel) return;
+      port.postMessage({ type: 'reload-exit', reason: info.reason, code: info.code });
+    });
+  });
+  void serviceWorker.register('/reload-worker.js').catch((error: unknown) => {
+    addLog('warn', `could not enable graceful reload: ${String(error)}`);
+  });
+}
 
 void WebMidi.open(navigator as unknown as MidiNavigatorLike, {
   onPorts: (ports) =>
