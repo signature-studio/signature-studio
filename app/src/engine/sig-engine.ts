@@ -319,6 +319,30 @@ export class SigEngine {
     return true;
   }
 
+  /** Issue #2252 (prerequisite; lift/harness/sigengine_idle.c ss_g3_drop_files): a file drop of the page at the screen point (x, y). The list is written to a block of the wasm's malloc, given to the engine, and freed after the call (the engine copies it). true when the engine posted WM_DROPFILES; false when the wasm lacks the exports, the names are refused (dropFileList), or the engine refuses the drop. */
+  dropFiles(x: number, y: number, names: readonly string[]): boolean {
+    const ex = this.instance?.exports as Record<string, unknown> | undefined;
+    if (
+      !ex ||
+      typeof ex.ss_g3_drop_files !== 'function' ||
+      typeof ex.malloc !== 'function' ||
+      typeof ex.free !== 'function' ||
+      !this.memory
+    )
+      return false;
+    const list = dropFileList(names);
+    if (!list) return false;
+    const ptr = (ex.malloc as (n: number) => number)(list.byteLength) >>> 0;
+    if (ptr === 0) return false;
+    const drop = ex.ss_g3_drop_files as (x: number, y: number, list: number, units: number) => number;
+    try {
+      new Uint16Array(this.memory.buffer, ptr, list.length).set(list); // after malloc: the memory may have grown
+      return drop(x, y, ptr, list.length) === 1;
+    } finally {
+      (ex.free as (p: number) => void)(ptr);
+    }
+  }
+
   /** decision 0212: the wasm has the export that tells the guest the display changed (a bundle built before screen1 has none) */
   get hasDisplay(): boolean {
     return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_display === 'function';
@@ -502,6 +526,18 @@ export class SigEngine {
       });
     });
   }
+}
+
+/** Issue #2252 (prerequisite): the names of a file drop as the engine's DROPFILES list (ss_drop_files_post, lift/runtime/ss_crash1_drag.c): UTF-16 code units, each name ended by NUL, the list ended by one more NUL. null when the engine cannot take the list: no name, an empty name (it would end the list), or a NUL inside a name. */
+export function dropFileList(names: readonly string[]): Uint16Array | null {
+  if (names.length === 0 || names.some((n) => n.length === 0 || n.includes('\0'))) return null;
+  const list = new Uint16Array(names.reduce((units, n) => units + n.length + 1, 1));
+  let at = 0;
+  for (const n of names) {
+    for (let i = 0; i < n.length; i++) list[at++] = n.charCodeAt(i);
+    list[at++] = 0;
+  }
+  return list;
 }
 
 /** what a thrown error from the engine's start-up means for the user: out of memory is told apart from the rest */

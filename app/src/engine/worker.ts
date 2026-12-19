@@ -175,6 +175,10 @@ async function handle(m: ToWorker): Promise<void> {
       midiDevices.input(m.id, m.bytes);
       driver?.wake(); // AUD-01: an idle engine takes the message at its next scheduler point (midiTake); a running one takes it there anyway
       break;
+    case 'drop-files':
+      fruity?.dropFiles(m.x, m.y, m.names);
+      driver?.wake(); // Issue #2252 (prerequisite): the engine takes WM_DROPFILES at its next idle
+      break;
     case 'ping':
       post({ t: 'pong', id: m.id });
       break;

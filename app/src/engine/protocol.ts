@@ -107,6 +107,8 @@ export type ToWorker =
   | { cmd: 'midi-ports'; inputs: string[]; outputs: string[] }
   /** AUD-01: a message an input port of the page received (the bytes as the browser gives them, the port's id) */
   | { cmd: 'midi-in'; id: string; bytes: Uint8Array }
+  /** Issue #2252 (prerequisite): files dropped on the page at the screen point (x, y), by name; the engine posts WM_DROPFILES to the window there (sig-engine.ts dropFiles) */
+  | { cmd: 'drop-files'; x: number; y: number; names: string[] }
   | { cmd: 'ping'; id: number };
 
 /** C-2: the messages the page sends the render Worker (the canvas is drawn only here) */

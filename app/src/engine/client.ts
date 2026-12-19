@@ -302,6 +302,10 @@ export class EngineClient {
   midiIn(id: string, bytes: Uint8Array): void {
     this.worker?.postMessage({ cmd: 'midi-in', id, bytes } satisfies ToWorker);
   }
+  /** Issue #2252 (prerequisite): files dropped on the page at the screen point (x, y); the engine Worker posts them to the window there */
+  dropFiles(x: number, y: number, names: string[]): void {
+    this.worker?.postMessage({ cmd: 'drop-files', x, y, names } satisfies ToWorker);
+  }
   answerFileDlg(id: number, answer: FileDlgAnswer): void {
     this.worker?.postMessage({ cmd: 'filedlg-answer', id, answer } satisfies ToWorker);
   }

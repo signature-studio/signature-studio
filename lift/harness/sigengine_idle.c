@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "a4.h"
+#include "ss_crash1_drag.h"
 #include "ss_desk.h"
 #include "ss_input.h"
 #include "ss_sys.h"
@@ -109,6 +110,9 @@ EMSCRIPTEN_KEEPALIVE int ss_g3_key(int kind, unsigned vk, unsigned scan, int ext
 EMSCRIPTEN_KEEPALIVE int ss_g3_display(unsigned w, unsigned h) { return ss_input_host_display(w, h); }
 /* Issue #1947: one UTF-16 unit of text (lift/runtime/ss_input.h ss_input_host_text); 1 = queued. Called by the Worker when the idle path takes a record of the ring. */
 EMSCRIPTEN_KEEPALIVE int ss_g3_text(int op, unsigned unit, int first) { return ss_input_host_text(op, unit, first); }
+/* Issue #2252 (prerequisite): a file drop of the page at the screen point (x, y). The list is `units` UTF-16 units in the linear memory (sig-engine.ts dropFiles makes it with malloc and frees it after the call; ss_drop_files_post copies it into a DROPFILES block).
+ * 1 = WM_DROPFILES is posted to the window there, 0 = refused (lift/runtime/ss_crash1_drag.h). */
+EMSCRIPTEN_KEEPALIVE int ss_g3_drop_files(int x, int y, const uint16_t *list, unsigned units) { return ss_drop_files_post(x, y, list, units); }
 /* Issue #1402: the page's measured rate of requestAnimationFrame, put at an idle: DwmFlush's frames and EnumDisplaySettingsW's frequency follow it from the next call (1 = taken, 0 = refused: outside 24..1000) */
 EMSCRIPTEN_KEEPALIVE int ss_g3_hz(unsigned hz) { return ss_display_hz_put(hz); }
 /* Issue #1402: the number of DwmFlush calls so far (the page reads it at each idle, for the rate the guest is paced at) */
