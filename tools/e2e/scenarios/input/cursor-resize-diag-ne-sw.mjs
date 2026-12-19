@@ -1,4 +1,4 @@
-// input/cursor-resize-diag-ne-sw: over the north-east and south-west corners of a sizable window the cursor is nesw-resize. Not met: in this build the north-east and south-west corners show the picture of the north edge (not a nesw-resize picture of their own; see the reference N and E in the notes).
+// input/cursor-resize-diag-ne-sw: over the north-east and south-west corners of a sizable window the cursor is nesw-resize. Not met: the Settings window that cursorEdges measures has no WS_THICKFRAME, so its corners are client area and show the guest's own picture (the same as its N edge). No window in the window table has WS_THICKFRAME (see input/cursor-window-edge-eight).
 import { defineScenario } from '../../lib/scenario.mjs';
 import * as I from '../../lib/input.mjs';
 
