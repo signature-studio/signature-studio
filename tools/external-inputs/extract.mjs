@@ -332,7 +332,8 @@ function nsisPlugins(files, rows) {
 
 /**
  * the VST3 modules (also VST2 and shared cores for block NSIS) of the additional installers of `group`, written to out/<plugin>/ only when every row matches: each installer is
- * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass)
+ * checked against ci/artifacts.lock first, then each row is matched and checked against its size and sha256 (nothing is written before all pass).
+ * A group none of whose installers has a VST3 or block NSIS (VST2, shared core) row in inputs/external-plugins.tsv is not inventoried yet: it takes nothing out and answers 0 (Issue #2240).
  */
 export function extractExtra(group, out, {
   extraTsvPath = EXTRA_TSV,
@@ -350,6 +351,11 @@ export function extractExtra(group, out, {
     return 1;
   }
   const tsv = fs.readFileSync(pluginTsvPath, 'utf8');
+  const hasRows = (name) => vst3Rows(tsv, name).length > 0 || rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format)).length > 0;
+  if (installers.every(({ name }) => !hasRows(name))) {
+    process.stderr.write(`${group}: inputs/external-plugins.tsv に VST3 の行が無いので、取り出すモジュールは無い\n`);
+    return 0;
+  }
   const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name),
     () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format))));
   if (binaries.length === 0) throw new Error(`${group} の installer に抽出対象の行が無い`);

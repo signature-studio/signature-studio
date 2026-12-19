@@ -31,6 +31,7 @@ copy_if_regular() {
 # - review (diff-review VM): passed via isolated REVIEW_ARTIFACT_DIR ($dl_dir/review); diff-review.md supersedes worker copy
 copy_if_regular "$dl_dir/out/meta.json" "$art_dir/meta.json"
 copy_if_regular "$dl_dir/out/judge.txt" "$art_dir/judge.txt"
+copy_if_regular "$dl_dir/out/agent-diag.txt" "$art_dir/agent-diag.txt"
 copy_if_regular "$dl_dir/out/diff-review.md" "$art_dir/diff-review.md"
 copy_if_regular "$dl_dir/review/diff-review.md" "$art_dir/diff-review.md"
 

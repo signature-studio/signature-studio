@@ -479,6 +479,11 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
       const doc = parseYaml(raw);
 
       assert.equal(raw.includes('tools/harness-v2/'), false, `${rel}: stale tools/harness-v2/ reference`);
+      assert.doesNotMatch(
+        raw,
+        /\b(?:vst-ext|HIT_VST)\b|mt1\/plugin-worker|lift\/harness\/vst3a/,
+        `${rel}: stale retired Option-A plugin-worker/vst-ext reference (PR #2269)`,
+      );
       assert.equal(
         /hashFiles\([^)]*'lift\/\*\*'\s*,\s*'ci\/\*\*'/.test(raw),
         false,

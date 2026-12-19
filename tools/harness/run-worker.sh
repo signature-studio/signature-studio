@@ -60,6 +60,7 @@ sgit() {
 
 ran=0
 op_pid=""
+diag_ok=0
 cleanup() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
@@ -68,6 +69,8 @@ cleanup() {
   rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
   if [ "$ran" = "1" ]; then
     rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt" "$out_dir/open-pr.json" "$out_dir/diff-review.json"
+    # agent-diag.txt is trusted only when written below after opencode exited (never a worker-planted file).
+    [ "$diag_ok" = "1" ] || rm -f "$out_dir/agent-diag.txt"
     printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
   fi
   if [ -n "${GITHUB_ENV:-}" ]; then
@@ -102,7 +105,7 @@ prompt_file="$RUNNER_TEMP/prompt.md"
 before_sha=$(sgit rev-parse HEAD)
 rc=0
 ran=1
-rm -f "$out_dir/meta.json"
+rm -f "$out_dir/meta.json" "$out_dir/agent-diag.txt"
 printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
 
 # Scrub all GITHUB_*, ACTIONS_*, and GH_TOKEN vars when spawning the worker agent process group.
@@ -120,6 +123,27 @@ op_pid=""
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
+rm -f "$out_dir/agent-diag.txt"
+
+# Short sanitized single-line-per-entry text (ANSI/control chars and runner paths stripped, capped in bytes).
+sanitize_excerpt() {
+  sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' -e 's/[[:cntrl:]]//g' \
+    -e 's#\(/home/runner\|/tmp\|/opt\|/github\)/[^[:space:]"'"'"'`)]*#<path>#g' |
+    awk 'NF' | head -c "$1" | iconv -c -f UTF-8 -t UTF-8 || true
+}
+
+# Worker's own stop reason: `## Blocked` / `## Conclusion`-style section if present, else the last non-empty lines.
+report_excerpt() {
+  awk '
+    /^#+[[:space:]]/ { insec = (tolower($0) ~ /blocked|conclusion|summary|result|stop|結論|まとめ|ブロック|停止/); if (insec) { sec = ""; found = 1 } }
+    insec { sec = sec $0 "\n" }
+    NF { n++; tail[n % 8] = $0 }
+    END {
+      if (found) { printf "%s", sec; exit }
+      for (i = n - 7; i <= n; i++) if (i > 0) print tail[i % 8]
+    }
+  ' "$1" | sanitize_excerpt 400
+}
 
 head_now=$(sgit rev-parse HEAD)
 dirty=$(sgit status --porcelain)
@@ -127,7 +151,26 @@ if [ "$head_now" = "$before_sha" ]; then
   if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
+    # Zero new commits: stage stays agent and the signature stays fixed (report-worker-attempt.sh never hashes
+    # agent-diag.txt), so the L-134 halts work as before. agent-diag.txt (category line + sanitized evidence) is
+    # display-only context for the report comment and pm:decompose.
+    report="$out_dir/report.md"
+    diag="$out_dir/agent-diag.txt"
+    upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN'
+    rm -f "$diag"
+    if line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
+      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
+    elif [ -n "$dirty" ]; then
+      printf 'run-worker: dirty working tree with zero new commits (opencode exited %s)\n%s uncommitted path(s)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
+    elif [ -L "$report" ] || [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
+      printf 'run-worker: missing or empty report.md with zero new commits (opencode exited %s)\n' "$rc" > "$diag"
+    else
+      { printf 'run-worker: worker stopped with zero new commits (opencode exited %s); report excerpt:\n' "$rc"
+        report_excerpt "$report"; } > "$diag" || true
+    fi
+    diag_ok=1
     echo "run-worker: opencode exited ($rc) with zero new commits; failing fast" >&2
+    cat "$diag" >&2
     exit 1
   fi
 fi

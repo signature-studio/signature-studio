@@ -4,8 +4,8 @@
 # recursive raw/br tree walk, boot telemetry + <=15s boot gate, and welcome-flow (startStalls == 0).
 set -euo pipefail
 
-jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args \
-  '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path | test("^ilsvg_x64\\.[0-9a-f]+\\.wasm$"))) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' \
+jq -e --arg o resources/System/Internet/error-offline.html \
+  '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path | test("^ilsvg_x64\\.[0-9a-f]+\\.wasm$")))' \
   lift/out-app/bundle/raw/ss-Oz/manifest.json
 
 node -e '

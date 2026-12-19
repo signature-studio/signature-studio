@@ -19,7 +19,7 @@ input/key/shift	key	Shift と英字	Shift を押したままの英字で大文�
 input/key/shift-arrow	key	Shift+矢印	Shift+左で末尾の一字が選ばれ、打った字がそれを置き換える	Shift+ArrowLeft
 input/key/ctrl	key	Ctrl+A	Ctrl+A で全部が選ばれ、打った字が全体を置き換える	Ctrl+A(guest.ctrl)
 input/key/ctrl-arrow	key	Ctrl+矢印	Ctrl+左で一つ前の語の先頭へ挿入位置が動く	Ctrl+ArrowLeft の後に字を打つ
-input/key/alt	key	Alt+F8	Alt を押したままの F8 で、プラグインの一覧(TPlugListForm)が出る。現状は両方のキーがエンジンに届くが一覧が出ない(マーク new)	Alt の押下、F8(modifiers 1)
+input/key/alt	key	Alt+F8	Alt を押したままの F8 で、プラグインの一覧(TPlugListForm)が出る	Alt の押下、F8(modifiers 1)
 input/key/f1	key	F1	F1 の押下と解放がエンジンに届き、エンジンは待機のまま(表示の結果は読まない)	F1
 input/key/f2	key	F2	選んだチャンネルの名前のボックス(新しいウィンドウ)が出る	F2 の後のウィンドウ一覧の差分
 input/key/f3	key	F3	F3 の押下と解放がエンジンに届き、エンジンは待機のまま(表示の結果は読まない)	F3

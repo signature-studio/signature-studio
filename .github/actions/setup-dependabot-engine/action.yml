@@ -141,7 +141,7 @@ runs:
           obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**',
           'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
         restore-keys: obj-cache-llvm23-
-    # Intentionally omit hyb-cache & vst-ext restores so Dependabot Cargo bumps re-run PR-built Rust translators/runtimes.
+    # Intentionally omit hyb-cache restore so Dependabot Cargo bumps re-run PR-built Rust translators/runtimes.
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}

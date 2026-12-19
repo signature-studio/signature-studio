@@ -1,10 +1,41 @@
+use ss_decode::coderefs::{self, Class};
 use ss_decode::{analyze, analyze_with_pdata, analyze_with_pdata_adjustors, analyze_with_seeds, relocseeds, Text};
 use ss_pe::Pe;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ss-decode closure FILE [--mnemonics] [--pdata [--adjustors]] [--reloc-seeds] | ss-decode reloc-seeds FILE [--not-function] | ss-decode vcall-thunks FILE | ss-decode jmp-reg FILE | ss-decode setjmp-entries FILE");
+    eprintln!("usage: ss-decode closure FILE [--mnemonics] [--pdata [--adjustors]] [--reloc-seeds] | ss-decode reloc-seeds FILE [--not-function] | ss-decode vcall-thunks FILE | ss-decode jmp-reg FILE | ss-decode setjmp-entries FILE | ss-decode code-refs FILE");
     ExitCode::from(64)
+}
+
+/// `code-refs FILE`: the `lea` targets in `.text` that are not a `.pdata` function start (`ss_decode::coderefs`), one per line on stdout
+/// (`target_rva target_va site_va class byte_before`, by target; `byte_before` is `-` when it is not in code). The counts per class go to stderr.
+fn code_refs(path: &str) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let pe = Pe::parse(&data).map_err(|e| format!("{path}: {e}"))?;
+    let refs = coderefs::analyze(&pe)?;
+    eprintln!("code_refs          {}", refs.len());
+    for k in [Class::Start, Class::Interior, Class::Other] {
+        eprintln!(
+            "code_refs_{:<9}{}",
+            k.name(),
+            refs.iter().filter(|r| r.class == k).count()
+        );
+    }
+    println!("target_rva\ttarget_va\tsite_va\tclass\tbyte_before");
+    for r in &refs {
+        let rva = pe
+            .va_to_rva(r.target_va)
+            .map_err(|e| format!("{:#x}: {e}", r.target_va))?;
+        let before = r.byte_before.map_or_else(|| "-".to_string(), |b| format!("{b:02X}"));
+        println!(
+            "{rva:#x}\t{:#x}\t{:#x}\t{}\t{before}",
+            r.target_va,
+            r.site_va,
+            r.class.name()
+        );
+    }
+    Ok(())
 }
 
 /// `jmp-reg FILE`: every `jmp reg` the `.pdata` closure reaches, one line each (`ss_decode::survey`), then the summary.
@@ -189,6 +220,15 @@ fn main() -> ExitCode {
     }
     if args.len() == 3 && args[1] == "jmp-reg" {
         return match jmp_reg(&args[2]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 3 && args[1] == "code-refs" {
+        return match code_refs(&args[2]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");

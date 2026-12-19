@@ -26,6 +26,7 @@ const ss_locale_t ss_emulated_locale = {
 #define SS_CP_1252 1252u
 
 #define SS_ERR_INVALID_PARAMETER    87u
+#define SS_ERR_NOT_SUPPORTED        50u
 #define SS_ERR_INSUFFICIENT_BUFFER  122u
 #define SS_ERR_INVALID_FLAGS        1004u
 #define SS_ERR_NO_UNICODE_TRANSLATION 1113u
@@ -380,6 +381,54 @@ void ss_imp_GetCPInfo(void)
     info[0] = 1;    /* MaxCharSize */
     info[4] = '?';  /* DefaultChar[0] */
     R[0] = 1;
+}
+
+/* kernel32!GetCPInfoExW: BOOL f(UINT CodePage rcx, DWORD dwFlags rdx, LPCPINFOEXW lpCPInfoEx r8). Learn (CPINFOEXW): the CPINFO members first (MaxCharSize, DefaultChar, LeadByte: the
+ * 18 bytes of GetCPInfo), then UnicodeDefaultChar (WCHAR at 18), CodePage (UINT at 20) and CodePageName (WCHAR[MAX_PATH] at 24): 544 bytes. The names are the Windows names of the
+ * code pages that this runtime has (1252, 437, 65001); another code page has an empty name (a choice: the page gives no names). UnicodeDefaultChar is '?' (a choice: the page gives none
+ * for these pages). dwFlags is not read (the page names no flag). */
+#define SS_CPINFOEX_SIZE 544u
+void ss_imp_GetCPInfoExW(void)
+{
+    uint32_t cp = ss_cp_resolve("GetCPInfoExW", (uint32_t)R[1]);
+    uint64_t out = R[8];
+    uint8_t *info = (uint8_t *)ss_addr_opt(out, SS_CPINFOEX_SIZE, 1);
+    const char *name = "";
+    size_t i;
+
+    if (info == NULL) {
+        ss_fail(SS_ERR_INVALID_PARAMETER);
+        return;
+    }
+    R[2] = out;
+    ss_imp_GetCPInfo();
+    if (R[0] == 0) return;
+    if (cp == 1252u) name = "Western European (Windows)";
+    else if (cp == 437u) name = "OEM United States";
+    else if (cp == 65001u) name = "Unicode (UTF-8)";
+    info[18] = '?';
+    info[19] = 0;
+    memcpy(info + 20, &cp, 4u);
+    memset(info + 24, 0, 520u);
+    for (i = 0; name[i] != 0 && i < 259u; i++) info[24u + 2u * i] = (uint8_t)name[i];
+    R[0] = 1;
+}
+
+/* kernel32!EnumCalendarInfoW: BOOL f(CALINFO_ENUMPROCW lpCalInfoEnumProc rcx, LCID Locale rdx, CALID Calendar r8, CALTYPE CalType r9). Learn: the callback is called with each value of
+ * the calendar information of the locale. This runtime models the locales LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT and the emulated en-US (ss_emulated_locale) with the Gregorian
+ * calendar (CAL_GREGORIAN 1): the calendar strings are not modelled, so there is no value to pass to the callback and the call fails with FALSE and ERROR_NOT_SUPPORTED (inference:
+ * the page names no code for a value that is not modelled; a TRUE with no value would tell the guest that the locale has none). A NULL callback, another locale or another calendar:
+ * FALSE and ERROR_INVALID_PARAMETER (87). */
+void ss_imp_EnumCalendarInfoW(void)
+{
+    uint64_t proc = R[1];
+    uint32_t loc = (uint32_t)R[2], cal = (uint32_t)R[8];
+
+    if (proc == 0 || cal != 1u || (loc != 0x0400u && loc != 0x0800u && loc != ss_emulated_locale.lcid)) {
+        ss_fail(SS_ERR_INVALID_PARAMETER);
+        return;
+    }
+    ss_fail(SS_ERR_NOT_SUPPORTED);
 }
 
 /* GetLocaleInfoW values: only those that an MSDN page states for en-US (the LOCALE_ILANGUAGE page:
