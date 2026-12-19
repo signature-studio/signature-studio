@@ -130,7 +130,7 @@ function scanPathTokens(text = '', { includeBareDir = false } = {}) {
 // Default-deny HRN-01 read-only exemption: ONLY explicit negative non-modification prohibitions without
 // any contrastive/exception conjunction or mutating/bypass action verb in the clause.
 const EXPLICIT_PROHIBITION_RE =
-  /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|編集禁止/i;
+  /\b(?:do not (?:edit|modify|touch)|never (?:edit|modify|touch)|must not (?:edit|modify|touch))\b|変更しない|触らない|触れない|編集しない|改変しない|編集禁止|変更禁止/i;
 const CONTRASTIVE_OR_EXCEPTION_RE =
   /\b(?:but|however|except|unless|although|though|yet|instead|whereas|while|only|still)\b|ただし|但し|しかし|だが|けれど|けど|のに|一方|以外|除く|除き|のみ/i;
 const ACTION_VERB_RE =

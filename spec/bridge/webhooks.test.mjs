@@ -1398,4 +1398,197 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       clearTokenCache();
     }
   });
+
+  it('handles oc-worker client-error-drain redrive with bounded cap, cooldown, and exhausted escalation', async () => {
+    // Normalization checks: trusted worker bot only
+    const normDrain = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain --> Scheduling redrive (pm-plan validation/scan failed).' },
+      },
+      false,
+    );
+    assert.deepEqual(normDrain, {
+      kind: 'client-error-redrive',
+      issueNumber: 2506,
+      rearm: false,
+      killSwitch: false,
+    });
+    const normRearm = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain rearm --> Re-arming triage.' },
+      },
+      false,
+    );
+    assert.deepEqual(normRearm, {
+      kind: 'client-error-redrive',
+      issueNumber: 2506,
+      rearm: true,
+      killSwitch: false,
+    });
+    const normUntrusted = normalizeWebhook(
+      'issue_comment',
+      {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'random-user', type: 'User' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain --> spoof' },
+      },
+      false,
+    );
+    assert.deepEqual(normUntrusted, { kind: 'ignore', reason: 'untrusted-commenter' });
+
+    // Full router behavior: redrive #1 -> cooldown -> redrive #2 -> exhausted comment + needs-owner label
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const stateKv = createMemoryKv();
+    const storage = createMockDoStorage();
+    const doInst = new BridgeStateDO({ storage }, { KILL_SWITCH_KV: ksKv });
+    const doStub = wrapDoStub(doInst);
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-ce-redrive',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_KV: stateKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => doStub },
+    };
+
+    const liveComments = [
+      {
+        user: { login: BOT_LOGINS.bridge },
+        body: formatDispatchComment({
+          target: 'pm',
+          issue: 2506,
+          mode: 'client-error',
+          idempotency_key: 'pm:client-error:2506',
+        }),
+      },
+    ];
+    const addedLabels = [];
+    let liveIssueState = 'open';
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_ce', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.endsWith('/issues/2506')) {
+        return Response.json({
+          number: 2506,
+          state: liveIssueState,
+          user: { login: BOT_LOGINS.bridge },
+          body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nClient error details`,
+        });
+      }
+      if (method === 'GET' && u.includes('/issues/2506/comments')) {
+        return Response.json(liveComments);
+      }
+      if (method === 'POST' && u.endsWith('/issues/2506/comments')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        liveComments.push({ user: { login: BOT_LOGINS.bridge }, body: parsed.body });
+        return Response.json({ id: liveComments.length });
+      }
+      if (method === 'POST' && u.endsWith('/issues/2506/labels')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        addedLabels.push(...(parsed.labels ?? []));
+        return Response.json([{ name: BRIDGE_CONFIG.needsOwnerLabel }]);
+      }
+      return Response.json({});
+    };
+
+    const sendDrain = async (delivery, body = '<!-- harness-v3:client-error-drain --> redrive') => {
+      const raw = JSON.stringify({
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2506, state: 'open' },
+        comment: { body },
+      });
+      const resp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-ce-redrive', raw),
+            'x-github-event': 'issue_comment',
+            'x-github-delivery': delivery,
+          },
+          body: raw,
+        }),
+        env,
+      );
+      assert.equal(resp.status, 200);
+      return resp.json();
+    };
+
+    try {
+      // Kill switch ON -> skipped
+      ksKv.store.set('agent_kill_switch', 'on');
+      const ksSkip = await sendDrain('del-ce-ks');
+      assert.equal(ksSkip.skipped, 'kill-switch');
+      assert.equal(liveComments.length, 1);
+
+      // Kill switch OFF -> redrive #1 dispatched (valid for dispatch.mjs!)
+      ksKv.store.set('agent_kill_switch', 'off');
+      const r1 = await sendDrain('del-ce-1');
+      assert.equal(r1.action, 'dispatched');
+      assert.equal(r1.redriveAttempt, 1);
+      assert.equal(r1.idempotencyKey, 'pm:client-error:2506:redrive:1');
+      const d1 = parseDispatch({
+        action: 'created',
+        issue: { number: 2506 },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: liveComments[1].body },
+      });
+      assert.equal(d1.ok, true, d1.reason);
+      assert.equal(d1.outputs.idempotency_key, 'pm:client-error:2506:redrive:1');
+
+      // Immediate second trigger within 60s cooldown -> suppressed
+      const rCool = await sendDrain('del-ce-cool');
+      assert.equal(rCool.ignored, 'cooldown');
+      assert.equal(liveComments.length, 2);
+
+      // Expire cooldown in DO store -> redrive #2 dispatched
+      storage.sql.exec("DELETE FROM kv_meta WHERE k = 'cooldown:client-error-redrive:2506'");
+      const r2 = await sendDrain('del-ce-2', '<!-- harness-v3:client-error-drain rearm --> rearm');
+      assert.equal(r2.action, 'dispatched');
+      assert.equal(r2.redriveAttempt, 2);
+      assert.equal(r2.idempotencyKey, 'pm:client-error:2506:redrive:2');
+      assert.equal(liveComments.length, 3);
+
+      // Third trigger hits cap (2/2) -> posts exhausted comment + adds needs-owner label (no further dispatch)
+      storage.sql.exec("DELETE FROM kv_meta WHERE k = 'cooldown:client-error-redrive:2506'");
+      const r3 = await sendDrain('del-ce-3');
+      assert.equal(r3.action, 'exhausted');
+      assert.equal(r3.redriveCount, 2);
+      assert.equal(liveComments.length, 4);
+      assert.match(liveComments[3].body, /harness-v3:client-error:redrive-exhausted/);
+      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
+
+      // Repeated trigger after exhaustion is idempotent (no duplicate comment/label)
+      const r4 = await sendDrain('del-ce-4');
+      assert.equal(r4.action, 'exhausted');
+      assert.equal(liveComments.length, 4);
+      assert.deepEqual(addedLabels, [BRIDGE_CONFIG.needsOwnerLabel]);
+
+      // Closed issue -> ignored
+      liveIssueState = 'closed';
+      const rClosed = await sendDrain('del-ce-closed');
+      assert.equal(rClosed.ignored, 'not-open-client-error');
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

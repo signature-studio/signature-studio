@@ -76,6 +76,12 @@ export type NormalizedWebhook =
       headSha: string;
       conclusion?: string;
     }
+  | {
+      kind: "client-error-redrive";
+      issueNumber: number;
+      rearm: boolean;
+      killSwitch: boolean;
+    }
   | { kind: "push-main"; headSha: string }
   | { kind: "ignore"; reason: string };
 
@@ -126,6 +132,7 @@ const isResetCommand = (body: string): boolean =>
 
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
 const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
+const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
 const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
   "failure",
@@ -319,6 +326,15 @@ export const normalizeWebhook = (
               ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
             },
             event: { type: "pr.conflict", headSha: null, killSwitch },
+          };
+        }
+        const drainMatch = CLIENT_ERROR_DRAIN_RE.exec(body.trimStart());
+        if (drainMatch) {
+          return {
+            kind: "client-error-redrive",
+            issueNumber,
+            rearm: Boolean(drainMatch[1]),
+            killSwitch,
           };
         }
         const parsed = parseWorkerReportComment(body, issueNumber, killSwitch);
