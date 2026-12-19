@@ -1,5 +1,5 @@
 // plugins/plugin-database-count: the Plugin database's Installed listing gives a count (the engine's enum-dir line: the number of names it returned), and the names: the rows drawn under Installed (named: each built-in plugin of lift/plugins/).
-// expectFail new (#1508): the engine writes the listing once per page (at its first Plugin database open), so the count is read from the page's log (databaseLines, Issue #1550). Not an insertion failure (no Issue yet).
+// The engine writes the Installed folder's listing (enum-dir, and enum-dir-entries for its names) each time the Browser lists it (ss_vfs.c note_listing). The root listing is in the page's log after the first Plugin database open, so the count is read from that log (databaseLines, Issue #1550).
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineScenario } from '../../lib/scenario.mjs';
@@ -11,7 +11,6 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 export default defineScenario({
   id: 'plugins/plugin-database-count',
   covers: ['plugins/list/plugin-database-entries'],
-  expectFail: 'new',
   async run({ guest }) {
     const db = await openPluginDatabase(guest);
     if (!db.opened) return { ok: false, notes: [`the picker did not open (${db.error})`] };
