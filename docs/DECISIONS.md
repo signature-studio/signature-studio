@@ -4,7 +4,7 @@
 
 ## 依頼者指示（`instructions.tsv`）との境界
 
-- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-136`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
+- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-139`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
 - **エージェント自律設計（本書）**: `L-025`・`L-130`・`L-131` の自律運用原則に基づき、テストと保護パス境界（人間マージ必須）を通じてエージェントが設計・実装した具体的な閾値、セキュリティ境界、統合方式を記録します。**依頼者による個別承認は未取得**であり、依頼者の不変指示と混同しないよう本書へ分離して管理します。
 - ワークフローや `oc-bridge` の現行アーキテクチャは `docs/HARNESS_V3.md`、製品ロードマップと実測分母は `pm-work/plan.md` を参照します。ADR-001〜ADR-007 に残る `tools/harness-v2/` 等の旧パスは決定当時の記録であり、現行の対応先は `tools/harness/` です（ADR-011）。
 
@@ -136,3 +136,29 @@
   - **Stage 2（完全な別オリジン `DLV-01` 隔離、独立した運用者インフラマイルストーン）**:
     - 第三者ページをアプリオリジン（OPFS・`/_net`・`/api/client-error`・アプリ Cookie）からオリジン境界で完全分離する真の `DLV-01` 隔離は、専用別オリジン（例: `wv2.<domain>` の別 Cloudflare Worker ルート＋専用 Cloudflare Access ポリシー＋明示的 `postMessage` オリジン許可リスト）によって実現する（完了条件: 専用サブドメイン配信・Access 認証付きライブ面疎通・アプリオリジンへの到達遮断）。これは DNS・Cloudflare ルート・Access ポリシー設定および `app/wrangler.jsonc` を伴うため、製品エージェントタスク `#2234` の非目標とし、`pm-work/plan.md` 上で運用者担当の独立マイルストーンとして追跡する。
 - **残余リスク**: Stage 2（`wv2.<domain>`）完了までは、許可リスト（`ALLOWED_HOST_SUFFIXES`）配下の第三者ページが同一ホスト `/_wv2/` iframe 内でアプリオリジンを共有する。現時点の `main` では厳格なホスト許可リスト・SSRF 遮断・既存の `WV2_FRAME_CSP`・Cloudflare Access 認証（`checkAccess()` fail-closed）が防御層として機能しており、Stage 1（`#2234`）の完了後に `Sec-Fetch-Site` CSRF 検証・トップレベル文書拒否・`form-action 'self'`/`base-uri 'self'`・HTML/CSS 16 MiB 上限が多層防御として追加される。
+
+## ADR-013: クローズ済み `expectFail`（`#1953`・`#2039`）のオープン追跡 Issue 候補（`#2521`・`#2242`）への再紐付けと VM 分離ライブ CI ゲート（`E2E-04`）
+
+- **状態**: Phase 1 記録中（**未確認・人間レビュー確認待ち**。PR `#2523` は `expectFail` を 1 件も変更せず、追跡候補マッピングとスキャナ基盤のみを保護パス `docs/DECISIONS.md`・`pm-work/plan.md` へ記録して人間マージに供する。Phase 2 後続 PR で、人間確認・マージ済みのベースブランチ記録に基づき 293 件のマーク付け替えと VM 分離 2 ジョブのライブ CI ゲートを有効化する）
+- **背景**: 2026-12-17 に旧モノリス `#1953`（内蔵プラグイン挿入 `INSTALLED_ROW` 未測定）と `#2039`（外部プラグイン E2E）が `NOT_PLANNED` でクローズされた直後に `PR #2214` が 44 本の旧バッチ Issue を廃止したため、生成シナリオ 286 件が `INSERT_MARK = '#1953'` へ、外部プラグイン関連 7 件が `EXTERNAL_MARK = '#2039'` へフォールバックし、計 293/294 件の `expectFail` がクローズ済み `NOT_PLANNED` Issue を指したまま静的配列をすり抜けていた。また `tools/e2e/features/file.tsv` にもクローズ済み `#1409` 注記が残存していた。
+- **決定（エージェント自律設計）**:
+  1. **2 段階適用による追跡候補マッピングの先行記録（Phase 1 → Phase 2）**: `expectFail` の緩和・新規追加は一切行わない。Phase 1（PR `#2523`）で下記マッピング候補と `tools/e2e/lib/audit-expect-fail.mjs` の TSV 走査・`NOT_PLANNED`/`UNKNOWN` 判定を `main` へ着地させ、人間レビューによる実 Issue 番号・題名・OPEN 状態・オーナーの確認を完了したうえで、Phase 2（後続 PR）でクローズ済み Issue 参照を付け替える。なお **`#2521`・`#2242` は 2026-12-19 時点の GitHub Issues 観測値であり、ベースブランチ（`#1579` で凍結された `pm-work/created-issues.tsv` を含む）に一次記録がないため、人間レビュー完了まで未確認扱い**とする:
+     | 対象マーク | 旧クローズ Issue | 新追跡 Issue 候補（未確認・人間確認待ち） | 観測状態（2026-12-19） | オーナー | GitHub 題名・担当範囲 |
+     |---|---|---|---|---|---|
+     | `INSERT_MARK`（286 件） | `#1953`（`NOT_PLANNED`） | `#2521` | `OPEN` | `@pycabbage` | `E2E: measure INSTALLED_ROW in tools/e2e/lib/plugins.mjs and enable built-in plugin insertion (S-04 / E2E-04)` — `INSTALLED_ROW` 実測と `insertFromDatabase` 有効化 |
+     | `EXTERNAL_MARK`（7 件） | `#2039`（`NOT_PLANNED`） | `#2242` | `OPEN` | `@pycabbage` | `初の外部 VST3 垂直スライス（OTT）を Fruity Wrapper 経由で FL Studio 内へ読み込み、UI 表示と非無音音声処理を通す（PEX-01・PEX-04）` — ADR-007 案 B 外部 VST3 垂直スライスおよび外部 VST3 実 `.nfo`/`.fst` Plugin database 生成経路（`external-{ott,serum-2,vital}`・`position-{ott,serum-2,vital}`・`preset-serum-2-load`；`#2242` 完了後に Serum 2 / Vital 個別追跡へ分割またはマーク解除する手順を `tools/e2e/README.md` に明記） |
+     - Phase 2 で `tools/e2e/features/file.tsv` の旧 `#1409` 注記を整理し、`CLOSED_NUMBERS`（`tools/e2e/scenarios/plugins/_generate.mjs`）へ `1409`・`1953`・`2039` を追加する。
+  2. **VM 分離・ゼロ PR コード実行による 2 ジョブライブ GitHub ゲート（Phase 2、`.github/workflows/ci.yml`）**: `audit-expect-fail-scan`（`permissions: { contents: read }`、トークンなし・PR の JS/sh を一切実行せず `LC_ALL=C` + `grep -a` + `awk` + `jq` で `tools/e2e/scenarios/**` と `tools/e2e/features/**/*.tsv` を純粋データとして走査し、シンボリックリンク・`grep` 終了コード `>= 2`・非リテラル `expectFail` を fail-closed 拒否して JSON アーティファクト出力）と、別 VM の `audit-expect-fail`（`permissions: { issues: read }`・PR チェックアウトなし・アーティファクトをデータとしてのみ読み `gh api graphql` で全参照 Issue の `state == "OPEN"` を検証）の 2 ジョブへ分離する。走査ロジックの完全性は `.github/workflows/` 保護パスの人間マージ境界に依拠し、`COMPLETED`・`NOT_PLANNED`・`UNKNOWN` を問わず非 `OPEN` の `expectFail` を全 PR で fail-closed 拒否する。
+- **帰結**: Phase 2 のライブゲートは実行時に `OPEN` 状態のみを検証するため、番号・担当範囲の妥当性は Phase 1（本 PR）の人間マージ確認で担保する。Phase 2 有効化後、`#2521`・`#2242`・`#2074` をクローズする際は、先に該当 `expectFail` を解除または後続オープン Issue へ付け替える必要がある。
+
+## ADR-014: Win32 Import 分母の CI 計測（`IMP-01`）および `task-accept.mjs` / `run-worker-judge.sh` 2 段階検証
+
+- **状態**: 実装済み（PR `#2523`、`L-025`・`L-130`・`L-131` に基づくエージェント自律設計・依頼者個別承認未取得）
+- **背景**: 2026-12-19 フォローアップ監査で、(1) `ss-wasmgen audit-imports` が `ci.yml` から一切呼ばれず Win32 import 分母が計測されていないこと、(2) 存在しない 3 セグメント機能 ID（例 `windows/browser/search`）や非対応フラグを指定した `accept` コマンドが作業者の 0 コミット連続失敗（`#2433` 等）を引き起こしていること、が判明した。
+- **決定（エージェント自律設計）**:
+  1. **`IMP-01` Win32 Import 分母 CI 配線**: `tools/harness/run-engine-audit-imports.sh` を追加し、`.github/workflows/ci.yml` の `build-engine` ジョブ内（`tools/harness/run-engine-gates.sh`、非キャッシュ時実行・キャッシュ復元時は必須存在チェック）で `FLEngine_x64.dll` と全リフト済みモジュール PE に対する `ss-wasmgen audit-imports` を実行する。`#summary all` 行を検証して `$GITHUB_STEP_SUMMARY` へ出力し、`win32-imports-audit-<v>` アーティファクトを `if-no-files-found: error` でアップロードする（検証: `spec/ci/audit-guards.test.mjs`）。
+  2. **`accept` コマンドの 2 段階検証**:
+     - **Stage 1（既定 — PM 検証・作業準備）**: `tools/harness/task-accept.mjs` で 3 セグメント機能 ID・未存在の `--area`/`--scenarios`・`--area`/`--only` 不一致・`tools/e2e/run.mjs` 非対応フラグ（`--scenario`/`--plugin`/`--dpr`/`--timeout`/`--url`/`--headed`/`--headless` 等）・未存在のロック済みレガシーシナリオ名およびロックスクリプト（`tools/e2e/run.mjs`・`tools/place-plugin-dlls.mjs`・`guard/*.sh`）・空の `node --test` ディレクトリ・連鎖 `cd` を即拒否しつつ、タスク内で新規作成される 2 セグメントシナリオ・テストファイル・スクリプトは許可する。
+     - **Stage 2（作業者コミット後のジャッジ）**: `tools/harness/run-worker-judge.sh`（`L-138` の `fail_judge` 終了コード 0 を維持）から `task-accept.mjs --require-existing --repo-root "$PWD"` を呼び出し、明示された全シナリオファイル（および宣言 ID）・`node [--test] <file>`・`bash spec/<file>.sh`・`npm test -- <file>`・`npx vitest|playwright <file>` が作業ツリーに実在することを強制する（検証: `spec/harness/task-accept.test.mjs`）。なお Stage 2 は作業者コミット後の物理的なファイル・ID 実在のみを機械検証するものであり、作業者が同一コミット内で形だけのスタブシナリオを足す等のテスト内容の実質検査は `AGENTS.md` の方針どおり `review.yml` の独立レビューに委ねる。
+  3. **Type-B 基盤オープン中のプラグイン定義横展開バッチ上限（`pm-work/plan.md` §6 へ反映）**: Wave 4 Type-B 基盤（`#2514`〜`#2518`）または C-5 案 B 縦貫ゲート（`#2242`）がオープンな間、横並びの内蔵/外部プラグイン定義バッチ（`plugin.tsv` 追加タスク）の同時オープン増産を停止し、基盤タスク・縦貫ブロック解除を優先する（依頼者指示ではなく `L-025`・`L-130`・`L-131` に基づくエージェント自律設計として本 ADR へ分離管理する）。
+- **帰結**: 依頼者指示台帳（`pm-work/ledger/instructions.tsv` の `L-139`）には完成定義のみを記録し、上記ガード・CI 設計判断は本書（`ADR-013`・`ADR-014`）へ分離して管理する。

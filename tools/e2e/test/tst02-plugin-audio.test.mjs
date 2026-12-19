@@ -17,8 +17,11 @@ import {
 import { CLOSED_ISSUES, EXTERNAL_MARK, INSERT_MARK } from '../scenarios/plugins/_generate.mjs';
 import { GATING_ALLOWED_MARKS } from '../lib/scenario.mjs';
 import {
+  classifyLiveStates,
   queryGithubIssueStates,
+  scanAllExpectFailMarks,
   scanExpectFailMarks,
+  scanFeatureTsvMarks,
   summarizeExpectFailMarks,
 } from '../lib/audit-expect-fail.mjs';
 
@@ -98,16 +101,18 @@ test('PIN-05 / GHS-08: tools/plugin-run/run.mjs enforces nonSilentQuanta > 0 for
   assert.ok(parseCliArgs(['/bundle', 'Sytrus', '--require-audio', '--allow-silent']).error);
 });
 
-test('E2E-04: zero expectFail/expectStop marks reference ANY closed Issue in CLOSED_ISSUES and Tier-1 regression forbids closed #1395 and expectStop', () => {
+test('E2E-04: zero expectFail/expectStop marks in scenarios/** or features/*.tsv reference ANY closed Issue in CLOSED_ISSUES and Tier-1 regression forbids closed #1395 and expectStop', () => {
   const scenariosDir = path.join(ROOT, 'tools/e2e/scenarios');
-  const scan = scanExpectFailMarks(scenariosDir);
+  const featuresDir = path.join(ROOT, 'tools/e2e/features');
+  const scan = scanAllExpectFailMarks({ scenariosDir, featuresDir });
   const summary = summarizeExpectFailMarks(scan, { closedIssues: CLOSED_ISSUES });
 
   assert.ok(scan.totalFiles > 0, 'scenario tree must be non-empty');
+  assert.ok(scan.totalFeatureFiles >= 13, 'features TSV tree must be non-empty');
   assert.deepEqual(
     summary.closedGuardViolations,
     [],
-    `scenarios still reference CLOSED_ISSUES: ${JSON.stringify(summary.closedGuardViolations)}`,
+    `scenarios/features still reference CLOSED_ISSUES: ${JSON.stringify(summary.closedGuardViolations)}`,
   );
 
   // All 44 retired plugin batch Issues (#1434..#1477) plus closed E2E trackers (#1395, #1527, #1529, #1569, #1635) must be blocked.
@@ -139,27 +144,101 @@ test('E2E-04: zero expectFail/expectStop marks reference ANY closed Issue in CLO
     const m = /expectFail:\s*(null|'([^']+)')/.exec(src);
     assert.ok(m, `${f} must declare expectFail`);
     if (m[2]) {
-      assert.ok(allowedGenMarks.has(m[2]), `${f} uses unexpected mark ${m[2]} (expected ${INSERT_MARK} or ${EXTERNAL_MARK})`);
+      assert.ok(
+        allowedGenMarks.has(m[2]),
+        `${f} uses unexpected mark ${m[2]} (expected ${INSERT_MARK} or ${EXTERNAL_MARK})`,
+      );
     }
   }
 });
 
-test('E2E-04: audit-expect-fail queryGithubIssueStates handles GraphQL errors and missing issues as UNKNOWN without throwing', () => {
+test('E2E-04: scanFeatureTsvMarks captures column and inline marks across features/*.tsv', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+
+  const tmp = mkdtempSync(path.join(tmpdir(), 'ss-e2e-audit-tsv-'));
+  try {
+    writeFileSync(
+      path.join(tmp, 'sample.tsv'),
+      [
+        'id\tkind\tname\texpected\thow\texpectFail',
+        'sample/a/one\ta\tOne\texp\thow\t#2521 #1953',
+        "sample/a/two\ta\tTwo\tnot in this build (#1409)\texpectFail: '#2039'\t",
+      ].join('\n') + '\n',
+    );
+    const tsvScan = scanFeatureTsvMarks(tmp);
+    assert.equal(tsvScan.markedRows, 2);
+    const foundMarks = new Set(tsvScan.entries.map((e) => e.mark));
+    assert.ok(foundMarks.has('#2521'));
+    assert.ok(foundMarks.has('#1953'));
+    assert.ok(foundMarks.has('#2039'));
+    assert.ok(foundMarks.has('#1409'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('E2E-04: classifyLiveStates blocks both COMPLETED and NOT_PLANNED and counts UNKNOWN separately', () => {
+  const classified = classifyLiveStates(
+    [
+      { mark: '#2521', count: 286, areas: ['plugins'] },
+      { mark: '#1953', count: 2, areas: ['plugins'] },
+      { mark: '#1527', count: 1, areas: ['file'] },
+      { mark: '#999999', count: 1, areas: ['visual'] },
+      { mark: 'new', count: 10, areas: ['audio'] },
+    ],
+    new Map([
+      ['#2521', { state: 'OPEN', stateReason: null }],
+      ['#1953', { state: 'CLOSED', stateReason: 'NOT_PLANNED' }],
+      ['#1527', { state: 'CLOSED', stateReason: 'COMPLETED' }],
+      ['#999999', { state: 'UNKNOWN', stateReason: null }],
+    ]),
+  );
+  assert.equal(classified.openIssues, 1);
+  assert.equal(classified.closedIssues, 2);
+  assert.equal(classified.closedScenarios, 3);
+  assert.equal(classified.unknownIssues, 1);
+});
+
+test('E2E-04: queryGithubIssueStates retries transient errors and maps missing issues to UNKNOWN without throwing', () => {
   const warnings = [];
   const partialErr = Object.assign(new Error('gh graphql error: Could not resolve to an Issue'), {
-    stdout: JSON.stringify({ data: { repository: { i2074: { number: 2074, state: 'OPEN', stateReason: null }, i999999: null } } }),
+    stdout: JSON.stringify({
+      data: { repository: { i2074: { number: 2074, state: 'OPEN', stateReason: null }, i999999: null } },
+    }),
   });
   const resPartial = queryGithubIssueStates(['#2074', '#999999'], {
-    runGh: () => { throw partialErr; },
+    runGh: () => {
+      throw partialErr;
+    },
     onWarn: (m) => warnings.push(m),
+    sleepMs: () => {},
   });
   assert.equal(warnings.length, 1);
   assert.deepEqual(resPartial.get('#2074'), { state: 'OPEN', stateReason: null });
   assert.deepEqual(resPartial.get('#999999'), { state: 'UNKNOWN', stateReason: null });
 
-  const resHardErr = queryGithubIssueStates(['#2074'], {
-    runGh: () => { throw new Error('network down'); },
+  // Transient 502 error recovers on retry
+  let calls = 0;
+  const resRetry = queryGithubIssueStates(['#2521'], {
+    runGh: () => {
+      calls++;
+      if (calls === 1) throw new Error('HTTP 502 Bad Gateway');
+      return JSON.stringify({ data: { repository: { i2521: { number: 2521, state: 'OPEN', stateReason: null } } } });
+    },
     onWarn: () => {},
+    sleepMs: () => {},
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(resRetry.get('#2521'), { state: 'OPEN', stateReason: null });
+
+  const resHardErr = queryGithubIssueStates(['#2074'], {
+    runGh: () => {
+      throw new Error('network down');
+    },
+    onWarn: () => {},
+    sleepMs: () => {},
   });
   assert.deepEqual(resHardErr.get('#2074'), { state: 'UNKNOWN', stateReason: null });
+  assert.ok(scanExpectFailMarks(path.join(ROOT, 'tools/e2e/scenarios')).totalFiles > 0);
 });

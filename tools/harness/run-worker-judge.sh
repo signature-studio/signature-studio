@@ -67,7 +67,7 @@ main() {
   if [ -z "$accept_cmd" ]; then
     fail_judge "run-worker-judge: TASK_ACCEPT_FILE lacks non-empty 'accept: <cmd>' line (HRN-04 fail-closed)"
   fi
-  node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || \
+  node "$script_dir/task-accept.mjs" --require-existing --repo-root "$PWD" --cmd "$accept_cmd" >/dev/null || \
     fail_judge "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)"
 
   rm -f "$out_dir/meta.json"

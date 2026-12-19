@@ -274,6 +274,12 @@ jobs:
           path: lift/out-app/bundle/wasm-func-names.tsv.gz
       - uses: actions/upload-artifact@v7.0.2
         with:
+          name: win32-imports-audit-${{ steps.fn.outputs.v }}
+          retention-days: 90
+          path: lift/out-app/bundle/win32-imports-audit.tsv
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7.0.2
+        with:
           name: app-dist-engine-${{ github.sha }}
           retention-days: 7
           path: app/dist
