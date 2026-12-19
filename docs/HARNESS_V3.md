@@ -33,7 +33,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 | `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
 | `InReview` | `ci.failed` on active SHA | non-gate check failed | `Running` or `Halted` | dedup `ci-fail:<sha>`, `substantive_failures++` |
 | `InReview` | `pr.dequeued`/conflict | reason ≠ manual | `Running` | 5m cooldown, `reason=merge-conflict` |
-| `InReview` | checks green + `oc-pm` approved | once per SHA | `InReview` | dispatch `review-recheck` (`auto-merge`) |
+| `InReview` | checks green + `oc-pm` approved | 1x/SHA (+1x CodeQL annotations) | `InReview` | dispatch `review-recheck` (`auto-merge`) |
 | `InReview` | `pr.closed_unmerged` | — | `Ready`→`Running` | clear PR |
 | `InReview`/`Running` | `operator.sendback` | trusted operator (`Running`: only after lease expires) | `Running` | `reason=operator-sendback` |
 | any | `issue.closed` | — | `Done` | unblock SQL+live `blocking` dependents in one tx (fail-closed on `needs-owner`; hydrates unseeded Tasks); `completed` Task → `pm` (`replenish`) |

@@ -1293,6 +1293,24 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(mergedRefAlerts.alerts.length, 1);
     assert.equal(mergedRefAlerts.alerts[0].number, 280);
 
+    // Transient 502 on merge ref with 0 confirmed head alerts falls through to unverified fallback
+    const mergeErrFallback = fetchCodeQlBlockingDetails(
+      REPO,
+      2559,
+      HEAD_SHA,
+      null,
+      rules28476868.codeQlTool,
+      (args) => {
+        const ep = args[args.length - 1];
+        if (ep.includes(encodeURIComponent('refs/pull/2559/head'))) return JSON.stringify([[]]);
+        if (ep.includes(encodeURIComponent('refs/pull/2559/merge'))) throw new Error('HTTP 502 Bad Gateway');
+        if (ep === `repos/${REPO}/pulls/2559/comments?per_page=100`) return JSON.stringify([[]]);
+        throw new Error(`unexpected gh call: ${args.join(' ')}`);
+      },
+    );
+    assert.equal(mergeErrFallback.verified, false);
+    assert.equal(mergeErrFallback.alerts.length, 0);
+
     // 2. End-to-end runCheckAndMerge on armed worker PR #2559 blocked by CodeQL alert #280:
     //    disarms stale auto-merge and posts bounded <!-- harness-v3:codeql-blocked --> bounce on Issue #2174
     const pr2559 = makeWorkerPr({

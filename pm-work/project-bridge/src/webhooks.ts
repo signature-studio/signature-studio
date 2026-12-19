@@ -7,7 +7,6 @@ import {
   parseAgentIssueNumber,
   parseBlockedByFromBody,
 } from "./config.ts";
-export { parseBlockedByFromBody };
 import { extractClientErrorFingerprint } from "./client-error.ts";
 import type { TransitionEvent } from "./types.ts";
 

@@ -1313,14 +1313,18 @@ export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = nul
       execGh,
     );
     let mergeAlerts = [];
+    let mergeRefVerified = true;
     try {
       mergeAlerts = ghApiPaginateArray(
         `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/merge`)}&state=open&tool_name=CodeQL`,
         null,
         execGh,
       );
-    } catch {
-      /* merge ref may not exist yet or have no SARIF upload */
+    } catch (err) {
+      const msg = String(err?.stderr ?? err?.message ?? err);
+      if (!/\b(?:404|422)\b|not found|no analysis found/i.test(msg)) {
+        mergeRefVerified = false;
+      }
     }
     const mergedByKey = new Map();
     for (const a of [...headAlerts, ...mergeAlerts]) {
@@ -1341,7 +1345,10 @@ export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = nul
       message: String(a?.most_recent_instance?.message?.text ?? ''),
       url: String(a?.html_url ?? ''),
     }));
-    return { verified: true, alerts };
+    if (alerts.length > 0 || mergeRefVerified) {
+      return { verified: true, alerts };
+    }
+    // Transient error on merge ref with 0 confirmed head alerts -> fall through to unverified fallback.
   } catch {
     // Fallback when App lacks security_events:read — use check-run annotations & github-advanced-security PR comments.
   }

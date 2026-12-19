@@ -102,7 +102,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.deepEqual(store.getIssue(2)?.blockedBy, []);
     assert.equal(store.getIssue(3)?.state, 'Backlog');
     assert.deepEqual(store.getIssue(3)?.blockedBy, [99]);
-    // needs_owner halted issue stays Halted even after blocker closes
+    // Halted issue still carrying needs-owner stays strictly Halted even after blocker closes
     assert.equal(store.getIssue(4)?.state, 'Halted');
     assert.equal(
       closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2),
