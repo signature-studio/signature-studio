@@ -630,7 +630,7 @@ export const escalateUnblockRetryExhausted = async (
   strandedDependents: readonly number[],
 ): Promise<void> => {
   const marker = `<!-- harness-v3:unblock-retry-exhausted blocker=#${closedIssueNumber} -->`;
-  for (const depNum of strandedDependents.slice(0, 10)) {
+  for (const depNum of strandedDependents) {
     try {
       await ghRest(
         token,

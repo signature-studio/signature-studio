@@ -454,15 +454,20 @@ export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars
   return [header, judgeBlock, diffBlock].filter(Boolean).join('\n\n');
 }
 
-function parseWorkerReportEvent(body = '') {
+function parseWorkerReport(body = '') {
   const m = WORKER_REPORT_MARKER_RE.exec(body);
   if (!m) return null;
   try {
     const parsed = JSON.parse(m[1]);
-    return typeof parsed?.event === 'string' ? parsed.event : null;
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function parseWorkerReportEvent(body = '') {
+  const parsed = parseWorkerReport(body);
+  return typeof parsed?.event === 'string' ? parsed.event : null;
 }
 
 function isFailedWorkerComment(body = '') {
@@ -556,8 +561,10 @@ export function inspectPrReviewVerdicts(prReviews = [], headSha = '') {
   return { hasApproved, hasPendingChangesRequested };
 }
 
-export function extractActiveCodeQlBlocked(comments = []) {
+export function extractActiveCodeQlBlocked(comments = [], headSha = '') {
   if (!Array.isArray(comments)) return null;
+  const expectedHeadSha = typeof headSha === 'string' ? headSha.trim().toLowerCase() : '';
+  let latestPrSha = '';
   let active = null;
   for (let i = 0; i < comments.length; i += 1) {
     const c = comments[i];
@@ -565,9 +572,11 @@ export function extractActiveCodeQlBlocked(comments = []) {
     if (login !== WORKER_BOT_LOGIN) continue;
     const body = typeof c?.body === 'string' ? c.body.trim() : '';
     if (!body) continue;
-    const ev = parseWorkerReportEvent(body);
+    const report = parseWorkerReport(body);
+    const ev = typeof report?.event === 'string' ? report.event : null;
     if (ev === 'worker.pr_opened') {
       active = null;
+      latestPrSha = typeof report?.head_sha === 'string' ? report.head_sha.trim().toLowerCase() : '';
       continue;
     }
     if (ev === 'worker.failed' && active) {
@@ -576,13 +585,24 @@ export function extractActiveCodeQlBlocked(comments = []) {
     }
     const m = CODEQL_BLOCKED_MARKER_RE.exec(body);
     if (!m) continue;
+    const markerSha = m[2].toLowerCase();
+    if (latestPrSha && markerSha !== latestPrSha) continue;
+    if (expectedHeadSha && markerSha !== expectedHeadSha) continue;
     const detail = body.slice(m[0].length).trim();
     if (!detail) continue;
+    const sanitizedExcerpt = detail
+      .split('\n')
+      .slice(0, 20)
+      .map((line) => sanitizeCheckText(line, 240))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 1500);
+    if (!sanitizedExcerpt) continue;
     active = {
       prNumber: Number(m[1]),
-      headSha: m[2].toLowerCase(),
+      headSha: markerSha,
       createdAt: String(c?.created_at ?? ''),
-      excerpt: detail.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+      excerpt: sanitizedExcerpt,
       supersededByFailure: false,
     };
   }
@@ -605,7 +625,7 @@ export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], c
   const verdicts = inspectPrReviewVerdicts(prReviews, headSha);
   if (!verdicts.hasApproved || verdicts.hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
-  if (extractActiveCodeQlBlocked(comments)) return false;
+  if (extractActiveCodeQlBlocked(comments, headSha)) return false;
   if (formatFailingCheckRuns(checkRuns)) return false;
   return true;
 }

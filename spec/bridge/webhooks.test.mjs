@@ -2259,7 +2259,9 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2523'");
         await doInst.alarm();
       }
-      assert.equal((await (await stub.fetch('https://do/issue/2394')).json()).issue.state, 'Backlog');
+      const afterEsc2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
+      assert.equal(afterEsc2394.state, 'Backlog');
+      assert.deepEqual(afterEsc2394.blockedBy, []);
       assert.deepEqual(addedLabelsByIssue.get(2394), [BRIDGE_CONFIG.needsOwnerLabel]);
       assert.equal(
         postedComments.some(
@@ -2274,6 +2276,25 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2523'").toArray().length,
         0,
         'exhausted unblock_retry row must be acked once escalation succeeds',
+      );
+      // Prescribed operator recovery: after removing needs-owner, `@oc-bridge reset` on #2394 launches cleanly!
+      const reset2394 = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: 'pycabbage', type: 'User' },
+          issue: { number: 2394, state: 'open' },
+          comment: { user: { login: 'pycabbage', type: 'User' }, body: '@oc-bridge reset' },
+        },
+        'del-2394-operator-reset-after-esc',
+      );
+      assert.equal(reset2394.state, 'Running');
+      assert.equal(
+        postedComments.some(
+          (c) => c.url.endsWith('/issues/2394/comments') && c.body.includes('"reason":"operator-reset"'),
+        ),
+        true,
       );
       // (c) Body-text-only blockers on #2522: Backlog #2397 WITH needs-owner stays held; Backlog #2396 WITHOUT needs-owner launches!
       const close2522 = await send(

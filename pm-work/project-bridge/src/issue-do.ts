@@ -778,6 +778,10 @@ export class BridgeSqlStore {
       }
       const nextAttempts = entry.attempts + 1;
       if (entry.phase === "escalate") {
+        if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+          this.deleteMeta(key);
+          return { escalated: false, deadLettered: true, nextAttemptAt: null };
+        }
         const delayMs = Math.min(
           FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** Math.min(nextAttempts - 1, 6),
           15 * 60_000,
@@ -1075,6 +1079,31 @@ export class BridgeSqlStore {
       effects.push(...depRes.effects);
     }
     return { effects, unblockedIssues };
+  }
+
+  completeUnblockEscalation(
+    closedIssue: number,
+    depNumbers: readonly number[],
+    now: number,
+    expectedNextAttemptAt?: number,
+  ): void {
+    this.#inTransaction(() => {
+      if (this.getIssue(closedIssue)?.state === "Done") {
+        for (const depNum of depNumbers) {
+          const dep = this.getIssue(depNum);
+          if (!dep || dep.state === "Done" || !dep.blockedBy.includes(closedIssue)) continue;
+          const nextBlocked = dep.blockedBy.filter(
+            (b) => b !== closedIssue && this.getIssue(b)?.state !== "Done",
+          );
+          this.upsertIssue({
+            ...dep,
+            blockedBy: nextBlocked,
+            updatedAt: now,
+          });
+        }
+      }
+      this.ackUnblockRetry(closedIssue, expectedNextAttemptAt);
+    });
   }
 
   retryUnblockDependents(
@@ -1844,10 +1873,15 @@ export class BridgeStateDO extends DurableObject<Env> {
             token ??= await mintInstallationToken(this.env);
             const stranded = this.#store.listDependents(ub.closedIssue);
             await escalateUnblockRetryExhausted(token, ub.closedIssue, stranded);
-            this.#store.ackUnblockRetry(ub.closedIssue, ub.nextAttemptAt);
+            this.#store.completeUnblockEscalation(ub.closedIssue, stranded, now, ub.nextAttemptAt);
           } catch (escErr) {
             console.error(`alarm unblock_retry escalation #${ub.closedIssue} failed:`, escErr);
-            this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
+            const escFail = this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
+            if (escFail.deadLettered) {
+              console.error(
+                `alarm unblock_retry escalation #${ub.closedIssue} dead-lettered after ${FSM_THRESHOLDS.outboxMaxAttempts} attempts`,
+              );
+            }
           }
           continue;
         }
@@ -1859,6 +1893,7 @@ export class BridgeStateDO extends DurableObject<Env> {
             ub.closedIssue,
             sqlDeps,
           );
+          // killSwitch is guaranteed false here due to the early isKillSwitchEnabled() return above.
           this.#store.retryUnblockDependents(ub.closedIssue, resolved.dependents, false, now, 0);
           if (!resolved.incomplete) {
             this.#store.ackUnblockRetry(ub.closedIssue, ub.nextAttemptAt);
@@ -1873,7 +1908,12 @@ export class BridgeStateDO extends DurableObject<Env> {
               token ??= await mintInstallationToken(this.env);
               const stranded = this.#store.listDependents(ub.closedIssue);
               await escalateUnblockRetryExhausted(token, ub.closedIssue, stranded);
-              this.#store.ackUnblockRetry(ub.closedIssue, failRes.nextAttemptAt);
+              this.#store.completeUnblockEscalation(
+                ub.closedIssue,
+                stranded,
+                now,
+                failRes.nextAttemptAt,
+              );
             } catch (escErr) {
               console.error(`alarm unblock_retry escalation #${ub.closedIssue} failed:`, escErr);
               this.#store.failUnblockRetry(ub.closedIssue, now, failRes.nextAttemptAt);
