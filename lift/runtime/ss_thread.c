@@ -154,7 +154,7 @@ typedef struct {
     int started, closed;
     uint8_t reserved;       /* 1 while create_thread_core takes this place: another CreateThread does not take it and the scheduler does not run it */
     int is_os;
-    uint8_t os_pool;        /* 1 when the dedicated OS worker was given to a Pro Audio pool thread (SS_OS_POOL_WORKERS) */
+    uint8_t os_pool;        /* 1 when the dedicated OS worker was given to a Pro Audio pool thread (os_pool_limit) */
     uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
     uint8_t is_dwm;
     uint8_t is_dwm_timer;        /* 1 once this thread calls DwmFlush (cleared if it calls UpdateLayeredWindow) */
@@ -237,11 +237,25 @@ static void reap_os_threads(void)
 }
 
 /* A dedicated OS worker: ss_asio and the audio mixers (TMixerThread_ASIO and TMixerThread_ASIOHM, TIME_CRITICAL threads with an ASIO driver) always get one; they are not counted in
- * os_pool_live(). A Pro Audio pool thread (TSTBThread whose bank has the Pro Audio flag) gets one only while fewer than SS_OS_POOL_WORKERS of them have one. With one mixer, ss_asio + the
- * mixer + the pool workers are 4 resident OS workers (the Pro Audio pool starts a TSTBThread for each processor, 7 on an 8-processor host; before, each of them got a worker). The other
+ * os_pool_live(). A Pro Audio pool thread (TSTBThread whose bank has the Pro Audio flag) gets one only while fewer than os_pool_limit() of them have one. With one mixer, ss_asio + the
+ * mixer + the pool workers are 4 resident OS workers on a 4-processor host (the Pro Audio pool starts a TSTBThread for each processor; before, each of them got a worker). The other
  * pool threads run cooperatively on Worker #1. */
-#define SS_OS_POOL_WORKERS 2u
+#define SS_OS_POOL_WORKERS_MIN 2u
+#define SS_MAX_OS_POOL_WORKERS 8u
 enum { SS_ASIO_NONE = 0, SS_ASIO_MIXER = 1, SS_ASIO_POOL = 2 };
+
+/* Half of the host's logical processors, between SS_OS_POOL_WORKERS_MIN and SS_MAX_OS_POOL_WORKERS: a 4-processor host keeps 2 pool workers (the perf gate's 4 resident OS workers), an
+ * 8-processor host gets 4, a 16-processor host 8. Read at every admission, so the limit follows the host's count without a stored copy. */
+/* weak: a program that does not link ss_sys.c has the fallback of 4 processors (2 pool workers), as ss_sys_logical_cores() has it when unavailable */
+extern uint32_t ss_sys_logical_cores(void) __attribute__((weak));
+static unsigned os_pool_limit(void)
+{
+    unsigned n = (ss_sys_logical_cores ? ss_sys_logical_cores() : 4u) / 2u;
+
+    if (n < SS_OS_POOL_WORKERS_MIN) n = SS_OS_POOL_WORKERS_MIN;
+    if (n > SS_MAX_OS_POOL_WORKERS) n = SS_MAX_OS_POOL_WORKERS;
+    return n;
+}
 
 static unsigned os_pool_live(void)
 {
@@ -255,7 +269,7 @@ static unsigned os_pool_live(void)
 static int os_promote_admitted(int kind)
 {
     if (kind == SS_ASIO_MIXER) return 1;
-    return kind == SS_ASIO_POOL && os_pool_live() < SS_OS_POOL_WORKERS;
+    return kind == SS_ASIO_POOL && os_pool_live() < os_pool_limit();
 }
 
 /* decision 0147: the pseudo-preemption (see ss_thread.h) */
@@ -2254,7 +2268,7 @@ static int promote_asio_thread(thr *t, int kind)
 }
 
 /* The class of a suspended thread at its first ResumeThread. A Pro Audio pool thread keeps its class when SetThreadPriority(15) ran before the resume: the priority alone must not admit it past
- * SS_OS_POOL_WORKERS. Any other thread at priority 15 is the mixer when a driver exists (the thread is not known by its name). */
+ * os_pool_limit(). Any other thread at priority 15 is the mixer when a driver exists (the thread is not known by its name). */
 static int resume_asio_kind(const thr *t)
 {
     int kind = t->nbody ? SS_ASIO_NONE : asio_thread_kind(t->param);

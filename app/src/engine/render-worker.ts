@@ -17,6 +17,7 @@ import {
 import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
 import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
+import { framePeriodMs, HZ_DEFAULT } from './hz.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -132,10 +133,18 @@ function ask(): boolean {
   return true;
 }
 
+/** the render loop's frame period (ms) and the time its next frame is due: a Worker without requestAnimationFrame paces the loop by timers at the page's rate (120 Hz: 8.33 ms, not a fixed 16 ms) */
+let framePeriod = framePeriodMs(HZ_DEFAULT);
+let nextFrameAt = 0;
 function nextFrame(): void {
   const g = self as unknown as { requestAnimationFrame?: (cb: () => void) => number };
-  if (g.requestAnimationFrame) g.requestAnimationFrame(frame);
-  else setTimeout(frame, 16);
+  if (g.requestAnimationFrame) {
+    g.requestAnimationFrame(frame);
+    return;
+  }
+  const now = performance.now();
+  nextFrameAt = Math.max(nextFrameAt + framePeriod, now);
+  setTimeout(frame, nextFrameAt - now);
 }
 
 /** Commits uploaded WebGL2 textures to the drawing buffer strictly inside requestAnimationFrame so swapchain presentation stays vsync-aligned and tear-free. */
@@ -319,6 +328,9 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
       openerHidden = m.hidden;
       syncDetachedPoll();
       break;
+    case 'hz':
+      framePeriod = framePeriodMs(m.hz);
+      break;
   }
 };
 
@@ -388,6 +400,7 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
 function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   canvas = desk.canvas;
   port = desk.port;
+  framePeriod = framePeriodMs(desk.hz);
   gate = new DeskGate(desk.ctl);
   port.onmessage = (ev: MessageEvent<EngineToRender>) => onEngine(ev.data);
   watchContextLoss(canvas as unknown as ContextLossTarget, {

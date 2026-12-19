@@ -50,6 +50,12 @@ export function hzEnv(hz: number): Record<string, string> {
   return { SS_DWM_HZ: String(hz), SS_DISPLAYSETTINGS_FREQUENCY: String(hz) };
 }
 
+/** the time between two frames of the desktop's render loop, ms, for a rate (a rate out of 24..1000 or not a number is the default: 60 Hz is 16.67 ms, 120 Hz is 8.33 ms) */
+export function framePeriodMs(hz: number): number {
+  const rate = Number.isFinite(hz) && hz >= HZ_MIN && hz <= HZ_MAX ? hz : HZ_DEFAULT;
+  return 1000 / rate;
+}
+
 export interface FrameHost {
   /** calls `cb` with the frame's timestamp (ms, DOMHighResTimeStamp) at the next frame */
   frame(cb: (t: number) => void): void;
@@ -143,15 +149,19 @@ export interface StartPage {
   /** resolves when the page is visible */
   whenVisible(): Promise<void>;
 }
+/** Issue #2517: the visible deadlines of the start measurement that a page gets before the default (60 Hz) is the answer. A startup stall that makes one 900 ms window miss its frames
+ * does not decide the rate: the window is measured again, after the page's start-up work. */
+export const HZ_START_ATTEMPTS = 3;
 /** Measures the rate before the engine starts (Issue #1848). The guest takes the rate it is given at its first DwmGetCompositionTimingInfo and keeps that pace for the session,
  * so the engine must not start on a guess. A hidden page is not measured: it waits until it is visible (also when it was hidden at the deadline, and measured again then).
- * A visible page that delivers too few frames by the 900 ms deadline gets the default (60 Hz): the one fallback. The guest then keeps 60 Hz for the session, so on a 120-240 Hz
- * screen its DwmFlush pace is 60 Hz (P2 cost), and a later clean measurement cannot correct it. */
+ * A visible page that delivers too few frames by a 900 ms deadline is measured again, up to HZ_START_ATTEMPTS deadlines; after the last one it gets the default (60 Hz). */
 export async function measureStartHz(host: FrameHost, page: StartPage): Promise<HzMeasurement> {
+  let missed = 0;
   for (;;) {
     if (page.hidden()) await page.whenVisible();
     const m = await measureFrameRate(host, { skipIntervals: 3, windowMs: 200, minIntervals: 12, giveUpMs: 900 });
-    if (m.measuredHz !== null || !page.hidden()) return m;
+    if (m.measuredHz !== null) return m;
+    if (!page.hidden() && ++missed >= HZ_START_ATTEMPTS) return m;
   }
 }
 
