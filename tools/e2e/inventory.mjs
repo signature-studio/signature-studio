@@ -11,6 +11,7 @@
 //   settings.tsv the F10 settings window's sheets (pages, by their texts), and the sections, lists, selectors and controls under them (by their classes).
 // The repository side (lib/inventory.mjs): plugins.tsv, file.tsv, resources.tsv, page.tsv, delivery.tsv. summary.json: { total, perArea, unnamed, fl }.
 // The inventory's IDs are `<領域>/<種類>/<名前の slug>`, unique over all files. Exit 0 when the files are written and the FL side ran; 1 otherwise (the reason is in stderr and summary.fl).
+// The FL side is also run by the live crawl of the operation tree (op-tree.mjs --crawl): runFl starts it, crawlTree walks the sub-menus and the right-click menus recursively.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,7 @@ import { absoluteRect, subtree } from './lib/dump.mjs';
 import { pixelHashRegion, startProject, windowTable, menuBarRect, menuLabelPlace, MENU_LABELS, MENU_BAR, MAIN_FORM, POPUP, newWindows, openLids, closeNew, slug } from './lib/common.mjs';
 import { uniqueId, toTsv, pluginRows, fileRows, resourceRows, pageRows, deliveryRows, summarize } from './lib/inventory.mjs';
 import { sleep } from './lib/flow.mjs';
+import { BAR_EDGE_PX, subMenuPop } from './crawl-rules.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -223,6 +225,139 @@ async function settingsRows(guest) {
   return rows;
 }
 
+/**
+ * the FL side in one page (Issue #1485): the production delivery of the bundle and the browser, the default project started (lib/common.mjs startProject), then
+ * body(guest). The browser and the delivery are closed after it. Returns { ok, error }: ok when the project opened and the body ran.
+ */
+export async function runFl(body) {
+  const fl = { ok: false, error: null };
+  const workDir = fs.mkdtempSync(path.join(repo, '.tmp-e2e-inv-'));
+  const wranglerDirs = [path.join(appDir, '.wrangler'), path.join(repo, '.wrangler')];
+  const hadWrangler = wranglerDirs.map((d) => fs.existsSync(d));
+  let browser = null, delivery = null;
+  try {
+    const objects = bundleObjects(bundleDir, brDir, BUNDLE);
+    delivery = await startDelivery({ appDir, workDir, objects, log });
+    browser = await launchBrowser('raf');
+    const pg = await newPage(browser, { cssWidth: 3840, cssHeight: 2160, dpr: 1, origin: delivery.origin, token: delivery.newToken() });
+    await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
+    const guest = new Guest(pg.page, pg.cdp, delivery.origin);
+    const start = await startProject(guest);
+    if (!start.opened) throw new Error(`the default project did not open (state ${start.state})`);
+    log('the default project is open');
+    await body(guest);
+    fl.ok = true;
+    await pg.context.close().catch(() => {});
+  } catch (e) {
+    fl.error = String(e?.stack ?? e).slice(0, 800);
+    log(`the FL side: ${fl.error}`);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (delivery) await delivery.close().catch(() => {});
+    fs.rmSync(workDir, { recursive: true, force: true });
+    wranglerDirs.forEach((d, i) => { if (!hadWrangler[i]) fs.rmSync(d, { recursive: true, force: true }); });
+  }
+  return fl;
+}
+
+const rectOf = (w) => ({ x: w.x, y: w.y, w: w.w, h: w.h });
+
+/**
+ * the drop-downs under a drop-down, walked by the keyboard (Issue #2519). `root(base)` opens the root drop-down (a menu label's click, or a right-tap) and returns its
+ * rectangle, or null. A step to an item presses Down (j, less one when the drop-down's first press is its first item: pre, as countItems measures it) and ArrowRight;
+ * the new drop-down to the right of the step's drop-down (subMenuPop) is the sub-menu. Each drop-down that is reached is counted (countItems) and each of its items
+ * is tried for a sub-menu, up to maxDepth levels. Every step opens from the root again (the open drop-downs are closed first), so a walk reads only what it opened.
+ * Returns the drop-downs in the order walked: { path: [j...], n, pre } (path: the item numbers from the root; n: the items, null when the count failed).
+ */
+export async function walkDropDowns(guest, { root, barBottom = null, maxDepth, budget }) {
+  const floor = await openLids(guest);
+  const out = [];
+  const subAt = async (rect, downs) => {
+    for (let d = 0; d < downs; d++) {
+      await guest.key('ArrowDown', 'ArrowDown', 40);
+      await sleep(DOWN_WAIT_MS);
+    }
+    const before = await openLids(guest);
+    await guest.key('ArrowRight', 'ArrowRight', 39);
+    await sleep(OPEN_WAIT_MS);
+    return subMenuPop((await newWindows(guest, before)).pops, rect, barBottom);
+  };
+  const openAt = async (steps) => {
+    await closeNew(guest, floor);
+    let rect = await root(floor);
+    for (const s of steps) {
+      if (rect === null) return null;
+      rect = await subAt(rect, s.j - (s.pre ? 1 : 0));
+    }
+    return rect;
+  };
+  const walk = async (steps, rect) => {
+    const { n, pre } = await countItems(guest, rect);
+    out.push({ path: steps.map((s) => s.j), n, pre });
+    if (n === null || steps.length >= maxDepth) return;
+    for (let j = 1; j <= n && !budget.expired(); j++) {
+      const here = await openAt(steps);
+      const sub = here === null ? null : await subAt(here, j - (pre ? 1 : 0));
+      if (sub) await walk([...steps, { j, pre }], sub);
+    }
+  };
+  const top = await openAt([]);
+  if (top) await walk([], top);
+  return out;
+}
+
+/**
+ * the roots of the live crawl (Issue #2519): each menu label of the bar (its drop-downs are walked from the label's click) and each right-click menu of the four
+ * windows (walked from the right-tap at the first spot of RIGHT_SPOTS that opens a drop-down). Returns [{ id, kind, name, feature, itemFeature, drops }] for the roots
+ * that opened: feature is the root's own operation's feature (menus/menu/<label>, windows/popup/right-click-<name>); itemFeature is the menus.tsv name prefix of a
+ * label's items ('' for a right-click menu, whose items have no table row). The budget stops the walk between two steps.
+ */
+export async function crawlTree(guest, { maxDepth, budget }) {
+  const roots = [];
+  const bar = menuBarRect(await windowTable(guest));
+  if (!bar) throw new Error('the menu bar (TNewMenu) is not in the window table');
+  const barBottom = bar.y + bar.h;
+  for (const [label] of MENU_LABELS) {
+    if (budget.expired()) break;
+    const p = menuLabelPlace(bar, label);
+    const root = async (base) => {
+      await guest.click(p.x, p.y);
+      await sleep(OPEN_WAIT_MS);
+      const drop = (await newWindows(guest, base)).pops.filter((q) => Math.abs(q.y - barBottom) <= BAR_EDGE_PX).sort((a, b) => a.lid - b.lid).at(-1);
+      return drop ? rectOf(drop) : null;
+    };
+    const drops = await walkDropDowns(guest, { root, barBottom, maxDepth, budget });
+    if (drops.length) roots.push({ id: `menu/${slug(label)}`, kind: 'menu', name: label, feature: `menus/menu/${slug(label)}`, itemFeature: `menus/item/${slug(label)}`, drops });
+  }
+  const table = await windowTable(guest);
+  for (const [name, cls] of RIGHT_TARGETS) {
+    if (budget.expired()) break;
+    const w = [...table.top, ...table.children].find((x) => x.cls === cls && x.vis !== false);
+    const r = w ? absoluteRect(table, w.lid) : null;
+    if (!r) continue;
+    let spot = null;
+    for (const [ox, oy] of RIGHT_SPOTS) {
+      const at = { x: r.x + (ox <= 1 ? ox * r.w : ox), y: r.y + (oy <= 1 ? oy * r.h : oy) };
+      const base = await openLids(guest);
+      await rightTap(guest, at.x, at.y);
+      await sleep(800);
+      const { pops } = await newWindows(guest, base);
+      await closeNew(guest, base);
+      if (pops.length) { spot = at; break; }
+    }
+    if (!spot) continue;
+    const root = async (base) => {
+      await rightTap(guest, spot.x, spot.y);
+      await sleep(800);
+      const drop = (await newWindows(guest, base)).pops.sort((a, b) => a.lid - b.lid).at(-1);
+      return drop ? rectOf(drop) : null;
+    };
+    const drops = await walkDropDowns(guest, { root, barBottom: null, maxDepth, budget });
+    if (drops.length) roots.push({ id: `context-menu/${slug(name)}`, kind: 'context-menu', name, feature: `windows/popup/right-click-${slug(name)}`, itemFeature: '', drops });
+  }
+  return roots;
+}
+
 function writeAll(out, files) {
   fs.mkdirSync(out, { recursive: true });
   const seen = new Map();
@@ -244,22 +379,8 @@ async function main() {
     page: pageRows({ exists }),
     resources: resourceRows({ installer: read('inputs/installer-files.tsv') }),
   };
-  const fl = { ok: false, error: null, menus: 0, windows: 0, topbar: 0, settings: 0 };
   const flRows = { menus: [], windows: [], topbar: [], settings: [] };
-  const workDir = fs.mkdtempSync(path.join(repo, '.tmp-e2e-inv-'));
-  const wranglerDirs = [path.join(appDir, '.wrangler'), path.join(repo, '.wrangler')];
-  const hadWrangler = wranglerDirs.map((d) => fs.existsSync(d));
-  let browser = null, delivery = null;
-  try {
-    const objects = bundleObjects(bundleDir, brDir, BUNDLE);
-    delivery = await startDelivery({ appDir, workDir, objects, log });
-    browser = await launchBrowser('raf');
-    const pg = await newPage(browser, { cssWidth: 3840, cssHeight: 2160, dpr: 1, origin: delivery.origin, token: delivery.newToken() });
-    await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
-    const guest = new Guest(pg.page, pg.cdp, delivery.origin);
-    const start = await startProject(guest);
-    if (!start.opened) throw new Error(`the default project did not open (state ${start.state})`);
-    log('the default project is open');
+  const run = await runFl(async (guest) => {
     if (!budget.expired()) { flRows.menus = await menuRows(guest); }
     if (!budget.expired()) { flRows.topbar = await topbarRows(guest); }
     // the right-click reads come before the settings window: its clicks and its Escape leave the Channel rack and the Playlist out of the table
@@ -267,18 +388,8 @@ async function main() {
     const browserList = budget.expired() ? [] : await browserRows(guest);
     if (!budget.expired()) { flRows.settings = await settingsRows(guest); }
     if (!budget.expired()) { flRows.windows = [...rightRows, ...browserList, ...(await keyWindowRows(guest))]; }
-    fl.menus = flRows.menus.length; fl.windows = flRows.windows.length; fl.topbar = flRows.topbar.length; fl.settings = flRows.settings.length;
-    fl.ok = true;
-    await pg.context.close().catch(() => {});
-  } catch (e) {
-    fl.error = String(e?.stack ?? e).slice(0, 800);
-    log(`the FL side: ${fl.error}`);
-  } finally {
-    if (browser) await browser.close().catch(() => {});
-    if (delivery) await delivery.close().catch(() => {});
-    fs.rmSync(workDir, { recursive: true, force: true });
-    wranglerDirs.forEach((d, i) => { if (!hadWrangler[i]) fs.rmSync(d, { recursive: true, force: true }); });
-  }
+  });
+  const fl = { ...run, menus: flRows.menus.length, windows: flRows.windows.length, topbar: flRows.topbar.length, settings: flRows.settings.length };
   const menuItems = flRows.menus;
   const files = {
     menus: flRows.menus,
