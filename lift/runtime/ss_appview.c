@@ -22,9 +22,10 @@
 _Static_assert(sizeof(ss_av_window) == 208, "AV_WINDOW_BYTES");
 _Static_assert(offsetof(ss_av_window, x) == 16 && offsetof(ss_av_window, style) == 32 && offsetof(ss_av_window, cls) == 48 && offsetof(ss_av_window, title) == 80, "window fields");
 _Static_assert(offsetof(ss_av_state, seq) == 16 && offsetof(ss_av_state, cursor) == 20 && offsetof(ss_av_state, pointer_x) == 32 && offsetof(ss_av_state, n_windows) == 44 && offsetof(ss_av_state, screen_w) == 48 && offsetof(ss_av_state, screen_h) == 52, "header fields");
-_Static_assert(offsetof(ss_av_state, windows) == 68, "AV_HEADER_BYTES");
+_Static_assert(offsetof(ss_av_state, windows) == 68 && offsetof(ss_av_state, cursor_shown) == 60, "AV_HEADER_BYTES");
 
 extern uint64_t ss_gdi_cursor_current(void) __attribute__((weak));
+extern int32_t ss_gdi_cursor_display_count(void) __attribute__((weak));
 extern int ss_cursor_is_shared_handle(uint64_t h) __attribute__((weak));
 extern int ss_gdi_kind(uint64_t h) __attribute__((weak));
 extern int ss_cursor_picture(uint64_t h, ss_cursor_pic *out, const char **why) __attribute__((weak));
@@ -97,6 +98,7 @@ EMSCRIPTEN_KEEPALIVE const ss_av_state *ss_av_poll(void)
         st.cursor_shared = st.cursor_idc == 0 && ss_cursor_is_shared_handle && ss_cursor_is_shared_handle(cur) ? 1u : 0u;
         st.cursor_made = st.cursor_idc == 0 && st.cursor_shared == 0 && ss_gdi_kind && ss_gdi_kind(cur) == SS_GDI_KIND_ICONCUR ? 1u : 0u;
     }
+    st.cursor_shown = !ss_gdi_cursor_display_count || ss_gdi_cursor_display_count() >= 0 ? 1u : 0u;
     ss_win_pointer_get(&st.pointer_x, &st.pointer_y);
     st.pending_events = ss_input_host_pending();
     st.screen_w = ss_screen_w();

@@ -220,6 +220,43 @@ describe("IdleDriver: the engine's idle in wall-clock mode", () => {
     expect(r.dropped.at(-1)?.[0]).toBe(4);
   });
 
+  it('relative motions (under Pointer Lock, issue #2252) add up in the queue: none is lost to the bound, the engine gets their sum', () => {
+    const r = rig({ maxQueue: 2 });
+    const rel = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.MOVE_REL, x, y, data: 0 });
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    expect(r.d.submit(rel(1, 0), 2, 0)).toBe('queued');
+    expect(r.d.submit(rel(2, -1), 3, 0)).toBe('queued');
+    expect(r.d.submit(rel(3, 1), 4, 0)).toBe('queued');
+    expect(r.d.submit(down(5, 5), 5, 0)).toBe('queued');
+    expect(r.d.stats.overflow).toBe(0);
+    expect(r.d.stats.merged).toBe(2);
+    expect(r.dropped).toEqual([
+      [2, 'merged into a later move'],
+      [3, 'merged into a later move'],
+    ]);
+    r.calls.length = 0;
+    r.idle(2, 10, 0);
+    expect(r.calls).toEqual(['mouse 14 6 0 0', 'mouse 2 5 5 0']);
+  });
+
+  it('a relative motion is not dropped at the bound: queued past it, and the motions after it add up into it (issue #2252)', () => {
+    const r = rig({ maxQueue: 2 });
+    const rel = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.MOVE_REL, x, y, data: 0 });
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    expect(r.d.submit(rel(1, 0), 2, 0)).toBe('queued');
+    expect(r.d.submit(down(1, 1), 3, 0)).toBe('queued'); // the queue is at its bound now
+    expect(r.d.submit(rel(2, -1), 4, 0)).toBe('queued'); // past the bound: not dropped
+    expect(r.d.submit(rel(3, 1), 5, 0)).toBe('queued'); // merged into the motion past the bound
+    expect(r.d.submit(kd, 6, 0)).toBe('dropped'); // a key still waits for the bound
+    expect(r.d.stats.overflow).toBe(1);
+    expect(r.d.stats.merged).toBe(1);
+    r.calls.length = 0;
+    r.idle(2, 10, 0);
+    expect(r.calls).toEqual(['mouse 14 1 0 0', 'mouse 2 1 1 0', 'mouse 14 5 0 0']);
+  });
+
   it('events given at one idle are reported as processed at the next idle, with that instant', () => {
     const r = rig();
     r.idle(1, 0, 0);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { IN, type RawInput } from '../../src/input/events.ts';
 import { newRingBuffer, RingReader, RingWriter } from '../../src/input/ring.ts';
+import { InputTracker } from '../../src/input/tracker.ts';
 import { IdleDriver, type EngineInput } from '../../src/engine/idle-driver.ts';
 import {
   giveToDriver,
@@ -236,6 +237,38 @@ describe('the input path: the page order holds between the ring, the scheduler p
     s.idle();
     expect(s.log).toEqual(['mouse:3', 'mouse:4']);
     expect(s.processed).toEqual([[1, 2, 3, 4]]);
+  });
+
+  it('relative motions (issue #2252) of one target merge at the idle into one motion by their sum; an absolute move ends the run; every number is answered', () => {
+    const rel = (x: number): RawInput => ({ k: 'mouse', kind: IN.MOVE_REL, x, y: 0, data: 0 });
+    const s = sim();
+    s.idle();
+    s.write(1, rel(1));
+    s.write(2, rel(2));
+    s.write(3, rel(4));
+    s.write(4, move(9));
+    s.write(5, rel(5));
+    s.idle();
+    expect(s.log).toEqual(['mouse:7', 'mouse:9', 'mouse:5']);
+    s.idle();
+    expect(s.processed).toEqual([[1, 2, 3, 4, 5]]);
+  });
+
+  it('motions under the lock that cross the screen edge (issue #2252) merge into the change of the page point, so the engine ends where the page is', () => {
+    const sent: RawInput[] = [];
+    const page = new InputTracker((e) => sent.push(e));
+    page.pointer({ x: 1900, y: 500, buttons: 1 });
+    sent.length = 0;
+    page.relative(30, 0); // clamped to 1919: 19 sent
+    page.relative(-50, 0); // 1869
+    page.relative(50, 0); // 1919: 50 sent
+    page.relative(60, 0); // at the edge: nothing
+    const s = sim();
+    s.idle();
+    sent.forEach((ev, i) => s.write(i + 1, ev));
+    s.idle();
+    expect(s.log).toEqual(['mouse:19']);
+    expect(page.point).toEqual({ x: 1919, y: 500 });
   });
 
   it('an inline move is handed on with every number merged into it, before the input that ends it', () => {

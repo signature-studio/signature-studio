@@ -31,6 +31,19 @@ describe('the input ring', () => {
     expect(got[0]?.tPage).toBe(1.7e12 + 0.25);
     expect(r.pending).toBe(0);
   });
+  it('carries a relative motion (issue #2252, MOVE_REL) as a record of its own, so the engine does not merge it into a point', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const evs: RawInput[] = [
+      { k: 'mouse', kind: IN.MOVE_REL, x: 60, y: -20, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: -200, y: 0, data: 0 },
+    ];
+    evs.forEach((e, i) => expect(w.push(i + 1, i + 0.5, e)).toBe(true));
+    const got: RawInput[] = [];
+    r.drain((x) => got.push(x.ev));
+    expect(got).toEqual(evs);
+  });
   it('carries the character a key types and the lock state in its ext word, unchanged', () => {
     const sab = newRingBuffer(),
       w = new RingWriter(sab),

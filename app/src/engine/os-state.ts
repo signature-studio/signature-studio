@@ -9,6 +9,8 @@ export interface OsState {
   cursorIdc: number;
   cursorShared: boolean;
   cursorMade: boolean;
+  /** Issue #2252: false while the guest hides its cursor (a drag under Pointer Lock is asked for only then) */
+  cursorShown: boolean;
   title: string;
   screenW: number;
   screenH: number;
@@ -25,6 +27,7 @@ export function osStateOf(v: AppView, lastTitle: string): OsState {
     cursorIdc: v.cursorIdc,
     cursorShared: v.cursorShared,
     cursorMade: v.cursorMade,
+    cursorShown: v.cursorShown,
     title: act ? act.title.trim() : lastTitle,
     screenW: v.screenW ?? 0,
     screenH: v.screenH ?? 0,
@@ -33,7 +36,7 @@ export function osStateOf(v: AppView, lastTitle: string): OsState {
 
 /** a change of the key is a change of the state: the Worker posts `osstate` only then */
 export const osStateKey = (s: OsState): string =>
-  `${s.cursor}/${s.cursorIdc}/${s.cursorShared ? 1 : 0}/${s.cursorMade ? 1 : 0}/${s.screenW}x${s.screenH}/${s.title}`;
+  `${s.cursor}/${s.cursorIdc}/${s.cursorShared ? 1 : 0}/${s.cursorMade ? 1 : 0}/${s.cursorShown ? 1 : 0}/${s.screenW}x${s.screenH}/${s.title}`;
 
 /** what one view of the engine asks the page to be posted: the cursor picture (before the osstate that names its handle), and the osstate when its key changed */
 export interface OsStatePosts {

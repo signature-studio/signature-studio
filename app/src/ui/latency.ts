@@ -146,7 +146,7 @@ export class LatencyTracker {
         this.buttons.add(ev.data);
         held = true;
       } else if (ev.kind === IN.BUP) this.buttons.delete(ev.data);
-      else if (ev.kind === IN.MOVE) held = this.buttons.size > 0;
+      else if (ev.kind === IN.MOVE || ev.kind === IN.MOVE_REL) held = this.buttons.size > 0;
     }
     const r: LatencyRecord = {
       seq,

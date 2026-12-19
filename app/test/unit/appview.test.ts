@@ -45,6 +45,7 @@ describe('the layout is the one of lift/runtime/ss_appview.h (read from the file
     expect(c).toMatch(
       /offsetof\(ss_av_state, seq\) == 16 && offsetof\(ss_av_state, cursor\) == 20 && offsetof\(ss_av_state, pointer_x\) == 32 && offsetof\(ss_av_state, n_windows\) == 44/,
     );
+    expect(c).toMatch(/offsetof\(ss_av_state, cursor_shown\) == 60/);
   });
   it('the struct declares the fields in the order the reader assumes', () => {
     const win = /typedef struct \{([^}]*)\} ss_av_window;/.exec(h)?.[1] ?? '';
@@ -53,7 +54,7 @@ describe('the layout is the one of lift/runtime/ss_appview.h (read from the file
     );
     const st = /typedef struct \{([^}]*)\} ss_av_state;/.exec(h)?.[1] ?? '';
     expect(st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
-      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t reserved[2]; ss_av_window windows[SS_AV_MAX_WINDOWS];',
+      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t cursor_shown; uint32_t reserved[1]; ss_av_window windows[SS_AV_MAX_WINDOWS];',
     );
   });
 });

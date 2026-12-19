@@ -326,8 +326,9 @@ export class EngineClient {
     // An event the ring refuses goes by message, and so does each event after it until the Worker has handled that message (RingWriter.push): the order of the page's input is kept (#2040)
     if (this.ring) {
       if (this.ring.push(seq, tPage, ev)) {
-        if (ev.k !== 'mouse' || ev.kind !== IN.MOVE) this.ringStats.wakes += this.ring.notify();
-        else this.wakeOnFrame();
+        // a move (absolute, or relative under Pointer Lock: issue #2252) wakes the Worker once per frame, not per event
+        if (ev.k === 'mouse' && (ev.kind === IN.MOVE || ev.kind === IN.MOVE_REL)) this.wakeOnFrame();
+        else this.ringStats.wakes += this.ring.notify();
         return;
       }
       this.ring.noteMessage();

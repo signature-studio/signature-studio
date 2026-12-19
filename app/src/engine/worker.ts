@@ -30,7 +30,7 @@ import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts'
 import { sceneGen, sceneLayoutLids } from './desk-gl.ts';
 import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader } from '../input/ring.ts';
-import { IN, SC, isPointerMove, type RawInput } from '../input/events.ts';
+import { IN, SC, isPointerMove, isRelativeMove, type RawInput } from '../input/events.ts';
 import {
   giveToDriver,
   injectionsOf,
@@ -618,7 +618,7 @@ function inputPoll(ptr: number, max: number): number {
     }
     i32[o + 5] = t.seqs[t.seqs.length - 1]!.seq;
     i32[o + 7] = 0;
-    if (isPointerMove(ev)) lastMoveInjectAt = performance.now();
+    if (isPointerMove(ev) || isRelativeMove(ev)) lastMoveInjectAt = performance.now();
     inlineStaged.push(t);
   };
   // syscmd and any later kind stay in the ring (with what follows them) for the idle: takeAtPoll stops there

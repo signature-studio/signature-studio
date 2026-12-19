@@ -224,6 +224,8 @@ export type FromWorker =
       cursorIdc: number;
       cursorShared: boolean;
       cursorMade: boolean;
+      /** Issue #2252: false while the guest hides its cursor */
+      cursorShown: boolean;
       title: string;
       /** the size of the virtual screen the guest is told (0 from a build that does not report it) */ screenW: number;
       screenH: number;

@@ -2399,6 +2399,7 @@ int ss_win_input_view(uint64_t hwnd, ss_win_iview *v) { (void)hwnd; (void)v; ret
 void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
 void ss_win_pointer_get(int32_t *x, int32_t *y) { (void)x; (void)y; }
 void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy) { (void)dx; (void)dy; }
 void ss_win_pointer_reclamp(void) { }
 uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
@@ -5038,6 +5039,7 @@ void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = 0; *y = 0; }
 void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
 void ss_win_pointer_reclamp(void) { }
 void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy) { (void)dx; (void)dy; }
 uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
 int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
 int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
@@ -5209,6 +5211,213 @@ fn undo_redo_key_chords_round_trip_through_input() {
     assert!(
         run.status.success(),
         "undo/redo input test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+const C_INPUT_RELATIVE_MOTION_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sys.h"
+#include "ss_gdc.h"
+#include "ss_screen.h"
+#include "ss_thread.h"
+#include "ss_win.h"
+#include "ss_cursor.h"
+#include "ss_input.h"
+#include "ss_sysmetrics.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint64_t ss_sys_clock_ticks(void) { return 0; }
+unsigned ss_thread_current(void) { return 0; }
+int ss_thread_in_message_wait(unsigned idx) { (void)idx; return 0; }
+void ss_thread_log_locks(const char *what) { (void)what; }
+void ss_thread_wake_check(void) { }
+
+static ss_tqueue g_q;
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return &g_q;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx; (void)hwnd; (void)msg; (void)wp; (void)lp;
+    return 1;
+}
+
+/* The guest pointer as the window runtime keeps it, and the host's last point. While the cursor is hidden (the display count is negative) a host point moves the guest position by its change
+ * since the last host point (ss_win.c ss_win_host_pointer_set); while it is shown the host point is the position. The screen clamps both (ss_win.c clamp_x / clamp_y). */
+static int32_t g_ptx, g_pty, g_hostx, g_hosty;
+static int g_hidden;
+static int32_t clamp_to(int32_t v, int32_t max) { return v < 0 ? 0 : v > max ? max : v; }
+void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = g_ptx; *y = g_pty; }
+void ss_win_pointer_set(int32_t x, int32_t y) { g_ptx = clamp_to(x, SS_GDC_HORZRES - 1); g_pty = clamp_to(y, SS_GDC_VERTRES - 1); }
+void ss_win_host_pointer_set(int32_t x, int32_t y)
+{
+    int32_t nx = clamp_to(x, SS_GDC_HORZRES - 1), ny = clamp_to(y, SS_GDC_VERTRES - 1);
+
+    if (g_hidden) {
+        g_ptx = clamp_to(g_ptx + (nx - g_hostx), SS_GDC_HORZRES - 1);
+        g_pty = clamp_to(g_pty + (ny - g_hosty), SS_GDC_VERTRES - 1);
+    } else {
+        g_ptx = nx;
+        g_pty = ny;
+    }
+    g_hostx = nx;
+    g_hosty = ny;
+}
+void ss_win_pointer_rel(int32_t dx, int32_t dy)
+{
+    g_ptx = clamp_to((int32_t)((int64_t)g_ptx + dx), SS_GDC_HORZRES - 1);
+    g_pty = clamp_to((int32_t)((int64_t)g_pty + dy), SS_GDC_VERTRES - 1);
+    g_hostx = clamp_to((int32_t)((int64_t)g_hostx + dx), SS_GDC_HORZRES - 1);
+    g_hosty = clamp_to((int32_t)((int64_t)g_hosty + dy), SS_GDC_VERTRES - 1);
+}
+void ss_win_pointer_reclamp(void) { }
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
+int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h) { (void)hwnd; (void)w; (void)h; }
+int ss_win_input_view(uint64_t hwnd, ss_win_iview *v) { (void)hwnd; (void)v; return 0; }
+uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return 0; }
+uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
+uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
+unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)root; (void)x; (void)y; (void)out; (void)max; return 0; }
+uint64_t ss_win_input_active(void) { return 0; }
+unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
+void ss_win_input_note(const char *what, uint32_t target_lid) { (void)what; (void)target_lid; }
+uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)api; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+void ss_win_input_showwindow(const char *api, uint64_t hwnd, int cmd) { (void)api; (void)hwnd; (void)cmd; }
+void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
+unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; return 0; }
+int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result)
+{
+    (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result;
+    return 0;
+}
+void ss_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result)
+{
+    (void)phase; (void)api; (void)h; (void)msg; (void)wp; (void)lp; (void)result; (void)has_result;
+}
+int ss_win_api_trace_on(void) { return 0; }
+
+int main(void)
+{
+    int32_t x = 0, y = 0;
+
+    /* a knob drag with the cursor hidden: the browser's point reaches the screen edge (x 1900 -> 1919 is the last the page can report) and the drag goes on as relative motion */
+    g_hidden = 1;
+    CHECK(ss_input_host_mouse(SS_IN_MOVE, 1900, 500, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1900 && y == 500);
+    CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 100, 0, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1919 && y == 500); /* the guest position is on the screen edge: it clamps there, as a move does */
+    CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, -600, 40, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1319 && y == 540); /* the drag comes back from the edge by the full relative motion */
+    /* the button up carries the page's own point, the one the lock moved to: it adds no motion of its own (the relative motion moved the host point too) */
+    CHECK(ss_input_host_mouse(SS_IN_BUP, 1319, 540, SS_IN_BTN_L) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1319 && y == 540);
+    /* a button down at the same point then a further relative motion: the drag goes on from there */
+    CHECK(ss_input_host_mouse(SS_IN_BDOWN, 1319, 540, SS_IN_BTN_L) == 1);
+    CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 25, -40, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1344 && y == 500);
+    CHECK(ss_input_host_mouse(SS_IN_BUP, 1344, 500, SS_IN_BTN_L) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 1344 && y == 500);
+    CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, -5000, -5000, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 0 && y == 0);
+    /* with the cursor shown a relative motion moves the same way: the guest position is the one it reads */
+    g_hidden = 0;
+    CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 7, 9, 0) == 1);
+    ss_input_pointer(&x, &y);
+    CHECK(x == 7 && y == 9);
+    return 0;
+}
+"#;
+
+#[test]
+fn relative_pointer_motion_carries_a_drag_past_the_screen_edge() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_relative_motion_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_INPUT_RELATIVE_MOTION_HARNESS).expect("write C relative motion harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_input.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile relative motion test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled relative motion test");
+
+    assert!(
+        run.status.success(),
+        "relative motion test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
