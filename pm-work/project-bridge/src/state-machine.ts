@@ -66,14 +66,14 @@ export const createInitialIssueRecord = (
   updatedAt: now,
 });
 
-const resetCycleCounters = (record: IssueRecord): IssueRecord => ({
+const resetCycleCounters = (record: IssueRecord, preserveSlowUsed = false): IssueRecord => ({
   ...record,
   substantiveFailures: 0,
   lastFailureSignature: null,
   consecutiveIdenticalFailures: 0,
   changesRequestedShas: [],
   decomposeRequestCount: 0,
-  modelTier: "primary",
+  modelTier: preserveSlowUsed && record.modelTier === "slow_used" ? "slow_used" : "primary",
   haltedReason: null,
 });
 
@@ -315,16 +315,44 @@ export const transition = (
     }
 
     case "blocker.closed": {
-      if (!base.blockedBy.includes(event.blockerNumber)) return { next: base, effects: [] };
-      const blockedBy = base.blockedBy.filter((n) => n !== event.blockerNumber);
-      const updated: IssueRecord = { ...base, blockedBy, updatedAt: now };
-      if (blockedBy.length > 0 || !updated.isTask || !updated.authorTrusted)
+      if (base.state === "Done") return { next: base, effects: [] };
+      const fromLiveGraph = event.liveOpenBlockedBy !== undefined;
+      if (!fromLiveGraph && !base.blockedBy.includes(event.blockerNumber)) {
+        return { next: base, effects: [] };
+      }
+      const blockedBy = fromLiveGraph
+        ? uniqueSorted(event.liveOpenBlockedBy!.filter((n) => n !== event.blockerNumber))
+        : base.blockedBy.filter((n) => n !== event.blockerNumber);
+      const updated: IssueRecord = {
+        ...base,
+        nodeId: event.nodeId ?? base.nodeId,
+        isTask: event.isTask ?? base.isTask,
+        authorTrusted: event.authorTrusted ?? base.authorTrusted,
+        blockedBy,
+        updatedAt: now,
+      };
+      if (
+        blockedBy.length > 0 ||
+        !updated.isTask ||
+        !updated.authorTrusted ||
+        updated.activePrNumber !== null ||
+        event.hasNeedsOwnerLabel === true
+      ) {
         return { next: updated, effects: [] };
+      }
       if (updated.state === "Backlog" && updated.haltedReason === null) {
         return launchWorker(updated, "unblocked", now, event.killSwitch);
       }
-      if (updated.state === "Halted" && updated.haltedReason !== "needs_owner") {
-        return launchWorker(resetCycleCounters(updated), "unblocked-retry", now, event.killSwitch);
+      if (
+        updated.state === "Halted" &&
+        (event.hasNeedsOwnerLabel === false || updated.haltedReason !== "needs_owner")
+      ) {
+        return launchWorker(
+          resetCycleCounters(updated, true),
+          "unblocked-retry",
+          now,
+          event.killSwitch,
+        );
       }
       return { next: updated, effects: [] };
     }

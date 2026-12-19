@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
 import {
   fetchAllIssueComments,
+  fetchBlockingDependents,
   fetchCommitCheckRuns,
   fetchOpenBlockedBy,
+  hasCodeQlCheckAnnotations,
   hasOcPmApproval,
   inspectCommitChecks,
 } from '../../pm-work/project-bridge/src/github.ts';
@@ -257,6 +259,194 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
         assert.equal(comments.truncated, false);
         assert.equal(comments.items.length, 101);
       },
+    );
+  });
+
+  it('fetchBlockingDependents normalizes GraphQL Bot authors, detects needs-owner/truncated labels, and fails closed on unreadable blockedBy', async () => {
+    let gqlCalls = 0;
+    await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        gqlCalls++;
+        if (String(body.query).includes('blocking(')) {
+          if (body.variables.cursor === null) {
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    blocking: {
+                      pageInfo: { hasNextPage: true, endCursor: 'p2' },
+                      nodes: [
+                        {
+                          id: 'I_2338',
+                          number: 2338,
+                          state: 'OPEN',
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [{ number: 2520, state: 'OPEN' }], // tests read-after-write lag exclusion
+                          },
+                        },
+                        {
+                          id: 'I_2377',
+                          number: 2377,
+                          state: 'OPEN',
+                          author: { __typename: 'User', login: 'pycabbage' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'needs-owner' }] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [{ number: 2520, state: 'CLOSED' }],
+                          },
+                        },
+                        {
+                          id: 'I_2302',
+                          number: 2302,
+                          state: 'OPEN',
+                          author: { __typename: 'User', login: 'outsider' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: true }, nodes: [] }, // truncated labels -> fail-closed needs-owner=true
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [
+                              { number: 2520, state: 'CLOSED' },
+                              { number: 2519, state: 'OPEN' },
+                            ],
+                          },
+                        },
+                        {
+                          id: 'I_2400',
+                          number: 2400,
+                          state: 'OPEN',
+                          author: { __typename: 'User', login: 'pycabbage' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [null], // unreadable blocker -> fallback fetchOpenBlockedBy -> throws -> skipped fail-closed
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_2500',
+                        number: 2500,
+                        state: 'CLOSED',
+                        author: { __typename: 'User', login: 'pycabbage' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        // Fallback fetchOpenBlockedBy for #2400 fails closed on unreadable node
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] },
+              },
+            },
+          },
+        });
+      },
+      async () => {
+        const deps = await fetchBlockingDependents('tok', 2520);
+        assert.equal(gqlCalls, 3);
+        assert.deepEqual(deps, [
+          {
+            issueNumber: 2302,
+            nodeId: 'I_2302',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: false,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [2519],
+          },
+          {
+            issueNumber: 2338,
+            nodeId: 'I_2338',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+          },
+          {
+            issueNumber: 2377,
+            nodeId: 'I_2377',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [],
+          },
+          {
+            issueNumber: 2500,
+            nodeId: 'I_2500',
+            isOpen: false,
+            isTask: false,
+            authorTrusted: false,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+          },
+        ]);
+      },
+    );
+
+    // hasCodeQlCheckAnnotations detects completed success CodeQL check-run with annotations_count > 0 only
+    assert.equal(
+      hasCodeQlCheckAnnotations([
+        {
+          id: 1,
+          name: 'CodeQL',
+          app: { slug: 'github-advanced-security' },
+          status: 'completed',
+          conclusion: 'success',
+          output: { annotations_count: 1 },
+        },
+      ]),
+      true,
+    );
+    assert.equal(
+      hasCodeQlCheckAnnotations([
+        {
+          id: 1,
+          name: 'CodeQL',
+          app: { slug: 'github-advanced-security' },
+          status: 'completed',
+          conclusion: 'success',
+          output: { annotations_count: 1 },
+        },
+        {
+          id: 2,
+          name: 'CodeQL',
+          app: { slug: 'github-advanced-security' },
+          status: 'completed',
+          conclusion: 'success',
+          output: { annotations_count: 0 },
+        },
+      ]),
+      false,
     );
   });
 });

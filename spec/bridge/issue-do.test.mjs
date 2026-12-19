@@ -504,4 +504,151 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       /Invalid closed client-error retry payload/,
     );
   });
+
+  it('Bug 1 (#1453): issue.closed reconciles live GitHub blocking dependents atomically (auto-resets former-Halted without needs-owner, keeps needs-owner Halted)', () => {
+    const store = new BridgeSqlStore(createMemorySql());
+    store.seedIssues(
+      [
+        { issueNumber: 2520, state: 'Running', isTask: true, authorTrusted: true, blockedBy: [] },
+        // #2338: Halted with stale blockedBy=[] in DO (native blocked_by -> #2520 added after halt) and needs-owner cleared
+        {
+          issueNumber: 2338,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [],
+          haltedReason: 'identical_failure',
+        },
+        // #2377: Halted WITH needs-owner label still attached (even with blockedBy=[2520] in SQL!) -> MUST stay Halted
+        {
+          issueNumber: 2377,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [2520],
+          haltedReason: 'identical_failure',
+        },
+        // #2302: Halted WITHOUT needs-owner, still blocked by #2519 -> stays Halted with synced blockedBy=[2519]
+        {
+          issueNumber: 2302,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [],
+          haltedReason: 'substantive_cap',
+        },
+      ],
+      T0,
+    );
+    // Simulate #2338 having exhausted 10 attempts and single-shot slow_used prior to halt
+    const prior2338 = store.getIssue(2338);
+    store.upsertIssue({
+      ...prior2338,
+      attemptCount: 10,
+      substantiveFailures: 8,
+      consecutiveIdenticalFailures: 4,
+      modelTier: 'slow_used',
+    });
+
+    const closed = store.applyEvent(
+      2520,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 2338,
+            nodeId: 'I_2338',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+          },
+          {
+            issueNumber: 2377,
+            nodeId: 'I_2377',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [],
+          },
+          {
+            issueNumber: 2302,
+            nodeId: 'I_2302',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [2519],
+          },
+          {
+            issueNumber: 2389,
+            nodeId: 'I_2389',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+          },
+        ],
+      },
+      T0 + 1000,
+    );
+
+    assert.equal(closed.record.state, 'Done');
+    assert.deepEqual(
+      closed.unblockedIssues.sort((a, b) => a - b),
+      [2338, 2377, 2389],
+    );
+
+    // #2338 auto-reset & dispatched with monotonic attemptCount=11 and slow_used preserved
+    const after2338 = store.getIssue(2338);
+    assert.equal(after2338?.state, 'Running');
+    assert.equal(after2338?.attemptCount, 11);
+    assert.equal(after2338?.substantiveFailures, 0);
+    assert.equal(after2338?.consecutiveIdenticalFailures, 0);
+    assert.equal(after2338?.haltedReason, null);
+    assert.equal(after2338?.modelTier, 'slow_used');
+    assert.deepEqual(after2338?.blockedBy, []);
+    assert.equal(
+      closed.effects.some(
+        (e) =>
+          e.kind === 'dispatch-worker' &&
+          e.issueNumber === 2338 &&
+          e.attempt === 11 &&
+          e.modelTier === 'primary' &&
+          e.reason === 'unblocked-retry',
+      ),
+      true,
+    );
+
+    // #2377 kept strictly Halted because needs-owner label is still present
+    const after2377 = store.getIssue(2377);
+    assert.equal(after2377?.state, 'Halted');
+    assert.equal(after2377?.haltedReason, 'identical_failure');
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2377),
+      false,
+    );
+
+    // #2302 stays Halted and syncs remaining open blocker [2519]
+    const after2302 = store.getIssue(2302);
+    assert.equal(after2302?.state, 'Halted');
+    assert.deepEqual(after2302?.blockedBy, [2519]);
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2302),
+      false,
+    );
+
+    // #2389 (unseeded native dependent) initialized & launched cleanly
+    const after2389 = store.getIssue(2389);
+    assert.equal(after2389?.state, 'Running');
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2389 && e.reason === 'unblocked'),
+      true,
+    );
+  });
 });

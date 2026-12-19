@@ -132,6 +132,8 @@ const isResetCommand = (body: string): boolean =>
 
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
 const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
+const CODEQL_BLOCKED_RE =
+  /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->/i;
 const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
 const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
@@ -326,6 +328,17 @@ export const normalizeWebhook = (
               ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
             },
             event: { type: "pr.conflict", headSha: null, killSwitch },
+          };
+        }
+        const codeQlMatch = CODEQL_BLOCKED_RE.exec(body.trimStart());
+        if (codeQlMatch?.[1] && codeQlMatch[2]) {
+          const prNumber = Number.parseInt(codeQlMatch[1], 10);
+          const headSha = codeQlMatch[2].toLowerCase();
+          return {
+            kind: "issue-event",
+            issueNumber,
+            idempotencyKey: `codeql-blocked:${prNumber}:${headSha}`,
+            event: { type: "ci.failed", headSha, checkName: "CodeQL", killSwitch },
           };
         }
         const drainMatch = CLIENT_ERROR_DRAIN_RE.exec(body.trimStart());

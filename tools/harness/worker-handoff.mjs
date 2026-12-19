@@ -19,6 +19,7 @@ import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef }
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v3:llm-review:changes-requested -->';
 const BRIDGE_DISPATCH_MARKER_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]*\}) -->/;
 const WORKER_REPORT_MARKER_RE = /^<!--\s*harness-v3:report\s+(\{[^\n]*\})\s*-->\s*/;
+const CODEQL_BLOCKED_MARKER_RE = /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->\s*/i;
 
 const MERGE_CONFLICT_RESET_REASONS = new Set([
   'operator-sendback',
@@ -555,11 +556,45 @@ export function inspectPrReviewVerdicts(prReviews = [], headSha = '') {
   return { hasApproved, hasPendingChangesRequested };
 }
 
+export function extractActiveCodeQlBlocked(comments = []) {
+  if (!Array.isArray(comments)) return null;
+  let active = null;
+  for (let i = 0; i < comments.length; i += 1) {
+    const c = comments[i];
+    const login = String(c?.user?.login ?? '');
+    if (login !== WORKER_BOT_LOGIN) continue;
+    const body = typeof c?.body === 'string' ? c.body.trim() : '';
+    if (!body) continue;
+    const ev = parseWorkerReportEvent(body);
+    if (ev === 'worker.pr_opened') {
+      active = null;
+      continue;
+    }
+    if (ev === 'worker.failed' && active) {
+      active = { ...active, supersededByFailure: true };
+      continue;
+    }
+    const m = CODEQL_BLOCKED_MARKER_RE.exec(body);
+    if (!m) continue;
+    const detail = body.slice(m[0].length).trim();
+    if (!detail) continue;
+    active = {
+      prNumber: Number(m[1]),
+      headSha: m[2].toLowerCase(),
+      createdAt: String(c?.created_at ?? ''),
+      excerpt: detail.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+      supersededByFailure: false,
+    };
+  }
+  return active;
+}
+
 export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = []) {
   const history = analyzeMergeConflictHistory(comments);
   if (!history.activeMergeConflict || history.conflictRetries > 1) return false;
   if (inspectPrReviewVerdicts(prReviews).hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (extractActiveCodeQlBlocked(comments)) return false;
   if (formatFailingCheckRuns(checkRuns)) return false;
   return true;
 }
@@ -570,6 +605,7 @@ export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], c
   const verdicts = inspectPrReviewVerdicts(prReviews, headSha);
   if (!verdicts.hasApproved || verdicts.hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (extractActiveCodeQlBlocked(comments)) return false;
   if (formatFailingCheckRuns(checkRuns)) return false;
   return true;
 }
@@ -577,12 +613,17 @@ export function isUpToDateMergeConflictRecovery(comments = [], prReviews = [], c
 export function isCiRerunEligible(comments = [], prReviews = [], checkRuns = []) {
   if (inspectPrReviewVerdicts(prReviews).hasPendingChangesRequested) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (extractActiveCodeQlBlocked(comments)) return false;
   if (!formatFailingCheckRuns(checkRuns)) return false;
   return true;
 }
 
 export function shouldGenerateHandoff(comments = [], prReviews = []) {
-  return extractReviewFeedback(comments, prReviews).length > 0 || extractFailedSummaries(comments).length > 0;
+  return (
+    extractReviewFeedback(comments, prReviews).length > 0 ||
+    extractFailedSummaries(comments).length > 0 ||
+    Boolean(extractActiveCodeQlBlocked(comments))
+  );
 }
 
 /** Extracts up to the 3 most recent failed worker attempt summaries from Issue comments (model-router.mjs:981-995). */
@@ -886,6 +927,12 @@ export function buildHandoffMarkdown({
   // Reverse feedback to newest-first so the latest blocking PR review survives 8,000-char truncation (matching V2).
   const feedback = extractReviewFeedback(comments, prReviews).reverse();
   const failedSummaries = extractFailedSummaries(comments);
+  const activeCodeQlBlocked = extractActiveCodeQlBlocked(comments);
+  const codeQlBlocks = activeCodeQlBlocked
+    ? [
+        `### CodeQL Ruleset Block on PR #${activeCodeQlBlocked.prNumber}${activeCodeQlBlocked.createdAt ? ` (${activeCodeQlBlocked.createdAt})` : ''}\n${activeCodeQlBlocked.excerpt}`,
+      ]
+    : [];
   const feedbackBlocks = feedback.map(
     (f) => `### Feedback from @${f.author}${f.createdAt ? ` (${f.createdAt})` : ''}\n${f.excerpt}`,
   );
@@ -894,10 +941,19 @@ export function buildHandoffMarkdown({
   );
   const effectiveFailureSummary = failReason
     ? formatAttemptFailureExcerpt(failReason, { maxLines: 45, maxChars: 5500 })
-    : failedSummaries.length > 0
-      ? failedSummaries[failedSummaries.length - 1].excerpt
-      : '(none recorded)';
-  const priorNotes = [priorSummary ? String(priorSummary).trim() : '', ...feedbackBlocks, ...failedBlocks]
+    : activeCodeQlBlocked && !activeCodeQlBlocked.supersededByFailure
+      ? activeCodeQlBlocked.excerpt
+      : failedSummaries.length > 0
+        ? failedSummaries[failedSummaries.length - 1].excerpt
+        : activeCodeQlBlocked
+          ? activeCodeQlBlocked.excerpt
+          : '(none recorded)';
+  const priorNotes = [
+    priorSummary ? String(priorSummary).trim() : '',
+    ...codeQlBlocks,
+    ...feedbackBlocks,
+    ...failedBlocks,
+  ]
     .filter(Boolean)
     .join('\n\n');
 

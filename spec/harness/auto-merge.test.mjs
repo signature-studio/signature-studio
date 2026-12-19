@@ -23,13 +23,16 @@ import {
   evaluateLivePrAutoMerge,
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
+  fetchCodeQlBlockingDetails,
   fetchDependabotExternalCheckRuns,
   fetchSinglePrMergeQueueEntry,
   isCancelledMatrixPlaceholderCheck,
+  isCodeQlAlertBlocking,
   isDependabotAllowedFiles,
   isDependabotPr,
   isLlmReviewCheck,
   matchesDependabotRunTitle,
+  notifyCodeQlBlocked,
   notifyMergeConflict,
   reconcileStaleArmedPrs,
   releaseDeferredPrsAfterDisarm,
@@ -1227,6 +1230,283 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(rules.hasCodeScanningCodeQl, true);
     assert.equal(rules.hasMergeQueue, true);
     assert.equal(rules.requiredContexts.has(CHECK_TIER0), true);
+  });
+
+  it('Bug 2 (#1443): detects CodeQL ruleset split-brain (PR #2559 class), disarms armed PR, bounces worker once per SHA, and ignores non-blocking warnings', () => {
+    // 1. Ruleset threshold matching: alert #280 (error + medium) blocks; alert #279 (warning + medium) does NOT block
+    const rules28476868 = extractEnforcedBranchChecks([
+      {
+        type: 'code_scanning',
+        parameters: {
+          code_scanning_tools: [
+            { tool: 'CodeQL', alerts_threshold: 'errors', security_alerts_threshold: 'high_or_higher' },
+          ],
+        },
+      },
+      { type: 'merge_queue' },
+    ]);
+    assert.deepEqual(rules28476868.codeQlTool, {
+      alertsThreshold: 'errors',
+      securityAlertsThreshold: 'high_or_higher',
+    });
+    const alert280 = {
+      number: 280,
+      state: 'open',
+      rule: {
+        id: 'js/bad-code-sanitization',
+        description: 'Improper code sanitization',
+        severity: 'error',
+        security_severity_level: 'medium',
+      },
+      most_recent_instance: {
+        location: { path: 'tools/e2e/scenarios/file/export-mp3.mjs', start_line: 50 },
+        message: { text: 'Code construction depends on an improperly sanitized value.' },
+      },
+      html_url: `https://github.com/${REPO}/security/code-scanning/280`,
+    };
+    const alert279 = {
+      number: 279,
+      state: 'open',
+      rule: {
+        id: 'js/shell-command-injection-from-environment',
+        description: 'Shell command built from environment values',
+        severity: 'warning',
+        security_severity_level: 'medium',
+      },
+      most_recent_instance: {
+        location: { path: 'spec/ci/workflows.test.mjs', start_line: 10 },
+        message: { text: 'warn' },
+      },
+    };
+    assert.equal(isCodeQlAlertBlocking(alert280, rules28476868.codeQlTool), true);
+    assert.equal(isCodeQlAlertBlocking(alert279, rules28476868.codeQlTool), false);
+    assert.equal(isCodeQlAlertBlocking({ ...alert280, state: 'fixed' }, rules28476868.codeQlTool), false);
+
+    // 2. End-to-end runCheckAndMerge on armed worker PR #2559 blocked by CodeQL alert #280:
+    //    disarms stale auto-merge and posts bounded <!-- harness-v3:codeql-blocked --> bounce on Issue #2174
+    const pr2559 = makeWorkerPr({
+      number: 2559,
+      head: { ref: 'agent/issue-2174', sha: HEAD_SHA, repo: { full_name: REPO } },
+      mergeable: true,
+      mergeable_state: 'blocked',
+      auto_merge: { enabled_at: '2026-12-19T15:48:16Z' },
+    });
+    const codeQlCheckWithAnn = {
+      id: 155826525169,
+      name: 'CodeQL',
+      app: { slug: 'github-advanced-security' },
+      status: 'completed',
+      conclusion: 'success',
+      output: {
+        annotations_count: 1,
+        title: '1 new alert including 1 medium severity security vulnerability',
+        summary: '### New alerts',
+      },
+    };
+    const postedBodies = [];
+    const disarmedCalls = [];
+    const execGhVerified = (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge' && args.includes('--disable-auto')) {
+        disarmedCalls.push(args);
+        return '';
+      }
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        postedBodies.push(args[args.indexOf('--body') + 1]);
+        return '';
+      }
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({
+          data: {
+            repository: {
+              mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+              pullRequest: { mergeQueueEntry: null },
+              pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            },
+          },
+        });
+      }
+      const ep = args[args.length - 1];
+      if (ep === `repos/${REPO}/pulls/2559`) return JSON.stringify(pr2559);
+      if (ep.startsWith(`repos/${REPO}/pulls/2559/files`)) {
+        return JSON.stringify([[{ filename: 'app/src/ui/export.ts', status: 'modified' }]]);
+      }
+      if (ep.startsWith(`repos/${REPO}/pulls/2559/reviews`)) return JSON.stringify([[makeApproval()]]);
+      if (ep.startsWith(`repos/${REPO}/commits/${HEAD_SHA}/check-runs`)) {
+        return JSON.stringify([{ check_runs: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn] }]);
+      }
+      if (ep.startsWith(`repos/${REPO}/rules/branches/main`)) {
+        return JSON.stringify([
+          [
+            {
+              type: 'code_scanning',
+              parameters: {
+                code_scanning_tools: [
+                  { tool: 'CodeQL', alerts_threshold: 'errors', security_alerts_threshold: 'high_or_higher' },
+                ],
+              },
+            },
+            { type: 'merge_queue' },
+          ],
+        ]);
+      }
+      if (ep.includes('/code-scanning/alerts')) return JSON.stringify([[alert280]]);
+      if (ep === `repos/${REPO}/issues/2174`) return JSON.stringify({ number: 2174, state: 'open' });
+      if (ep.startsWith(`repos/${REPO}/issues/2174/comments`)) {
+        return JSON.stringify([postedBodies.map((body) => ({ user: { login: WORKER_BOT_LOGIN, type: 'Bot' }, body }))]);
+      }
+      throw new Error(`unexpected gh call: ${args.join(' ')}`);
+    };
+
+    const run1 = runCheckAndMerge({
+      repo: REPO,
+      prNum: 2559,
+      headSha: HEAD_SHA,
+      execGh: execGhVerified,
+      sleepFn: () => {},
+    });
+    assert.equal(run1.decision.action, 'codeql-blocked');
+    assert.equal(run1.decision.issueNumber, 2174);
+    assert.equal(disarmedCalls.length, 1);
+    assert.equal(run1.autoMergeDisarm?.disarmed, true);
+    assert.equal(run1.codeQlNotification?.notified, true);
+    assert.equal(postedBodies.length, 1);
+    assert.match(postedBodies[0], new RegExp(`^<!-- harness-v3:codeql-blocked pr=#2559 sha=${HEAD_SHA} -->`));
+    assert.match(postedBodies[0], /js\/bad-code-sanitization/);
+    assert.match(postedBodies[0], /alert #280/);
+    assert.equal(autoMergeExitCode(run1.decision), 0);
+
+    // Dedup: second notifyCodeQlBlocked on exact same PR+SHA is skipped (bounded bounce!)
+    const dedupRes = notifyCodeQlBlocked({
+      repo: REPO,
+      issueNumber: 2174,
+      prNum: 2559,
+      headSha: HEAD_SHA,
+      alerts: run1.decision.codeQlAlerts,
+      execGh: execGhVerified,
+      issueState: 'open',
+    });
+    assert.equal(dedupRes.notified, false);
+    assert.equal(dedupRes.reason, 'already-notified-sha');
+    assert.equal(postedBodies.length, 1);
+
+    // 3. Verified non-blocking warning-only alert (#279) does NOT falsely bounce
+    const nonBlockingDecision = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable_state: 'blocked' }),
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rules28476868,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: { verified: true, alerts: [] },
+    });
+    assert.equal(nonBlockingDecision.action, 'merge-now');
+
+    // 4. 403 fallback (no security_events permission): uses check-run annotations + github-advanced-security PR comments,
+    //    settles once on poll 0 when auto_merge==null, and confirms codeql-blocked on poll 1!
+    const fallbackDetails = fetchCodeQlBlockingDetails(
+      REPO,
+      2559,
+      HEAD_SHA,
+      codeQlCheckWithAnn,
+      rules28476868.codeQlTool,
+      (args) => {
+        const ep = args[args.length - 1];
+        if (ep.includes('/code-scanning/alerts')) throw new Error('HTTP 403 Resource not accessible by integration');
+        if (ep.startsWith(`repos/${REPO}/pulls/2559/comments`)) {
+          return JSON.stringify([
+            [
+              {
+                user: { login: 'github-advanced-security[bot]' },
+                commit_id: HEAD_SHA,
+                path: 'tools/e2e/scenarios/file/export-mp3.mjs',
+                line: 50,
+                body: `## CodeQL / Improper code sanitization\n\nCode construction depends on an improperly sanitized value.\n\n[Show more details](https://github.com/${REPO}/security/code-scanning/280)`,
+              },
+            ],
+          ]);
+        }
+        if (ep.startsWith(`repos/${REPO}/check-runs/155826525169/annotations`)) {
+          return JSON.stringify([
+            [
+              {
+                path: 'tools/e2e/scenarios/file/export-mp3.mjs',
+                start_line: 50,
+                annotation_level: 'warning',
+                title: 'Improper code sanitization',
+                message: 'Code construction depends on an improperly sanitized value.',
+              },
+            ],
+          ]);
+        }
+        throw new Error(`unexpected fallback gh call: ${args.join(' ')}`);
+      },
+    );
+    assert.equal(fallbackDetails.verified, false);
+    assert.equal(fallbackDetails.alerts.length, 1);
+    assert.equal(fallbackDetails.alerts[0].number, 280);
+
+    const poll0 = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: null }),
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rules28476868,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: fallbackDetails,
+      confirmUnverifiedCodeQlBlock: false,
+    });
+    assert.equal(poll0.action, 'wait');
+    assert.equal(poll0.waitKind, 'codeql-settle');
+    assert.equal(poll0.settleable, true);
+
+    const poll1 = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: null }),
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rules28476868,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: fallbackDetails,
+      confirmUnverifiedCodeQlBlock: true,
+    });
+    assert.equal(poll1.action, 'codeql-blocked');
+    assert.equal(poll1.codeQlAlerts[0].number, 280);
+
+    // 5. Non-worker PR hitting CodeQL split-brain blocks cleanly (and shouldDisarmArmedPr returns true)
+    const nonWorkerBlocked = evaluateAutoMerge({
+      pr: {
+        ...makeWorkerPr({
+          user: { login: 'pycabbage', type: 'User' },
+          head: { ref: 'feat/human-pr', sha: HEAD_SHA, repo: { full_name: REPO } },
+          labels: [{ name: 'auto-merge' }],
+          mergeable_state: 'blocked',
+          auto_merge: { enabled_at: '2026-12-19T15:48:16Z' },
+        }),
+      },
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rules28476868,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: {
+        verified: true,
+        alerts: [
+          {
+            number: 280,
+            ruleId: 'js/bad-code-sanitization',
+            title: 'Improper code sanitization',
+            path: 'app/src/ui/export.ts',
+            line: 10,
+          },
+        ],
+      },
+    });
+    assert.equal(nonWorkerBlocked.action, 'block');
+    assert.equal(
+      shouldDisarmArmedPr(nonWorkerBlocked, { auto_merge: { enabled_at: 'x' }, mergeQueueEntry: null }),
+      true,
+    );
+    assert.equal(shouldDisarmArmedPr(poll1, { auto_merge: { enabled_at: 'x' }, mergeQueueEntry: null }), true);
   });
 });
 

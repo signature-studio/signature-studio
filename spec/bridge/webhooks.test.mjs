@@ -1699,4 +1699,291 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       clearTokenCache();
     }
   });
+
+  it('Bug 1 (#1453) & Bug 2 (#1443) E2E: issues.closed reconciles live blocking dependents (auto-reset former-Halted without needs-owner, keep needs-owner Halted) and codeql-blocked bounces worker once per SHA', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const storage = createMockDoStorage();
+    const doInst = new BridgeStateDO({ storage }, { KILL_SWITCH_KV: ksKv });
+    const stub = wrapDoStub(doInst);
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-unblock-codeql',
+      KILL_SWITCH_KV: ksKv,
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    // Seed #2520 (Foundation), #2338 (Halted without needs-owner, stale blockedBy=[]), #2377 (Halted WITH needs-owner),
+    // and #2174 (InReview on PR #2559 for Bug 2).
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [
+          { issueNumber: 2520, nodeId: 'I_2520', state: 'Running', isTask: true, authorTrusted: true },
+          {
+            issueNumber: 2338,
+            nodeId: 'I_2338',
+            state: 'Halted',
+            isTask: true,
+            authorTrusted: true,
+            blockedBy: [],
+            haltedReason: 'identical_failure',
+          },
+          {
+            issueNumber: 2377,
+            nodeId: 'I_2377',
+            state: 'Halted',
+            isTask: true,
+            authorTrusted: true,
+            blockedBy: [2520],
+            haltedReason: 'identical_failure',
+          },
+          {
+            issueNumber: 2174,
+            nodeId: 'I_2174',
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 2559,
+            activePrSha: SHA40,
+          },
+        ],
+      }),
+    });
+    storage.sql.exec(
+      "UPDATE issues SET attempt_count = 10, substantive_failures = 8, consecutive_identical_failures = 4, model_tier = 'slow_used' WHERE issue_number = 2338",
+    );
+
+    const postedComments = [];
+    let codeQlHasAnnotations = false;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_unblock_cql', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blocking(')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_2338',
+                        number: 2338,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: [{ number: 2520, state: 'CLOSED' }],
+                        },
+                      },
+                      {
+                        id: 'I_2377',
+                        number: 2377,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'needs-owner' }] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: [{ number: 2520, state: 'CLOSED' }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      if (u.includes('/commits/') && u.includes('/check-runs')) {
+        const runs = [
+          { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ...(codeQlHasAnnotations
+            ? [
+                {
+                  id: 2,
+                  name: 'CodeQL',
+                  app: { slug: 'github-advanced-security' },
+                  status: 'completed',
+                  conclusion: 'success',
+                  output: { annotations_count: 1, title: '1 new alert' },
+                },
+              ]
+            : []),
+        ];
+        return Response.json({ total_count: runs.length, check_runs: runs });
+      }
+      if (u.includes('/pulls/2559/reviews')) {
+        return Response.json([{ id: 10, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 }]);
+      }
+      if ((init?.method ?? 'GET') === 'POST' && u.includes('/comments')) {
+        postedComments.push({ url: u, body: JSON.parse(String(init?.body ?? '{}')).body });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    const send = async (event, payload, delivery) => {
+      const body = JSON.stringify(payload);
+      const res = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-unblock-codeql', body),
+            'x-github-event': event,
+            'x-github-delivery': delivery,
+          },
+          body,
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    try {
+      // 1. Bug 1: F7 #2520 closes -> #2338 auto-resets & dispatches primary attempt 11; #2377 stays Halted!
+      const close2520 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2520,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2520',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2520-close',
+      );
+      assert.equal(close2520.state, 'Done');
+      const rec2338 = (await (await stub.fetch('https://do/issue/2338')).json()).issue;
+      assert.equal(rec2338.state, 'Running');
+      assert.equal(rec2338.attemptCount, 11);
+      assert.equal(rec2338.modelTier, 'slow_used');
+      assert.equal(rec2338.haltedReason, null);
+      assert.deepEqual(rec2338.blockedBy, []);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.url.endsWith('/issues/2338/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"attempt":11') &&
+            c.body.includes('"model_tier":"primary"') &&
+            c.body.includes('"reason":"unblocked-retry"'),
+        ),
+        true,
+      );
+      const rec2377 = (await (await stub.fetch('https://do/issue/2377')).json()).issue;
+      assert.equal(rec2377.state, 'Halted');
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2377/comments')),
+        false,
+      );
+
+      // 2. Bug 2 Timing 3: initial check_suite before CodeQL finishes claims check_suite.succeeded;
+      //    later CodeQL check_suite with annotations_count > 0 STILL triggers review-recheck via distinct key!
+      const suite1 = await send(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            conclusion: 'success',
+            head_branch: 'agent/issue-2174',
+            pull_requests: [{ number: 2559, head: { ref: 'agent/issue-2174' } }],
+          },
+        },
+        'del-2559-cs1',
+      );
+      assert.equal(suite1.effects, 1);
+      codeQlHasAnnotations = true;
+      const suite2 = await send(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            conclusion: 'success',
+            head_branch: 'agent/issue-2174',
+            pull_requests: [{ number: 2559, head: { ref: 'agent/issue-2174' } }],
+          },
+        },
+        'del-2559-cs2-codeql',
+      );
+      assert.equal(suite2.effects, 1);
+      assert.equal(
+        postedComments.filter((c) => c.url.endsWith('/issues/2559/comments') && c.body.includes('"review-recheck"'))
+          .length,
+        2,
+      );
+
+      // 3. Bug 2 bounce: oc-worker[bot] posts <!-- harness-v3:codeql-blocked --> -> transitions #2174 InReview -> Running
+      //    and dispatches worker (deduped strictly once per pr+sha; untrusted commenters ignored).
+      const untrustedBounce = normalizeWebhook(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: 'outsider', type: 'User' },
+          issue: { number: 2174, state: 'open' },
+          comment: { body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${SHA40} -->\nspoof` },
+        },
+        false,
+      );
+      assert.equal(untrustedBounce.kind, 'ignore');
+
+      const bouncePayload = {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2174, state: 'open' },
+        comment: {
+          body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${SHA40} -->\nPR #2559 is BLOCKED by CodeQL alert #280.`,
+        },
+      };
+      const bounce1 = await send('issue_comment', bouncePayload, 'del-2174-cql-1');
+      assert.equal(bounce1.duplicate, false);
+      assert.equal(bounce1.state, 'Running');
+      const rec2174 = (await (await stub.fetch('https://do/issue/2174')).json()).issue;
+      assert.equal(rec2174.state, 'Running');
+      assert.equal(rec2174.substantiveFailures, 1);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.url.endsWith('/issues/2174/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"reason":"ci-failure"'),
+        ),
+        true,
+      );
+
+      // Duplicate codeql-blocked comment on same PR+SHA is strictly idempotent
+      const bounce2 = await send('issue_comment', bouncePayload, 'del-2174-cql-2');
+      assert.equal(bounce2.duplicate, true);
+      assert.equal(bounce2.effects, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

@@ -119,6 +119,23 @@ const STALE_PR_RE =
 const CLEAN_STATUS_RE = /in clean status/i;
 const NOT_ARMED_RE = /auto-?merge(?:\s+is)?\s+(?:not enabled|already disabled)|does not have auto-?merge enabled/i;
 const ALREADY_CLOSED_PR_RE = /already closed|already merged|not open/i;
+const GITHUB_ADVANCED_SECURITY_LOGIN = 'github-advanced-security[bot]';
+const CODEQL_ALERT_URL_RE = /\/security\/code-scanning\/([1-9][0-9]*)\b/;
+const ALERT_SEVERITY_RANK = Object.freeze({ error: 3, warning: 2, note: 1 });
+const ALERT_THRESHOLD_MIN_RANK = Object.freeze({
+  none: Number.POSITIVE_INFINITY,
+  errors: 3,
+  errors_and_warnings: 2,
+  all: 1,
+});
+const SEC_SEVERITY_RANK = Object.freeze({ critical: 4, high: 3, medium: 2, low: 1 });
+const SEC_THRESHOLD_MIN_RANK = Object.freeze({
+  none: Number.POSITIVE_INFINITY,
+  critical: 4,
+  high_or_higher: 3,
+  medium_or_higher: 2,
+  all: 1,
+});
 const DEPENDABOT_SHORT = DEPENDABOT_LOGIN.replace(/\[bot\]$/i, '');
 const REVIEW_BOT_SHORT = REVIEW_BOT_LOGIN.replace(/\[bot\]$/i, '');
 
@@ -299,12 +316,34 @@ export function isCancelledMatrixPlaceholderCheck(name = '', run = null, enforce
 
 export function extractEnforcedBranchChecks(branchRules = []) {
   let hasCodeScanningCodeQl = false;
+  let codeQlTool = null;
   let hasMergeQueue = false;
   const requiredContexts = new Set();
   for (const rule of branchRules) {
     if (rule?.type === 'code_scanning') {
       const tools = rule?.parameters?.code_scanning_tools ?? [];
-      if (tools.some((t) => String(t?.tool ?? '').toLowerCase() === 'codeql')) hasCodeScanningCodeQl = true;
+      const match = tools.find((t) => String(t?.tool ?? '').toLowerCase() === 'codeql');
+      if (match) {
+        hasCodeScanningCodeQl = true;
+        const nextAlerts = String(match.alerts_threshold ?? 'errors').toLowerCase();
+        const nextSec = String(match.security_alerts_threshold ?? 'high_or_higher').toLowerCase();
+        if (!codeQlTool) {
+          codeQlTool = { alertsThreshold: nextAlerts, securityAlertsThreshold: nextSec };
+        } else {
+          if (
+            (ALERT_THRESHOLD_MIN_RANK[nextAlerts] ?? Number.POSITIVE_INFINITY) <
+            (ALERT_THRESHOLD_MIN_RANK[codeQlTool.alertsThreshold] ?? Number.POSITIVE_INFINITY)
+          ) {
+            codeQlTool.alertsThreshold = nextAlerts;
+          }
+          if (
+            (SEC_THRESHOLD_MIN_RANK[nextSec] ?? Number.POSITIVE_INFINITY) <
+            (SEC_THRESHOLD_MIN_RANK[codeQlTool.securityAlertsThreshold] ?? Number.POSITIVE_INFINITY)
+          ) {
+            codeQlTool.securityAlertsThreshold = nextSec;
+          }
+        }
+      }
     } else if (rule?.type === 'required_status_checks') {
       for (const chk of rule?.parameters?.required_status_checks ?? []) {
         if (chk?.context) requiredContexts.add(String(chk.context));
@@ -313,7 +352,7 @@ export function extractEnforcedBranchChecks(branchRules = []) {
       hasMergeQueue = true;
     }
   }
-  return { hasCodeScanningCodeQl, hasMergeQueue, requiredContexts };
+  return { hasCodeScanningCodeQl, codeQlTool, hasMergeQueue, requiredContexts };
 }
 
 export function isGraphqlDependabotPr(pr, { baseRef = 'main', repo = '' } = {}) {
@@ -410,6 +449,78 @@ export function summarizeBaseMergeQueue(
     hasArmedDependabot,
     truncated: totalCount > nodes.length || hasUnknownEntry || Boolean(openPrsTruncated),
   };
+}
+
+export function isBlockedPr(pr = {}) {
+  return (
+    String(pr?.mergeable_state ?? '').toLowerCase() === 'blocked' ||
+    String(pr?.mergeStateStatus ?? '').toUpperCase() === 'BLOCKED'
+  );
+}
+
+export function isCodeQlAlertBlocking(alert = {}, codeQlTool = null) {
+  const state = String(alert?.state ?? 'open').toLowerCase();
+  if (state !== 'open') return false;
+  const alertsThreshold = String(codeQlTool?.alertsThreshold ?? 'errors').toLowerCase();
+  const secThreshold = String(codeQlTool?.securityAlertsThreshold ?? 'high_or_higher').toLowerCase();
+  const sevRank = ALERT_SEVERITY_RANK[String(alert?.rule?.severity ?? '').toLowerCase()] ?? 0;
+  const secRank = SEC_SEVERITY_RANK[String(alert?.rule?.security_severity_level ?? '').toLowerCase()] ?? 0;
+  const minSev = ALERT_THRESHOLD_MIN_RANK[alertsThreshold] ?? ALERT_THRESHOLD_MIN_RANK.errors;
+  const minSec = SEC_THRESHOLD_MIN_RANK[secThreshold] ?? SEC_THRESHOLD_MIN_RANK.high_or_higher;
+  return sevRank >= minSev || secRank >= minSec;
+}
+
+export function findCompletedCodeQlCheckRun(checkRunsOrMap) {
+  const runs =
+    checkRunsOrMap instanceof Map ? [...checkRunsOrMap.values()] : [...latestCheckRunsByName(checkRunsOrMap).values()];
+  return (
+    runs.find(
+      (r) =>
+        r?.status === 'completed' &&
+        String(r?.conclusion ?? '').toLowerCase() === 'success' &&
+        (String(r?.app?.slug ?? '').toLowerCase() === 'github-advanced-security' ||
+          String(r?.name ?? '')
+            .trim()
+            .toLowerCase() === 'codeql'),
+    ) ?? null
+  );
+}
+
+function sanitizeAlertField(raw = '', maxLen = 180) {
+  return String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function formatCodeQlAlertLine(alert = {}) {
+  const loc = alert.path
+    ? `\`${sanitizeAlertField(alert.path, 160)}${alert.line ? `:${alert.line}` : ''}\``
+    : 'PR diff';
+  const title = sanitizeAlertField(alert.title || alert.ruleId || 'CodeQL alert', 120);
+  const meta = [];
+  if (alert.ruleId) meta.push(`\`${sanitizeAlertField(alert.ruleId, 80)}\``);
+  if (alert.number) meta.push(`alert #${alert.number}`);
+  if (alert.severity) meta.push(`severity=${sanitizeAlertField(alert.severity, 30)}`);
+  if (alert.securitySeverity) meta.push(`security=${sanitizeAlertField(alert.securitySeverity, 30)}`);
+  const msg = sanitizeAlertField(alert.message || '', 220);
+  const metaSuffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
+  return `- ${loc} — **${title}**${metaSuffix}${msg ? `: ${msg}` : ''}`;
+}
+
+function formatCodeQlBlockedReason(pr, alerts = []) {
+  const names = alerts
+    .slice(0, 3)
+    .map((a) => {
+      const id = a.ruleId || a.title || 'CodeQL alert';
+      const num = a.number ? `#${a.number}` : '';
+      const loc = a.path ? `${a.path}${a.line ? `:${a.line}` : ''}` : '';
+      return [id, num, loc].filter(Boolean).join(' ');
+    })
+    .filter(Boolean);
+  const detail = names.length > 0 ? ` (${names.join('; ')})` : '';
+  return `PR #${pr?.number ?? '?'} is BLOCKED by GitHub CodeQL ruleset despite passing CI checks and oc-pm approval${detail}`;
 }
 
 export function isConflictingPr(pr = {}) {
@@ -528,6 +639,8 @@ export function evaluateAutoMerge({
   mergeQueueLookupFailed = false,
   baselineDiff = null,
   skipIfAutoMergeArmed = false,
+  codeQlBlock = null,
+  confirmUnverifiedCodeQlBlock = false,
 }) {
   const state = String(pr.state ?? '').toLowerCase();
   if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
@@ -835,6 +948,72 @@ export function evaluateAutoMerge({
     };
   }
 
+  if (enforcedChecks.hasCodeScanningCodeQl && isBlockedPr(pr)) {
+    const completedCodeQlRun = findCompletedCodeQlCheckRun(latest);
+    let confirmedAlerts = null;
+    if (codeQlBlock?.verified === true) {
+      if (Array.isArray(codeQlBlock.alerts) && codeQlBlock.alerts.length > 0) {
+        confirmedAlerts = codeQlBlock.alerts;
+      }
+    } else {
+      const fallbackAlerts = Array.isArray(codeQlBlock?.alerts) ? codeQlBlock.alerts : [];
+      const annotationCount = Number(completedCodeQlRun?.output?.annotations_count ?? 0);
+      if (fallbackAlerts.length > 0 || annotationCount > 0) {
+        if (!confirmUnverifiedCodeQlBlock && pr.auto_merge == null) {
+          return {
+            action: 'wait',
+            reason: 'waiting to confirm CodeQL ruleset BLOCKED state after checks settled',
+            waitKind: 'codeql-settle',
+            settleable: true,
+          };
+        }
+        confirmedAlerts =
+          fallbackAlerts.length > 0
+            ? fallbackAlerts
+            : [
+                {
+                  number: null,
+                  ruleId: '',
+                  title: sanitizeAlertField(completedCodeQlRun?.output?.title || 'CodeQL alert', 120),
+                  severity: 'error',
+                  securitySeverity: '',
+                  path: '',
+                  line: null,
+                  message: sanitizeAlertField(
+                    String(completedCodeQlRun?.output?.summary ?? '').split('\n')[0] || '',
+                    220,
+                  ),
+                  url: '',
+                },
+              ];
+      }
+    }
+    if (confirmedAlerts && confirmedAlerts.length > 0) {
+      const reason = formatCodeQlBlockedReason(pr, confirmedAlerts);
+      if (isWorkerPr) {
+        const issueNumber = extractWorkerIssueNumber(headRef);
+        if (issueNumber) {
+          return {
+            action: 'codeql-blocked',
+            reason,
+            issueNumber,
+            prNumber: Number(pr.number ?? 0) || null,
+            headSha,
+            codeQlAlerts: confirmedAlerts,
+            approvedBy,
+            scope,
+            hasMergeQueue,
+          };
+        }
+      }
+      return {
+        action: 'block',
+        reason,
+        codeQlAlerts: confirmedAlerts,
+      };
+    }
+  }
+
   return {
     action: 'merge-now',
     reason: dependabotPr
@@ -1054,7 +1233,9 @@ export function shouldDisarmArmedPr(decision, pr, baseMergeQueue = null) {
   // Treat only a known non-null mergeQueueEntry as 'in queue' so a failed MQ lookup (undefined)
   // still disarms armed PRs carrying do-not-merge, HRN-01 holds, blocks, or merge-conflicts.
   if (pr.mergeQueueEntry != null) return false;
-  if (decision?.action === 'block' || decision?.action === 'merge-conflict') return true;
+  if (decision?.action === 'block' || decision?.action === 'merge-conflict' || decision?.action === 'codeql-blocked') {
+    return true;
+  }
   if (decision?.action === 'skip' && decision?.hold === true) return true;
   if (decision?.action === 'wait' && decision?.waitKind === 'mq-busy') {
     return Boolean(baseMergeQueue && !baseMergeQueue.truncated);
@@ -1103,6 +1284,181 @@ export function closeOrphanPrIfIssueClosed({ repo, issueNumber, prNum, execGh = 
     }
     throw err;
   }
+}
+
+export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = null, codeQlTool = null, execGh = gh) {
+  const num = Number(prNum);
+  const shaLower = String(headSha ?? '').toLowerCase();
+  try {
+    let rawAlerts = ghApiPaginateArray(
+      `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/head`)}&state=open&tool_name=CodeQL`,
+      null,
+      execGh,
+    );
+    if (rawAlerts.length === 0 && Number(codeQlRun?.output?.annotations_count ?? 0) > 0) {
+      rawAlerts = ghApiPaginateArray(
+        `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/merge`)}&state=open&tool_name=CodeQL`,
+        null,
+        execGh,
+      );
+    }
+    const alerts = rawAlerts
+      .filter((a) => isCodeQlAlertBlocking(a, codeQlTool))
+      .map((a) => ({
+        number: Number.isInteger(a?.number) ? a.number : null,
+        ruleId: String(a?.rule?.id ?? ''),
+        title: String(a?.rule?.description || a?.rule?.name || a?.rule?.id || 'CodeQL alert'),
+        severity: String(a?.rule?.severity ?? ''),
+        securitySeverity: String(a?.rule?.security_severity_level ?? ''),
+        path: String(a?.most_recent_instance?.location?.path ?? ''),
+        line: Number(a?.most_recent_instance?.location?.start_line ?? 0) || null,
+        message: String(a?.most_recent_instance?.message?.text ?? ''),
+        url: String(a?.html_url ?? ''),
+      }));
+    return { verified: true, alerts };
+  } catch {
+    // Fallback when App lacks security_events:read — use check-run annotations & github-advanced-security PR comments.
+  }
+
+  const alerts = [];
+  const ghasComments = [];
+  try {
+    const prComments = ghApiPaginateArray(`repos/${repo}/pulls/${num}/comments`, null, execGh);
+    for (const c of prComments) {
+      if (String(c?.user?.login ?? '').toLowerCase() !== GITHUB_ADVANCED_SECURITY_LOGIN) continue;
+      const body = String(c?.body ?? '');
+      if (!/codeql|code-scanning/i.test(body)) continue;
+      const sameCommit = shaLower && String(c?.commit_id ?? '').toLowerCase() === shaLower;
+      if (!sameCommit && c?.line == null) continue;
+      const alertMatch = CODEQL_ALERT_URL_RE.exec(body);
+      const firstHeading = body
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('## '));
+      const detailLine = body
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith('## ') && !l.startsWith('[Show more'));
+      ghasComments.push({
+        number: alertMatch ? Number(alertMatch[1]) : null,
+        ruleId: '',
+        title: firstHeading ? firstHeading.replace(/^##\s*(?:CodeQL\s*\/\s*)?/i, '').trim() : 'CodeQL alert',
+        severity: '',
+        securitySeverity: '',
+        path: String(c?.path ?? ''),
+        line: Number(c?.line ?? c?.original_line ?? 0) || null,
+        message: detailLine || '',
+        url: alertMatch ? `https://github.com/${repo}/security/code-scanning/${alertMatch[1]}` : '',
+      });
+    }
+  } catch {
+    /* best-effort fallback */
+  }
+
+  if (codeQlRun?.id && Number(codeQlRun?.output?.annotations_count ?? 0) > 0) {
+    try {
+      const anns = ghApiPaginateArray(`repos/${repo}/check-runs/${codeQlRun.id}/annotations`, null, execGh);
+      for (const ann of anns) {
+        const path = String(ann?.path ?? '');
+        const line = Number(ann?.start_line ?? 0) || null;
+        const title = String(ann?.title ?? 'CodeQL alert');
+        const matchedComment = ghasComments.find(
+          (c) => c.path === path && (!c.title || c.title.toLowerCase() === title.toLowerCase()),
+        );
+        alerts.push({
+          number: matchedComment?.number ?? null,
+          ruleId: '',
+          title,
+          severity: String(ann?.annotation_level ?? ''),
+          securitySeverity: '',
+          path,
+          line,
+          message: String(ann?.message ?? ''),
+          url: matchedComment?.url ?? '',
+        });
+      }
+    } catch {
+      /* best-effort fallback */
+    }
+  }
+
+  if (alerts.length === 0 && ghasComments.length > 0) {
+    alerts.push(...ghasComments);
+  }
+  return { verified: false, alerts };
+}
+
+export function notifyCodeQlBlocked({
+  repo,
+  issueNumber,
+  prNum,
+  headSha = '',
+  alerts = [],
+  execGh = gh,
+  issueState = undefined,
+} = {}) {
+  const issueNum = Number(issueNumber);
+  const prNumber = Number(prNum);
+  const shaLower = String(headSha ?? '').toLowerCase();
+  if (
+    !repo ||
+    !Number.isInteger(issueNum) ||
+    issueNum <= 0 ||
+    !Number.isInteger(prNumber) ||
+    prNumber <= 0 ||
+    !HEX_SHA_RE.test(shaLower)
+  ) {
+    return { notified: false, skipped: true, reason: 'invalid-target' };
+  }
+  if (String(issueState ?? '').toLowerCase() !== 'open') {
+    const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: issueNum, prNum: prNumber, execGh });
+    if (orphan.closed) {
+      return {
+        notified: false,
+        skipped: true,
+        closedPr: true,
+        reason: 'linked-issue-closed',
+        issueNumber: issueNum,
+        prNumber,
+        headSha: shaLower,
+      };
+    }
+  }
+  const marker = `<!-- harness-v3:codeql-blocked pr=#${prNumber} sha=${shaLower} -->`;
+  const comments = ghApiPaginateArray(`repos/${repo}/issues/${issueNum}/comments`, null, execGh);
+  for (let i = comments.length - 1; i >= 0; i -= 1) {
+    const c = comments[i];
+    if (c?.user?.type !== 'Bot' || String(c?.user?.login ?? '') !== WORKER_BOT_LOGIN) continue;
+    if (
+      String(c?.body ?? '')
+        .trim()
+        .startsWith(marker)
+    ) {
+      return {
+        notified: false,
+        skipped: true,
+        reason: 'already-notified-sha',
+        issueNumber: issueNum,
+        prNumber,
+        headSha: shaLower,
+      };
+    }
+  }
+  const alertLines = (Array.isArray(alerts) ? alerts : []).slice(0, 5).map(formatCodeQlAlertLine);
+  const body = [
+    marker,
+    `PR #${prNumber} (\`agent/issue-${issueNum}\`, head \`${shaLower.slice(0, 12)}\`) is \`BLOCKED\` by GitHub CodeQL ruleset despite passing CI checks and \`oc-pm\` approval; requesting worker fix.`,
+    ...(alertLines.length > 0 ? ['', 'Blocking CodeQL alerts:', ...alertLines] : []),
+  ].join('\n');
+  execGh(['issue', 'comment', String(issueNum), '--repo', repo, '--body', body]);
+  return {
+    notified: true,
+    skipped: false,
+    reason: 'posted-codeql-blocked',
+    issueNumber: issueNum,
+    prNumber,
+    headSha: shaLower,
+  };
 }
 
 export function notifyMergeConflict({
@@ -1177,6 +1533,7 @@ export function evaluateLivePrAutoMerge({
   enforcedChecks = undefined,
   prefetchedBaseMergeQueue = undefined,
   skipIfAutoMergeArmed = false,
+  confirmUnverifiedCodeQlBlock = false,
   externalRunsCache = null,
   execGh = gh,
 }) {
@@ -1241,6 +1598,29 @@ export function evaluateLivePrAutoMerge({
     externalRunsCache,
   });
 
+  let codeQlBlock = null;
+  if (
+    resolvedEnforced?.hasCodeScanningCodeQl &&
+    isBlockedPr(pr) &&
+    !isConflictingPr(pr) &&
+    String(pr.state ?? '').toLowerCase() === 'open' &&
+    !pr.draft &&
+    baseRef === 'main'
+  ) {
+    const completedCodeQlRun = findCompletedCodeQlCheckRun(checkRuns);
+    const { approvedBy } = summarizeReviews(reviews, headSha);
+    if (completedCodeQlRun && (isDependabotPr(pr) || approvedBy.includes(REVIEW_BOT_LOGIN))) {
+      codeQlBlock = fetchCodeQlBlockingDetails(
+        repo,
+        prNum,
+        headSha,
+        completedCodeQlRun,
+        resolvedEnforced.codeQlTool,
+        execGh,
+      );
+    }
+  }
+
   const decision = evaluateAutoMerge({
     pr,
     files,
@@ -1253,6 +1633,8 @@ export function evaluateLivePrAutoMerge({
     mergeQueueLookupFailed,
     baselineDiff,
     skipIfAutoMergeArmed,
+    codeQlBlock,
+    confirmUnverifiedCodeQlBlock,
   });
   const mergeArgs = buildMergeCommandArgs({
     prNum,
@@ -1319,6 +1701,7 @@ export function reconcileStaleArmedPrs({
         headSha,
         enforcedChecks,
         skipIfAutoMergeArmed: false,
+        confirmUnverifiedCodeQlBlock: true,
         prefetchedBaseMergeQueue,
         externalRunsCache,
         execGh,
@@ -1345,6 +1728,24 @@ export function reconcileStaleArmedPrs({
             headSha,
             action: notif.closedPr ? 'close-orphan' : 'merge-conflict',
             status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'conflict-notified' : 'conflict-deduped',
+            disarmed: disarm.disarmed,
+            reason: notif.closedPr ? notif.reason : evalRes.decision.reason,
+          });
+        } else if (evalRes.decision?.action === 'codeql-blocked' && evalRes.decision.issueNumber) {
+          const notif = notifyCodeQlBlocked({
+            repo,
+            issueNumber: evalRes.decision.issueNumber,
+            prNum: num,
+            headSha,
+            alerts: evalRes.decision.codeQlAlerts,
+            execGh,
+          });
+          entries.push({
+            number: num,
+            headRef,
+            headSha,
+            action: notif.closedPr ? 'close-orphan' : 'codeql-blocked',
+            status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'codeql-notified' : 'codeql-deduped',
             disarmed: disarm.disarmed,
             reason: notif.closedPr ? notif.reason : evalRes.decision.reason,
           });
@@ -1602,6 +2003,23 @@ export function releaseDeferredPrsAfterDisarm({
           });
           continue;
         }
+        if (candEval.decision?.action === 'codeql-blocked' && candEval.decision.issueNumber) {
+          const notif = notifyCodeQlBlocked({
+            repo,
+            issueNumber: candEval.decision.issueNumber,
+            prNum: cand.number,
+            headSha: cand.headSha,
+            alerts: candEval.decision.codeQlAlerts,
+            execGh,
+          });
+          results.push({
+            number: cand.number,
+            action: notif.closedPr ? 'close-orphan' : 'codeql-blocked',
+            status: notif.closedPr ? 'orphan-closed' : notif.notified ? 'codeql-notified' : 'codeql-deduped',
+            reason: notif.closedPr ? notif.reason : candEval.decision.reason,
+          });
+          continue;
+        }
         results.push({
           number: cand.number,
           status: candEval.decision?.action ?? 'skip',
@@ -1699,7 +2117,15 @@ export function runCheckAndMerge({
   let polls = 0;
   let result;
   for (;;) {
-    result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache: new Map(), execGh });
+    result = evaluate({
+      repo,
+      prNum,
+      headSha,
+      selfCheckName,
+      confirmUnverifiedCodeQlBlock: polls > 0,
+      externalRunsCache: new Map(),
+      execGh,
+    });
     if (!result.decision?.settleable) break;
     const elapsed = nowFn() - startedAt;
     if (elapsed >= maxSettleMs) break;
@@ -1730,7 +2156,15 @@ export function runCheckAndMerge({
         nowMs: nowFn(),
       });
       if (reconciledArmed.disarmedNumbers.size > 0) {
-        result = evaluate({ repo, prNum, headSha, selfCheckName, externalRunsCache: new Map(), execGh });
+        result = evaluate({
+          repo,
+          prNum,
+          headSha,
+          selfCheckName,
+          confirmUnverifiedCodeQlBlock: true,
+          externalRunsCache: new Map(),
+          execGh,
+        });
         polls += 1;
       }
     }
@@ -1738,6 +2172,7 @@ export function runCheckAndMerge({
 
   let mergeOutcome = null;
   let conflictNotification = null;
+  let codeQlNotification = null;
   let orphanClosure = null;
   let autoMergeDisarm = null;
   let releasedDeferredPrs = null;
@@ -1787,6 +2222,38 @@ export function runCheckAndMerge({
         headSha,
         execGh,
         nowMs: nowFn(),
+        issueState: checkedIssueState ?? 'open',
+      });
+    }
+  } else if (result.decision?.action === 'codeql-blocked' && result.decision.issueNumber) {
+    let checkedIssueState;
+    try {
+      const orphan = closeOrphanPrIfIssueClosed({ repo, issueNumber: result.decision.issueNumber, prNum, execGh });
+      if (orphan.closed) orphanClosure = orphan;
+      checkedIssueState = orphan.issueState ?? undefined;
+    } catch (err) {
+      process.stderr.write(
+        `auto-merge-gate: failed to check linked issue #${result.decision.issueNumber} state before CodeQL bounce (${String(err?.message ?? err).slice(0, 200)}); continuing\n`,
+      );
+    }
+    if (orphanClosure) {
+      codeQlNotification = {
+        notified: false,
+        skipped: true,
+        closedPr: true,
+        reason: orphanClosure.reason,
+        issueNumber: orphanClosure.issueNumber,
+        prNumber: orphanClosure.prNumber,
+        headSha,
+      };
+    } else {
+      codeQlNotification = notifyCodeQlBlocked({
+        repo,
+        issueNumber: result.decision.issueNumber,
+        prNum,
+        headSha,
+        alerts: result.decision.codeQlAlerts,
+        execGh,
         issueState: checkedIssueState ?? 'open',
       });
     }
@@ -1882,6 +2349,7 @@ export function runCheckAndMerge({
     releasedDeferredPrs,
     orphanClosure,
     conflictNotification,
+    codeQlNotification,
     mergeOutcome,
   };
 }
@@ -1916,6 +2384,7 @@ function main(argv) {
         ...(runRes.autoMergeDisarm ? { disarmOutcome: runRes.autoMergeDisarm } : {}),
         ...(runRes.releasedDeferredPrs ? { releasedDeferredPrs: runRes.releasedDeferredPrs } : {}),
         ...(runRes.conflictNotification ? { conflictNotification: runRes.conflictNotification } : {}),
+        ...(runRes.codeQlNotification ? { codeQlNotification: runRes.codeQlNotification } : {}),
         ...(runRes.orphanClosure ? { orphanClosure: runRes.orphanClosure } : {}),
         ...(runRes.mergeOutcome ? { mergeOutcome: runRes.mergeOutcome } : {}),
       },

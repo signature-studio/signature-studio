@@ -14,6 +14,7 @@ import type {
   HaltedReason,
   IssueRecord,
   IssueState,
+  LiveBlockedDependent,
   ModelTier,
   PrRecord,
   TransitionEffect,
@@ -871,21 +872,83 @@ export class BridgeSqlStore {
         }
         if (effect.kind === "unblock-dependents") {
           const killSwitch = "killSwitch" in event ? event.killSwitch : false;
-          const dependents = this.#sql
+          const liveDeps =
+            event.type === "issue.closed" && Array.isArray(event.liveDependents)
+              ? event.liveDependents
+              : [];
+          const liveByIssue = new Map<number, LiveBlockedDependent>();
+          for (const live of liveDeps) {
+            if (live.issueNumber !== effect.closedIssue) {
+              liveByIssue.set(live.issueNumber, live);
+            }
+          }
+          const sqlDependents = this.#sql
             .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
             .toArray()
             .map(rowToIssue)
             .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
-          for (const dep of dependents) {
+          const processed = new Set<number>();
+          for (const dep of sqlDependents) {
+            processed.add(dep.issueNumber);
+            const live = liveByIssue.get(dep.issueNumber);
+            if (live && !live.isOpen) continue;
             const depRes = transition(
               dep,
               dep.issueNumber,
-              { type: "blocker.closed", blockerNumber: effect.closedIssue, killSwitch },
+              {
+                type: "blocker.closed",
+                blockerNumber: effect.closedIssue,
+                killSwitch,
+                ...(live
+                  ? {
+                      liveOpenBlockedBy: live.openBlockedBy,
+                      hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
+                      isTask: live.isTask,
+                      authorTrusted: live.authorTrusted,
+                      nodeId: live.nodeId,
+                    }
+                  : {}),
+              },
               now,
             );
             this.upsertIssue(depRes.next);
             if (dep.blockedBy.length > 0 && depRes.next.blockedBy.length === 0) {
               unblockedIssues.push(dep.issueNumber);
+            }
+            allEffects.push(...depRes.effects);
+          }
+          for (const live of liveByIssue.values()) {
+            if (processed.has(live.issueNumber) || !live.isOpen) continue;
+            const existingDep = this.getIssue(live.issueNumber);
+            if (existingDep?.state === "Done") continue;
+            const depRes = transition(
+              existingDep,
+              live.issueNumber,
+              {
+                type: "blocker.closed",
+                blockerNumber: effect.closedIssue,
+                liveOpenBlockedBy: live.openBlockedBy,
+                hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
+                isTask: live.isTask,
+                authorTrusted: live.authorTrusted,
+                nodeId: live.nodeId,
+                killSwitch,
+              },
+              now,
+            );
+            if (
+              existingDep !== null ||
+              depRes.effects.length > 0 ||
+              (live.isTask && live.authorTrusted && depRes.next.blockedBy.length > 0)
+            ) {
+              this.upsertIssue(depRes.next);
+            }
+            if (
+              depRes.next.blockedBy.length === 0 &&
+              (depRes.effects.length > 0 ||
+                (existingDep !== null && existingDep.blockedBy.length > 0))
+            ) {
+              unblockedIssues.push(live.issueNumber);
             }
             allEffects.push(...depRes.effects);
           }

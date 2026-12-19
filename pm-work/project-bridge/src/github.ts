@@ -2,9 +2,16 @@ import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
   isNonBlockingCheckName,
+  isTrustedTaskAuthor,
   resolveDispatchMode,
 } from "./config.ts";
-import type { DispatchMode, Env, ProjectStatus, TransitionEffect } from "./types.ts";
+import type {
+  DispatchMode,
+  Env,
+  LiveBlockedDependent,
+  ProjectStatus,
+  TransitionEffect,
+} from "./types.ts";
 
 const PKCS8_RSA_PREFIX = new Uint8Array([
   0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
@@ -275,6 +282,11 @@ export interface CheckRunSummary {
   completed_at?: string | null;
   started_at?: string | null;
   app?: { slug?: string | null } | null;
+  output?: {
+    annotations_count?: number | null;
+    title?: string | null;
+    summary?: string | null;
+  } | null;
 }
 
 export interface PullReviewSummary {
@@ -343,6 +355,164 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
     throw new Error(`blockedBy pagination truncated for issue #${issueNumber}`);
   }
   return [...blockers].sort((a, b) => a - b);
+};
+
+const normalizeGraphqlActorLogin = (
+  author?: { __typename?: string | null; login?: string | null } | null,
+): string | null => {
+  if (!author?.login) return null;
+  if (author.__typename === "Bot" && !author.login.endsWith("[bot]")) {
+    return `${author.login}[bot]`;
+  }
+  return author.login;
+};
+
+interface BlockingNode {
+  id?: string | null;
+  number?: number;
+  state?: string | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  issueType?: { name?: string | null } | null;
+  labels?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ name?: string | null } | null>;
+  } | null;
+  blockedBy?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ number?: number; state?: string | null } | null>;
+  } | null;
+}
+
+export const fetchBlockingDependents = async (
+  token: string,
+  closedIssueNumber: number,
+): Promise<LiveBlockedDependent[]> => {
+  const byNumber = new Map<number, LiveBlockedDependent>();
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
+    const data: {
+      repository?: {
+        issue?: {
+          blocking?: {
+            pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+            nodes?: Array<BlockingNode | null>;
+          };
+        };
+      };
+    } = await ghGraphql(
+      token,
+      `query($owner: String!, $repo: String!, $num: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          issue(number: $num) {
+            blocking(first: 50, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                number
+                state
+                author { __typename login }
+                issueType { name }
+                labels(first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { name }
+                }
+                blockedBy(first: 50) {
+                  pageInfo { hasNextPage }
+                  nodes { number state }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: closedIssueNumber, cursor },
+    );
+    const conn = data.repository?.issue?.blocking;
+    if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error(`blocking connection missing for issue #${closedIssueNumber}`);
+    }
+    for (const node of conn.nodes) {
+      if (
+        !node ||
+        typeof node.number !== "number" ||
+        !Number.isInteger(node.number) ||
+        node.number <= 0 ||
+        node.number === closedIssueNumber
+      ) {
+        continue;
+      }
+      const isOpen = node.state?.toUpperCase() === "OPEN";
+      if (!isOpen) {
+        byNumber.set(node.number, {
+          issueNumber: node.number,
+          nodeId: typeof node.id === "string" ? node.id : null,
+          isOpen: false,
+          isTask: false,
+          authorTrusted: false,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+        });
+        continue;
+      }
+      const labelNodes = node.labels?.nodes;
+      const labelsTruncated =
+        !Array.isArray(labelNodes) ||
+        node.labels?.pageInfo?.hasNextPage !== false ||
+        labelNodes.some((l) => !l || typeof l.name !== "string");
+      const hasNeedsOwnerLabel =
+        labelsTruncated ||
+        labelNodes.some(
+          (l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase(),
+        );
+
+      let openBlockedBy: number[] | null = null;
+      const bbConn = node.blockedBy;
+      const bbReadable =
+        bbConn &&
+        Array.isArray(bbConn.nodes) &&
+        bbConn.pageInfo?.hasNextPage === false &&
+        bbConn.nodes.every(
+          (b) => b && typeof b.number === "number" && Number.isInteger(b.number) && b.number > 0,
+        );
+      if (bbReadable) {
+        openBlockedBy = [
+          ...new Set(
+            bbConn
+              .nodes!.filter(
+                (b) => b!.number !== closedIssueNumber && b!.state?.toUpperCase() !== "CLOSED",
+              )
+              .map((b) => b!.number!),
+          ),
+        ].sort((a, b) => a - b);
+      } else {
+        try {
+          openBlockedBy = (await fetchOpenBlockedBy(token, node.number)).filter(
+            (n) => n !== closedIssueNumber,
+          );
+        } catch {
+          // Fail closed: skip dependent whose live blocker list could not be fully read.
+          continue;
+        }
+      }
+
+      byNumber.set(node.number, {
+        issueNumber: node.number,
+        nodeId: typeof node.id === "string" ? node.id : null,
+        isOpen: true,
+        isTask: node.issueType?.name === "Task",
+        authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+        hasNeedsOwnerLabel,
+        openBlockedBy,
+      });
+    }
+    if (!conn.pageInfo.hasNextPage) break;
+    if (!conn.pageInfo.endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
+      console.error(`blocking pagination truncated for issue #${closedIssueNumber}`);
+      break;
+    }
+    cursor = conn.pageInfo.endCursor;
+  }
+  return [...byNumber.values()].sort((a, b) => a.issueNumber - b.issueNumber);
 };
 
 export const fetchAllIssueComments = async (
@@ -471,6 +641,19 @@ const isLlmReviewCheckRun = (run: CheckRunSummary): boolean => {
   if (run.name !== BRIDGE_CONFIG.llmReviewCheckName) return false;
   const slug = run.app?.slug?.toLowerCase();
   return !slug || slug === "github-actions";
+};
+
+export const hasCodeQlCheckAnnotations = (runs: readonly CheckRunSummary[]): boolean => {
+  const deduped = latestCheckRunsByName(runs);
+  return deduped.some(
+    (r) =>
+      r.status?.toLowerCase() === "completed" &&
+      r.conclusion?.toLowerCase() === "success" &&
+      (r.app?.slug?.toLowerCase() === "github-advanced-security" ||
+        r.name?.trim().toLowerCase() === "codeql") &&
+      typeof r.output?.annotations_count === "number" &&
+      r.output.annotations_count > 0,
+  );
 };
 
 export const inspectCommitChecks = (

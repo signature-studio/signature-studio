@@ -1174,4 +1174,147 @@ describe('FSM state-machine.ts', () => {
       true,
     );
   });
+
+  it('Bug 1 (#1453): live blocker.closed auto-resets former-Halted tasks without needs-owner while keeping needs-owner halted and preserving monotonic attemptCount & slow_used (L-113)', () => {
+    const haltedSlowUsed = {
+      ...createInitialIssueRecord(2338, { isTask: true, authorTrusted: true, blockedBy: [] }, T0),
+      state: 'Halted',
+      attemptCount: 10,
+      substantiveFailures: 8,
+      lastFailureSignature: '3fd915b0b3e754d1',
+      consecutiveIdenticalFailures: 4,
+      changesRequestedShas: [SHA(1), SHA(2)],
+      decomposeRequestCount: 2,
+      modelTier: 'slow_used',
+      haltedReason: 'identical_failure',
+    };
+
+    // 1. Halted WITH needs-owner label stays strictly Halted (even when haltedReason !== needs_owner and 0 blockers remain)
+    const stillNeedsOwner = transition(
+      haltedSlowUsed,
+      2338,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2520,
+        liveOpenBlockedBy: [],
+        hasNeedsOwnerLabel: true,
+        isTask: true,
+        authorTrusted: true,
+        nodeId: 'I_2338',
+        killSwitch: false,
+      },
+      T0 + 1000,
+    );
+    assert.equal(stillNeedsOwner.next.state, 'Halted');
+    assert.equal(stillNeedsOwner.next.haltedReason, 'identical_failure');
+    assert.equal(stillNeedsOwner.next.attemptCount, 10);
+    assert.equal(stillNeedsOwner.effects.length, 0);
+
+    // 2. Halted WITHOUT needs-owner but with another open blocker remains Halted and syncs blockedBy
+    const stillBlocked = transition(
+      haltedSlowUsed,
+      2338,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2520,
+        liveOpenBlockedBy: [2519],
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        nodeId: 'I_2338',
+        killSwitch: false,
+      },
+      T0 + 2000,
+    );
+    assert.equal(stillBlocked.next.state, 'Halted');
+    assert.deepEqual(stillBlocked.next.blockedBy, [2519]);
+    assert.equal(stillBlocked.effects.length, 0);
+
+    // 3. Last blocker closes on former-Halted task WITHOUT needs-owner (even with stale blockedBy=[] in DO):
+    //    resets cycle counters, keeps monotonic attemptCount (10 -> 11) and slow_used (L-113), dispatches primary worker!
+    const unblocked = transition(
+      haltedSlowUsed,
+      2338,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2520,
+        liveOpenBlockedBy: [],
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        nodeId: 'I_2338',
+        killSwitch: false,
+      },
+      T0 + 3000,
+    );
+    assert.equal(unblocked.next.state, 'Running');
+    assert.equal(unblocked.next.attemptCount, 11);
+    assert.equal(unblocked.next.substantiveFailures, 0);
+    assert.equal(unblocked.next.consecutiveIdenticalFailures, 0);
+    assert.equal(unblocked.next.lastFailureSignature, null);
+    assert.deepEqual(unblocked.next.changesRequestedShas, []);
+    assert.equal(unblocked.next.decomposeRequestCount, 0);
+    assert.equal(unblocked.next.haltedReason, null);
+    assert.deepEqual(unblocked.next.blockedBy, []);
+    assert.equal(unblocked.next.modelTier, 'slow_used');
+    const dispatchFx = unblocked.effects.find((e) => e.kind === 'dispatch-worker');
+    assert.ok(dispatchFx);
+    assert.equal(dispatchFx.attempt, 11);
+    assert.equal(dispatchFx.modelTier, 'primary');
+    assert.equal(dispatchFx.reason, 'unblocked-retry');
+
+    // Subsequent 4 identical failures halt directly without burning a 2nd slow escalation (L-113)
+    let cur = unblocked.next;
+    for (let i = 1; i <= 4; i++) {
+      const step = transition(
+        cur,
+        2338,
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: 'same-err-after-unblock',
+          attempt: cur.attemptCount,
+          killSwitch: false,
+        },
+        T0 + 3000 + i * 1000,
+      );
+      cur = step.next;
+      assert.equal(
+        step.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+        false,
+        `attempt ${i} must never re-escalate to slow after slow_used`,
+      );
+    }
+    assert.equal(cur.state, 'Halted');
+    assert.equal(cur.haltedReason, 'identical_failure');
+
+    // 4. Former haltedReason='needs_owner' with needs-owner label cleared by operator also auto-resets & parks Ready under killSwitch
+    const formerNeedsOwner = { ...haltedSlowUsed, haltedReason: 'needs_owner' };
+    const ksReady = transition(
+      formerNeedsOwner,
+      2338,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2520,
+        liveOpenBlockedBy: [],
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        killSwitch: true,
+      },
+      T0 + 9000,
+    );
+    assert.equal(ksReady.next.state, 'Ready');
+    assert.equal(ksReady.next.haltedReason, null);
+    assert.equal(ksReady.next.modelTier, 'slow_used');
+    assert.equal(ksReady.next.attemptCount, 10);
+    assert.equal(
+      ksReady.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Ready'),
+      true,
+    );
+    assert.equal(
+      ksReady.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+  });
 });
