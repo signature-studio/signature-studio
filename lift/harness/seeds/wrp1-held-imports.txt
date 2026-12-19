@@ -2,20 +2,11 @@
 # extracted DLLs with sha256 31f012f6d741a1136ec87087c91b03ca67a15027f9a971c903d0a44f680528ec and 372bbc84e85f427d2419d04d548a9b763b96b85975b056f31d807fe480dba472) and that no wiring table answers.
 # The 3 pairs with a direct call and a wall (row-missing: TextOutW, CreateJobObjectW, SetInformationJobObject) are wired by the last rows of harness/seeds/ship6-imports.txt, so they are not held any more.
 # Issue #2240: the 22 pairs with status direct are wired by the last rows of harness/seeds/ship6-imports.txt with their walls (runtime/ss_wall_wrp1.c, ss_win.c, ss_locale.c), so they are not held any more.
+# Issue #2435: the 11 pairs with status no-direct-call are wired by the last rows of harness/seeds/ship6-imports.txt with their walls (runtime/ss_filedlg.c, ss_wall_wrp1.c, ss_proc.c, ss_win.c), so no pair is held
+# any more and the list below is empty. A pair that a body needs and no table answers is added here with its status, and its row and its wall are added to ship6-imports.txt in the same change.
 # Format: <dll> <API> <status>, '#' starts a comment. Status: row-missing = a wall exists and no row answers it; direct = a direct call and no wall (the call stops at the import thunk);
 # no-direct-call = no wall and no direct call (a call through a function pointer is not measured). A pair of status direct is held here until its row and its wall are both added: a row for a name without a wall
 # would make GetProcAddress answer a stub (not NULL) for every plugin module, and the stub would stop by name.
 # Method (measured 2026-12-08): objdump -d over the whole image (the disassembly's addresses are the IAT's VA + 0x400000). The rows of the wiring tables and the definitions are checked by
 # lift/crates/ss-build/tests/wrp1_imports.rs. A pair leaves this list when its row is in ship6-imports.txt (or TABLE) and its wall exists.
 # Hook points: inputs/plugin-hooks.tsv has them for both bodies (RVA 0x1b700, 0x39630, 0x39650, confidence 高).
-comdlg32.dll GetOpenFileNameW no-direct-call
-comdlg32.dll GetSaveFileNameW no-direct-call
-gdi32.dll CreateDCW no-direct-call
-gdi32.dll CreateICW no-direct-call
-kernel32.dll RtlUnwind no-direct-call
-user32.dll DefMDIChildProcW no-direct-call
-user32.dll EnableScrollBar no-direct-call
-user32.dll GetScrollPos no-direct-call
-user32.dll GetScrollRange no-direct-call
-user32.dll SetScrollPos no-direct-call
-user32.dll SetScrollRange no-direct-call

@@ -74,13 +74,14 @@ void ss_imp_ExitProcess(void) __attribute__((noreturn));
 void ss_imp_TerminateProcess(void) __attribute__((noreturn));
 void ss_imp_RaiseException(void) __attribute__((noreturn));
 
-/* Stop by name (decision 0078): kernel32!RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx,
+/* Stop by name (decision 0078): kernel32!RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx, RtlUnwind (Issue #2435),
  * UnhandledExceptionFilter, SetUnhandledExceptionFilter, IsDebuggerPresent (and EncodePointer until decision 0102). The lifted dsp_ippv2_x64.dll calls them
  * only on fatal-error and exception paths. None returns: each stops the run with abort() and a "fle:" message that names the call. */
 void ss_imp_RtlCaptureContext(void) __attribute__((noreturn));
 void ss_imp_RtlLookupFunctionEntry(void) __attribute__((noreturn));
 void ss_imp_RtlVirtualUnwind(void) __attribute__((noreturn));
 void ss_imp_RtlUnwindEx(void) __attribute__((noreturn));
+void ss_imp_RtlUnwind(void) __attribute__((noreturn));
 /* ntdll!RtlPcToFileHeader: PVOID f(PVOID PcValue rcx, PVOID *BaseOfImage rdx). It returns (see ss_proc.c). */
 void ss_imp_RtlPcToFileHeader(void);
 void ss_imp_UnhandledExceptionFilter(void) __attribute__((noreturn));

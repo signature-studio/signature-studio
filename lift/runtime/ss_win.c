@@ -7373,7 +7373,7 @@ void ss_imp_DrawMenuBar(void)
 #define SIF_KNOWN_ (SIF_RANGE_ | SIF_PAGE_ | SIF_POS_ | SIF_DISABLENOSCROLL_ | SIF_TRACKPOS_)
 #define SCROLLINFO_SIZE 28u   /* UINT cbSize, UINT fMask, int nMin, int nMax, UINT nPage, int nPos, int nTrackPos = 7 * 4 */
 
-typedef struct { int32_t min, max; uint32_t page; int32_t pos; int enabled; int shown; } sbinfo;
+typedef struct { int32_t min, max; uint32_t page; int32_t pos; int arrows_off; int shown; } sbinfo;
 struct wsb { int64_t w; int flat; sbinfo bar[2]; uint64_t prop[16]; };
 static struct wsb sbs[128];
 static unsigned nsb;
@@ -7516,6 +7516,126 @@ int ss_win_scrollbar_shown(uint64_t hwnd, int bar)
     if (w < 0 || (bar != 0 && bar != 1)) return 0;
     s = sb_get(w, 0);
     return s ? s->bar[bar].shown : 0;
+}
+
+/* ---- Issue #2435 (wrp1): the user32 scroll bar calls of the Fruity Wrapper that no table answered (harness/seeds/wrp1-held-imports.txt, status no-direct-call). They use the state of this
+ * section: SB_HORZ 0 and SB_VERT 1 (the window's standard bars); SB_CTL (2) is the scroll bar control and stops by name, as in SetScrollInfo. The SDK values of SB_BOTH (3) and of the ESB_ arrows
+ * (0 to 3) are not on the pages (UNOFFICIAL, as the SB_ values above). */
+static int32_t sb_std_bar(const char *api, uint32_t bar)
+{
+    if (bar == 2u) ss_stop(api, "nBar is SB_CTL: the scroll bar control is not modelled");
+    if (bar != 0u && bar != 1u) ss_stop(api, "nBar is not SB_HORZ or SB_VERT: the page lists these two for a window");
+    return (int32_t)bar;
+}
+
+/* user32!GetScrollPos: int f(HWND hWnd rcx, int nBar edx). Learn: the current position of the scroll box. A window that never had its bar set: 0 (the state of GetScrollInfo here). An invalid
+ * window: 0 (win_arg). */
+void ss_imp_GetScrollPos(void)
+{
+    static const char api[] = "GetScrollPos";
+    int64_t w;
+    struct wsb *s;
+    int32_t bar;
+
+    ss_win_check_thread(api);
+    w = win_arg(R[1]);
+    if (w < 0) return;
+    bar = sb_std_bar(api, (uint32_t)R[2]);
+    s = sb_get(w, 0);
+    R[0] = s ? (uint32_t)s->bar[bar].pos : 0u;
+}
+
+/* user32!SetScrollPos: int f(HWND hWnd rcx, int nBar edx, int nPos r8d, BOOL bRedraw r9d). Learn: the return value is the previous position of the scroll box. The position gets the range
+ * checking of SetScrollInfo (S-scrollpos-clamp: the page does not say whether nPos is clamped). bRedraw is not read: a scroll bar is not painted in this model. */
+void ss_imp_SetScrollPos(void)
+{
+    static const char api[] = "SetScrollPos";
+    int64_t w;
+    struct wsb *s;
+    int32_t bar, prev;
+
+    ss_win_check_thread(api);
+    w = win_arg(R[1]);
+    if (w < 0) return;
+    bar = sb_std_bar(api, (uint32_t)R[2]);
+    s = sb_get(w, 1);
+    prev = s->bar[bar].pos;
+    (void)sb_set(&s->bar[bar], SIF_POS_, 0, 0, 0, (int32_t)(uint32_t)R[8]);
+    R[0] = (uint32_t)prev;
+}
+
+/* user32!SetScrollRange: BOOL f(HWND hWnd rcx, int nBar edx, int nMinPos r8d, int nMaxPos r9d, BOOL bRedraw [rsp+0x28]). Learn: sets the minimum and maximum; "You can use SetScrollRange to hide the
+ * scroll bar by setting nMinPos and nMaxPos to the same value", so the shown flag of ShowScrollBar is cleared then. Nonzero on success. The range checking is that of SetScrollInfo (sb_set),
+ * but nPage is kept: sb_set clips the page to the new span, and the page of SetScrollRange is not changed (the page does not name it; SetScrollInfo sets it). The position does not depend on
+ * that: when the page is larger than the span, the position is clamped to nMinPos with either page (the highest position is nMinPos for the clipped page, below it for the kept one). */
+void ss_imp_SetScrollRange(void)
+{
+    static const char api[] = "SetScrollRange";
+    int64_t w;
+    struct wsb *s;
+    int32_t bar, mn = (int32_t)(uint32_t)R[8], mx = (int32_t)(uint32_t)R[9];
+    uint32_t page;
+
+    ss_win_check_thread(api);
+    w = win_arg(R[1]);
+    if (w < 0) return;
+    bar = sb_std_bar(api, (uint32_t)R[2]);
+    s = sb_get(w, 1);
+    page = s->bar[bar].page;
+    (void)sb_set(&s->bar[bar], SIF_RANGE_, mn, mx, 0, 0);
+    s->bar[bar].page = page;
+    if (mn == mx) s->bar[bar].shown = 0;
+    R[0] = 1;
+}
+
+/* user32!GetScrollRange: BOOL f(HWND hWnd rcx, int nBar edx, LPINT lpMinPos r8, LPINT lpMaxPos r9). Learn: the range of the bar, through the two pointers; nonzero on success. A window that never had its
+ * bar set: 0..0 (as GetScrollInfo here; the page gives the default 0 through 100 for a standard bar, which this model does not keep). A NULL pointer is not written (a choice: the page does not say). */
+void ss_imp_GetScrollRange(void)
+{
+    static const char api[] = "GetScrollRange";
+    int64_t w;
+    struct wsb *s;
+    int32_t bar;
+    sbinfo zero;
+
+    ss_win_check_thread(api);
+    w = win_arg(R[1]);
+    if (w < 0) return;
+    bar = sb_std_bar(api, (uint32_t)R[2]);
+    memset(&zero, 0, sizeof zero);
+    s = sb_get(w, 0);
+    if (R[8] != 0) put_i32(R[8], (s ? &s->bar[bar] : &zero)->min);
+    if (R[9] != 0) put_i32(R[9], (s ? &s->bar[bar] : &zero)->max);
+    R[0] = 1;
+}
+
+/* user32!EnableScrollBar: BOOL f(HWND hWnd rcx, UINT wSBflags edx, UINT wArrows r8d). Learn: "If the arrows are enabled or disabled as specified, the return value is nonzero. If the arrows are already in
+ * the requested state or an error occurs, the return value is zero." wArrows: the arrows that are disabled, bit 0 the left or up arrow (ESB_DISABLE_LTUP), bit 1 the right or down arrow (ESB_DISABLE_RTDN),
+ * 0 = ESB_ENABLE_BOTH: the state of a bar is the disabled arrows (sbinfo.arrows_off, 0 when the bar was never touched). wSBflags SB_BOTH (3) changes both bars and is nonzero when either changed (a choice).
+ * SB_CTL stops; an invalid window: 0 (win_arg). */
+void ss_imp_EnableScrollBar(void)
+{
+    static const char api[] = "EnableScrollBar";
+    uint32_t flags = (uint32_t)R[2], arrows = (uint32_t)R[8];
+    int64_t w;
+    struct wsb *s;
+    int changed = 0, k;
+
+    ss_win_check_thread(api);
+    w = win_arg(R[1]);
+    if (w < 0) return;
+    if (flags == 2u) ss_stop(api, "wSBflags is SB_CTL: the scroll bar control is not modelled");
+    if (flags > 3u) ss_stop(api, "wSBflags is none of SB_HORZ (0), SB_VERT (1) and SB_BOTH (3): the page lists these for a window");
+    if (arrows > 3u) ss_stop(api, "wArrows is none of the ESB_ values (0 to 3 in the SDK header)");
+    s = sb_get(w, 1);
+    for (k = 0; k < 2; k++) {
+        if (flags != (uint32_t)k && flags != 3u) continue;
+        if ((uint32_t)s->bar[k].arrows_off != arrows) {
+            s->bar[k].arrows_off = (int)arrows;
+            changed = 1;
+        }
+    }
+    R[0] = (uint32_t)changed;
 }
 
 void ss_imp_InitializeFlatSB(void)

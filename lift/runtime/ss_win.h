@@ -438,6 +438,12 @@ void ss_imp_GetScrollInfo(void);
 /* Decision 0132 (PROVISIONAL), wall 20: user32!ShowScrollBar: BOOL f(HWND rcx, int wBar edx, BOOL bShow r8d); state only (ss_win.c). */
 void ss_imp_ShowScrollBar(void);
 int ss_win_scrollbar_shown(uint64_t hwnd, int bar);
+/* Issue #2435 (wrp1): user32 scroll bar calls, state of the section of ShowScrollBar (ss_win.c). */
+void ss_imp_GetScrollPos(void);
+void ss_imp_SetScrollPos(void);
+void ss_imp_SetScrollRange(void);
+void ss_imp_GetScrollRange(void);
+void ss_imp_EnableScrollBar(void);
 void ss_imp_GetWindowPlacement(void);
 void ss_imp_SetWindowPlacement(void);   /* decision 0267 (alpha10) */
 void ss_imp_RedrawWindow(void);

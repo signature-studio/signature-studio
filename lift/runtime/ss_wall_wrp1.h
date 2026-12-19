@@ -36,6 +36,14 @@ void ss_imp_DocumentPropertiesW(void);
 void ss_imp_EnumPrintersW(void);
 void ss_imp_GetDefaultPrinterW(void);
 
+/* Issue #2435 (wrp1): the rest of the held pairs (status no-direct-call in harness/seeds/wrp1-held-imports.txt); each has its row in harness/seeds/ship6-imports.txt. The comdlg32 pair and the scroll bar
+ * pairs are in ss_filedlg.c and ss_win.c (they need their state); kernel32!RtlUnwind is in ss_proc.c (with RtlUnwindEx).
+ * gdi32!CreateDCW(LPCWSTR pwszDriver rcx, LPCWSTR pwszDevice rdx, LPCWSTR pszPort r8, const DEVMODEW *pdm r9) and CreateICW: NULL for a printer, a stop by name for DISPLAY.
+ * user32!DefMDIChildProcW(HWND rcx, UINT rdx, WPARAM r8, LPARAM r9). */
+void ss_imp_CreateDCW(void);
+void ss_imp_CreateICW(void);
+void ss_imp_DefMDIChildProcW(void);
+
 /* Number of live job objects (for tests). */
 unsigned ss_job_live(void);
 

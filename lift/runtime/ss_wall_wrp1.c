@@ -364,8 +364,8 @@ void ss_imp_TranslateMDISysAccel(void)
 }
 
 /* gdi32!StartDocW, EndDoc, StartPage, EndPage, SetAbortProc: the printing functions answer SP_ERROR (-1) with ERROR_NOT_SUPPORTED (inference: the pages name no code for
- * a device without a printer). No printing DC exists here (gdi32!CreateDCW is not wired), so a print job never starts. StartDocW: (HDC rcx, const DOCINFOW *rdx). EndDoc, StartPage,
- * EndPage: (HDC rcx). SetAbortProc: (HDC rcx, ABORTPROC rdx). */
+ * a device without a printer). No printing DC exists here: gdi32!CreateDCW and CreateICW answer NULL for every printer (above), so a print job never starts. StartDocW: (HDC rcx, const DOCINFOW *rdx).
+ * EndDoc, StartPage, EndPage: (HDC rcx). SetAbortProc: (HDC rcx, ABORTPROC rdx). */
 void ss_imp_StartDocW(void)
 {
     ss_set_last_error(ERROR_NOT_SUPPORTED);
@@ -464,4 +464,55 @@ void ss_imp_GetDefaultPrinterW(void)
     ss_st(R[2], 4, 0);
     ss_set_last_error(ERROR_FILE_NOT_FOUND);
     R[0] = 0;
+}
+
+/* ---- Issue #2435: the rest of the held pairs (harness/seeds/wrp1-held-imports.txt, status no-direct-call) ---- */
+
+/* gdi32!CreateDCW and CreateICW (Learn CreateDC: "creates a device context for a specified device"; NULL on failure). Any device other than the display (pwszDriver "DISPLAY", ASCII case folded) is a
+ * printer, and this runtime has none (EnumPrintersW lists none): NULL and ERROR_INVALID_PRINTER_NAME (1801, the code of OpenPrinterW here; the CreateDC page names no code: inference).
+ * The display: a CreateDC DC is deleted with DeleteDC, and the DC of the display that this runtime has is the DC of GetDC(NULL), which DeleteDC stops on (ss_gdi.c). No such DC is modelled,
+ * so the display stops by name. */
+static int is_display_name(uint64_t p)
+{
+    static const char name[] = "display";
+    unsigned i, n = (unsigned)sizeof name - 1u;
+
+    if (p == 0) return 0;
+    for (i = 0; i <= n; i++) {
+        uint16_t c = (uint16_t)ss_ld(p + 2u * i, 2);
+
+        if (i < n ? fold_ascii(c) != (uint8_t)name[i] : c != 0) return 0;
+    }
+    return 1;
+}
+
+static void create_dc_or_no_printer(const char *api, uint64_t driver)
+{
+    if (!is_display_name(driver)) {
+        ss_set_last_error(ERROR_INVALID_PRINTER_NAME);
+        R[0] = 0;
+        return;
+    }
+    ss_stop(api, "the DISPLAY DC of CreateDC/CreateIC is not modelled: it must be deleted with DeleteDC, and the display DC of this runtime is the DC of GetDC(NULL), which DeleteDC stops on (ss_gdi.c)");
+}
+
+void ss_imp_CreateDCW(void)
+{
+    create_dc_or_no_printer("CreateDCW", R[1]);
+}
+
+void ss_imp_CreateICW(void)
+{
+    create_dc_or_no_printer("CreateICW", R[1]);
+}
+
+/* user32!DefMDIChildProcW: LRESULT f(HWND rcx, UINT rdx, WPARAM r8, LPARAM r9): the default window procedure of an MDI child window. No MDI client window exists in this runtime (see
+ * TranslateMDISysAccel above), so no window of this runtime is an MDI child: the call gets the answer of DefWindowProcW for the same registers (ss_win.c; a message that it does not answer stops
+ * by name there). */
+extern void ss_imp_DefWindowProcW(void) __attribute__((weak));
+
+void ss_imp_DefMDIChildProcW(void)
+{
+    if (!ss_imp_DefWindowProcW) ss_stop("DefMDIChildProcW", "DefWindowProcW is not linked (ss_win.c)");
+    ss_imp_DefWindowProcW();
 }
