@@ -1,3 +1,4 @@
-# Vintage Chorus（Effects）。hook: inputs/plugin-hooks.tsv の 3 点。omit: -（setjmp エントリは自動検出、#1370）。
+# Vintage Chorus（Effects、本体 1・補助 1）。hook: inputs/plugin-hooks.tsv の 3 点。補助 engine_x64.dll は hook を持たない（none、Issue #2631）。omit: -（setjmp エントリは自動検出、#1370）。
 key	guest	role	sha256	size	hook	args	omit
 effects.vintage-chorus.vintage_chorus_x64.dll	Plugins\Fruity\Effects\Vintage Chorus\Vintage Chorus_x64.dll	本体	c8703b432460b609e4d05e961014be9dd0e46501b8b844ae4b7e16b8e9b0c2eb	3941888	rva:0x17c10,0x31e70,0x31e90	--pdata	-
+effects.vintage-chorus.engine_x64.dll	Plugins\Fruity\Effects\Vintage Chorus\engine_x64.dll	補助	1569c57746448dfbfc2b75aab3aa490ea79a24b0120f6b4165d3a17698d9677e	204800	none	--pdata	-
