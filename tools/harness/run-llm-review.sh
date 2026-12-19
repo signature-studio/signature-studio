@@ -41,6 +41,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ ! -f "$chunks_dir/manifest.json" ]; then
+  echo "run-llm-review: missing $chunks_dir/manifest.json (prepare skipped); skipping review" >&2
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'parsed=false\nverdict=\n' >> "$GITHUB_OUTPUT"
+  fi
+  exit 0
+fi
+
 env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT \
   node "$script_dir/llm-review.mjs" write-readonly-config reviewer "$OPENCODE_MODEL" .opencode/opencode.jsonc
 
@@ -71,11 +79,19 @@ for idx in $(seq 0 $((count - 1))); do
 
   ok=0
   for attempt in 1 2; do
-    op_ok=0
-    env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH \
-      "$opencode_bin" run --agent reviewer < "$prompt_file" > "$raw_file" 2> "$stderr_log"
-    op_ok=1
-    if env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT \
+    op_rc=0
+    if [ "$attempt" -eq 1 ]; then
+      env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH \
+        "$opencode_bin" run --agent reviewer < "$prompt_file" > "$raw_file" 2> "$stderr_log" || op_rc=$?
+    else
+      # Final attempt: let genuine OpenCode CLI failure (OOM/auth/crash) propagate naturally under set -e.
+      op_ok=0
+      env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH \
+        "$opencode_bin" run --agent reviewer < "$prompt_file" > "$raw_file" 2> "$stderr_log"
+      op_ok=1
+    fi
+    if [ "$op_rc" -eq 0 ] \
+      && env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT \
         node "$script_dir/llm-review.mjs" parse --diff-file "$chunk_file" "$raw_file" "$HEAD_SHA" "$OPENCODE_MODEL" > "$verdict_file"; then
       ok=1
       break

@@ -18,7 +18,7 @@ fi
 
 ok=true
 [ "${PM_PLAN_RESULT:-}" = "success" ] || ok=false
-[ "${PM_PLAN_VALID:-true}" = "true" ] || ok=false
+[ "${PM_PLAN_VALID:-false}" = "true" ] || ok=false
 case "${PM_APPLY_RESULT:-skipped}" in success|skipped) ;; *) ok=false ;; esac
 if [ -f "${RUNNER_TEMP:-/tmp}/pm-apply-status.json" ]; then
   jq -e '.ok == true' "${RUNNER_TEMP:-/tmp}/pm-apply-status.json" >/dev/null 2>&1 || ok=false

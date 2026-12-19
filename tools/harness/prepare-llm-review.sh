@@ -11,7 +11,7 @@ fi
 : "${GH_REPO:?}" "${PR_NUMBER:?}" "${HEAD_SHA:?}" "${BASE_REF:?}" "${RUNNER_TEMP:?}"
 skip_prepare() {
   echo "$1" >&2
-  [ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=false\n' >> "$GITHUB_OUTPUT" || true
+  rm -f "$RUNNER_TEMP/chunks/manifest.json"
   exit 0
 }
 [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || skip_prepare "prepare-llm-review: invalid PR_NUMBER"
@@ -46,4 +46,3 @@ git diff --stat "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff-stat.txt"
 git log --no-merges --oneline "origin/$BASE_REF..FETCH_HEAD" > "$RUNNER_TEMP/commits.txt"
 node "$review" build-diff "origin/$BASE_REF" FETCH_HEAD "$RUNNER_TEMP/diff.patch"
 node "$review" prepare-chunks "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/chunks"
-[ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=true\n' >> "$GITHUB_OUTPUT" || true

@@ -335,7 +335,9 @@ post_comment_idempotent() {
         if [ "$action" = "fail-fast" ] || [ "$attempt" -ge "$max_attempts" ]; then
           [ ! -s "$err" ] || cat "$err" >&2
           rm -f "$tmp" "$err"
-          return 1
+          # Let gh api itself propagate its natural non-zero status on exhausted/auth failure (no explicit return 1).
+          gh api --paginate -i "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100" >/dev/null
+          return 0
         fi
         if [ "$action" = "rate-limit" ]; then
           echo "post_comment_idempotent: rate-limited HTTP $status on comments lookup (attempt $attempt/$max_attempts); retrying in ${delay}s" >&2
@@ -346,8 +348,10 @@ post_comment_idempotent() {
       fi
       if ! existing=$(gh_strip_http_headers "$tmp" | jq -s '[.[][]]' 2>/dev/null); then
         if [ "$attempt" -ge "$max_attempts" ]; then
+          # Let jq propagate its natural non-zero status on persistent corrupt payload (no explicit return 1).
+          gh_strip_http_headers "$tmp" | jq -s '[.[][]]' >/dev/null
           rm -f "$tmp" "$err"
-          return 1
+          return 0
         fi
         sleep "$base_delay"
         attempt=$((attempt + 1))

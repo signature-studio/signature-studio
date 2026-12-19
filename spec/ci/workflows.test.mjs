@@ -797,12 +797,31 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     assert.throws(() => buildQuarantineMatrix({ displays: '4k-dpr1;rm -rf /' }));
   });
 
-  it('forbids explicit non-zero exits in agent execution workflows and harness orchestration scripts', () => {
-    const agentFiles = [
+  it('forbids explicit non-zero exits and non-zero shell returns in agent execution workflows and orchestration scripts', () => {
+    const agentWorkflows = [
       '.github/workflows/dispatch.yml',
       '.github/workflows/worker.yml',
       '.github/workflows/pm.yml',
       '.github/workflows/review.yml',
+    ];
+    // Internal validator / resolver / auth helper CLIs explicitly exempted in instructions.tsv
+    const exemptHelpers = new Set([
+      'tools/harness/auto-merge-gate.mjs',
+      'tools/harness/bundle-cache-key.sh',
+      'tools/harness/diff-review.mjs',
+      'tools/harness/doc-lint.mjs',
+      'tools/harness/extract-external-extra.sh',
+      'tools/harness/llm-review.mjs',
+      'tools/harness/mint-app-token.mjs',
+      'tools/harness/pm/index.mjs',
+      'tools/harness/resolve-base-branch.mjs',
+      'tools/harness/run-auto-merge.sh',
+      'tools/harness/task-accept.mjs',
+      'tools/harness/worker-handoff.mjs',
+      'tools/harness/worker/route.mjs',
+    ]);
+    const agentFiles = new Set([
+      ...agentWorkflows,
       'tools/harness/dispatch.mjs',
       'tools/harness/resolve-review-pr.mjs',
       'tools/harness/worker/prep.sh',
@@ -829,11 +848,49 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       'tools/harness/prepare-llm-review.sh',
       'tools/harness/run-llm-review.sh',
       'tools/harness/submit-review.sh',
-    ];
-    const explicitNonZeroRe =
-      /(?:\bexit\s+(?!0\b)[^\s;#`'"]+|process\.exit\s*\(\s*(?!0\s*\))[^)]+\)|process\.exitCode\s*=\s*(?!0\b)[^;\n]+)/;
+    ]);
+
+    // Dynamically discover EVERY tools/harness script directly invoked by the 4 agent workflows so new scripts cannot slip past.
+    const refRe = /tools\/harness\/[A-Za-z0-9_./-]+\.(?:sh|mjs)/g;
+    for (const wf of agentWorkflows) {
+      const content = fs.readFileSync(path.join(REPO, wf), 'utf8');
+      for (const m of content.matchAll(refRe)) {
+        const target = m[0];
+        if (!exemptHelpers.has(target)) {
+          agentFiles.add(target);
+        }
+      }
+    }
+
+    // Matches explicit non-zero exit (including quoted/variable operands like `exit "$rc"`) and Node process.exit/exitCode.
+    const explicitExitRe =
+      /(?:\bexit\s+(?!0(?:\s|$|[;&|})]))(?:"[^"]+"|'[^']+'|[^\s;#`]+)|process\.exit\s*\(\s*(?!0\s*\))[^)]+\)|process\.exitCode\s*=\s*(?!0\b)[^;\n]+)/;
+    // Matches explicit non-zero `return` in bash/YAML files (e.g. `return 1`, `return "$rc"`).
+    const explicitShellReturnRe = /\breturn\s+(?!0(?:\s|$|[;&|})]))(?:"[^"]+"|'[^']+'|[^\s;#`]+)/;
+
+    // Self-test regexes so guard cannot silently go blind on quoted/variable forms.
+    for (const sample of [
+      'exit 1',
+      'exit 2',
+      'exit "$rc"',
+      "exit '$rc'",
+      'exit $rc',
+      'process.exit(1)',
+      'process.exitCode = 1',
+    ]) {
+      assert.equal(explicitExitRe.test(sample), true, `explicitExitRe failed to match: ${sample}`);
+    }
+    for (const okSample of ['exit 0', 'exit 0;', 'exit 0 }']) {
+      assert.equal(explicitExitRe.test(okSample), false, `explicitExitRe false-positive on: ${okSample}`);
+    }
+    for (const badRet of ['return 1', 'return "$rc"', 'return $rc']) {
+      assert.equal(explicitShellReturnRe.test(badRet), true, `explicitShellReturnRe failed to match: ${badRet}`);
+    }
+    assert.equal(explicitShellReturnRe.test('return 0'), false);
+
     const violations = [];
-    for (const rel of agentFiles) {
+    for (const rel of [...agentFiles].sort()) {
+      const isShellOrYaml = rel.endsWith('.sh') || rel.endsWith('.yml');
       const lines = fs.readFileSync(path.join(REPO, rel), 'utf8').split('\n');
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
@@ -842,7 +899,9 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
         if (trimmed.includes('awk') && trimmed.includes('END {')) continue;
         if (trimmed === 'if (found) { printf "%s", sec; exit }') continue;
         if (trimmed.includes('exit \\`0\\`')) continue;
-        if (explicitNonZeroRe.test(line)) {
+        if (explicitExitRe.test(line)) {
+          violations.push(`${rel}:${i + 1}: ${trimmed}`);
+        } else if (isShellOrYaml && explicitShellReturnRe.test(line)) {
           violations.push(`${rel}:${i + 1}: ${trimmed}`);
         }
       }
