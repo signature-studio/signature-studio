@@ -51,7 +51,7 @@ static const ss_f80 INDEF = { UINT64_C(0xC000000000000000), 0xFFFF };
 
 static void fail(const char *m) {
     fprintf(stderr, "fle: x87: %s\n", m);
-    abort();
+    ss_fatal_stop("x87");
 }
 
 static int clz64(uint64_t x) { return __builtin_clzll(x); }

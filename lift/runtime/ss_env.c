@@ -63,10 +63,22 @@ void ss_warn_idle(void)
     warn_counts_print();
 }
 
-void ss_stop(const char *api, const char *why)
+static void stop_line(const char *api, const char *why)
 {
     warn_counts_print();
     fprintf(stderr, "fle: %s: %s\n", api, why);
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    stop_line(api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    stop_line(api, why);
     abort();
 }
 

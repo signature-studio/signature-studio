@@ -38,7 +38,7 @@ static void ss_locale_stop(const char *api, const char *why)
     fprintf(stderr, "fle: %s: %s (not defined by the MSDN page or outside the emulated locale; not implemented)\n",
             api, why);
     ss_cmp_context();
-    abort();
+    ss_fatal_stop(api);
 }
 
 static void ss_fail(uint32_t err)

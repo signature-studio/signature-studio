@@ -6,7 +6,7 @@
 /* #DE: zero divisor, or a quotient outside the destination. Stop instead of making a value. */
 static void ss_div_fault(void) {
     fprintf(stderr, "fle: divide error (#DE)\n");
-    abort();
+    ss_fatal_stop("IDIV");
 }
 
 /* IDIV: quotient truncated toward zero, remainder has the sign of the dividend.

@@ -11,6 +11,7 @@
 #include "ss_env.h"
 #include "ss_futex.h"
 #include "ss_callback.h"
+#include "ss_realmod.h"
 
 /* Decision 0319: the TEB of the running guest thread (ss_vex.h; weak, so that a link without it still links: no guest stack is registered then and that check is skipped) */
 extern uint8_t ss_teb[] __attribute__((weak));
@@ -257,5 +258,20 @@ uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8
 
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
+    struct ss_plugin_guard *outer = ss_plugin_top;
+    uint64_t r;
+    int faulted = 0;
+
+    /* Issue #2515 (PIN-04): a callback into the code of a plugin (a loaded real module) is a plugin call. A stop inside it ends that call only and returns 0
+     * (ss_plugin_call, ss_realmod.c). Inside a plugin call already the guard of that call is the one that counts, so there is no second guard. */
+    if (outer == NULL && ss_realmod_code_contains && ss_realmod_code_contains(va)) return ss_plugin_call("a callback into a plugin", va, rcx, rdx, r8, r9, &faulted);
+    /* A callback of the host made inside a plugin call (its window procedure, its host object's method) runs without the guard: a stop in the host's code is the host's
+     * and aborts the run, as outside a plugin. The guard is taken back when the callback returns. The test of host code is the one of ss_plugin_boundary (the dispatch). */
+    if (outer != NULL && ss_plugin_host_code(va)) {
+        ss_plugin_top = NULL;
+        r = ss_call_guest_args(va, rcx, rdx, r8, r9, NULL, 0);
+        ss_plugin_top = outer;
+        return r;
+    }
     return ss_call_guest_args(va, rcx, rdx, r8, r9, NULL, 0);
 }

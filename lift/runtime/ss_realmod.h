@@ -77,6 +77,16 @@ int ss_realmod_loaded(int idx) SS_REALMOD_REF;
  * detach in the reverse order (a choice: Learn gives no order). With the environment variable SS_THREAD_NO_DLL_NOTIFY=1 nothing is delivered (the "not delivered" fallback of the decision, which is NOT what Windows does). */
 void ss_realmod_thread_notify(uint32_t reason) SS_REALMOD_REF;
 
+/* Issue #2515 (PIN-04): a call into the code of a real module (its DllMain) under the plugin guard. Returns rax. *faulted is 1 when a stop inside the call ended it
+ * (the call returns 0 and the run goes on: ss_plugin_guard_fault), else 0. A stop outside every guard is not changed. */
+uint64_t ss_plugin_call(const char *what, uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, int *faulted) SS_REALMOD_REF;
+
+/* Issue #2515 (PIN-04): 1 when va is in the executable code of a real module that is a DLL (not a program) and whose headers were read (loaded or not), else 0. */
+int ss_realmod_code_contains(uint64_t va) SS_REALMOD_REF;
+
+/* Issue #2515 (PIN-04): 1 when va is a known function entry of the host as a call under a plugin guard sees it (not a real module's code, not a separate plugin module), else 0. */
+int ss_plugin_host_code(uint64_t va) SS_REALMOD_REF;
+
 /* Base of the real module with index idx (0-based, in table order), or 0 when idx is not below the number of real modules. */
 uint64_t ss_realmod_base_of(int idx) SS_REALMOD_REF;
 

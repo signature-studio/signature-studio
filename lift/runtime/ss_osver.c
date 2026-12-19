@@ -21,7 +21,7 @@ const ss_osver_t ss_emulated_os = {
 static void ss_osver_stop(const char *api, const char *why)
 {
     fprintf(stderr, "fle: %s: %s (not defined by the MSDN page; not implemented)\n", api, why);
-    abort();
+    ss_fatal_stop(api);
 }
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }

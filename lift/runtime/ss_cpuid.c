@@ -49,9 +49,9 @@ void ss_cpuid(void) {
 
 /* XGETBV (decision 0047). The SDM does not give an XCR0 value (it is set by the OS), and leaf 1 ECX = 0 above reports
  * no XSAVE or OSXSAVE (the SDM's #UD condition), so a guest that tests CPUID.1:ECX first never executes it. A run that
- * gets here stops by name. Only stdio and abort are used, so that ss_cpuid.c links alone. */
+ * gets here stops by name: ss_fatal_stop (ss_runtime.h), so a plugin's XGETBV is a plugin fault. ss_plugin_guard_fault is weak, so ss_cpuid.c still links alone. */
 void ss_xgetbv_stop(uint64_t va) {
     fprintf(stderr, "fle: xgetbv at %#llx: XCR0 is not defined (CPUID leaf 1 ECX reports no OSXSAVE; the SDM gives no value)\n",
             (unsigned long long)va);
-    abort();
+    ss_fatal_stop("ss_xgetbv_stop");
 }

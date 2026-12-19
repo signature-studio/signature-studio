@@ -27,6 +27,7 @@ typedef struct ss_seh_reg {
     unsigned cbdepth;   /* ss_callback_depth() at the entry */
     size_t tdepth;      /* trace_depth() at the entry (the harness's shadow stack; 0 without one) */
     unsigned thread;    /* ss_thread_current() at the entry */
+    struct ss_plugin_guard *plugin; /* ss_plugin_top at the entry (Issue #2515): a landing restores the plugin call that the frame belongs to, also after a host callback in between */
     uint64_t land_ip;   /* set by RtlUnwindEx before the jump */
     jmp_buf jb;
 } ss_seh_reg;
@@ -57,6 +58,8 @@ void ss_seh_pc_to_file_header(void);
 /* For tests: the number of frames the last dispatch walked in pass 1, and the number of handler calls of the last pass 2. */
 unsigned ss_seh_stat_frames(void);
 unsigned ss_seh_stat_unwind_calls(void);
+/* For tests: replaces the image table by the bases of n PE images (any number: the table grows). */
+void ss_seh_set_images(const uint64_t *bases, unsigned n);
 
 /* Pure-WASM entry wrappers for SEH-guarded functions and setjmp landings (native Wasm EH _setjmp in C). */
 void ss_seh_run(uint64_t func_va);

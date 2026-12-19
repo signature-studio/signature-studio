@@ -1454,6 +1454,12 @@ void ss_stop(const char *api, const char *why)
     abort();
 }
 
+void ss_stop_process_end(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop_process_end(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
 void ss_warn(const char *api, uint64_t value)
 {
     (void)api;
@@ -5547,6 +5553,12 @@ void ss_stop(const char *api, const char *why)
     fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
     abort();
 }
+/* The process-end stop (Issue #2515) exits with status 3 and names the call: the scenarios that end the process check the status and this line. */
+void ss_stop_process_end(const char *api, const char *why)
+{
+    printf("process end %s: %s\n", api ? api : "", why ? why : "");
+    exit(3);
+}
 void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
 void ss_set_last_error(uint32_t code) { g_last_err = code; }
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
@@ -5738,6 +5750,19 @@ static void scenario_failed_create_keeps_the_index(void)
     while (!ss_thread_is_done(1)) ss_thread_sleep("wait", 1);
 }
 
+/* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
+ * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
+static void scenario_first_thread_exit_ends_the_process(void)
+{
+    R[1] = 5;
+    ss_imp_ExitThread();
+}
+
+static void scenario_first_thread_end_running_ends_the_process(void)
+{
+    ss_thread_end_running(5);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "finish-with-lock-held") == 0) scenario_finish_with_lock_held();
@@ -5745,6 +5770,8 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "two-creators-calloc") == 0) scenario_two_creators_calloc_yield();
     else if (argc == 2 && strcmp(argv[1], "two-creators-full-table") == 0) scenario_two_creators_in_a_full_table();
     else if (argc == 2 && strcmp(argv[1], "create-fails-keeps-index") == 0) scenario_failed_create_keeps_the_index();
+    else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
+    else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
     printf("ok\n");
     return 0;
@@ -5752,6 +5779,19 @@ int main(int argc, char **argv)
 "#;
 
 fn run_native_thread_harness(tag: &str, scenario: &str) {
+    let run = run_native_thread_harness_output(tag, scenario);
+
+    assert!(
+        run.status.success(),
+        "native thread harness ({scenario}) failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// Compiles and runs the native thread harness and returns its output (the status is not asserted here).
+fn run_native_thread_harness_output(tag: &str, scenario: &str) -> std::process::Output {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
     let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
@@ -5796,18 +5836,10 @@ fn run_native_thread_harness(tag: &str, scenario: &str) {
         String::from_utf8_lossy(&compile.stderr),
     );
 
-    let run = Command::new(&bin_path)
+    Command::new(&bin_path)
         .arg(scenario)
         .output()
-        .expect("run the native thread harness");
-
-    assert!(
-        run.status.success(),
-        "native thread harness ({scenario}) failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
-    );
+        .expect("run the native thread harness")
 }
 
 /// Issue #2007: a thread that is ending is never switched to, and its place is given back once, even while the first switch away from it waits for a libc lock that another thread holds.
@@ -5839,6 +5871,37 @@ fn two_create_thread_calls_never_share_a_reused_place_when_the_table_is_full() {
 #[test]
 fn failed_create_thread_gives_its_place_back_and_the_next_one_takes_the_same_index() {
     run_native_thread_harness("create_failed", "create-fails-keeps-index");
+}
+
+/// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
+/// ss_stop_process_end (exit status 3 in the harness), never ss_stop, so a plugin call cannot catch them.
+#[test]
+fn first_thread_exit_and_end_running_are_process_end_requests_not_plugin_stops() {
+    let exit = run_native_thread_harness_output("first_thread_exit", "first-thread-exit");
+    let stdout = String::from_utf8_lossy(&exit.stdout);
+    assert_eq!(
+        exit.status.code(),
+        Some(3),
+        "the ExitThread of the first thread must end the process:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&exit.stderr),
+    );
+    assert!(
+        stdout.contains("process end ExitThread: the first thread (the one that entered the guest) called ExitThread"),
+        "the process-end stop of ExitThread is missing:\n{stdout}",
+    );
+
+    let end = run_native_thread_harness_output("first_thread_end_running", "first-thread-end-running");
+    let stdout = String::from_utf8_lossy(&end.stdout);
+    assert_eq!(
+        end.status.code(),
+        Some(3),
+        "the end of a program thread on the first thread must end the process:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&end.stderr),
+    );
+    assert!(
+        stdout.contains("process end ExitProcess: the first thread would end the process"),
+        "the process-end stop of ss_thread_end_running is missing:\n{stdout}",
+    );
 }
 
 #[test]
@@ -7661,8 +7724,11 @@ const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
 #include <stdlib.h>
 
 #include "ss_runtime.h"
+#include "ss_sse.h"
 #include "ss_env.h"
 #include "ss_realmod.h"
+#include "ss_dispatch.h"
+#include "ss_x87.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -7672,6 +7738,13 @@ const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
 } while (0)
 
 uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
 static uint32_t g_last_err;
 static int g_map_calls;
 
@@ -7745,6 +7818,44 @@ fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
 }
 
 fn run_linked_c_harness_with(tag: &str, harness: &str, units: &[&str], opt: &str, cc_flags: &[&str], args: &[&str]) {
+    run_linked_c_harness_full(tag, harness, units, opt, cc_flags, &[], args);
+}
+
+/// `ld_flags` follow the units on the link line (a unit may reference runtime symbols that the harness never reaches; those are passed as unresolved).
+fn run_linked_c_harness_ld(tag: &str, harness: &str, units: &[&str], opt: &str, ld_flags: &[&str]) {
+    run_linked_c_harness_full(tag, harness, units, opt, &[], ld_flags, &[]);
+}
+
+fn run_linked_c_harness_full(
+    tag: &str,
+    harness: &str,
+    units: &[&str],
+    opt: &str,
+    cc_flags: &[&str],
+    ld_flags: &[&str],
+    args: &[&str],
+) {
+    let run = run_linked_c_harness_output(tag, harness, units, opt, cc_flags, ld_flags, args);
+
+    assert!(
+        run.status.success(),
+        "C harness `{tag}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// Compiles and runs a linked C harness and returns its output (the status is not asserted: a run may end by an abort).
+fn run_linked_c_harness_output(
+    tag: &str,
+    harness: &str,
+    units: &[&str],
+    opt: &str,
+    cc_flags: &[&str],
+    ld_flags: &[&str],
+    args: &[&str],
+) -> std::process::Output {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
     let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
@@ -7769,6 +7880,7 @@ fn run_linked_c_harness_with(tag: &str, harness: &str, units: &[&str], opt: &str
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .args(units.iter().map(|unit| runtime_dir.join(unit)))
+        .args(ld_flags)
         .arg("-o")
         .arg(&bin_path)
         .output()
@@ -7782,18 +7894,10 @@ fn run_linked_c_harness_with(tag: &str, harness: &str, units: &[&str], opt: &str
         String::from_utf8_lossy(&compile.stderr),
     );
 
-    let run = Command::new(&bin_path)
+    Command::new(&bin_path)
         .args(args)
         .output()
-        .expect("run compiled C harness");
-
-    assert!(
-        run.status.success(),
-        "C harness `{tag}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
-    );
+        .expect("run compiled C harness")
 }
 
 #[test]
@@ -7811,6 +7915,654 @@ fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
 #[test]
 fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
+}
+
+/// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
+/// more than the 1024 the table starts with, so that it grows) are all found by their base, where the former fixed table of 513 stopped the run at the 514th.
+/// The images are built in host memory; the runtime symbols that the path does not reach are left unresolved (the link flag).
+const C_SEH_IMAGE_TABLE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_seh.h"
+
+#define N_IMAGES 1100u
+#define IMG_STRIDE 0x200u
+
+uint64_t R[16];
+static uint8_t images[N_IMAGES * IMG_STRIDE] __attribute__((aligned(16)));
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void build_pe(uint8_t *b)
+{
+    memset(b, 0, IMG_STRIDE);
+    put(b, 0, 2, 0x5a4d);
+    put(b, 0x3c, 4, 0x80);
+    memcpy(b + 0x80, "PE\0\0", 4);
+    put(b, 0x80 + 24, 2, 0x20b);
+    put(b, 0x80 + 24 + 56, 4, IMG_STRIDE);
+}
+
+int main(void)
+{
+    static uint64_t bases[N_IMAGES];
+    unsigned i;
+
+    for (i = 0; i < N_IMAGES; i++) {
+        build_pe(images + (size_t)i * IMG_STRIDE);
+        bases[i] = (uint64_t)(uintptr_t)(images + (size_t)i * IMG_STRIDE);
+    }
+    ss_seh_set_images(bases, N_IMAGES);
+    for (i = 0; i < N_IMAGES; i++) {
+        R[1] = bases[i] + 0x10u;
+        R[2] = 0;
+        ss_seh_pc_to_file_header();
+        if (R[0] != bases[i]) {
+            fprintf(stderr, "FAIL image %u at %#llx not found (R[0]=%#llx)\n", i, (unsigned long long)bases[i], (unsigned long long)R[0]);
+            return 1;
+        }
+    }
+    R[1] = bases[N_IMAGES - 1] + IMG_STRIDE;
+    ss_seh_pc_to_file_header();
+    if (R[0] != 0) {
+        fprintf(stderr, "FAIL an address past the last image is found\n");
+        return 1;
+    }
+    ss_seh_set_images(bases, 3);
+    R[1] = bases[N_IMAGES - 1];
+    ss_seh_pc_to_file_header();
+    if (R[0] != 0) {
+        fprintf(stderr, "FAIL the replaced list still holds an image that was dropped from it\n");
+        return 1;
+    }
+    return 0;
+}
+"#;
+
+#[test]
+fn seh_image_table_holds_more_images_than_the_former_fixed_bound() {
+    // ss_seh.c tests the address of the weak ss_teb_cur (guest_stack_bounds, as before this change); GCC reports that test as -Waddress, so it is not an error here.
+    run_linked_c_harness_full(
+        "seh_image_table",
+        C_SEH_IMAGE_TABLE_HARNESS,
+        &["ss_seh.c"],
+        "-O2",
+        &["-Wno-error=address"],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/// PIN-04 (Issue #2515): a stop inside a plugin call ends that call only. The plugin's code (ss_call_guest, a fake here) makes an indirect call to 0 through
+/// ss_dispatch, and then a ss_stop; each returns 0 with *faulted set, the registers of the caller are restored, and a later call of the same plugin returns
+/// its value. ss_stop and ss_dispatch_stop are the ones of the runtime (the harness defines ss_stop the way ss_env.c does), ss_realmod.c is the guard.
+const C_PLUGIN_ISOLATION_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define PLUGIN_INDIRECT_CALL_TO_ZERO 0xA0u
+#define PLUGIN_STOP 0xC0u
+#define PLUGIN_UNSUPPORTED 0xD0u
+#define PLUGIN_DIRTY_THEN_STOP 0xE0u
+#define PLUGIN_OK 0x2000u
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+/* The x87 stack, TOP, the tag word, MM0 and ss_x87_mmx_active all differ from the caller's state (the plugin flips the MMX flag). */
+static void plugin_dirty_x87_and_mmx(void)
+{
+    ss_x87_r[0].m = UINT64_C(0x8000000000000000);
+    ss_x87_r[0].se = 0x4000;
+    ss_x87.sw = (uint16_t)((ss_x87.sw & ~0x3800u) | (5u << 11));
+    ss_x87.tw = 0x0000;
+    MM[0] ^= UINT64_C(0xFFFFFFFFFFFFFFFF);
+    ss_x87_mmx_active = (uint8_t)!ss_x87_mmx_active;
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == PLUGIN_INDIRECT_CALL_TO_ZERO) {
+        R[1] = 0x55;
+        R[4] = 0;
+        ss_dispatch(0);
+    }
+    if (va == PLUGIN_STOP) {
+        R[1] = 0x66;
+        ss_stop("CreateFruityInstance", "the plugin stops");
+    }
+    if (va == PLUGIN_UNSUPPORTED) {
+        R[1] = 0x77;
+        ss_unsupported(0x1234);
+    }
+    if (va == PLUGIN_DIRTY_THEN_STOP) {
+        R[1] = 0x88;
+        plugin_dirty_x87_and_mmx();
+        ss_stop("CreateFruityInstance", "the plugin stops with the x87 and MMX state changed");
+    }
+    return PLUGIN_OK;
+}
+
+static int check(const char *what, int ok)
+{
+    if (!ok) fprintf(stderr, "FAIL %s\n", what);
+    return ok;
+}
+
+int main(void)
+{
+    int faulted = -1, ok = 1;
+    uint64_t r;
+
+    R[1] = 0x1234;
+    R[4] = 0x8000;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_INDIRECT_CALL_TO_ZERO, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("an indirect call to 0 in the plugin returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the caller's registers are restored after the isolated call", R[1] == 0x1234 && R[4] == 0x8000);
+    ok &= check("no guard is left on the thread", ss_plugin_top == NULL);
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_STOP, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("a ss_stop in the plugin returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the registers are restored after a ss_stop", R[1] == 0x1234 && R[4] == 0x8000);
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_UNSUPPORTED, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("an unsupported instruction in the plugin (the abort path of ss_runtime.h) returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the registers are restored after an unsupported instruction", R[1] == 0x1234 && R[4] == 0x8000);
+    ok &= check("no guard is left after an unsupported instruction", ss_plugin_top == NULL);
+    ss_x87_r[0].m = UINT64_C(0xC000000000000000);
+    ss_x87_r[0].se = 0x3FFF;
+    ss_x87.sw = 0x1100;
+    ss_x87.tw = 0xFFFC;
+    MM[0] = UINT64_C(0xAAAA5555AAAA5555);
+    ss_x87_mmx_active = 0;
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_DIRTY_THEN_STOP, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("a ss_stop in a plugin that changed the x87 and MMX state returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the x87 stack, TOP and tag word of the caller are restored after the isolated call", ss_x87_r[0].m == UINT64_C(0xC000000000000000) && ss_x87_r[0].se == 0x3FFF && ss_x87.sw == 0x1100 && ss_x87.tw == 0xFFFC && ss_x87.cw == 0x037F);
+    ok &= check("the MMX registers and ss_x87_mmx_active of a caller outside MMX state are restored", MM[0] == UINT64_C(0xAAAA5555AAAA5555) && ss_x87_mmx_active == 0);
+    ok &= check("no guard is left after a ss_stop that changed the x87 and MMX state", ss_plugin_top == NULL);
+    ss_x87_mmx_active = 1;
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_DIRTY_THEN_STOP, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("the same fault from a caller in MMX state returns 0 with faulted = 1", r == 0 && faulted == 1);
+    ok &= check("the MMX registers and ss_x87_mmx_active of a caller in MMX state are restored", MM[0] == UINT64_C(0xAAAA5555AAAA5555) && ss_x87_mmx_active == 1);
+    ss_x87_mmx_active = 0;
+    faulted = -1;
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_OK, 0x1000, 1, 0, 0, &faulted);
+    ok &= check("a plugin call that returns normally returns its value", r == PLUGIN_OK && faulted == 0);
+    ok &= check("the guard of a normal return is popped", ss_plugin_top == NULL);
+    return ok ? 0 : 1;
+}
+"#;
+
+#[test]
+fn plugin_call_isolates_a_stop_inside_the_plugin_and_restores_the_caller() {
+    run_linked_c_harness_ld(
+        "plugin_isolation",
+        C_PLUGIN_ISOLATION_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// PIN-04 (Issue #2515): the engine enters a plugin's function through ss_dispatch (not through ss_call_guest). The DLL is loaded by ss_realmod_load, so its image is
+/// in the span that the dispatch tests, and the plugin's code makes an indirect call to 0 (ss_dispatch_core, ss_dispatch_stop, ss_fatal_stop): the call of the plugin
+/// returns 0 with the registers of its entry, the host goes on (a host function dispatched next runs), a plugin function that returns normally returns its value, and
+/// a second isolated fault works the same. A host function that a plugin calls runs with the guard suspended (a stop there would abort the run), and the guard is
+/// back when it returns. The image is mapped at the table's base (a fixed mapping, the PE headers are written in it).
+const C_PLUGIN_DISPATCH_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define PLUGIN_BASE UINT64_C(0x10000000)
+#define PLUGIN_DLLMAIN_VA (PLUGIN_BASE + 0x100)
+#define PLUGIN_FAULT_VA (PLUGIN_BASE + 0x200)
+#define PLUGIN_OK_VA (PLUGIN_BASE + 0x300)
+#define PLUGIN_HOST_VA (PLUGIN_BASE + 0x400)
+#define HOST_VA UINT64_C(0x1000)
+#define HOST_PROBE_VA UINT64_C(0x1100)
+#define PLUGIN_DIRTY_VA (PLUGIN_BASE + 0x500)
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+static uint64_t ret_slot;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == PLUGIN_DLLMAIN_VA) return 1;
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "plugin_dispatch.dll", PLUGIN_BASE } };
+const uint64_t ss_realmod_count = 1;
+
+static void host_fn(void) { R[0] = 0x2000; }
+static void plugin_fault_fn(void) { R[1] = 0x55; ss_dispatch(0); R[0] = 0x9999; }
+static void plugin_ok_fn(void) { R[0] = 0x77; }
+/* A host function called from a plugin under its guard: the guard is suspended for the call (ss_plugin_boundary) and taken back when it returns. */
+static int probe_guard_in_host = 2, probe_guard_after = 2;
+static void host_probe_fn(void) { probe_guard_in_host = ss_plugin_top != NULL; R[0] = 0x1100; }
+static void plugin_host_fn(void) { ss_dispatch(HOST_PROBE_VA); probe_guard_after = ss_plugin_top != NULL; R[0] = 0x4000; }
+/* The x87 stack, TOP, the tag word, MM0 and ss_x87_mmx_active all differ from the caller's state (the plugin flips the MMX flag). */
+static void plugin_dirty_x87_and_mmx(void)
+{
+    ss_x87_r[0].m = UINT64_C(0x8000000000000000);
+    ss_x87_r[0].se = 0x4000;
+    ss_x87.sw = (uint16_t)((ss_x87.sw & ~0x3800u) | (5u << 11));
+    ss_x87.tw = 0x0000;
+    MM[0] ^= UINT64_C(0xFFFFFFFFFFFFFFFF);
+    ss_x87_mmx_active = (uint8_t)!ss_x87_mmx_active;
+}
+static void plugin_dirty_fn(void) { plugin_dirty_x87_and_mmx(); ss_stop("plugin_dirty", "the plugin stops with the x87 and MMX state changed"); R[0] = 0x9999; }
+
+const ss_fn_entry ss_dispatch_table[] = {
+    { HOST_VA, host_fn },
+    { HOST_PROBE_VA, host_probe_fn },
+    { PLUGIN_FAULT_VA, plugin_fault_fn },
+    { PLUGIN_OK_VA, plugin_ok_fn },
+    { PLUGIN_HOST_VA, plugin_host_fn },
+    { PLUGIN_DIRTY_VA, plugin_dirty_fn },
+};
+const uint64_t ss_dispatch_count = 6;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+int main(void)
+{
+    uint8_t *img;
+    uint64_t r4_entry = (uint64_t)(uintptr_t)&ret_slot;
+
+    img = mmap((void *)(uintptr_t)PLUGIN_BASE, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(img == (void *)(uintptr_t)PLUGIN_BASE);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, 0x20b);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    /* one executable section (.text) over the whole image: the plugin's entries are code of a real module (ss_realmod_code_contains) */
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == PLUGIN_BASE);
+    CHECK(ss_realmod_loaded(0) == 1);
+    CHECK(ss_realmod_span_lo == PLUGIN_BASE && ss_realmod_span_hi == PLUGIN_BASE + 0x1000);
+
+    ret_slot = PLUGIN_OK_VA;
+    R[1] = 0x1234;
+    R[4] = r4_entry;
+    ss_dispatch(PLUGIN_FAULT_VA);
+    CHECK(R[1] == 0x1234);
+    CHECK(R[4] == r4_entry);
+    CHECK(R[0] == 0);
+    CHECK(ss_plugin_top == NULL);
+
+    ss_dispatch(HOST_VA);
+    CHECK(R[0] == 0x2000);
+    CHECK(ss_plugin_top == NULL);
+
+    ss_dispatch(PLUGIN_OK_VA);
+    CHECK(R[0] == 0x77);
+    CHECK(ss_plugin_top == NULL);
+
+    R[1] = 0x1234;
+    R[4] = r4_entry;
+    ss_dispatch(PLUGIN_FAULT_VA);
+    CHECK(R[1] == 0x1234);
+    CHECK(R[0] == 0);
+    CHECK(ss_plugin_top == NULL);
+
+    ss_dispatch(PLUGIN_HOST_VA);
+    CHECK(probe_guard_in_host == 0);
+    CHECK(probe_guard_after == 1);
+    CHECK(R[0] == 0x4000);
+    CHECK(ss_plugin_top == NULL);
+
+    ss_x87_r[0].m = UINT64_C(0xC000000000000000);
+    ss_x87_r[0].se = 0x3FFF;
+    ss_x87.sw = 0x1100;
+    ss_x87.tw = 0xFFFC;
+    MM[0] = UINT64_C(0xAAAA5555AAAA5555);
+    ss_x87_mmx_active = 0;
+    ss_dispatch(PLUGIN_DIRTY_VA);
+    CHECK(R[0] == 0);
+    CHECK(ss_plugin_top == NULL);
+    CHECK(ss_x87_r[0].m == UINT64_C(0xC000000000000000) && ss_x87_r[0].se == 0x3FFF);
+    CHECK(ss_x87.sw == 0x1100 && ss_x87.tw == 0xFFFC && ss_x87.cw == 0x037F);
+    CHECK(MM[0] == UINT64_C(0xAAAA5555AAAA5555) && ss_x87_mmx_active == 0);
+    ss_x87_mmx_active = 1;
+    ss_dispatch(PLUGIN_DIRTY_VA);
+    CHECK(R[0] == 0);
+    CHECK(ss_plugin_top == NULL);
+    CHECK(MM[0] == UINT64_C(0xAAAA5555AAAA5555) && ss_x87_mmx_active == 1);
+    return 0;
+}
+"#;
+
+#[test]
+fn plugin_dispatch_isolates_an_indirect_call_to_zero_inside_a_plugin_entered_by_the_engine() {
+    run_linked_c_harness_ld(
+        "plugin_dispatch",
+        C_PLUGIN_DISPATCH_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// PIN-04 (Issue #2515): a load inside a plugin call whose TLS callback stops. The first plugin's DllMain loads a second module (a nested LoadLibraryW), and the
+/// second module's TLS callback (ss_realmod_pre_attach) stops. The stop ends that attach only: the nested load answers NULL with ERROR_DLL_INIT_FAILED, DllMain of
+/// the second module is not called, the second module is not left loading, and the first plugin's DllMain returns normally. A later load attaches the module.
+const C_PLUGIN_NESTED_LOAD_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define OUTER_BASE UINT64_C(0x10000000)
+#define OUTER_DLLMAIN_VA (OUTER_BASE + 0x100)
+#define INNER_BASE UINT64_C(0x20000000)
+#define INNER_DLLMAIN_VA (INNER_BASE + 0x100)
+#define INNER_TLS_VA (INNER_BASE + 0x200)
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+const ss_realmod_entry ss_realmod_table[] = { { "outer_plugin.dll", OUTER_BASE }, { "inner_plugin.dll", INNER_BASE } };
+const uint64_t ss_realmod_count = 2;
+
+static uint32_t last_error;
+static int inner_tls_faults = 1, outer_guard_seen, inner_tls_calls, inner_dllmain_calls;
+static uint64_t nested_result = 1;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { last_error = code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == OUTER_DLLMAIN_VA) {
+        nested_result = ss_realmod_load("LoadLibraryW", 1);
+        outer_guard_seen = ss_plugin_top != NULL;
+        return 1;
+    }
+    if (va == INNER_TLS_VA) {
+        inner_tls_calls++;
+        if (inner_tls_faults) ss_stop("ss_realmod_pre_attach", "the TLS callback of the inner plugin stops");
+        return 0;
+    }
+    if (va == INNER_DLLMAIN_VA) {
+        inner_dllmain_calls++;
+        return 1;
+    }
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+void ss_realmod_pre_attach(uint64_t base, int idx)
+{
+    (void)idx;
+    if (base == INNER_BASE) (void)ss_call_guest(INNER_TLS_VA, base, 1, 0, 0);
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void map_dll(uint64_t base, uint64_t entry_rva)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, 0x20b);
+    put(img, 0x80 + 24 + 16, 4, entry_rva);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+}
+
+int main(void)
+{
+    map_dll(OUTER_BASE, 0x100);
+    map_dll(INNER_BASE, 0x100);
+
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == OUTER_BASE);
+    CHECK(outer_guard_seen == 1);
+    CHECK(nested_result == 0);
+    CHECK(last_error == 1114);
+    CHECK(inner_tls_calls == 1 && inner_dllmain_calls == 0);
+    CHECK(ss_realmod_loaded(1) == 0);
+    CHECK(ss_realmod_loaded(0) == 1);
+    CHECK(ss_plugin_top == NULL);
+
+    inner_tls_faults = 0;
+    CHECK(ss_realmod_load("LoadLibraryW", 1) == INNER_BASE);
+    CHECK(ss_realmod_loaded(1) == 1);
+    CHECK(inner_tls_calls == 2 && inner_dllmain_calls == 1);
+    CHECK(ss_plugin_top == NULL);
+    return 0;
+}
+"#;
+
+#[test]
+fn plugin_nested_load_whose_tls_callback_stops_is_a_failed_attach_and_a_later_load_attaches() {
+    run_linked_c_harness_ld(
+        "plugin_nested_load",
+        C_PLUGIN_NESTED_LOAD_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// PIN-04 (Issue #2515): an exit request is not isolated. The harness links the runtime's own ss_env.c (its ss_stop and ss_stop_process_end, no copy here) and
+/// ss_realmod.c. A stop of a plugin call is isolated as before (the first line); the exit request of the plugin (ExitProcess, through ss_stop_process_end) aborts the
+/// run: the call does not return, and the process ends with the stop line that names the call.
+const C_PLUGIN_PROCESS_END_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_env.h"
+#include "ss_realmod.h"
+
+#define PLUGIN_STOP 0xC0u
+#define PLUGIN_EXIT_PROCESS 0xF0u
+#define PLUGIN_OK 0x2000u
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == PLUGIN_STOP) ss_stop("CreateFruityInstance", "the plugin stops");
+    if (va == PLUGIN_EXIT_PROCESS) ss_stop_process_end("ExitProcess", "the program asked to end the process (exit code 3); stopped here, not exited");
+    return PLUGIN_OK;
+}
+
+int main(void)
+{
+    int faulted = -1;
+    uint64_t r;
+
+    r = ss_plugin_call("FLEngine_x64.dll", PLUGIN_STOP, 0x1000, 1, 0, 0, &faulted);
+    if (!(r == 0 && faulted == 1)) {
+        fprintf(stderr, "FAIL a stop in the plugin is isolated: r = %llu, faulted = %d\n", (unsigned long long)r, faulted);
+        return 1;
+    }
+    ss_plugin_call("FLEngine_x64.dll", PLUGIN_EXIT_PROCESS, 0x1000, 1, 0, 0, &faulted);
+    fprintf(stderr, "FAIL the exit request returned (faulted = %d): it must end the process\n", faulted);
+    return 1;
+}
+"#;
+
+/// Issue #2515: a harness whose run ends by an abort (the process ends at the stop) is not a failure of the helper; the test checks the status and the stop line.
+#[test]
+fn plugin_exit_request_aborts_the_run_and_a_stop_of_a_plugin_is_still_isolated() {
+    let run = run_linked_c_harness_output(
+        "plugin_process_end",
+        C_PLUGIN_PROCESS_END_HARNESS,
+        &["ss_env.c", "ss_realmod.c"],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert!(
+        !run.status.success(),
+        "the exit request of a plugin must end the process, but the run ended with {:?}:\n{stderr}",
+        run.status
+    );
+    assert!(!stderr.contains("FAIL"), "the exit request returned:\n{stderr}");
+    assert!(
+        stderr
+            .contains("fle: ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited"),
+        "the stop line of the exit request is missing:\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("plugin fault isolated").count(),
+        1,
+        "only the stop of the plugin is isolated, the exit request is not:\n{stderr}"
+    );
 }
 
 /// Issue #2240: the walls of ss_wall_wrp1.c that the Fruity Wrapper's direct calls reach (AddVectoredExceptionHandler, the imagehlp PE walls, EnumFontsW, the printing,

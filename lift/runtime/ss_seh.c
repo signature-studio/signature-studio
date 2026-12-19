@@ -77,10 +77,15 @@ typedef struct {
     uint64_t base, size, pdata;
     uint32_t npdata;
 } img_t;
-/* the exe and the real modules of ss_realmod.c (RM_MAX 512, Issue #1573): every image that can be mapped at once (#1537: 12 dropped the 13th image without a word) */
-#define IMG_MAX 513
-static img_t imgs[IMG_MAX];
-static int nimgs = -1;
+/* the exe and every mapped image (the real modules of ss_realmod.c, RM_MAX 512, and the xmod plugin images): the table grows with the images, so that no
+ * image is ever out of reach of the unwinder (#1537: a fixed table of 12 dropped the 13th image without a word; a fixed bound of 513 stopped the run) */
+/* The count and the entries are one block, so a reader on another worker thread that took the block (acquire) sees a count that belongs to it and never reads
+ * past the entries of its block. A grown block is published after its entry is written; the old block is not freed, so a reader that still holds it stays valid. */
+typedef struct {
+    size_t n, cap;
+    img_t v[];
+} img_tab;
+static img_tab *imgs;
 
 static int read_img(uint64_t base, img_t *im)
 {
@@ -101,18 +106,43 @@ static int read_img(uint64_t base, img_t *im)
     return 1;
 }
 
-/* A full table stops by name; it never drops an image (the unwinder would then miss the frames of that image). */
+static img_tab *img_tab_new(size_t cap, const img_tab *from)
+{
+    img_tab *g = malloc(sizeof *g + cap * sizeof g->v[0]);
+
+    if (g == NULL) ss_stop("RaiseException", "the image table of the unwinder cannot grow (out of memory)");
+    g->n = from ? from->n : 0;
+    g->cap = cap;
+    if (g->n) memcpy(g->v, from->v, g->n * sizeof g->v[0]);
+    return g;
+}
+
+/* The table doubles when it is full; it never drops an image (the unwinder would then miss the frames of that image). */
 static void add_img(const img_t *im)
 {
-    if (nimgs >= IMG_MAX) ss_stop("RaiseException", "the image table of the unwinder is full (IMG_MAX): more images than it holds");
-    imgs[nimgs++] = *im;
+    img_tab *t = imgs;
+
+    if (t == NULL || t->n >= t->cap) t = img_tab_new(t ? 2u * t->cap : 1024u, t);
+    t->v[t->n] = *im;
+    __atomic_store_n(&t->n, t->n + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&imgs, t, __ATOMIC_RELEASE);
+}
+
+/* Empties the table in its block (the blocks of earlier fills stay valid for a reader that holds them). */
+static void images_reset(void)
+{
+    if (imgs == NULL) {
+        __atomic_store_n(&imgs, img_tab_new(1024u, NULL), __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&imgs->n, 0, __ATOMIC_RELEASE);
 }
 
 static void load_images(void)
 {
     img_t im;
 
-    nimgs = 0;
+    images_reset();
     if (read_img(SS_EXE_HANDLE, &im)) add_img(&im);
     if (ss_realmod_total && ss_realmod_base_of && ss_realmod_image_mapped) {
         uint64_t n = ss_realmod_total(), k;
@@ -136,17 +166,18 @@ void ss_seh_set_images(const uint64_t *bases, unsigned n)
     img_t im;
 
     images_from_test = 1;
-    nimgs = 0;
+    images_reset();
     for (i = 0; i < n; i++)
         if (read_img(bases[i], &im)) add_img(&im);
 }
 
 static const img_t *find_img(uint64_t pc)
 {
-    int i;
+    img_tab *t = __atomic_load_n(&imgs, __ATOMIC_ACQUIRE);
+    size_t i, n = t ? __atomic_load_n(&t->n, __ATOMIC_ACQUIRE) : 0;
 
-    for (i = 0; i < nimgs; i++)
-        if (pc >= imgs[i].base && pc - imgs[i].base < imgs[i].size) return &imgs[i];
+    for (i = 0; i < n; i++)
+        if (pc >= t->v[i].base && pc - t->v[i].base < t->v[i].size) return &t->v[i];
     return NULL;
 }
 
@@ -154,7 +185,7 @@ static const img_t *img_of(uint64_t pc)
 {
     const img_t *im;
 
-    if (nimgs < 0) load_images();
+    if (__atomic_load_n(&imgs, __ATOMIC_ACQUIRE) == NULL) load_images();
     im = find_img(pc);
     /* a real module the guest loaded after the list was read is not in it yet: the list is read again (#1537) */
     if (!im && !images_from_test) {
@@ -676,6 +707,7 @@ void ss_seh_enter(ss_seh_reg *r, uint64_t func)
     r->cbdepth = ss_callback_depth();
     r->tdepth = trace_depth ? trace_depth() : 0;
     r->thread = cur_thread();
+    r->plugin = ss_plugin_top;
     r->land_ip = 0;
     ss_seh_top = r;
 }
@@ -1081,7 +1113,7 @@ void ss_seh_raise_av(uint64_t fault_addr, unsigned size, int is_write)
     }
     fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [ss_null_av]\n",
             (unsigned long long)fault_addr, size, is_write ? "store" : "load");
-    abort();
+    ss_fatal_stop("ss_seh_raise_av");
 }
 
 /* ntdll!RtlPcToFileHeader(PVOID PcValue rcx, PVOID *BaseOfImage rdx): PVOID. Learn: the base address of the image that contains PcValue; NULL (and *BaseOfImage = NULL) when none does.
@@ -1186,6 +1218,7 @@ void ss_seh_unwind_ex(void)
             if (ss_callback_unwind_to) ss_callback_unwind_to(reg->cbdepth);
             else ss_callback_depth_set(reg->cbdepth);
             if (trace_set_depth) trace_set_depth(reg->tdepth);
+            ss_plugin_top = reg->plugin;
             ss_seh_cur = NULL;
             _longjmp(reg->jb, 1);
         }

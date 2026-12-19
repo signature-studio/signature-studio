@@ -29,7 +29,7 @@ extern ss_eflags FL;
 
 static inline __attribute__((noreturn, cold, noinline)) void ss_undef_fail(void) {
     fprintf(stderr, "fle: read of an undefined flag\n");
-    abort();
+    ss_fatal_stop("ss_undef_fail");
 }
 
 static inline SS_AI uint8_t ss_rd(uint8_t f) {
@@ -66,7 +66,7 @@ static inline SS_AI void ss_undef_all(void) {
  * 9..31) gives an undefined result in the SDM. Stop instead of making a value. */
 static inline __attribute__((noreturn, cold, noinline)) void ss_bad_count(void) {
     fprintf(stderr, "fle: shift count above operand width (undefined result)\n");
-    abort();
+    ss_fatal_stop("ss_bad_count");
 }
 
 static inline SS_AI uint64_t ss_op_add(unsigned w, uint64_t a, uint64_t b, uint8_t cin) {
@@ -272,7 +272,7 @@ static inline SS_AI void ss_op_comisd(uint64_t a, uint64_t b) {
  * run even when a short-circuit would not need it. */
 static inline __attribute__((noreturn, cold, noinline)) void ss_bad_cc(void) {
     fprintf(stderr, "fle: bad condition code\n");
-    abort();
+    ss_fatal_stop("ss_bad_cc");
 }
 
 static inline SS_AI int ss_cc(unsigned cc) {

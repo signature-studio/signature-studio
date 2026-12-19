@@ -270,7 +270,8 @@ void ss_imp_OutputDebugStringW(void)
 /* ---- Requests to end the process ----
  * Reaching one of these means the program asked to stop. Returning would let it run on after an exit
  * request, and a clean exit would hide that the run ended there, so the run is stopped with a message
- * that names the call and its arguments (decision 0020). */
+ * that names the call and its arguments (decision 0020). The stop is ss_stop_process_end: a plugin call
+ * does not catch an exit request (Issue #2515). */
 void ss_imp_ExitProcess(void)
 {
     char why[160];
@@ -279,7 +280,7 @@ void ss_imp_ExitProcess(void)
      * only when the running thread is not a program's. */
     if (SS_REALMOD_PRESENT()) ss_realmod_program_end((uint32_t)R[1]);
     snprintf(why, sizeof why, "the program asked to end the process (exit code %u); stopped here, not exited", (unsigned)(uint32_t)R[1]);
-    ss_stop("ExitProcess", why);
+    ss_stop_process_end("ExitProcess", why);
 }
 
 void ss_imp_TerminateProcess(void)
@@ -289,10 +290,10 @@ void ss_imp_TerminateProcess(void)
 
     if (h == SS_PSEUDO_PROCESS_HANDLE) {
         snprintf(why, sizeof why, "the program asked to terminate itself (exit code %u); stopped here", (unsigned)(uint32_t)R[2]);
-        ss_stop("TerminateProcess", why);
+        ss_stop_process_end("TerminateProcess", why);
     }
     snprintf(why, sizeof why, "handle %#llx is not the current process (no other process exists here)", (unsigned long long)h);
-    ss_stop("TerminateProcess", why);
+    ss_stop_process_end("TerminateProcess", why);
 }
 
 /* ---- Exception, unwinding and debugger APIs that stop by name (decision 0078) ----

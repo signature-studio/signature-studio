@@ -93,7 +93,7 @@ void ss_mxcsr_load(uint64_t a) {
     uint32_t v = (uint32_t)ss_ld(a, 4);
     if (v & 0xFFFF0000u) {
         fprintf(stderr, "fle: ldmxcsr reserved bits set (value %#x)\n", (unsigned)v);
-        abort();
+        ss_fatal_stop("ss_mxcsr_load");
     }
 #ifdef SS_MX_STATS
     {

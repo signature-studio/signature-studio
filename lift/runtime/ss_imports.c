@@ -61,7 +61,7 @@ void ss_imp_LocalAlloc(void)
 
     if (flags & SS_LMEM_MOVEABLE) {
         fprintf(stderr, "fle: LocalAlloc flags %#x (LMEM_MOVEABLE) not supported\n", flags);
-        abort();
+        ss_fatal_stop("LocalAlloc");
     }
     if (bytes == 0) bytes = 1;
     p = !ss_host_size_fits(bytes) ? NULL : (flags & SS_LMEM_ZEROINIT) ? calloc(1, (size_t)bytes) : malloc((size_t)bytes);
@@ -116,7 +116,7 @@ static void ss_fmt_stop(const char *api, const char *why) __attribute__((noretur
 static void ss_fmt_stop(const char *api, const char *why)
 {
     fprintf(stderr, "fle: %s: %s\n", api, why);
-    abort();
+    ss_fatal_stop(api);
 }
 
 void ss_imp_FormatMessageW(void)
@@ -333,7 +333,7 @@ static uint32_t ss_fls_lock;
 static void ss_fls_stop(const char *api, const char *why)
 {
     fprintf(stderr, "fle: %s: %s\n", api, why);
-    abort();
+    ss_fatal_stop(api);
 }
 
 /* kernel32!FlsAlloc: DWORD FlsAlloc(PFLS_CALLBACK_FUNCTION lpCallback rcx). */
