@@ -1,5 +1,5 @@
-/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, rows in seeds/wrp1-vst3-imports.txt): the answers that Serum2.vst3 needed from the runtime, PORTED from harness/vst3a/vst3a_imp.c (decision 0165;
- * the S-vst3a-* names and their reasons are there) with three changes: vst3a_note is a no-op, vst3a_stop is ss_stop, and SHGetKnownFolderPath is NOT redefined (the engine's model in ss_filedlg.c answers the same GUIDs,
+/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, rows in seeds/wrp1-vst3-imports.txt): the answers that Serum2.vst3 needed from the runtime, PORTED from the removed vst3a harness (decision 0165;
+ * the S-vst3a-* names are kept as the IDs of their reasons) with three changes: vst3a_note is a no-op, vst3a_stop is ss_stop, and SHGetKnownFolderPath is NOT redefined (the engine's model in ss_filedlg.c answers the same GUIDs,
  * plus ProgramData added by this decision). Convention of ss_imports.h: arguments in R[1], R[2], R[8], R[9] and the stack, the result in R[0], the guest return address stays on the stack. */
 #include <stdint.h>
 #include <stdio.h>

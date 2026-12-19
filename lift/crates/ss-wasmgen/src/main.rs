@@ -496,7 +496,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
 }
 
 /// decision 0181 (hyb2, --rel-sites): `Spec`s for the table-relative jump tables of the third-party plug-in (`lea B,[rip+T]; movsxd X,[B+I*4]; add X,B; jmp X`: the entries are signed 32-bit
-/// offsets from T) from the sites file of lift/harness/vst3a/rel_table_seeds.py (jmp_va, table_va, entries, how; tab separated, one header line). The annotated function is the span of the
+/// offsets from T) from its sites file (jmp_va, table_va, entries, how; tab separated, one header line). The annotated function is the span of the
 /// pieces of the `.pdata` function that holds the jump; the checks of `jumptab::resolve` (the bytes of the jump, the targets in .text and in the span) still apply.
 fn rel_site_specs(data: &[u8], path: &str) -> Vec<ss_decode::Spec> {
     use ss_decode::jumptab::{FuncMap, Kind};
