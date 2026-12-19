@@ -306,7 +306,7 @@ function isResidualProhibitionOnly(clause) {
 
 function isSafeSiblingClause(sibling) {
   const trimmed = sibling.trim();
-  if (!trimmed) return true;
+  if (!trimmed || /^(?:[-*+•]|\d+[.)]?)$/.test(trimmed)) return true;
   if (isResidualProhibitionOnly(trimmed)) return true;
   // A non-prohibition sibling sentence on the same line is only allowed when it explicitly targets
   // a non-locked repo path (with zero locked paths and zero gate-weakening predicates).
