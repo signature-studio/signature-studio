@@ -549,7 +549,15 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
     let rc = (ctx.mxcsr >> 13) & 3;
 
     match m {
-        M::Vzeroupper | M::Vzeroall => true,
+        M::Vzeroupper => {
+            ctx.yh = [[0; 2]; 16];
+            true
+        }
+        M::Vzeroall => {
+            ctx.x = [[0; 2]; 16];
+            ctx.yh = [[0; 2]; 16];
+            true
+        }
         M::Ldmxcsr => {
             let ea = calc_ea(ctx, insn);
             ctx.mxcsr = host.read_int(ea, 4) as u32;

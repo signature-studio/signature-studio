@@ -126,7 +126,13 @@ impl Fx {
         let full_w = xmm_full_write(i);
         for ur in info.used_registers() {
             let r = ur.register();
-            if r.is_xmm() {
+            // a YMM operand of a Phase 1 VEX form (iced reports it as ZMM) is its XMM register for the low 128 bits; the upper halves are in ss_ctx (YH), not here
+            let vex = crate::flags::is_vex_phase1(i);
+            if r.is_xmm() || (vex && r.is_vector_register()) {
+                // vzeroupper keeps bits 127:0 of every register
+                if i.mnemonic() == Mnemonic::Vzeroupper {
+                    continue;
+                }
                 let bit = 1u16 << r.number();
                 match ur.access() {
                     OpAccess::Read | OpAccess::CondRead => e.xr |= bit,
@@ -237,6 +243,35 @@ impl Fx {
 /// Instructions that overwrite all 128 bits of the XMM destination (the others keep the upper lanes, or are not modelled).
 pub fn xmm_full_write(i: &Instruction) -> bool {
     use Mnemonic as M;
+    // VEX packed forms write the whole low 128 bits (and zero or set the upper half), so the old destination is not an input
+    if i.code().encoding() == iced_x86::EncodingKind::VEX && i.op_kind(0) == OpKind::Register {
+        return matches!(
+            i.mnemonic(),
+            M::Vmovups
+                | M::Vmovaps
+                | M::Vmovupd
+                | M::Vmovapd
+                | M::Vmovdqa
+                | M::Vmovdqu
+                | M::Vaddps
+                | M::Vsubps
+                | M::Vmulps
+                | M::Vdivps
+                | M::Vaddpd
+                | M::Vsubpd
+                | M::Vmulpd
+                | M::Vdivpd
+                | M::Vxorps
+                | M::Vxorpd
+                | M::Vandps
+                | M::Vandpd
+                | M::Vorps
+                | M::Vorpd
+                | M::Vpxor
+                | M::Vpand
+                | M::Vpor
+        );
+    }
     match i.mnemonic() {
         M::Movups | M::Movaps | M::Movdqa | M::Movdqu | M::Movapd | M::Movupd | M::Lddqu => true,
         M::Cvtdq2ps | M::Cvtdq2pd | M::Cvtps2pd | M::Cvtpd2ps | M::Cvttpd2dq | M::Cvtpd2dq | M::Sqrtpd | M::Sqrtps => {

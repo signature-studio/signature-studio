@@ -86,6 +86,8 @@ pub struct Ctx<'a> {
     pub census: bool,
     /// Hybrid: address of X[] (0 = XMM registers do not cross function boundaries) and the exchange plan of each function (see `xabi`).
     pub hybrid_x: u32,
+    /// The register block is configured (`hybrid_x`): the VEX forms of `vex_insn` are lowered only then. Set in the dry run too, which has no address (`hybrid_x` is 0 there).
+    pub vex_block: bool,
     pub xplans: &'a HashMap<u64, crate::xabi::XPlan>,
     /// Hybrid with the MXCSR window: address of the C path's `ss_mxcsr` and of the scratch buffer, and the function indices of `c.ss_hyb_mx(kind, imm)`, `c.ss_mxcsr_load(addr)`,
     /// `c.ss_mxcsr_store(addr)` (0 = not hybrid: MXCSR is the module's own global).
@@ -159,6 +161,8 @@ struct L<'a> {
     locals: Vec<Ty>,
     reg_local: [u32; 16],
     xmm_local: [u32; 16],
+    /// a v128 scratch local of `vex_set` (a YH store takes its value before its address)
+    vex_tmp: u32,
     mm_local: [u32; 8],
     leaf_mmx_ok: bool,
     frames: Vec<Frame>,
@@ -228,13 +232,37 @@ fn mx_reads_csr(m: Mnemonic) -> bool {
     )
 }
 
-/// Packed binary SSE FP arithmetic eligible for direct WASM SIMD when all exceptions are masked and RC=0.
+/// Packed binary SSE FP arithmetic eligible for direct WASM SIMD when all exceptions are masked and RC=0 (and the VEX arithmetic forms, `vex_arith_kind`).
 fn mx_packed_bin(m: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         m,
         M::Addps | M::Subps | M::Mulps | M::Divps | M::Addpd | M::Subpd | M::Mulpd | M::Divpd
-    )
+    ) || vex_arith_kind(m).is_some()
+}
+
+/// The `ss_hyb_mx` kind of an arithmetic VEX form (the kinds of the SSE forms in `mx_form`: scalar 0..7, packed 40..47); None for the other forms.
+fn vex_arith_kind(m: Mnemonic) -> Option<i32> {
+    use Mnemonic as M;
+    Some(match m {
+        M::Vaddss => 0,
+        M::Vaddsd => 1,
+        M::Vsubss => 2,
+        M::Vsubsd => 3,
+        M::Vmulss => 4,
+        M::Vmulsd => 5,
+        M::Vdivss => 6,
+        M::Vdivsd => 7,
+        M::Vaddps => 40,
+        M::Vaddpd => 41,
+        M::Vsubps => 42,
+        M::Vsubpd => 43,
+        M::Vmulps => 44,
+        M::Vmulpd => 45,
+        M::Vdivps => 46,
+        M::Vdivpd => 47,
+        _ => return None,
+    })
 }
 
 /// Instruction forms whose window rule needs the guard (RC = 0, PE and PM set).
@@ -280,7 +308,7 @@ fn mx_guarded(m: Mnemonic) -> bool {
             | M::Cvtps2dq
             | M::Roundss
             | M::Roundsd
-    )
+    ) || vex_arith_kind(m).is_some()
 }
 
 /// decision 0181 (--mx-packed): the SSE forms of `sse_x2`
@@ -426,6 +454,8 @@ fn splat_u32(v: u32) -> [u8; 16] {
 }
 
 const NONE: u32 = u32::MAX;
+/// ss_lowregs.h: SS_CTX_YH - SS_CTX_X. YH[n] (bits 255:128 of YMM n) is at `hybrid_x + YH_FROM_X + 16 * n`.
+const YH_FROM_X: u32 = 0x200;
 
 impl<'a> L<'a> {
     fn new_local(&mut self, t: Ty) -> u32 {
@@ -512,6 +542,16 @@ impl<'a> L<'a> {
             self.xmm_local[r] = self.nparams + self.locals.len() as u32 - 1;
         }
         self.xmm_local[r]
+    }
+
+    /// Pushes the base address of YH[n] in the register block (hybrid only) and returns the memarg offset of the load or store that follows.
+    fn yh_base(&mut self, n: usize) -> u32 {
+        if self.cx.dry {
+            // the dry run has no register address (hybrid_x is 0 there): the code is only measured, so the base is a constant
+            self.c.i32_const(0);
+            return 0;
+        }
+        self.c.reg_base(self.cx.hybrid_x + YH_FROM_X + 16 * n as u32)
     }
 
     fn mm_loc(&mut self, r: usize) -> u32 {
@@ -2197,6 +2237,9 @@ impl<'a> L<'a> {
             return self.atomic_rmw(&i, va, flags_def);
         }
         if crate::flags::is_vex(&i) && !matches!(m, M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss) {
+            if self.cx.vex_block && crate::flags::is_vex_phase1(&i) {
+                return self.vex_insn(&i);
+            }
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
             self.stats.trapped_vex += 1;
             self.c.unreachable();
@@ -4610,6 +4653,310 @@ impl<'a> L<'a> {
         Ok(())
     }
 
+    /// The Phase 1 VEX forms (`flags::is_vex_phase1`). A YMM register is `xmm_loc` (bits 127:0, a v128 local as for SSE) and YH (bits 255:128, in the register
+    /// block ss_ctx, read and written in place: the C path reads the same bytes, so no exchange is needed at a call or a return). A VEX.128 write zeroes
+    /// bits 255:128 of its register, a VEX.256 write sets both halves. The low half is written before the high half, which reads only high halves, so a
+    /// destination that is also a source reads its old value.
+    fn vex_insn(&mut self, i: &Instruction) -> R<()> {
+        use Mnemonic as M;
+        let m = i.mnemonic();
+        if m == M::Vzeroupper {
+            for r in 0..16 {
+                self.vex_zero_hi(r);
+            }
+            return Ok(());
+        }
+        let wide = (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && i.op_register(k).is_ymm());
+        let halves = if wide { 2 } else { 1 };
+        let is_vec =
+            |k: u32| i.op_kind(k) == OpKind::Register && (i.op_register(k).is_xmm() || i.op_register(k).is_ymm());
+        match m {
+            M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd | M::Vmovdqa | M::Vmovdqu => {
+                if i.op_count() != 2 {
+                    return Err("vex move operands".into());
+                }
+                if i.op_kind(0) == OpKind::Memory {
+                    if !is_vec(1) {
+                        return Err("vex store form".into());
+                    }
+                    let s = i.op_register(1).number();
+                    for h in 0..halves {
+                        let off = self.mem_addr(i)?;
+                        self.vex_push_reg(s, h);
+                        self.c.v128_store(off + 16 * h as u32);
+                    }
+                    return Ok(());
+                }
+                if !is_vec(0) || (i.op_kind(1) == OpKind::Register && !is_vec(1)) {
+                    return Err("vex move destination".into());
+                }
+                let d = i.op_register(0).number();
+                for h in 0..halves {
+                    self.vex_push(i, 1, h)?;
+                    self.vex_set(d, h);
+                }
+                if !wide {
+                    self.vex_zero_hi(d);
+                }
+            }
+            M::Vaddps
+            | M::Vsubps
+            | M::Vmulps
+            | M::Vdivps
+            | M::Vaddpd
+            | M::Vsubpd
+            | M::Vmulpd
+            | M::Vdivpd
+            | M::Vxorps
+            | M::Vxorpd
+            | M::Vandps
+            | M::Vandpd
+            | M::Vorps
+            | M::Vorpd
+            | M::Vpxor
+            | M::Vpand
+            | M::Vpor => {
+                if i.op_count() != 3 || !is_vec(0) || !is_vec(1) || (i.op_kind(2) == OpKind::Register && !is_vec(2)) {
+                    return Err("vex packed operands".into());
+                }
+                let op = match m {
+                    M::Vaddps => 0xe4,
+                    M::Vsubps => 0xe5,
+                    M::Vmulps => 0xe6,
+                    M::Vdivps => 0xe7,
+                    M::Vaddpd => 0xf0,
+                    M::Vsubpd => 0xf1,
+                    M::Vmulpd => 0xf2,
+                    M::Vdivpd => 0xf3,
+                    M::Vxorps | M::Vxorpd | M::Vpxor => 0x51,
+                    M::Vandps | M::Vandpd | M::Vpand => 0x4e,
+                    _ => 0x50,
+                };
+                let d = i.op_register(0).number();
+                let arith = vex_arith_kind(m).filter(|_| self.mx_fid());
+                for h in 0..halves {
+                    if let Some(kind) = arith {
+                        self.vex_mx_packed(i, h, kind, op)?;
+                    } else {
+                        self.vex_push(i, 1, h)?;
+                        self.vex_push(i, 2, h)?;
+                        self.c.simd(op);
+                    }
+                    self.vex_set(d, h);
+                }
+                if !wide {
+                    self.vex_zero_hi(d);
+                }
+            }
+            M::Vaddss | M::Vsubss | M::Vmulss | M::Vdivss | M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd => {
+                // VEX.LIG.128 only: bits 127:32 (or 127:64) come from src1, bits 255:128 are zeroed
+                if wide
+                    || i.op_count() != 3
+                    || !is_vec(0)
+                    || !is_vec(1)
+                    || (i.op_kind(2) == OpKind::Register && !is_vec(2))
+                {
+                    return Err("vex scalar operands".into());
+                }
+                let dbl = matches!(m, M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd);
+                let op = match m {
+                    M::Vaddsd => 0xa0u8,
+                    M::Vsubsd => 0xa1,
+                    M::Vmulsd => 0xa2,
+                    M::Vdivsd => 0xa3,
+                    M::Vaddss => 0x92,
+                    M::Vsubss => 0x93,
+                    M::Vmulss => 0x94,
+                    _ => 0x95,
+                };
+                let d = i.op_register(0).number();
+                let sse = match m {
+                    M::Vaddss => M::Addss,
+                    M::Vsubss => M::Subss,
+                    M::Vmulss => M::Mulss,
+                    M::Vdivss => M::Divss,
+                    M::Vaddsd => M::Addsd,
+                    M::Vsubsd => M::Subsd,
+                    M::Vmulsd => M::Mulsd,
+                    _ => M::Divsd,
+                };
+                match vex_arith_kind(m) {
+                    Some(kind) if self.mx_fid() => self.vex_mx_scalar(i, sse, dbl, kind)?,
+                    _ => {
+                        let s1 = self.xmm_loc(i.op_register(1).number());
+                        self.c.local_get(s1);
+                        self.c.local_get(s1);
+                        self.c.simd_lane(if dbl { 0x21 } else { 0x1f }, 0);
+                        self.vex_scalar(i, 2, dbl)?;
+                        self.c.raw(&[op]);
+                        self.c.simd_lane(if dbl { 0x22 } else { 0x20 }, 0);
+                    }
+                }
+                self.vex_set(d, 0);
+                self.vex_zero_hi(d);
+            }
+            M::Vmovss | M::Vmovsd => {
+                if wide {
+                    return Err("vex scalar move width".into());
+                }
+                let dbl = m == M::Vmovsd;
+                if i.op_kind(0) == OpKind::Memory {
+                    // store of the low lane
+                    if i.op_count() != 2 || !is_vec(1) {
+                        return Err("vex scalar store form".into());
+                    }
+                    let x = self.xmm_loc(i.op_register(1).number());
+                    let off = self.mem_addr(i)?;
+                    self.c.local_get(x);
+                    self.c.simd_lane(if dbl { 0x1d } else { 0x1b }, 0);
+                    if dbl {
+                        self.c.i64_store(off);
+                    } else {
+                        self.c.i32_store(off);
+                    }
+                    return Ok(());
+                }
+                if !is_vec(0) {
+                    return Err("vex scalar move destination".into());
+                }
+                let d = i.op_register(0).number();
+                if i.op_count() == 2 && i.op_kind(1) == OpKind::Memory {
+                    // load into the low lane, the rest is zeroed
+                    let off = self.mem_addr(i)?;
+                    self.c.simd_mem(if dbl { 0x5d } else { 0x5c }, off);
+                    self.vex_set(d, 0);
+                } else {
+                    // register form: the low lane comes from src2, bits 127:32 (or 127:64) from src1
+                    if i.op_count() != 3 || !is_vec(1) || !is_vec(2) {
+                        return Err("vex scalar move operands".into());
+                    }
+                    let s1 = self.xmm_loc(i.op_register(1).number());
+                    let s2 = self.xmm_loc(i.op_register(2).number());
+                    self.c.local_get(s1);
+                    self.c.local_get(s2);
+                    self.c.simd_lane(if dbl { 0x1d } else { 0x1b }, 0);
+                    self.c.simd_lane(if dbl { 0x1e } else { 0x1c }, 0);
+                    self.vex_set(d, 0);
+                }
+                self.vex_zero_hi(d);
+            }
+            _ => return Err(format!("vex form {m:?}")),
+        }
+        Ok(())
+    }
+
+    /// Half `h` of a packed arithmetic VEX form under the MXCSR window (`mx_fid`), pushed as a v128: the direct lowering while `mx_pk_fast` holds (the rule of the SSE
+    /// forms: RC = 0, all exceptions masked, no MXCSR read in the function; FTZ, DAZ and PE are not part of it, as for the SSE packed forms, see mx_rc_wire.rs), else the
+    /// C path's function, which rounds with the MXCSR of the run.
+    fn vex_mx_packed(&mut self, i: &Instruction, h: usize, kind: i32, op: u32) -> R<()> {
+        let r = self.tmp(Ty::V128);
+        let fast = self.mx_pk_fast != NONE;
+        if fast {
+            self.c.local_get(self.mx_pk_fast);
+            self.c.if_();
+            self.vex_push(i, 1, h)?;
+            self.vex_push(i, 2, h)?;
+            self.c.simd(op);
+            self.c.local_set(r);
+            self.c.else_();
+        }
+        let t = self.tmp(Ty::V128);
+        let sv = self.tmp(Ty::V128);
+        self.vex_push(i, 1, h)?;
+        self.c.local_set(t);
+        self.vex_push(i, 2, h)?;
+        self.c.local_set(sv);
+        self.mx_slow(kind, 0, t, sv);
+        self.c.local_get(t);
+        self.c.local_set(r);
+        if fast {
+            self.c.end();
+        }
+        self.c.local_get(r);
+        self.stats.mx_checked_ops += 1;
+        Ok(())
+    }
+
+    /// The low lane of a scalar arithmetic VEX form under the MXCSR window (`mx_fid`), pushed as a v128 (bits 127:32 or 127:64 from src1, as the non-window form). The
+    /// operation is that of the SSE form `sse` (`mx_arith`), so the VEX form takes the same guard and windows as the SSE form in every MXCSR state (FTZ, DAZ, PE).
+    fn vex_mx_scalar(&mut self, i: &Instruction, sse: Mnemonic, dbl: bool, kind: i32) -> R<()> {
+        let s1 = self.xmm_loc(i.op_register(1).number());
+        let r = self.tmp(Ty::V128);
+        let sv = self.tmp(Ty::V128);
+        self.c.local_get(s1);
+        self.c.local_set(r);
+        self.src_vec(i, 2, if dbl { 8 } else { 4 })?;
+        self.c.local_set(sv);
+        self.mx_arith(sse, kind, dbl, r, sv);
+        self.c.local_get(r);
+        self.stats.mx_checked_ops += 1;
+        Ok(())
+    }
+
+    /// Pushes half `h` (0: bits 127:0, 1: bits 255:128) of the register or memory operand `k`.
+    fn vex_push(&mut self, i: &Instruction, k: u32, h: usize) -> R<()> {
+        if i.op_kind(k) == OpKind::Memory {
+            let off = self.mem_addr(i)?;
+            self.c.v128_load(off + 16 * h as u32);
+        } else {
+            self.vex_push_reg(i.op_register(k).number(), h);
+        }
+        Ok(())
+    }
+
+    /// Pushes half `h` of YMM register `n`.
+    fn vex_push_reg(&mut self, n: usize, h: usize) {
+        if h == 0 {
+            let l = self.xmm_loc(n);
+            self.c.local_get(l);
+        } else {
+            let o = self.yh_base(n);
+            self.c.v128_load(o);
+        }
+    }
+
+    /// Pushes the low double or single of the register or memory operand `k` (scalar operations).
+    fn vex_scalar(&mut self, i: &Instruction, k: u32, dbl: bool) -> R<()> {
+        if i.op_kind(k) == OpKind::Memory {
+            let off = self.mem_addr(i)?;
+            if dbl {
+                self.c.f64_load(off);
+            } else {
+                self.c.f32_load(off);
+            }
+        } else {
+            let l = self.xmm_loc(i.op_register(k).number());
+            self.c.local_get(l);
+            self.c.simd_lane(if dbl { 0x21 } else { 0x1f }, 0);
+        }
+        Ok(())
+    }
+
+    /// Stores the value on the stack to half `h` of YMM register `n`.
+    fn vex_set(&mut self, n: usize, h: usize) {
+        if h == 0 {
+            let l = self.xmm_loc(n);
+            self.c.local_set(l);
+            return;
+        }
+        if self.vex_tmp == NONE {
+            self.locals.push(Ty::V128);
+            self.vex_tmp = self.nparams + self.locals.len() as u32 - 1;
+        }
+        let t = self.vex_tmp;
+        self.c.local_set(t);
+        let o = self.yh_base(n);
+        self.c.local_get(t);
+        self.c.v128_store(o);
+    }
+
+    /// Zeroes bits 255:128 of YMM register `n`.
+    fn vex_zero_hi(&mut self, n: usize) {
+        let o = self.yh_base(n);
+        self.c.v128_const([0; 16]);
+        self.c.v128_store(o);
+    }
+
     /// after a window condition (i32 on the stack): the test option forces the slow path
     fn mx_force(&mut self) {
         if MX_FORCE_SLOW.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4892,166 +5239,7 @@ impl<'a> L<'a> {
         let emax = if dbl { 2046i64 } else { 254i64 };
         let imm = if m == M::Cmpsd { i.immediate8() as i32 } else { 0 };
         if matches!(w, W::Arith) {
-            let is_div = matches!(m, M::Divss | M::Divsd);
-            let is_mul = matches!(m, M::Mulss | M::Mulsd);
-            let rc_wrap = self.mx_rcl != NONE
-                && matches!(
-                    m,
-                    M::Addss | M::Addsd | M::Subss | M::Subsd | M::Mulss | M::Mulsd | M::Divss | M::Divsd
-                );
-            let ty = if dbl { Ty::I64 } else { Ty::I32 };
-            let bd = self.tmp(ty);
-            let rb = self.tmp(ty);
-            let aa = self.tmp(ty);
-            let ab = self.tmp(ty);
-            let ar = self.tmp(ty);
-            let (op, rep, re_f, re_i): (u8, u32, u8, u8) = match m {
-                M::Addsd => (0xa0, 0x1e, 0xbf, 0xbd),
-                M::Subsd => (0xa1, 0x1e, 0xbf, 0xbd),
-                M::Mulsd => (0xa2, 0x1e, 0xbf, 0xbd),
-                M::Divsd => (0xa3, 0x1e, 0xbf, 0xbd),
-                M::Addss => (0x92, 0x1c, 0xbe, 0xbc),
-                M::Subss => (0x93, 0x1c, 0xbe, 0xbc),
-                M::Mulss => (0x94, 0x1c, 0xbe, 0xbc),
-                _ => (0x95, 0x1c, 0xbe, 0xbc),
-            };
-            // Inline full-normal input [1, emax] + safe-normal [2, emax] / valid-zero result check
-            // (identical architectural proof to ss_mxcsr_flags.h; handles 1e-20f..1e-37f audio anti-denormals
-            // at full hardware speed with zero hot-path function calls).
-            self.c.block();
-            self.c.local_get(self.mx_guard);
-            self.c.if_();
-            self.c.local_get(d);
-            self.c.simd_lane(lane(dbl), 0);
-            self.c.local_tee(bd);
-            self.c.raw(&[re_f]);
-            self.c.local_get(sv);
-            self.c.simd_lane(lane(dbl), 0);
-            self.c.local_tee(bs);
-            self.c.raw(&[re_f]);
-            self.c.raw(&[op, re_i]);
-            self.c.local_set(rb);
-            if dbl {
-                // aa = bd << 1; ab = bs << 1; ar = rb << 1
-                self.c.local_get(bd);
-                self.c.i64_const(1);
-                self.c.i64_shl();
-                self.c.local_tee(aa);
-                self.c.i64_const(1i64 << 53);
-                self.c.i64_sub();
-                self.c.i64_const(2046i64 << 53);
-                self.c.i64_lt_u();
-                self.c.local_get(aa);
-                self.c.i64_eqz();
-                self.c.i32_or();
-
-                self.c.local_get(bs);
-                self.c.i64_const(1);
-                self.c.i64_shl();
-                self.c.local_tee(ab);
-                self.c.i64_const(1i64 << 53);
-                self.c.i64_sub();
-                self.c.i64_const(2046i64 << 53);
-                self.c.i64_lt_u();
-                if !is_div {
-                    self.c.local_get(ab);
-                    self.c.i64_eqz();
-                    self.c.i32_or();
-                }
-                self.c.i32_and();
-
-                self.c.local_get(rb);
-                self.c.i64_const(1);
-                self.c.i64_shl();
-                self.c.local_tee(ar);
-                self.c.i64_const(2i64 << 53);
-                self.c.i64_sub();
-                self.c.i64_const(2045i64 << 53);
-                self.c.i64_lt_u();
-                self.c.local_get(ar);
-                self.c.i64_eqz();
-                if is_mul {
-                    self.c.local_get(aa);
-                    self.c.i64_eqz();
-                    self.c.local_get(ab);
-                    self.c.i64_eqz();
-                    self.c.i32_or();
-                    self.c.i32_and();
-                } else if is_div {
-                    self.c.local_get(aa);
-                    self.c.i64_eqz();
-                    self.c.i32_and();
-                }
-                self.c.i32_or();
-                self.c.i32_and();
-            } else {
-                self.c.local_get(bd);
-                self.c.i32_const(1);
-                self.c.i32_shl();
-                self.c.local_tee(aa);
-                self.c.i32_const(1 << 24);
-                self.c.i32_sub();
-                self.c.i32_const((254u32 << 24) as i32);
-                self.c.i32_lt_u();
-                self.c.local_get(aa);
-                self.c.i32_eqz();
-                self.c.i32_or();
-
-                self.c.local_get(bs);
-                self.c.i32_const(1);
-                self.c.i32_shl();
-                self.c.local_tee(ab);
-                self.c.i32_const(1 << 24);
-                self.c.i32_sub();
-                self.c.i32_const((254u32 << 24) as i32);
-                self.c.i32_lt_u();
-                if !is_div {
-                    self.c.local_get(ab);
-                    self.c.i32_eqz();
-                    self.c.i32_or();
-                }
-                self.c.i32_and();
-
-                self.c.local_get(rb);
-                self.c.i32_const(1);
-                self.c.i32_shl();
-                self.c.local_tee(ar);
-                self.c.i32_const(2 << 24);
-                self.c.i32_sub();
-                self.c.i32_const((253u32 << 24) as i32);
-                self.c.i32_lt_u();
-                self.c.local_get(ar);
-                self.c.i32_eqz();
-                if is_mul {
-                    self.c.local_get(aa);
-                    self.c.i32_eqz();
-                    self.c.local_get(ab);
-                    self.c.i32_eqz();
-                    self.c.i32_or();
-                    self.c.i32_and();
-                } else if is_div {
-                    self.c.local_get(aa);
-                    self.c.i32_eqz();
-                    self.c.i32_and();
-                }
-                self.c.i32_or();
-                self.c.i32_and();
-            }
-            self.mx_force();
-            self.c.if_();
-            self.c.local_get(d);
-            self.c.local_get(rb);
-            self.c.simd_lane(rep, 0);
-            self.c.local_set(d);
-            self.c.br(2);
-            self.c.end();
-            self.c.end();
-            if rc_wrap {
-                self.mx_cold_rc_call(kind, imm, d, sv);
-            } else {
-                self.mx_slow(kind, imm, d, sv);
-            }
-            self.c.end();
+            self.mx_arith(m, kind, dbl, d, sv);
             self.stats.mx_checked_ops += 1;
             return Some(Ok(()));
         }
@@ -5114,6 +5302,174 @@ impl<'a> L<'a> {
         self.c.end();
         self.stats.mx_checked_ops += 1;
         Some(Ok(()))
+    }
+
+    /// The arithmetic scalar form `m` (ADDSS … DIVSD) on the low lane of `d` and `sv` under the MXCSR window (`mx_form`, and the VEX scalar forms of `vex_mx_scalar`): the
+    /// operation in WASM when the guard holds and the operands and the result are in the windows (`d` is updated), else the C path's function of `kind`.
+    fn mx_arith(&mut self, m: Mnemonic, kind: i32, dbl: bool, d: u32, sv: u32) {
+        use Mnemonic as M;
+        let bs = self.tmp(if dbl { Ty::I64 } else { Ty::I32 });
+        let lane = |dbl: bool| if dbl { 0x1d } else { 0x1b };
+        let is_div = matches!(m, M::Divss | M::Divsd);
+        let is_mul = matches!(m, M::Mulss | M::Mulsd);
+        let rc_wrap = self.mx_rcl != NONE
+            && matches!(
+                m,
+                M::Addss | M::Addsd | M::Subss | M::Subsd | M::Mulss | M::Mulsd | M::Divss | M::Divsd
+            );
+        let ty = if dbl { Ty::I64 } else { Ty::I32 };
+        let bd = self.tmp(ty);
+        let rb = self.tmp(ty);
+        let aa = self.tmp(ty);
+        let ab = self.tmp(ty);
+        let ar = self.tmp(ty);
+        let (op, rep, re_f, re_i): (u8, u32, u8, u8) = match m {
+            M::Addsd => (0xa0, 0x1e, 0xbf, 0xbd),
+            M::Subsd => (0xa1, 0x1e, 0xbf, 0xbd),
+            M::Mulsd => (0xa2, 0x1e, 0xbf, 0xbd),
+            M::Divsd => (0xa3, 0x1e, 0xbf, 0xbd),
+            M::Addss => (0x92, 0x1c, 0xbe, 0xbc),
+            M::Subss => (0x93, 0x1c, 0xbe, 0xbc),
+            M::Mulss => (0x94, 0x1c, 0xbe, 0xbc),
+            _ => (0x95, 0x1c, 0xbe, 0xbc),
+        };
+        // Inline full-normal input [1, emax] + safe-normal [2, emax] / valid-zero result check
+        // (identical architectural proof to ss_mxcsr_flags.h; handles 1e-20f..1e-37f audio anti-denormals
+        // at full hardware speed with zero hot-path function calls).
+        self.c.block();
+        self.c.local_get(self.mx_guard);
+        self.c.if_();
+        self.c.local_get(d);
+        self.c.simd_lane(lane(dbl), 0);
+        self.c.local_tee(bd);
+        self.c.raw(&[re_f]);
+        self.c.local_get(sv);
+        self.c.simd_lane(lane(dbl), 0);
+        self.c.local_tee(bs);
+        self.c.raw(&[re_f]);
+        self.c.raw(&[op, re_i]);
+        self.c.local_set(rb);
+        if dbl {
+            // aa = bd << 1; ab = bs << 1; ar = rb << 1
+            self.c.local_get(bd);
+            self.c.i64_const(1);
+            self.c.i64_shl();
+            self.c.local_tee(aa);
+            self.c.i64_const(1i64 << 53);
+            self.c.i64_sub();
+            self.c.i64_const(2046i64 << 53);
+            self.c.i64_lt_u();
+            self.c.local_get(aa);
+            self.c.i64_eqz();
+            self.c.i32_or();
+
+            self.c.local_get(bs);
+            self.c.i64_const(1);
+            self.c.i64_shl();
+            self.c.local_tee(ab);
+            self.c.i64_const(1i64 << 53);
+            self.c.i64_sub();
+            self.c.i64_const(2046i64 << 53);
+            self.c.i64_lt_u();
+            if !is_div {
+                self.c.local_get(ab);
+                self.c.i64_eqz();
+                self.c.i32_or();
+            }
+            self.c.i32_and();
+
+            self.c.local_get(rb);
+            self.c.i64_const(1);
+            self.c.i64_shl();
+            self.c.local_tee(ar);
+            self.c.i64_const(2i64 << 53);
+            self.c.i64_sub();
+            self.c.i64_const(2045i64 << 53);
+            self.c.i64_lt_u();
+            self.c.local_get(ar);
+            self.c.i64_eqz();
+            if is_mul {
+                self.c.local_get(aa);
+                self.c.i64_eqz();
+                self.c.local_get(ab);
+                self.c.i64_eqz();
+                self.c.i32_or();
+                self.c.i32_and();
+            } else if is_div {
+                self.c.local_get(aa);
+                self.c.i64_eqz();
+                self.c.i32_and();
+            }
+            self.c.i32_or();
+            self.c.i32_and();
+        } else {
+            self.c.local_get(bd);
+            self.c.i32_const(1);
+            self.c.i32_shl();
+            self.c.local_tee(aa);
+            self.c.i32_const(1 << 24);
+            self.c.i32_sub();
+            self.c.i32_const((254u32 << 24) as i32);
+            self.c.i32_lt_u();
+            self.c.local_get(aa);
+            self.c.i32_eqz();
+            self.c.i32_or();
+
+            self.c.local_get(bs);
+            self.c.i32_const(1);
+            self.c.i32_shl();
+            self.c.local_tee(ab);
+            self.c.i32_const(1 << 24);
+            self.c.i32_sub();
+            self.c.i32_const((254u32 << 24) as i32);
+            self.c.i32_lt_u();
+            if !is_div {
+                self.c.local_get(ab);
+                self.c.i32_eqz();
+                self.c.i32_or();
+            }
+            self.c.i32_and();
+
+            self.c.local_get(rb);
+            self.c.i32_const(1);
+            self.c.i32_shl();
+            self.c.local_tee(ar);
+            self.c.i32_const(2 << 24);
+            self.c.i32_sub();
+            self.c.i32_const((253u32 << 24) as i32);
+            self.c.i32_lt_u();
+            self.c.local_get(ar);
+            self.c.i32_eqz();
+            if is_mul {
+                self.c.local_get(aa);
+                self.c.i32_eqz();
+                self.c.local_get(ab);
+                self.c.i32_eqz();
+                self.c.i32_or();
+                self.c.i32_and();
+            } else if is_div {
+                self.c.local_get(aa);
+                self.c.i32_eqz();
+                self.c.i32_and();
+            }
+            self.c.i32_or();
+            self.c.i32_and();
+        }
+        self.mx_force();
+        self.c.if_();
+        self.c.local_get(d);
+        self.c.local_get(rb);
+        self.c.simd_lane(rep, 0);
+        self.c.local_set(d);
+        self.c.br(2);
+        self.c.end();
+        self.c.end();
+        if rc_wrap {
+            self.mx_cold_rc_call(kind, 0, d, sv);
+        } else {
+            self.mx_slow(kind, 0, d, sv);
+        }
+        self.c.end();
     }
 
     /// Outlined cold path for RC-handled ops: calls `MX_COLD_RC(kind, imm, d, sv, mx_rcl) -> v128`
@@ -8570,6 +8926,7 @@ fn lower_fn(
         locals: Vec::new(),
         reg_local: [NONE; 16],
         xmm_local: [NONE; 16],
+        vex_tmp: NONE,
         mm_local: [NONE; 8],
         leaf_mmx_ok,
         frames: vec![Frame::Trap],
