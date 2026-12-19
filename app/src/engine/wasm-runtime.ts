@@ -3,6 +3,14 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { IN_W, W } from '../audio/ring-layout.ts';
+import { guestGuid, writeUtf16Units } from '../audio/output-device.ts';
+import {
+  audioOutputFallback,
+  audioOutputResult,
+  audioOutputs,
+  selectAudioOutput,
+  waitAudioOutput,
+} from '../audio/worker-hook.ts';
 import {
   capturePlanar,
   consumedFrames,
@@ -1281,6 +1289,18 @@ export class WasmRuntime {
         this.opts.midiSend?.(token >>> 0, bytes);
       },
       ss_js_midi_poll: (buf: number, max: number): number => this.midiPoll(buf >>> 0, max >>> 0),
+      // the browser's output devices (audio/worker-hook.ts): entry k is DirectSound device k (runtime/ss_dsound.c)
+      ss_js_audio_output_count: (): number => audioOutputs().length,
+      ss_js_audio_output_name: (k: number, dst: number, cap: number): number =>
+        writeUtf16Units(this.views().u8, dst >>> 0, cap >>> 0, audioOutputs()[k >>> 0]?.label ?? ''),
+      ss_js_audio_output_guid: (k: number, dst: number): void => {
+        const g = audioOutputs()[k >>> 0]?.guid;
+        if (g) this.views().u8.set(g, dst >>> 0);
+      },
+      ss_js_audio_output_route: (guid: number): void => selectAudioOutput(guestGuid(this.views().u8, guid >>> 0)),
+      ss_js_audio_output_result: audioOutputResult,
+      ss_js_audio_output_fallback: audioOutputFallback,
+      ss_js_audio_output_wait: (ms: number): void => waitAudioOutput(ms >>> 0),
 
       // ---- File dialog ----
       ss_filedlg_host_pick: (requestJsonPtr: number): number => {

@@ -28,6 +28,8 @@ void ss_imp_WritePrivateProfileStringW(void);
 void ss_imp_MessageBoxW(void);
 /* user32!MessageBoxA (Issue #1512, the ANSI form of the same answer) */
 void ss_imp_MessageBoxA(void);
+/* the engine's own OK-box notice (ADR-010) with the given ASCII text; the same answer as MessageBoxW, see ss_wall_ia2.c */
+void ss_msgbox_notice(const char *text);
 /* kernel32!GetTimeZoneInformationForYear (wall ia2-W21), ss_wall_ia2t.c */
 void ss_imp_GetTimeZoneInformationForYear(void);
 /* shell32!ShellExecuteW (walls ia2-W16/W29): answers SE_ERR_NOASSOC, nothing is started (S-ia2-shellexecute-noassoc) */

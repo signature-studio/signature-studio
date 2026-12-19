@@ -143,7 +143,7 @@ static void msg_ansi(char *out, size_t cap, uint64_t p)
     out[i] = 0;
 }
 
-static void message_box(const char *api, uint32_t type, const char *text, const char *cap)
+static uint32_t message_box(const char *api, uint32_t type, const char *text, const char *cap, uint64_t caller)
 {
     static const uint8_t btn[7][4] = { { 1, 0, 0, 0 }, { 1, 2, 0, 0 }, { 3, 4, 5, 0 }, { 6, 7, 2, 0 }, { 6, 7, 0, 0 }, { 4, 2, 0, 0 }, { 2, 10, 11, 0 } };
     static const uint8_t nbtn[7] = { 1, 2, 3, 3, 2, 2, 3 };
@@ -153,8 +153,8 @@ static void message_box(const char *api, uint32_t type, const char *text, const 
     if (kind > 6) ss_stop(api, "uType holds a button set that the page does not list");
     if (def >= nbtn[kind]) def = 0;
     id = btn[kind][def];
-    fprintf(stderr, "fle: %s NOT SHOWN, answered by the virtual machine with the default button (id %u; S-ia2-msgbox-default), type %#x, caller %#llx, caption \"%s\", text \"%s\"\n", api, (unsigned)id, (unsigned)type, (unsigned long long)ss_ld(R[4], 8), cap, text);
-    R[0] = id;
+    fprintf(stderr, "fle: %s NOT SHOWN, answered by the virtual machine with the default button (id %u; S-ia2-msgbox-default), type %#x, caller %#llx, caption \"%s\", text \"%s\"\n", api, (unsigned)id, (unsigned)type, (unsigned long long)caller, cap, text);
+    return id;
 }
 
 void ss_imp_MessageBoxW(void)
@@ -163,7 +163,14 @@ void ss_imp_MessageBoxW(void)
 
     msg_ascii(text, sizeof text, R[2]);
     msg_ascii(cap, sizeof cap, R[8]);
-    message_box("MessageBoxW", (uint32_t)R[9], text, cap);
+    R[0] = message_box("MessageBoxW", (uint32_t)R[9], text, cap, ss_ld(R[4], 8));
+}
+
+/* Runtime diagnostic: the MessageBoxW stub only logs. Unlike the guest import,
+ * this entry point can run in the scheduler without reading or modifying guest registers. */
+void ss_msgbox_notice(const char *text)
+{
+    (void)message_box("MessageBoxW", 0, text, "Signature Studio", 0);
 }
 
 /* user32!MessageBoxA (wall ia2-W28's ANSI form, Issue #1512: LAMEenc_x64.dll's beWriteInfoTag calls it): the same answer as MessageBoxW, with the text and the caption read as ANSI bytes. */
@@ -173,7 +180,7 @@ void ss_imp_MessageBoxA(void)
 
     msg_ansi(text, sizeof text, R[2]);
     msg_ansi(cap, sizeof cap, R[8]);
-    message_box("MessageBoxA", (uint32_t)R[9], text, cap);
+    R[0] = message_box("MessageBoxA", (uint32_t)R[9], text, cap, ss_ld(R[4], 8));
 }
 
 /* ---- shell32!ShellExecuteW (wall ia2-W16 of decision 0171, met again by Help and Tools > Cloud items) ----

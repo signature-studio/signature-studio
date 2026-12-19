@@ -421,6 +421,7 @@ describe('what the page keeps for diagnosis is bounded (the audio output is on i
       addEventListener: (_t: string, f: (ev: MessageEvent) => void) => {
         h = f;
       },
+      postMessage() {},
     } as unknown as Worker);
     return {
       a,

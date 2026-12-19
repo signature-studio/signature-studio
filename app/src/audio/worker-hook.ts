@@ -1,7 +1,10 @@
 // The engine Worker's side of the audio output (decision 0175). The page sends { cmd: 'audio-init', sab, cap, dataOffset } BEFORE the engine starts; the engine's own JavaScript (EM_JS in
 // lift/runtime/ss_audio_ring.c, decision 0139) reads it as globalThis.ssAudioSab at its first audio call. Without the message nothing changes: the engine has no external consumer and uses its virtual clock.
+// The page also sends { cmd: 'audio-outputs', outputs } (the browser's output devices): the guest reads them by index when it enumerates its DirectSound devices (wasm-runtime.ts).
 // The same listener posts, every `reportMs`, the engine's own audio counters (fleAudioWorkerState / fleAudioPace of that EM_JS) with the Unlock times since the last post. It does not touch the engine's idle
 // protocol: it only reads, from timer turns of the Worker's event loop. Imported by worker.ts for its side effect (one line).
+import { OUTPUT_FAILURE, type AudioOutputDevice } from './output-device.ts';
+
 export interface AsioStatsSnapshot {
   quanta: number;
   avgPct: number;
@@ -47,13 +50,63 @@ export interface AudioInitMessage {
   inCap?: number;
   inDataOffset?: number;
   reportMs?: number;
+  outputReply: SharedArrayBuffer;
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;
 
+export interface AudioOutputsMessage {
+  cmd: 'audio-outputs';
+  outputs: AudioOutputDevice[];
+}
+let outputs: AudioOutputDevice[] = [];
+// Three atomic words: [0] is 0 while pending, +sequence on success, -sequence on failure; [1] is the failure's reason (OUTPUT_FAILURE) and [2] is 1 when the default device is in use after it, both written before [0].
+let outputReply: Int32Array | null = null;
+let selSeq = 0;
+let noPageResult = 0;
+/** the browser's output devices as the page listed them (entry 0 the default device): the guest enumerates entry k as DirectSound device k (runtime/ss_dsound.c) */
+export function audioOutputs(): AudioOutputDevice[] {
+  return outputs;
+}
+
+/** Submit the selection even before enumeration finishes. Never waits: the page answers in its own turn (waitAudioOutput blocks the engine Worker only while a listed device is switched). */
+export function selectAudioOutput(guid: Uint8Array | null, s: WorkerScope = scope): void {
+  if (!outputReply) {
+    noPageResult = guid === null ? 1 : -OUTPUT_FAILURE.noContext;
+    return;
+  }
+  selSeq = (selSeq % 0x7fffffff) + 1;
+  Atomics.store(outputReply, 0, 0);
+  s.postMessage({ type: 'audio-output-select', guid, seq: selSeq });
+}
+
+/** Nonblocking poll: 0 pending, 1 switched, -reason failed (after the fallback attempt; the reason is an OUTPUT_FAILURE code). */
+export function audioOutputResult(): number {
+  if (!outputReply) return noPageResult;
+  const reply = Atomics.load(outputReply, 0);
+  if (reply === 0 || Math.abs(reply) !== selSeq) return 0;
+  return reply > 0 ? 1 : -(Atomics.load(outputReply, 1) || OUTPUT_FAILURE.refused);
+}
+
+/** 1 when the default device is in use after the failure audioOutputResult reports (the switch fell back to it), else 0 */
+export function audioOutputFallback(): number {
+  return outputReply && Atomics.load(outputReply, 2) === 1 ? 1 : 0;
+}
+
+/** Blocks the engine Worker for at most ms while the page has not answered the selection (ss_dsound.c await_route). Returns at once when the answer is stored already. */
+export function waitAudioOutput(ms: number): void {
+  if (outputReply) Atomics.wait(outputReply, 0, 0, ms);
+}
+
 export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
+  const o = m as Partial<AudioOutputsMessage> | null;
+  if (o && o.cmd === 'audio-outputs') {
+    outputs = Array.isArray(o.outputs) ? o.outputs : [];
+    return true;
+  }
   const a = m as Partial<AudioInitMessage> | null;
   if (!a || a.cmd !== 'audio-init' || !(a.sab instanceof SharedArrayBuffer)) return false;
+  outputReply = a.outputReply instanceof SharedArrayBuffer ? new Int32Array(a.outputReply) : null;
   const cfg: NonNullable<WorkerScope['ssAudioSab']> = {
     sab: a.sab,
     cap: a.cap as number,

@@ -1,6 +1,6 @@
 /* The DirectSound model of the virtual machine (decision 0139, PROVISIONAL; it replaces the device list of decision 0126, S-ds-none, which this file held: "no device").
  *
- * The virtual machine has ONE playback device. dsound!DirectSoundEnumerateA/W call the callback for it (the primary device is enumerated twice, first with a NULL GUID: Learn, DSEnumCallback). DirectSoundCreate / DirectSoundCreate8 return
+ * The virtual machine has ONE playback device at a time: the browser's output device the guest chose, or the default device. dsound!DirectSoundEnumerateA/W call the callback for the default device (the primary device is enumerated twice, first with a NULL GUID: Learn, DSEnumCallback) and then for each browser output device the page lists (OUT_MAX below). DirectSoundCreate / DirectSoundCreate8 return
  * an IDirectSound / IDirectSound8 object. CreateSoundBuffer makes the primary buffer (no memory, no format: it describes the device) and secondary buffers (a circular byte buffer in host memory that Lock hands to the guest). The device
  * reads the playing buffers at the play cursor, mixes them and appends float32 stereo frames to the output ring (runtime/ss_audio_ring.h) `lead` frames ahead of the consumed ones; that lead is the distance of the write cursor from the
  * play cursor. The play position comes from ONE counter, ss_audio_consumed(): the virtual clock natively, the AudioWorklet in the browser (ss_audio_ring.h). Notification events (IDirectSoundNotify) are signaled when the play cursor
@@ -29,6 +29,7 @@
 #include "ss_win.h"
 #include "ss_audio_ring.h"
 #include "ss_dsound.h"
+#include "ss_wall_ia2.h"
 
 /* weak: a link without the window table (ss_win.c) or the callback mechanism (ss_callback.c) still builds; the checks that need them are then off or stop by name */
 int ss_win_get(uint64_t hwnd, ss_win_view *v) __attribute__((weak));
@@ -133,6 +134,36 @@ static const uint16_t DESC_PRIMARY_W[] = { 'P','r','i','m','a','r','y',' ','S','
 static const uint16_t DESC_DEVICE_W[]  = { 'B','r','o','w','s','e','r',' ','A','u','d','i','o',' ','O','u','t','p','u','t', 0 };
 static const uint16_t MODULE_W[]       = { 0 };
 
+/* The browser's output devices (audio/worker-hook.ts, sent by the page from enumerateDevices): entry 0 is the default device (DEV_GUID, DESC_DEVICE_*), entry k >= 1 is the browser's k-th output device. Entry k has the GUID the page gives it (ss_js_audio_output_guid: a
+ * hash of the browser's deviceId, so a GUID that FL stored names the same device after a reload). The page decides which device a DirectSoundCreate GUID names and routes the output there (ss_js_audio_output_route, audio/output-device.ts). The names are UTF-16 code units (the W form) and their ASCII form (the A form, a non-ASCII unit is '?'). */
+#define OUT_MAX      32u
+#define OUT_NAME_MAX 128u
+extern uint32_t ss_js_audio_output_count(void);
+extern uint32_t ss_js_audio_output_name(uint32_t k, uint16_t *dst, uint32_t cap);
+extern void ss_js_audio_output_guid(uint32_t k, uint8_t *dst);
+extern void ss_js_audio_output_route(const uint8_t *guid);
+extern int32_t ss_js_audio_output_result(void);
+extern int32_t ss_js_audio_output_fallback(void);
+extern void ss_js_audio_output_wait(uint32_t ms);
+static uint8_t out_guid[OUT_MAX][16];
+static uint8_t want_guid[16];
+static uint16_t out_name_w[OUT_MAX][OUT_NAME_MAX];
+static char out_name_a[OUT_MAX][OUT_NAME_MAX];
+/* the live objects that were created for a listed device: while one is alive a default-GUID create leaves the output where it is (create). One device at a time: the output stays on the latest listed switch while any owner lives */
+static unsigned owners;
+
+static uint32_t output_count(void)
+{
+    uint32_t n = ss_js_audio_output_count();
+
+    return n > OUT_MAX ? OUT_MAX : n;
+}
+
+static void output_guid(uint32_t k)
+{
+    ss_js_audio_output_guid(k, out_guid[k]);
+}
+
 /* ---- the method ids = the slot numbers of the pseudo-VAs ---- */
 #define METHODS(X) \
     X(DS_QI, "IDirectSound::QueryInterface") X(DS_ADDREF, "IDirectSound::AddRef") X(DS_RELEASE, "IDirectSound::Release") \
@@ -203,6 +234,7 @@ struct ds_dev {
     uint64_t vtbl;           /* first: the guest reads it */
     uint32_t refs;
     int live;
+    int owns_output;         /* requested a non-default route (including while the browser switches) */
     int ds8;
     uint32_t coop;           /* 0 = SetCooperativeLevel not called */
     uint64_t hwnd;
@@ -239,6 +271,19 @@ struct ds_buf {
 };
 
 static ds_dev *devs[MAX_DEV];
+/* a default switch that is pending (ss_audio_poll); a listed switch waits for its answer in route_listed */
+static int route_pending;
+/* the request the pending switch answers (route_req_default: the default device) */
+static uint8_t route_req[16];
+static int route_req_default;
+
+static void request_output(const uint8_t *guid)
+{
+    route_pending = 1;
+    route_req_default = guid == NULL;
+    if (guid) memcpy(route_req, guid, 16);
+    ss_js_audio_output_route(guid);
+}
 static ds_buf *bufs[MAX_BUF];
 static unsigned bufs_hi;
 static unsigned active_play_cnt;
@@ -616,7 +661,29 @@ static void audio_sync(void)
     sync_last_wf = r->write_frames;
 }
 
-void ss_audio_poll(void) { audio_sync(); }
+/* A refused switch (the page's OUTPUT_FAILURE code, audio/output-device.ts; 5 is the engine's own: no answer in time). `fallback` says whether the default device is in use after it: "default", "failed", or "unknown" when the page gave no answer.
+ * One diagnostic line for the engine log (requested GUID, reason, fallback), then the notice through the runtime's MessageBoxW (ADR-010, ss_msgbox_notice). */
+static void output_switch_failed(int32_t code, const char *fallback)
+{
+    static const char *const why[] = { "unknown", "refused by the browser", "no setSinkId", "no audio context", "not listed by the browser", "no answer in time" };
+    unsigned i, k = code >= 1 && code <= 5 ? (unsigned)code : 0;
+
+    fprintf(stderr, "audio-output: switch failed requested=");
+    if (route_req_default) fprintf(stderr, "default");
+    else for (i = 0; i < 16; i++) fprintf(stderr, "%02x", route_req[i]);
+    fprintf(stderr, " reason=%d (%s) fallback=%s\n", (int)code, why[k], fallback);
+    ss_msgbox_notice("The selected audio output could not be used.");
+}
+
+void ss_audio_poll(void)
+{
+    int32_t result;
+
+    audio_sync();
+    if (!route_pending || (result = ss_js_audio_output_result()) == 0) return;
+    route_pending = 0;
+    if (result < 0) output_switch_failed(-result, ss_js_audio_output_fallback() ? "default" : "failed");
+}
 
 /* Called by the scheduler's slice end while the thread is inside a callback of the runtime (ss_progress_slice, ss_thread.c): there no thread switch happens, so the hand-over to an external consumer (the AudioWorklet) would wait for
  * the callback's end. The hand-over is done here only for such a consumer; natively, and for the browser's device without one, nothing changes. audio_sync does not call guest code (mix_chunk is native), so it cannot re-enter. */
@@ -821,6 +888,10 @@ static void m_ds_release(void)
     d->refs--;
     if (d->refs == 0) {
         d->live = 0;
+        if (d->owns_output) {
+            d->owns_output = 0;
+            if (--owners == 0) request_output(NULL);
+        }
         for (i = 0; i < bufs_hi; i++)
             if (bufs[i] && bufs[i]->live && bufs[i]->dev == d) buf_destroy(bufs[i]);
     }
@@ -1632,10 +1703,21 @@ int ss_com_try_slot(uint64_t va)
 /* ---- the entry points of dsound.dll ---- */
 /* dsound!DirectSoundEnumerateA / W: HRESULT f(LPDSENUMCALLBACK rcx, LPVOID rdx). Learn DirectSoundEnumerate: DS_OK, or DSERR_INVALIDPARAM (a NULL callback: the only failure the page names). The primary device is enumerated twice, first
  * with a NULL GUID (Learn DSEnumCallback); the callback returns TRUE to continue, FALSE to stop. */
+static void output_name(uint32_t k)
+{
+    uint32_t n = ss_js_audio_output_name(k, out_name_w[k], OUT_NAME_MAX), i;
+
+    if (n >= OUT_NAME_MAX) n = OUT_NAME_MAX - 1;
+    out_name_w[k][n] = 0;
+    for (i = 0; i < n; i++) out_name_a[k][i] = out_name_w[k][i] >= 0x20 && out_name_w[k][i] < 0x7f ? (char)out_name_w[k][i] : '?';
+    out_name_a[k][n] = 0;
+}
+
 static void enumerate(const char *api, int wide)
 {
     uint64_t cb = R[1], ctx = R[2], guid = (uint64_t)(uintptr_t)DEV_GUID, d1, d2, m;
     uint64_t r;
+    uint32_t k, count;
 
     if (cb == 0) {
         ret(HR_INVALIDPARAM);
@@ -1648,17 +1730,72 @@ static void enumerate(const char *api, int wide)
     stats.enumerations++;
     r = ss_call_guest(cb, 0, d1, m, ctx);
     if ((uint32_t)r != 0) ss_call_guest(cb, guid, d2, m, ctx);
+    count = output_count();
+    for (k = 1; k < count; k++) {
+        output_name(k);
+        output_guid(k);
+        r = ss_call_guest(cb, (uint64_t)(uintptr_t)out_guid[k], (uint64_t)(uintptr_t)(wide ? (const void *)out_name_w[k] : (const void *)out_name_a[k]), m, ctx);
+        if ((uint32_t)r == 0) break;
+    }
     ret(HR_OK);
+}
+
+/* The rule for the output (the page routes the browser's AudioContext, audio/output-device.ts; one device at a time):
+ * - a DirectSoundCreate with a GUID that is not a default one switches the output first and waits for the page's answer (route_listed): when the browser refuses, does not list the device (the page answers OUTPUT_FAILURE.unlisted,
+ *   also when the list is known to the engine) or does not answer in time, the call fails with NODRIVER and no object and no owner is made. The page falls back to the default device on a refusal, and the engine logs and notices it;
+ * - a default GUID (NULL, DEV_GUID, DEV_DEFAULT, DEV_VOICE) routes the output to the default device without waiting, and only while no owner is alive, so an unrelated default create does not displace a listed device in use;
+ * - the release of the last owner returns the output to the default device without waiting (m_ds_release), so that a choice of the default device made by creating the new object before releasing the old one is not lost. */
+static int is_default_guid(uint64_t g)
+{
+    return g == 0 || guid_eq(g, DEV_GUID) || guid_eq(g, DEV_DEFAULT) || guid_eq(g, DEV_VOICE);
+}
+
+/* The page's answer to a listed switch is waited for, at most ROUTE_WAIT_MS: the page's own bounds (audio/output-device.ts) are LISTING_WAIT_MS + 2 * SWITCH_WAIT_MS (the list, the switch and the fallback). The output is fed while the
+ * engine waits (audio_sync runs no guest code), so the ring keeps its lead. A late answer after the bound is not waited for: the switch counts as refused (ADR-010). A switch the page completes after the bound is not undone here: the next
+ * default create with no owner, or the release of the last owner, returns the output to the default device (create, m_ds_release). */
+#define ROUTE_STEP_MS 10u
+#define ROUTE_WAIT_MS 6000u
+#define OUT_NO_ANSWER 5          /* the engine's own failure code (the page's codes are 1..4) */
+
+static int32_t await_route(void)
+{
+    uint32_t waited = 0;
+
+    for (;;) {
+        int32_t result;
+
+        audio_sync();
+        result = ss_js_audio_output_result();
+        if (result != 0) return result;
+        if (waited >= ROUTE_WAIT_MS) return -OUT_NO_ANSWER;
+        ss_js_audio_output_wait(ROUTE_STEP_MS);
+        waited += ROUTE_STEP_MS;
+    }
+}
+
+/* the listed device want_guid: 1 when the browser switched the output to it; 0 when it refused, did not list it or did not answer (logged and noticed here) */
+static int route_listed(void)
+{
+    int32_t result;
+
+    request_output(want_guid);
+    result = await_route();
+    route_pending = 0;
+    if (result > 0) return 1;
+    output_switch_failed(-result, result == -OUT_NO_ANSWER ? "unknown" : (ss_js_audio_output_fallback() ? "default" : "failed"));
+    return 0;
 }
 
 void ss_imp_DirectSoundEnumerateA(void) { enumerate("DirectSoundEnumerateA", 0); }
 void ss_imp_DirectSoundEnumerateW(void) { enumerate("DirectSoundEnumerateW", 1); }
 
 /* dsound!DirectSoundCreate / DirectSoundCreate8: HRESULT f(LPCGUID rcx, LPDIRECTSOUND* rdx, LPUNKNOWN r8). Learn DirectSoundCreate8: the GUID is one the enumeration gave, NULL, DSDEVID_DefaultPlayback (= NULL) or
- * DSDEVID_DefaultVoicePlayback; errors DSERR_ALLOCATED, INVALIDPARAM, NOAGGREGATION, NODRIVER ("or the given GUID is not a valid DirectSound device ID"), OUTOFMEMORY; pUnkOuter "Must be NULL, because aggregation is not supported". */
+ * DSDEVID_DefaultVoicePlayback; errors DSERR_ALLOCATED, INVALIDPARAM, NOAGGREGATION, NODRIVER ("or the given GUID is not a valid DirectSound device ID"), OUTOFMEMORY; pUnkOuter "Must be NULL, because aggregation is not supported".
+ * NODRIVER is the failure the guest gets for a GUID the browser does not list and for a listed GUID the browser refuses or does not switch to in time (route_listed); the call then makes no object. */
 static void create(const char *api, int ds8)
 {
     uint64_t g = R[1], pp = R[2], outer = R[8];
+    int listed = !is_default_guid(g);
     ds_dev *d;
     unsigned i;
 
@@ -1671,10 +1808,6 @@ static void create(const char *api, int ds8)
         ret(HR_NOAGGREGATION);
         return;
     }
-    if (g != 0 && !guid_eq(g, DEV_GUID) && !guid_eq(g, DEV_DEFAULT) && !guid_eq(g, DEV_VOICE)) {
-        ret(HR_NODRIVER);
-        return;
-    }
     for (i = 0; i < MAX_DEV; i++)
         if (!devs[i]) break;
     if (i == MAX_DEV) ss_stop(api, "more DirectSound objects than the model holds (8)");
@@ -1682,6 +1815,16 @@ static void create(const char *api, int ds8)
     if (!d) {
         ret(HR_OUTOFMEMORY);
         return;
+    }
+    if (listed) {
+        unsigned q;
+
+        for (q = 0; q < 16; q++) want_guid[q] = (uint8_t)ss_ld(g + q, 1);
+        if (!route_listed()) {
+            free(d);
+            ret(HR_NODRIVER);
+            return;
+        }
     }
     vt_init();
     d->vtbl = (uint64_t)(uintptr_t)(ds8 ? vt_ds : vt_ds_v1);
@@ -1700,6 +1843,12 @@ static void create(const char *api, int ds8)
     ss_audio_ring_open(d->fmt.rate);
     ss_st(pp, 8, (uint64_t)(uintptr_t)d);
     stats.devices_created++;
+    if (listed) {
+        d->owns_output = 1;
+        owners++;
+    } else if (owners == 0) {
+        request_output(NULL);
+    }
     ret(HR_OK);
 }
 
