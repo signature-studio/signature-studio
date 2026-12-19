@@ -187,7 +187,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
 export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} } = {}) {
   const t = snapshot.decomposeTarget ?? {};
   const commentsSummary =
-    (t.comments ?? []).map((c) => `- [${c.author} ${c.createdAt}]: ${wrapUntrustedData(c.body, 800)}`).join('\n') ||
+    (t.comments ?? []).map((c) => `- [${c.author} ${c.createdAt}]: ${wrapUntrustedData(c.body, 1200)}`).join('\n') ||
     '(none)';
 
   return [

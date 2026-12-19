@@ -52,6 +52,7 @@ targets=("$RUNNER_TEMP/out/report.md")
 [ -f "$RUNNER_TEMP/out/accept-output.txt" ] && targets+=("$RUNNER_TEMP/out/accept-output.txt") || true
 [ -f "$RUNNER_TEMP/out/judge.txt" ] && targets+=("$RUNNER_TEMP/out/judge.txt") || true
 [ -f "$RUNNER_TEMP/out/diff-review.md" ] && targets+=("$RUNNER_TEMP/out/diff-review.md") || true
+[ -f "$RUNNER_TEMP/out/agent-diag.txt" ] && targets+=("$RUNNER_TEMP/out/agent-diag.txt") || true
 
 ref="origin/main"
 [[ "${MAIN_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && ref="$MAIN_SHA"

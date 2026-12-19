@@ -115,11 +115,17 @@ if [ "$event" = "worker.failed" ]; then
     diag_src="$art_dir/diff-review.md"
   elif [ "$stage" = "judge" ] && [ -s "$art_dir/judge.txt" ] && [ ! -L "$art_dir/judge.txt" ]; then
     diag_src="$art_dir/judge.txt"
+  elif [ "$stage" = "agent" ] && [ -s "$art_dir/agent-diag.txt" ] && [ ! -L "$art_dir/agent-diag.txt" ]; then
+    diag_src="$art_dir/agent-diag.txt"
   fi
   if [ -n "$diag_src" ]; then
     diag_text=$(node "$script_dir/worker-handoff.mjs" extract-judge-diag "$diag_src" 25 2000 || true)
   fi
-  sig=$(node "$script_dir/worker-handoff.mjs" failure-sig "$stage" "${diag_src:-}")
+  sig_src="${diag_src:-}"
+  # agent-diag.txt is worker-influenced evidence only: zero-commit exits keep the fixed empty-input signature so
+  # maxIdenticalFailures (L-134 / ADR-011) halts them exactly as before.
+  [ "$sig_src" != "$art_dir/agent-diag.txt" ] || sig_src=""
+  sig=$(node "$script_dir/worker-handoff.mjs" failure-sig "$stage" "$sig_src")
 fi
 
 # Build exact BridgeStateDO contract JSON (compact single line).
