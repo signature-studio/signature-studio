@@ -86,6 +86,8 @@ pub struct Ctx<'a> {
     pub census: bool,
     /// Hybrid: address of X[] (0 = XMM registers do not cross function boundaries) and the exchange plan of each function (see `xabi`).
     pub hybrid_x: u32,
+    /// The register block is configured (`hybrid_x`): the VEX forms of `vex_insn` are lowered only then. Set in the dry run too, which has no address (`hybrid_x` is 0 there).
+    pub vex_block: bool,
     pub xplans: &'a HashMap<u64, crate::xabi::XPlan>,
     /// Hybrid with the MXCSR window: address of the C path's `ss_mxcsr` and of the scratch buffer, and the function indices of `c.ss_hyb_mx(kind, imm)`, `c.ss_mxcsr_load(addr)`,
     /// `c.ss_mxcsr_store(addr)` (0 = not hybrid: MXCSR is the module's own global).
@@ -159,6 +161,8 @@ struct L<'a> {
     locals: Vec<Ty>,
     reg_local: [u32; 16],
     xmm_local: [u32; 16],
+    /// a v128 scratch local of `vex_set` (a YH store takes its value before its address)
+    vex_tmp: u32,
     mm_local: [u32; 8],
     leaf_mmx_ok: bool,
     frames: Vec<Frame>,
@@ -426,6 +430,8 @@ fn splat_u32(v: u32) -> [u8; 16] {
 }
 
 const NONE: u32 = u32::MAX;
+/// ss_lowregs.h: SS_CTX_YH - SS_CTX_X. YH[n] (bits 255:128 of YMM n) is at `hybrid_x + YH_FROM_X + 16 * n`.
+const YH_FROM_X: u32 = 0x200;
 
 impl<'a> L<'a> {
     fn new_local(&mut self, t: Ty) -> u32 {
@@ -512,6 +518,11 @@ impl<'a> L<'a> {
             self.xmm_local[r] = self.nparams + self.locals.len() as u32 - 1;
         }
         self.xmm_local[r]
+    }
+
+    /// Pushes the base address of YH[n] in the register block (hybrid only) and returns the memarg offset of the load or store that follows.
+    fn yh_base(&mut self, n: usize) -> u32 {
+        self.c.reg_base(self.cx.hybrid_x + YH_FROM_X + 16 * n as u32)
     }
 
     fn mm_loc(&mut self, r: usize) -> u32 {
@@ -2197,6 +2208,9 @@ impl<'a> L<'a> {
             return self.atomic_rmw(&i, va, flags_def);
         }
         if crate::flags::is_vex(&i) && !matches!(m, M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss) {
+            if crate::flags::is_vex_phase1(&i) {
+                return self.vex_insn(&i);
+            }
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
             self.stats.trapped_vex += 1;
             self.c.unreachable();
@@ -4608,6 +4622,245 @@ impl<'a> L<'a> {
         }
         self.c.local_set(d);
         Ok(())
+    }
+
+    /// The Phase 1 VEX forms (`flags::is_vex_phase1`). A YMM register is `xmm_loc` (bits 127:0, a v128 local as for SSE) and YH (bits 255:128, in the register
+    /// block ss_ctx, read and written in place: the C path reads the same bytes, so no exchange is needed at a call or a return). A VEX.128 write zeroes
+    /// bits 255:128 of its register, a VEX.256 write sets both halves. The low half is written before the high half, which reads only high halves, so a
+    /// destination that is also a source reads its old value.
+    fn vex_insn(&mut self, i: &Instruction) -> R<()> {
+        use Mnemonic as M;
+        if !self.cx.vex_block {
+            return Err("VEX forms need the register block (hybrid_x)".into());
+        }
+        let m = i.mnemonic();
+        if m == M::Vzeroupper {
+            for r in 0..16 {
+                self.vex_zero_hi(r);
+            }
+            return Ok(());
+        }
+        let wide = (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && i.op_register(k).is_ymm());
+        let halves = if wide { 2 } else { 1 };
+        let is_vec =
+            |k: u32| i.op_kind(k) == OpKind::Register && (i.op_register(k).is_xmm() || i.op_register(k).is_ymm());
+        match m {
+            M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd | M::Vmovdqa | M::Vmovdqu => {
+                if i.op_count() != 2 {
+                    return Err("vex move operands".into());
+                }
+                if i.op_kind(0) == OpKind::Memory {
+                    if !is_vec(1) {
+                        return Err("vex store form".into());
+                    }
+                    let s = i.op_register(1).number();
+                    for h in 0..halves {
+                        let off = self.mem_addr(i)?;
+                        self.vex_push_reg(s, h);
+                        self.c.v128_store(off + 16 * h as u32);
+                    }
+                    return Ok(());
+                }
+                if !is_vec(0) || (i.op_kind(1) == OpKind::Register && !is_vec(1)) {
+                    return Err("vex move destination".into());
+                }
+                let d = i.op_register(0).number();
+                for h in 0..halves {
+                    self.vex_push(i, 1, h)?;
+                    self.vex_set(d, h);
+                }
+                if !wide {
+                    self.vex_zero_hi(d);
+                }
+            }
+            M::Vaddps
+            | M::Vsubps
+            | M::Vmulps
+            | M::Vdivps
+            | M::Vaddpd
+            | M::Vsubpd
+            | M::Vmulpd
+            | M::Vdivpd
+            | M::Vxorps
+            | M::Vxorpd
+            | M::Vandps
+            | M::Vandpd
+            | M::Vorps
+            | M::Vorpd
+            | M::Vpxor
+            | M::Vpand
+            | M::Vpor => {
+                if i.op_count() != 3 || !is_vec(0) || !is_vec(1) || (i.op_kind(2) == OpKind::Register && !is_vec(2)) {
+                    return Err("vex packed operands".into());
+                }
+                let op = match m {
+                    M::Vaddps => 0xe4,
+                    M::Vsubps => 0xe5,
+                    M::Vmulps => 0xe6,
+                    M::Vdivps => 0xe7,
+                    M::Vaddpd => 0xf0,
+                    M::Vsubpd => 0xf1,
+                    M::Vmulpd => 0xf2,
+                    M::Vdivpd => 0xf3,
+                    M::Vxorps | M::Vxorpd | M::Vpxor => 0x51,
+                    M::Vandps | M::Vandpd | M::Vpand => 0x4e,
+                    _ => 0x50,
+                };
+                let d = i.op_register(0).number();
+                for h in 0..halves {
+                    self.vex_push(i, 1, h)?;
+                    self.vex_push(i, 2, h)?;
+                    self.c.simd(op);
+                    self.vex_set(d, h);
+                }
+                if !wide {
+                    self.vex_zero_hi(d);
+                }
+            }
+            M::Vaddss | M::Vsubss | M::Vmulss | M::Vdivss | M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd => {
+                // VEX.LIG.128 only: bits 127:32 (or 127:64) come from src1, bits 255:128 are zeroed
+                if wide
+                    || i.op_count() != 3
+                    || !is_vec(0)
+                    || !is_vec(1)
+                    || (i.op_kind(2) == OpKind::Register && !is_vec(2))
+                {
+                    return Err("vex scalar operands".into());
+                }
+                let dbl = matches!(m, M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd);
+                let op = match m {
+                    M::Vaddsd => 0xa0u8,
+                    M::Vsubsd => 0xa1,
+                    M::Vmulsd => 0xa2,
+                    M::Vdivsd => 0xa3,
+                    M::Vaddss => 0x92,
+                    M::Vsubss => 0x93,
+                    M::Vmulss => 0x94,
+                    _ => 0x95,
+                };
+                let d = i.op_register(0).number();
+                let s1 = self.xmm_loc(i.op_register(1).number());
+                self.c.local_get(s1);
+                self.c.local_get(s1);
+                self.c.simd_lane(if dbl { 0x21 } else { 0x1f }, 0);
+                self.vex_scalar(i, 2, dbl)?;
+                self.c.raw(&[op]);
+                self.c.simd_lane(if dbl { 0x22 } else { 0x20 }, 0);
+                self.vex_set(d, 0);
+                self.vex_zero_hi(d);
+            }
+            M::Vmovss | M::Vmovsd => {
+                if wide {
+                    return Err("vex scalar move width".into());
+                }
+                let dbl = m == M::Vmovsd;
+                if i.op_kind(0) == OpKind::Memory {
+                    // store of the low lane
+                    if i.op_count() != 2 || !is_vec(1) {
+                        return Err("vex scalar store form".into());
+                    }
+                    let x = self.xmm_loc(i.op_register(1).number());
+                    let off = self.mem_addr(i)?;
+                    self.c.local_get(x);
+                    self.c.simd_lane(if dbl { 0x1d } else { 0x1b }, 0);
+                    if dbl {
+                        self.c.i64_store(off);
+                    } else {
+                        self.c.i32_store(off);
+                    }
+                    return Ok(());
+                }
+                if !is_vec(0) {
+                    return Err("vex scalar move destination".into());
+                }
+                let d = i.op_register(0).number();
+                if i.op_count() == 2 && i.op_kind(1) == OpKind::Memory {
+                    // load into the low lane, the rest is zeroed
+                    let off = self.mem_addr(i)?;
+                    self.c.simd_mem(if dbl { 0x5d } else { 0x5c }, off);
+                    self.vex_set(d, 0);
+                } else {
+                    // register form: the low lane comes from src2, bits 127:32 (or 127:64) from src1
+                    if i.op_count() != 3 || !is_vec(1) || !is_vec(2) {
+                        return Err("vex scalar move operands".into());
+                    }
+                    let s1 = self.xmm_loc(i.op_register(1).number());
+                    let s2 = self.xmm_loc(i.op_register(2).number());
+                    self.c.local_get(s1);
+                    self.c.local_get(s2);
+                    self.c.simd_lane(if dbl { 0x1d } else { 0x1b }, 0);
+                    self.c.simd_lane(if dbl { 0x1e } else { 0x1c }, 0);
+                    self.vex_set(d, 0);
+                }
+                self.vex_zero_hi(d);
+            }
+            _ => return Err(format!("vex form {m:?}")),
+        }
+        Ok(())
+    }
+
+    /// Pushes half `h` (0: bits 127:0, 1: bits 255:128) of the register or memory operand `k`.
+    fn vex_push(&mut self, i: &Instruction, k: u32, h: usize) -> R<()> {
+        if i.op_kind(k) == OpKind::Memory {
+            let off = self.mem_addr(i)?;
+            self.c.v128_load(off + 16 * h as u32);
+        } else {
+            self.vex_push_reg(i.op_register(k).number(), h);
+        }
+        Ok(())
+    }
+
+    /// Pushes half `h` of YMM register `n`.
+    fn vex_push_reg(&mut self, n: usize, h: usize) {
+        if h == 0 {
+            let l = self.xmm_loc(n);
+            self.c.local_get(l);
+        } else {
+            let o = self.yh_base(n);
+            self.c.v128_load(o);
+        }
+    }
+
+    /// Pushes the low double or single of the register or memory operand `k` (scalar operations).
+    fn vex_scalar(&mut self, i: &Instruction, k: u32, dbl: bool) -> R<()> {
+        if i.op_kind(k) == OpKind::Memory {
+            let off = self.mem_addr(i)?;
+            if dbl {
+                self.c.f64_load(off);
+            } else {
+                self.c.f32_load(off);
+            }
+        } else {
+            let l = self.xmm_loc(i.op_register(k).number());
+            self.c.local_get(l);
+            self.c.simd_lane(if dbl { 0x21 } else { 0x1f }, 0);
+        }
+        Ok(())
+    }
+
+    /// Stores the value on the stack to half `h` of YMM register `n`.
+    fn vex_set(&mut self, n: usize, h: usize) {
+        if h == 0 {
+            let l = self.xmm_loc(n);
+            self.c.local_set(l);
+            return;
+        }
+        if self.vex_tmp == NONE {
+            self.locals.push(Ty::V128);
+            self.vex_tmp = self.nparams + self.locals.len() as u32 - 1;
+        }
+        let t = self.vex_tmp;
+        self.c.local_set(t);
+        let o = self.yh_base(n);
+        self.c.local_get(t);
+        self.c.v128_store(o);
+    }
+
+    /// Zeroes bits 255:128 of YMM register `n`.
+    fn vex_zero_hi(&mut self, n: usize) {
+        let o = self.yh_base(n);
+        self.c.v128_const([0; 16]);
+        self.c.v128_store(o);
     }
 
     /// after a window condition (i32 on the stack): the test option forces the slow path
@@ -8570,6 +8823,7 @@ fn lower_fn(
         locals: Vec::new(),
         reg_local: [NONE; 16],
         xmm_local: [NONE; 16],
+        vex_tmp: NONE,
         mm_local: [NONE; 8],
         leaf_mmx_ok,
         frames: vec![Frame::Trap],

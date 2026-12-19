@@ -98,9 +98,54 @@ pub fn is_vex(i: &Instruction) -> bool {
     matches!(i.code().encoding(), E::VEX | E::EVEX | E::XOP)
 }
 
+/// Phase 1 of the VEX forms: the VEX.128 and VEX.256 moves, packed and scalar arithmetic, bit logic and `vzeroupper` are lowered (`lower::vex_insn`). Other VEX forms, and
+/// every EVEX and XOP form, stay `unreachable`.
+pub fn is_vex_phase1(i: &Instruction) -> bool {
+    use iced_x86::EncodingKind as E;
+    i.code().encoding() == E::VEX
+        && matches!(
+            i.mnemonic(),
+            Mnemonic::Vmovaps
+                | Mnemonic::Vmovups
+                | Mnemonic::Vmovapd
+                | Mnemonic::Vmovupd
+                | Mnemonic::Vmovdqa
+                | Mnemonic::Vmovdqu
+                | Mnemonic::Vmovss
+                | Mnemonic::Vmovsd
+                | Mnemonic::Vaddps
+                | Mnemonic::Vaddpd
+                | Mnemonic::Vaddss
+                | Mnemonic::Vaddsd
+                | Mnemonic::Vsubps
+                | Mnemonic::Vsubpd
+                | Mnemonic::Vsubss
+                | Mnemonic::Vsubsd
+                | Mnemonic::Vmulps
+                | Mnemonic::Vmulpd
+                | Mnemonic::Vmulss
+                | Mnemonic::Vmulsd
+                | Mnemonic::Vdivps
+                | Mnemonic::Vdivpd
+                | Mnemonic::Vdivss
+                | Mnemonic::Vdivsd
+                | Mnemonic::Vxorps
+                | Mnemonic::Vxorpd
+                | Mnemonic::Vandps
+                | Mnemonic::Vandpd
+                | Mnemonic::Vorps
+                | Mnemonic::Vorpd
+                | Mnemonic::Vpxor
+                | Mnemonic::Vpand
+                | Mnemonic::Vpor
+                | Mnemonic::Vzeroupper
+        )
+}
+
 pub fn classify(i: &Instruction) -> Kind {
     let n = i.op_count();
     if is_vex(i)
+        && !is_vex_phase1(i)
         && !matches!(
             i.mnemonic(),
             Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss
