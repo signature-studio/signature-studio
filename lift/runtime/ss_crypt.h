@@ -1,5 +1,5 @@
 /* A minimal CryptoAPI (advapi32) for hashing: MD5 only (decision 0183, PROVISIONAL, PM's range 2026-11-03). Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9) and the stack
- * ([rsp+0x28] is the fifth), the Win32 return value in R[0]; the guest return address stays on the stack. Reached only through rows (harness/seeds/wrp1-vst3-imports.txt): a build without the rows stops at the import thunk.
+ * ([rsp+0x28] is the fifth), the Win32 return value in R[0]; the guest return address stays on the stack. No table reaches these functions any more (Issue #2532 removed the rows that named them): a build stops at the import thunk.
  * What is implemented (Learn: CryptAcquireContext, CryptCreateHash, CryptHashData, CryptGetHashParam, CryptDestroyHash, CryptReleaseContext; RFC 1321 for the algorithm):
  *   CryptAcquireContextA(phProv, szContainer = NULL, szProvider = NULL, dwProvType = PROV_RSA_FULL | PROV_RSA_AES, dwFlags = CRYPT_VERIFYCONTEXT)  -> a provider handle
  *   CryptCreateHash(hProv, CALG_MD5, 0, 0, phHash), CryptHashData(hHash, pbData, cb, 0), CryptGetHashParam(hHash, HP_ALGID | HP_HASHSIZE | HP_HASHVAL, ...), CryptDestroyHash(hHash), CryptReleaseContext(hProv, 0)
