@@ -202,7 +202,7 @@ try {
   ok('共有 DLL: 追跡の番号は、pm-work の計画・作成表に実在する',
     Object.entries(TRACKED).filter(([, v]) => !new RegExp(`${v.match(/^#\d+/)[0]}\\b`).test(trackTable)).map(([k]) => k), []);
   ok('共有 DLL: 追跡先はこの Issue 以外', Object.entries(TRACKED).filter(([, v]) => !/^#\d+\b/.test(v) || /#2024\b/.test(v)).map(([k]) => k), []);
-  ok('共有 DLL: EasyFLAC・wavpack・ildsp は抽出の表に接続済みなので、追跡の表に載らない', ['easyflac_x64.dll', 'wavpackdll_x64.dll', 'ildsp_x64.dll'].filter((n) => n in TRACKED || !extract.has(n)), []);
+  ok('共有 DLL: EasyFLAC・wavpack・ildsp は抽出の表か realmod(lift/plugins)に接続済みなので、追跡の表に載らない', ['easyflac_x64.dll', 'wavpackdll_x64.dll', 'ildsp_x64.dll'].filter((n) => n in TRACKED || !(extract.has(n) || realmod.has(n))), []);
   // 静的な照合で参照が無い: インストーラの DLL の import 表(inputs/installer-files.tsv の 5 列目)と、製品・ハーネス・入力表の本文のどこにも名前が無い(FLEngine_x64.dll の中の名前は、この試験の外で確かめた)。実行時の要求は計測していない
   const inventory = readRepo('inputs/installer-files.tsv').split('\n').map((l) => l.split('\t'));
   const importNames = new Set(inventory.flatMap((r) => (r[4] ?? '').toLowerCase().split(';')).map((s) => s.trim()));
