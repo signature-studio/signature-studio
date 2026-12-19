@@ -539,7 +539,6 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
         parallel: false,
     });
 
-    // Keep -g in this intermediate pass: hybrid writes the function-name table before stripping the shipped Wasm.
     let mut wasm_opt_argv = vec!["wasm-opt".to_string()];
     wasm_opt_argv.extend(
         lines(&format!("{HARNESS_DIR}/web/wasm-opt-c.cmd"))?

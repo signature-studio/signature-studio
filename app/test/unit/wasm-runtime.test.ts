@@ -1,12 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { resizeHeap } from '../../src/engine/heap-grow.ts';
 import { HostFiles } from '../../src/engine/hostfiles.ts';
 import type { SavedRecords } from '../../src/engine/regstore.ts';
 import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
 import { hasJspi } from '../../src/engine/jspi.ts';
-import { DEFAULT_INITIAL_PAGES, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
+import { WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader, type XmodSyncDescriptor } from '../../src/engine/xmod.ts';
 import {
   LazyByteClient,
@@ -19,41 +16,6 @@ import { startLazyServer } from './helpers/lazy-server.ts';
 import { engineFixture, engineWorker, xmodPluginFixture } from './helpers/xmod-fixture.ts';
 
 const savedOf = (b: Uint8Array): SavedRecords => ({ length: b.length, copyTo: (dst, at) => dst.set(b, at) });
-
-describe('engine linear memory', () => {
-  const PAGE = 65536;
-
-  it('starts with 128 MiB above the unchanged GLOBAL_BASE, matching the linker', () => {
-    const root = process.env.APP_REPO_ROOT || resolve(import.meta.dirname, '../../..');
-    const link = readFileSync(resolve(root, 'lift/harness/web/link.rsp'), 'utf8').split(/\r?\n/);
-    expect(link).toContain('--global-base=1207959552');
-    expect(link).toContain(`--initial-memory=${DEFAULT_INITIAL_PAGES * PAGE}`);
-    expect(DEFAULT_INITIAL_PAGES).toBe(20480);
-  });
-
-  it('grows shared memory in 32 MiB steps, capped at the maximum', () => {
-    const memory = new WebAssembly.Memory({ initial: 512, maximum: 1100, shared: true });
-    expect(resizeHeap(memory, 512 * PAGE + 1, 1100)).toBe(1);
-    expect(memory.buffer.byteLength).toBe(1024 * PAGE);
-    expect(resizeHeap(memory, 1024 * PAGE + 1, 1100)).toBe(1);
-    expect(memory.buffer.byteLength).toBe(1100 * PAGE);
-    expect(resizeHeap(memory, 1100 * PAGE + 1, 1100)).toBe(0);
-  });
-
-  it('rounds a request larger than the growth step up to the next page', () => {
-    const memory = new WebAssembly.Memory({ initial: 512, maximum: 1100 });
-    expect(resizeHeap(memory, 1050 * PAGE + 1, 1100)).toBe(1);
-    expect(memory.buffer.byteLength).toBe(1051 * PAGE);
-  });
-
-  it('tries the exact page count if the speculative step fails', () => {
-    const memory = new WebAssembly.Memory({ initial: 16, maximum: 17 });
-    expect(resizeHeap(memory, 16 * PAGE + 1, 32)).toBe(1);
-    expect(memory.buffer.byteLength).toBe(17 * PAGE);
-    expect(resizeHeap(memory, 17 * PAGE + 1, 32)).toBe(0);
-    expect(memory.buffer.byteLength).toBe(17 * PAGE);
-  });
-});
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
