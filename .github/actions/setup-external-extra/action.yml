@@ -1,7 +1,8 @@
 name: Setup External Extra Installer Caches
 description: >-
   Warms grouped R2 caches for additional external plugin installers on cache miss only
-  (skipped on merge_group; lookup-only fast-path; L-133b trusted-operator data-only pull_request mode).
+  (lookup-only fast-path for unreferenced groups; L-133b trusted-operator data-only pull_request mode)
+  and retains only the groups referenced by lift/plugins/*/plugin.tsv when retain-needed is true.
 inputs:
   r2-key-id:
     required: true
@@ -13,15 +14,23 @@ inputs:
   r2-art-secret-key:
     required: false
     default: ""
+  retain-needed:
+    description: >-
+      When true, restore and retain external-extra groups referenced by lift/plugins/*/plugin.tsv
+      on disk for ss-build extract (read-only cache restore on merge_group; zero R2_ARTIFACT access).
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
     - id: extra-keys
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || inputs.retain-needed == 'true'
       shell: bash
+      env:
+        RETAIN_NEEDED: ${{ inputs.retain-needed }}
       run: bash "$GITHUB_ACTION_PATH/extra-keys.sh"
     - id: ext-small
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_small == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -29,9 +38,9 @@ runs:
       with:
         path: lift/out-app/external-extra/small
         key: external-extra-small-${{ steps.extra-keys.outputs.small }}
-        lookup-only: true
+        lookup-only: ${{ steps.extra-keys.outputs.need_small != 'true' && 'true' || 'false' }}
     - id: ext-massive
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_massive_xl == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -39,9 +48,9 @@ runs:
       with:
         path: lift/out-app/external-extra/massive-xl
         key: external-extra-massive-xl-${{ steps.extra-keys.outputs.massive_xl }}
-        lookup-only: true
+        lookup-only: ${{ steps.extra-keys.outputs.need_massive_xl != 'true' && 'true' || 'false' }}
     - id: ext-kilohearts
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_kilohearts == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -49,9 +58,9 @@ runs:
       with:
         path: lift/out-app/external-extra/kilohearts
         key: external-extra-kilohearts-${{ steps.extra-keys.outputs.kilohearts }}
-        lookup-only: true
+        lookup-only: ${{ steps.extra-keys.outputs.need_kilohearts != 'true' && 'true' || 'false' }}
     - id: ext-bundles
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_bundles == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -59,9 +68,9 @@ runs:
       with:
         path: lift/out-app/external-extra/bundles
         key: external-extra-bundles-${{ steps.extra-keys.outputs.bundles }}
-        lookup-only: true
+        lookup-only: ${{ steps.extra-keys.outputs.need_bundles != 'true' && 'true' || 'false' }}
     - id: ext-softube
-      if: github.event_name != 'merge_group'
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_softube == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -69,7 +78,7 @@ runs:
       with:
         path: lift/out-app/external-extra/softube
         key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
-        lookup-only: true
+        lookup-only: ${{ steps.extra-keys.outputs.need_softube != 'true' && 'true' || 'false' }}
     - name: Extract missing external-extra groups from R2_ARTIFACT
       if: >-
         github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive.outputs.cache-hit != 'true'
@@ -125,6 +134,13 @@ runs:
       with:
         path: lift/out-app/external-extra/softube
         key: external-extra-softube-${{ steps.extra-keys.outputs.softube }}
-    - if: github.event_name != 'merge_group'
+    - name: Verify required external-extra groups and prune unrequested dirs
+      if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_any == 'true'
       shell: bash
-      run: rm -rf lift/out-app/external-extra
+      env:
+        NEED_SMALL: ${{ steps.extra-keys.outputs.need_small }}
+        NEED_MASSIVE_XL: ${{ steps.extra-keys.outputs.need_massive_xl }}
+        NEED_KILOHEARTS: ${{ steps.extra-keys.outputs.need_kilohearts }}
+        NEED_BUNDLES: ${{ steps.extra-keys.outputs.need_bundles }}
+        NEED_SOFTUBE: ${{ steps.extra-keys.outputs.need_softube }}
+      run: bash "$GITHUB_ACTION_PATH/retain-or-clean.sh"
