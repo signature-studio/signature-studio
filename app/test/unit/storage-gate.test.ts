@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AssetStore } from '../../src/bundle/assetstore.ts';
-import { checkPersistentStorage, type StorageGateEnv } from '../../src/engine/persist-check.ts';
+import { checkPersistentStorage, PERSIST_ANSWER_MS, type StorageGateEnv } from '../../src/engine/persist-check.ts';
 import { detectRoot, FsError, roomLeft } from '../../src/files/opfs.ts';
 
 function fakeWorkingDir(): FileSystemDirectoryHandle {
@@ -126,6 +126,28 @@ describe('headless pre-boot persistent storage check (L-106 zero custom UI)', ()
     expect(r.opfs).toBe(true);
     expect(r.persisted).toBe(false);
     expect(r.detail).toContain('may clear its OPFS files');
+  });
+
+  it('does not wait for a persist() answer that never comes (Firefox asks the person): starts best-effort after PERSIST_ANSWER_MS', async () => {
+    vi.useFakeTimers();
+    try {
+      const env: StorageGateEnv = {
+        navigator: {
+          storage: {
+            getDirectory: async () => fakeWorkingDir(),
+            persisted: async () => false,
+            persist: () => new Promise<boolean>(() => undefined),
+          },
+        },
+      };
+      const gate = checkPersistentStorage({ env });
+      await vi.advanceTimersByTimeAsync(PERSIST_ANSWER_MS);
+      const r = await gate;
+      expect(r).toMatchObject({ ok: true, status: 'best-effort', opfs: true, persisted: false });
+      expect(r.detail).toContain(`within ${PERSIST_ANSWER_MS / 1000} s`);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('starts best-effort when persist() throws, as a refusal (WEB-03)', async () => {
