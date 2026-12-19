@@ -15,6 +15,7 @@
     "hooks:install": "lefthook install",
     "prepare": "node --input-type=commonjs -e \"if (process.env.CI || process.env.GITHUB_ACTIONS || process.env.LEFTHOOK === '0' || !require('node:fs').existsSync('../.git')) process.exit(0); require('node:child_process').execFileSync('./node_modules/.bin/lefthook', ['install'], { stdio: 'inherit' });\"",
     "test": "vitest run",
+    "test:unit": "vitest run",
     "test:worker": "node test/worker/run.mjs"
   },
   "dependencies": {

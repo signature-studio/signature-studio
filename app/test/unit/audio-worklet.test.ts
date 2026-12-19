@@ -13,7 +13,7 @@ import {
   STATE_PLAYING,
 } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
-import { makeAudioSabState, publishPlanar } from '../../src/audio/transport-sab.ts';
+import { makeAudioSabState, publishPlanar, type AudioSabState } from '../../src/audio/transport-sab.ts';
 
 // The real AudioWorkletProcessor source (src/audio/ss-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
 // what it checks is what the worklet counts.
@@ -97,7 +97,7 @@ const stats = (t: ReturnType<typeof makeProc>): UnderrunStats =>
 
 describe('the AudioWorklet counts what the output lacked (decision 0175)', () => {
   it("ring layout: the size of the ring and the header words the engine's own JavaScript uses (RD 0, WR 1, STATE 2) are where decision 0139 put them", () => {
-    expect(ringBytes(CAP)).toBe(256 + CAP * 8);
+    expect(ringBytes(CAP)).toBe(256 + CAP * 8 + CAP);
     expect([W.RD, W.WR, W.STATE, W.RATE, W.CAP, W.MAGIC, W.VERSION]).toEqual([0, 1, 2, 3, 4, 5, 6]);
     expect([
       W.Q_TOTAL,
@@ -376,5 +376,62 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(s.share).toBeCloseTo(5 / 15, 9);
     expect(s.playingSeconds).toBeCloseTo((15 * 128) / RATE, 9);
     expect(s.steadyMissingSeconds).toBeCloseTo((5 * 128) / RATE, 9);
+  });
+});
+
+describe('the holes the output plays are counted (decision 0175, S-ur-hole)', () => {
+  /** the engine's own writer (transport-sab.ts) publishes `n` frames at `first`: L = v, R = -v */
+  const feed = (tx: AudioSabState, mem: ArrayBuffer, first: number, n: number, v: number): void => {
+    new Float32Array(mem, 0, n).fill(v);
+    new Float32Array(mem, CAP * 4, n).fill(-v);
+    publishPlanar(tx, mem, 0, CAP * 4, n, first);
+  };
+  const memOf = (): ArrayBuffer => new ArrayBuffer(CAP * 8);
+
+  it('no hole: frames published in order, through a ring wrap, are played and no quantum is counted', () => {
+    const t = makeProc();
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = memOf();
+    set(t, STATE_OPEN);
+    feed(tx, mem, 0, 1024, 0.25);
+    set(t, STATE_PLAYING);
+    for (let i = 0; i < 40; i++) {
+      feed(tx, mem, Atomics.load(t.h, W.WR) >>> 0, 128, 0.25);
+      quantum(t);
+    }
+    const c = readCounters(t.h);
+    expect([c.playing, c.urQuanta, c.urFrames, c.urSteady, c.warm]).toEqual([40, 0, 0, 0, true]);
+    expect(c.rd).toBe(40 * 128);
+  });
+
+  it('a hole: frames the engine did not publish while the device was not playing are counted when the output plays them, not taken for published frames', () => {
+    const t = makeProc();
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = memOf();
+    set(t, STATE_OPEN);
+    feed(tx, mem, 512, 512, 0.5); // frames 0..511 were skipped
+    set(t, STATE_PLAYING);
+    for (let i = 0; i < 4; i++) quantum(t);
+    let c = readCounters(t.h);
+    expect([c.urQuanta, c.urFrames, c.urStartup, c.warm]).toEqual([4, 512, 4, false]);
+    const o = quantum(t); // frames 512..639 were published
+    expect(o.L[0]).toBe(0.5);
+    c = readCounters(t.h);
+    expect([c.urQuanta, c.urFrames, c.warm]).toEqual([4, 512, true]);
+  });
+
+  it('output delay: the device starts after the engine published ahead; the holes in front of the output are counted, and a publish over them (through a ring wrap) is not', () => {
+    const t = makeProc();
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = memOf();
+    set(t, STATE_OPEN);
+    feed(tx, mem, 1024, 512, 0.5); // the output starts 1024 frames behind the engine's timeline
+    set(t, STATE_PLAYING);
+    for (let i = 0; i < 8; i++) quantum(t);
+    expect(readCounters(t.h).urQuanta).toBe(8);
+    feed(tx, mem, 1536, 3072, 0.25); // reaches the slots of frames 0..511 again (the ring is 4096 frames)
+    for (let i = 0; i < 28; i++) quantum(t);
+    const c = readCounters(t.h);
+    expect([c.rd, c.urQuanta, c.urFrames, c.urSteady, c.warm]).toEqual([4608, 8, 1024, 0, true]);
   });
 });

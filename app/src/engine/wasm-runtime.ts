@@ -7,6 +7,7 @@ import {
   capturePlanar,
   consumedFrames,
   makeAudioSabState,
+  markRange,
   publishInterleaved,
   publishPlanar,
   rdAgeMs,
@@ -1412,6 +1413,7 @@ export class WasmRuntime {
         const c1 = Math.min(cnt, A.cap - dst);
         A.d.set(src.subarray(sOff, sOff + c1 * 2), dst * 2);
         if (c1 < cnt) A.d.set(src.subarray(sOff + c1 * 2, sOff + cnt * 2), 0);
+        markRange(A, from, cnt, 0);
       },
       ss_js_state: (state: number, rate: number): void => {
         const A = this.audState;

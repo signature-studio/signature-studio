@@ -2,7 +2,7 @@
 // While STATE == PLAYING (2) it reads 128 frames per quantum and advances RD by 128 whether or not the engine has published them: a frame the engine had not published is played as silence and counted (the output is a
 // timeline, like a sound card's). While STATE != PLAYING it outputs silence and RD does not move.
 // What is counted per quantum (the definition is in docs/0175-g7-audio-retry.md, S-ur-*):
-//   underrun quantum   a quantum of the playing state in which fewer than 128 frames had been published (have < n); UR_FRAMES counts the missing frames
+//   underrun quantum   a quantum of the playing state in which fewer than 128 frames had been published (have < n), or in which a hole is played (a frame the engine did not publish while the device was not playing, flagged per frame after the data: S-ur-hole; the output plays silence there, whatever the ring holds); UR_FRAMES counts the missing frames
 //   episode            a maximal run of consecutive underrun quanta; UR_MAXRUN is the longest run
 //   warm-up            the underrun quanta before the first complete quantum of the playing state (the first block is written `lead` ahead only after the state became PLAYING): UR_STARTUP; the "steady" counters start after it
 //   non-silent         a quantum of the playing state whose output has at least one non-zero sample
@@ -45,6 +45,7 @@ class SsOut extends AudioWorkletProcessor {
     this.tf32 = new Float32Array(o.sab, TELEM_OFFSET, 8);
     this.tf64 = new Float64Array(o.sab, TELEM_F64_OFFSET, 8);
     this.d = new Float32Array(o.sab, o.dataOffset, o.cap * 2);
+    this.hole = new Uint8Array(o.sab, o.dataOffset + o.cap * 8, o.cap);
     this.cap = o.cap;
     this.mask = o.cap - 1;
     if (o.inSab && typeof o.inCap === 'number' && typeof o.inDataOffset === 'number') {
@@ -118,14 +119,19 @@ class SsOut extends AudioWorkletProcessor {
       if (fill > Atomics.load(h, W.FILL_MAX)) Atomics.store(h, W.FILL_MAX, fill);
       const have = fill >= n ? n : fill > 0 ? fill : 0;
       const d = this.d,
+        hm = this.hole,
         mask = this.mask;
       let anyNonZero = false,
         pk = this.peak,
-        ss = this.sumSq;
+        ss = this.sumSq,
+        holes = 0;
       for (let k = 0; k < have; k++) {
-        const p = ((pos + k) & mask) * 2;
-        const l = d[p],
-          r = d[p + 1];
+        const q = (pos + k) & mask;
+        const hole = hm[q] !== 0;
+        if (hole) holes++;
+        const p = q * 2;
+        const l = hole ? 0 : d[p],
+          r = hole ? 0 : d[p + 1];
         L[k] = l;
         R[k] = r;
         const a = l < 0 ? -l : l,
@@ -147,7 +153,8 @@ class SsOut extends AudioWorkletProcessor {
           }
         }
       }
-      if (this.cp !== null && this.cp.started && this.cp.at < this.cp.n && have < n) {
+      const missing = n - have + holes;
+      if (this.cp !== null && this.cp.started && this.cp.at < this.cp.n && missing > 0) {
         if (this.cp.valid) this.cp.missingAt = this.cp.at;
         this.cp.valid = false;
       }
@@ -162,9 +169,9 @@ class SsOut extends AudioWorkletProcessor {
       this.n += n;
       if (anyNonZero) Atomics.add(h, W.NONSILENT_Q, 1);
       const warm = Atomics.load(h, W.WARM) === 1;
-      if (have < n) {
+      if (missing > 0) {
         Atomics.add(h, W.UR_QUANTA, 1);
-        Atomics.add(h, W.UR_FRAMES, n - have);
+        Atomics.add(h, W.UR_FRAMES, missing);
         const run = Atomics.add(h, W.UR_CURRUN, 1) + 1;
         if (run === 1) Atomics.add(h, W.UR_RUNS, 1);
         if (run > Atomics.load(h, W.UR_MAXRUN)) Atomics.store(h, W.UR_MAXRUN, run);
