@@ -6,10 +6,13 @@
 #include "ss_runtime.h"
 #include "ss_imports.h"
 #include "ss_env.h"
+#include "ss_glob.h"
+#include "ss_thread.h"
 #include "ss_win.h"
 #include "ss_crash1_drag.h"
 
 #define SS_DROP_MAX 32u
+#define SS_DROP_HEADER 20u
 
 static struct { uint64_t h; void (*release)(uint64_t); } ss_drops[SS_DROP_MAX];
 
@@ -129,9 +132,9 @@ void ss_imp_DragQueryPoint(void)
     R[0] = d.fnc ? 0u : 1u;
 }
 
-void ss_imp_DragFinish(void)
+/* Ends the registration of the live handle `h` and calls its release; a handle that is not live does nothing. */
+static void ss_drop_end(uint64_t h)
 {
-    uint64_t h = R[1];
     unsigned i;
 
     for (i = 0; i < SS_DROP_MAX; i++) {
@@ -143,4 +146,57 @@ void ss_imp_DragFinish(void)
             return;
         }
     }
+}
+
+void ss_imp_DragFinish(void)
+{
+    ss_drop_end(R[1]);
+}
+
+/* The release of a DROPFILES block that ss_drop_files_post made: the GMEM_FIXED block of GlobalAlloc. */
+static void ss_drop_block_free(uint64_t hdrop)
+{
+    (void)ss_glob_fixed_release(hdrop);
+}
+
+/* Host side (ss_crash1_drag.h). The list is checked first: an empty name must end it and must be the only one. */
+int ss_drop_files_post(int32_t x, int32_t y, const uint16_t *list, uint32_t units)
+{
+    uint64_t hwnd, h, k;
+    uint64_t sv[3] = { R[0], R[1], R[2] };
+    ss_win_view v;
+    int32_t ox, oy;
+
+    if (!list || units < 2u) return 0;
+    if (list[0] == 0 && units != 2u) return 0;
+    for (k = 0; k + 2u < units; k++)
+        if (list[k] == 0 && list[k + 1u] == 0) return 0;
+    if (list[units - 2u] != 0 || list[units - 1u] != 0) return 0;
+    hwnd = ss_win_window_from_point(x, y);
+    if (hwnd == 0 || !ss_win_get(hwnd, &v) || (v.exstyle & SS_WS_EX_ACCEPTFILES) == 0) return 0;
+    if (!ss_win_client_origin(hwnd, &ox, &oy)) return 0;
+
+    R[1] = 0u;
+    R[2] = SS_DROP_HEADER + 2u * (uint64_t)units;
+    ss_imp_GlobalAlloc();
+    h = R[0];
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[2] = sv[2];
+    if (h == 0) return 0;
+    ss_st(h + 0, 4, SS_DROP_HEADER);
+    ss_st(h + 4, 4, (uint32_t)(x - ox));
+    ss_st(h + 8, 4, (uint32_t)(y - oy));
+    ss_st(h + 12, 4, 0);
+    ss_st(h + 16, 4, 1);
+    for (k = 0; k < units; k++) ss_st(h + SS_DROP_HEADER + 2u * k, 2, list[k]);
+    if (!ss_drop_register(h, ss_drop_block_free)) {
+        ss_drop_block_free(h);
+        return 0;
+    }
+    if (!ss_thread_post || !ss_thread_post(v.owner, hwnd, SS_WM_DROPFILES, h, 0)) {
+        ss_drop_end(h);
+        return 0;
+    }
+    return 1;
 }
