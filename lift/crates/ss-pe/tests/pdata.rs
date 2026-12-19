@@ -222,6 +222,38 @@ fn unwind_info_chained_reads_the_parent_entry() {
     assert_eq!(u.chained, Some(r(0x1100, 0x1180, 0x2000)));
 }
 
+/// PIN-04 (Issue #2515): every module's exception directory is read on its own. The RVAs of a chained UNWIND_INFO are image-relative, so the parent is found in
+/// the .xdata of the image that holds the entry, whatever its base is: three images at three bases, each with a primary and two chained entries, resolve
+/// their parent (0x2000) inside their own directory.
+#[test]
+fn several_images_resolve_chained_parents_in_their_own_directory() {
+    let entries = [
+        (0x1100, 0x1180, 0x2000),
+        (0x1200, 0x1240, 0x2040),
+        (0x1300, 0x1340, 0x2060),
+    ];
+    for base in [0x40_0000u64, 0x1_4000_0000, 0x7ff6_1234_0000] {
+        let img = build(3, |b| {
+            w64(b, LFANEW + 24 + 24, base);
+            set_pdata(b, &entries);
+        });
+        let pe = Pe::parse(&img).unwrap();
+        let rfs = pe.runtime_functions().unwrap();
+        assert_eq!(rfs.len(), 3, "base {base:#x}");
+        let primary = rfs.iter().find(|f| f.unwind_rva == 0x2000).copied();
+        assert_eq!(primary, Some(r(0x1100, 0x1180, 0x2000)), "base {base:#x}");
+        for rf in rfs.iter().filter(|f| f.unwind_rva != 0x2000) {
+            let u = pe.unwind_info(rf.unwind_rva).unwrap();
+            let parent = u.chained.expect("a chained entry names its parent");
+            assert_eq!(parent, r(0x1100, 0x1180, 0x2000), "base {base:#x}");
+            assert!(
+                rfs.contains(&parent),
+                "the parent is in the same directory (base {base:#x})"
+            );
+        }
+    }
+}
+
 #[test]
 fn unwind_info_rejects_chain_with_handler_flag() {
     let img = build(0, |b| b[xd(0x2060)] = 1 | ((4 | 1) << 3));

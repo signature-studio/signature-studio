@@ -7,12 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <setjmp.h>
+
 #include "ss_runtime.h"
 #include "ss_env.h"
 #include "ss_imports.h"
 #include "ss_callback.h"
+#include "ss_dispatch.h"
 #include "ss_modules.h"
 #include "ss_realmod.h"
+#include "ss_seh.h"
+#include "ss_sse.h"
 #include "ss_thread.h"
 
 /* ss_vfs.c's file lookup (weak: a link without the virtual volume has no file). */
@@ -352,9 +357,110 @@ void ss_realmod_pre_attach(uint64_t base, int idx) __attribute__((weak));
  * (a thread that started before the module was loaded also has a block: Learn, PE format, the .tls section, Windows Vista and later). */
 void ss_realmod_pre_thread(uint32_t reason) __attribute__((weak));
 
-static uint32_t call_dllmain(int idx, uint32_t reason)
+/* Issue #2515 (PIN-04): 1 when va is in an executable section of a loaded real module (a DLL of the table, not a program), so that a call into it is a plugin call
+ * (ss_call_guest, ss_callback.c). A module that is being loaded is included: its DllMain runs under the same guard. */
+int ss_realmod_code_contains(uint64_t va)
 {
-    return (uint32_t)ss_call_guest(mods[idx].entry, ss_realmod_table[idx].base, reason, 0, 0);
+    uint64_t i;
+
+    for (i = 0; i < ss_realmod_count; i++) {
+        const rm_t *m = &mods[i];
+        uint64_t base = ss_realmod_table[i].base;
+
+        if (!m->headers || m->program || va < base || va - base >= m->size) continue;
+        return in_code_section(base, va);
+    }
+    return 0;
+}
+
+/* Issue #2515 (PIN-04): the plugin boundary. A call that the runtime makes into the code of a real module (its DllMain) runs under a guard. A stop inside the call
+ * (an indirect call to 0, an unresolved exception, a stop of a host API that the plugin called) does not end the run: the stop line is printed by the caller of
+ * ss_stop as before, then ss_plugin_guard_fault restores the state of the caller (the landings, the SEH registrations, the callback nesting, the trace depth and the
+ * registers and XMM6-15 that the call saved) and the call returns 0 with *faulted set. A stop outside every guard is not changed: it aborts as before. */
+struct ss_plugin_guard {
+    struct ss_plugin_guard *prev;
+    const char *what;
+    ss_landing *landing;
+    struct ss_seh_reg *seh;
+    struct ss_seh_disp *sehd;
+    unsigned cbdepth;
+    size_t tdepth;
+    uint64_t r[16];
+    ss_xmm x[10];
+    uint32_t mxcsr;
+    uint64_t va, arg[4];   /* the call: the entry and rcx, rdx, r8, r9 */
+    int *faulted;
+    jmp_buf jb;
+};
+
+void ss_callback_unwind_to(unsigned new_depth) __attribute__((weak));
+void trace_set_depth(size_t d) __attribute__((weak));
+size_t trace_depth(void) __attribute__((weak));
+
+void ss_plugin_guard_fault(const char *api)
+{
+    struct ss_plugin_guard *g = ss_plugin_top;
+    struct ss_landing *l;
+    uint32_t dropped = 0;
+    unsigned i;
+
+    if (g == NULL) return;
+    fprintf(stderr, "fle: plugin fault isolated (%s): the stop above, from %s, ends the call of the plugin only; the call returns 0 and the run goes on\n",
+            g->what ? g->what : "?", api ? api : "?");
+    ss_plugin_top = g->prev;
+    for (l = ss_landing_top; l && l != g->landing; l = l->prev) dropped++;
+    if (dropped) __atomic_fetch_sub(&ss_landing_active, dropped, __ATOMIC_RELEASE);
+    ss_landing_top = g->landing;
+    ss_seh_top = g->seh;
+    ss_seh_cur = g->sehd;
+    if (ss_callback_unwind_to) ss_callback_unwind_to(g->cbdepth);
+    else ss_callback_depth_set(g->cbdepth);
+    if (trace_set_depth) trace_set_depth(g->tdepth);
+    for (i = 0; i < 16; i++) R[i] = g->r[i];
+    memcpy(&X[6], g->x, sizeof g->x);
+    ss_mxcsr = g->mxcsr;
+    _longjmp(g->jb, 1);
+}
+
+uint64_t ss_plugin_call(const char *what, uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, int *faulted)
+{
+    struct ss_plugin_guard g;
+    uint64_t r;
+    unsigned i;
+
+    /* after _setjmp the arguments are read from g only (a local that changes between setjmp and longjmp is not reliable, -Wclobbered) */
+    g.prev = ss_plugin_top;
+    g.what = what;
+    g.va = va;
+    g.arg[0] = rcx;
+    g.arg[1] = rdx;
+    g.arg[2] = r8;
+    g.arg[3] = r9;
+    g.faulted = faulted;
+    g.landing = ss_landing_top;
+    g.seh = ss_seh_top;
+    g.sehd = ss_seh_cur;
+    g.cbdepth = ss_callback_depth();
+    g.tdepth = trace_depth ? trace_depth() : 0;
+    for (i = 0; i < 16; i++) g.r[i] = R[i];
+    memcpy(g.x, &X[6], sizeof g.x);
+    g.mxcsr = ss_mxcsr;
+    ss_plugin_top = &g;
+    if (_setjmp(g.jb) != 0) {
+        *g.faulted = 1;
+        return 0;
+    }
+    r = ss_call_guest(g.va, g.arg[0], g.arg[1], g.arg[2], g.arg[3]);
+    ss_plugin_top = g.prev;
+    *g.faulted = 0;
+    return r;
+}
+
+#define SS_ERROR_DLL_INIT_FAILED 1114u
+
+static uint32_t call_dllmain(int idx, uint32_t reason, int *faulted)
+{
+    return (uint32_t)ss_plugin_call(ss_realmod_name(idx), mods[idx].entry, ss_realmod_table[idx].base, reason, 0, 0, faulted);
 }
 
 uint64_t ss_realmod_load(const char *api, int idx)
@@ -380,11 +486,17 @@ uint64_t ss_realmod_load(const char *api, int idx)
     m->state = ST_LOADING;
     m->refs = 1;
     if (ss_realmod_pre_attach) ss_realmod_pre_attach(base, idx);
-    if (call_dllmain(idx, 1) == 0) {
-        call_dllmain(idx, 0);
-        m->state = ST_NOT_LOADED;
-        m->refs = 0;
-        return 0;
+    {
+        int attach_faulted = 0, detach_faulted = 0;
+
+        if (call_dllmain(idx, 1, &attach_faulted) == 0) {
+            /* a DllMain that stopped (Issue #2515) is a DllMain that returned FALSE, with ERROR_DLL_INIT_FAILED (Learn: LoadLibrary, "a DLL's entry point fails") */
+            if (attach_faulted) ss_set_last_error(SS_ERROR_DLL_INIT_FAILED);
+            (void)call_dllmain(idx, 0, &detach_faulted);
+            m->state = ST_NOT_LOADED;
+            m->refs = 0;
+            return 0;
+        }
     }
     m->state = ST_LOADED;
     return base;
@@ -407,14 +519,15 @@ void ss_realmod_thread_notify(uint32_t reason)
 
     table_check("ss_realmod_thread_notify");
     if (reason == 2) {
-        int ps;
+        int ps, faulted;
         for (i = 0; i < (int)ss_realmod_count; i++)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2);
+            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2, &faulted);
         ps = program_slot_running();
         if (ps >= 0) program_tls_attach(ps);
     } else {
+        int faulted;
         for (i = (int)ss_realmod_count - 1; i >= 0; i--)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3);
+            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3, &faulted);
         program_tls_detach();
     }
 }

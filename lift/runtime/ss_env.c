@@ -67,6 +67,7 @@ void ss_stop(const char *api, const char *why)
 {
     warn_counts_print();
     fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
     abort();
 }
 
