@@ -63,11 +63,12 @@ export type TransitionEvent =
   | { type: "operator.reset"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "operator.sendback"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "dispatch.launch"; killSwitch: boolean }
-  | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null }
+  | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null; attempt?: number | null }
   | {
       type: "worker.failed";
       stage: WorkerFailureStage;
       summary: string;
+      attempt?: number | null;
       runId?: number | null;
       killSwitch: boolean;
     }

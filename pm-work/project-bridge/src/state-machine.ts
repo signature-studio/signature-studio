@@ -77,6 +77,20 @@ const resetCycleCounters = (record: IssueRecord): IssueRecord => ({
   haltedReason: null,
 });
 
+const dispatchedAttemptFor = (attemptCount: number): number => Math.min(99, attemptCount);
+
+const isStaleWorkerAttempt = (base: IssueRecord, attempt: number | null | undefined): boolean =>
+  typeof attempt === "number" &&
+  attempt > 0 &&
+  base.attemptCount > 0 &&
+  attempt !== dispatchedAttemptFor(base.attemptCount);
+
+const isCurrentWorkerAttempt = (base: IssueRecord, attempt: number | null | undefined): boolean =>
+  typeof attempt === "number" &&
+  attempt > 0 &&
+  base.attemptCount > 0 &&
+  attempt === dispatchedAttemptFor(base.attemptCount);
+
 const launchWorker = (
   record: IssueRecord,
   reason: string,
@@ -223,19 +237,21 @@ const handleSubstantiveFailure = (
     updated.pmDecomposedCount < FSM_THRESHOLDS.maxPmDecomposed
   ) {
     const nextDecompose = updated.decomposeRequestCount + 1;
+    const next: IssueRecord = {
+      ...updated,
+      state: "Running",
+      decomposeRequestCount: nextDecompose,
+      leaseExpiresAt: now + FSM_THRESHOLDS.leaseMs,
+    };
     return {
-      next: {
-        ...updated,
-        state: "Running",
-        decomposeRequestCount: nextDecompose,
-        leaseExpiresAt: now + FSM_THRESHOLDS.leaseMs,
-      },
+      next,
       effects: [
+        ...(record.state !== "Running" ? [statusFx(next, "In progress")] : []),
         {
           kind: "dispatch-pm",
           mode: "decompose",
           triggerIssue: updated.issueNumber,
-          idempotencyKey: `pm:decompose:${updated.issueNumber}:${nextDecompose}`,
+          idempotencyKey: `pm:decompose:${updated.issueNumber}:${updated.attemptCount}:${nextDecompose}`,
         },
       ],
     };
@@ -363,11 +379,27 @@ export const transition = (
     }
 
     case "worker.pr_opened": {
+      if (isStaleWorkerAttempt(base, event.attempt)) {
+        return { next: base, effects: [] };
+      }
       const samePrInReview =
         base.state === "InReview" &&
         (base.activePrNumber === null || base.activePrNumber === event.prNumber);
       if (base.state !== "Running" && !samePrInReview) {
         return { next: base, effects: [] };
+      }
+      const hasAttempt = typeof event.attempt === "number" && event.attempt > 0;
+      if (!hasAttempt && event.headSha) {
+        if (base.changesRequestedShas.includes(event.headSha)) {
+          return { next: base, effects: [] };
+        }
+        if (
+          base.state === "Running" &&
+          base.activePrNumber === event.prNumber &&
+          base.activePrSha === event.headSha
+        ) {
+          return { next: base, effects: [] };
+        }
       }
       const next: IssueRecord = {
         ...base,
@@ -381,7 +413,14 @@ export const transition = (
     }
 
     case "worker.failed": {
-      if (base.state !== "Running") return { next: base, effects: [] };
+      if (isStaleWorkerAttempt(base, event.attempt)) {
+        return { next: base, effects: [] };
+      }
+      const inReviewMatchingAttempt =
+        base.state === "InReview" && isCurrentWorkerAttempt(base, event.attempt);
+      if (base.state !== "Running" && !inReviewMatchingAttempt) {
+        return { next: base, effects: [] };
+      }
       if (event.stage === "infra") {
         const next: IssueRecord = {
           ...base,
@@ -390,19 +429,19 @@ export const transition = (
           activeRunId: event.runId ?? base.activeRunId,
           updatedAt: now,
         };
-        return {
-          next,
-          effects: event.killSwitch
-            ? []
-            : [
-                {
-                  kind: "schedule-retry-alarm",
-                  issueNumber,
-                  runAt: now + FSM_THRESHOLDS.infraRetryBackoffMs,
-                  reason: "infra-backoff",
-                },
-              ],
-        };
+        const effects: TransitionEffect[] = [];
+        if (base.state !== "Running") {
+          effects.push(statusFx(next, "Ready"));
+        }
+        if (!event.killSwitch) {
+          effects.push({
+            kind: "schedule-retry-alarm",
+            issueNumber,
+            runAt: now + FSM_THRESHOLDS.infraRetryBackoffMs,
+            reason: "infra-backoff",
+          });
+        }
+        return { next, effects };
       }
       return handleSubstantiveFailure(
         base,

@@ -291,8 +291,34 @@ describe('FSM state-machine.ts', () => {
       rec = cr.next;
     }
 
+    // Stale attempt-less pull_request webhook for already-CR'd SHA(9) while Running is ignored,
+    // as is a stale-attempt report; a matching current-attempt report reaches InReview cleanly.
+    const stalePrWhileRunning = transition(
+      rec,
+      203,
+      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9) },
+      T0 + 2000,
+    );
+    assert.equal(stalePrWhileRunning.next.state, 'Running');
+    assert.equal(stalePrWhileRunning.effects.length, 0);
+
+    const staleAttemptReport = transition(
+      rec,
+      203,
+      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount - 1 },
+      T0 + 2005,
+    );
+    assert.equal(staleAttemptReport.next.state, 'Running');
+    assert.equal(staleAttemptReport.effects.length, 0);
+
     // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored
-    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9) }, T0 + 2000).next;
+    rec = transition(
+      rec,
+      203,
+      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount },
+      T0 + 2008,
+    ).next;
+    assert.equal(rec.state, 'InReview');
     const dup = transition(
       rec,
       203,
@@ -955,5 +981,197 @@ describe('FSM state-machine.ts', () => {
     );
     assert.equal(samePrRefresh.next.state, 'InReview');
     assert.equal(samePrRefresh.next.activePrSha, SHA(5));
+  });
+
+  it('Bug A: @oc-bridge reset followed by second pm:decompose uses monotonic attemptCount in idempotencyKey', () => {
+    let rec = transition(
+      null,
+      2233,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+
+    // Cycle 1: 3 distinct substantive failures -> first decompose at attemptCount=3
+    let firstDecomposeFx = null;
+    for (let i = 1; i <= 3; i++) {
+      const step = transition(
+        rec,
+        2233,
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: `cycle1-err-${i}`,
+          attempt: rec.attemptCount,
+          killSwitch: false,
+        },
+        T0 + i * 1000,
+      );
+      rec = step.next;
+      if (i === 3) firstDecomposeFx = step.effects.find((e) => e.kind === 'dispatch-pm');
+    }
+    assert.equal(firstDecomposeFx?.mode, 'decompose');
+    assert.equal(firstDecomposeFx?.idempotencyKey, 'pm:decompose:2233:3:1');
+
+    // PM completes with no prereqs -> relaunches attempt 4, then halt and @oc-bridge reset
+    rec = transition(rec, 2233, { type: 'pm.done', prereqNumbers: [], killSwitch: false }, T0 + 4000).next;
+    assert.equal(rec.attemptCount, 4);
+    const halted = { ...rec, state: 'Halted', haltedReason: 'identical_failure', activePrNumber: null };
+    rec = transition(halted, 2233, { type: 'operator.reset', senderTrusted: true, killSwitch: false }, T0 + 5000).next;
+    assert.equal(rec.attemptCount, 5);
+    assert.equal(rec.decomposeRequestCount, 0);
+
+    // Cycle 2: 3 distinct substantive failures -> second decompose MUST have a distinct monotonic idempotencyKey!
+    let secondDecomposeFx = null;
+    for (let i = 1; i <= 3; i++) {
+      const step = transition(
+        rec,
+        2233,
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: `cycle2-err-${i}`,
+          attempt: rec.attemptCount,
+          killSwitch: false,
+        },
+        T0 + 5000 + i * 1000,
+      );
+      rec = step.next;
+      if (i === 3) secondDecomposeFx = step.effects.find((e) => e.kind === 'dispatch-pm');
+    }
+    assert.equal(secondDecomposeFx?.mode, 'decompose');
+    assert.equal(secondDecomposeFx?.idempotencyKey, 'pm:decompose:2233:7:1');
+    assert.notEqual(secondDecomposeFx?.idempotencyKey, firstDecomposeFx?.idempotencyKey);
+  });
+
+  it('Bug B: rejects stale worker.pr_opened / pull_request during Running and processes current-attempt worker.failed in InReview', () => {
+    // Exact #2381/#2387 race: attempt 2 opens PR -> oc-pm requests changes -> attempt 3 Running -> late attempt 2 worker.pr_opened arrives
+    let rec = transition(
+      null,
+      2381,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+    rec = transition(
+      rec,
+      2381,
+      { type: 'worker.failed', stage: 'judge', summary: '27cbfc59796f87fc', attempt: 1, killSwitch: false },
+      T0 + 1000,
+    ).next;
+    assert.equal(rec.attemptCount, 2);
+
+    rec = transition(rec, 2381, { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(2) }, T0 + 2000).next;
+    assert.equal(rec.state, 'InReview');
+
+    rec = transition(
+      rec,
+      2381,
+      { type: 'review.changes_requested', headSha: SHA(2), killSwitch: false },
+      T0 + 3000,
+    ).next;
+    assert.equal(rec.state, 'Running');
+    assert.equal(rec.attemptCount, 3);
+    assert.ok(rec.leaseExpiresAt !== null);
+
+    // Late worker.pr_opened report from attempt 2 MUST be ignored (never clobbers attempt 3 back to InReview!)
+    const lateReport = transition(
+      rec,
+      2381,
+      { type: 'worker.pr_opened', prNumber: 2399, headSha: null, attempt: 2 },
+      T0 + 3100,
+    );
+    assert.equal(lateReport.next.state, 'Running');
+    assert.equal(lateReport.next.leaseExpiresAt, rec.leaseExpiresAt);
+    assert.equal(lateReport.effects.length, 0);
+
+    // Late pull_request webhook on already-active SHA(2) while Running MUST also be ignored
+    const stalePrWebhook = transition(
+      rec,
+      2381,
+      { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(2) },
+      T0 + 3200,
+    );
+    assert.equal(stalePrWebhook.next.state, 'Running');
+    assert.equal(stalePrWebhook.effects.length, 0);
+
+    // Attempt 3 fails at judge -> retries cleanly to attempt 4
+    const attempt3Fail = transition(
+      rec,
+      2381,
+      { type: 'worker.failed', stage: 'judge', summary: '27cbfc59796f87fc', attempt: 3, killSwitch: false },
+      T0 + 4000,
+    );
+    assert.equal(attempt3Fail.next.state, 'Running');
+    assert.equal(attempt3Fail.next.attemptCount, 4);
+    assert.equal(
+      attempt3Fail.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 4),
+      true,
+    );
+
+    // Defense-in-depth: if attempt 4 ALREADY moved to InReview (e.g. open-pr pushed SHA(4) and then diff-review failed),
+    // worker.failed with matching attempt=4 MUST transition cleanly instead of stranding as an InReview orphan!
+    const inReviewAttempt4 = transition(
+      attempt3Fail.next,
+      2381,
+      { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(4) },
+      T0 + 5000,
+    ).next;
+    assert.equal(inReviewAttempt4.state, 'InReview');
+    assert.equal(inReviewAttempt4.attemptCount, 4);
+
+    // Stale attempt 3 failure in InReview is ignored; omitted attempt in InReview is also ignored
+    const staleFailInReview = transition(
+      inReviewAttempt4,
+      2381,
+      { type: 'worker.failed', stage: 'judge', summary: 'stale', attempt: 3, killSwitch: false },
+      T0 + 5100,
+    );
+    assert.equal(staleFailInReview.next.state, 'InReview');
+    assert.equal(staleFailInReview.effects.length, 0);
+
+    const noAttemptFailInReview = transition(
+      inReviewAttempt4,
+      2381,
+      { type: 'worker.failed', stage: 'diff-review', summary: 'no-attempt', killSwitch: false },
+      T0 + 5200,
+    );
+    assert.equal(noAttemptFailInReview.next.state, 'InReview');
+    assert.equal(noAttemptFailInReview.effects.length, 0);
+
+    // Matching attempt 4 infra failure in InReview moves to Ready (with Ready status + retry alarm, zero substantive count)
+    const matchingInfraInReview = transition(
+      inReviewAttempt4,
+      2381,
+      { type: 'worker.failed', stage: 'infra', summary: 'runner-lost', attempt: 4, killSwitch: false },
+      T0 + 5250,
+    );
+    assert.equal(matchingInfraInReview.next.state, 'Ready');
+    assert.equal(matchingInfraInReview.next.substantiveFailures, inReviewAttempt4.substantiveFailures);
+    assert.equal(
+      matchingInfraInReview.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Ready'),
+      true,
+    );
+    assert.equal(
+      matchingInfraInReview.effects.some(
+        (e) => e.kind === 'schedule-retry-alarm' && e.runAt === T0 + 5250 + FSM_THRESHOLDS.infraRetryBackoffMs,
+      ),
+      true,
+    );
+
+    // Matching attempt 4 failure in InReview triggers decompose (3rd substantive failure) AND moves status to In progress!
+    const matchingFailInReview = transition(
+      inReviewAttempt4,
+      2381,
+      { type: 'worker.failed', stage: 'diff-review', summary: 'diff-review-fail', attempt: 4, killSwitch: false },
+      T0 + 5300,
+    );
+    assert.equal(matchingFailInReview.next.state, 'Running');
+    assert.equal(
+      matchingFailInReview.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In progress'),
+      true,
+    );
+    assert.equal(
+      matchingFailInReview.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      true,
+    );
   });
 });

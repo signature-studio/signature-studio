@@ -26,9 +26,9 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 | `Backlog`/`Halted` | `operator.reset` (Project → `Ready`) | trusted operator, Task, trusted author, no blockers, no open PR | `Ready`→`Running` | reset cycle counters and `halted_reason` |
 | `Halted` | `blocker.closed` | blockers empty, reason ≠ `needs_owner` | `Ready`→`Running` | reset cycle counters |
 | `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, lease = now + 130m |
-| `Running` | `worker.pr_opened` | valid PR/SHA | `InReview` | record PR/SHA, clear lease |
-| `Running` | `worker.failed` `stage=infra` | — | `Ready`→`Running` | **no** substantive count; 60s alarm backoff |
-| `Running` | `worker.failed` `stage=agent\|judge\|diff-review\|open-pr` | halt threshold hit | `Running` (slow) or `Halted` | see §3 |
+| `Running` | `worker.pr_opened` | current attempt/fresh SHA | `InReview` | record PR/SHA, clear lease |
+| `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` | no substantive count; 60s backoff |
+| `Running`/`InReview` | `worker.failed` `stage=agent\|judge\|diff-review\|open-pr` | current attempt (stale ignored) | `Running`/slow/`Halted` | §3 |
 | `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |
 | `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
 | `InReview` | `ci.failed` on active SHA | non-gate check failed | `Running` or `Halted` | dedup `ci-fail:<sha>`, `substantive_failures++` |
