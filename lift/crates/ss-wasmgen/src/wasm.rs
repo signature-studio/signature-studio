@@ -121,7 +121,7 @@ impl Code {
         }
         a - TLS_RB.with(|c| c.get()) + TLS_OFF.with(|c| c.get())
     }
-    /// Pushes the base operand for a per-thread field in `ss_ctx[0x400]` (when TLS_ON != 0, offset `ctx_field_off` relative to `ss_ctx`;
+    /// Pushes the base operand for a per-thread field in `ss_ctx[0x500]` (when TLS_ON != 0, offset `ctx_field_off` relative to `ss_ctx`;
     /// otherwise absolute `abs_addr` with base `i32.const 0`) and returns the memarg offset for the load/store that follows.
     pub fn tls_or_abs(&mut self, ctx_field_off: u32, abs_addr: u32) -> u32 {
         if TLS_ON.with(|c| c.get()) != 0 {

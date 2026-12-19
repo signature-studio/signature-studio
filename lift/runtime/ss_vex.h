@@ -16,9 +16,6 @@
 
 #include "ss_runtime.h"
 
-/* Weak TLS definition: each OS Web Worker gets its own AVX upper register halves. */
-_Thread_local ss_xmm YH[16] __attribute__((weak)) = { 0 };
-
 static inline void ss_misaligned32(uint64_t a) {
     fprintf(stderr, "fle: misaligned 32-byte access at %#llx\n", (unsigned long long)a);
     abort();

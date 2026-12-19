@@ -1,4 +1,4 @@
-/* Decision 0234 (mt3, B-prime stage 1; decision 0243: the wasm build always has it): the thread-local block that holds the guest register file R (+0x000), the flags FL (+0x100) and the XMM file X (+0x200) (runtime/ss_lowregs.h).
+/* Decision 0234 (mt3, B-prime stage 1; decision 0243: the wasm build always has it): the thread-local block that holds the guest register file R (+0x000), the flags FL (+0x100), the XMM file X (+0x200) and the AVX upper halves YH (+0x400) (runtime/ss_lowregs.h).
  * One block per WebAssembly instance (per Worker that runs guest code); the cooperative guest threads of one instance still share it and still save and restore it by value (ss_thread.c). The direct wasm of
  * ss-wasmgen --tls-ctx addresses it as `global.get __tls_base; load offset=<offset of ss_ctx in the TLS segment + the field>`; the build reads that offset from the link map (symbol ss_ctx).
  * On native this file is empty. */
@@ -12,5 +12,5 @@ _Thread_local unsigned char ss_ctx[SS_CTX_SIZE] __attribute__((aligned(64), used
     [SS_CTX_PROGRESS_LIMIT + 4] = 0xff, [SS_CTX_PROGRESS_LIMIT + 5] = 0xff, [SS_CTX_PROGRESS_LIMIT + 6] = 0xff, [SS_CTX_PROGRESS_LIMIT + 7] = 0xff,
 };
 _Static_assert(sizeof(ss_eflags) == 6, "ss_ctx_tls.c: the six flag bytes");
-_Static_assert(SS_CTX_SIZE == 0x400, "ss_ctx_tls.c: 1024-byte TLS block");
+_Static_assert(SS_CTX_SIZE == 0x500, "ss_ctx_tls.c: 1280-byte TLS block");
 #endif
