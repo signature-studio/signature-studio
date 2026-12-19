@@ -1,0 +1,93 @@
+{
+  "schema": "native-oracle-manifest/1",
+  "id": "native-oracle",
+  "subject": "Signature Studio の出力を、ネイティブ Windows の FL Studio の参照出力と比較する",
+  "reference": {
+    "kind": "native-windows-fl-studio",
+    "captureOn": "github-actions",
+    "layout": "<reference>/<captures[].id>/<section.file>",
+    "measuredLayout": "<measured>/<captures[].id>/<section.file>",
+    "pngFormat": "非インタレース(Adam7 は非対応で parse 不合格)の 8 bit または 16 bit。色型は 0・2・3・4・6 のいずれか",
+    "committed": false
+  },
+  "failClosed": {
+    "unverifiedExitCode": 3,
+    "message": "参照キャプチャが無いため未確認(unverified)。ランナー上に個人プロジェクトが無い場合も合格にしない。未確認の節は、報告に理由を残して終了する。"
+  },
+  "tolerances": {
+    "audio": {
+      "windowMs": 186,
+      "maxLagMs": 10,
+      "minCorrelation": 0.99,
+      "maxRmsDeltaDb": 0.25,
+      "maxPeakDeltaDb": 0.5,
+      "maxDurationDeltaMs": 10,
+      "maxSpectralDistanceDb": 1.5,
+      "blockMs": 10,
+      "silenceFloorDb": -80,
+      "maxSilentExcessMs": 10,
+      "dropoutFloorDb": -60,
+      "dropoutEdgeDb": -30,
+      "dropoutMinMs": 20,
+      "maxDropoutExcess": 0,
+      "clipLevel": 0.9999,
+      "maxClipExcessRatio": 0.0001
+    },
+    "visual": {
+      "tileSize": 64,
+      "tileLumaTolerance": 2,
+      "tileChromaTolerance": 2,
+      "minTilePassRatio": 0.995
+    }
+  },
+  "captures": [
+    {
+      "id": "serina1-startup",
+      "operation": "起動(1 次の描画まで)",
+      "requires": { "project": "serina1.flp" },
+      "visual": { "file": "startup.png" },
+      "structure": {
+        "file": "startup-state.json",
+        "numeric": { "windows[].x": 1, "windows[].y": 1, "windows[].w": 1, "windows[].h": 1 },
+        "ignore": ["elapsedMs"]
+      }
+    },
+    {
+      "id": "serina1-playback",
+      "operation": "再生(Song Mode)",
+      "requires": { "project": "serina1.flp" },
+      "audio": { "file": "playback.wav" },
+      "structure": {
+        "file": "transport-state.json",
+        "ignore": ["elapsedMs", "positionTick"]
+      }
+    },
+    {
+      "id": "serina1-export",
+      "operation": "書き出し(Wave)",
+      "requires": { "project": "serina1.flp" },
+      "audio": { "file": "export.wav" }
+    },
+    {
+      "id": "serina1-plugin-process",
+      "operation": "プラグイン処理",
+      "requires": { "project": "serina1.flp" },
+      "audio": { "file": "plugin-process.wav" },
+      "structure": {
+        "file": "plugin-state.json",
+        "ignore": ["elapsedMs"]
+      }
+    },
+    {
+      "id": "serina1-window-render",
+      "operation": "ウィンドウ描画(Mixer・Channel rack)",
+      "requires": { "project": "serina1.flp" },
+      "visual": { "file": "window.png" },
+      "structure": {
+        "file": "window-state.json",
+        "numeric": { "windows[].x": 1, "windows[].y": 1, "windows[].w": 1, "windows[].h": 1 },
+        "ignore": ["focused"]
+      }
+    }
+  ]
+}
