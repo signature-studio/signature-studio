@@ -32,7 +32,6 @@ interface WorkerScope {
   };
   fleAudioPace?: () => Record<string, number>;
   fleAudioRewrite?: () => Record<string, number>;
-  fleAudioAsioStats?: () => AsioStatsSnapshot | null;
   postMessage(m: unknown): void;
   addEventListener?(type: 'message', fn: (ev: MessageEvent) => void): void;
 }
@@ -50,6 +49,12 @@ export interface AudioInitMessage {
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let asioStats: (() => AsioStatsSnapshot | null) | null = null;
+
+/** the engine Worker registers the reader of its ASIO counters (worker.ts); null: none is registered and the report says so */
+export function setAsioStatsReader(read: (() => AsioStatsSnapshot | null) | null): void {
+  asioStats = read;
+}
 
 export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
   const a = m as Partial<AudioInitMessage> | null;
@@ -93,7 +98,7 @@ function report(s: WorkerScope): void {
     maxWaitDrift: st.maxWaitDrift,
     rewrite: s.fleAudioRewrite?.() ?? null,
     pace: s.fleAudioPace?.() ?? null,
-    asio: s.fleAudioAsioStats?.() ?? null,
+    asio: asioStats?.() ?? null,
   });
 }
 

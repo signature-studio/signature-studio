@@ -324,14 +324,6 @@ export class SigEngine {
     return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_display === 'function';
   }
 
-  /** #1384 (a test aid): the window `lid` and its visible descendants are drawn again at the engine's next message loop (ss_g3_redraw_tree); false when the wasm has no such export */
-  redrawTree(lid: number): boolean {
-    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_redraw_tree;
-    if (typeof f !== 'function') return false;
-    (f as (lid: number) => void)(lid);
-    return true;
-  }
-
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of a WebView2 navigation; the engine fires its events at its next idle. */
   wv2Loaded(id: number): boolean {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;

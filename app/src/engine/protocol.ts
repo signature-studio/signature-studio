@@ -77,8 +77,6 @@ export type ToWorker =
   | { cmd: 'desk-peek' }
   /** #1358 (a test aid, any display method): the text the engine's memory holds for the markers (read only; radius > 0 also lists the printable runs near each place, of at least minRun characters) */
   | { cmd: 'guest-text'; markers: string[]; radius: number; minRun: number }
-  /** #1384 (a test aid): the window with logical id `lid` and its visible descendants are drawn again (ss_g3_redraw_tree); the engine is woken to paint them */
-  | { cmd: 'settings-redraw'; lid: number }
   /** C-6 (#1310, a test aid): the engine's window-API trace (window-api: lines on its stderr) on or off; off at the start */
   | { cmd: 'window-api-trace'; on: boolean }
   /** Issue #1402: the rate the page measured for requestAnimationFrame (24..1000); the engine is paced at it from its next idle (IdleDriver.setHz) */
@@ -117,9 +115,7 @@ export type ToRender =
   | { cmd: 'detached-add'; lid: number; id: number; canvas: OffscreenCanvas }
   | { cmd: 'detached-remove'; lid: number; id: number }
   | { cmd: 'opener-visibility'; hidden: boolean }
-  | { cmd: 'readback'; key: string }
-  /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas (R, G, B, A bytes) */
-  | { cmd: 'desk-gl-read' };
+  | { cmd: 'readback'; key: string };
 
 /** C-2: on the MessagePort, the engine Worker to the render Worker. `desk-ready`: the engine has the compositor (scene: the description is drawn with WebGL when the canvas can). `frame`: the picture was composed (changed) or the render Worker asked and nothing changed;
  *  `buffer` is the engine's shared memory (the picture and the window surfaces are read from it), `ptr` the address of the compositor's state (or of the scene); `answers`: the inputs this change answers; `read-pixels`: a test aid asks for the picture drawn again (WebGL) */
@@ -216,7 +212,6 @@ export type FromWorker =
     }
   | { t: 'desk-dump-error'; message: string }
   | { t: 'guest-text'; memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }
-  | { t: 'desk-gl-pixels'; width: number; height: number; data: ArrayBuffer }
   /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor) and the title of the foreground (active) window; sent when it changed */
   | {
       t: 'osstate';

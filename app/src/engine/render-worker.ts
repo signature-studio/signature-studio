@@ -306,9 +306,6 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
         post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e), fatal: true }),
       );
       break;
-    case 'desk-gl-read':
-      deskGlRead();
-      break;
     case 'detached-add':
       addDetached(m.lid, m.id, m.canvas);
       break;
@@ -520,20 +517,6 @@ async function readback(key: string): Promise<void> {
     return;
   }
   post({ t: 'readback', key, width: r.width, height: r.height, sha256: await sha256Hex(r.data) });
-}
-
-function deskGlRead(): void {
-  if (!presenter) {
-    post({ t: 'desk-dump-error', message: 'the desktop is not shown with WebGL (the canvas gave no WebGL2 context)' });
-    return;
-  }
-  const r = presenter.readPixels();
-  if (!r) {
-    post({ t: 'desk-dump-error', message: 'no scene has been drawn yet' });
-    return;
-  }
-  const data = r.data.buffer as ArrayBuffer;
-  post({ t: 'desk-gl-pixels', width: r.width, height: r.height, data }, [data]);
 }
 
 /** a test aid of the engine (desk-peek with WebGL): the scene drawn again, read back from the GL canvas */
