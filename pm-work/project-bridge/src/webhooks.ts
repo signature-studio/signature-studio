@@ -5,7 +5,9 @@ import {
   isTrustedOperator,
   isTrustedTaskAuthor,
   parseAgentIssueNumber,
+  parseBlockedByFromBody,
 } from "./config.ts";
+export { parseBlockedByFromBody };
 import { extractClientErrorFingerprint } from "./client-error.ts";
 import type { TransitionEvent } from "./types.ts";
 
@@ -110,21 +112,6 @@ export const verifyHmacSha256 = async (
     ["verify"],
   );
   return crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(rawBody));
-};
-
-export const parseBlockedByFromBody = (body: unknown): number[] => {
-  if (typeof body !== "string" || !body) return [];
-  const found = new Set<number>();
-  for (const match of body.matchAll(
-    /(?:blocked[ \t]+by|depends[ \t]+on)[ \t]*:?[ \t]*(#[1-9]\d*(?:[ \t,]+#[1-9]\d*)*)/gi,
-  )) {
-    const chunk = match[1] ?? "";
-    for (const numMatch of chunk.matchAll(/#([1-9]\d*)/g)) {
-      const n = Number(numMatch[1]);
-      if (Number.isInteger(n) && n > 0) found.add(n);
-    }
-  }
-  return [...found].sort((a, b) => a - b);
 };
 
 const isResetCommand = (body: string): boolean =>

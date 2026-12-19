@@ -163,7 +163,9 @@ const enrichIssueClosedEvent = async (
             isTask: liveIssue.type?.name === "Task",
             authorTrusted: isTrustedTaskAuthor(liveIssue.user?.login ?? null),
             hasNeedsOwnerLabel,
-            additionalOpenBlockedBy: nativeOpen.filter((n) => n !== issueNumber),
+            openBlockedBy: nativeOpen.filter((n) => n !== issueNumber),
+            closedBlockedBy: [issueNumber],
+            fromNativeBlocking: false,
           });
         } catch (err) {
           console.error(`verify SQL-only dependent #${depNum} failed; failing closed:`, err);
@@ -174,6 +176,9 @@ const enrichIssueClosedEvent = async (
             isTask: false,
             authorTrusted: false,
             hasNeedsOwnerLabel: true,
+            openBlockedBy: [issueNumber],
+            closedBlockedBy: [],
+            fromNativeBlocking: false,
             failClosed: true,
           });
         }

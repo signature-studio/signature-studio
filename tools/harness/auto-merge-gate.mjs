@@ -976,7 +976,7 @@ export function evaluateAutoMerge({
       const hasFilteredFallback = Array.isArray(codeQlBlock?.alerts) && codeQlBlock.alerts.length > 0;
       const annotationCount = hasFilteredFallback ? 0 : Number(completedCodeQlRun?.output?.annotations_count ?? 0);
       if (fallbackAlerts.length > 0 || annotationCount > 0) {
-        if (!confirmUnverifiedCodeQlBlock && pr.auto_merge == null) {
+        if (!confirmUnverifiedCodeQlBlock) {
           return {
             action: 'wait',
             reason: 'waiting to confirm CodeQL ruleset BLOCKED state after checks settled',
@@ -1727,7 +1727,6 @@ export function reconcileStaleArmedPrs({
         headSha,
         enforcedChecks,
         skipIfAutoMergeArmed: false,
-        confirmUnverifiedCodeQlBlock: true,
         prefetchedBaseMergeQueue,
         externalRunsCache,
         execGh,

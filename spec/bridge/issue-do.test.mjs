@@ -766,5 +766,79 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       close3002.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
+
+    // Mixed body-text + native blockers in DO:
+    // - #3020 has SQL body-text blocker [100] (still open) + native blocker #3003 -> closing #3003 preserves [100]
+    // - #3021 is unseeded, hydrated from live blocking with body-parsed blocker [100] -> hydrates Backlog [100], no launch
+    // - #3022 has body-parsed blocker [3001] (already Done in DO!) -> filtered out and launches cleanly
+    storeFc.seedIssues(
+      [
+        { issueNumber: 3003, state: 'Running', isTask: true, authorTrusted: true },
+        { issueNumber: 3020, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [100] },
+      ],
+      T0 + 3500,
+    );
+    const close3003 = storeFc.applyEvent(
+      3003,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 3020,
+            nodeId: 'I_3020',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3021,
+            nodeId: 'I_3021',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [100],
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3022,
+            nodeId: 'I_3022',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [3001], // #3001 is already Done in DO
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+        ],
+      },
+      T0 + 4000,
+    );
+    assert.equal(storeFc.getIssue(3020)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3020)?.blockedBy, [100]);
+    assert.equal(storeFc.getIssue(3021)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3021)?.blockedBy, [100]);
+    assert.equal(storeFc.getIssue(3022)?.state, 'Running');
+    assert.deepEqual(storeFc.getIssue(3022)?.blockedBy, []);
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3020),
+      false,
+    );
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3021),
+      false,
+    );
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3022),
+      true,
+    );
   });
 });

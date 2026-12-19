@@ -1356,5 +1356,47 @@ describe('FSM state-machine.ts', () => {
       ksReady.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
+
+    // 5. Mixed body-text + native blockers: closing native blocker #200 MUST preserve SQL body-text blocker #100
+    //    unless GitHub/DO confirms #100 is closed in liveClosedBlockedBy!
+    const mixedBlocked = createInitialIssueRecord(2340, { isTask: true, authorTrusted: true, blockedBy: [100] }, T0);
+    const keepBodyBlocker = transition(
+      mixedBlocked,
+      2340,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 200,
+        liveOpenBlockedBy: [],
+        liveClosedBlockedBy: [200],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        killSwitch: false,
+      },
+      T0 + 9500,
+    );
+    assert.equal(keepBodyBlocker.next.state, 'Backlog');
+    assert.deepEqual(keepBodyBlocker.next.blockedBy, [100]);
+    assert.equal(keepBodyBlocker.effects.length, 0);
+
+    const dropConfirmedClosed = transition(
+      mixedBlocked,
+      2340,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 200,
+        liveOpenBlockedBy: [],
+        liveClosedBlockedBy: [100, 200],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        killSwitch: false,
+      },
+      T0 + 9600,
+    );
+    assert.equal(dropConfirmedClosed.next.state, 'Running');
+    assert.deepEqual(dropConfirmedClosed.next.blockedBy, []);
   });
 });

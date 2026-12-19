@@ -1457,7 +1457,7 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(fallbackDetails.alerts[0].number, 280);
 
     const poll0 = evaluateAutoMerge({
-      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: null }),
+      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: { enabled_at: '2026-12-19T15:48:16Z' } }),
       files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
       reviews: [makeApproval()],
       checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],

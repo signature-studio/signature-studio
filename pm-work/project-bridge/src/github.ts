@@ -3,6 +3,7 @@ import {
   BRIDGE_CONFIG,
   isNonBlockingCheckName,
   isTrustedTaskAuthor,
+  parseBlockedByFromBody,
   resolveDispatchMode,
 } from "./config.ts";
 import type {
@@ -371,6 +372,7 @@ interface BlockingNode {
   id?: string | null;
   number?: number;
   state?: string | null;
+  body?: string | null;
   author?: { __typename?: string | null; login?: string | null } | null;
   issueType?: { name?: string | null } | null;
   labels?: {
@@ -410,6 +412,7 @@ export const fetchBlockingDependents = async (
                 id
                 number
                 state
+                body
                 author { __typename login }
                 issueType { name }
                 labels(first: 100) {
@@ -451,6 +454,8 @@ export const fetchBlockingDependents = async (
           authorTrusted: false,
           hasNeedsOwnerLabel: false,
           openBlockedBy: [],
+          closedBlockedBy: [closedIssueNumber],
+          fromNativeBlocking: true,
         });
         continue;
       }
@@ -465,7 +470,8 @@ export const fetchBlockingDependents = async (
           (l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase(),
         );
 
-      let openBlockedBy: number[] | null = null;
+      let openNativeBlockedBy: number[] | null = null;
+      const closedBlockedSet = new Set<number>([closedIssueNumber]);
       const bbConn = node.blockedBy;
       const bbReadable =
         bbConn &&
@@ -475,19 +481,20 @@ export const fetchBlockingDependents = async (
           (b) => b && typeof b.number === "number" && Number.isInteger(b.number) && b.number > 0,
         );
       if (bbReadable) {
-        openBlockedBy = [
-          ...new Set(
-            bbConn
-              .nodes!.filter(
-                (b) => b!.number !== closedIssueNumber && b!.state?.toUpperCase() !== "CLOSED",
-              )
-              .map((b) => b!.number!),
-          ),
-        ].sort((a, b) => a - b);
+        for (const b of bbConn.nodes!) {
+          if (b!.state?.toUpperCase() === "CLOSED") {
+            closedBlockedSet.add(b!.number!);
+          }
+        }
+        openNativeBlockedBy = bbConn
+          .nodes!.filter(
+            (b) => !closedBlockedSet.has(b!.number!) && b!.state?.toUpperCase() !== "CLOSED",
+          )
+          .map((b) => b!.number!);
       } else {
         try {
-          openBlockedBy = (await fetchOpenBlockedBy(token, node.number)).filter(
-            (n) => n !== closedIssueNumber,
+          openNativeBlockedBy = (await fetchOpenBlockedBy(token, node.number)).filter(
+            (n) => !closedBlockedSet.has(n),
           );
         } catch {
           // Fail closed: record sentinel so even SQL-tracked dependents are never unblocked/launched
@@ -500,11 +507,21 @@ export const fetchBlockingDependents = async (
             authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
             hasNeedsOwnerLabel: true,
             openBlockedBy: [closedIssueNumber],
+            closedBlockedBy: [],
+            fromNativeBlocking: true,
             failClosed: true,
           });
           continue;
         }
       }
+
+      const bodyBlockers = parseBlockedByFromBody(node.body).filter(
+        (n) => n !== node.number && !closedBlockedSet.has(n),
+      );
+      const openBlockedBy = [...new Set([...openNativeBlockedBy, ...bodyBlockers])].sort(
+        (a, b) => a - b,
+      );
+      const closedBlockedBy = [...closedBlockedSet].sort((a, b) => a - b);
 
       byNumber.set(node.number, {
         issueNumber: node.number,
@@ -514,6 +531,8 @@ export const fetchBlockingDependents = async (
         authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
         hasNeedsOwnerLabel,
         openBlockedBy,
+        closedBlockedBy,
+        fromNativeBlocking: true,
       });
     }
     if (!conn.pageInfo.hasNextPage) break;

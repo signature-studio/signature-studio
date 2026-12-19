@@ -898,6 +898,18 @@ export class BridgeSqlStore {
             .map(rowToIssue)
             .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
           const processed = new Set<number>();
+          const resolveLiveClosed = (
+            depBlocked: readonly number[],
+            live?: LiveBlockedDependent,
+          ): number[] => {
+            const closed = new Set<number>([effect.closedIssue, ...(live?.closedBlockedBy ?? [])]);
+            for (const candidate of [...depBlocked, ...(live?.openBlockedBy ?? [])]) {
+              if (!closed.has(candidate) && this.getIssue(candidate)?.state === "Done") {
+                closed.add(candidate);
+              }
+            }
+            return [...closed];
+          };
           for (const dep of sqlDependents) {
             processed.add(dep.issueNumber);
             const live = liveByIssue.get(dep.issueNumber);
@@ -911,12 +923,9 @@ export class BridgeSqlStore {
                 killSwitch,
                 ...(live
                   ? {
-                      ...(live.openBlockedBy !== undefined
-                        ? { liveOpenBlockedBy: live.openBlockedBy }
-                        : {}),
-                      ...(live.additionalOpenBlockedBy !== undefined
-                        ? { additionalOpenBlockedBy: live.additionalOpenBlockedBy }
-                        : {}),
+                      liveOpenBlockedBy: live.openBlockedBy,
+                      liveClosedBlockedBy: resolveLiveClosed(dep.blockedBy, live),
+                      fromNativeBlocking: live.fromNativeBlocking ?? true,
                       hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
                       isTask: live.isTask,
                       authorTrusted: live.authorTrusted,
@@ -937,7 +946,7 @@ export class BridgeSqlStore {
               processed.has(live.issueNumber) ||
               !live.isOpen ||
               live.failClosed ||
-              live.openBlockedBy === undefined
+              live.fromNativeBlocking === false
             ) {
               continue;
             }
@@ -950,6 +959,8 @@ export class BridgeSqlStore {
                 type: "blocker.closed",
                 blockerNumber: effect.closedIssue,
                 liveOpenBlockedBy: live.openBlockedBy,
+                liveClosedBlockedBy: resolveLiveClosed(existingDep?.blockedBy ?? [], live),
+                fromNativeBlocking: true,
                 hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
                 isTask: live.isTask,
                 authorTrusted: live.authorTrusted,

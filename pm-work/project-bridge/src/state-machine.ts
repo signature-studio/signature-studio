@@ -316,16 +316,20 @@ export const transition = (
 
     case "blocker.closed": {
       if (base.state === "Done") return { next: base, effects: [] };
-      const fromLiveGraph = event.liveOpenBlockedBy !== undefined;
+      const fromLiveGraph =
+        event.fromNativeBlocking === true ||
+        (event.fromNativeBlocking === undefined && event.liveOpenBlockedBy !== undefined);
       if (!fromLiveGraph && !base.blockedBy.includes(event.blockerNumber)) {
         return { next: base, effects: [] };
       }
-      const blockedBy = fromLiveGraph
-        ? uniqueSorted(event.liveOpenBlockedBy!.filter((n) => n !== event.blockerNumber))
-        : uniqueSorted([
-            ...base.blockedBy.filter((n) => n !== event.blockerNumber),
-            ...(event.additionalOpenBlockedBy ?? []).filter((n) => n !== event.blockerNumber),
-          ]);
+      const closedSet = new Set<number>([
+        event.blockerNumber,
+        ...(event.liveClosedBlockedBy ?? []),
+      ]);
+      const blockedBy = uniqueSorted([
+        ...base.blockedBy.filter((n) => !closedSet.has(n)),
+        ...(event.liveOpenBlockedBy ?? []).filter((n) => !closedSet.has(n)),
+      ]);
       const updated: IssueRecord = {
         ...base,
         nodeId: event.nodeId ?? base.nodeId,

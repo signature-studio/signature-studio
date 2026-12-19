@@ -281,12 +281,26 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
                           id: 'I_2338',
                           number: 2338,
                           state: 'OPEN',
+                          body: 'Depends on #2520',
                           author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
                           issueType: { name: 'Task' },
                           labels: { pageInfo: { hasNextPage: false }, nodes: [] },
                           blockedBy: {
                             pageInfo: { hasNextPage: false },
                             nodes: [{ number: 2520, state: 'OPEN' }], // tests read-after-write lag exclusion
+                          },
+                        },
+                        {
+                          id: 'I_2340',
+                          number: 2340,
+                          state: 'OPEN',
+                          body: 'Depends on #100 and blocked by #2520',
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [{ number: 2520, state: 'CLOSED' }],
                           },
                         },
                         {
@@ -381,6 +395,8 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             authorTrusted: false,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [2519],
+            closedBlockedBy: [2520],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2338,
@@ -390,6 +406,19 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [],
+            closedBlockedBy: [2520],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 2340,
+            nodeId: 'I_2340',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [100],
+            closedBlockedBy: [2520],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2377,
@@ -399,6 +428,8 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [],
+            closedBlockedBy: [2520],
+            fromNativeBlocking: true,
           },
           {
             issueNumber: 2400,
@@ -408,6 +439,8 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             authorTrusted: true,
             hasNeedsOwnerLabel: true,
             openBlockedBy: [2520],
+            closedBlockedBy: [],
+            fromNativeBlocking: true,
             failClosed: true,
           },
           {
@@ -418,6 +451,8 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             authorTrusted: false,
             hasNeedsOwnerLabel: false,
             openBlockedBy: [],
+            closedBlockedBy: [2520],
+            fromNativeBlocking: true,
           },
         ]);
       },
