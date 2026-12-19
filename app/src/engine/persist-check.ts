@@ -32,6 +32,26 @@ function defaultEnv(): StorageGateEnv {
   };
 }
 
+/** How long the start waits for the browser's answer to persist(). Firefox asks the person, and the question can stay open for ever (measured with headless Firefox 162 in a fresh profile: no answer within 40 s, the start waited there), so the start does not wait for it longer. */
+export const PERSIST_ANSWER_MS = 3000;
+
+/** the answer of `p` within `ms`, or null when there is none in time (a rejection is passed on) */
+function answerWithin<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise<T | null>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e: unknown) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** Headless OPFS + persistent storage check (zero DOM/UI). */
 export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}): Promise<StorageGateResult> {
   const env = opts.env ?? defaultEnv();
@@ -79,11 +99,21 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
     };
   }
   if (!persisted) {
+    let answer: boolean | null;
     try {
-      persisted = await storage.persist();
+      answer = await answerWithin(storage.persist(), PERSIST_ANSWER_MS);
     } catch {
-      persisted = false;
+      answer = false;
     }
+    if (answer === null)
+      return {
+        ok: true,
+        status: 'best-effort',
+        opfs: true,
+        persisted: false,
+        detail: `The browser has not answered the request for persistent storage within ${PERSIST_ANSWER_MS / 1000} s (it asks the person): Signature Studio starts without it, and the browser may clear its OPFS files under storage pressure.`,
+      };
+    persisted = answer;
   }
   if (!persisted) {
     return {
