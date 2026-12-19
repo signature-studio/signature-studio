@@ -33,6 +33,7 @@ static uint64_t clk(void) { return ss_sys_clock_ticks(); }
 #define VK_MENU_    0x12u
 #define VK_CAPITAL_ 0x14u
 #define VK_F4_      0x73u
+#define VK_F8_      0x77u
 #define VK_F10_     0x79u
 #define VK_NUMLOCK_ 0x90u
 #define VK_SCROLL_  0x91u
@@ -888,7 +889,8 @@ static void translate_key(const hwev *e)
     else if (vk == VK_LCONTROL_ || vk == VK_RCONTROL_) vk = VK_CONTROL_;
     else if (vk == VK_LMENU_ || vk == VK_RMENU_) vk = VK_MENU_;
     msg = down ? SS_WM_KEYDOWN : SS_WM_KEYUP;
-    if ((alt && !(key_sync[VK_CONTROL_] & 0x80)) || e->vk == VK_F10_ || e->vk == VK_LMENU_ || e->vk == VK_RMENU_ || e->vk == VK_MENU_) msg = down ? SS_WM_SYSKEYDOWN : SS_WM_SYSKEYUP;
+    /* Issue #2335: Alt+F8 is a WM_KEYDOWN as F8 alone is (the guest opens the plugin list on the WM_KEYDOWN of F8). This departs from the Learn rule above for F8 only; the other keys with Alt keep the system keys, and Alt+F4 (the system command) and F10 stay system keys */
+    if ((alt && !(key_sync[VK_CONTROL_] & 0x80) && e->vk != VK_F8_) || e->vk == VK_F10_ || e->vk == VK_LMENU_ || e->vk == VK_RMENU_ || e->vk == VK_MENU_) msg = down ? SS_WM_SYSKEYDOWN : SS_WM_SYSKEYUP;
     lp = 1u | ((sc & 0xFFu) << 16) | (e->ext ? 1u << 24 : 0u);
     if (alt && (msg == SS_WM_SYSKEYDOWN || msg == SS_WM_SYSKEYUP) && e->vk != VK_F10_) lp |= 1u << 29;
     if (prev) lp |= 1u << 30;
