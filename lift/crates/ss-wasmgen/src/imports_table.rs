@@ -3283,6 +3283,19 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) answers AlphaBlend (ss_gdi.c). Appended last (decision 0015: no pseudo-VA moves).
     ("msimg32.dll", "AlphaBlend", "ss_imp_AlphaBlend", "jmp_imp:AlphaBlend"),
+    // Issue #2543 (runtime/ss_mscoree.c): mscoree.dll, the .NET runtime host. _CorDllMain is the entry import of the managed DLLs (FLMManagedBridge_x64.dll, FLMManaged.dll) and answers FALSE; CorExitProcess is the name ss_modules.c records and returns without effect. Appended last (decision 0015).
+    (
+        "mscoree.dll",
+        "_CorDllMain",
+        "ss_imp__CorDllMain",
+        "jmp_imp:_CorDllMain",
+    ),
+    (
+        "mscoree.dll",
+        "CorExitProcess",
+        "ss_imp_CorExitProcess",
+        "jmp_imp:CorExitProcess",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of
