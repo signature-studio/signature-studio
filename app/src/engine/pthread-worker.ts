@@ -13,6 +13,7 @@ import {
   publishPlanar,
   rdAgeMs,
 } from '../audio/transport-sab.ts';
+import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
@@ -32,7 +33,6 @@ interface PthreadWorkerScope {
 }
 declare const self: PthreadWorkerScope;
 
-const WASM_PAGE_BYTES = 65536;
 const EBADF = 8;
 const ESPIPE = 70;
 const ENOTTY = 59;
@@ -430,25 +430,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     emscripten_get_now: (): number => performance.now(),
     emscripten_date_now: (): number => Date.now(),
     emscripten_get_heap_max: (): number => Math.min(maxPages * WASM_PAGE_BYTES, 4294901760),
-    emscripten_resize_heap: (requestedSize: number): number => {
-      const want = requestedSize >>> 0;
-      const maxBytes = maxPages * WASM_PAGE_BYTES;
-      if (want > maxBytes) return 0;
-      const oldBytes = memory.buffer.byteLength;
-      if (want <= oldBytes) return 1;
-      const growStep = Math.min(oldBytes, 128 * 1024 * 1024);
-      const target = Math.min(
-        maxBytes,
-        Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES,
-      );
-      const deltaPages = Math.ceil((target - oldBytes) / WASM_PAGE_BYTES);
-      try {
-        memory.grow(deltaPages);
-        return 1;
-      } catch {
-        return 0;
-      }
-    },
+    emscripten_resize_heap: (requestedSize: number): number => resizeHeap(memory, requestedSize, maxPages),
     emscripten_notify_memory_growth: (): void => {},
     _emscripten_throw_longjmp: (): never => {
       throw new Error('OS worker wasm longjmp: unexpected JS unwind');
