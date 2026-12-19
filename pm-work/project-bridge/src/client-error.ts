@@ -1339,6 +1339,83 @@ export type ClientErrorRedriveOutcome =
   | { action: "dispatched"; redriveAttempt: number; idempotencyKey: string };
 
 /**
+ * Escalate an open oc-bridge client-error issue to `needs-owner` + exhausted marker comment.
+ * Always applies the `needs-owner` label BEFORE posting the comment, gating each step
+ * independently so partial failures never strand an issue unlabeled or double-comment.
+ */
+export const escalateClientErrorNeedsOwner = async (
+  token: string,
+  issueNumber: number,
+  reason: string,
+  existing?: { hasNeedsOwnerLabel?: boolean; alreadyNoted?: boolean },
+): Promise<boolean> => {
+  let hasNeedsOwnerLabel = existing?.hasNeedsOwnerLabel;
+  let alreadyNoted = existing?.alreadyNoted;
+  if (hasNeedsOwnerLabel === undefined) {
+    let liveIssue: {
+      state?: string;
+      body?: string | null;
+      user?: { login?: string } | null;
+      labels?: Array<{ name?: string }> | null;
+      pull_request?: unknown;
+    } | null = null;
+    try {
+      liveIssue = await ghRest(
+        token,
+        "GET",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
+      );
+    } catch (err) {
+      if (isMissingIssueError(err)) return false;
+      throw err;
+    }
+    if (
+      !liveIssue ||
+      liveIssue.pull_request ||
+      liveIssue.state?.toLowerCase() !== "open" ||
+      liveIssue.user?.login !== BOT_LOGINS.bridge ||
+      !String(liveIssue.body ?? "").includes(BRIDGE_CONFIG.clientErrorTriageMarker)
+    ) {
+      return false;
+    }
+    hasNeedsOwnerLabel =
+      Array.isArray(liveIssue.labels) &&
+      liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
+  }
+  // Apply needs-owner label first before fetching comments or posting, so comment-read failures never prevent labeling.
+  if (!hasNeedsOwnerLabel) {
+    await ghRest(
+      token,
+      "POST",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/labels`,
+      { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
+      false,
+    );
+  }
+  if (alreadyNoted === undefined) {
+    const comments = await fetchAllIssueComments(token, issueNumber);
+    alreadyNoted = comments.items.some(
+      (item) =>
+        item.user?.login === BOT_LOGINS.bridge &&
+        typeof item.body === "string" &&
+        item.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
+    );
+  }
+  if (!alreadyNoted) {
+    await ghRest(
+      token,
+      "POST",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments`,
+      {
+        body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\n${reason}`,
+      },
+      false,
+    );
+  }
+  return true;
+};
+
+/**
  * Bounded, idempotent V3 redrive handler for oc-worker[bot] `client-error-drain` comments.
  * Used both inline from router.ts and durably from BridgeStateDO.alarm() on transient retry / kill-switch resume.
  */
@@ -1374,9 +1451,24 @@ export const executeClientErrorRedrive = async (
   ) {
     return { action: "ignored", ignored: "not-open-client-error" };
   }
+  const hasNeedsOwnerLabel =
+    Array.isArray(liveIssue.labels) &&
+    liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
   const comments = await fetchAllIssueComments(token, issueNumber);
+  const alreadyNoted = comments.items.some(
+    (item) =>
+      item.user?.login === BOT_LOGINS.bridge &&
+      typeof item.body === "string" &&
+      item.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
+  );
   if (comments.truncated) {
-    return { action: "ignored", ignored: "comments-truncated" };
+    await escalateClientErrorNeedsOwner(
+      token,
+      issueNumber,
+      `Client-error triage comments exceeded pagination cap for #${issueNumber}; manual operator review required.`,
+      { hasNeedsOwnerLabel, alreadyNoted },
+    );
+    return { action: "exhausted", redriveCount: FSM_THRESHOLDS.maxClientErrorRedrives };
   }
   const redriveKeyPrefix = `"idempotency_key":"pm:client-error:${issueNumber}:redrive:`;
   const redriveCount = comments.items.filter(
@@ -1387,36 +1479,12 @@ export const executeClientErrorRedrive = async (
       item.body.includes(redriveKeyPrefix),
   ).length;
   if (redriveCount >= FSM_THRESHOLDS.maxClientErrorRedrives) {
-    const hasNeedsOwnerLabel =
-      Array.isArray(liveIssue.labels) &&
-      liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
-    const alreadyNoted = comments.items.some(
-      (item) =>
-        item.user?.login === BOT_LOGINS.bridge &&
-        typeof item.body === "string" &&
-        item.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
+    await escalateClientErrorNeedsOwner(
+      token,
+      issueNumber,
+      `Client-error triage redrive cap reached (${redriveCount}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
+      { hasNeedsOwnerLabel, alreadyNoted },
     );
-    // Apply needs-owner label before comment and gate each independently so a partial failure never strands unlabeled.
-    if (!hasNeedsOwnerLabel) {
-      await ghRest(
-        token,
-        "POST",
-        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/labels`,
-        { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
-        false,
-      );
-    }
-    if (!alreadyNoted) {
-      await ghRest(
-        token,
-        "POST",
-        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments`,
-        {
-          body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\nClient-error triage redrive cap reached (${redriveCount}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
-        },
-        false,
-      );
-    }
     return { action: "exhausted", redriveCount };
   }
   if (acquireCooldown) {

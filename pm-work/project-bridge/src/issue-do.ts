@@ -1,5 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { executeClientErrorRedrive, syncClosedClientErrorToKv } from "./client-error.ts";
+import {
+  escalateClientErrorNeedsOwner,
+  executeClientErrorRedrive,
+  syncClosedClientErrorToKv,
+} from "./client-error.ts";
 import { CRON_LIMITS, FSM_THRESHOLDS } from "./config.ts";
 import { isKillSwitchEnabled } from "./cron.ts";
 import { executeEffects, mintInstallationToken } from "./github.ts";
@@ -1481,7 +1485,22 @@ export class BridgeStateDO extends DurableObject<Env> {
           this.#store.ackClientErrorRedriveRetry(rd.issueNumber, rd.nextAttemptAt);
         } catch (err) {
           console.error(`alarm ce_redrive_retry #${rd.issueNumber} failed:`, err);
-          this.#store.failClientErrorRedriveRetry(rd.issueNumber, now);
+          const failRes = this.#store.failClientErrorRedriveRetry(rd.issueNumber, now);
+          if (failRes.deadLettered) {
+            try {
+              token ??= await mintInstallationToken(this.env);
+              await escalateClientErrorNeedsOwner(
+                token,
+                rd.issueNumber,
+                `Client-error triage redrive retries exhausted (${FSM_THRESHOLDS.outboxMaxAttempts}/${FSM_THRESHOLDS.outboxMaxAttempts}) for #${rd.issueNumber}; manual operator review required.`,
+              );
+            } catch (escErr) {
+              console.error(
+                `alarm ce_redrive_retry dead-letter escalation #${rd.issueNumber} failed:`,
+                escErr,
+              );
+            }
+          }
         }
       }
 

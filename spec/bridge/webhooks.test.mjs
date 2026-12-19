@@ -5,6 +5,7 @@ import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
   CRON_LIMITS,
+  FSM_THRESHOLDS,
   resolveDispatchMode,
 } from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
@@ -1613,6 +1614,65 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       liveIssueState = 'closed';
       const rClosed = await sendDrain('del-ce-closed');
       assert.equal(rClosed.ignored, 'not-open-client-error');
+
+      // Dead-letter escalation: 5 consecutive DO alarm() failures on #2507 must apply needs-owner label + exhausted comment
+      const labels2507 = [];
+      const comments2507 = [];
+      const baseFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && u.endsWith('/issues/2507')) {
+          return Response.json({
+            number: 2507,
+            state: 'open',
+            user: { login: BOT_LOGINS.bridge },
+            labels: labels2507.map((name) => ({ name })),
+            body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nClient error 2507`,
+          });
+        }
+        if (method === 'GET' && u.includes('/issues/2507/comments')) {
+          return Response.json(comments2507);
+        }
+        if (method === 'POST' && u.endsWith('/issues/2507/labels')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          labels2507.push(...(parsed.labels ?? []));
+          return Response.json(labels2507.map((name) => ({ name })));
+        }
+        if (method === 'POST' && u.endsWith('/issues/2507/comments')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          if (String(parsed.body ?? '').startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix)) {
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          comments2507.push({ user: { login: BOT_LOGINS.bridge }, body: parsed.body });
+          return Response.json({ id: comments2507.length });
+        }
+        return baseFetch(url, init);
+      };
+      // Enqueue retry for #2507 directly in DO, then drive alarm() through all 5 (outboxMaxAttempts) failures
+      const enqResp = await doStub.fetch('https://do/client-error/redrive-retry', {
+        method: 'POST',
+        body: JSON.stringify({ issueNumber: 2507, rearm: false, delayMs: 0, now: 1 }),
+      });
+      assert.equal(enqResp.status, 200);
+      for (let attempt = 1; attempt <= FSM_THRESHOLDS.outboxMaxAttempts; attempt++) {
+        storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+        await doInst.alarm();
+        if (attempt < FSM_THRESHOLDS.outboxMaxAttempts) {
+          assert.deepEqual(labels2507, [], `must not dead-letter escalate before attempt ${attempt}`);
+          assert.equal(comments2507.length, 0);
+        }
+      }
+      assert.deepEqual(
+        labels2507,
+        [BRIDGE_CONFIG.needsOwnerLabel],
+        '5th failure dead-letter MUST add needs-owner label',
+      );
+      assert.equal(comments2507.length, 1, '5th failure dead-letter MUST post exhausted comment');
+      assert.match(comments2507[0].body, /harness-v3:client-error:redrive-exhausted/);
+      assert.match(comments2507[0].body, /5\/5/);
+      const remainingRetryRows = storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+      assert.equal(remainingRetryRows.length, 0, 'dead-lettered retry row must be removed');
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

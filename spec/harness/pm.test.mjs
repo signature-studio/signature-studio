@@ -289,7 +289,8 @@ test('HRN-01: validatePmPlan rejects tasks targeting locked governance or harnes
 
   // Explicit negative prohibition with zero action verbs remains allowed as a read-only Non-Goal
   for (const okNonGoalBody of [
-    'Clamp sample values in app/src/audio/worklet.ts. Do not edit AGENTS.md.\n\n```accept\nnpm --prefix app test\n```',
+    'Clamp sample values in app/src/audio/worklet.ts.\nDo not edit AGENTS.md.\n\n```accept\nnpm --prefix app test\n```',
+    'Do not edit guard/judge.sh.\n\n```accept\nnpm --prefix app test\n```',
     '5. `tools/harness/`、`guard/`、`.github/`、`spec/{bridge,harness,ci}/` には触れない。\n\n```accept\nnpm --prefix app test\n```',
     '`tools/harness/` と `guard/` は編集しない。\n\n```accept\nnpm --prefix app test\n```',
     '`tools/harness/` は改変しない。\n\n```accept\nnpm --prefix app test\n```',
