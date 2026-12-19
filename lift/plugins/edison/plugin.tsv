@@ -1,0 +1,3 @@
+# Edison（内蔵のエフェクト、#1994）。hook: inputs/plugin-hooks.tsv の Edison_x64.dll の 3 点。#2360: 起動時の停止（0x24069780）は seeds の不足ではなく、user32!SendNotifyMessageW の import に行が無いことによる（lift/harness/seeds/ship6-imports.txt の末尾）。
+key	guest	role	sha256	size	hook	args	omit
+effects.edison.edison_x64.dll	Plugins\Fruity\Effects\Edison\Edison_x64.dll	本体	f91030e9aacbb280707f8ec3608af627adddac94621e50afccf1421a89108cb0	6223360	rva:0x1b7b0,0x393b0,0x393d0	--pdata	-

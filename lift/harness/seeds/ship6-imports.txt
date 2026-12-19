@@ -405,3 +405,6 @@ winspool.drv ClosePrinter ss_imp_ClosePrinter
 winspool.drv DocumentPropertiesW ss_imp_DocumentPropertiesW
 winspool.drv EnumPrintersW ss_imp_EnumPrintersW
 winspool.drv GetDefaultPrinterW ss_imp_GetDefaultPrinterW
+# Issue #2360 (Edison, the Fruity Edison_x64.dll): the thunk at RVA 0x237a0 is `jmp [IAT slot RVA 0x529780]`, the slot of user32!SendNotifyMessageW, which no row answered (the stop
+# "indirect call to 0x24069780"). Same thread: SendNotifyMessage calls the window procedure as SendMessage does, so it is the same wall (runtime/ss_win.c).
+user32.dll SendNotifyMessageW ss_imp_SendMessageW
