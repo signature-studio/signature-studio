@@ -915,6 +915,111 @@ exit 0
           'must NOT double-post when ?since= finds idempotency_key',
         );
         assert.match(fs.readFileSync(rlLogFile, 'utf8'), /issues\/77\/comments\?since=/);
+
+        // Comments lookup transient failure on attempt 2, then empty success on final attempt 3 -> MUST still POST (never silently return 0!)
+        const getCountFile = path.join(dir, 'get-count-a.txt');
+        const postCountA = path.join(dir, 'post-count-a.txt');
+        fs.writeFileSync(getCountFile, '0');
+        fs.writeFileSync(postCountA, '0');
+        const ghBinA = path.join(dir, 'gh-bin-a');
+        fs.mkdirSync(ghBinA, { recursive: true });
+        fs.writeFileSync(
+          path.join(ghBinA, 'gh'),
+          `#!/usr/bin/env bash
+if [[ "$*" == *"issues/77/comments?since="* ]]; then
+  c=$(cat ${JSON.stringify(getCountFile)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(getCountFile)}
+  if [ "$c" -eq 1 ]; then
+    printf 'HTTP/1.1 502 Bad Gateway\\r\\n\\r\\nBad Gateway'
+    echo "gh: HTTP 502" >&2
+    exit 1
+  fi
+  printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n[]'
+  exit 0
+fi
+if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/comments"* ]]; then
+  c=$(cat ${JSON.stringify(postCountA)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(postCountA)}
+  if [ "$c" -eq 1 ]; then
+    printf 'HTTP/1.1 502 Bad Gateway\\r\\n\\r\\nBad Gateway'
+    echo "gh: HTTP 502" >&2
+    exit 1
+  fi
+  printf 'HTTP/1.1 201 Created\\r\\n\\r\\n{"id":99}'
+  exit 0
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        );
+        const recovRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+          env: {
+            ...process.env,
+            PATH: `${ghBinA}:${process.env.PATH}`,
+            GITHUB_ACTIONS: '',
+            GH_REPO: 'signature-studio/signature-studio',
+            ISSUE: '77',
+            ATTEMPT: '5',
+            IDEMPOTENCY_KEY: 'worker:77:5',
+            GITHUB_RUN_ID: '987657',
+            WORKER_RES: 'failure',
+            RUNNER_TEMP: dir,
+            ARTIFACT_DIR: artDir,
+            SKIP_MINT_APP_TOKEN: '1',
+            REPORT_RETRY_DELAYS: '0 0',
+            REPORT_MAX_RETRY_DELAY: '0',
+          },
+        });
+        assert.equal(recovRes.status, 0, recovRes.stderr);
+        assert.equal(
+          fs.readFileSync(postCountA, 'utf8').trim(),
+          '2',
+          'final attempt GET success MUST proceed to POST when key is absent',
+        );
+
+        // Persistent 403 (fail-fast) MUST check GET idempotency before retrying POST and exit non-zero naturally if POST still fails
+        const ffLogFile = path.join(dir, 'ff-calls.log');
+        const ghBinB = path.join(dir, 'gh-bin-b');
+        fs.mkdirSync(ghBinB, { recursive: true });
+        fs.writeFileSync(
+          path.join(ghBinB, 'gh'),
+          `#!/usr/bin/env bash
+echo "$*" >> ${JSON.stringify(ffLogFile)}
+if [[ "$*" == *"issues/77/comments?since="* ]]; then
+  printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n[]'
+  exit 0
+fi
+if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/comments"* ]]; then
+  printf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n{"message":"Resource not accessible by integration"}'
+  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+  exit 1
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        );
+        const ffRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+          env: {
+            ...process.env,
+            PATH: `${ghBinB}:${process.env.PATH}`,
+            GITHUB_ACTIONS: '',
+            GH_REPO: 'signature-studio/signature-studio',
+            ISSUE: '77',
+            ATTEMPT: '6',
+            IDEMPOTENCY_KEY: 'worker:77:6',
+            GITHUB_RUN_ID: '987658',
+            WORKER_RES: 'failure',
+            RUNNER_TEMP: dir,
+            ARTIFACT_DIR: artDir,
+            SKIP_MINT_APP_TOKEN: '1',
+            REPORT_RETRY_DELAYS: '0 0',
+            REPORT_MAX_RETRY_DELAY: '0',
+          },
+        });
+        assert.notEqual(ffRes.status, 0, 'persistent 403 on report POST must fail non-zero naturally');
+        assert.match(
+          fs.readFileSync(ffLogFile, 'utf8'),
+          /issues\/77\/comments\?since=/,
+          'fail-fast path must check GET idempotency before re-attempting POST',
+        );
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }

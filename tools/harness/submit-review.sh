@@ -15,33 +15,23 @@ review_in="${REVIEW_IN:-$RUNNER_TEMP/review-in}"
 verdict_json="$review_in/verdict.json"
 body_file="$review_in/review-body.md"
 
-[ -f "$verdict_json" ] || { echo "submit-review: missing $verdict_json" >&2; exit 0; }
-[ -f "$body_file" ] || { echo "submit-review: missing $body_file" >&2; exit 0; }
+verdict=$(jq -er '.verdict | select(. == "APPROVE" or . == "REQUEST_CHANGES")' "$verdict_json")
+if [ "$verdict" = "APPROVE" ]; then
+  event="APPROVE"
+  expected_state="APPROVED"
+else
+  event="REQUEST_CHANGES"
+  expected_state="CHANGES_REQUESTED"
+fi
+
+payload_file="$RUNNER_TEMP/review-payload.json"
+jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id: $c, event: $e, body: .}' "$body_file" > "$payload_file"
 
 # Always mint fresh oc-pm App token in GitHub Actions (SKIP_MINT_APP_TOKEN is ignored when GITHUB_ACTIONS=true).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
   # shellcheck source=mint-app-token.sh
   . "$script_dir/mint-app-token.sh" --no-git-identity
 fi
-
-verdict=$(jq -er '.verdict' "$verdict_json")
-case "$verdict" in
-  APPROVE)
-    event="APPROVE"
-    expected_state="APPROVED"
-    ;;
-  REQUEST_CHANGES)
-    event="REQUEST_CHANGES"
-    expected_state="CHANGES_REQUESTED"
-    ;;
-  *)
-    echo "submit-review: invalid verdict '$verdict'" >&2
-    exit 0
-    ;;
-esac
-
-payload_file="$RUNNER_TEMP/review-payload.json"
-jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id: $c, event: $e, body: .}' "$body_file" > "$payload_file"
 
 read -r -a delays <<< "${SUBMIT_REVIEW_RETRY_DELAYS:-2 4 8 12}"
 t0=$(date -u -d '60 seconds ago' +%Y-%m-%dT%H:%M:%SZ)

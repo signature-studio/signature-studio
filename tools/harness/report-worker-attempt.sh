@@ -315,29 +315,24 @@ gh_classify_failure() {
 }
 
 post_comment_idempotent() {
-  local issue_num=$1 body=$2 key=$3 attempt=1 since_ts existing delay base_delay action status tmp err
+  local issue_num=$1 body=$2 key=$3 attempt=1 since_ts existing delay base_delay action="" status="" tmp err
   local delays=()
   read -r -a delays <<< "${REPORT_RETRY_DELAYS:-2 4 8 15 30 45 60}"
   local max_attempts=$((${#delays[@]} + 1))
   since_ts=$(date -u -d '60 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
   tmp=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-post.XXXXXX")
   err=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-post-err.XXXXXX")
-  while true; do
-    base_delay=${delays[$((${#delays[@]} - 1))]:-60}
-    if [ "$attempt" -lt "$max_attempts" ]; then
-      base_delay=${delays[$((attempt - 1))]:-0}
-    fi
+
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    base_delay=${delays[$((attempt - 1))]:-0}
     if [ "$attempt" -gt 1 ]; then
       : > "$tmp"
       : > "$err"
       if ! gh api --paginate -i "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100" > "$tmp" 2> "$err"; then
         read -r action delay status <<<"$(gh_classify_failure "$tmp" "$err" "$base_delay")"
-        if [ "$action" = "fail-fast" ] || [ "$attempt" -ge "$max_attempts" ]; then
+        if [ "$action" = "fail-fast" ]; then
           [ ! -s "$err" ] || cat "$err" >&2
-          rm -f "$tmp" "$err"
-          # Let gh api itself propagate its natural non-zero status on exhausted/auth failure (no explicit return 1).
-          gh api --paginate -i "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100" >/dev/null
-          return 0
+          break
         fi
         if [ "$action" = "rate-limit" ]; then
           echo "post_comment_idempotent: rate-limited HTTP $status on comments lookup (attempt $attempt/$max_attempts); retrying in ${delay}s" >&2
@@ -347,12 +342,6 @@ post_comment_idempotent() {
         continue
       fi
       if ! existing=$(gh_strip_http_headers "$tmp" | jq -s '[.[][]]' 2>/dev/null); then
-        if [ "$attempt" -ge "$max_attempts" ]; then
-          # Let jq propagate its natural non-zero status on persistent corrupt payload (no explicit return 1).
-          gh_strip_http_headers "$tmp" | jq -s '[.[][]]' >/dev/null
-          rm -f "$tmp" "$err"
-          return 0
-        fi
         sleep "$base_delay"
         attempt=$((attempt + 1))
         continue
@@ -368,11 +357,6 @@ post_comment_idempotent() {
         return 0
       fi
     fi
-    if [ "$attempt" -ge "$max_attempts" ]; then
-      rm -f "$tmp" "$err"
-      gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
-      return 0
-    fi
     : > "$tmp"
     : > "$err"
     if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" -i > "$tmp" 2> "$err"; then
@@ -382,9 +366,7 @@ post_comment_idempotent() {
     read -r action delay status <<<"$(gh_classify_failure "$tmp" "$err" "$base_delay")"
     if [ "$action" = "fail-fast" ]; then
       [ ! -s "$err" ] || cat "$err" >&2
-      rm -f "$tmp" "$err"
-      gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
-      return 0
+      break
     fi
     if [ "$action" = "rate-limit" ]; then
       echo "post_comment_idempotent: rate-limited HTTP $status on comment post (attempt $attempt/$max_attempts); retrying in ${delay}s" >&2
@@ -392,6 +374,28 @@ post_comment_idempotent() {
     sleep "$delay"
     attempt=$((attempt + 1))
   done
+
+  # Final attempt (or fail-fast natural propagation under `set -e`, with zero explicit return 1):
+  # Whenever prior attempts ran or fail-fast fired, re-check idempotency via GET directly first
+  # (propagating natural non-zero failure if GET/jq fails), then POST directly if absent so we
+  # NEVER silently return 0 without posting AND NEVER duplicate an already-posted report.
+  if [ "$attempt" -gt 1 ] || [ "$action" = "fail-fast" ]; then
+    : > "$tmp"
+    gh api --paginate -i "repos/$GH_REPO/issues/$issue_num/comments?since=${since_ts}&per_page=100" > "$tmp"
+    existing=$(gh_strip_http_headers "$tmp" | jq -s '[.[][]]')
+    if jq -e --arg key "$key" '
+      any(.[];
+        .user.type == "Bot"
+        and .user.login == "oc-worker-for-signature-studio[bot]"
+        and ((.body // "") | startswith("<!-- harness-v3:report ") and contains("\"idempotency_key\":\"" + $key + "\""))
+      )
+    ' >/dev/null <<<"$existing"; then
+      rm -f "$tmp" "$err"
+      return 0
+    fi
+  fi
+  rm -f "$tmp" "$err"
+  gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
 }
 
 if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_GH_POST:-0}" != "1" ]; then

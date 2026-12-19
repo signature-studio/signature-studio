@@ -24,18 +24,15 @@ mint_once() {
 
 run_redrive() {
   local reason_file=$1 flag=${2:-} attempt
-  for attempt in 1 2 3; do
-    if [ "$attempt" -eq 3 ]; then
-      # Final attempt: let mint_once / pm redrive propagate natural command failure without explicit return/exit.
-      mint_once
-      node "$script_dir/pm/index.mjs" redrive-client-errors "$reason_file" ${flag:+"$flag"}
-      return 0
-    fi
+  for attempt in 1 2; do
     if mint_once && node "$script_dir/pm/index.mjs" redrive-client-errors "$reason_file" ${flag:+"$flag"}; then
       return 0
     fi
     sleep "${redrive_delays[$((attempt - 1))]:-0}"
   done
+  # Final attempt (3/3): last command's natural exit status propagates both under `set -e`
+  # (direct call) and inside `||` contexts (where bash disables `set -e`).
+  mint_once && node "$script_dir/pm/index.mjs" redrive-client-errors "$reason_file" ${flag:+"$flag"}
 }
 
 status_file="$RUNNER_TEMP/pm-apply-status.json"
@@ -53,24 +50,24 @@ if [ "$client_error_redrive" = "true" ] || { [ "$client_error_mode" = "true" ] &
 fi
 
 verified_plan="$RUNNER_TEMP/verified-plan.json"
-val_rc=0
-{
-  node "$script_dir/pm/index.mjs" validate "$pm_in/raw-plan.txt" "$pm_in/snapshot.json" > "$verified_plan" \
-    && bash "$root_dir/guard/scan.sh" "$verified_plan"
-} || val_rc=$?
-
-if [ "$val_rc" -ne 0 ]; then
-  if [ "$client_error_mode" = "true" ]; then
-    printf 'pm-apply validate/scan failed (exit=%s)\n' "$val_rc" > "$RUNNER_TEMP/redrive-reason.txt"
-    run_redrive "$RUNNER_TEMP/redrive-reason.txt"
-  else
-    run_redrive /dev/null --rearm || echo "::warning::run-pm-apply: fallback rearm failed" >&2
-  fi
-  printf '{"ok":false,"stage":"validate","rc":%s}\n' "$val_rc" > "$status_file"
-  exit 0
-fi
-
 if [ "${MODE:-}" = "decompose" ] || [ "$client_error_mode" = "true" ]; then
+  val_rc=0
+  {
+    node "$script_dir/pm/index.mjs" validate "$pm_in/raw-plan.txt" "$pm_in/snapshot.json" > "$verified_plan" \
+      && bash "$root_dir/guard/scan.sh" "$verified_plan"
+  } || val_rc=$?
+
+  if [ "$val_rc" -ne 0 ]; then
+    if [ "$client_error_mode" = "true" ]; then
+      printf 'pm-apply validate/scan failed (exit=%s)\n' "$val_rc" > "$RUNNER_TEMP/redrive-reason.txt"
+      run_redrive "$RUNNER_TEMP/redrive-reason.txt"
+    else
+      run_redrive /dev/null --rearm || echo "::warning::run-pm-apply: fallback rearm failed" >&2
+    fi
+    printf '{"ok":false,"stage":"validate","rc":%s}\n' "$val_rc" > "$status_file"
+    exit 0
+  fi
+
   apply_rc=0
   {
     mint_once && node "$script_dir/pm/index.mjs" apply "$verified_plan"
@@ -86,7 +83,14 @@ if [ "${MODE:-}" = "decompose" ] || [ "$client_error_mode" = "true" ]; then
     exit 0
   fi
 else
-  # Replenish mode has no downstream pm-report consumer; let GitHub API / auth apply failures propagate naturally.
+  # Replenish mode has no downstream pm-report or client-error redrive consumer:
+  # rearm any pending client-error issues on invalid plan, then let validate/scan/apply propagate natural failure.
+  if ! { node "$script_dir/pm/index.mjs" validate "$pm_in/raw-plan.txt" "$pm_in/snapshot.json" > "$verified_plan" \
+        && bash "$root_dir/guard/scan.sh" "$verified_plan"; }; then
+    run_redrive /dev/null --rearm || echo "::warning::run-pm-apply: fallback rearm failed" >&2
+    node "$script_dir/pm/index.mjs" validate "$pm_in/raw-plan.txt" "$pm_in/snapshot.json" > "$verified_plan"
+    bash "$root_dir/guard/scan.sh" "$verified_plan"
+  fi
   mint_once
   node "$script_dir/pm/index.mjs" apply "$verified_plan"
 fi

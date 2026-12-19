@@ -125,6 +125,9 @@ function main(argv) {
   }
   const result = parseDispatch(JSON.parse(readFileSync(eventPath, 'utf8')));
   if (!result.ok) {
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      process.stdout.write(`::notice::dispatch: rejected (${result.reason})\n`);
+    }
     process.stderr.write(`dispatch: rejected (${result.reason})\n`);
     writeRejected();
     return;

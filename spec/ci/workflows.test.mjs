@@ -977,6 +977,56 @@ exit 0
       const body = fs.readFileSync(postedBody, 'utf8');
       assert.match(body, /"event":"pm\.failed"/);
       assert.match(body, /valid=false/);
+
+      // pm-validate.sh in replenish mode (no pm-report / redrive consumer) MUST propagate natural non-zero failure
+      const repValRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-validate.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ALLOW: 'true',
+          MODE: 'replenish',
+          NO_UNTRIAGED: 'false',
+          PLANNER_OUTCOME: 'success',
+          RUNNER_TEMP: tmp,
+          GITHUB_OUTPUT: ghOut,
+        },
+      });
+      assert.notEqual(repValRes.status, 0, 'invalid replenish plan must not end silently green');
+
+      // run-pm-apply.sh in replenish mode: failed fallback rearm inside || MUST emit ::warning:: AND validate failure MUST fail non-zero naturally
+      const pmIn = path.join(tmp, 'pm-in');
+      fs.mkdirSync(pmIn, { recursive: true });
+      fs.writeFileSync(path.join(pmIn, 'raw-plan.txt'), 'not json at all\n');
+      fs.writeFileSync(path.join(pmIn, 'snapshot.json'), JSON.stringify({ mode: 'replenish' }));
+      const failBin = path.join(tmp, 'fail-bin');
+      fs.mkdirSync(failBin, { recursive: true });
+      fs.writeFileSync(path.join(failBin, 'gh'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+      const applyRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'run-pm-apply.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${failBin}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          MODE: 'replenish',
+          CLIENT_ERROR_MODE: 'false',
+          CLIENT_ERROR_REDRIVE: 'false',
+          PM_PLAN_RESULT: 'success',
+          PM_IN: pmIn,
+          RUNNER_TEMP: tmp,
+          SKIP_MINT_APP_TOKEN: '1',
+          GH_CONFIG_DIR: tmp,
+          PM_REDRIVE_DELAYS: '0 0',
+        },
+      });
+      assert.notEqual(applyRes.status, 0, 'invalid replenish plan in run-pm-apply.sh must fail non-zero naturally');
+      assert.match(
+        applyRes.stderr,
+        /::warning::run-pm-apply: fallback rearm failed/,
+        'run_redrive inside || must propagate 3rd-attempt failure so ::warning:: prints',
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

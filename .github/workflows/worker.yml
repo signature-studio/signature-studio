@@ -351,7 +351,7 @@ jobs:
           path: ${{ runner.temp }}/review-out
           retention-days: 7
           if-no-files-found: ignore
-      - name: Post diff-review comment via App token & enforce verdict
+      - name: Post diff-review comment via App token (verdict recorded in diff-review.json)
         if: steps.review.outputs.ran == 'true'
         env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}

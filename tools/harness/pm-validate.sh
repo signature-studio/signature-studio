@@ -39,16 +39,24 @@ if [ "$ce_mode" = "true" ] && [ "${PLANNER_OUTCOME:-}" != "success" ]; then
   exit 0
 fi
 
-if ! { node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
-      > "$RUNNER_TEMP/pm-out/plan.json" && bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"; }; then
-  if [ "$ce_mode" = "true" ]; then
-    mkdir -p "$RUNNER_TEMP/pm-out"
-    printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
-    emit false false true
-  else
-    emit false false false
+if [ "$ce_mode" = "true" ] || [ "${MODE:-}" = "decompose" ]; then
+  if ! { node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
+        > "$RUNNER_TEMP/pm-out/plan.json" && bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"; }; then
+    if [ "$ce_mode" = "true" ]; then
+      mkdir -p "$RUNNER_TEMP/pm-out"
+      printf 'pm-plan validation/scan failed\n' > "$RUNNER_TEMP/pm-out/redrive-reason.txt"
+      emit false false true
+    else
+      emit false false false
+    fi
+    exit 0
   fi
-  exit 0
+else
+  # Replenish mode has no downstream pm-report or client-error redrive consumer;
+  # let validate / guard scan propagate natural non-zero failure rather than ending green unreported.
+  node "$script_dir/pm/index.mjs" validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" \
+    > "$RUNNER_TEMP/pm-out/plan.json"
+  bash "$root_dir/guard/scan.sh" "$RUNNER_TEMP/pm-out/plan.json"
 fi
 
 jq -c '{action,reason,issues:((.issues//[])|length),unblocks:((.unblocks//[])|length),splits:((.splits//[])|length),clientErrorVerdicts:((.clientErrorVerdicts//[])|length),clientErrorHandoffs:((.clientErrorHandoffs//[])|length)}' \
