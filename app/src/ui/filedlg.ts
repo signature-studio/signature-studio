@@ -261,21 +261,26 @@ export class FileDialogView {
   }
 }
 
-/** a file the engine wrote (a Save dialog target): its name, guest path, size, the time, and the OPFS path it was copied to (null: it was handed to the browser's download, or its copy failed). The bytes are not kept here (Issue #1481, #1519) */
+/** a file the engine wrote (a Save dialog target): its name, guest path, size, the time, and the OPFS path it was copied to (null: it was handed to the browser's download, or its copy failed). `error` is set only when its copy failed. The bytes are not kept here (Issue #1481, #1519) */
 export interface SavedFileRecord {
   name: string;
   guestPath: string;
   size: number;
   at: number;
   opfsPath: string | null;
+  error?: string;
 }
 
-/** the files the engine wrote, as the page lists them (the tests read them). A file the person placed in the file window is listed once its copy is in the browser's storage (addPlaced); any other is handed to the browser's download as soon as the engine has written it (addDownload) */
+/** the files the engine wrote, as the page lists them (the tests read them). A file the person placed in the file window is listed once its copy is in the browser's storage (addPlaced), or with its error when the copy failed (addFailed); any other is handed to the browser's download as soon as the engine has written it (addDownload) */
 export class SavedFilesView {
   readonly files: SavedFileRecord[] = [];
 
-  addPlaced(f: { name: string; guestPath: string; size: number }, opfsPath: string | null): void {
+  addPlaced(f: { name: string; guestPath: string; size: number }, opfsPath: string): void {
     this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath });
+  }
+
+  addFailed(f: { name: string; guestPath: string; size: number }, error: string): void {
+    this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath: null, error });
   }
 
   addDownload(f: { name: string; guestPath: string; size: number; data: ArrayBuffer }): void {

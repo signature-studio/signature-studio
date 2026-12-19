@@ -40,9 +40,14 @@ export class EngineFiles {
   readonly savedBack: { guest: string; opfs: string; size: number; at: number; error?: string }[] = [];
   explorer: Explorer | null = null;
   private readonly log: (kind: 'info' | 'warn', text: string) => void;
+  /** the place of the file window (FileDialogView's root): a failed copy is shown there when no dialog is open */
+  private readonly root: HTMLElement;
+  /** the failure notices that came while a dialog was still loading in the file window: the window takes them once it is up */
+  private readonly waiting: string[] = [];
 
-  constructor(log: (kind: 'info' | 'warn', text: string) => void) {
+  constructor(log: (kind: 'info' | 'warn', text: string) => void, root: HTMLElement) {
     this.log = log;
+    this.root = root;
   }
 
   private fs(): Promise<OpfsFs> {
@@ -60,6 +65,8 @@ export class EngineFiles {
     let disposed = false;
     let answered = false;
     let fs: OpfsFs;
+    // the window takes the file window's place: a failure notice shown there before is gone with its nodes
+    this.explorer = null;
     const cancel = (why: string): void => {
       if (!disposed) {
         filesUsage.c.engine.cancelled++;
@@ -80,7 +87,7 @@ export class EngineFiles {
         let start = this.lastDir;
         if (start === '/' && (await fs.stat('/Users/user/Documents'))) start = '/Users/user/Documents';
         await ex.navigate(start);
-        if (!disposed) this.explorer = ex;
+        if (!disposed) this.showUp(ex);
         return;
       }
       const config = configOf(request, this.lastDir);
@@ -115,7 +122,7 @@ export class EngineFiles {
       let start = config.startDir;
       if (!(await fs.stat(start))) start = '/';
       await ex.navigate(start);
-      if (!disposed) this.explorer = ex; // set when the window has its first listing: the tests (and the glue) take it as ready
+      if (!disposed) this.showUp(ex); // set when the window has its first listing: the tests (and the glue) take it as ready
       root.querySelector<HTMLElement>('#fx-filename')?.focus({ preventScroll: true });
     })();
     return () => {
@@ -268,8 +275,12 @@ export class EngineFiles {
     }
   }
 
-  /** the engine finished writing a Save target the person chose (takePendingSave): its bytes are copied to that OPFS path; returns the path, or null when the copy failed */
-  async copyToOpfs(f: { guestPath: string; size: number; data: ArrayBuffer }, target: string): Promise<string | null> {
+  /** the engine finished writing a Save target the person chose (takePendingSave): its bytes are copied to that OPFS path; returns the path, or null when the copy failed (then `onFailed` gets the reason and the file window tells the person) */
+  async copyToOpfs(
+    f: { guestPath: string; size: number; data: ArrayBuffer },
+    target: string,
+    onFailed: (error: string) => void,
+  ): Promise<string | null> {
     const rec: { guest: string; opfs: string; size: number; at: number; error?: string } = {
       guest: f.guestPath,
       opfs: target,
@@ -287,12 +298,56 @@ export class EngineFiles {
       filesUsage.c.engine.savedBack++;
       return target;
     } catch (e) {
-      rec.error = describeError(e);
+      const why = describeError(e);
+      rec.error = why;
       this.savedBack.push(rec);
       filesUsage.c.engine.savedBackFailed++;
       filesUsage.fail(e);
-      this.log('warn', `failed to copy saved file to OPFS: ${failCode(e)}`);
+      this.log(
+        'warn',
+        `could not copy the file the engine saved (${f.size} bytes) to the browser's storage: ${failCode(e)}`,
+      );
+      onFailed(why);
+      await this.notify(target, `${baseName(target)}: could not be copied to the browser's storage. ${why}`);
       return null;
+    }
+  }
+
+  /** the window is up (its first listing is shown, or it is a notice): the failure notices go to it, and it takes those that came while a dialog was still loading */
+  private showUp(ex: Explorer): void {
+    this.explorer = ex;
+    for (const text of this.waiting.splice(0)) ex.say(text, true);
+  }
+
+  /** the person sees `text` as an error on the status line of the file window (the OPFS dialog's own failure line): the window that is up and ready, else a plain file manager in the folder of `target`. A dialog still loading keeps the file window: the notice is logged and shown on that window once it is up */
+  private async notify(target: string, text: string): Promise<void> {
+    try {
+      const fs = await this.fs();
+      let start = parentOf(target);
+      if (!(await fs.stat(start))) start = '/';
+      if (this.root.dataset.select === '1') {
+        if (this.explorer) this.explorer.say(text, true);
+        else {
+          this.waiting.push(text);
+          this.log('warn', text);
+        }
+        return;
+      }
+      this.root.dataset.select = '1';
+      const ex = new Explorer(this.root, fs, {
+        close: () => {
+          // a notice replaced by another window keeps its Escape listener on the place: that window is not this notice's to close
+          if (this.explorer !== ex) return;
+          this.explorer = null;
+          delete this.root.dataset.select;
+          this.root.replaceChildren();
+        },
+      });
+      this.showUp(ex);
+      ex.say(text, true);
+      await ex.navigate(start);
+    } catch (e) {
+      this.log('warn', `the copy failure could not be shown in the file window: ${describeError(e)}`);
     }
   }
 
