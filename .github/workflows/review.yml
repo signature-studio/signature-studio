@@ -105,16 +105,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/harness/prepare-llm-review.sh
-      - if: steps.prepare.outputs.ok == 'true'
+      - if: steps.prepare.outputs.ok != 'false'
         uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
           bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
       - name: Review chunks & merge verdict (exit 0 on APPROVE and REQUEST_CHANGES)
         id: review
-        if: steps.prepare.outputs.ok == 'true'
+        if: steps.prepare.outputs.ok != 'false'
         run: bash tools/harness/run-llm-review.sh
-      - if: "!cancelled() && steps.prepare.outputs.ok == 'true'"
+      - if: "!cancelled() && steps.prepare.outputs.ok != 'false'"
         uses: actions/upload-artifact@v7.0.2
         with:
           name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
