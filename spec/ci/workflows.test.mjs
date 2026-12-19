@@ -943,7 +943,7 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       const mintPath = path.join(REPO, 'tools', 'harness', 'mint-app-token.sh');
       const directFail = spawnSync(
         'bash',
-        ['-euo', 'pipefail', '-c', `. ${JSON.stringify(mintPath)} --no-git-identity; echo REACHED_AFTER`],
+        ['-euo', 'pipefail', '-c', '. "$1" --no-git-identity; echo REACHED_AFTER', '--', mintPath],
         {
           encoding: 'utf8',
           env: {
@@ -965,7 +965,9 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
           '-euo',
           'pipefail',
           '-c',
-          `mint_once() { . ${JSON.stringify(mintPath)} --no-git-identity; }; if mint_once; then echo SUCCEEDED; else echo FAILED_CLEANLY gh=\${GH_CONFIG_DIR:-unset}; fi`,
+          'mint_once() { . "$1" --no-git-identity; }; if mint_once "$1"; then echo SUCCEEDED; else echo "FAILED_CLEANLY gh=${GH_CONFIG_DIR:-unset}"; fi',
+          '--',
+          mintPath,
         ],
         {
           encoding: 'utf8',
