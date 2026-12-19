@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/installer-extract.mjs INSTALLER OUT_DIR (--all | [--file GUEST]... [ENTRY...]) : FL Studio のインストーラ(NSIS)が入れるファイルを、OUT_DIR の下に、インストール先からの相対パス(\ を / にして)で書く。
+// tools/installer-extract.mjs INSTALLER OUT_DIR (--all [--classes CLASSES.tsv] | [--file GUEST]... [ENTRY...]) : FL Studio のインストーラ(NSIS)が入れるファイルを、OUT_DIR の下に、インストール先からの相対パス(\ を / にして)で書く。--classes 指定時は残余の分類表を展開前に照合する。
 // --all は installTree が返す全セクションの $INSTDIR 配下ファイルを単一パスで展開し、それ以外の全 OP_EXTRACTFILE（opcode 20: Section 0 外・$TEMP/$PLUGINSDIR スキップ・非 $INSTDIR；bytes/sha256 付き）を OUT_DIR/RESIDUALS.tsv へ機械出力し、全スクリプト命令の生 opcode ヒストグラムを標準出力へ記録する(L-127 Stage 1)。それ以外の ENTRY は行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ; 内蔵プラグイン DLL/バイナリ用の ci/plugin-builtin-prefixes.txt 等)。
 // 読みは tools/installer-files.mjs と同じ(app/scripts/lib の nsis.mjs と nsis-script.mjs を読むだけ。app/ は変えない)。
 // 接頭辞と完全なパスは、大文字・小文字を区別しない。完全なパスは、インストール先からの完全なパス(ルート直下の FL64.exe など)。一致する物が無い接頭辞は標準エラーに警告を出して続ける。一覧に無い完全なパスが 1 つでもあれば、1 で終わり、何も書かない。一致が全く無ければ 1 で終わる。
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Installer, streamFile } from '../app/scripts/lib/nsis.mjs';
 import { Script, installTree } from '../app/scripts/lib/nsis-script.mjs';
-import { RESERVED_TOP_NAMES, assertSafeGuest, collectResidualExtracts, formatOpcodeHistogram, inspectInstallTree, residualsTsv } from './installer-files.mjs';
+import { RESERVED_TOP_NAMES, assertExtractsAccounted, assertResidualsClassified, assertSafeGuest, collectResidualExtracts, formatOpcodeHistogram, inspectInstallTree, readResidualClassification, residualsTsv } from './installer-files.mjs';
 
 const ROOT = 'install';
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -69,6 +69,7 @@ function place(dest, data) {
 function main(argv) {
   const [installer, outDir, ...rest] = argv;
   const allMode = rest.includes('--all');
+  const classes = rest[0] === '--all' && rest[1] === '--classes' && rest.length === 3 ? rest[2] : undefined;
   const prefixes = [];
   const guests = [];
   if (!allMode) {
@@ -78,12 +79,12 @@ function main(argv) {
       else guests.push(rest[i]);
     }
   }
-  const usage = 'usage: tools/installer-extract.mjs INSTALLER OUT_DIR (--all | [--file GUEST]... [ENTRY...])   (\\ で終わる ENTRY は接頭辞。それ以外は完全なパスで、\\ で終わらない)';
+  const usage = 'usage: tools/installer-extract.mjs INSTALLER OUT_DIR (--all [--classes CLASSES.tsv] | [--file GUEST]... [ENTRY...])';
   if (
     !installer ||
     !outDir ||
     rest.length === 0 ||
-    (allMode && rest.length !== 1) ||
+    (allMode && rest.length !== 1 && !classes) ||
     (!allMode && ((prefixes.length === 0 && guests.length === 0) || !prefixes.every((p) => p.length > 1) || !guests.every((g) => g && !g.endsWith('\\'))))
   ) {
     console.log(usage);
@@ -92,12 +93,23 @@ function main(argv) {
   const inst = new Installer(installer);
   try {
     const script = new Script(inst);
+    const read = (off) => streamFile(inst, script.info.dataStart, off);
     let rows;
     let residuals = null;
     if (allMode) {
       const { entries, includedEntryNums } = inspectInstallTree(script, ROOT);
       rows = selectAll(entries);
-      residuals = collectResidualExtracts(script, includedEntryNums, (off) => streamFile(inst, script.info.dataStart, off));
+      residuals = collectResidualExtracts(script, includedEntryNums, read);
+      assertExtractsAccounted(script, includedEntryNums, residuals);
+      if (classes) {
+        const classification = readResidualClassification(classes);
+        const guests = new Set(classification.filter((r) => r.class === 'in-tree' || r.class === 'placed-fl-payload').map((r) => r.guest.toLowerCase()));
+        const inventory = rows.filter((r) => guests.has(r.guest.toLowerCase())).map(({ guest, off }) => {
+          const data = read(off);
+          return { guest, bytes: String(data.length), sha256: sha256(data) };
+        });
+        assertResidualsClassified(residuals, classification, inventory);
+      }
     } else {
       const files = installTree(script, ROOT).map(([, p, off]) => [p.slice(ROOT.length + 1), off]);
       const exact = selectExact(files, guests);
@@ -119,7 +131,7 @@ function main(argv) {
     }
     const manifest = ['guest\tbytes\tsha256\n'];
     for (const { guest, off } of rows) {
-      const data = streamFile(inst, script.info.dataStart, off);
+      const data = read(off);
       place(path.join(outDir, ...guest.split('\\')), data);
       manifest.push(`${guest}\t${data.length}\t${sha256(data)}\n`);
     }

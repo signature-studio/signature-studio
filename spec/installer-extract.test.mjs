@@ -92,7 +92,7 @@ const NSIS_TOKENS = new Map([
 const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
 
 // 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・ExtractFile(name) を並べる。
-function nsisInstaller(files) {
+function nsisInstaller(files, outsideFiles = []) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
@@ -106,7 +106,7 @@ function nsisInstaller(files) {
   const entries = [];
   const streams = [];
   let streamOff = 0;
-  for (const f of files) {
+  const pushFile = (f) => {
     entries.push([11, str(f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`), 1, 0, 0, 0, 0]);
     if (f.assignVar) entries.push([27, f.assignVar[0], str(f.assignVar[1]), 0, 0, 0, 0]);
     entries.push([20, 1, str(f.name), streamOff, 0, 0, 0]);
@@ -114,7 +114,10 @@ function nsisInstaller(files) {
     w.writeUInt32LE(f.data.length, 0);
     streams.push(Buffer.concat([w, f.data]));
     streamOff += 4 + f.data.length;
-  }
+  };
+  for (const f of files) pushFile(f);
+  const sectionSize = entries.length;
+  for (const f of outsideFiles) pushFile(f);
   const N = entries.length, secOff = 68, entOff = secOff + 32, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
@@ -124,7 +127,7 @@ function nsisInstaller(files) {
     hdr.writeUInt32LE(n, 8 + 8 * i);
   });
   hdr.writeInt32LE(0, secOff + 12);
-  hdr.writeInt32LE(N, secOff + 16);
+  hdr.writeInt32LE(sectionSize, secOff + 16);
   entries.forEach((e, i) => e.forEach((v, k) => hdr.writeInt32LE(v, entOff + 28 * i + 4 * k)));
   units.forEach((u, i) => hdr.writeUInt16LE(u, strOff + 2 * i));
   const comp = lzmaLiterals(hdr);
@@ -286,12 +289,36 @@ try {
     residualsLines[0],
     residualsLines.length,
     residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
   ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', 3, true, true, true]);
 
   const allMixed = spawnSync(process.execPath, [TOOL, allInst, path.join(T, 'all-mix'), '--all', 'Artwork\\'], { encoding: 'utf8' });
   ok('CLI --all: 他引数との混在は終了コード 64 で何も書かない', [allMixed.status, fs.existsSync(path.join(T, 'all-mix'))], [64, false]);
+
+  const functionInst = path.join(T, 'function.exe');
+  const payload = Buffer.from('function payload');
+  fs.writeFileSync(functionInst, nsisInstaller([
+    { dir: '', name: 'Program.exe', data: Buffer.from('program') },
+  ], [
+    { dir: 'Data\\Samples', name: '$R0', assignVar: [10, 'tone.wav'], data: payload },
+    { dir: '', name: '$0', assignVar: [0, '$TEMP\\notice.bmp'], data: Buffer.from('notice') },
+  ]));
+  const classes = path.join(T, 'classes.tsv');
+  const classHeader = 'entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\tclass\tguest\tevidence\n';
+  fs.writeFileSync(classes, classHeader);
+  const checkedOut = path.join(T, 'checked-out');
+  const runChecked = () => spawnSync(process.execPath, [TOOL, functionInst, checkedOut, '--all', '--classes', classes], { encoding: 'utf8' });
+  const unchecked = runChecked();
+  ok('CLI --all --classes: 未分類の関数内残余があれば書き込み前に失敗する', [unchecked.status, unchecked.stderr.includes('分類が無い'), fs.existsSync(checkedOut)], [1, true, false]);
+  const tempOffset = Buffer.byteLength('program') + payload.length + 8;
+  fs.appendFileSync(classes, `7\toutside-section\ttemp-or-pluginsdir\t$TEMP\\notice.bmp\t${tempOffset}\t6\t${sha256(Buffer.from('notice'))}\tinstaller-only\t\t一時ファイル\n`);
+  const checked = runChecked();
+  ok('CLI --all --classes: 関数から導出した guest に実ファイルを展開し、MANIFEST のハッシュも一致する', [
+    checked.status,
+    fs.existsSync(checkedOut) && fs.readFileSync(path.join(checkedOut, 'Data', 'Samples', 'tone.wav')).equals(payload),
+    fs.existsSync(checkedOut) && fs.readFileSync(path.join(checkedOut, 'MANIFEST.tsv'), 'utf8').includes(`Data\\Samples\\tone.wav\t${payload.length}\t${sha256(payload)}\n`),
+  ], [0, true, true]);
 
   const unresInst = path.join(T, 'unres.exe');
   fs.writeFileSync(unresInst, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('bad') }]));
