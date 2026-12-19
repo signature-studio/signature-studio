@@ -280,6 +280,10 @@ export class EngineClient {
       this.stop();
     }, EXIT_FRAME_MS);
   }
+  /** An exit already requested from FL cannot be undone by canceling a navigation. */
+  get exitWasRequested(): boolean {
+    return this.exitAsked;
+  }
   /** decision 0193: the person's answer to the engine's file dialog `id` (the File objects go to the Worker, which reads them into the engine's memory) */
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation */
   webview2Loaded(id: number): void {
