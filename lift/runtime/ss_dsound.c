@@ -936,7 +936,10 @@ static void m_ds_createsoundbuffer(void)
             ret(HR_OUTOFMEMORY);
             return;
         }
-        if (f.rate != d->fmt.rate) ss_stop(mname[M_DS_CREATESOUNDBUFFER], "a secondary buffer whose rate differs from the device's: resampling is not modeled (S-ds-no-resample)");
+        if (f.rate != d->fmt.rate) {   /* the device runs at one rate (S-ds-rate-change): a buffer at another rate is refused, resampling is not modeled (S-ds-no-resample) */
+            ret(HR_BADFORMAT);
+            return;
+        }
         b = new_buf(d);
         if (!b) {
             ret(HR_OUTOFMEMORY);
@@ -1473,7 +1476,10 @@ static void m_b_setformat(void)
         ret(HR_BADFORMAT);
         return;
     }
-    if (play_count() != 0 && f.rate != b->dev->fmt.rate) ss_stop(mname[M_B_SETFORMAT], "the device rate is changed while a buffer plays (S-ds-rate-change)");
+    if (f.rate != ss_audio_device_rate()) {   /* the device runs at the page's rate and cannot be moved to another one: the output would change its speed (S-ds-rate-change) */
+        ret(HR_BADFORMAT);
+        return;
+    }
     b->dev->fmt = f;
     b->fmt = f;
     ss_audio_ring_open(f.rate);
@@ -1660,7 +1666,7 @@ static void create(const char *api, int ds8)
 {
     uint64_t g = R[1], pp = R[2], outer = R[8];
     ds_dev *d;
-    unsigned i;
+    unsigned i, k;
 
     if (pp == 0) {
         ret(HR_INVALIDPARAM);
@@ -1688,14 +1694,18 @@ static void create(const char *api, int ds8)
     d->refs = 1;
     d->live = 1;
     d->ds8 = ds8;
-    /* S-ds-primary-default: the device format before any SetFormat is 44100 Hz, 16 bit, stereo PCM (Learn SetCooperativeLevel: under DSSCL_NORMAL the output is "the default 8-bit format"; the value is a choice) */
+    /* S-ds-primary-default: the device format before any SetFormat is 16 bit, stereo PCM at the device rate (Learn SetCooperativeLevel: under DSSCL_NORMAL the output is "the default 8-bit format"; the value is a choice) */
     d->fmt.tag = WAVE_FORMAT_PCM_;
     d->fmt.channels = 2;
-    d->fmt.rate = 44100;
+    d->fmt.rate = ss_audio_device_rate();
     d->fmt.bits = 16;
     d->fmt.align = 4;
     d->fmt.raw_len = 18;
-    d->fmt.raw[0] = 1; d->fmt.raw[2] = 2; d->fmt.raw[4] = 0x44; d->fmt.raw[5] = 0xAC; d->fmt.raw[8] = 0x10; d->fmt.raw[9] = 0xB1; d->fmt.raw[12] = 4; d->fmt.raw[14] = 16;
+    d->fmt.raw[0] = 1; d->fmt.raw[2] = 2; d->fmt.raw[12] = 4; d->fmt.raw[14] = 16;
+    for (k = 0; k < 4; k++) {
+        d->fmt.raw[4 + k] = (uint8_t)(d->fmt.rate >> (8 * k));
+        d->fmt.raw[8 + k] = (uint8_t)((d->fmt.rate * 4u) >> (8 * k));
+    }
     devs[i] = d;
     ss_audio_ring_open(d->fmt.rate);
     ss_st(pp, 8, (uint64_t)(uintptr_t)d);

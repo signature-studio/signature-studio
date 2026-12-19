@@ -118,7 +118,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     const t = makeProc();
     set(t, STATE_PLAYING);
     const mem = new ArrayBuffer(0x4000);
-    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET, rate: RATE });
     const publishAt = (first: number, n: number, v: number): void => {
       new Float32Array(mem, 0x1000, n).fill(v);
       new Float32Array(mem, 0x2000, n).fill(-v);

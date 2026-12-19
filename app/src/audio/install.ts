@@ -4,8 +4,8 @@ import { PageAudio } from './page-audio.ts';
 // the worklet is a plain JavaScript file that Vite copies as an asset (new URL(..., import.meta.url)); addModule() loads it from this origin
 const workletUrl = new URL('./ss-out.worklet.js', import.meta.url).href;
 
-/** the ring and the output (decision 0243: constants, no URL parameter): the AudioContext runs at the engine's device rate (S-ur-rate), the ring holds the engine's own 32,768 frames (S-audio-ring) */
-export const AUDIO = { sampleRate: 44100, capFrames: 32768 } as const;
+/** the ring and the output (decision 0243: constants, no URL parameter): the ring holds the engine's own 32,768 frames (S-audio-ring). The rate is not a constant: the AudioContext runs at the browser's default and the engine at that rate (S-ur-rate) */
+export const AUDIO = { capFrames: 32768 } as const;
 
 let installFailure: string | null = null;
 
@@ -33,7 +33,7 @@ export function installAudio(win: Window & typeof globalThis = window): PageAudi
   if (audioOffReason(win) !== null) return null;
   let audio: PageAudio;
   try {
-    audio = new PageAudio({ sampleRate: AUDIO.sampleRate, capFrames: AUDIO.capFrames, workletUrl });
+    audio = new PageAudio({ capFrames: AUDIO.capFrames, workletUrl });
   } catch (e) {
     installFailure = String((e as Error)?.message ?? e).slice(0, 200);
     return null;
@@ -43,12 +43,10 @@ export function installAudio(win: Window & typeof globalThis = window): PageAudi
     constructor(url: string | URL, o?: WorkerOptions) {
       super(url, o);
       if (o?.name === 'ss-engine') {
+        // the AudioContext is made for a page that has an engine only (a page whose manifest failed has none). It is made here, before the init message: the engine starts at the context's rate, so the rate must reach the engine before its first audio call (the first AudioContext of a page costs the main thread tens of ms, 76 ms measured, decision 0211)
+        void audio.start();
         this.postMessage(audio.initMessage());
         audio.watch(this);
-        // the AudioContext is made for a page that has an engine only (a page whose manifest failed has none), and after the client has gone on with the engine's start-up: the first AudioContext of a page costs the main thread tens of ms (76 ms measured, decision 0211)
-        win.setTimeout(() => {
-          void audio.start();
-        }, 0);
       }
     }
   }

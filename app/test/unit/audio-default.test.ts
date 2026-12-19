@@ -3,7 +3,8 @@ import { AUDIO, audioOffReason, GESTURE_EVENTS, installAudio } from '../../src/a
 import { KEEP_PULSES, KEEP_REPORTS, KEEP_UNLOCKS, PageAudio, RESUME_WAIT_MS } from '../../src/audio/page-audio.ts';
 import { GRACE_MS, SoftSink } from '../../src/audio/soft-sink.ts';
 import { audioLine, bindAudioStatus } from '../../src/audio/status.ts';
-import { W } from '../../src/audio/ring-layout.ts';
+import { IN_W, W } from '../../src/audio/ring-layout.ts';
+import { onAudioMessage, stopAudioReport } from '../../src/audio/worker-hook.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 import { buildBeacon } from '../../src/perf/beacon.ts';
 
@@ -15,8 +16,8 @@ const header = (): Int32Array => {
 };
 
 describe('audio on by default (decision 0211)', () => {
-  it('the audio output has no on/off parameter and no URL parameter: the ring and the rate are constants', () => {
-    expect(AUDIO).toEqual({ sampleRate: 44100, capFrames: 32768 });
+  it("the audio output has no on/off parameter and no URL parameter: the ring is a constant, the rate is the context's own", () => {
+    expect(AUDIO).toEqual({ capFrames: 32768 });
   });
 
   it('the reason there is no audio output: no SharedArrayBuffer (not cross-origin isolated), no AudioContext, no AudioWorklet; null when the browser has all of them', () => {
@@ -286,6 +287,47 @@ describe('PageAudio with a context that the browser keeps suspended until a gest
     const ctx = FakeCtx.last as FakeCtx;
     return ctx;
   };
+
+  it("the context runs at the browser's own rate, and that rate is what the rings, the engine's init message and the status carry (48,000 Hz here, not a constant)", async () => {
+    vi.stubGlobal(
+      'AudioContext',
+      class extends FakeCtx {
+        constructor() {
+          super({ sampleRate: 48000 });
+        }
+      },
+    );
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    expect(a.initMessage().rate).toBe(0);
+    await startPending(a);
+    expect(a.header[W.RATE]).toBe(48000);
+    expect(a.inHeader[IN_W.RATE]).toBe(48000);
+    expect(a.initMessage().rate).toBe(48000);
+    expect(a.detail()).toMatchObject({ sampleRate: 48000 });
+    const scope: { ssAudioSab?: { rate?: number }; postMessage(m: unknown): void } = { postMessage() {} };
+    expect(onAudioMessage(a.initMessage(), scope as never)).toBe(true);
+    expect(scope.ssAudioSab?.rate).toBe(48000);
+    stopAudioReport();
+  });
+
+  it('a page whose AudioContext cannot be made has no rate and hands the engine no ring: no 44,100 Hz is assumed for the device', async () => {
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        constructor() {
+          throw new Error('no context');
+        }
+      },
+    );
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    await a.start();
+    expect(a.error).not.toBeNull();
+    expect(a.initMessage().rate).toBe(0);
+    expect(a.header[W.RATE]).toBe(0);
+    const scope: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
+    expect(onAudioMessage(a.initMessage(), scope as never)).toBe(false);
+    expect(scope.ssAudioSab).toBeUndefined();
+  });
 
   it('a page that has not started its audio (no engine Worker yet, or none at all) says idle and has no context', () => {
     const a = new PageAudio({ workletUrl: '/w.js' });

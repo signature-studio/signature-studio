@@ -68,6 +68,13 @@ void ss_audio_ring_set_state(uint32_t state)
     js_state(state, r->sample_rate);
 }
 
+uint32_t ss_audio_device_rate(void)
+{
+    uint32_t rate = ss_audio_external() ? ss_tp_rate() : 0u;
+
+    return rate ? rate : SS_AUDIO_DEFAULT_RATE;
+}
+
 void ss_audio_ring_open(uint32_t rate)
 {
     ss_audio_ring_t *r = ss_audio_ring_get();
