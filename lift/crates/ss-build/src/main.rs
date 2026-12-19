@@ -1656,9 +1656,21 @@ fn endpoint() -> Result<(), String> {
         .map_err(|e| format!("{path}: {e}"))
 }
 
+/// The completion manifest of the FL extraction (`SHA-256  relative path` per file, extract-installer.mjs --manifest). It is in the host folder,
+/// so the cache of that folder keeps it with the files. It is written only when the extraction succeeds.
+const EXTRACT_MANIFEST: &str = "lift/out-app/host/extract-manifest.sha256";
+
+/// Where the FL files come from: the installer (there is no manifest) or the host folder, whose files all match the manifest.
+#[derive(Debug, PartialEq)]
+enum FlSource {
+    Installer,
+    Extracted,
+}
+
 /// The steps of the extract stage in run order: the VST3 modules of the external installers (`external_modules`, Issue #1838), then those of the
 /// additional groups (`groups`, Issue #1866), then the FL installer's extraction, which reads the modules from plugins::EXTERNAL_MODULES_DIR.
-fn extract_steps(external_modules: bool, groups: &[&str]) -> Vec<Step> {
+/// The installer is taken and extracted only for FlSource::Installer.
+fn extract_steps(external_modules: bool, groups: &[&str], source: FlSource) -> Vec<Step> {
     let host = format!("{OUT_APP_DIR}/host");
     let installer = format!("{OUT_APP_DIR}/in.exe");
     let mut steps = Vec::new();
@@ -1666,22 +1678,26 @@ fn extract_steps(external_modules: bool, groups: &[&str]) -> Vec<Step> {
         steps.push(external_modules_step());
     }
     steps.extend(groups.iter().map(|group| extra_modules_step(group)));
-    steps.extend([
-        Step::Mkdir(vec![host.clone()]),
-        aws_step(&["s3", "cp", INSTALLER, &installer]),
-        Step::Run(vec![
-            "node".into(),
-            "app/scripts/extract-installer.mjs".into(),
-            installer,
-            host,
-            "--dlls".into(),
-            format!("{}/extract-dlls.tsv", plugins::OUT_DIR),
-            "--seed".into(),
-            format!("{}/vfs-seed-extract.tsv", plugins::OUT_DIR),
-            "--external".into(),
-            plugins::EXTERNAL_MODULES_DIR.into(),
-        ]),
-    ]);
+    if source == FlSource::Installer {
+        steps.extend([
+            Step::Mkdir(vec![host.clone()]),
+            aws_step(&["s3", "cp", INSTALLER, &installer]),
+            Step::Run(vec![
+                "node".into(),
+                "app/scripts/extract-installer.mjs".into(),
+                installer,
+                host,
+                "--dlls".into(),
+                format!("{}/extract-dlls.tsv", plugins::OUT_DIR),
+                "--seed".into(),
+                format!("{}/vfs-seed-extract.tsv", plugins::OUT_DIR),
+                "--external".into(),
+                plugins::EXTERNAL_MODULES_DIR.into(),
+                "--manifest".into(),
+                EXTRACT_MANIFEST.into(),
+            ]),
+        ]);
+    }
     steps
 }
 
@@ -1717,6 +1733,7 @@ fn extra_modules_step(group: &str) -> Step {
 /// The modules of the restored additional groups (EXTRA_GROUPS) are taken out too (Issue #1866).
 fn extract() -> Result<(), String> {
     plugins::generate(false)?;
+    let source = fl_source(&format!("{OUT_APP_DIR}/host"), EXTRACT_MANIFEST)?;
     let external_modules = plugins::has_external()?;
     if external_modules {
         external()?;
@@ -1725,10 +1742,62 @@ fn extract() -> Result<(), String> {
         .into_iter()
         .filter(|group| Path::new(&format!("{OUT_APP_DIR}/external-extra/{group}")).is_dir())
         .collect();
-    for step in &extract_steps(external_modules, &groups) {
+    for step in &extract_steps(external_modules, &groups, source) {
         run(step)?;
     }
     Ok(())
+}
+
+/// Whether the FL files come from the installer (no manifest at `manifest`) or from `host`, whose files the manifest lists with their SHA-256.
+/// A listed file that is missing or differs, or a manifest that lists none, is an error: the installer is not taken again (fail-closed).
+fn fl_source(host: &str, manifest: &str) -> Result<FlSource, String> {
+    let text = match fs::read_to_string(manifest) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(FlSource::Installer),
+        Err(error) => return Err(format!("{manifest}: {error}")),
+    };
+    let entries = manifest_entries(&text)?;
+    if entries.is_empty() {
+        return Err(format!("{manifest} lists no files"));
+    }
+    let paths: Vec<String> = entries
+        .iter()
+        .map(|(_, rel)| Path::new(host).join(rel).display().to_string())
+        .collect();
+    let missing: Vec<&String> = paths.iter().filter(|path| !Path::new(path).is_file()).collect();
+    if let Some(first) = missing.first() {
+        return Err(format!(
+            "{manifest}: {} listed file(s) missing from {host}, e.g. {first}",
+            missing.len()
+        ));
+    }
+    let digests = sha256_files(&paths)?;
+    let differ: Vec<&str> = entries
+        .iter()
+        .zip(&digests)
+        .filter(|(entry, got)| entry.0 != **got)
+        .map(|(entry, _)| entry.1.as_str())
+        .collect();
+    if let Some(first) = differ.first() {
+        return Err(format!(
+            "{manifest}: {} listed file(s) differ from their SHA-256 in {host}, e.g. {first}",
+            differ.len()
+        ));
+    }
+    Ok(FlSource::Extracted)
+}
+
+/// The `(SHA-256, relative path)` of each line of an extraction manifest. A path may hold spaces: it is the rest of the line after two spaces.
+fn manifest_entries(text: &str) -> Result<Vec<(String, String)>, String> {
+    text.lines()
+        .map(|line| {
+            let digest = line.get(..64).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+            match (digest, line.get(64..).and_then(|rest| rest.strip_prefix("  "))) {
+                (Some(digest), Some(rel)) if !rel.is_empty() => Ok((digest.to_string(), rel.to_string())),
+                _ => Err(format!("manifest line is not `SHA-256  relative path`: {line}")),
+            }
+        })
+        .collect()
 }
 
 fn usage() -> ExitCode {
@@ -1771,9 +1840,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extra_modules_step, extract_json_string_field, extract_steps, lines, maintenance_command,
-        manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step, stage_lines, stale_r2_keys,
-        upload_steps, Maintenance, Step, EXTRA_GROUPS,
+        external_steps, extra_modules_step, extract_json_string_field, extract_steps, fl_source, lines,
+        maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step,
+        stage_lines, stale_r2_keys, upload_steps, FlSource, Maintenance, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -1867,7 +1936,7 @@ mod tests {
             include_str!("../tests/plan/bundle.txt")
         );
         assert_eq!(
-            stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS)).join("\n") + "\n",
+            stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Installer)).join("\n") + "\n",
             include_str!("../tests/plan/extract.txt")
         );
         assert_eq!(
@@ -1957,6 +2026,88 @@ mod tests {
             external_in(&dir.dir(), &external_names().expect("ci/artifacts.lock")),
             Ok(false)
         );
+    }
+
+    /// Issue #2648 (a): without an extraction manifest the FL installer is taken and extracted, and the extraction writes the manifest.
+    #[test]
+    fn fl_source_without_a_manifest_takes_the_installer() {
+        let dir = Scratch::new("fl-no-manifest");
+        assert_eq!(
+            fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")),
+            Ok(FlSource::Installer)
+        );
+        let steps = stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Installer));
+        assert!(steps.iter().any(|line| line.starts_with("  aws s3 cp")));
+        assert!(steps.iter().any(|line| line.contains("extract-installer.mjs")
+            && line.ends_with("--manifest lift/out-app/host/extract-manifest.sha256")));
+    }
+
+    /// Issue #2648 (b): when every file of the manifest is there with its SHA-256, the installer is not taken from R2 and the FL extraction is left
+    /// out, but the external modules' steps still run.
+    #[test]
+    fn fl_source_with_a_matching_manifest_takes_nothing_from_r2() {
+        let dir = Scratch::new("fl-matching");
+        fs::create_dir_all(dir.path("host/Plugins")).expect("host");
+        fs::create_dir_all(dir.path("host/FL Studio Mobile/Installed")).expect("host");
+        fs::write(dir.path("host/Plugins/a.dll"), EMPTY).expect("a file");
+        fs::write(dir.path("host/FL Studio Mobile/Installed/flm.dll"), EMPTY).expect("a file with a space");
+        fs::write(
+            dir.path("extract-manifest.sha256"),
+            format!("{EMPTY_SHA}  FL Studio Mobile/Installed/flm.dll\n{EMPTY_SHA}  Plugins/a.dll\n"),
+        )
+        .expect("the manifest");
+        assert_eq!(
+            fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")),
+            Ok(FlSource::Extracted)
+        );
+        let steps = stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Extracted));
+        assert!(!steps
+            .iter()
+            .any(|line| line.contains("aws") || line.contains("extract-installer")));
+        let external = steps
+            .iter()
+            .filter(|line| line.contains("tools/external-inputs/extract.mjs"))
+            .count();
+        assert_eq!(external, 1 + EXTRA_GROUPS.len());
+    }
+
+    /// Issue #2648 (c): a listed file whose SHA-256 differs stops the run; the installer is not taken again.
+    #[test]
+    fn fl_source_stops_when_a_listed_file_differs() {
+        let dir = Scratch::new("fl-differ");
+        fs::create_dir_all(dir.path("host/Plugins")).expect("host");
+        fs::write(dir.path("host/Plugins/a.dll"), BAD).expect("a changed file");
+        fs::write(
+            dir.path("extract-manifest.sha256"),
+            format!("{EMPTY_SHA}  Plugins/a.dll\n"),
+        )
+        .expect("the manifest");
+        let err = fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).unwrap_err();
+        assert!(err.contains("differ") && err.contains("Plugins/a.dll"), "{err}");
+    }
+
+    /// Issue #2648 (d): a listed file that is missing stops the run; the installer is not taken again.
+    #[test]
+    fn fl_source_stops_when_a_listed_file_is_missing() {
+        let dir = Scratch::new("fl-missing");
+        fs::create_dir_all(dir.path("host/Plugins")).expect("host");
+        fs::write(dir.path("host/Plugins/a.dll"), EMPTY).expect("a file");
+        fs::write(
+            dir.path("extract-manifest.sha256"),
+            format!("{EMPTY_SHA}  Plugins/a.dll\n{EMPTY_SHA}  Plugins/b.dll\n"),
+        )
+        .expect("the manifest");
+        let err = fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).unwrap_err();
+        assert!(err.contains("missing") && err.contains("Plugins/b.dll"), "{err}");
+    }
+
+    #[test]
+    fn a_manifest_that_lists_no_file_or_has_a_bad_line_stops() {
+        let dir = Scratch::new("fl-manifest-text");
+        fs::write(dir.path("extract-manifest.sha256"), "").expect("an empty manifest");
+        assert!(fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).is_err());
+        fs::write(dir.path("extract-manifest.sha256"), "not-a-digest  Plugins/a.dll\n").expect("a bad line");
+        assert!(fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).is_err());
     }
 
     #[test]
