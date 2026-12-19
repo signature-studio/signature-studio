@@ -109,7 +109,7 @@ export interface AudioDetail {
   softSinkFrames: number;
   capFrames: number;
   error: string | null;
-  /** decision 0211: what the ENGINE says it lost (its latest 1 Hz report, cumulative; null before the first report): frames of silence it wrote for a hole between two publishes (it was too late to publish them), frames it dropped because the output had passed them. The worklet counts a hole as an underrun only when it reaches it before the engine has filled it with silence, so with an output delay (audiodelay) a hole can be audible and not counted in underrunQuanta */
+  /** decision 0211: what the ENGINE says it lost (its latest 1 Hz report, cumulative; null before the first report): frames of silence it wrote for a hole between two publishes (it was too late to publish them), frames it dropped because the output had passed them. A gap the engine filled with silence while playing is counted here only: the worklet counts it as an underrun only when the output reaches it before that fill. A frame the engine skipped while the device was not playing (an output delay: the output starts after the engine has published ahead) is counted in underrunQuanta when the output plays it (S-ur-hole) */
   engineGapFrames: number | null;
   engineSkippedFrames: number | null;
   engineGapFramesLast60s: number | null;

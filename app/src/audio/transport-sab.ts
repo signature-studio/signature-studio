@@ -1,5 +1,5 @@
 // The engine's side of the audio SharedArrayBuffer transport, shared by the main Worker (engine/wasm-runtime.ts) and the dedicated OS Worker (engine/pthread-worker.ts). Both write the same ring with the same cursors and counters, so both run this code.
-// A frame the output has already passed is skipped (W.SKIPPED_FRAMES). A frame between the write cursor and the position published is not published in time: while the output is playing it is written as silence and counted (W.GAP_FRAMES); while it is not, the write cursor only moves. Both counters are read by the page's telemetry from the SAB, whichever thread wrote them.
+// A frame the output has already passed is skipped (W.SKIPPED_FRAMES). A frame between the write cursor and the position published is not published in time: while the output is playing it is written as silence and counted (W.GAP_FRAMES); while it is not, the write cursor only moves and the frames are flagged as holes (markRange), so the worklet counts them when the output plays them after the start (decision 0175, S-ur-hole). Both counters are read by the page's telemetry from the SAB, whichever thread wrote them.
 import { IN_W, IN_WORDS, STATE_PLAYING, W, WORDS } from './ring-layout.ts';
 
 export interface AudioSabInit {
@@ -26,6 +26,8 @@ export interface AudioSabState {
   maxPubGap: number;
   rdPub: number;
   runPub: boolean;
+  /** one flag per frame (ring-layout.ts): 1 = a hole the output plays (see markRange) */
+  hole: Uint8Array;
   ih: Int32Array | null;
   inL: Float32Array | null;
   inR: Float32Array | null;
@@ -52,6 +54,7 @@ export function makeAudioSabState(g: AudioSabInit): AudioSabState {
     maxPubGap: 0,
     rdPub: 0,
     runPub: false,
+    hole: new Uint8Array(g.sab, g.dataOffset + g.cap * 2 * 4, g.cap),
     ih,
     inL: hasIn ? new Float32Array(g.inSab!, g.inDataOffset!, g.inCap!) : null,
     inR: hasIn ? new Float32Array(g.inSab!, g.inDataOffset! + g.inCap! * 4, g.inCap!) : null,
@@ -95,6 +98,7 @@ export function publishInterleaved(
   const c1 = Math.min(cnt, A.cap - dst);
   A.d.set(src.subarray(k0 * 2, (k0 + c1) * 2), dst * 2);
   if (c1 < cnt) A.d.set(src.subarray((k0 + c1) * 2, n * 2), 0);
+  markRange(A, first + k0, cnt, 0);
   commit(A, first, n, cnt);
 }
 
@@ -121,6 +125,7 @@ export function publishPlanar(
     dst[p] = srcL[k]!;
     dst[p + 1] = srcR[k]!;
   }
+  markRange(A, first + k0, cnt, 0);
   commit(A, first, n, cnt);
 }
 
@@ -213,7 +218,10 @@ function begin(A: AudioSabState, first: number, n: number): number {
   }
   if (at > A.wr) {
     if (Atomics.load(A.h, W.STATE) === STATE_PLAYING) fillGap(A, at);
-    else A.wr = at;
+    else {
+      markRange(A, A.wr, at - A.wr, 1);
+      A.wr = at;
+    }
   }
   return k0;
 }
@@ -221,11 +229,25 @@ function begin(A: AudioSabState, first: number, n: number): number {
 function fillGap(A: AudioSabState, at: number): void {
   const missing = at - A.wr;
   Atomics.add(A.h, W.GAP_FRAMES, missing);
+  markRange(A, A.wr, missing, 0);
   const g = Math.min(missing, A.cap);
   const gStart = (at - g) & A.mask;
   const gFirst = Math.min(g, A.cap - gStart);
   A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
   if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
+}
+
+/** sets the hole flag of the `len` frames from `from` (modulo the ring). 1 marks frames the engine skipped while the device was not playing (never written: the output would play stale ring content there, uncounted before S-ur-hole); 0 marks frames the engine wrote since, silence included */
+export function markRange(A: AudioSabState, from: number, len: number, v: 0 | 1): void {
+  if (len <= 0) return;
+  if (len >= A.cap) {
+    A.hole.fill(v);
+    return;
+  }
+  const s = from & A.mask;
+  const f = Math.min(len, A.cap - s);
+  A.hole.fill(v, s, s + f);
+  if (f < len) A.hole.fill(v, 0, len - f);
 }
 
 /** moves the write cursor past the `n` frames just written (`cnt` of them are in the ring) and updates the counters and the publish timing */

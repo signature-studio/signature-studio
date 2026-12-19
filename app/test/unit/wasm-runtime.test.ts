@@ -346,7 +346,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     const prev = g.ssAudioSab;
     const cap = 64;
     const dataOffset = 128;
-    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
+    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4 + cap);
     g.ssAudioSab = { sab, cap, dataOffset };
     try {
       const { rt, attachRefs } = makeRuntime();
@@ -875,7 +875,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     const prev = g.ssAudioSab;
     const cap = 64;
     const dataOffset = 128;
-    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
+    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4 + cap);
     g.ssAudioSab = { sab, cap, dataOffset };
     try {
       const top = 0xf000_0000;
