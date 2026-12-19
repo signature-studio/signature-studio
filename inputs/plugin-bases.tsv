@@ -92,3 +92,4 @@ lameenc_x64.dll	0x22d50000	720896	Shared\LAMEenc_x64.dll
 plugin-manager.pluginmanager.dll	0x22e00000	7340032	System\Tools\Plugin Manager\PluginManager.exe
 reverb_x64.dll	0x23500000	524288	Shared\Reverb_x64.dll
 sg_x64.dll	0x23580000	6029312	Shared\SG_x64.dll
+effects.emphasizer.emphasizer_x64.dll	0x23b40000	3866624	Plugins\Fruity\Effects\Emphasizer\Emphasizer_x64.dll

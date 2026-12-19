@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.emphasizer.emphasizer_x64.dll	Plugins\Fruity\Effects\Emphasizer\Emphasizer_x64.dll	本体	23bc425e2eb526f3e14188dbfed4f5096cb40bb51e90316d52883f20baf3f50c	3776512	rva:0x17c10,0x31f10,0x31f30	--pdata	-
