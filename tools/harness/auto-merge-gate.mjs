@@ -2,7 +2,7 @@
 // tools/harness/auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA [SELF_CHECK_NAME]
 // Deterministic Harness V3 auto-merge gate:
 // Enforces HRN-01 locked path + V2 REVIEW_GATE_FILES holds (human merge required), non-worker tools/e2e/ hold,
-// TST-12 perf-gate baseline anti-ratchet, native oc-pm[bot] APPROVED review on exact HEAD SHA,
+// TST-12 perf-gate baseline anti-ratchet, native oc-pm[bot] APPROVED review on exact HEAD SHA (non-Dependabot),
 // scope-matched CI/E2E/Perf checks, Dependabot dual-path external run verification (L-110/L-128),
 // CodeQL arm-auto, GitHub 3000-file cap fail-closed guard, fail-closed bidirectional Merge Queue isolation,
 // selective blocking-armed reconciliation, release-after-disarm re-enqueue, and merge-conflict recovery / orphan closure.
@@ -659,7 +659,9 @@ export function evaluateAutoMerge({
     }
   }
 
-  if (!approvedBy.includes(REVIEW_BOT_LOGIN)) {
+  // L-110: ruleset #28476868 requires 0 approvals and review.yml never reviews Dependabot PRs, so allowlisted
+  // Dependabot PRs are gated by the trusted-main dependabot-ci run (guards, npm audit, E2E/Perf) instead.
+  if (!dependabotPr && !approvedBy.includes(REVIEW_BOT_LOGIN)) {
     return {
       action: 'wait',
       reason: `waiting for native ${REVIEW_BOT_LOGIN} APPROVED review on HEAD SHA`,
@@ -734,15 +736,8 @@ export function evaluateAutoMerge({
   const missing = [];
   for (const req of required) {
     if (req === CHECK_LLM_REVIEW) {
-      if (dependabotPr) {
-        const run = latest.get(req);
-        const extRun = externalLatest.get(req);
-        const badRun = [run, extRun].some(
-          (r) => r && (r.status !== 'completed' || FAILING_CONCLUSIONS.has(String(r.conclusion ?? '').toLowerCase())),
-        );
-        if (badRun || !approvedBy.includes(REVIEW_BOT_LOGIN)) missing.push(req);
-        continue;
-      }
+      // Dependabot: no LLM review; a pending/failing review check is still caught by inspectMap above.
+      if (dependabotPr) continue;
       if (llmReviewSatisfiedByApproval || isSuccess(latest.get(req))) continue;
       missing.push(req);
       continue;
@@ -842,7 +837,9 @@ export function evaluateAutoMerge({
 
   return {
     action: 'merge-now',
-    reason: 'all required CI, E2E, Perf Gate, CodeQL, and native oc-pm APPROVED checks passed',
+    reason: dependabotPr
+      ? 'all required trusted dependabot-ci, E2E, Perf Gate, and CodeQL checks passed'
+      : 'all required CI, E2E, Perf Gate, CodeQL, and native oc-pm APPROVED checks passed',
     approvedBy,
     scope,
     hasMergeQueue,
@@ -1385,7 +1382,7 @@ function releaseCandidateEligibilityRank(pr, isDep = false) {
     }
   }
   if (changesRequestedOnHead || rollupState === 'FAILURE' || rollupState === 'ERROR') return 3;
-  if (approvedOnHead) return rollupState === 'SUCCESS' || rollupState === 'EXPECTED' ? 0 : 1;
+  if (approvedOnHead || isDep) return rollupState === 'SUCCESS' || rollupState === 'EXPECTED' ? 0 : 1;
   return 3;
 }
 

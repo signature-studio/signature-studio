@@ -232,11 +232,89 @@ export const decideDependabotAction = (
   ) {
     return { next: base, dispatch: null, reason: "recheck-cooldown" };
   }
+  // dependabot-ci never ran for this SHA -> run it once; otherwise only re-run the cheap auto-merge gate.
+  if (base.dispatchedSha !== headSha) {
+    return {
+      next: {
+        ...base,
+        headSha,
+        state: "Running",
+        dispatchedSha: headSha,
+        lastRecheckAt: now,
+        updatedAt: now,
+      },
+      dispatch: "ci",
+      reason: mode === "dequeued" ? "dequeued-dispatch-ci" : "recheck-dispatch-ci",
+    };
+  }
   return {
     next: { ...base, headSha, state: "Running", lastRecheckAt: now, updatedAt: now },
     dispatch: "recheck",
     reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
   };
+};
+
+/** Cheap gate-only re-check for a Dependabot SHA whose dependabot-ci already ran (no E2E re-run). */
+export const dependabotGateRecheckPayload = (
+  prNumber: number,
+  headSha: string,
+  reason: string,
+  now: number,
+) =>
+  ({
+    target: "review-recheck",
+    pr: prNumber,
+    head_sha: headSha,
+    mode: "auto-merge",
+    reason,
+    idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
+  }) as const;
+
+/**
+ * #1378: dependabot-ci (Tier-0 + 4x E2E + Perf) runs once per new SHA. A same-SHA release/recheck only
+ * re-runs the cheap auto-merge gate (review.yml mode=auto-merge), except for a bounded retry of at most
+ * one dependabot-ci per SHA per `dependabotCiRetryCooldownMs` (recovers cancelled/flaky runs).
+ */
+const dispatchDependabotStep = async (
+  token: string,
+  dispatchMode: ReturnType<typeof resolveDispatchMode>,
+  doStub: DurableObjectStub,
+  prNumber: number,
+  headSha: string,
+  newSha: boolean,
+  reason: string,
+  now: number,
+  budget?: SubrequestBudget,
+): Promise<"ci" | "recheck"> => {
+  const key = `dependabot:ci:${prNumber}:${headSha}`;
+  if (budget) budget.used++;
+  const runCi =
+    newSha ||
+    (await doCooldown(doStub, key, FSM_THRESHOLDS.dependabotCiRetryCooldownMs, now, "check"));
+  if (!runCi) {
+    await dispatchWorkflow(
+      token,
+      dispatchMode,
+      dependabotGateRecheckPayload(prNumber, headSha, reason, now),
+      budget,
+    );
+    return "recheck";
+  }
+  await dispatchWorkflow(
+    token,
+    dispatchMode,
+    {
+      target: "dependabot-ci",
+      pr: prNumber,
+      head_sha: headSha,
+      reason: newSha ? "dependabot-run" : `${reason}-ci-retry`,
+      idempotency_key: newSha ? key : `${key}:${now}`,
+    },
+    budget,
+  );
+  if (budget) budget.used++;
+  await doCooldown(doStub, key, 0, now, "set");
+  return "ci";
 };
 
 export const processDependabotWebhook = async (
@@ -368,53 +446,43 @@ export const processDependabotWebhook = async (
   // Dispatch BEFORE persisting dispatchedSha / lastRecheckAt so a transient GitHub failure
   // never marks the SHA as already-dispatched and drops the CI run on redelivery.
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
-  if (decision.dispatch === "ci") {
-    await dispatchWorkflow(
+  let result = decision;
+  if (decision.dispatch) {
+    const step = await dispatchDependabotStep(
       token,
       dispatchMode,
-      {
-        target: "dependabot-ci",
-        pr: prNumber,
-        head_sha: headSha,
-        reason: "dependabot-run",
-        idempotency_key: `dependabot:ci:${prNumber}:${headSha}`,
-      },
+      doStub,
+      prNumber,
+      headSha,
+      decision.dispatch === "ci",
+      mode === "dequeued" ? "dequeued-recheck" : "recheck",
+      now,
       budget,
     );
-  } else if (decision.dispatch === "recheck") {
-    // Dependabot PRs MUST route through target=dependabot-ci (resolve-review-pr rejects dependabot[bot]).
-    await dispatchWorkflow(
-      token,
-      dispatchMode,
-      {
-        target: "dependabot-ci",
-        pr: prNumber,
-        head_sha: headSha,
-        reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
-        idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
-      },
-      budget,
-    );
+    if (step !== decision.dispatch) {
+      result = { ...decision, dispatch: step, reason: `${decision.reason}-ci-retry` };
+    }
   }
 
   if (budget) budget.used++;
   await doStub.fetch("https://do/dependabot", {
     method: "POST",
-    body: JSON.stringify(decision.next),
+    body: JSON.stringify(result.next),
   });
 
-  return decision;
+  return result;
 };
 
-const checkDoCooldown = async (
+const doCooldown = async (
   doStub: DurableObjectStub,
   key: string,
   cooldownMs: number,
   now: number,
+  mode?: "check" | "set",
 ): Promise<boolean> => {
   const res = await doStub.fetch("https://do/cooldown", {
     method: "POST",
-    body: JSON.stringify({ key, cooldownMs, now }),
+    body: JSON.stringify({ key, cooldownMs, now, ...(mode ? { mode } : {}) }),
   });
   const data = (await res.json()) as { allowed?: boolean };
   return data.allowed === true;
@@ -439,7 +507,7 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
     if (!issue.activePrNumber || !issue.activePrSha) continue;
     const prNum = issue.activePrNumber;
     const sha = issue.activePrSha;
-    const allowed = await checkDoCooldown(
+    const allowed = await doCooldown(
       doStub,
       `mq-release:agent:${prNum}:${sha}`,
       FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
@@ -490,7 +558,7 @@ export const releaseDeferredDependabotAfterAgent = async (
 
   for (const pr of prs ?? []) {
     if (!pr.headSha) continue;
-    const allowed = await checkDoCooldown(
+    const allowed = await doCooldown(
       doStub,
       `mq-release:dependabot:${pr.prNumber}:${pr.headSha}`,
       FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
@@ -513,13 +581,28 @@ export const releaseDeferredDependabotAfterAgent = async (
       ) {
         continue;
       }
-      await dispatchWorkflow(token, dispatchMode, {
-        target: "dependabot-ci",
-        pr: pr.prNumber,
-        head_sha: pr.headSha,
-        reason: "dequeued-release",
-        idempotency_key: `dependabot:rel:${pr.prNumber}:${pr.headSha}:${now}`,
-      });
+      const newSha = pr.dispatchedSha !== pr.headSha;
+      await dispatchDependabotStep(
+        token,
+        dispatchMode,
+        doStub,
+        pr.prNumber,
+        pr.headSha,
+        newSha,
+        "dequeued-release",
+        now,
+      );
+      if (newSha) {
+        await doStub.fetch("https://do/dependabot", {
+          method: "POST",
+          body: JSON.stringify({
+            ...pr,
+            state: "Running",
+            dispatchedSha: pr.headSha,
+            updatedAt: now,
+          } satisfies PrRecord),
+        });
+      }
       released.push(pr.prNumber);
     } catch {
       /* continue releasing other waiting Dependabot PRs */

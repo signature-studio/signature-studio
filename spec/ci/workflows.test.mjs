@@ -711,6 +711,16 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       }).ok,
       false,
     );
+    // Dependabot: gate-only auto-merge re-check allowed (no dependabot-ci E2E re-run), LLM review never.
+    assert.equal(
+      validateReviewPr({
+        pr: { ...pr, user: { login: 'dependabot[bot]' } },
+        repo: 'signature-studio/signature-studio',
+        expectedSha: sha,
+        mode: 'auto-merge',
+      }).mode,
+      'recheck',
+    );
     assert.equal(
       validateReviewPr({
         pr,
