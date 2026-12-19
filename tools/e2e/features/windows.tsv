@@ -37,7 +37,7 @@ windows/piano/redo	piano	Piano roll: Redo	a taken-back change is done again	not 
 windows/mixer/insert-select	mixer	Mixer insert: select (a click)	the insert's picture changes	click an insert slot (the insert area's hash)
 windows/mixer/insert-open	mixer	Mixer insert: open	the insert's plugin window opens	windows/mixer-insert-open
 windows/mixer/insert-close	mixer	Mixer insert: close	the insert's plugin window closes	windows/mixer-insert-close
-windows/mixer/route	mixer	Mixer: routing	the routing changes	not covered: the routing's places are not identified
+windows/mixer/route	mixer	Mixer: routing	the routing changes	windows/mixer-route (scenarios/windows/mixer-route.mjs). Places: the routing row at the bottom of the Mixer with Insert 1 selected, 4k-dpr1 (the Mixer is 500 px high; the places are placed by its height): the Master send at 73 px from its left, 47 px above its bottom (lit test 40 px above), and the Insert 2 send at 179 px, 41 px above its bottom. Evidence: scenarios/audio/route-insert-output.mjs lines 49-50 (masterSend, insert2Send, measured on the 4K picture) and line 24 (routeOnly: a right-click on a send opens one drop-down; its second row, Route to this track only, is at 32/87 of its height); a send is lit (green) while the insert is routed there (hasGreen, line 13)
 windows/mixer/fx-slot	mixer	Mixer: FX slot (choose or remove a plugin)	the slot's picture changes	windows/mixer-fx-slot
 windows/mixer/fader	mixer	Mixer: fader (value)	the fader's picture changes when dragged	drag a fader up and down (the hash of the fader area)
 windows/mixer/meter	mixer	Mixer: meter	the meter's picture moves	windows/mixer-meter
