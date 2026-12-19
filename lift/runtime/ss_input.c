@@ -243,8 +243,9 @@ static int host_key(uint64_t hwnd, int kind, uint32_t vk, uint32_t scan, int ext
 
 int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended) { return host_key(0, kind, vk, scan, extended); }
 
-/* Issue #1947: a text unit (ss_input.h SS_TXT_*) is queued like a key: its target is the key target when it is taken (translate_text). `ext` carries `first`, `vk` the code unit. */
-int ss_input_host_text(int op, uint32_t unit, int first)
+/* Issue #1947: a text unit (ss_input.h SS_TXT_*) is queued like a key: its target is the key target when it is taken (translate_text). `ext` carries `first`, `vk` the code unit.
+ * hwnd is the detached root the unit is for (0 = the desktop, ss_input_host_text); a detached root's unit goes to the focus window of that root, as its keys do (key_target). */
+static int host_text(uint64_t hwnd, int op, uint32_t unit, int first)
 {
     hwev *e;
 
@@ -253,6 +254,7 @@ int ss_input_host_text(int op, uint32_t unit, int first)
     e = &evq[(ev_head + ev_n) % EV_MAX];
     memset(e, 0, sizeof *e);
     e->kind = SS_IN_TEXT;
+    e->hwnd = hwnd;
     e->data = op;
     e->vk = unit & 0xFFFFu;
     e->ext = first != 0;
@@ -263,6 +265,8 @@ int ss_input_host_text(int op, uint32_t unit, int first)
     ss_thread_wake_check();
     return 1;
 }
+
+int ss_input_host_text(int op, uint32_t unit, int first) { return host_text(0, op, unit, first); }
 
 int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_t c)
 {
@@ -277,6 +281,7 @@ int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_
         return host_mouse(hwnd, kind, x + a, y + b, c);
     }
     if (kind == SS_IN_KDOWN || kind == SS_IN_KUP) return host_key(hwnd, kind, (uint32_t)a, (uint32_t)b, c);
+    if (kind == SS_IN_TEXT) return host_text(hwnd, a, (uint32_t)b, c);
     if (kind != SS_IN_DETACHED_CLOSE && kind != SS_IN_DETACHED_SIZE) return 0;
     if (kind == SS_IN_DETACHED_SIZE && (a < 1 || (uint32_t)a > SS_SCREEN_MAX_W || b < 1 || (uint32_t)b > SS_SCREEN_MAX_H)) return 0;
     if (ev_n >= EV_MAX) return 0;

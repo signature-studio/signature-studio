@@ -39,7 +39,7 @@ export type TextOp = (typeof TEXT_OP)[keyof typeof TEXT_OP];
 export type DisplayRaw = { k: 'display'; kind: typeof IN.DISPLAY; width: number; height: number };
 /** decision 0272: the taskbar button of window `lid` was pressed (lift/runtime/ss_input.h SS_IN_SYSCMD: the engine sends WM_SYSCOMMAND(cmd) to the window when its thread next retrieves messages). `lid` is the number the engine itself reported (ss_g3_taskbar_iconic); the page names no window */
 export type SyscmdRaw = { k: 'syscmd'; kind: typeof IN.SYSCMD; lid: number; cmd: number };
-/** One record addressed to a detached guest root. Operands are local physical x/y/data, vk/scan/ext, or width/height/0. */
+/** One record addressed to a detached guest root. Operands are local physical x/y/data, vk/scan/ext, op/unit/first (a text unit, Issue #1947), or width/height/0. */
 export type DetachedRaw = { k: 'detached'; hwnd: number; kind: number; a: number; b: number; c: number };
 export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw | DetachedRaw | TextRaw;
 

@@ -155,6 +155,7 @@ interface DetachedView {
 export function routeDetached(hwnd: number, ev: RawInput): DetachedRaw | null {
   if (ev.k === 'mouse') return { k: 'detached', hwnd, kind: ev.kind, a: ev.x, b: ev.y, c: ev.data };
   if (ev.k === 'key') return { k: 'detached', hwnd, kind: ev.kind, a: ev.vk, b: ev.scan, c: ev.ext };
+  if (ev.k === 'text') return { k: 'detached', hwnd, kind: ev.kind, a: ev.op, b: ev.unit, c: ev.first ? 1 : 0 };
   return null;
 }
 
