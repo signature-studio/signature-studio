@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-ogun-ogun-x64',
   covers: ['plugins/generators/ogun-ogun-x64', 'plugins/window/generators-ogun-ogun-x64', 'plugins/param/generators-ogun-ogun-x64', 'plugins/audio/generators-ogun-ogun-x64', 'plugins/stop/generators-ogun-ogun-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Ogun", kind: 'generators' });
   },

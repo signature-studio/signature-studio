@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruit-kick-fruit-kick-x64',
   covers: ['plugins/generators/fruit-kick-fruit-kick-x64', 'plugins/window/generators-fruit-kick-fruit-kick-x64', 'plugins/param/generators-fruit-kick-fruit-kick-x64', 'plugins/audio/generators-fruit-kick-fruit-kick-x64', 'plugins/stop/generators-fruit-kick-fruit-kick-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruit Kick", kind: 'generators' });
   },

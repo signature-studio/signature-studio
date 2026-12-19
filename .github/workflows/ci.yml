@@ -35,6 +35,7 @@ env:
   NODE_OPTIONS: "--max-old-space-size=12288"
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 concurrency:
   group: ci-${{ github.event_name == 'issue_comment' && format('dependabot-{0}', inputs.pr) || github.ref }}
@@ -106,6 +107,12 @@ jobs:
         id: scope
         if: github.event_name != 'issue_comment' || steps.resolve.outputs.ok == 'true'
         run: bash tools/harness/run-scrubbed.sh bash tools/harness/run-tier0.sh
+      - name: Audit E2E expectFail marks against live GitHub Issue state (E2E-04)
+        if: github.event_name != 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node tools/e2e/lib/audit-expect-fail.mjs --gh --fail-on-closed --fail-on-unknown
       - if: (steps.resolve.outputs.head_sha || steps.scope.outputs.sha) != '' && (steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed) != 'true' && (steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed) == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -272,6 +279,11 @@ jobs:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: lift/out-app/bundle/wasm-func-names.tsv.gz
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win32-imports-audit-${{ steps.fn.outputs.v }}
+          retention-days: 90
+          path: lift/out-app/bundle/win32-imports-audit.tsv
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}

@@ -78,6 +78,7 @@ else
   lift/target/release/ss-build engine
   run_real_dll_rust_tests
   lift/target/release/ss-build bundle
+  bash "$script_dir/run-engine-audit-imports.sh" --out lift/out-app/bundle/win32-imports-audit.tsv
 fi
 
 bash "$script_dir/verify-engine-bundle.sh"
@@ -87,4 +88,5 @@ if [ "${BUNDLE_HIT:-}" != "true" ]; then
   gzip -9 -c lift/out-app/gen/wasm-func-names.tsv > lift/out-app/bundle/wasm-func-names.tsv.gz
 fi
 [ -s lift/out-app/bundle/wasm-func-names.tsv.gz ] || { echo "run-engine-gates: missing wasm-func-names.tsv.gz" >&2; exit 1; }
+[ -s lift/out-app/bundle/win32-imports-audit.tsv ] || { echo "run-engine-gates: missing win32-imports-audit.tsv" >&2; exit 1; }
 echo "v=$v" >> "$GITHUB_OUTPUT"

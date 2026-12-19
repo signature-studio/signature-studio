@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-patcher-patcher-x64',
   covers: ['plugins/window/effects-patcher-patcher-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Patcher");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

@@ -9,11 +9,201 @@
 //   guard/scan.sh flags or nonexistent file paths (preventing silent no-op checks), or unbounded
 //   tools/e2e/run.mjs --area without a non-empty, non-flag --only <id[,id]> value.
 // - Supports stricter `source: 'client-error'` profile matching V2's minimal browser-originated subset.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const E2E_AREAS = new Set([
+  'page',
+  'input',
+  'file',
+  'menus',
+  'windows',
+  'audio',
+  'settings',
+  'plugins',
+  'topbar',
+  'resilience',
+  'visual',
+  'perf',
+  'delivery',
+]);
+const E2E_PROMOTED_GATING_AREAS = new Set(['delivery', 'page']);
+const E2E_SCENARIO_ID_RE = /^([a-z]+)\/([a-z0-9][a-z0-9-]*)$/;
+const E2E_LEGACY_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+const E2E_LEGACY_SET_RE = /^[a-z][a-z0-9-]*$/;
+const NPX_TEST_FILE_RE = /(?:^(?:src|test|tests|spec)\/|\.(?:test|spec)\.[cm]?[jt]s$)/;
+
+function isWithinRepo(repoRoot, relPath, wantDir = false) {
+  if (!relPath || relPath.startsWith('/') || relPath.includes('..') || relPath.includes('\\')) return false;
+  if (!existsSync(repoRoot)) return false;
+  const absRoot = resolve(repoRoot);
+  const absTarget = resolve(absRoot, relPath);
+  const rootWithSep = absRoot.endsWith('/') ? absRoot : `${absRoot}/`;
+  if (!absTarget.startsWith(rootWithSep) || !existsSync(absTarget)) return false;
+  try {
+    const realRoot = realpathSync(absRoot);
+    const realTarget = realpathSync(absTarget);
+    const realRootWithSep = realRoot.endsWith('/') ? realRoot : `${realRoot}/`;
+    if (!realTarget.startsWith(realRootWithSep)) return false;
+    const st = statSync(absTarget);
+    return wantDir ? st.isDirectory() : st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingRepoFile(repoRoot, relPath) {
+  return isWithinRepo(repoRoot, relPath, false);
+}
+
+function isExistingRepoDir(repoRoot, relPath) {
+  return isWithinRepo(repoRoot, relPath, true);
+}
+
+function e2eAreaScenarioExists(repoRoot, area, name) {
+  if (!E2E_AREAS.has(area)) return false;
+  const rel = `tools/e2e/scenarios/${area}/${name}.mjs`;
+  if (!isExistingRepoFile(repoRoot, rel)) return false;
+  const src = readFileSync(resolve(repoRoot, rel), 'utf8');
+  const fullId = `${area}/${name}`;
+  return src.includes(`'${fullId}'`) || src.includes(`"${fullId}"`);
+}
+
+function collectLegacyScenarioNames(repoRoot, setName) {
+  if (!E2E_LEGACY_SET_RE.test(setName)) return null;
+  const indexRel = `tools/e2e/scenarios/${setName}/index.mjs`;
+  if (!isExistingRepoFile(repoRoot, indexRel)) return null;
+  const indexSrc = readFileSync(resolve(repoRoot, indexRel), 'utf8');
+  const names = new Set();
+  for (const m of indexSrc.matchAll(/\bimport\s+[^'"]+\s+from\s+['"]\.\/([A-Za-z0-9_.-]+\.mjs)['"]/g)) {
+    const fileRel = `tools/e2e/scenarios/${setName}/${m[1]}`;
+    if (!isExistingRepoFile(repoRoot, fileRel)) continue;
+    const src = readFileSync(resolve(repoRoot, fileRel), 'utf8');
+    const nm = /\b(?:name|id)\s*:\s*['"]([A-Za-z0-9_/-]+)['"]/.exec(src);
+    if (nm) names.add(nm[1]);
+  }
+  return names;
+}
+
+function validateE2eSelection({ repoRoot, areaVal, scenariosVal, onlyVals, seg }) {
+  if (areaVal !== null) {
+    if (!E2E_AREAS.has(areaVal) || !isExistingRepoDir(repoRoot, `tools/e2e/scenarios/${areaVal}`)) {
+      return { ok: false, reason: `tools/e2e/run.mjs --area "${areaVal}" does not exist in repository: ${seg}` };
+    }
+  }
+  if (scenariosVal !== null) {
+    if (
+      !E2E_LEGACY_SET_RE.test(scenariosVal) ||
+      !isExistingRepoFile(repoRoot, `tools/e2e/scenarios/${scenariosVal}/index.mjs`)
+    ) {
+      return {
+        ok: false,
+        reason: `tools/e2e/run.mjs --scenarios "${scenariosVal}" does not exist in repository: ${seg}`,
+      };
+    }
+  }
+  if (onlyVals.length === 0) return { ok: true };
+
+  const allIds = [];
+  for (const rawOnly of onlyVals) {
+    const parts = rawOnly.split(',');
+    if (parts.length === 0 || parts.some((p) => !p)) {
+      return { ok: false, reason: `tools/e2e/run.mjs --only contains empty scenario id: ${seg}` };
+    }
+    allIds.push(...parts);
+  }
+
+  if (areaVal !== null) {
+    for (const id of allIds) {
+      const m = E2E_SCENARIO_ID_RE.exec(id);
+      if (!m) {
+        return {
+          ok: false,
+          reason: `tools/e2e/run.mjs --only "${id}" is not a valid 2-segment <area>/<name> scenario id: ${seg}`,
+        };
+      }
+      if (m[1] !== areaVal) {
+        return {
+          ok: false,
+          reason: `tools/e2e/run.mjs --only "${id}" does not match --area "${areaVal}": ${seg}`,
+        };
+      }
+      if (!e2eAreaScenarioExists(repoRoot, m[1], m[2])) {
+        return {
+          ok: false,
+          reason: `tools/e2e/run.mjs --only scenario "${id}" does not exist in repository: ${seg}`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  if (scenariosVal !== null) {
+    const legacyNames = collectLegacyScenarioNames(repoRoot, scenariosVal);
+    if (!legacyNames) {
+      return {
+        ok: false,
+        reason: `tools/e2e/run.mjs --scenarios "${scenariosVal}" could not be loaded: ${seg}`,
+      };
+    }
+    for (const id of allIds) {
+      if (legacyNames.has(id)) continue;
+      const m = E2E_SCENARIO_ID_RE.exec(id);
+      if (
+        scenariosVal === 'smoke' &&
+        m &&
+        E2E_PROMOTED_GATING_AREAS.has(m[1]) &&
+        e2eAreaScenarioExists(repoRoot, m[1], m[2])
+      ) {
+        continue;
+      }
+      return {
+        ok: false,
+        reason: `tools/e2e/run.mjs --only "${id}" does not exist in --scenarios "${scenariosVal}": ${seg}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Neither --area nor --scenarios: mirrors run.mjs loadSet() (all 2-segment area IDs, or all bare smoke names).
+  const allAreaFormatted = allIds.every((id) => {
+    const m = E2E_SCENARIO_ID_RE.exec(id);
+    return Boolean(m && E2E_AREAS.has(m[1]));
+  });
+  if (allAreaFormatted) {
+    for (const id of allIds) {
+      const [, area, name] = E2E_SCENARIO_ID_RE.exec(id);
+      if (!e2eAreaScenarioExists(repoRoot, area, name)) {
+        return {
+          ok: false,
+          reason: `tools/e2e/run.mjs --only scenario "${id}" does not exist in repository: ${seg}`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  const allBareLegacy = allIds.every((id) => E2E_LEGACY_NAME_RE.test(id));
+  if (allBareLegacy) {
+    const smokeNames = collectLegacyScenarioNames(repoRoot, 'smoke');
+    for (const id of allIds) {
+      if (!smokeNames || !smokeNames.has(id)) {
+        return {
+          ok: false,
+          reason: `tools/e2e/run.mjs --only "${id}" does not exist in default smoke set: ${seg}`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    reason: `tools/e2e/run.mjs --only "${allIds.join(',')}" is invalid or nonexistent (expected existing <area>/<name> scenario IDs, never 3-segment feature IDs): ${seg}`,
+  };
+}
 const FENCE_OPEN_RE = /^```accept[ \t]*$/;
 const FENCE_CLOSE_RE = /^```[ \t]*$/;
 const FORBIDDEN_META_RE = /[;|`<>(){}\\\r\n\0$]|(?<!&)&(?!&)|&&&/;
@@ -218,7 +408,7 @@ const ALLOWED_NPM_POST_DD_BOOL_FLAGS = new Set(['--run', '--bail', '--silent']);
 const ALLOWED_NPM_POST_DD_VAL_FLAGS = new Set(['--reporter', '--project']);
 const ALLOWED_NPM_TEST_FILE_RE = /^(?:src|test|tests|spec)\/[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]s$/;
 
-function validateNpmSegment(tokens, seg, isClientError) {
+function validateNpmSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
   const allowedPrefixes = isClientError ? CLIENT_ERROR_NPM_PREFIXES : ALLOWED_NPM_PREFIXES;
   const allowedScripts = isClientError ? CLIENT_ERROR_NPM_SCRIPTS : ALLOWED_NPM_SCRIPTS;
   const ddIdx = tokens.indexOf('--');
@@ -227,6 +417,7 @@ function validateNpmSegment(tokens, seg, isClientError) {
 
   const nonFlag = [];
   let sawPrefix = false;
+  let prefixVal = '';
   for (let i = 0; i < headTokens.length; i += 1) {
     const tok = headTokens[i];
     if (tok === '--prefix') {
@@ -234,6 +425,7 @@ function validateNpmSegment(tokens, seg, isClientError) {
         return { ok: false, reason: `npm --prefix not in allowlist: ${seg}` };
       }
       sawPrefix = true;
+      prefixVal = headTokens[i + 1];
       i += 1;
     } else if (tok.startsWith('--prefix=')) {
       const val = tok.slice('--prefix='.length);
@@ -241,6 +433,7 @@ function validateNpmSegment(tokens, seg, isClientError) {
         return { ok: false, reason: `npm --prefix not in allowlist: ${seg}` };
       }
       sawPrefix = true;
+      prefixVal = val;
     } else if (tok.startsWith('-')) {
       return { ok: false, reason: `npm flag not allowed: ${tok}` };
     } else {
@@ -257,6 +450,8 @@ function validateNpmSegment(tokens, seg, isClientError) {
   if (!validSub) {
     return { ok: false, reason: `npm subcommand/script not in allowlist: ${seg}` };
   }
+  const effectiveBaseDir = prefixVal || cwdRel;
+  const testBaseRoot = effectiveBaseDir ? resolve(repoRoot, effectiveBaseDir) : repoRoot;
   // Strictly allowlist post-"--" runner arguments so silent no-op flags (e.g. --passWithNoTests, -t <nonexistent>) cannot slip through.
   for (let i = 0; i < restTokens.length; i += 1) {
     const tok = restTokens[i];
@@ -269,7 +464,13 @@ function validateNpmSegment(tokens, seg, isClientError) {
       i += 1;
       continue;
     }
-    if (!tok.includes('..') && ALLOWED_NPM_TEST_FILE_RE.test(tok)) continue;
+    if (!tok.includes('..') && ALLOWED_NPM_TEST_FILE_RE.test(tok)) {
+      if (!isExistingRepoFile(testBaseRoot, tok)) {
+        const displayPath = effectiveBaseDir ? `${effectiveBaseDir}/${tok}` : tok;
+        return { ok: false, reason: `npm test file does not exist in repository: ${displayPath}` };
+      }
+      continue;
+    }
     return { ok: false, reason: `npm trailing arg rejected (not in allowlist): ${tok}` };
   }
   return { ok: true, isRealExec: true };
@@ -413,7 +614,7 @@ function validateCargoSegment(tokens, seg, isClientError) {
   return { ok: true, isRealExec: true };
 }
 
-function validateNodeSegment(tokens, seg, isClientError) {
+function validateNodeSegment(tokens, seg, isClientError, repoRoot) {
   const allowedFlags = isClientError ? CLIENT_ERROR_NODE_FLAGS : ALLOWED_NODE_FLAGS;
   let i = 1;
   let isNodeTest = false;
@@ -426,18 +627,27 @@ function validateNodeSegment(tokens, seg, isClientError) {
   if (!scriptPath || (!ALLOWED_NODE_SCRIPT_RE.test(scriptPath) && !isAllowedC4Script)) {
     return { ok: false, reason: `node script not in strict allowlist: ${seg}` };
   }
+  if (!isExistingRepoFile(repoRoot, scriptPath)) {
+    return { ok: false, reason: `node script/test file does not exist in repository: ${scriptPath}` };
+  }
   if (isAllowedC4Script && tokens.length > i + 1) {
     return { ok: false, reason: `${scriptPath} does not accept arbitrary arguments: ${seg}` };
   }
   const isE2eRunner = scriptPath === 'tools/e2e/run.mjs';
   let sawArea = false;
   let sawValidOnly = false;
+  let areaVal = null;
+  let scenariosVal = null;
+  const onlyVals = [];
   i += 1;
   while (i < tokens.length) {
     const tok = tokens[i];
     if (isNodeTest && !tok.startsWith('-')) {
       if (!ALLOWED_NODE_SCRIPT_RE.test(tok)) {
         return { ok: false, reason: `node --test target not in allowlist: ${tok}` };
+      }
+      if (!isExistingRepoFile(repoRoot, tok)) {
+        return { ok: false, reason: `node --test file does not exist in repository: ${tok}` };
       }
       i += 1;
       continue;
@@ -449,11 +659,20 @@ function validateNodeSegment(tokens, seg, isClientError) {
         return { ok: false, reason: `node flag not allowed: ${tok}` };
       }
       if (flagName === '--area') {
-        const areaVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
-        if (!areaVal || areaVal.startsWith('-')) {
+        const val = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
+        if (!val || val.startsWith('-')) {
           return { ok: false, reason: `node --area requires a non-flag area name: ${seg}` };
         }
         sawArea = true;
+        areaVal = val;
+        if (eqIdx < 0) i += 1;
+      }
+      if (flagName === '--scenarios') {
+        const val = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[i + 1];
+        if (!val || val.startsWith('-')) {
+          return { ok: false, reason: `node --scenarios requires a non-flag set name: ${seg}` };
+        }
+        scenariosVal = val;
         if (eqIdx < 0) i += 1;
       }
       if (flagName === '--only') {
@@ -462,6 +681,7 @@ function validateNodeSegment(tokens, seg, isClientError) {
           return { ok: false, reason: `node --only requires a non-empty, non-flag scenario id: ${seg}` };
         }
         sawValidOnly = true;
+        onlyVals.push(onlyVal);
         if (eqIdx < 0) i += 1;
       }
       if (flagName === '--url') {
@@ -477,6 +697,10 @@ function validateNodeSegment(tokens, seg, isClientError) {
   if (isE2eRunner && sawArea && !sawValidOnly) {
     return { ok: false, reason: `tools/e2e/run.mjs --area requires --only <id[,id]>: ${seg}` };
   }
+  if (isE2eRunner) {
+    const e2eCheck = validateE2eSelection({ repoRoot, areaVal, scenariosVal, onlyVals, seg });
+    if (!e2eCheck.ok) return e2eCheck;
+  }
   // GHS-07: C-4 staging helper `place-plugin-dlls.mjs` cannot stand alone as an accept command without a real runtime/test check.
   return { ok: true, isRealExec: !isAllowedC4Script };
 }
@@ -486,6 +710,9 @@ function validateBashSegment(tokens, seg, isClientError, repoRoot) {
   const script = tokens[1];
   if (!script || !scriptRe.test(script)) {
     return { ok: false, reason: `bash script not in strict allowlist: ${seg}` };
+  }
+  if (!isExistingRepoFile(repoRoot, script)) {
+    return { ok: false, reason: `bash script does not exist in repository: ${script}` };
   }
   if (isClientError && tokens.length > 2) {
     return { ok: false, reason: `client-error bash accept does not allow extra arguments: ${seg}` };
@@ -498,9 +725,7 @@ function validateBashSegment(tokens, seg, isClientError, repoRoot) {
       if (tok.startsWith('-') || tok.startsWith('/')) {
         return { ok: false, reason: `guard/scan.sh does not accept flag or absolute path argument: ${tok}` };
       }
-      const absTarget = resolve(repoRoot, tok);
-      const rootWithSep = repoRoot.endsWith('/') ? repoRoot : `${repoRoot}/`;
-      if (!absTarget.startsWith(rootWithSep) || !existsSync(absTarget) || !statSync(absTarget).isFile()) {
+      if (!isExistingRepoFile(repoRoot, tok)) {
         return { ok: false, reason: `guard/scan.sh argument is not an existing repo file path: ${tok}` };
       }
     }
@@ -519,9 +744,10 @@ function validateBashSegment(tokens, seg, isClientError, repoRoot) {
   return { ok: true, isRealExec: true };
 }
 
-function validateNpxSegment(tokens, seg, isClientError) {
+function validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel = '') {
   if (isClientError) return { ok: false, reason: `npx is not allowed in client-error accept: ${seg}` };
   let i = 1;
+  let prefixVal = '';
   while (i < tokens.length && tokens[i].startsWith('-')) {
     if (tokens[i] === '--no-install') {
       i += 1;
@@ -529,6 +755,7 @@ function validateNpxSegment(tokens, seg, isClientError) {
       if (!ALLOWED_NPM_PREFIXES.has(tokens[i + 1])) {
         return { ok: false, reason: `npx --prefix not in allowlist: ${seg}` };
       }
+      prefixVal = tokens[i + 1];
       i += 2;
     } else {
       return { ok: false, reason: `npx flag not allowed: ${tokens[i]}` };
@@ -538,15 +765,35 @@ function validateNpxSegment(tokens, seg, isClientError) {
   if (!bin || !ALLOWED_NPX_BINS.has(bin)) {
     return { ok: false, reason: `npx binary not in verification allowlist: ${seg}` };
   }
+  const effectiveBaseDir = prefixVal || cwdRel;
+  const baseRoot = effectiveBaseDir ? resolve(repoRoot, effectiveBaseDir) : repoRoot;
+  let skipNextVal = false;
   for (let j = i + 1; j < tokens.length; j += 1) {
     const tok = tokens[j];
+    if (skipNextVal) {
+      if (!SAFE_TOKEN_RE.test(tok)) return { ok: false, reason: `npx ${bin} flag value rejected: ${tok}` };
+      skipNextVal = false;
+      continue;
+    }
     if (tok.startsWith('-')) {
-      const flagHead = tok.split('=')[0];
+      const eqIdx = tok.indexOf('=');
+      const flagHead = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
       if (!ALLOWED_NPX_FLAGS.has(flagHead)) {
         return { ok: false, reason: `npx ${bin} flag not allowed: ${tok}` };
       }
+      if (
+        eqIdx < 0 &&
+        (flagHead === '--reporter' || flagHead === '--project' || flagHead === '--grep' || flagHead === '--shard')
+      ) {
+        skipNextVal = true;
+      }
     } else if (!SAFE_TOKEN_RE.test(tok)) {
       return { ok: false, reason: `npx ${bin} arg rejected: ${tok}` };
+    } else if ((bin === 'vitest' || bin === 'playwright') && NPX_TEST_FILE_RE.test(tok)) {
+      if (!isExistingRepoFile(baseRoot, tok)) {
+        const displayPath = effectiveBaseDir ? `${effectiveBaseDir}/${tok}` : tok;
+        return { ok: false, reason: `npx ${bin} test file does not exist in repository: ${displayPath}` };
+      }
     }
   }
   return { ok: true, isRealExec: true };
@@ -582,7 +829,7 @@ function validateRmCleanSegment(tokens, seg, isClientError) {
   return { ok: true, isRealExec: false };
 }
 
-function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_REPO_ROOT } = {}) {
+function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_REPO_ROOT, cwdRel = '' } = {}) {
   if (seg.includes('..')) {
     return { ok: false, reason: `accept segment contains forbidden path traversal (".."): ${seg}` };
   }
@@ -612,12 +859,12 @@ function validateAcceptSegment(seg, { isClientError = false, repoRoot = DEFAULT_
     }
   }
   const head = tokens[0];
-  if (head === 'npm') return validateNpmSegment(tokens, seg, isClientError);
+  if (head === 'npm') return validateNpmSegment(tokens, seg, isClientError, repoRoot, cwdRel);
   if (head === 'cargo') return validateCargoSegment(tokens, seg, isClientError);
-  if (head === 'node') return validateNodeSegment(tokens, seg, isClientError);
+  if (head === 'node') return validateNodeSegment(tokens, seg, isClientError, repoRoot);
   if (head === 'bash') return validateBashSegment(tokens, seg, isClientError, repoRoot);
-  if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError);
-  if (head === 'cd') return validateCdSegment(tokens, seg, isClientError);
+  if (head === 'npx') return validateNpxSegment(tokens, seg, isClientError, repoRoot, cwdRel);
+  if (head === 'cd') return { ...validateCdSegment(tokens, seg, isClientError), nextCwdRel: tokens[1] };
   if (head === 'rm') return validateRmCleanSegment(tokens, seg, isClientError);
   if (ALLOWED_SS_BUILD_HEADS.has(head)) return validateSsBuildSegment(tokens, seg, isClientError);
   return { ok: false, reason: `accept command binary "${head}" is not in strict verification allowlist` };
@@ -641,13 +888,15 @@ export function validateAcceptCommand(cmd = '', { source = 'default', repoRoot =
   }
   const segments = raw.split('&&');
   let realExecCount = 0;
+  let cwdRel = '';
   for (const segRaw of segments) {
     const seg = segRaw.trim();
     if (!seg) {
       return { ok: false, reason: 'accept command contains empty && segment' };
     }
-    const check = validateAcceptSegment(seg, { isClientError, repoRoot });
+    const check = validateAcceptSegment(seg, { isClientError, repoRoot, cwdRel });
     if (!check.ok) return { ok: false, reason: check.reason };
+    if (check.nextCwdRel) cwdRel = check.nextCwdRel;
     if (check.isRealExec) realExecCount += 1;
   }
   if (realExecCount === 0) {
