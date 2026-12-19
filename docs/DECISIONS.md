@@ -67,7 +67,7 @@
 
 - **状態**: Harness V3（ADR-011）へ一部置換済み（`L-113`・`L-117`・`L-119`・`L-126`・`L-134` 実装パラメータ）
 - **決定（エージェント自律設計）**:
-  - `OPENCODE_MODEL_SLOW` 単発起動および自動停止閾値は ADR-011 により Harness V3 の値（同一失敗 4 回、実質失敗 12 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 10 回、単発 `OPENCODE_MODEL_SLOW` 後に `Halted` へ遷移、`stage=infra` は除外）へ置き換えた（`docs/HARNESS_V3.md` §3）。
+  - `OPENCODE_MODEL_SLOW` 単発起動および自動停止閾値は ADR-011 により Harness V3 の値（同一失敗 4 回、実質失敗 12 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 10 回、単発 `OPENCODE_MODEL_SLOW` 後に `Halted` へ遷移）へ置き換えた（`docs/HARNESS_V3.md` §3）。`stage=infra` は実質失敗数と `OPENCODE_MODEL_SLOW` 昇格には算入せず 60 秒アラーム再試行を行うが、連続インフラ失敗上限（`maxConsecutiveInfraFailures = 8`、`kv_meta` 永続化・非 infra 進捗またはリセットで 0 に戻す）に達した場合のみ `Halted`（`infra_cap`）で無限ループを遮断する。
   - 前提分解（`pm` `mode=decompose`）: Issue 単位最大 `maxDecomposeRequests = 3` / `maxPmDecomposed = 3`（1 回 1 件、`MAX_ISSUES_PER_DECOMPOSE = 1`、`L-126`）、実質失敗 3 回ごと（`decomposeCadence = 3`）。
   - `oc-bridge` 制御上限: 1 tick 最大 40 サブリクエスト（`MAX_SCHEDULED_SUBREQUESTS = 40`、`ghRest` リトライおよび全 DO ack/fail/KV 呼び出しを含む 10 予備枠、`spec/bridge/cron.test.mjs` で検証）、1 スイープ最大起動 `maxLaunchesPerSweep = 20`、キルスイッチ再開最大 tick `maxResumeTicks = 10`、`auto-merge` 再確認クールダウン 120 秒、Merge Queue 同一 SHA 退去再確認上限 `maxMqRecheckPerSha = 1`（初回かつチェック緑・承認済み・非 dirty なら `review-recheck` `auto-merge` を 1 回のみ再送し、2 回目以降または競合時は `merge-conflict` 復旧へ昇格）。
   - Merge Queue の双方向退去・マージ後解放（Dependabot ↔ agent PR）は `BridgeStateDO` の SQLite テーブル（`issues` / `dependabot_prs`）とクールダウン制御で実装し、Path B の統一マーカー `<!-- harness-v3:dispatch {json} -->`（`target=review-recheck` / `target=dependabot-ci`、`reason=dequeued-release`）で起動する。旧 `<!-- project-bridge:* source=dequeued -->` マーカーと `dependabot-pr.mjs` の旧コメント解析は `L-103` に従い撤去した。

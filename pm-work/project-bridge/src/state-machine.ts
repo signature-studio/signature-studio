@@ -429,7 +429,7 @@ export const transition = (
         return { next: base, effects: [] };
       }
       if (event.stage === "infra") {
-        const consecutiveInfraFailures = (base.consecutiveInfraFailures ?? 0) + 1;
+        const consecutiveInfraFailures = base.consecutiveInfraFailures + 1;
         if (consecutiveInfraFailures >= FSM_THRESHOLDS.maxConsecutiveInfraFailures) {
           return haltIssue(
             {

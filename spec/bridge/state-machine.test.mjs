@@ -301,7 +301,9 @@ describe('FSM state-machine.ts', () => {
     assert.equal(stalePrWhileRunning.next.state, 'Running');
     assert.equal(stalePrWhileRunning.effects.length, 0);
 
-    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored
+    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored.
+    // Because worker.pr_opened now rejects already-CR'd SHAs, verify the duplicate-CR guard directly on an InReview record,
+    // and verify the stale-SHA CR guard on the real Running -> InReview transition for SHA(10) below.
     const inReviewAtSha9 = { ...rec, state: 'InReview' };
     const dup = transition(
       inReviewAtSha9,
@@ -312,18 +314,17 @@ describe('FSM state-machine.ts', () => {
     assert.equal(dup.effects.length, 0);
     assert.equal(dup.next.state, 'InReview');
 
+    // 10th distinct SHA escalates once to slow; stale SHA (99) is ignored before CR on SHA(10)
+    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
     const staleCr = transition(
-      inReviewAtSha9,
+      rec,
       203,
       { type: 'review.changes_requested', headSha: SHA(99), killSwitch: false },
-      T0 + 2020,
+      T0 + 3005,
     );
     assert.equal(staleCr.effects.length, 0);
     assert.equal(staleCr.next.state, 'InReview');
     assert.equal(staleCr.next.changesRequestedShas.includes(SHA(99)), false);
-
-    // 10th distinct SHA escalates once to slow
-    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
     const cr10 = transition(
       rec,
       203,

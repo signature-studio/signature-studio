@@ -26,9 +26,9 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 | `Backlog`/`Halted` | `operator.reset` (Project → `Ready`) | trusted operator, Task, trusted author, no blockers, no open PR | `Ready`→`Running` | reset cycle counters and `halted_reason` |
 | `Halted` | `blocker.closed` | blockers empty, reason ≠ `needs_owner` | `Ready`→`Running` | reset cycle counters |
 | `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, lease = now + 130m |
-| `Running` | `worker.pr_opened` | valid PR/SHA | `InReview` | record PR/SHA, clear lease |
-| `Running` | `worker.failed` `stage=infra` | — | `Ready`→`Running` | **no** substantive count; 60s alarm backoff |
-| `Running` | `worker.failed` `stage=agent\|judge\|diff-review\|open-pr` | halt threshold hit | `Running` (slow) or `Halted` | see §3 |
+| `Running` | `worker.pr_opened` | valid PR/SHA, current attempt (if supplied), SHA not already active or CR'd | `InReview` | record PR/SHA, clear lease, reset `consecutive_infra_failures` (stale attempt/SHA ignored) |
+| `Running`/`InReview` | `worker.failed` `stage=infra` | `Running` (current attempt if supplied) or `InReview` matching current attempt | `Ready`→`Running` or `Halted` | **no** substantive count; 60s alarm backoff; direct `Halted` (`infra_cap`) at 8 consecutive infra failures (persisted in `kv_meta`, reset to 0 on non-infra progress/reset) |
+| `Running`/`InReview` | `worker.failed` `stage=agent\|judge\|diff-review\|open-pr` | `Running` (current attempt if supplied) or `InReview` matching current attempt (stale attempts ignored) | `Running` (slow/decompose/retry) or `Halted` | see §3; reset `consecutive_infra_failures` |
 | `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |
 | `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
 | `InReview` | `ci.failed` on active SHA | non-gate check failed | `Running` or `Halted` | dedup `ci-fail:<sha>`, `substantive_failures++` |
@@ -42,9 +42,9 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 ## 3. Halts and escalation
 
 - Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct head SHAs.
-- `L-113` single slow escalation: when the first threshold is hit on `primary`, run exactly one more attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`). If it hits a threshold again, the issue goes to `Halted` with `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner`, Project → `Backlog`, label `needs-owner`, and one human summary comment.
-- Decompose: when `substantive_failures % 3 == 0`, `decompose_request_count < 3`, and `pm_decomposed_count < 3`, dispatch `pm` with `mode=decompose`.
-- Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive and never move an issue toward a halt.
+- `L-113` single slow escalation: when the first substantive/CR threshold is hit on `primary`, run exactly one more attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`). If it hits a threshold again, the issue goes to `Halted` with `halted_reason` ∈ `identical_failure|substantive_cap|infra_cap|cr_pingpong|needs_owner`, Project → `Backlog`, label `needs-owner`, and one human summary comment.
+- Decompose: when `substantive_failures % 3 == 0`, `decompose_request_count < 3`, and `pm_decomposed_count < 3`, dispatch `pm` with `mode=decompose` and monotonic key `pm:decompose:<issue>:<attempt_count>:<decompose_request_count>` so post-reset cycles never collide in `idempotency_keys`. Structured report dedup keys also include `:run-<run_id>` when `run_id` is present.
+- Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive and never escalate to `OPENCODE_MODEL_SLOW`; they retry after 60s alarm backoff, bounded by a consecutive-infra safety cap (`consecutive_infra_failures >= 8`, stored in `kv_meta` and reset to `0` on any non-infra transition or operator reset) that transitions directly to `Halted` (`infra_cap`) so a persistent infra/config outage cannot spin forever.
 - Only a trusted-operator reset or a blocker closing (when not `needs_owner`) restarts a `Halted` issue. Cron never does.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
