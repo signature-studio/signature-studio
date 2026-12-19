@@ -115,7 +115,7 @@ if [ "$event" = "worker.failed" ]; then
     diag_src="$art_dir/diff-review.md"
   elif [ "$stage" = "judge" ] && [ -s "$art_dir/judge.txt" ] && [ ! -L "$art_dir/judge.txt" ]; then
     diag_src="$art_dir/judge.txt"
-  elif { [ "$stage" = "agent" ] || [ "$stage" = "infra" ]; } && [ -s "$art_dir/agent-diag.txt" ] && [ ! -L "$art_dir/agent-diag.txt" ]; then
+  elif [ "$stage" = "agent" ] && [ -s "$art_dir/agent-diag.txt" ] && [ ! -L "$art_dir/agent-diag.txt" ]; then
     diag_src="$art_dir/agent-diag.txt"
   fi
   if [ -n "$diag_src" ]; then

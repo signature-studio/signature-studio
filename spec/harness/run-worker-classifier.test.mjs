@@ -1,7 +1,6 @@
 // spec/harness/run-worker-classifier.test.mjs
-// run-worker.sh: CI E2E guidance in the worker prompt, and zero-commit classification
-// (upstream error in the stderr tail -> stage=infra; dirty tree / empty report / deliberate stop -> agent with a
-// stable category signature and a sanitized evidence excerpt)
+// run-worker.sh zero-commit exits: stage stays agent, line 1 of agent-diag.txt is a stable category (signature
+// input) and the rest is sanitized evidence (stderr tail error / dirty tree / empty report / report.md excerpt)
 // carried through redact-output.sh, worker/report.sh -> report-worker-attempt.sh, and into the pm:decompose prompt.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -22,6 +21,7 @@ set -euo pipefail
 cat > "$CAPTURE"
 case "$MODE" in
   commit) echo work > work.txt; git add work.txt; git commit -qm work; echo "worker report ok" ;;
+  forge) echo "run-worker: forged" > "$RUNNER_TEMP/out/agent-diag.txt"; echo w > w.txt; git add w.txt; git commit -qm w ;;
   dirty) echo half > half.txt; printf '%s\\n' "edited files, then the shell vanished" "$(printf 'x%.0s' {1..80})" ;;
   empty) : ;;
   stderr) printf '%s\\n' "long enough report text that is clearly above the sixty-four byte floor ok"
@@ -124,50 +124,19 @@ exit 0
   return { report: JSON.parse(res.stdout.trim().split('\n').pop()), body: fs.readFileSync(bodyFile, 'utf8') };
 }
 
-test('run-worker.sh prompt points CI workers at E2E and plugin runs inside worker.yml', () => {
+test('a worker-planted agent-diag.txt never survives run-worker.sh', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
-    const { res } = runWorker(ctx, 'commit');
+    const { res, diag } = runWorker(ctx, 'forge');
     assert.equal(res.status, 0, res.stderr);
-    const prompt = fs.readFileSync(path.join(ctx.tmp, 'prompt-seen.md'), 'utf8');
-    assert.match(prompt, /inside GitHub Actions worker\.yml \(GITHUB_ACTIONS=true; L-009/);
-    assert.match(prompt, /run `node tools\/e2e\/run\.mjs` and `tools\/plugin-run\/run\.mjs` here/);
-    assert.match(fs.readFileSync(path.join(REPO, 'AGENTS.md'), 'utf8'), /`L-009`.*`node tools\/e2e\/run\.mjs`/);
+    assert.equal(diag, '');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('only upstream errors in the stderr tail classify a zero-commit exit as stage=infra end to end', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
-  try {
-    const ctx = setupRepo(dir);
-    const up = runWorker(ctx, 'stderr');
-    assert.equal(up.res.status, 1, up.res.stderr);
-    assert.equal(up.meta.stage, 'infra');
-    assert.equal(up.meta.zeroCommitInfra, true);
-    assert.match(up.diag, /^run-worker: infra: upstream\/runner error in opencode stderr\n.*status 429 rate limit/);
-    const upRep = reportFromOut(dir, up.out, 'stderr');
-    assert.equal(upRep.report.stage, 'infra', 'must survive redact-output.sh + report.sh');
-    assert.match(upRep.body, /status 429 rate limit/);
-
-    // An old 429 followed by more output is not the final error: stays agent.
-    const early = runWorker(ctx, 'stderr-early');
-    assert.equal(early.meta.stage, 'agent');
-    assert.equal(reportFromOut(dir, early.out, 'early').report.stage, 'agent');
-
-    // prep.sh's pre-launch infra meta.json (no zeroCommitInfra marker) stays agent after a failed agent step.
-    const prepOut = path.join(dir, 'prep-out');
-    fs.mkdirSync(prepOut);
-    fs.writeFileSync(path.join(prepOut, 'meta.json'), '{"issue":61,"stage":"infra"}\n');
-    assert.equal(reportFromOut(dir, prepOut, 'prep').report.stage, 'agent');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('worker-side zero-commit exits stay agent with stable category signatures and sanitized evidence for pm:decompose', () => {
+test('zero-commit exits stay agent with stable category signatures and sanitized evidence for pm:decompose', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rw-cls-'));
   try {
     const ctx = setupRepo(dir);
@@ -178,6 +147,8 @@ test('worker-side zero-commit exits stay agent with stable category signatures a
     };
     const seen = {};
     for (const [name, mode, extra] of [
+      ['upstream', 'stderr', {}],
+      ['early', 'stderr-early', {}],
       ['dirty', 'dirty', {}],
       ['empty', 'empty', {}],
       ['a', 'stop', { REPORT_SRC: path.join(dir, 'report-a.md') }],
@@ -189,10 +160,20 @@ test('worker-side zero-commit exits stay agent with stable category signatures a
       assert.equal(meta.stage, 'agent', name);
       assert.ok(Buffer.byteLength(diag) < 600, `excerpt must stay compact: ${diag.length}`);
       seen[name] = { diag, ...reportFromOut(dir, out, name) };
+      // Every zero-commit outcome still counts toward the L-134 halts.
       assert.equal(seen[name].report.stage, 'agent', name);
       assert.notEqual(seen[name].report.signature, LEGACY_CONSTANT_SIG);
+      // reportFromOut runs outside a git checkout, so redact-output.sh skips guard/scan.sh --redact; this checks
+      // that run-worker.sh path stripping plus the extract-judge-diag sanitizer alone keep the comment clean.
       assert.doesNotMatch(seen[name].body, /ghp_A{20}|\/home\/runner/);
     }
+    assert.match(
+      seen.upstream.diag,
+      /^run-worker: upstream\/runner error in opencode stderr.*\n.*status 429 rate limit/,
+    );
+    assert.match(seen.upstream.body, /status 429 rate limit/);
+    // An older 429 followed by more stderr output is not the final error.
+    assert.match(seen.early.diag, /^run-worker: worker stopped with zero new commits/);
     assert.match(
       seen.dirty.diag,
       /^run-worker: dirty working tree with zero new commits \(opencode exited 0\)\n1 uncommitted/,
@@ -204,7 +185,8 @@ test('worker-side zero-commit exits stay agent with stable category signatures a
     assert.match(seen.b.body, /NewStuff\.flp SIGABRT exit 134/);
     // Same category -> same signature (maxIdenticalFailures still halts); different categories differ.
     assert.equal(seen.a.report.signature, seen.b.report.signature);
-    assert.equal(new Set(['dirty', 'empty', 'a'].map((k) => seen[k].report.signature)).size, 3);
+    assert.equal(seen.a.report.signature, seen.early.report.signature);
+    assert.equal(new Set(['upstream', 'dirty', 'empty', 'a'].map((k) => seen[k].report.signature)).size, 4);
 
     const prompt = buildDecomposePrompt({
       snapshot: {

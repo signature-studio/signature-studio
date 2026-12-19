@@ -35,11 +35,6 @@ case "${EXPORT_OUTCOME:-}" in
     esac ;;
 esac
 
-# Keep run-worker.sh's zero-commit upstream-error infra stage. prep.sh's pre-launch infra lacks the marker and stays agent.
-if [ "$st" = "agent" ] && [ -f "$RUNNER_TEMP/out/meta.json" ] && grep -q '"zeroCommitInfra":true' "$RUNNER_TEMP/out/meta.json"; then
-  st=infra
-fi
-
 export_ok=false
 [ "${EXPORT_OUTCOME:-}" = "success" ] && export_ok=true
 

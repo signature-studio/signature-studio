@@ -60,7 +60,7 @@ sgit() {
 
 ran=0
 op_pid=""
-fail_stage=agent
+diag_ok=0
 cleanup() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
@@ -69,10 +69,9 @@ cleanup() {
   rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
   if [ "$ran" = "1" ]; then
     rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt" "$out_dir/open-pr.json" "$out_dir/diff-review.json"
-    # zeroCommitInfra marks infra set here (redact-output.sh keeps it); prep.sh's pre-launch infra lacks it.
-    infra_mark=""
-    [ "$fail_stage" = "infra" ] && infra_mark='"zeroCommitInfra":true,'
-    printf '{"issue":%s,"stage":"%s",%s"tier":"%s","attempt":%s}\n' "$ISSUE" "$fail_stage" "$infra_mark" "$tier" "$attempt" > "$out_dir/meta.json"
+    # agent-diag.txt is trusted only when written below after opencode exited (never a worker-planted file).
+    [ "$diag_ok" = "1" ] || rm -f "$out_dir/agent-diag.txt"
+    printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
   fi
   if [ -n "${GITHUB_ENV:-}" ]; then
     [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true
@@ -96,7 +95,6 @@ prompt_file="$RUNNER_TEMP/prompt.md"
   printf '%s\n' "$agents_md"
   printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "$attempt" "$tier" "$budget"
   printf '> Time budget: OIDC tokens expire at 60m; finish verification and commit within ~45m. Run long commands directly in the foreground. Reuse prebuilt lift/target/release/ss-build when lift/crates/ is untouched.\n\n'
-  printf '> CI verification: this run is inside GitHub Actions worker.yml (GITHUB_ACTIONS=true; L-009: work runs in Actions), not on the owner local machine that L-132 refers to. Playwright and demo projects are provisioned, so when the Task needs E2E or plugin verification, run `node tools/e2e/run.mjs` and `tools/plugin-run/run.mjs` here.\n\n'
   cat "$task_file"
   if [ -s .handoff.md ]; then
     printf '\n\n---\n\n'
@@ -125,6 +123,7 @@ op_pid=""
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
+rm -f "$out_dir/agent-diag.txt"
 
 # Short sanitized single-line-per-entry text (ANSI/control chars and runner paths stripped, capped in bytes).
 sanitize_excerpt() {
@@ -152,17 +151,16 @@ if [ "$head_now" = "$before_sha" ]; then
   if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
-    # Zero new commits. Line 1 of agent-diag.txt is a stable category: report-worker-attempt.sh hashes only that
-    # line, so maxIdenticalFailures still halts repeats. The lines after it carry the evidence to the report
-    # comment and pm:decompose. Only upstream/runner errors in the last stderr lines count as infra
-    # (docs/HARNESS_V3.md §3). Worker-side outcomes (dirty tree, empty report, deliberate stop) stay agent.
+    # Zero new commits (stage stays agent, so every case still counts toward the L-134 halts). Line 1 of
+    # agent-diag.txt is a stable category: report-worker-attempt.sh hashes only that line, so
+    # maxIdenticalFailures still halts repeats. The lines after it carry the evidence to the report comment and
+    # pm:decompose.
     report="$out_dir/report.md"
     diag="$out_dir/agent-diag.txt"
-    infra_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|quota|unauthori[sz]ed|invalid api key|ProviderAuthError|APIError|overloaded|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|opencode/shell|spawn [^ ]*sh ENOENT'
+    upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|quota|unauthori[sz]ed|invalid api key|ProviderAuthError|APIError|overloaded|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|opencode/shell|spawn [^ ]*sh ENOENT'
     rm -f "$diag"
-    if [ "$rc" -eq 0 ] && line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$infra_re" | tail -n 1); then
-      fail_stage=infra
-      printf 'run-worker: infra: upstream/runner error in opencode stderr\n%s\n' "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
+    if line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
+      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
     elif [ -n "$dirty" ]; then
       printf 'run-worker: dirty working tree with zero new commits (opencode exited %s)\n%s uncommitted path(s)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
     elif [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
@@ -171,7 +169,8 @@ if [ "$head_now" = "$before_sha" ]; then
       { printf 'run-worker: worker stopped with zero new commits (opencode exited %s); report excerpt:\n' "$rc"
         report_excerpt "$report"; } > "$diag" || true
     fi
-    echo "run-worker: opencode exited ($rc) with zero new commits (stage=$fail_stage); failing fast" >&2
+    diag_ok=1
+    echo "run-worker: opencode exited ($rc) with zero new commits; failing fast" >&2
     cat "$diag" >&2
     exit 1
   fi
