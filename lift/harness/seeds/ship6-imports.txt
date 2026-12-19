@@ -419,3 +419,5 @@ user32.dll GetScrollPos ss_imp_GetScrollPos
 user32.dll GetScrollRange ss_imp_GetScrollRange
 user32.dll SetScrollPos ss_imp_SetScrollPos
 user32.dll SetScrollRange ss_imp_SetScrollRange
+# Issue #2488 (Edison, #2360): user32!SendNotifyMessageW (runtime/ss_win.c): a window of the running thread gets the message as SendMessageW gives it and the answer is BOOL 1; a window of another thread gets it posted and the call does not wait. Appended LAST (decision 0015: append only).
+user32.dll SendNotifyMessageW ss_imp_SendNotifyMessageW
