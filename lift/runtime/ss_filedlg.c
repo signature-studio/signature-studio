@@ -863,8 +863,9 @@ static char *utf16_to_utf8(const uint16_t *w, size_t *outlen)
     return d;
 }
 
-/* The files the page's answers name are watched: a Save target (role S), and the project the person opened (role R, a .flp), whose later write is a save as well. ss_filedlg_saved_poll tells the page when the engine has
- * finished writing one (no open handle, the size and the last-write time unchanged between two polls). */
+/* The files the page's answers name are watched: a Save target (role S), and the project the person opened (role R, a .flp), whose later write is a save as well. A .flp that the engine opens for writing
+ * without a dialog is watched the same way (Issue #2367, ss_filedlg_saved_write_open). ss_filedlg_saved_poll tells the page when the engine has finished writing one (no open handle, the size and the
+ * last-write time unchanged between two polls). */
 #define MAX_SAVED 16u
 static struct { uint16_t *path; uint64_t size, wt, rep_size, rep_wt; int seen, reported; } saved[MAX_SAVED];
 static unsigned nsaved;
@@ -900,6 +901,11 @@ static int is_project_path(const uint16_t *w)
     size_t n = ss_w_len(w);
 
     return n >= 4 && ss_w_icmp(w + n - 4, 4, (const uint16_t *)u".flp", 4) == 0;
+}
+
+void ss_filedlg_saved_write_open(const uint16_t *w)
+{
+    if (is_project_path(w)) saved_track_opened(w);
 }
 
 #ifdef __EMSCRIPTEN__

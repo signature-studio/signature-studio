@@ -92,4 +92,8 @@ unsigned ss_filedlg_live_objects(void);
  * written again is reported again. The bytes are valid until the next write to that file. */
 const char *ss_filedlg_saved_poll(void);
 
+/* Issue #2367, ss_imp_CreateFileW (ss_vfs.c, a weak reference): a .flp that the engine opens for writing without a dialog is watched as an opened project is. Its state at the open is the baseline,
+ * so only a write that finishes is listed (an open that writes nothing lists nothing). Any other file is not watched. `w` is the guest path, NUL-terminated. */
+void ss_filedlg_saved_write_open(const uint16_t *w);
+
 #endif

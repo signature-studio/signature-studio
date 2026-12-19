@@ -314,6 +314,8 @@ void ss_kept_file_del(const uint16_t *w, size_t n) __attribute__((weak));
 void ss_kept_dir_make(const uint16_t *w, size_t n) __attribute__((weak));
 /* the window-API trace (ss_win.c; a test aid: the page turns it on): the lines of the user's files are written to the engine's stderr only while it is on */
 int ss_win_api_trace_on(void) __attribute__((weak));
+/* the watch list of the file dialogs (ss_filedlg.c, Issue #2367): a .flp opened for writing without a dialog. Weak: a link without ss_filedlg.c has no list */
+void ss_filedlg_saved_write_open(const uint16_t *w) __attribute__((weak));
 
 static int under_profile(const uint16_t *w, size_t n)
 {
@@ -732,6 +734,19 @@ static int share_conflict(const ss_node *n, unsigned rd, unsigned wr, unsigned d
     return 0;
 }
 
+/* a file opened for writing is offered to the watch list of the file dialogs (ss_filedlg.c decides which files it keeps). A path longer than MAX_PATH_UNITS is not offered: the list reads
+ * its path back with the volume's limit (ss_vfs_file_state), and a relative name under a deep current directory can make the path longer than the guest's own limit. */
+static void saved_write_open(ss_node *n)
+{
+    size_t len;
+    uint16_t *p;
+
+    if (ss_filedlg_saved_write_open == NULL) return;
+    p = node_path(n, &len);
+    if (len <= MAX_PATH_UNITS) ss_filedlg_saved_write_open(p);
+    free(p);
+}
+
 /* kernel32!CreateFileW (MSDN: CreateFileW). Arguments: lpFileName rcx, dwDesiredAccess edx, dwShareMode r8d,
  * lpSecurityAttributes r9, dwCreationDisposition [5], dwFlagsAndAttributes [6], hTemplateFile [7]. Implemented:
  * the five dispositions, the sharing rules, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_BACKUP_SEMANTICS (accepted;
@@ -851,6 +866,7 @@ void ss_imp_CreateFileW(void)
         ss_set_last_error(183);
     }
     open_trace(n, access, disp);
+    if (wr || app) saved_write_open(n);
     R[0] = h;
 }
 

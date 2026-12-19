@@ -2908,6 +2908,15 @@ void ss_kept_dir_make(const uint16_t *w, size_t n)
     save_rec(OP_DIR_MAKE, w, n, NULL, 0);
 }
 
+/* the watch list of the file dialogs (ss_filedlg.c, Issue #2367): the calls that ss_imp_CreateFileW makes for a file opened for writing, and the length of the path it passes */
+static unsigned g_watch_calls;
+static size_t g_watch_units;
+void ss_filedlg_saved_write_open(const uint16_t *w)
+{
+    g_watch_calls++;
+    g_watch_units = ss_w_len(w);
+}
+
 static void to_utf16(const char *s, uint16_t *buf, size_t cap)
 {
     size_t i, n = strlen(s);
@@ -3228,8 +3237,87 @@ static void test_lazy_state(void)
     CHECK(ss_vfs_lazy_files(NULL) == 1);
 }
 
+/* Issue #2367: the current directory goes down by relative names, so the names of this test are short and the paths they make are long (204 units for the second folder, 305 for the third) */
+static void cd_rel(const char *path)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_SetCurrentDirectoryW();
+    CHECK(R[0] == 1u);
+}
+
+static void flp_name(char *buf, char c, size_t stem)
+{
+    memset(buf, c, stem);
+    memcpy(buf + stem, ".flp", 5u);
+}
+
+/* Issue #2367: a file opened for writing is offered to the watch list, a read open is not, and a path longer than MAX_PATH_UNITS (259) is not offered (ss_vfs.c saved_write_open) */
+static void test_write_open_is_offered_within_the_path_limit(void)
+{
+    char name[128], path[128];
+    unsigned calls;
+    uint64_t h;
+
+    memset(name, 'a', 100);
+    name[100] = 0;
+    snprintf(path, sizeof path, "C:\\%s", name);
+    call_mkdir(path);
+    cd_rel(path);
+    memset(name, 'b', 100);
+    name[100] = 0;
+    call_mkdir(name);
+    cd_rel(name);
+
+    calls = g_watch_calls;
+    h = call_create_file("New.flp", GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, (const uint8_t *)"new", 3u);
+    call_close(h);
+    CHECK(g_watch_calls == calls + 1u && g_watch_units == 212u);
+    h = call_create_file("New.flp", GENERIC_READ_, FILE_SHARE_READ_, OPEN_EXISTING_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(g_watch_calls == calls + 1u);
+
+    flp_name(name, 'c', 50);
+    calls = g_watch_calls;
+    h = call_create_file(name, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(g_watch_calls == calls + 1u && g_watch_units == 259u);
+
+    flp_name(name, 'd', 51);
+    calls = g_watch_calls;
+    h = call_create_file(name, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, (const uint8_t *)"too long", 8u);
+    call_close(h);
+    CHECK(g_watch_calls == calls);
+
+    memset(name, 'e', 100);
+    name[100] = 0;
+    call_mkdir(name);
+    cd_rel(name);
+    flp_name(name, 'f', 4);
+    calls = g_watch_calls;
+    h = call_create_file(name, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, (const uint8_t *)"deep", 4u);
+    call_close(h);
+    CHECK(g_watch_calls == calls);
+    h = call_create_file(name, GENERIC_READ_, FILE_SHARE_READ_, OPEN_EXISTING_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "watch") == 0) {
+        test_write_open_is_offered_within_the_path_limit();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "listing") == 0) {
         test_listing_entries();
         return 0;
@@ -3302,6 +3390,11 @@ fn run_vfs_suite(suite: &str) -> String {
 #[test]
 fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
     run_vfs_suite("persist");
+}
+
+#[test]
+fn vfs_write_open_is_offered_to_the_watch_list_within_the_path_limit() {
+    run_vfs_suite("watch");
 }
 
 /// Issue #2285: the state of a lazy file over the 256 MiB limit comes with no bytes and no host read (the save dialog only asks for the state),
