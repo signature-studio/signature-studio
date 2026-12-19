@@ -63,9 +63,11 @@ const CSIDL = new Map([
   [0x0e, 'MYVIDEO'],
 ]);
 const hex2 = (v) => `0x${v.toString(16).padStart(2, '0')}`;
-const OP_CREATEDIR = 11,
+const OP_RETURN = 1,
+  OP_CREATEDIR = 11,
   OP_EXTRACTFILE = 20,
-  OP_ASSIGNVAR = 27;
+  OP_ASSIGNVAR = 27,
+  OP_READREGSTR = 54;
 const DEFAULT_INSTDIR = 'C:\\Program Files\\Image-Line\\FL Studio 21';
 
 export class Script {
@@ -179,15 +181,92 @@ export function assignedValue(script, n, secStart, regIdx) {
 }
 
 const ABSOLUTE_TOKEN_RE = /^\$(?:INSTDIR|OUTDIR|_OUTDIR)(?:\\|$)/i;
+export const UNRESOLVED_RE = /\$(?:[0-9](?![0-9A-Za-z_])|R[0-9]|v[0-9]+|SH\(|LANG\()/;
 
-/** [entry number, full path, stream offset] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes its assignedValue before the test against instdir, so the register may be set under any $OUTDIR. A register with no value keeps its name in the path, so the caller can fail closed on it. */
+// Outside-section code is traced within the local function, without inheriting a caller's state. A run of File and SetFileAttributes
+// instructions can be longer than 16 entries; leave room for the SetOutPath and the assignments that feed it.
+export const OUTSIDE_WINDOW = 64;
+
+// The first instruction of the function that holds entry n: the one after the last OP_RETURN in [floor, n), or floor when there is none.
+function functionStart(script, n, floor) {
+  for (let k = n - 1; k >= floor; k--) if (script.words[k][0] === OP_RETURN) return k + 1;
+  return floor;
+}
+
+const OUTSIDE_VALUE_RE = /\$(?:_OUTDIR|OUTDIR|R[0-9]|[0-9])(?![0-9A-Za-z_])/g;
+const EXTERNAL_ROOT_RE =
+  /^\$(?:(?:TEMP|PLUGINSDIR|WINDIR|SYSDIR|SMPROGRAMS|SMSTARTUP|DESKTOP|STARTMENU|QUICKLAUNCH|DOCUMENTS|FONTS|TEMPLATES|APPDATA|LOCALAPPDATA|PROFILE|USERAPPDATA|COMMONPROGRAMDATA)(?:\\|$)|(?:PROGRAMFILES|COMMONFILES)(?:32|64)\{|REG\()/;
+const REGISTRY_ROOTS = new Map([
+  [0x80000000, 'HKCR'],
+  [0x80000001, 'HKCU'],
+  [0x80000002, 'HKLM'],
+  [0x80000003, 'HKU'],
+  [0x80000005, 'HKCC'],
+]);
+// NSIS EW_NOP (also Goto), EW_ABORT, EW_SETFILEATTRIBUTES, EW_IFFILEEXISTS, EW_EXTRACTFILE, EW_STRCMP, EW_INTCMP.
+// They don't assign variables or change $OUTDIR. This is a straight-line trace, not a model of jump targets.
+const PRESERVES_PATH_STATE = new Set([2, 3, 10, 12, OP_EXTRACTFILE, 28, 30]);
+
+// Resolve an outside-section extraction to a symbolic NSIS path. Keep registry/shell roots as such: a registry read is not
+// evidence that the target is under $INSTDIR. Return null when the local trace cannot account for the path.
+export function outsideExtractTarget(script, n, sections = script.sections()) {
+  let floor = Math.max(0, n - OUTSIDE_WINDOW);
+  for (const { code, codeSize } of sections) {
+    if (codeSize > 0 && code + codeSize <= n) floor = Math.max(floor, code + codeSize);
+  }
+  const values = new Map();
+  let outdir = null;
+  const expand = (s) => {
+    const result = s.replace(OUTSIDE_VALUE_RE, (v) => (v === '$OUTDIR' ? outdir : values.get(v)) ?? v);
+    return UNRESOLVED_RE.test(result) || /\$_?OUTDIR\b/.test(result) ? null : result;
+  };
+  for (let k = functionStart(script, n, floor); k < n; k++) {
+    const w = script.words[k];
+    if (w[0] === OP_CREATEDIR) {
+      if (w[2] === 1) outdir = expand(script.string(w[1]));
+    } else if (w[0] === OP_ASSIGNVAR) {
+      values.set(BUILTIN[w[1]], w[3] === 0 && w[4] === 0 ? expand(script.string(w[2])) : null);
+    } else if (w[0] === OP_READREGSTR) {
+      const root = REGISTRY_ROOTS.get(w[2] >>> 0);
+      values.set(
+        BUILTIN[w[1]],
+        root && w[5] === 0 ? `$REG(${root}\\${script.string(w[3])}:${script.string(w[4])})` : null,
+      );
+    } else if (!PRESERVES_PATH_STATE.has(w[0])) {
+      values.clear();
+      outdir = null;
+    }
+  }
+  const name = expand(script.string(script.words[n][2]));
+  if (name === null) return null;
+  if (EXTERNAL_ROOT_RE.test(name)) return name;
+  return installPath(name, null, outdir, name);
+}
+
+// The full path of an entry: name is its destination with $INSTDIR and $OUTDIR replaced, rhs its register value (null for a plain name), origin
+// the destination before that replacement (rhs, or the raw name). An absolute origin ($INSTDIR, $OUTDIR or $_OUTDIR at its start) is the path
+// itself, since the replacement has already put the directory into name; the test is on origin, because a replaced $INSTDIR has no drive
+// letter when instdir is relative. A relative name is under outdir (null: none known).
+function installPath(name, rhs, outdir, origin) {
+  const absolute = (name.includes('\\') && name.includes(':')) || ABSOLUTE_TOKEN_RE.test(origin);
+  if (absolute) return name;
+  if (outdir === null) return null;
+  const rel = rhs === null ? name : name.replace(/^\\+/, '');
+  return `${outdir.replace(/\\+$/, '')}\\${rel}`;
+}
+
+/** [entry number, full path, stream offset] for $INSTDIR files (decision 0129), in entry order.
+ * Sections are read in order with $OUTDIR and $_OUTDIR carried over, assuming all earlier sections run. Functions use their local path trace. */
 export function installTree(script, instdir = DEFAULT_INSTDIR) {
   let outdir = instdir,
     varOutdir = instdir;
   const sub = (s) => s.split('$_OUTDIR').join(varOutdir).split('$INSTDIR').join(instdir).split('$OUTDIR').join(outdir);
   const rows = [];
-  for (const sec of script.sections()) {
+  const inSection = new Uint8Array(script.words.length);
+  const secs = script.sections();
+  for (const sec of secs) {
     for (let n = sec.code; n < sec.code + sec.codeSize; n++) {
+      inSection[n] = 1;
       const e = script.words[n];
       const op = e[0];
       if (op === OP_CREATEDIR) {
@@ -199,14 +278,19 @@ export function installTree(script, instdir = DEFAULT_INSTDIR) {
         const raw = script.string(e[2]);
         const reg = registerIndex(raw);
         const rhs = reg >= 0 ? assignedValue(script, n, sec.code, reg) : null;
-        const name = sub(rhs ?? raw);
+        const origin = rhs ?? raw;
+        const name = sub(origin);
         if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
-        const absolute = (name.includes('\\') && name.includes(':')) || (rhs !== null && ABSOLUTE_TOKEN_RE.test(rhs));
-        const rel = rhs === null ? name : name.replace(/^\\+/, '');
-        const p = absolute ? name : `${outdir.replace(/\\+$/, '')}\\${rel}`;
+        const p = installPath(name, rhs, outdir, origin);
         if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
       }
     }
   }
-  return rows;
+  for (let n = 0; n < script.words.length; n++) {
+    const e = script.words[n];
+    if (inSection[n] || e[0] !== OP_EXTRACTFILE) continue;
+    const p = outsideExtractTarget(script, n, secs)?.replace(/^\$INSTDIR(?=\\|$)/, () => instdir) ?? null;
+    if (p !== null && p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
+  }
+  return rows.sort((a, b) => a[0] - b[0]);
 }
