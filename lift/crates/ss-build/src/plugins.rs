@@ -1775,6 +1775,28 @@ mod tests {
         }
     }
 
+    /// Issue #2539: EasyFLAC_x64.dll is the helper row of its folder under the bare name, extracted by the plugin row and recorded in the bases
+    /// table (base 0x241e0000 after oggio's end, 458,752 B = its SizeOfImage 413,696 B aligned to 64 KiB). The fixed extraction table has no row of its own.
+    #[test]
+    fn easyflac_is_a_helper_row_with_its_base_and_no_fixed_extract_row() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/easyflac");
+        let dlls = parse_plugin("easyflac", &read_text(&format!("{dir}/plugin.tsv")).unwrap()).unwrap();
+        let [dll] = dlls.as_slice() else {
+            panic!("expected one EasyFLAC DLL")
+        };
+        assert!(!dll.main);
+        let (size, sha) = &installer()[&dll.guest];
+        assert_eq!((&dll.size, &dll.sha256), (size, sha));
+        assert_eq!(
+            extract_row(dll),
+            format!("easyflac_x64.dll\tlift/out-plugins/easyflac_x64.dll\t{sha}")
+        );
+        assert!(!include_str!("../../../../ci/extract-dlls.tsv").contains("EasyFLAC_x64"));
+        let bases = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let row = bases.iter().find(|r| r.content_key == dll.key).unwrap();
+        assert_eq!((row.base, row.aligned_size), (0x241e0000, 0x70000));
+    }
+
     /// The key is 255 characters at most (Issue #1523): main_two.c holds the real module's name with its NUL in a 256 byte buffer, and a 100
     /// character key is a name the engine has (the Formula Controller's stem is 63 characters, the Multiband Compressor's 67).
     #[test]
@@ -2837,11 +2859,11 @@ mod tests {
 
     /// The first wave's folders (tools/plugin-layout/wave2-plugins.mjs, FIRST_WAVE): their DLLs are in lift/plugins, and not in the table.
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
-    /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too. oggio_x64.dll (Issue #2173) is too.
+    /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too. oggio_x64.dll (Issue #2173) is too. EasyFLAC_x64.dll (Issue #2539) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 15] = [
+        const FIRST_WAVE: [&str; 16] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -2854,6 +2876,7 @@ mod tests {
             r"Shared\LAMEenc_x64.dll",
             r"Shared\elastique_x64.dll",
             r"Shared\oggio_x64.dll",
+            r"Shared\EasyFLAC_x64.dll",
             r"Shared\wavpackdll_x64.dll",
             r"Shared\ILSvg_x64.dll",
             r"Shared\SG_x64.dll",

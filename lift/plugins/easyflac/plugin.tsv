@@ -1,0 +1,4 @@
+# Issue #2539: EasyFLAC_x64.dll (the FLAC DLL of the installer's Shared folder, 394,240 B) is a helper (補助) row, with no Plugin database entry. Its key is the bare name in lower case (no fixed module has that name).
+# hook none: the installer's import list is kernel32.dll only, so there is no Delphi runtime and no hook point. args --pdata: the DLL has a .pdata section.
+key	guest	role	sha256	size	hook	args	omit
+easyflac_x64.dll	Shared\EasyFLAC_x64.dll	補助	cd2d670f29381613d496be517d7e90bfcb5c3aae9ee3bf43ccffdf84612bfd69	394240	none	--pdata	-
