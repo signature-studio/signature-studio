@@ -75,7 +75,7 @@ input/cursor/resize-diag-nw-se	cursor	リサイズ(斜め 北西・南東)	北�
 input/cursor/window-edge	cursor	ウィンドウの端のカーソル(八方向)	八方向のすべてで、対応するリサイズのカーソルになる。現状は斜めの 4 方向が上下の画像と同じで、画像は 2 種類(マーク new)	ウィンドウの八つの点。通常の画面と、乱数の DPR の画面
 input/cursor/pencil-picture	cursor	ピアノロールの鉛筆	描くツールの鉛筆のカーソルが、画像(image-set)として出る	F7 でピアノロール、D で描くツール、グリッドの上
 input/cursor/picture-size-dpr	cursor	カーソルの大きさが DPR に合う	画像の倍率は DPR(image-set の 1x などの値)。CSS の大きさは画素 ÷ DPR で 128 以下。ホットスポットも同じ割り方	鉛筆の画像の寸法とホットスポットを、DPR から計算して比べる
-input/cursor/palm	cursor	手のひらのカーソル	未覆い: 手のひらのツールの確かな操作を見つけられなかった	未発見
+input/cursor/palm	cursor	手のひらのカーソル	中ボタンを押している間は手のひらの画像（image-set）になり、離すと元のカーソルに戻る	F5 でプレイリスト、または F7 でピアノロールを表示し、ウィンドウ内のグリッド上でマウスの中ボタンを押し続けると一時的にパン操作になる
 input/touch/tap	touch	タップ	タップ(触れて離す)が左ボタンの押下と解放としてエンジンに届き、見出しならプルダウンが出る	CDP の touch(touchStart、touchEnd)
 input/touch/long-press	touch	長押し	900 ms の押下が、押下と解放としてエンジンに届き、ブラウザの右クリックメニューは出ない	touchStart の後 900 ms、touchEnd。contextmenu の記録
 input/touch/drag	touch	ドラッグ	指の移動がドラッグとしてエンジンに届く(始点の押下、終点への移動と解放)	8 段階の touchMove
