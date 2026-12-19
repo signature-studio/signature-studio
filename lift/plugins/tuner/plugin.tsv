@@ -1,3 +1,4 @@
-# Tuner（Effects、本体 1）。hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x17940・0x31ad0・0x31af0、Delphi 系）。omit: -（setjmp エントリは自動検出で除外）。補助の engine_x64.dll は含めない（Issue #1997）。
+# Tuner（Effects、本体 1・補助 1）。本体の hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x17940・0x31ad0・0x31af0、Delphi 系）。補助 engine_x64.dll は hook を持たない（none、Issue #2546）。omit: -（setjmp エントリは自動検出で除外）。
 key	guest	role	sha256	size	hook	args	omit
 effects.tuner.tuner_x64.dll	Plugins\Fruity\Effects\Tuner\Tuner_x64.dll	本体	fc271bbc705ff3d9a088cee831c33aee5c90892ead3f35344a263205ec09abaa	3779584	rva:0x17940,0x31ad0,0x31af0	--pdata	-
+effects.tuner.engine_x64.dll	Plugins\Fruity\Effects\Tuner\engine_x64.dll	補助	3b9e9196849de22ca3b8715cd6b136362c876d20ab4677161fa1b3c1e2c08467	226816	none	--pdata	-
