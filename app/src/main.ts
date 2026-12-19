@@ -271,16 +271,10 @@ interface AppApi {
     radius?: number,
     minRun?: number,
   ): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }>;
-  /** #1384 (a test aid, the measurement only calls it): the window `lid` (the window table's logical id) and its descendants are drawn again; the picture is read after the engine has painted them */
-  settingsRedraw(lid: number): void;
-  /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the WebGL canvas, base64 of R, G, B, A bytes */
-  deskGlPixelsBase64(): Promise<{ width: number; height: number; base64: string }>;
   /** C-6 (#1310, a test aid): the engine's window-API trace (window-api: lines in engineLog()) on or off; off at the start */
   windowApiTrace(on: boolean): void;
   /** a test aid (tools/e2e r24): the refresh rate put into the engine now, as a screen change puts it (the engine's next idle; once the guest has taken its rate the pace stays as it was given) */
   setHz(hz: number): void;
-  /** sends a raw event as the desktop would (for the tests that cannot use a pointer) */
-  sendRaw(ev: RawInput): void;
   /** decision 0272: the restore button of a minimized window (the Worker reports the window; a build without the engine's taskbar entry never does) */
   taskbar: TaskbarRestore;
   stop(): void;
@@ -416,7 +410,6 @@ const app: AppApi = {
   saved: savedView.files,
   readSaved: (opfsPath) => engineFiles.readCopy(opfsPath),
   clipboard: pageClipboard.state,
-  sendRaw: (ev) => sendRaw(ev, 'test'),
   taskbar: null as unknown as TaskbarRestore,
   deskStats: null,
   displayFrameTimes: [],
@@ -426,7 +419,6 @@ const app: AppApi = {
     return { width: d.width, height: d.height, sha256: await sha256Hex(new Uint8Array(d.data)) };
   },
   guestText: (markers, radius = 0, minRun) => client.guestText(markers, radius, minRun),
-  settingsRedraw: (lid) => client.settingsRedraw(lid),
   deskDumpBase64: async (peek = false) => {
     const d = await client.deskDump(peek);
     let s = '';
@@ -439,13 +431,6 @@ const app: AppApi = {
     client.windowApiTrace(on);
   },
   setHz: (hz) => client.setHz(hz),
-  deskGlPixelsBase64: async () => {
-    const d = await client.deskGlPixels();
-    let s = '';
-    const u = new Uint8Array(d.data);
-    for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
-    return { width: d.width, height: d.height, base64: btoa(s) };
-  },
   perf: null as unknown as AppApi['perf'],
   pageTitle: () => deskTitle(baseTitle),
   whenExited: () => client.whenExited(),
@@ -458,7 +443,8 @@ const app: AppApi = {
     client.exitRequest();
   },
 };
-window.__app = app;
+// WEB-18: the descriptor is fixed, so no script on the page can replace or redefine the telemetry object
+Object.defineProperty(window, '__app', { value: app, writable: false, configurable: false, enumerable: false });
 // Issue #1385: a page that is left (a reload, a close) asks FL to close, so that the files FL keeps open (a saved project) are closed and kept. pagehide only: visibilitychange also fires when the
 // person switches to another tab, and FL must not close then.
 window.addEventListener('pagehide', () => {

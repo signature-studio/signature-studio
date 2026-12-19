@@ -263,7 +263,6 @@ describe('EngineClient: a Worker that fails or ends (A-03, A-04)', () => {
     });
     await expect(c.deskDump(true)).rejects.toThrow('the engine has ended');
     await expect(c.guestText(['x'])).rejects.toThrow('the engine has ended');
-    await expect(c.deskGlPixels()).rejects.toThrow('the engine has ended');
     await expect(c.readback('desk')).rejects.toThrow('the engine has ended');
     await expect(c.interpStats()).resolves.toBeNull();
   });
@@ -442,6 +441,14 @@ describe('EngineClient: an error the engine reports after its start (WEB-10)', (
     c.stop();
     expect(exits.map((i) => i.reason)).toEqual(['stopped']);
     expect(engine.terminated).toBe(1);
+  });
+});
+
+describe('EngineClient: the test aids that only injected input or redrew the desktop are gone (WEB-18)', () => {
+  it('the client has no settingsRedraw or deskGlPixels method (the engine and the render Worker get no redraw or read-back request from the page)', () => {
+    const proto = EngineClient.prototype as unknown as Record<string, unknown>;
+    expect('settingsRedraw' in proto).toBe(false);
+    expect('deskGlPixels' in proto).toBe(false);
   });
 });
 

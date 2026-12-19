@@ -4579,7 +4579,7 @@ int ss_win_scroll(const char *api, uint64_t hwnd, int32_t dx, int32_t dy, const 
 }
 
 /* Decision 0319 (#1384): the window and its visible descendants are invalidated as a whole (RedrawWindow RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); the engine paints them at its next message loop. Called by
- * ss_imp_InvalidateRect when the caller invalidates the area that a ScrollWindowEx left uncovered, and by the measuring tool's request (window.__app.settingsRedraw, sigengine_idle.c ss_g3_redraw_tree). */
+ * ss_imp_InvalidateRect when the caller invalidates the area that a ScrollWindowEx left uncovered. */
 void ss_win_redraw_tree(uint64_t hwnd)
 {
     int64_t root = live_index(hwnd), d;

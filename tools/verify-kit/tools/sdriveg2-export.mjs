@@ -510,15 +510,6 @@ async function runOp(op0) {
       log(`meterRate ${res.name}: ${res.error ?? `${res.changesPerSec?.toFixed(1)} changes/s over ${res.frames} frames (${res.rafPerSec?.toFixed(1)} rAF/s), errors ${res.errs}${res.lastErr ? ' ' + res.lastErr : ''}`}`);
       break;
     }
-    case 'burst': {
-      // gpu1: `n` pointer moves from (x,y) to (x2,y2), sent through the page's own sendRaw (the road a real pointer takes: tracker -> SAB ring -> the engine's input thread), `per` of them in one task, `gapMs` between tasks.
-      // The button must already be held (op down). A guest that is slower than the pointer sees several moves between two paints.
-      const n = op.n ?? 100, per = op.per ?? 10, gap = op.gapMs ?? 0;
-      const r = await B.evAsync(`(async () => { const a = window.__app; let sent = 0; for (let i = 1; i <= ${n}; i += ${per}) { for (let j = i; j < i + ${per} && j <= ${n}; j++) { const x = Math.round(${op.x} + (${op.x2} - ${op.x}) * j / ${n}), y = Math.round(${op.y} + (${op.y2} - ${op.y}) * j / ${n}); a.sendRaw({ k: 'mouse', kind: 1, x, y, data: 0 }); sent++; } await new Promise((r) => setTimeout(r, ${gap})); } return sent; })()`);
-      lastPos = { x: op.x2, y: op.y2 };
-      (ctx.bursts ??= []).push({ n, per, gap, sent: r });
-      break;
-    }
     case 'cmpShot': {
       // gpu1: the browser's own picture of the desktop element (CDP clip / WebDriver screenshot) against the compositor's picture as the presenter last read it (peek). Needs a 1:1 scale (viewport width = guest width + 340).
       // Differences are counted by pixel (any of R, G, B), with the bounding box and a 6x8 grid, so that a stale canvas, a stale browser surface or an animated area can be told apart by where they are.
@@ -526,7 +517,7 @@ async function runOp(op0) {
       geo = await geometry();
       const file = path.join(OUT, `${op.name}.png`);
       await B.shot(file, BROWSER === 'chrome' ? { x: geo.x, y: geo.y, width: geo.w, height: geo.h } : undefined);
-      const peek = await B.evAsync(op.gl ? 'window.__app.deskGlPixelsBase64()' : 'window.__app.deskDumpBase64(true)');
+      const peek = await B.evAsync('window.__app.deskDumpBase64(true)');
       const pk = Buffer.from(peek.base64, 'base64');
       const png = decodePng(fs.readFileSync(file)); const sh = toRgba(png);
       const ox = BROWSER === 'chrome' ? 0 : Math.round(geo.x), oy = BROWSER === 'chrome' ? 0 : Math.round(geo.y);
@@ -567,22 +558,6 @@ async function runOp(op0) {
       const d = (k) => (st0 && st1 ? st1[k] - st0[k] : null); const cpu = cpuDiff(c0, c1);
       const pres = d('presents');
       (ctx.measures ??= []).push({ name: op.name ?? 'dragMeasure', wallS: +wall.toFixed(2), moves, movesPerS: +(moves / wall).toFixed(1), presents: pres, presentsPerS: pres === null ? null : +(pres / wall).toFixed(2), rectsPerS: st0 ? +(d('rects') / wall).toFixed(2) : null, mpxPerS: st0 ? +(d('pixels') / wall / 1e6).toFixed(3) : null, composeMsPerPresent: pres ? +(d('composeMs') / pres).toFixed(3) : null, putMsPerPresent: pres ? +(d('putMs') / pres).toFixed(3) : null, wholeFrames: d('whole'), cpuS: cpu, workerMsPerPresent: pres ? +(1000 * cpu.worker / pres).toFixed(2) : null, workerMsPerMove: moves ? +(1000 * cpu.worker / moves).toFixed(2) : null, workerBusyFrac: +(cpu.worker / wall).toFixed(3), ...(st1 && st1.draws !== undefined ? { gl: { drawMsPerPresent: pres ? +(d('drawMs') / pres).toFixed(3) : null, uploadsPerPresent: pres ? +(d('uploads') / pres).toFixed(2) : null, drawsPerPresent: pres ? +(d('draws') / pres).toFixed(2) : null, uploadMBPerS: +(d('uploadBytes') / wall / 1e6).toFixed(2), texAllocs: d('texAllocs') } } : {}), load0: ld0, load1: ld1 });
-      break;
-    }
-    case 'glcmp': {
-      // gpu1: the WebGL canvas read back (the scene drawn again, readPixels) against the CPU compositor's whole picture drawn from the window table at the next moment (dump). Counts the pixels that differ in R, G or B, the largest channel difference, the bounding box and a 6x8 grid.
-      const gl = await B.evAsync('window.__app.deskGlPixelsBase64()');
-      const cpu = await B.evAsync('window.__app.deskDumpBase64(false)');
-      const a = Buffer.from(gl.base64, 'base64'), b = Buffer.from(cpu.base64, 'base64');
-      const W = cpu.width, H = cpu.height;
-      if (gl.width !== W || gl.height !== H) { (ctx.glcmps ??= []).push({ name: op.name, error: `size ${gl.width}x${gl.height} vs ${W}x${H}` }); break; }
-      let n = 0, mx = 0, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1; const grid = Array.from({ length: 6 }, () => Array(8).fill(0)); const hist = {};
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        const j = (y * W + x) * 4; const d = Math.max(Math.abs(a[j] - b[j]), Math.abs(a[j + 1] - b[j + 1]), Math.abs(a[j + 2] - b[j + 2]));
-        if (d > 0) { n++; if (d > mx) mx = d; hist[d] = (hist[d] ?? 0) + 1; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; grid[Math.min(5, (y * 6 / H) | 0)][Math.min(7, (x * 8 / W) | 0)]++; }
-      }
-      (ctx.glcmps ??= []).push({ name: op.name, differing: n, maxChannelDiff: mx, box: n ? [x0, y0, x1 + 1, y1 + 1] : null, grid, hist: Object.fromEntries(Object.entries(hist).sort((p, q) => q[1] - p[1]).slice(0, 6)) });
-      if (op.save) { fs.writeFileSync(path.join(OUT, `${op.name}-gl.png`), encodePng(a, W, H)); fs.writeFileSync(path.join(OUT, `${op.name}-cpu.png`), encodePng(b, W, H)); }
       break;
     }
     case 'seqMeasure': {
@@ -751,7 +726,7 @@ try {
       const loadStart = Number(fs.readFileSync('/proc/loadavg', 'utf8').split(' ')[0]);
       const ioAvg10 = () => { try { return Number(/avg10=([\d.]+)/.exec(fs.readFileSync('/proc/pressure/io', 'utf8'))[1]); } catch { return null; } };
       const ioStart = ioAvg10();
-      ctx.evals = undefined; sent.length = 0; held = 0; ctx.menuCycles = undefined; ctx.expects = []; ctx.openedTitle = undefined; ctx.listed = undefined; ctx.dragRates = undefined; ctx.profs = undefined; ctx.mems = undefined; ctx.hashes = undefined; ctx.pics = undefined; ctx.bursts = undefined; ctx.cmpShots = undefined; ctx.glcmps = undefined; ctx.describes = undefined; ctx.logs = undefined; ctx.marks = undefined; ctx.measures = undefined;
+      ctx.evals = undefined; sent.length = 0; held = 0; ctx.menuCycles = undefined; ctx.expects = []; ctx.openedTitle = undefined; ctx.listed = undefined; ctx.dragRates = undefined; ctx.profs = undefined; ctx.mems = undefined; ctx.hashes = undefined; ctx.pics = undefined; ctx.cmpShots = undefined; ctx.describes = undefined; ctx.logs = undefined; ctx.marks = undefined; ctx.measures = undefined;
       await B.goto(URL0); geo = null;
       await sleep(2000);
       const ops = [{ op: 'waitIdle', ms: 600000, minIdles: 20 }, { op: 'wait', ms: 1500 }, ...sc.ops];
@@ -761,7 +736,7 @@ try {
       const row = {
         name: sc.name, what: sc.what, rep, seconds: Math.round((Date.now() - t0) / 1000), firstIdleMs: st.idleAt ?? null, stopped: !!r.ended, state: st.state,
         opErrors: (r.results ?? []).map((x) => `${x.op.op}: ${x.error}`), error: r.error ?? null,
-        evals: ctx.evals, menuCycles: ctx.menuCycles, expects: ctx.expects, openedTitle: ctx.openedTitle, listed: ctx.listed, dragRates: ctx.dragRates, profs: ctx.profs, traces: ctx.traces, mems: ctx.mems, hashes: ctx.hashes, pics: ctx.pics, bursts: ctx.bursts, cmpShots: ctx.cmpShots, glcmps: ctx.glcmps, describes: ctx.describes, logs: ctx.logs, measures: ctx.measures,
+        evals: ctx.evals, menuCycles: ctx.menuCycles, expects: ctx.expects, openedTitle: ctx.openedTitle, listed: ctx.listed, dragRates: ctx.dragRates, profs: ctx.profs, traces: ctx.traces, mems: ctx.mems, hashes: ctx.hashes, pics: ctx.pics, cmpShots: ctx.cmpShots, describes: ctx.describes, logs: ctx.logs, measures: ctx.measures,
       };
       if (r.ended) { row.exitText = (r.ended.exitText ?? '').slice(0, 400); row.beaconExit = r.ended.beaconExit; row.tail = r.ended.tail; row.inputs = r.inputs; }
       try { row.prunedLines = (await jev("window.__app.engineLog().filter((l) => /pruned function/.test(l)).length")); row.screen = await jev('(() => { const a = window.__app; const g = a.screen && a.screen.guest; const r = document.getElementById("desktop").getBoundingClientRect(); return { guest: g, reported: a.screen && a.screen.reported, desktop: [r.width, r.height], viewport: [innerWidth, innerHeight] }; })()'); } catch { /* none */ }

@@ -46,7 +46,7 @@ import { openRegState, type RegState } from './regstore.ts';
 import { MidiDevices } from './midi-devices.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
-import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
+import { setAsioStatsReader, stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -133,9 +133,6 @@ async function handle(m: ToWorker): Promise<void> {
       break;
     case 'guest-text':
       guestText(m.markers, m.radius, m.minRun);
-      break;
-    case 'settings-redraw':
-      if (fruity?.redrawTree(m.lid)) driver?.wake();
       break;
     case 'window-api-trace':
       fruity?.windowApiTrace(m.on);
@@ -290,7 +287,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     activeWebView2Ids.add(ev.id);
     post({ t: 'webview2-op', ...ev });
   });
-  (globalThis as unknown as { fleAudioAsioStats?: () => AsioStatsSnapshot | null }).fleAudioAsioStats = readAsioStats;
+  setAsioStatsReader(readAsioStats);
   log(
     'info',
     `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
