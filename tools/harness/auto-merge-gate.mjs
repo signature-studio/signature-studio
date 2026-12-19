@@ -1307,31 +1307,40 @@ export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = nul
   const num = Number(prNum);
   const shaLower = String(headSha ?? '').toLowerCase();
   try {
-    let rawAlerts = ghApiPaginateArray(
+    const headAlerts = ghApiPaginateArray(
       `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/head`)}&state=open&tool_name=CodeQL`,
       null,
       execGh,
     );
-    if (rawAlerts.length === 0 && Number(codeQlRun?.output?.annotations_count ?? 0) > 0) {
-      rawAlerts = ghApiPaginateArray(
+    let mergeAlerts = [];
+    try {
+      mergeAlerts = ghApiPaginateArray(
         `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/merge`)}&state=open&tool_name=CodeQL`,
         null,
         execGh,
       );
+    } catch {
+      /* merge ref may not exist yet or have no SARIF upload */
     }
-    const alerts = rawAlerts
-      .filter((a) => isCodeQlAlertBlocking(a, codeQlTool))
-      .map((a) => ({
-        number: Number.isInteger(a?.number) ? a.number : null,
-        ruleId: String(a?.rule?.id ?? ''),
-        title: String(a?.rule?.description || a?.rule?.name || a?.rule?.id || 'CodeQL alert'),
-        severity: String(a?.rule?.severity ?? ''),
-        securitySeverity: String(a?.rule?.security_severity_level ?? ''),
-        path: String(a?.most_recent_instance?.location?.path ?? ''),
-        line: Number(a?.most_recent_instance?.location?.start_line ?? 0) || null,
-        message: String(a?.most_recent_instance?.message?.text ?? ''),
-        url: String(a?.html_url ?? ''),
-      }));
+    const mergedByKey = new Map();
+    for (const a of [...headAlerts, ...mergeAlerts]) {
+      if (!isCodeQlAlertBlocking(a, codeQlTool)) continue;
+      const key = Number.isInteger(a?.number)
+        ? `num:${a.number}`
+        : `${String(a?.rule?.id ?? '')}:${String(a?.most_recent_instance?.location?.path ?? '')}:${Number(a?.most_recent_instance?.location?.start_line ?? 0)}`;
+      if (!mergedByKey.has(key)) mergedByKey.set(key, a);
+    }
+    const alerts = [...mergedByKey.values()].map((a) => ({
+      number: Number.isInteger(a?.number) ? a.number : null,
+      ruleId: String(a?.rule?.id ?? ''),
+      title: String(a?.rule?.description || a?.rule?.name || a?.rule?.id || 'CodeQL alert'),
+      severity: String(a?.rule?.severity ?? ''),
+      securitySeverity: String(a?.rule?.security_severity_level ?? ''),
+      path: String(a?.most_recent_instance?.location?.path ?? ''),
+      line: Number(a?.most_recent_instance?.location?.start_line ?? 0) || null,
+      message: String(a?.most_recent_instance?.message?.text ?? ''),
+      url: String(a?.html_url ?? ''),
+    }));
     return { verified: true, alerts };
   } catch {
     // Fallback when App lacks security_events:read — use check-run annotations & github-advanced-security PR comments.

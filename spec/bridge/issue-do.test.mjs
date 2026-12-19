@@ -69,7 +69,31 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
 
     const closed = store.applyEvent(
       1,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 2,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+          },
+          {
+            issueNumber: 4,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [],
+          },
+        ],
+      },
       T0 + 1000,
     );
     assert.equal(closed.record.state, 'Done');
@@ -683,21 +707,36 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
           authorTrusted: true,
           blockedBy: [3002],
         },
+        {
+          issueNumber: 3013,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3001],
+        },
+        {
+          issueNumber: 3014,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+        },
       ],
       T0,
     );
-    // (a) GraphQL outage (no liveDependents): #3010 stays strictly Halted
+    // (a) GraphQL outage (no liveDependents): BOTH Halted #3010 and Backlog #3013 stay strictly held
     const close3001 = storeFc.applyEvent(
       3001,
       { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
       T0 + 2000,
     );
     assert.equal(storeFc.getIssue(3010)?.state, 'Halted');
+    assert.equal(storeFc.getIssue(3013)?.state, 'Backlog');
     assert.equal(
-      close3001.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3010),
+      close3001.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
-    // (b) failClosed sentinel on #3012 + (c) body-only blocker on #3011 (absent from liveDependents)
+    // (b) failClosed sentinel on #3012 + (c) body-only blockers on Halted #3011 & Backlog #3014 (absent from liveDependents)
     const close3002 = storeFc.applyEvent(
       3002,
       {
@@ -722,6 +761,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(storeFc.getIssue(3011)?.state, 'Halted');
     assert.equal(storeFc.getIssue(3012)?.state, 'Backlog');
     assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
+    assert.equal(storeFc.getIssue(3014)?.state, 'Backlog');
     assert.equal(
       close3002.effects.some((e) => e.kind === 'dispatch-worker'),
       false,

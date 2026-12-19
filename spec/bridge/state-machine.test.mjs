@@ -481,12 +481,39 @@ describe('FSM state-machine.ts', () => {
       assert.equal(r.effects.length, 0);
     }
 
-    // Blocker unblock
+    // Blocker unblock (fail-closed unless live needs-owner absence is verified)
     const blocked = createInitialIssueRecord(206, { isTask: true, authorTrusted: true, blockedBy: [10, 20] }, T0);
-    const b1 = transition(blocked, 206, { type: 'blocker.closed', blockerNumber: 10, killSwitch: false }, T0 + 10);
+    const b1 = transition(
+      blocked,
+      206,
+      { type: 'blocker.closed', blockerNumber: 10, hasNeedsOwnerLabel: false, killSwitch: false },
+      T0 + 10,
+    );
     assert.equal(b1.next.state, 'Backlog');
     assert.deepEqual(b1.next.blockedBy, [20]);
-    const b2 = transition(b1.next, 206, { type: 'blocker.closed', blockerNumber: 20, killSwitch: false }, T0 + 20);
+    // Without live label verification (hasNeedsOwnerLabel omitted) or with needs-owner=true, Backlog stays held fail-closed
+    const b2Unverified = transition(
+      b1.next,
+      206,
+      { type: 'blocker.closed', blockerNumber: 20, killSwitch: false },
+      T0 + 15,
+    );
+    assert.equal(b2Unverified.next.state, 'Backlog');
+    assert.equal(b2Unverified.effects.length, 0);
+    const b2NeedsOwner = transition(
+      b1.next,
+      206,
+      { type: 'blocker.closed', blockerNumber: 20, hasNeedsOwnerLabel: true, killSwitch: false },
+      T0 + 16,
+    );
+    assert.equal(b2NeedsOwner.next.state, 'Backlog');
+    assert.equal(b2NeedsOwner.effects.length, 0);
+    const b2 = transition(
+      b1.next,
+      206,
+      { type: 'blocker.closed', blockerNumber: 20, hasNeedsOwnerLabel: false, killSwitch: false },
+      T0 + 20,
+    );
     assert.equal(b2.next.state, 'Running');
     assert.deepEqual(b2.next.blockedBy, []);
   });

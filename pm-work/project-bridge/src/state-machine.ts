@@ -322,7 +322,10 @@ export const transition = (
       }
       const blockedBy = fromLiveGraph
         ? uniqueSorted(event.liveOpenBlockedBy!.filter((n) => n !== event.blockerNumber))
-        : base.blockedBy.filter((n) => n !== event.blockerNumber);
+        : uniqueSorted([
+            ...base.blockedBy.filter((n) => n !== event.blockerNumber),
+            ...(event.additionalOpenBlockedBy ?? []).filter((n) => n !== event.blockerNumber),
+          ]);
       const updated: IssueRecord = {
         ...base,
         nodeId: event.nodeId ?? base.nodeId,
@@ -331,19 +334,21 @@ export const transition = (
         blockedBy,
         updatedAt: now,
       };
+      // Fail-closed: never auto-launch Backlog or Halted tasks on blocker.closed unless live GitHub
+      // positively verified that the needs-owner label is absent (event.hasNeedsOwnerLabel === false).
       if (
         blockedBy.length > 0 ||
         !updated.isTask ||
         !updated.authorTrusted ||
         updated.activePrNumber !== null ||
-        event.hasNeedsOwnerLabel === true
+        event.hasNeedsOwnerLabel !== false
       ) {
         return { next: updated, effects: [] };
       }
       if (updated.state === "Backlog" && updated.haltedReason === null) {
         return launchWorker(updated, "unblocked", now, event.killSwitch);
       }
-      if (updated.state === "Halted" && event.hasNeedsOwnerLabel === false) {
+      if (updated.state === "Halted") {
         return launchWorker(
           resetCycleCounters(updated, true),
           "unblocked-retry",

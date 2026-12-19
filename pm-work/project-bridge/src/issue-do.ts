@@ -713,6 +713,16 @@ export class BridgeSqlStore {
     return rows[0] ? rowToIssue(rows[0]) : null;
   }
 
+  listDependents(blockerNumber: number): number[] {
+    return this.#sql
+      .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
+      .toArray()
+      .map(rowToIssue)
+      .filter((dep) => dep.blockedBy.includes(blockerNumber))
+      .map((dep) => dep.issueNumber)
+      .sort((a, b) => a - b);
+  }
+
   listIssues(state?: IssueState): IssueRecord[] {
     const rows = state
       ? this.#sql
@@ -901,7 +911,12 @@ export class BridgeSqlStore {
                 killSwitch,
                 ...(live
                   ? {
-                      liveOpenBlockedBy: live.openBlockedBy,
+                      ...(live.openBlockedBy !== undefined
+                        ? { liveOpenBlockedBy: live.openBlockedBy }
+                        : {}),
+                      ...(live.additionalOpenBlockedBy !== undefined
+                        ? { additionalOpenBlockedBy: live.additionalOpenBlockedBy }
+                        : {}),
                       hasNeedsOwnerLabel: live.hasNeedsOwnerLabel,
                       isTask: live.isTask,
                       authorTrusted: live.authorTrusted,
@@ -918,7 +933,14 @@ export class BridgeSqlStore {
             allEffects.push(...depRes.effects);
           }
           for (const live of liveByIssue.values()) {
-            if (processed.has(live.issueNumber) || !live.isOpen || live.failClosed) continue;
+            if (
+              processed.has(live.issueNumber) ||
+              !live.isOpen ||
+              live.failClosed ||
+              live.openBlockedBy === undefined
+            ) {
+              continue;
+            }
             const existingDep = this.getIssue(live.issueNumber);
             if (existingDep?.state === "Done") continue;
             const depRes = transition(
@@ -1519,6 +1541,14 @@ export class BridgeStateDO extends DurableObject<Env> {
       const pr = (await request.json()) as PrRecord;
       this.#store.upsertDependabotPr(pr);
       return Response.json({ ok: true, pr });
+    }
+
+    if (request.method === "GET" && url.pathname.startsWith("/dependents/")) {
+      const blockerNum = Number(url.pathname.slice("/dependents/".length));
+      if (!Number.isInteger(blockerNum) || blockerNum <= 0) {
+        return Response.json({ issueNumbers: [] });
+      }
+      return Response.json({ issueNumbers: this.#store.listDependents(blockerNum) });
     }
 
     if (request.method === "GET" && url.pathname.startsWith("/issue/")) {

@@ -772,6 +772,30 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       }
       if (u.includes('/graphql')) {
         const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blocking(')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_78',
+                        number: 78,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 77, state: 'CLOSED' }] },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
         if (q.includes('addProjectV2ItemById')) {
           return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_77' } } } });
         }
@@ -1982,13 +2006,13 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(bounce2.duplicate, true);
       assert.equal(bounce2.effects, 0);
 
-      // 4. Bug 1 fail-closed on GraphQL failure: when blocking query errors on issues.closed,
-      //    a SQL-tracked Halted (identical_failure) task MUST stay strictly Halted (never auto-relaunched)!
+      // 4. Bug 1 fail-closed on GraphQL failure & body-text-only dependents (both Halted and Backlog + needs-owner):
       await stub.fetch('https://do/seed', {
         method: 'POST',
         body: JSON.stringify({
           issues: [
             { issueNumber: 2521, nodeId: 'I_2521', state: 'Running', isTask: true, authorTrusted: true },
+            { issueNumber: 2522, nodeId: 'I_2522', state: 'Running', isTask: true, authorTrusted: true },
             {
               issueNumber: 2399,
               nodeId: 'I_2399',
@@ -1998,19 +2022,80 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
               blockedBy: [2521],
               haltedReason: 'identical_failure',
             },
+            {
+              issueNumber: 2398,
+              nodeId: 'I_2398',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2521],
+            },
+            {
+              issueNumber: 2397,
+              nodeId: 'I_2397',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2522],
+            },
+            {
+              issueNumber: 2396,
+              nodeId: 'I_2396',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2522],
+            },
           ],
         }),
       });
       const prevHandler = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
-        if (
-          String(url).includes('/graphql') &&
-          String(JSON.parse(String(init?.body ?? '{}')).query ?? '').includes('blocking(')
-        ) {
-          return Response.json({ errors: [{ message: 'transient graphql outage' }] });
+        const u = String(url);
+        if (u.includes('/graphql')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          const q = String(parsed.query ?? '');
+          if (q.includes('blocking(') && parsed.variables?.num === 2521) {
+            return Response.json({ errors: [{ message: 'transient graphql outage' }] });
+          }
+          if (q.includes('blocking(') && parsed.variables?.num === 2522) {
+            return Response.json({
+              data: {
+                repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
+          }
+          if (q.includes('blockedBy(')) {
+            return Response.json({
+              data: {
+                repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
+          }
+        }
+        if ((init?.method ?? 'GET') === 'GET' && u.endsWith('/issues/2397')) {
+          return Response.json({
+            number: 2397,
+            node_id: 'I_2397',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [{ name: 'needs-owner' }],
+          });
+        }
+        if ((init?.method ?? 'GET') === 'GET' && u.endsWith('/issues/2396')) {
+          return Response.json({
+            number: 2396,
+            node_id: 'I_2396',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [],
+          });
         }
         return prevHandler(url, init);
       };
+      // (a) GraphQL outage on #2521: BOTH Halted #2399 and Backlog #2398 stay held (0 dispatches)
       const close2521 = await send(
         'issues',
         {
@@ -2028,11 +2113,39 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         'del-2521-close-gql-err',
       );
       assert.equal(close2521.state, 'Done');
-      const rec2399 = (await (await stub.fetch('https://do/issue/2399')).json()).issue;
-      assert.equal(rec2399.state, 'Halted');
+      assert.equal((await (await stub.fetch('https://do/issue/2399')).json()).issue.state, 'Halted');
+      assert.equal((await (await stub.fetch('https://do/issue/2398')).json()).issue.state, 'Backlog');
       assert.equal(
-        postedComments.some((c) => c.url.endsWith('/issues/2399/comments')),
+        postedComments.some((c) => c.url.endsWith('/issues/2399/comments') || c.url.endsWith('/issues/2398/comments')),
         false,
+      );
+      // (c) Body-text-only blockers on #2522: Backlog #2397 WITH needs-owner stays held; Backlog #2396 WITHOUT needs-owner launches!
+      const close2522 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2522,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2522',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2522-close-body-only',
+      );
+      assert.equal(close2522.state, 'Done');
+      assert.equal((await (await stub.fetch('https://do/issue/2397')).json()).issue.state, 'Backlog');
+      assert.equal((await (await stub.fetch('https://do/issue/2396')).json()).issue.state, 'Running');
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2397/comments')),
+        false,
+      );
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2396/comments') && c.body.includes('"reason":"unblocked"')),
+        true,
       );
     } finally {
       globalThis.fetch = prevFetch;

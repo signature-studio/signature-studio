@@ -1,6 +1,6 @@
 # docs/HARNESS_V3.md — Harness V3 Architecture
 
-Maintainer reference for the autonomous harness. Worker rules live in `AGENTS.md`, owner directives in `pm-work/ledger/instructions.tsv` (`L-*`), agent design decisions in `docs/DECISIONS.md` (`ADR-*`). This file does not restate any of them. Harness V3 was adopted in ADR-008 through ADR-011.
+Maintainer reference for Harness V3 (ADR-008–ADR-011). Worker rules live in `AGENTS.md`, owner directives in `pm-work/ledger/instructions.tsv` (`L-*`), designs in `docs/DECISIONS.md` (`ADR-*`).
 
 ## 1. Components
 
@@ -12,19 +12,19 @@ Maintainer reference for the autonomous harness. Worker rules live in `AGENTS.md
 | Guards | `guard/{scan,flags,judge,deploy-lint}.sh` | Policy scanners and the worker judge. |
 | Specs | `spec/ci/`, `spec/harness/`, `spec/bridge/` | Behavioral tests. No source-string or line-count locks. |
 
-GitHub comments are human-readable logs only. The bridge never rebuilds state by scanning comment history; it reads only the line-1 markers defined in §5 from the one trusted author for each marker.
+GitHub comments are logs only. The bridge never scans comment history to rebuild state; it reads only §5 line-1 markers from each trusted author.
 
 ## 2. Issue state machine (`BridgeStateDO`)
 
-States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 `Status` mirrors the state: `Halted` shows as `Backlog` with the `needs-owner` label.
+States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 `Status` mirrors state; `Halted` shows `Backlog` + `needs-owner`).
 
 | From | Event | Guard | To | Effects |
 |---|---|---|---|---|
 | (new) | `issue.opened`/typed | Task, trusted author, no blockers | `Ready`→`Running` | dispatch `worker` (`attempt=1`, `primary`) |
 | (new) | `issue.opened`/typed | Task, trusted author, blockers | `Backlog` | — |
-| `Backlog` | `blocker.closed` | blockers empty, not halted | `Ready`→`Running` | dispatch `worker` |
+| `Backlog` | `blocker.closed` | blockers empty, live `needs-owner` absent, not halted | `Ready`→`Running` | dispatch `worker` |
 | `Backlog`/`Halted` | `operator.reset` (Project → `Ready`) | trusted operator, Task, trusted author, no blockers, no open PR | `Ready`→`Running` | reset cycle counters and `halted_reason` |
-| `Halted` | `blocker.closed` | blockers empty, reason ≠ `needs_owner` | `Ready`→`Running` | reset cycle counters |
+| `Halted` | `blocker.closed` | blockers empty, live `needs-owner` absent | `Ready`→`Running` | reset cycle counters (keep `attemptCount`, `slow_used`) |
 | `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, lease = now + 130m |
 | `Running` | `worker.pr_opened` | current attempt/fresh SHA | `InReview` | record PR/SHA, clear lease |
 | `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` | no substantive count; 60s backoff |
@@ -36,7 +36,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 | `InReview` | checks green + `oc-pm` approved | once per SHA | `InReview` | dispatch `review-recheck` (`auto-merge`) |
 | `InReview` | `pr.closed_unmerged` | — | `Ready`→`Running` | clear PR |
 | `InReview`/`Running` | `operator.sendback` | trusted operator (`Running`: only after lease expires) | `Running` | `reason=operator-sendback` |
-| any | `issue.closed` | — | `Done` | unblock dependents in one SQL transaction; on `completed` Task, dispatch `pm` (`replenish`) |
+| any | `issue.closed` | — | `Done` | unblock SQL+live `blocking` dependents in one tx (fail-closed on `needs-owner`; hydrates unseeded Tasks); `completed` Task → `pm` (`replenish`) |
 | `Done` (closed issue) | `pull_request` `opened`/`reopened` (`agent/issue-N`) | verified `oc-worker[bot]` same-repo PR (`L-126`) | `Done` | close orphan PR with idempotent `<!-- harness-v3:orphan-pr-closed issue=#N -->` comment; keep Project `Done` |
 
 ## 3. Halts and escalation
@@ -45,7 +45,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted`. Project #3 
 - `L-113` single slow escalation: when the first threshold is hit on `primary`, run exactly one more attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`). If it hits a threshold again, the issue goes to `Halted` with `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner`, Project → `Backlog`, label `needs-owner`, and one human summary comment.
 - Decompose: when `substantive_failures % 3 == 0`, `decompose_request_count < 3`, and `pm_decomposed_count < 3`, dispatch `pm` with `mode=decompose`.
 - Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive and never move an issue toward a halt.
-- Only a trusted-operator reset or a blocker closing (when not `needs_owner`) restarts a `Halted` issue. Cron never does.
+- Only a trusted-operator reset or blocker close with live `needs-owner` absent restarts `Halted`. Cron never does.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
 
@@ -62,7 +62,7 @@ Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): every 
 
 ## 5. Comment contracts
 
-**Dispatch** (bridge → `dispatch.yml`). Author: `oc-bridge-for-signature-studio[bot]`. Line 1 of the comment is exactly `<!-- harness-v3:dispatch {json} -->` with compact single-line JSON, ≤ 2 KB. Free human text may follow on later lines.
+**Dispatch** (bridge → `dispatch.yml`). Author: `oc-bridge-for-signature-studio[bot]`. Line 1: `<!-- harness-v3:dispatch {json} -->` (compact single-line JSON, ≤ 2 KB; optional text after).
 
 | `target` | Posted on | Payload |
 |---|---|---|
@@ -76,11 +76,11 @@ Validation (any violation → reject, no dispatch):
 - `issue`/`pr`: int ≥ 1. `attempt`: int 1..99. `model_tier` ∈ `primary|slow`. `head_sha`: `^[0-9a-f]{40}$`. `reason`: `^[A-Za-z0-9 _.:/#-]{0,200}$`. `idempotency_key`: `^[A-Za-z0-9._:-]{1,128}$`, unique per launch (e.g. `worker:123:3`) because it is also the concurrency group.
 - review-recheck `mode` ∈ `review|auto-merge`. pm `mode` ∈ `replenish|decompose|client-error`.
 
-**Report** (Actions → bridge). Actions never calls `POST /internal/report`, which would need a new repo secret and is outside Path B. The only channel is a comment on the Issue, authored by `oc-worker-for-signature-studio[bot]` (the bridge trusts only that login), whose line 1 is `<!-- harness-v3:report {json} -->`:
+**Report** (Actions → bridge). Actions never calls `POST /internal/report` (outside Path B). Channel: Issue comment by `oc-worker-for-signature-studio[bot]` with line 1 `<!-- harness-v3:report {json} -->`:
 
 `{"event":"worker.pr_opened"|"worker.failed"|"pm.done"|"pm.failed","issue":N,"attempt":A,"idempotency_key":"<echo of dispatch key>","run_id":<int>,"pr":M (pr_opened only),"stage":"infra|agent|judge|diff-review|open-pr" (failed only),"signature":"<16-hex sha256 prefix of normalized failure>" (failed only)}`
 
-`stage=infra` is not counted as substantive.
+`stage=infra` is non-substantive. `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) on CodeQL-blocked PRs → `ci.failed` (`CodeQL`).
 
 ## 6. Cron allowlist (`HRN-19`, `L-115`)
 

@@ -56,7 +56,10 @@ export interface LiveBlockedDependent {
   isTask: boolean;
   authorTrusted: boolean;
   hasNeedsOwnerLabel: boolean;
-  openBlockedBy: number[];
+  /** Authoritative open native blockedBy when discovered via GitHub `blocking` connection; omitted for SQL-only label verification. */
+  openBlockedBy?: number[];
+  /** Extra open native blockers unioned with DO blockedBy for SQL-only dependents. */
+  additionalOpenBlockedBy?: number[];
   failClosed?: boolean;
 }
 
@@ -73,6 +76,7 @@ export type TransitionEvent =
       type: "blocker.closed";
       blockerNumber: number;
       liveOpenBlockedBy?: number[];
+      additionalOpenBlockedBy?: number[];
       hasNeedsOwnerLabel?: boolean;
       isTask?: boolean;
       authorTrusted?: boolean;

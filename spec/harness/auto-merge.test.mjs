@@ -1282,6 +1282,17 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(isCodeQlAlertBlocking(alert279, rules28476868.codeQlTool), false);
     assert.equal(isCodeQlAlertBlocking({ ...alert280, state: 'fixed' }, rules28476868.codeQlTool), false);
 
+    // Both head and merge refs are queried and merged so a non-blocking alert on head never masks a blocking alert on merge
+    const mergedRefAlerts = fetchCodeQlBlockingDetails(REPO, 2559, HEAD_SHA, null, rules28476868.codeQlTool, (args) => {
+      const ep = args[args.length - 1];
+      if (ep.includes(encodeURIComponent('refs/pull/2559/head'))) return JSON.stringify([[alert279]]);
+      if (ep.includes(encodeURIComponent('refs/pull/2559/merge'))) return JSON.stringify([[alert280]]);
+      throw new Error(`unexpected gh call: ${args.join(' ')}`);
+    });
+    assert.equal(mergedRefAlerts.verified, true);
+    assert.equal(mergedRefAlerts.alerts.length, 1);
+    assert.equal(mergedRefAlerts.alerts[0].number, 280);
+
     // 2. End-to-end runCheckAndMerge on armed worker PR #2559 blocked by CodeQL alert #280:
     //    disarms stale auto-merge and posts bounded <!-- harness-v3:codeql-blocked --> bounce on Issue #2174
     const pr2559 = makeWorkerPr({
