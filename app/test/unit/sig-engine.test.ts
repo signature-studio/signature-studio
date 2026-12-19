@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
-import { classifyEngineError, SigEngine, type EngineAssets, type EngineHost } from '../../src/engine/sig-engine.ts';
+import {
+  classifyEngineError,
+  dropFileList,
+  SigEngine,
+  type EngineAssets,
+  type EngineHost,
+} from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
 
 const u32 = (v: number): number[] => {
@@ -344,5 +350,90 @@ describe('SigEngine: exports that a bundle may lack, and strings the engine may 
       mem,
     );
     expect(eng.deskApi!.describe()).toBe('desk line');
+  });
+});
+
+describe('SigEngine: a file drop (Issue #2252 prerequisite; ss_g3_drop_files)', () => {
+  const withExports = async (ex: Record<string, unknown>, mem?: WebAssembly.Memory) => {
+    const eng = await SigEngine.create(manifest(), await assets(), host().h);
+    (eng as unknown as { instance: unknown }).instance = { exports: ex };
+    if (mem) (eng as unknown as { memory: unknown }).memory = mem;
+    return eng;
+  };
+  it('dropFileList gives UTF-16 code units, each name ended by NUL and the list by one more NUL (a surrogate pair is two units)', () => {
+    expect(Array.from(dropFileList(['a.wav', 'xy.flp'])!)).toEqual([
+      97, 46, 119, 97, 118, 0, 120, 121, 46, 102, 108, 112, 0, 0,
+    ]);
+    expect(Array.from(dropFileList(['日本', '𝄞'])!)).toEqual([0x65e5, 0x672c, 0, 0xd834, 0xdd1e, 0, 0]);
+  });
+  it('dropFileList refuses an empty list, an empty name (it would end the list) and a NUL inside a name', () => {
+    expect(dropFileList([])).toBeNull();
+    expect(dropFileList(['a.wav', ''])).toBeNull();
+    expect(dropFileList(['a\0b.wav'])).toBeNull();
+  });
+  it('dropFiles gives the list to ss_g3_drop_files in a malloc block, frees the block after the call, and answers whether the engine posted', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const calls: string[] = [];
+    let accept = 1;
+    const eng = await withExports(
+      {
+        malloc: (n: number) => {
+          calls.push(`malloc ${n}`);
+          return 1024;
+        },
+        free: (p: number) => {
+          calls.push(`free ${p}`);
+        },
+        ss_g3_drop_files: (x: number, y: number, list: number, units: number) => {
+          const words = Array.from(new Uint16Array(mem.buffer, list, units)).join(',');
+          calls.push(`drop ${x} ${y} ${list} ${units} ${words}`);
+          return accept;
+        },
+      },
+      mem,
+    );
+    expect(eng.dropFiles(150, 60, ['a.wav', 'xy.flp'])).toBe(true);
+    accept = 0;
+    expect(eng.dropFiles(150, 60, ['a.wav'])).toBe(false);
+    expect(calls).toEqual([
+      'malloc 28',
+      'drop 150 60 1024 14 97,46,119,97,118,0,120,121,46,102,108,112,0,0',
+      'free 1024',
+      'malloc 14',
+      'drop 150 60 1024 7 97,46,119,97,118,0,0',
+      'free 1024',
+    ]);
+  });
+  it('dropFiles is false, and allocates nothing, when the wasm lacks the drop export or the names are refused', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    let allocs = 0;
+    const malloc = () => {
+      allocs++;
+      return 1024;
+    };
+    const noExport = await withExports({ malloc, free: () => undefined }, mem);
+    expect(noExport.dropFiles(1, 2, ['a'])).toBe(false);
+    const eng = await withExports({ malloc, free: () => undefined, ss_g3_drop_files: () => 1 }, mem);
+    expect(eng.dropFiles(1, 2, [])).toBe(false);
+    expect(eng.dropFiles(1, 2, ['a', ''])).toBe(false);
+    expect(allocs).toBe(0);
+  });
+  it('the block is freed even when the engine throws', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const freed: number[] = [];
+    const eng = await withExports(
+      {
+        malloc: () => 2048,
+        free: (p: number) => {
+          freed.push(p);
+        },
+        ss_g3_drop_files: () => {
+          throw new Error('trap');
+        },
+      },
+      mem,
+    );
+    expect(() => eng.dropFiles(1, 2, ['a'])).toThrow('trap');
+    expect(freed).toEqual([2048]);
   });
 });
