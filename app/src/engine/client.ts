@@ -144,10 +144,11 @@ export class EngineClient {
   settingsRedraw(lid: number): void {
     this.send({ cmd: 'settings-redraw', lid });
   }
-  /** #1358 (a test aid): the text the engine's memory holds for the markers (read only; the Worker's guestText) */
+  /** #1358 (a test aid): the text the engine's memory holds for the markers (read only; the Worker's guestText). minRun: the shortest printable run that radius > 0 lists */
   guestText(
     markers: string[],
     radius = 0,
+    minRun = 2,
   ): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }> {
     return new Promise((res, rej) => {
       if (!this.worker || this.exitInfo) return rej(new Error(EngineClient.ENDED));
@@ -155,7 +156,7 @@ export class EngineClient {
         if (m.t === 'guest-text') res({ memBytes: m.memBytes, best: m.best, near: m.near });
         else if (m.t === 'desk-dump-error') rej(new Error(m.message));
       };
-      this.send({ cmd: 'guest-text', markers, radius });
+      this.send({ cmd: 'guest-text', markers, radius, minRun });
     });
   }
   /** C-6 (#1310, a test aid): the engine's window-API trace on or off (the answer is the engine's stderr, not a message) */
