@@ -817,9 +817,8 @@ static int env_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsigned 
 /* ---- the browser picker (decision 0193, fpick1, PROVISIONAL; always compiled since decision 0243) ----
  * The user is the person at the page. Show() hands the request to the page through ss_filedlg_host_pick (SYNCHRONOUS: it records the request and returns NULL at once). Then Show() waits cooperatively: while the answer is
  * NULL it gives the processor to the other guest threads (ss_thread_sleep, so the mixer keeps running) and polls the page through ss_filedlg_host_poll (an ASYNC import, JSPI: harness/web/filedlg/ss_filedlg_lib.js,
- * which also lets the host run its tasks; the native test supplies stubs). The answer comes back as text, one line per item: `<role> TAB <ptr> TAB <size> TAB <guest path, UTF-8>`, after a first line `OK` (or `CANCEL`, then the lines are ignored).
- * role R = a chosen file: its bytes were read into a malloc'd block (ptr, size) by the page's script and are put on the virtual volume here; E = an extra file of the same choice (a sibling of the project, put on
- * the volume, not part of the dialog's result); S = a Save target (no bytes yet; the engine writes it). The environment variables of the native harness (SS_FILEDLG_PICK*, SS_FILEDLG_SAVE*) are read first and win. */
+ * which also lets the host run its tasks). The answer is `OK`, then one line per item: role, host ID, size, FILETIME, and UTF-8 guest path, separated by tabs. R and E register metadata for files already in OPFS;
+ * S registers a Save target and D names a directory. The native harness picks from its environment first. */
 #ifdef __EMSCRIPTEN__
 extern const char *ss_filedlg_host_pick(const char *request_json);   /* the page's JS library (ss_filedlg_lib.js) */
 extern const char *ss_filedlg_host_poll(void);
@@ -827,7 +826,7 @@ extern const char *ss_filedlg_host_poll(void);
 #define SS_HAS_HOST_POLL 1
 #else
 int ss_vfs_make_dirs(const uint16_t *wdir) __attribute__((weak));
-int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size) __attribute__((weak));
+int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime) __attribute__((weak));
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data) __attribute__((weak));
 extern const char *ss_filedlg_host_pick(const char *request_json) __attribute__((weak));   /* a native link list may supply a stub (the tests); without it the harness environment answers */
 extern const char *ss_filedlg_host_poll(void) __attribute__((weak));
@@ -877,31 +876,25 @@ static char *utf16_to_utf8(const uint16_t *w, size_t *outlen)
 static struct { uint16_t *path; uint64_t size, wt, rep_size, rep_wt; int seen, reported; } saved[MAX_SAVED];
 static unsigned nsaved;
 static char saved_line[1024];
-static unsigned saved_track(const uint16_t *w)
+static void saved_track(const uint16_t *w)
 {
     unsigned i;
     uint16_t *c = wdup(w, ss_w_len(w));
-
-    for (i = 0; i < nsaved; i++)
-        if (ss_w_icmp(saved[i].path, ss_w_len(saved[i].path), c, ss_w_len(c)) == 0) { free(c); saved[i].seen = 0; return i; }
-    if (nsaved == MAX_SAVED) { free(saved[0].path); memmove(&saved[0], &saved[1], (MAX_SAVED - 1u) * sizeof saved[0]); nsaved--; }
-    memset(&saved[nsaved], 0, sizeof saved[0]);
-    saved[nsaved].path = c;
-    return nsaved++;
-}
-/* The project as it is when it is opened is the baseline: it is already reported, so the opening lists nothing; a write after it is reported like a Save. */
-static void saved_track_opened(const uint16_t *w)
-{
-    unsigned i = saved_track(w);
     uint64_t size = 0, wt = 0;
     unsigned opens = 0;
-    const uint8_t *data = NULL;
+    int exists = ss_vfs_file_state(w, &size, &opens, &wt, NULL) >= 2;
 
-    saved[i].reported = 0;
-    if (!ss_vfs_file_state(saved[i].path, &size, &opens, &wt, &data)) return;
-    saved[i].size = saved[i].rep_size = size;
-    saved[i].wt = saved[i].rep_wt = wt;
-    saved[i].seen = saved[i].reported = 1;
+    for (i = 0; i < nsaved; i++)
+        if (ss_w_icmp(saved[i].path, ss_w_len(saved[i].path), c, ss_w_len(c)) == 0) break;
+    if (i == nsaved) {
+        if (nsaved == MAX_SAVED) { free(saved[0].path); memmove(&saved[0], &saved[1], (MAX_SAVED - 1u) * sizeof saved[0]); i--; }
+        else nsaved++;
+    } else free(saved[i].path);
+    memset(&saved[i], 0, sizeof saved[0]);
+    saved[i].path = c;
+    saved[i].reported = exists;
+    saved[i].rep_size = size;
+    saved[i].rep_wt = wt;
 }
 static int is_project_path(const uint16_t *w)
 {
@@ -912,7 +905,7 @@ static int is_project_path(const uint16_t *w)
 
 void ss_filedlg_saved_write_open(const uint16_t *w)
 {
-    if (is_project_path(w)) saved_track_opened(w);
+    if (is_project_path(w)) saved_track(w);
 }
 
 #ifdef __EMSCRIPTEN__
@@ -921,8 +914,7 @@ void ss_filedlg_saved_write_open(const uint16_t *w)
 #else
 #define FPICK_EXPORT
 #endif
-/* For the Worker, at the engine's idle: NULL, or a line `<size> TAB <ptr of the bytes> TAB <guest path, UTF-8>` for a watched file (a Save target, or an opened project) whose write the engine has finished (the bytes stay
- * valid until the next write to the file; the caller copies them at once). A file that is written again later is reported again. */
+/* For the Worker at idle: NULL, or `<size> TAB <guest path>` for a completed OPFS save. */
 FPICK_EXPORT const char *ss_filedlg_saved_poll(void)
 {
     unsigned i;
@@ -930,10 +922,9 @@ FPICK_EXPORT const char *ss_filedlg_saved_poll(void)
     for (i = 0; i < nsaved; i++) {
         uint64_t size = 0, wt = 0;
         unsigned opens = 0;
-        const uint8_t *data = NULL;
         int same;
 
-        if (!ss_vfs_file_state(saved[i].path, &size, &opens, &wt, &data) || opens != 0 || size == 0 || data == NULL) { saved[i].seen = 0; continue; }
+        if (ss_vfs_file_state(saved[i].path, &size, &opens, &wt, NULL) != 2 || opens != 0) { saved[i].seen = 0; continue; }
         same = saved[i].seen && saved[i].size == size && saved[i].wt == wt;
         saved[i].size = size; saved[i].wt = wt; saved[i].seen = 1;
         if (!same || (saved[i].reported && saved[i].rep_size == size && saved[i].rep_wt == wt)) continue;
@@ -941,7 +932,7 @@ FPICK_EXPORT const char *ss_filedlg_saved_poll(void)
         {
             char *u = utf16_to_utf8(saved[i].path, NULL);
 
-            snprintf(saved_line, sizeof saved_line, "%llu\t%llu\t%s", (unsigned long long)size, (unsigned long long)(uintptr_t)data, u);
+            snprintf(saved_line, sizeof saved_line, "%llu\t%s", (unsigned long long)size, u);
             free(u);
         }
         return saved_line;
@@ -958,7 +949,7 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
     char *buf = NULL, *ans, *copy, *line, *save = NULL;
     size_t len = 0;
     FILE *f;
-    unsigned i, k = 0;
+    unsigned i, k = 0, cap = 16;
     uint16_t **v;
     int cancelled = 0;
 
@@ -991,11 +982,11 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
     }
     if (ans == NULL) return 0;
     copy = ans;
-    v = calloc(64, sizeof *v);
+    v = malloc(cap * sizeof *v);
     if (v == NULL) ss_stop("filedlg", "out of memory");
     for (line = strtok_r(copy, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
-        char role, *p1, *p2, *p3, *end;
-        unsigned long long ptr, size;
+        char role, *p1, *p2, *p3, *p4, *end;
+        unsigned long long id, size, wt;
         uint16_t *w;
         int rc;
 
@@ -1006,10 +997,12 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
         p1 = strchr(line, '\t');
         p2 = p1 != NULL ? strchr(p1 + 1, '\t') : NULL;
         p3 = p2 != NULL ? strchr(p2 + 1, '\t') : NULL;
-        if ((role != 'R' && role != 'E' && role != 'S' && role != 'D') || p3 == NULL) { fprintf(stderr, "filedlg: the page's answer has a line this model does not know: cancelled\n"); cancelled = 1; break; }
-        ptr = strtoull(p1 + 1, &end, 10);
+        p4 = p3 != NULL ? strchr(p3 + 1, '\t') : NULL;
+        if ((role != 'R' && role != 'E' && role != 'S' && role != 'D') || p4 == NULL) { fprintf(stderr, "filedlg: the page's answer has a line this model does not know: cancelled\n"); cancelled = 1; break; }
+        id = strtoull(p1 + 1, &end, 10);
         size = strtoull(p2 + 1, &end, 10);
-        w = wdup_utf8(p3 + 1);
+        wt = strtoull(p3 + 1, &end, 10);
+        w = wdup_utf8(p4 + 1);
         if (role == 'D') {
             rc = (rq->options & FOS_PICKFOLDERS) ? ss_vfs_make_dirs(w) : -1;   /* the folder the person chose in the page: it exists on the volume from now on (its files, if any, come as E lines) */
             if (rc != 0) { fprintf(stderr, "filedlg: the folder the page chose is not one the volume takes (%d) or the dialog is not a folder dialog: cancelled\n", rc); free(w); cancelled = 1; break; }
@@ -1020,16 +1013,27 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
             rc = ss_vfs_make_dirs(par);
             free(par);
             if (rc != 0 || ss_w_len(w) < 4 || base_name(w)[0] == 0) { fprintf(stderr, "filedlg: the Save target is not a path the volume takes (%d): cancelled\n", rc); free(w); cancelled = 1; break; }
+            /* An existing target is mounted, not created or truncated by the dialog. */
+            if (id && (id > UINT32_MAX || ss_vfs_put_host_file(w, (unsigned)(id - 1), size, 0x20, wt) != 0)) {
+                fprintf(stderr, "filedlg: the volume did not register the existing Save target: cancelled\n");
+                free(w); cancelled = 1; break;
+            }
             saved_track(w);
         } else if (role == 'R' && (rq->options & FOS_PICKFOLDERS)) {
-            fprintf(stderr, "filedlg: the page answered a folder dialog with a file: cancelled\n"); free(w); if (ptr != 0) free((void *)(uintptr_t)ptr); cancelled = 1; break;
+            fprintf(stderr, "filedlg: the page answered a folder dialog with a file: cancelled\n"); free(w); cancelled = 1; break;
         } else {
-            rc = ss_vfs_put_file(w, (uint8_t *)(uintptr_t)ptr, size);   /* the volume owns the block from here, also when it refuses */
-            if (rc != 0) { fprintf(stderr, "filedlg: the volume did not take the chosen file (%d: 1 invalid path, 2 directory, 3 open, 4 over 256 MiB, 5 a directory component is a file): cancelled\n", rc); free(w); cancelled = 1; break; }
-            if (role == 'R' && is_project_path(w)) saved_track_opened(w);
+            rc = ss_vfs_put_host_file(w, (unsigned)id, size, 0x20, wt);
+            if (rc != 0) { fprintf(stderr, "filedlg: the volume did not register the chosen OPFS file (%d): cancelled\n", rc); free(w); cancelled = 1; break; }
+            if (role == 'R' && is_project_path(w)) saved_track(w);
         }
         if (role == 'E') { free(w); continue; }
-        if (k < 64) v[k++] = w; else free(w);
+        if (k == cap) {
+            uint16_t **grown = realloc(v, 2u * cap * sizeof *v);
+            if (!grown) ss_stop("filedlg", "out of memory");
+            v = grown;
+            cap *= 2u;
+        }
+        v[k++] = w;
     }
     free(ans);
     if (cancelled || k == 0) {
@@ -1037,7 +1041,7 @@ static int browser_picker(const ss_filedlg_request *rq, uint16_t ***paths, unsig
         free(v);
         return 0;
     }
-    fprintf(stderr, "filedlg: THE %s WAS MADE BY THE PERSON AT THE PAGE (%u item%s); the file stays in this tab's memory, it is not uploaded\n", rq->save ? "SAVE TARGET" : "SELECTION", k, k == 1 ? "" : "s");
+    fprintf(stderr, "filedlg: THE %s WAS MADE BY THE PERSON AT THE PAGE (%u item%s); files stay in local browser storage\n", rq->save ? "SAVE TARGET" : "SELECTION", k, k == 1 ? "" : "s");
     *paths = v;
     *n = k;
     return 1;

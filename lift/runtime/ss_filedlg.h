@@ -91,9 +91,8 @@ SS_FILEDLG_FOR_EACH_CUSTOM_METHOD(SS_FILEDLG_DECL_CUSTOM)
 /* Inspection for tests and diagnostics: live objects of the model (dialogs, items, arrays). */
 unsigned ss_filedlg_live_objects(void);
 
-/* Decision 0193 (fpick1, PROVISIONAL), see ss_filedlg.c browser_picker: the Worker calls this at the engine's idle. NULL, or a line
- * `<size> TAB <address of the bytes> TAB <guest path, UTF-8>` for a Save target whose file the engine has finished writing (no open handle; size and last-write time unchanged between two calls); a file
- * written again is reported again. The bytes are valid until the next write to that file. */
+/* At the engine's idle: NULL, or `<size> TAB <guest path, UTF-8>` for a completed OPFS save.
+ * A file written again is reported again. No file bytes are returned. */
 const char *ss_filedlg_saved_poll(void);
 
 /* Issue #2367, ss_imp_CreateFileW (ss_vfs.c, a weak reference): a .flp that the engine opens for writing without a dialog is watched as an opened project is. Its state at the open is the baseline,

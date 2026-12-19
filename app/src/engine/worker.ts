@@ -24,7 +24,7 @@ import type {
 } from './protocol.ts';
 import type { CursorPicturePost } from './cursor-picture.ts';
 import { EngineLogQueue } from './engine-log.ts';
-import { MAX_FILE_BYTES, type FileDlgAnswer, type FileDlgItem, type FileDlgRequest } from './filedlg.ts';
+import type { FileDlgAnswer, FileDlgRequest } from './filedlg.ts';
 import { OsStateSync } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen, sceneLayoutLids } from './desk-gl.ts';
@@ -44,7 +44,7 @@ import {
 } from './input-order.ts';
 import { openRegState, type RegState } from './regstore.ts';
 import { MidiDevices } from './midi-devices.ts';
-import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
+import { recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
 import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
@@ -207,6 +207,14 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   recentList = recentListOf(regState.registry);
   const host: EngineHost = {
     regSaved: () => regState?.saved ?? null,
+    userFiles: regState.userFiles,
+    storageFault,
+    fileDlgOpened(path) {
+      if (!regState || !path.toLowerCase().endsWith('.flp')) return;
+      const next = recentAfterOpen(recentList, path);
+      recentList = next.list;
+      for (const record of next.records) regState.put(record);
+    },
     regSavedDone: () => regState?.releaseSaved(),
     regPut: (record) => {
       regState?.put(record);
@@ -758,50 +766,23 @@ function armInputWait(): void {
   });
 }
 
-// ---- decision 0193: the engine's file dialogs. The engine is suspended in Show() (JSPI) while the page asks the person; the answer arrives as a message, the library reads the File into the engine's memory and resumes it ----
+// The engine is suspended in Show() while the page asks the person; only OPFS metadata is passed back to the guest.
 function onFileDlgAnswer(id: number, answer: FileDlgAnswer): void {
   if (!fruity) return;
   const taken = fruity.answerFileDlg(id, answer);
   mark('filedlg_answer', { id, taken, ok: answer.ok });
   if (!taken) log('warn', `the page answered file dialog ${id}, which the engine is not waiting for`);
-  else if (answer.ok) keepOpened(answer.items);
 }
 
-/** Issue #1502: a project the person opened is kept for the next start: its content (the journal's user's file, op 5) and its place at the top of FL's Recent list (the MRU values).
- * FL's own exit does not write the list here, so the page records the open; the records go to the journal as the engine's own changes do (regstore.ts). Nothing is kept when the journal is not. */
-function keepOpened(items: FileDlgItem[]): void {
-  const item = items.find((i) => i.role === 'R');
-  if (!regState || !item || !item.file || item.file.size > MAX_FILE_BYTES) return;
-  // Other guest dialogs (including license file import) also return R items.
-  // An OPFS file is already stored; only projects belong in the guest's Recent list.
-  if (!item.path.toLowerCase().endsWith('.flp')) return;
-  const state = regState;
-  const path = item.path;
-  void item.file
-    .arrayBuffer()
-    .then((buf) => {
-      if (regState !== state) return;
-      state.put(fileRecord(path, new Uint8Array(buf)));
-      const next = recentAfterOpen(recentList, path);
-      recentList = next.list;
-      for (const r of next.records) state.put(r);
-    })
-    .catch((e: unknown) =>
-      log('warn', `the project is not kept for the next start: ${String((e as Error)?.message ?? e).slice(0, 200)}`),
-    );
-}
-// at the engine's idle: a watched file (a Save target, the project opened, or a .flp the engine wrote without a dialog: ss_filedlg.c) whose write the engine has finished goes to the page as a copy (never to a server; the page offers it as a download).
+// at the engine's idle: a watched file (a Save target, or a .flp the engine wrote without a dialog: ss_filedlg.c) whose write the engine has finished goes to the page as a copy (never to a server; the page offers it as a download).
 // The engine keeps the watch list and answers NULL when it is empty, so the poll needs no flag from the dialogs.
 function pollSavedFiles(): void {
   for (let k = 0; k < 8 && fruity; k++) {
     const f = fruity.pollSaved();
     if (!f) return;
     const name = f.guestPath.slice(f.guestPath.lastIndexOf('\\') + 1);
-    const data = f.data.buffer as ArrayBuffer;
-    const wait = regState ? regState.flush() : Promise.resolve();
-    void wait.then(() => {
-      post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, data }, [data]);
-    });
+    const entry = regState?.userFiles.byGuestPath(f.guestPath);
+    if (entry) post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, opfsPath: '/' + entry.path });
   }
 }
 

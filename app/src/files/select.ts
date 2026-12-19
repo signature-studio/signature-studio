@@ -4,10 +4,7 @@ import {
   extensionsOfSpec,
   FOS_ALLOWMULTISELECT,
   FOS_PICKFOLDERS,
-  guestPathFor,
-  MAX_FILES,
-  MAX_FILE_BYTES,
-  MAX_TOTAL_BYTES,
+  isValidGuestPath,
   type FileDlgRequest,
 } from '../engine/filedlg.ts';
 import { baseName, extOf, normalizePath, splitPath } from './paths.ts';
@@ -40,6 +37,8 @@ export interface SelectConfig {
 }
 
 export interface SelectResult {
+  /** Save selected a file that already exists, after any required overwrite prompt. */
+  replace?: true;
   /** OPFS paths: Open = the files, Save = the target file, Folder = the folder */
   paths: string[];
   filterIndex: number;
@@ -72,8 +71,10 @@ export function guestPathOfOpfs(opfsPath: string): string | null {
   if (p === '/') return 'C:\\';
   const parts = splitPath(p);
   if (parts.length === 0) return 'C:\\';
-  if (parts[0]!.toLowerCase() === 'ss') return null;
-  return guestPathFor('C:', parts.join('/'));
+  const top = parts[0]!.toLowerCase();
+  if (top === 'ss' || top.startsWith('.ss-probe-')) return null;
+  const guest = `C:\\${parts.join('\\')}`;
+  return isValidGuestPath(guest) && !parts.some((part) => part.includes('\\')) ? guest : null;
 }
 
 /** Maps a guest C:\... folder path 1:1 to its OPFS path (null for non-C:, traversal, or reserved C:\ss). */
@@ -124,11 +125,12 @@ export interface SiblingFile {
   name: string;
   path: string;
   size: number;
+  modified: number;
 }
 
 export interface OpenPlan {
   /** the chosen files and, for a project file, its neighbours in the same folder (the engine looks for a project's samples next to it, decision 0178 section 8), as [opfs path, guest path, role] */
-  items: { opfs: string; guest: string; role: 'R' | 'E'; size: number }[];
+  items: { opfs: string; guest: string; role: 'R' | 'E'; size: number; modified: number }[];
   /** the neighbours that were left out and why ('' = none) */
   note: string;
   totalBytes: number;
@@ -138,8 +140,7 @@ const PROJECT_EXT = new Set(['.flp']);
 
 /**
  * chosen: the files the person picked; folderFiles(dir): the files directly in a folder (not the sub-folders: the engine finds a sample by its base name next to the project).
- * Neighbours are added only for a project file (.flp); for a MIDI file or an audio file the chosen file is alone. Limits are the volume's (filedlg.ts): 256 MiB a file, 384 MiB and 512 files in all;
- * when the neighbours do not fit, the project is still opened alone and the note says so (the engine then reports its samples as missing, as it would for deleted ones).
+ * Neighbours are added only for a project file (.flp); for a MIDI or audio file the chosen file is alone.
  */
 export function planOpen(
   chosen: SiblingFile[],
@@ -154,10 +155,8 @@ export function planOpen(
     if (seen.has(key)) return null;
     const g = guestPathOfOpfs(f.path);
     if (g === null) return `${f.path}: the name cannot be given to the engine's volume`;
-    if (f.size > MAX_FILE_BYTES)
-      return `${f.name} is ${(f.size / 1048576).toFixed(0)} MiB; the engine's virtual volume takes files up to ${MAX_FILE_BYTES / 1048576} MiB`;
     seen.add(key);
-    items.push({ opfs: f.path, guest: g, role, size: f.size });
+    items.push({ opfs: f.path, guest: g, role, size: f.size, modified: f.modified });
     total += f.size;
     return null;
   };
@@ -165,26 +164,12 @@ export function planOpen(
     const err = add(f, 'R');
     if (err) return { ok: false, reason: err };
   }
-  if (total > MAX_TOTAL_BYTES)
-    return {
-      ok: false,
-      reason: `the chosen files are ${(total / 1048576).toFixed(0)} MiB; at most ${MAX_TOTAL_BYTES / 1048576} MiB are taken`,
-    };
   for (const f of chosen) {
     if (!PROJECT_EXT.has('.' + extOf(f.name))) continue;
     const dir = f.path.slice(0, f.path.length - f.name.length - 1) || '/';
     const sibs = folderFiles(dir).filter(
       (s) => !seen.has(s.path.toLowerCase()) && !PROJECT_EXT.has('.' + extOf(s.name)),
     );
-    const sumNew = sibs.reduce((n, s) => n + s.size, 0);
-    if (
-      items.length + sibs.length > MAX_FILES ||
-      total + sumNew > MAX_TOTAL_BYTES ||
-      sibs.some((s) => s.size > MAX_FILE_BYTES)
-    ) {
-      note = `The folder next to ${f.name} holds ${sibs.length} other files (${(sumNew / 1048576).toFixed(0)} MiB), more than the engine's volume takes (${MAX_FILES} files, ${MAX_TOTAL_BYTES / 1048576} MiB in all): only the project file is given to the engine, so the samples next to it will be reported missing.`;
-      continue;
-    }
     for (const s of sibs) {
       const err = add(s, 'E');
       if (err) note = (note ? note + ' ' : '') + `Left out: ${err}.`;
@@ -211,52 +196,35 @@ export function pickProject(paths: string[]): string | null {
 
 export const isZipName = (name: string): boolean => extOf(name) === 'zip';
 
-/**
- * A folder dialog (FOS_PICKFOLDERS) takes the files in it and below it that fit the volume's limits (512 files, 384 MiB, 256 MiB a file), one at a time in the order given (FolderFit);
- * the rest is left out and the note says how many. The engine sees the folder and these files only (stage 3 maps the OPFS itself and needs no copy).
- */
+/** Collect files whose names can be represented in the VFS. */
 export class FolderFit {
-  readonly items: { opfs: string; guest: string; size: number }[] = [];
-  total = 0;
+  readonly items: { opfs: string; guest: string; size: number; modified: number }[] = [];
   /** the files looked at, and those of them that were left out */
   seen = 0;
   left = 0;
-  /** the walk stopped before the end of the folder (see full) */
-  stopped = false;
-  /** no further file can be taken: a walk stops here. (A zero-byte file would still fit after the byte limit; it is not looked at.) */
-  get full(): boolean {
-    return this.items.length >= MAX_FILES - 1 || this.total >= MAX_TOTAL_BYTES;
-  }
   add(f: SiblingFile): void {
     this.seen++;
     const g = guestPathOfOpfs(f.path);
-    if (
-      g === null ||
-      f.size > MAX_FILE_BYTES ||
-      this.items.length >= MAX_FILES - 1 ||
-      this.total + f.size > MAX_TOTAL_BYTES
-    ) {
+    if (g === null) {
       this.left++;
       return;
     }
-    this.items.push({ opfs: f.path, guest: g, size: f.size });
-    this.total += f.size;
+    this.items.push({ opfs: f.path, guest: g, size: f.size, modified: f.modified });
   }
 }
 
-/** the folder answer of a FolderFit that has looked at the folder (or as far as it stopped) */
+/** the folder answer of a FolderFit that has looked at the folder */
 export function folderAnswer(
   dir: string,
   fit: FolderFit,
 ):
-  | { ok: true; value: { folder: string; items: { opfs: string; guest: string; size: number }[]; note: string } }
+  | {
+      ok: true;
+      value: { folder: string; items: { opfs: string; guest: string; size: number; modified: number }[]; note: string };
+    }
   | { ok: false; reason: string } {
   const folder = guestPathOfOpfs(dir);
   if (folder === null) return { ok: false, reason: `${dir}: the name cannot be given to the engine's volume` };
-  const limits = `the engine's volume takes ${MAX_FILES} files, ${MAX_TOTAL_BYTES / 1048576} MiB in all, ${MAX_FILE_BYTES / 1048576} MiB a file`;
-  let note = '';
-  if (fit.stopped)
-    note = `${fit.left} of the ${fit.seen} files looked at were left out, and the rest of the folder was not listed (${limits}).`;
-  else if (fit.left > 0) note = `${fit.left} of the ${fit.seen} files in the folder were left out (${limits}).`;
+  const note = fit.left > 0 ? `${fit.left} of the ${fit.seen} files in the folder have invalid guest paths.` : '';
   return { ok: true, value: { folder, items: fit.items, note } };
 }

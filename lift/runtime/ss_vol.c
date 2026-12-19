@@ -70,12 +70,12 @@ void ss_imp_GetStdHandle(void)
  * the virtual file system did not issue (another kind of handle of this runtime) stops by name, as in every other call on a file handle. */
 void ss_imp_GetFileType(void)
 {
-    const uint8_t *data;
-    uint64_t size;
-    unsigned rd, wr;
+    const void *node;
+    uint32_t attrs;
+    uint64_t ct, at, wt, size;
 
     ss_vol_check_thread("GetFileType");
-    if (ss_vfs_file_info("GetFileType", R[1], &data, &size, &rd, &wr)) {
+    if (ss_vfs_file_stat("GetFileType", R[1], &node, &attrs, &ct, &at, &wt, &size)) {
         R[0] = 1u;   /* FILE_TYPE_DISK */
         return;
     }

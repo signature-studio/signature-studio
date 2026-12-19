@@ -17,6 +17,8 @@
 /* Weak hooks so standalone unit tests linking a subset of runtime files keep building cleanly. */
 extern int ss_rt_img_decode(const uint8_t *data, uint32_t len, uint32_t *w_out, uint32_t *h_out, uint32_t *fmt_out, uint8_t **px_out) __attribute__((weak));
 extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len) __attribute__((weak));
 extern uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
 extern uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                                     const uint64_t *extra, unsigned n_extra) __attribute__((weak));
@@ -949,21 +951,39 @@ static void m_release(void)
     R[0] = left;
 }
 
+/* The decoder requires contiguous compressed input. For a streamed file only this
+ * explicit decode/stream request reads a temporary buffer; the VFS node stays metadata-only. */
+static int wic_path_bytes(const uint16_t *path, const uint8_t **data, uint64_t *size, uint8_t **owned)
+{
+    if (ss_vfs_peek_file && ss_vfs_peek_file(path, data, size)) return 1;
+    if (!ss_vfs_path_read || !ss_vfs_path_read(path, 0, NULL, 0, size) || *size > 0x7FFFFFFFu) return 0;
+    if (*size) {
+        size_t n = (size_t)*size;
+        uint8_t *p = malloc(n);
+        if (!p || !ss_vfs_path_read(path, 0, p, n, size) || n != *size) { free(p); return 0; }
+        *owned = p;
+        *data = p;
+    }
+    return 1;
+}
+
 static void m_fac_dec_file(void)
 {
     uint64_t wname = R[2], ppdec = ss_arg(6);
     const uint8_t *data = NULL;
+    uint8_t *owned = NULL;
     uint64_t sz = 0;
     wic_buf *b;
     wic_obj *dec;
 
     if (!ppdec) { R[0] = HR_E_POINTER; return; }
     ss_st(ppdec, 8, 0);
-    if (!wname || !ss_vfs_peek_file || !ss_vfs_peek_file((const uint16_t *)(uintptr_t)wname, &data, &sz)) {
+    if (!wname || !wic_path_bytes((const uint16_t *)(uintptr_t)wname, &data, &sz, &owned)) {
         R[0] = HR_STG_E_FILENOTFOUND;
         return;
     }
     b = decode_bytes_to_buf(data, (size_t)sz);
+    free(owned);
     if (!b) { R[0] = HR_WINCODEC_ERR_COMPONENTNOTFND; return; }
     dec = wic_new(WIC_KIND_DECODER, vt_decoder);
     if (!dec) { wic_buf_release(b); R[0] = HR_E_OUTOFMEMORY; return; }
@@ -1004,16 +1024,27 @@ static void m_fac_dec_handle(void)
     const uint8_t *data = NULL;
     uint64_t sz = 0;
     unsigned rd = 0, wr = 0;
+    uint8_t *owned = NULL;
     wic_buf *b;
     wic_obj *dec;
 
     if (!ppdec) { R[0] = HR_E_POINTER; return; }
     ss_st(ppdec, 8, 0);
-    if (!ss_vfs_file_info("CreateDecoderFromFileHandle", hfile, &data, &sz, &rd, &wr) || !data || sz == 0) {
+    if (!ss_vfs_file_info("CreateDecoderFromFileHandle", hfile, &data, &sz, &rd, &wr) || !sz || sz > 0x7FFFFFFFu) {
         R[0] = HR_E_INVALIDARG;
         return;
     }
+    if (!data) {
+        owned = malloc((size_t)sz);
+        if (!owned || !ss_vfs_file_read_at || !ss_vfs_file_read_at("CreateDecoderFromFileHandle", hfile, 0, owned, (size_t)sz)) {
+            free(owned);
+            R[0] = HR_E_FAIL;
+            return;
+        }
+        data = owned;
+    }
     b = decode_bytes_to_buf(data, (size_t)sz);
+    free(owned);
     if (!b) { R[0] = HR_WINCODEC_ERR_COMPONENTNOTFND; return; }
     dec = wic_new(WIC_KIND_DECODER, vt_decoder);
     if (!dec) { wic_buf_release(b); R[0] = HR_E_OUTOFMEMORY; return; }
@@ -1632,15 +1663,17 @@ static void m_stm_init_file(void)
     uint64_t wname = R[2];
     const uint8_t *data = NULL;
     uint64_t sz = 0;
-    uint8_t *cp;
+    uint8_t *cp = NULL;
 
-    if (!s || !wname || !ss_vfs_peek_file || !ss_vfs_peek_file((const uint16_t *)(uintptr_t)wname, &data, &sz)) {
+    if (!s || !wname || !wic_path_bytes((const uint16_t *)(uintptr_t)wname, &data, &sz, &cp)) {
         R[0] = HR_STG_E_FILENOTFOUND;
         return;
     }
-    cp = malloc((size_t)(sz ? sz : 1u));
-    if (!cp) { R[0] = HR_E_OUTOFMEMORY; return; }
-    if (sz) memcpy(cp, data, (size_t)sz);
+    if (!cp) {
+        cp = malloc((size_t)(sz ? sz : 1u));
+        if (!cp) { R[0] = HR_E_OUTOFMEMORY; return; }
+        if (sz) memcpy(cp, data, (size_t)sz);
+    }
     if (s->stream_owns) free(s->stream_data);
     s->stream_data = cp;
     s->stream_len = (size_t)sz;
@@ -1959,12 +1992,13 @@ void ss_imp_ILVideo_LoadBitmap(void)
     uint64_t path_va = R[1], user_data = R[2], cb_va = R[8];
     uint16_t wpath[2048];
     const uint8_t *file_bytes = NULL;
+    uint8_t *owned = NULL;
     uint64_t file_len = 0;
     uint32_t w = 0, h = 0, fmt = 0;
     uint8_t *px = NULL;
     uint64_t extra[2];
 
-    if (!path_va || !cb_va || !ss_vfs_peek_file || !ss_rt_img_decode || !ss_call_guest_args) {
+    if (!path_va || !cb_va || !ss_rt_img_decode || !ss_call_guest_args) {
         R[0] = 1;
         return;
     }
@@ -1972,16 +2006,19 @@ void ss_imp_ILVideo_LoadBitmap(void)
         R[0] = 1;
         return;
     }
-    if (!ss_vfs_peek_file(wpath, &file_bytes, &file_len) || !file_bytes || file_len == 0 || file_len > 0x7FFFFFFFu) {
+    if (!wic_path_bytes(wpath, &file_bytes, &file_len, &owned) || !file_bytes || file_len == 0 || file_len > 0x7FFFFFFFu) {
+        free(owned);
         R[0] = 1;
         return;
     }
     if (!ss_rt_img_decode(file_bytes, (uint32_t)file_len, &w, &h, &fmt, &px) || !px || w == 0 || h == 0 ||
         (uint64_t)w * (uint64_t)h > UINT64_C(64) * 1024u * 1024u) {
+        free(owned);
         free(px);
         R[0] = 1;
         return;
     }
+    free(owned);
     extra[0] = 32u;
     extra[1] = (uint64_t)(uintptr_t)px;
     (void)ss_call_guest_args(cb_va, user_data, (uint64_t)w, (uint64_t)h, (uint64_t)w * 4u, extra, 2u);

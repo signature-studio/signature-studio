@@ -2,13 +2,13 @@
 // Kept apart from wasm-runtime.ts so that an OS Worker does not load the whole runtime.
 
 interface JspiWebAssembly {
-  Suspending?: new <T extends (...args: never[]) => Promise<unknown>>(fn: T) => T;
+  Suspending?: new <T extends (...args: never[]) => unknown>(fn: T) => T;
   promising?: <T extends (...args: never[]) => unknown>(
     fn: T,
   ) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
 }
 
-export function wrapSuspending<T extends (...args: never[]) => Promise<unknown>>(fn: T): T {
+export function wrapSuspending<T extends (...args: never[]) => unknown>(fn: T): T {
   const jspi = WebAssembly as unknown as JspiWebAssembly;
   return typeof jspi.Suspending === 'function' ? new jspi.Suspending(fn) : fn;
 }

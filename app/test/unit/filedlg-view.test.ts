@@ -163,6 +163,26 @@ describe('the file manager window answers the engine (Issue #1519)', () => {
     expect(view.history[0]).toMatchObject({ id: 8, kind: 'save', outcome: 'answered' });
   });
 
+  it('reports the size of a streamed Open without a File payload', () => {
+    const select = vi.fn(
+      (_id: number, _req: FileDlgRequest, _root: HTMLElement, _done: (a: unknown) => void) => () => {},
+    );
+    const { view } = setup({ select: select as never });
+    const size = 300 * 1024 * 1024;
+    view.show(7, openReq());
+    select.mock.calls[0]![3]({
+      ok: true,
+      items: [
+        {
+          role: 'R',
+          path: 'C:\\Projects\\Song.flp',
+          opfs: { path: '/Projects/Song.flp', size, modified: 1 },
+        },
+      ],
+    });
+    expect(view.history).toEqual([{ id: 7, kind: 'open', outcome: 'answered', files: 1, bytes: size }]);
+  });
+
   it('a window that is cancelled answers the engine with the reason, as cancelled', () => {
     const select = vi.fn(
       (_id: number, _req: FileDlgRequest, _root: HTMLElement, _done: (a: unknown) => void) => () => {},
@@ -259,7 +279,7 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
 
   it('a file handed to the download is listed without its bytes, and the download is started', () => {
     const saved = new SavedFilesView();
-    saved.addDownload({ name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, data: new Uint8Array([1, 2, 3]).buffer });
+    saved.addDownload({ name: 'a.wav', guestPath: 'C:\\a.wav', size: 3 }, new File([Uint8Array.of(1, 2, 3)], 'a.wav'));
     expect(saved.files).toEqual([
       { name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, at: expect.any(Number), opfsPath: null },
     ]);
@@ -273,7 +293,10 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
     const saved = new SavedFilesView();
     const size = 8 << 20;
     for (let i = 0; i < 5; i++) {
-      saved.addDownload({ name: `take${i}.wav`, guestPath: `C:\\take${i}.wav`, size, data: new ArrayBuffer(size) });
+      saved.addDownload(
+        { name: `take${i}.wav`, guestPath: `C:\\take${i}.wav`, size },
+        new File([new Uint8Array(size)], `take${i}.wav`),
+      );
       saved.addPlaced({ name: `song${i}.flp`, guestPath: `C:\\song${i}.flp`, size }, `/song${i}.flp`);
     }
     expect(saved.files.map((f) => f.name)).toEqual([

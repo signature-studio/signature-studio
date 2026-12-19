@@ -15,9 +15,6 @@
 int ss_win_api_trace_on(void) __attribute__((weak));
 void ss_reg_page_put(const uint8_t *buf, uint32_t len) __attribute__((weak));
 uint32_t ss_reg_page_saved(uint8_t *buf, uint32_t cap) __attribute__((weak));
-void ss_vfs_restore_put(const uint16_t *w, size_t n, uint8_t *data, uint64_t size) __attribute__((weak));
-void ss_vfs_restore_mkdir(const uint16_t *w, size_t n) __attribute__((weak));
-void ss_vfs_restore_drop(const uint16_t *w, size_t n) __attribute__((weak));
 uint64_t ss_module_count(void) __attribute__((weak));
 uint64_t ss_module_handle(uint64_t index) __attribute__((weak));
 const char *ss_module_name(uint64_t index) __attribute__((weak));
@@ -53,19 +50,6 @@ void ss_rt_stderr_write(const uint8_t *buf, uint32_t len) {
 }
 
 void ss_rt_abort(void) { abort(); }
-
-void ss_rt_vfs_restore_put(const uint16_t *w, size_t n, uint8_t *data, uint64_t size) {
-    if (ss_vfs_restore_put) ss_vfs_restore_put(w, n, data, size);
-    else free(data);
-}
-
-void ss_rt_vfs_restore_mkdir(const uint16_t *w, size_t n) {
-    if (ss_vfs_restore_mkdir) ss_vfs_restore_mkdir(w, n);
-}
-
-void ss_rt_vfs_restore_drop(const uint16_t *w, size_t n) {
-    if (ss_vfs_restore_drop) ss_vfs_restore_drop(w, n);
-}
 
 uint64_t ss_rt_module_count(void) { return ss_module_count ? ss_module_count() : 0; }
 uint64_t ss_rt_module_handle(uint64_t index) { return ss_module_handle ? ss_module_handle(index) : 0; }

@@ -88,11 +88,12 @@ void ss_vfs_add_close_hook(int (*hook)(uint64_t h));
 /* For ss_vmap.c (CreateFileMappingW): the content and access of an open virtual file. Returns 1 and the data
  * pointer (valid until the next write to the file), the size and whether the handle was opened with read and with
  * write access; returns 0 for NULL, INVALID_HANDLE_VALUE, a closed handle or a find handle (the caller fails with
- * ERROR_INVALID_HANDLE). A value that this file system did not issue stops the run. A file of size 0 has data NULL. */
+ * ERROR_INVALID_HANDLE). Returns 2 for a streamed file with data NULL (read through ss_vfs_file_read_at),
+ * 1 for a resident file (data NULL only if empty). An unissued handle stops the run. */
 int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write);
 
 /* Decision 0178 (PROVISIONAL), for ss_wall_dlg1.c: the node (opaque, stable while the file exists), attributes, creation / last access / last write time (FILETIME ticks) and size of an open file, 0 for an
- * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing). */
+ * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing, -2 host I/O failure). */
 int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size);
 int ss_vfs_file_set_end(const char *api, uint64_t h);
 
@@ -148,13 +149,17 @@ void ss_imp_CertFreeCertificateContext(void);
 void ss_imp_CertCloseStore(void);
 void ss_imp_CryptMsgClose(void);
 
-/* Decision 0188 (PROVISIONAL), for the G3 script command `vfsdump`: the bytes of a file of the virtual volume by its UTF-16 guest path (1 = a file, *data valid until the next write to it, NULL for size 0; 0 = not a file). */
+/* Byte pointer for a resident file (1, valid until the next write; NULL for an empty file).
+ * Returns 0 for a missing file or a streamed file; use ss_vfs_path_read for streamed bytes. */
 int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size);
+/* Read an exact range without materializing the node. A NULL destination with length 0 queries the size. */
+int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size);
+int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len);
 
 /* Decision 0193 (fpick1, PROVISIONAL), for the browser file dialog bridge (ss_filedlg.c): the user's file is put on the volume from the host side, and a file the engine saved is looked at.
  * ss_vfs_make_dirs: 0 done, 1 invalid path, 5 a component is a file. ss_vfs_put_file: `data` is malloc'd and the volume TAKES IT OVER (also on failure); 0 done, 1 invalid path, 2 the target is a directory, 3 it is open,
- * 4 over the 256 MiB limit, 5 a directory component is a file. ss_vfs_file_state: 1 with size, open handles, last-write FILETIME ticks and the bytes (valid until the next write; NULL for size 0, and for a lazy
- * file over 256 MiB whose bytes are not in memory but on the host), 0 not a file. */
+ * 4 over the resident-file limit, 5 a directory component is a file. ss_vfs_file_state: 3 for a streamed file after a write error, 2 for other streamed files, 1 for resident/lazy files and 0 for no file.
+ * The optional data output is NULL for streamed files (also empty and oversized lazy files). */
 int ss_vfs_make_dirs(const uint16_t *wdir);
 int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size);
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data);
@@ -175,11 +180,28 @@ int ss_vfs_put_lazy_file(const uint16_t *wpath, unsigned stream, uint64_t off, u
 int ss_vfs_put_dir(const uint16_t *wdir, uint32_t attrs, uint64_t filetime);
 uint64_t ss_vfs_lazy_files(uint64_t *bytes);
 
-/* Issue #1385, for ss_reg.c (restore_records): the user's files the page saved are put back before the guest runs. The paths are UTF-16 units without a NUL (n units).
- * ss_vfs_restore_put takes `data` over (malloc'd, or NULL for size 0; the file replaces one of the same name); ss_vfs_restore_mkdir makes a directory with the ones above it;
- * ss_vfs_restore_drop removes the file or the directory tree at the path (nothing if it is not there). */
+/* OPFS file nodes have metadata only. The callbacks return 1 on success and 0 on I/O failure.
+ * Optional create returns the new ID + 1, 0 for a path not backed by the store, or -1 on failure.
+ * Optional close releases the cached access handle; remove deletes the backing file. */
+typedef struct {
+    int (*read)(void *ctx, unsigned file, uint64_t off, void *dst, size_t n);
+    int (*write)(void *ctx, unsigned file, uint64_t off, const void *src, size_t n);
+    int (*truncate)(void *ctx, unsigned file, uint64_t size);
+    int (*create)(void *ctx, const uint16_t *path, size_t len);
+    int (*flush)(void *ctx, unsigned file);
+    int (*close)(void *ctx, unsigned file);
+    int (*remove)(void *ctx, unsigned file);
+    int (*open)(void *ctx, unsigned file, uint64_t *size);
+    int (*move)(void *ctx, unsigned file, const uint16_t *path, size_t len);
+    int (*move_tree)(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len);
+} ss_vfs_host_io;
+void ss_vfs_host_set_io(const ss_vfs_host_io *io, void *ctx);
+/* 0 done; 1 invalid path; 2 directory; 5 a directory component is a file; 7 conflicting file; 8 no host store.
+ * Re-registering the same ID refreshes an idle node. An OPFS profile file can supersede an idle profile default. */
+int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime);
+
+/* Issue #1385, for ss_asio.c (the ASIO stub's seed): a file is put back before the guest runs. The path is UTF-16 units without a NUL (n units).
+ * ss_vfs_restore_put takes `data` over (malloc'd, or NULL for size 0; the file replaces one of the same name). */
 void ss_vfs_restore_put(const uint16_t *w, size_t n, uint8_t *data, uint64_t size);
-void ss_vfs_restore_mkdir(const uint16_t *w, size_t n);
-void ss_vfs_restore_drop(const uint16_t *w, size_t n);
 
 #endif

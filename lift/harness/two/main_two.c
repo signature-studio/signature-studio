@@ -55,6 +55,7 @@ void fruity_add_image(uint64_t base, uint64_t size) __attribute__((weak));
 int ss_xmod_load(const char *dll_path) __attribute__((weak));
 void ss_thread_set_priorities(int on) __attribute__((weak));
 void ss_asio_seed_environment(void) __attribute__((weak));
+void ss_opfs_mount(void) __attribute__((weak));
 
 void ss_host_on_idle(void)
 {
@@ -274,6 +275,7 @@ int main(int argc, char **argv) {
     if (ss_asio_seed_environment) ss_asio_seed_environment();
     /* Issue #1383: the HKCU values the page saved are replayed after the seed (a saved value replaces the seed's); the page's library only (ss_reg.c) */
     ss_reg_restore_saved();
+    if (ss_opfs_mount) ss_opfs_mount();
     /* SS_AUTH_CLAIMS=<tsv> (decision 0117, provisional): the claims of tools/authenticode_check.py registered with the runtime under their guest paths. Compiled only
      * into a FRUITY build. Unset: auth_claims_from_env returns 0 and registers nothing (the runtime's table stays empty and WinVerifyTrust stops by name). */
     if (auth_claims_from_env(path) != 0) return 2;

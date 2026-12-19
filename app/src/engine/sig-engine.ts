@@ -23,6 +23,7 @@ import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 import type { SavedRecords } from './regstore.ts';
+import type { OpfsUserFiles } from './opfs-stream.ts';
 import { hasJspi } from './jspi.ts';
 import { WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
@@ -65,6 +66,9 @@ export interface EngineHost {
   deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): SavedRecords | null;
+  userFiles?: OpfsUserFiles;
+  storageFault?(message: string): void;
+  fileDlgOpened?(path: string): void;
   /** Issue #1816: the saved records have been replayed (the guest has its copy, or the engine reached its first idle): the page lets them go */
   regSavedDone?(): void;
   regPut?(record: Uint8Array): void;
@@ -149,6 +153,9 @@ export class SigEngine {
       ...(host.inputPoll ? { inputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0 } : {}),
       ...(host.inputDone ? { inputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),
       ...(host.regSaved ? { regSaved: () => host.regSaved?.() ?? null } : {}),
+      ...(host.userFiles ? { userFiles: host.userFiles } : {}),
+      ...(host.storageFault ? { storageFault: (message: string) => host.storageFault?.(message) } : {}),
+      ...(host.fileDlgOpened ? { fileDlgOpened: (path: string) => host.fileDlgOpened?.(path) } : {}),
       ...(host.regSavedDone ? { regSavedCopied: () => host.regSavedDone?.() } : {}),
       ...(host.regPut ? { regPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request) } : {}),
@@ -355,8 +362,8 @@ export class SigEngine {
     this.runtime.answerClipProbe(id, has);
   }
 
-  /** decision 0193: the next Save target the engine has finished writing (ss_filedlg_saved_poll of lift/runtime/ss_filedlg.c), or null; the bytes are copied */
-  pollSaved(): { guestPath: string; size: number; data: Uint8Array } | null {
+  /** The next OPFS Save target the engine has finished writing, or null. */
+  pollSaved(): { guestPath: string; size: number } | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.ss_filedlg_saved_poll !== 'function' || !this.memory) return null;
     const ptr = (ex.ss_filedlg_saved_poll as () => number)() >>> 0;
@@ -367,12 +374,10 @@ export class SigEngine {
     while (end < heap.length && heap[end] !== 0) end++;
     if (end >= heap.length) return null;
     const line = new TextDecoder().decode(unshared(heap.subarray(ptr, end)));
-    const m = /^(\d+)\t(\d+)\t(.+)$/.exec(line);
+    const m = /^(\d+)\t(.+)$/.exec(line);
     if (!m) return null;
-    const size = Number(m[1]),
-      at = Number(m[2]);
-    if (at + size > heap.length) return null;
-    return { guestPath: m[3] as string, size, data: heap.slice(at, at + size) };
+    const size = Number(m[1]);
+    return Number.isSafeInteger(size) ? { guestPath: m[2]!, size } : null;
   }
 
   /** decision 0223: the desktop compositor's exports (lift/runtime/ss_desk.c), or null when the wasm has none */

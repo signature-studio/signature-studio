@@ -14,9 +14,11 @@ import {
   rdAgeMs,
 } from '../audio/transport-sab.ts';
 import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
+import { guestUserFiles } from './guest-user-files.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
+import { isFileOp } from './reg-journal.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import {
   installXmod,
@@ -83,6 +85,7 @@ self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodR
 async function runPthread(init: PthreadWorkerInit): Promise<void> {
   const { module, memory, tid, cStackTop, tlsPtr, pthreadPtr, doneFutexPtr, maxPages, audioSab, xmod: xmodDesc } = init;
   const aud = audioSab ? makeAudioSabState(audioSab) : null;
+  const userFiles = guestUserFiles((request) => self.postMessage(request));
   const decOut = new TextDecoder();
   const decErr = new TextDecoder();
   const decUtf8 = new TextDecoder();
@@ -162,6 +165,15 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- OS worker spawn / wake / xmod sync ----
     ss_wasm_os_thread_spawn: (): number => 0,
+    ss_js_coop_futex_wait: (ptr: number, expected: number, ns: bigint): number => {
+      const result = Atomics.wait(
+        new Int32Array(memory.buffer),
+        ptr >>> 2,
+        expected,
+        ns < 0n ? Infinity : Number(ns) / 1e6,
+      );
+      return result === 'ok' ? 0 : result === 'not-equal' ? 1 : 2;
+    },
     ss_wasm_os_wake_main: (): void => {
       self.postMessage({ t: 'wake' });
     },
@@ -185,7 +197,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_js_desk_poll: (): void => {},
     ss_js_input_poll: (): number => 0,
     ss_js_input_done: (): void => {},
-    ss_js_reg_put: (): void => {},
+    ss_js_reg_put: (ptr: number, len: number): void => {
+      const op = views().u8[ptr >>> 0];
+      if (len > 0 && op !== undefined && isFileOp(op)) userFiles.profileRecord(ptr, len);
+    },
     ss_js_reg_saved: (): number => 0,
     ss_js_progress: (): void => {},
     ss_js_surface_event: (): void => {},
@@ -312,6 +327,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_js_midi_poll: (): number => 0,
     ss_filedlg_host_pick: (): number => 0,
     ss_filedlg_host_poll: (): number => 0,
+    ...userFiles.imports,
 
     // ---- Locale helpers ----
     ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {

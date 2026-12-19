@@ -30,9 +30,12 @@ int ss_js_xmod_sync(void);
 /* Non-suspending check: 1 while a plugin loaded on another worker has not been synchronized here yet. ss_js_xmod_wait is called only in that case. */
 int ss_js_xmod_pending(void);
 int ss_js_xmod_wait(void);
+/* The cooperative Worker must dispatch pthread OPFS calls even while waiting on a guest lock or join. */
+int ss_js_coop_futex_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns);
 
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
 {
+    if (!ss_is_os_worker) return ss_js_coop_futex_wait(addr, expected, timeout_ns);
     return __builtin_wasm_memory_atomic_wait32((int *)addr, (int)expected, timeout_ns);
 }
 

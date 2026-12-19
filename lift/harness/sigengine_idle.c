@@ -22,6 +22,7 @@
 #include "ss_input.h"
 #include "ss_sys.h"
 #include "ss_thread.h"
+#include "ss_vfs.h"
 #include "ss_win.h"
 #include "ss_webview2.h"
 
@@ -39,6 +40,53 @@ void ss_js_reg_put(const uint8_t *buf, uint32_t len);
 uint32_t ss_js_reg_saved(uint8_t *buf, uint32_t cap);
 void ss_reg_page_put(const uint8_t *buf, uint32_t len) { ss_js_reg_put(buf, len); }
 uint32_t ss_reg_page_saved(uint8_t *buf, uint32_t cap) { return ss_js_reg_saved(buf, cap); }
+
+/* Metadata enumeration never opens a file. Data operations can suspend on a cache miss to acquire an OPFS access handle. */
+int ss_js_opfs_entry(unsigned id, uint16_t *path, uint64_t *size, uint64_t *filetime);
+int ss_js_opfs_io(unsigned op, unsigned id, uint64_t off, void *buf, size_t len);
+int ss_js_opfs_create(const uint16_t *path, size_t len);
+int ss_js_opfs_move(const uint16_t *old, size_t old_len, const uint16_t *path, size_t len);
+
+static int opfs_read(void *ctx, unsigned id, uint64_t off, void *buf, size_t len)
+{ (void)ctx; return ss_js_opfs_io(0, id, off, buf, len); }
+static int opfs_write(void *ctx, unsigned id, uint64_t off, const void *buf, size_t len)
+{ (void)ctx; return ss_js_opfs_io(1, id, off, (void *)buf, len); }
+static int opfs_truncate(void *ctx, unsigned id, uint64_t size)
+{ (void)ctx; return ss_js_opfs_io(2, id, size, NULL, 0); }
+static int opfs_flush(void *ctx, unsigned id)
+{ (void)ctx; return ss_js_opfs_io(3, id, 0, NULL, 0); }
+static int opfs_close(void *ctx, unsigned id)
+{ (void)ctx; return ss_js_opfs_io(4, id, 0, NULL, 0); }
+static int opfs_remove(void *ctx, unsigned id)
+{ (void)ctx; return ss_js_opfs_io(5, id, 0, NULL, 0); }
+static int opfs_open(void *ctx, unsigned id, uint64_t *size)
+{ (void)ctx; return ss_js_opfs_io(7, id, 0, size, sizeof *size); }
+static int opfs_move(void *ctx, unsigned id, const uint16_t *path, size_t len)
+{ (void)ctx; return ss_js_opfs_io(6, id, 0, (void *)path, len); }
+static int opfs_move_tree(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len)
+{ (void)ctx; return ss_js_opfs_move(old, old_len, path, len); }
+static int opfs_create(void *ctx, const uint16_t *path, size_t len)
+{ (void)ctx; return ss_js_opfs_create(path, len); }
+
+void ss_opfs_mount(void)
+{
+    static const ss_vfs_host_io io = {
+        .read = opfs_read, .write = opfs_write, .truncate = opfs_truncate,
+        .create = opfs_create, .flush = opfs_flush, .close = opfs_close,
+        .remove = opfs_remove, .open = opfs_open, .move = opfs_move, .move_tree = opfs_move_tree,
+    };
+    unsigned id;
+    ss_vfs_host_set_io(&io, NULL);
+    for (id = 0;; id++) {
+        uint16_t path[260];
+        uint64_t size, filetime;
+        int kind = ss_js_opfs_entry(id, path, &size, &filetime), rc;
+        if (!kind) break;
+        if (kind == 1) rc = ss_vfs_put_host_file(path, id, size, 0x20, filetime);
+        else rc = ss_vfs_make_dirs(path);
+        if (rc) fprintf(stderr, "OPFS mount: entry %u not registered (%d)\n", id, rc);
+    }
+}
 /* Issue #1395: CompareStringW's comparisons that the runtime's model does not decide (runtime/ss_locale.c ss_cmp_page; the page's collator, ss_js_collate). */
 int32_t ss_js_collate(uint32_t flags, const uint16_t *s1, uint32_t n1, const uint16_t *s2, uint32_t n2);
 int32_t ss_cmp_page(uint32_t flags, const uint16_t *s1, uint32_t n1, const uint16_t *s2, uint32_t n2) { return ss_js_collate(flags, s1, n1, s2, n2); }

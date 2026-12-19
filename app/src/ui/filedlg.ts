@@ -137,7 +137,7 @@ export class FileDialogView {
       'answered',
       a,
       a.items.length,
-      a.items.reduce((n, i) => n + (i.file?.size ?? 0), 0),
+      a.items.reduce((n, i) => n + (i.role === 'S' ? 0 : (i.file?.size ?? i.opfs?.size ?? 0)), 0),
     );
   }
 
@@ -270,7 +270,7 @@ export interface SavedFileRecord {
   opfsPath: string | null;
 }
 
-/** the files the engine wrote, as the page lists them (the tests read them). A file the person placed in the file window is listed once its copy is in the browser's storage (addPlaced); any other is handed to the browser's download as soon as the engine has written it (addDownload) */
+/** Lists completed saves. File-manager destinations stay in OPFS; browser-picker destinations are offered as downloads. */
 export class SavedFilesView {
   readonly files: SavedFileRecord[] = [];
 
@@ -278,9 +278,9 @@ export class SavedFilesView {
     this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath });
   }
 
-  addDownload(f: { name: string; guestPath: string; size: number; data: ArrayBuffer }): void {
+  addDownload(f: { name: string; guestPath: string; size: number }, file: File): void {
     this.put({ name: f.name, guestPath: f.guestPath, size: f.size, at: Date.now(), opfsPath: null });
-    const url = URL.createObjectURL(new Blob([f.data], { type: 'application/octet-stream' }));
+    const url = URL.createObjectURL(file);
     const a = el('a', { href: url, download: f.name });
     document.body.append(a);
     a.click();

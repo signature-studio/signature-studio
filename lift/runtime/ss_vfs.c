@@ -50,7 +50,8 @@
  * storage systems"). The guest passes it with FILE_ATTRIBUTE_NORMAL (0x00100080) when it opens a file for reading (f_108e340). */
 #define FLAG_OPEN_NO_RECALL   0x00100000u
 
-#define MAX_FILE_BYTES (UINT64_C(256) << 20)
+/* Resident VFS nodes only: OPFS files use the host store instead. */
+#define MAX_RESIDENT_BYTES (UINT64_C(256) << 20)
 #define MAX_PATH_UNITS 259u
 #define MAX_COMPONENT  255u
 #define MAXC 640u
@@ -67,12 +68,16 @@ typedef struct ss_node {
     uint64_t size, cap;
     uint32_t lazy;               /* 0: the bytes are in data. k + 1: a lazy file, the bytes are [lazy_off, lazy_off + size) of lazy stream k (decision 0314); data is NULL and cap 0 */
     uint64_t lazy_off;
+    unsigned host;               /* Issue #2250: 0, or k + 1: a streamed user file, its bytes are in host file k (ss_vfs_host_io); data is NULL and cap 0, size is the file's size */
     uint64_t ct, at, wt;
     struct ss_node **kids;
     size_t nkids, kcap;
     unsigned opens;
     int pending;                 /* deleted when the last handle closes */
     unsigned dirty;              /* Issue #1385: the content changed since the user's files were last recorded (ss_vfs.c kept_file) */
+    int host_failed;             /* do not announce an incomplete OPFS save */
+    uint64_t fail_lo, fail_hi;   /* Issue #2250: the bytes a refused write left unknown (host_fail, host_written) */
+    int trunc;                   /* Issue #2250: a truncating open left the old host bytes past size; host_cut_old cuts them */
 } ss_node;
 
 static ss_node root_node = { .is_dir = 1, .ct = SS_VFS_CLOCK_START, .at = SS_VFS_CLOCK_START, .wt = SS_VFS_CLOCK_START };
@@ -98,6 +103,74 @@ static void *lazy_read_ctx;
 static void lazy_fetch(const char *api, const ss_node *n, uint64_t at, void *dst, size_t len)
 {
     if (!lazy_read_fn || !lazy_read_fn(lazy_read_ctx, n->lazy - 1u, n->lazy_off + at, dst, len)) ss_stop(api, "the host did not give the bytes of a lazy file of the install tree (read function missing or failed)");
+}
+
+/* ---- streamed user files (Issue #2250; the contract is in ss_vfs.h) ---- */
+static ss_vfs_host_io host_io;
+static void *host_ctx;
+static int host_set;
+
+static int host_fetch(const ss_node *n, uint64_t at, void *dst, size_t len)
+{
+    return host_set && host_io.read(host_ctx, n->host - 1u, at, dst, len);
+}
+
+static int host_resize(const ss_node *n, uint64_t size)
+{
+    return host_set && host_io.truncate(host_ctx, n->host - 1u, size);
+}
+
+void ss_vfs_host_set_io(const ss_vfs_host_io *io, void *ctx)
+{
+    host_set = io != NULL;
+    if (io) host_io = *io;
+    host_ctx = ctx;
+}
+
+/* Issue #2250: a streamed file that failed to write is not acknowledged until its unknown bytes [fail_lo, fail_hi) are written again. A failed write leaves its own range unknown;
+ * a failed flush, close or truncation leaves the whole file unknown ([0, size)). A successful write that starts at or before fail_lo makes the bytes it covers known, so the
+ * unknown range starts after it; a truncation to size P cuts fail_hi to P. The failure is cleared once the unknown range is empty (host_settle). */
+static void host_fail(ss_node *n, uint64_t lo, uint64_t hi)
+{
+    if (!n->host_failed || lo < n->fail_lo) n->fail_lo = lo;
+    if (!n->host_failed || hi > n->fail_hi) n->fail_hi = hi;
+    n->host_failed = 1;
+}
+
+static void host_fail_whole(ss_node *n)
+{
+    /* Even an empty file can fail to truncate or commit. Do not settle that
+     * failure as an empty range before a successful truncate or rewrite. */
+    host_fail(n, 0, n->size ? n->size : 1u);
+}
+
+static void host_settle(ss_node *n)
+{
+    if (n->host_failed && n->fail_lo >= n->fail_hi) n->host_failed = 0;
+}
+
+static void host_written(ss_node *n, uint64_t at, uint64_t len)
+{
+    if (n->host_failed && at <= n->fail_lo && at + len > n->fail_lo) n->fail_lo = at + len;
+    host_settle(n);
+}
+
+static void host_cut(ss_node *n, uint64_t size)
+{
+    if (n->host_failed && n->fail_hi > size) n->fail_hi = size;
+    host_settle(n);
+}
+
+/* Issue #2250: a CREATE_ALWAYS or TRUNCATE_EXISTING open of a streamed file leaves its old host bytes in place (node_truncate_open), so a failed save keeps them. The
+ * old bytes past the size are cut before a write past the size, a SetEndOfFile, and the last close of a save that did not fail. */
+static int host_cut_old(ss_node *n)
+{
+    int ok;
+    if (!n->trunc) return 1;
+    ok = host_resize(n, n->size);
+    if (!ok) host_fail_whole(n);
+    else n->trunc = 0;
+    return ok;
 }
 
 static void fail(uint32_t err, uint64_t ret)
@@ -223,12 +296,12 @@ static void node_free(ss_node *n)
 
 static void node_reserve(const char *api, ss_node *n, uint64_t need)
 {
-    if (need > MAX_FILE_BYTES) ss_stop(api, "file larger than the 256 MiB virtual limit");
+    if (need > MAX_RESIDENT_BYTES) ss_stop(api, "file larger than the 256 MiB virtual limit");
     if (need > n->cap) {
         uint64_t nc = n->cap * 2 > need ? n->cap * 2 : need;
         uint8_t *nd;
         if (nc < 4096) nc = 4096;
-        if (nc > MAX_FILE_BYTES) nc = MAX_FILE_BYTES;
+        if (nc > MAX_RESIDENT_BYTES) nc = MAX_RESIDENT_BYTES;
         nd = realloc(n->data, nc);
         if (!nd) ss_stop(api, "out of memory");
         memset(nd + n->cap, 0, nc - n->cap);
@@ -237,20 +310,37 @@ static void node_reserve(const char *api, ss_node *n, uint64_t need)
     }
 }
 
-static void node_truncate(ss_node *n)
+static int node_truncate(ss_node *n)
 {
+    if (n->host) {
+        if (!host_resize(n, 0)) { host_fail_whole(n); return 0; }
+        n->size = 0;
+        n->host_failed = 0;
+        return 1;
+    }
     free(n->data);
     n->data = NULL;
     n->size = n->cap = 0;
     n->lazy = 0;   /* a truncated file has no bytes of the stream left to read */
     n->lazy_off = 0;
+    return 1;
+}
+
+/* Issue #2250: the truncation of CreateFileW's CREATE_ALWAYS and TRUNCATE_EXISTING. A streamed file keeps its host bytes (host_cut_old cuts them later); its size is zero from the open. */
+static int node_truncate_open(ss_node *n)
+{
+    if (!n->host) return node_truncate(n);
+    n->size = 0;
+    n->trunc = 1;
+    n->host_failed = 0;
+    return 1;
 }
 
 /* Copy-on-write: a lazy file becomes an ordinary one (all its bytes are read from the host once). The 256 MiB limit of the volume holds for it as for every file. */
 static void node_materialize(const char *api, ss_node *n)
 {
     if (!n->lazy) return;
-    if (n->size > MAX_FILE_BYTES) ss_stop(api, "a lazy file larger than the 256 MiB virtual limit cannot be made writable");
+    if (n->size > MAX_RESIDENT_BYTES) ss_stop(api, "a lazy file larger than the 256 MiB virtual limit cannot be made writable");
     if (n->size) {
         uint8_t *d = malloc((size_t)n->size);
         if (!d) ss_stop(api, "out of memory");
@@ -260,6 +350,16 @@ static void node_materialize(const char *api, ss_node *n)
     }
     n->lazy = 0;
     n->lazy_off = 0;
+}
+
+static int node_read(const char *api, const ss_node *n, uint64_t off, void *dst, size_t len)
+{
+    if (off > n->size || len > n->size - off) return 0;
+    if (!len) return 1;
+    if (n->host) return host_fetch(n, off, dst, len);
+    if (n->lazy) lazy_fetch(api, n, off, dst, len);
+    else memcpy(dst, n->data + off, len);
+    return 1;
 }
 
 static int is_ancestor_or_self(const ss_node *a, const ss_node *b)
@@ -308,7 +408,7 @@ static uint16_t *node_path(const ss_node *n, size_t *len)
 /* ---- the user's files (Issue #1385) ----
  * The files and directories under the user's profile (SS_VIRTUAL_USER_PROFILE_DIR) are kept by the page: ss_reg.c hands one record per change to the page's journal (the one
  * the registry uses, ss_reg.c "persistence"). A change is recorded when a file's last write is closed or flushed, when a file or a directory is deleted or moved, when a
- * directory or a copy is made. Attributes and times are not kept. Before the guest runs, the saved records are put back (ss_reg.c restore_records, ss_vfs_restore_*). */
+ * directory or a copy is made. Attributes and times are not kept. The page keeps the user's files in OPFS (regstore.ts applyProfileOp), and no file record of them is put back into the volume before the guest runs. */
 void ss_kept_file_put(const uint16_t *w, size_t n, const uint8_t *data, uint64_t size) __attribute__((weak));
 void ss_kept_file_del(const uint16_t *w, size_t n) __attribute__((weak));
 void ss_kept_dir_make(const uint16_t *w, size_t n) __attribute__((weak));
@@ -329,6 +429,33 @@ static int under_profile(const uint16_t *w, size_t n)
 
 static int kept_trace(void) { return ss_win_api_trace_on && ss_win_api_trace_on(); }
 
+static int host_create_node(ss_node *n)
+{
+    size_t len;
+    uint16_t *path;
+    int id;
+    if (!host_set || !host_io.create) return 1;
+    path = node_path(n, &len);
+    id = host_io.create(host_ctx, path, len);
+    free(path);
+    if (id < 0) return 0;
+    n->host = (unsigned)id;
+    return 1;
+}
+
+static int host_remove_node(ss_node *n)
+{
+    return host_set && host_io.remove && host_io.remove(host_ctx, n->host - 1u);
+}
+
+static int tree_has_host(const ss_node *n)
+{
+    size_t i;
+    if (n->host) return 1;
+    for (i = 0; i < n->nkids; i++) if (tree_has_host(n->kids[i])) return 1;
+    return 0;
+}
+
 /* one trace line about a user's file: what, the path (as the guest passed it), the size */
 static void kept_say(const char *what, const uint16_t *w, size_t n, uint64_t size)
 {
@@ -344,7 +471,7 @@ static void kept_file(const char *api, ss_node *n)
 {
     size_t len;
     uint16_t *p;
-    if (n->is_dir || n->pending || !n->dirty) return;
+    if (n->is_dir || n->pending || !n->dirty || n->host) return;   /* a streamed user file is kept by its host store (Issue #2250) */
     n->dirty = 0;
     p = node_path(n, &len);
     if (ss_kept_file_put && ss_kept_file_del && under_profile(p, len)) {
@@ -435,16 +562,6 @@ static void kept_tree(const char *api, ss_node *n)
     for (i = 0; i < n->nkids; i++) kept_tree(api, n->kids[i]);
 }
 
-static void free_tree(ss_node *n)
-{
-    size_t i;
-    for (i = 0; i < n->nkids; i++) free_tree(n->kids[i]);
-    free(n->data);
-    free(n->name);
-    free(n->kids);
-    free(n);
-}
-
 static uint16_t *units_z(const uint16_t *w, size_t n)
 {
     uint16_t *p = malloc((n + 1) * sizeof *p);
@@ -461,33 +578,6 @@ void ss_vfs_restore_put(const uint16_t *w, size_t n, uint8_t *data, uint64_t siz
     kept_say("restored", w, n, size);
     (void)ss_vfs_put_file(p, data, size);
     free(p);
-}
-
-void ss_vfs_restore_mkdir(const uint16_t *w, size_t n)
-{
-    uint16_t *p = units_z(w, n);
-    (void)ss_vfs_make_dirs(p);
-    free(p);
-}
-
-void ss_vfs_restore_drop(const uint16_t *w, size_t n)
-{
-    size_t i = 3;
-    ss_node *cur = &root_node;
-    if (n < 4 || ss_w_fold(w[0]) != 'c' || w[1] != ':' || w[2] != '\\') return;
-    while (i < n) {
-        size_t k = i;
-        ss_node *c;
-        while (k < n && w[k] != '\\') k++;
-        c = find_kid(cur, w + i, k - i);
-        if (c == NULL) return;
-        cur = c;
-        i = k + 1;
-    }
-    if (cur == &root_node) return;
-    kept_say("dropped", w, n, 0);
-    detach(cur);
-    free_tree(cur);
 }
 
 /* ---- paths ---- */
@@ -815,6 +905,12 @@ void ss_imp_CreateFileW(void)
         }
         if (disp == 5 && !wr) ss_stop(api, "TRUNCATE_EXISTING without GENERIC_WRITE");
         n = node_new(par, v.p[v.n - 1], v.l[v.n - 1], 0, fa & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE | ATTR_TEMPORARY));
+        if (!host_create_node(n)) {
+            node_free(n);
+            vp_free(&v);
+            fail(29, SS_INVALID_HANDLE_VALUE);
+            return;
+        }
         created = 1;
     } else {
         if (n->pending) {
@@ -851,8 +947,18 @@ void ss_imp_CreateFileW(void)
             fail(32, SS_INVALID_HANDLE_VALUE);
             return;
         }
+        if (n->host && !n->opens && host_io.open && !host_io.open(host_ctx, n->host - 1u, &n->size)) {
+            vp_free(&v);
+            fail(30, SS_INVALID_HANDLE_VALUE);
+            return;
+        }
         if (disp == 2 || disp == 5) {
-            node_truncate(n);
+            if (!node_truncate_open(n)) {
+                if (!n->opens && host_io.close) (void)host_io.close(host_ctx, n->host - 1u);
+                vp_free(&v);
+                fail(29, SS_INVALID_HANDLE_VALUE);
+                return;
+            }
             n->wt = n->at = tick();
             n->dirty = 1;
         }
@@ -920,8 +1026,10 @@ void ss_imp_ReadFile(void)
     }
     avail = e->node->size - e->pos;
     k = n < avail ? n : avail;
-    if (e->node->lazy) lazy_fetch(api, e->node, e->pos, (void *)ss_addr(buf, (unsigned)k, 1), (size_t)k);
-    else memcpy((void *)ss_addr(buf, (unsigned)k, 1), e->node->data + e->pos, (size_t)k);
+    if (!node_read(api, e->node, e->pos, (void *)ss_addr(buf, (unsigned)k, 1), (size_t)k)) {
+        fail(30, 0); /* ERROR_READ_FAULT */
+        return;
+    }
     read_trace(e->node, e->pos, k);
     e->pos += k;
     ss_st(pr, 4, k);
@@ -931,8 +1039,7 @@ void ss_imp_ReadFile(void)
 /* kernel32!WriteFile (MSDN: WriteFile). Same argument layout as ReadFile. The byte count is zeroed first. A
  * handle without write access fails with 5 (inference). A zero-byte write succeeds and changes nothing (page:
  * does not truncate or extend). A write past the end zero-fills the gap (MSDN: SetFilePointer). A handle with
- * only FILE_APPEND_DATA writes at the end (MSDN: File Access Rights Constants). Files are limited to 256 MiB
- * (a limit of this runtime; larger stops). */
+ * only FILE_APPEND_DATA writes at the end (MSDN: File Access Rights Constants). The resident allocation limit does not apply to OPFS. */
 void ss_imp_WriteFile(void)
 {
     static const char api[] = "WriteFile";
@@ -960,9 +1067,22 @@ void ss_imp_WriteFile(void)
     if (buf == 0) ss_stop(api, "lpBuffer is NULL");
     at = e->app ? e->node->size : e->pos;
     if (at + n < at) ss_stop(api, "file position overflow");
-    node_materialize(api, e->node);
-    node_reserve(api, e->node, at + n);
-    memcpy(e->node->data + at, (const void *)ss_addr(buf, (unsigned)n, 0), n);
+    if (e->node->host) {
+        if (at > e->node->size && !host_cut_old(e->node)) {
+            fail(29, 0);
+            return;
+        }
+        if (!host_set || !host_io.write(host_ctx, e->node->host - 1u, at, (const void *)ss_addr(buf, (unsigned)n, 0), n)) {
+            host_fail(e->node, at, at + n);
+            fail(29, 0);   /* ERROR_WRITE_FAULT: do not acknowledge an incomplete transfer. */
+            return;
+        }
+        host_written(e->node, at, n);
+    } else {
+        node_materialize(api, e->node);
+        node_reserve(api, e->node, at + n);
+        memcpy(e->node->data + at, (const void *)ss_addr(buf, (unsigned)n, 0), n);
+    }
     if (at + n > e->node->size) e->node->size = at + n;
     e->pos = at + n;
     e->node->wt = e->node->at = tick();
@@ -990,12 +1110,18 @@ int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t
 {
     fh_ent *e = file_arg(api, h);
     if (!e) return 0;
-    node_materialize(api, e->node);   /* the caller (a file mapping) needs the bytes in memory */
+    if (!e->node->host) node_materialize(api, e->node);
     *data = e->node->data;
     *size = e->node->size;
     *can_read = e->rd;
     *can_write = e->wr;
-    return 1;
+    return e->node->host ? 2 : 1;
+}
+
+int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len)
+{
+    fh_ent *e = file_arg(api, h);
+    return e && e->rd && node_read(api, e->node, off, dst, len);
 }
 
 /* Decision 0178 (PROVISIONAL): what GetFileInformationByHandle and SetEndOfFile (ss_wall_dlg1.c) need of an open file. Additive: no existing function changes. */
@@ -1012,12 +1138,21 @@ int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *a
     return 1;
 }
 
-/* Sets the size of the file to the file pointer (zero-filled when it grows). Returns 0 for an invalid handle, -1 when the handle was not opened for writing, 1 on success. */
+/* Sets the file size to the file pointer (zero-filled on growth); see ss_vfs.h for result codes. */
 int ss_vfs_file_set_end(const char *api, uint64_t h)
 {
     fh_ent *e = file_arg(api, h);
     if (!e) return 0;
     if (!e->wr && !e->app) return -1;
+    if (e->node->host) {
+        if (!host_cut_old(e->node)) return -2;
+        if (!host_resize(e->node, e->pos)) { host_fail_whole(e->node); return -2; }
+        e->node->size = e->pos;
+        host_cut(e->node, e->pos);
+        e->node->wt = e->node->at = tick();
+        e->node->dirty = 1;
+        return 1;
+    }
     node_materialize(api, e->node);
     if (e->pos > e->node->size) {
         node_reserve(api, e->node, e->pos);   /* the new area is zero (node_reserve) */
@@ -1042,7 +1177,33 @@ void ss_imp_CloseHandle(void)
         fail(6, 0);
         return;
     }
-    if (e->delete_on_close && e->node->opens == 1) kept_gone(e->node);
+    if (e->node->host && e->node->opens == 1) {
+        ss_node *n = e->node;
+        unsigned id = n->host - 1u;
+        int ok;
+        if (n->pending) {
+            if (host_io.close) (void)host_io.close(host_ctx, id);   /* the cached handle is released before the removal (as DeleteFileW and MoveFileW do) */
+            ok = host_remove_node(n);
+            if (!ok) n->pending = 0;
+        } else {
+            if (!n->host_failed) (void)host_cut_old(n);   /* a failed save keeps the old bytes past its size (and the pending cut) until a save that did not fail; the close reports the error */
+            host_settle(n);
+            if (!n->host_failed && n->dirty && host_io.flush && !host_io.flush(host_ctx, id)) host_fail_whole(n);
+            if (host_io.close && !host_io.close(host_ctx, id)) host_fail_whole(n);
+            ok = !n->host_failed;
+            if (ok) n->dirty = 0;
+        }
+        fh_close(e);
+        if (!ok) fail(29, 0);
+        else R[0] = 1;
+        return;
+    }
+    if (e->node->host && e->node->host_failed) {   /* a refused write stays reported at every close of the file, not only at the last one */
+        fh_close(e);
+        fail(29, 0);
+        return;
+    }
+    if (!e->node->host && e->delete_on_close && e->node->opens == 1) kept_gone(e->node);
     kept_file(api, e->node);
     fh_close(e);
     R[0] = 1;
@@ -1140,7 +1301,15 @@ void ss_imp_FlushFileBuffers(void)
         fail(5, 0);
         return;
     }
-    kept_file("FlushFileBuffers", e->node);
+    if (e->node->host) {
+        ss_node *n = e->node;
+        if (!n->host_failed && host_io.flush && !host_io.flush(host_ctx, n->host - 1u)) host_fail_whole(n);
+        if (n->host_failed) {
+            fail(29, 0);
+            return;
+        }
+        if (host_io.flush) n->dirty = 0;
+    } else kept_file(api, e->node);
     R[0] = 1;
 }
 
@@ -1748,7 +1917,12 @@ void ss_imp_DeleteFileW(void)
         fail(32, 0);
         return;
     }
-    kept_gone(n);
+    if (n->host) {
+        if (!n->opens && !host_remove_node(n)) {
+            fail(5, 0);
+            return;
+        }
+    } else kept_gone(n);
     if (n->opens) n->pending = 1;
     else node_free(n);
     R[0] = 1;
@@ -1767,6 +1941,8 @@ void ss_imp_CopyFileW(void)
     ss_node *sn, *sp, *dn, *dp;
     uint32_t sst, dst;
     uint32_t fail_if = (uint32_t)R[8];
+    uint64_t old_size = 0, old_fail_lo = 0, old_fail_hi = 0, attempted = 0;
+    int old_failed = 0, old_trunc = 0, cut_attempted = 0, cut_done = 0;
 
     if (parse_path(api, R[1], 0, &s)) {
         invalid_name(api, &s);
@@ -1830,9 +2006,47 @@ void ss_imp_CopyFileW(void)
         fail(32, 0);
         return;
     }
-    if (dst == 2) dn = node_new(dp, d.p[d.n - 1], d.l[d.n - 1], 0, sn->bits);
-    node_truncate(dn);
-    if (sn->lazy) {   /* the copy of a lazy file reads the same bytes of the same stream: nothing is fetched or copied now */
+    if (dst == 2) {
+        dn = node_new(dp, d.p[d.n - 1], d.l[d.n - 1], 0, sn->bits);
+        if (!host_create_node(dn)) { node_free(dn); goto copy_failed; }
+    }
+    if (!dn->host && sn->host && sn->size > MAX_RESIDENT_BYTES) goto copy_cleanup;
+    old_size = dn->size;
+    old_failed = dn->host_failed;
+    old_fail_lo = dn->fail_lo;
+    old_fail_hi = dn->fail_hi;
+    old_trunc = dn->trunc;
+    if (!node_truncate_open(dn)) goto copy_cleanup;   /* a streamed destination keeps its old host bytes until the copy has been written (host_cut_old below) */
+    if (sn->host || dn->host) {
+        enum { chunk = 64 * 1024 };
+        uint8_t *buf = malloc(chunk);
+        uint64_t off;
+        if (!buf) goto copy_cleanup;
+        if (!dn->host) node_reserve(api, dn, sn->size);
+        for (off = 0; off < sn->size;) {
+            size_t len = (size_t)(sn->size - off > chunk ? chunk : sn->size - off);
+            if (sn->host) {
+                if (!host_fetch(sn, off, buf, len)) break;
+            } else if (sn->lazy) lazy_fetch(api, sn, off, buf, len);
+            else memcpy(buf, sn->data + off, len);
+            if (dn->host) {
+                attempted = off + len;   /* the host can change some bytes and then return failure */
+                if (!host_io.write(host_ctx, dn->host - 1u, off, buf, len)) break;
+            } else memcpy(dn->data + off, buf, len);
+            off += len;
+        }
+        free(buf);
+        dn->size = off;
+        if (off != sn->size) goto copy_cleanup;
+        if (dn->host) {
+            cut_attempted = 1;
+            if (!host_cut_old(dn)) goto copy_cleanup;
+            cut_done = 1;
+        }
+        if (dn->host && host_io.flush && !host_io.flush(host_ctx, dn->host - 1u)) goto copy_cleanup;
+        if (dn->host && host_io.close && !host_io.close(host_ctx, dn->host - 1u)) goto copy_cleanup;
+        if (sn->host && !sn->opens && host_io.close && !host_io.close(host_ctx, sn->host - 1u)) goto copy_cleanup;
+    } else if (sn->lazy) {   /* the copy of a lazy file reads the same bytes of the same stream: nothing is fetched or copied now */
         dn->lazy = sn->lazy;
         dn->lazy_off = sn->lazy_off;
     } else if (sn->size) {
@@ -1848,6 +2062,29 @@ void ss_imp_CopyFileW(void)
     vp_free(&s);
     vp_free(&d);
     R[0] = 1;
+    return;
+
+copy_cleanup:
+    if (dn->host) {
+        if (!cut_done && dn->size < old_size) dn->size = old_size;
+        if (!attempted && !cut_attempted) {   /* no destination I/O was attempted */
+            dn->trunc = old_trunc;
+            dn->host_failed = old_failed;
+            dn->fail_lo = old_fail_lo;
+            dn->fail_hi = old_fail_hi;
+        } else {
+            dn->trunc = 0;
+            host_fail_whole(dn);
+            if (attempted > dn->size) host_fail(dn, 0, attempted);
+        }
+    }
+    if (dn->host && host_io.close) (void)host_io.close(host_ctx, dn->host - 1u);
+    if (sn->host && !sn->opens && host_io.close) (void)host_io.close(host_ctx, sn->host - 1u);
+    if (dst == 2 && (!dn->host || host_remove_node(dn))) node_free(dn);
+copy_failed:
+    vp_free(&s);
+    vp_free(&d);
+    fail(29, 0);
 }
 
 /* kernel32!MoveFileW (MSDN: MoveFileW). lpExistingFileName rcx, lpNewFileName rdx. Files and directories (with
@@ -1916,7 +2153,30 @@ void ss_imp_MoveFileW(void)
         fail(32, 0);
         return;
     }
-    kept_gone(sn);
+    if (tree_has_host(sn)) {
+        size_t len;
+        uint16_t *path;
+        int ok;
+        /* Compute the canonical destination using the existing parent spelling. */
+        ss_node temp = { .parent = dp, .name = (uint16_t *)d.p[d.n - 1], .nlen = d.l[d.n - 1] };
+        path = node_path(&temp, &len);
+        if (sn->host) ok = host_io.move && host_io.move(host_ctx, sn->host - 1u, path, len);
+        else {
+            size_t old_len;
+            uint16_t *old = node_path(sn, &old_len);
+            ok = host_io.move_tree && host_io.move_tree(host_ctx, old, old_len, path, len);
+            free(old);
+        }
+        free(path);
+        if (!ok) {
+            vp_free(&s);
+            vp_free(&d);
+            fail(29, 0);
+            return;
+        }
+        /* The host moved the whole tree, including any persisted resident files.
+         * Do not enqueue deletions at a name that can now be reused. */
+    } else kept_gone(sn);
     detach(sn);
     set_name(sn, d.p[d.n - 1], d.l[d.n - 1]);
     attach(dp, sn);
@@ -2525,7 +2785,7 @@ static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get
         fail(st, 0);
         return;
     }
-    if (n->is_dir || !ss_res_version_block_from_pe) {
+    if (n->is_dir || n->host || !ss_res_version_block_from_pe) {
         fail(1812u, 0); /* ERROR_RESOURCE_DATA_NOT_FOUND */
         return;
     }
@@ -3337,22 +3597,38 @@ void ss_imp_CryptMsgClose(void)
     R[0] = 1;
 }
 
-/* Decision 0188 (exp1, PROVISIONAL), for the G3 script command `vfsdump` (harness/sigengine_g3.c): the bytes of a file on the virtual volume (a file the guest wrote), by its guest path. Returns 1 with *data / *size
- * (valid until the next write to the file; data is NULL for size 0), 0 when the path is not a file. Reads nothing into the guest and writes nothing. */
-int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+static ss_node *find_file_path(const char *api, const uint16_t *wpath)
 {
-    static const char api[] = "ss_vfs_peek_file";
     vpath v;
     ss_node *n, *par;
     uint32_t st;
 
     if (parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v)) {
         vp_free(&v);
-        return 0;
+        return NULL;
     }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
-    if (st || n->is_dir) return 0;
+    return st || n->is_dir ? NULL : n;
+}
+
+int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size)
+{
+    static const char api[] = "ss_vfs_path_read";
+    ss_node *n = find_file_path(api, wpath);
+    int result;
+    if (!n) return 0;
+    *size = n->size;
+    result = node_read(api, n, off, dst, len);
+    if (len && n->host && !n->opens && host_io.close) (void)host_io.close(host_ctx, n->host - 1u);
+    return result;
+}
+
+int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+{
+    static const char api[] = "ss_vfs_peek_file";
+    ss_node *n = find_file_path(api, wpath);
+    if (!n || n->host) return 0;
     node_materialize(api, n);
     *data = n->data;
     *size = n->size;
@@ -3420,7 +3696,7 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
     int err;
     ss_node *dir, *n;
 
-    if (size > MAX_FILE_BYTES) { free(data); return 4; }
+    if (size > MAX_RESIDENT_BYTES) { free(data); return 4; }
     dir = put_walk(wpath, 1, &leaf, &leaf_len, &err);
     if (dir == NULL) { free(data); return err; }
     n = find_kid(dir, leaf, leaf_len);
@@ -3430,6 +3706,7 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
     else { free(n->data); n->wt = n->at = tick(); }
     n->lazy = 0;   /* an eager file replaces a lazy one of the same path (the seed wins) */
     n->lazy_off = 0;
+    n->host = 0;   /* nor a streamed one (its host file is left to the caller) */
     n->data = size ? data : NULL;
     if (!size) free(data);
     n->size = n->cap = size;
@@ -3453,12 +3730,12 @@ int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, ui
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;
-    if (!n->lazy || n->size <= MAX_FILE_BYTES) node_materialize(api, n);
+    if (data && !n->host && (!n->lazy || n->size <= MAX_RESIDENT_BYTES)) node_materialize(api, n);
     *size = n->size;
     *opens = n->opens;
     *wt = n->wt;
-    *data = n->lazy ? NULL : n->data;
-    return 1;
+    if (data) *data = n->lazy || n->host ? NULL : n->data;
+    return n->host ? (n->host_failed ? 3 : 2) : 1;
 }
 
 /* Decision 0314 (PROVISIONAL): lazy files of the install tree. Called by the harness (harness/vfs_lazy.h) before the guest runs, not by the guest. The read function and the streams are described in ss_vfs.h. A file or directory made here
@@ -3512,6 +3789,39 @@ int ss_vfs_put_dir(const uint16_t *wdir, uint32_t attrs, uint64_t filetime)
         d->bits = attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE);
         d->ct = d->at = d->wt = filetime;
     }
+    return 0;
+}
+
+/* Issue #2250: a streamed user file (ss_vfs.h). Its node has no bytes in the volume; the times are given, the clock is not moved (as for a lazy file). */
+int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime)
+{
+    const uint16_t *leaf = NULL;
+    size_t leaf_len = 0;
+    int err;
+    uint64_t vtime_saved = vtime_now;
+    ss_node *dir, *n;
+
+    if (!host_set || file == (unsigned)-1) return 8;
+    dir = put_walk(wpath, 1, &leaf, &leaf_len, &err);
+    if (dir == NULL) { vtime_now = vtime_saved; return err; }
+    n = find_kid(dir, leaf, leaf_len);
+    if (n != NULL) {
+        if (n->is_dir || n->pending ||
+            (n->host ? n->host != file + 1u : n->opens || !under_profile(wpath, ss_w_len(wpath)))) {
+            vtime_now = vtime_saved;
+            return n->is_dir ? 2 : 7;
+        }
+        if (n->opens) { vtime_now = vtime_saved; return 0; }
+        /* A saved profile file supersedes a profile default from the bootstrap. The install tree stays intact. */
+        free(n->data);
+        n->data = NULL;
+        n->cap = n->lazy_off = 0;
+        n->lazy = n->dirty = 0;
+    } else n = node_new(dir, leaf, leaf_len, 0, attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE));
+    n->ct = n->at = n->wt = filetime;
+    n->size = size;
+    n->host = file + 1u;
+    vtime_now = vtime_saved;
     return 0;
 }
 
