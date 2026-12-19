@@ -19,7 +19,14 @@ root_dir=$(cd "$harness_dir/../.." && pwd)
 : "${FAILED_ATTEMPTS:?FAILED_ATTEMPTS is required}"
 : "${LAYER:?LAYER is required}"
 
-bash "$harness_dir/prepare-worker-branch.sh" "$ISSUE" "$BASE_BRANCH" "$ROUTED_TIER" "$FAILED_ATTEMPTS"
+out_snap=$(mktemp "${RUNNER_TEMP:-/tmp}/prep-branch-out.XXXXXX")
+trap 'rm -f "$out_snap"' EXIT
+GITHUB_OUTPUT="$out_snap" bash "$harness_dir/prepare-worker-branch.sh" "$ISSUE" "$BASE_BRANCH" "$ROUTED_TIER" "$FAILED_ATTEMPTS"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  cat "$out_snap" >> "$GITHUB_OUTPUT"
+fi
+prep_ok=$(awk -F= '$1 == "ok" { v = $2 } END { print v }' "$out_snap")
+[ "$prep_ok" = "true" ] || exit 0
 
 if [ "$LAYER" = "engine" ] && [ -d lift/plugins ] && [ -d lift/out-app/host-extra/plugins ]; then
   node "$root_dir/tools/place-plugin-dlls.mjs" --root "$PWD" || \

@@ -175,12 +175,11 @@ if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [
   fi
 fi
 
-if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  printf 'ok=true\nclean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
-fi
-
 if [ "$clean_merge" = "true" ]; then
   rm -f .handoff.md
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'ok=true\nclean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
+  fi
   exit 0
 fi
 
@@ -190,4 +189,8 @@ if [ "$conflict_detected" -eq 1 ] || [ -n "$prior_fail_reason" ] || [ "$failed_a
   PRIOR_FAIL_REASON="$prior_fail_reason" \
   ALLOW_UNCHANGED_PR_DIFF="$allow_unchanged_pr_diff" \
     node "$script_dir/worker-handoff.mjs" handoff "$issue" "$((failed_attempts + 1))" "$tier" "$comments_file" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
+fi
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'ok=true\nclean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
 fi

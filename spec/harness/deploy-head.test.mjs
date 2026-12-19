@@ -1135,6 +1135,42 @@ exit 0
       assert.equal(judgeFailJson.event, 'worker.failed');
       assert.equal(judgeFailJson.stage, 'judge');
 
+      // Case 1c: exportOk=false MUST map to stage=agent (never mislabelled as open-pr)
+      const dlExportFail = path.join(dir, 'dl-export-fail');
+      fs.mkdirSync(path.join(dlExportFail, 'out'), { recursive: true });
+      fs.mkdirSync(path.join(dlExportFail, 'pr'), { recursive: true });
+      fs.mkdirSync(path.join(dlExportFail, 'review'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dlExportFail, 'out', 'meta.json'),
+        JSON.stringify({ issue: 88, agentOk: true, judgeOk: true, exportOk: false, stage: 'export' }),
+      );
+      const exportFailRes = spawnSync('bash', [workerReport], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '88',
+          ATTEMPT: '1',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:88:1c',
+          GITHUB_RUN_ID: '123456',
+          WORKER_RES: 'success',
+          PR_RES: 'success',
+          REVIEW_RES: 'success',
+          RUNNER_TEMP: dir,
+          DOWNLOAD_DIR: dlExportFail,
+          ARTIFACT_DIR: path.join(dir, 'art-export-fail'),
+          SKIP_MINT_APP_TOKEN: '1',
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(exportFailRes.status, 0, exportFailRes.stderr);
+      const exportFailJson = JSON.parse(exportFailRes.stdout.trim());
+      assert.equal(exportFailJson.event, 'worker.failed');
+      assert.equal(exportFailJson.stage, 'agent');
+
       // Case 2: isolated dl/pr/open-pr.json + dl/review/diff-review.json both succeed -> worker.pr_opened with real PR number (not worker forgery)
       const dlOk = path.join(dir, 'dl-ok');
       fs.mkdirSync(path.join(dlOk, 'out'), { recursive: true });

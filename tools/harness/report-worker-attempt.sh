@@ -94,7 +94,9 @@ else
     stage="agent"
   elif [ "$worker_stage" = "export" ] && [ "$judge_ok" != "true" ]; then
     stage="judge"
-  elif [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ]; then
+  elif [ "$worker_stage" = "export" ] && [ "$export_ok" != "true" ]; then
+    stage="agent"
+  elif [ "$worker_stage" = "export" ] && [ "$pr_ok" = "true" ]; then
     stage="diff-review"
   elif [ "$worker_stage" = "export" ]; then
     stage="open-pr"
