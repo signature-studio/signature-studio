@@ -560,9 +560,9 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(persisted?.state, 'Halted');
     assert.equal(persisted?.haltedReason, 'infra_cap');
     assert.equal(persisted?.consecutiveInfraFailures, FSM_THRESHOLDS.maxConsecutiveInfraFailures);
-    assert.deepEqual(
-      store.seedIssues([{ issueNumber: 502, state: 'Halted', haltedReason: 'infra_cap' }], T0),
-      { inserted: 1, skipped: 0 },
-    );
+    assert.deepEqual(store.seedIssues([{ issueNumber: 502, state: 'Halted', haltedReason: 'infra_cap' }], T0), {
+      inserted: 1,
+      skipped: 0,
+    });
   });
 });

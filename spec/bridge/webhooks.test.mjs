@@ -1230,7 +1230,14 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         {
           action: 'opened',
           repository: REPO,
-          issue: { number: 2233, state: 'open', node_id: 'I_2233', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: '' },
+          issue: {
+            number: 2233,
+            state: 'open',
+            node_id: 'I_2233',
+            type: { name: 'Task' },
+            user: { login: 'pycabbage' },
+            body: '',
+          },
         },
         'del-2233-open',
       );
@@ -1272,7 +1279,14 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         {
           action: 'opened',
           repository: REPO,
-          issue: { number: 2387, state: 'open', node_id: 'I_2387', type: { name: 'Task' }, user: { login: 'pycabbage' }, body: '' },
+          issue: {
+            number: 2387,
+            state: 'open',
+            node_id: 'I_2387',
+            type: { name: 'Task' },
+            user: { login: 'pycabbage' },
+            body: '',
+          },
         },
         'del-2387-open',
       );

@@ -981,7 +981,13 @@ describe('FSM state-machine.ts', () => {
       const step = transition(
         rec,
         2233,
-        { type: 'worker.failed', stage: 'judge', summary: `cycle1-err-${i}`, attempt: rec.attemptCount, killSwitch: false },
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: `cycle1-err-${i}`,
+          attempt: rec.attemptCount,
+          killSwitch: false,
+        },
         T0 + i * 1000,
       );
       rec = step.next;
@@ -1004,7 +1010,13 @@ describe('FSM state-machine.ts', () => {
       const step = transition(
         rec,
         2233,
-        { type: 'worker.failed', stage: 'judge', summary: `cycle2-err-${i}`, attempt: rec.attemptCount, killSwitch: false },
+        {
+          type: 'worker.failed',
+          stage: 'judge',
+          summary: `cycle2-err-${i}`,
+          attempt: rec.attemptCount,
+          killSwitch: false,
+        },
         T0 + 5000 + i * 1000,
       );
       rec = step.next;
@@ -1168,7 +1180,10 @@ describe('FSM state-machine.ts', () => {
       assert.equal(f.next.state, 'Ready');
       assert.equal(f.next.consecutiveInfraFailures, i);
       assert.equal(f.next.substantiveFailures, 0);
-      assert.equal(f.effects.some((e) => e.kind === 'schedule-retry-alarm'), true);
+      assert.equal(
+        f.effects.some((e) => e.kind === 'schedule-retry-alarm'),
+        true,
+      );
       rec = transition(f.next, 2400, { type: 'dispatch.launch', killSwitch: false }, T0 + 20_000 + i * 1000 + 500).next;
     }
 
@@ -1181,8 +1196,14 @@ describe('FSM state-machine.ts', () => {
     assert.equal(capped.next.state, 'Halted');
     assert.equal(capped.next.haltedReason, 'infra_cap');
     assert.equal(capped.next.consecutiveInfraFailures, FSM_THRESHOLDS.maxConsecutiveInfraFailures);
-    assert.equal(capped.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'), true);
-    assert.equal(capped.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'), true);
+    assert.equal(
+      capped.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      capped.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+      true,
+    );
 
     // Operator reset clears consecutiveInfraFailures and resumes
     const reset = transition(
