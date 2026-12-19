@@ -3314,6 +3314,19 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_CreateDXGIFactory2",
         "jmp_imp:CreateDXGIFactory2",
     ),
+    // Issue #2543 (phase 1, runtime/ss_mscoree.c): the .NET runtime host answers a failed managed DLL entry (_CorDllMain returns FALSE, so the load fails) and stops the run on an exit request (CorExitProcess). No CLR is started (PIN-12).
+    (
+        "mscoree.dll",
+        "_CorDllMain",
+        "ss_imp__CorDllMain",
+        "jmp_imp:_CorDllMain",
+    ),
+    (
+        "mscoree.dll",
+        "CorExitProcess",
+        "ss_imp_CorExitProcess",
+        "jmp_imp:CorExitProcess",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of
