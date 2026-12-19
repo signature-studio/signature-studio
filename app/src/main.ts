@@ -56,6 +56,7 @@ import { LoadingModal } from './ui/loading-modal.ts';
 import {
   chooseGuestScreen,
   drawScale,
+  guestDisplayScale,
   restartNeeded,
   RoomDebouncer,
   screenEnv,
@@ -950,13 +951,15 @@ function displaySnapshot(): DisplaySnapshot {
 function guestScreenInfo(): GuestScreenInfo {
   const sc = app.screen;
   const r1 = (v: number): number => Math.round(v * 10) / 10;
+  // the engine reads its device pixel ratio once, at its start (bootDpr); before that, the ratio the page has now
+  const dpi = guestDisplayScale(bootDpr ?? (window.devicePixelRatio || 1)).dpi;
   return {
     mode: 'fit',
     source: 'default',
     width: sc.guest.width,
     height: sc.guest.height,
     reported: sc.reported !== null && sc.reported.width > 0,
-    dpi: null,
+    dpi: dpi >= 96 && dpi <= 384 ? dpi : null, // the range that app/shared/perf.ts accepts (guestScreen.dpi)
     roomWidth: sc.room ? r1(sc.room.width) : null,
     roomHeight: sc.room ? r1(sc.room.height) : null,
     dpr: Math.round((window.devicePixelRatio || 1) * 10000) / 10000,

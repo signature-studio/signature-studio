@@ -9,16 +9,18 @@ export const SCREEN_DEFAULT = { width: 1920, height: 1080 } as const;
 /** the limits of lift/runtime/ss_screen.h (SS_SCREEN_MIN_* .. SS_SCREEN_MAX_*): outside them the engine ignores the value */
 export const SCREEN_MIN = { width: 640, height: 480 } as const;
 export const SCREEN_MAX = { width: 7680, height: 4320 } as const;
+/** the device pixel ratio as the engine reads it, ratio x 10000 (lift/runtime/ss_screen.h: SS_SCREEN_DPR_MIN_E4..SS_SCREEN_DPR_MAX_E4; outside them the engine uses SS_SCREEN_DPR_DEFAULT_E4, 100%) */
+export const DPR_E4 = { min: 2500, max: 50000, def: 10000 } as const;
 
 /** what the beacon says about the display (decision 0212): the guest's screen, whether the engine reported it, the room and the device pixel ratio. `mode`, `source`, `dpi` and `follow` are the fields of beacon version 3 (the
- *  server still accepts the other values of records stored earlier); the page has one mode: fit, from the default, no DPI told, following the room live. */
+ *  server still accepts the other values of records stored earlier); the page has one mode: fit, from the default, the DPI of the ratio the engine started with (null outside 96 to 384), following the room live. */
 export interface GuestScreenInfo {
   mode: 'fit';
   source: 'default';
   width: number;
   height: number;
   reported: boolean;
-  dpi: null;
+  dpi: number | null;
   roomWidth: number | null;
   roomHeight: number | null;
   dpr: number;
@@ -43,6 +45,7 @@ export interface GuestScreen {
 
 const clampDim = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, Math.round(v)));
 const ratioOf = (room: Room): number => (room.dpr > 0 ? room.dpr : 1);
+const ratioE4 = (dpr: number): number => Math.round((dpr > 0 ? dpr : 1) * 10000);
 
 /**
  * The guest screen for a room: the room's device pixels (the room in CSS pixels times the device pixel ratio, rounded to whole pixels), pulled inside the engine's limits. The scale is then
@@ -76,8 +79,19 @@ export function screenEnv(width: number, height: number, dpr: number): Record<st
   return {
     SS_MONITOR_W: String(width),
     SS_MONITOR_H: String(height),
-    SS_MONITOR_DPR: String(Math.round((dpr > 0 ? dpr : 1) * 10000)),
+    SS_MONITOR_DPR: String(ratioE4(dpr)),
   };
+}
+
+/**
+ * The scale (percent) and the DPI the engine gives the guest for a device pixel ratio, computed as lift/runtime/ss_screen.h does: the percent is (ratio x 10000 + 50) / 100 (Windows'
+ * round(ratio x 100)), the DPI is (96 x percent + 50) / 100 (MulDiv(96, percent, 100)). A ratio outside DPR_E4 is not used by the engine: 100% and DPI 96.
+ */
+export function guestDisplayScale(dpr: number): { percent: number; dpi: number } {
+  const e4 = ratioE4(dpr);
+  const used = e4 >= DPR_E4.min && e4 <= DPR_E4.max ? e4 : DPR_E4.def;
+  const percent = Math.floor((used + 50) / 100);
+  return { percent, dpi: Math.floor((96 * percent + 50) / 100) };
 }
 
 export function screenDiffers(a: { width: number; height: number }, b: { width: number; height: number }): boolean {

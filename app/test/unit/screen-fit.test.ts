@@ -3,7 +3,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   chooseGuestScreen,
+  DPR_E4,
   drawScale,
+  guestDisplayScale,
   restartNeeded,
   RoomDebouncer,
   screenEnv,
@@ -39,6 +41,33 @@ describe('the guest screen (decision 0212; one mode since decision 0243)', () =>
       expect(Number.isInteger(Number(v))).toBe(true);
     }
     expect(Object.keys(screenEnv(3240, 1863, 2))).not.toContain('SS_SCALE');
+  });
+});
+
+describe('the scale and the DPI the engine gives the guest for a device pixel ratio (ss_screen.h: ss_screen_scale_percent, ss_screen_dpi)', () => {
+  it('the ratio limits are the ones of lift/runtime/ss_screen.h (read from the file)', () => {
+    const h = rt('ss_screen.h');
+    const num = (n: string): number => Number(new RegExp(`#define ${n}\\s+(\\d+)u`).exec(h)?.[1]);
+    expect({
+      min: num('SS_SCREEN_DPR_MIN_E4'),
+      max: num('SS_SCREEN_DPR_MAX_E4'),
+      def: num('SS_SCREEN_DPR_DEFAULT_E4'),
+    }).toEqual(DPR_E4);
+  });
+  it('the usual Windows scales: 1 is 96 DPI at 100%, 1.25 is 120 at 125%, 1.5 is 144 at 150%, 2 is 192 at 200%, 2.5 is 240 at 250%', () => {
+    expect(guestDisplayScale(1)).toEqual({ percent: 100, dpi: 96 });
+    expect(guestDisplayScale(1.25)).toEqual({ percent: 125, dpi: 120 });
+    expect(guestDisplayScale(1.5)).toEqual({ percent: 150, dpi: 144 });
+    expect(guestDisplayScale(2)).toEqual({ percent: 200, dpi: 192 });
+    expect(guestDisplayScale(2.5)).toEqual({ percent: 250, dpi: 240 });
+  });
+  it('the percent is round(ratio x 100) and the DPI is MulDiv(96, percent, 100): 1.7647 is 176% and 169 DPI; below 1 the DPI is under 96 (0.5 is 50% and 48 DPI)', () => {
+    expect(guestDisplayScale(1.7647)).toEqual({ percent: 176, dpi: 169 });
+    expect(guestDisplayScale(0.5)).toEqual({ percent: 50, dpi: 48 });
+  });
+  it('a ratio outside the engine limits is not used by the engine: 100% and DPI 96, for 0.2 and for 6 alike', () => {
+    expect(guestDisplayScale(0.2)).toEqual({ percent: 100, dpi: 96 });
+    expect(guestDisplayScale(6)).toEqual({ percent: 100, dpi: 96 });
   });
 });
 
