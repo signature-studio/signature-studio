@@ -20,7 +20,6 @@ export const TRUSTED_TASK_AUTHOR_LOGINS = [
 export const FSM_THRESHOLDS = {
   maxIdenticalFailures: 4,
   maxSubstantiveFailures: 12,
-  maxConsecutiveInfraFailures: 8,
   maxChangesRequestedShas: 10,
   maxDecomposeRequests: 3,
   maxPmDecomposed: 3,

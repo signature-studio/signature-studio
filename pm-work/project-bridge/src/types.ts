@@ -7,7 +7,6 @@ export type ModelTier = "primary" | "slow_pending" | "slow_used";
 export type HaltedReason =
   | "identical_failure"
   | "substantive_cap"
-  | "infra_cap"
   | "cr_pingpong"
   | "needs_owner"
   | null;
@@ -24,7 +23,6 @@ export interface IssueRecord {
   authorTrusted: boolean;
   attemptCount: number;
   substantiveFailures: number;
-  consecutiveInfraFailures: number;
   lastFailureSignature: string | null;
   consecutiveIdenticalFailures: number;
   changesRequestedShas: string[];

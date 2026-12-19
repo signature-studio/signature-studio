@@ -96,7 +96,6 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   null,
   "identical_failure",
   "substantive_cap",
-  "infra_cap",
   "cr_pingpong",
   "needs_owner",
 ]);
@@ -183,7 +182,6 @@ const rowToIssue = (row: Record<string, unknown>): IssueRecord => ({
   authorTrusted: Number(row.author_trusted) === 1,
   attemptCount: Number(row.attempt_count ?? 0),
   substantiveFailures: Number(row.substantive_failures ?? 0),
-  consecutiveInfraFailures: 0,
   lastFailureSignature:
     typeof row.last_failure_signature === "string" ? row.last_failure_signature : null,
   consecutiveIdenticalFailures: Number(row.consecutive_identical_failures ?? 0),
@@ -548,20 +546,6 @@ export class BridgeSqlStore {
     return rows.map(rowToPr);
   }
 
-  getInfraFailureCount(issueNumber: number): number {
-    const raw = this.getMeta(`infra_failures:${issueNumber}`);
-    const parsed = raw ? Number.parseInt(raw, 10) : 0;
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-  }
-
-  #hydrateIssue(row: Record<string, unknown>): IssueRecord {
-    const issue = rowToIssue(row);
-    return {
-      ...issue,
-      consecutiveInfraFailures: this.getInfraFailureCount(issue.issueNumber),
-    };
-  }
-
   listInReviewIssues(limit = 5): IssueRecord[] {
     const rows = this.#sql
       .exec(
@@ -571,14 +555,14 @@ export class BridgeSqlStore {
         limit,
       )
       .toArray();
-    return rows.map((row) => this.#hydrateIssue(row));
+    return rows.map(rowToIssue);
   }
 
   getIssue(issueNumber: number): IssueRecord | null {
     const rows = this.#sql
       .exec("SELECT * FROM issues WHERE issue_number = ?", issueNumber)
       .toArray();
-    return rows[0] ? this.#hydrateIssue(rows[0]) : null;
+    return rows[0] ? rowToIssue(rows[0]) : null;
   }
 
   listIssues(state?: IssueState): IssueRecord[] {
@@ -587,7 +571,7 @@ export class BridgeSqlStore {
           .exec("SELECT * FROM issues WHERE state = ? ORDER BY issue_number ASC", state)
           .toArray()
       : this.#sql.exec("SELECT * FROM issues ORDER BY issue_number ASC").toArray();
-    return rows.map((row) => this.#hydrateIssue(row));
+    return rows.map(rowToIssue);
   }
 
   upsertIssue(rec: IssueRecord): void {
@@ -641,11 +625,6 @@ export class BridgeSqlStore {
       rec.haltedReason,
       rec.updatedAt,
     );
-    if (rec.consecutiveInfraFailures > 0) {
-      this.setMeta(`infra_failures:${rec.issueNumber}`, String(rec.consecutiveInfraFailures));
-    } else {
-      this.deleteMeta(`infra_failures:${rec.issueNumber}`);
-    }
   }
 
   hasIdempotencyKey(key: string): boolean {
@@ -748,7 +727,7 @@ export class BridgeSqlStore {
           const dependents = this.#sql
             .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
             .toArray()
-            .map((row) => this.#hydrateIssue(row))
+            .map(rowToIssue)
             .filter((dep) => dep.blockedBy.includes(effect.closedIssue));
           for (const dep of dependents) {
             const depRes = transition(
@@ -794,7 +773,7 @@ export class BridgeSqlStore {
         limit,
       )
       .toArray();
-    return rows.map((row) => this.#hydrateIssue(row));
+    return rows.map(rowToIssue);
   }
 
   recoverExpiredLeases(
@@ -844,7 +823,7 @@ export class BridgeSqlStore {
            ORDER BY issue_number ASC`,
         )
         .toArray()
-        .map((row) => this.#hydrateIssue(row))
+        .map(rowToIssue)
         .filter((row) => row.updatedAt <= ageCutoff);
       const batch = readyRows.slice(0, limit);
       const launched: number[] = [];

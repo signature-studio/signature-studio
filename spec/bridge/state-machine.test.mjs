@@ -291,7 +291,8 @@ describe('FSM state-machine.ts', () => {
       rec = cr.next;
     }
 
-    // Stale worker.pr_opened for already-CR'd SHA(9) while Running is ignored (never clobbers Running -> InReview)
+    // Stale attempt-less pull_request webhook for already-CR'd SHA(9) while Running is ignored,
+    // as is a stale-attempt report; a matching current-attempt report reaches InReview cleanly.
     const stalePrWhileRunning = transition(
       rec,
       203,
@@ -301,12 +302,25 @@ describe('FSM state-machine.ts', () => {
     assert.equal(stalePrWhileRunning.next.state, 'Running');
     assert.equal(stalePrWhileRunning.effects.length, 0);
 
-    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored.
-    // Because worker.pr_opened now rejects already-CR'd SHAs, verify the duplicate-CR guard directly on an InReview record,
-    // and verify the stale-SHA CR guard on the real Running -> InReview transition for SHA(10) below.
-    const inReviewAtSha9 = { ...rec, state: 'InReview' };
+    const staleAttemptReport = transition(
+      rec,
+      203,
+      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount - 1 },
+      T0 + 2005,
+    );
+    assert.equal(staleAttemptReport.next.state, 'Running');
+    assert.equal(staleAttemptReport.effects.length, 0);
+
+    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored
+    rec = transition(
+      rec,
+      203,
+      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount },
+      T0 + 2008,
+    ).next;
+    assert.equal(rec.state, 'InReview');
     const dup = transition(
-      inReviewAtSha9,
+      rec,
       203,
       { type: 'review.changes_requested', headSha: SHA(9), killSwitch: false },
       T0 + 2010,
@@ -314,17 +328,18 @@ describe('FSM state-machine.ts', () => {
     assert.equal(dup.effects.length, 0);
     assert.equal(dup.next.state, 'InReview');
 
-    // 10th distinct SHA escalates once to slow; stale SHA (99) is ignored before CR on SHA(10)
-    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
     const staleCr = transition(
       rec,
       203,
       { type: 'review.changes_requested', headSha: SHA(99), killSwitch: false },
-      T0 + 3005,
+      T0 + 2020,
     );
     assert.equal(staleCr.effects.length, 0);
     assert.equal(staleCr.next.state, 'InReview');
     assert.equal(staleCr.next.changesRequestedShas.includes(SHA(99)), false);
+
+    // 10th distinct SHA escalates once to slow
+    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
     const cr10 = transition(
       rec,
       203,
@@ -1122,6 +1137,26 @@ describe('FSM state-machine.ts', () => {
     assert.equal(noAttemptFailInReview.next.state, 'InReview');
     assert.equal(noAttemptFailInReview.effects.length, 0);
 
+    // Matching attempt 4 infra failure in InReview moves to Ready (with Ready status + retry alarm, zero substantive count)
+    const matchingInfraInReview = transition(
+      inReviewAttempt4,
+      2381,
+      { type: 'worker.failed', stage: 'infra', summary: 'runner-lost', attempt: 4, killSwitch: false },
+      T0 + 5250,
+    );
+    assert.equal(matchingInfraInReview.next.state, 'Ready');
+    assert.equal(matchingInfraInReview.next.substantiveFailures, inReviewAttempt4.substantiveFailures);
+    assert.equal(
+      matchingInfraInReview.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Ready'),
+      true,
+    );
+    assert.equal(
+      matchingInfraInReview.effects.some(
+        (e) => e.kind === 'schedule-retry-alarm' && e.runAt === T0 + 5250 + FSM_THRESHOLDS.infraRetryBackoffMs,
+      ),
+      true,
+    );
+
     // Matching attempt 4 failure in InReview triggers decompose (3rd substantive failure) AND moves status to In progress!
     const matchingFailInReview = transition(
       inReviewAttempt4,
@@ -1138,83 +1173,5 @@ describe('FSM state-machine.ts', () => {
       matchingFailInReview.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
       true,
     );
-  });
-
-  it('bounded maxConsecutiveInfraFailures halts with infra_cap and resets on non-infra progress or operator reset', () => {
-    let rec = transition(
-      null,
-      2400,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    // Progress reset: 3 infra failures followed by worker.pr_opened resets consecutiveInfraFailures to 0
-    for (let i = 1; i <= 3; i++) {
-      const f = transition(
-        rec,
-        2400,
-        { type: 'worker.failed', stage: 'infra', summary: 'runner-lost', attempt: rec.attemptCount, killSwitch: false },
-        T0 + i * 1000,
-      );
-      assert.equal(f.next.state, 'Ready');
-      assert.equal(f.next.consecutiveInfraFailures, i);
-      rec = transition(f.next, 2400, { type: 'dispatch.launch', killSwitch: false }, T0 + i * 1000 + 500).next;
-      assert.equal(rec.consecutiveInfraFailures, i);
-    }
-    rec = transition(rec, 2400, { type: 'worker.pr_opened', prNumber: 888, headSha: SHA(1) }, T0 + 10_000).next;
-    assert.equal(rec.consecutiveInfraFailures, 0);
-    rec = transition(
-      rec,
-      2400,
-      { type: 'review.changes_requested', headSha: SHA(1), killSwitch: false },
-      T0 + 11_000,
-    ).next;
-
-    // 7 consecutive infra failures retry via Ready + alarm; 8th halts cleanly with infra_cap!
-    for (let i = 1; i < FSM_THRESHOLDS.maxConsecutiveInfraFailures; i++) {
-      const f = transition(
-        rec,
-        2400,
-        { type: 'worker.failed', stage: 'infra', summary: 'dirty-tree', attempt: rec.attemptCount, killSwitch: false },
-        T0 + 20_000 + i * 1000,
-      );
-      assert.equal(f.next.state, 'Ready');
-      assert.equal(f.next.consecutiveInfraFailures, i);
-      assert.equal(f.next.substantiveFailures, 0);
-      assert.equal(
-        f.effects.some((e) => e.kind === 'schedule-retry-alarm'),
-        true,
-      );
-      rec = transition(f.next, 2400, { type: 'dispatch.launch', killSwitch: false }, T0 + 20_000 + i * 1000 + 500).next;
-    }
-
-    const capped = transition(
-      rec,
-      2400,
-      { type: 'worker.failed', stage: 'infra', summary: 'dirty-tree', attempt: rec.attemptCount, killSwitch: false },
-      T0 + 90_000,
-    );
-    assert.equal(capped.next.state, 'Halted');
-    assert.equal(capped.next.haltedReason, 'infra_cap');
-    assert.equal(capped.next.consecutiveInfraFailures, FSM_THRESHOLDS.maxConsecutiveInfraFailures);
-    assert.equal(
-      capped.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
-      true,
-    );
-    assert.equal(
-      capped.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
-      true,
-    );
-
-    // Operator reset clears consecutiveInfraFailures and resumes
-    const reset = transition(
-      capped.next,
-      2400,
-      { type: 'operator.reset', senderTrusted: true, killSwitch: false },
-      T0 + 91_000,
-    );
-    assert.equal(reset.next.state, 'Running');
-    assert.equal(reset.next.consecutiveInfraFailures, 0);
-    assert.equal(reset.next.haltedReason, null);
   });
 });

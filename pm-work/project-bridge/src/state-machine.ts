@@ -51,7 +51,6 @@ export const createInitialIssueRecord = (
   authorTrusted: init.authorTrusted ?? false,
   attemptCount: 0,
   substantiveFailures: 0,
-  consecutiveInfraFailures: 0,
   lastFailureSignature: null,
   consecutiveIdenticalFailures: 0,
   changesRequestedShas: [],
@@ -70,7 +69,6 @@ export const createInitialIssueRecord = (
 const resetCycleCounters = (record: IssueRecord): IssueRecord => ({
   ...record,
   substantiveFailures: 0,
-  consecutiveInfraFailures: 0,
   lastFailureSignature: null,
   consecutiveIdenticalFailures: 0,
   changesRequestedShas: [],
@@ -157,7 +155,7 @@ const haltIssue = (
   const body = [
     `**Autonomous execution halted** (\`${reason}\`)`,
     `- Detail: ${detail}`,
-    `- Counters: attempts=${next.attemptCount}, substantive=${next.substantiveFailures}, identical=${next.consecutiveIdenticalFailures}, infra=${next.consecutiveInfraFailures}, crShas=${next.changesRequestedShas.length}, modelTier=${next.modelTier}`,
+    `- Counters: attempts=${next.attemptCount}, substantive=${next.substantiveFailures}, identical=${next.consecutiveIdenticalFailures}, crShas=${next.changesRequestedShas.length}, modelTier=${next.modelTier}`,
     `- Trusted operator recovery: move Project Status to **Ready** or comment \`@oc-bridge reset\`.`,
   ].join("\n");
   return {
@@ -204,7 +202,6 @@ const handleSubstantiveFailure = (
   const updated: IssueRecord = {
     ...record,
     substantiveFailures,
-    consecutiveInfraFailures: 0,
     lastFailureSignature: sig,
     consecutiveIdenticalFailures,
     leaseExpiresAt: null,
@@ -365,12 +362,7 @@ export const transition = (
       ) {
         return { next: base, effects: [] };
       }
-      return launchWorker(
-        { ...base, consecutiveInfraFailures: 0, updatedAt: now },
-        "operator-sendback",
-        now,
-        event.killSwitch,
-      );
+      return launchWorker({ ...base, updatedAt: now }, "operator-sendback", now, event.killSwitch);
     }
 
     case "dispatch.launch": {
@@ -396,23 +388,24 @@ export const transition = (
       if (base.state !== "Running" && !samePrInReview) {
         return { next: base, effects: [] };
       }
-      if (event.headSha && base.changesRequestedShas.includes(event.headSha)) {
-        return { next: base, effects: [] };
-      }
-      if (
-        base.state === "Running" &&
-        event.headSha &&
-        base.activePrNumber === event.prNumber &&
-        base.activePrSha === event.headSha
-      ) {
-        return { next: base, effects: [] };
+      const hasAttempt = typeof event.attempt === "number" && event.attempt > 0;
+      if (!hasAttempt && event.headSha) {
+        if (base.changesRequestedShas.includes(event.headSha)) {
+          return { next: base, effects: [] };
+        }
+        if (
+          base.state === "Running" &&
+          base.activePrNumber === event.prNumber &&
+          base.activePrSha === event.headSha
+        ) {
+          return { next: base, effects: [] };
+        }
       }
       const next: IssueRecord = {
         ...base,
         state: "InReview",
         activePrNumber: event.prNumber,
         activePrSha: event.headSha || base.activePrSha,
-        consecutiveInfraFailures: 0,
         leaseExpiresAt: null,
         updatedAt: now,
       };
@@ -429,24 +422,9 @@ export const transition = (
         return { next: base, effects: [] };
       }
       if (event.stage === "infra") {
-        const consecutiveInfraFailures = base.consecutiveInfraFailures + 1;
-        if (consecutiveInfraFailures >= FSM_THRESHOLDS.maxConsecutiveInfraFailures) {
-          return haltIssue(
-            {
-              ...base,
-              consecutiveInfraFailures,
-              activeRunId: event.runId ?? base.activeRunId,
-              updatedAt: now,
-            },
-            "infra_cap",
-            `Reached ${consecutiveInfraFailures} consecutive infra failures (cap ${FSM_THRESHOLDS.maxConsecutiveInfraFailures})`,
-            now,
-          );
-        }
         const next: IssueRecord = {
           ...base,
           state: "Ready",
-          consecutiveInfraFailures,
           leaseExpiresAt: null,
           activeRunId: event.runId ?? base.activeRunId,
           updatedAt: now,
@@ -488,7 +466,6 @@ export const transition = (
       const updated: IssueRecord = {
         ...base,
         substantiveFailures: base.substantiveFailures + 1,
-        consecutiveInfraFailures: 0,
         leaseExpiresAt: null,
         activeRunId: null,
         updatedAt: now,
@@ -517,7 +494,6 @@ export const transition = (
       }
       const updated: IssueRecord = {
         ...base,
-        consecutiveInfraFailures: 0,
         changesRequestedShas: [...base.changesRequestedShas, event.headSha],
         updatedAt: now,
       };
@@ -613,7 +589,7 @@ export const transition = (
       // If conflict cooldown is active, park in Ready (same as killSwitch) so steady-state Ready sweep
       // launches it after the cooldown window instead of silently dropping the dequeue transition.
       return launchWorker(
-        { ...base, consecutiveInfraFailures: 0 },
+        base,
         "merge-conflict",
         now,
         event.killSwitch || Boolean(event.suppressDispatch),
@@ -623,7 +599,7 @@ export const transition = (
     case "pr.conflict": {
       if (base.state !== "InReview") return { next: base, effects: [] };
       return launchWorker(
-        { ...base, consecutiveInfraFailures: 0 },
+        base,
         "merge-conflict",
         now,
         event.killSwitch || Boolean(event.suppressDispatch),
@@ -690,7 +666,6 @@ export const transition = (
       if (base.state !== "InReview") return { next: base, effects: [] };
       const cleared: IssueRecord = {
         ...base,
-        consecutiveInfraFailures: 0,
         activePrNumber: null,
         activePrSha: null,
         leaseExpiresAt: null,
@@ -715,7 +690,6 @@ export const transition = (
       const next: IssueRecord = {
         ...base,
         state: "Done",
-        consecutiveInfraFailures: 0,
         leaseExpiresAt: null,
         activeRunId: null,
         updatedAt: now,
@@ -748,7 +722,6 @@ export const transition = (
         const next: IssueRecord = {
           ...base,
           state: "Backlog",
-          consecutiveInfraFailures: 0,
           blockedBy: uniqueSorted([...base.blockedBy, ...prereqs]),
           pmDecomposedCount: base.pmDecomposedCount + 1,
           leaseExpiresAt: null,
@@ -763,24 +736,14 @@ export const transition = (
         base.authorTrusted &&
         base.blockedBy.length === 0
       ) {
-        return launchWorker(
-          { ...base, consecutiveInfraFailures: 0 },
-          "pm-noop-retry",
-          now,
-          event.killSwitch,
-        );
+        return launchWorker(base, "pm-noop-retry", now, event.killSwitch);
       }
       return { next: { ...base, updatedAt: now }, effects: [] };
     }
 
     case "pm.failed": {
       if (base.state !== "Running") return { next: base, effects: [] };
-      return launchWorker(
-        { ...base, consecutiveInfraFailures: 0 },
-        "pm-failed-retry",
-        now,
-        event.killSwitch,
-      );
+      return launchWorker(base, "pm-failed-retry", now, event.killSwitch);
     }
   }
 };
