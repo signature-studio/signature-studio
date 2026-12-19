@@ -370,6 +370,10 @@ void ss_imp_SetCapture(void);
 void ss_imp_GetCapture(void);
 void ss_imp_ReleaseCapture(void);
 void ss_imp_WindowFromPoint(void);
+/* Decision 0209 (crash1): the window WindowFromPoint gives for the point (x, y); 0 when none. Host side, no guest registers. */
+uint64_t ss_win_window_from_point(int32_t x, int32_t y);
+/* Issue #1362: the screen position of the upper-left corner of the client area of `h`; 1 and the origin, or 0 when `h` is not a window of the table. Host side. */
+int ss_win_client_origin(uint64_t h, int32_t *ox, int32_t *oy);
 void ss_imp_GetCursorPos(void);
 /* Decision 0126 (wall 74): user32!GetPhysicalCursorPos (a GetProcAddress target of the guest): the logical position (no DPI virtualisation). */
 void ss_imp_GetPhysicalCursorPos(void);

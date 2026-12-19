@@ -11,8 +11,8 @@
  *  - DragFinish (nf-shellapi-dragfinish) void f(HDROP hDrop): "Releases memory that the system allocated for use in transferring file names to the application".
  *  - DROPFILES (shlobj_core/ns-shlobj_core-dropfiles) { DWORD pFiles; POINT pt; BOOL fNC; BOOL fWide; } followed, pFiles bytes from its start, by "a double null-terminated list of file names"; fWide zero = ANSI.
  *
- * Nothing in this environment drops a file on a window yet (WM_DROPFILES is never posted), so no HDROP exists unless a host side makes one: ss_drop_register() takes the guest address of a DROPFILES block
- * (the HDROP) and its owner's release function. The page does not say what the functions do with a handle they were not given; this implementation answers 0 / FALSE and changes nothing (a reading of Wine and ReactOS,
+ * The host side makes the HDROP and posts WM_DROPFILES with ss_drop_files_post (below): the DROPFILES block is a GMEM_FIXED block of GlobalAlloc (ss_glob.c) and DragFinish frees it. ss_drop_register() takes
+ * the guest address of a DROPFILES block (the HDROP) and its owner's release function. The page does not say what the functions do with a handle they were not given; this implementation answers 0 / FALSE and changes nothing (a reading of Wine and ReactOS,
  * which lock the handle and fail), and DragFinish of such a handle does nothing. UNOFFICIAL where it says so.
  */
 #ifndef SS_CRASH1_DRAG_H
@@ -21,11 +21,19 @@
 #include <stdint.h>
 
 #define SS_WS_EX_ACCEPTFILES 0x00000010u
+#define SS_WM_DROPFILES      0x0233u
 
 /* Makes `hdrop` (the guest address of a DROPFILES block) a handle that the four functions accept. release(hdrop) is called by DragFinish (may be NULL). Returns 1, or 0 when 32 are registered already. */
 int ss_drop_register(uint64_t hdrop, void (*release)(uint64_t hdrop));
 /* 1 when `hdrop` is registered and not finished. */
 int ss_drop_is_live(uint64_t hdrop);
+
+/* Host side, not a guest import: a file drop at (x, y) of the host. `list` is the UTF-16 file names, each ended by NUL, and an empty name ends it; `units` counts its units with that end.
+ * (x, y) is a screen point, as WindowFromPoint takes it. The window is the one WindowFromPoint gives for (x, y); when it has WS_EX_ACCEPTFILES, a DROPFILES block (pFiles 20, pt the point in the client
+ * coordinates of that window, fNC 0, fWide 1, then the list) is made and registered,
+ * and WM_DROPFILES (Msg 0x0233, wParam the HDROP, lParam 0) is posted to the owner's queue of the window. 1 when it is posted. Otherwise 0: no window, no WS_EX_ACCEPTFILES, a list without the
+ * empty name at its end (or with one before it), or a post that is refused; the block and the registration are then given back. */
+int ss_drop_files_post(int32_t x, int32_t y, const uint16_t *list, uint32_t units);
 
 /* shell32!DragAcceptFiles: void f(HWND rcx, BOOL edx). */
 void ss_imp_DragAcceptFiles(void);
