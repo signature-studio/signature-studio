@@ -1,6 +1,6 @@
-//! Issue #2535 (phase 1): the Direct3D 11 and DXGI creation calls are rows of the response table, and each row's runtime function is defined
-//! in runtime/ss_d3d.c, so an import of one of them is answered (with the failure that makes the caller take its "could not create" path)
-//! and does not stop on the unsupported path. The drawing calls are not rows (phase 2).
+//! Issue #2535 / #2635: the Direct3D 11 and DXGI creation calls are rows of the response table, and each row's runtime function is defined
+//! in runtime/ss_d3d.c, so an import of one of them is answered (with a stand-in object, see d3d_device_stand_in.rs) and does not stop
+//! on the unsupported path. The drawing calls are not rows (phase 2).
 use ss_wasmgen::imports_table::{lookup, lookup_call};
 use std::fs;
 use std::path::Path;

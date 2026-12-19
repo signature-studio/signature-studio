@@ -298,6 +298,8 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const ss_sys_region
  * finds a value that is not a function entry (ss_dispatch_miss asks ss_win_try_thunk first and only that), so the slots are answered here, before the thunk shape check: 1 and the method has run, or 0 and the check goes on. The
  * generated code, and with it every object compiled from it, is not changed. */
 int ss_com_try_slot(uint64_t va) __attribute__((weak));
+/* Direct3D 11 and DXGI stand-in objects (ss_d3d.c, SS_D3D_SLOT_BASE; Issue #2635). */
+int ss_d3d_try_slot(uint64_t va) __attribute__((weak));
 /* Virtual ASIO driver (ss_asio.c, SS_ASIO_SLOT_BASE). */
 int ss_asio_try_slot(uint64_t va) __attribute__((weak));
 /* Windows Imaging Component COM objects (ss_wic.c, SS_WIC_SLOT_BASE). */
@@ -321,6 +323,7 @@ int ss_win_try_thunk(uint64_t va)
     uint64_t jump;
 
     if (ss_com_try_slot && ss_com_try_slot(va)) return 1;
+    if (ss_d3d_try_slot && ss_d3d_try_slot(va)) return 1;
     if (ss_asio_try_slot && ss_asio_try_slot(va)) return 1;
     if (ss_wic_try_slot && ss_wic_try_slot(va)) return 1;
     if (ss_wv2_try_slot && ss_wv2_try_slot(va)) return 1;
