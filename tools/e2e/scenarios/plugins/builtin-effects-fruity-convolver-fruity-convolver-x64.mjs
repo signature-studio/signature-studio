@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-convolver-fruity-convolver-x64',
   covers: ['plugins/effects/fruity-convolver-fruity-convolver-x64', 'plugins/window/effects-fruity-convolver-fruity-convolver-x64', 'plugins/param/effects-fruity-convolver-fruity-convolver-x64', 'plugins/audio/effects-fruity-convolver-fruity-convolver-x64', 'plugins/stop/effects-fruity-convolver-fruity-convolver-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Convolver", kind: 'effects' });
   },

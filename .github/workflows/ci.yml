@@ -66,10 +66,77 @@ jobs:
           bash tools/harness/setup-trusted-ref.sh cleanup "$RUNNER_TEMP/mg-base"; exit "$rc"
       - id: detect
         run: bash tools/harness/detect-engine-scope.sh
+  audit-expect-fail-scan:
+    name: Scan E2E expectFail Marks (Zero-Token)
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan E2E expectFail marks as pure data (zero PR code executed)
+        run: |
+          set -euo pipefail
+          [ -z "$(find tools/e2e/scenarios tools/e2e/features -type l)" ]
+          sc_cnt=$(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_*' | wc -l)
+          ft_cnt=$(find tools/e2e/features -maxdepth 1 -type f -name '*.tsv' | wc -l)
+          [ "$sc_cnt" -gt 0 ] && [ "$ft_cnt" -gt 0 ]
+          sc_re='\b(?:expectFail|expectStop)\s*:\s*(?:\[[^\]]*\]|['"'"'"]#[0-9]+['"'"'"])'
+          ft_re='\b(?:expectFail|expectStop)\s*(?:[:=]\s*|\s+)(?:\[[^\]]*\]|['"'"'"]?#[0-9]+['"'"'"]?)|['"'"'"]#[0-9]+['"'"'"]|not (?:kept )?in this build\s*\(#[0-9]+\)'
+          ft_awk='!/^[[:space:]]*(#|$)/{if(!h[FILENAME]++){for(i=1;i<=NF;i++)if(tolower($i)~/^[[:space:]]*expect(fail|stop)[[:space:]]*$/)c[FILENAME,i]=1;next}'
+          ft_awk+='for(i=1;i<=NF;i++)if(c[FILENAME,i])print "expectFail: "$i;print}'
+          sc_m=$(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_*' -print0 | xargs -0 grep -hPzo "$sc_re" 2>/dev/null | tr '\0' '\n' | grep -oE '#[0-9]+' || true)
+          ft_m=$(find tools/e2e/features -maxdepth 1 -type f -name '*.tsv' -print0 | xargs -0 awk -F'\t' "$ft_awk" | grep -ioP "$ft_re" 2>/dev/null | grep -oE '#[0-9]+' || true)
+          marks=$(printf '%s\n%s\n' "$sc_m" "$ft_m" | (grep -E '^#[0-9]+$' || true) | sort -u | jq -R . | jq -s -c '.')
+          jq -nc --argjson tf "$sc_cnt" --argjson ff "$ft_cnt" --argjson m "$marks" '{totalFiles:$tf,totalFeatureFiles:$ff,issueMarks:($m|map({mark:.}))}' > "$RUNNER_TEMP/expect-fail-scan.json"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: expect-fail-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expect-fail-scan.json
+          retention-days: 1
+          if-no-files-found: error
+  audit-expect-fail:
+    name: Audit E2E expectFail (Live GitHub)
+    needs:
+      - audit-expect-fail-scan
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: read
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: expect-fail-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expect-fail-scan
+      - name: Verify scanned marks are OPEN via live GitHub GraphQL (E2E-04)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail; scan="$RUNNER_TEMP/expect-fail-scan/expect-fail-scan.json"
+          jq -er '.totalFiles > 0 and .totalFeatureFiles > 0 and ((.closedGuardViolations // []) | length == 0) and ((.issueMarks // []) | all(.mark | test("^#[1-9][0-9]*$")))' "$scan" >/dev/null
+          ids=$(jq -c '(.issueMarks // []) | map(.mark[1:]) | unique' "$scan"); count=$(jq 'length' <<<"$ids")
+          [ "$count" -eq 0 ] && { echo "audit-expect-fail: 0 issue marks"; exit 0; }
+          owner=${GH_REPO%%/*}; repo=${GH_REPO#*/}; bad=""
+          chk='$n[] as $i | .data.repository["i"+$i] | if .==null then "#\($i)\tUNKNOWN" elif .state!="OPEN" then "#\($i)\t\(.state):\(.stateReason//"-")" else empty end'
+          for ((off = 0; off < count; off += 50)); do
+            chunk=$(jq -c --argjson o "$off" '.[$o:$o+50]' <<<"$ids")
+            fields=$(jq -r '.[] | "i\(.): issue(number: \(.)) { state stateReason }"' <<<"$chunk" | tr '\n' ' ')
+            q="query(\$o: String!, \$r: String!) { repository(owner: \$o, name: \$r) { ${fields} } }"
+            res=""; for a in 1 2 3; do res=$(gh api graphql -F "o=$owner" -F "r=$repo" -f "query=$q") && break || { [ "$a" -lt 3 ] && sleep "$a" || exit 1; }; done
+            hit=$(jq -r --argjson n "$chunk" "$chk" <<<"$res"); [ -n "$hit" ] && bad+="${bad:+$'\n'}${hit}"
+          done
+          echo "audit-expect-fail: verified ${count} unique issue mark(s)"; [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; exit 1; }
   tier0:
     name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
-    needs: scope
-    if: always() && !cancelled() && (github.event_name == 'issue_comment' || needs.scope.result == 'success')
+    needs:
+      - scope
+      - audit-expect-fail
+    if: always() && !cancelled() && (github.event_name == 'issue_comment' || (needs.scope.result == 'success' && needs.audit-expect-fail.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -272,6 +339,12 @@ jobs:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: lift/out-app/bundle/wasm-func-names.tsv.gz
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win32-imports-audit-${{ steps.fn.outputs.v }}
+          retention-days: 90
+          path: lift/out-app/bundle/win32-imports-audit.tsv
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}

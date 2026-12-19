@@ -41,7 +41,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 
 ## 製品の不変ルール
 
-依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-136`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
+依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-137`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
 
 - `L-103`・`L-108`（互換シム禁止）: 旧形式のフォールバック、旧 API・エクスポートの別名、一時的な互換シム、過去データの保持を、どのコミット単位でも作らない。仕様を変えるときは呼び出し元・スキーマ・テストを 1 コミットで置き換え、古いコードとアセットを削除する（`diff-review.mjs` Rule 9 が全コミットを検査する）。
 - `L-104`（命名）: プロダクト名は Signature Studio とし、旧称の表記を増やさない（`guard/scan.sh` の `flname` 規則）。
@@ -63,6 +63,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - 不要なブランチを作らない。他のプロジェクトや依頼者の資格情報に触れない。
 - リポジトリの外にファイルを作らない。一時ファイルはリポジトリ内の `.tmp-*` に置き、終わったら消す。
 - 受け入れコマンドの出力は改変せずに報告する。通らない `accept` を通ったと報告しない（`L-036`）。
+- `accept` コマンドは 2 段階で検証する（`tools/harness/task-accept.mjs`・`run-worker-judge.sh`）: 起票・準備時は 3 セグメント機能 ID（例 `windows/browser/search`）や未存在の `--area`/`--scenarios`・ロック済みスクリプト（`tools/e2e/run.mjs`・`tools/place-plugin-dlls.mjs`・`guard/*.sh`）を即拒否し、作業者コミット後のジャッジ時（`--require-existing --repo-root "$PWD"`）に明示された全シナリオ・テスト・スクリプトの実在を必須とする（テスト内容の実質はレビューで検査する）。スイート全体には `npm --prefix app test`・`cargo test -p <crate>`・`node --test spec/{ci,harness,bridge}`・`node --test tools/e2e/test` を使える。
 - 日本語のドキュメントとコメントでは、標準的な IT 用語を使う。
 
 ## 参照先

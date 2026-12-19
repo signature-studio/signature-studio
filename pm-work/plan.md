@@ -2,11 +2,16 @@
 
 この文書は、`pm-triage` および作業者エージェントが参照する現行ロードマップの一次ソースです。すべての件数は 2026-12-17 時点のリポジトリ現物（`lift/plugins/`・`inputs/*.tsv`・`ci/*.tsv`・`ci/artifacts.lock`）から直接計測した実測値です。
 
-## 1. 目的・完成の条件（`L-033`）・共通制約
+## 1. 目的・完成の条件（`L-033`・`L-137`）・共通制約
 
-- **目的**: 依頼者指示 `L-033` の 6 課題（C-1〜C-6）および完全移植に必要な構造課題（下記 §3）を、プロダクトの完成までに達成する。
-- **完成の条件（`L-033`）**: C-1〜C-6 のすべてが「受理」されること。受理は、実測の出力つきで各節の受け入れ条件を満たした状態を指す。判定の語は「受理」「差し戻し」「未確認」のいずれかとし、作業者の報告に「達成」「直った」とは書かない。
-- **製品目標（`AGENTS.md`）**: P1 起動 10 秒以内、P2 UI 120 fps、P3 Song Mode で音切れ 0。競合時の優先順は **P3 > P2 > P1 > サイズ**。
+- **目的**: 依頼者指示 `L-033` の 6 課題（C-1〜C-6）、完成定義 `L-137`、および完全移植に必要な Type-B 基盤トラック（下記 §3）を、プロダクトの完成までに達成する。
+- **完成の条件（Definition of Done — `L-033`・`L-127`・`L-137`）**: 以下すべてを実測出力つきで「受理」した状態を完成とする（判定語は「受理」「差し戻し」「未確認」のみとし、作業者報告に「達成」「直った」と書かない）。
+  1. **全ての操作を行える（`L-137` — 再帰的 UI 操作木 100% 網羅）**: 浅い 1 階層チェックではなく、ユーザー操作パターンの**再帰的ツリー全体を 100% 満たすこと**（例: `File` → `Export` ホバー → 全書き出しターゲット → ダイアログ → 実出力、`+` 右クリック → オーバーレイ → 全アクション、および全メニュー・サブメニュー・ツールバー・コンテキストメニュー・ダイアログ分岐を再帰的に到達・実行・検証すること。基盤追跡: `F6` `#2519`）。
+  2. **UI フレームレート `>= 120 fps`（P2）**: 実描画プレゼンテーションが 120 fps 目標を満たし、スレッド上限やフレームペーシング制約で頭打ちにならないこと（基盤追跡: `F4` `#2517`）。
+  3. **`serina1.flp` の忠実な読み込みと再生（P3 音切れ 0）**: 欠損音声・欠損プラグイン 0 で `serina1.flp` を忠実に開き再生でき、ネイティブ FL Studio リファレンス比較基準を満たすこと（基盤追跡: `F7` `#2520`）。
+  4. **FL Studio 全データ未同梱 0 バイト（`L-127` / C-3）**: `inputs/installer-files.tsv` 全実ファイルと配信バンドルの差分が 0 ファイル・0 バイトであること。
+  5. **対象プラグインの完全網羅（`L-034` / C-4・C-5）**: OpenGL VFX 系を除く内蔵プラグイン全件および対象外部プラグイン全件が UI 表示・音声処理・状態保存・E2E まで通ること（C-1〜C-6 全項目の受理）。
+- **製品目標（`AGENTS.md`）**: P1 起動 10 秒以内、P2 UI `>= 120 fps`、P3 Song Mode で音切れ 0。競合時の優先順は **P3 > P2 > P1 > サイズ**。
 - **共通制約**: 新規の環境変数・`#ifdef`・URL パラメータ・ビルド変数・オプトインの追加禁止（`L-002`）。製品・CI・ビルド補助での Python 禁止（`L-008`、ただし `#1802` 等の OSS ライブラリはソースからの独自 WASM ビルドを選択可、`L-124`）。製品実測と外部インストーラ抽出/ロックはすべて GitHub Actions 完結（`L-009`）。独自 UI の追加禁止（`L-106`、OPFS ダイアログのみ例外）。不要な後方互換シム禁止（`L-103`・`L-108`）。
 - **監査 ID の表記について**: 本文中の `PIN-*`（内蔵プラグイン）・`PEX-*`（外部プラグイン）・`DLV-*`（配信・セキュリティ）・`WEB-*`（ブラウザ側ホスト）・`AUD-*`（音声・MIDI）・`IMP-*`（Win32 import 網羅）・`E2E-*`（E2E 検証）・`LIVE-*`（本番観測）は、2026-12-17 実施の構造監査で整理した分類ラベルであり、各項目の後ろにリポジトリ上の実在パスと根拠を併記する。
 
@@ -15,8 +20,8 @@
 | 領域 | 一次入力ファイル | 総分母（実測） | 現行到達状況（実測） | 検証の実態 |
 |---|---|---|---|---|
 | FL 同梱データ | `inputs/installer-files.tsv` | **27,401 実ファイル**（総 27,404 行 = コメント 1 + ヘッダ 1 + データ 27,402 行〔うち旧ウォーカー由来 `$0` 行 1 + 実ファイル 27,401〕。プラグイン付属データ 6,232 ファイル・190.8 MiB、プリセット `Data\Patches\Plugin presets\` 8,992 ファイル・156.6 MiB を含む） | 固定 seed 表 `lift/harness/seeds/vfs-seed-idle1.tsv` 679 行、`lift/plugins/*/data.tsv` 4 件（181 行）。Wave 33 Stage 1 の Section 0 展開と `RESIDUALS.tsv` 出力まで整備済み | `app/src/engine/lazy-tree.ts` の `FLVFSIX1` 未接続、CI 網羅性検証未導入（`DLV-03`・`PIN-08`） |
-| 内蔵プラグイン | `inputs/plugin-classes.tsv`（182 DLL 行） | **141 フォルダ**（Effects 90・Generators 51）／**142 本体 DLL**（Effects 91・Generators 51。Vocodex 内に第 2 本体 `Sytrus_x64.dll` を含む） | `lift/plugins/` **87 ディレクトリ**（内蔵 Effects 専用 60 + 内蔵 Generators 専用 20 + Effects/Generators 両用 `patcher` 1 ＝ 81 ディレクトリで **82 内蔵フォルダ**、＋共通/補助専用 6 ディレクトリ〔`control-creator`・`ilsvg`・`lameenc`・`plugin-manager`・`reverb`・`sg`〕）＋固定 `lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll` 1 フォルダ ＝ **計 83 フォルダ**（全 DLL 定義済み **80 件**〔Effects 59・Generators 21〕＋補助 `engine_x64.dll` 欠損の部分定義 **3 件**〔OpenGL 補助欠損の Fruity Delay 3・Tuner・Vintage Chorus〕）＋**未着手 58 件**（Effects 28・Generators 30 ＝ 非 GPU/CLR 49 件 + 未着手 OpenGL 6 件〔VFX `ZGameEditor Visualizer` 1・Generators 5〕+ 未着手 D3D11/CLR 3 件〔Effects 1・Generators 2〕。OpenGL 依存全体は未着手 6 件＋部分定義 `Fruity Delay 3` 補助 1 件 ＝ **計 7 フォルダ**） | E2E 合格 **0 / 141 件**（`tools/e2e/scenarios/plugins/builtin-*.mjs` 142 件〔141 フォルダ＋Vocodex 内第 2 本体 `builtin-effects-vocodex-synthesizer-sytrus-x64.mjs`〕すべて `expectFail`）、CI の `plugin-run` 回帰検証 0 件（`PIN-05`〜`PIN-07`） |
-| 外部プラグイン | `ci/external-installers.txt`（3 件）＋`ci/external-extra.tsv`（5 グループ 22 件）＋`ci/artifacts.lock`（26 行 = FL 1 + 外部 25）＋`inputs/external-plugins.tsv`（134 データ行 / 135 行） | **25 製品**（`external-installers` 3・`small` 9・`massive-xl` 1・`kilohearts` 1・`bundles` 4・`softube` 7） | **FL 統合 0 / 25 件**・UI 表示 **0 / 25 件**。実行時未接続の単体ホスト試作（廃止対象の案 A）のみ 3 件。`lift/plugins/*/plugin.tsv` の外部 `VST3\` 行は 0 件 | E2E 合格 **0 / 7 本**（`external-*` 3 本は `expectFail: '#2039'`、Fruity Wrapper Effects 2 本は `'#1451'`、Generators 2 本は `'#1471'`、`PEX-04`） |
+| 内蔵プラグイン | `inputs/plugin-classes.tsv`（182 DLL 行） | **141 フォルダ**（Effects 90・Generators 51）／**142 本体 DLL**（Effects 91・Generators 51。Vocodex 内に第 2 本体 `Sytrus_x64.dll` を含む） | `lift/plugins/` **87 ディレクトリ**（内蔵 Effects 専用 60 + 内蔵 Generators 専用 20 + Effects/Generators 両用 `patcher` 1 ＝ 81 ディレクトリで **82 内蔵フォルダ**、＋共通/補助専用 6 ディレクトリ〔`control-creator`・`ilsvg`・`lameenc`・`plugin-manager`・`reverb`・`sg`〕）＋固定 `lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll` 1 フォルダ ＝ **計 83 フォルダ**（全 DLL 定義済み **80 件**〔Effects 59・Generators 21〕＋補助 `engine_x64.dll` 欠損の部分定義 **3 件**〔OpenGL 補助欠損の Fruity Delay 3・Tuner・Vintage Chorus〕）＋**未着手 58 件**（Effects 28・Generators 30 ＝ 非 GPU/CLR 49 件 + 未着手 OpenGL 6 件〔VFX `ZGameEditor Visualizer` 1・Generators 5〕+ 未着手 D3D11/CLR 3 件〔Effects 1・Generators 2〕。OpenGL 依存全体は未着手 6 件＋部分定義 `Fruity Delay 3` 補助 1 件 ＝ **計 7 フォルダ**） | E2E 合格 **0 / 141 件**（`tools/e2e/scenarios/plugins/builtin-*.mjs` 142 件〔141 フォルダ＋Vocodex 内第 2 本体 `builtin-effects-vocodex-synthesizer-sytrus-x64.mjs`〕はロック済み `INSTALLED_ROW` 追跡 `#2521` で `expectFail`）、CI の `plugin-run` 回帰検証 0 件（`PIN-05`〜`PIN-07`） |
+| 外部プラグイン | `ci/external-installers.txt`（3 件）＋`ci/external-extra.tsv`（5 グループ 22 件）＋`ci/artifacts.lock`（26 行 = FL 1 + 外部 25）＋`inputs/external-plugins.tsv`（134 データ行 / 135 行） | **25 製品**（`external-installers` 3・`small` 9・`massive-xl` 1・`kilohearts` 1・`bundles` 4・`softube` 7） | **FL 統合 0 / 25 件**・UI 表示 **0 / 25 件**。実行時未接続の単体ホスト試作（廃止対象の案 A）のみ 3 件。`lift/plugins/*/plugin.tsv` の外部 `VST3\` 行は 0 件 | E2E 合格 **0 / 7 本**（`external-{ott,serum-2,vital}`・`position-*`・`preset-serum-2-load` 7 本は Stage 1 Gate 3 案 B 垂直スライス `#2242` 完了待ちとして `expectFail: '#2242'`、Fruity Wrapper Effects/Generators 4 本は `#2521`、`PEX-04`） |
 
 ## 3. 完全移植に向けた分類と着手方針（Category A / B / C）
 
@@ -42,8 +47,8 @@
    - 実行時未接続のまま残る **案 A（別 Worker 単体ホスト: `app/src/plugins/`・`lift/harness/web/mt1/plugin-worker/`・`lift/harness/vst3a/`、および `lift/crates/ss-build/src/main.rs` が遅延バンドルへ含めている `plugins/{ott,serum2,vital}.wasm` 配信）** は、依存テスト・計測スクリプト（`app/test/unit/plugins-ott.test.ts`・`app/test/unit/plugins-protocol.test.ts`・`tools/plugin-run/measure.mjs`・`lift/harness/web/mt1/plugin-worker/build.sh`）を含めて単一コミットで削除する独立した `L-103` 整理 Issue（明示 `accept` 付き）として廃止する。案 A への機能追加タスクは起票しない。
    - **段階的構成**: 残り 24 外部製品を Stage 2 として並列展開する前に、まず **Stage 1（段階的基盤: Gate 1 → Gate 2 → Gate 3）** を完了させる。
      1. **Stage 1 / Gate 1（`PEX-20` 製品ビルド配管接続）**: `.github/actions/setup-external-extra/action.yml` がキャッシュ保存後に `rm -rf lift/out-app/external-extra` で展開ディレクトリを削除するため `engine-build.yml` の製品ビルドに届かない欠陥を解消し、必要グループを製品ビルドへ接続する。
-     2. **Stage 1 / Gate 2（`PEX-04`・`PEX-18` Fruity Wrapper E2E 4 本合格）**: `lift/harness/seeds/wrp1-held-imports.txt` の未応答 33 import を解消し、`*-fruity-wrapper-*` E2E 4 本の `expectFail`（`#1451`・`#1471`）を外して合格させる。
-     3. **Stage 1 / Gate 3（代表 1 製品の一貫動作確認）**: Stage 2（残り 24 製品の並列個別統合）へ展開する前に、代表 1 製品（例: OTT または Vital）を FL の中で C-5 完了条件 5 項目すべて（Plugin Database 表示・ネイティブ UI 表示・再生での非無音出力・`.flp` 状態保存・P3 underrun = 0・各 DPR 描画確認・E2E 合格）まで通し、D2D/D3D・AVX・共有コア・マルチスレッド同期の壁を実測する。
+     2. **Stage 1 / Gate 2（`PEX-04`・`PEX-18` Fruity Wrapper E2E 4 本合格）**: `lift/harness/seeds/wrp1-held-imports.txt` の未応答 33 import を解消し、`*-fruity-wrapper-*` E2E 4 本の `expectFail`（現行 `#2521`、ADR-013）を外して合格させる。
+     3. **Stage 1 / Gate 3（代表 1 製品の一貫動作確認、`#2242` / `ADR-013`）**: Stage 2（残り 24 製品の並列個別統合）へ展開する前に、代表 1 製品（OTT、`#2242`）を FL の中で C-5 完了条件 5 項目すべて（Plugin Database 表示・ネイティブ UI 表示・再生での非無音出力・`.flp` 状態保存・P3 underrun = 0・各 DPR 描画確認・E2E 合格）まで通し、D2D/D3D・AVX・共有コア・マルチスレッド同期の壁を実測する。外部プラグイン E2E 7 件（OTT・Serum 2・Vital）の `expectFail` は `ADR-013` に従い `#2242` へ集約追跡する（`#2242` 完了時に Serum 2 / Vital へ個別分割または解除）。
 2. **GPU / Direct3D 11 / .NET CLR 依存内蔵プラグインの基盤先行順（`L-034` 対象維持、`PIN-10`・`PIN-12`）**
    - **`L-034` の対象範囲を 100% 維持する**: 依頼者指示 `L-034` は「OpenGL を使う VFX 系は後回しにしてよい。それ以外の内蔵プラグインは、全て lift の対象」と定めている。したがって後回し許可は OpenGL VFX 系（`ZGameEditor Visualizer` とその補助 DLL）に限定し、OpenGL 依存のインストゥルメント・エフェクトおよび Direct3D 11 / .NET CLR 依存 3 件はいずれも `L-034` の lift 対象（受け入れ条件 (a)）から除外しない。
    - **前提基盤タスク先行の着手順序（対象除外ではない；OpenGL 依存全体 7 フォルダ ＋ D3D11/CLR 3 フォルダ ＝ 計 10 フォルダ）**:
@@ -53,14 +58,22 @@
 3. **内蔵プラグインのアドレス空間・一括生成・実動検証（`PIN-02`・`PIN-03`・`PIN-14`・`PIN-05`〜`PIN-07`）**
    - `PIN-02`・`PIN-03`（`lift/crates/ss-build/src/plugins.rs`）: 2 GiB 未満の約 958 MiB 固定ベースアドレス詰め込み（内蔵全量だけで約 802 MiB 消費し、1 件追加ごとに後続すべてのベース移動・再 lift・キャッシュ失効が発生）を解消し、追記固定表または実行時再配置と 4 GiB 解放へ移行する。
    - `PIN-14`（`tools/plugin-layout/wave2-plugins.mjs`・`pm-work/tools/gen-wave-plugins.mjs`・`L-037` スクリプト一括処理方針）: 未着手 58 件のうち非 GPU / 非 CLR の **49 件** について、機械生成可能な `plugin.tsv` 定義自体は入力表（`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`）から一括生成する基盤タスクへ切り替え、単純定義追加のための 1 プラグイン 1 タスク量産を廃止する。ランタイム不具合修正や個別実動検証が必要なプラグインに限り、`agent-v2.yml` の 70 分上限（run `47654657543` `#1683` の 4 プラグインバッチ超過実測に基づく）に収めるため 1 プラグイン = 1 `M` タスクで起票する（`L-118`）。
-   - `PIN-05`・`PIN-06`・`PIN-07`（`tools/plugin-run/run.mjs`・`tools/e2e/scenarios/plugins/`）: `plugin-run` の合格条件に非無音出力（ジェネレータ）と UI 検証を加え、lift 済み内蔵プラグインの E2E `expectFail` 解除と CI 回帰ゲート化を進める。
+   - `PIN-05`・`PIN-06`・`PIN-07`（`tools/plugin-run/run.mjs`・`tools/e2e/scenarios/plugins/`、`#2521` / `ADR-013`）: `plugin-run` の合格条件に非無音出力（ジェネレータ）と UI 検証を加え、内蔵プラグイン挿入 `INSTALLED_ROW` 追跡（`#2521`・286 件）の解消と lift 済み内蔵プラグインの E2E `expectFail` 解除・CI 回帰ゲート化を進める。
 4. **OPFS ストリーミングボリューム（`WEB-01`・`WEB-02`）**
    - 利用者ファイルの線形メモリ複製上限（合計 384 MiB・1 ファイル 256 MiB・512 件、`app/src/engine/filedlg.ts`）を撤廃し、OPFS `FileSystemSyncAccessHandle` による直接ストリーミングボリュームへ移行する。
-5. **ランタイム障害隔離（`PIN-04`）**
-   - 開発診断モードを除き、製品動作でプラグイン読込み失敗・未 lift DLL・未対応ファイルに遭遇した際に `ss_stop`（`lift/runtime/ss_load.c`・`lift/harness/two/main_two.c`）で DAW セッション全体を終了させず、Win32 エラーコード（`NULL` / `ERROR_MOD_NOT_FOUND` 等）を返してネイティブの「見つからない」処理フローへ流す。
+5. **ランタイム障害隔離と PE32+ `.pdata`/SEH 巻き戻し（`PIN-04`・Wave 4 `F2` `#2515`）**
+   - 開発診断モードを除き、製品動作でプラグイン読込み失敗・未 lift DLL・未対応ファイル・プラグイン実行時障害に遭遇した際に `ss_stop`（`lift/runtime/ss_load.c`・`lift/harness/two/main_two.c`）で DAW セッション全体を終了させず、`ss-pe` + `ss-wasmgen` の PE32+ `.pdata`/`UNWIND_INFO` 解析とプラグイン呼び出し境界での障害隔離により、Win32 エラーコード（`NULL` / `ERROR_MOD_NOT_FOUND` 等）を返してネイティブの復旧フローへ流す（`#2506` Vintage Chorus 等）。
 6. **FL Studio 全データ未同梱 0 バイト是正（`DLV-03`・`PIN-08`・`L-127`）**
    - `ss-build` へ `FLVFSIX1` インデックス生成を組み込み、`app/src/engine/lazy-tree.ts`・`chunk-io-worker.ts` を配線し、CI 網羅性検査（27,401 実ファイル・未同梱 0 バイト）を強制する。これにより付属データ 6,232 ファイル・プリセット 8,992 ファイルを一括解放する。
-7. **その他の長期アーキテクチャ課題**: 利用者持ち込みプラグイン（事前変換の制約明示または実行時実行方式の選定）、JIT コード、4 GiB 超線形メモリ（memory64）、AVX/AVX2 VEX 命令変換（`lift/crates/ss-wasmgen/src/lower.rs`）、ハードウェア例外と MSVC C++ 例外巻き戻し。
+7. **Wave 4 最優先 Type-B 基盤トラック（`F1`〜`F7` — 脚注扱いから昇格した一次実行トラック）**
+   - **`F1` AVX / AVX2 / VEX 命令変換 Phase 1（`#2514`、`lift/crates/ss-decode/`・`lift/crates/ss-wasmgen/src/lower.rs`）**: `lower.rs` の VEX `unreachable!` 壁を撤廃し、YMM レジスタ状態および中核 VEX 128/256-bit 演算・転送・ビット命令の wasm32 変換と単体テストを実装する。
+   - **`F2` PE32+ `.pdata`/SEH 巻き戻しとプラグイン障害隔離（`#2515`、`ss-pe`・`ss-wasmgen`・`lift/runtime/`）**: 上記 #5 の実行基盤。プラグイン境界での例外・`ss_stop` 隔離により単一プラグイン障害で DAW 全体が落ちないようにする。
+   - **`F3` WebGL2 OpenGL / WGL・D2D/D3D11 変換基盤 Phase 1（`#2516`、`lift/runtime/`・`app/src/`）**: `opengl32.dll` / WGL コンテキスト生成・スワップ・基本描画経路を WebGL2 で実実装し、GPU 描画プラグイン UI（`FLEX`・`Fruity Delay 3`・`Vintage Chorus` 等）を解放する。
+   - **`F4` スレッドプール 2 ワーカー上限解除と 120fps ペーシング基盤（`#2517`、`lift/runtime/ss_thread.c`・`app/src/engine/pthread-worker.ts`）**: 固定 2 OS ワーカー上限を拡張し、`>= 120 fps` 完成目標（`L-137`）を阻害する不要なペーシング上限を撤廃する。
+   - **`F5` ネイティブ `MessageBoxW` 実表示（`#2518`、`lift/runtime/ss_wall_ia2.c`）**: サイレント既定応答を撤廃し、`L-106`（独自 HTML モーダル禁止）を順守したゲスト内 Win32 モーダルダイアログ実表示へ置換する。
+   - **`F6` 再帰的 UI 操作木インベントリ・網羅率ハーネス（`#2519`、`tools/e2e/op-tree.mjs`・`tools/e2e/features/operation-tree.tsv`）**: 完成定義 `L-137`（「全ての操作を行える」）の分母を機械生成・再帰検証する。
+   - **`F7` ネイティブ Windows FL Studio リファレンス比較オラクルと `serina1.flp` パリティ仕様（`#2520`）**: PCM RMS・スペクトル・サンプル差分および構造状態比較により、`serina1.flp` と主要操作の忠実度を人間目視なしで機械検証する。
+   - **後続長期課題**: 利用者持ち込みプラグイン（事前変換制約または実行時方式）、JIT コード、4 GiB 超線形メモリ（memory64）。
 
 ### Category C: 現行方式で実装可能・直接 Actions タスク化できる未着手領域
 
@@ -69,8 +82,8 @@
 1. **信頼境界 P0（最優先）**
    - `DLV-01`・`DLV-11`・`WEB-09`（`app/worker/index.ts`・`app/shared/net-proxy.ts`・`app/src/ui/`、ADR-012 の 2 段階分離）: 同一ホスト `/_wv2/` iframe への `allow-same-origin` なし `sandbox` 付与は Cloudflare Access `checkAccess()`・`navigator.serviceWorker`・`maybeRedirectEscapedWv2Iframe()`・上流セッションと物理的に両立しないため、Stage 1（`#2234`）で同一ホスト防御強化（`checkAccess()` fail-closed 維持、16 MiB HTML/CSS 書換え上限、`Sec-Fetch-Site`/CSRF 検証、`WV2_FRAME_CSP` 強化＋トップレベル文書遮断、親ページ `pageerror` 隔離）を先行実装し、第三者ページをアプリ OPFS・`/api/client-error` からオリジン分離する真の別オリジン隔離（`wv2.<domain>` 専用ルート＋Access ポリシー）は Stage 2 運用者インフラマイルストーンとして分離する。
    - `WEB-18`（`app/src/main.ts`）: 本番配信からテスト専用の `window.__app` 公開と常設画素読出し口を除去する。
-2. **Win32 Import 分母 CI（`IMP-01`）**
-   - `lift/crates/ss-wasmgen/src/gen_tables.rs`・`lift/runtime/ss_runtime.h` の未登録 import サイレントスキップを解消するため、ゲスト全モジュールが要求する静的・遅延・序数 import の全量を機械列挙しランタイム応答表と照合する検査を CI へ追加する。
+2. **Win32 Import 分母 CI（`IMP-01` — `ci.yml` 配線済み）**
+   - `lift/crates/ss-wasmgen/src/gen_tables.rs`・`lift/runtime/ss_runtime.h` の未登録 import サイレントスキップを解消するため、`ci.yml`（`build-engine` → `tools/harness/run-engine-gates.sh` → `tools/harness/run-engine-audit-imports.sh`）で `FLEngine_x64.dll` と全モジュール PE に対する `ss-wasmgen audit-imports` を常時実行し、Win32 import 分母 TSV（`win32-imports-audit-<v>`）の計測・出力と未解決件数の段階的削減を進める。
 3. **コア DAW 機能（ブラウザ API あり・未配線）**
    - `AUD-01`・`WEB-14`（`lift/runtime/ss_winmm.h`・`app/src/`）: Web MIDI 入出力の配線（現状 MIDI デバイス数 0 固定）。
    - `AUD-02`（`app/src/audio/page-audio.ts`）: マイク録音入力の配線（入力有効化関数を UI / エンジン側へ接続）。
@@ -192,20 +205,24 @@
   6. `ss-build` の 1 プラグイン 1 wasm 生成とベースアドレス制約解消（`PIN-02`・`PIN-03`）。
   7. 1 プラグイン 1 wasm におけるブラウザ資源上限の実測と必要時の見直し。
 
-## 6. `pm-triage` 起票ガードレールと優先順位（`L-037`・`L-118`・`L-121`・`L-126`）
+## 6. `pm-triage` 起票ガードレールと優先順位（`L-037`・`L-118`・`L-121`・`L-126`・`L-137`）
 
 - **最優先トラック**:
-  1. Category C 信頼境界 P0（ADR-012 Stage 1 `/_wv2/` 同一ホスト防御強化 `DLV-11`/`WEB-09`、真の別オリジン `DLV-01` は Stage 2 運用者インフラマイルストーン、`WEB-18` `window.__app` 本番除去）
-  2. C-3 `L-127` 全データ同梱 4 タスク DAG（`#2018`→`#2020`→`#2021`→`#2022`）
-  3. C-5 案 B 段階的基盤（Stage 1: Gate 1 `PEX-20` + 案 A 廃止 Issue → Gate 2 Fruity Wrapper E2E 4 本 → Gate 3 代表 1 製品の一貫動作確認）完了後に Stage 2（残り 24 製品の並列個別統合）へ展開
-  4. C-4 構造基盤（`PIN-02`/`PIN-03` アドレス空間脱却、`PIN-14` 一括定義生成、`PIN-04` 障害隔離、`PIN-05`〜`PIN-07` 実動検証と E2E 復帰、および GPU/CLR 10 件向けの WebGL2-OpenGL・D3D11/CLR 基盤先行タスク）
-  5. Category C コア DAW 機能（`IMP-01`・MIDI・録音・デバイス選択・`beforeunload`・Web Locks・OPFS エラー通知・入力/IME・書き出し・ネイティブ基準検証）および `WEB-01`/`WEB-02` OPFS ストリーミング
+  1. **Wave 4 Type-B 基盤トラック（`F1`〜`F7`: `#2514` AVX/VEX・`#2515` `.pdata`/SEH 障害隔離・`#2516` WebGL2 OpenGL・`#2517` スレッドプール>2/120fps・`#2518` `MessageBoxW`・`#2519` 再帰的 UI 操作木・`#2520` ネイティブ FL リファレンス比較）** および Category C 信頼境界 P0（`WEB-18` `window.__app` 本番除去・ADR-012 隔離）
+  2. C-3 `L-127` 全データ同梱 4 タスク DAG（`#2233`→`#2020`→`#2021`→`#2022`）
+  3. C-5 案 B 段階的基盤（Stage 1: Gate 2 `#2241` Fruity Wrapper → Gate 3 `#2242` 代表 1 製品 OTT の一貫動作確認）完了後に Stage 2（残り外部製品の並列個別統合）へ展開
+  4. C-4 構造基盤（`PIN-02`/`PIN-03` アドレス空間脱却、`PIN-14` 一括定義生成、`PIN-04` 障害隔離、`PIN-05`〜`PIN-07` 実動検証と E2E 復帰）
+  5. Category C コア DAW 機能（`IMP-01` 未解決 import 削減・MIDI・録音・デバイス選択・`beforeunload`・Web Locks・OPFS エラー通知・入力/IME・書き出し・ネイティブ基準検証）および `WEB-01`/`WEB-02` OPFS ストリーミング
+- **横展開バッチ上限（Type-B 基盤オープン中の規律）**:
+  - **Wave 4 Type-B 基盤（`#2514`〜`#2520`）または案 B 縦貫ゲート（`#2241`・`#2242`）がオープンな間、横並びの内蔵/外部プラグイン定義バッチ（`plugin.tsv` 追加タスク）の新規起票を厳しく上限管理する（同時オープン横展開バッチの新規増産を停止し、基盤タスク・縦貫ブロック解除を最優先する）**。
 - **モノリス分割の整合（`pm-triage.mjs` PRIORITY 2）**: `pm-triage.mjs` PRIORITY 2 の C-4 複数プラグインバッチ分割規律は、未クローズの複数プラグインモノリスが存在する場合に引き続き適用する（歴史的旧バッチ `#1604`・`#1605` 等は 2026-12-17 11:18 UTC 実測で全件クローズ済み）。
-- **起票禁止（空回り防止）**:
+- **起票禁止（空回り・スパム防止）**:
   - Category A（非目標）を対象とするタスク。
-  - 専用 WebGL2-OpenGL / D3D11 / CLR 基盤タスクを前提（`blocked_by`）にせず、非 VFX の OpenGL 6 フォルダ（未着手 Generators 5 フォルダ＋部分定義 `Fruity Delay 3` 補助 1 フォルダ；OpenGL 全体 7 フォルダから `L-034` 後回し可 VFX `ZGameEditor Visualizer` 1 フォルダを除いた対象）または D3D11+CLR 3 フォルダ（FL Studio Mobile 系）を単独で先行起票すること（`L-034` の対象自体は維持し、基盤先行の順序のみ徹底する）。
-  - C-5 Stage 1（Gate 1〜3）未完了段階での Stage 2（残り 24 外部製品）の 1 件ずつの先行量産起票、および案 A 単体ホストへの機能追加。
-  - `XS` 雑務、`.tsv` 理由文書き換えのみ、調査・確認のみの起票（`L-118`）。
+  - **「診断のみ」「調査のみ」「実測・記録のみ」「probe-only」のタスク起票を全面禁止する（`L-118` 厳格化）**: 原因特定・経路確認・ログ採取は PM 自身が読み取り専用で実施するか、具体的な製品修正＋既存テスト/E2E 合格を含む単一の修正タスクへ統合して起票する。
+  - **無効なシナリオ ID・3 セグメント機能 ID・未作成のままの検証ターゲットを指定する `accept` コマンド（`task-accept.mjs` が 2 段階で fail-closed 拒否）**: 起票・準備時点で `windows/browser/search` のような 3 セグメント機能 ID や未存在の `--area`/`--scenarios`/ランナーを即拒否し、作業者コミット後のジャッジ（`run-worker-judge.sh --require-existing --repo-root "$PWD"`）で明示された全シナリオ・テストファイルの実在を強制する。`tools/e2e/run.mjs --only` には必ず 2 セグメント `<area>/<name>` または既存レガシーセット名のみを指定する。
+  - 専用 WebGL2-OpenGL / D3D11 / CLR 基盤タスク（`#2516` 等）を前提（`blocked_by`）にせず、非 VFX の OpenGL 6 フォルダまたは D3D11+CLR 3 フォルダを単独で先行起票すること（`L-034` の対象自体は維持し、基盤先行の順序のみ徹底する）。
+  - C-5 Stage 1（Gate 1〜3: `#2241`・`#2242`）未完了段階での Stage 2（残り外部製品）の 1 件ずつの先行量産起票、および案 A 単体ホストへの機能追加。
+  - `XS` 雑務、`.tsv` 理由文書き換えのみ（`L-118`）。
   - 自動ホットファイルブロックは廃止済み（`L-121`）。`blocked_by` は真の技術的前提のみに使用し、停滞 `In progress` モノリス分割は `L-126` に従う。
 
 ## 7. 更新の記録
@@ -215,3 +232,4 @@
 - 2026-12-08〜12-13: `L-121`（自律バックログ修復・自動ホットファイルブロック廃止）、`L-122`（キルスイッチ非常用ブレーキ専用）、`L-123`/`L-125`（外部プラグイン追加と 5 グループキャッシュ分離）、`L-124`（OSS 独自 WASM ビルド）、`L-126`（多段前提分解と停滞モノリス分割）、`L-127`（Wave 33 FL 全データ未同梱 0 バイト基盤・`FLVFSIX1` 4 タスク DAG）を反映。
 - 2026-12-16: `L-133`（Valhalla 3 製品を `small` グループへ追加、`ci/external-extra.tsv` 22 件・`ci/artifacts.lock` 26 行・`inputs/external-plugins.tsv` 134 データ行）を反映。
 - 2026-12-17: 2026-12-17 構造監査に基づき全面刷新。`L-033` 受理条件・`L-034` 対象範囲（後回し可は OpenGL VFX 系 `ZGameEditor Visualizer` 1 フォルダ / `inputs/vfx-deferred.tsv` 11 行中の 4 行のみ）・`L-035` 配信の方針・`L-117` の `B1`〜`B6`/`G1`〜`G5` 区分と `E2E-1`〜`E2E-4` 4 トラック構造を保全しつつ、`E2E-1`〜`E2E-4` の旧未網羅 44 件を 2026-12-17 `HEAD` の `covers` / `expectFail` 実測へ再集計（既定義済み 32 件を重複起票対象から除外し、残り未作成 9 件＋既存 `expectFail: 'new'` 修正対象 3 件＋他コア TSV 30 件を明記）、旧矛盾件数（34 ディレクトリ / 30 件 / 3 件 / 未確認 / 103 行 / `#1324`）をリポジトリ実測分母（`installer-files.tsv` 27,401 実ファイル / 27,402 データ行、`lift/plugins/` 87 ディレクトリ + 固定 `fruity_delay2_x64.dll` 1 ＝ 83 内蔵フォルダ〔全 DLL 定義済み 80・部分定義 3〕+ 未着手 58 ＝ 141 フォルダ、外部 25 製品）へ統一し、Category A / B / C、`PEX-01` 案 B 一本化（旧計画の未決論点からの移行および案 A 削除計画は `L-131` に基づくエージェント自律設計・個別承認未取得として `docs/DECISIONS.md` ADR-007 へ記録；Stage 1 段階的基盤 → Stage 2 並列個別統合）、GPU/CLR 対象群（OpenGL 全体 7 フォルダ〔VFX 1 + 非 VFX 6〕＋ D3D11/CLR 3 フォルダ ＝ 計 10 フォルダ）の基盤先行順（`PIN-10`・`PIN-12`）、`PIN-14` 一括定義生成、および欠落していた Category C 領域を追加。
+- 2026-12-19: フォローアップ構造監査に基づき完成定義（`L-137`: 「全ての操作を行える」＝再帰的 UI 操作木 100% 網羅＋`>= 120 fps`＋`serina1.flp` 忠実再生＋`L-127` 未同梱 0 バイト＋対象プラグイン完全網羅）を §1 へ明文化。Wave 4 Type-B 基盤 7 トラック（`F1` `#2514`〜`F7` `#2520`）を §3 の一次トラックへ昇格し、§6 に診断専用タスク禁止・基盤オープン中のプラグイン定義横展開上限・`task-accept.mjs` 2 段階検証（起票・準備時の 3 セグメント機能 ID / 未存在領域拒否＋`run-worker-judge.sh` での実在強制）・VM 分離 2 ジョブ `audit-expect-fail` ライブ CI ゲート（`ADR-013`: `#1953`/`#2039` クローズ済み 293 件を内蔵プラグイン挿入実測 `#2521` 286 件および Option-B Fruity Wrapper 外部プラグイン垂直スライス〔OTT・Serum 2・Vital〕`#2242` 7 件へ是正）・`ss-wasmgen audit-imports` の `ci.yml` 計測ゲート化（`IMP-01`）を反映。

@@ -86,6 +86,7 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
+      issues: read
       pull-requests: read
       actions: read
     uses: ./.github/workflows/ci.yml

@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-panomatic-fruity-panomatic-x64',
   covers: ['plugins/effects/fruity-panomatic-fruity-panomatic-x64', 'plugins/window/effects-fruity-panomatic-fruity-panomatic-x64', 'plugins/param/effects-fruity-panomatic-fruity-panomatic-x64', 'plugins/audio/effects-fruity-panomatic-fruity-panomatic-x64', 'plugins/stop/effects-fruity-panomatic-fruity-panomatic-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity PanOMatic", kind: 'effects' });
   },

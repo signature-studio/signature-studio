@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-serum-2',
   covers: ['plugins/window/serum-2'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#2039',
+  expectFail: '#2242',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Serum 2");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

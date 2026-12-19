@@ -58,7 +58,7 @@ main() {
     echo "run-worker-judge: TASK_ACCEPT_FILE lacks non-empty 'accept: <cmd>' line (HRN-04 fail-closed)" >&2
     exit 1
   fi
-  node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || {
+  node "$script_dir/task-accept.mjs" --require-existing --repo-root "$PWD" --cmd "$accept_cmd" >/dev/null || {
     echo "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)" >&2
     exit 1
   }

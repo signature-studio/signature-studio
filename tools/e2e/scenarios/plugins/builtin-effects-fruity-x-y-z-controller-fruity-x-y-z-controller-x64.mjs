@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-x-y-z-controller-fruity-x-y-z-controller-x64',
   covers: ['plugins/effects/fruity-x-y-z-controller-fruity-x-y-z-controller-x64', 'plugins/window/effects-fruity-x-y-z-controller-fruity-x-y-z-controller-x64', 'plugins/param/effects-fruity-x-y-z-controller-fruity-x-y-z-controller-x64', 'plugins/audio/effects-fruity-x-y-z-controller-fruity-x-y-z-controller-x64', 'plugins/stop/effects-fruity-x-y-z-controller-fruity-x-y-z-controller-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity X-Y-Z Controller", kind: 'effects' });
   },

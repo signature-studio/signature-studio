@@ -17,6 +17,8 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'npm --prefix app test',
     'npm test --prefix app',
     'npm --prefix app test -- --run',
+    'npm --prefix app test -- test/unit/access.test.ts',
+    'cd app && npm test -- test/unit/access.test.ts',
     'npm --prefix app run typecheck',
     'npm --prefix app run fmt:check && npm --prefix app run lint && npm --prefix app run build && npm --prefix app test',
     'npm --prefix pm-work/project-bridge run check',
@@ -25,6 +27,7 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'cargo --manifest-path lift/Cargo.toml test',
     'cargo fmt --manifest-path lift/Cargo.toml --all -- --check && cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings',
     'cd app && npx tsc --noEmit',
+    'cd app && npx vitest --run test/unit/access.test.ts',
     'npx playwright test',
     'node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
     'lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz sytrus --scene auto --require-audio',
@@ -32,13 +35,31 @@ test('accepts clean allowlisted npm, cargo, node, and bash verification commands
     'npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine && lift/target/release/ss-build bundle',
     'cargo run --release --locked --manifest-path lift/Cargo.toml -p ss-build -- bundle',
     'node tools/e2e/run.mjs --only page/canvas-fills-viewport --displays 4k-dpr1',
-    'node tools/e2e/run.mjs --area page --only page/canvas-fills-viewport,page/title --displays 4k-dpr1,4k-dpr2',
+    'node tools/e2e/run.mjs --area page --only page/canvas-fills-viewport,page/html-title --displays 4k-dpr1,4k-dpr2',
     'node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --scenarios smoke --only file-open-demo --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --scenarios smoke --only page/canvas-fills-viewport --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --scenarios regression --only welcome-ui-crash-crawl --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --only file-open-demo --displays 4k-dpr1',
     'node --test spec/harness/task-accept.test.mjs',
+    'node --test spec/harness/task-accept.test.mjs spec/ci/ledger.test.mjs',
+    'node --test spec/ci',
+    'node --test spec/harness',
+    'node --test spec/bridge',
+    'node --test tools/e2e/test',
+    'node --test spec/ci/new-harness-check.test.mjs',
+    'node --test spec/harness/new-check.test.mjs',
+    'node app/scripts/new-check.mjs',
+    'node tools/plugin-run/new-probe.mjs --plugin sytrus',
+    'node tools/e2e/run.mjs --area perf --only perf/worker-split-cdp',
+    'node tools/e2e/run.mjs --only page/startup-fps-first-10s --displays 4k-dpr1',
+    'npm --prefix app test -- test/unit/new-feature.test.ts',
+    'cd app && npx vitest --run test/unit/new-feature.test.ts',
+    'bash spec/new-check.sh',
     'node tools/e2e/run.mjs --url http://127.0.0.1:4173 --scenarios smoke',
     'bash guard/scan.sh',
     'bash guard/scan.sh app/package.json',
-    'bash spec/workflow.test.sh --workflow-only',
+    'bash guard/deploy-lint.sh',
   ];
   for (const cmd of validCmds) {
     const res = validateAcceptCommand(cmd);
@@ -74,6 +95,23 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'node tools/e2e/run.mjs --area plugins --only',
     'node tools/e2e/run.mjs --area audio --only --displays 4k-dpr1',
     'node tools/e2e/run.mjs --area audio --only=',
+    'node tools/e2e/run.mjs --only windows/browser/search --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --area topbar --only topbar/click/view-pl',
+    'node tools/e2e/run.mjs --area page --only file/open-folder',
+    'node tools/e2e/run.mjs --area bogus --only bogus/foo',
+    'node tools/e2e/run.mjs --scenarios nonexistent --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --scenarios regression --only no-such-regression',
+    'node tools/e2e/run.mjs --only no-such-smoke-scenario',
+    'node --test spec/no-such-suite-dir',
+    'bash guard/nonexistent-guard.sh',
+    'cd app && npx vitest --reporter --update test/unit/access.test.ts',
+    'cd app && npx vitest --grep --config=evil.js',
+    'cd app && npx vitest --project -u',
+    'cd app && npx vitest --reporter=--update test/unit/access.test.ts',
+    'cd app && npx vitest --reporter',
+    'cd app && node tools/e2e/run.mjs --scenarios smoke',
+    'cd app && bash guard/scan.sh',
+    'cd app && cd tools/e2e && npm test',
     'node tools/e2e/run.mjs --scenarios smoke --report-only',
     'node --test spec/harness/task-accept.test.mjs --test-name-pattern=no_such_test',
     'node --test spec/harness/task-accept.test.mjs --test-name-pattern no_such_test',
@@ -114,7 +152,7 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
   }
 });
 
-test('parses markdown ```accept blocks strictly and enforces V2-narrow client-error profile', () => {
+test('parses markdown ```accept blocks strictly and enforces V2-narrow client-error profile', async () => {
   const goodBody =
     '# Task\nFix audio ring.\n\n```accept\nnpm --prefix app test && cargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```\n';
   const parsed = parseAndValidateTaskAccept(goodBody);
@@ -145,14 +183,45 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   // V2-narrow client-error profile: allows narrow browser-originated verification subset only.
   for (const okCmd of [
     'npm --prefix app test',
+    'npm --prefix app test -- test/unit/access.test.ts',
     'npm --prefix app run typecheck',
     'cargo test --locked --manifest-path lift/Cargo.toml -p ss-interp',
     'node tools/e2e/run.mjs --scenarios smoke --headless',
     'node tools/boot-check/boot-bundle.mjs --url http://127.0.0.1:4173',
-    'bash spec/guard.test.sh',
   ]) {
     const r = validateAcceptCommand(okCmd, { source: 'client-error' });
     assert.equal(r.ok, true, `expected client-error accept valid: ${okCmd} (got: ${r.reason})`);
+  }
+
+  // Client-error bash spec/*.sh checks script existence at judge time (requireExistingTargets: true).
+  assert.equal(
+    validateAcceptCommand('bash spec/guard.test.sh', { source: 'client-error', requireExistingTargets: true }).ok,
+    false,
+  );
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'ss-accept-ce-bash-'));
+  try {
+    mkdirSync(join(tmpRepo, 'spec'), { recursive: true });
+    writeFileSync(join(tmpRepo, 'spec', 'client-check.sh'), '#!/usr/bin/env bash\nexit 0\n');
+    assert.equal(
+      validateAcceptCommand('bash spec/client-check.sh', {
+        source: 'client-error',
+        repoRoot: tmpRepo,
+        requireExistingTargets: true,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateAcceptCommand('bash spec/missing-check.sh', {
+        source: 'client-error',
+        repoRoot: tmpRepo,
+        requireExistingTargets: true,
+      }).ok,
+      false,
+    );
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
   }
 
   for (const badCmd of [
@@ -182,6 +251,116 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   ]) {
     const r = validateAcceptCommand(badCmd, { source: 'client-error' });
     assert.equal(r.ok, false, `expected client-error accept rejected: ${badCmd}`);
+  }
+});
+
+test('two-stage target validation: Stage 1 allows task-creatable files & suite dirs while blocking #2433 3-segment IDs; Stage 2 (--require-existing) requires files on disk', async () => {
+  // Stage 1 (default — PM validation & worker prep): allows valid suite commands and task-creatable 2-segment scenarios/tests,
+  // while immediately rejecting structurally invalid 3-segment feature IDs, bogus areas, and nonexistent locked runners/guards.
+  for (const stage1Ok of [
+    'npm --prefix app test',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    'node --test spec/ci',
+    'node --test spec/harness',
+    'node --test spec/ci/not-yet-created-spec.test.mjs',
+    'node app/scripts/not-yet-created-script.mjs',
+    'node tools/plugin-run/not-yet-created-probe.mjs --plugin sytrus',
+    'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
+    'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
+  ]) {
+    const r = validateAcceptCommand(stage1Ok);
+    assert.equal(r.ok, true, `expected Stage-1 accept to pass: ${stage1Ok} (got: ${r.reason})`);
+  }
+
+  // Stage 2 (judge — requireExistingTargets: true / CLI --require-existing --repo-root <dir>): every referenced target MUST exist.
+  for (const missingAtJudge of [
+    'npm --prefix app test -- test/unit/not-yet-created-feature.test.ts',
+    'cd app && npm test -- test/unit/not-yet-created-feature.test.ts',
+    'cd app && npx vitest --run test/unit/not-yet-created-feature.test.ts',
+    'node --test spec/not-yet-created-spec.test.mjs',
+    'node --test spec/harness/task-accept.test.mjs spec/not-yet-created-spec.test.mjs',
+    'node app/scripts/not-yet-created-script.mjs',
+    'node tools/e2e/nonexistent-runner.mjs',
+    'bash spec/guard.test.sh',
+    'bash spec/workflow.test.sh --workflow-only',
+    'node tools/e2e/run.mjs --area page --only page/nonexistent-scenario',
+    'node tools/e2e/run.mjs --only visual/not-yet-created-probe --displays 4k-dpr1',
+  ]) {
+    const r = validateAcceptCommand(missingAtJudge, { requireExistingTargets: true });
+    assert.equal(r.ok, false, `expected Stage-2 judge check to reject missing target: ${missingAtJudge}`);
+  }
+
+  // CLI --require-existing --repo-root verifies files newly created inside a worker checkout pass at judge time.
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const workerRepo = mkdtempSync(join(tmpdir(), 'ss-accept-worker-repo-'));
+  try {
+    mkdirSync(join(workerRepo, 'spec', 'ci'), { recursive: true });
+    mkdirSync(join(workerRepo, 'spec', 'harness'), { recursive: true });
+    mkdirSync(join(workerRepo, 'app', 'scripts'), { recursive: true });
+    mkdirSync(join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf'), { recursive: true });
+    writeFileSync(join(workerRepo, 'spec', 'ci', 'created-by-worker.test.mjs'), 'export {};\n');
+    writeFileSync(join(workerRepo, 'app', 'scripts', 'created-check.mjs'), 'export {};\n');
+    writeFileSync(join(workerRepo, 'tools', 'e2e', 'run.mjs'), 'export {};\n');
+    writeFileSync(
+      join(workerRepo, 'tools', 'e2e', 'scenarios', 'perf', 'worker-split-cdp.mjs'),
+      "export default { id: 'perf/worker-split-cdp' };\n",
+    );
+    // Empty suite directory (0 *.test.mjs files) is rejected fail-closed so directory targets cannot be a silent no-op.
+    assert.equal(validateAcceptCommand('node --test spec/harness', { repoRoot: workerRepo }).ok, false);
+    assert.equal(validateAcceptCommand('node --test spec/ci', { repoRoot: workerRepo }).ok, true);
+
+    const cliCreatedTest = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node --test spec/ci/created-by-worker.test.mjs',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedTest.status, 0, cliCreatedTest.stderr);
+
+    const cliCreatedScript = spawnSync(
+      process.execPath,
+      [CLI_PATH, '--require-existing', '--repo-root', workerRepo, '--cmd', 'node app/scripts/created-check.mjs'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedScript.status, 0, cliCreatedScript.stderr);
+
+    const cliCreatedE2e = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node tools/e2e/run.mjs --area perf --only perf/worker-split-cdp',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliCreatedE2e.status, 0, cliCreatedE2e.stderr);
+
+    const cliMissingAtJudge = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--require-existing',
+        '--repo-root',
+        workerRepo,
+        '--cmd',
+        'node --test spec/ci/never-created.test.mjs',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliMissingAtJudge.status, 1);
+    assert.match(cliMissingAtJudge.stderr, /does not exist in repository/);
+  } finally {
+    rmSync(workerRepo, { recursive: true, force: true });
   }
 });
 
@@ -225,6 +404,17 @@ test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, 
     );
     assert.equal(noLineRes.status, 1);
     assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);
+
+    // 4. Valid Stage-1 accept whose target file was never created in the worker checkout fails closed at Stage-2 judge.
+    const missingTargetAccept = join(tmp, 'missing-target.txt');
+    writeFileSync(missingTargetAccept, 'accept: node --test spec/ci/never-created-by-worker.test.mjs\n');
+    const missingTargetRes = spawnSync(
+      'bash',
+      [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, missingTargetAccept, outDir, 'agent/issue-42'],
+      { cwd: REPO, encoding: 'utf8' },
+    );
+    assert.equal(missingTargetRes.status, 1);
+    assert.match(missingTargetRes.stderr, /node script\/test file does not exist in repository/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
