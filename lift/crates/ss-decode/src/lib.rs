@@ -18,6 +18,7 @@
 //!   count every indirect transfer, resolved or not.
 
 pub mod adjustor;
+pub mod coderefs;
 pub mod indirect;
 pub mod jumptab;
 pub mod relocseeds;
