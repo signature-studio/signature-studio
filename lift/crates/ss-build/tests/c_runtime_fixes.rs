@@ -9083,3 +9083,393 @@ int main(void)
 fn comdlg32_names_keep_the_root_folder_and_stop_at_nmaxfile() {
     run_linked_c_harness("comdlg", C_COMDLG_HARNESS, &["ss_filedlg.c"], "-O2");
 }
+
+/// The OpenGL bridge (ss_opengl.c, Issue #2516): the WGL contexts, the state calls as command records, and the frame SwapBuffers publishes.
+/// Each suite runs in its own process, because the bridge keeps its state in statics.
+const C_OPENGL_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_opengl.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+
+#define DC1 0x1000u
+#define DC2 0x1001u
+#define CTX_BASE 0x6000u
+#define GL_INVALID_ENUM_ 0x0500u
+#define GL_INVALID_VALUE_ 0x0501u
+
+static uint8_t pfd[40];
+
+static void set_pfd(void) {
+    memset(pfd, 0, sizeof pfd);
+    pfd[0] = 40;
+    pfd[4] = 0x04 | 0x20;
+    pfd[9] = 32;
+}
+
+static void make_dc(uint64_t hdc) {
+    R[1] = hdc;
+    R[2] = 1;
+    R[8] = (uint64_t)(uintptr_t)pfd;
+    ss_imp_SetPixelFormat();
+    CHECK(R[0] == 1u);
+}
+
+static uint64_t make_ctx(uint64_t hdc) {
+    R[1] = hdc;
+    ss_imp_wglCreateContext();
+    return R[0];
+}
+
+static int make_current(uint64_t hdc, uint64_t ctx) {
+    R[1] = hdc;
+    R[2] = ctx;
+    ss_imp_wglMakeCurrent();
+    return (int)R[0];
+}
+
+static uint64_t swap(uint64_t hdc) {
+    R[1] = hdc;
+    ss_imp_SwapBuffers();
+    return R[0];
+}
+
+static uint32_t get_error(void) {
+    ss_imp_glGetError();
+    return (uint32_t)R[0];
+}
+
+static void args(uint64_t a1, uint64_t a2, uint64_t a8, uint64_t a9) {
+    R[1] = a1;
+    R[2] = a2;
+    R[8] = a8;
+    R[9] = a9;
+}
+
+static void suite_lifecycle(void) {
+    uint64_t c1, c2;
+
+    set_pfd();
+    args(DC1, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 1u);
+    args(0, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 0u);
+    pfd[0] = 39;
+    args(DC1, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 0u);
+    pfd[0] = 40;
+
+    CHECK(make_ctx(DC1) == 0u);
+    make_dc(DC1);
+    args(DC1, 1, (uint64_t)(uintptr_t)pfd, 0);
+    ss_imp_SetPixelFormat();
+    CHECK(R[0] == 0u);
+
+    c1 = make_ctx(DC1);
+    c2 = make_ctx(DC1);
+    CHECK(c1 == CTX_BASE && c2 == CTX_BASE + 1u);
+    CHECK(make_current(DC1, c1) == 1);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == c1);
+    CHECK(make_current(DC2, c1) == 0);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == c1);
+
+    args(c1, c1, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+    args(c1, c2, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 1u);
+    args(c1, CTX_BASE + 5u, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == 0u);
+
+    CHECK(swap(DC1) == 1u);
+    CHECK(swap(0) == 0u);
+    CHECK(swap(DC2) == 0u);
+
+    R[1] = c1;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 1u);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == 0u);
+    R[1] = c1;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(0, 0) == 1);
+    CHECK(swap(DC1) == 1u);
+    CHECK(ss_gl_frame_state()->words == 2u);
+    CHECK(ss_gl_frame_state()->ring[0] == 0x01000009u && ss_gl_frame_state()->ring[1] == 0x00000008u);
+    printf("ok lifecycle\n");
+}
+
+static void suite_record(void) {
+    static const uint32_t want[] = {
+        0x01040001u, 1u, 2u, 3u, 4u,
+        0x01040002u, 5u, 6u, 7u, 8u,
+        0x01040003u, 0x3F000000u, 0x3F800000u, 0u, 0x3F800000u,
+        0x01010004u, 0x4100u,
+        0x01010005u, 0x0BE2u,
+        0x01010006u, 0x0C11u,
+        0x01020007u, 0x0302u, 0x0303u,
+        0x01000008u,
+    };
+    const ss_gl_frame *f;
+    size_t i;
+    uint64_t c1;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+
+    args(1, 2, 3, 4);
+    ss_imp_glViewport();
+    args(5, 6, 7, 8);
+    ss_imp_glScissor();
+    X[0].f32[0] = 0.5f;
+    X[1].f32[0] = 2.0f;
+    X[2].f32[0] = -1.0f;
+    X[3].f32[0] = 1.0f;
+    ss_imp_glClearColor();
+    R[1] = 0x4100u;
+    ss_imp_glClear();
+    R[1] = 0x0BE2u;
+    ss_imp_glEnable();
+    R[1] = 0x0C11u;
+    ss_imp_glDisable();
+    R[1] = 0x0302u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    CHECK(swap(DC1) == 1u);
+
+    f = ss_gl_frame_state();
+    CHECK(f->magic == SS_GL_FRAME_MAGIC && f->version == SS_GL_FRAME_VERSION);
+    CHECK(f->gen == 1u && f->dropped == 0u);
+    CHECK(f->words == sizeof want / sizeof want[0]);
+    for (i = 0; i < sizeof want / sizeof want[0]; i++) CHECK(f->ring[i] == want[i]);
+
+    R[1] = 0x0100u;
+    ss_imp_glClear();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 2u && f->words == 3u);
+    CHECK(f->ring[0] == 0x01010004u && f->ring[1] == 0x0100u && f->ring[2] == 0x01000008u);
+
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 3u && f->words == 1u && f->ring[0] == 0x01000008u);
+    printf("ok record\n");
+}
+
+static void suite_errors(void) {
+    const ss_gl_frame *f;
+    uint64_t c1;
+    uint32_t i;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+
+    args(0, 0, 4, 4);
+    ss_imp_glViewport();
+    R[1] = 0x4000u;
+    ss_imp_glClear();
+    CHECK(get_error() == 0u);
+
+    CHECK(make_current(DC1, c1) == 1);
+    args(0, 0, (uint64_t)-1, 4);
+    ss_imp_glViewport();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    CHECK(get_error() == 0u);
+    args(0, 0, 4, (uint64_t)-1);
+    ss_imp_glScissor();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    R[1] = 0x0001u;
+    ss_imp_glClear();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    R[1] = 0x1234u;
+    ss_imp_glEnable();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x1234u;
+    ss_imp_glDisable();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0303u;
+    R[2] = 0x0306u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0303u;
+    R[2] = 0x9999u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0306u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    R[1] = 0x0308u;
+    R[2] = 0x0305u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    R[1] = 0x0DE1u;
+    ss_imp_glEnable();
+    CHECK(get_error() == 0u);
+    R[1] = 0x1234u;
+    ss_imp_glGetString();
+    CHECK(R[0] == 0u);
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x1F00u;
+    ss_imp_glGetString();
+    CHECK(R[0] != 0u);
+
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == 9u && f->dropped == 0u);
+    CHECK(f->ring[0] == 0x01020007u && f->ring[1] == 0x0306u && f->ring[2] == 0x0303u);
+    CHECK(f->ring[3] == 0x01020007u && f->ring[4] == 0x0308u && f->ring[5] == 0x0305u);
+    CHECK(f->ring[6] == 0x01010005u && f->ring[7] == 0x0DE1u && f->ring[8] == 0x01000008u);
+
+    R[1] = 0x4000u;
+    for (i = 0; i < 2049u; i++) ss_imp_glClear();
+    CHECK(get_error() == 0u);
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == SS_GL_RING_WORDS - 1u && f->dropped == 2u);
+    CHECK(f->ring[f->words - 1u] == 0x01000008u);
+
+    R[1] = 0x4000u;
+    ss_imp_glClear();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == 3u && f->dropped == 0u);
+    printf("ok errors\n");
+}
+
+static void suite_queue(void) {
+    const ss_gl_frame *f;
+    uint64_t c1;
+    uint32_t k;
+
+    CHECK(ss_gl_frame_at(0) == NULL && ss_gl_frame_at(1) == NULL);
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+    for (k = 1; k <= 5; k++) {
+        args(k, 0, 4, 4);
+        ss_imp_glViewport();
+        CHECK(swap(DC1) == 1u);
+    }
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 5u && f->words == 6u && f->ring[1] == 5u);
+    CHECK(ss_gl_frame_at(0) == NULL && ss_gl_frame_at(1) == NULL && ss_gl_frame_at(6) == NULL);
+    for (k = 2; k <= 5; k++) {
+        f = ss_gl_frame_at(k);
+        CHECK(f != NULL && f->gen == k && f->ring[1] == k);
+    }
+    printf("ok queue\n");
+}
+
+int main(int argc, char **argv) {
+    const char *suite = argc > 1 ? argv[1] : "";
+    if (strcmp(suite, "lifecycle") == 0) suite_lifecycle();
+    else if (strcmp(suite, "record") == 0) suite_record();
+    else if (strcmp(suite, "errors") == 0) suite_errors();
+    else if (strcmp(suite, "queue") == 0) suite_queue();
+    else return 2;
+    return 0;
+}
+"#;
+
+fn run_opengl_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_opengl_{pid}_{suite}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_OPENGL_HARNESS).expect("write C OpenGL harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_opengl.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the OpenGL harness");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled OpenGL harness");
+
+    assert!(
+        run.status.success(),
+        "OpenGL harness `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn opengl_wgl_contexts_follow_the_dc_and_context_rules() {
+    run_opengl_suite("lifecycle");
+}
+
+#[test]
+fn opengl_state_calls_are_recorded_and_published_at_swap() {
+    run_opengl_suite("record");
+}
+
+#[test]
+fn opengl_invalid_arguments_set_gl_errors_and_record_nothing() {
+    run_opengl_suite("errors");
+}
+
+#[test]
+fn opengl_published_frames_are_kept_by_gen_and_a_lagging_reader_gets_none() {
+    run_opengl_suite("queue");
+}
