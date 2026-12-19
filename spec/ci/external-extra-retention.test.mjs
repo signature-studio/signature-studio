@@ -178,13 +178,32 @@ describe('setup-external-extra retention & ci.yml build-engine wiring (S3b / PEX
         need_any: 'true',
       });
 
-      // Add Massive XL (massive-xl), Carve EQ (kilohearts), and synthetic inventoried FabFilter row (bundles).
+      // Add Massive XL (massive-xl), Carve EQ (kilohearts), synthetic Chroma (small via Chroma.vst3.zip), and synthetic inventoried FabFilter row (bundles).
       const bundlesSha = 'a'.repeat(64);
+      const chromaSha = '1024f9865cb8b1c90dde30c0bf3af79f724b4b71edd68d7824240c0e2bb7f699';
       const extWithBundles = path.join(tmp, 'external-plugins.tsv');
       fs.writeFileSync(
         extWithBundles,
-        `${fs.readFileSync(EXT_PLUGINS, 'utf8')}FabFilter Pro-Q\tFabFilter Total Bundle_1797102848.exe\tVST3\tFabFilter Pro-Q.vst3\t123456\t-\tkernel32.dll\t0\t-\t${bundlesSha}\n`,
+        `${fs.readFileSync(EXT_PLUGINS, 'utf8')}FabFilter Pro-Q\tFabFilter Total Bundle_1797102848.exe\tVST3\tFabFilter Pro-Q.vst3\t123456\t-\tkernel32.dll\t0\t-\t${bundlesSha}\nChroma\tChroma.vst3.zip\tVST3\tChroma.vst3/Contents/x86_64-win/Chroma.vst3\t11875328\t11915264\tdxgi.dll\t-\t-\t${chromaSha}\n`,
       );
+      const chromaOnlyDir = path.join(tmp, 'plugins-chroma-only');
+      fs.mkdirSync(path.join(chromaOnlyDir, 'chroma'), { recursive: true });
+      fs.writeFileSync(
+        path.join(chromaOnlyDir, 'chroma', 'plugin.tsv'),
+        `${header}effects.chroma.chroma.dll\tVST3\\Chroma.vst3\t本体\t${chromaSha}\t11875328\tnone\t\t-\n`,
+      );
+      const chromaRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, extWithBundles, chromaOnlyDir], {
+        encoding: 'utf8',
+      });
+      assert.equal(chromaRes.status, 0, chromaRes.stderr);
+      assert.deepEqual(parseOutputs(chromaRes.stdout), {
+        need_small: 'true',
+        need_massive_xl: 'false',
+        need_kilohearts: 'false',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'true',
+      });
       fs.mkdirSync(path.join(pluginsDir, 'massive-xl'), { recursive: true });
       fs.writeFileSync(
         path.join(pluginsDir, 'massive-xl', 'plugin.tsv'),

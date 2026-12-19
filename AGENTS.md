@@ -41,7 +41,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 
 ## 製品の不変ルール
 
-依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-136`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
+依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-137`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
 
 - `L-103`・`L-108`（互換シム禁止）: 旧形式のフォールバック、旧 API・エクスポートの別名、一時的な互換シム、過去データの保持を、どのコミット単位でも作らない。仕様を変えるときは呼び出し元・スキーマ・テストを 1 コミットで置き換え、古いコードとアセットを削除する（`diff-review.mjs` Rule 9 が全コミットを検査する）。
 - `L-104`（命名）: プロダクト名は Signature Studio とし、旧称の表記を増やさない（`guard/scan.sh` の `flname` 規則）。
