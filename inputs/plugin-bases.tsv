@@ -95,3 +95,4 @@ sg_x64.dll	0x23580000	6029312	Shared\SG_x64.dll
 elastique_x64.dll	0x23b40000	5046272	Shared\elastique_x64.dll
 oggio.oggio_x64.dll	0x24010000	1900544	Shared\oggio_x64.dll
 effects.tuner.engine_x64.dll	0x241e0000	262144	Plugins\Fruity\Effects\Tuner\engine_x64.dll
+effects.vintage-chorus.engine_x64.dll	0x24220000	262144	Plugins\Fruity\Effects\Vintage Chorus\engine_x64.dll
