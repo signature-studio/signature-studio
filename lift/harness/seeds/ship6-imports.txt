@@ -419,3 +419,10 @@ user32.dll GetScrollPos ss_imp_GetScrollPos
 user32.dll GetScrollRange ss_imp_GetScrollRange
 user32.dll SetScrollPos ss_imp_SetScrollPos
 user32.dll SetScrollRange ss_imp_SetScrollRange
+# Issue #2516 (Phase 1 of the OpenGL bridge, runtime/ss_opengl.c): the rest of the state calls of glScissor, glEnable, glDisable, glBlendFunc, and the WGL calls wglShareLists and wglGetProcAddress. Appended at the end (the pseudo VAs of the rows above do not move).
+opengl32.dll glScissor ss_imp_glScissor
+opengl32.dll glEnable ss_imp_glEnable
+opengl32.dll glDisable ss_imp_glDisable
+opengl32.dll glBlendFunc ss_imp_glBlendFunc
+opengl32.dll wglShareLists ss_imp_wglShareLists
+opengl32.dll wglGetProcAddress ss_imp_wglGetProcAddress
