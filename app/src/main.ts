@@ -264,10 +264,11 @@ interface AppApi {
   detachedWindows(): DetachedWindowInfo[];
   /** ss-interp fallback telemetry snapshot from the engine worker */
   interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
-  /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place */
+  /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place (of at least minRun characters, 2 by default) */
   guestText(
     markers: string[],
     radius?: number,
+    minRun?: number,
   ): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }>;
   /** #1384 (a test aid, the measurement only calls it): the window `lid` (the window table's logical id) and its descendants are drawn again; the picture is read after the engine has painted them */
   settingsRedraw(lid: number): void;
@@ -423,7 +424,7 @@ const app: AppApi = {
     const d = await client.deskDump();
     return { width: d.width, height: d.height, sha256: await sha256Hex(new Uint8Array(d.data)) };
   },
-  guestText: (markers, radius = 0) => client.guestText(markers, radius),
+  guestText: (markers, radius = 0, minRun) => client.guestText(markers, radius, minRun),
   settingsRedraw: (lid) => client.settingsRedraw(lid),
   deskDumpBase64: async (peek = false) => {
     const d = await client.deskDump(peek);

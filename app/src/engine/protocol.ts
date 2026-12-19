@@ -75,8 +75,8 @@ export type ToWorker =
   | { cmd: 'desk-dump' }
   /** decision 0223 (a test aid, display method D): the picture as the compositor holds it now, without composing (what the canvas has been given is compared with it) */
   | { cmd: 'desk-peek' }
-  /** #1358 (a test aid, any display method): the text the engine's memory holds for the markers (read only; radius > 0 also lists the printable runs near each place) */
-  | { cmd: 'guest-text'; markers: string[]; radius: number }
+  /** #1358 (a test aid, any display method): the text the engine's memory holds for the markers (read only; radius > 0 also lists the printable runs near each place, of at least minRun characters) */
+  | { cmd: 'guest-text'; markers: string[]; radius: number; minRun: number }
   /** #1384 (a test aid): the window with logical id `lid` and its visible descendants are drawn again (ss_g3_redraw_tree); the engine is woken to paint them */
   | { cmd: 'settings-redraw'; lid: number }
   /** C-6 (#1310, a test aid): the engine's window-API trace (window-api: lines on its stderr) on or off; off at the start */
