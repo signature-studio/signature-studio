@@ -11,7 +11,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 : "${ISSUE:?ISSUE is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "report-worker-attempt: invalid ISSUE: $ISSUE" >&2; exit 2; }
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "report-worker-attempt: invalid ISSUE: $ISSUE" >&2; exit 0; }
 
 attempt="${ATTEMPT:-1}"
 tier="${ROUTED_TIER:-primary}"
@@ -55,10 +55,14 @@ pr_file="$pr_art_dir/open-pr.json"
 rev_file="$review_art_dir/diff-review.json"
 
 worker_stage="infra"
+agent_ok="false"
+judge_ok="false"
 export_ok="false"
 if [ -f "$meta_file" ] && [ ! -L "$meta_file" ]; then
   if jq -e --argjson n "$ISSUE" '.issue == $n' "$meta_file" >/dev/null 2>&1; then
     worker_stage=$(jq -r 'if (.stage | type) == "string" and (.stage | length) > 0 then .stage else "infra" end' "$meta_file")
+    agent_ok=$(jq -r 'if .agentOk == true then "true" else "false" end' "$meta_file")
+    judge_ok=$(jq -r 'if .judgeOk == true then "true" else "false" end' "$meta_file")
     export_ok=$(jq -r 'if .exportOk == true then "true" else "false" end' "$meta_file")
   fi
 fi
@@ -79,23 +83,21 @@ if [ -f "$rev_file" ] && [ ! -L "$rev_file" ]; then
   fi
 fi
 
+# Strictly artifact-based fail-closed outcome (never infer success from workflow job conclusions).
 event="worker.failed"
 stage="$worker_stage"
-if [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ] && [ "$rev_ok" = "true" ]; then
-  event="worker.pr_opened"
-  stage=""
-elif [ "$worker_res" = "success" ] && [ "$pr_res" = "success" ] && [ "$review_res" = "success" ] && [ "$export_ok" = "true" ]; then
+if [ "$worker_stage" = "export" ] && [ "$agent_ok" = "true" ] && [ "$judge_ok" = "true" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ] && [ "$rev_ok" = "true" ]; then
   event="worker.pr_opened"
   stage=""
 else
-  if [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ]; then
+  if [ "$worker_stage" = "export" ] && [ "$agent_ok" != "true" ]; then
+    stage="agent"
+  elif [ "$worker_stage" = "export" ] && [ "$judge_ok" != "true" ]; then
+    stage="judge"
+  elif [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ]; then
     stage="diff-review"
-  elif [ "$worker_stage" = "export" ] && [ "$export_ok" = "true" ]; then
+  elif [ "$worker_stage" = "export" ]; then
     stage="open-pr"
-  elif [ "$worker_res" = "success" ] && [ "$pr_res" != "success" ]; then
-    stage="open-pr"
-  elif [ "$worker_res" = "success" ] && [ "$pr_res" = "success" ] && [ "$review_res" != "success" ]; then
-    stage="diff-review"
   fi
   case "$stage" in
     infra|agent|judge|diff-review|open-pr) ;;
@@ -362,6 +364,11 @@ post_comment_idempotent() {
         return 0
       fi
     fi
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      rm -f "$tmp" "$err"
+      gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
+      return 0
+    fi
     : > "$tmp"
     : > "$err"
     if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" -i > "$tmp" 2> "$err"; then
@@ -369,10 +376,11 @@ post_comment_idempotent() {
       return 0
     fi
     read -r action delay status <<<"$(gh_classify_failure "$tmp" "$err" "$base_delay")"
-    if [ "$action" = "fail-fast" ] || [ "$attempt" -ge "$max_attempts" ]; then
+    if [ "$action" = "fail-fast" ]; then
       [ ! -s "$err" ] || cat "$err" >&2
       rm -f "$tmp" "$err"
-      return 1
+      gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
+      return 0
     fi
     if [ "$action" = "rate-limit" ]; then
       echo "post_comment_idempotent: rate-limited HTTP $status on comment post (attempt $attempt/$max_attempts); retrying in ${delay}s" >&2
@@ -387,10 +395,7 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_GH_POST:-0}" != "1" ]; then
     # shellcheck source=mint-app-token.sh
     . "$script_dir/mint-app-token.sh" --no-git-identity
   fi
-  if ! post_comment_idempotent "$ISSUE" "$comment_body" "$idempotency_key"; then
-    echo "report-worker-attempt: failed to post report comment on issue #$ISSUE" >&2
-    exit 1
-  fi
+  post_comment_idempotent "$ISSUE" "$comment_body" "$idempotency_key"
 fi
 
 # Optional future direct HMAC callback to BridgeStateDO POST /internal/report if configured.

@@ -101,17 +101,20 @@ jobs:
         with:
           node-version: 26
       - name: Stage PR diff chunks against trusted main rules
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/harness/prepare-llm-review.sh
-      - uses: $/.github/actions/setup-opencode
+      - if: steps.prepare.outputs.ok == 'true'
+        uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
           bws-access-token: ${{ secrets.BWS_ACCESS_TOKEN }}
       - name: Review chunks & merge verdict (exit 0 on APPROVE and REQUEST_CHANGES)
         id: review
+        if: steps.prepare.outputs.ok == 'true'
         run: bash tools/harness/run-llm-review.sh
-      - if: "!cancelled()"
+      - if: "!cancelled() && steps.prepare.outputs.ok == 'true'"
         uses: actions/upload-artifact@v7.0.2
         with:
           name: review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}

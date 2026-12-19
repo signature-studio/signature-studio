@@ -39,13 +39,17 @@ run_redrive() {
   return "$rc"
 }
 
-if [ "$client_error_redrive" = "true" ] || { [ "$client_error_mode" = "true" ] && [ "$pm_plan_result" != "success" ]; }; then
+status_file="$RUNNER_TEMP/pm-apply-status.json"
+printf '{"ok":false}\n' > "$status_file"
+
+if [ "$client_error_redrive" = "true" ] || { [ "$client_error_mode" = "true" ] && { [ "$pm_plan_result" != "success" ] || [ "${PM_PLAN_VALID:-true}" != "true" ]; }; }; then
   rf="$pm_in/redrive-reason.txt"
   if [ ! -s "$rf" ]; then
     mkdir -p "$pm_in"
-    printf 'pm-plan failed before artifact upload (result=%s)\n' "$pm_plan_result" > "$rf"
+    printf 'pm-plan failed before artifact upload (result=%s, valid=%s)\n' "$pm_plan_result" "${PM_PLAN_VALID:-unknown}" > "$rf"
   fi
-  run_redrive "$rf"
+  run_redrive "$rf" || true
+  printf '{"ok":false,"redriven":true}\n' > "$status_file"
   exit 0
 fi
 
@@ -67,7 +71,10 @@ if [ "$rc" -ne 0 ]; then
     run_redrive /dev/null --rearm || rrc=$?
   fi
   if [ "$rrc" -ne 0 ]; then
-    echo "::error::run-pm-apply: fallback redrive failed (exit=$rrc)" >&2
+    echo "::warning::run-pm-apply: fallback redrive failed (exit=$rrc)" >&2
   fi
-  exit "$rc"
+  printf '{"ok":false,"rc":%s}\n' "$rc" > "$status_file"
+  exit 0
 fi
+
+printf '{"ok":true}\n' > "$status_file"

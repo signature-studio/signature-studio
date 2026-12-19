@@ -13,13 +13,20 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${BASE_BRANCH:?BASE_BRANCH is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "open-pr: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "open-pr: invalid BASE_SHA: $BASE_SHA" >&2; exit 2; }
-branch="agent/issue-$ISSUE"
-[[ "$BASE_BRANCH" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$BASE_BRANCH" != "$branch" ] || {
-  echo "open-pr: invalid BASE_BRANCH: $BASE_BRANCH" >&2
-  exit 2
+fail_open_pr() {
+  echo "$1" >&2
+  mkdir -p "$RUNNER_TEMP/pr-out"
+  if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
+  fi
+  exit 0
 }
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || fail_open_pr "open-pr: invalid ISSUE: $ISSUE"
+[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_open_pr "open-pr: invalid BASE_SHA: $BASE_SHA"
+branch="agent/issue-$ISSUE"
+[[ "$BASE_BRANCH" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$BASE_BRANCH" != "$branch" ] || \
+  fail_open_pr "open-pr: invalid BASE_BRANCH: $BASE_BRANCH"
 
 mkdir -p "$RUNNER_TEMP/pr-out"
 printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
@@ -39,10 +46,10 @@ fi
 
 if [ "$BASE_BRANCH" != "main" ]; then
   resolved_base=$(node "$harness_dir/resolve-base-branch.mjs" "$ISSUE")
-  test "$BASE_BRANCH" = "$resolved_base" || {
+  if [ "$BASE_BRANCH" != "$resolved_base" ]; then
     echo "::error::open-pr: stacked base mismatch (expected $BASE_BRANCH, live $resolved_base)"
-    exit 1
-  }
+    exit 0
+  fi
   git fetch origin "refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"
 fi
 
@@ -59,15 +66,15 @@ staged_list="$RUNNER_TEMP/open-pr-staged-paths.z"
 git diff --cached --no-renames --name-only -z > "$staged_list"
 if grep -zqE '^\.github/(workflows|actions)/' "$staged_list"; then
   echo "::error::worker PRs must not modify .github/workflows or .github/actions"
-  exit 1
+  exit 0
 fi
 if grep -zqE '^\.opencode/' "$staged_list"; then
   echo "::error::worker PRs must not modify .opencode/"
-  exit 1
+  exit 0
 fi
 if grep -zqE '^(tools/harness|guard)/' "$staged_list"; then
   echo "::error::worker PRs must not modify tools/harness/ or guard/"
-  exit 1
+  exit 0
 fi
 
 git commit -m "$title (Closes #$ISSUE)"

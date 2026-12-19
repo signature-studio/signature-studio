@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -794,5 +795,131 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     assert.equal(sub.include.length, 5);
     assert.throws(() => buildQuarantineMatrix({ areas: 'unknown-area' }));
     assert.throws(() => buildQuarantineMatrix({ displays: '4k-dpr1;rm -rf /' }));
+  });
+
+  it('forbids explicit non-zero exits in agent execution workflows and harness orchestration scripts', () => {
+    const agentFiles = [
+      '.github/workflows/dispatch.yml',
+      '.github/workflows/worker.yml',
+      '.github/workflows/pm.yml',
+      '.github/workflows/review.yml',
+      'tools/harness/dispatch.mjs',
+      'tools/harness/resolve-review-pr.mjs',
+      'tools/harness/worker/prep.sh',
+      'tools/harness/prepare-worker-branch.sh',
+      'tools/harness/worker/prepare-branch.sh',
+      'tools/harness/run-worker.sh',
+      'tools/harness/worker/run-judge.sh',
+      'tools/harness/run-worker-judge.sh',
+      'tools/harness/worker/export-patch.sh',
+      'tools/harness/worker/redact-output.sh',
+      'tools/harness/worker/validate-pr-meta.sh',
+      'tools/harness/format-pr-body.sh',
+      'tools/harness/worker/open-pr.sh',
+      'tools/harness/worker/run-diff-review.sh',
+      'tools/harness/worker/run-doc-lint.sh',
+      'tools/harness/worker/post-diff-review.sh',
+      'tools/harness/worker/report.sh',
+      'tools/harness/report-worker-attempt.sh',
+      'tools/harness/pm-plan.sh',
+      'tools/harness/pm-run-planner.sh',
+      'tools/harness/pm-validate.sh',
+      'tools/harness/run-pm-apply.sh',
+      'tools/harness/pm-report.sh',
+      'tools/harness/prepare-llm-review.sh',
+      'tools/harness/run-llm-review.sh',
+      'tools/harness/submit-review.sh',
+    ];
+    const explicitNonZeroRe =
+      /(?:\bexit\s+(?!0\b)[^\s;#`'"]+|process\.exit\s*\(\s*(?!0\s*\))[^)]+\)|process\.exitCode\s*=\s*(?!0\b)[^;\n]+)/;
+    const violations = [];
+    for (const rel of agentFiles) {
+      const lines = fs.readFileSync(path.join(REPO, rel), 'utf8').split('\n');
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+        if (trimmed.includes('awk') && trimmed.includes('END {')) continue;
+        if (trimmed === 'if (found) { printf "%s", sec; exit }') continue;
+        if (trimmed.includes('exit \\`0\\`')) continue;
+        if (explicitNonZeroRe.test(line)) {
+          violations.push(`${rel}:${i + 1}: ${trimmed}`);
+        }
+      }
+    }
+    assert.deepEqual(violations, [], `explicit non-zero exits forbidden in agent harness:\n${violations.join('\n')}`);
+  });
+
+  it('pm-validate.sh exits 0 with valid=false on validation failure and pm-report.sh emits pm.failed even when job conclusions are success', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-pm-exit0-'));
+    try {
+      const pmOut = path.join(tmp, 'pm-out');
+      const ghOut = path.join(tmp, 'gh-out.txt');
+      fs.mkdirSync(pmOut, { recursive: true });
+      fs.writeFileSync(path.join(pmOut, 'raw-plan.txt'), 'not json at all\n');
+      fs.writeFileSync(
+        path.join(pmOut, 'snapshot.json'),
+        JSON.stringify({ mode: 'client-error', clientErrorMode: true }),
+      );
+      fs.writeFileSync(ghOut, '');
+
+      const valRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-validate.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ALLOW: 'true',
+          MODE: 'client-error',
+          NO_UNTRIAGED: 'false',
+          PLANNER_OUTCOME: 'success',
+          RUNNER_TEMP: tmp,
+          GITHUB_OUTPUT: ghOut,
+        },
+      });
+      assert.equal(valRes.status, 0, valRes.stderr);
+      const outText = fs.readFileSync(ghOut, 'utf8');
+      assert.match(outText, /^valid=false$/m);
+      assert.match(outText, /^has_actions=false$/m);
+      assert.match(outText, /^client_error_redrive=true$/m);
+      assert.equal(fs.existsSync(path.join(pmOut, 'redrive-reason.txt')), true);
+
+      // pm-report.sh for decompose mode MUST report pm.failed when PM_PLAN_VALID=false even with PM_PLAN_RESULT=success
+      const binDir = path.join(tmp, 'bin');
+      const postedBody = path.join(tmp, 'pm-report-body.txt');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env bash
+for a; do case "$a" in body=*) printf '%s' "\${a#body=}" > ${JSON.stringify(postedBody)} ;; esac; done
+exit 0
+`,
+        { mode: 0o755 },
+      );
+      const repRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-report.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '99',
+          MODE: 'decompose',
+          IDEMPOTENCY_KEY: 'pm:decompose:99:1',
+          GITHUB_RUN_ID: '12345',
+          PM_PLAN_RESULT: 'success',
+          PM_PLAN_VALID: 'false',
+          PM_APPLY_RESULT: 'skipped',
+          RUNNER_TEMP: tmp,
+          SKIP_MINT_APP_TOKEN: '1',
+          GH_CONFIG_DIR: tmp,
+        },
+      });
+      assert.equal(repRes.status, 0, repRes.stderr);
+      const body = fs.readFileSync(postedBody, 'utf8');
+      assert.match(body, /"event":"pm\.failed"/);
+      assert.match(body, /valid=false/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

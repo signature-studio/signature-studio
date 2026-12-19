@@ -185,46 +185,56 @@ test('parses markdown ```accept blocks strictly and enforces V2-narrow client-er
   }
 });
 
-test('run-worker-judge.sh fails closed when TASK_ACCEPT_FILE is missing, empty, or lacks accept: line', async () => {
-  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+test('run-worker-judge.sh fails closed (exit 0 + ok=false + judgeOk=false) when TASK_ACCEPT_FILE is missing, empty, or lacks accept: line', async () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const tmp = mkdtempSync(join(tmpdir(), 'ss-v3-judge-accept-'));
   try {
     const specFile = join(tmp, 'spec.md');
     const outDir = join(tmp, 'out');
+    const ghOut = join(tmp, 'gh-out.txt');
     writeFileSync(specFile, '# Task\n');
 
     // 1. Missing TASK_ACCEPT_FILE
+    writeFileSync(ghOut, '');
     const missingRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, join(tmp, 'missing.txt'), outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8' },
+      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
     );
-    assert.equal(missingRes.status, 1);
+    assert.equal(missingRes.status, 0, missingRes.stderr);
     assert.match(missingRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
+    assert.match(readFileSync(ghOut, 'utf8'), /^ok=false$/m);
+    assert.equal(JSON.parse(readFileSync(join(outDir, 'meta.json'), 'utf8')).judgeOk, false);
 
     // 2. Empty TASK_ACCEPT_FILE
     const emptyAccept = join(tmp, 'empty.txt');
     writeFileSync(emptyAccept, '');
+    writeFileSync(ghOut, '');
     const emptyRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, emptyAccept, outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8' },
+      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
     );
-    assert.equal(emptyRes.status, 1);
+    assert.equal(emptyRes.status, 0, emptyRes.stderr);
     assert.match(emptyRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
+    assert.match(readFileSync(ghOut, 'utf8'), /^ok=false$/m);
+    assert.equal(JSON.parse(readFileSync(join(outDir, 'meta.json'), 'utf8')).judgeOk, false);
 
     // 3. Non-empty file without `accept: ` line
     const noAcceptLine = join(tmp, 'no-line.txt');
     writeFileSync(noAcceptLine, 'not an accept line\n');
+    writeFileSync(ghOut, '');
     const noLineRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, noAcceptLine, outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8' },
+      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
     );
-    assert.equal(noLineRes.status, 1);
+    assert.equal(noLineRes.status, 0, noLineRes.stderr);
     assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);
+    assert.match(readFileSync(ghOut, 'utf8'), /^ok=false$/m);
+    assert.equal(JSON.parse(readFileSync(join(outDir, 'meta.json'), 'utf8')).judgeOk, false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

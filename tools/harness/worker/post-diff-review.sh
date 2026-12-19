@@ -11,8 +11,8 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${REVIEW_RC:?REVIEW_RC is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "post-diff-review: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$REVIEW_RC" =~ ^[0-9]+$ ]] || { echo "post-diff-review: invalid REVIEW_RC: $REVIEW_RC" >&2; exit 2; }
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "post-diff-review: invalid ISSUE: $ISSUE" >&2; exit 0; }
+[[ "$REVIEW_RC" =~ ^[0-9]+$ ]] || { echo "post-diff-review: invalid REVIEW_RC: $REVIEW_RC" >&2; exit 0; }
 
 # shellcheck source=../mint-app-token.sh
 . "$harness_dir/mint-app-token.sh" --no-git-identity
@@ -25,4 +25,5 @@ if [ -n "$pr" ]; then
 fi
 
 cat "$RUNNER_TEMP/review.md"
-exit "$REVIEW_RC"
+# Structured verdict is recorded in diff-review.json (ok=true|false) for report-worker-attempt.sh; exit 0.
+exit 0

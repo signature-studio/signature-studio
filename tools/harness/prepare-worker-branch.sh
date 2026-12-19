@@ -11,12 +11,18 @@ tier=${3:?TIER required}
 failed_attempts=${4:?FAILED_ATTEMPTS required}
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}" "${GH_REPO:?GH_REPO is required}"
 
-[[ "$issue" =~ ^[1-9][0-9]*$ ]] || { echo "prepare-worker-branch: invalid issue: $issue" >&2; exit 2; }
-[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || { echo "prepare-worker-branch: invalid base_branch: $base_branch" >&2; exit 2; }
+fail_branch() {
+  echo "$1" >&2
+  [ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=false\n' >> "$GITHUB_OUTPUT" || true
+  exit 0
+}
+
+[[ "$issue" =~ ^[1-9][0-9]*$ ]] || fail_branch "prepare-worker-branch: invalid issue: $issue"
+[[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || fail_branch "prepare-worker-branch: invalid base_branch: $base_branch"
 branch="agent/issue-$issue"
-[ "$base_branch" != "$branch" ] || { echo "prepare-worker-branch: base_branch cannot equal $branch" >&2; exit 2; }
-[[ "$failed_attempts" =~ ^[0-9]+$ ]] || { echo "prepare-worker-branch: invalid failed_attempts: $failed_attempts" >&2; exit 2; }
-case "$tier" in primary|slow) ;; *) echo "prepare-worker-branch: invalid tier: $tier" >&2; exit 2 ;; esac
+[ "$base_branch" != "$branch" ] || fail_branch "prepare-worker-branch: base_branch cannot equal $branch"
+[[ "$failed_attempts" =~ ^[0-9]+$ ]] || fail_branch "prepare-worker-branch: invalid failed_attempts: $failed_attempts"
+case "$tier" in primary|slow) ;; *) fail_branch "prepare-worker-branch: invalid tier: $tier" ;; esac
 
 git config user.name "signature-studio-worker[bot]"
 git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
@@ -170,7 +176,7 @@ if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [
 fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  printf 'clean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
+  printf 'ok=true\nclean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
 fi
 
 if [ "$clean_merge" = "true" ]; then
