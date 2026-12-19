@@ -53,3 +53,4 @@ visual/cursor/window-edge	cursor	the cursor over a window edge	the desktop's cur
 visual/cursor/text-field	cursor	the cursor over a text field	the desktop's cursor is an image-set whose declared resolution is the ratio (within 0.01)	cursorReading of getComputedStyle(#desktop).cursor
 visual/picture/start	picture	the whole picture at the start	the picture equals the golden of the start	golden start.tsv key picture@dpr<ratio>
 visual/black/after-dpr	black	after the ratio is set (the page emulation, then put back)	no all-black 64 x 64 tile outside the Browser panel at each ratio of the set	blackDpr: noBlackRegions-style count (blackReport) after setDpr
+visual/canvas/size-dpr-1-5	canvas	the drawing canvas at ratio 1.5	the canvas pixels are its CSS size times 1.5, within 1 px in each direction, once the page has settled	the canvas width and height against its CSS size x the ratio (#desktop canvas via lib/page.mjs deskInfo; scenarios/visual/canvas-size-dpr-1-5.mjs)
