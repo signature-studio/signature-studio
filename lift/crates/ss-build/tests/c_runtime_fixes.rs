@@ -3491,10 +3491,45 @@ static void test_write_open_is_offered_within_the_path_limit(void)
     call_close(h);
 }
 
+/* Issue #2241: the path of a version call is owned by parse_units (vp_free and invalid_name free it), so a path that is missing or invalid is freed once.
+ * A second free corrupts the guest heap (dlmalloc), which the plug-in then traps on (Fruity Wrapper). */
+static void test_version_info_frees_the_path_once(void)
+{
+    static const uint16_t missing[] = u"C:\\Plugins\\Fruity Wrapper_x64.dll";
+    static const uint16_t bad[] = u"Z:\\Plugins\\Fruity Wrapper_x64.dll";
+    uint32_t handle = 0xFFFFFFFFu, buf[4] = { 0, 0, 0, 0 };
+
+    R[1] = (uint64_t)(uintptr_t)missing;
+    R[2] = (uint64_t)(uintptr_t)&handle;
+    ss_imp_GetFileVersionInfoSizeW();
+    CHECK(R[0] == 0 && g_last_err == 3u && handle == 0u);
+
+    R[1] = (uint64_t)(uintptr_t)missing;
+    R[8] = sizeof buf;
+    R[9] = (uint64_t)(uintptr_t)buf;
+    ss_imp_GetFileVersionInfoW();
+    CHECK(R[0] == 0 && g_last_err == 3u);
+
+    R[1] = (uint64_t)(uintptr_t)bad;
+    R[2] = (uint64_t)(uintptr_t)&handle;
+    ss_imp_GetFileVersionInfoSizeW();
+    CHECK(R[0] == 0 && g_last_err == 123u);
+
+    R[1] = (uint64_t)(uintptr_t)bad;
+    R[8] = sizeof buf;
+    R[9] = (uint64_t)(uintptr_t)buf;
+    ss_imp_GetFileVersionInfoW();
+    CHECK(R[0] == 0 && g_last_err == 123u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
         test_write_open_is_offered_within_the_path_limit();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "version") == 0) {
+        test_version_info_frees_the_path_once();
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "listing") == 0) {
@@ -3585,6 +3620,12 @@ fn vfs_write_open_is_offered_to_the_watch_list_within_the_path_limit() {
 #[test]
 fn vfs_lazy_state_reports_a_large_lazy_file_without_reading_its_bytes() {
     run_vfs_suite("lazy-state");
+}
+
+/// Issue #2241: GetFileVersionInfoSizeW and GetFileVersionInfoW free a missing or invalid path once (the path is freed by parse_units' owner, not twice) and answer 0 with the file-system or name error.
+#[test]
+fn vfs_version_info_frees_the_path_once_for_a_missing_or_invalid_name() {
+    run_vfs_suite("version");
 }
 
 /// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and
