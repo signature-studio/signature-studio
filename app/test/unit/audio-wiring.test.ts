@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { onAudioMessage, stopAudioReport } from '../../src/audio/worker-hook.ts';
+import { onAudioMessage, setAsioStatsReader, stopAudioReport } from '../../src/audio/worker-hook.ts';
 import { AUDIO } from '../../src/audio/install.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
 import { DATA_OFFSET, W } from '../../src/audio/ring-layout.ts';
@@ -64,6 +64,34 @@ describe('audio wiring (decision 0175): the constants and the messages between t
       expect(unlocks).toHaveLength(0);
     } finally {
       stopAudioReport();
+      vi.useRealTimers();
+    }
+  });
+
+  it('the ASIO counters reach the report through the reader the engine Worker registers (no global): the report carries what the reader returns, null once none is registered', () => {
+    vi.useFakeTimers();
+    try {
+      const asio = { quanta: 4, avgPct: 2.5, p95Pct: 3, maxPct: 4, over50: 0, over80: 0, over100: 0, quantumMs: 2.9 };
+      const posted: Array<{ asio: unknown }> = [];
+      const scope = {
+        fleAudioWorkerState: () => ({ unlocks: [], waits: 0, publishes: 1, skipped: 0, gapFrames: 0, maxWaitDrift: 0 }),
+        postMessage: (m: unknown) => {
+          posted.push(m as { asio: unknown });
+        },
+      };
+      const sab = new SharedArrayBuffer(DATA_OFFSET + 1024 * 8);
+      expect('fleAudioAsioStats' in globalThis).toBe(false);
+      setAsioStatsReader(() => asio);
+      onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, reportMs: 100 }, scope as never);
+      vi.advanceTimersByTime(100);
+      expect(posted[0]!.asio).toEqual(asio);
+      expect('fleAudioAsioStats' in globalThis).toBe(false);
+      setAsioStatsReader(null);
+      vi.advanceTimersByTime(100);
+      expect(posted[1]!.asio).toBeNull();
+    } finally {
+      stopAudioReport();
+      setAsioStatsReader(null);
       vi.useRealTimers();
     }
   });

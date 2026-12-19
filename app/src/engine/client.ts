@@ -140,10 +140,6 @@ export class EngineClient {
       this.send({ cmd: peek ? 'desk-peek' : 'desk-dump' });
     });
   }
-  /** #1384 (a test aid): the window `lid` and its descendants are drawn again (the Worker's settings-redraw; nothing is answered) */
-  settingsRedraw(lid: number): void {
-    this.send({ cmd: 'settings-redraw', lid });
-  }
   /** #1358 (a test aid): the text the engine's memory holds for the markers (read only; the Worker's guestText). minRun: the shortest printable run that radius > 0 lists */
   guestText(
     markers: string[],
@@ -170,17 +166,6 @@ export class EngineClient {
   /** Issue #1816: a pack the engine started from as bytes is stored now; the engine reads the stored copy from here on */
   packStored(which: 'seed' | 'dll', location: StoredPackLocation): void {
     this.worker?.postMessage({ cmd: 'pack-stored', which, location } satisfies ToWorker);
-  }
-  /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas */
-  deskGlPixels(): Promise<{ width: number; height: number; data: ArrayBuffer }> {
-    return new Promise((res, rej) => {
-      if (!this.render || this.exitInfo) return rej(new Error(EngineClient.ENDED));
-      this.dumpWaiter = (m) => {
-        if (m.t === 'desk-gl-pixels') res({ width: m.width, height: m.height, data: m.data });
-        else if (m.t === 'desk-dump-error') rej(new Error(m.message));
-      };
-      this.renderSend({ cmd: 'desk-gl-read' });
-    });
   }
   /** decision 0223: the page's end of the input ring */
   private ring: RingWriter | null = null;
@@ -531,7 +516,6 @@ export class EngineClient {
       case 'pong':
         break;
       case 'desk-dump':
-      case 'desk-gl-pixels':
       case 'desk-dump-error':
       case 'guest-text': {
         const f = this.dumpWaiter;
