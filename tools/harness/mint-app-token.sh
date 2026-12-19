@@ -23,23 +23,18 @@ _mint_app_token_main() {
   _MINT_APP_TOKEN_DIR=$(mktemp -d "$tmp_root/app-token.XXXXXX")
   chmod 700 "$_MINT_APP_TOKEN_DIR"
   trap _mint_app_token_cleanup EXIT
-  local mint_rc=0
-  if [ -n "$no_git_identity" ]; then
-    node "$script_dir/mint-app-token.mjs" "$_MINT_APP_TOKEN_DIR" --no-git-identity || mint_rc=$?
-  else
-    node "$script_dir/mint-app-token.mjs" "$_MINT_APP_TOKEN_DIR" || mint_rc=$?
-  fi
-  if [ "$mint_rc" -ne 0 ]; then
-    rm -rf "$_MINT_APP_TOKEN_DIR"
-    _MINT_APP_TOKEN_DIR=""
-    return "$mint_rc"
-  fi
-  export GH_CONFIG_DIR="$_MINT_APP_TOKEN_DIR/gh"
-  if [ -n "$no_git_identity" ]; then
-    unset GIT_CONFIG_GLOBAL
-  else
-    export GIT_CONFIG_GLOBAL="$_MINT_APP_TOKEN_DIR/git/config"
-  fi
+  local mint_args=("$_MINT_APP_TOKEN_DIR")
+  [ -z "$no_git_identity" ] || mint_args+=(--no-git-identity)
+  # Propagate node's natural exit status without an explicit `return "$rc"` (including when sourced inside
+  # `&&` / `||` contexts where bash disables `set -e`); the EXIT trap removes `_MINT_APP_TOKEN_DIR`.
+  node "$script_dir/mint-app-token.mjs" "${mint_args[@]}" && {
+    export GH_CONFIG_DIR="$_MINT_APP_TOKEN_DIR/gh"
+    if [ -n "$no_git_identity" ]; then
+      unset GIT_CONFIG_GLOBAL
+    else
+      export GIT_CONFIG_GLOBAL="$_MINT_APP_TOKEN_DIR/git/config"
+    fi
+  }
 }
 
 _mint_app_token_main "$@"

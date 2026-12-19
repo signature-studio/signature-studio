@@ -11,8 +11,20 @@ main() {
   local out_dir=${4:?OUT_DIR required}
   local head_ref=${5:?HEAD_REF required}
 
-  local script_dir root_dir git_common git_cfg expected_head accept_log judge_log review_log review_rc judge_rc issue_num
-  [[ "$head_ref" =~ ^agent/issue-([1-9][0-9]*)$ ]] || { echo "run-worker-judge: HEAD_REF must match agent/issue-<N>: $head_ref" >&2; exit 2; }
+  local script_dir root_dir git_common git_cfg expected_head accept_log judge_log review_log review_rc judge_rc issue_num gh_out
+  gh_out="${TRUSTED_GITHUB_OUTPUT:-${GITHUB_OUTPUT:-}}"
+  fail_judge() {
+    echo "$1" >&2
+    if [ -n "${out_dir:-}" ] && [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]]; then
+      mkdir -p "$out_dir"
+      rm -f "$out_dir/meta.json"
+      printf '{"issue":%s,"stage":"judge","judgeOk":false}\n' "$issue_num" > "$out_dir/meta.json"
+    fi
+    [ -n "$gh_out" ] && printf 'ok=false\n' >> "$gh_out" || true
+    exit 0
+  }
+
+  [[ "$head_ref" =~ ^agent/issue-([1-9][0-9]*)$ ]] || fail_judge "run-worker-judge: HEAD_REF must match agent/issue-<N>: $head_ref"
   issue_num="${BASH_REMATCH[1]}"
   script_dir=$(cd "$(dirname "$0")" && pwd)
   root_dir=$(cd "$script_dir/../.." && pwd)
@@ -40,49 +52,48 @@ main() {
   review_log="$out_dir/diff-review.md"
   rm -rf "$accept_log" "$judge_log" "$review_log"
 
-  git_common=$(git rev-parse --git-common-dir 2>/dev/null) || { echo "run-worker-judge: not a git repo" >&2; exit 1; }
+  git_common=$(git rev-parse --git-common-dir 2>/dev/null) || fail_judge "run-worker-judge: not a git repo"
   git_cfg="$git_common/config"
   if [ -L .git ] || [ -L "$git_cfg" ] || [ -e "$git_common/info/grafts" ] || [ -e "$git_common/objects/info/alternates" ] || [ -d "$git_common/refs/replace" ] || { [ -f "$git_cfg" ] && git config --no-includes --file "$git_cfg" --name-only --get-regexp '^(filter\.|include\.|includeIf\.|extensions\.worktreeConfig)' >/dev/null 2>&1; }; then
-    echo "run-worker-judge: forbidden local .git override or symlink" >&2
-    exit 1
+    fail_judge "run-worker-judge: forbidden local .git override or symlink"
   fi
 
   # HRN-04: Fail closed — every worker task MUST supply a non-empty, allowlisted accept command.
   if [ ! -f "$task_accept" ] || [ ! -s "$task_accept" ]; then
-    echo "run-worker-judge: missing or empty TASK_ACCEPT_FILE ($task_accept) (HRN-04 fail-closed)" >&2
-    exit 1
+    fail_judge "run-worker-judge: missing or empty TASK_ACCEPT_FILE ($task_accept) (HRN-04 fail-closed)"
   fi
   local accept_cmd
   accept_cmd=$(grep -m1 '^accept: ' "$task_accept" | cut -c9- || true)
   if [ -z "$accept_cmd" ]; then
-    echo "run-worker-judge: TASK_ACCEPT_FILE lacks non-empty 'accept: <cmd>' line (HRN-04 fail-closed)" >&2
-    exit 1
+    fail_judge "run-worker-judge: TASK_ACCEPT_FILE lacks non-empty 'accept: <cmd>' line (HRN-04 fail-closed)"
   fi
-  node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || {
-    echo "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)" >&2
-    exit 1
-  }
+  node "$script_dir/task-accept.mjs" --cmd "$accept_cmd" >/dev/null || \
+    fail_judge "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)"
 
   rm -f "$out_dir/meta.json"
-  printf '{"issue":%s,"stage":"judge"}\n' "$issue_num" > "$out_dir/meta.json"
+  printf '{"issue":%s,"stage":"judge","judgeOk":false}\n' "$issue_num" > "$out_dir/meta.json"
   expected_head=$(git rev-parse HEAD)
 
   review_rc=0
   node "$script_dir/diff-review.mjs" \
     --base "$base_ref" --head "$expected_head" --head-ref "$head_ref" \
     --spec "$task_spec" --issue-body-file "$task_spec" --strict 2>&1 | tee "$review_log" || review_rc=$?
-  [ "$review_rc" -eq 0 ] || exit "$review_rc"
+  [ "$review_rc" -eq 0 ] || fail_judge "run-worker-judge: diff-review rejected (rc=$review_rc)"
 
   judge_rc=0
-  bash "$root_dir/guard/judge.sh" "$base_ref" "$task_accept" "$accept_log" 2>&1 | tee "$judge_log" || judge_rc=$?
-  [ "$judge_rc" -eq 0 ] || exit "$judge_rc"
+  env -u GITHUB_OUTPUT -u TRUSTED_GITHUB_OUTPUT \
+    bash "$root_dir/guard/judge.sh" "$base_ref" "$task_accept" "$accept_log" 2>&1 | tee "$judge_log" || judge_rc=$?
+  [ "$judge_rc" -eq 0 ] || fail_judge "run-worker-judge: guard/judge.sh failed (rc=$judge_rc)"
 
   [ -n "${TRUSTED_SYS_PATH:-}" ] && export PATH="$TRUSTED_SYS_PATH"
   rm -rf "${RUNNER_TEMP:-/nonexistent}/trusted-node-bin"
   if [ "$(git rev-parse HEAD)" != "$expected_head" ]; then
-    echo "run-worker-judge: HEAD changed during judge/accept (expected $expected_head)" >&2
-    exit 1
+    fail_judge "run-worker-judge: HEAD changed during judge/accept (expected $expected_head)"
   fi
+
+  rm -f "$out_dir/meta.json"
+  printf '{"issue":%s,"stage":"judge","judgeOk":true}\n' "$issue_num" > "$out_dir/meta.json"
+  [ -n "$gh_out" ] && printf 'ok=true\n' >> "$gh_out" || true
 }
 
 main "$@"

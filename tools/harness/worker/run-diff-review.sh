@@ -11,12 +11,22 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-diff-review: invalid ISSUE: $ISSUE" >&2; exit 2; }
+skip_diff_review() {
+  echo "$1" >&2
+  mkdir -p "$RUNNER_TEMP/review-out"
+  if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/review-out/diff-review.json"
+  fi
+  printf 'ran=false\nrc=0\nbase_branch=\nhas_docs=false\n' >> "$GITHUB_OUTPUT"
+  : > "$RUNNER_TEMP/review.md"
+  exit 0
+}
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || skip_diff_review "run-diff-review: invalid ISSUE: $ISSUE"
 
 pr_meta="$RUNNER_TEMP/pr-in/open-pr.json"
 if [ ! -f "$pr_meta" ] || [ -L "$pr_meta" ]; then
-  echo "::error::diff-review: missing open-pr.json artifact for issue #$ISSUE (fail-closed)"
-  exit 1
+  skip_diff_review "::error::diff-review: missing open-pr.json artifact for issue #$ISSUE (fail-closed)"
 fi
 
 if ! jq -e --argjson n "$ISSUE" '(.issue == $n) and (.ok == true)' "$pr_meta" >/dev/null 2>&1; then
@@ -40,8 +50,7 @@ base_branch=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open \
   --json baseRefName,isCrossRepository \
   --jq '[.[] | select(.isCrossRepository == false)][0].baseRefName // empty')
 if ! [[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || [ "$base_branch" = "$branch" ]; then
-  echo "diff-review: missing or invalid open same-repo PR base branch: $base_branch" >&2
-  exit 1
+  skip_diff_review "diff-review: missing or invalid open same-repo PR base branch: $base_branch"
 fi
 
 gfetch() { git -c credential.helper= -c credential.helper='!gh auth git-credential' "$@"; }

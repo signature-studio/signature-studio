@@ -12,7 +12,7 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${GH_REPO:?GH_REPO is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "report: invalid ISSUE: $ISSUE" >&2; exit 2; }
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "report: invalid ISSUE: $ISSUE" >&2; exit 0; }
 
 dl_dir="${DOWNLOAD_DIR:-$RUNNER_TEMP/dl}"
 art_dir="${ARTIFACT_DIR:-$RUNNER_TEMP/artifacts}"

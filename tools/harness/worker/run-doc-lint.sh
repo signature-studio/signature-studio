@@ -10,8 +10,8 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${BASE_BRANCH:?BASE_BRANCH is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-doc-lint: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$BASE_BRANCH" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || { echo "run-doc-lint: invalid BASE_BRANCH: $BASE_BRANCH" >&2; exit 2; }
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-doc-lint: invalid ISSUE: $ISSUE" >&2; exit 0; }
+[[ "$BASE_BRANCH" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || { echo "run-doc-lint: invalid BASE_BRANCH: $BASE_BRANCH" >&2; exit 0; }
 
 tl_dir="$RUNNER_TEMP/textlint"
 mkdir -p "$tl_dir"

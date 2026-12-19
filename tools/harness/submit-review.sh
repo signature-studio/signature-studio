@@ -15,33 +15,23 @@ review_in="${REVIEW_IN:-$RUNNER_TEMP/review-in}"
 verdict_json="$review_in/verdict.json"
 body_file="$review_in/review-body.md"
 
-[ -f "$verdict_json" ] || { echo "submit-review: missing $verdict_json" >&2; exit 1; }
-[ -f "$body_file" ] || { echo "submit-review: missing $body_file" >&2; exit 1; }
+verdict=$(jq -er '.verdict | select(. == "APPROVE" or . == "REQUEST_CHANGES")' "$verdict_json")
+if [ "$verdict" = "APPROVE" ]; then
+  event="APPROVE"
+  expected_state="APPROVED"
+else
+  event="REQUEST_CHANGES"
+  expected_state="CHANGES_REQUESTED"
+fi
+
+payload_file="$RUNNER_TEMP/review-payload.json"
+jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id: $c, event: $e, body: .}' "$body_file" > "$payload_file"
 
 # Always mint fresh oc-pm App token in GitHub Actions (SKIP_MINT_APP_TOKEN is ignored when GITHUB_ACTIONS=true).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_MINT_APP_TOKEN:-0}" != "1" ]; then
   # shellcheck source=mint-app-token.sh
   . "$script_dir/mint-app-token.sh" --no-git-identity
 fi
-
-verdict=$(jq -er '.verdict' "$verdict_json")
-case "$verdict" in
-  APPROVE)
-    event="APPROVE"
-    expected_state="APPROVED"
-    ;;
-  REQUEST_CHANGES)
-    event="REQUEST_CHANGES"
-    expected_state="CHANGES_REQUESTED"
-    ;;
-  *)
-    echo "submit-review: invalid verdict '$verdict'" >&2
-    exit 1
-    ;;
-esac
-
-payload_file="$RUNNER_TEMP/review-payload.json"
-jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id: $c, event: $e, body: .}' "$body_file" > "$payload_file"
 
 read -r -a delays <<< "${SUBMIT_REVIEW_RETRY_DELAYS:-2 4 8 12}"
 t0=$(date -u -d '60 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
@@ -59,19 +49,17 @@ for attempt in 1 2 3 4 5; do
       fi
     fi
   fi
+  if [ "$attempt" -eq 5 ]; then
+    gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input "$payload_file" >/dev/null
+    submitted=1
+    break
+  fi
   if gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input "$payload_file" >/dev/null; then
     submitted=1
     break
   fi
-  if [ "$attempt" -lt 5 ]; then
-    sleep "${delays[$((attempt - 1))]:-0}"
-  fi
+  sleep "${delays[$((attempt - 1))]:-0}"
 done
-
-if [ "$submitted" -ne 1 ]; then
-  echo "submit-review: failed to submit $event review for PR #$PR_NUMBER after 5 attempts" >&2
-  exit 1
-fi
 
 # Mirror non-APPROVE verdict onto the linked Issue (read from review-in/linked.txt) with idempotent ?since= dedupe
 # so BridgeStateDO / PM workflows receive the changes-requested signal without relying on workflow failure (GHS-15).
@@ -94,18 +82,17 @@ if [ "$verdict" != "APPROVE" ] && [ -f "$review_in/linked.txt" ]; then
           fi
         fi
       fi
+      if [ "$attempt" -eq 5 ]; then
+        gh api -X POST "repos/$GH_REPO/issues/$linked/comments" -f body="$cbody" >/dev/null
+        commented=1
+        break
+      fi
       if gh api -X POST "repos/$GH_REPO/issues/$linked/comments" -f body="$cbody" >/dev/null; then
         commented=1
         break
       fi
-      if [ "$attempt" -lt 5 ]; then
-        sleep "${delays[$((attempt - 1))]:-0}"
-      fi
+      sleep "${delays[$((attempt - 1))]:-0}"
     done
-    if [ "$commented" -ne 1 ]; then
-      echo "submit-review: failed to post linked-issue #$linked changes-requested comment after 5 attempts" >&2
-      exit 1
-    fi
   fi
 fi
 

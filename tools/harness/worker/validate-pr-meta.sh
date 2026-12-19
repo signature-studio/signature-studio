@@ -11,14 +11,24 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "validate-pr-meta: invalid ISSUE: $ISSUE" >&2; exit 2; }
+fail_meta() {
+  echo "$1" >&2
+  mkdir -p "$RUNNER_TEMP/pr-out"
+  if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
+  fi
+  printf 'ready=false\n' >> "$GITHUB_OUTPUT"
+  exit 0
+}
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || fail_meta "validate-pr-meta: invalid ISSUE: $ISSUE"
 
 mkdir -p "$RUNNER_TEMP/pr-out"
 printf '{"issue":%s,"ok":false}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
 
 in_dir="$RUNNER_TEMP/in"
 if [ -L "$in_dir/meta.json" ] || [ -L "$in_dir/pr.patch" ] || [ -L "$in_dir/base-sha.txt" ] || [ -L "$in_dir/base-branch.txt" ] || \
-   ! jq -e --argjson n "$ISSUE" '(.issue == $n) and (.stage == "export") and (.exportOk == true)' "$in_dir/meta.json" >/dev/null 2>&1 || \
+   ! jq -e --argjson n "$ISSUE" '(.issue == $n) and (.stage == "export") and (.agentOk == true) and (.judgeOk == true) and (.exportOk == true)' "$in_dir/meta.json" >/dev/null 2>&1 || \
    [ ! -s "$in_dir/pr.patch" ] || [ ! -s "$in_dir/base-sha.txt" ] || [ ! -s "$in_dir/base-branch.txt" ]; then
   echo "open-pr: issue #$ISSUE did not reach completed export stage; skipping"
   printf '{"issue":%s,"ok":false,"skipped":true}\n' "$ISSUE" > "$RUNNER_TEMP/pr-out/open-pr.json"
@@ -32,7 +42,8 @@ branch="agent/issue-$ISSUE"
 
 if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] || [ "$base_branch" = "$branch" ]; then
   echo "::error::invalid base metadata ($base_branch @ $base)"
-  exit 1
+  printf 'ready=false\n' >> "$GITHUB_OUTPUT"
+  exit 0
 fi
 
 accept_log=""

@@ -733,7 +733,10 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       const revArtDir = path.join(artDir, 'agent-v3-review-77');
       fs.mkdirSync(prArtDir, { recursive: true });
       fs.mkdirSync(revArtDir, { recursive: true });
-      fs.writeFileSync(path.join(artDir, 'meta.json'), JSON.stringify({ issue: 77, stage: 'export', exportOk: true }));
+      fs.writeFileSync(
+        path.join(artDir, 'meta.json'),
+        JSON.stringify({ issue: 77, stage: 'export', agentOk: true, judgeOk: true, exportOk: true }),
+      );
       fs.writeFileSync(path.join(prArtDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 2345 }));
       fs.writeFileSync(path.join(revArtDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
 
@@ -744,7 +747,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       fs.mkdirSync(path.join(forgedDir, 'agent-v3-review-77'), { recursive: true });
       fs.writeFileSync(
         path.join(forgedDir, 'meta.json'),
-        JSON.stringify({ issue: 77, stage: 'export', exportOk: true }),
+        JSON.stringify({ issue: 77, stage: 'export', agentOk: true, judgeOk: true, exportOk: true }),
       );
       fs.writeFileSync(path.join(forgedDir, 'open-pr.json'), JSON.stringify({ issue: 77, ok: true, pr: 9999 }));
       fs.writeFileSync(path.join(forgedDir, 'diff-review.json'), JSON.stringify({ issue: 77, ok: true }));
@@ -912,6 +915,111 @@ exit 0
           'must NOT double-post when ?since= finds idempotency_key',
         );
         assert.match(fs.readFileSync(rlLogFile, 'utf8'), /issues\/77\/comments\?since=/);
+
+        // Comments lookup transient failure on attempt 2, then empty success on final attempt 3 -> MUST still POST (never silently return 0!)
+        const getCountFile = path.join(dir, 'get-count-a.txt');
+        const postCountA = path.join(dir, 'post-count-a.txt');
+        fs.writeFileSync(getCountFile, '0');
+        fs.writeFileSync(postCountA, '0');
+        const ghBinA = path.join(dir, 'gh-bin-a');
+        fs.mkdirSync(ghBinA, { recursive: true });
+        fs.writeFileSync(
+          path.join(ghBinA, 'gh'),
+          `#!/usr/bin/env bash
+if [[ "$*" == *"issues/77/comments?since="* ]]; then
+  c=$(cat ${JSON.stringify(getCountFile)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(getCountFile)}
+  if [ "$c" -eq 1 ]; then
+    printf 'HTTP/1.1 502 Bad Gateway\\r\\n\\r\\nBad Gateway'
+    echo "gh: HTTP 502" >&2
+    exit 1
+  fi
+  printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n[]'
+  exit 0
+fi
+if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/comments"* ]]; then
+  c=$(cat ${JSON.stringify(postCountA)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(postCountA)}
+  if [ "$c" -eq 1 ]; then
+    printf 'HTTP/1.1 502 Bad Gateway\\r\\n\\r\\nBad Gateway'
+    echo "gh: HTTP 502" >&2
+    exit 1
+  fi
+  printf 'HTTP/1.1 201 Created\\r\\n\\r\\n{"id":99}'
+  exit 0
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        );
+        const recovRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+          env: {
+            ...process.env,
+            PATH: `${ghBinA}:${process.env.PATH}`,
+            GITHUB_ACTIONS: '',
+            GH_REPO: 'signature-studio/signature-studio',
+            ISSUE: '77',
+            ATTEMPT: '5',
+            IDEMPOTENCY_KEY: 'worker:77:5',
+            GITHUB_RUN_ID: '987657',
+            WORKER_RES: 'failure',
+            RUNNER_TEMP: dir,
+            ARTIFACT_DIR: artDir,
+            SKIP_MINT_APP_TOKEN: '1',
+            REPORT_RETRY_DELAYS: '0 0',
+            REPORT_MAX_RETRY_DELAY: '0',
+          },
+        });
+        assert.equal(recovRes.status, 0, recovRes.stderr);
+        assert.equal(
+          fs.readFileSync(postCountA, 'utf8').trim(),
+          '2',
+          'final attempt GET success MUST proceed to POST when key is absent',
+        );
+
+        // Persistent 403 (fail-fast) MUST check GET idempotency before retrying POST and exit non-zero naturally if POST still fails
+        const ffLogFile = path.join(dir, 'ff-calls.log');
+        const ghBinB = path.join(dir, 'gh-bin-b');
+        fs.mkdirSync(ghBinB, { recursive: true });
+        fs.writeFileSync(
+          path.join(ghBinB, 'gh'),
+          `#!/usr/bin/env bash
+echo "$*" >> ${JSON.stringify(ffLogFile)}
+if [[ "$*" == *"issues/77/comments?since="* ]]; then
+  printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n[]'
+  exit 0
+fi
+if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/comments"* ]]; then
+  printf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n{"message":"Resource not accessible by integration"}'
+  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+  exit 1
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        );
+        const ffRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+          env: {
+            ...process.env,
+            PATH: `${ghBinB}:${process.env.PATH}`,
+            GITHUB_ACTIONS: '',
+            GH_REPO: 'signature-studio/signature-studio',
+            ISSUE: '77',
+            ATTEMPT: '6',
+            IDEMPOTENCY_KEY: 'worker:77:6',
+            GITHUB_RUN_ID: '987658',
+            WORKER_RES: 'failure',
+            RUNNER_TEMP: dir,
+            ARTIFACT_DIR: artDir,
+            SKIP_MINT_APP_TOKEN: '1',
+            REPORT_RETRY_DELAYS: '0 0',
+            REPORT_MAX_RETRY_DELAY: '0',
+          },
+        });
+        assert.notEqual(ffRes.status, 0, 'persistent 403 on report POST must fail non-zero naturally');
+        assert.match(
+          fs.readFileSync(ffLogFile, 'utf8'),
+          /issues\/77\/comments\?since=/,
+          'fail-fast path must check GET idempotency before re-attempting POST',
+        );
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
@@ -935,14 +1043,15 @@ exit 0
         { mode: 0o755 },
       );
 
-      // Case 1: worker export & open-pr succeeded, diff-review failed -> stage MUST be diff-review with independent diagnostics
+      // Case 1: worker export & open-pr succeeded, diff-review rejected with exit 0 -> stage MUST still be
+      // diff-review EVEN WHEN WORKER_RES=success, PR_RES=success, REVIEW_RES=success (strict artifact fail-closed!)
       const dlFail = path.join(dir, 'dl-fail');
       fs.mkdirSync(path.join(dlFail, 'out'), { recursive: true });
       fs.mkdirSync(path.join(dlFail, 'pr'), { recursive: true });
       fs.mkdirSync(path.join(dlFail, 'review'), { recursive: true });
       fs.writeFileSync(
         path.join(dlFail, 'out', 'meta.json'),
-        JSON.stringify({ issue: 88, exportOk: true, stage: 'export' }),
+        JSON.stringify({ issue: 88, agentOk: true, judgeOk: true, exportOk: true, stage: 'export' }),
       );
       // Worker-planted forgery inside dl/out MUST be ignored
       fs.writeFileSync(path.join(dlFail, 'out', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 9999 }));
@@ -966,7 +1075,7 @@ exit 0
           GITHUB_RUN_ID: '123456',
           WORKER_RES: 'success',
           PR_RES: 'success',
-          REVIEW_RES: 'failure',
+          REVIEW_RES: 'success',
           RUNNER_TEMP: dir,
           DOWNLOAD_DIR: dlFail,
           ARTIFACT_DIR: path.join(dir, 'art-fail'),
@@ -982,6 +1091,86 @@ exit 0
       assert.equal(fs.existsSync(path.join(dir, 'art-fail', 'open-pr.json')), false);
       assert.equal(fs.existsSync(path.join(dir, 'art-fail', 'diff-review.json')), false);
 
+      // Case 1b: missing judgeOk in meta.json MUST fail closed (stage=judge) even when all jobs succeeded
+      const dlMissingJudge = path.join(dir, 'dl-missing-judge');
+      fs.mkdirSync(path.join(dlMissingJudge, 'out'), { recursive: true });
+      fs.mkdirSync(path.join(dlMissingJudge, 'pr'), { recursive: true });
+      fs.mkdirSync(path.join(dlMissingJudge, 'review'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dlMissingJudge, 'out', 'meta.json'),
+        JSON.stringify({ issue: 88, agentOk: true, judgeOk: false, exportOk: true, stage: 'export' }),
+      );
+      fs.writeFileSync(
+        path.join(dlMissingJudge, 'pr', 'open-pr.json'),
+        JSON.stringify({ issue: 88, ok: true, pr: 2468 }),
+      );
+      fs.writeFileSync(
+        path.join(dlMissingJudge, 'review', 'diff-review.json'),
+        JSON.stringify({ issue: 88, ok: true }),
+      );
+      const judgeFailRes = spawnSync('bash', [workerReport], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '88',
+          ATTEMPT: '1',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:88:1b',
+          GITHUB_RUN_ID: '123456',
+          WORKER_RES: 'success',
+          PR_RES: 'success',
+          REVIEW_RES: 'success',
+          RUNNER_TEMP: dir,
+          DOWNLOAD_DIR: dlMissingJudge,
+          ARTIFACT_DIR: path.join(dir, 'art-judge-fail'),
+          SKIP_MINT_APP_TOKEN: '1',
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(judgeFailRes.status, 0, judgeFailRes.stderr);
+      const judgeFailJson = JSON.parse(judgeFailRes.stdout.trim());
+      assert.equal(judgeFailJson.event, 'worker.failed');
+      assert.equal(judgeFailJson.stage, 'judge');
+
+      // Case 1c: exportOk=false MUST map to stage=agent (never mislabelled as open-pr)
+      const dlExportFail = path.join(dir, 'dl-export-fail');
+      fs.mkdirSync(path.join(dlExportFail, 'out'), { recursive: true });
+      fs.mkdirSync(path.join(dlExportFail, 'pr'), { recursive: true });
+      fs.mkdirSync(path.join(dlExportFail, 'review'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dlExportFail, 'out', 'meta.json'),
+        JSON.stringify({ issue: 88, agentOk: true, judgeOk: true, exportOk: false, stage: 'export' }),
+      );
+      const exportFailRes = spawnSync('bash', [workerReport], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '88',
+          ATTEMPT: '1',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:88:1c',
+          GITHUB_RUN_ID: '123456',
+          WORKER_RES: 'success',
+          PR_RES: 'success',
+          REVIEW_RES: 'success',
+          RUNNER_TEMP: dir,
+          DOWNLOAD_DIR: dlExportFail,
+          ARTIFACT_DIR: path.join(dir, 'art-export-fail'),
+          SKIP_MINT_APP_TOKEN: '1',
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(exportFailRes.status, 0, exportFailRes.stderr);
+      const exportFailJson = JSON.parse(exportFailRes.stdout.trim());
+      assert.equal(exportFailJson.event, 'worker.failed');
+      assert.equal(exportFailJson.stage, 'agent');
+
       // Case 2: isolated dl/pr/open-pr.json + dl/review/diff-review.json both succeed -> worker.pr_opened with real PR number (not worker forgery)
       const dlOk = path.join(dir, 'dl-ok');
       fs.mkdirSync(path.join(dlOk, 'out'), { recursive: true });
@@ -989,7 +1178,7 @@ exit 0
       fs.mkdirSync(path.join(dlOk, 'review'), { recursive: true });
       fs.writeFileSync(
         path.join(dlOk, 'out', 'meta.json'),
-        JSON.stringify({ issue: 88, exportOk: true, stage: 'export' }),
+        JSON.stringify({ issue: 88, agentOk: true, judgeOk: true, exportOk: true, stage: 'export' }),
       );
       fs.writeFileSync(path.join(dlOk, 'out', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 9999 }));
       fs.writeFileSync(path.join(dlOk, 'pr', 'open-pr.json'), JSON.stringify({ issue: 88, ok: true, pr: 2468 }));
@@ -1124,8 +1313,10 @@ git commit -m "worker commit" >/dev/null
         { mode: 0o755 },
       );
 
-      // 1. Closed issue in issue.json -> fails fast before opencode
+      // 1. Closed issue in issue.json -> fails fast before opencode with exit 0 + ok=false
       fs.writeFileSync(path.join(tmpDir, 'issue.json'), JSON.stringify({ number: 2273, state: 'closed' }));
+      const closedGhOut = path.join(tmpDir, 'closed-gh-out.txt');
+      fs.writeFileSync(closedGhOut, '');
       const closedRes = spawnSync('bash', [RUN_WORKER], {
         cwd: repoDir,
         encoding: 'utf8',
@@ -1134,18 +1325,22 @@ git commit -m "worker commit" >/dev/null
           ISSUE: '2273',
           MAIN_SHA: mainSha,
           RUNNER_TEMP: tmpDir,
+          GITHUB_OUTPUT: closedGhOut,
           OPENCODE_BIN: fakeOpencode,
         },
       });
-      assert.equal(closedRes.status, 1);
+      assert.equal(closedRes.status, 0, closedRes.stderr);
       assert.match(closedRes.stderr, /issue #2273 is closed \(not open\)/);
+      assert.match(fs.readFileSync(closedGhOut, 'utf8'), /^ok=false$/m);
       assert.equal(fs.existsSync(opMarker), false, 'opencode must NOT launch for a closed issue');
 
-      // 2. Missing issue.json without GH_REPO/GH_TOKEN -> fails closed before opencode
+      // 2. Missing issue.json without GH_REPO/GH_TOKEN -> fails closed before opencode with exit 0 + ok=false
       fs.unlinkSync(path.join(tmpDir, 'issue.json'));
       const missingEnv = { ...process.env };
       delete missingEnv.GH_REPO;
       delete missingEnv.GH_TOKEN;
+      const missingGhOut = path.join(tmpDir, 'missing-gh-out.txt');
+      fs.writeFileSync(missingGhOut, '');
       const missingRes = spawnSync('bash', [RUN_WORKER], {
         cwd: repoDir,
         encoding: 'utf8',
@@ -1154,14 +1349,16 @@ git commit -m "worker commit" >/dev/null
           ISSUE: '2273',
           MAIN_SHA: mainSha,
           RUNNER_TEMP: tmpDir,
+          GITHUB_OUTPUT: missingGhOut,
           OPENCODE_BIN: fakeOpencode,
         },
       });
-      assert.equal(missingRes.status, 1);
+      assert.equal(missingRes.status, 0, missingRes.stderr);
       assert.match(missingRes.stderr, /missing issue metadata/);
+      assert.match(fs.readFileSync(missingGhOut, 'utf8'), /^ok=false$/m);
       assert.equal(fs.existsSync(opMarker), false);
 
-      // 3. Standalone live gh api fallback when issue.json is absent: closed fails fast; open passes & scrubs GH_TOKEN
+      // 3. Standalone live gh api fallback when issue.json is absent: closed fails fast (exit 0 + ok=false); open passes & scrubs GH_TOKEN
       const fakeGh = path.join(binDir, 'gh');
       fs.writeFileSync(
         fakeGh,
@@ -1174,6 +1371,8 @@ fi
 `,
         { mode: 0o755 },
       );
+      const liveClosedOut = path.join(tmpDir, 'live-closed-out.txt');
+      fs.writeFileSync(liveClosedOut, '');
       const liveClosedRes = spawnSync('bash', [RUN_WORKER], {
         cwd: repoDir,
         encoding: 'utf8',
@@ -1185,11 +1384,13 @@ fi
           ISSUE: '2274',
           MAIN_SHA: mainSha,
           RUNNER_TEMP: tmpDir,
+          GITHUB_OUTPUT: liveClosedOut,
           OPENCODE_BIN: fakeOpencode,
         },
       });
-      assert.equal(liveClosedRes.status, 1);
+      assert.equal(liveClosedRes.status, 0, liveClosedRes.stderr);
       assert.match(liveClosedRes.stderr, /issue #2274 is closed \(not open\)/);
+      assert.match(fs.readFileSync(liveClosedOut, 'utf8'), /^ok=false$/m);
       assert.equal(fs.existsSync(opMarker), false);
 
       const liveOpenRes = spawnSync('bash', [RUN_WORKER], {
@@ -1210,10 +1411,12 @@ fi
       assert.equal(fs.existsSync(opMarker), true);
       assert.doesNotMatch(fs.readFileSync(envFile, 'utf8'), /^GH_TOKEN=/m);
 
-      // 4. worker/prep.sh fails fast on closed issue before routing/setup
+      // 4. worker/prep.sh fails fast on closed issue before routing/setup with exit 0 + ok=false
       const prepScript = path.join(REPO, 'tools', 'harness', 'worker', 'prep.sh');
       const prepTmp = path.join(dir, 'prep-tmp');
       fs.mkdirSync(prepTmp);
+      const prepOutFile = path.join(prepTmp, 'out.env');
+      fs.writeFileSync(prepOutFile, '');
       fs.writeFileSync(
         fakeGh,
         `#!/usr/bin/env bash
@@ -1233,11 +1436,12 @@ echo '{"number":2273,"state":"closed","body":"aborted"}'
           ATTEMPT: '1',
           MODEL_TIER: 'primary',
           RUNNER_TEMP: prepTmp,
-          GITHUB_OUTPUT: path.join(prepTmp, 'out.env'),
+          GITHUB_OUTPUT: prepOutFile,
         },
       });
-      assert.equal(prepRes.status, 1);
+      assert.equal(prepRes.status, 0, prepRes.stderr);
       assert.match(prepRes.stderr, /prep: issue #2273 is closed \(not open\)/);
+      assert.match(fs.readFileSync(prepOutFile, 'utf8'), /^ok=false$/m);
       assert.equal(fs.existsSync(path.join(prepTmp, 'task.md')), false, 'prep.sh must exit before writing task.md');
     });
   });
@@ -1303,12 +1507,14 @@ exit 0
       });
       assert.equal(
         res.status,
-        1,
-        `expected open-pr.sh to reject forbidden .github/workflows path, got status ${res.status}: ${res.stdout}${res.stderr}`,
+        0,
+        `expected open-pr.sh to exit 0 while rejecting forbidden .github/workflows path, got status ${res.status}: ${res.stdout}${res.stderr}`,
       );
       assert.match(res.stdout, /must not modify \.github\/workflows/);
       const outcome = JSON.parse(fs.readFileSync(path.join(tmpDir, 'pr-out', 'open-pr.json'), 'utf8'));
       assert.equal(outcome.ok, false);
+      const headRef = execFileSync('git', ['ls-remote', '--heads', remoteDir, 'agent/issue-99'], { encoding: 'utf8' });
+      assert.equal(headRef.trim(), '', 'open-pr.sh must never push a forbidden branch');
     });
   });
 });

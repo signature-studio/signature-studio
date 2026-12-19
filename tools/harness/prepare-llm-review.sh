@@ -9,8 +9,13 @@ if [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ]
   exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0" "$@"
 fi
 : "${GH_REPO:?}" "${PR_NUMBER:?}" "${HEAD_SHA:?}" "${BASE_REF:?}" "${RUNNER_TEMP:?}"
-[[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "prepare-llm-review: invalid PR_NUMBER" >&2; exit 1; }
-[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "prepare-llm-review: invalid HEAD_SHA" >&2; exit 1; }
+skip_prepare() {
+  echo "$1" >&2
+  rm -f "$RUNNER_TEMP/chunks/manifest.json"
+  exit 0
+}
+[[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || skip_prepare "prepare-llm-review: invalid PR_NUMBER"
+[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || skip_prepare "prepare-llm-review: invalid HEAD_SHA"
 review=$(cd "$(dirname "$0")" && pwd)/llm-review.mjs
 mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"
 gfetch() { git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "$@"; }
@@ -18,13 +23,13 @@ gfetch() { git -c "credential.helper=!gh auth git-credential" fetch --no-tags or
 case "$BASE_REF" in
   main) ;;
   agent/issue-*)
-    [[ "$BASE_REF" =~ ^agent/issue-[1-9][0-9]*$ ]] || { echo "prepare-llm-review: invalid BASE_REF: $BASE_REF" >&2; exit 1; }
+    [[ "$BASE_REF" =~ ^agent/issue-[1-9][0-9]*$ ]] || skip_prepare "prepare-llm-review: invalid BASE_REF: $BASE_REF"
     gfetch "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
     ;;
-  *) echo "prepare-llm-review: unsupported BASE_REF: $BASE_REF" >&2; exit 1 ;;
+  *) skip_prepare "prepare-llm-review: unsupported BASE_REF: $BASE_REF" ;;
 esac
 gfetch "refs/pull/$PR_NUMBER/head"
-test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA" || { echo "prepare-llm-review: PR head moved" >&2; exit 1; }
+test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA" || skip_prepare "prepare-llm-review: PR head moved"
 
 gh api "repos/$GH_REPO/pulls/$PR_NUMBER" \
   | jq 'if .user.login == "dependabot[bot]" then .body = "" else . end' > "$RUNNER_TEMP/pr.json"

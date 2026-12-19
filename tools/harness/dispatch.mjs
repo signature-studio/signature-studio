@@ -112,28 +112,31 @@ export function parseDispatch(event = {}) {
   return { ok: true, outputs };
 }
 
+function writeRejected() {
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'target=none\n', 'utf8');
+}
+
 function main(argv) {
   const eventPath = argv[0] || process.env.GITHUB_EVENT_PATH;
   if (!eventPath) {
     process.stderr.write('usage: dispatch.mjs [EVENT_PATH]\n');
-    return 2;
+    writeRejected();
+    return;
   }
   const result = parseDispatch(JSON.parse(readFileSync(eventPath, 'utf8')));
   if (!result.ok) {
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      process.stdout.write(`::notice::dispatch: rejected (${result.reason})\n`);
+    }
     process.stderr.write(`dispatch: rejected (${result.reason})\n`);
-    return 1;
+    writeRejected();
+    return;
   }
   const lines = OUTPUT_KEYS.map((k) => `${k}=${result.outputs[k]}`).join('\n');
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines}\n`, 'utf8');
   process.stdout.write(`${JSON.stringify(result.outputs)}\n`);
-  return 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    process.exitCode = main(process.argv.slice(2));
-  } catch (err) {
-    process.stderr.write(`dispatch: ${err?.message ?? err}\n`);
-    process.exitCode = 1;
-  }
+  main(process.argv.slice(2));
 }

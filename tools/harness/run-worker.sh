@@ -21,8 +21,16 @@ fi
 : "${MAIN_SHA:?MAIN_SHA is required}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
-[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "run-worker: invalid ISSUE: $ISSUE" >&2; exit 2; }
-[[ "$MAIN_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "run-worker: invalid MAIN_SHA: $MAIN_SHA" >&2; exit 2; }
+fail_agent() {
+  echo "$1" >&2
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'ok=false\n' >> "$GITHUB_OUTPUT" || true
+  fi
+  exit 0
+}
+
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || fail_agent "run-worker: invalid ISSUE: $ISSUE"
+[[ "$MAIN_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || fail_agent "run-worker: invalid MAIN_SHA: $MAIN_SHA"
 
 attempt="${ATTEMPT:-1}"
 tier="${ROUTED_TIER:-primary}"
@@ -33,22 +41,19 @@ out_dir="${OUT_DIR:-$RUNNER_TEMP/out}"
 opencode_bin="${OPENCODE_BIN:-opencode}"
 allow_unchanged="${ALLOW_UNCHANGED_PR_DIFF:-false}"
 
-[ -f "$task_file" ] || { echo "run-worker: missing task file $task_file" >&2; exit 1; }
+[ -f "$task_file" ] || fail_agent "run-worker: missing task file $task_file"
 if [ -L "$issue_json" ]; then
-  echo "run-worker: refusing symlinked issue metadata $issue_json" >&2
-  exit 1
+  fail_agent "run-worker: refusing symlinked issue metadata $issue_json"
 fi
 if [ -f "$issue_json" ]; then
   issue_state=$(jq -r '(.state // "") | ascii_downcase' "$issue_json" 2>/dev/null || true)
 elif [ -n "${GH_REPO:-}" ] && [ -n "${GH_TOKEN:-}" ]; then
   issue_state=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '(.state // "") | ascii_downcase' 2>/dev/null || true)
 else
-  echo "run-worker: missing issue metadata $issue_json (cannot verify issue #$ISSUE is open)" >&2
-  exit 1
+  fail_agent "run-worker: missing issue metadata $issue_json (cannot verify issue #$ISSUE is open)"
 fi
 if [ "$issue_state" != "open" ]; then
-  echo "run-worker: issue #$ISSUE is ${issue_state:-unknown} (not open); refusing to launch opencode" >&2
-  exit 1
+  fail_agent "run-worker: issue #$ISSUE is ${issue_state:-unknown} (not open); refusing to launch opencode"
 fi
 mkdir -p "$out_dir"
 
@@ -61,6 +66,7 @@ sgit() {
 ran=0
 op_pid=""
 diag_ok=0
+agent_ok=false
 cleanup() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
@@ -70,8 +76,16 @@ cleanup() {
   if [ "$ran" = "1" ]; then
     rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt" "$out_dir/open-pr.json" "$out_dir/diff-review.json"
     # agent-diag.txt is trusted only when written below after opencode exited (never a worker-planted file).
-    [ "$diag_ok" = "1" ] || rm -f "$out_dir/agent-diag.txt"
-    printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
+    if [ "$diag_ok" != "1" ]; then
+      rm -f "$out_dir/agent-diag.txt"
+      if [ "$agent_ok" != "true" ] && [ -s "$RUNNER_TEMP/stderr.log" ]; then
+        upstream_line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE '(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN' | tail -n 1 || true)
+        if [ -n "$upstream_line" ]; then
+          printf 'run-worker: upstream/runner error in opencode stderr\n%s\n' "$(printf '%s\n' "$upstream_line" | sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' -e 's/[[:cntrl:]]//g' -e 's#\(/home/runner\|/tmp\|/opt\|/github\)/[^[:space:]"'"'"'`)]*#<path>#g' | head -c 200)" > "$out_dir/agent-diag.txt" || true
+        fi
+      fi
+    fi
+    printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s,"agentOk":%s}\n' "$ISSUE" "$tier" "$attempt" "$agent_ok" > "$out_dir/meta.json"
   fi
   if [ -n "${GITHUB_ENV:-}" ]; then
     [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true
@@ -85,10 +99,8 @@ cleanup() {
 trap cleanup EXIT
 
 # HRN-01: Read AGENTS.md strictly from immutable $MAIN_SHA (never from dirty worker branch).
-agents_md=$(sgit show "${MAIN_SHA}:AGENTS.md") || {
-  echo "run-worker: failed to read immutable AGENTS.md from $MAIN_SHA" >&2
-  exit 1
-}
+agents_md=$(sgit show "${MAIN_SHA}:AGENTS.md") || \
+  fail_agent "run-worker: failed to read immutable AGENTS.md from $MAIN_SHA"
 
 prompt_file="$RUNNER_TEMP/prompt.md"
 {
@@ -103,10 +115,9 @@ prompt_file="$RUNNER_TEMP/prompt.md"
 } > "$prompt_file"
 
 before_sha=$(sgit rev-parse HEAD)
-rc=0
 ran=1
 rm -f "$out_dir/meta.json" "$out_dir/agent-diag.txt"
-printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
+printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s,"agentOk":false}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
 
 # Scrub all GITHUB_*, ACTIONS_*, and GH_TOKEN vars when spawning the worker agent process group.
 scrub_args=()
@@ -117,7 +128,7 @@ done < <(compgen -e | grep -E '^(GITHUB|ACTIONS)_|^GH_TOKEN$' || true)
 
 setsid env "${scrub_args[@]}" "$opencode_bin" run --agent worker < "$prompt_file" > "$out_dir/report.md" 2> "$RUNNER_TEMP/stderr.log" &
 op_pid=$!
-wait "$op_pid" || rc=$?
+wait "$op_pid"
 kill -KILL -- "-$op_pid" 2>/dev/null || true
 op_pid=""
 
@@ -148,7 +159,7 @@ report_excerpt() {
 head_now=$(sgit rev-parse HEAD)
 dirty=$(sgit status --porcelain)
 if [ "$head_now" = "$before_sha" ]; then
-  if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
+  if [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
     # Zero new commits: stage stays agent and the signature stays fixed (report-worker-attempt.sh never hashes
@@ -159,18 +170,22 @@ if [ "$head_now" = "$before_sha" ]; then
     upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN'
     rm -f "$diag"
     if line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
-      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
+      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited 0)\n%s\n' "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
     elif [ -n "$dirty" ]; then
-      printf 'run-worker: dirty working tree with zero new commits (opencode exited %s)\n%s uncommitted path(s)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
+      printf 'run-worker: dirty working tree with zero new commits (opencode exited 0)\n%s uncommitted path(s)\n' "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
     elif [ -L "$report" ] || [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
-      printf 'run-worker: missing or empty report.md with zero new commits (opencode exited %s)\n' "$rc" > "$diag"
+      printf 'run-worker: missing or empty report.md with zero new commits (opencode exited 0)\n' > "$diag"
     else
-      { printf 'run-worker: worker stopped with zero new commits (opencode exited %s); report excerpt:\n' "$rc"
+      { printf 'run-worker: worker stopped with zero new commits (opencode exited 0); report excerpt:\n'
         report_excerpt "$report"; } > "$diag" || true
     fi
     diag_ok=1
-    echo "run-worker: opencode exited ($rc) with zero new commits; failing fast" >&2
     cat "$diag" >&2
-    exit 1
+    fail_agent "run-worker: opencode exited (0) with zero new commits; recording structured failure"
   fi
+fi
+
+agent_ok=true
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'ok=true\n' >> "$GITHUB_OUTPUT" || true
 fi

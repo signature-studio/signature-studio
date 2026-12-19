@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -794,5 +795,319 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     assert.equal(sub.include.length, 5);
     assert.throws(() => buildQuarantineMatrix({ areas: 'unknown-area' }));
     assert.throws(() => buildQuarantineMatrix({ displays: '4k-dpr1;rm -rf /' }));
+  });
+
+  it('forbids explicit non-zero exits and non-zero shell returns in agent execution workflows and orchestration scripts', () => {
+    const agentWorkflows = [
+      '.github/workflows/dispatch.yml',
+      '.github/workflows/worker.yml',
+      '.github/workflows/pm.yml',
+      '.github/workflows/review.yml',
+    ];
+    // Internal validator / resolver / auth helper CLIs explicitly exempted in instructions.tsv
+    const exemptHelpers = new Set([
+      'tools/harness/auto-merge-gate.mjs',
+      'tools/harness/bundle-cache-key.sh',
+      'tools/harness/diff-review.mjs',
+      'tools/harness/doc-lint.mjs',
+      'tools/harness/extract-external-extra.sh',
+      'tools/harness/llm-review.mjs',
+      'tools/harness/mint-app-token.mjs',
+      'tools/harness/pm/index.mjs',
+      'tools/harness/resolve-base-branch.mjs',
+      'tools/harness/run-auto-merge.sh',
+      'tools/harness/task-accept.mjs',
+      'tools/harness/worker-handoff.mjs',
+      'tools/harness/worker/route.mjs',
+    ]);
+    const agentFiles = new Set([
+      ...agentWorkflows,
+      'tools/harness/dispatch.mjs',
+      'tools/harness/resolve-review-pr.mjs',
+      'tools/harness/mint-app-token.sh',
+      'tools/harness/worker/prep.sh',
+      'tools/harness/prepare-worker-branch.sh',
+      'tools/harness/worker/prepare-branch.sh',
+      'tools/harness/run-worker.sh',
+      'tools/harness/worker/run-judge.sh',
+      'tools/harness/run-worker-judge.sh',
+      'tools/harness/worker/export-patch.sh',
+      'tools/harness/worker/redact-output.sh',
+      'tools/harness/worker/validate-pr-meta.sh',
+      'tools/harness/format-pr-body.sh',
+      'tools/harness/worker/open-pr.sh',
+      'tools/harness/worker/run-diff-review.sh',
+      'tools/harness/worker/run-doc-lint.sh',
+      'tools/harness/worker/post-diff-review.sh',
+      'tools/harness/worker/report.sh',
+      'tools/harness/report-worker-attempt.sh',
+      'tools/harness/pm-plan.sh',
+      'tools/harness/pm-run-planner.sh',
+      'tools/harness/pm-validate.sh',
+      'tools/harness/run-pm-apply.sh',
+      'tools/harness/pm-report.sh',
+      'tools/harness/prepare-llm-review.sh',
+      'tools/harness/run-llm-review.sh',
+      'tools/harness/submit-review.sh',
+    ]);
+
+    // Dynamically discover EVERY tools/harness script invoked by the 4 agent workflows AND
+    // transitively sourced/invoked shell helpers (e.g. `. "$script_dir/mint-app-token.sh"`).
+    const refRe = /tools\/harness\/[A-Za-z0-9_./-]+\.(?:sh|mjs)/g;
+    const relShellRe = /\$(?:script_dir|harness_dir)\/([A-Za-z0-9_./-]+\.sh)/g;
+    for (const wf of agentWorkflows) {
+      const content = fs.readFileSync(path.join(REPO, wf), 'utf8');
+      for (const m of content.matchAll(refRe)) {
+        const target = m[0];
+        if (!exemptHelpers.has(target)) {
+          agentFiles.add(target);
+        }
+      }
+    }
+    const queue = [...agentFiles];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (!cur.endsWith('.sh')) continue;
+      const content = fs.readFileSync(path.join(REPO, cur), 'utf8');
+      const curDir = path.dirname(cur);
+      for (const m of content.matchAll(relShellRe)) {
+        const base = m[0].startsWith('$harness_dir/') ? 'tools/harness' : curDir;
+        const resolved = path.posix.normalize(path.posix.join(base, m[1]));
+        if (
+          resolved.startsWith('tools/harness/') &&
+          !exemptHelpers.has(resolved) &&
+          !agentFiles.has(resolved) &&
+          fs.existsSync(path.join(REPO, resolved))
+        ) {
+          agentFiles.add(resolved);
+          queue.push(resolved);
+        }
+      }
+    }
+
+    // Matches explicit non-zero exit (including quoted/variable operands like `exit "$rc"`) and Node process.exit/exitCode.
+    const explicitExitRe =
+      /(?:\bexit\s+(?!0(?:\s|$|[;&|})]))(?:"[^"]+"|'[^']+'|[^\s;#`]+)|process\.exit\s*\(\s*(?!0\s*\))[^)]+\)|process\.exitCode\s*=\s*(?!0\b)[^;\n]+)/;
+    // Matches explicit non-zero `return` in bash/YAML files (e.g. `return 1`, `return "$rc"`).
+    const explicitShellReturnRe = /\breturn\s+(?!0(?:\s|$|[;&|})]))(?:"[^"]+"|'[^']+'|[^\s;#`]+)/;
+
+    // Self-test regexes so guard cannot silently go blind on quoted/variable forms.
+    for (const sample of [
+      'exit 1',
+      'exit 2',
+      'exit "$rc"',
+      "exit '$rc'",
+      'exit $rc',
+      'process.exit(1)',
+      'process.exitCode = 1',
+    ]) {
+      assert.equal(explicitExitRe.test(sample), true, `explicitExitRe failed to match: ${sample}`);
+    }
+    for (const okSample of ['exit 0', 'exit 0;', 'exit 0 }']) {
+      assert.equal(explicitExitRe.test(okSample), false, `explicitExitRe false-positive on: ${okSample}`);
+    }
+    for (const badRet of ['return 1', 'return "$rc"', 'return $rc']) {
+      assert.equal(explicitShellReturnRe.test(badRet), true, `explicitShellReturnRe failed to match: ${badRet}`);
+    }
+    assert.equal(explicitShellReturnRe.test('return 0'), false);
+
+    // Exact allowlist for non-shell prose / embedded awk `exit` lines (never broad substring skips).
+    const allowedNonShellLines = new Set([
+      'tools/harness/worker/prep.sh|if awk \'{ gsub(/\\r/, ""); if ($0 ~ /^```accept[ \\t]*$/) f = 1 } END { exit !f }\' "$RUNNER_TEMP/task.md"; then',
+      'tools/harness/prepare-worker-branch.sh|- If local verification confirms there is no code defect and the rejection was purely transient or cache-warming related, leave a clean working tree and exit \\`0\\` so the harness runs full \\`judge\\` and pushes a fresh commit SHA without dummy edits.',
+      'tools/harness/run-worker.sh|if (found) { printf "%s", sec; exit }',
+    ]);
+
+    const violations = [];
+    for (const rel of [...agentFiles].sort()) {
+      const isShellOrYaml = rel.endsWith('.sh') || rel.endsWith('.yml');
+      const lines = fs.readFileSync(path.join(REPO, rel), 'utf8').split('\n');
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+        if (allowedNonShellLines.has(`${rel}|${trimmed}`)) continue;
+        if (explicitExitRe.test(line)) {
+          violations.push(`${rel}:${i + 1}: ${trimmed}`);
+        } else if (isShellOrYaml && explicitShellReturnRe.test(line)) {
+          violations.push(`${rel}:${i + 1}: ${trimmed}`);
+        }
+      }
+    }
+    assert.deepEqual(violations, [], `explicit non-zero exits forbidden in agent harness:\n${violations.join('\n')}`);
+
+    // Verify sourced mint-app-token.sh propagates node failure naturally (without explicit `return "$rc"`)
+    // under both direct `set -e` AND `&&`/`||` contexts, without exporting GH_CONFIG_DIR.
+    const tmpMint = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-mint-sh-'));
+    try {
+      const mintPath = path.join(REPO, 'tools', 'harness', 'mint-app-token.sh');
+      const directFail = spawnSync(
+        'bash',
+        ['-euo', 'pipefail', '-c', '. "$1" --no-git-identity; echo REACHED_AFTER', '--', mintPath],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            RUNNER_TEMP: tmpMint,
+            APP_CLIENT_ID: '123',
+            APP_INSTALLATION_ID: '456',
+            APP_PRIVATE_KEY: 'invalid-pem',
+            GH_CONFIG_DIR: '',
+          },
+        },
+      );
+      assert.notEqual(directFail.status, 0, 'direct sourced mint-app-token.sh must abort non-zero on bad PEM');
+      assert.doesNotMatch(directFail.stdout, /REACHED_AFTER/);
+
+      const condFail = spawnSync(
+        'bash',
+        [
+          '-euo',
+          'pipefail',
+          '-c',
+          'mint_once() { . "$1" --no-git-identity; }; if mint_once "$1"; then echo SUCCEEDED; else echo "FAILED_CLEANLY gh=${GH_CONFIG_DIR:-unset}"; fi',
+          '--',
+          mintPath,
+        ],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            RUNNER_TEMP: tmpMint,
+            APP_CLIENT_ID: '123',
+            APP_INSTALLATION_ID: '456',
+            APP_PRIVATE_KEY: 'invalid-pem',
+            GH_CONFIG_DIR: '',
+          },
+        },
+      );
+      assert.equal(condFail.status, 0, condFail.stderr);
+      assert.match(condFail.stdout, /FAILED_CLEANLY gh=unset/);
+    } finally {
+      fs.rmSync(tmpMint, { recursive: true, force: true });
+    }
+  });
+
+  it('pm-validate.sh exits 0 with valid=false on validation failure and pm-report.sh emits pm.failed even when job conclusions are success', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-pm-exit0-'));
+    try {
+      const pmOut = path.join(tmp, 'pm-out');
+      const ghOut = path.join(tmp, 'gh-out.txt');
+      fs.mkdirSync(pmOut, { recursive: true });
+      fs.writeFileSync(path.join(pmOut, 'raw-plan.txt'), 'not json at all\n');
+      fs.writeFileSync(
+        path.join(pmOut, 'snapshot.json'),
+        JSON.stringify({ mode: 'client-error', clientErrorMode: true }),
+      );
+      fs.writeFileSync(ghOut, '');
+
+      const valRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-validate.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ALLOW: 'true',
+          MODE: 'client-error',
+          NO_UNTRIAGED: 'false',
+          PLANNER_OUTCOME: 'success',
+          RUNNER_TEMP: tmp,
+          GITHUB_OUTPUT: ghOut,
+        },
+      });
+      assert.equal(valRes.status, 0, valRes.stderr);
+      const outText = fs.readFileSync(ghOut, 'utf8');
+      assert.match(outText, /^valid=false$/m);
+      assert.match(outText, /^has_actions=false$/m);
+      assert.match(outText, /^client_error_redrive=true$/m);
+      assert.equal(fs.existsSync(path.join(pmOut, 'redrive-reason.txt')), true);
+
+      // pm-report.sh for decompose mode MUST report pm.failed when PM_PLAN_VALID=false even with PM_PLAN_RESULT=success
+      const binDir = path.join(tmp, 'bin');
+      const postedBody = path.join(tmp, 'pm-report-body.txt');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env bash
+for a; do case "$a" in body=*) printf '%s' "\${a#body=}" > ${JSON.stringify(postedBody)} ;; esac; done
+exit 0
+`,
+        { mode: 0o755 },
+      );
+      const repRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-report.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '99',
+          MODE: 'decompose',
+          IDEMPOTENCY_KEY: 'pm:decompose:99:1',
+          GITHUB_RUN_ID: '12345',
+          PM_PLAN_RESULT: 'success',
+          PM_PLAN_VALID: 'false',
+          PM_APPLY_RESULT: 'skipped',
+          RUNNER_TEMP: tmp,
+          SKIP_MINT_APP_TOKEN: '1',
+          GH_CONFIG_DIR: tmp,
+        },
+      });
+      assert.equal(repRes.status, 0, repRes.stderr);
+      const body = fs.readFileSync(postedBody, 'utf8');
+      assert.match(body, /"event":"pm\.failed"/);
+      assert.match(body, /valid=false/);
+
+      // pm-validate.sh in replenish mode (no pm-report / redrive consumer) MUST propagate natural non-zero failure
+      const repValRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'pm-validate.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ALLOW: 'true',
+          MODE: 'replenish',
+          NO_UNTRIAGED: 'false',
+          PLANNER_OUTCOME: 'success',
+          RUNNER_TEMP: tmp,
+          GITHUB_OUTPUT: ghOut,
+        },
+      });
+      assert.notEqual(repValRes.status, 0, 'invalid replenish plan must not end silently green');
+
+      // run-pm-apply.sh in replenish mode: failed fallback rearm inside || MUST emit ::warning:: AND validate failure MUST fail non-zero naturally
+      const pmIn = path.join(tmp, 'pm-in');
+      fs.mkdirSync(pmIn, { recursive: true });
+      fs.writeFileSync(path.join(pmIn, 'raw-plan.txt'), 'not json at all\n');
+      fs.writeFileSync(path.join(pmIn, 'snapshot.json'), JSON.stringify({ mode: 'replenish' }));
+      const failBin = path.join(tmp, 'fail-bin');
+      fs.mkdirSync(failBin, { recursive: true });
+      fs.writeFileSync(path.join(failBin, 'gh'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+      const applyRes = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'run-pm-apply.sh')], {
+        cwd: REPO,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${failBin}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          MODE: 'replenish',
+          CLIENT_ERROR_MODE: 'false',
+          CLIENT_ERROR_REDRIVE: 'false',
+          PM_PLAN_RESULT: 'success',
+          PM_IN: pmIn,
+          RUNNER_TEMP: tmp,
+          SKIP_MINT_APP_TOKEN: '1',
+          GH_CONFIG_DIR: tmp,
+          PM_REDRIVE_DELAYS: '0 0',
+        },
+      });
+      assert.notEqual(applyRes.status, 0, 'invalid replenish plan in run-pm-apply.sh must fail non-zero naturally');
+      assert.match(
+        applyRes.stderr,
+        /::warning::run-pm-apply: fallback rearm failed/,
+        'run_redrive inside || must propagate 3rd-attempt failure so ::warning:: prints',
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
