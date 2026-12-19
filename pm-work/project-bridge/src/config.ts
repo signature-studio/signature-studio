@@ -29,6 +29,8 @@ export const FSM_THRESHOLDS = {
   infraRetryBackoffMs: 60_000,
   mergeConflictCooldownMs: 5 * 60_000,
   autoMergeRecheckCooldownMs: 120_000,
+  /** #1378: at most one same-SHA dependabot-ci (4x E2E) re-run per window; otherwise gate-only re-check. */
+  dependabotCiRetryCooldownMs: 6 * 60 * 60_000,
   maxMqRecheckPerSha: 1,
   idempotencyRetentionMs: 7 * 24 * 60 * 60_000,
   outboxMaxAttempts: 5,

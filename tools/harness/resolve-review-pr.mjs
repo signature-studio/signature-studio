@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // tools/harness/resolve-review-pr.mjs --pr N --head-sha SHA --mode review|auto-merge
 // Fail-closed validator for review.yml runs dispatched by dispatch.yml (target=review-recheck).
+// Dependabot PRs are accepted only for mode=auto-merge (gate re-check without re-running dependabot-ci).
 // Writes ok/mode/pr_number/head_sha/base_ref to $GITHUB_OUTPUT (mode: review -> run, auto-merge -> recheck).
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
@@ -15,7 +16,10 @@ export function validateReviewPr({ pr = {}, repo = '', expectedSha = '', mode = 
   if (!Object.hasOwn(MODES, mode)) return fail(`invalid mode: ${String(mode)}`);
   if (String(pr?.state ?? '').toLowerCase() !== 'open') return fail('PR is not open');
   if (pr?.draft) return fail('PR is draft');
-  if (String(pr?.user?.login ?? '') === DEPENDABOT_LOGIN) return fail('Dependabot PRs use target=dependabot-ci');
+  // Dependabot: never LLM-reviewed (CI runs via target=dependabot-ci); only the cheap auto-merge re-check is allowed.
+  if (String(pr?.user?.login ?? '') === DEPENDABOT_LOGIN && mode !== 'auto-merge') {
+    return fail('Dependabot PRs use target=dependabot-ci (review-recheck only supports mode=auto-merge)');
+  }
   const headRepo = String(pr?.head?.repo?.full_name ?? '');
   const baseRepo = String(pr?.base?.repo?.full_name ?? '');
   if (!headRepo || headRepo !== baseRepo || baseRepo !== repo) return fail('fork or repository mismatch');

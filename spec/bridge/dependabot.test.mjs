@@ -247,9 +247,11 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       assert.equal(d42.next.state, 'Disarmed');
       assert.equal(postedComments.length, 0);
 
-      // 2. Valid PR #43 recheck dispatches target=dependabot-ci (accepted by tools/harness/dispatch.mjs!)
+      // 2. Valid PR #43 dequeue with no CI yet on SHA1 dispatches target=dependabot-ci once (accepted by dispatch.mjs)
       const d43 = await processDependabotWebhook('tok', {}, 'dequeued', 43, SHA1, doStub, T0);
-      assert.equal(d43.dispatch, 'recheck');
+      assert.equal(d43.dispatch, 'ci');
+      assert.equal(d43.reason, 'dequeued-dispatch-ci');
+      assert.equal(d43.next.dispatchedSha, SHA1);
       assert.equal(postedComments.length, 1);
       const parsedDep = parseDispatch({
         action: 'created',
@@ -258,7 +260,7 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       });
       assert.equal(parsedDep.ok, true, parsedDep.reason);
       assert.equal(parsedDep.outputs.target, 'dependabot-ci');
-      assert.equal(parsedDep.outputs.reason, 'dequeued-recheck');
+      assert.equal(parsedDep.outputs.reason, 'dependabot-run');
 
       // 3. Bidirectional MQ dequeue release: Dependabot -> InReview agent PR #500
       await doStub.fetch('https://do/seed', {
@@ -290,8 +292,101 @@ describe('dependabot.ts (L-110/L-120 allowlist & lifecycle)', () => {
       assert.equal(parsedAgent.outputs.mode, 'auto-merge');
 
       // 4. Bidirectional MQ dequeue release: Agent -> active Dependabot PR #43
+      //    dependabot-ci already ran on SHA1 -> only the cheap gate re-check (review-recheck mode=auto-merge)
       const releasedDep = await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0 + 2000);
       assert.deepEqual(releasedDep, [43]);
+      const parsedRel = parseDispatch({
+        action: 'created',
+        issue: { number: 43, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: postedComments.at(-1).body },
+      });
+      assert.equal(parsedRel.ok, true, parsedRel.reason);
+      assert.equal(parsedRel.outputs.target, 'review-recheck');
+      assert.equal(parsedRel.outputs.mode, 'auto-merge');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('never re-dispatches dependabot-ci on an already-dispatched SHA (#1378 infinite E2E loop)', async () => {
+    const { validateReviewPr } = await import('../../tools/harness/resolve-review-pr.mjs');
+    const doInst = new BridgeStateDO({ storage: createMockDoStorage() }, {});
+    const doStub = wrapDoStub(doInst);
+    const posted = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && u.endsWith('/pulls/45')) return Response.json(validPr({ number: 45, changed_files: 1 }));
+      if (method === 'GET' && u.includes('/pulls/45/files')) {
+        return Response.json([{ filename: 'app/package-lock.json', status: 'modified' }]);
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        posted.push(JSON.parse(String(init.body)).body);
+        return Response.json({ id: posted.length });
+      }
+      return Response.json({});
+    };
+    const parse = (body) =>
+      parseDispatch({
+        action: 'created',
+        issue: { number: 45, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body },
+      });
+    const cd = FSM_THRESHOLDS.autoMergeRecheckCooldownMs + 1;
+    try {
+      // Legacy active record without dispatchedSha: release runs dependabot-ci ONCE and persists the SHA.
+      await doStub.fetch('https://do/dependabot', {
+        method: 'POST',
+        body: JSON.stringify({
+          prNumber: 45,
+          headSha: SHA1,
+          state: 'Pending',
+          dispatchedSha: null,
+          lastRecheckAt: null,
+          updatedAt: T0,
+        }),
+      });
+      assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0), [45]);
+      assert.equal(parse(posted.at(-1)).outputs.target, 'dependabot-ci');
+      const stored = (await (await doStub.fetch('https://do/dependabot/45')).json()).pr;
+      assert.equal(stored.dispatchedSha, SHA1);
+
+      // Every later product merge on the same SHA: gate-only re-check, never another 4x E2E dependabot-ci run.
+      for (let i = 1; i <= 3; i++) {
+        assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0 + i * cd), [45]);
+        const p = parse(posted.at(-1));
+        assert.equal(p.ok, true, p.reason);
+        assert.equal(p.outputs.target, 'review-recheck');
+        assert.equal(p.outputs.mode, 'auto-merge');
+      }
+      // Bounded: a second release inside the cooldown window posts nothing.
+      const before = posted.length;
+      assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, doStub, T0 + 3 * cd + 1), []);
+      assert.equal(posted.length, before);
+
+      // check_suite recheck / MQ dequeue on the same SHA also only re-checks the gate.
+      const rc = await processDependabotWebhook('tok', {}, 'dequeued', 45, SHA1, doStub, T0 + 10 * cd);
+      assert.equal(rc.dispatch, 'recheck');
+      assert.equal(parse(posted.at(-1)).outputs.target, 'review-recheck');
+      assert.equal(posted.filter((b) => parse(b).outputs.target === 'dependabot-ci').length, 1);
+
+      // Bounded retry (recovers cancelled/flaky runs): after dependabotCiRetryCooldownMs exactly ONE same-SHA
+      // dependabot-ci re-run, then back to gate-only re-checks for the next window.
+      const t6h = T0 + FSM_THRESHOLDS.dependabotCiRetryCooldownMs + 1;
+      assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, doStub, t6h), [45]);
+      const retry = parse(posted.at(-1));
+      assert.equal(retry.outputs.target, 'dependabot-ci');
+      assert.equal(retry.outputs.reason, 'dequeued-release-ci-retry');
+      assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, doStub, t6h + cd), [45]);
+      assert.equal(parse(posted.at(-1)).outputs.target, 'review-recheck');
+      assert.equal(posted.filter((b) => parse(b).outputs.target === 'dependabot-ci').length, 2);
+
+      // review.yml accepts Dependabot ONLY for the gate-only auto-merge re-check, never an LLM review.
+      const pr = validPr({ number: 45 });
+      const repo = BRIDGE_CONFIG.repoFull;
+      assert.equal(validateReviewPr({ pr, repo, expectedSha: SHA1, mode: 'auto-merge' }).mode, 'recheck');
+      assert.equal(validateReviewPr({ pr, repo, expectedSha: SHA1, mode: 'review' }).ok, false);
     } finally {
       globalThis.fetch = prevFetch;
     }

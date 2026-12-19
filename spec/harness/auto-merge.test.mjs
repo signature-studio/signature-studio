@@ -806,6 +806,64 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     });
     assert.equal(depAllGreen.action, 'merge-now');
 
+    // #1378 catch-22: ruleset requires 0 approvals and review.yml skips Dependabot, so an allowlisted Dependabot
+    // PR with NO oc-pm review merges on trusted dependabot-ci alone; worker PRs still wait for oc-pm APPROVED.
+    const appDepExternal = greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]);
+    const depNoReview = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      reviews: [],
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: appDepExternal,
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depNoReview.action, 'merge-now', depNoReview.reason);
+    assert.match(depNoReview.reason, /trusted dependabot-ci/);
+    const depNoReviewNoCi = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      reviews: [],
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: [],
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depNoReviewNoCi.action, 'wait');
+    assert.equal(depNoReviewNoCi.waitKind, 'checks');
+    assert.ok(!depNoReviewNoCi.pending.includes(CHECK_LLM_REVIEW));
+    const depChangesRequested = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/package-lock.json', status: 'modified' }],
+      reviews: [makeApproval(HEAD_SHA, REVIEW_BOT_LOGIN, 'CHANGES_REQUESTED')],
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: appDepExternal,
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depChangesRequested.action, 'block');
+    const depDisallowed = evaluateAutoMerge({
+      pr: makeDependabotPr(),
+      files: [{ filename: 'app/src/main.ts', status: 'modified' }],
+      reviews: [],
+      checkRuns: greenChecks([CHECK_TIER0, 'CodeQL']),
+      externalCheckRuns: appDepExternal,
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(depDisallowed.action, 'skip');
+    assert.equal(depDisallowed.hold, true);
+    const workerNoReview = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...APP_E2E_CHECKS]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(workerNoReview.action, 'wait');
+    assert.equal(workerNoReview.waitKind, 'review');
+
     // Fail closed: per-status API errors in fetchDependabotExternalCheckRuns MUST propagate (never silently drop a failed/in_progress status)
     assert.throws(
       () =>
