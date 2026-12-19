@@ -1,7 +1,7 @@
 // file/import-midi: File > Import > MIDI file (the first item of the Import sub-menu): the engine's file box shows; a MIDI file is given to it (a minimal standard MIDI file that
 // the scenario writes into .tmp-e2e-import, and removes after); the box closes and the engine stays idle.
-// expectFail 'new' (closed #1527): in this build File > #8 is not the Import sub-menu (the drop-down's item #8 opens "Enter a template name", the Save as template box), so no item reaches
-// the file box. Marked 'new' until a replacement tracking Issue is filed for the File drop-down sub-menu indices.
+// ownPage: a page of its own, as the shared page of the file area is opened (the project open), with no File > New first. File > New opens the trial window (Issue #1531),
+// whose external requests are 404 in the test delivery and would count as this scenario's page errors.
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
@@ -15,7 +15,7 @@ const MIDI = Buffer.from([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
 export default defineScenario({
   id: 'file/import-midi',
   covers: ['file/import/midi'],
-  expectFail: 'new',
+  ownPage: true,
   async run(ctx) {
     const { guest, cdp, repo } = ctx;
     const dir = path.join(repo, '.tmp-e2e-import');
