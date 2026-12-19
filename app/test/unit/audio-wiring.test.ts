@@ -6,8 +6,8 @@ import { DATA_OFFSET, W } from '../../src/audio/ring-layout.ts';
 
 // install.ts imports the worklet with ?url, which vitest's node environment resolves like vite does; the module is loaded for AUDIO only.
 describe('audio wiring (decision 0175): the constants and the messages between the page, the Worker and the engine', () => {
-  it("the ring and the rate are constants (decision 0243: no URL parameter): 44,100 Hz (the engine's device rate: any other rate would change the speed) and the engine's own 32,768-frame ring", () => {
-    expect(AUDIO).toEqual({ sampleRate: 44100, capFrames: 32768 });
+  it("the ring is a constant (decision 0243: no URL parameter): the engine's own 32,768-frame ring; the rate is not a constant but the AudioContext's own rate", () => {
+    expect(AUDIO).toEqual({ capFrames: 32768 });
   });
 
   it('the page gives the Worker the ring (the init message carries the SharedArrayBuffer, its capacity and the data offset)', () => {
@@ -30,11 +30,17 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     expect(onAudioMessage(null, scope as never)).toBe(false);
     expect(onAudioMessage({ cmd: 'audio-init', sab: new ArrayBuffer(8) }, scope as never)).toBe(false); // not shared
     expect(scope.ssAudioSab).toBeUndefined();
-    expect(onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET }, scope as never)).toBe(true);
-    expect(scope.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
+    expect(
+      onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 0 }, scope as never),
+    ).toBe(false); // no AudioContext (rate 0): nothing is handed over, the engine keeps its own clock
+    expect(scope.ssAudioSab).toBeUndefined();
+    expect(
+      onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 48000 }, scope as never),
+    ).toBe(true);
+    expect(scope.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 48000 });
     const noLead: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
-    onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET }, noLead as never);
-    expect(noLead.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
+    onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 48000 }, noLead as never);
+    expect(noLead.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 48000 });
   });
 
   it('the Worker hook drains unlocks via splice(0) so telemetry never stalls at the 4,000-entry transport cap', () => {
@@ -52,7 +58,10 @@ describe('audio wiring (decision 0175): the constants and the messages between t
         },
       };
       const sab = new SharedArrayBuffer(DATA_OFFSET + 1024 * 8);
-      onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, reportMs: 100 }, scope as never);
+      onAudioMessage(
+        { cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, rate: 44100, reportMs: 100 },
+        scope as never,
+      );
       vi.advanceTimersByTime(100);
       expect(posted).toHaveLength(1);
       expect(posted[0]!.unlocks).toHaveLength(2);
@@ -133,6 +142,7 @@ describe('audio wiring (decision 0175): the constants and the messages between t
       Atomics.store(h, i, v);
     };
     put(W.STATE, 2);
+    put(W.RATE, 44100); // the ring's rate: the page writes its AudioContext's rate here (a fixture: the context is not made in this test)
     put(W.Q_TOTAL, 1000);
     put(W.Q_PLAYING, 800);
     put(W.UR_QUANTA, 700);

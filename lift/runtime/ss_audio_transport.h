@@ -16,6 +16,8 @@ void ss_tp_capture_planar(float *l, float *r, uint32_t n);
 void ss_tp_rewrite(const float *lr, uint32_t n, double first, uint32_t guard);
 /* the state (SS_AUDIO_*) and the rate of the device, for the output */
 void ss_tp_state(uint32_t state, uint32_t rate);
+/* the rate of the page's AudioContext, handed over with the ring (0: no page output) */
+uint32_t ss_tp_rate(void);
 /* real time in ms (performance.now) */
 double ss_tp_now(void);
 /* waits ms of real time (2 after the time-out); ss_tp_can_wait is 0 when the build cannot wait */

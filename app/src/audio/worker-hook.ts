@@ -18,6 +18,7 @@ interface WorkerScope {
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
+    rate: number;
     inSab?: SharedArrayBuffer;
     inCap?: number;
     inDataOffset?: number;
@@ -43,6 +44,8 @@ export interface AudioInitMessage {
   sab: SharedArrayBuffer;
   cap: number;
   dataOffset: number;
+  /** the page's AudioContext rate: the engine's device rate (0: no page output, the engine keeps its own default) */
+  rate: number;
   inSab?: SharedArrayBuffer;
   inCap?: number;
   inDataOffset?: number;
@@ -54,10 +57,14 @@ let timer: ReturnType<typeof setInterval> | null = null;
 export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
   const a = m as Partial<AudioInitMessage> | null;
   if (!a || a.cmd !== 'audio-init' || !(a.sab instanceof SharedArrayBuffer)) return false;
+  // no rate: the page has no AudioContext (its creation failed). Nothing is handed over, so the engine keeps its own clock and
+  // no rate is assumed for the device
+  if (typeof a.rate !== 'number' || !(a.rate > 0)) return false;
   const cfg: NonNullable<WorkerScope['ssAudioSab']> = {
     sab: a.sab,
     cap: a.cap as number,
     dataOffset: a.dataOffset as number,
+    rate: a.rate,
   };
   if (a.inSab instanceof SharedArrayBuffer && typeof a.inCap === 'number' && typeof a.inDataOffset === 'number') {
     cfg.inSab = a.inSab;

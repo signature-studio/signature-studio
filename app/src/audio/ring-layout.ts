@@ -62,7 +62,8 @@ export const QUANTUM = 128;
 
 export const ringBytes = (capFrames: number): number => DATA_OFFSET + capFrames * 2 * 4;
 
-export function makeRingBuffer(capFrames: number, rate: number): SharedArrayBuffer {
+/** `rate` is the header's device rate: 0 until the page's AudioContext exists (PageAudio.start writes the context's own rate) */
+export function makeRingBuffer(capFrames: number, rate = 0): SharedArrayBuffer {
   if (capFrames < 1024 || (capFrames & (capFrames - 1)) !== 0)
     throw new Error(`the ring capacity must be a power of two of at least 1024 frames (got ${capFrames})`);
   const sab = new SharedArrayBuffer(ringBytes(capFrames));
@@ -181,7 +182,8 @@ export const IN_DEFAULT_CAP = 8192;
 
 export const inputRingBytes = (capFrames: number): number => IN_DATA_OFFSET + capFrames * 2 * 4;
 
-export function makeInputRingBuffer(capFrames: number = IN_DEFAULT_CAP, rate = 44100): SharedArrayBuffer {
+/** `rate`: see makeRingBuffer */
+export function makeInputRingBuffer(capFrames: number = IN_DEFAULT_CAP, rate = 0): SharedArrayBuffer {
   if (capFrames < 512 || (capFrames & (capFrames - 1)) !== 0) {
     throw new Error(`the input ring capacity must be a power of two of at least 512 frames (got ${capFrames})`);
   }

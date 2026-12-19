@@ -316,7 +316,7 @@ static uint64_t asio_now_ns(void)
 static uint32_t asio_target_lead(const asio_drv *d)
 {
     uint32_t bs = d && d->buf_size ? d->buf_size : ASIO_PREF_BUF;
-    uint32_t rate = d && d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : 44100u;
+    uint32_t rate = d && d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : ss_audio_device_rate();
     uint32_t blocks, lead;
 
     if (d && (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) || ss_is_os_worker)) {
@@ -434,7 +434,7 @@ static void asio_thread_body(uint64_t arg)
         ss_audio_ring_t *r = ss_audio_ring_get();
         uint32_t bs = d->buf_size;
         uint32_t lead = asio_target_lead(d);
-        uint32_t rate = d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : 44100u;
+        uint32_t rate = d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : ss_audio_device_rate();
         uint32_t burst = 0;
         uint64_t c;
 
@@ -796,9 +796,9 @@ static void m_get_buffer_size(void)
 static void m_can_sample_rate(void)
 {
     double sr = read_xmm1_double();
+    asio_drv *d = this_drv();
 
-    (void)this_drv();
-    R[0] = (sr == 44100.0) ? (uint32_t)ASE_OK : (uint32_t)ASE_NotPresent;
+    R[0] = (sr == d->sample_rate) ? (uint32_t)ASE_OK : (uint32_t)ASE_NotPresent;
 }
 
 static void m_get_sample_rate(void)
@@ -815,8 +815,8 @@ static void m_set_sample_rate(void)
     asio_drv *d = this_drv();
     double sr = read_xmm1_double();
 
-    if (sr == 0.0) sr = 44100.0;
-    if (sr != 44100.0) { R[0] = (uint32_t)ASE_NotPresent; return; }
+    if (sr == 0.0) sr = d->sample_rate;
+    if (sr != d->sample_rate) { R[0] = (uint32_t)ASE_NotPresent; return; }
     d->sample_rate = sr;
     ss_audio_ring_open((uint32_t)sr);
     R[0] = ASE_OK;
@@ -1035,7 +1035,7 @@ int ss_asio_cocreate(uint64_t rclsid, uint64_t outer, uint32_t clsctx, uint64_t 
     vt_init();
     d->vtbl = (uint64_t)(uintptr_t)vt_asio;
     d->refs = 1;
-    d->sample_rate = 44100.0;
+    d->sample_rate = (double)ss_audio_device_rate();
     d->buf_size = ASIO_PREF_BUF;
     ss_st(ppv, 8, (uint64_t)(uintptr_t)d);
     *hr = HR_S_OK;

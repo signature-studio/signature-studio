@@ -87,7 +87,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
 
   it('PageAudio exposes inSab on initMessage and Worker hook forwards it cleanly', () => {
     const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
-    const msg = audio.initMessage();
+    const msg = { ...audio.initMessage(), rate: 44100 }; // the page's AudioContext rate (a fixture: this test makes no context)
     expect(msg.inSab).toBe(audio.inSab);
     expect(msg.inCap).toBe(IN_DEFAULT_CAP);
     expect(msg.inDataOffset).toBe(IN_DATA_OFFSET);
@@ -97,6 +97,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       sab: audio.sab,
       cap: 4096,
       dataOffset: DATA_OFFSET,
+      rate: 44100,
       inSab: audio.inSab,
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,
@@ -147,13 +148,14 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
         sab: SharedArrayBuffer;
         cap: number;
         dataOffset: number;
+        rate: number;
         inSab: SharedArrayBuffer;
         inCap: number;
         inDataOffset: number;
       };
     };
     const prev = g.ssAudioSab;
-    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
+    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET, rate: 44100, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
     try {
       const rt = new WasmRuntime({
         args: [],
@@ -253,11 +255,11 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     const cap = 4096;
     const sab = makeRingBuffer(cap, 44100);
     const g = globalThis as unknown as {
-      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; rate: number };
       fleAudioWorkerState?: () => { publishes: number; skipped: number };
     };
     const prev = g.ssAudioSab;
-    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET };
+    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET, rate: 44100 };
     let osWakes = 0;
     try {
       const rt = new WasmRuntime({
@@ -303,13 +305,13 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
   it('a planar block published after a gap is written as silence and counted in W.GAP_FRAMES, on the main Worker and on the OS Worker (both run transport-sab)', () => {
     const cap = 4096;
     const g = globalThis as unknown as {
-      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; rate: number };
       fleAudioWorkerState?: () => { gapFrames: number; skipped: number };
     };
     const prev = g.ssAudioSab;
 
     const mainSab = makeRingBuffer(cap, 44100);
-    g.ssAudioSab = { sab: mainSab, cap, dataOffset: DATA_OFFSET };
+    g.ssAudioSab = { sab: mainSab, cap, dataOffset: DATA_OFFSET, rate: 44100 };
     try {
       const rt = new WasmRuntime({
         args: [],
@@ -342,7 +344,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
 
     const osSab = makeRingBuffer(cap, 44100);
     const osMem = new ArrayBuffer(0x4000);
-    const osState = makeAudioSabState({ sab: osSab, cap, dataOffset: DATA_OFFSET });
+    const osState = makeAudioSabState({ sab: osSab, cap, dataOffset: DATA_OFFSET, rate: 44100 });
     expectLateBlocksCounted(osSab, cap, (first, n, v) => {
       new Float32Array(osMem, 0x1000, n).fill(v);
       new Float32Array(osMem, 0x2000, n).fill(-v);
@@ -358,7 +360,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     d.fill(0.5);
     Atomics.store(h, W.STATE, STATE_OPEN);
     const mem = new ArrayBuffer(0x4000);
-    const st = makeAudioSabState({ sab, cap, dataOffset: DATA_OFFSET });
+    const st = makeAudioSabState({ sab, cap, dataOffset: DATA_OFFSET, rate: 44100 });
     publishPlanar(st, mem, 0x1000, 0x2000, 128, 0);
     publishPlanar(st, mem, 0x1000, 0x2000, 128, 384);
     expect(Atomics.load(h, W.GAP_FRAMES)).toBe(0);
@@ -372,7 +374,15 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     const w = makeWorkletWithInput(cap, inCap, 44100);
     const g = globalThis as unknown as { ssAudioSab?: Record<string, unknown> };
     const prev = g.ssAudioSab;
-    g.ssAudioSab = { sab: w.sab, cap, dataOffset: DATA_OFFSET, inSab: w.inSab, inCap, inDataOffset: IN_DATA_OFFSET };
+    g.ssAudioSab = {
+      sab: w.sab,
+      cap,
+      dataOffset: DATA_OFFSET,
+      rate: 44100,
+      inSab: w.inSab,
+      inCap,
+      inDataOffset: IN_DATA_OFFSET,
+    };
     try {
       const rt = new WasmRuntime({
         args: [],
@@ -440,6 +450,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
         sab: a.sab,
         cap: 4096,
         dataOffset: DATA_OFFSET,
+        rate: 0, // no AudioContext in this test: the page's rate is not set
         inSab: a.inSab,
         inCap: IN_DEFAULT_CAP,
         inDataOffset: IN_DATA_OFFSET,

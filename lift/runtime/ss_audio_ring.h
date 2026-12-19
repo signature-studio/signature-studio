@@ -66,6 +66,9 @@ float *ss_audio_ring_data(void);
 /* The address of the ring header as a number JavaScript can use on wasm (an offset into the linear memory); on native the low 32 bits of the pointer are meaningless, use ss_audio_ring_get. */
 uint32_t ss_audio_ring(void);
 
+/* The device rate: the rate of the page's AudioContext (the browser's default, handed over with the ring; a page hands a ring over only with a rate). Without a page output (a native run, or a page whose AudioContext could not be made: the engine keeps its own virtual clock) it is SS_AUDIO_DEFAULT_RATE. No sample leaves the engine in that mode (js_publish and js_state in ss_audio_ring.c do nothing without the page), so the value only sets the speed of the virtual clock. ASIO and DirectSound start at it and accept only it. */
+#define SS_AUDIO_DEFAULT_RATE    44100u
+uint32_t ss_audio_device_rate(void);
 /* The device opened at `rate` (called by ss_dsound.c when the first device object is made and when the primary format is set). Resets nothing else. */
 void ss_audio_ring_open(uint32_t rate);
 void ss_audio_ring_set_state(uint32_t state);

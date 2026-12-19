@@ -18,9 +18,7 @@ import { SoftSink } from './soft-sink.ts';
 import type { AsioStatsSnapshot } from './worker-hook.ts';
 
 export interface PageAudioOptions {
-  /** the AudioContext's sample rate; the engine's device rate is 44,100 (SetFormat of FLEngine) and the worklet consumes one frame per output frame, so any other rate would change the speed (S-ur-rate) */
-  sampleRate?: number;
-  /** ring capacity in frames (power of two); the engine's own ring is 32,768 (S-audio-ring) */
+  /** ring capacity in frames (power of two); the engine's own ring is 32,768 (S-audio-ring). The rate is the AudioContext's own (the browser's default, read after it is made): the worklet consumes one frame per output frame, so the engine runs at that rate too (S-ur-rate) */
   capFrames?: number;
   /** how often the Worker reports its own counters, ms (0: never) */
   workerReportMs?: number;
@@ -163,7 +161,7 @@ function autoplayPolicyOf(ctx: AudioContext | null): string | null {
 }
 
 export class PageAudio {
-  readonly opts: Required<Omit<PageAudioOptions, 'workletUrl'>> & { workletUrl: string };
+  readonly opts: Required<Omit<PageAudioOptions, 'workletUrl'>> & { workletUrl: string; sampleRate: number };
   readonly sab: SharedArrayBuffer;
   readonly header: Int32Array;
   readonly inSab: SharedArrayBuffer;
@@ -212,14 +210,14 @@ export class PageAudio {
 
   constructor(o: PageAudioOptions) {
     this.opts = {
-      sampleRate: o.sampleRate ?? 44100,
+      sampleRate: 0,
       capFrames: o.capFrames ?? 32768,
       workerReportMs: o.workerReportMs ?? 1000,
       workletUrl: o.workletUrl,
     };
-    this.sab = makeRingBuffer(this.opts.capFrames, this.opts.sampleRate);
+    this.sab = makeRingBuffer(this.opts.capFrames);
     this.header = new Int32Array(this.sab, 0, 32);
-    this.inSab = makeInputRingBuffer(IN_DEFAULT_CAP, this.opts.sampleRate);
+    this.inSab = makeInputRingBuffer(IN_DEFAULT_CAP);
     this.inHeader = new Int32Array(this.inSab, 0, IN_WORDS);
     this.sink = new SoftSink(
       this.header,
@@ -258,12 +256,13 @@ export class PageAudio {
     return r && r.result !== 'running' && now - r.at >= RESUME_WAIT_MS ? 'blocked' : 'resuming';
   }
 
-  /** the message that gives the ring to the engine Worker: post it before the engine's init (messages of one Worker are in order) */
+  /** the message that gives the ring and the device rate to the engine Worker: post it after start() has made the context (the rate is 0 before) and before the engine's init (messages of one Worker are in order) */
   initMessage(): {
     cmd: 'audio-init';
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
+    rate: number;
     inSab: SharedArrayBuffer;
     inCap: number;
     inDataOffset: number;
@@ -274,6 +273,7 @@ export class PageAudio {
       sab: this.sab,
       cap: this.opts.capFrames,
       dataOffset: DATA_OFFSET,
+      rate: this.opts.sampleRate,
       inSab: this.inSab,
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,
@@ -297,7 +297,7 @@ export class PageAudio {
     });
   }
 
-  /** creates the context and the node; a context made before any gesture is suspended by the browser's autoplay policy, resume() (from the first gesture, see resume) starts it. The software sink keeps the transport going meanwhile. */
+  /** creates the context and the node; a context made before any gesture is suspended by the browser's autoplay policy, resume() (from the first gesture, see resume) starts it. The software sink keeps the transport going meanwhile. The context is made at the browser's default rate, synchronously (before the first await), and its rate is written into both rings: the engine gets it with the init message (initMessage) */
   async start(): Promise<void> {
     if (this.state !== 'idle') return;
     this.state = 'starting';
@@ -309,8 +309,11 @@ export class PageAudio {
       this.pollTelemetry(performance.now());
     }, 250);
     try {
-      const ctx = new AudioContext({ sampleRate: this.opts.sampleRate, latencyHint: 'interactive' });
+      const ctx = new AudioContext({ latencyHint: 'interactive' });
       this.ctx = ctx;
+      this.opts.sampleRate = ctx.sampleRate;
+      Atomics.store(this.header, W.RATE, this.opts.sampleRate >>> 0);
+      Atomics.store(this.inHeader, IN_W.RATE, this.opts.sampleRate >>> 0);
       ctx.onstatechange = () => {
         if (ctx.state === 'running') {
           this.startedAt ??= performance.now();

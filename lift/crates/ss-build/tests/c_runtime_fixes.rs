@@ -2361,6 +2361,7 @@ uint64_t ss_call_guest(uint64_t va, uint64_t time, uint64_t index, uint64_t dire
 void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
 void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
 int ss_audio_external(void) { return 1; }
+uint32_t ss_audio_device_rate(void) { return 44100u; }
 double ss_tp_now(void) { return wall_ms; }
 double ss_audio_now_ms(void) { return ss_tp_now(); }
 int ss_thread_wall_paced(void) { return 1; }
@@ -2664,6 +2665,7 @@ static uint32_t input_last[4];
 void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
 void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
 int ss_audio_external(void) { return 1; }
+uint32_t ss_audio_device_rate(void) { return 44100u; }
 double ss_tp_now(void) { return 0.0; }
 double ss_audio_now_ms(void) { return 0.0; }
 ss_audio_ring_t *ss_audio_ring_get(void) { return &ring; }
@@ -2754,6 +2756,95 @@ int main(void)
 #[test]
 fn asio_input_stream_requests_the_microphone_and_delivers_captured_pcm() {
     run_asio_c_harness("input", C_ASIO_INPUT_HARNESS);
+}
+
+const C_ASIO_RATE_HARNESS: &str = r#"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static asio_drv driver;
+static ss_audio_ring_t ring;
+static uint8_t xmm[16 * 16];
+static uint32_t opened_rate;
+
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+int ss_audio_external(void) { return 1; }
+uint32_t ss_audio_device_rate(void) { return 48000u; }
+void *ss_xmm_native_ptr(void) { return xmm; }
+ss_audio_ring_t *ss_audio_ring_get(void) { return &ring; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
+
+static void set_rate_argument(double v) { memcpy(xmm + 16, &v, 8); }
+
+int main(void)
+{
+    driver.buf_size = 128;
+    driver.sample_rate = (double)ss_audio_device_rate();
+    R[1] = (uintptr_t)&driver;
+
+    set_rate_argument(48000.0);
+    m_can_sample_rate();
+    CHECK(R[0] == ASE_OK);
+    set_rate_argument(44100.0);
+    m_can_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent);
+
+    set_rate_argument(44100.0);
+    m_set_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent && driver.sample_rate == 48000.0 && opened_rate == 0u);
+
+    set_rate_argument(0.0);
+    m_set_sample_rate();
+    CHECK(R[0] == ASE_OK && driver.sample_rate == 48000.0 && opened_rate == 48000u);
+    return 0;
+}
+"#;
+
+#[test]
+fn asio_sample_rate_is_the_page_device_rate() {
+    run_asio_c_harness("rate", C_ASIO_RATE_HARNESS);
+}
+
+const C_DSOUND_DEVICE_HARNESS: &str = r#"
+#include "ss_dsound.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static uint64_t out[2];
+
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+uint32_t ss_audio_device_rate(void) { return 48000u; }
+void ss_audio_ring_open(uint32_t rate) { (void)rate; }
+
+static uint32_t le32(const uint8_t *p) { return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+int main(void)
+{
+    R[1] = 0;
+    R[8] = 0;
+    R[2] = (uintptr_t)&out[0];
+    ss_imp_DirectSoundCreate();
+    CHECK(R[0] == HR_OK && out[0] != 0);
+    R[2] = (uintptr_t)&out[1];
+    ss_imp_DirectSoundCreate();
+    CHECK(R[0] == HR_OK && out[1] != 0 && out[1] != out[0]);
+
+    CHECK(devs[0] != NULL && devs[1] != NULL && devs[2] == NULL);
+    CHECK((uintptr_t)devs[0] == (uintptr_t)out[0] && (uintptr_t)devs[1] == (uintptr_t)out[1]);
+    CHECK(devs[0]->fmt.rate == 48000u && devs[1]->fmt.rate == 48000u);
+    CHECK(le32(devs[0]->fmt.raw + 4) == 48000u && le32(devs[0]->fmt.raw + 8) == 192000u);
+    return 0;
+}
+"#;
+
+#[test]
+fn dsound_objects_keep_their_slots_at_the_page_device_rate() {
+    run_asio_c_harness("dsound", C_DSOUND_DEVICE_HARNESS);
 }
 
 fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {

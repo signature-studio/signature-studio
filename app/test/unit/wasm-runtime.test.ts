@@ -340,19 +340,20 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
 
   it('implements all audio SAB transport imports (ss_js_init, ss_js_publish, ss_js_consumed, ss_js_state)', async () => {
     const g = globalThis as unknown as {
-      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; rate?: number };
       fleAudioWorkerState?: () => { publishes: number; unlocks: unknown[] };
     };
     const prev = g.ssAudioSab;
     const cap = 64;
     const dataOffset = 128;
     const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
-    g.ssAudioSab = { sab, cap, dataOffset };
+    g.ssAudioSab = { sab, cap, dataOffset, rate: 48000 };
     try {
       const { rt, attachRefs } = makeRuntime();
       const { memory } = await attachRefs(makeSharedMemModule());
       const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
       expect(env.ss_js_init!()).toBe(1);
+      expect(env.ss_js_rate!()).toBe(48000);
       env.ss_js_state!(1, 48000);
       const hdr = new Int32Array(sab, 0, 32);
       expect(Atomics.load(hdr, 2)).toBe(1);

@@ -16,6 +16,8 @@
 /* Host-imported audio transport functions provided by app/src/engine/wasm-runtime.ts (env.*). */
 __attribute__((import_module("env"), import_name("ss_js_init")))
 extern int ss_js_init(void);
+__attribute__((import_module("env"), import_name("ss_js_rate")))
+extern unsigned ss_js_rate(void);
 __attribute__((import_module("env"), import_name("ss_js_consumed")))
 extern double ss_js_consumed(void);
 __attribute__((import_module("env"), import_name("ss_js_rd_age_ms")))
@@ -57,6 +59,7 @@ int ss_audio_external(void)
     if (ext_cached < 0) ext_cached = ss_js_init();
     return ext_cached;
 }
+uint32_t ss_tp_rate(void) { return ss_js_rate(); }
 double ss_tp_consumed(void) { return ss_js_consumed(); }
 void ss_tp_publish(const float *lr, uint32_t n, double first, uint32_t rate) { ss_js_publish(lr, n, first, rate); }
 void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate) { ss_js_publish_planar(l, r, n, first, rate); }
@@ -129,6 +132,7 @@ void ss_audio_unlock_note(double first_frame, uint32_t frames)
 /* Native: no transport. The play position is the virtual clock (ss_audio_ring.c), nothing is handed to a page. The scenarios of decision 0241 (lift/harness/audio/sim_transport.c) link their own transport instead of this file
  * to stand for the AudioWorklet. */
 int ss_audio_external(void) { return 0; }
+uint32_t ss_tp_rate(void) { return 0u; }
 double ss_tp_consumed(void) { return 0.0; }
 void ss_tp_publish(const float *lr, uint32_t n, double first, uint32_t rate) { (void)lr; (void)n; (void)first; (void)rate; }
 void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate) { (void)l; (void)r; (void)n; (void)first; (void)rate; }

@@ -6,6 +6,8 @@ export interface AudioSabInit {
   sab: SharedArrayBuffer;
   cap: number;
   dataOffset: number;
+  /** the page's AudioContext rate: the device rate the engine starts at (the Worker hook hands the ring over only with a rate) */
+  rate: number;
   inSab?: SharedArrayBuffer;
   inCap?: number;
   inDataOffset?: number;
@@ -16,6 +18,8 @@ export interface AudioSabState {
   d: Float32Array;
   cap: number;
   mask: number;
+  /** the page's AudioContext rate, as the engine was told it (0: none) */
+  rate: number;
   /** the high part of the 64-bit frame counters: the SAB words are modulo 2^32 */
   rdHi: number;
   rdPrev: number;
@@ -44,6 +48,7 @@ export function makeAudioSabState(g: AudioSabInit): AudioSabState {
     d: new Float32Array(g.sab, g.dataOffset, g.cap * 2),
     cap: g.cap,
     mask: g.cap - 1,
+    rate: g.rate,
     rdHi: 0,
     rdPrev: Atomics.load(h, W.RD) >>> 0,
     rdAt: 0,

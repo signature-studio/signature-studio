@@ -43,6 +43,7 @@ export interface PthreadAudioSab {
   sab: SharedArrayBuffer;
   cap: number;
   dataOffset: number;
+  rate: number;
   inSab?: SharedArrayBuffer;
   inCap?: number;
   inDataOffset?: number;
@@ -369,6 +370,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- Direct SharedArrayBuffer audio transport (zero-hop OS Worker <-> AudioWorklet) ----
     ss_js_init: (): number => (aud ? 1 : 0),
+    ss_js_rate: (): number => aud?.rate ?? 0,
     ss_js_consumed: (): number => (aud ? consumedFrames(aud) : 0),
     ss_js_rd_age_ms: (): number => (aud ? rdAgeMs(aud) : 0),
     ss_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
