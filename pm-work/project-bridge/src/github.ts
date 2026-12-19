@@ -490,7 +490,18 @@ export const fetchBlockingDependents = async (
             (n) => n !== closedIssueNumber,
           );
         } catch {
-          // Fail closed: skip dependent whose live blocker list could not be fully read.
+          // Fail closed: record sentinel so even SQL-tracked dependents are never unblocked/launched
+          // when their live native blocker list could not be fully verified.
+          byNumber.set(node.number, {
+            issueNumber: node.number,
+            nodeId: typeof node.id === "string" ? node.id : null,
+            isOpen: true,
+            isTask: node.issueType?.name === "Task",
+            authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [closedIssueNumber],
+            failClosed: true,
+          });
           continue;
         }
       }
@@ -507,8 +518,7 @@ export const fetchBlockingDependents = async (
     }
     if (!conn.pageInfo.hasNextPage) break;
     if (!conn.pageInfo.endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
-      console.error(`blocking pagination truncated for issue #${closedIssueNumber}`);
-      break;
+      throw new Error(`blocking pagination truncated for issue #${closedIssueNumber}`);
     }
     cursor = conn.pageInfo.endCursor;
   }

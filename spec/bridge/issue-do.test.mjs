@@ -650,5 +650,81 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2389 && e.reason === 'unblocked'),
       true,
     );
+
+    // Fail-closed SQL-only paths:
+    // (a) GraphQL outage (liveDependents omitted) or (c) body-text-only blocker (liveDependents: [])
+    //     MUST NEVER auto-relaunch Halted (identical_failure) tasks!
+    // (b) failClosed: true live sentinel on a SQL-tracked Backlog task MUST NOT unblock or launch it!
+    const storeFc = new BridgeSqlStore(createMemorySql());
+    storeFc.seedIssues(
+      [
+        { issueNumber: 3001, state: 'Running', isTask: true, authorTrusted: true },
+        { issueNumber: 3002, state: 'Running', isTask: true, authorTrusted: true },
+        {
+          issueNumber: 3010,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3001],
+          haltedReason: 'identical_failure',
+        },
+        {
+          issueNumber: 3011,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+          haltedReason: 'identical_failure',
+        },
+        {
+          issueNumber: 3012,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+        },
+      ],
+      T0,
+    );
+    // (a) GraphQL outage (no liveDependents): #3010 stays strictly Halted
+    const close3001 = storeFc.applyEvent(
+      3001,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 2000,
+    );
+    assert.equal(storeFc.getIssue(3010)?.state, 'Halted');
+    assert.equal(
+      close3001.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3010),
+      false,
+    );
+    // (b) failClosed sentinel on #3012 + (c) body-only blocker on #3011 (absent from liveDependents)
+    const close3002 = storeFc.applyEvent(
+      3002,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 3012,
+            nodeId: 'I_3012',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [3002],
+            failClosed: true,
+          },
+        ],
+      },
+      T0 + 3000,
+    );
+    assert.equal(storeFc.getIssue(3011)?.state, 'Halted');
+    assert.equal(storeFc.getIssue(3012)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
+    assert.equal(
+      close3002.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
   });
 });

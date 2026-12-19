@@ -1981,6 +1981,59 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       const bounce2 = await send('issue_comment', bouncePayload, 'del-2174-cql-2');
       assert.equal(bounce2.duplicate, true);
       assert.equal(bounce2.effects, 0);
+
+      // 4. Bug 1 fail-closed on GraphQL failure: when blocking query errors on issues.closed,
+      //    a SQL-tracked Halted (identical_failure) task MUST stay strictly Halted (never auto-relaunched)!
+      await stub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            { issueNumber: 2521, nodeId: 'I_2521', state: 'Running', isTask: true, authorTrusted: true },
+            {
+              issueNumber: 2399,
+              nodeId: 'I_2399',
+              state: 'Halted',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2521],
+              haltedReason: 'identical_failure',
+            },
+          ],
+        }),
+      });
+      const prevHandler = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        if (
+          String(url).includes('/graphql') &&
+          String(JSON.parse(String(init?.body ?? '{}')).query ?? '').includes('blocking(')
+        ) {
+          return Response.json({ errors: [{ message: 'transient graphql outage' }] });
+        }
+        return prevHandler(url, init);
+      };
+      const close2521 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2521,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2521',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2521-close-gql-err',
+      );
+      assert.equal(close2521.state, 'Done');
+      const rec2399 = (await (await stub.fetch('https://do/issue/2399')).json()).issue;
+      assert.equal(rec2399.state, 'Halted');
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2399/comments')),
+        false,
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

@@ -1210,6 +1210,19 @@ describe('FSM state-machine.ts', () => {
     assert.equal(stillNeedsOwner.next.attemptCount, 10);
     assert.equal(stillNeedsOwner.effects.length, 0);
 
+    // 1b. Fail-closed: Halted (identical_failure) with NO live label verification (hasNeedsOwnerLabel omitted,
+    //     e.g., GraphQL outage or body-only blocker) MUST stay strictly Halted!
+    const unverifiedHalted = transition(
+      { ...haltedSlowUsed, blockedBy: [2520] },
+      2338,
+      { type: 'blocker.closed', blockerNumber: 2520, killSwitch: false },
+      T0 + 1500,
+    );
+    assert.equal(unverifiedHalted.next.state, 'Halted');
+    assert.equal(unverifiedHalted.next.haltedReason, 'identical_failure');
+    assert.deepEqual(unverifiedHalted.next.blockedBy, []);
+    assert.equal(unverifiedHalted.effects.length, 0);
+
     // 2. Halted WITHOUT needs-owner but with another open blocker remains Halted and syncs blockedBy
     const stillBlocked = transition(
       haltedSlowUsed,

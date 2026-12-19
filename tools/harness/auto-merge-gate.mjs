@@ -458,6 +458,12 @@ export function isBlockedPr(pr = {}) {
   );
 }
 
+export function hasEnforcedCodeQlThreshold(codeQlTool = null) {
+  const alertsThreshold = String(codeQlTool?.alertsThreshold ?? 'errors').toLowerCase();
+  const secThreshold = String(codeQlTool?.securityAlertsThreshold ?? 'high_or_higher').toLowerCase();
+  return alertsThreshold !== 'none' || secThreshold !== 'none';
+}
+
 export function isCodeQlAlertBlocking(alert = {}, codeQlTool = null) {
   const state = String(alert?.state ?? 'open').toLowerCase();
   if (state !== 'open') return false;
@@ -948,16 +954,27 @@ export function evaluateAutoMerge({
     };
   }
 
-  if (enforcedChecks.hasCodeScanningCodeQl && isBlockedPr(pr)) {
+  if (
+    enforcedChecks.hasCodeScanningCodeQl &&
+    hasEnforcedCodeQlThreshold(enforcedChecks.codeQlTool) &&
+    isBlockedPr(pr)
+  ) {
     const completedCodeQlRun = findCompletedCodeQlCheckRun(latest);
+    const alertsThreshold = String(enforcedChecks.codeQlTool?.alertsThreshold ?? 'errors').toLowerCase();
     let confirmedAlerts = null;
     if (codeQlBlock?.verified === true) {
       if (Array.isArray(codeQlBlock.alerts) && codeQlBlock.alerts.length > 0) {
         confirmedAlerts = codeQlBlock.alerts;
       }
     } else {
-      const fallbackAlerts = Array.isArray(codeQlBlock?.alerts) ? codeQlBlock.alerts : [];
-      const annotationCount = Number(completedCodeQlRun?.output?.annotations_count ?? 0);
+      // GitHub emits annotation_level="warning" even for rule.severity="error" medium-security alerts (e.g. PR #2559 #280);
+      // drop pure notice-level annotations unless alerts_threshold="all", and confirm BLOCKED state across a settle poll.
+      const fallbackAlerts = (Array.isArray(codeQlBlock?.alerts) ? codeQlBlock.alerts : []).filter((a) => {
+        const lvl = String(a?.severity ?? '').toLowerCase();
+        return !(lvl === 'notice' && alertsThreshold !== 'all');
+      });
+      const hasFilteredFallback = Array.isArray(codeQlBlock?.alerts) && codeQlBlock.alerts.length > 0;
+      const annotationCount = hasFilteredFallback ? 0 : Number(completedCodeQlRun?.output?.annotations_count ?? 0);
       if (fallbackAlerts.length > 0 || annotationCount > 0) {
         if (!confirmUnverifiedCodeQlBlock && pr.auto_merge == null) {
           return {

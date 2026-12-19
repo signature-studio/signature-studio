@@ -891,7 +891,7 @@ export class BridgeSqlStore {
           for (const dep of sqlDependents) {
             processed.add(dep.issueNumber);
             const live = liveByIssue.get(dep.issueNumber);
-            if (live && !live.isOpen) continue;
+            if (live && (!live.isOpen || live.failClosed)) continue;
             const depRes = transition(
               dep,
               dep.issueNumber,
@@ -918,7 +918,7 @@ export class BridgeSqlStore {
             allEffects.push(...depRes.effects);
           }
           for (const live of liveByIssue.values()) {
-            if (processed.has(live.issueNumber) || !live.isOpen) continue;
+            if (processed.has(live.issueNumber) || !live.isOpen || live.failClosed) continue;
             const existingDep = this.getIssue(live.issueNumber);
             if (existingDep?.state === "Done") continue;
             const depRes = transition(

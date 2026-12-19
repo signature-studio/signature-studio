@@ -401,6 +401,16 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             openBlockedBy: [],
           },
           {
+            issueNumber: 2400,
+            nodeId: 'I_2400',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [2520],
+            failClosed: true,
+          },
+          {
             issueNumber: 2500,
             nodeId: 'I_2500',
             isOpen: false,
@@ -410,6 +420,26 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             openBlockedBy: [],
           },
         ]);
+      },
+    );
+
+    // Truncated blocking pagination (>MAX_GRAPHQL_PAGES) MUST fail closed by throwing (matching fetchOpenBlockedBy)
+    await withMockFetch(
+      async () =>
+        Response.json({
+          data: {
+            repository: {
+              issue: {
+                blocking: {
+                  pageInfo: { hasNextPage: true, endCursor: 'infinite' },
+                  nodes: [],
+                },
+              },
+            },
+          },
+        }),
+      async () => {
+        await assert.rejects(() => fetchBlockingDependents('tok', 2520), /blocking pagination truncated/);
       },
     );
 

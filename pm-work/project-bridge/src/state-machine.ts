@@ -343,10 +343,7 @@ export const transition = (
       if (updated.state === "Backlog" && updated.haltedReason === null) {
         return launchWorker(updated, "unblocked", now, event.killSwitch);
       }
-      if (
-        updated.state === "Halted" &&
-        (event.hasNeedsOwnerLabel === false || updated.haltedReason !== "needs_owner")
-      ) {
+      if (updated.state === "Halted" && event.hasNeedsOwnerLabel === false) {
         return launchWorker(
           resetCycleCounters(updated, true),
           "unblocked-retry",

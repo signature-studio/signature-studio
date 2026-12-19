@@ -57,6 +57,7 @@ export interface LiveBlockedDependent {
   authorTrusted: boolean;
   hasNeedsOwnerLabel: boolean;
   openBlockedBy: number[];
+  failClosed?: boolean;
 }
 
 export type TransitionEvent =

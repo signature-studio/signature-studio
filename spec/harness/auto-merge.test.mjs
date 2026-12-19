@@ -1472,6 +1472,41 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     assert.equal(poll1.action, 'codeql-blocked');
     assert.equal(poll1.codeQlAlerts[0].number, 280);
 
+    // 4b. Unverified notice-only annotations do NOT trigger codeql-blocked when alertsThreshold is 'errors';
+    //     and ruleset thresholds ('none', 'none') never trigger codeql-blocked
+    const noticeOnlyFallback = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: null }),
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rules28476868,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: { verified: false, alerts: [{ number: null, title: 'Info note', severity: 'notice' }] },
+      confirmUnverifiedCodeQlBlock: true,
+    });
+    assert.equal(noticeOnlyFallback.action, 'merge-now');
+
+    const rulesDisabledThresholds = extractEnforcedBranchChecks([
+      {
+        type: 'code_scanning',
+        parameters: {
+          code_scanning_tools: [{ tool: 'CodeQL', alerts_threshold: 'none', security_alerts_threshold: 'none' }],
+        },
+      },
+      { type: 'merge_queue' },
+    ]);
+    const noneThresholdDecision = evaluateAutoMerge({
+      pr: makeWorkerPr({ mergeable_state: 'blocked', auto_merge: null }),
+      files: [{ filename: 'app/src/ui/export.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: [...greenChecks([CHECK_TIER0, ...APP_E2E_CHECKS]), codeQlCheckWithAnn],
+      enforcedChecks: rulesDisabledThresholds,
+      baseMergeQueue: EMPTY_MQ,
+      codeQlBlock: fallbackDetails,
+      confirmUnverifiedCodeQlBlock: true,
+    });
+    assert.equal(noneThresholdDecision.action, 'merge-now');
+
     // 5. Non-worker PR hitting CodeQL split-brain blocks cleanly (and shouldDisarmArmedPr returns true)
     const nonWorkerBlocked = evaluateAutoMerge({
       pr: {
