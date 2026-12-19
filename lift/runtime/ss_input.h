@@ -46,6 +46,7 @@ int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended);
 #define SS_TXT_COMMIT  2
 #define SS_TXT_CANCEL  3
 int ss_input_host_text(int op, uint32_t unit, int first);
+/* The same text for a detached guest root (ss_input_host_detached with kind SS_IN_TEXT, a = op, b = unit, c = first): it goes to the focus window of that root, as its keys do. */
 /* Decision 0212 (screen1, PROVISIONAL, opt-in): the display changed to w x h pixels (the browser window was resized). Queued with the input; when the GUI thread (thread 0) retrieves messages the new size becomes the size of the virtual
  * screen (ss_screen.h) and every top-level window is SENT WM_DISPLAYCHANGE (wParam the colour depth in bits, lParam LOWORD width / HIWORD height) and then WM_SETTINGCHANGE (wParam SPI_SETWORKAREA, lParam 0). Returns 1 when queued, 0 when
  * the queue is full or the size is outside the limits of ss_screen.h. Nothing is moved by the runtime: what the guest does with the message is the guest's. */

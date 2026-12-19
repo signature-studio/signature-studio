@@ -429,6 +429,30 @@ describe('attachDesktopInput: the composition and the text the browser inserts (
       [2, 0x672c, false],
     ]);
   });
+  it('a detached window canvas is editable too: its composition goes out once, as text records of its own', () => {
+    const el = new FakeEl();
+    const raws: RawInput[] = [];
+    const docD = Object.assign(new EventTarget(), {
+      visibilityState: 'visible',
+      defaultView: Object.assign(new EventTarget(), { performance: { timeOrigin: 0, now: () => 0 } }),
+    });
+    const h = attachDesktopInput(el as unknown as HTMLElement, {
+      document: docD as unknown as Document,
+      enabled: () => true,
+      onRaw: (r) => raws.push(r),
+      rect: () => rect,
+    });
+    expect(el.contentEditable).toBe('plaintext-only');
+    el.dispatchEvent(comp('compositionstart'));
+    el.dispatchEvent(comp('compositionupdate', 'に'));
+    el.dispatchEvent(comp('compositionend', 'に'));
+    el.dispatchEvent(insert('に'));
+    expect(raws.map((r) => r)).toEqual([
+      { k: 'text', kind: IN.TEXT, op: 1, unit: 0x306b, first: true },
+      { k: 'text', kind: IN.TEXT, op: 2, unit: 0x306b, first: true },
+    ]);
+    h.detach();
+  });
   it('a text the browser inserts outside a composition is a commit, and the browser does not insert it', () => {
     const { el, raws } = make();
     const e = insert('ね');

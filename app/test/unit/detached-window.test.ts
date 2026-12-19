@@ -117,6 +117,26 @@ describe('backingSize: the guest gets the physical dimensions of the browser win
       c: 1,
     });
   });
+
+  it('routes an IME text unit to the detached HWND: op, code unit and first (Issue #1947)', () => {
+    const hwnd = 0x7f990524;
+    expect(routeDetached(hwnd, { k: 'text', kind: IN.TEXT, op: 1, unit: 0x306b, first: true })).toEqual({
+      k: 'detached',
+      kind: IN.TEXT,
+      hwnd,
+      a: 1,
+      b: 0x306b,
+      c: 1,
+    });
+    expect(routeDetached(hwnd, { k: 'text', kind: IN.TEXT, op: 2, unit: 0x3044, first: false })).toEqual({
+      k: 'detached',
+      kind: IN.TEXT,
+      hwnd,
+      a: 2,
+      b: 0x3044,
+      c: 0,
+    });
+  });
 });
 
 describe('mountFullWindowCanvas: the window holds one canvas and nothing else (L-106)', () => {
