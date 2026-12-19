@@ -7098,14 +7098,20 @@ static int64_t hit_test(int64_t parent, int32_t px, int32_t py)
     return -1;
 }
 
+/* Decision 0209 (crash1): the window that WindowFromPoint gives for the point (x, y), 0 when none. The host side (ss_crash1_drag.c, the target of a dropped file list) takes it with the same search. */
+uint64_t ss_win_window_from_point(int32_t x, int32_t y)
+{
+    int64_t i = hit_test(-1, x, y);
+
+    return i >= 0 ? handle_of(i) : 0;
+}
+
 void ss_imp_WindowFromPoint(void)
 {
     int32_t x = (int32_t)(uint32_t)R[1], y = (int32_t)(uint32_t)(R[1] >> 32);
-    int64_t i;
 
     ss_win_check_thread("WindowFromPoint");
-    i = hit_test(-1, x, y);
-    R[0] = i >= 0 ? handle_of(i) : 0;
+    R[0] = ss_win_window_from_point(x, y);
     if (api_trace && ptr_depth > 0) fprintf(stderr, "window-api: WindowFromPoint %d,%d -> %#" PRIx64 "\n", x, y, R[0]);
 }
 

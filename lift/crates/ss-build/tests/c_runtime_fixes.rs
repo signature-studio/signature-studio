@@ -7700,6 +7700,10 @@ int main(void)
 "#;
 
 fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
+    run_linked_c_harness_with(tag, harness, units, opt, &[], &[]);
+}
+
+fn run_linked_c_harness_with(tag: &str, harness: &str, units: &[&str], opt: &str, cc_flags: &[&str], args: &[&str]) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
     let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
@@ -7720,6 +7724,7 @@ fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
             "-Wno-deprecated-declarations",
             "-Wno-maybe-uninitialized",
         ])
+        .args(cc_flags)
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .args(units.iter().map(|unit| runtime_dir.join(unit)))
@@ -7736,7 +7741,10 @@ fn run_linked_c_harness(tag: &str, harness: &str, units: &[&str], opt: &str) {
         String::from_utf8_lossy(&compile.stderr),
     );
 
-    let run = Command::new(&bin_path).output().expect("run compiled C harness");
+    let run = Command::new(&bin_path)
+        .args(args)
+        .output()
+        .expect("run compiled C harness");
 
     assert!(
         run.status.success(),
@@ -9082,4 +9090,340 @@ int main(void)
 #[test]
 fn comdlg32_names_keep_the_root_folder_and_stop_at_nmaxfile() {
     run_linked_c_harness("comdlg", C_COMDLG_HARNESS, &["ss_filedlg.c"], "-O2");
+}
+
+/// Issue #2368: the host side of the file drop (ss_crash1_drag.c, ss_drop_files_post): a WM_DROPFILES (0x0233) posted to an accepting
+/// window, the DROPFILES block read back through DragQueryFileW, DragQueryPoint and DragFinish. The harness links the real ss_win.c,
+/// ss_class.c and ss_glob.c; ss_thread_post is the one queue it records (only WM_DROPFILES).
+const C_DROPFILES_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+#include "ss_glob.h"
+#include "ss_crash1_drag.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define WS_POPUP_VISIBLE 0x90000000u
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint16_t class_name[] = { 'D', 'R', 'P', 0 };
+static const uint16_t names[] = { 'a', '.', 'w', 'a', 'v', 0, 'x', 'y', '.', 'f', 'l', 'p', 0, 0 };
+#define NAMES_UNITS (sizeof names / sizeof names[0])
+
+static int g_post_fail;
+static unsigned g_posts;
+static unsigned g_post_idx;
+static uint64_t g_post_hwnd, g_post_wp, g_post_lp, g_last_wp;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The guest's window procedure: WM_NCCREATE answers TRUE, the other messages 0. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+/* ss_glob.c reads atom names through these; no case of this harness makes an atom. */
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    if (msg != SS_WM_DROPFILES) return 1;
+    g_last_wp = wp;
+    if (g_post_fail) return 0;
+    g_posts++;
+    g_post_idx = idx;
+    g_post_hwnd = hwnd;
+    g_post_wp = wp;
+    g_post_lp = lp;
+    return 1;
+}
+
+static void register_drop_class(void)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)class_name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+/* user32!CreateWindowExW with the visible popup `style` at (x, y) of the size cx x cy: the fifth to eighth arguments are on the guest stack at sp + 0x28 + 8 * (n - 5). */
+static uint64_t create_window(uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[5] = (uint64_t)(uint32_t)x;
+    a[6] = (uint64_t)(uint32_t)y;
+    a[7] = (uint64_t)(uint32_t)cx;
+    a[8] = (uint64_t)(uint32_t)cy;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static uint64_t create_window_accepting(int32_t x, int32_t y)
+{
+    uint64_t h = create_window(WS_POPUP_VISIBLE, x, y, 200, 100);
+
+    R[1] = h;
+    R[2] = 1u;
+    ss_imp_DragAcceptFiles();
+    return h;
+}
+
+static int eq_ascii(const uint16_t *w, const char *s)
+{
+    size_t i;
+
+    for (i = 0; s[i] != 0; i++)
+        if (w[i] != (uint16_t)(unsigned char)s[i]) return 0;
+    return w[strlen(s)] == 0;
+}
+
+/* A drop at (150, 60) on the accepting window at (100, 50): one WM_DROPFILES, the list read back, and the point read back as the client
+ * coordinates of that window, (50, 10), with fNC FALSE. */
+static void suite_accept(void)
+{
+    uint64_t h = create_window_accepting(100, 50), hdrop, blocks;
+    ss_win_view v;
+    uint16_t buf[64];
+    int32_t pt[2] = { 0, 0 };
+
+    CHECK(ss_win_get(h, &v) == 1 && (v.exstyle & SS_WS_EX_ACCEPTFILES) != 0u);
+    blocks = ss_glob_fixed_count();
+    R[0] = 0x1111u;
+    R[1] = 0x2222u;
+    R[2] = 0x3333u;
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    CHECK(R[0] == 0x1111u && R[1] == 0x2222u && R[2] == 0x3333u);
+    CHECK(g_posts == 1 && g_post_hwnd == h && g_post_idx == v.owner && g_post_lp == 0u);
+    hdrop = g_post_wp;
+    CHECK(hdrop != 0u && ss_drop_is_live(hdrop) == 1);
+    CHECK(ss_glob_fixed_count() == blocks + 1u);
+    CHECK(ss_ld(hdrop + 0, 4) == 20u && ss_ld(hdrop + 12, 4) == 0u && ss_ld(hdrop + 16, 4) == 1u);
+
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 2u);
+    R[1] = hdrop;
+    R[2] = 0u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 64u;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 5u && eq_ascii(buf, "a.wav"));
+    R[1] = hdrop;
+    R[2] = 1u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 64u;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 6u && eq_ascii(buf, "xy.flp"));
+
+    R[1] = hdrop;
+    R[2] = (uint64_t)(uintptr_t)pt;
+    ss_imp_DragQueryPoint();
+    CHECK(R[0] == 1u && pt[0] == 50 && pt[1] == 10);
+    CHECK(g_posts == 1);
+}
+
+/* No WM_DROPFILES and no block for a window without WS_EX_ACCEPTFILES, a point with no window, a list without its empty end
+ * (or with one before it), and a post that is refused: each gives 0; the block and the registration of a refused post are given back. */
+static void suite_refuse(void)
+{
+    uint64_t acc = create_window_accepting(100, 50), blocks;
+    uint64_t refuse = create_window(WS_POPUP_VISIBLE, 400, 50, 200, 100);
+    static const uint16_t no_end[] = { 'a', 0, 'b' };
+    static const uint16_t empty_mid[] = { 'a', 0, 0, 'b', 0, 0 };
+    static const uint16_t only_unit[] = { 0 };
+    static const uint16_t lead_empty[] = { 0, 'a', 0, 0 };
+    ss_win_view v;
+
+    CHECK(ss_win_get(refuse, &v) == 1 && (v.exstyle & SS_WS_EX_ACCEPTFILES) == 0u);
+    blocks = ss_glob_fixed_count();
+    CHECK(ss_drop_files_post(450, 60, names, NAMES_UNITS) == 0);
+    CHECK(ss_drop_files_post(5, 5, names, NAMES_UNITS) == 0);
+    CHECK(ss_drop_files_post(150, 60, no_end, 3) == 0);
+    CHECK(ss_drop_files_post(150, 60, empty_mid, 6) == 0);
+    CHECK(ss_drop_files_post(150, 60, only_unit, 1) == 0);
+    CHECK(ss_drop_files_post(150, 60, lead_empty, 4) == 0);
+    CHECK(g_posts == 0 && ss_glob_fixed_count() == blocks);
+
+    g_post_fail = 1;
+    R[0] = 0x1111u;
+    R[1] = 0x2222u;
+    R[2] = 0x3333u;
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 0);
+    CHECK(R[0] == 0x1111u && R[1] == 0x2222u && R[2] == 0x3333u);
+    CHECK(g_last_wp != 0u && ss_drop_is_live(g_last_wp) == 0);
+    CHECK(ss_glob_fixed_count() == blocks);
+    g_post_fail = 0;
+
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    CHECK(g_posts == 1 && g_post_hwnd == acc);
+}
+
+/* DragFinish ends the handle: it is no longer live, its block is freed, a second DragFinish does nothing, and DragQueryFileW answers 0. */
+static void suite_finish(void)
+{
+    uint64_t blocks, hdrop;
+
+    (void)create_window_accepting(100, 50);
+    blocks = ss_glob_fixed_count();
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    hdrop = g_post_wp;
+    CHECK(ss_drop_is_live(hdrop) == 1 && ss_glob_fixed_count() == blocks + 1u);
+
+    R[1] = hdrop;
+    ss_imp_DragFinish();
+    CHECK(ss_drop_is_live(hdrop) == 0);
+    CHECK(ss_glob_fixed_count() == blocks);
+
+    R[1] = hdrop;
+    ss_imp_DragFinish();
+    CHECK(ss_drop_is_live(hdrop) == 0 && ss_glob_fixed_count() == blocks);
+
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 0u);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    register_drop_class();
+    if (strcmp(suite, "accept") == 0) suite_accept();
+    else if (strcmp(suite, "refuse") == 0) suite_refuse();
+    else if (strcmp(suite, "finish") == 0) suite_finish();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_dropfiles_suite(suite: &str) {
+    run_linked_c_harness_with(
+        &format!("dropfiles_{suite}"),
+        C_DROPFILES_HARNESS,
+        &["ss_crash1_drag.c", "ss_win.c", "ss_class.c", "ss_glob.c"],
+        "-O2",
+        // ss_win.c compares an int with a size_t at two lines (-Wsign-compare). The product build (cflags-rt.args) passes -Wall -Wextra
+        // without -Werror, so they only warn there; this harness adds -Werror.
+        &["-Wno-sign-compare"],
+        &[suite],
+    );
+}
+
+#[test]
+fn drop_files_post_delivers_wm_dropfiles_to_an_accepting_window() {
+    run_dropfiles_suite("accept");
+}
+
+#[test]
+fn drop_files_post_refuses_a_window_without_acceptfiles_and_keeps_nothing() {
+    run_dropfiles_suite("refuse");
+}
+
+#[test]
+fn dragfinish_after_a_dropped_file_list_ends_the_handle_and_frees_its_block() {
+    run_dropfiles_suite("finish");
 }
